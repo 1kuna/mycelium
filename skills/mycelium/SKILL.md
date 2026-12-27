@@ -5,15 +5,17 @@ description: "Run a script, trials with different arguments, a test suite or any
 
 # Mycelium
 
-From the Git root, use `myce run --os TYPE -- COMMAND` to restrict placement. With no `--os`, any compatible machine can take it. Use `targets` or `variants` for saved entries and `targets` for job YAML.
+Put `myce run --` in front of the command you would run here, from the project's root. Mycelium picks the machine. No commit, entry or setup.
 
 ```sh
-myce run --os linux/arm64 -- ./scripts/test.sh                                       # whatever runs your tests here
-myce run --os macos -- python3 try.py --seed {} --out out/{}.json ::: 1 2 3     # one run per value
-myce run --os linux/arm64 --gpu cuda -- python3 train.py                             # or xpu, metal. Default: CPU
+myce run -- ./scripts/test.sh                                       # whatever runs your tests here
+myce run -- python3 try.py --seed {} --out out/{}.json ::: 1 2 3     # one run per value
+myce run --gpu cuda -- python3 train.py                             # or xpu, metal. Default: CPU
 ```
 
 This one call is the whole job. It sends the files as they are on disk, waits, prints the output and outcome, and brings back edits and new files. A failure comes with its cause. Run it in the background: it ends with the job.
+
+Only work that can't run anywhere else names a kind of machine: `--os macos` or `--os linux/arm64`, `targets` or `variants` in a saved entry, `targets` in job YAML. Every limit leaves fewer machines that can start it.
 
 ## Submit and get the result
 
@@ -26,13 +28,12 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 | Where a command could run, without running it | `myce run --resolve --summary -- COMMAND` |
 | A look at jobs now | `myce status` in the project's folder for its jobs, `myce status ID1 ID2 ...` for some, `myce status --project NAME --since 24h` for finished ones too |
 
-- **Wait once.** Run `myce wait ID...` in a background task that wakes you on exit. Omit `--timeout` for an open-ended wait. Exit 5 means a hold or stall needs attention. Fix the cause and reattach with the same IDs. Or use [completion wakes](t3-binding.md).
+- **Ask once.** `myce wait` gives the result, so skip `status` and `logs`. Run it in the background without `--timeout`, however long the queue, and carry on or end your turn: its exit wakes you. Exit 5 means a job needs you: fix the cause, then wait again with the same IDs. In T3, `t3_background_wait` keeps your thread working. Or use [wakes](t3-binding.md).
 - **Files.** Edits and new files go along. A file Git ignores goes only if the command names it or you add `--input PATH`. Write settings first: `myce run -- PYTHONPATH=src pytest`.
 - **Credentials.** Commands and saved entries refuse likely credentials in source, including test fixtures. For a harmless fixture in a saved entry, exclude it from source first, then use `myce run --entry NAME --input DEST=PATH`. For unattended jobs, declare `inputs: {DEST: PATH}` in the entry or call Python’s `client.run_entry(NAME, inputs={"DEST": "PATH"})` with the same mapping. Whole Git archives respect `export-ignore` in `.gitattributes`. For selected Git paths, directories or tar snapshots, leave the fixture outside the selected files.
-- **Again.** The same key and spec reuse the retained job, even after it ends. Project runs derive a key by default. Use a fresh `--key NAME` for new work and the same key after an uncertain submit.
+- **Again.** Repeating a command with the same files returns the saved result, or rejoins the job if it is still running, also when you can't tell whether it was sent. Add `--key NAME` to really run it again.
 - **Large results.** Name every large file you need with `--output PATH`. With named outputs, new unnamed files over 100 MiB combined stay behind, largest first. Sizes are measured once when the command ends, so a file still growing can go over. Edits and paths inferred from the command still return. Without named outputs, large returns get a warning and come back in full.
 - **Results** stay for 72 hours. `myce wait JOB_ID` lists left-out files only when this computer has the submission receipt. For failed results, use `myce result JOB_ID --attempt N --out DIR`.
-
 
 [Files, tools, trials, job files and pieces](references/submit.md) · [Examples](references/quickstart.md) · [Outputs](references/results.md)
 
