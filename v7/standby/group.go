@@ -284,7 +284,9 @@ func (g *Group) Hear(r Report, from, here net.IP) (copy string) {
 	case now.same:
 		copy = contract.CopySame
 	}
-	if _, port, err := net.SplitHostPort(g.Node.cfg.Listen); err == nil && here != nil {
+	// With several networks, each member can reach this machine at another address.
+	// Any that it still has will do, or they would change it in turn for ever.
+	if _, port, err := net.SplitHostPort(g.Node.cfg.Listen); err == nil && here != nil && !has(g.Node.addressOf(g.self())) {
 		g.place(servers, g.self(), net.JoinHostPort(here.String(), port))
 	}
 	at := net.JoinHostPort(from.String(), strconv.Itoa(r.Port))
@@ -306,6 +308,17 @@ func (g *Group) Hear(r Report, from, here net.IP) (copy string) {
 		delete(g.ordered, MachineOf(id))
 	}
 	return copy
+}
+
+// has reports whether this machine has the address, on a port with a network. A
+// port whose cable is out keeps its address on Linux.
+func has(at raft.ServerAddress) bool {
+	host, _, _ := net.SplitHostPort(string(at))
+	ports, _ := net.Interfaces()
+	return slices.ContainsFunc(ports, func(p net.Interface) bool {
+		all, _ := p.Addrs()
+		return p.Flags&net.FlagRunning != 0 && slices.ContainsFunc(all, func(a net.Addr) bool { n, ok := a.(*net.IPNet); return ok && n.IP.Equal(net.ParseIP(host)) })
+	})
 }
 
 const changeWait = 10 * time.Second
@@ -424,7 +437,7 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 		if other == g.self() {
 			other = vote[1]
 		}
-		// The home, which has the key to private work on its disk, if it can.
+		// The home, which has the key to the copies on its disk, if it can.
 		// One not heard yet since this machine leads may be the home.
 		if home, known := g.heard[other]; known && !g.anyoneElse(fleet, servers) && !g.gone(other) && !(home.Home && home.Ready && g.heardLately(other)) {
 			g.onlyCopies(other)

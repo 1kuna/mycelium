@@ -532,7 +532,7 @@ func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
 	ref := refOf([]byte("wheel"))
 	put := func(s *Store) {
 		t.Helper()
-		if err := s.putProjectWheel(t.Context(), strings.NewReader("wheel"), s.projectWheelPath(wheelScope("p"), ref.SHA256), ref); err != nil {
+		if err := s.putProjectWheel(t.Context(), strings.NewReader("wheel"), s.projectWheelPath(WheelScope("p"), ref.SHA256), ref); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -562,7 +562,7 @@ func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
 		t.Fatalf("wheel did not return to the queue's disk: %+v", n)
 	}
 	c.open = func() (*os.Root, error) { return nil, unavailable() }
-	if got, err := os.ReadFile(fresh.projectWheelPath(wheelScope("p"), ref.SHA256)); err != nil || string(got) != "wheel" {
+	if got, err := os.ReadFile(fresh.projectWheelPath(WheelScope("p"), ref.SHA256)); err != nil || string(got) != "wheel" {
 		t.Fatalf("%q, %v", got, err)
 	}
 }
