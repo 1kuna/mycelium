@@ -322,6 +322,10 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.spec, command[0])
+			// Command Line Tools also ship xcrun, but lack simctl.
+			if command[0] == "xcrun" && len(command) > 1 && command[1] == "simctl" {
+				requireTool(&e.spec, "xcodebuild")
+			}
 		}
 	}
 	if err := e.validate(); err != nil {

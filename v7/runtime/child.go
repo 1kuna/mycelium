@@ -709,7 +709,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	var status *os.File
 	if jobUID {
 		status = os.Stderr
-		if err := checkDarwinJobIdentity(p); err != nil {
+		if err := prepareDarwinJobLaunch(p); err != nil {
 			return 125, err
 		}
 	} else {

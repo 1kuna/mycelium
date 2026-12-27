@@ -75,6 +75,7 @@ new `--key`.
   projects run through `uv run` with their development groups.
 - **System.** Use `--os macos` or `--os linux` if the suite only works there.
 - **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full Xcode. If a script calls `xcodebuild`, add `--needs '{tools: [xcodebuild]}'`. Builds there are unsigned, so pass `CODE_SIGNING_ALLOWED=NO`.
+- **iOS Simulator.** On a plain Mac job account with an installed runtime, use `myce run --os macos -- xcodebuild test -scheme Sample -destination 'platform=iOS Simulator,name=iPhone 17'` with a supported device name. The job creates the device. Direct `xcrun simctl` also requests full Xcode. If a script calls either tool, declare `--needs '{tools: [xcodebuild]}'` and use the names on `PATH`. Keep create, boot and test together. The device set goes away with the job.
 - **Services.** Databases, containers and installed apps aren't supplied. Tests
   that need them behave as they would on a machine without them.
 
