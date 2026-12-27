@@ -90,7 +90,7 @@ func TestColdTierPauseStopsPreparingCopy(t *testing.T) {
 	ref := putHot(t, s, index, strings.Repeat("contents", 12))
 	forceCold(s)
 	start := clock.Now()
-	n, _, err := c.demote(t.Context(), func() bool { return clock.Now().After(start) }, false)
+	n, _, err := c.demote(t.Context(), func() bool { return clock.Now().After(start) }, time.Time{})
 	if n != 0 || err != nil || !clock.Now().Equal(start.Add(10*time.Millisecond)) {
 		t.Fatalf("paused demotion = %d, %v at %v", n, err, clock.Now())
 	}

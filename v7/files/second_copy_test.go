@@ -1031,13 +1031,6 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 			forceCold(s)
 			return roomy("")
 		}
-		var checks []time.Time
-		c.Visited(func() (map[string]bool, error) {
-			if _, done := c.copies.cold(large.SHA256); !done {
-				checks = append(checks, clock.Now())
-			}
-			return nil, nil
-		})
 		const cost = 2 * time.Minute
 		var finished time.Time
 		verify := c.verify
@@ -1047,11 +1040,15 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 				case busy:
 					t.Error("read a visibly busy copy")
 				case slow:
-					assertHot(t, s, small, false)
+					assertHot(t, s, small, true)
 					clock.Advance(cost)
 					finished = clock.Now()
 					// Became busy during read-back. The final check must still win.
 					c.mutations.Store(slow.SHA256, struct{}{})
+				case small:
+					if finished.IsZero() || clock.Now().Sub(finished) < time.Minute {
+						t.Fatal("copy did not get its next minute after the slow read")
+					}
 				}
 			}
 			return verify(root, path, ref, ctx, turn)
@@ -1060,8 +1057,91 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 		assertHot(t, s, busy, true)
 		assertHot(t, s, slow, true)
 		assertHot(t, s, small, false)
-		if finished.IsZero() || len(checks) < 3 || checks[2].Sub(finished) < cost {
-			t.Fatalf("checks %v did not give the transfer %v after %v", checks, cost, finished)
+	})
+	t.Run("share time and resume uploads immediately", func(t *testing.T) {
+		s, c, _, clock := secondCopies(t)
+		s.disk = roomy
+		old := store(t, s, strings.Repeat("o", 1024))
+		var last contract.FileRef
+		for i := range 30 {
+			last = store(t, s, fmt.Sprint(i))
+		}
+		copyAll(t, c)
+		clock.Advance(coldMinAge - time.Minute)
+		large := store(t, s, strings.Repeat("x", 4*mib))
+		c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+		c.disk = func(*os.Root) (uint64, uint64, error) {
+			forceCold(s)
+			return roomy("")
+		}
+		start := clock.Now()
+		reads := 0
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+			if _, done := c.copies.cold(large.SHA256); !done {
+				if (reads == 0) != (ref == old) {
+					t.Fatal("the oldest file should be verified first and only once")
+				}
+				reads++
+				if ref == old {
+					clock.Advance(65 * time.Second)
+				} else {
+					clock.Advance(13 * time.Second)
+				}
+			}
+			return verify(root, path, ref, ctx, turn)
+		}
+		flush := c.flush
+		c.flush = func(root *os.Root, path string) error {
+			if path == blobFile(large).path() {
+				// Four 64s turns buy one 65s read, then five 13s reads per turn.
+				if elapsed := clock.Now().Sub(start); reads != 16 || elapsed < 512*time.Second || elapsed > 520*time.Second {
+					t.Fatalf("copy took %v with %d reads", elapsed, reads)
+				}
+				assertHot(t, s, old, false)
+				assertHot(t, s, last, true)
+				s.need.Store(1024) // upload waiting just as the transfer finishes
+			}
+			return flush(root, path)
+		}
+		copyAll(t, c)
+		assertHot(t, s, last, false)
+	})
+	t.Run("replacement during read-back", func(t *testing.T) {
+		s, c, _, clock := secondCopies(t)
+		s.disk = roomy
+		old := store(t, s, "good")
+		copyAll(t, c)
+		clock.Advance(coldMinAge - time.Minute)
+		large := store(t, s, strings.Repeat("x", 2*mib))
+		c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+		c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+		forceCold(s)
+		replaced := false
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+			err := verify(root, path, ref, ctx, turn)
+			if ref == old && !replaced {
+				replaced = true
+				writeFile(t, filepath.Join(c.path, "replacement"), []byte("bad!"))
+				if err := root.Rename("replacement", path); err != nil {
+					t.Fatal(err)
+				}
+				s.disk = roomy // no later shortage to rediscover the damage
+			}
+			return err
+		}
+		flush := c.flush
+		c.flush = func(root *os.Root, path string) error {
+			if path == blobFile(large).path() && c.copies.get(old.SHA256).coldGood() {
+				t.Fatal("the replaced copy still counts")
+			}
+			return flush(root, path)
+		}
+		copyAll(t, c)
+		assertHot(t, s, old, true)
+		if got, err := os.ReadFile(blobPath(c.path, old.SHA256)); !replaced || err != nil || string(got) != "good" || !c.copies.get(old.SHA256).coldGood() {
+			t.Fatalf("replacement not repaired: %q %v", got, err)
 		}
 	})
 }

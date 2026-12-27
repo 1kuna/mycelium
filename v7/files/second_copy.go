@@ -104,7 +104,7 @@ type copyList struct {
 	proven provenCopies
 
 	// The driver's own, used by one goroutine.
-	nextScan, nextMinute, nextRoom time.Time
+	nextScan, nextMinute time.Time
 
 	// Why files wait, for health. A trouble never ends a pass.
 	scanTrouble, roomTrouble error
@@ -244,6 +244,16 @@ func (l *copyList) doubled() iter.Seq[coldCopy] {
 				return
 			}
 		}
+	}
+}
+
+// recheck invalidates a copy that changed under us. The replacement
+// hasn't failed a read, so let the driver verify it before repairing it.
+func (l *copyList) recheck(file storedFile) {
+	l.proven.drop(file)
+	l.coldGone(file.key())
+	if l.get(file.key()).hot {
+		l.queue(file)
 	}
 }
 
@@ -433,28 +443,14 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	l.backlog, l.held = append(l.held, l.backlog...), nil
 	l.unindexed, l.rowless = append(l.unindexed, ready...), rowless
 	l.mu.Unlock()
-	return c.makeRoom(ctx, root, paused, false)
+	return c.makeRoom(ctx, root, paused, time.Time{})
 }
 
-// During a transfer only use copies that have already aged. Keep retries
-// and preparation on the outer loop, even if the transfer runs for hours.
-func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, readyOnly bool) error {
+// Only mid-transfer checks have a deadline. Between copies the driver
+// makes room and prepares new copies without a time budget.
+func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time) error {
 	l := &c.copies
-	now := c.clock.Now()
-	if now.Before(l.nextRoom) {
-		return nil
-	}
-	if !readyOnly {
-		// This pass may itself start a long copy. Its transfer time
-		// must not be charged as time spent checking for room.
-		l.nextRoom = now.Add(time.Minute)
-	}
-	count, bytes, err := c.demote(ctx, paused, readyOnly)
-	if readyOnly {
-		// Leave the transfer at least as much time as this check took.
-		end := c.clock.Now()
-		l.nextRoom = end.Add(max(time.Minute, end.Sub(now)))
-	}
+	count, bytes, err := c.demote(ctx, paused, until)
 	if count > 0 {
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}
@@ -659,6 +655,7 @@ func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile,
 	if err == nil {
 		var after fs.FileInfo
 		if after, err = c.shared(root, file); err == nil && (after == nil || !sameCopy(before, after)) {
+			c.copies.recheck(file)
 			return nil, errCopyChanged
 		}
 	}
@@ -1241,8 +1238,18 @@ type speed struct {
 
 // Only the driver can run a room check. Concurrent errands never enter it.
 func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() bool, rests func() bool) speed {
+	// After each minute of copying, spend up to that much time making
+	// room, finishing the last file. No debt carries into the next copy.
+	since := c.clock.Now()
 	return speed{rests: rests, between: func() error {
-		return c.makeRoom(ctx, root, paused, true)
+		now := c.clock.Now()
+		copied := now.Sub(since)
+		if copied < time.Minute {
+			return nil
+		}
+		err := c.makeRoom(ctx, root, paused, now.Add(copied))
+		since = c.clock.Now()
+		return err
 	}}
 }
 
