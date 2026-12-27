@@ -117,7 +117,8 @@ A queue confirms that it leads by asking the other voters after each request cam
 in. Raft has a call for that, which isn't used: it also counts members without a
 vote, and a late answer to an earlier question.
 
-Each change of the members is also written to the file `members`. A home that loses
+Each change of the members is also written to the file `members`, and each start
+writes it if it lacks one. A home that loses
 its log finds the others with it, even if its copy is from before they joined.
 
 Raft tells the candidates of a term apart by the address that each gives for itself,
