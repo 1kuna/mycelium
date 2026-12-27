@@ -9,6 +9,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -148,4 +149,53 @@ func TestPlainJobFrameworkHomeFollowsJobHome(t *testing.T) {
 			t.Fatalf("member %d env = %v, want %v", i, p.Members[i].Env, want)
 		}
 	}
+}
+
+func TestDarwinSimulatorTools(t *testing.T) {
+	p := &plan{Dirs: contract.AttemptDirs{Tmp: t.TempDir()}, Members: []member{
+		{Env: []string{"PATH=/usr/bin:/bin"}},
+		{Env: []string{"PATH=/project:/usr/bin:/bin", "DEVELOPER_DIR=/Xcode & SDK"}},
+		{Env: []string{"PATH=/usr/bin", "DEVELOPER_DIR=/Xcode & SDK"}},
+	}}
+	if err := installDarwinSimulatorTools(p); err != nil {
+		t.Fatal(err)
+	}
+	dir := strings.TrimSuffix(strings.TrimPrefix(p.Members[2].Env[0], "PATH="), ":/usr/bin")
+	if filepath.Dir(dir) != p.Dirs.Tmp || p.Members[0].Env[0] != "PATH=/usr/bin:/bin" ||
+		p.Members[1].Env[0] != "PATH=/project:"+dir+":/usr/bin:/bin" {
+		t.Fatalf("unexpected simulator path: %+v", p.Members)
+	}
+	if out, err := exec.Command("/usr/bin/plutil", "-lint", filepath.Join(dir, "home.plist")).CombinedOutput(); err != nil {
+		t.Fatalf("invalid launch agent: %v %s", err, out)
+	}
+
+	// Exercise the installed scripts without starting any host services.
+	for _, tool := range []string{"xcodebuild", "xcrun"} {
+		path := filepath.Join(dir, tool)
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake := strings.NewReplacer("/usr/bin/xcodebuild", "/bin/echo build", "/usr/bin/xcrun", "/bin/echo run", "/bin/launchctl", "/usr/bin/false")
+		if err := os.WriteFile(path, []byte(fake.Replace(string(body))), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want string, args ...string) {
+		t.Helper()
+		out, err := exec.Command(filepath.Join(dir, args[0]), args[1:]...).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != want {
+			t.Fatalf("%q: %v %q, want %q", args, err, out, want)
+		}
+	}
+	check("build -version", "xcodebuild", "-version")
+	check("build build -destination platform=macOS", "xcodebuild", "build", "-destination", "platform=macOS")
+	check("run clang", "xcrun", "clang")
+	check("run simctl --set custom list", "xcrun", "simctl", "--set", "custom", "list")
+	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("run simctl --set "+dir+"/devices boot Test", "xcrun", "simctl", "boot", "Test")
+	const destination = "platform=iOS Simulator,name=iPhone 17"
+	check("build test -destination "+destination+" -DVTSimulatorSetLocation="+dir+"/devices", "xcodebuild", "test", "-destination", destination)
 }

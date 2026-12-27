@@ -408,7 +408,7 @@ func grantLaunchPlan(p *plan) error {
 	return darwinACL(ctx, planPath(p.Dirs.Root), read, false)
 }
 
-func checkDarwinJobIdentity(p *plan) error {
+func prepareDarwinJobLaunch(p *plan) error {
 	uid := uint32(os.Getuid())
 	if uid < 1<<30 || p.Policy.JobUID != uid || uint32(os.Geteuid()) != uid {
 		return errors.New("plain macOS launcher is outside its job identity")
@@ -427,5 +427,5 @@ func checkDarwinJobIdentity(p *plan) error {
 			return fmt.Errorf("cannot check plain macOS credential access: %w", err)
 		}
 	}
-	return nil
+	return installDarwinSimulatorTools(p)
 }
