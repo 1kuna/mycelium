@@ -1055,7 +1055,19 @@ func (p *provenCopies) save(keep map[string]fs.FileInfo) {
 			delete(p.seen, key)
 		}
 	}
-	p.wrote(writeAtomic(p.path, out.Bytes()))
+	data := out.Bytes()
+	// Comparison scans run hourly even when no copy changed. Avoid replacing
+	// the whole proof file in that case. Reading the existing record is cheap,
+	// and preserves the durable append records used by set and drop.
+	old, err := os.ReadFile(p.path)
+	if err == nil && bytes.Equal(old, data) {
+		return
+	}
+	if err != nil && !missing(err) {
+		p.wrote(err)
+		return
+	}
+	p.wrote(writeAtomic(p.path, data))
 }
 
 // adoptNext gives one unindexed file on the share an index row. A database
