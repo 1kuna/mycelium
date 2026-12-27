@@ -2685,6 +2685,53 @@ func TestMixedUnknownWorkBesideProduction(t *testing.T) {
 	}
 }
 
+func TestLevelJobsBesideServices(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 111, "linux"))
+	w.every, w.median = w.machines[0].Allowance, 3*gb/10
+	// A measured 40 GiB peak fits twice in the 85 GiB left, but not three times.
+	seen := work("seen", time.Hour, 1, 40, "linux")
+	seen.v.State = contract.StatePaused
+	w.submit(seen)
+	w.peaks[fmt.Sprint(seen.v.Work, "/", contract.VariantKey(seen.v.Variants[0]))] = [2]uint64{seen.ram, 0}
+	for i, size := range []uint64{20, 6} {
+		j := work(fmt.Sprint("service", i), time.Hour, 1, size, "linux")
+		j.v.Class, j.v.Variants[0].FirstRunHost = "interactive", j.ram
+		w.submit(j)
+	}
+	for _, id := range []string{"first", "second"} {
+		j := work(id, time.Hour, 1, 1, "linux")
+		j.ram = gb / 50
+		w.submit(j)
+		if pl := w.step(t, 4*time.Minute); j.on == nil {
+			t.Fatalf("%s waits: %+v", id, pl.Reasons)
+		}
+	}
+	third := work("third", time.Hour, 1, 1, "linux")
+	w.submit(third)
+	for name, change := range map[string]func(*contract.MachineView){
+		"no local relief":         func(m *contract.MachineView) { m.Sample.Relieves = false },
+		"one unread":              func(m *contract.MachineView) { m.Sample.Attempts[2].Growth = nil },
+		"one climbing":            func(m *contract.MachineView) { m.Sample.Attempts[2].Growth["ram"] = float64(gb) },
+		"no room for a late jump": func(m *contract.MachineView) { m.Sample.Pools[0].FreeBytes -= 6 * gb },
+	} {
+		s := w.snapshot()
+		change(&s.Machines[0])
+		if pl := New().Plan(s); len(pl.Starts) != 0 {
+			t.Errorf("%s: started %+v", name, pl.Starts)
+		}
+	}
+	if pl := w.step(t, w.every); third.on == nil {
+		t.Fatalf("third waits: %+v", pl.Reasons)
+	}
+	// Both the new job and a level one jump before the next reading.
+	w.jobs["first"].ram, third.ram = seen.ram, seen.ram
+	w.relieve()
+	if w.stops != 0 {
+		t.Fatalf("late growth forced %d stops", w.stops)
+	}
+}
+
 // What holds back work of unknown size is only what may still grow beside it.
 func TestUnknownWorkWaitsOnlyForNews(t *testing.T) {
 	t.Parallel()
