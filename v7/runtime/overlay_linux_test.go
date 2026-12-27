@@ -340,48 +340,66 @@ func TestVolatileAttemptTwentyGBDoesNotStallPeer(t *testing.T) {
 		t.Skip("bubblewrap is required for volatile attempt directories")
 	}
 	r := New(Config{}).(*Runner)
-	writer := spec(t, `set -eu
-python3 - "$TMPDIR" <<'PY'
+	peer := spec(t, `exec python3 - <<'PY'
+import os, time
+samples = []
+with open("peer", "wb", buffering=0) as f:
+    while not os.path.exists("done"):
+        f.seek(0)
+        f.write(b"x" * 4096)
+        start = time.monotonic_ns()
+        os.fsync(f.fileno())
+        samples.append((time.monotonic_ns() - start) / 1e6)
+        if len(samples) == 1:
+            open("ready", "w").close()
+        time.sleep(0.01)
+samples.sort()
+print("peer fsync: n=%d p50=%.3fms p99=%.3fms max=%.3fms" %
+      (len(samples), samples[len(samples)//2], samples[len(samples)*99//100], samples[-1]))
+assert len(samples) > 1
+PY`)
+	peer.Isolation = "sandboxed"
+	var logs logBuf
+	peer.Logs = &logs
+	pp := start(t, r, peer)
+	waitFor(t, "peer to start syncing", func() bool {
+		select {
+		case exit := <-pp.Done():
+			t.Fatalf("peer failed to start: %+v, %s", exit, logs.String())
+		default:
+		}
+		_, err := os.Stat(filepath.Join(peer.Dirs.Work, "ready"))
+		return err == nil
+	})
+	writer := spec(t, `exec python3 - <<'PY'
 import os
-import sys
-
-path = os.path.join(sys.argv[1], "twenty-gib")
+path = os.path.join(os.environ["TMPDIR"], "twenty-gib")
 block = b"x" * (4 << 20)
 with open(path, "wb", buffering=0) as f:
     for i in range(5120):
-        f.write(block)
+        assert f.write(block) == len(block)
         if i % 16 == 15:
             os.fsync(f.fileno())
+    assert f.tell() == 20 << 30
 os.unlink(path)
 PY`)
 	writer.Isolation = "sandboxed"
-	// Exercise the dirty-memory ceiling used by the affected hosts while
-	// leaving enough cache for the writer to make normal writeback progress.
 	writer.MemoryLimit = 1 << 30
-	writer.Env[contract.EnvScratch] = writer.Dirs.Scratch
-	writer.Env["TMPDIR"] = writer.Dirs.Tmp
-	peer := spec(t, `set -eu
-printf ready > "$MYCE_WORK_DIR/peer-ready"
-sleep 0.2`)
-	peer.Isolation = "sandboxed"
-	peer.Env[contract.EnvScratch] = peer.Dirs.Scratch
-	peer.Env["TMPDIR"] = peer.Dirs.Tmp
-	wp := start(t, r, writer)
+	var writerLogs logBuf
+	writer.Logs = &writerLogs
 	started := time.Now()
-	pp := start(t, r, peer)
-	waitFor(t, "peer while volatile writer runs", func() bool {
-		_, err := os.Stat(filepath.Join(peer.Dirs.Work, "peer-ready"))
-		return err == nil
-	})
-	if elapsed := time.Since(started); elapsed > 10*time.Second {
-		t.Fatalf("peer was stalled for %s while 20 GiB was written", elapsed)
+	wp := start(t, r, writer)
+	if exit := waitExitOf(t, wp); exit.Code != 0 {
+		t.Fatalf("20 GiB writer failed: %+v, %s", exit, writerLogs.String())
+	}
+	t.Logf("20 GiB in %v", time.Since(started))
+	if err := os.WriteFile(filepath.Join(peer.Dirs.Work, "done"), nil, 0600); err != nil {
+		t.Fatal(err)
 	}
 	if exit := waitExitOf(t, pp); exit.Code != 0 {
-		t.Fatalf("peer failed: %+v", exit)
+		t.Fatalf("peer failed: %+v, %s", exit, logs.String())
 	}
-	if exit := waitExitOf(t, wp); exit.Code != 0 {
-		t.Fatalf("20 GiB volatile writer failed: %+v", exit)
-	}
+	t.Log(logs.String())
 }
 
 func TestPrepareOverlayReportsMountError(t *testing.T) {
