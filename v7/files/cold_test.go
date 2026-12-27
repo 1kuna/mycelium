@@ -87,7 +87,7 @@ func forceCold(s *Store) {
 
 func runCold(t *testing.T, c *ColdTier, want int) {
 	t.Helper()
-	n, _, err := c.demote(t.Context(), noPause)
+	n, _, err := c.demote(t.Context(), noPause, time.Time{})
 	if n != want || err != nil {
 		t.Fatalf("demoted %d, %v; want %d", n, err, want)
 	}
@@ -123,7 +123,7 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 					cancel()
 					return nil
 				}
-				n, _, err := c.demote(ctx, noPause)
+				n, _, err := c.demote(ctx, noPause, time.Time{})
 				if n != 0 || !errors.Is(err, context.Canceled) {
 					t.Fatalf("canceled demotion = %d, %v", n, err)
 				}
@@ -174,7 +174,7 @@ func TestColdTierLocalReaderCanOutliveDemotion(t *testing.T) {
 	}
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := c.demote(t.Context(), noPause)
+		_, _, err := c.demote(t.Context(), noPause, time.Time{})
 		finished <- err
 	}()
 	<-entered
@@ -216,7 +216,7 @@ func TestColdTierUnavailableAndReadOnly(t *testing.T) {
 		access.Add(1)
 		return nil, fs.ErrNotExist
 	}
-	if n, _, err := c.demote(t.Context(), noPause); n != 0 || err == nil {
+	if n, _, err := c.demote(t.Context(), noPause, time.Time{}); n != 0 || err == nil {
 		t.Fatalf("offline demoted %d, %v", n, err)
 	}
 	count := access.Load()
@@ -576,8 +576,48 @@ func TestUploadRefusalSaysWhatWouldMakeRoom(t *testing.T) {
 			}
 		})(s)
 		var api *contract.APIError
-		if err := s.createUpload(ref); !errors.As(err, &api) || api.Code != contract.CodeFileStoreCapacity || !told {
+		if _, err := s.createUpload(ref); !errors.As(err, &api) || api.Code != contract.CodeFileStoreCapacity || !told {
 			t.Fatalf("upload: %v, told %v", err, told)
 		}
+	}
+}
+
+func TestColdTierOnlyMovesEnoughForReachableWorkerDemand(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	a := putHot(t, s, index, "abc")
+	b := putHot(t, s, index, "def")
+	target := uint64(9007)
+	c.WorkerTarget = func() uint64 { return target }
+	if _, err := c.pass(t.Context(), noPause); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour)
+	runCold(t, c, 0)
+	assertHot(t, s, a, true)
+	target = 9003
+	// The job can start elsewhere while verification is in flight.
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+		err := verify(root, path, ref, ctx, turn)
+		target = 0
+		return err
+	}
+	runCold(t, c, 0)
+	assertHot(t, s, a, true)
+	c.verify = verify
+	target = 9003
+	s.disk = func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(s.blobPath(a.SHA256)); os.IsNotExist(err) {
+			return 9003, 10000, nil
+		}
+		return 9000, 10000, nil
+	}
+	runCold(t, c, 1)
+	readBlob(t, s, a, "abc")
+	runCold(t, c, 0)
+	assertHot(t, s, a, false)
+	assertHot(t, s, b, true)
+	if s.Demand() != 0 {
+		t.Fatal("job demand bypassed normal copy pacing")
 	}
 }

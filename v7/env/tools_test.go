@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"mycelium/v7/contract"
 )
 
 func TestToolProbeIncludesCompilerFrontend(t *testing.T) {
@@ -113,6 +116,49 @@ func TestNativeCompilerOutsideServicePath(t *testing.T) {
 	}
 }
 
+// A worker started from an oneAPI shell offers its SYCL compiler to every job.
+// PyTorch then builds a helper for another SYCL than the one it runs on.
+func TestSYCLCompilerOfAnotherVersionStaysAway(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix compiler layout")
+	}
+	oneapi, prefix := filepath.Clean(t.TempDir()), filepath.Clean(t.TempDir())
+	compiler := filepath.Join(oneapi, "compiler/latest")
+	put := func(path string) {
+		t.Helper()
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, nil, 0o755)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(filepath.Join(compiler, "bin/icpx"))
+	for _, name := range []string{"libsycl.so", "libsycl.so.9", "libsycl.so.9.0.0", "libsycl.so.9.0.0-gdb.py"} {
+		put(filepath.Join(compiler, "lib", name))
+	}
+	given := func() map[string]string {
+		return map[string]string{"ONEAPI_ROOT": oneapi, "PATH": joinPath(prefix+"/bin", oneapi+"/mkl/bin", compiler+"/bin", "/usr/bin"),
+			"LIBRARY_PATH": joinPath(oneapi+"/mkl/lib", compiler+"/lib"), "LD_LIBRARY_PATH": compiler + "/lib"}
+	}
+	hidden := map[string]string{"PATH": joinPath(prefix+"/bin", oneapi+"/mkl/bin", "/usr/bin"), "LIBRARY_PATH": oneapi + "/mkl/lib", "LD_LIBRARY_PATH": compiler + "/lib"}
+	act := contract.Activation{Dir: t.TempDir(), Env: map[string]string{"VIRTUAL_ENV": prefix}}
+	check := func(what string, want, own map[string]string, tools ...string) {
+		t.Helper()
+		job := given()
+		HideOtherSYCL(job, own, act, tools)
+		if !maps.Equal(job, want) {
+			t.Fatalf("%s: %v, want %v", what, job, want)
+		}
+	}
+	check("an environment without SYCL", given(), nil)
+	put(filepath.Join(prefix, "lib/libsycl.so.8"))
+	check("another version", hidden, nil)
+	check("a job that asks for the compiler", given(), nil, "sh", "icpx")
+	check("a job with its own paths", given(), given())
+	if err := os.Rename(filepath.Join(prefix, "lib/libsycl.so.8"), filepath.Join(prefix, "lib/libsycl.so.9")); err != nil {
+		t.Fatal(err)
+	}
+	check("the same version", given(), nil)
+}
+
 // A worker under launchd or systemd has no uv on PATH: the build fetches
 // the pinned release once, refuses a wrong digest, and reuses the copy.
 func TestPinnedToolWhenPathLacksIt(t *testing.T) {
@@ -171,7 +217,7 @@ func TestPinnedToolWhenPathLacksIt(t *testing.T) {
 	isolatedUVChecksums[key] = fmt.Sprintf("%x", sha256.Sum256(script))
 	// A trailing slash in TMPDIR can give the gate a doubled separator.
 	privateRoot := t.TempDir() + string(filepath.Separator)
-	for _, scoped := range []*Cache{c.privateCache(privateRoot), c.attemptCache(t.TempDir())} {
+	for _, scoped := range []*Cache{c.privateCache(privateRoot, nil), c.attemptCache(t.TempDir())} {
 		path, err := scoped.tool(t.Context(), "uv", os.Getenv("PATH"))
 		want := filepath.Join(scoped.root, "tools", "uv-"+pinnedUVVersion, "uv")
 		if err != nil || fetches != 2 || path != want {

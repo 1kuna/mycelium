@@ -35,6 +35,7 @@ type Queue interface {
 	// Consumer.
 	Submit(ctx context.Context, r SubmitRequest) (Job, error) // idempotent by (project, submission_key)
 	Job(ctx context.Context, id string) (Job, error)          // id or unique prefix
+	SubmissionJob(ctx context.Context, lookup SubmissionLookup) (Job, error)
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
 	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)
@@ -70,6 +71,7 @@ type Queue interface {
 	Leave(ctx context.Context, machine string, now bool) (waitingForNonResumable bool, err error)
 	SetHostOff(ctx context.Context, r HostOff) (HostState, error)
 	HostState(ctx context.Context, machine string) (HostState, error)
+	HostHistory(ctx context.Context, machine string) ([]HostAttempt, error)
 
 	// Owner policy (MY-29) and production parity (MY-19, MY-51).
 	Policy(ctx context.Context) (Policy, []byte, error) // parsed and its YAML document
@@ -114,6 +116,7 @@ type View struct {
 	Commitments func() map[string][]JobView `json:"-"`
 	// Immutable estimates as of the last plan, for read-only resolution.
 	Estimator       Estimator `json:"-"`
+	OpenedAt        time.Time `json:"-"`
 	At              time.Time
 	Seq             uint64
 	Jobs            []Job // non-terminal jobs, plus terminal jobs finished within retention
@@ -318,6 +321,14 @@ type HostState struct {
 	Running    []AttemptRef      `json:"running,omitempty"`
 }
 
+// HostAttempt is a finished attempt still retained by the queue.
+type HostAttempt struct {
+	Ref     AttemptRef `json:"ref"`
+	EndedAt time.Time  `json:"ended_at"`
+	Outcome Outcome    `json:"outcome"`
+	Cause   *Cause     `json:"cause,omitempty"`
+}
+
 // BuildCleanupHold belongs to the host even after the requesting job leaves.
 type BuildCleanupHold struct {
 	Cause         Cause      `json:"cause"`
@@ -418,6 +429,7 @@ type CacheEntry struct {
 	LastUsed      time.Time
 	Recreate      time.Duration // measured time to produce it again (a build), when the owner knows
 	Failure       bool          // retained failure files
+	Environment   bool          // a finished install of a project's lock, all that a shared machine keeps
 }
 
 // RegisteredImageProtection identifies an extension recipe independently of
@@ -461,6 +473,7 @@ type ProcessSpec struct {
 	Isolation       string // "" | sandboxed | ci | unsandboxed
 	IsolatedBuild   bool   // internal build policy, with a private writable tree and allow-listed read roots
 	Network         bool
+	EnvironmentLoan string // the donor loan acquired for this launch
 	ReadRoots       []string
 	ExecRoots       []string
 	EnvOverlay      *EnvironmentOverlay
@@ -475,6 +488,7 @@ type ProcessSpec struct {
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
+	PrivateData  bool        // do not share command or access history with a lender
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
 	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
@@ -738,12 +752,21 @@ type Activation struct {
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
 	Lent            bool          // Dir is on the machine the lane borrows from
+	Loan            string        // release this hold by name when lent
 	Build           time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string
 	Sidecars    []Sidecar
 	SidecarKeys []string // cache holds acquired for this Prepare
+}
+
+// ReleaseKey is the hold acquired by Prepare.
+func (a Activation) ReleaseKey() string {
+	if a.Loan != "" {
+		return a.Loan
+	}
+	return a.Key
 }
 
 // CloseViews releases unused attachments once launch has taken its own.

@@ -6,6 +6,7 @@ package probe
 #include <notify.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/sysctl.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -16,17 +17,14 @@ package probe
 // Memory no program holds: free pages plus the file cache. The inactive list
 // mixes idle application pages with file cache, and more cache sits on the
 // active list, so free plus inactive can be gigabytes off in either
-// direction. free_count and external_page_count both include speculative pages.
+// direction. host_statistics64 has the same numbers, but to programs that ask
+// often it repeats an old answer, for more than half a second at a time.
 static int myce_memory(unsigned long long *avail) {
-	mach_port_t host = mach_host_self();
-	vm_size_t page = 0;
-	vm_statistics64_data_t vm;
-	mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
-	kern_return_t r = host_page_size(host, &page);
-	if (r == KERN_SUCCESS) r = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n);
-	mach_port_deallocate(mach_task_self(), host);
-	if (r != KERN_SUCCESS) return -1;
-	*avail = ((unsigned long long)vm.free_count - vm.speculative_count + vm.external_page_count) * page;
+	unsigned int free = 0, cache = 0;
+	size_t n = sizeof free, m = sizeof cache;
+	if (sysctlbyname("vm.page_free_count", &free, &n, NULL, 0) != 0) return -1;
+	if (sysctlbyname("vm.page_pageable_external_count", &cache, &m, NULL, 0) != 0) return -1;
+	*avail = ((unsigned long long)free + cache) * vm_kernel_page_size;
 	return 0;
 }
 
@@ -184,7 +182,7 @@ func hostMemory() (contract.Pool, error) {
 	}
 	var avail C.ulonglong
 	if C.myce_memory(&avail) != 0 {
-		return contract.Pool{}, errors.New("probe: host_statistics64 failed")
+		return contract.Pool{}, errors.New("probe: free memory unavailable")
 	}
 	return contract.Pool{CapacityBytes: total, FreeBytes: uint64(avail)}, nil
 }
@@ -232,27 +230,47 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 	if err != nil {
 		return nil, fmt.Errorf("probe: system_profiler: %w", err)
 	}
+	ram, err := totalRAM()
+	if err != nil {
+		return nil, err
+	}
+	return readMetalDevices(out, ram, osVersion())
+}
+
+func readMetalDevices(out []byte, ram uint64, version string) ([]contract.Device, error) {
 	var doc struct {
 		Displays []map[string]any `json:"SPDisplaysDataType"`
 	}
 	if err := json.Unmarshal(out, &doc); err != nil {
 		return nil, fmt.Errorf("probe: system_profiler output: %w", err)
 	}
-	ram, err := totalRAM()
-	if err != nil {
-		return nil, err
+	if doc.Displays == nil {
+		return nil, errors.New("probe: system_profiler output is missing display data")
 	}
 	var devs []contract.Device
 	for _, d := range doc.Displays {
-		family, _ := d["spdisplays_mtlgpufamilysupport"].(string)
-		if family == "" || d["sppci_bus"] != "spdisplays_builtin" {
+		if len(d) == 0 {
+			return nil, errors.New("probe: system_profiler output has an empty display entry")
+		}
+		family, hasFamily := d["spdisplays_mtlgpufamilysupport"].(string)
+		if _, present := d["spdisplays_mtlgpufamilysupport"]; present && !hasFamily {
+			return nil, errors.New("probe: system_profiler output has invalid Metal support data")
+		}
+		bus, hasBus := d["sppci_bus"].(string)
+		if family != "" && (!hasBus || bus == "") {
+			return nil, errors.New("probe: system_profiler output has no valid bus for a Metal device")
+		}
+		if bus != "spdisplays_builtin" {
 			continue
+		}
+		if family == "" {
+			return nil, errors.New("probe: system_profiler output has no Metal family for the built-in GPU")
 		}
 		model, _ := d["sppci_model"].(string)
 		cores, _ := d["sppci_cores"].(string)
 		devs = append(devs, contract.Device{
 			ID: fmt.Sprintf("metal:%d", len(devs)), Platform: "metal", Selector: "mps", Identity: model,
-			Fingerprint: fmt.Sprintf("%s %s cores %s macOS %s", model, cores, family, osVersion()), MemoryBytes: ram, Unified: true,
+			Fingerprint: fmt.Sprintf("%s %s cores %s macOS %s", model, cores, family, version), MemoryBytes: ram, Unified: true,
 		})
 	}
 	return devs, nil
@@ -267,7 +285,7 @@ type owner struct {
 	ac, cool bool
 }
 
-func ownerSignals() owner {
+func ownerSignals(context.Context) owner {
 	var ac, battery C.int
 	C.myce_power(&ac, &battery)
 	o := owner{idle: -1, ac: ac != 0}
@@ -280,6 +298,8 @@ func ownerSignals() owner {
 }
 
 type pressureReading struct{}
+
+func (pressureReading) close() {}
 
 func openPressure() pressureReading { return pressureReading{} }
 
@@ -302,22 +322,40 @@ var sleepCh = make(chan struct{}, 1)
 // sleepNotices delivers macOS's announcement that the system will sleep.
 func sleepNotices() <-chan struct{} {
 	sleepOnce.Do(func() {
-		r, w, err := os.Pipe()
-		if err != nil || C.myce_sleep_notices(C.int(w.Fd())) != 0 {
-			return
-		}
-		go func() {
-			buf := make([]byte, 1)
-			for {
-				if _, err := r.Read(buf); err != nil {
-					return
-				}
-				select {
-				case sleepCh <- struct{}{}:
-				default:
-				}
-			}
-		}()
+		listenForSleep(sleepCh, func(fd uintptr) bool {
+			return C.myce_sleep_notices(C.int(fd)) == 0
+		})
 	})
 	return sleepCh
+}
+
+// listenForSleep starts reading notifications after the platform registers
+// the write descriptor. It returns the read end for callers that can stop.
+func listenForSleep(notices chan<- struct{}, register func(uintptr) bool) *os.File {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil
+	}
+	if !register(w.Fd()) {
+		r.Close()
+		w.Close()
+		return nil
+	}
+	go func() {
+		defer r.Close()
+		// The platform owns only the integer descriptor. Keep the Go file
+		// alive for as long as the watcher is reading from the pipe.
+		defer w.Close()
+		buf := make([]byte, 1)
+		for {
+			if _, err := r.Read(buf); err != nil {
+				return
+			}
+			select {
+			case notices <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	return r
 }

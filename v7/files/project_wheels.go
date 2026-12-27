@@ -155,8 +155,8 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 }
 
 // PutProjectWheel uploads a package independently of any job or input files.
-func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, project string, f *os.File) (contract.FileRef, error) {
-	t := &transfer{base: base, token: token, hc: hc}
+func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, project string, f *os.File, slowed func(string)) (contract.FileRef, error) {
+	t := &transfer{base: base, token: token, hc: hc, gentle: true, slowed: slowed}
 	return t.putWheel(ctx, func(sha string) string { return projectWheelURL(project, sha) }, f)
 }
 

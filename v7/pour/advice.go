@@ -217,7 +217,7 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 	case !room || s.m.tight || s.m.noServer(r):
 		why = contract.IdleDevice
 		switch {
-		case s.m.tight || s.m.noServer(r) || s.m.free("ram", nil) < r.ram:
+		case s.m.tight || s.m.noServer(r) || s.m.freeFor(r, "ram", nil) < r.ram:
 			why = contract.CapacityMemory
 		case r.slot && s.m.slots < 1 && s.m.v.DarwinCleanupDetail() != "":
 			why = contract.CapacityDarwinCleanup
@@ -354,7 +354,7 @@ func (p *pass) aboutMachine(j *job, m *machine) []change {
 				on.disk.vols[id] = v
 			}
 		default:
-			short, ram := max(0, r.ram-m.free("ram", nil)), m.pool("ram")
+			short, ram := max(0, r.ram-m.freeFor(r, "ram", nil)), m.pool("ram")
 			if ram.AtAdmissionReserve() {
 				short = max(short, clamp(ram.AdmissionReserve())-clamp(ram.FreeBytes)+1)
 			}
@@ -362,7 +362,7 @@ func (p *pass) aboutMachine(j *job, m *machine) []change {
 				continue // it is not RAM, or no other program there has that much
 			}
 			more := *m.pools["ram"]
-			more.free += short
+			more.Free += short
 			on.tight, on.pools = false, maps.Clone(m.pools)
 			on.pools["ram"], c = &more, change{cause: contract.CapacityMemory, bytes: uint64(short)}
 			if ram.Pressure {

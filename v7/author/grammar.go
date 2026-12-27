@@ -351,6 +351,15 @@ func (k *keepFile) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind == yaml.ScalarNode {
 		return n.Decode(&k.Path)
 	}
+	var fields map[string]yaml.Node
+	if err := n.Decode(&fields); err != nil {
+		return err
+	}
+	for field := range fields {
+		if field != "path" && field != "format" {
+			return fmt.Errorf("unknown keep_on_failure field %q", field)
+		}
+	}
 	type plain keepFile
 	return n.Decode((*plain)(k))
 }
@@ -482,11 +491,12 @@ type piece struct {
 }
 
 type source struct {
-	AdapterFile string   `json:"-" yaml:"-"`
-	Paths       []string `json:"paths,omitempty" yaml:"paths,omitempty"`
-	Git         string   `json:"git,omitempty" yaml:"git,omitempty"`
-	Directory   string   `json:"directory,omitempty" yaml:"directory,omitempty"`
-	Snapshot    string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`
+	emptySnapshot bool
+	AdapterFile   string   `json:"-" yaml:"-"`
+	Paths         []string `json:"paths,omitempty" yaml:"paths,omitempty"`
+	Git           string   `json:"git,omitempty" yaml:"git,omitempty"`
+	Directory     string   `json:"directory,omitempty" yaml:"directory,omitempty"`
+	Snapshot      string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`
 }
 
 func (s source) zero() bool { return reflect.ValueOf(s).IsZero() }

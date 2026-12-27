@@ -20,10 +20,12 @@ public struct ProcessCounters: Equatable, Sendable {
 public struct CounterSnapshot: Equatable, Sendable {
     public var at: TimeInterval
     public var processes: [Int32: ProcessCounters]
+    public var gpuAvailable: Bool
 
-    public init(at: TimeInterval, processes: [Int32: ProcessCounters]) {
+    public init(at: TimeInterval, processes: [Int32: ProcessCounters], gpuAvailable: Bool = true) {
         self.at = at
         self.processes = processes
+        self.gpuAvailable = gpuAvailable
     }
 }
 
@@ -33,11 +35,11 @@ public struct Usage: Equatable, Sendable {
     public var cpuCores: Double
     public var totalCores: Int
     /// Fraction of the GPU's time Mycelium's processes used.
-    public var gpu: Double
+    public var gpu: Double?
     public var memoryBytes: UInt64
     public var totalMemoryBytes: UInt64
 
-    public init(cpuCores: Double, totalCores: Int, gpu: Double, memoryBytes: UInt64, totalMemoryBytes: UInt64) {
+    public init(cpuCores: Double, totalCores: Int, gpu: Double?, memoryBytes: UInt64, totalMemoryBytes: UInt64) {
         self.cpuCores = cpuCores
         self.totalCores = totalCores
         self.gpu = gpu
@@ -52,7 +54,7 @@ public struct Usage: Equatable, Sendable {
 
     /// The share of this Mac that's lent: its busiest resource, since that's
     /// what the owner gives up.
-    public var share: Double { max(cpu, gpu, memory) }
+    public var share: Double? { gpu.map { max(cpu, $0, memory) } }
 
     /// Time is counted per process across the interval. A process that ended
     /// takes its time with it, and one that started counts all its time, since
@@ -70,7 +72,7 @@ public struct Usage: Equatable, Sendable {
         return Usage(
             cpuCores: Double(cpu) / 1e9 / seconds,
             totalCores: totalCores,
-            gpu: min(1, Double(gpu) / 1e9 / seconds),
+            gpu: earlier.gpuAvailable && later.gpuAvailable ? min(1, Double(gpu) / 1e9 / seconds) : nil,
             memoryBytes: memory,
             totalMemoryBytes: totalMemoryBytes)
     }
@@ -80,8 +82,8 @@ public struct Usage: Equatable, Sendable {
 public struct ShareHistory: Equatable, Sendable {
     public struct Point: Equatable, Sendable {
         public var at: Date
-        public var share: Double
-        public init(at: Date, share: Double) {
+        public var share: Double?
+        public init(at: Date, share: Double?) {
             self.at = at
             self.share = share
         }
@@ -94,7 +96,7 @@ public struct ShareHistory: Equatable, Sendable {
         self.points = points
     }
 
-    public mutating func append(_ share: Double, at: Date) {
+    public mutating func append(_ share: Double?, at: Date) {
         points.append(Point(at: at, share: share))
         let cutoff = at.addingTimeInterval(-Self.window)
         if let keep = points.firstIndex(where: { $0.at >= cutoff }), keep > 0 {

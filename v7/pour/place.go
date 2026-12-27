@@ -235,8 +235,8 @@ func (r *route) queue() {
 	default:
 		share = r.cores / max(1, m.cores)
 	}
-	if ram := m.pools["ram"]; ram != nil && ram.cap > 0 {
-		share = max(share, float64(r.ram)/float64(ram.cap))
+	if ram := m.pools["ram"]; ram != nil && ram.Cap > 0 {
+		share = max(share, float64(r.ram)/float64(ram.Cap))
 	}
 	m.queued[r.width > 0] += time.Duration(min(1, share) * float64(min(r.ready+r.run, contract.Unknown/1e6)))
 }
@@ -251,7 +251,7 @@ func (j *job) shape() string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
 		return v.ID
 	}
 	var b strings.Builder
@@ -442,6 +442,13 @@ func (c *choice) crowd() int {
 
 // canStart says whether r has room now without taking what is claimed.
 func (p *pass) canStart(r *route) (choice, bool) {
+	if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+		return choice{}, false
+	}
+	return p.besidesDisk(r)
+}
+
+func (p *pass) besidesDisk(r *route) (choice, bool) {
 	m := r.m
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
@@ -449,7 +456,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if b := m.breaks(r); b != nil && b.trying {
 		return choice{}, false // this pass tries another there
 	}
-	if m.tight || m.noServer(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.noServer(r) || m.setups <= 0 {
 		return choice{}, false
 	}
 	return p.fits(r, nil)
@@ -646,6 +653,21 @@ type leave struct {
 	free bool   // trials and starts of this pass lose nothing
 }
 
+// afterDepartures checks a start for which room is being made. It must
+// be able to launch and keep the room, even beside outstanding claims.
+func (p *pass) afterDepartures(r *route, removed gone) (choice, bool) {
+	m := r.m
+	if m.launches(removed) <= 0 {
+		return choice{}, false
+	}
+	// Where the files of two jobs stay for good, the next one's would too.
+	if len(m.disk.vols) > 0 && !m.disk.later(r, true) && (m.v.FilesStay > 1 || !m.diskAfter(removed).later(r, true)) {
+		return choice{}, false
+	}
+	c, ok := p.fits(r, removed)
+	return c, ok && !c.back
+}
+
 // clear makes room for j by moving, or putting back, the work that costs
 // least. It only does so when j gains more than that work loses, so every
 // stop pays for itself and none can go back and forth.
@@ -658,6 +680,12 @@ type leave struct {
 func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	if p.now.Before(j.v.ReplacementUntil) {
 		return false
+	}
+	// Immediate admission commits only stops ordered for this set. A stop
+	// already in progress can owe its room to an earlier admission.
+	pending := leaving
+	if p.s.AdmitReplicas != "" && j.v.Group == p.s.AdmitReplicas {
+		pending = func(h *hold) bool { return h.forAdmission }
 	}
 	type option struct {
 		r      *route
@@ -678,7 +706,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
-		presses := j.v.DiskRetries[r.m.v.ID].Presses(p.now)
+		presses := j.v.Refusals.Press(r.m.v.ID, p.now)
 		if !presses {
 			outs = nil
 		}
@@ -689,24 +717,16 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
 		}
 		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // but what leaves or is evicted may be enough
-		// Where the files of two jobs stay for good, the next one's would too.
-		stay := r.m.v.FilesStay > 1
 		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
-			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
+			return pending(h) || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
 		}
 		fits := func() bool { // nothing is stopped for room j would only borrow, or could not start in
-			if r.m.launches(removed) <= 0 {
-				return false
-			}
-			if len(r.m.disk.vols) > 0 && !r.m.disk.later(r, true) && (stay || !r.m.diskAfter(removed).later(r, true)) {
-				return false
-			}
 			if now.r != nil && r.width == 0 && r.m.gets(j, r.m.spare(removed), removed)+1e-9 < min(r.cores, r.m.cores) {
 				return false // j can already share: only cores of its own are worth more
 			}
-			c, ok := p.fits(r, removed)
-			return ok && !c.back
+			_, ok := p.afterDepartures(r, removed)
+			return ok
 		}
 		for i := 0; i < len(outs) && !fits(); i++ {
 			o.out = append(o.out, outs[i])
@@ -730,7 +750,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		}
 		var hold time.Duration // until the last of them is gone
 		for _, h := range r.m.holds {
-			if h.leaves {
+			if pending(h) {
 				hold = max(hold, h.end.Sub(p.now))
 			}
 		}
@@ -794,7 +814,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			return false // it would not take the room once it had it
 		}
 	}
-	return p.evict(j, best.r, best.out)
+	return p.evict(j, best.r, best.out, pending)
 }
 
 // leavers lists what could leave r's machine for j: what only borrows the
@@ -814,7 +834,7 @@ func (p *pass) leavers(j *job, r *route) []leave {
 
 func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	l := leave{h: h}
-	if h.leaves || h.stuck {
+	if h.leaves || h.stuck || j.v.CutOff && j.v.Frozen && h.tier <= j.tier {
 		return l, false
 	}
 	if h.a != nil && h.a.Trial { // even of a job that has since finished
@@ -834,6 +854,9 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 			return l, false
 		}
 		l.to, l.cost = c, max(0, c.finish-h.r.finish(h.devs, func(o *hold) bool { return o == h }))
+		if j.tier > h.tier && (l.cost > p.bearable(h.r) || c.r.m.used() && !h.r.m.used()) {
+			return l, false // what ranks higher is not put off for it
+		}
 		return l, true
 	}
 	switch {
@@ -969,10 +992,10 @@ func (p *pass) elsewhere(h *hold) choice {
 }
 
 // evict carries out what clear chose, and keeps the room for j.
-func (p *pass) evict(j *job, r *route, outs []leave) bool {
+func (p *pass) evict(j *job, r *route, outs []leave, pending gone) bool {
 	at := p.now
 	for _, h := range r.m.holds {
-		if h.leaves {
+		if pending(h) {
 			at = later(at, h.end)
 		}
 	}
@@ -1014,7 +1037,7 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 		}
 		return false
 	}
-	devs, ok := r.m.fit(r, leaving)
+	devs, ok := r.m.fit(r, pending)
 	if !ok {
 		return false
 	}
@@ -1033,6 +1056,7 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace}
 	if j != nil {
 		s.For = j.v.ID
+		h.forAdmission = p.s.AdmitReplicas != "" && j.v.Group == p.s.AdmitReplicas
 		s.Replacement = j.v.Class == "production" && (!j.v.ReplacementUntil.IsZero() || p.overdue(j))
 	}
 	if to.r != nil {
@@ -1114,6 +1138,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	var near *contract.Reason
 	var there *route
 	var never, short []string
+	lacks := map[string][]string{} // the machines without a tool
 	for _, r := range routes {
 		if r.block != nil && r.missing != nil && r.block.Code == contract.ReasonMemoryHeadroom && !slices.Contains(short, r.block.Detail) {
 			short = append(short, r.block.Detail)
@@ -1129,6 +1154,9 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		if r.never != "" {
 			if !slices.Contains(never, r.never) {
 				never = append(never, r.never)
+			}
+			if id := r.m.v.ID; !slices.Contains(lacks[r.never], id) {
+				lacks[r.never] = append(lacks[r.never], id)
 			}
 			continue
 		}
@@ -1149,6 +1177,12 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 			return *near, nil
 		}
 		slices.Sort(never)
+		for i, why := range never {
+			if strings.HasPrefix(why, "missing tool ") {
+				slices.Sort(lacks[why])
+				never[i] += " on " + strings.Join(lacks[why], ", ")
+			}
+		}
 		return p.reason(contract.ReasonCantRunAnywhere, "", nil, strings.Join(never, "; ")), nil
 	}
 	m := best.r.m
@@ -1223,51 +1257,6 @@ func (p *pass) move() {
 			}
 			if frozen || h.end.Sub(p.now)-p.there(h, c) > h.r.spread+c.r.spread {
 				p.stop(h, contract.StopMove, nil, c)
-			}
-		}
-	}
-}
-
-// relieve takes one attempt off a machine whose memory is at the reserve,
-// if its own work is why: the machine and whatever else runs on it come first.
-func (p *pass) relieve() {
-	for _, m := range p.machines {
-		if !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
-			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
-			continue
-		}
-		building := false
-		for _, e := range m.v.Environments {
-			building = building || e.HeldRAM > 0
-		}
-		if building {
-			continue // its worker has the builds give theirs back first
-		}
-		short := m.free("ram", nil)+m.coming < 0 // what is on its way has taken nothing yet
-		causes := func(h *hold) bool { return short || h.over > 0 }
-		if !slices.ContainsFunc(m.holds, causes) {
-			continue
-		}
-		able := func(h *hold) bool { return !h.a.Launching && !h.a.Exited }
-		other := func(h *hold) bool { return h.a.Class != "production" }
-		others := slices.ContainsFunc(m.holds, func(h *hold) bool { return h.a.Exited || able(h) && other(h) })
-		// Production only when nothing else there can give memory back, and
-		// only past what it was granted: a guess of its growth is no reason.
-		for _, may := range []func(*hold) bool{
-			func(h *hold) bool { return other(h) && causes(h) },
-			func(h *hold) bool { return other(h) && (m.under || short) },
-			func(h *hold) bool { return !others && (h.over > 0 || m.overdrawn()) },
-		} {
-			var worst *hold
-			for _, h := range m.holds {
-				if able(h) && may(h) && (worst == nil || cmp.Or(cmp.Compare(worst.tier, h.tier), cmp.Compare(worst.over, h.over), falseFirst(!h.a.Resumable, !worst.a.Resumable),
-					cmp.Compare(p.now.Sub(h.start), p.now.Sub(worst.start)), strings.Compare(h.id(), worst.id())) < 0) {
-					worst = h
-				}
-			}
-			if worst != nil { // it queues again: nothing that outranks it has its place yet
-				p.stop(worst, contract.StopMemory, nil, choice{})
-				break
 			}
 		}
 	}
@@ -1411,7 +1400,7 @@ func (p *pass) try() {
 		}
 		var now []choice
 		builds := map[string]*route{}
-		building := map[string]bool{}
+		building := map[string]builders{}
 		for _, r := range p.routes(j) {
 			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
 				continue
@@ -1422,8 +1411,9 @@ func (p *pass) try() {
 			if r = p.price(j, r.vi, r.m); r.never != "" {
 				continue
 			}
-			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
-				building[key(j, r.v, r.m)] = true // one machine rebuilds it, for the first try
+			if r.building() {
+				k := key(j, r.v, r.m)
+				building[k] = building[k].with(r)
 			}
 			if wanted[r.m] || r.m.block != nil || r.block != nil || r.squeezed || p.now.Before(r.est.TryAfter) {
 				continue
@@ -1454,13 +1444,13 @@ func (p *pass) try() {
 		for _, k := range slices.Sorted(maps.Keys(builds)) {
 			r := builds[k]
 			state := r.m.v.Environments[r.missing.Key]
-			if trying[k] || building[k] && state.State != contract.EnvironmentBuilding {
+			if trying[k] || building[k].active && state.State != contract.EnvironmentBuilding {
 				continue
 			}
 			trying[k] = true
 			lowest := *j
 			lowest.tier, lowest.look = contract.TrialTier, ""
-			p.build(&lowest, r, state)
+			p.build(&lowest, r, state, building[k].lost)
 		}
 	}
 }

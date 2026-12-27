@@ -175,8 +175,18 @@ func (t *Tx) DecodeJob(data []byte) (*Job, error) {
 			j.Spec.Environment.Files, err = t.environment(j.EnvironmentID)
 		}
 	}
-	if err != nil || j.Inputs == "" {
+	if err != nil {
 		return j, err
+	}
+	if !j.State.Terminal() && len(j.Refusals) == 0 {
+		old, err := readOldRefusals(data)
+		if err != nil {
+			return j, err
+		}
+		j.Refusals = old.ofJob()
+	}
+	if j.Inputs == "" {
+		return j, nil
 	}
 	common, err := t.inputs(j.Inputs)
 	if err != nil {

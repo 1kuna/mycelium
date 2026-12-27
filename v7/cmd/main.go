@@ -222,8 +222,11 @@ func queueRole(args []string) error {
 			return err
 		} else {
 			defer srv.Close()
-			go srv.Serve(l)
+			go serveQueueDebug(srv, l, os.Stderr)
 		}
+	}
+	if n.Unknown != "" {
+		fmt.Fprintf(os.Stderr, "queue: config.json has a setting this release doesn't know, %s, so no job is rebuilt for another GPU until that is corrected or removed\n", n.Unknown)
 	}
 	root := filepath.Dir(n.DB)
 	var cert tls.Certificate
@@ -271,7 +274,7 @@ func queueRole(args []string) error {
 			allow, cfg.FileStore = n.NotifyAllow, at.SharedStore(n.NASRoot, settings.Store)
 			member.Package.Settings = settings
 		}
-		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.RebuildFor, cfg.Shadow = n.FileRetention, allow, n.Planner, n.RebuildFor, n.Shadow
+		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.RebuildFor, cfg.RebuildOnly, cfg.Shadow = n.FileRetention, allow, n.Planner, n.RebuildFor, n.RebuildOnly, n.Shadow
 		q, err = at.Open(cfg)
 		return err
 	})
@@ -282,7 +285,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer q.Close()
+	defer closeQueueRole(q.Close, os.Stderr)
 	var upgraded atomic.Bool
 	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
 	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
@@ -334,6 +337,9 @@ func queueRole(args []string) error {
 		go serve(tls.NewListener(joining, joiningTLS))
 	}
 	q.Serving()
+	if _, port, _ := net.SplitHostPort(n.Listen); port == "0" {
+		fmt.Fprintln(os.Stderr, "myce queue: listening on", plain.Addr())
+	}
 	if joining != nil {
 		identity := install.IdentityPath(root)
 		if notice := install.HomeNotice(identity); notice != "" {
@@ -350,18 +356,21 @@ func queueRole(args []string) error {
 		stop()
 		<-stopped
 	}()
+	var runErr error
 	select {
 	case <-ctx.Done():
 		q.HandOver()
-		if upgraded.Load() {
-			return errUpgraded
-		}
-		return nil
-	case err := <-errs:
-		if upgraded.Load() {
-			return errUpgraded
-		}
-		return err
+	case runErr = <-errs:
+	}
+	if upgraded.Load() {
+		return errUpgraded
+	}
+	return runErr
+}
+
+func closeQueueRole(close func() error, stderr io.Writer) {
+	if err := close(); err != nil {
+		fmt.Fprintln(stderr, "myce queue: close:", err)
 	}
 }
 
@@ -478,10 +487,12 @@ func workerRole(args []string) (err error) {
 		}
 	}()
 	go install.HoldQueue(ctx, n, c, configPath)
+	p := probe.Local(n)
+	defer p.Close()
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Replaced: replaced, Ends: install.SwitchingOff, Final: func() bool { return n.Here || install.Ending(configPath) }, OnDisk: func(ctx context.Context) (string, error) { return install.ReportedVersion(ctx, exe) }, Restart: reexec,
+		Prober: p, Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Replaced: replaced, Ends: install.SwitchingOff, Final: func() bool { return n.Here || install.Ending(configPath) }, OnDisk: func(ctx context.Context) (string, error) { return install.ReportedVersion(ctx, exe) }, Restart: reexec,
 		Storage: func() (float64, error) {
 			n, err := client.ReadInstalled(configPath)
 			return n.StorageGB, err

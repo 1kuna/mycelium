@@ -36,7 +36,10 @@ func (f *fleet) call(method, path string, body any) (int, []byte) {
 		f.t.Fatal(err)
 	}
 	defer res.Body.Close()
-	data, _ := io.ReadAll(res.Body)
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	return res.StatusCode, data
 }
 

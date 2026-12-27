@@ -321,8 +321,9 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	if *app {
+		var address string
 		if *origin != "" {
-			if _, err := codeOrigin(*origin); err != nil {
+			if address, err = codeOrigin(*origin); err != nil {
 				return err
 			}
 		}
@@ -335,9 +336,8 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			return errors.New("the queue cannot issue join codes yet; upgrade it first")
 		}
 		line := formatCode(inv.Code)
-		if *origin != "" {
-			o, _ := codeOrigin(*origin)
-			line = codeTag(inv.Code, o)
+		if address != "" {
+			line = codeTag(inv.Code, address)
 		}
 		_, err := fmt.Fprintf(stdout, "%s\n", line)
 		fmt.Fprintf(stderr, "Enter this code in the Mycelium app within %d minutes. It works once.\n", int(ttl.Minutes()))

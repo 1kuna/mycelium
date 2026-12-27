@@ -12,6 +12,7 @@ import (
 
 func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	v := statusFixture()
+	v.Machines[0].Inventory.MachineCare = "restart pending"
 	v.Machines[1].Fresh, v.Machines[1].Silent = true, false
 	v.Jobs = append(v.Jobs, contract.Job{ID: "another", State: contract.StateQueued})
 	v.Plan.Capacity = []contract.CapacityAction{
@@ -31,7 +32,7 @@ func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	}
 	out := healthOf(v, "", v.At.Add(-contract.HealthWindow), v.At)
 	m := out.Machines[0]
-	if m.ID != "m1" || m.Missed["storage_floor"] != 3 ||
+	if m.MachineCare != "restart pending" || m.ID != "m1" || m.Missed["storage_floor"] != 3 ||
 		m.Refusals["preflight"] != 1 || m.Refusals["upload"] != 1 || len(m.Refusals) != 2 || m.LaunchRefusals["too many open files"] != 2 ||
 		!slices.ContainsFunc(m.Actions, func(a contract.HealthAction) bool { return a.Cause == "storage_floor" && a.Bytes == 30 && a.Jobs == 2 }) {
 		t.Fatalf("unexpected health %+v", m)
@@ -158,10 +159,23 @@ func TestHealthAndIdleStatusUsePublishedDeviceFit(t *testing.T) {
 	v := contract.View{Plan: contract.Plan{DeviceFits: []contract.DeviceFit{d}}}
 	health := healthOf(v, "", v.At.Add(-contract.HealthWindow), v.At)
 	if len(health.Machines) != 1 || !reflect.DeepEqual(health.Machines[0].Devices, []contract.DeviceFit{d}) ||
-		!reflect.DeepEqual(idleOf(v).Devices, []contract.DeviceFit{d}) {
-		t.Fatalf("device answer diverged from plan: health %+v, status %+v", health, idleOf(v))
+		!reflect.DeepEqual(idleOf(v, idleSpells(v)).Devices, []contract.DeviceFit{d}) {
+		t.Fatalf("device answer diverged from plan: health %+v, status %+v", health, idleOf(v, idleSpells(v)))
 	}
 	if scoped := healthOf(v, "other", v.At.Add(-contract.HealthWindow), v.At); len(scoped.Machines) != 0 {
 		t.Fatalf("project health exposed fleet device diagnoses: %+v", scoped.Machines)
+	}
+}
+
+func TestHealthReportsUnencodableResponse(t *testing.T) {
+	h := Handler(fixtureQueue(), fakeBlobs{}, Options{
+		Token: token,
+		QueueBackup: func() contract.QueueBackupHealth {
+			return contract.QueueBackupHealth{SnapshotAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}
+		},
+	})
+	w := serve(h, call{method: "GET", path: "/api/health"})
+	if w.Code != 500 || w.Header().Get("X-Myce-Error-Code") != "request_failed" {
+		t.Fatalf("health status = %d, body = %q", w.Code, w.Body.String())
 	}
 }

@@ -557,6 +557,12 @@ func TestPublicViewUnavailableBeforeBuild(t *testing.T) {
 	runner := &stepRunner{}
 	cache := NewWithProjectWheels(t.TempDir(), nil, runner, nil, nil).(*Cache)
 	req.ViewRoot = filepath.Join(t.TempDir(), "view")
+	pixi := req
+	pixi.Recipe = contract.EnvironmentRecipe{Backend: "pixi", LockFile: "pixi.lock"}
+	if _, err := cache.Prepare(t.Context(), pixi); !errors.Is(err, contract.ErrPublicViewUnavailable) ||
+		!strings.Contains(WheelImageReason(err), "Pixi installs privately") {
+		t.Fatalf("unexpected Pixi status reason: %v", err)
+	}
 	called := false
 	req.RecordPublicEnvironment = func(string) error {
 		called = true

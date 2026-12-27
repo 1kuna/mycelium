@@ -77,7 +77,8 @@ func statusLine(j contract.Job) string {
 		environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
 	}
 	if c := j.ExecutionCause; (j.State == contract.StateQueued || j.State == contract.StateFailed) &&
-		c != nil && c.Operation == "environment" && c.DetailCode != "" && !strings.Contains(reason, c.DetailCode) {
+		c != nil && c.Operation == "environment" && c.DetailCode != "" &&
+		!strings.Contains(reason, c.DetailCode) && (c.Reason == "" || !strings.Contains(reason, c.Reason)) {
 		if j.State == contract.StateQueued && c.BuildDiskReservationGrew() {
 			environment = clauses(". ", environment, fmt.Sprintf("Build reservation adjusted%s (%s). %s", c.BuildTiming(), c.DetailCode, contract.BuildReservationReason))
 		} else {
@@ -89,7 +90,7 @@ func statusLine(j contract.Job) string {
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
-		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(time.Duration(p.AgeSeconds)*time.Second)))
+		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(seconds(p.AgeSeconds))))
 	}
 	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds >= 60 && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("No CPU, disk, GPU or output for %s, which earlier runs do not show to be a stall", time.Duration(j.QuietSeconds)*time.Second))
@@ -120,7 +121,7 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
+	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 
@@ -208,7 +209,7 @@ func projectLines(project string, jobs []contract.CompactJob) string {
 	if len(running) > named {
 		running = append(running[:named], fmt.Sprintf("%d more running", len(running)-named))
 	}
-	head := project + ": " + strings.Join(parts, ", ")
+	head := project + ": " + cmpOr(strings.Join(parts, ", "), "no active jobs")
 	if others > 0 {
 		head += fmt.Sprintf(". Other projects have %d jobs here (all of them: myce status --sections jobs)", others)
 	}
@@ -330,7 +331,11 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		}
 	}
 	if len(s.Alerts) > 0 {
-		attention(fmt.Sprintf("alerts active in %d kinds", len(s.Alerts)), "myce status --sections alerts")
+		kinds := make(map[string]struct{})
+		for _, a := range s.Alerts {
+			kinds[a.Code] = struct{}{}
+		}
+		attention(fmt.Sprintf("alerts active in %d %s", len(kinds), plural(len(kinds), "kind")), "myce status --sections alerts")
 	}
 	return state, sentence, next
 }

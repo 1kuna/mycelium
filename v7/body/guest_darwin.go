@@ -3,6 +3,7 @@ package body
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc -mmacosx-version-min=13.0
 #cgo LDFLAGS: -framework Foundation -framework Virtualization -framework Security
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -133,7 +134,10 @@ static int myce_guest_dial(void *p, unsigned int port, char **err) {
 				return;
 			}
 			[(VZVirtioSocketDevice *)g.vm.socketDevices[0] connectToPort:port completionHandler:^(VZVirtioSocketConnection *k, NSError *e) {
-				if (e) failed = myce_text(e); else fd = dup(k.fileDescriptor);
+				if (e) failed = myce_text(e); else {
+					fd = dup(k.fileDescriptor);
+					if (fd < 0) failed = myce_text([NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil]);
+				}
 				dispatch_semaphore_signal(done);
 			}];
 		});

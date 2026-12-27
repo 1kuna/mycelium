@@ -38,11 +38,7 @@ func StagingKey(key string) string {
 }
 
 func (p StagingPage) Valid() bool {
-	validKey := func(key string) bool {
-		raw, err := hex.DecodeString(key)
-		return err == nil && len(raw) == sha256.Size && hex.EncodeToString(raw) == key
-	}
-	if !validKey(p.First) || !validKey(p.Last) || p.First > p.Last {
+	if !ValidSHA(p.First) || !ValidSHA(p.Last) || p.First > p.Last {
 		return false
 	}
 	if p.Level == 0 {
@@ -50,7 +46,7 @@ func (p StagingPage) Valid() bool {
 			return false
 		}
 		for key := range p.Sizes {
-			if !validKey(key) || key < p.First || key > p.Last {
+			if !ValidSHA(key) || key < p.First || key > p.Last {
 				return false
 			}
 		}
@@ -63,7 +59,7 @@ func (p StagingPage) Valid() bool {
 	}
 	previous := ""
 	for _, child := range p.Children {
-		if !validKey(child.Last) || child.Last <= previous || !validKey(child.Version.Digest) || child.Version.Bytes <= 0 || child.Version.Bytes > StagingPageBytes {
+		if !ValidSHA(child.Last) || child.Last <= previous || !ValidSHA(child.Version.Digest) || child.Version.Bytes <= 0 || child.Version.Bytes > StagingPageBytes {
 			return false
 		}
 		previous = child.Last

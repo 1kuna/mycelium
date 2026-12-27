@@ -13,7 +13,7 @@ myce run -- python3 try.py --seed {} --out out/{}.json ::: 1 2 3     # one run p
 myce run --gpu cuda -- python3 train.py                             # or xpu, metal. Default: CPU
 ```
 
-This one call is the whole job. It sends the files as they are on disk, waits, prints the output and exit code, and puts the files the command wrote back here. A failure comes with its cause. Give it a long tool timeout, or run it in the background and read it once when it ends.
+This one call is the whole job. It sends the files as they are on disk, waits, prints the output and outcome, and puts the files the command wrote back here. A failure comes with its cause. Run it in the background: it ends with the job.
 
 ## Submit and get the result
 
@@ -26,8 +26,9 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 | Where a command could run, without running it | `myce run --resolve --summary -- COMMAND` |
 | A look at jobs now | `myce status` in the project's folder for its jobs, `myce status ID1 ID2 ...` for some, `myce status --project NAME --since 24h` for finished ones too |
 
-- **Ask once.** `myce wait` already gives the result, so don't follow it with `status` or `logs`, and don't poll. Run it in the background and carry on. It returns early if a job needs you. To be woken without a waiting command, use [completion wakes](t3-binding.md).
+- **Ask once.** `myce wait` gives the result, so skip `status` and `logs`. Run it in the background without `--timeout`, however long the queue, and carry on or end your turn: its exit wakes you, early if a job needs you. In T3, `t3_background_wait` keeps your thread working. Or use [wakes](t3-binding.md).
 - **Files.** Edits and new files go along. A file Git ignores goes only if the command names it or you add `--input PATH`. Write settings first: `myce run -- PYTHONPATH=src pytest`.
+- **Credentials.** Commands and saved entries refuse likely credentials in source, including test fixtures. For a harmless fixture in a saved entry, exclude it from source first, then use `myce run --entry NAME --input DEST=PATH`. For unattended jobs, declare `inputs: {DEST: PATH}` in the entry or call Python’s `client.run_entry(NAME, inputs={"DEST": "PATH"})` with the same mapping. Whole Git archives respect `export-ignore` in `.gitattributes`. For selected Git paths, directories or tar snapshots, leave the fixture outside the selected files.
 - **Again.** Repeating a command with the same files returns the saved result, or rejoins the job if it is still running. Add `--key NAME` to really run it again.
 - **Results** stay for 72 hours: `myce result ID --out DIR`.
 
@@ -36,6 +37,11 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 ## Declare GPU and memory needs
 
 Leave sizes out unless you measured them. For a GPU that must have a certain amount of memory, use `--needs '{platform: [cuda, xpu], min_device_memory_gb: 16}'`. [GPU recipes, sharding and sizes](references/gpu.md)
+
+For a known scratch minimum, set `advanced.disk.min_scratch_bytes` in the
+job file. On a worker sharing the queue's volume, a job waiting only for
+disk can automatically free space from files already verified on cold
+storage. The worker still leaves its disk floor free.
 
 ## Handle a wait or failure
 
@@ -58,9 +64,17 @@ Commands run on any machine that has their tools, so lock dependencies for Linux
 | Urgent or spare-capacity work: `--priority urgent`, or `--priority low --preemptible` | [priority](references/waiting.md#set-priority) |
 | Prompts to a shared local model, from an agent or Python | [models](references/models.md) |
 | Many items through one loaded model | [pipelines](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md) |
+| Something here needs a quiet network for a few minutes: `myce quiet 20m`, then `myce quiet off` | [quiet network](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#keep-a-computers-network-quiet-for-a-while) |
 | Showing someone the computers at work | `myce watch` |
 | Setting up the command, the skill or a project | [setup](setup-project.md) |
 | Faster Go builds | [Go cache](references/go-cache.md) |
 | Running the computers | [operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md) |
 
 If Mycelium was confusing, slow or wrong, say so with [`myce feedback`](references/feedback.md).
+
+## Dedicated Linux workers
+
+Run `myce dedicate` over SSH on a joined headless Ubuntu worker. Review
+`myce health` for security updates, pending restarts and watchdog state.
+Follow the [maintenance drain](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#dedicate-a-linux-gpu-worker)
+before a restart. Use `myce dedicate --undo` to restore settings.

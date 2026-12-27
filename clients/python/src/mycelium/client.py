@@ -30,6 +30,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+from . import quiet
 from .adaptive import RECOVERY_PERIOD, Backoff, Pace, retry_after
 from .transfer import EndpointConnectError, UploadTiming, queue_opener
 
@@ -120,11 +121,16 @@ class _UploadBody:
         self._read = read
         self._progress = progress
         self.remaining = length
+        self._waited = 0.0
 
     def read(self, count: int) -> bytes:
         if self.remaining == 0:
             return b""
-        value = self._read(min(count, self.remaining))
+        count, waited, notice = quiet.take_turn(min(count, self.remaining))
+        self._waited += waited
+        if notice and self._waited >= 1:
+            quiet.say(notice)
+        value = self._read(count)
         if not value:
             raise ValueError("upload source size or SHA-256 mismatch")
         self.remaining -= len(value)
@@ -144,8 +150,8 @@ class QueueStalledError(TimeoutError):
         reason = (f"the queue did not answer progress checks ({cause})" if cause is not None
                   else "the queue held its lock with callers waiting")
         super().__init__(
-            f"queue_stalled: {method} {path} waited {waited:.3f}s; {reason} for {window:.3f}s "
-            "(four measured request periods); the request may still complete. Check the queue with "
+            f"queue_stalled: {method} {path} waited {waited:.3f}s; {reason} for {window:.3f}s; "
+            "the request may still complete. Check the queue with "
             "`myce status` or its service log; read-only calls and keyed submissions are safe to repeat")
         self.method, self.path, self.waited, self.window, self.cause = method, path, waited, window, cause
 
@@ -275,6 +281,12 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"cannot encode {type(value).__name__} as JSON")
 
 
+def _queue_timestamp(text: str) -> float:
+    # Go writes up to nine fractional digits. Python 3.10 accepts six.
+    text = re.sub(r"\.(\d+)", lambda match: "." + match[1][:6].ljust(6, "0"), text)
+    return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
 class WaitIntervention(RuntimeError):
     """The wait ended early so its caller can act. The jobs remain queued or paused."""
 
@@ -343,6 +355,15 @@ def _job_reply(reply: Any) -> dict[str, Any]:
     return reply
 
 
+def _cancellation_reply(reply: Any) -> dict[str, Any]:
+    if not isinstance(reply, dict) or reply.get("will_not_run") is not True:
+        raise APIError(502, json.dumps({
+            "code": "cancel_reply_invalid",
+            "error": "queue did not acknowledge cancellation; retry the same cancellation",
+        }))
+    return reply
+
+
 def _read_reply(response: Any) -> bytes:
     try:
         body = response.read()
@@ -352,6 +373,20 @@ def _read_reply(response: Any) -> bytes:
     if length is not None and length.isdigit() and len(body) < int(length):
         raise IncompleteReplyError("queue reply ended early")
     return body
+
+
+_SUBMIT_UNCERTAIN = "submission may have been accepted; check myce status before submitting again"
+
+
+def _explain_uncertain_submission(error: Exception) -> None:
+    # Preserve the original exception type, errno, and API response fields.
+    message = f"{error}: {_SUBMIT_UNCERTAIN}"
+    if isinstance(error, OSError) and error.strerror is not None:
+        error.strerror += f": {_SUBMIT_UNCERTAIN}"
+    else:
+        if isinstance(error, json.JSONDecodeError):
+            error.msg += f": {_SUBMIT_UNCERTAIN}"
+        error.args = (message,)
 
 
 def _local_name(name: str) -> bool:
@@ -415,7 +450,9 @@ def _submission_spec(job, *, replicas=None, queue_replicas=False, notify=None):
 def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(dict(spec))
     needs = result.get("needs", {})
-    platform = needs.get("platform")
+    if needs is not None and not isinstance(needs, Mapping):
+        raise ValueError("needs must be a mapping")
+    platform = needs.get("platform") if needs is not None else None
     if isinstance(platform, list):
         needs["platform"] = {"required": platform}
     elif platform == "any":
@@ -427,7 +464,7 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(pipeline, dict):
         if result.get("inputs"):
             raise ValueError("pipeline inputs need uploaded file references on tasks or stage files")
-        for stage in pipeline.get("stages", []):
+        for stage in _pipeline_stages(pipeline):
             if isinstance(stage, dict) and isinstance(job := stage.get("job"), Mapping):
                 if job.get("inputs"):
                     raise ValueError("stage inputs need uploaded file references on tasks or stage files")
@@ -437,6 +474,15 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
                     raise ValueError("set job_priority on the pipeline")
                 stage["job"] = _normalize(job)
     return result
+
+
+def _pipeline_stages(pipeline):
+    stages = pipeline.get("stages")
+    if stages is None:
+        return ()
+    if not isinstance(stages, (list, tuple)):
+        raise ValueError("pipeline.stages must be a list")
+    return stages
 
 
 _PIN_LEGACY = {"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}
@@ -785,22 +831,32 @@ class Client:
             probe_started = self._clock.monotonic()
             try:
                 with self._open_request(request, timeout=window) as response:
-                    progress = json.load(response).get("queue_progress")
+                    reply = json.loads(_read_reply(response))
+                if not isinstance(reply, dict):
+                    raise ValueError("invalid ping reply")
+                if "queue_progress" not in reply:
+                    return True  # Legacy queue with no progress evidence.
+                progress = reply["queue_progress"]
+                if not isinstance(progress, dict):
+                    raise ValueError("invalid queue progress")
+                for field in ("releases", "waiting"):
+                    value = progress.get(field)
+                    if type(value) is not int or value < 0:
+                        raise ValueError("invalid queue progress counter")
+                p99 = float(progress.get("p99_ms", 0)) / 1000
+                if not math.isfinite(p99) or p99 < 0:
+                    raise ValueError("invalid queue latency")
             except APIError as error:
                 if error.status == 404:
                     return True  # No evidence from this queue: the caller's timeout applies.
                 progress, cause = None, error
-            except (ValueError, AttributeError):
-                return True
+            except (ValueError, TypeError, OverflowError):
+                progress, cause = None, ConnectionError("queue returned invalid progress evidence")
             except REQUEST_ERRORS as error:
                 progress, cause = None, error
-            else:
-                if not isinstance(progress, dict):
-                    return True
             now = self._clock.monotonic()
             if progress is not None:
                 cause = None
-                p99 = float(progress.get("p99_ms") or 0) / 1000
                 window = max(4 * RECOVERY_PERIOD, 4 * (p99 + now - probe_started))
                 if not seen or progress.get("releases") != releases or not progress.get("waiting"):
                     progress_at = now
@@ -855,7 +911,11 @@ class Client:
         spec = _submission_spec(job, replicas=replicas, queue_replicas=queue_replicas, notify=notify)
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
+        started = False
+
         def attempt(remaining):
+            nonlocal started
+            started = True
             if queue_replicas:
                 return self._call("POST", _REPLICA_QUEUE_PATH, spec, timeout=remaining, retry=False)
             if replicas is not None:
@@ -881,8 +941,24 @@ class Client:
                 del spec["authoring_origin"]
                 remaining = None if end is None else max(0, end - self._clock.monotonic())
                 return self._call("POST", "/api/jobs", spec, timeout=remaining, retry=False)
-        return self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
-                             expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        keyed = bool(spec.get("submission_key"))
+        try:
+            reply = self._request(attempt, policy="keyed" if keyed else "none", end=end,
+                                  expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"
+                                                               if keyed else "timed out before submitting job"))
+        except (APIError, ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected,
+                IncompleteReplyError, TimeoutError, json.JSONDecodeError) as error:
+            gateway = (isinstance(error, APIError) and error.code is None
+                       and error.status in {502, 503, 504})
+            if not keyed and started and (gateway or not isinstance(error, (APIError, QueueStalledError))):
+                _explain_uncertain_submission(error)
+            raise
+        if not isinstance(reply, dict) or not isinstance(reply.get("id"), str) or not reply["id"]:
+            error = APIError(502, '{"code":"job_reply_invalid","error":"submission acknowledgement is missing a job ID"}')
+            if not keyed:
+                _explain_uncertain_submission(error)
+            raise error
+        return reply
 
     def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
                     notify: str | None = None, replicas: int | None = None,
@@ -898,7 +974,7 @@ class Client:
             raise ValueError("job YAML must contain one mapping")
         if isinstance(source, Path):
             if isinstance(pipeline := job.get("pipeline"), dict):
-                for stage in pipeline.get("stages", []):
+                for stage in _pipeline_stages(pipeline):
                     if isinstance(stage, dict) and isinstance(stage.get("job"), dict):
                         environment_files(stage["job"].get("environment"), source.parent)
             else:
@@ -1045,6 +1121,8 @@ class Client:
         """
         if mode not in ("run", "resolve"):
             raise ValueError("mode must be run or resolve")
+        if isinstance(args, (str, bytes)):
+            raise ValueError("args must be a sequence of arguments, such as ['--count=2']")
         if mode == "run" and wait and out is None:
             raise ValueError("run_entry needs out=DIR when wait=True")
         root = Path.cwd() if root is None else Path(root).absolute()
@@ -1230,15 +1308,19 @@ class Client:
                     "Upload-Metadata": "sha256 " + base64.b64encode(ref["sha256"].encode()).decode()
                     + ",purpose " + base64.b64encode(b"job-input").decode()}) as response:
                 join = pinned and response.headers.get("X-Myce-Join-Upload") == "1"
-            # A lost final acknowledgement may already have published the blob.
-            try:
-                return verified_blob()
-            except APIError as error:
-                if error.status not in (404, 410):
-                    raise
-            with request("HEAD", endpoint, headers=headers) as response:
-                offset = int(response.headers["Upload-Offset"])
-                length = int(response.headers["Upload-Length"])
+                progress = response.headers
+            if "Upload-Offset" not in progress or "Upload-Length" not in progress:
+                # An older queue or an already published blob. Check for a
+                # lost final acknowledgement before asking for the session.
+                try:
+                    return verified_blob()
+                except APIError as error:
+                    if error.status not in (404, 410):
+                        raise
+                with request("HEAD", endpoint, headers=headers) as response:
+                    progress = response.headers
+            offset = int(progress["Upload-Offset"])
+            length = int(progress["Upload-Length"])
             if length != size or not 0 <= offset <= size:
                 raise ValueError("invalid upload offset/length")
             prefix = offset
@@ -1370,7 +1452,28 @@ class Client:
         if job["state"] != "succeeded":
             raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
         refs = dict(job.get("output_refs") or {})
-        for key, piece in ((job.get("fan_out") or {}).get("results") or {}).items():
+        fan_out = job.get("fan_out") or {}
+        pieces = fan_out.get("results") or {}
+        if not refs and not pieces:
+            # Older queues listed the child IDs without projecting their results.
+            for child_id in fan_out.get("children") or ():
+                child = self.get(child_id)
+                batch = child.get("batch") or {}
+                names = batch.get("pieces") or []
+                key = names[0].get("key") if len(names) == 1 else None
+                if (child["id"] != child_id or batch.get("parent") != job["id"]
+                        or not isinstance(key, str) or not _local_name(key)
+                        or child["state"] not in TERMINAL or key in pieces):
+                    raise APIError(502, json.dumps({
+                        "code": "job_reply_invalid", "error": "queue returned an invalid fan-out piece",
+                    }))
+                if child["state"] == "succeeded":
+                    if child.get("files_expired"):
+                        raise APIError(410, json.dumps({
+                            "code": "result_expired", "error": "stored job files expired after the retention window",
+                        }))
+                    pieces[key] = child
+        for key, piece in pieces.items():
             for name, ref in (piece.get("output_refs") or {}).items():
                 if not _local_name(key) or not _local_name(name):
                     raise ValueError("result names must be clean relative paths")
@@ -1424,7 +1527,11 @@ class Client:
                                 stream.write(chunk)
                                 digest.update(chunk)
                         except http.client.IncompleteRead:
-                            raise IncompleteReplyError("download ended early") from None
+                            if received != size:
+                                raise IncompleteReplyError("download ended early") from None
+                            # A peer can close immediately after the final
+                            # bytes and before its HTTP framing terminator.
+                            # The declared size and digest still verify them.
                         except TimeoutError:
                             raise TransferStalledError("file transfer stalled during download") from None
                         if received < size:
@@ -1475,18 +1582,49 @@ class Client:
             "since": since, "limit": limit, "before": before, "sections": sections,
             "view": "snapshot" if snapshot else None,
         }.items() if value is not None}
-        return self._call("GET", "/api/status" + ("?" + urlencode(query) if query else ""))
+        reply = self._call("GET", "/api/status" + ("?" + urlencode(query) if query else ""))
+        if not isinstance(reply, dict):
+            raise APIError(502, json.dumps({
+                "code": "status_reply_invalid",
+                "error": "queue returned an invalid status reply: an object is required",
+            }))
+        return reply
 
     def list(self, *, project: str | None = None) -> list[dict[str, Any]]:
         """Return all jobs, including terminal history, using bounded pages."""
         result = []
         before = None
+        seen_cursors = set()
         while True:
             snapshot = self.status(jobs="all", project=project, before=before)
-            result.extend(snapshot.get("jobs") or [])
-            before = (snapshot.get("jobs_page") or {}).get("next_before")
-            if not before:
+            for field in ("jobs", "paused"):
+                rows = snapshot.get(field)
+                if rows is None:
+                    continue
+                if not isinstance(rows, list) or any(
+                    not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+                    for row in rows
+                ):
+                    raise APIError(502, json.dumps({
+                        "code": "status_reply_invalid",
+                        "error": f"queue returned invalid {field} in a status page",
+                    }))
+                result.extend(rows)
+            page = snapshot.get("jobs_page")
+            if page is not None and not isinstance(page, dict):
+                raise APIError(502, json.dumps({
+                    "code": "status_reply_invalid",
+                    "error": "queue returned invalid jobs_page in a status page",
+                }))
+            before = page.get("next_before") if page is not None else None
+            if before is None or before == "":
                 return result
+            if not isinstance(before, str) or before in seen_cursors:
+                raise APIError(502, json.dumps({
+                    "code": "status_reply_invalid",
+                    "error": "queue returned an invalid or repeated status page cursor",
+                }))
+            seen_cursors.add(before)
 
     def _read_job(self, job_id: str, *, timeout: float | None = None, wait: bool = False,
                   retry: bool = True, deadline: float | None = None) -> dict[str, Any]:
@@ -1571,7 +1709,8 @@ class Client:
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         """Acknowledge no future execution with an idempotent cancellation."""
-        return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
+        reply = self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
+        return _cancellation_reply(reply)
 
     def withdraw_replica(self, job_id: str) -> dict[str, Any]:
         """Withdraw an exact queued replica only if the queue has never granted it."""
@@ -1579,9 +1718,10 @@ class Client:
 
     def cancel_submission(self, project: str, submission_key: str) -> dict[str, Any]:
         """Cancel a project/key, reserving an unseen key against future execution."""
-        return self._call("POST", "/api/jobs/cancel", {
+        reply = self._call("POST", "/api/jobs/cancel", {
             "project": project, "submission_key": submission_key,
         }, replay_safe=True)
+        return _cancellation_reply(reply)
 
     def _wait_batch(self, job_ids, after, seconds, timeout, *, deadline=None):
         try:
@@ -1605,7 +1745,11 @@ class Client:
                        or type(row.get("revision")) is not int or row["revision"] <= 0
                        for job_id, row in zip(job_ids, rows))):
             raise APIError(502, '{"code":"job_reply_invalid","error":"invalid wait reply"}')
-        return [_job_reply(row) for row in rows]
+        try:
+            queue_time = _queue_timestamp(reply["queue_time"]) if "queue_time" in reply else self._clock.time()
+        except (ValueError, TypeError, OverflowError):
+            raise APIError(502, '{"code":"job_reply_invalid","error":"invalid wait reply queue time"}') from None
+        return [_job_reply(row) for row in rows], queue_time
 
     def wait(self, job_id: str | list[str], *, timeout: float | None = None,
              verbose: bool = False, stop_on_intervention: bool = False):
@@ -1624,14 +1768,17 @@ class Client:
         the holds instead raise WaitIntervention with the affected Jobs and original
         IDs to wait on after repair. A timeout or interrupted wait leaves jobs alive.
         """
+        if isinstance(job_ids, (str, bytes)):
+            raise ValueError("pass an iterable of job IDs, such as [job_id], or call wait(job_id)")
         ids = list(job_ids)
         original_ids = ids
         if any(not isinstance(job_id, str) or not job_id for job_id in ids):
             raise ValueError("job IDs must be nonempty strings")
         pending = dict.fromkeys(ids)
         jobs, results, notices = {}, {}, {}
-        owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
-        end = owner_end
+        job_ends = {}
+        owner_end = math.inf if timeout is None else self._clock.monotonic() + timeout
+        end = None if owner_end == math.inf else owner_end
         recovery = _QueueRecovery(self._clock, self._jitter)
 
         def timed_out():
@@ -1645,14 +1792,19 @@ class Client:
 
         def refresh_deadline():
             nonlocal end
-            end = owner_end
-            for job_id in pending:
-                job = jobs.get(job_id, {})
-                deadline = (job.get("spec") or {}).get("deadline")
-                if deadline and job["state"] not in TERMINAL:
-                    until = dt.datetime.fromisoformat(deadline.replace("Z", "+00:00")).timestamp() - self._clock.time()
-                    job_end = self._clock.monotonic() + until
-                    end = job_end if end is None else min(end, job_end)
+            earliest = min(owner_end, min((at for _, _, at in job_ends.values()), default=math.inf))
+            end = None if earliest == math.inf else earliest
+
+        def observe_deadline(job_id, row, queue_time, received_at):
+            deadline = (row.get("spec") or {}).get("deadline")
+            if not deadline or row["state"] in TERMINAL:
+                job_ends.pop(job_id, None)
+                return
+            sample = queue_time, deadline
+            previous = job_ends.get(job_id)
+            # A replay of the same clock sample does not replenish its budget.
+            if previous is None or previous[:2] != sample:
+                job_ends[job_id] = (*sample, received_at + (_queue_timestamp(deadline) - queue_time))
 
         def remaining_budget():
             remaining = math.inf if end is None else end - self._clock.monotonic()
@@ -1680,12 +1832,14 @@ class Client:
                 after = {key: jobs[key]["revision"] for key in batch if key in jobs}
                 # Allow a transport recovery period for transit beyond the hold.
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
-                observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                observations, queue_time = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                received_at = self._clock.monotonic()
                 interventions = {}
                 for original, row in zip(batch, observations):
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row
+                    observe_deadline(original, row, queue_time, received_at)
                     action = _wait_notice(row, actionable_only=True)
                     if stop_on_intervention and action:
                         interventions[row["id"]] = row
@@ -1708,6 +1862,8 @@ class Client:
                                 budget = min(self.timeout or math.inf, remaining_budget())
                                 observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
                                                           wait=True, deadline=end)
+                                if observed["id"] != row["id"]:
+                                    raise APIError(502, '{"code":"job_reply_invalid","error":"wait fetched a different job"}')
                         except REQUEST_ERRORS as error:
                             if not self._retryable(error, "wait"):
                                 raise
@@ -1722,7 +1878,11 @@ class Client:
                     else:
                         pending[job_id] = None
                         jobs[job_id] = {**row, **observed, "revision": row["revision"]}
+                        if observed is not row:
+                            observe_deadline(original, jobs[job_id], queue_time, received_at)
                     if original != job_id:
+                        if original in job_ends:
+                            job_ends[job_id] = job_ends.pop(original)
                         ids = [job_id if key == original else key for key in ids]
                     if observed is not row:
                         refresh_deadline()
@@ -1756,7 +1916,7 @@ class Client:
             for chunk in chunks:
                 after = chunk["seq"]
                 yield chunk
-            if len(chunks) == 256:
+            if len(chunks) >= 256:
                 continue
             if not follow:
                 return

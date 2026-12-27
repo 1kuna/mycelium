@@ -69,6 +69,24 @@ func (s observingSweep) Need(ctx context.Context, root string, bytes uint64) (co
 	return hold, err
 }
 
+func TestStageStopsAfterCancellationAtCopyAdmission(t *testing.T) {
+	cache, work := t.TempDir(), t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sweep := NewSweeper(0).(*sweeper)
+	sweep.disk = roomy
+	stage := NewStager(cache, "", nil, observingSweep{sweep, cancel})
+	data := []byte("cached input")
+	ref := refOf(data)
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
+
+	_, err := stage.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"input.txt": ref}}, work)
+	_, statErr := os.Stat(filepath.Join(work, "input.txt"))
+	if !errors.Is(err, context.Canceled) || !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled stage returned %v, destination stat %v", err, statErr)
+	}
+}
+
 func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	cache, nas := t.TempDir(), t.TempDir()
 	payload := make([]byte, 7*mib)
@@ -246,7 +264,8 @@ func (q *queueSide) uploadedLaunch(t *testing.T, csv []byte) contract.Launch {
 }
 
 // Inputs overlay a source sent in parts, even one whose name sorts before the
-// parts' names.
+// parts' names. The source's files share one time however long its parts take,
+// or make rebuilds what was committed as up to date.
 func TestStageSourceInParts(t *testing.T) {
 	q := newQueueSide(t)
 	part := func(last bool, names ...string) contract.FileRef {
@@ -296,20 +315,36 @@ func TestStageSourceInParts(t *testing.T) {
 	for name, l := range map[string]contract.Launch{"launch": {Source: &source, Inputs: inputs}, "pinned": pin} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			if _, err := NewStager(t.TempDir(), "", q.t, nil).Stage(context.Background(), l, dir); err != nil {
+			sw := NewSweeper(0).(*sweeper)
+			sw.disk = roomy
+			admitted := 0
+			slow := observingSweep{sw, func() {
+				if admitted++; admitted == 6 { // three parts fetched and unpacked: before the last unpack
+					time.Sleep(1100 * time.Millisecond)
+				}
+			}}
+			if _, err := NewStager(t.TempDir(), "", q.t, slow).Stage(context.Background(), l, dir); err != nil {
 				t.Fatal(err)
 			}
-			got := map[string]string{}
+			got, times := map[string]string{}, map[time.Time]bool{}
 			err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
 				if err != nil || d.IsDir() {
 					return err
 				}
 				data, err := os.ReadFile(filepath.Join(dir, p))
 				got[p] = string(data)
+				if info, ierr := d.Info(); ierr != nil {
+					err = errors.Join(err, ierr)
+				} else if got[p] == "source" {
+					times[info.ModTime()] = true
+				}
 				return err
 			})
 			if err != nil || !maps.Equal(got, want) {
 				t.Fatalf("work folder %v, want %v (%v)", got, want, err)
+			}
+			if len(times) != 1 {
+				t.Fatalf("files of one source have %d times, want one: %v", len(times), times)
 			}
 		})
 	}
@@ -380,6 +415,31 @@ func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
 	}
 }
 
+func TestStagingOwesIncludesUnpackingAKeptSource(t *testing.T) {
+	q := newQueueSide(t)
+	launch := contract.Launch{Source: q.uploadedLaunch(t, nil).Source}
+	s := NewStager(t.TempDir(), "", q.t, NewSweeper(0))
+	keeper := s.Keep(lent)
+	work := t.TempDir()
+	if _, err := s.Stage(t.Context(), launch, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	written, held, err := s.Owes(t.Context(), launch, work)
+	if err != nil || written == 0 || held == 0 {
+		t.Fatalf("cached source owes %d written and %d held: %v", written, held, err)
+	}
+	if err := keeper.fetch(t.Context(), *launch.Source); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(s.root, contract.FileKey(*launch.Source))); err != nil {
+		t.Fatal(err)
+	}
+	gotWritten, gotHeld, err := s.Owes(t.Context(), launch, work)
+	if err != nil || gotWritten != written || gotHeld != held {
+		t.Fatalf("kept source owes %d written and %d held, want %d and %d: %v", gotWritten, gotHeld, written, held, err)
+	}
+}
+
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)
@@ -390,16 +450,24 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		t.Fatalf("reserved manifest needs an actionable name: %v", err)
 	}
 	work := t.TempDir()
+	started := time.Now()
 	if staged, err := s.Stage(ctx, launch, work); err != nil || staged.Eval != nil {
 		t.Fatalf("ordinary stage: eval %v, err %v", staged.Eval, err)
 	}
+	finished := time.Now()
 	if b, _ := os.ReadFile(work + "/data/in.csv"); string(b) != "a,b\n" {
 		t.Fatalf("input %q", b)
 	}
 	if info, err := os.Stat(work + "/train.py"); err != nil || info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("source not unpacked with its mode: %v", err)
-	} else if age := time.Since(info.ModTime()); age < time.Second || age > time.Hour {
-		t.Fatalf("a file packed without a time was dated %s ago, want just before the command", age)
+	} else {
+		// Extraction dates an undated source two seconds before the unpack,
+		// rounded down to the second and shared across the source tree.
+		earliest := started.Add(-2 * time.Second).Truncate(time.Second)
+		latest := finished.Add(-2 * time.Second).Truncate(time.Second)
+		if modified := info.ModTime(); modified.Before(earliest) || modified.After(latest) {
+			t.Fatalf("undated source mtime = %v, want %v through %v", modified, earliest, latest)
+		}
 	}
 	tool := q.storeBytes(t, []byte("#!/bin/sh"))
 	tool.Executable = true
@@ -577,62 +645,73 @@ func TestSnapshotProgress(t *testing.T) {
 func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 	for _, stage := range []string{"headers", "body"} {
 		t.Run(stage, func(t *testing.T) {
-			rev := strings.Repeat("ab", 20)
-			downloading := make(chan struct{})
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasPrefix(r.URL.Path, "/api/") {
-					fmt.Fprintf(w, `{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
-					return
+			synctest.Test(t, func(t *testing.T) {
+				rev := strings.Repeat("ab", 20)
+				downloading := make(chan struct{})
+				hc := &http.Client{Transport: rivalTransport(func(req *http.Request) (*http.Response, error) {
+					if strings.HasPrefix(req.URL.Path, "/api/") {
+						listing := fmt.Sprintf(`{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(listing))}, nil
+					}
+					if stage == "headers" {
+						close(downloading)
+						<-req.Context().Done()
+						return nil, context.Cause(req.Context())
+					}
+					reader, writer := io.Pipe()
+					go func() {
+						if _, err := io.WriteString(writer, "a"); err != nil {
+							writer.CloseWithError(err)
+							return
+						}
+						close(downloading)
+						<-req.Context().Done()
+						writer.CloseWithError(context.Cause(req.Context()))
+					}()
+					return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+				})}
+				root := t.TempDir()
+				dev, err := device(root)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if stage == "body" {
-					w.Write([]byte("a"))
-					w.(http.Flusher).Flush()
+				sweep := NewSweeper(0).(*sweeper)
+				sweep.disk = func(string) (uint64, uint64, error) {
+					return 40*gib + 3*mib, 1000 * gib, nil
 				}
-				close(downloading)
-				<-r.Context().Done()
-			}))
-			defer server.Close()
-			root := t.TempDir()
-			dev, err := device(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sweep := NewSweeper(0).(*sweeper)
-			sweep.disk = func(string) (uint64, uint64, error) {
-				return 40*gib + 3*mib, 1000 * gib, nil
-			}
-			stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
-			stager.hub.idle = 250 * time.Millisecond
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			result := make(chan error, 1)
-			work := t.TempDir()
-			go func() {
-				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
-				result <- err
-			}()
-			select {
-			case <-ctx.Done():
-				t.Fatal("download did not start")
-			case <-downloading:
-			case err := <-result:
-				t.Fatalf("download did not reach body: %v", err)
-			}
-			sweep.spaceMu.Lock()
-			pending := sweep.pendingLocked(dev)
-			sweep.spaceMu.Unlock()
-			want := 3*mib - pending
-			if _, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib}); !errors.Is(err, ErrNoRoom) || ReservationRoom(err, 2*mib) != want {
-				t.Fatalf("expected %d bytes left during the snapshot, got %d: %v", want, ReservationRoom(err, 2*mib), err)
-			}
-			if err := <-result; err == nil || ctx.Err() != nil {
-				t.Fatalf("stalled transfer did not cancel independently: %v", err)
-			}
-			hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib})
-			if err != nil {
-				t.Fatalf("build could not retry after cancellation: %v", err)
-			}
-			hold.Release()
+				stager := NewStager(root, "", nil, sweep, WithHub(defaultHub, "", hc))
+				stager.hub.idle = 250 * time.Millisecond
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				result := make(chan error, 1)
+				work := t.TempDir()
+				go func() {
+					_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
+					result <- err
+				}()
+				select {
+				case <-ctx.Done():
+					t.Fatal("download did not start")
+				case <-downloading:
+				case err := <-result:
+					t.Fatalf("download did not reach body: %v", err)
+				}
+				sweep.spaceMu.Lock()
+				pending := sweep.pendingLocked(dev)
+				sweep.spaceMu.Unlock()
+				want := 3*mib - pending
+				if _, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib}); !errors.Is(err, ErrNoRoom) || ReservationRoom(err, 2*mib) != want {
+					t.Fatalf("expected %d bytes left during the snapshot, got %d: %v", want, ReservationRoom(err, 2*mib), err)
+				}
+				if err := <-result; !errors.Is(err, errStalled) || ctx.Err() != nil {
+					t.Fatalf("stalled transfer did not cancel independently: %v", err)
+				}
+				hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib})
+				if err != nil {
+					t.Fatalf("build could not retry after cancellation: %v", err)
+				}
+				hold.Release()
+			})
 		})
 	}
 }
@@ -985,9 +1064,7 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 	nas := t.TempDir()
 	launch := func(name string) contract.Launch {
 		data := bytes.Repeat([]byte(name[:1]), size)
-		if _, err := os.Stat(nas + "/" + name); err != nil {
-			writeFile(t, nas+"/"+name, data)
-		}
+		writeFile(t, nas+"/"+name, data)
 		ref := refOf(data)
 		return contract.Launch{SharedInputs: map[string]contract.SharedInput{"video": {NAS: name, SHA256: ref.SHA256, SizeBytes: size}}}
 	}

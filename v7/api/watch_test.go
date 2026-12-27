@@ -78,6 +78,28 @@ func TestWatchFollowsWorkOffAComputerThatGoes(t *testing.T) {
 	}
 }
 
+func TestWatchSerializesZeroHandoffs(t *testing.T) {
+	w := &Watch{}
+	m := watchedMachineView("sample", 8, 2, attempt("work"))
+	seePicture(t, w, contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}}, contract.Plan{}, nil)
+	seePicture(t, w, contract.Snapshot{Now: t0.Add(time.Second)}, contract.Plan{}, nil)
+	_, body, _, err := w.picture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Notes []struct {
+			Moved *int `json:"moved"`
+		} `json:"notes"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.Notes) != 1 || wire.Notes[0].Moved == nil || *wire.Notes[0].Moved != 0 {
+		t.Fatalf("expected an explicit zero before observing a handoff: %s", body)
+	}
+}
+
 // Runs count by when they finished, though a computer long out of touch
 // reports old ones late. Paused jobs and jobs held to one full computer say so.
 func TestWatchCountsLateReportsAndExplainsTiedJobs(t *testing.T) {
@@ -94,6 +116,74 @@ func TestWatchCountsLateReportsAndExplainsTiedJobs(t *testing.T) {
 	}
 	if p.Waiting.Total != 2 || p.Waiting.Paused != 1 || len(p.Waiting.Why) != 1 || p.Waiting.Why[0].Text != "it's tied to tower, which is full" {
 		t.Errorf("waiting %+v", p.Waiting)
+	}
+}
+
+func TestWatchHistoryCountsOnlyJobsStillWaiting(t *testing.T) {
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{watchedMachineView("tower", 8, 8)}, Jobs: []contract.JobView{
+		{ID: "starting", State: contract.StateQueued},
+		{ID: "waiting", State: contract.StateQueued},
+		{ID: "paused", State: contract.StatePaused},
+	}}
+	plan := contract.Plan{Starts: []contract.Start{{Job: "starting", Machine: "tower"}}}
+	p := seePicture(t, &Watch{}, s, plan, nil)
+	if p.Waiting.Total != 1 || p.History[0].Waiting != p.Waiting.Total {
+		t.Fatalf("history waiting = %d, current waiting = %d, want 1 in both", p.History[0].Waiting, p.Waiting.Total)
+	}
+}
+
+func TestWatchHistoryContinuesAfterClockMovesBack(t *testing.T) {
+	w := &Watch{}
+	snap := contract.Snapshot{Now: t0}
+	seePicture(t, w, snap, contract.Plan{}, nil)
+	snap.Now = t0.Add(-time.Hour)
+	w.noted.Store(t0.UnixNano())
+	w.See(snap, contract.Plan{}, nil)
+	if got := w.noted.Load(); got != snap.Now.UnixNano() {
+		t.Fatalf("notebook was not scheduled at corrected time: %d", got)
+	}
+	p := seePicture(t, w, snap, contract.Plan{}, nil)
+	if len(p.History) != 1 || p.History[0].At != snap.Now.Unix() {
+		t.Fatalf("history after clock went back an hour: %+v", p.History)
+	}
+	snap.Now = snap.Now.Add(5 * time.Second)
+	p = seePicture(t, w, snap, contract.Plan{}, nil)
+	if len(p.History) != 2 || p.History[1].At != snap.Now.Unix() {
+		t.Fatalf("history did not resume at the next sampling interval: %+v", p.History)
+	}
+}
+
+func TestWatchShowsRecoveryForBlockedJobs(t *testing.T) {
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{watchedMachineView("worker", 8, 0)},
+		Jobs: []contract.JobView{
+			{ID: "piece", State: contract.StatePaused, Reason: &contract.Reason{
+				Code: contract.ReasonPaused, Owner: contract.OwnerYou, Next: "myce resume parent"}},
+			{ID: "render", State: contract.StateQueued},
+			{ID: "retrying", State: contract.StateQueued},
+		}}
+	p := contract.Plan{Reasons: map[string]contract.Reason{
+		"piece":    {Code: contract.ReasonPaused, Owner: contract.OwnerYou, Next: "myce resume piece"},
+		"render":   {Code: contract.ReasonParityRequired, Owner: contract.OwnerYou, Next: "record approval with myce parity add"},
+		"retrying": {Code: contract.ReasonRetrying, Owner: contract.OwnerMycelium, Next: "nothing"},
+	}}
+	w := &Watch{}
+	w.last.Store(&seen{snap: s, plan: p})
+	_, plain, _, err := w.picture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		Waiting struct {
+			Actions []struct{ Job, Next string }
+		}
+	}
+	if err := json.Unmarshal(plain, &body); err != nil {
+		t.Fatal(err)
+	}
+	a := body.Waiting.Actions
+	if len(a) != 2 || a[0].Job != "piece" || a[0].Next != "myce resume parent" ||
+		a[1].Job != "render" || a[1].Next != "record approval with myce parity add" {
+		t.Fatalf("Watch recovery actions = %+v", a)
 	}
 }
 
@@ -157,6 +247,26 @@ func TestWatchNeedsTheFleetTokenAndAnswersOncePerPlan(t *testing.T) {
 	}
 }
 
+func TestWatchDoesNotSendMaintenanceNotes(t *testing.T) {
+	w := &Watch{}
+	m := watchedMachineView("example-machine", 8, 0)
+	const privateNote = "repairing a synthetic maintenance note"
+	m.Off = privateNote
+	w.last.Store(&seen{snap: contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}}})
+	h := Handler(&fakeQueue{}, fakeBlobs{}, Options{Token: "fixture-watch-token", Watch: w})
+	r := httptest.NewRequest(http.MethodGet, "/api/watch", nil)
+	r.SetBasicAuth("myce", "fixture-watch-token")
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, r)
+	body := response.Body.String()
+	if response.Code != http.StatusOK || !strings.Contains(body, `"state":"off"`) {
+		t.Fatalf("watch did not report the machine as off: %d %s", response.Code, body)
+	}
+	if strings.Contains(body, privateNote) {
+		t.Fatal("watch sent the private maintenance note")
+	}
+}
+
 func bigQueue(jobs int) (contract.Snapshot, contract.Plan, []contract.Observation) {
 	s, p := contract.Snapshot{Now: t0}, contract.Plan{Reasons: map[string]contract.Reason{}}
 	for i := range 20 {
@@ -176,6 +286,29 @@ func bigQueue(jobs int) (contract.Snapshot, contract.Plan, []contract.Observatio
 		runs = append(runs, contract.Observation{Job: "done-" + id, Work: "w", Name: "p/render", Machine: fmt.Sprintf("machine-%02d", i%20), Outcome: contract.OutcomeAccepted, Run: time.Minute, At: t0.Add(time.Duration(i-jobs) * time.Second)})
 	}
 	return s, p, runs
+}
+
+func TestWatchHistoryDoesNotCountUnmeasuredCoresAsBusy(t *testing.T) {
+	w := &Watch{}
+	m := watchedMachineView("sample", 8, 0)
+	m.Sample = contract.Sample{}
+	seePicture(t, w, contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}}, contract.Plan{}, nil)
+	_, body, _, err := w.picture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		History []struct {
+			Cores int      `json:"cores"`
+			Used  *float64 `json:"used"`
+		} `json:"history"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.History) != 1 || wire.History[0].Cores != 8 || wire.History[0].Used != nil {
+		t.Fatalf("wanted eight cores with no busy reading: %s", body)
+	}
 }
 
 // What the queue pays inside its lock, and what one picture costs outside it.
@@ -207,4 +340,39 @@ func BenchmarkWatch5000(b *testing.B) {
 		b.ReportMetric(float64(len(plain)), "bytes")
 		b.ReportMetric(float64(len(zipped)), "zipped-bytes")
 	})
+}
+
+func TestWatchFollowsAcceptedWorkAcrossObservationRetention(t *testing.T) {
+	w := &Watch{}
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{
+		watchedMachineView("one", 8, 7, attempt("moving")),
+	}}
+	p := contract.Plan{}
+	expired := contract.Observation{Job: "expired", At: t0.Add(-48 * time.Hour)}
+	retained := contract.Observation{Job: "retained", At: t0.Add(-time.Minute)}
+	seePicture(t, w, s, p, []contract.Observation{expired, retained})
+
+	s.Now = t0.Add(5 * time.Second)
+	s.Machines = nil
+	seePicture(t, w, s, p, []contract.Observation{expired, retained})
+
+	s.Now = t0.Add(10 * time.Second)
+	done := contract.Observation{Job: "moving", Outcome: contract.OutcomeAccepted, At: s.Now}
+	picture := seePicture(t, w, s, p, []contract.Observation{retained, done})
+	if note := picture.Notes[0]; note.Moved != 1 || note.Jobs != 1 {
+		t.Fatalf("handoff count = %d of %d, want 1 of 1", note.Moved, note.Jobs)
+	}
+}
+
+func TestWatchRefreshesWhenPlansShareATimestamp(t *testing.T) {
+	w := &Watch{}
+	h := Handler(&fakeQueue{}, fakeBlobs{}, Options{Token: token, Watch: w})
+	now := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
+	w.last.Store(&seen{snap: contract.Snapshot{Now: now}})
+	first := serve(h, call{method: "GET", path: "/api/watch"})
+	w.last.Store(&seen{snap: contract.Snapshot{Now: now, Jobs: []contract.JobView{{ID: "new", State: contract.StateQueued}}}})
+	next := serve(h, call{method: "GET", path: "/api/watch", header: map[string]string{"If-None-Match": first.Header().Get("ETag")}})
+	if next.Code != http.StatusOK || !strings.Contains(next.Body.String(), `"total":1`) {
+		t.Fatalf("after one queued job: HTTP %d, %s", next.Code, next.Body)
+	}
 }

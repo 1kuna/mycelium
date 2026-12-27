@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"slices"
 	"time"
@@ -34,14 +35,40 @@ func (a *endedAttempt) fault() string {
 		return ""
 	case c == nil:
 		return "no_cause_reported"
-	case c.DetailCode == "package_platform_unsupported":
-		return "" // the job's package doesn't support the machine
+	case c.PackagesRefused():
+		return "" // the job's packages don't suit the machine, or any
 	}
 	return cmp.Or(c.DetailCode, c.Code, c.Operation+"_"+c.Class)
 }
 
 func (q *Queue) Reliability(from, through time.Time) (contract.Reliability, error) {
 	return q.reliability(from, through)
+}
+
+// HostHistory reads retained attempts without taking the queue lock.
+func (q *Queue) HostHistory(ctx context.Context, machine string) ([]contract.HostAttempt, error) {
+	out := []contract.HostAttempt{}
+	err := q.read(func(tx *store.Tx) error {
+		const finished = "json_extract(data, '$.machine') = ? AND json_extract(data, '$.ended_at') IS NOT NULL"
+		return tx.Scan(store.Attempts, finished, []any{machine}, func(_ string, data []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var a contract.HostAttempt
+			if err := json.Unmarshal(data, &a); err != nil {
+				return err
+			}
+			out = append(out, a)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(out, func(a, b contract.HostAttempt) int {
+		return cmp.Or(b.EndedAt.Compare(a.EndedAt), cmp.Compare(a.Ref.Job, b.Ref.Job), cmp.Compare(b.Ref.Attempt, a.Ref.Attempt))
+	})
+	return out, nil
 }
 
 // reliability reads retained attempts, so any period in the retention window

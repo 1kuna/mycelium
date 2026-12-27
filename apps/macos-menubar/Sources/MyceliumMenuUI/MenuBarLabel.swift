@@ -7,23 +7,27 @@ import SwiftUI
 /// dot in the middle.
 public struct MenuBarLabel: View {
     public var phase: Phase
-    public var share: Double
+    public var share: Double?
 
-    public init(phase: Phase, share: Double) {
+    public init(phase: Phase, share: Double?) {
         self.phase = phase
         self.share = share
     }
 
     public var body: some View {
         HStack(spacing: 4) {
-            Image(nsImage: Self.ring(phase: phase, share: share))
+            Image(nsImage: Self.ring(phase: phase, share: share ?? 0))
             if phase == .lending {
-                Text(Words.percent(share) + "%")
+                Text(share.map { Words.percent($0) + "%" } ?? "—")
                     .monospacedDigit()
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(phase == .lending ? "Mycelium: \(Words.percent(share))% lent" : "Mycelium: \(Words.headline(phase))")
+        .accessibilityLabel(phase == .lending ? lendingLabel : "Mycelium: \(Words.headline(phase))")
+    }
+
+    private var lendingLabel: String {
+        share.map { "Mycelium: \(Words.percent($0))% lent" } ?? "Mycelium: usage unavailable"
     }
 
     /// A template image, so the menu bar tints it for light, dark and

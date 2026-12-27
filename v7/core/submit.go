@@ -89,7 +89,7 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 			"only replicas and low, preemptible jobs can be limited to spare room"))
 	}
 	keyErr := submitted.ValidateSubmissionKey()
-	fp := submissionFingerprint(r, store.Fingerprint(submitted))
+	fp := submissionFingerprint(r, contract.SubmissionFingerprint(submitted))
 	return &admission{request: r, submitted: submitted, fp: fp, foldErr: foldErr, keyErr: keyErr}
 }
 
@@ -308,7 +308,9 @@ func (q *Queue) replay(a *admission) (*store.Job, error) {
 		})
 	default:
 		if sub.CancelledAt == nil && sub.Fingerprint != fp {
-			return nil, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
+			return nil, apiErr(409, contract.CodeSubmissionConflict, fmt.Sprintf("submission key is already bound to a different job spec, job %s: "+
+				"its command, settings or files differ, or another version of myce packed the same files. "+
+				"Use a new --key to run this one, or myce wait %s for the result of that one", j.ID, j.ID))
 		}
 		if made := j.MadeRebuilt(); spec.OnlyPlatform && len(made) > 0 {
 			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, made))
@@ -557,7 +559,7 @@ func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool,
 				return err
 			}
 			if expired {
-				return reupload(field)
+				return reupload(field, name, ref)
 			}
 			return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
 		}
@@ -572,20 +574,25 @@ func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool,
 // them again and retries. Caller holds q.mu.
 func (q *Queue) fenced(field string, epoch uint64, files ...contract.FileManifest) error {
 	for _, m := range files {
-		for _, ref := range m {
-			if q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch {
-				return reupload(field)
+		for name, ref := range m {
+			if q.fileFenced(ref, epoch) {
+				return reupload(field, name, ref)
 			}
 		}
 	}
 	return nil
 }
 
+// Caller holds q.mu.
+func (q *Queue) fileFenced(ref contract.FileRef, epoch uint64) bool {
+	return q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch
+}
+
 // reupload is the retryable refusal of named bytes retention removed or is
 // removing: the sender uploads them again and retries.
-func reupload(field string) error {
+func reupload(field, name string, ref contract.FileRef) error {
 	return &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy, Field: field, RetryAfter: time.Second,
-		Message: "a named file was removed by retention or is being removed; upload it again and retry"}
+		Message: fmt.Sprintf("file %q (%s) was removed by retention or is being removed; upload it again (myce file put) and retry", name, ref.SHA256)}
 }
 
 // prepareJobs freezes each piece's execution identity before taking q.mu.

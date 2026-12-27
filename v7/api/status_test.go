@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -78,7 +79,7 @@ func statusFixture() contract.View {
 	cuda := contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}}
 	hostFault := &contract.Cause{Operation: "launch", Class: string(contract.OutcomeHostFault)}
 	v := contract.View{
-		At: t0,
+		OpenedAt: t0.Add(-time.Hour), At: t0,
 		Machines: []contract.MachineView{
 			{ID: "m1", Fresh: true, Version: "v7.0.1", Inventory: contract.Inventory{Kind: cuda, Devices: []contract.Device{{ID: "cuda:0"}, {ID: "cuda:1"}}},
 				Sample: contract.Sample{At: t0.Add(-time.Second)}, Running: []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "run-prod", Attempt: 1}}}},
@@ -192,7 +193,7 @@ func TestStatusDocument(t *testing.T) {
 	if room.Reason != "waiting_for_room (owner mycelium) on m1: room frees (expected to clear by 2026-12-08T12:10:00Z)" || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
 		t.Errorf("waiting job = %+v", room)
 	}
-	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: inspect m2 with myce host status m2 --history" {
+	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: check m2 and the retained job failures with myce status --history" {
 		t.Errorf("detail = %q", s.Detail)
 	}
 	data, _ := json.Marshal(s)
@@ -215,6 +216,18 @@ func TestIdleAlertNeedsFreshCheckin(t *testing.T) {
 		if a.Code == "idle_while_waiting" {
 			t.Fatalf("alerted before a fresh check-in: %+v", a)
 		}
+	}
+}
+
+func TestQuarantineAlertPointsToDeviceInventory(t *testing.T) {
+	v := contract.View{At: t0, Machines: []contract.MachineView{{
+		ID: "worker", Fresh: true, Sample: contract.Sample{At: t0},
+		Inventory: contract.Inventory{Devices: []contract.Device{{ID: "cuda:0", Fault: "driver_unavailable"}}},
+	}}}
+	doc := (&server{}).document(v, statusQuery{jobs: "active", sections: []string{"machines"}})
+	if !strings.Contains(doc.Detail, "myce status --sections machines") ||
+		doc.Rows[0].ID != "worker" || doc.Rows[0].Devices[0].Reason != "driver_unavailable" {
+		t.Fatalf("quarantine recovery: %q, machine rows: %+v", doc.Detail, doc.Rows)
 	}
 }
 
@@ -339,9 +352,9 @@ func TestStatusQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, _ := io.ReadAll(z)
-	if !json.Valid(data) {
-		t.Errorf("gzip body is not JSON")
+	data, err := io.ReadAll(z)
+	if err != nil || !json.Valid(data) {
+		t.Errorf("invalid gzip JSON response: %v", err)
 	}
 }
 
@@ -417,5 +430,69 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 	}
 	if c := compactMachine(f.view, f.view.Machines[1]); c.Detail != "never checked in" {
 		t.Errorf("phantom detail %q", c.Detail)
+	}
+}
+
+func TestIdleSpellsUseLatestFinishOnEachSlot(t *testing.T) {
+	v := contract.View{At: t0, Plan: contract.Plan{At: t0}}
+	v.Jobs = []contract.Job{
+		{ID: "early", Queued: t0.Add(-8 * time.Hour), WaitingSince: t0.Add(-5 * time.Hour)},
+		{ID: "late", Queued: t0.Add(-time.Hour)},
+		{Machine: "m", AllocatedDevices: []string{"cuda:0", "cuda:1"}, FinishedAt: at(-3 * time.Hour)},
+		{Machine: "m", AllocatedDevices: []string{"cuda:1"}, FinishedAt: at(-2 * time.Hour)},
+		{Machine: "m", FinishedAt: at(-30 * time.Minute)},
+		{Machine: "other", AllocatedDevices: []string{"cuda:0"}, FinishedAt: at(-time.Minute)},
+	}
+	v.Plan.Idle = []contract.IdleSlot{
+		{Machine: "m", Slot: "cuda:0", Job: "late", Legitimate: true},
+		{Machine: "m", Slot: "cuda:1", Job: "early", Legitimate: true},
+		{Machine: "m", Slot: "cpu", Job: "early", Legitimate: true},
+		{Machine: "m", Slot: "cuda:0", Job: "early", Opportunity: true},
+		{Machine: "m", Slot: "cuda:0", Job: "missing"},
+	}
+	spells := idleSpells(v)
+	if len(spells) != 3 || spells[0].hours != 3 || !spells[0].defect || !spells[0].opportunity ||
+		spells[1].hours != 2 || spells[2].hours != 0.5 {
+		t.Fatalf("idle spells = %+v", spells)
+	}
+}
+
+func TestStatusAndWatchHonorGzipPreference(t *testing.T) {
+	watch := &Watch{}
+	watch.last.Store(&seen{snap: contract.Snapshot{Now: t0}})
+	h := Handler(newFake(), fakeBlobs{}, Options{Token: token, Watch: watch})
+	for _, path := range []string{"/api/status", "/api/watch"} {
+		for _, tc := range []struct{ header, encoding string }{
+			{"br, GZIP;q=0.8", "gzip"},
+			{"br, gzip;q=0.000, *;q=1", ""},
+			{"x-gzip-example", ""},
+		} {
+			w := serve(h, call{method: "GET", path: path, header: map[string]string{"Accept-Encoding": tc.header}})
+			if got := w.Header().Get("Content-Encoding"); w.Code != http.StatusOK || got != tc.encoding {
+				t.Errorf("%s with %q: status %d, encoding %q, want %q", path, tc.header, w.Code, got, tc.encoding)
+			}
+		}
+	}
+}
+
+func TestStatusRelativeWindowUsesQueueClock(t *testing.T) {
+	f := newFake()
+	now := time.Date(2027, time.January, 1, 0, 30, 0, 0, time.UTC)
+	cutoff := now.Add(-time.Hour)
+	project := contract.Spec{Project: "sample"}
+	f.view = contract.View{At: now, Jobs: []contract.Job{
+		{ID: "in", Spec: project, State: contract.StateSucceeded, Queued: cutoff},
+		{ID: "out", Spec: project, State: contract.StateSucceeded, Queued: cutoff.Add(-time.Nanosecond)},
+	}}
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	for _, since := range []string{"1h", cutoff.Format(time.RFC3339Nano)} {
+		r := serve(h, call{method: "GET", path: "/api/status?project=sample&jobs=all&since=" + since})
+		var doc statusDoc
+		if err := json.Unmarshal(r.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if r.Code != 200 || doc.JobsPage == nil || doc.JobsPage.Total != 1 || len(doc.Jobs) != 1 || doc.Jobs[0].ID != "in" {
+			t.Fatalf("since %s: HTTP %d, %s", since, r.Code, r.Body)
+		}
 	}
 }

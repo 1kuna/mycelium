@@ -76,7 +76,7 @@ func pipelineStatus(v contract.View, project string) []contract.PipelineStageSta
 			row.Active++
 		case contract.StateSucceeded:
 			row.Accepted++
-			if j.FinishedAt != nil && !j.FinishedAt.Before(v.At.Add(-time.Minute)) {
+			if j.FinishedAt != nil && !j.FinishedAt.Before(v.At.Add(-time.Minute)) && !j.FinishedAt.After(v.At) {
 				row.PerMinute++
 			}
 		case contract.StateFailed, contract.StateCancelled:

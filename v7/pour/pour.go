@@ -33,12 +33,12 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p.move()
 	p.pause()
 	p.try()
+	p.standby()
 	return p.finish()
 }
 
 // pour gives every waiting job its place, or its reason to wait.
 func (p *pass) pour() {
-	p.relieve()
 	p.forestall()
 	for i := 0; i < len(p.waiting); {
 		tier := p.waiting[i:]

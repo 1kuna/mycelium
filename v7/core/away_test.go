@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -109,15 +110,31 @@ func TestACopiedJobGoesOnElsewhereAtOnce(t *testing.T) {
 	}
 }
 
-// Each copy of a running job is fetched ahead by one machine it could go on at.
+// Each copy of a running job is fetched ahead by one machine it could go on at,
+// and that is where it goes on.
 func TestOneMachineStandsByWithTheCopy(t *testing.T) {
+	standbyWithCopy(t, false)
+}
+
+func TestExitedAttemptStandbyDoesNotCarryAcrossCheckpoints(t *testing.T) {
+	standbyWithCopy(t, true)
+}
+
+func standbyWithCopy(t *testing.T, newGeneration bool) {
+	t.Helper()
 	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.reopen()
 	inv := inventory
 	inv.Sandbox = append([]string{contract.SandboxMoves}, inv.Sandbox...)
 	in := func(m string, cached []string, reports ...contract.AttemptReport) contract.CheckinReply {
 		t.Helper()
+		var disk []contract.DiskVolume
+		if m == "aa" { // plenty of RAM, but no room for a launch
+			disk = []contract.DiskVolume{{ID: "full", StateRoot: true, CacheRoot: true, WritesUnpaired: true}}
+		}
 		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: m, Session: "s1", Ledger: "l", LedgerComplete: true, Inventory: &inv, Attempts: reports, Cached: cached,
-			Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
+			Sample: contract.Sample{Disk: disk, At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,6 +155,7 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 		if _, err := e.q.PublishCheckpoint(e.ctx, p); err != nil {
 			t.Fatal(err)
 		}
+		in("aa", nil)
 		in("b", nil)
 		in("c", nil)
 		e.tick()
@@ -150,11 +168,28 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	if err != nil || got.Inputs[standbyMark+contract.ProgramPart(1, 0)] != ref(1) {
 		t.Fatalf("%+v, %v", got, err)
 	}
-	in("c", []string{contract.FileKey(ref(1))})
+	have := []string{contract.FileKey(ref(1))}
+	in("c", have)
 	e.tick()
-	if b, c := in("b", nil).Prefetch, in("c", []string{contract.FileKey(ref(1))}).Prefetch; b != "" || c != "" {
+	// A better cache elsewhere doesn't interrupt a fetch that can still finish here.
+	if b, c := in("b", nil).Prefetch, in("c", have).Prefetch; b != id+"@1" || c != "" {
+		t.Fatalf("changed a usable destination: b fetches %q, c %q", b, c)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "b", Off: true, Reason: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	if b, c := in("b", nil).Prefetch, in("c", have).Prefetch; b != "" || c != "" {
 		t.Fatalf("one has it all, yet b fetches %q, c %q", b, c)
 	}
+
+	if got := e.viewOf(id).Copy; got == nil || got.Standby != "c" {
+		t.Fatalf("c did not take over the copy: %+v", got)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "b", Off: false}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
 
 	// Whoever goes on learns how much of the output is shown.
 	e.q.checkinHints.now = e.clock.Now
@@ -177,32 +212,53 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	shows("some")                                 // it ended after its last copy, and its result isn't in
 	r.CanMove, r.Phase = "", contract.PhaseExited // its guest ends just before its worker does
 	in("a", nil, r)
+	e.tick() // Let the queue plan after exit, while the result is still unaccepted.
+	var newer []string
+	if newGeneration {
+		save(2)
+		newer = []string{contract.FileKey(ref(2))}
+		in("b", newer)
+		e.tick()
+	}
 	_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "a", Session: "s1"})
 	gone()
 	e.clock.Advance(awayAfter + time.Second)
 	for range 2 {
-		in("b", nil)
-		in("c", nil)
+		if d := find(in("b", newer), contract.ActStart); d != nil {
+			if !newGeneration || d.Launch.Resume == nil || d.Launch.Resume.Generation != 2 {
+				t.Fatalf("unexpected start on b: %v", d.Ref)
+			}
+			return
+		}
+		if d := find(in("c", have), contract.ActStart); newGeneration && d != nil {
+			t.Fatalf("c is offered the job with an older copy: %v", d.Ref)
+		}
 		e.tick()
 	}
-	next := find(in("b", nil), contract.ActStart)
-	if next == nil || next.Launch.Resume == nil || next.Launch.Resume.Shown != 4 {
-		t.Fatalf("b goes on with %+v", next)
+	if newGeneration {
+		if d := find(in("b", newer), contract.ActStart); d == nil || d.Launch.Resume == nil || d.Launch.Resume.Generation != 2 {
+			t.Fatalf("b does not resume from the newer copy: %+v", d)
+		}
+		return
 	}
-	// What b says itself, having refused the job, is nothing the job printed.
-	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "b", Session: "s1", Chunks: []contract.LogChunk{
+	next := find(in("c", have), contract.ActStart)
+	if next == nil || next.Launch.Resume == nil || next.Launch.Resume.Shown != 4 {
+		t.Fatalf("c goes on with %+v", next)
+	}
+	// What c says itself, having refused the job, is nothing the job printed.
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "c", Session: "s1", Chunks: []contract.LogChunk{
 		{Ref: next.Ref, Span: &contract.LogSpan{Stream: "combined", Count: 7, Data: []byte("refused"), Apart: 7}}}}); err != nil {
 		t.Fatal(err)
 	}
 	if n := e.q.shownSince(at, 3); n != 4 {
 		t.Fatalf("%d bytes shown", n)
 	}
-	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "b", Session: "s1", Chunks: []contract.LogChunk{
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "c", Session: "s1", Chunks: []contract.LogChunk{
 		{Ref: next.Ref, Span: &contract.LogSpan{Stream: "combined", Offset: 7, Count: 4, Data: []byte("more"), Tail: true}}}}); err != nil {
 		t.Fatal(err)
 	}
 	shows("somerefused")
-	if err := e.complete("b", "s1", next.Ref, true, contract.OutcomeAccepted, nil); err != nil {
+	if err := e.complete("c", "s1", next.Ref, true, contract.OutcomeAccepted, nil); err != nil {
 		t.Fatal(err)
 	}
 	shows("somerefusedmore")
@@ -225,6 +281,8 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 // With no such machine here the job starts over, and its log says why.
 func TestACopyNeedsItsProcessor(t *testing.T) {
 	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.reopen()
 	in := func(m string, features []string, reports ...contract.AttemptReport) contract.CheckinReply {
 		t.Helper()
 		inv := inventory

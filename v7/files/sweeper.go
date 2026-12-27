@@ -38,6 +38,7 @@ type sweeper struct {
 	counted   bool              // stored counts every registered owner
 	idle      idleFiles         // at the last count, less what went since: what production's writes may evict
 	spare     idleFiles         // the same for other writes, which leave what waiting production reads
+	pinned    uint64            // environments in use at the last count, and what kept ones need
 	stuck     map[string]bool   // idle entries whose last removal failed: still tried, but no room to count on
 	nextWrite uint64
 	reserved  map[uint64]map[*diskReservation]struct{}
@@ -649,10 +650,11 @@ func (h *heldDiskReservation) Release() {
 type sweepMode int
 
 const (
-	sweepWrite sweepMode = iota // a write that needs room now: may take what waiting work reads
-	sweepAhead                  // a write ahead of need: takes only entries nobody reads
-	sweepTrim                   // bring the store back inside the reservation, or MY-58's headroom without one
-	sweepAll                    // the operator's request: every entry nobody is using
+	sweepWrite  sweepMode = iota // a write that needs room now: may take what waiting work reads
+	sweepAhead                   // a write ahead of need: takes only entries nobody reads
+	sweepTrim                    // bring the store back inside the reservation, or MY-58's headroom without one
+	sweepAll                     // the operator's request: every entry nobody is using
+	sweepShared                  // a shared machine: all but the environments that fit its share of the free space
 )
 
 // Trim is best effort. Only foreground writes are refused for lack of room.
@@ -663,6 +665,77 @@ func (s *sweeper) Trim(ctx context.Context, volume string, all bool) error {
 	}
 	_, err := s.sweep(ctx, volume, mode, nil)
 	return err
+}
+
+// TrimShared clears a machine that keeps no job's files. What stays is the
+// environments worth most, within sharedRoom.
+func TrimShared(ctx context.Context, sweep contract.Sweeper, volume string) error {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return sweep.Trim(ctx, volume, true)
+	}
+	_, err := s.sweep(ctx, volume, sweepShared, nil)
+	return err
+}
+
+// SharedOver reports that the free space has fallen so far that a shared
+// machine keeps more than TrimShared would leave.
+func SharedOver(sweep contract.Sweeper, volume string) bool {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return false
+	}
+	path := existing(volume)
+	dev, err := device(path)
+	if err != nil {
+		return false
+	}
+	free, total, err := s.disk(path)
+	if err != nil {
+		return false
+	}
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	idle := s.idle.on[dev]
+	room := sharedRoom(free, total, contract.AddBytes(idle, s.pinned))
+	return idle > room-min(room, s.pinned)
+}
+
+// sharedRoom is what a shared machine's kept environments may take: a fifth of
+// what would be free without them, above the floor and a quarter more. So they
+// shrink as its owner's files grow, are gone while jobs still have room to run,
+// and never take the machine below that line themselves.
+func sharedRoom(free, total, kept uint64) uint64 {
+	free = contract.AddBytes(free, kept)
+	floor := Floor(total)
+	return (free - min(free, floor+floor/4)) / 5
+}
+
+// dropShared leaves in all, which is in eviction order, only what a shared
+// machine gives up. What a job is using counts first.
+func (s *sweeper) dropShared(path string, all []candidate, used uint64) ([]candidate, error) {
+	free, total, err := s.disk(path)
+	if err != nil {
+		return nil, err
+	}
+	kept := used
+	for _, c := range all {
+		if c.entry.Environment {
+			kept = contract.AddBytes(kept, c.entry.Bytes)
+		}
+	}
+	room := sharedRoom(free, total, kept)
+	room -= min(room, used)
+	var drop []candidate
+	for _, c := range slices.Backward(all) {
+		if c.entry.Environment && c.entry.Bytes <= room {
+			room -= c.entry.Bytes
+			continue
+		}
+		drop = append(drop, c)
+	}
+	slices.Reverse(drop)
+	return drop, nil
 }
 
 // roomLocked is what may still be written on dev before the pending writes
@@ -844,7 +917,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			refusal.room -= keep
 			refusal.kept = true
 		}
-		if mode == sweepAll || over > 0 || pending > room || bytes > refusal.room ||
+		if mode == sweepAll || mode == sweepShared || over > 0 || pending > room || bytes > refusal.room ||
 			mode == sweepTrim && s.lent == 0 && free < headroom(total) {
 			return false, s.shortOfBudgetLocked(dev, bytes), nil
 		}
@@ -877,6 +950,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	owners, guard := s.owners, s.guard
 	s.mu.RUnlock()
 	all := s.count(owners)
+	s.pruneStuck(all)
 	ok, budget, err := fits()
 	if err != nil || ok {
 		return dev, err
@@ -932,27 +1006,38 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			return dev, fail("disk", "storage_full", "", &refusal)
 		}
 	}
-	all = slices.DeleteFunc(all, func(c candidate) bool { return c.entry.InUse })
+	var used uint64 // by environments that jobs are running in
+	all = slices.DeleteFunc(all, func(c candidate) bool {
+		if c.entry.InUse && c.entry.Environment {
+			used = contract.AddBytes(used, c.entry.Bytes)
+		}
+		return c.entry.InUse
+	})
 	s.evictionOrder(all)
+	if mode == sweepShared {
+		if all, err = s.dropShared(path, all, used); err != nil {
+			return dev, err
+		}
+	}
 	var failed []error
 	// held collects what waiting work reads. It goes only for a write
 	// that needs the room, after everything else, and what production
 	// needs goes last of all.
 	var held, production []candidate
-	removeUnchanged := func(c candidate) error {
+	removeUnchanged := func(c candidate) (bool, error) {
 		// Large content-addressed stores can check the original
 		// identity under their own key lock in a single lookup.
 		if owner, ok := c.owner.(interface {
-			RemoveIfUnchanged(context.Context, contract.CacheEntry) error
+			RemoveIfUnchanged(context.Context, contract.CacheEntry) (bool, error)
 		}); ok {
 			return owner.RemoveIfUnchanged(ctx, c.entry)
 		}
 		for _, now := range c.owner.Entries() {
 			if now == c.entry && !now.InUse {
-				return c.owner.Remove(ctx, now.Key)
+				return true, c.owner.Remove(ctx, now.Key)
 			}
 		}
-		return nil
+		return false, nil
 	}
 	evict := func(c candidate, remove func(candidate) (bool, error)) (bool, error) {
 		if !budget && !onDevice(c.entry) {
@@ -1009,8 +1094,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			var err error
 			if permit != nil {
 				err = permit(i%contract.DemandBatch, func() error {
-					removed = true
-					return removeUnchanged(c)
+					var err error
+					removed, err = removeUnchanged(c)
+					return err
 				})
 			}
 			switch {
@@ -1034,7 +1120,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			if err := ctx.Err(); err != nil {
 				return dev, err
 			}
-			ok, err := evict(c, func(c candidate) (bool, error) { return true, removeUnchanged(c) })
+			ok, err := evict(c, removeUnchanged)
 			if err != nil || ok {
 				return dev, err
 			}
@@ -1061,11 +1147,14 @@ type candidate struct {
 // count lists every entry and makes their bytes the store's measured size.
 func (s *sweeper) count(owners []contract.Evictable) []candidate {
 	var all []candidate
-	var stored uint64
+	var stored, pinned uint64
 	for _, owner := range owners {
 		for _, e := range owner.Entries() {
 			stored = contract.AddBytes(stored, e.Bytes)
 			e.InUse = e.InUse || s.isClaimed(e.Key)
+			if e.InUse && e.Environment {
+				pinned = contract.AddBytes(pinned, e.Bytes)
+			}
 			all = append(all, candidate{owner, e})
 		}
 	}
@@ -1078,7 +1167,7 @@ func (s *sweeper) count(owners []contract.Evictable) []candidate {
 	idle := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] })
 	spare := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] && !productionReads(needed, e) })
 	s.spaceMu.Lock()
-	s.stored, s.counted, s.idle, s.spare = stored, true, idle, spare
+	s.stored, s.counted, s.idle, s.spare, s.pinned = stored, true, idle, spare, pinned
 	s.spaceMu.Unlock()
 	s.remember(all)
 	return all
@@ -1094,6 +1183,28 @@ func (s *sweeper) forget(e contract.CacheEntry) {
 // markStuck stops counting an entry that could not be removed as room to come.
 func (s *sweeper) markStuck(e contract.CacheEntry) {
 	s.dropIdle(e, func() { s.setStuck(e, true) })
+}
+
+// The eviction pass also forgets failures for entries their owners removed.
+// The caller holds pass, so no other pass can record an eviction failure.
+func (s *sweeper) pruneStuck(all []candidate) {
+	s.spaceMu.Lock()
+	stuck := s.stuck
+	s.spaceMu.Unlock()
+	if len(stuck) == 0 {
+		return
+	}
+	stillPresent := make(map[string]bool)
+	for _, c := range all {
+		if key := stuckKey(c.entry); stuck[key] {
+			stillPresent[key] = true
+		}
+	}
+	if len(stillPresent) != len(stuck) {
+		s.spaceMu.Lock()
+		s.stuck = stillPresent
+		s.spaceMu.Unlock()
+	}
 }
 
 // Caller holds spaceMu.

@@ -55,6 +55,7 @@ type QueueConfig struct {
 	Hook        string        // health hook executable
 	Planner     string        // "plan" for the old planner
 	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
+	RebuildOnly []string      // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options
@@ -187,7 +188,7 @@ func (n *QueueNode) open() error {
 			}
 			return findings
 		},
-		Planner: newPlanner(), RebuildFor: cfg.RebuildFor, Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: newPlanner(), RebuildFor: cfg.RebuildFor, RebuildOnly: cfg.RebuildOnly, Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		FileRetention: cfg.Retention,
 		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}
@@ -218,6 +219,7 @@ func (n *QueueNode) open() error {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 	}
 	if n.cold != nil {
+		n.cold.WorkerTarget = q.ColdTarget
 		if n.standby != nil && !n.standing.home {
 			n.cold.Visited(func() (map[string]bool, error) { return q.FilesBarredFrom(cfg.Standby.Machine) })
 		}
@@ -501,8 +503,9 @@ type WorkerConfig struct {
 	Installed      bool
 	Bound          func()
 	DiskTrim       <-chan os.Signal
-	Off            <-chan os.Signal        // the owner's switch
-	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
+	Off            <-chan os.Signal                             // the owner's switch
+	Storage        func() (float64, error)                      // the installed storage_gb, reread on each disk pass
+	Disk           func(string) (free, total uint64, err error) // files.SetDisk, for tests
 
 	BinarySHA256  string
 	WorkerService string
@@ -522,8 +525,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	home, _ := os.UserHomeDir()
 	environments := filepath.Join(n.CacheRoot, "environments")
 	projectWheels := env.ProjectWheelCache(environments)
+	// Create the mount point before launching even the first plain job.
+	archives := env.PublicArchiveRoot(environments)
 	if err := startup.Wait(ctx, "the worker's folders", func() error {
-		return errors.Join(os.MkdirAll(n.StateRoot, 0o700), os.MkdirAll(n.CacheRoot, 0o700), os.MkdirAll(projectWheels, 0o700))
+		return errors.Join(os.MkdirAll(n.StateRoot, 0o700), os.MkdirAll(n.CacheRoot, 0o700), os.MkdirAll(projectWheels, 0o700), os.MkdirAll(archives, 0o700))
 	}); err != nil {
 		return err
 	}
@@ -531,6 +536,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	var native runtime.Config
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
+		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
 		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
 			Slice: n.Slice, SetupPermits: n.SetupPermits, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
@@ -541,6 +547,9 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
+	if cfg.Disk != nil {
+		files.SetDisk(sweeper, cfg.Disk)
+	}
 	if err := files.Learn(sweeper, filepath.Join(n.StateRoot, "cache-value.json")); err != nil {
 		log.Printf("worker: cache value history unreadable, learning afresh: %v", err)
 	}

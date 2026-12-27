@@ -44,7 +44,7 @@ func (c *Client) PutProjectWheel(ctx context.Context, project, path string) (con
 		return contract.FileRef{}, err
 	}
 	defer f.Close()
-	return files.PutProjectWheel(ctx, strings.TrimRight(c.base.String(), "/"), c.token, c.hc, project, f)
+	return files.PutProjectWheel(ctx, strings.TrimRight(c.base.String(), "/"), c.token, c.hc, project, f, c.saySlowed)
 }
 
 // PutPath uploads the local file at path (Put).
@@ -60,9 +60,7 @@ func (c *Client) PutPath(ctx context.Context, path string) (contract.FileRef, er
 // Put uploads the open file using the same progress watch and verified
 // offset recovery as worker transfers.
 func (c *Client) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
-	return files.Upload(ctx, c.base.String(), c.token, c.hc, f, func() {
-		c.say("myce: the queue hasn't answered about an upload yet, still trying")
-	})
+	return files.Upload(ctx, c.base.String(), c.token, c.hc, f, c.say, c.saySlowed)
 }
 
 // Has reports whether the queue holds exactly these bytes.
@@ -112,6 +110,11 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 		}
 		n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, ref.SizeBytes-have+1))
 		have += n
+		if have == ref.SizeBytes && errors.Is(err, io.ErrUnexpectedEOF) {
+			// The connection can lose its HTTP terminator after yielding
+			// every byte. The digest below still has to verify.
+			return nil
+		}
 		if have > 0 && have < ref.SizeBytes {
 			r.header.Set("Range", fmt.Sprintf("bytes=%d-", have))
 		}

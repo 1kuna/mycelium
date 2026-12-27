@@ -31,13 +31,14 @@ func (q *Queue) find(id string) (*store.Job, error) {
 	// Every committed job has a row. An exact match sorts first and
 	// wins even if the same prefix also names a longer ID.
 	var matched string
+	var row []byte
 	var found *store.Job
 	var ambiguous bool
 	var invalid error // the row was read, and isn't a job
 	err := q.read(func(tx *store.Tx) error {
-		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
+		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
 			if matched == "" {
-				matched = jid
+				matched, row = jid, data
 			} else {
 				ambiguous = matched != id
 			}
@@ -45,7 +46,7 @@ func (q *Queue) find(id string) (*store.Job, error) {
 		}); err != nil || matched == "" || ambiguous {
 			return err
 		}
-		if found, invalid = tx.Job(matched); errors.Is(invalid, store.ErrCorrupt) {
+		if found, invalid = tx.DecodeJob(row); errors.Is(invalid, store.ErrCorrupt) {
 			return invalid
 		}
 		return nil
@@ -78,6 +79,22 @@ func (q *Queue) lookup(id string) *store.Job {
 		return j
 	}
 	return q.storedJob(id)
+}
+
+// SubmissionJob reads the original binding even after a restart. A miss
+// never submits work or binds a reserved key.
+func (q *Queue) SubmissionJob(ctx context.Context, lookup contract.SubmissionLookup) (contract.Job, error) {
+	q.mu.RLock()
+	sub, j, err := q.submission(lookup.Project, lookup.Key)
+	if err == nil {
+		switch {
+		case j == nil:
+			err = apiErr(404, contract.CodeJobUnknown, "no job for this submission")
+		case sub.Fingerprint != lookup.Fingerprint:
+			err = apiErr(409, contract.CodeSubmissionConflict, "the saved submission differs from the job bound to that key")
+		}
+	}
+	return q.replyJob(j, err, q.mu.RUnlock)
 }
 
 // Job answers GET /api/jobs/{id}.
@@ -169,7 +186,7 @@ func (q *Queue) replyJob(j *store.Job, err error, unlock func()) (contract.Job, 
 	if err != nil {
 		return contract.Job{}, err
 	}
-	return q.results(out, fam), nil
+	return q.results(out, fam)
 }
 
 // pieceFact is what a fan-out parent's reply reads from one piece or one
@@ -248,19 +265,32 @@ func (f family) release(p pieceFact) string {
 // job at submit, so each is materialized, its job the wave) with its
 // registered dependents, and every piece and dependent job as a member with
 // its release. It reads finished pieces' rows outside q.mu.
-func (q *Queue) results(out contract.Job, f family) contract.Job {
+func (q *Queue) results(out contract.Job, f family) (contract.Job, error) {
 	if out.FanOut == nil {
-		return out
+		return out, nil
 	}
 	if len(f.stored) > 0 {
-		q.read(func(tx *store.Tx) error {
+		err := q.read(func(tx *store.Tx) error {
 			for _, cid := range f.stored {
-				if c, err := tx.Job(cid); err == nil && c != nil {
-					f.pieces = append(f.pieces, factOf(c, c.Piece))
+				c, err := tx.Job(cid)
+				if err != nil {
+					return err
 				}
+				if c == nil {
+					// A finished cancellation records release on the parent.
+					// Keep that reply available after its piece rows are gone.
+					if out.State == contract.StateCancelled {
+						continue
+					}
+					return fmt.Errorf("fan-out child %q is missing", cid)
+				}
+				f.pieces = append(f.pieces, factOf(c, c.Piece))
 			}
 			return nil
 		})
+		if err != nil {
+			return contract.Job{}, fmt.Errorf("read fan-out results: %w", err)
+		}
 	}
 	scope := contract.CancellationScope{Pieces: []contract.CancellationPiece{}, Members: []contract.CancellationMember{}}
 	for _, p := range f.pieces {
@@ -299,7 +329,7 @@ func (q *Queue) results(out contract.Job, f family) contract.Job {
 	}
 	slices.SortFunc(scope.Members, func(a, b contract.CancellationMember) int { return strings.Compare(a.JobID, b.JobID) })
 	out.CancellationScope = &scope
-	return out
+	return out, nil
 }
 
 // project computes the job reply from stored facts, live attempts and the
@@ -576,8 +606,11 @@ func (q *Queue) gpuPlacement(a *store.Attempt) string {
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.
 func (q *Queue) reason(j *store.Job) *contract.Reason {
-	if j.State == contract.StateRunning {
-		return nil
+	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
+	if j.State == contract.StateRunning || j.State == contract.StateStopping {
+		if r := q.late(a); r != nil || j.State == contract.StateRunning {
+			return r
+		}
 	}
 	if r := coreReason(j); r != nil {
 		return r
@@ -591,6 +624,33 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	}
 	if q.planPolicyRevision != q.policy.Revision {
 		r.VariantAdvice = nil
+	}
+	return r
+}
+
+// late says what holds up an attempt that ended, or was told to, and should
+// have given its room back by now.
+func (q *Queue) late(a *store.Attempt) *contract.Reason {
+	if a == nil || !a.Live() {
+		return nil
+	}
+	var held string
+	if m := q.machines[a.Machine]; m != nil {
+		held = m.held[a.Ref]
+	}
+	now, due := q.clock.Now(), a.ReleaseBy
+	if due.IsZero() && held != "" && !a.ExitedAt.IsZero() { // without an error it may be sending large outputs
+		due = a.ExitedAt.Add(q.window(a.Machine))
+	}
+	if due.IsZero() || !now.After(due) {
+		return nil
+	}
+	by := now.Add(q.window(a.Machine))
+	r := &contract.Reason{Code: contract.ReasonReleasing, Owner: contract.OwnerMycelium, Machine: a.Machine, By: &by,
+		Clears: "the worker hands in its result", Detail: "it should have left by " + due.Format(time.RFC3339),
+		Next: "Mycelium keeps trying; if this stays, check the worker log on " + a.Machine}
+	if held != "" {
+		r.Detail += ", but the worker can't finish it: " + held
 	}
 	return r
 }
@@ -630,7 +690,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 // liveView projects a stable queue image. The caller holds the lock or
 // owns an immutable reconstruction at the named command base.
 func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]bool) {
-	v := contract.View{At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
+	v := contract.View{OpenedAt: q.openedAt, At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
 	// Look up kinds after unlock without exposing the evidence IDs or
 	// reading a newer policy. Writers replace the whole slice.
 	rows := q.approvals
@@ -895,6 +955,8 @@ func retainedAction(tx *store.Tx, ref contract.AttemptRef) (string, error) {
 
 func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot, bool, error) {
 	var reply waitSnapshot
+	now := q.clock.Now()
+	reply.QueueTime = now
 	reply.Jobs = make([]contract.WaitState, 0, len(ids))
 	moved := false
 	for _, id := range ids {
@@ -909,7 +971,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 			}
 			reply.diagnostics[len(reply.Jobs)] = contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
 		}
-		s.Spec = &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}
+		s.Spec = &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, now), ExpectedMinutes: j.Spec.ExpectedMinutes}
 		if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
 			s.StartedAt = a.StartedAt
 		}

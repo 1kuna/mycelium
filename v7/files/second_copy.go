@@ -98,7 +98,7 @@ type copyList struct {
 
 	scanned    bool
 	state      string
-	reason     string
+	reason     atomic.Pointer[string]
 	lastCopied time.Time
 
 	proven provenCopies
@@ -247,6 +247,17 @@ func (l *copyList) doubled() iter.Seq[coldCopy] {
 	}
 }
 
+// recheck schedules repair of this exact replacement on the next try.
+// Checking bad bytes first would spend the second try without repairing it.
+func (c *ColdTier) recheck(file storedFile, replacement fs.FileInfo, lookupErr error) {
+	l := &c.copies
+	l.proven.drop(file)
+	l.change(file.key(), func(f *fileCopies) { f.cold, f.rotten = nil, replacement })
+	if lookupErr == nil && l.get(file.key()).hot { // demote counts lookup errors itself
+		c.refuse(file, errCopyChanged)
+	}
+}
+
 // distrust stops counting the share's copy of file, whose bytes at info
 // could not be read back right. The record goes first, so nothing that
 // stops the repair makes the copy good again.
@@ -271,9 +282,11 @@ func (l *copyList) distrust(file storedFile, info fs.FileInfo) {
 func (c *ColdTier) refuse(file storedFile, err error) {
 	c.heard(file, false, err)
 	l := &c.copies
+	l.mu.Lock()
 	if l.refusals++; l.refusals <= loggedRefusals {
 		log.Printf("queue: could not copy %s to the share or make room of it: %v", file.key(), err)
 	}
+	l.mu.Unlock()
 	l.change(file.key(), func(f *fileCopies) { f.tries++ })
 	l.hold(file)
 }
@@ -310,10 +323,23 @@ var errShareGone = errors.New("the share is unavailable")
 func (l *copyList) report(state string, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.state, l.reason = state, ""
-	if err != nil {
-		l.reason = copyReason(err)
+	l.state = state
+	if err == nil {
+		l.reason.Store(nil)
+	} else {
+		reason := copyReason(err)
+		l.reason.Store(&reason)
 	}
+}
+
+// ColdWait reads only the last published assessment, even during a mount outage.
+func (s *Store) ColdWait() string {
+	if s.cold != nil {
+		if reason := s.cold.copies.reason.Load(); reason != nil {
+			return *reason
+		}
+	}
+	return ""
 }
 
 // copyReason keeps private paths out of health. The log has the cause.
@@ -420,7 +446,14 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	l.backlog, l.held = append(l.held, l.backlog...), nil
 	l.unindexed, l.rowless = append(l.unindexed, ready...), rowless
 	l.mu.Unlock()
-	count, bytes, err := c.demote(ctx, paused)
+	return c.makeRoom(ctx, root, paused, time.Time{})
+}
+
+// Only mid-transfer checks have a deadline. Between copies the driver
+// makes room and prepares new copies without a time budget.
+func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time) error {
+	l := &c.copies
+	count, bytes, err := c.demote(ctx, paused, until)
 	if count > 0 {
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}
@@ -433,8 +466,8 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	return nil
 }
 
-// copyMissing gives every file without a copy one, making room on time in
-// between: room for uploads comes before a backlog that can take hours.
+// copyMissing gives every file without a copy one, making room even
+// during a copy: room for uploads comes before a backlog that can take hours.
 // It returns only errors that end the pass.
 func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
@@ -457,7 +490,7 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 			l.hold(file)
 			return cmp.Or(err, errColdPaused)
 		}
-		prepared, err := c.saveOne(ctx, root, file, paused, speed{rests: always})
+		prepared, err := c.saveOne(ctx, root, file, paused, c.background(ctx, root, paused, always))
 		var floor *nasFloorError
 		switch {
 		case prepared:
@@ -625,6 +658,7 @@ func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile,
 	if err == nil {
 		var after fs.FileInfo
 		if after, err = c.shared(root, file); err == nil && (after == nil || !sameCopy(before, after)) {
+			c.recheck(file, after, nil)
 			return nil, errCopyChanged
 		}
 	}
@@ -1136,7 +1170,7 @@ func (c *ColdTier) adopt(ctx context.Context, root *os.Root, ref contract.FileRe
 func (c *ColdTier) Health() contract.FileCopiesHealth {
 	l := &c.copies
 	l.mu.Lock()
-	out := contract.FileCopiesHealth{State: l.state, Reason: l.reason, LastCopied: l.lastCopied}
+	out := contract.FileCopiesHealth{State: l.state, Reason: c.hot.ColdWait(), LastCopied: l.lastCopied}
 	c.hot.errands.health(&out)
 	var single []fileCopies
 	counts := contract.FileCopyCounts{Files: len(l.files), Unindexed: len(l.unindexed) + len(l.rowless)}
@@ -1189,8 +1223,8 @@ type turn struct {
 	ctx   context.Context
 	clock contract.Clock
 	speed
-	between func() error // other work to let in after each MiB
-	src     *os.File     // read through the page cache, when set
+
+	src     *os.File // read through the page cache, when set
 	start   time.Time
 	busy    time.Duration
 	bytes   int64
@@ -1200,8 +1234,26 @@ type turn struct {
 
 // speed is how fast one copy goes.
 type speed struct {
-	rests func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
-	moved *atomic.Int64 // when bytes last moved, for whoever waits for them
+	between func() error  // other work to let in after each MiB
+	rests   func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
+	moved   *atomic.Int64 // when bytes last moved, for whoever waits for them
+}
+
+// Only the driver can run a room check. Concurrent errands never enter it.
+func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() bool, rests func() bool) speed {
+	// After each minute of copying, spend up to that much time making
+	// room, finishing the last file. No debt carries into the next copy.
+	since := c.clock.Now()
+	return speed{rests: rests, between: func() error {
+		now := c.clock.Now()
+		copied := now.Sub(since)
+		if copied < time.Minute {
+			return nil
+		}
+		err := c.makeRoom(ctx, root, paused, now.Add(copied))
+		since = c.clock.Now()
+		return err
+	}}
 }
 
 func always() bool { return true }

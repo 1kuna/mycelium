@@ -12,7 +12,7 @@ import (
 )
 
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
-	if v.UsesWheelImages() && !inv.WheelImages || v.UsesIsolatedImages() && inv.IsolatedEnvironmentBuilds != "ready" {
+	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) {
 		return false
 	}
 	if !v.UsesLockedNPM() {
@@ -144,7 +144,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 			// next placement without consuming an infrastructure retry.
 			w.job(jid).Cause = failure
 			w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
-		case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
+		case failure.PackagesRefused():
 			q.refuseEnvironment(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
 		case failure.Code == contract.CauseEnvironmentBuildFailed:
 			if detail := failure.BuildRepairDetail(); detail != "" {
@@ -220,6 +220,20 @@ func (q *Queue) shareBuilds(c contract.Checkin, reply *contract.CheckinReply) {
 	}
 }
 
+// A fallback is unnecessary if any builder discounted by this plan has
+// returned with the recipe ready or still under way.
+func (q *Queue) builderReturned(lost []contract.LostBuilder) bool {
+	for _, b := range lost {
+		if m := q.machines[b.Machine]; m != nil && !m.lost {
+			state := m.environments[b.Key].State
+			if state == contract.EnvironmentBuilding || state == contract.EnvironmentReady || slices.Contains(m.ready, b.Key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // selectedBuilds lists the plan's builds this worker could begin now, in
 // rank order. Resource admission follows in grant order.
 func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
@@ -231,8 +245,10 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 	for _, b := range q.plan.Builds[m.ID] {
 		r, state, receipt := b.Recipe, c.Environments[b.Recipe.Key], m.Build(b.Recipe.Key)
 		switch {
+		case q.builderReturned(b.LostBuilders):
 		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
+		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for
 		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
 		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):
 		case receipt != nil && (receipt.Fault != nil || receipt.Ended): // the next plan settles it first

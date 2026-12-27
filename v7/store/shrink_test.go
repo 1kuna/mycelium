@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,11 +87,10 @@ func TestStartShrinksABloatedDatabase(t *testing.T) {
 					for _, row := range rows {
 						row[0], row[4] = nil, nil
 					}
+					slices.SortFunc(rows, func(a, b []any) int {
+						return cmp.Compare(a[2].(string), b[2].(string)) // object names
+					})
 				}
-				if len(got) != len(was[table]) {
-					t.Fatalf("%d tables, indexes and triggers, want %d", len(got), len(was[table]))
-				}
-				continue
 			}
 			if !reflect.DeepEqual(got, was[table]) {
 				t.Fatalf("%s changed\ngot  %v\nwant %v", table, got, was[table])
@@ -181,17 +182,18 @@ func TestCloseEndsABackup(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
+	pending, err := pendingWAL(path)
+	if _, stat := os.Stat(stage); err != nil || pending || !errors.Is(stat, os.ErrNotExist) {
+		t.Fatalf("left a WAL (%v) or a copy: %v %v", pending, stat, err)
+	}
+	// Close waits for Backup, whose caller publishes its result afterwards.
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("backup: %v", err)
 		}
-	default:
-		t.Fatal("the backup outlived the database")
-	}
-	pending, err := pendingWAL(path)
-	if _, stat := os.Stat(stage); err != nil || pending || !errors.Is(stat, os.ErrNotExist) {
-		t.Fatalf("left a WAL (%v) or a copy: %v %v", pending, stat, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the backup caller did not report its result")
 	}
 }
 

@@ -9,14 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -178,27 +181,47 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 		{"nobody waiting", func(int64) map[string]float64 { return map[string]float64{"releases": 7, "waiting": 0, "p99_ms": 1} }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var pings atomic.Int64
-			mux := http.NewServeMux()
-			mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
-				json.NewEncoder(w).Encode(map[string]any{"version": 1, "queue_progress": tc.ping(pings.Add(1))})
-			})
-			mux.HandleFunc("GET /api/jobs/slow", func(w http.ResponseWriter, r *http.Request) {
-				select { // answers after 400ms unless the client gave up
-				case <-r.Context().Done():
-				case <-time.After(400 * time.Millisecond):
-					json.NewEncoder(w).Encode(contract.Job{ID: "slow", State: contract.StateRunning})
+			synctest.Test(t, func(t *testing.T) {
+				var pings atomic.Int64
+				transport := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+					var payload any
+					switch r.URL.Path {
+					case "/api/ping":
+						payload = map[string]any{"version": 1, "queue_progress": tc.ping(pings.Add(1))}
+					case "/api/jobs/slow":
+						select {
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						case <-time.After(400 * time.Millisecond):
+							payload = contract.Job{ID: "slow", State: contract.StateRunning}
+						}
+					default:
+						return nil, fmt.Errorf("unexpected request %s", r.URL.Path)
+					}
+					body, err := json.Marshal(payload)
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+				})
+				c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.period = 20 * time.Millisecond
+				job, err := c.Job(t.Context(), "slow", "")
+				if tc.stalled {
+					var api *contract.APIError
+					if !errors.As(err, &api) || api.Code != contract.CodeQueueStalled {
+						t.Fatalf("expected queue stall, got %v", err)
+					}
+				} else if err != nil || job.State != contract.StateRunning {
+					t.Fatalf("expected running job, got %+v, %v", job, err)
+				}
+				if pings.Load() == 0 {
+					t.Fatal("the stall rule never read /api/ping")
 				}
 			})
-			c := testClient(t, mux)
-			_, err := c.Job(context.Background(), "slow", "")
-			var api *contract.APIError
-			if got := errors.As(err, &api) && api.Code == contract.CodeQueueStalled; got != tc.stalled {
-				t.Fatalf("stalled=%v, want %v (err %v)", got, tc.stalled, err)
-			}
-			if pings.Load() == 0 {
-				t.Fatal("the stall rule never read /api/ping")
-			}
 		})
 	}
 }
@@ -335,41 +358,50 @@ func TestUnreachableQueueHonorsCallerDeadline(t *testing.T) {
 func TestInterruptedDownloadHonorsCallerDeadline(t *testing.T) {
 	for _, status := range []int{502, 503, 504} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			var calls atomic.Int64
-			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/ping" {
-					fmt.Fprint(w, "{}")
-					return
-				}
-				if calls.Add(1) != 1 {
-					http.Error(w, "queue restarting", status)
-					return
-				}
-				w.Header().Set("Content-Length", "6")
-				w.Write([]byte("abc"))
-			}))
-			var notice bytes.Buffer
-			c.retryOutput = &notice
 			dir := t.TempDir()
 			dest := filepath.Join(dir, "result")
 			if err := os.WriteFile(dest, []byte("previous"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-			defer cancel()
-			ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
-			err := c.Get(ctx, ref, dest)
-			if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
-				t.Fatalf("download error = %v after %d calls", err, calls.Load())
-			}
-			got, err := os.ReadFile(dest)
-			entries, dirErr := os.ReadDir(dir)
-			if err != nil || string(got) != "previous" || dirErr != nil || len(entries) != 1 {
-				t.Fatalf("destination = %q, %v; directory = %v, %v", got, err, entries, dirErr)
-			}
-			if got := notice.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "restarting; retrying") {
-				t.Fatalf("notice = %q", got)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int64
+				transport := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/ping" {
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					if calls.Add(1) == 1 {
+						body := io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(io.ErrUnexpectedEOF))
+						return &http.Response{StatusCode: http.StatusOK, ContentLength: 6, Body: io.NopCloser(body)}, nil
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("queue restarting"))}, nil
+				})
+				c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.period = 20 * time.Millisecond
+				var notice bytes.Buffer
+				c.retryOutput = &notice
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
+				started := time.Now()
+				err = c.Get(ctx, ref, dest)
+				if took := time.Since(started); took != 100*time.Millisecond {
+					t.Fatalf("download took %v, want the caller's 100ms deadline", took)
+				}
+				if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
+					t.Fatalf("download error = %v after %d calls", err, calls.Load())
+				}
+				got, err := os.ReadFile(dest)
+				entries, dirErr := os.ReadDir(dir)
+				if err != nil || string(got) != "previous" || dirErr != nil || len(entries) != 1 {
+					t.Fatalf("destination = %q, %v; directory = %v, %v", got, err, entries, dirErr)
+				}
+				if got := notice.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "restarting; retrying") {
+					t.Fatalf("notice = %q", got)
+				}
+			})
 		})
 	}
 }
@@ -433,6 +465,38 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 		c.WatchCheckins(t.Context(), id, func() { wakes++ })
 		if calls != 9 || wakes != 1 {
 			t.Fatalf("got %d waits, %d early check-ins", calls, wakes)
+		}
+	})
+}
+
+func TestCheckinHintsResumePromptlyAfterServerErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls int
+		var recoveredAt time.Time
+		transport := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			switch calls {
+			case 1, 2, 3, 4:
+				if calls == 4 {
+					recoveredAt = time.Now() // the queue returns after this error
+				}
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			case 5:
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("true"))}, nil
+			default:
+				t.Fatal("kept requesting hints after cancellation")
+				return nil, context.Canceled
+			}
+		})
+		c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WatchCheckins(ctx, contract.WorkerSession{Machine: "m", Session: "worker"}, func() { cancel() })
+		if calls != 5 || time.Since(recoveredAt) != time.Second {
+			t.Fatalf("got %d requests, worker woke %v after the last server error", calls, time.Since(recoveredAt))
 		}
 	})
 }
@@ -513,8 +577,124 @@ func TestKeyedSubmitReplayedAfterDroppedReply(t *testing.T) {
 		t.Fatalf("job %q err %v after %d calls; want job-1 after one replay", job.ID, err, calls.Load())
 	}
 	calls.Store(0)
-	if _, err := c.Submit(context.Background(), contract.Spec{Project: "p"}, ""); err == nil || calls.Load() != 1 {
-		t.Fatalf("unkeyed submit: err %v after %d calls; want one call and an error", err, calls.Load())
+	_, err = c.Submit(context.Background(), contract.Spec{Project: "p"}, "")
+	if !errors.Is(err, io.EOF) || calls.Load() != 1 || !strings.Contains(err.Error(), "check myce status before submitting again") {
+		t.Fatalf("unkeyed submit: err %v after %d calls; want one call and an actionable ambiguous acknowledgement", err, calls.Load())
+	}
+}
+
+func TestUnkeyedSubmitReplyUncertainty(t *testing.T) {
+	for _, kind := range []string{"reset", "timeout", "proxy error", "short body", "invalid reply", "queue refusal"} {
+		t.Run(kind, func(t *testing.T) {
+			var calls atomic.Int32
+			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					fmt.Fprint(w, "{}")
+					return
+				}
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
+				calls.Add(1)
+				switch kind {
+				case "reset":
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					tcp := conn.(*net.TCPConn)
+					_ = tcp.SetLinger(0)
+					_ = tcp.Close()
+				case "timeout":
+					<-r.Context().Done()
+				case "proxy error":
+					http.Error(w, "<html>upstream closed</html>", http.StatusBadGateway)
+				case "short body":
+					w.Header().Set("Content-Length", "64")
+					fmt.Fprint(w, "{}")
+				case "invalid reply":
+					fmt.Fprint(w, `{"id":`)
+				case "queue refusal":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{"code":"custody_pending","error":"check-in required"}`)
+				}
+			}))
+			ctx := t.Context()
+			if kind == "timeout" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+				defer cancel()
+			}
+			_, err := c.Submit(ctx, contract.Spec{Project: "fixture"}, "")
+			wantAdvice := kind != "queue refusal"
+			if err == nil || calls.Load() != 1 ||
+				strings.Contains(err.Error(), "submission may have been accepted") != wantAdvice {
+				t.Fatalf("submit error = %v after %d requests, want advice = %t", err, calls.Load(), wantAdvice)
+			}
+			var api *contract.APIError
+			switch kind {
+			case "reset":
+				if !errors.Is(err, syscall.ECONNRESET) {
+					t.Fatalf("reset cause lost: %v", err)
+				}
+			case "timeout":
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("deadline cause lost: %v", err)
+				}
+			case "short body":
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("body read cause lost: %v", err)
+				}
+			case "proxy error":
+				if !errors.As(err, &api) || api.Status != http.StatusBadGateway || api.Code != "request_failed" {
+					t.Fatalf("proxy status and code lost: %v", err)
+				}
+			case "queue refusal":
+				if !errors.As(err, &api) || api.Code != "custody_pending" {
+					t.Fatalf("refusal code lost: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnkeyedSubmitBeforeSending(t *testing.T) {
+	for _, cause := range []error{io.EOF, syscall.ECONNREFUSED, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			transport := &http.Transport{
+				DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+					return nil, cause
+				},
+			}
+			c, err := New(Config{Queue: "https://queue.invalid", HTTP: &http.Client{Transport: transport}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.Submit(t.Context(), contract.Spec{Project: "fixture"}, "")
+			if !errors.Is(err, cause) || strings.Contains(err.Error(), "may have been accepted") {
+				t.Fatalf("pre-send error = %v, want %v without acceptance advice", err, cause)
+			}
+		})
+	}
+}
+
+func TestSubmitRequiresJobID(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"id":""}`} {
+		t.Run(body, func(t *testing.T) {
+			var calls atomic.Int64
+			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/jobs" {
+					calls.Add(1)
+				}
+				fmt.Fprint(w, body)
+			}))
+			_, err := c.Submit(t.Context(), contract.Spec{Project: "sample", SubmissionKey: "same-intent"}, "")
+			if err == nil || !strings.Contains(err.Error(), "missing a job ID") || calls.Load() != 1 {
+				t.Fatalf("submission error = %v after %d requests", err, calls.Load())
+			}
+		})
 	}
 }
 
@@ -613,6 +793,36 @@ func TestPutThenGetResumesAndVerifies(t *testing.T) {
 	}
 }
 
+func TestDownloadVerifiesAllBytesWhenResponseEndsEarly(t *testing.T) {
+	for _, body := range []string{"result", "spoilt"} {
+		t.Run(body, func(t *testing.T) {
+			var requests atomic.Int64
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/files/blobs/{sha}", func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Write([]byte(body))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler) // all bytes arrived, the final HTTP chunk did not
+			})
+			sha := sha256.Sum256([]byte("result"))
+			ref := contract.FileRef{SHA256: hex.EncodeToString(sha[:]), SizeBytes: 6}
+			dest := filepath.Join(t.TempDir(), "result")
+			err := testClient(t, mux).Get(t.Context(), ref, dest)
+			if body == "result" {
+				got, readErr := os.ReadFile(dest)
+				if err != nil || readErr != nil || string(got) != body {
+					t.Fatalf("download: %v, saved bytes: %q (%v)", err, got, readErr)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "download verification failed") {
+				t.Fatalf("expected digest refusal, got %v", err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("download made %d requests", got)
+			}
+		})
+	}
+}
+
 func testPutThenGet(t *testing.T, missingStatus int) {
 	c, blobs := fakeStore(t, 3, missingStatus)
 	dir := t.TempDir()
@@ -681,6 +891,131 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 	}
 }
 
+func TestResolveJoiningFileUsesAlternateQueueAddress(t *testing.T) {
+	active := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "{}")
+	}))
+	defer active.Close()
+	old := httptest.NewTLSServer(http.NotFoundHandler())
+	old.Close()
+	file := filepath.Join(t.TempDir(), "joining.json")
+	data, err := json.Marshal(Joining{
+		Version: 1, Token: "fixture", Fingerprint: contract.Fingerprint(active.Certificate().Raw),
+		Address: old.URL, Others: []string{active.URL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Resolve("", Config{JoiningFile: file, RetryOutput: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := c.Call(ctx, http.MethodGet, "/api/status", nil, nil); err != nil {
+		t.Fatalf("could not reach the alternate queue address from the joining file: %v", err)
+	}
+}
+
+// An empty list means none, also after the file is written again, and a
+// misspelled setting rebuilds nothing rather than everything.
+func TestReadInstalledRebuildSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	for text, want := range map[string]struct {
+		platforms, projects []string
+		unknown             string
+	}{
+		`{}`:                          {},
+		`{"rebuild_projects": []}`:    {projects: []string{}},
+		`{"rebuild_projects": ["a"]}`: {projects: []string{"a"}},
+		`{"rebuild_for": ["cuda"], "rebuild_project": ["a"]}`: {platforms: []string{}, unknown: `"rebuild_project"`},
+		`{"rebiuld_for": []}`: {platforms: []string{}, unknown: `"rebiuld_for"`},
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			got, err := ReadInstalled(path)
+			if err != nil || !reflect.DeepEqual(got.RebuildFor, want.platforms) || !reflect.DeepEqual(got.RebuildOnly, want.projects) || got.Unknown != want.unknown {
+				t.Errorf("%s: platforms %#v, projects %#v, unknown %q, %v", text, got.RebuildFor, got.RebuildOnly, got.Unknown, err)
+			}
+			again, err := json.Marshal(got)
+			if err == nil {
+				err = os.WriteFile(path, again, 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want.unknown = "" // writing the file leaves it out, and what it switched off stays off
+		}
+	}
+}
+
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+func TestWaitRetriesSpreadAfterQueueRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const clients = 200
+		start := time.Now()
+		var buckets [10]atomic.Int64
+		replies := make(chan error, clients)
+		for range clients {
+			go func() {
+				calls := 0
+				send := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/ping" {
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					var req contract.WaitRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.After["job"] != 7 {
+						t.Errorf("retry must preserve the wait cursor: %+v, %v", req, err)
+					}
+					calls++
+					if calls == 1 {
+						return &http.Response{StatusCode: http.StatusServiceUnavailable,
+							Header: http.Header{"Retry-After": {"2"}}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					elapsed := time.Since(start)
+					if elapsed < 2*time.Second || elapsed >= 3*time.Second {
+						t.Errorf("retry at %s, want within one recovery period after Retry-After", elapsed)
+					} else {
+						buckets[(elapsed-2*time.Second)/(100*time.Millisecond)].Add(1)
+					}
+					return &http.Response{StatusCode: http.StatusOK,
+						Body: io.NopCloser(strings.NewReader(`{"jobs":[{"id":"job","revision":8,"state":"succeeded"}]}`))}, nil
+				})
+				c, err := New(Config{Queue: "http://127.0.0.1", HTTP: &http.Client{Transport: send}, RetryOutput: io.Discard})
+				if err == nil {
+					var reply contract.WaitReply
+					reply, err = c.Wait(t.Context(), contract.WaitRequest{
+						IDs: []string{"job"}, After: map[string]uint64{"job": 7}, Seconds: WaitSeconds,
+					})
+					if err == nil && (len(reply.Jobs) != 1 || reply.Jobs[0].Revision != 8) {
+						err = fmt.Errorf("unexpected wait reply: %+v", reply)
+					}
+				}
+				replies <- err
+			}()
+		}
+		for range clients {
+			if err := <-replies; err != nil {
+				t.Error(err)
+			}
+		}
+		var counts [10]int64
+		for i := range buckets {
+			counts[i] = buckets[i].Load()
+		}
+		t.Logf("retries per 100ms: %v", counts)
+		for _, n := range counts {
+			if n > clients/2 {
+				t.Fatalf("most waiters reconnected in one 100ms bucket: %v", counts)
+			}
+		}
+	})
+}

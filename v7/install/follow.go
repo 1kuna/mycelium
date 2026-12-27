@@ -106,6 +106,8 @@ func (f *follower) look(at string) {
 		if !f.probe(ctx, "https://"+at) {
 			if origins, err := discover(ctx); err == nil {
 				found = f.first(ctx, origins)
+			} else {
+				log.Print("queue discovery could not start")
 			}
 		}
 		// A queue that only restarted keeps its address, even if it announced
