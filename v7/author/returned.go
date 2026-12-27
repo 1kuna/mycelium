@@ -31,6 +31,9 @@ const leftFile = ".myce-left"
 // The 99th percentile was 149 MiB. Without names, 15 of 612 crossed 100 MiB.
 const ExtraMiB = 100
 
+// ShortListLength bounds both CLI lists and notices stored in the archive.
+const ShortListLength = 5
+
 //go:embed return_sizes.py
 var returnSizes string
 
@@ -38,7 +41,7 @@ var notPlain = regexp.MustCompile(`[^A-Za-z0-9_./-]`)
 var plainGlob = regexp.MustCompile(`^[A-Za-z0-9_./*?\[\]-]+$`)
 
 // returnFiles gathers edits and new files outside ignored paths, plus the
-// ignored places in keep. Only explicit outputs bypass size selection. The
+// ignored places in keep. Named places and edits bypass size selection. The
 // job's own repository may hold the caller's sources, so this one is separate.
 //
 // makes are folders that are empty for the job, as Git leaves them out.
@@ -63,7 +66,7 @@ func returnFiles(command, keep, makes, outputs []string) []string {
 	if places.Len() > 0 {
 		collect = "find" + places.String() + " " + returnCaches + " -prune -o -type f -cnewer .myce-start -print0"
 	}
-	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), len(outputs), collect, prune.String(), ExtraMiB<<20, declared.String(), returnSizes), "myce-files"}, command...)
+	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), len(outputs), collect, prune.String(), ExtraMiB<<20, ShortListLength, declared.String(), returnSizes), "myce-files"}, command...)
 }
 
 const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exec test -e {}/CACHEDIR.TAG \; -o -exec test -e {}/pyvenv.cfg \; \)`
@@ -97,7 +100,7 @@ myce_collect() {
 		[ -z "$(find "./${f%%/}"%s ` + returnCaches + ` -prune -o -type f -cnewer .myce-start -print | head -n 1)" ] || printf "%%s\n" "$f"
 	done' sh > .myce-left 2>/dev/null
 	if command -v python3 >/dev/null; then
-		python3 -I -S - "$myce_repo" "$code" %d%s >> .myce-left <<'MYCE_SIZES' || return
+		python3 -I -S - "$myce_repo" "$code" %d %d%s >> .myce-left <<'MYCE_SIZES' || return
 %s
 MYCE_SIZES
 	else

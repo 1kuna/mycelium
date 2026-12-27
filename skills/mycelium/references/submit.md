@@ -43,7 +43,8 @@ new `--key`.
   always wins. Use it when you review another project's code from a copy.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. With `--output`, name each large result you need.
-  Named outputs and edits to submitted files still return. When other new
+  Named outputs, paths inferred from the command and edits to submitted
+  files still return, even when replaced. When other new
   files exceed 100 MiB combined, the largest stay behind until the rest fit.
   Without `--output`, you get a size warning above 100 MiB and all the usual
   files come back. The usual files include ignored folders the command or its script

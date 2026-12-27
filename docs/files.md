@@ -62,14 +62,20 @@ From a project folder, `myce run -- COMMAND` also returns edits and new files,
 including after failure. Without `--output`, it returns the usual files and
 reports their total size before packing if they exceed 100 MiB.
 
-With `--output`, named files and edits to submitted files still come back.
+With `--output`, declared results, paths inferred from the command and
+edits to submitted files still come back, even above 100 MiB. For example,
+`myce run --output log.txt -- python train.py --out model.pt` returns both
+the log and the model. A file deleted and recreated at a submitted path
+counts as an edit.
 If other new files exceed 100 MiB combined, the largest stay behind until the
 rest fit. For example, `myce run --output summary.txt -- sh analyze.sh`
 can return a small log alongside the summary and leave out a large temporary
 file. Name every large result you need before starting an expensive run.
 
-The job log, `myce wait` and `myce result JOB_ID --out DIR` report each
-omitted path, its size and the flag to add on a rerun. Omitted files aren't
+The job log, `myce wait` and `myce result JOB_ID --out DIR` list the five
+largest omissions with sizes and rerun flags. The rest are grouped by
+top-level folder with a count, size and `--output DIR/`. After five folders,
+remaining files and files at the project root share a total. Omitted files aren't
 stored in the queue. A successful attempt can disappear immediately.
 For a failed command, the worker may still have
 `attempts/JOB_ID-N/work/` under its state directory. See

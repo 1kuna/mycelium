@@ -102,3 +102,29 @@ func TestProjectReturnSizes(t *testing.T) {
 		})
 	}
 }
+
+func TestReturnNoticesGroupOmissions(t *testing.T) {
+	work := t.TempDir()
+	script := `echo ok > log; mkdir 'big folder'
+python3 -c 'for i in range(100): open("big folder/%03d" % i, "wb").truncate(2)'`
+	argv := returnFiles([]string{"sh", "-c", script}, []string{"log"}, nil, []string{"log"})
+	argv[2] = strings.Replace(argv[2], fmt.Sprint(ExtraMiB<<20), "100", 1)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = work
+	log, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, log)
+	}
+	// 50 fit. List 5 individually, then one folder covering the other 45.
+	names, left, err := Unpack(filepath.Join(work, WrittenFiles), t.TempDir())
+	if err != nil || len(names) != 51 || len(left) != ShortListLength+1 {
+		t.Fatalf("names %d, notices %q: %v", len(names), left, err)
+	}
+	for _, report := range []string{string(log), strings.Join(left, "\n")} {
+		if strings.Count(report, "--output ") != ShortListLength+1 ||
+			!strings.Contains(report, "45 more files in 'big folder/' (90 bytes)") ||
+			!strings.Contains(report, "--output 'big folder/'") {
+			t.Fatalf("unbounded or inaccurate report: %s", report)
+		}
+	}
+}

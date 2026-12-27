@@ -771,3 +771,46 @@ func TestLandSameBytesKeepsNewerReceipt(t *testing.T) {
 		t.Fatalf("the middle job displaced the newest result: answer=%q, aside=%v, error=%v", data, got.Aside, err)
 	}
 }
+
+func TestCommandNamedResultSurvivesSizeSelection(t *testing.T) {
+	// Only the command line names model.pt. Its size alone exceeds the
+	// scaled-down budget. A replaced source file is an edit by path.
+	files := map[string]string{"train.py": `import sys, os
+open(sys.argv[-1], "w").write("m" * 32)
+open("log.txt", "w").write("ok")
+for name in ["edit", "replace", "temporary"]:
+    path = name + ".dat"
+    if name == "replace":
+        os.unlink(path)
+    open(path, "w").write("x" * 32)
+`, "edit.dat": "original", "replace.dat": "original"}
+	dir, _ := checkout(t, files)
+	t.Chdir(dir)
+	sub, _, err := Portable(t.Context(), PortableOptions{
+		Command: []string{"python", "train.py", "--out", "model.pt"},
+		Outputs: []string{"log.txt"}, Project: "p", Return: true, Resolve: true,
+	}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, required := sub.Spec.Outputs["model.pt"]; required {
+		t.Fatal("inference made model.pt a required output")
+	}
+	work := t.TempDir()
+	writeFiles(t, work, files)
+	argv := sub.Spec.Run.Command
+	argv[2] = strings.Replace(argv[2], "104857600", "18", 1)
+	// Some test hosts have only the versioned interpreter.
+	if _, err := exec.LookPath("python"); err != nil {
+		argv[slices.Index(argv, "python")] = "python3"
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = work
+	if log, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(log), "--output temporary.dat") {
+		t.Fatalf("command: %v, %s", err, log)
+	}
+	names, _, err := Unpack(filepath.Join(work, WrittenFiles), t.TempDir())
+	if err != nil || !slices.Equal(names, []string{"edit.dat", "log.txt", "model.pt", "replace.dat"}) {
+		t.Fatalf("returned %q: %v", names, err)
+	}
+}

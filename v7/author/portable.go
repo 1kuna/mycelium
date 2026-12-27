@@ -77,7 +77,7 @@ type Discovery struct {
 	trial            []string // the first trial's arguments, inspected with the shared command
 	returns          bool
 	keep, makes      []string
-	outputs          []string // explicit declarations, separate from inferred ignored paths
+	outputs          []string // explicit outputs and inferred paths protected from omission
 	Named            []string `json:"-"` // sent because the command names them
 	Notes            []string `json:"-"`
 	Observed         struct {

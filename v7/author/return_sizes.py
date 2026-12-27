@@ -4,8 +4,8 @@ import os
 import shlex
 import sys
 
-repo, code, limit, *outputs = sys.argv[1:]
-limit = int(limit)
+repo, code, limit, show, *outputs = sys.argv[1:]
+limit, show = int(limit), int(show)
 
 
 def paths(file):
@@ -53,13 +53,32 @@ elif total > limit:
         where = f"attempts/{job}-{attempt}/work/" if job and attempt else "the failed attempt's work directory"
         notice(f"On the worker, check {where} if retained. Disk pressure or private storage can remove it early.")
     omit = set()
-    for size, file in sorted(extras, reverse=True):
+    folders = {}
+    remaining = remaining_bytes = 0
+    extras.sort(reverse=True)
+    for size, file in extras:
         if total <= limit:
             break
         omit.add(file)
         total -= size
-        path = shlex.quote(os.fsdecode(file[2:]))
-        notice(f"Left out {path} ({size} bytes). To get it, rerun with --output {path}")
+        name = os.fsdecode(file[2:])
+        if len(omit) <= show:
+            path = shlex.quote(name)
+            notice(f"Left out {path} ({size} bytes). To get it, rerun with --output {path}")
+            continue
+        # Bound the archive even if each file has its own directory.
+        folder, slash, _ = name.partition("/")
+        if slash and (folder in folders or len(folders) < show):
+            count, size_sum = folders.get(folder, (0, 0))
+            folders[folder] = count + 1, size_sum + size
+        else:
+            remaining += 1
+            remaining_bytes += size
+    for folder, (count, size_sum) in folders.items():
+        path = shlex.quote(folder + "/")
+        notice(f"Left out {count} more files in {path} ({size_sum} bytes). Rerun with --output {path}")
+    if remaining:
+        notice(f"Left out {remaining} other files ({remaining_bytes} bytes). Rerun without --output to return all.")
     with open(os.path.join(repo, "list"), "wb") as dst:
         for file in files:
             if file not in omit:

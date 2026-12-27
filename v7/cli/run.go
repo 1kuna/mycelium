@@ -286,8 +286,8 @@ func run(ctx context.Context, s stdio, args []string) error {
 			fmt.Fprintln(a.err, "note: "+note)
 		}
 		if !*resolve {
-			if cmd.Return && len(outputs) > 0 {
-				fmt.Fprintf(s.err, "With --output, new unnamed files over %d MiB combined stay behind, largest first. Edits still return.\n", author.ExtraMiB)
+			if plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
+				fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
 			}
 			if named := cmd.Discovery.Named; len(named) > 0 {
 				fmt.Fprintln(s.err, "Also sending "+shortList(named))
