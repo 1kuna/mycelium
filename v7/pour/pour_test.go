@@ -2721,14 +2721,9 @@ func TestLevelJobsBesideServices(t *testing.T) {
 			t.Errorf("%s: started %+v", name, pl.Starts)
 		}
 	}
+	// The worker test TestLateGrowthStopsOrdinaryJobsBeforeServices covers relief.
 	if pl := w.step(t, w.every); third.on == nil {
 		t.Fatalf("third waits: %+v", pl.Reasons)
-	}
-	// Both the new job and a level one jump before the next reading.
-	w.jobs["first"].ram, third.ram = seen.ram, seen.ram
-	w.relieve()
-	if w.stops != 0 {
-		t.Fatalf("late growth forced %d stops", w.stops)
 	}
 }
 

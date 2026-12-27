@@ -204,6 +204,43 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 	}
 }
 
+// A new job and a single late jump fit. When both level jobs jump
+// together, the next worker reading must spare both services.
+func TestLateGrowthStopsOrdinaryJobsBeforeServices(t *testing.T) {
+	uses := []uint64{20 << 10, 6 << 10, 20, 20, 20} // MiB
+	r := newRoomCase(t, uses, func(i int, l *contract.Launch) {
+		if i < 2 {
+			l.Class, l.Expected["ram"] = "interactive", uses[i]<<20
+		} else {
+			l.Expected["ram"] = 3 * memoryGiB / 10
+		}
+	})
+	available := r.free
+	read := func() {
+		r.free = available
+		for _, mib := range uses {
+			r.free -= mib
+		}
+		r.read(contract.MemoryPeriod)
+	}
+	read()
+	r.h.clock.Advance(4 * time.Minute)
+	read()
+	r.want("level")
+	// Three jobs using 33 GiB together leave 1 GiB free, inside the 2 GiB reserve.
+	// The largest overrun alone is enough to restore it.
+	uses[2], uses[3], uses[4] = 12<<10, 11<<10, 10<<10
+	read()
+	r.want("simultaneous growth", 2)
+	r.h.w.mu.Lock()
+	defer r.h.w.mu.Unlock()
+	for _, i := range []int{0, 1} {
+		if a := r.h.w.attempts[roomRef(i)]; a == nil || a.phase != contract.PhaseRunning || a.stop != nil {
+			t.Errorf("service %d did not keep running", i)
+		}
+	}
+}
+
 // The worker makes room by itself once RAM is at the reserve and work took more
 // than it counts for, the OS is in trouble, or the rest is going fast: with the
 // least important work, no more of it than it takes, and never with what someone
