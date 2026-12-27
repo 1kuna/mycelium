@@ -1400,7 +1400,7 @@ func (p *pass) try() {
 		}
 		var now []choice
 		builds := map[string]*route{}
-		building := map[string]bool{}
+		building := map[string]builders{}
 		for _, r := range p.routes(j) {
 			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
 				continue
@@ -1411,8 +1411,9 @@ func (p *pass) try() {
 			if r = p.price(j, r.vi, r.m); r.never != "" {
 				continue
 			}
-			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
-				building[key(j, r.v, r.m)] = true // one machine rebuilds it, for the first try
+			if r.building() {
+				k := key(j, r.v, r.m)
+				building[k] = building[k].with(r)
 			}
 			if wanted[r.m] || r.m.block != nil || r.block != nil || r.squeezed || p.now.Before(r.est.TryAfter) {
 				continue
@@ -1443,13 +1444,13 @@ func (p *pass) try() {
 		for _, k := range slices.Sorted(maps.Keys(builds)) {
 			r := builds[k]
 			state := r.m.v.Environments[r.missing.Key]
-			if trying[k] || building[k] && state.State != contract.EnvironmentBuilding {
+			if trying[k] || building[k].active && state.State != contract.EnvironmentBuilding {
 				continue
 			}
 			trying[k] = true
 			lowest := *j
 			lowest.tier, lowest.look = contract.TrialTier, ""
-			p.build(&lowest, r, state)
+			p.build(&lowest, r, state, building[k].lost)
 		}
 	}
 }
