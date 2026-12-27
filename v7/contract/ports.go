@@ -457,36 +457,37 @@ type EvalInputs struct {
 }
 
 type ProcessSpec struct {
-	Target          ExecutionTarget
-	Ref             AttemptRef
-	Dirs            AttemptDirs
-	Command         []string
-	Workdir         string
-	Env             map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
-	Sidecars        []Sidecar
-	Devices         []Device
-	GPUServer       bool // give it the GPU server its host keeps ready, if that host keeps one
-	Cores           float64
-	Threads         int // the most it was told to run, for a host that caps cores rather than weighing them
-	OOMScoreAdj     int
-	MemoryLimit     uint64
-	Isolation       string // "" | sandboxed | ci | unsandboxed
-	IsolatedBuild   bool   // internal build policy, with a private writable tree and allow-listed read roots
-	Network         bool
-	EnvironmentLoan string // the donor loan acquired for this launch
-	ReadRoots       []string
-	ExecRoots       []string
-	EnvOverlay      *EnvironmentOverlay
-	SidecarOverlays []EnvironmentOverlay
-	OverlayStage    OverlayStage
-	Check           bool     `json:"-"` // an extension's check, before the command
-	ImageCopies     []string // grant only these launch copies from the otherwise masked cache
-	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
-	ReadOnly        []string // forbid writing these paths even without a full sandbox
-	Background      bool     // shared host: background priority (MY-62)
-	Share           int      // of the processors and disk, see Share; zero is the least
-	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
-	Logs            io.Writer
+	Target                   ExecutionTarget
+	Ref                      AttemptRef
+	Dirs                     AttemptDirs
+	Command                  []string
+	Workdir                  string
+	Env                      map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
+	Sidecars                 []Sidecar
+	Devices                  []Device
+	GPUServer                bool // give it the GPU server its host keeps ready, if that host keeps one
+	Cores                    float64
+	Threads                  int // the most it was told to run, for a host that caps cores rather than weighing them
+	OOMScoreAdj              int
+	MemoryLimit              uint64
+	MemoryBackedScratchBytes uint64
+	Isolation                string // "" | sandboxed | ci | unsandboxed
+	IsolatedBuild            bool   // internal build policy, with a private writable tree and allow-listed read roots
+	Network                  bool
+	EnvironmentLoan          string // the donor loan acquired for this launch
+	ReadRoots                []string
+	ExecRoots                []string
+	EnvOverlay               *EnvironmentOverlay
+	SidecarOverlays          []EnvironmentOverlay
+	OverlayStage             OverlayStage
+	Check                    bool     `json:"-"` // an extension's check, before the command
+	ImageCopies              []string // grant only these launch copies from the otherwise masked cache
+	OverlayRoot              string   // extra trusted upper-directory root for extension preparation
+	ReadOnly                 []string // forbid writing these paths even without a full sandbox
+	Background               bool     // shared host: background priority (MY-62)
+	Share                    int      // of the processors and disk, see Share; zero is the least
+	StreamLogsOnly           bool     // private installer output goes to Logs without a recovery spool
+	Logs                     io.Writer
 
 	PrivateData  bool        // do not share command or access history with a lender
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS

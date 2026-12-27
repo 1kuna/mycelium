@@ -900,32 +900,33 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		command, sidecars = act.Command, act.Sidecars
 	}
 	spec := contract.ProcessSpec{
-		Target:          l.Variant.Target,
-		Ref:             a.ref,
-		Dirs:            a.dirs,
-		Collects:        collects(l),
-		Command:         command,
-		Workdir:         wd,
-		Env:             attemptEnv(act, st.Env),
-		Sidecars:        sidecars,
-		Devices:         devices,
-		GPUServer:       !l.NoGPUServer && w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
-		Cores:           l.Cores,
-		Threads:         l.Threads,
-		OOMScoreAdj:     l.OOMScoreAdj,
-		MemoryLimit:     l.MemoryLimit,
-		Isolation:       l.Variant.Isolation,
-		Network:         l.Variant.Network,
-		EnvironmentLoan: act.Loan,
-		ReadRoots:       append(withRoot(w.cfg.Node.ReadRoots, act.Dir), act.SidecarRoots...),
-		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
-		EnvOverlay:      act.Overlay,
-		SidecarOverlays: act.SidecarOverlays,
-		ImageCopies:     act.ImageCopies,
-		Background:      w.sharedHost(a),
-		Share:           contract.Share(l.Class, l.Priority),
-		Logs:            a.spool,
-		LogAt:           a.spool.length() - a.spool.base,
+		Target:                   l.Variant.Target,
+		Ref:                      a.ref,
+		Dirs:                     a.dirs,
+		Collects:                 collects(l),
+		Command:                  command,
+		Workdir:                  wd,
+		Env:                      attemptEnv(act, st.Env),
+		Sidecars:                 sidecars,
+		Devices:                  devices,
+		GPUServer:                !l.NoGPUServer && w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
+		Cores:                    l.Cores,
+		Threads:                  l.Threads,
+		OOMScoreAdj:              l.OOMScoreAdj,
+		MemoryLimit:              l.MemoryLimit,
+		MemoryBackedScratchBytes: memoryBackedScratchBytes(a.dirs.Scratch, l.Variant),
+		Isolation:                l.Variant.Isolation,
+		Network:                  l.Variant.Network,
+		EnvironmentLoan:          act.Loan,
+		ReadRoots:                append(withRoot(w.cfg.Node.ReadRoots, act.Dir), act.SidecarRoots...),
+		ExecRoots:                append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
+		EnvOverlay:               act.Overlay,
+		SidecarOverlays:          act.SidecarOverlays,
+		ImageCopies:              act.ImageCopies,
+		Background:               w.sharedHost(a),
+		Share:                    contract.Share(l.Class, l.Priority),
+		Logs:                     a.spool,
+		LogAt:                    a.spool.length() - a.spool.base,
 
 		PrivateData:  a.rec.PrivateData,
 		PlainPayload: l.Extension == nil,
@@ -2456,6 +2457,17 @@ func withRoot(roots []string, dir string) []string {
 		return roots
 	}
 	return append(append([]string(nil), roots...), dir)
+}
+
+func memoryBackedScratchBytes(dir string, v contract.Variant) uint64 {
+	if !v.MemoryBackedScratch {
+		return 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) > 1 || len(entries) == 1 && entries[0].Name() != "inputs" {
+		return 0
+	}
+	return max(v.MinScratch, 1)
 }
 
 // within joins a clean relative path under root, refusing escapes.

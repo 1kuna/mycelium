@@ -603,25 +603,26 @@ type WorkKey string
 // environment and needs that go with it. Package env compiles a Spec (and
 // its Extension) into variants; nothing else does.
 type Variant struct {
-	CompareTools   bool               `json:"compare_tools,omitempty"`
-	Target         ExecutionTarget    `json:"target"`
-	Cards          int                `json:"cards"` // 0 = CPU only; GPU width is decided by placement
-	Shardable      bool               `json:"shardable,omitempty"`
-	Exclusive      bool               `json:"exclusive,omitempty"` // whole card(s): advanced.exclusive: device
-	Environment    *EnvironmentRecipe `json:"environment,omitempty"`
-	Extension      string             `json:"extension,omitempty"` // digest; needs a derived qualification
-	CPUCores       int                `json:"cpu_cores"`
-	MinCPUCores    int                `json:"min_cpu_cores,omitempty"`
-	MinHostBytes   uint64             `json:"min_host_bytes,omitempty"`
-	MinDeviceBytes uint64             `json:"min_device_bytes,omitempty"`
-	FirstRunHost   uint64             `json:"first_run_host_bytes"`   // memory v2 first-run floor or declared estimate
-	FirstRunDevice uint64             `json:"first_run_device_bytes"` // total across assigned cards
-	MinScratch     uint64             `json:"min_scratch_bytes,omitempty"`
-	Network        bool               `json:"network,omitempty"`
-	Isolation      string             `json:"isolation,omitempty"` // "" | sandboxed | ci | unsandboxed
-	Tools          []string           `json:"tools,omitempty"`
-	Sidecars       bool               `json:"sidecars,omitempty"`
-	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
+	CompareTools        bool               `json:"compare_tools,omitempty"`
+	Target              ExecutionTarget    `json:"target"`
+	Cards               int                `json:"cards"` // 0 = CPU only; GPU width is decided by placement
+	Shardable           bool               `json:"shardable,omitempty"`
+	Exclusive           bool               `json:"exclusive,omitempty"` // whole card(s): advanced.exclusive: device
+	Environment         *EnvironmentRecipe `json:"environment,omitempty"`
+	Extension           string             `json:"extension,omitempty"` // digest; needs a derived qualification
+	CPUCores            int                `json:"cpu_cores"`
+	MinCPUCores         int                `json:"min_cpu_cores,omitempty"`
+	MinHostBytes        uint64             `json:"min_host_bytes,omitempty"`
+	MinDeviceBytes      uint64             `json:"min_device_bytes,omitempty"`
+	FirstRunHost        uint64             `json:"first_run_host_bytes"`   // memory v2 first-run floor or declared estimate
+	FirstRunDevice      uint64             `json:"first_run_device_bytes"` // total across assigned cards
+	MinScratch          uint64             `json:"min_scratch_bytes,omitempty"`
+	MemoryBackedScratch bool               `json:"memory_backed_scratch,omitempty"`
+	Network             bool               `json:"network,omitempty"`
+	Isolation           string             `json:"isolation,omitempty"` // "" | sandboxed | ci | unsandboxed
+	Tools               []string           `json:"tools,omitempty"`
+	Sidecars            bool               `json:"sidecars,omitempty"`
+	CPUFallback         bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
 
 	SidecarEnvironments []EnvironmentRecipe `json:"sidecar_environments,omitempty"`
 
