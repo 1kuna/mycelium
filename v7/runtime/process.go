@@ -212,7 +212,14 @@ func (p *process) Kill() error {
 	if p.plan.hasDevice("xpu") {
 		return p.Terminate()
 	}
-	return custodyError(p.g.kill())
+	err := p.g.kill()
+	if err == nil {
+		// Kill waits for the payload cgroup, but the supervisor can still be
+		// draining its exit record. Remove disposable views before returning
+		// so callers can safely remove the attempt directory immediately.
+		cleanupVolatileOverlays(p.plan)
+	}
+	return custodyError(err)
 }
 
 // Background changes the priority alone: what the job itself has paused stays
