@@ -34,11 +34,23 @@ const (
 	savesFresh    = ".myce-copying"
 )
 
-func newSaves(mine, theirs string, uid, gid int) (s *saves, err error) {
-	s = &saves{uid: uid, gid: gid, known: map[string][]byte{}}
+func newSaves(mine, theirs string, uid, gid int) (_ *saves, err error) {
+	s := &saves{uid: uid, gid: gid, known: map[string][]byte{}}
 	if err := os.Mkdir(mine, 0o700); err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if s.theirs != nil {
+			err = errors.Join(err, s.theirs.Close())
+		}
+		if s.mine != nil {
+			err = errors.Join(err, s.mine.Close())
+		}
+		err = errors.Join(err, os.RemoveAll(mine))
+	}()
 	if s.mine, err = os.OpenRoot(mine); err != nil {
 		return nil, err
 	}

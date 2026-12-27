@@ -1,11 +1,17 @@
 package scenario
 
 import (
+	"bytes"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
+	"mycelium/v7/cli"
 	"mycelium/v7/contract"
 )
 
@@ -566,4 +572,69 @@ func TestCustody(t *testing.T) {
 			t.Fatalf("twin: %v", err)
 		}
 	})
+}
+
+// A quiescent snapshot can arrive after another operator has turned the
+// machine back on. The original drain must report that it was interrupted.
+func TestHostOffWaitReportsConcurrentUndrain(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	job := f.submit(command("draining"))
+	f.until("job starts", m.runsAny(job.ID))
+
+	maintenance := "/api/hosts/" + m.id + "/maintenance"
+	handler := f.node.HandlerWith(api.Options{Token: f.token})
+	received := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == maintenance {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			close(received)
+			<-release
+			maps.Copy(w.Header(), rec.Header())
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	unblocked := false
+	defer func() {
+		if !unblocked {
+			close(release)
+		}
+	}()
+
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Main([]string{"host", "off", m.id, "--wait", "--timeout", "5s",
+			"--queue", server.URL, "--token", f.token}, strings.NewReader(""), &stdout, &stderr)
+	}()
+	select {
+	case <-received:
+	case exit := <-done:
+		t.Fatalf("host off exited %d before submitting maintenance: %s", exit, stderr.String())
+	}
+	if state := f.hostOff(contract.HostOff{Machine: m.id}); state.Off != "" || len(state.Running) != 1 {
+		t.Fatalf("undrain did not apply to the busy machine: %+v", state)
+	}
+	if err := m.exit(job.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("undrained machine is quiescent", func() bool {
+		state, err := f.node.Queue.HostState(f.ctx, m.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.Off == "" && state.Quiescent
+	})
+	close(release)
+	unblocked = true
+	if exit := <-done; exit != 1 || !strings.Contains(stderr.String(), "was turned back on") ||
+		!strings.Contains(stderr.String(), "myce host off "+m.id+" --wait") {
+		t.Fatalf("host off --wait exited %d: stdout %q, stderr %q", exit, stdout.String(), stderr.String())
+	}
 }

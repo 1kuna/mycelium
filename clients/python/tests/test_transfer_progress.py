@@ -22,10 +22,11 @@ from mycelium.transfer import _ProgressSocket
 class PartialUploadTests(unittest.TestCase):
     def test_tls_encrypted_progress_and_true_stall(self):
         """Both directions refresh the idle window before a TLS record is complete."""
-        fixtures = Path(__file__).with_name("fixtures")
+        from transfer_tls import transfer_tls
+        cert, key = transfer_tls(self)
         server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        server_context.load_cert_chain(fixtures / "transfer-cert.pem", fixtures / "transfer-key.pem")
-        client_context = ssl.create_default_context(cafile=fixtures / "transfer-cert.pem")
+        server_context.load_cert_chain(cert, key)
+        client_context = ssl.create_default_context(cafile=cert)
         for stall in (False, True):
             with self.subTest(stall=stall):
                 sender, relay_in = socket.socketpair()
@@ -97,9 +98,9 @@ class PartialUploadTests(unittest.TestCase):
                         thread.join()
 
     def test_installed_tls_pin_preserves_authority(self):
-        fixtures = Path(__file__).with_name("fixtures")
-        self._pinned_download(fixtures / "transfer-cert.pem", fixtures / "transfer-key.pem",
-                              fixtures / "transfer-cert.pem")
+        from transfer_tls import transfer_tls
+        cert, key = transfer_tls(self)
+        self._pinned_download(cert, key, cert)
 
     @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL to sign a temporary chain")
     def test_installed_pin_trusts_only_the_named_leaf_in_a_chain(self):
@@ -173,10 +174,10 @@ class PartialUploadTests(unittest.TestCase):
                                         ("Bearer fixture", path, f"bytes={prefix}-")])
 
     def test_installed_fleet_fails_over_to_verified_https(self):
-        fixtures = Path(__file__).with_name("fixtures")
-        cert = fixtures / "transfer-cert.pem"
+        from transfer_tls import transfer_tls
+        cert, key = transfer_tls(self)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, fixtures / "transfer-key.pem")
+        context.load_cert_chain(cert, key)
         requests = []
 
         class Handler(BaseHTTPRequestHandler):

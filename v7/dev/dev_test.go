@@ -8,14 +8,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -51,21 +54,10 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 		n.Close()
 		t.Fatal(err)
 	}
-	listen := func(addr string) net.Listener {
-		t.Helper()
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { l.Close() })
-		return l
-	}
-	listener := listen("127.0.0.1:0")
-	addr := listener.Addr().String()
 	const prefix = 8
 	path := "/api/files/blobs/" + ref.SHA256
 	stream := make(chan net.Conn, 1)
-	first := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	first := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/jobs/fixture" {
 			json.NewEncoder(w).Encode(contract.Job{ID: "fixture", State: contract.StateSucceeded,
 				OutputRefs: contract.FileManifest{"result": ref}})
@@ -86,9 +78,14 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 			t.Error(err)
 		}
 		stream <- conn
-	})}
-	go first.Serve(listener)
-	t.Cleanup(func() { first.Close() })
+	})
+	var current atomic.Value
+	current.Store(first)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current.Load().(http.HandlerFunc).ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	addr := server.Listener.Addr().String()
 	queueClosed := false
 	t.Cleanup(func() {
 		if !queueClosed {
@@ -104,7 +101,15 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 	}()
 	select {
 	case conn := <-stream:
-		first.Close()
+		current.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Keep ownership of the address, but drop every request while the queue is down.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+		}))
 		conn.Close()
 	case <-ctx.Done():
 		t.Fatal("download never started")
@@ -113,7 +118,11 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	queueClosed = true
-	// Leave the listener down longer than the four-second stall window.
+	if other, err := net.Listen("tcp", addr); err == nil {
+		other.Close()
+		t.Fatal("another listener could claim the queue address during its outage")
+	}
+	// Leave the queue down longer than the four-second stall window.
 	select {
 	case code := <-done:
 		t.Fatalf("download exited %d while the queue was down: %s", code, &notice)
@@ -121,14 +130,12 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 	}
 	reopened := openQueue()
 	t.Cleanup(func() { reopened.Close() })
-	restarted := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	current.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == path && r.Header.Get("Range") != "bytes=8-" {
 			t.Errorf("download did not resume: Range = %q", r.Header.Get("Range"))
 		}
 		reopened.Handler.ServeHTTP(w, r)
-	})}
-	go restarted.Serve(listen(addr))
-	t.Cleanup(func() { restarted.Close() })
+	}))
 	select {
 	case code := <-done:
 		if code != 0 {
@@ -604,6 +611,73 @@ func TestDevExitCodeAndUsage(t *testing.T) {
 	}
 }
 
+func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
+	workerErr := errors.New("fixture worker failed")
+	closed := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard,
+			func(Options) (Running, error) {
+				return Running{
+					Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						_, _ = io.WriteString(w, `{"machines":[]}`)
+					}),
+					Workers: func(context.Context, string) error { return workerErr },
+					Close:   func() error { close(closed); return nil },
+				}, nil
+			})
+		if code != 1 {
+			done <- fmt.Errorf("startup returned exit %d, want 1: %v", code, err)
+			return
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, workerErr) {
+			t.Fatalf("startup returned %v, want %v", err, workerErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup hung after the worker stopped")
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("test queue did not close")
+	}
+}
+
+func TestDevReportsFailureToRemoveItsTemporaryRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the generated directory permission failure")
+	}
+	startErr := errors.New("generated startup failure")
+	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
+		dir := filepath.Join(o.Root, "blocked")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return Running{}, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "generated"), nil, 0o600); err != nil {
+			return Running{}, err
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Error(err)
+			}
+			if err := os.RemoveAll(o.Root); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := os.Chmod(dir, 0o500); err != nil {
+			return Running{}, err
+		}
+		return Running{}, startErr
+	})
+	if code != 1 || !errors.Is(err, startErr) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("temporary-root failure returned code %d and error %v", code, err)
+	}
+}
+
 func TestDevClockAdvancesAndFiresTimers(t *testing.T) {
 	c := &Clock{}
 	before := c.Now()
@@ -623,6 +697,20 @@ func TestDevClockAdvancesAndFiresTimers(t *testing.T) {
 	c.Handler().ServeHTTP(rec, bad)
 	if rec.status != 400 {
 		t.Fatalf("negative advance status %d", rec.status)
+	}
+}
+
+func TestDevClockDropsTimersAfterRealTimeExpiry(t *testing.T) {
+	c := &Clock{}
+	select {
+	case <-c.After(time.Millisecond):
+	case <-time.After(time.Second):
+		t.Fatal("timer did not fire")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.timers) != 0 {
+		t.Fatalf("expired timers retained: %d", len(c.timers))
 	}
 }
 
@@ -650,5 +738,36 @@ func TestQueueOpensTheConfiguredDatabase(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "queue.db")); !os.IsNotExist(err) {
 		t.Fatal("opened queue.db instead of the configured database")
+	}
+}
+
+type failedDevListener struct {
+	net.Listener
+	err error
+}
+
+func (l failedDevListener) Accept() (net.Conn, error) { return nil, l.err }
+
+func TestDevReportsListenerFailureAfterBind(t *testing.T) {
+	listenerErr := errors.New("generated listener failure")
+	closed := false
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	code, err := sessionWithListener(ctx, []string{"--", "unused"}, nil, io.Discard, io.Discard,
+		func(Options) (Running, error) {
+			return Running{
+				Handler: http.NotFoundHandler(),
+				Workers: func(ctx context.Context, _ string) error { <-ctx.Done(); return nil },
+				Close:   func() error { closed = true; return nil },
+			}, nil
+		}, func(network, addr string) (net.Listener, error) {
+			l, err := net.Listen(network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return failedDevListener{l, listenerErr}, nil
+		})
+	if code != 1 || !errors.Is(err, listenerErr) || !closed {
+		t.Fatalf("listener failure returned code %d, error %v, queue closed %t", code, err, closed)
 	}
 }

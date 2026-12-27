@@ -200,6 +200,7 @@ func TestKilledWriterKeepsAcknowledgedCommits(t *testing.T) {
 	for round := range 8 {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestKilledWriterKeepsAcknowledgedCommits$")
 		cmd.Env = append(os.Environ(), "STORE_TEST_WRITER="+path)
+		cmd.Stderr = os.Stderr
 		testhost.InheritSlot(cmd)
 		out, err := cmd.StdoutPipe()
 		if err != nil {
@@ -208,7 +209,12 @@ func TestKilledWriterKeepsAcknowledgedCommits(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
 		lines := bufio.NewScanner(out)
+		killed := false
 		for n := 0; lines.Scan(); n++ {
 			var seq uint64
 			if _, err := fmt.Sscanf(lines.Text(), "ack %d", &seq); err != nil {
@@ -216,10 +222,19 @@ func TestKilledWriterKeepsAcknowledgedCommits(t *testing.T) {
 			}
 			acked = seq
 			if n == 20+7*round {
-				cmd.Process.Kill()
+				if err := cmd.Process.Kill(); err != nil {
+					t.Fatalf("round %d: kill writer: %v", round, err)
+				}
+				killed = true
 			}
 		}
-		cmd.Wait()
+		if err := lines.Err(); err != nil {
+			t.Fatalf("round %d: read writer acknowledgements: %v", round, err)
+		}
+		exit := cmd.Wait()
+		if !killed || exit == nil {
+			t.Fatalf("round %d: writer exited without a confirmed test kill: %v", round, exit)
+		}
 		d, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0))) // verifies every row
 		if err != nil {
 			t.Fatalf("round %d: %v", round, err)

@@ -7,9 +7,11 @@ attempt folders; no shared mount is required. The store is **not a backup**.
 
 ## Inputs
 
-- `inputs: {DEST: local/path}` (or `--input DEST=PATH`) uploads files from the
-  project root. They are frozen with the job and copied into its private
-  folder. Only mapped files are uploaded, never a whole folder.
+- `inputs: {DEST: local/path}` maps individual files. A portable command
+  submitted with `myce run -- COMMAND` can also use `--input DEST=FOLDER`
+  to send the folder's files under DEST. Adapter entries accept individual
+  file inputs. Uploaded inputs are frozen with the job and copied into its
+  private folder.
 - From the API or Python, upload first and declare `files`:
 
   ```yaml
@@ -234,9 +236,12 @@ Finished jobs' files are kept for 72 hours, then return `result_expired`. An upl
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
 waits. The queue store has no size of its own; it refuses a new upload with HTTP 507
-`file_store_capacity` only when it would leave the queue's disk below its
-floor (about 40 GiB free). A worker on the same volume then frees that room
-for every class of work alike, and the writer's retry fits.
+`file_store_capacity` when the write and existing reservations cannot fit
+above the disk floor. The floor depends on the size and operating system of
+the queue's disk. The queue can ask its worker on that volume to reclaim
+space. Try again once enough space is available. If active uploads have
+reserved the space, wait for them to finish. If the file cannot fit above
+the floor even on an empty volume, reduce its size.
 
 Each machine runs one disk sweep. It collects worker scratch for a released,
 superseded or succeeded attempt promptly once it has no local custody or
@@ -256,7 +261,9 @@ their full retention.
 Interactive workers, workers with a shared profile and workers installed with
 `--storage-role no-retained-data` apply private storage to every grant.
 They stage inputs and build environments inside the attempt, including public
-packages. They skip prewarming and shared image reuse. After process exit,
+packages. They skip prewarming and shared image reuse. Only an ordinary job's
+environment outlives it on a shared machine, as described in
+[environments on shared machines](#environments-on-shared-machines). After process exit,
 the worker keeps pending results until the queue accepts or abandons them.
 Cleanup resumes from the custody record after a restart.
 
@@ -307,6 +314,34 @@ refused) is deleted with a receipt too. Until a receipt arrives,
 method and preparation time. `retained` lists shared cache scopes and
 `retained_artifacts` lists verified image and wheel identities when present.
 The worker unlinks the files. Queue and NAS copies follow their normal retention.
+
+### Environments on shared machines
+
+An interactive worker, or one with a shared profile, keeps the environments it
+builds from a project's `npm`, `pixi` or Python lock, so the next job with the
+same lock starts at once. It still deletes inputs, outputs, models and job
+folders. The rules for private work are those of any other machine, or stricter:
+
+- A job with `worker_data: ephemeral` leaves nothing there. Its environment is
+  built in the attempt and deleted with it, even one made only of public packages.
+- Without that setting, an environment from a private project or with private
+  packages is kept, as it is on other machines. Mark a job whose packages must
+  not stay.
+- A worker installed with `--storage-role no-retained-data` keeps none.
+- Extensions, wheel images and isolated images are still built in the attempt.
+
+Reuse takes the same checks as on other machines. An environment that is
+unfinished, whose record is damaged, or that an older version built is built again.
+The files inside are not read again, so damage to one of them goes unnoticed
+there as on any other machine.
+
+The kept environments, with the Python that `uv` installed for them, take at
+most a fifth of what would be free without them. That is measured from a quarter
+above the disk floor: from 50 GiB on a Mac, whose floor is 40. When there is less,
+those that save the least build time for their size go first, and at that line none
+is left. The worker checks this after each job and with its disk readings, and
+removes them only while it is in contact with the queue. A local cache trim removes
+them all. The deletion receipt lists `project_package_environment` in `retained`.
 
 ## Resumable jobs
 

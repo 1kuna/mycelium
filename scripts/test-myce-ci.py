@@ -176,6 +176,18 @@ esac
         self.assertEqual((self.scratch / "cancel").read_text().strip(),
                          f"cancel --wait --project sample --key main-ci:{self.sha}:interrupted:50:1")
 
+    def test_run_still_collects_results_when_summary_is_unwritable(self):
+        self.install_stub()
+        self.summary.mkdir()
+        for entries, expected in ((("source",), 0), (("source", "failure"), 1)):
+            with self.subTest(entries=entries):
+                result = self.call(self.command("source-only", *entries))
+                self.assertEqual(result.returncode, expected, result)
+                self.assertEqual(result.stderr.count("Could not write the GitHub step summary"), 1)
+                self.assertIn(f"{self.sha} source: succeeded; job job-source", result.stdout)
+                if "failure" in entries:
+                    self.assertIn(f"{self.sha} failure: failed (exit 2); job job-failure", result.stdout)
+
     def test_cancel_receipts(self):
         self.install_stub()
         for entry, code, diagnostic in (

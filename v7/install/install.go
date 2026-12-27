@@ -275,7 +275,12 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New("storage-disk and storage-disk-gb go together")
 	}
 	if isSet(f, "storage-disk") && n.StorageDisk != "" {
-		if err := files.PrepareDisk(n.StorageDisk); err != nil {
+		if dry {
+			info, err := os.Stat(n.StorageDisk)
+			if err != nil || !info.IsDir() {
+				return errors.Join(err, errors.New("storage disk must be an existing folder"))
+			}
+		} else if err := files.PrepareDisk(n.StorageDisk); err != nil {
 			return err
 		}
 	}
@@ -883,7 +888,7 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 	switch {
 	case ended(err):
 		return nil
-	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
+	case err != nil && now && ctx.Err() == nil && (!errors.As(err, &api) || api.Status == 0):
 		return nil // the queue is out of reach: it moves the work itself once this computer is silent
 	case err != nil:
 		return err

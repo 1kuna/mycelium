@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
@@ -117,6 +118,8 @@ type Inventory struct {
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
+	SourceParts               bool   `json:"source_parts,omitempty"`                // unpacks a source sent in parts, giving all its files one time
+	UnhashedImages            bool   `json:"unhashed_images,omitempty"`             // builds an image from a lock with pins without hashes
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
@@ -163,6 +166,18 @@ const StorageMachine = "storage"
 // shared profile is independent of the installed role.
 func (inv Inventory) RetainsData(interactiveReserveGB uint64) bool {
 	return inv.StorageRole != NoRetainedData && inv.Role != "interactive" && interactiveReserveGB == 0
+}
+
+// KeepsEnvironments reports that the machine may reuse what it built from a
+// project's lock. A shared one may, though it keeps no job's files: only an
+// operator's no-retained-data means nothing at all.
+func (inv Inventory) KeepsEnvironments() bool { return inv.StorageRole != NoRetainedData }
+
+// KeepsEnvironment reports that a machine that keeps no job's files still
+// keeps the environments v runs in. A job whose data must go never leaves one.
+func (v Variant) KeepsEnvironment(ephemeral bool, inv Inventory) bool {
+	return !inv.RetainsData(0) && inv.KeepsEnvironments() && !ephemeral && !v.LeavesPin() && v.HasEnvironment() && v.Extension == "" &&
+		!v.UsesIsolatedImages() && !v.UsesWheelImages() && !inv.lent(v)
 }
 
 // DarwinRepair is the result of local repair for the currently withheld
@@ -343,15 +358,6 @@ func (p Pool) OthersCache() uint64 {
 	return cache - min(cache, p.ReleasableBytes)
 }
 
-// Launches is the RAM that is there for a launch. Beside others on a unified
-// CUDA device it has to be free at once.
-func (p Pool) Launches(atOnce bool) uint64 {
-	if atOnce {
-		return p.FreeBytes - p.OthersCache()
-	}
-	return p.FreeBytes
-}
-
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
 	return p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
@@ -425,6 +431,7 @@ type Sample struct {
 	At             time.Time       `json:"at"`
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
+	Relieves       bool            `json:"relieves,omitempty"`              // the worker makes room by itself once memory runs short, so work there may count for less than its grant
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
 	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
@@ -485,6 +492,9 @@ type DiskVolume struct {
 	// Idle is what evicting unused files would add to RoomBytes, as of the
 	// worker's last count. It is nil before the first.
 	Idle *IdleDisk `json:"idle,omitempty"`
+	// Room after idle eviction if physical free space were unlimited.
+	// Absent on workers without a storage quota or before their first count.
+	QuotaRoom *IdleDisk `json:"quota_room,omitempty"`
 }
 
 // IdleDisk is larger for production, which may also take the files that other
@@ -730,14 +740,16 @@ func (i Inventory) ComparisonFingerprint(v Variant) string {
 	// installation. Worker capability selects the implementation.
 	// Eviction alone only changes the cost of preparing it again.
 	if r := v.Environment; r != nil && r.ImageKey != "" {
-		key := r.Key
-		if i.IsolatedEnvironmentBuilds == "ready" && !i.lent(v) {
+		key, lent := r.Key, i.lent(v)
+		if i.IsolatedEnvironmentBuilds == "ready" && !lent && !i.withholdsImage(*r, lent) {
 			key = r.ImageKey
 		} else if r.IsolatedImage() {
 			return "" // capability disappeared after delivery
 		}
-		sum := sha256.Sum256([]byte(key))
-		base += "/env-" + hex.EncodeToString(sum[:])
+		if !i.withholdsImage(*r, lent) {
+			sum := sha256.Sum256([]byte(key))
+			base += "/env-" + hex.EncodeToString(sum[:])
+		}
 	}
 	if len(v.Tools) == 0 {
 		return base
@@ -791,6 +803,20 @@ type PoolPeak struct {
 	Clean    bool   `json:"clean"`
 	OverE    bool   `json:"over_e,omitempty"` // high-water exceeded the grant (R5)
 	Killed   bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
+	Seen     uint64 `json:"seen,omitempty"`   // with Killed, the most a reading showed: Bytes is the kernel's count, with file cache in it
+}
+
+// Outgrew is what the run is known to need more than. The kernel's count at a
+// kill holds file cache too. Unless a reading of the job's own memory reached
+// its grant, others may have filled the machine, and the same grant can do.
+func (p PoolPeak) Outgrew() uint64 {
+	switch {
+	case !p.Killed || p.Expected == 0: // an old record has no grant
+		return max(p.Bytes, p.Expected)
+	case p.Seen >= p.Expected:
+		return p.Seen
+	}
+	return p.Expected - 1
 }
 
 // ReadyKey is the Ready entry a machine reports once an extension variant
@@ -828,10 +854,22 @@ func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
 	return !j.Recheck && v.Extension != "" && v.Cards == 1 && slices.Contains(ready, FailedKey(v)+"/"+id)
 }
 
+// QualifiedDevices checks the worker's receipts for this exact card set.
+func (j *JobView) QualifiedDevices(v Variant, ready, ids []string) bool {
+	if v.Extension == "" || j.Recheck || len(ids) == 0 {
+		return true
+	}
+	if len(ids) == 1 {
+		return !j.FailedDevice(v, ready, ids[0])
+	}
+	v.Cards = len(ids)
+	return !slices.Contains(ready, FailedKey(v)+"/"+CheckDeviceSet(ids))
+}
+
 // ReusesRecipe is the boundary between an attempt-owned install and a
 // retained recipe. Only the latter can use a Ready key or share build space.
 func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineView) bool {
-	return m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
+	return v.KeepsEnvironment(ephemeral, m.Inventory) || m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
 }
 
 func (v Variant) HasEnvironment() bool {
@@ -881,16 +919,55 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
+// SameLocks reports whether v and o install the same frozen packages.
+func (v Variant) SameLocks(o Variant) bool {
+	same := func(a, b EnvironmentRecipe) bool {
+		return a.Key == b.Key || a.Retarget == b.Retarget && a.Backend == b.Backend && a.Environment == b.Environment && a.Python == b.Python &&
+			a.LockFile == b.LockFile && maps.EqualFunc(a.Files, b.Files, bytes.Equal) && a.FilesRef == nil && b.FilesRef == nil
+	}
+	if v.Environment == nil || o.Environment == nil {
+		return v.Environment == o.Environment && slices.EqualFunc(v.SidecarEnvironments, o.SidecarEnvironments, same)
+	}
+	return same(*v.Environment, *o.Environment) && slices.EqualFunc(v.SidecarEnvironments, o.SidecarEnvironments, same)
+}
+
 // ForInventory selects the isolated image and its cold staging estimate
 // only when the worker proved its build and view capabilities.
 func (v Variant) ForInventory(inv Inventory) Variant {
-	if inv.IsolatedEnvironmentBuilds != "ready" || inv.lent(v) {
+	lent := inv.lent(v)
+	withheld := func(r EnvironmentRecipe) bool { return inv.withholdsImage(r, lent) }
+	if v.Environment != nil && withheld(*v.Environment) || slices.ContainsFunc(v.SidecarEnvironments, withheld) {
+		v = v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+			if withheld(r) {
+				r.ImageKey, r.UnhashedImage = "", false
+			}
+			return r
+		})
+	}
+	if inv.IsolatedEnvironmentBuilds != "ready" || lent {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv)
 	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
 		return r.SelectImage().withTargetStaging(target)
 	})
+}
+
+// withholdsImage reports that r's image must not be named to this worker. One
+// from before UnhashedImages refuses such a lock for good, which would fail
+// the job. A guest's environment comes from a machine this inventory does not
+// describe, so it installs as before.
+func (inv Inventory) withholdsImage(r EnvironmentRecipe, lent bool) bool {
+	return r.UnhashedImage && (lent || !inv.UnhashedImages)
+}
+
+// BuildsImages reports whether this worker can build every image v selected.
+func (inv Inventory) BuildsImages(v Variant) bool {
+	builds := func(r EnvironmentRecipe) bool {
+		return !r.IsolatedImage() || inv.IsolatedEnvironmentBuilds == "ready" && (inv.UnhashedImages || !r.UnhashedImage)
+	}
+	return (v.Environment == nil || builds(*v.Environment)) &&
+		!slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool { return !builds(r) })
 }
 
 // lent reports that inv's machine runs v in a guest. Its environment then
@@ -1194,8 +1271,10 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
-	Checking   map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
+	StoreHost   string          `json:"-"`
+	StoreVolume string          `json:"-"`
+	RebuildFor  []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
+	Checking    map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
@@ -1210,16 +1289,18 @@ type Snapshot struct {
 }
 
 type MachineView struct {
+	LastSeen     time.Time         `json:"-"`          // when the queue accepted the last check-in
 	Preparing    map[string]uint64 `json:",omitempty"` // builds offered or under way -> the disk each was admitted with
 	ID           string
-	Session      string                               `json:"-"`
-	Version      string                               // the release the machine's worker last checked in with
-	LoadFailures map[WorkKey]map[string]LaunchFailure `json:"-"` // engine recipe -> variant key -> why it can't launch here
+	Session      string               `json:"-"`
+	Version      string               // the release the machine's worker last checked in with
+	Refusals     map[WorkKey]Refusals `json:"-"` // engine recipe -> why an earlier engine of it couldn't launch here
 	Inventory    Inventory
 	Sample       Sample
 	Role         string            // node | services | interactive (MY-45, MY-62)
 	Fresh        bool              // an accepted report from this queue session is still on time
 	Silent       bool              // past the check-in deadline or declared lost
+	Lost         bool              // the queue has declared the machine lost, beyond a late check-in
 	Allowance    time.Duration     // measured check-in allowance: bounds waits on this machine's next report
 	Off          string            // non-empty: operator maintenance reason (whole host)
 	DevicesOff   map[string]string // device ID -> reason
@@ -1302,62 +1383,6 @@ const (
 )
 
 // JobView is one schedulable job as the planner sees it.
-// LaunchFailure ties a failed launch to the worker evidence it ran against.
-type LaunchFailure struct {
-	Session     string `json:"session"`
-	Version     string `json:"version,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Detail      string `json:"detail"`
-	// Until is when to try again. Failures counts the launches refused in a row.
-	Until    *time.Time `json:"until,omitempty"`
-	Failures int        `json:"failures,omitempty"`
-	// Unsupported marks an environment that can't be installed on this platform.
-	Unsupported bool `json:"unsupported,omitempty"`
-	// Cache marks a launch that lacked RAM only because file cache held it.
-	Cache bool `json:"cache,omitempty"`
-	// Setup marks an environment that could not be built, for a reason that is not known to be the job's.
-	Setup bool `json:"setup,omitempty"`
-}
-
-// Holds reports whether a machine still shows the evidence the launch failed against.
-func (f LaunchFailure) Holds(session, version, fingerprint string, now time.Time) bool {
-	return f.Session == session && f.Version == version && f.Fingerprint == fingerprint &&
-		(f.Until == nil || now.Before(*f.Until))
-}
-
-const maxLaunchRetryDelay = 32 * EnvironmentRetryDelay
-
-// RetryAfter schedules the next try, later each time in a row it fails.
-func (f *LaunchFailure) RetryAfter(last LaunchFailure, now time.Time) {
-	if !last.Recent(f.Session, f.Version, f.Fingerprint, now) {
-		last.Failures = 0
-	}
-	f.Failures = last.Failures + 1
-	until := now.Add(f.pause())
-	f.Until = &until
-}
-
-func (f LaunchFailure) pause() time.Duration {
-	return min(EnvironmentRetryDelay<<min(max(f.Failures-1, 0), 10), maxLaunchRetryDelay)
-}
-
-// FailedAt is when the launch failed.
-func (f LaunchFailure) FailedAt() time.Time {
-	if f.Until == nil {
-		return time.Time{}
-	}
-	return f.Until.Add(-f.pause())
-}
-
-// SetupDisproves is how long a command that began can still speak against an
-// earlier failure: none before it is Recent after that.
-const SetupDisproves = 2 * maxLaunchRetryDelay
-
-// Recent reports whether another failure would follow this one in a row.
-func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Time) bool {
-	return f.Holds(session, version, fingerprint, now.Add(-maxLaunchRetryDelay))
-}
-
 type JobView struct {
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
@@ -1366,8 +1391,7 @@ type JobView struct {
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
 
-	Opening       *Opening       `json:",omitempty"`
-	Refused       map[string]int // recent launch refusals by machine for this job
+	Opening       *Opening `json:",omitempty"`
 	ID            string
 	Project       string
 	Class         string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
@@ -1407,6 +1431,7 @@ type JobView struct {
 	FormSaves     map[string][]ExecutionTarget `json:",omitempty"` // by variant key: a rebuilt form with a save of its own goes on from that instead, on these
 	Frozen        bool                         `json:",omitempty"` // its save is the whole job, which only a guest can wake
 	Needs         []string                     `json:",omitempty"` // and only where a lane has these Features
+	SourceInParts bool                         `json:",omitempty"` // only a worker that knows parts can unpack it (Inventory.SourceParts)
 	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
@@ -1420,17 +1445,23 @@ type JobView struct {
 	PrivateDisk DiskNeeds  // input manifests and job disk declarations before selecting a host
 	Ephemeral   bool       // job-owned data must stay under its attempt's private root
 
-	DiskRetries map[string]DiskRetry `json:"-"`
-	RAMRetries  map[string]RAMRetry  `json:"-"`
+	Refusals Refusals `json:"-"` // why machines could not take it, until it starts there
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
-
-	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
 
 	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
 	CutOff  bool   `json:",omitempty"` // it ran until its machine went silent: its room elsewhere is due now
+
+	Copy *JobCopy `json:",omitempty"` // while it runs: what it goes on from if its machine is lost
+}
+
+// JobCopy is a recent copy of a whole running job, safe outside its machine.
+type JobCopy struct {
+	Missing  map[string]int64 // bytes yet to fetch, by destination
+	Standby  string           // previous destination, retained while it can take over
+	Takeover time.Duration    // time to notice the loss
 }
 
 // Resumes reports whether v could go on from its save on machines of kind k.
@@ -1582,7 +1613,7 @@ func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 
 			if recipe == nil {
 				return
 			}
-			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" {
+			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" && !m.Inventory.withholdsImage(*recipe, false) {
 				selected := recipe.withTargetStaging(target)
 				add(2 * selected.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
 			} else {
@@ -1864,6 +1895,8 @@ type ReplicaLocation struct {
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
+	ColdJob        string                     `json:"-"`
+	ColdFree       uint64                     `json:"-"` // physical free space needed for ColdJob, including the floor
 	Openings       map[string]*Opening        `json:",omitempty"`
 	ReplicaReasons map[ReplicaLocation]string `json:"-"`
 
@@ -1890,6 +1923,10 @@ type Plan struct {
 	Builds         map[string][]*Build               `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
 	Environments   map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 
+	// Standby is where each running job with a copy would go on if its
+	// machine were lost: job -> machine. Nothing is kept free for it.
+	Standby map[string]string `json:",omitempty"`
+
 	// Paused is a wanted state, not an event: attempt -> the job it makes
 	// room for, "" for pressure. An attempt left out runs.
 	Paused map[AttemptRef]string `json:"-"`
@@ -1914,6 +1951,8 @@ type PlanFailure struct {
 // waiting for it need. A check-in reads this instead of the jobs, so its cost
 // does not grow with their number.
 type Build struct {
+	LostBuilders []LostBuilder `json:"-"` // recheck before offering this fallback
+
 	Recipe *EnvironmentRecipe
 	Jobs   []string   `json:",omitempty"` // in rank order
 	Form   *FormBuild `json:",omitempty"` // it is rebuilt for this form, and its failure is charged to no job
@@ -1924,6 +1963,11 @@ type Build struct {
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
 	DiskWeight int      `json:",omitempty"` // the lead job's Share
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
+}
+
+// LostBuilder identifies a build the planner discounted because its machine was lost.
+type LostBuilder struct {
+	Machine, Key string
 }
 
 // StillBuilding says whether m has key under way and is blocked only until its
@@ -2004,8 +2048,7 @@ const (
 	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 
-// Sized is what a running attempt that began as a guess was counted at when
-// a start beside it was decided.
+// Sized is what a running attempt that began as a guess counts for.
 type Sized struct {
 	Ref  AttemptRef        `json:"ref"`
 	Need map[string]uint64 `json:"need"`
@@ -2024,7 +2067,6 @@ type Start struct {
 	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
-	Aside         int64             `json:",omitempty"` // usable RAM (Pool.Launches) the planner left out of the room for its launch
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
 	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now
@@ -2146,6 +2188,51 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// WantCold asks for the smallest physical target that lets one start fit.
+// The worker can evict its idle files once the store covers the remaining gap.
+// Neither another volume nor a storage quota can be helped by a cold copy.
+func (p *Plan) WantCold(job, volume string, sample Sample, production bool, need func(string) uint64) {
+	if sample.DiskStale || volume == "" {
+		return
+	}
+	var target uint64
+	for _, v := range sample.Disk {
+		if v.WritesUnpaired {
+			return
+		}
+		n := need(v.ID)
+		if n <= v.RoomBytes {
+			continue
+		}
+		if v.Idle == nil {
+			return
+		}
+		reach := v.Reach(production)
+		if n <= reach {
+			continue
+		}
+		if v.ID != volume || n > v.LentBytes {
+			return
+		}
+		if v.QuotaRoom != nil {
+			limit := v.QuotaRoom.ForOthers
+			if production {
+				limit = v.QuotaRoom.ForProduction
+			}
+			if n > limit {
+				return
+			}
+		}
+		target = AddBytes(AddBytes(v.FreeBytes, v.OverBytes), n-reach)
+		if target > v.TotalBytes {
+			return
+		}
+	}
+	if target > 0 && (p.ColdFree == 0 || target < p.ColdFree) {
+		p.ColdJob, p.ColdFree = job, target
+	}
 }
 
 // WantDisk asks a worker to make room on a volume for waiting work. A request

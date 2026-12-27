@@ -77,8 +77,11 @@ if writes:
 if summary:
     print("\n== test cost ==", *summary, sep="\n", flush=True)
     if step := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(step, "a") as receipt:
-            receipt.write("```\n" + "\n".join(summary) + "\n```\n")
+        try:
+            with open(step, "a") as receipt:
+                receipt.write("```\n" + "\n".join(summary) + "\n```\n")
+        except OSError as error:
+            print(f"could not write the step summary: {error}", file=sys.stderr)
 
 missing = required - (tested & passed)
 for package in sorted(missing):

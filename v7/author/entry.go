@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -29,7 +30,10 @@ func readEntry(adapterPath, name string, narrow *string) (selected, string, erro
 	if adapterPath == "" {
 		adapterPath = filepath.Join(".mycelium", "adapter.yaml")
 	}
-	data, err := os.ReadFile(adapterPath)
+	data, err := readDocument(adapterPath)
+	if errors.Is(err, errDocumentTooLarge) {
+		return selected{}, "", refusal(64, "adapter_invalid: "+err.Error())
+	}
 	if err != nil {
 		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
 	}
@@ -67,6 +71,17 @@ func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selecte
 	}
 	return p, root, nil
 }
+
+// BlockedRetry carries the identity of a pending submission but no paths
+// to upload. Its original reply may have been lost.
+type BlockedRetry struct {
+	error
+	Spec        contract.Spec
+	Receipt     string
+	Fingerprint string
+}
+
+func (e *BlockedRetry) Unwrap() error { return e.error }
 
 // LockEntry freezes source and inputs privately, then adopts or publishes
 // a receipt under the checkout lock. The upload pin protects those bytes
@@ -181,7 +196,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
-	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock)
+	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS)
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -218,7 +233,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
 	sent.Homes = names.homes()
-	cmd.Discovery.Named, cmd.Discovery.Notes = names.sent, names.notes
+	cmd.Discovery.Named = names.sent
 	if len(pieces) > 0 {
 		cmd.Discovery.trial = pieces[0].Args
 	}
@@ -231,6 +246,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.Outputs[WrittenFiles] = "results"
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
 	}
+	cmd.Discovery.Notes = names.notes
 	cmd.Discovery.Inferred.Supplied = suite.supplied
 	if filed != "" {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, filed)
@@ -303,8 +319,12 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
-		if !provided(locked, command[0]) {
+		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.spec, command[0])
+			// Command Line Tools also ship xcrun, but lack simctl.
+			if command[0] == "xcrun" && len(command) > 1 && command[1] == "simctl" {
+				requireTool(&e.spec, "xcodebuild")
+			}
 		}
 	}
 	if err := e.validate(); err != nil {
@@ -374,9 +394,40 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 	if err = ownFolder(receipts); err != nil {
 		return contract.Submission{}, nil, err
 	}
+	// Unlike priority, --preemptible participates in the queue fingerprint.
+	pl.Preemptible = pl.Preemptible || o.Preemptible
 	dir, r, release, err := pl.stageEntry(ctx, receipts, key, beforePublish)
 	if err != nil {
 		return contract.Submission{}, nil, err
+	}
+	if r.reusedStage {
+		source := manifest{}
+		for name, ref := range r.Spec.Files {
+			if contract.SourcePart(name) {
+				source[name] = fileRef{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
+			}
+		}
+		if err := pl.checkSource(dir, source); err != nil {
+			defer release()
+			path := filepath.Join(dir, "receipt.json")
+			if r.Fingerprint == "" {
+				// An older receipt can only be reconstructed if this client
+				// understands every field that contributed to the fingerprint.
+				f, readErr := os.Open(path)
+				if readErr != nil {
+					return contract.Submission{}, nil, readErr
+				}
+				defer f.Close()
+				decoder := json.NewDecoder(f)
+				decoder.DisallowUnknownFields()
+				if decoder.Decode(&receipt{}) != nil {
+					return contract.Submission{}, nil, refusal(64, "this saved submission needs a newer myce. Retry with the same key after updating")
+				}
+				r.Spec.Preemptible = r.Spec.Preemptible || o.Preemptible
+				r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
+			}
+			return contract.Submission{}, nil, &BlockedRetry{err, r.Spec, path, r.Fingerprint}
+		}
 	}
 	sub, err := stagedSubmission(dir, r)
 	if err != nil {
@@ -407,6 +458,7 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		}
 		return receipt{}, false, refusal(65, msg+"; use a new --key to create another job")
 	}
+	r.reusedStage = true
 	return r, r.JobID == "" || uploading(dir), nil
 }
 
@@ -450,6 +502,12 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		}
 		return pinSubmission(lockPath, dir, r)
 	}
+	// An acknowledged receipt may need its canonical source rebuilt. Keep
+	// accepting a legacy zero-byte snapshot only when it rebuilds the same tar.
+	if r.JobID != "" {
+		saved := r.Spec.Files[contract.SourceBundle]
+		pl.retrySource = fileRef{SHA256: saved.SHA256, SizeBytes: saved.SizeBytes}
+	}
 	stage, guard, err := beginFreeze(receipts)
 	unlock()
 	if err != nil {
@@ -478,7 +536,8 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		return "", receipt{}, nil, err
 	}
 	defer unlock()
-	current, ready, err := pl.existingStage(dir, key)
+	dir = dirFor(r.Key)
+	current, ready, err := pl.existingStage(dir, r.Key)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -534,7 +593,7 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 		return contract.Submission{}, err
 	}
 	for name, file := range r.Uploads {
-		if name == "files/.myce-source.tar" {
+		if name == "files/"+contract.SourceBundle {
 			sub.Source = filepath.Join(dir, file)
 		} else {
 			sub.LocalInputs[strings.TrimPrefix(name, "files/")] = filepath.Join(dir, file)
@@ -545,7 +604,7 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 
 // AdapterEntries lists entries in stable order without requiring a default.
 func AdapterEntries(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return nil, err
 	}
@@ -569,6 +628,9 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	p, root, err := decodeEntry(data, path, entry, platform)
 	if err != nil {
 		return sub, err
+	}
+	if err := p.supplyTools(ctx, root); err != nil {
+		return sub, refusal(64, err.Error())
 	}
 	return preview(ctx, root, p, contract.Overrides{Platform: platform})
 }
@@ -641,7 +703,8 @@ func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error)
 			return receipt{}, err
 		}
 	}
-	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
+	r := receipt{Key: f.spec.SubmissionKey, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
+	r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
 	}
@@ -739,7 +802,7 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 // Batch reads a `myce submit` job file: one strict YAML job, advanced
 // folded. Its inputs stay local paths for the caller to upload.
 func Batch(path string) (contract.Submission, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return contract.Submission{}, err
 	}
@@ -816,7 +879,7 @@ func Command(o contract.Overrides, cmd []string, gpu string, cpu int, project, c
 // Both static and live checks recognize an adapter by its entries, regardless
 // of filename. Each path still decodes the entire document strictly.
 func readSpec(path, entry string) ([]byte, bool, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return nil, false, err
 	}
@@ -849,6 +912,14 @@ func Check(path, entry string) error {
 		}
 		return nil
 	}
-	_, err = decodeBatch(data, path)
+	sub, err := decodeBatch(data, path)
+	if err != nil {
+		return err
+	}
+	if sub.Spec.Pipeline != nil {
+		_, _, err = sub.Spec.PreparePipeline()
+	} else {
+		_, err = sub.Spec.PrepareJob()
+	}
 	return err
 }

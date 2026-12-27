@@ -1,8 +1,10 @@
 import io
 import hashlib
 import json
+import os
 from contextlib import redirect_stderr
 from pathlib import Path
+import selectors
 import socket
 import tempfile
 import threading
@@ -11,7 +13,8 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from mycelium import Client, TransferStalledError
-from mycelium.transfer import _ProgressSocket
+from mycelium.adaptive import retry_after
+from mycelium.transfer import _Poll, _ProgressSocket
 
 
 class Clock:
@@ -37,6 +40,15 @@ class Reply(io.BytesIO):
 
 
 class AdaptiveTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires time.tzset")
+    def test_retry_after_uses_utc_for_legacy_http_dates(self):
+        try:
+            with patch.dict(os.environ, {"TZ": "EST5"}):
+                time.tzset()
+                self.assertEqual(retry_after("Thu Nov  5 12:00:07 2026", Clock().time()), 7)
+        finally:
+            time.tzset()
+
     def test_interrupted_download_resumes_or_exhausts_one_window(self):
         body = b"accepted artifact"
         ref = {"sha256": hashlib.sha256(body).hexdigest(), "size_bytes": len(body)}
@@ -100,6 +112,42 @@ class AdaptiveTests(unittest.TestCase):
                 self.assertEqual(client.wait("job")["state"], "succeeded")
                 self.assertTrue(holds)
                 self.assertGreaterEqual(holds[-1], holds[0])
+
+    def test_wait_deadline_uses_queue_clock_across_new_year(self):
+        from datetime import datetime, timedelta
+        before = datetime.fromisoformat("2026-12-31T23:59:30-05:00")
+        deadline = "2027-01-01T05:00:30.000000000Z"
+        for skew in (-180, 180):
+            for finishes in (True, False):
+                with self.subTest(skew=skew, finishes=finishes):
+                    clock = Clock()
+                    clock.time = lambda: before.timestamp() + skew + clock.now
+                    client = Client(token="fixture")
+                    client._clock = clock
+                    requests = []
+
+                    def respond(request, **kwargs):
+                        if request.get_method() == "GET":
+                            return Reply({"id": "job", "state": "succeeded"})
+                        seconds = json.loads(request.data)["seconds"]
+                        if requests:
+                            clock.now += seconds
+                        requests.append(seconds)
+                        state = "succeeded" if finishes and clock.now >= 40 else "running"
+                        queue_time = (before + timedelta(seconds=clock.now)).isoformat()
+                        return Reply({"queue_time": queue_time, "jobs": [{
+                            "id": "job", "state": state, "revision": 1,
+                            "spec": {"deadline": deadline},
+                        }]})
+
+                    client._urlopen = respond
+                    if finishes:
+                        self.assertEqual(client.wait("job", timeout=80)["state"], "succeeded")
+                        self.assertEqual(clock.now, 40)
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, "job is still running"):
+                            client.wait("job", timeout=80)
+                        self.assertEqual(clock.now, 60)
 
     def test_retry_after_no_retry_count_limit_and_owner_timeout(self):
         for status in (429, 503):
@@ -187,33 +235,34 @@ class AdaptiveTests(unittest.TestCase):
 class BufferedProgressTests(unittest.TestCase):
     def test_buffered_progress_survives_wire_gaps_and_then_stalls(self):
         for owner in (None, .8):
-            with self.subTest(owner=owner):
+            clock = Clock()
+            with self.subTest(owner=owner), patch("mycelium.transfer.time", clock):
                 receiver, sender = socket.socketpair()
-                stop = threading.Event()
-                def produce():
-                    try:
-                        for _ in range(6):
-                            sender.sendall(b"x" * 8192)
-                            if stop.wait(.05):
-                                return
-                        stop.wait()
-                    finally:
-                        sender.close()
-                thread = threading.Thread(target=produce, daemon=True)
-                thread.start()
-                deadline = None if owner is None else time.monotonic() + owner
-                transfer = _ProgressSocket(receiver, deadline=deadline)
-                try:
+                chunk = b"x" * 8192
+                bursts = iter([chunk] * 6)
+
+                check_events = self.assertEqual
+
+                class ScheduledSelector(_Poll):
+                    def select(self, budget):
+                        check_events(self.get_key(receiver).events, selectors.EVENT_READ)
+                        data = next(bursts, b"")
+                        if data and budget >= .05:
+                            clock.now += .05
+                            sender.sendall(data)
+                        else:
+                            clock.now += budget
+                        return super().select(0)
+
+                with receiver, sender, patch("mycelium.transfer._Poll", ScheduledSelector):
+                    transfer = _ProgressSocket(receiver, deadline=owner)
                     with transfer.makefile("rb") as stream:
-                        total = 0
-                        while total < 6 * 8192:
-                            total += len(stream.read1(256))
-                        with self.assertRaises(TimeoutError):
+                        for _ in range(6 * (len(chunk) // 256)):
+                            self.assertEqual(stream.read1(256), b"x" * 256)
+                        self.assertAlmostEqual(clock.now, .3)
+                        with self.assertRaisesRegex(TimeoutError, "file transfer made no network progress"):
                             stream.read1(256)
-                finally:
-                    stop.set()
-                    receiver.close()
-                    thread.join()
+                        self.assertAlmostEqual(clock.now, 1.3 if owner is None else owner)
 
 class LongPollCompletionTests(unittest.TestCase):
     def test_completion_between_long_polls_is_observed_before_owner_timeout(self):

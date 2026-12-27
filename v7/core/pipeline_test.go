@@ -349,3 +349,31 @@ func TestItemCancelKeepsSiblingLeases(t *testing.T) {
 		t.Fatal("kept a resident that ignores the cancel of its only item")
 	}
 }
+
+func TestPipelineSubmitReportsIndependentStageErrors(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	stage := spec("resident")
+	stage.After = &contract.PieceDependency{Job: "upstream"}
+	stage.Isolation = "native"
+	s := contract.Spec{Name: "pipeline", Project: "p", SubmissionKey: "invalid-stage",
+		Pipeline: &contract.PipelineSpec{
+			Stages: []contract.PipelineStage{{Name: "stage", Job: stage, IdleTimeout: "tomorrow"}},
+			Tasks:  []contract.PipelineTask{{Key: "task"}},
+		}}
+	_, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s})
+	var refusal *contract.APIError
+	if !errors.As(err, &refusal) || refusal.Status != 400 {
+		t.Fatalf("submit error: %v", err)
+	}
+	for _, message := range []string{
+		"stage edges and task inputs belong to the pipeline",
+		"resident stages require the sandboxed mailbox runtime",
+		"protocol 1 takes 1 to 256 items",
+		"idle_timeout must be a nonnegative duration",
+	} {
+		if !strings.Contains(refusal.Message, message) {
+			t.Errorf("missing %q from %v", message, refusal)
+		}
+	}
+}

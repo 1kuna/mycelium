@@ -115,6 +115,28 @@ printf 'xcode-ios-simulator-ok\n' > "$MYCE_CHECK_OUTPUT"
 `probes/xcode.ok` holds `xcode-ios-simulator-ok` and a newline; the input can
 be empty.
 
+#### iOS Simulator tests
+
+On a Mac with separate plain-job accounts and an installed iOS runtime,
+request `tools: [xcodebuild]` and use the tools on `PATH`. For example,
+choose a device type supported by that runtime and run:
+
+```sh
+xcodebuild test -scheme Sample -destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+The first simulator command gives the account's launchd services a writable
+home. The job starts with an empty device set. A named iOS Simulator
+destination creates the matching device if missing. For a custom name, run
+`xcrun simctl create` in the same job. Calls to `xcrun simctl` and
+`xcodebuild` share the set until the attempt ends. Use a single job for
+create, boot and test. Devices and their IDs do not persist across attempts.
+
+Explicit device sets and absolute tool paths bypass this setup. Xcode may
+still log a warning about its default set under `/var/empty` while using
+the job's set. Check the test result. This setup does not apply to Seatbelt
+jobs or extensions.
+
 #### Report a qualification error
 
 A failing check can print one JSON object on its own log line (at most 512
@@ -333,10 +355,12 @@ myce extension check --gpu xpu --device 0 example@1     # --gpu cpu without --de
 ```
 
 `add` registers the frozen folder (identical re-adds are no-ops). `check` runs
-setup and the qualification check through the worker; `--timeout` (default 10
-minutes) bounds each check's execution, and a check gets an hour to start. A
-check that never started leaves the earlier result unchanged. On failure the
-CLI prints the check log path; fix, bump the version, add and check again.
+setup and the qualification check through the worker. Use `--timeout DURATION`
+to limit the check's execution time. By default the check runs until it exits
+or is cancelled. A check that never started leaves the earlier result
+unchanged. On failure the CLI prints the available check output and the queue
+submission key. Fix the failure, bump the version, add the extension and check
+it again.
 
 The check reads the baseline's `input` from the extension folder as
 `MYCE_CHECK_INPUT` and writes `MYCE_CHECK_OUTPUT`. When a job's first attempt

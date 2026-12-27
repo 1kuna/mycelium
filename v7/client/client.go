@@ -14,14 +14,18 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -34,6 +38,9 @@ type Config struct {
 	HTTP                      *http.Client
 	// RetryOutput receives queue restart notices. It defaults to os.Stderr.
 	RetryOutput io.Writer
+	// SlowedOutput is told when myce quiet slows an upload. It defaults to
+	// RetryOutput.
+	SlowedOutput io.Writer
 }
 
 // Joining is the private joining file (mode 0600) in r6.77's format, so the
@@ -50,13 +57,14 @@ type Joining struct {
 
 // Client talks to one queue. It is safe for concurrent use.
 type Client struct {
-	base        *url.URL
-	token       string
-	pin         string
-	hc          *http.Client
-	retryOutput io.Writer
-	retryMu     sync.Mutex
-	period      time.Duration // transport recovery period (RFC 6298's one second)
+	base         *url.URL
+	token        string
+	pin          string
+	hc           *http.Client
+	retryOutput  io.Writer
+	slowedOutput io.Writer
+	retryMu      sync.Mutex
+	period       time.Duration // transport recovery period (RFC 6298's one second)
 }
 
 // New builds a client from explicit values, filling empty ones from the
@@ -65,9 +73,6 @@ func New(c Config) (*Client, error) {
 	pin, err := joining(&c)
 	if err != nil {
 		return nil, err
-	}
-	if c.HTTP == nil && c.JoiningFile != "" && pin != "" {
-		c.HTTP = &http.Client{Transport: savedAddress(c.Queue, c.JoiningFile, pin)}
 	}
 	return build(c, pin)
 }
@@ -103,14 +108,19 @@ func build(c Config, pin string) (*Client, error) {
 	hc := c.HTTP
 	if hc == nil {
 		hc = &http.Client{Transport: http.DefaultTransport}
-		if pin != "" {
+		if pin != "" && c.JoiningFile != "" {
+			hc.Transport = savedAddress(c.Queue, c.JoiningFile, pin)
+		} else if pin != "" {
 			hc.Transport = contract.PinnedTransport(pin)
 		}
 	}
 	if c.RetryOutput == nil {
 		c.RetryOutput = os.Stderr
 	}
-	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, period: time.Second}, nil
+	if c.SlowedOutput == nil {
+		c.SlowedOutput = c.RetryOutput
+	}
+	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, slowedOutput: c.SlowedOutput, period: time.Second}, nil
 }
 
 // FromInstalled builds the client this machine's installation uses. An
@@ -174,6 +184,13 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 			err = json.Unmarshal(data, &cfg)
 		}
 		if err == nil {
+			// A setting this release doesn't know may be a misspelled limit
+			// on what is rebuilt, so then nothing is.
+			strict := json.NewDecoder(bytes.NewReader(data))
+			strict.DisallowUnknownFields()
+			if e := strict.Decode(new(contract.NodeConfig)); e != nil {
+				cfg.Unknown, cfg.RebuildFor = strings.TrimPrefix(e.Error(), "json: unknown field "), []string{}
+			}
 			return cfg, nil
 		}
 		last = err
@@ -270,6 +287,7 @@ type request struct {
 	header        http.Header
 	replay        bool
 	singleAttempt bool
+	wrote         *atomic.Bool // optional record of the current attempt's completed HTTP write
 	hold          time.Duration
 }
 
@@ -355,6 +373,11 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		} else {
 			delay = min(10*time.Second, 2*delay)
 		}
+		// Wait clients can lose their polls together. Spread the next round
+		// over one recovery period without retrying before Retry-After.
+		if r.method+" "+r.path == contract.RouteWait && c.period > 0 {
+			pause += min(rand.N(c.period), time.Duration(math.MaxInt64)-pause)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -363,10 +386,13 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 	}
 }
 
-func (c *Client) say(notice string) {
+func (c *Client) say(notice string)       { c.tell(c.retryOutput, notice) }
+func (c *Client) saySlowed(notice string) { c.tell(c.slowedOutput, notice) }
+
+func (c *Client) tell(w io.Writer, notice string) {
 	c.retryMu.Lock()
 	defer c.retryMu.Unlock()
-	fmt.Fprintln(c.retryOutput, notice)
+	fmt.Fprintln(w, notice)
 }
 
 func (r request) queueUnavailable(err error) bool {
@@ -420,6 +446,16 @@ func (c *Client) watchedAttempt(ctx context.Context, r request, read func(*http.
 }
 
 func (c *Client) attempt(ctx context.Context, r request) (*http.Response, error) {
+	if r.wrote != nil {
+		r.wrote.Store(false)
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					r.wrote.Store(true)
+				}
+			},
+		})
+	}
 	var body io.Reader
 	if r.body != nil {
 		body = bytes.NewReader(r.body)

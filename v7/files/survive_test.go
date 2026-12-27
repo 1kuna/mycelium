@@ -609,7 +609,7 @@ func TestAFileWithNoGoodCopyIsAskedForAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer again.Close()
-			if _, err := Upload(t.Context(), web.URL, "", web.Client(), again, nil); err != nil {
+			if _, err := Upload(t.Context(), web.URL, "", web.Client(), again, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if f != nil {
@@ -1317,7 +1317,7 @@ func TestTheQueueTakesACopyBackBeforeItDecides(t *testing.T) {
 	if err := s.Remove(t.Context(), ref); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.putVerified(t.Context(), strings.NewReader(string(data)), ref, true); err != nil {
+	if err := s.putVerified(t.Context(), strings.NewReader(string(data)), ref, returnBlob); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := exists(s.blobPath(ref.SHA256)); ok {

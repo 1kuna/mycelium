@@ -180,7 +180,7 @@ type launchStatus struct {
 	Cause    string        `json:"cause,omitempty"` // private diagnostic for the supervisor
 	Fault    string        `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
 	Resource string        `json:"resource,omitempty"`
-	Errno    syscall.Errno `json:"errno,omitempty"`
+	Errno    syscall.Errno `json:"errno,omitempty"` // with Detail, all a host's fault says publicly
 }
 
 // Public faults (contract.Exit.Cause).
@@ -235,6 +235,9 @@ func closeInheritedFiles(first int) error {
 // which may have restarted meanwhile. Every way it ends records an exit:
 // the launcher's report of the command, or the host's fault.
 func supervise(path string, disposable bool) int {
+	// Handled, not ignored: an ignored disposition would pass to the job at
+	// exec. A write to the worker's stream after it restarts must not end us.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	// fd 3 carries the exit to the worker that started this tree, so a full
 	// or unwritable disk never hides it from that worker. After a worker
 	// restart nobody reads it, and the record file is what the next one reads.
@@ -398,9 +401,6 @@ func supervise(path string, disposable bool) int {
 	}
 	terms := make(chan os.Signal, 1)
 	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	// Handled, not ignored: an ignored disposition would pass to the job at
-	// exec. A write to the worker's stream after it restarts must not end us.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	// A cgroup survives the supervisor. Leave its teardown to the worker,
 	// which can reach even members hidden from a process table scan.
 	if !p.KernelGroup {
@@ -426,17 +426,7 @@ func supervise(path string, disposable bool) int {
 	copied := make(chan struct{})
 	go func() {
 		defer close(copied)
-		buf := make([]byte, 32<<10)
-		for {
-			n, err := outR.Read(buf)
-			if n > 0 {
-				log.Write(buf[:n])
-				os.Stdout.Write(buf[:n]) // the worker's stream; gone after a worker restart
-			}
-			if err != nil {
-				return
-			}
-		}
+		relaySupervisorOutput(outR, log, os.Stdout, os.Stderr)
 	}()
 	go func() {
 		for sig := range terms {
@@ -527,6 +517,7 @@ func supervise(path string, disposable bool) int {
 		rec.Errno, rec.Detail = st.Errno, st.Detail
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
+		rec.Detail = "no_status"
 		if !ready && len(p.Policy.ImageCopies) > 0 {
 			// Bubblewrap exits before invoking the launcher when it cannot
 			// install the private cache mask or a copy's bind mount.
@@ -551,6 +542,24 @@ func supervise(path string, disposable bool) int {
 	outR.SetReadDeadline(time.Now().Add(time.Second))
 	<-copied
 	return finish(rec)
+}
+
+func relaySupervisorOutput(out io.Reader, spool, live, diagnostics io.Writer) {
+	buf := make([]byte, 32<<10)
+	reported := false
+	for {
+		n, err := out.Read(buf)
+		if n > 0 {
+			if _, writeErr := spool.Write(buf[:n]); writeErr != nil && !reported {
+				fmt.Fprintln(diagnostics, "mycelium runtime: could not write the attempt log")
+				reported = true
+			}
+			live.Write(buf[:n]) // the worker's stream; gone after a worker restart
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 type sandboxSetupOutput []byte
@@ -655,9 +664,9 @@ func (r *launchMember) signal(sig syscall.Signal) error {
 	if err != nil && launchGroupGone(pgid, err) {
 		return nil
 	}
-	if err == syscall.EPERM && r.done != nil && exitingLeader(pgid) {
+	if err == syscall.EPERM && r.done != nil && launchGroupExiting(pgid) {
 		// Finish signalling the other groups before checking the final
-		// state of a leader caught between exit and becoming waitable.
+		// state of members caught between exit and becoming waitable.
 		r.checkExit = true
 		return nil
 	}
@@ -671,7 +680,13 @@ func (r *launchMember) confirmSignals() error {
 	r.checkExit = false
 	// Startup failure and supervisor EOF can skip the normal exit wait.
 	<-r.done
-	if r.observeErr != nil || !launchGroupGone(r.cmd.Process.Pid, syscall.EPERM) {
+	if r.observeErr != nil {
+		return syscall.EPERM
+	}
+	// Whatever is still exiting can neither run nor fork, so the command's
+	// result stands. Nothing waits for it here: it may be stuck in the kernel.
+	// The attempt's own clean-up still ends all that could run.
+	if pgid := r.cmd.Process.Pid; !launchGroupGone(pgid, syscall.EPERM) && !launchGroupExiting(pgid) {
 		return syscall.EPERM
 	}
 	return nil
@@ -694,7 +709,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	var status *os.File
 	if jobUID {
 		status = os.Stderr
-		if err := checkDarwinJobIdentity(p); err != nil {
+		if err := prepareDarwinJobLaunch(p); err != nil {
 			return 125, err
 		}
 	} else {
@@ -731,7 +746,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			reportEvalRSS(meter, started)
 		}
 		if controlErr != nil {
-			st = launchStatus{Code: 125, Fault: faultLauncher, Cause: controlErr.Error()}
+			st = launchStatus{Code: 125, Fault: faultLauncher, Detail: "signal_refused", Cause: controlErr.Error(), Errno: launchErrno(controlErr)}
 		}
 		data, _ := json.Marshal(st)
 		status.Write(append(data, '\n'))
@@ -822,9 +837,17 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			return fail(faultSidecar, "sidecar_start_failed", fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
 		}
 		if m.Ready != "" {
-			if detail, cause := awaitReady(m, func() time.Duration { return processWaited(r.cmd.Process.Pid) }, r.done, eof, terms); cause != "" {
+			if detail, cause := awaitReady(http.DefaultClient, m, func() time.Duration { return processWaited(r.cmd.Process.Pid) }, r.done, eof, terms); cause != "" {
 				return fail(faultSidecar, detail, errors.New(cause))
 			}
+		}
+	}
+	// A sidecar can exit while a later one is still becoming ready.
+	for _, r := range started {
+		select {
+		case <-r.done:
+			return fail(faultSidecar, "", fmt.Errorf("sidecar %s exited before the command", r.name))
+		default:
 		}
 	}
 	if proof != nil {
@@ -868,7 +891,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		case <-eof:
 			endAll()
 			if cooperative {
-				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher})
+				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher, Detail: "supervisor_gone"})
 			}
 			return report(launchStatus{Code: 137, Signaled: true, Cause: "supervisor gone"})
 		}
@@ -898,7 +921,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		stopAll(syscall.SIGKILL)
 	}
 	if main.observeErr != nil {
-		return report(launchStatus{Code: 125, Fault: faultLauncher})
+		return report(launchStatus{Code: 125, Fault: faultLauncher, Detail: "exit_unobserved", Cause: main.observeErr.Error(), Errno: launchErrno(main.observeErr)})
 	}
 	controlErr = errors.Join(controlErr, main.confirmSignals())
 	main.cmd.Wait()
@@ -918,7 +941,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes. That
 // leaves out the time it waited for a processor that other work had.
-func awaitReady(m member, waited func() time.Duration, exited, eof <-chan struct{}, terms <-chan struct{}) (detail, cause string) {
+func awaitReady(client *http.Client, m member, waited func() time.Duration, exited, eof <-chan struct{}, terms <-chan struct{}) (detail, cause string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	began, limit := time.Now(), time.NewTimer(m.ReadyTimeout)
@@ -930,7 +953,7 @@ func awaitReady(m member, waited func() time.Duration, exited, eof <-chan struct
 	ready := make(chan struct{})
 	go func() {
 		for {
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := client.Do(req)
 			if err == nil {
 				resp.Body.Close()
 				if resp.StatusCode/100 == 2 {

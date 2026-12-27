@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/contract"
 )
 
 const (
@@ -26,15 +29,33 @@ const (
 
 var nameRule = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
+var errDocumentTooLarge = errors.New("document exceeds 1 MiB")
+
+func readDocument(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
+	if len(data) > maxDocument {
+		return nil, errDocumentTooLarge
+	}
+	return data, err
+}
+
 // strict decodes exactly one YAML document of at most 1 MiB with unknown
 // fields refused.
 func strict(data []byte, v any) error {
 	if len(data) > maxDocument {
-		return errors.New("document exceeds 1 MiB")
+		return errDocumentTooLarge
 	}
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
 	if err := d.Decode(v); err != nil {
+		if err == io.EOF {
+			return errOneDocument
+		}
 		return err
 	}
 	var extra any
@@ -437,7 +458,7 @@ func portable(name string) bool {
 
 // inputName is a portable destination outside the reserved staging names.
 func inputName(name string) bool {
-	return portable(name) && name != ".myce-source.tar" && name != ".myce-inputs" && !strings.HasPrefix(name, ".myce-inputs/")
+	return portable(name) && !contract.SourcePart(name) && name != ".myce-inputs" && !strings.HasPrefix(name, ".myce-inputs/")
 }
 
 // outputDeclaration is a file, a folder ("dir/") or a glob.

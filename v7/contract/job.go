@@ -182,7 +182,7 @@ type Stall struct {
 }
 
 func (s Stall) String() string {
-	span := func(seconds float64) string { return (time.Duration(seconds) * time.Second).String() }
+	span := func(seconds float64) string { return time.Duration(seconds * float64(time.Second)).String() }
 	what := "no CPU, disk, GPU or output for " + span(s.QuietSeconds)
 	if s.WaitedSeconds > 0 {
 		what = "other work had the processors for " + span(s.WaitedSeconds) + " of its run"
@@ -510,7 +510,8 @@ type WaitRequest struct {
 }
 
 type WaitReply struct {
-	Jobs []WaitState `json:"jobs"`
+	Jobs      []WaitState `json:"jobs"`
+	QueueTime time.Time   `json:"queue_time,omitzero"` // queue clock when these job states were read
 }
 
 type WaitState struct {

@@ -13,11 +13,7 @@ import (
 // checkpoint afterwards covers every frame. With sql.Open the same loop
 // leaves the WAL pinned (12-14: 33 of 1650 frames).
 func TestCancelledQueriesLeaveWALCheckpointable(t *testing.T) {
-	checkpointed(t, Open)
-}
-
-func checkpointed(t *testing.T, open func(string) *sql.DB) {
-	db := open("file:" + filepath.Join(t.TempDir(), "x.db") + "?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)")
+	db := Open("file:" + filepath.Join(t.TempDir(), "x.db") + "?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)")
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec("CREATE TABLE f(k INTEGER PRIMARY KEY, v BLOB)"); err != nil {

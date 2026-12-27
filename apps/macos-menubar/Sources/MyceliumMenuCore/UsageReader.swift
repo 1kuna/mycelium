@@ -13,24 +13,38 @@ public enum UsageReader {
 
     /// Counters for `roots` and every process descended from them.
     public static func snapshot(roots: [Int32], at: TimeInterval = ProcessInfo.processInfo.systemUptime) -> CounterSnapshot {
-        let tree = descendants(of: roots)
+        snapshot(roots: roots, at: at, descendants: descendants(of:),
+                 gpuCounters: gpuNanoseconds(for:), processCounters: processCounters)
+    }
+
+    static func snapshot(roots: [Int32], at: TimeInterval,
+                         descendants: ([Int32]) -> Set<Int32>,
+                         gpuCounters: (Set<Int32>) -> [Int32: UInt64]?,
+                         processCounters: (Int32) -> ProcessCounters?) -> CounterSnapshot {
+        let tree = descendants(roots)
         guard !tree.isEmpty else { return CounterSnapshot(at: at, processes: [:]) }
-        let gpu = gpuNanoseconds(for: tree)
+        let gpu = gpuCounters(tree)
         var processes: [Int32: ProcessCounters] = [:]
         for pid in tree {
-            var info = rusage_info_v4()
-            let read = withUnsafeMutablePointer(to: &info) {
-                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
-                    proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
-                }
-            }
-            guard read == 0 else { continue } // It exited between listing and reading.
-            processes[pid] = ProcessCounters(
-                cpuNanoseconds: nanoseconds(machTicks: info.ri_user_time + info.ri_system_time),
-                gpuNanoseconds: gpu[pid] ?? 0,
-                memoryBytes: info.ri_phys_footprint)
+            guard var counters = processCounters(pid) else { continue }
+            counters.gpuNanoseconds = gpu?[pid] ?? 0
+            processes[pid] = counters
         }
-        return CounterSnapshot(at: at, processes: processes)
+        return CounterSnapshot(at: at, processes: processes, gpuAvailable: gpu != nil)
+    }
+
+    private static func processCounters(_ pid: Int32) -> ProcessCounters? {
+        var info = rusage_info_v4()
+        let read = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        guard read == 0 else { return nil } // It exited between listing and reading.
+        return ProcessCounters(
+            cpuNanoseconds: nanoseconds(machTicks: info.ri_user_time + info.ri_system_time),
+            gpuNanoseconds: 0,
+            memoryBytes: info.ri_phys_footprint)
     }
 
     /// `roots` and all their descendants that are alive now.
@@ -74,28 +88,31 @@ public enum UsageReader {
 
     /// Accumulated GPU time per process. Each Metal client of the accelerator
     /// names its creating process and keeps `accumulatedGPUTime` in nanoseconds.
-    private static func gpuNanoseconds(for pids: Set<Int32>) -> [Int32: UInt64] {
+    private static func gpuNanoseconds(for pids: Set<Int32>) -> [Int32: UInt64]? {
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return [:] }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iterator) }
         var totals: [Int32: UInt64] = [:]
+        var foundAccelerator = false
         while case let accelerator = IOIteratorNext(iterator), accelerator != 0 {
             defer { IOObjectRelease(accelerator) }
+            foundAccelerator = true
             var clients: io_iterator_t = 0
-            guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &clients) == KERN_SUCCESS else { continue }
+            guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &clients) == KERN_SUCCESS else { return nil }
+            defer { IOObjectRelease(clients) }
             while case let client = IOIteratorNext(clients), client != 0 {
                 defer { IOObjectRelease(client) }
                 guard let creator = property(client, "IOUserClientCreator") as? String,
-                      let pid = creatorPID(creator), pids.contains(pid),
-                      let usage = property(client, "AppUsage") as? [[String: Any]]
+                      let pid = creatorPID(creator), pids.contains(pid)
                 else { continue }
+                guard let usage = property(client, "AppUsage") as? [[String: Any]] else { return nil }
                 for record in usage {
-                    totals[pid, default: 0] += (record["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0
+                    guard let time = record["accumulatedGPUTime"] as? NSNumber else { return nil }
+                    totals[pid, default: 0] += time.uint64Value
                 }
             }
-            IOObjectRelease(clients)
         }
-        return totals
+        return foundAccelerator ? totals : nil
     }
 
     /// "pid 1234, name" → 1234.

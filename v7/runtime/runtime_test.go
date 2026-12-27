@@ -67,8 +67,18 @@ func TestMain(m *testing.M) {
 			os.Exit(3)
 		}
 		http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	case "heavy": // takes the kernel a while to tear down
+		b := make([]byte, 1<<30)
+		for i := 0; i < len(b); i += 4096 {
+			b[i] = 1
+		}
+		fmt.Println("ready")
+		select {}
 	case "service":
 		serviceRole()
+	case "relay-supervisor-diagnostics":
+		relaySupervisorDiagnostics(os.Stdin)
+		os.Exit(0)
 	case "worker":
 		var s contract.ProcessSpec
 		json.Unmarshal([]byte(os.Getenv("RUNTIME_TEST_SPEC")), &s)
@@ -770,6 +780,7 @@ func TestLaunchCauseFromPreviousSupervisor(t *testing.T) {
 	}{
 		{`{"fault":"supervisor_failed","disk_full":true}`, "host", contract.CauseDiskHeadroom},
 		{`{"fault":"launcher_failed","cause":"no space left on device"}`, "host", faultLauncher},
+		{`{"fault":"launcher_failed","detail":"signal_refused","errno":1,"cause":"kill /private/path"}`, "host", faultLauncher},
 		{`{"fault":"command_not_started","cause":"text file busy"}`, "job", faultCommand},
 		{`{"fault":"sidecar_failed","cause":"cannot allocate memory"}`, "job", faultSidecar},
 	} {
@@ -779,6 +790,8 @@ func TestLaunchCauseFromPreviousSupervisor(t *testing.T) {
 		}
 		if c := record.cause(); c == nil || c.Class != tc.class || c.Code != tc.code || c.Class == "job" && c.Reason != record.Cause {
 			t.Errorf("record %s gave %+v", tc.record, c)
+		} else if c.Class == "host" && (c.DetailCode != record.Detail || record.Errno != 0 && c.Reason != record.Errno.Error()) {
+			t.Errorf("record %s lost why the launch failed: %+v", tc.record, c)
 		}
 	}
 }
@@ -925,6 +938,28 @@ func lostExit(e contract.Exit) bool {
 	return e.Cause != nil && e.Cause.Class == "host" && e.Cause.Code == contract.CauseExitUnknown
 }
 
+func TestIncompleteExitReceiptDoesNotProveSuccess(t *testing.T) {
+	root := t.TempDir()
+	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: root}}}
+	for _, receipt := range []string{`null`, `{}`, `{"at":"2026-12-01T12:00:00Z"}`, `{"code":0}`} {
+		if err := os.WriteFile(exitPath(root), []byte(receipt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.recordedExit(nil); !lostExit(got) {
+			t.Errorf("receipt file %s gave exit %+v, want unknown host exit", receipt, got)
+		}
+		if got := p.recordedExit([]byte(receipt)); !lostExit(got) {
+			t.Errorf("live receipt %s gave exit %+v, want unknown host exit", receipt, got)
+		}
+	}
+	if err := os.WriteFile(exitPath(root), []byte(`{"code":0,"at":"2026-12-01T12:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.recordedExit(nil); got.Code != 0 || got.Cause != nil || got.At.IsZero() {
+		t.Fatalf("successful receipt gave exit %+v", got)
+	}
+}
+
 // A command that succeeds after its disk filled still reports success to
 // the worker that started it: the supervisor sends the exit on its own
 // pipe, so a record file it can't write never becomes a guessed failure.
@@ -944,6 +979,42 @@ func TestExitSurvivesAnUnwritableRecord(t *testing.T) {
 	}
 }
 
+type exitedFixtureGroup struct{ group }
+
+func (exitedFixtureGroup) kill() error             { return nil }
+func (exitedFixtureGroup) oomKilled() (bool, bool) { return false, false }
+func (exitedFixtureGroup) peak() uint64            { return 0 }
+func (exitedFixtureGroup) close()                  {}
+
+func TestSupervisorCanWriteExitBeforeItsWaitReturns(t *testing.T) {
+	root := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		p := newProcess(nil, &plan{Dirs: contract.AttemptDirs{Root: root}}, exitedFixtureGroup{}, 0, "")
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		defer supervisor.Close()
+		p.exits = exits
+		record := exitRecord{Code: 125, Fault: faultCommand, Cause: strings.Repeat("diagnostic ", 2048), At: time.Now()}
+		ended := make(chan error, 1)
+		go func() {
+			err := json.NewEncoder(supervisor).Encode(record)
+			supervisor.Close()
+			ended <- err
+		}()
+		// The supervisor cannot exit until its final write finishes.
+		go p.watch(func() error { return <-ended })
+		select {
+		case <-p.finished:
+			exit := p.exit
+			if exit.Code != record.Code || exit.Cause == nil || exit.Cause.Code != faultCommand || exit.Cause.Reason != record.Cause {
+				t.Fatal("worker lost the supervisor's exit status")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("worker waited for the supervisor before draining its exit pipe")
+		}
+	})
+}
+
 // A supervisor that can't reserve its exit record runs nothing of the job
 // and reports the host's fault.
 func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
@@ -957,7 +1028,7 @@ func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
 		t.Fatalf("exit %+v cause %+v", e, e.Cause)
 	}
-	if got := logs.String(); got != "mycelium: "+e.Cause.Code+"\n" {
+	if got := logs.String(); got != "mycelium: "+e.Cause.Code+": is a directory\n" {
 		t.Fatalf("supervisor setup log %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); err == nil {
@@ -1067,7 +1138,7 @@ func TestProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
 func TestSupervisorPipeExhaustionReleasesPartialAllocation(t *testing.T) {
 	var opened []*os.File
 	openPipe := func() (*os.File, *os.File, error) {
-		if len(opened) == 4 {
+		if len(opened) == 6 {
 			return nil, nil, syscall.EMFILE
 		}
 		r, w, err := os.Pipe()
@@ -1077,14 +1148,14 @@ func TestSupervisorPipeExhaustionReleasesPartialAllocation(t *testing.T) {
 		return r, w, err
 	}
 	cmd := &exec.Cmd{}
-	out, hold, exit, err := startSupervisorCommand(cmd, nil, nil, openPipe)
+	out, hold, exit, diagnostics, err := startSupervisorCommand(cmd, nil, nil, openPipe)
 	var failure *contract.CauseError
-	if out != nil || hold != nil || exit != nil || cmd.Process != nil || !errors.Is(err, syscall.EMFILE) ||
+	if out != nil || hold != nil || exit != nil || diagnostics != nil || cmd.Process != nil || !errors.Is(err, syscall.EMFILE) ||
 		!errors.As(err, &failure) || failure.Cause.Code != contract.CauseDescriptorCapacity {
 		t.Fatalf("partial pipe allocation was not a pre-start descriptor wait: %v", err)
 	}
-	if len(opened) != 4 {
-		t.Fatalf("opened %d file handles before exhaustion, want 4", len(opened))
+	if len(opened) != 6 {
+		t.Fatalf("opened %d file handles before exhaustion, want 6", len(opened))
 	}
 	for _, f := range opened {
 		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
@@ -1126,6 +1197,27 @@ func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
 				t.Fatalf("lost %v: %v", tc.err, err)
 			}
 		})
+	}
+}
+
+func TestEnvironmentAttachmentPreservesEscapedSetupDiagnostic(t *testing.T) {
+	exits, supervisor := net.Pipe()
+	defer exits.Close()
+	defer supervisor.Close()
+	// Setup captures up to 1 KiB of stderr. JSON control-character escapes
+	// can make the resulting status line several times larger.
+	diagnostic := strings.Repeat("\x01", 1024)
+	wrote := make(chan error, 1)
+	go func() {
+		defer supervisor.Close()
+		wrote <- json.NewEncoder(supervisor).Encode(exitRecord{Fault: faultCopy, Cause: diagnostic})
+	}()
+	_, err := waitForEnvironmentAttachment(t.Context(), exits)
+	if !errors.Is(err, contract.ErrImageCopyUnavailable) || !strings.Contains(err.Error(), diagnostic) {
+		t.Fatalf("lost the copy attachment refusal or its diagnostic: %v", err)
+	}
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1259,21 +1351,69 @@ func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
 	}
 }
 
-func TestSidecarSlowReadinessResponse(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if requests.Add(1) != 1 {
+func TestSidecarExitWhileAnotherStartsKeepsMainFromStarting(t *testing.T) {
+	s := spec(t, "exit 0")
+	pidFile := filepath.Join(s.Dirs.Work, "early.pid")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pids := readPids(t, pidFile)
+		if len(pids) != 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		time.Sleep(1100 * time.Millisecond)
+		if live, err := sameProcess(pids[0], ""); err != nil || live {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	defer server.Close()
-	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
-	if _, cause := awaitReady(m, noWait, nil, nil, nil); cause != "" {
-		t.Fatal(cause)
+	t.Cleanup(server.Close)
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	s.Sidecars = []contract.Sidecar{
+		{Name: "early", Command: []string{"/bin/sh", "-c", "echo $$ > early.pid; exit 1"}},
+		{Name: "late", Command: []string{"/bin/sleep", "30"}, Port: &port, Readiness: &contract.Readiness{Path: "/", Timeout: "5s"}},
 	}
+	p := start(t, New(Config{}), s)
+	exit := waitExitOf(t, p)
+	if _, started := p.Started(); started {
+		t.Fatal("main started after the first sidecar exited")
+	}
+	if exit.Code != 125 || exit.Cause == nil || exit.Cause.Code != faultSidecar || !strings.Contains(exit.Cause.Reason, "sidecar early exited") {
+		t.Fatalf("exit %+v, cause %+v", exit, exit.Cause)
+	}
+}
+
+type readinessTransport func(*http.Request) (*http.Response, error)
+
+func (rt readinessTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return rt(r)
+}
+
+func readinessClient(status func() int) *http.Client {
+	return &http.Client{Transport: readinessTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status(), Body: http.NoBody}, nil
+	})}
+}
+
+func TestSidecarSlowReadinessResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		client := &http.Client{Transport: readinessTransport(func(req *http.Request) (*http.Response, error) {
+			status := http.StatusServiceUnavailable
+			if requests.Add(1) == 1 {
+				select {
+				case <-time.After(1100 * time.Millisecond):
+					status = http.StatusNoContent
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			}
+			return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+		})}
+		m := member{Name: "web", Ready: "http://sidecar.test", ReadyTimeout: 4 * time.Second}
+		if _, cause := awaitReady(client, m, noWait, nil, nil, nil); cause != "" {
+			t.Fatal(cause)
+		}
+	})
 }
 
 func noWait() time.Duration { return 0 }
@@ -1281,20 +1421,22 @@ func noWait() time.Duration { return 0 }
 // A sidecar that outranked work kept from a processor gets its time all the
 // same; one that had the processors does not.
 func TestSidecarReadinessLeavesOutWaitingForAProcessor(t *testing.T) {
-	began := time.Now()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if time.Since(began) < 400*time.Millisecond {
-			w.WriteHeader(http.StatusServiceUnavailable)
+	synctest.Test(t, func(t *testing.T) {
+		began := time.Now()
+		client := readinessClient(func() int {
+			if time.Since(began) < 400*time.Millisecond {
+				return http.StatusServiceUnavailable
+			}
+			return http.StatusNoContent
+		})
+		m := member{Name: "web", Ready: "http://sidecar.test", ReadyTimeout: 100 * time.Millisecond}
+		if detail, _ := awaitReady(client, m, noWait, nil, nil, nil); detail != "sidecar_readiness_timeout" {
+			t.Fatalf("not ready in time, but got %q", detail)
 		}
-	}))
-	defer server.Close()
-	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 100 * time.Millisecond}
-	if detail, _ := awaitReady(m, noWait, nil, nil, nil); detail != "sidecar_readiness_timeout" {
-		t.Fatalf("not ready in time, but got %q", detail)
-	}
-	if _, cause := awaitReady(m, func() time.Duration { return time.Since(began) }, nil, nil, nil); cause != "" {
-		t.Fatal(cause)
-	}
+		if _, cause := awaitReady(client, m, func() time.Duration { return time.Since(began) }, nil, nil, nil); cause != "" {
+			t.Fatal(cause)
+		}
+	})
 }
 
 func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
@@ -1308,7 +1450,7 @@ func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
 	terms := make(chan struct{})
 	result := make(chan string, 1)
 	go func() {
-		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, noWait, nil, nil, terms)
+		_, cause := awaitReady(server.Client(), member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, noWait, nil, nil, terms)
 		result <- cause
 	}()
 	<-started
@@ -1545,5 +1687,60 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 		Config{StateRoot: stateRoot, Hide: []string{token}, Credentials: []string{stateCredential}}, "/bin/true", func(bool) bool { return false })
 	if err != nil || !slices.Equal(p.Policy.Hide, []string{token, stateCredential}) {
 		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
+	}
+}
+
+type refusedSupervisorSpool struct{}
+
+func (refusedSupervisorSpool) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestSupervisorReportsFailedSpoolWithoutDroppingLiveOutput(t *testing.T) {
+	var live, diagnostics bytes.Buffer
+	payload := strings.Repeat("job output\n", 10_000)
+	relaySupervisorOutput(strings.NewReader(payload), refusedSupervisorSpool{}, &live, &diagnostics)
+	if live.String() != payload {
+		t.Fatalf("relayed %d of %d bytes", live.Len(), len(payload))
+	}
+	if n := strings.Count(diagnostics.String(), "could not write the attempt log"); n != 1 {
+		t.Fatalf("expected one log failure diagnostic, got %q", &diagnostics)
+	}
+}
+
+func TestSupervisorReportsEarlyExitAfterDiagnosticReaderCloses(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], childArg, "supervise", filepath.Join(t.TempDir(), "plan"))
+	out, hold, exit, diagnostics, err := startSupervisorCommand(cmd, nil, nil, os.Pipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	defer exit.Close()
+
+	// Trace an interrupted start, before the worker grants permission to run.
+	diagnostics.Close()
+	hold.Close()
+	err = cmd.Wait()
+	var ended *exec.ExitError
+	if !errors.As(err, &ended) || ended.ExitCode() != 125 {
+		t.Errorf("supervisor exit = %v, want the recorded host fault", err)
+	}
+	var record exitRecord
+	if err := json.NewDecoder(exit).Decode(&record); err != nil || record.Fault != faultSuper || record.At.IsZero() {
+		t.Errorf("early exit receipt = %+v, %v", record, err)
+	}
+}
+
+func TestWorkerSurvivesClosedSupervisorDiagnosticSink(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.Close()
+	defer writer.Close()
+	cmd := exec.CommandContext(t.Context(), os.Args[0])
+	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=relay-supervisor-diagnostics")
+	cmd.Stdin = strings.NewReader("mycelium runtime: could not write the attempt log\n")
+	cmd.Stderr = writer
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("worker exited while relaying a diagnostic: %v", err)
 	}
 }

@@ -65,6 +65,8 @@ type Cache struct {
 	project         *Cache
 	buildsIsolated  atomic.Bool // the last IsolatedBuildStatus passed
 	sharedWheels    *Cache
+	pixiFallback    func()
+	pixiArchives    *Cache // only for private attempts allowed to retain public downloads
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	images          ImageShare    // publishes and fetches built images; nil keeps them local
 	shareSlot       chan struct{} // one image upload at a time per machine
@@ -83,6 +85,8 @@ type Cache struct {
 	buildTools   *Cache               // worker-owned pinned tools for scoped builds
 	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
+	downloadSizes sync.Map // download cache folder -> measuredDownloads
+
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
 	viewMu      sync.Mutex // serializes capability proofs
@@ -93,6 +97,7 @@ const (
 	envsDir        = "envs-v2"
 	retiredEnvsDir = "envs"
 	markerFile     = ".myce-env.json"
+	pythonDir      = "python" // the Pythons uv installed, shared by environments
 )
 
 // stepFile, in a build folder, holds the custody of the build step under
@@ -122,7 +127,8 @@ type marker struct {
 	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
-	RecipeKey           string            `json:"recipe_key,omitempty"` // unscoped recipe for registered image protection
+	CompiledHere        bool              `json:"compiled_here,omitempty"` // a package was compiled on this machine and may not run on another
+	RecipeKey           string            `json:"recipe_key,omitempty"`    // unscoped recipe for registered image protection
 }
 
 // check records one passed qualification and what it ran against.
@@ -334,7 +340,7 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 
 // Attempt-owned installers use the same disk admission without adding
 // their working trees to retention.
-func (c *Cache) privateCache(root string) *Cache {
+func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
 	return private
@@ -424,7 +430,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		}
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
-		c = c.privateCache(r.PrivateRoot)
+		c = c.privateCache(r.PrivateRoot, r.Logs)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
 	}
@@ -529,7 +535,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 			r.ViewRoot = "" // ordinary recipes retry through their regular installer
 		}
 		if r.PrivateRoot != "" {
-			private := c.privateCache(r.PrivateRoot)
+			private := c.privateCache(r.PrivateRoot, r.Logs)
 			r.CacheOnly = false
 			r.ViewRoot = ""
 			recipe.PublicPackages = false
@@ -690,7 +696,10 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	argv = expand(argv, extDir, cache, map[string]contract.Activation{v.Execution.Main.Environment: act})
 	sum := sha256.Sum256([]byte(x.Digest + "\x00" + strings.Join(argv, "\x00")))
 	done := filepath.Join(cache, ".myce-setup-"+hex.EncodeToString(sum[:8])+".json")
-	unlock := c.lockKey(act.Key)
+	unlock, err := c.lockKeyContext(ctx, act.Key)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	if _, err := os.Stat(done); err == nil {
 		return nil
@@ -1150,6 +1159,17 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
+	}
+	if r.Backend == "pixi" && c.pixiArchives != nil && req.RecordPublicEnvironment != nil && !req.AttemptOnly {
+		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment, c.pixiFallback)
+		if err != nil {
+			return marker{}, err
+		}
+		if server != nil {
+			defer server.release()
+			r.Files = maps.Clone(r.Files)
+			r.Files["pixi.lock"] = lock
+		}
 	}
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))
@@ -1614,6 +1634,10 @@ func IsInstallerExit(err error) bool {
 // qualificationFailure says whether err is a verdict on the extension. A check
 // that the machine ended is none.
 func qualificationFailure(err error) bool {
+	var refusal *contract.CauseError
+	if errors.As(err, &refusal) && refusal.Cause.Class == "host" {
+		return false
+	}
 	var exit *buildStepExit
 	if errors.As(err, &exit) && exit.exit.Cause != nil && exit.exit.Cause.Class == "host" {
 		return false
@@ -1723,8 +1747,12 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 			verdict := base
 			verdict.At, verdict.Failed = time.Now().UTC(), reason
 			rec, _ := json.Marshal(verdict)
-			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
-				_ = writeFile(failed, rec)
+			saveErr := os.MkdirAll(filepath.Dir(failed), 0700)
+			if saveErr == nil {
+				saveErr = writeFile(failed, rec)
+			}
+			if saveErr != nil {
+				fmt.Fprintln(logs, "could not save the failed qualification")
 			}
 		}
 		return err
@@ -1776,6 +1804,12 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		defer cancel()
 	}
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r, 0, logs, custody, &act, r.ViewRoot, contract.OverlayQualification); err != nil {
+		var refusal *contract.CauseError
+		if errors.As(err, &refusal) && refusal.Cause.Class == "host" && preparationHeadroom(err) == nil {
+			cause := refusal.Cause
+			cause.Operation = "qualification"
+			return &contract.CauseError{Cause: cause, Err: err}
+		}
 		var exit *buildStepExit
 		if !qualificationFailure(err) && errors.As(err, &exit) && exit.exit.Cause != nil && preparationHeadroom(err) == nil {
 			return &contract.CauseError{Cause: contract.Cause{Operation: "qualification", Class: "host", Code: exit.exit.Cause.Code,
@@ -2094,6 +2128,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			out = append(out, downloads)
 		}
 	}
+	out = append(out, c.packageDownloads()...)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
@@ -2107,6 +2142,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 				continue
 			}
 			entry.Bytes, entry.LastUsed, entry.Recreate = m.Bytes, info.ModTime(), m.Build
+			entry.Environment = c.public != nil && m.currentBuild() && !m.needsWheelCheck() // not an image cache
 			if m.IsolatedBuild && m.RecipeKey != "" {
 				entry.ProtectionKey = contract.RegisteredImageProtection(m.RecipeKey)
 			}
@@ -2115,10 +2151,14 @@ func (c *Cache) Entries() []contract.CacheEntry {
 		}
 		out = append(out, entry)
 	}
+	if dir := filepath.Join(c.root, pythonDir); c.public != nil && exists(dir) && slices.ContainsFunc(out, func(e contract.CacheEntry) bool { return e.Environment }) {
+		// Environments run on it, so it goes with the last one (TrimIdlePackages).
+		out = append(out, contract.CacheEntry{Key: pythonDir, Volume: c.root, Bytes: c.downloadBytes(dir, false), InUse: true, Environment: true})
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i := range out {
-		out[i].InUse = c.recovered > 0 || c.inUse[out[i].Key] > 0
+		out[i].InUse = out[i].InUse || c.recovered > 0 || c.inUse[out[i].Key] > 0
 	}
 	return out
 }
@@ -2129,6 +2169,9 @@ func (c *Cache) Entries() []contract.CacheEntry {
 func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey || key == retiredPublicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
+	}
+	if slices.Contains(packageDownloads, key) {
+		return c.removePackageDownloads(key)
 	}
 	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(strings.TrimSuffix(digest, partialWheel)) {
 		return c.removePublicWheel(key)

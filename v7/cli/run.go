@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -278,7 +280,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
-			return err
+			return recoverEntry(ctx, s, a, o, opts, err)
 		}
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
@@ -381,7 +383,7 @@ type entryOptions struct {
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
 	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {
-		return err
+		return recoverEntry(ctx, s, a, o, opts, err)
 	}
 	return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
 }
@@ -391,9 +393,6 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	applyPriority(&sub.Spec, o)
 	c, err := getClient()
 	if err != nil {
-		return err
-	}
-	if err := registerExtension(ctx, c, sub.Extension); err != nil {
 		return err
 	}
 	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
@@ -411,6 +410,9 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 			return err
 		}
 	}
+	if err := registerExtension(ctx, c, sub.Extension); err != nil {
+		return err
+	}
 	job, err := c.Submit(ctx, sub.Spec, opts.target)
 	if err != nil && ctx.Err() != nil {
 		return detached("", sub.Spec.Project, sub.Spec.SubmissionKey)
@@ -418,8 +420,40 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err != nil {
 		return err
 	}
+	return finishEntry(ctx, s, c, sub, unlock, opts, uploads, job)
+}
+
+func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrides, opts entryOptions, cause error) error {
+	var blocked *author.BlockedRetry
+	if !errors.As(cause, &blocked) {
+		return cause
+	}
+	applyPriority(&blocked.Spec, o)
+	c, err := a.client()
+	var job contract.Job
+	if err == nil {
+		job, err = c.SubmissionJob(ctx, contract.SubmissionLookup{Project: blocked.Spec.Project, Key: blocked.Spec.SubmissionKey, Fingerprint: blocked.Fingerprint})
+	}
+	if err != nil {
+		var api *contract.APIError
+		if errors.As(err, &api) {
+			switch api.Code {
+			case contract.CodeJobUnknown:
+				return cause
+			case "route_unknown":
+				return fail(exitUsage, "this queue cannot look up saved submissions. Please update the queue, then retry with the same key")
+			}
+		}
+		return fail(exitUsage, "cannot verify the saved submission with the queue. Retry with the same key: %v", err)
+	}
+	sub := contract.Submission{Spec: blocked.Spec, Receipt: blocked.Receipt}
+	return finishEntry(ctx, s, c, sub, func() {}, opts, nil, job)
+}
+
+func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, unlock func(), opts entryOptions, uploads map[string]string, job contract.Job) error {
+	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
-	if job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
+	if sub.Source != "" && job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
 		fmt.Fprintln(s.err, job.ID+" already ran exactly this, so here is its saved result. To run it again, for example to time it, add --key NAME")
 	}
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
@@ -454,10 +488,9 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
 }
 
-// upload sends local inputs and the source bundle, naming each in
-// spec.Files. A name the spec already holds must keep the same bytes.
 // registerExtension registers a variant entry's frozen extension, so the
-// submit that names its digest finds it. Registering again is harmless.
+// submit that names its digest finds it. Registering again is harmless. Upload
+// first: an input can be one of its assets, which the queue may have removed.
 func registerExtension(ctx context.Context, c *client.Client, x *contract.Extension) error {
 	if x == nil {
 		return nil
@@ -465,6 +498,8 @@ func registerExtension(ctx context.Context, c *client.Client, x *contract.Extens
 	return c.Call(ctx, http.MethodPost, "/api/extensions", x, nil)
 }
 
+// upload sends local inputs and the source bundle, naming each in
+// spec.Files. A name the spec already holds must keep the same bytes.
 func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string) (map[string]string, error) {
 	files := maps.Clone(inputs)
 	if source != "" {
@@ -474,11 +509,25 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 		files[SourceBundle] = source
 	}
 	uploads := map[string]string{}
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		ref, err := c.PutPath(ctx, files[name])
-		if err != nil {
-			return nil, fmt.Errorf("upload %s: %w", name, err)
-		}
+	names := slices.Sorted(maps.Keys(files))
+	refs := make([]contract.FileRef, len(names))
+	// Each file costs several round trips and disk syncs, however small.
+	// Several at once keep the network busy meanwhile.
+	sending, sendCtx := errgroup.WithContext(ctx)
+	sending.SetLimit(4)
+	for i, name := range names {
+		sending.Go(func() (err error) {
+			if refs[i], err = c.PutPath(sendCtx, files[name]); err != nil {
+				return fmt.Errorf("upload %s: %w", name, err)
+			}
+			return nil
+		})
+	}
+	if err := sending.Wait(); err != nil {
+		return nil, err
+	}
+	for i, name := range names {
+		ref := refs[i]
 		if old, ok := spec.Files[name]; ok && old != ref {
 			return nil, fmt.Errorf("upload %s: the file changed after the entry was read", name)
 		}
@@ -511,6 +560,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	var cursor int64
 	var last contract.WaitState
 	began, told := time.Now(), false
+	if summary { // a look at a run in the background finds this, not an empty file
+		fmt.Fprintln(s.err, id+" submitted. This command reports the end, or what needs you")
+	}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
 		if summary {
@@ -573,7 +625,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		}
 		if summary && j.ExitCode != nil && *j.ExitCode > 0 {
 			head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-			return fail(commandExit(j), "%s", clauses("\n", head, detail))
+			return fail(commandExit(j), "%s", clauses("\n", detail, head))
 		}
 		if summary {
 			if last.Next == "" && j.State == contract.StateFailed {
@@ -598,12 +650,15 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	return err
 }
 
-// printOutcome keeps the command's own output on stdout, ready to pipe.
+// printOutcome keeps the command's own output on stdout, ready to pipe. The
+// verdict is last, where a caller that keeps only the tail still sees it.
 func printOutcome(s stdio, head, detail string) error {
-	if _, err := fmt.Fprintln(s.err, head); err != nil || detail == "" {
-		return err
+	if detail != "" {
+		if _, err := fmt.Fprintln(s.out, detail); err != nil {
+			return err
+		}
 	}
-	_, err := fmt.Fprintln(s.out, detail)
+	_, err := fmt.Fprintln(s.err, head)
 	return err
 }
 
@@ -652,7 +707,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 	}
 	if summary && j.ExitCode != nil && *j.ExitCode > 0 {
 		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return fail(commandExit(j), "%s", clauses("\n", head, detail))
+		return fail(commandExit(j), "%s", clauses("\n", detail, head))
 	}
 	if last.Next == "" && j.State == contract.StateFailed {
 		last.Next = j.FailureAction()
@@ -690,6 +745,10 @@ func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Jo
 func commandExit(j contract.Job) int {
 	if j.ExitCode != nil && *j.ExitCode > 0 && *j.ExitCode <= 255 {
 		return *j.ExitCode
+	}
+	if cause := j.ExecutionCause; cause != nil && cause.Class == "command_exit" &&
+		cause.ExitCode != nil && *cause.ExitCode > 0 && *cause.ExitCode <= 255 {
+		return *cause.ExitCode
 	}
 	return 1
 }

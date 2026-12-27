@@ -229,10 +229,13 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		defer release()
 	}
 	grant := w.privateReplayGrant(a)
-	reset := a.dirs.Root
-	if a.rec.PrivateData {
-		// Keep the private installer journal until Prepare or end settles it.
-		reset = a.dirs.Work
+	reset := func() error {
+		if a.rec.PrivateData {
+			// Keep the private installer journal until Prepare or end settles it.
+			return removeAttemptTree(a.dirs.Work)
+		}
+		// The queue has some of the log, and what comes next follows it.
+		return removeAllBut(a.dirs.Root, "log", contract.LogSentFile, contract.LogAheadFile, contract.LogApartFile)
 	}
 	return w.retryCustody(a, func() error {
 		for _, root := range []string{qualificationRoot(a.dirs), environmentViewsRoot(a.dirs)} {
@@ -243,7 +246,7 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
 			return err
 		}
-		if err := removeAttemptTree(reset); err != nil {
+		if err := reset(); err != nil {
 			return err
 		}
 		if a.rec.PrivateData {
@@ -593,7 +596,10 @@ func (w *worker) recover(ctx context.Context) error {
 			w.resumePromise(a, false)
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			a.unsure = true       // backgroundRule sets its priority again, without this lock
-			a.waitedBefore = waitedBefore(rec.Dirs)
+			a.waitedBefore, err = waitedBefore(rec.Dirs)
+			if err != nil {
+				log.Printf("worker: %v: could not recover processor wait: %v", rec.Ref, err)
+			}
 			a.reading.Waited, a.waitedKept = a.waitedBefore, a.waitedBefore
 			if rec.Launch.WallTime > 0 {
 				a.wall = w.clock.After(rec.Launch.WallTime + a.waitedBefore - w.clock.Now().Sub(rec.StartedAt))
@@ -610,7 +616,7 @@ func (w *worker) recover(ctx context.Context) error {
 		w.attempts[rec.Ref] = a
 		if a.proc != nil {
 			w.beginDeviceUse(a, false)
-			if r, ok := stopBefore(a.dirs); ok {
+			if r, ok := a.previousStop(); ok {
 				w.haltLocked(a, r)
 			}
 		}

@@ -76,6 +76,9 @@ func (b *queueBackup) health() contract.QueueBackupHealth {
 }
 
 func (b *queueBackup) run(ctx context.Context) {
+	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
+		log.Printf("queue backup: %v", err)
+	}
 	cfg, err := readBackupConfig(b.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		b.status.Store(&contract.QueueBackupHealth{State: "disabled"})
@@ -86,13 +89,10 @@ func (b *queueBackup) run(ctx context.Context) {
 		log.Printf("queue backup: %v", err)
 		return
 	}
-	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
-		log.Printf("queue backup: %v", err)
-	}
 	interval := time.Duration(cfg.IntervalSeconds) * time.Second
 	var wait time.Duration
 	if dir, _, err := files.OpenMountedRoot(cfg.Directory, cfg.Mount); err == nil {
-		wait = b.recent(dir, interval)
+		wait = b.recent(ctx, dir, interval)
 		dir.Close()
 	}
 	if wait > 0 { // a restart does not repeat it
@@ -119,19 +119,19 @@ func (b *queueBackup) run(ctx context.Context) {
 
 // recent reports how long the published backup is still younger than the
 // interval. Any doubt about it leaves the decision to a full pass.
-func (b *queueBackup) recent(dir *os.Root, interval time.Duration) time.Duration {
+func (b *queueBackup) recent(ctx context.Context, dir *os.Root, interval time.Duration) time.Duration {
 	f, err := dir.Open(backupName)
 	if err != nil {
 		return 0
 	}
 	defer f.Close()
-	at, seq, _, err := b.prior(f)
-	age := b.clock.Now().Sub(at)
-	if err != nil || age < 0 || age >= interval {
+	h, _, err := b.prior(f)
+	age := b.clock.Now().Sub(h.snapshotAt())
+	if err != nil || age < 0 || age >= interval || h.verify(pacedReader{ctx, f}) != nil {
 		return 0
 	}
-	b.status.Store(&contract.QueueBackupHealth{State: "ready", SnapshotAt: at, Sequence: seq})
-	return interval - age
+	b.status.Store(&contract.QueueBackupHealth{State: "ready", SnapshotAt: h.snapshotAt(), Sequence: h.Sequence})
+	return max(0, interval-b.clock.Now().Sub(h.snapshotAt()))
 }
 
 func (b *queueBackup) pass(ctx context.Context, cfg backupConfig) error {
@@ -171,14 +171,17 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	at, seq, current, err := b.prior(f)
+	h, current, err := b.prior(f)
 	if f != nil {
+		if err == nil && current {
+			err = h.verify(pacedReader{ctx, f})
+		}
 		err = errors.Join(err, f.Close())
 	}
 	if err != nil {
 		return err
 	}
-	state.SnapshotAt, state.Sequence = at, seq
+	state.SnapshotAt, state.Sequence = h.snapshotAt(), h.Sequence
 	if current {
 		state.State = "ready"
 		b.status.Store(&state)
@@ -197,9 +200,10 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	defer dir.Remove(pending)
 	defer f.Close()
 	hash := sha256.New()
-	if at, seq, err = b.write(ctx, func(ctx context.Context) *bufio.Writer {
+	at, seq, err := b.write(ctx, func(ctx context.Context) *bufio.Writer {
 		return bufio.NewWriterSize(backupWriter{ctx, b, io.MultiWriter(f, hash)}, backupBuffer)
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	verifying := state
@@ -310,26 +314,40 @@ var errDamagedBackup = errors.New("the backup does not match its digest; use ano
 
 // prior reads the published backup, if any, and refuses to replace one from
 // another queue or a later state. current means nothing changed.
-func (b *queueBackup) prior(f *os.File) (at time.Time, seq uint64, current bool, err error) {
+func (b *queueBackup) prior(f *os.File) (backupHeader, bool, error) {
 	if f == nil {
-		return at, 0, false, nil
+		return backupHeader{}, false, nil
 	}
 	h, err := readBackupHeader(f)
 	if err != nil {
-		return at, 0, false, err
+		return h, false, err
 	}
-	at, seq = time.Unix(0, h.At).UTC(), h.Sequence
 	if h.Queue != b.queue.ID() {
-		return at, seq, false, errors.New("the published backup belongs to another queue; move it aside to back up this one")
+		return h, false, errors.New("the published backup belongs to another queue; move it aside to back up this one")
 	}
 	if h.Generation != b.queue.Generation() {
-		return at, seq, false, errors.New("the published backup is from before a restore, or from another restored copy of this queue; move it aside to back up this one")
+		return h, false, errors.New("the published backup is from before a restore, or from another restored copy of this queue; move it aside to back up this one")
 	}
 	now := b.queue.EventSequence()
-	if seq > now {
-		return at, seq, false, fmt.Errorf("the published backup is newer (sequence %d) than this queue (%d)", seq, now)
+	if h.Sequence > now {
+		return h, false, fmt.Errorf("the published backup is newer (sequence %d) than this queue (%d)", h.Sequence, now)
 	}
-	return at, seq, seq == now, nil
+	return h, h.Sequence == now, nil
+}
+
+func (h backupHeader) snapshotAt() time.Time {
+	if h.At == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, h.At).UTC()
+}
+
+func (h backupHeader) verify(in io.Reader) error {
+	digest, err := h.digest(in)
+	if err == nil && digest != h.Digest {
+		return errDamagedBackup
+	}
+	return err
 }
 
 // write streams one state through a writer it opens, and flushes it. It copies
@@ -405,11 +423,7 @@ func RestoreQueueBackup(ctx context.Context, backup, dir string, out io.Writer) 
 	}
 	fmt.Fprintf(out, "Restoring queue backup from %s at sequence %d.\n", time.Unix(0, h.At).UTC().Format(time.RFC3339), h.Sequence)
 	if err := store.Restore(ctx, filepath.Join(dir, "queue.db"), h.Sequence, func(f *os.File) error {
-		digest, err := h.digest(io.TeeReader(in, f))
-		if err == nil && digest != h.Digest {
-			err = errDamagedBackup
-		}
-		return err
+		return h.verify(io.TeeReader(in, f))
 	}); err != nil {
 		return err
 	}

@@ -40,6 +40,7 @@ func (o *outputs) hold(at string) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.held, o.keptAt = f, o.sent
+	o.kept, o.shown, o.end = 0, 0, 0
 	return os.Remove(at)
 }
 

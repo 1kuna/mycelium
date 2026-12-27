@@ -473,6 +473,48 @@ invited machines get nothing until you deploy the same commit as usual, which
 approves it and brings the workers along. This also replaces a damaged `myce`.
 On a Mac the new build must then carry the published signing identifier.
 
+### Dedicate a Linux GPU worker
+
+On a joined Ubuntu worker run `myce dedicate` over SSH from its worker
+account. Check the services listed before typing its name. Other services
+can stay. A configured desktop login, active local seat, encrypted disk or
+interactive profile blocks setup.
+
+Setup adds sleep masks and a persistent `kernel.panic=10` (the ten-second
+delay tested in a VM). A kernel panic always restarts the machine. The
+worker reports consecutive boots without a shutdown in the login history.
+It does not change watchdogs or crash dumps.
+
+Ubuntu's unattended upgrades keep their configured origins and cadence.
+Setup enables disabled daily checks on standard Ubuntu, excludes kernel,
+firmware and GPU driver packages and forbids automatic update restarts.
+On a vendor-managed image it preserves the existing schedule. Use the
+vendor update procedure when automatic updates are unavailable.
+
+`myce health` flags pending restarts, stale package lists and security
+updates held for maintenance. `myce dedicate --status` also shows the
+last successful unattended run and hardware watchdog state. The five-minute
+check uses the system's APT upgrade timer. A missed scheduled pass makes
+updates overdue. A pending restart becomes overdue when it survives another
+successful pass. Check the previous journal after an unexpected restart.
+
+For maintenance, leave existing holds alone. Run
+`myce host off HOST --wait --reason "system maintenance"` without `--stop`.
+If the wait ends early, keep waiting with `myce host status HOST --wait`.
+Require a fresh empty report, including production and Intel GPU work.
+Move the queue and drain external services separately. Recheck the hold
+and work before restarting. Verify SSH, devices and worker check-in before
+releasing your own unchanged hold with `myce host on HOST`.
+
+The worker checks settings without root and never repairs them. Rerun
+setup after changes or an interruption. Setup replaces and undo removes
+`/etc/sysctl.d/99-zz-myce-dedicate.conf` and
+`/etc/apt/apt.conf.d/99zz-myce-dedicate`, even after edits. Keep local
+changes elsewhere. `myce dedicate --undo` removes only its own sleep links,
+leaves existing masks alone and reloads kernel.panic from the remaining
+system configuration (zero if absent). Check whether automatic updates
+are disabled again.
+
 ### Dedicate a Mac
 
 `myce dedicate` gives a Mac to Mycelium: a machine nobody works on, which can
@@ -728,8 +770,8 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 - A save holds the program's memory, its environment variables and the files it
   opened. Production jobs and jobs with `advanced: {worker_data: ephemeral}` are
   never saved this way. Mark private work with one of those.
-- A machine with an owner's memory reserve (`myce host profile`) keeps nothing
-  of its jobs, so they stay there.
+- A machine with an owner's memory reserve (`myce host profile`) keeps no
+  files of its jobs, so they stay there.
 - A save that takes more than half as long to send as the job ran there is
   dropped, since starting from the save before is quicker. So a job of a few
   seconds starts over rather than moves.
@@ -753,8 +795,13 @@ Linux machines take such jobs over, but make no copies themselves yet.
   It runs on while its Mac sends what changed. The next copy waits 50 times as long as that
   pause was, so copies cost about 2% of a job's time, and a lost machine about
   that much work.
-- One machine with room for the job stands by: it fetches each copy as it is made,
-  so little is left to fetch when it takes over.
+- One machine stands by for the job: it fetches each copy as it is made, so little
+  is left to fetch when it takes over. The planner picks it by the rules for a real
+  start: a machine with room, or else one where lower-ranked work can leave in time.
+  It keeps that choice while the machine can still take over, even during a slow
+  transfer. Among equally suitable replacements it prefers the one missing the
+  fewest bytes. No room is kept free. When work of the same rank fills every machine, the
+  job waits its turn like any other.
 - Guests hide what only some processors have. Each machine also measures what its
   guests can do, and a copy goes only where the processor has all that its
   program may have found, and where the files come from the same donor. When no
@@ -1170,9 +1217,12 @@ if the backup names it, health counts it under `no_copy`.
 
 Earlier versions wrote accepted checkpoints a second time into a
 `mycelium-checkpoint-mirror` folder under the worker's `nas_root`. Nothing
-reads or cleans that folder any more. Each file in it is a duplicate of one in
-the store. After the first `myce health` that shows `queue_disk_only` at zero,
-delete the folder by hand. Delete mirrored checkpoints that older versions
+reads or cleans that folder any more. Its files can be the last copies: the
+store drops a finished job's checkpoint when its retention ends, 72 hours by
+default, and `queue_disk_only` counts only files the queue still indexes. Look
+up each SHA-256 from the folder's `checkpoint.json` files in the store on the
+share. Delete by hand what is there. For the rest, ask the job's owner first.
+Delete mirrored checkpoints that older versions
 left directly under the checkpoint root only after checking they aren't a
 project's own data. `nas_root` still serves shared inputs. If
 `tmp/cold-tier.partial` is left in the store's folder on the share, delete it
@@ -1195,6 +1245,17 @@ ext4 with its ordered journal and write barriers, and storage that honors
 flushes. Check those settings before allowing reclamation. On ext4 a rename
 marks the renamed inode dirty in the journal transaction, and a full file
 fsync commits through that transaction. [ext4 rename](https://github.com/torvalds/linux/blob/master/fs/ext4/namei.c) · [ext4 fsync](https://github.com/torvalds/linux/blob/master/fs/ext4/fsync.c)
+
+Routine cleanup aims for 20% free up to 150 GiB (MY-58), so copies can
+age before writes reach the disk floor. When the queue also runs a worker,
+a job ready except for disk space can raise that target on their shared
+volume. The planner includes outstanding writes and subtracts what the
+worker can free itself. The queue waits for enough verified, aged copies
+to cover the gap, then uses the usual paced pass and rechecks free space
+before each removal. A storage quota still applies. Check the job's disk
+hold and the cold store's health if the share is unavailable or full.
+This makes room for queued work. It does not reserve space for a future
+process outside the queue.
 
 When the queue's local disk needs headroom, maintenance removes the local
 bytes of the oldest files that have a copy. It keeps them for at least 30
@@ -1481,15 +1542,19 @@ settings in the queue host's `config.json` name a planner:
 `"rebuild_for"` names the GPU platforms that jobs written for another maker may
 run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
 `["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
-written. What already runs in a rebuilt form finishes, and proofs are kept. Only
-`pour` uses rebuilt forms: under `plan` jobs have none, proven or
-not, whatever `rebuild_for` says.
+written. `"rebuild_projects": ["name"]` limits it to the jobs of those projects:
+any other project's run as written and are never checked, and `[]` means none.
+While the file has a setting this release doesn't know, such as a misspelled one,
+nothing is rebuilt and the queue's log names it. What already runs in a
+rebuilt form finishes, and proofs are kept. Only `pour` uses rebuilt forms:
+under `plan` jobs have none, proven or not, whatever these say.
 
 A release from before rebuilt forms counts a rebuilt program's crash against
 the job itself, which also fails production waiting for it. Before going back
 to one after `pour` has been in charge:
 
-1. Set `"rebuild_for": []` and restart the queue role. That also drops every
+1. Set `"rebuild_for": []` and restart the queue role. Older releases don't know
+   `rebuild_projects`, so removing projects there is not enough. That also drops every
    checkpoint a rebuilt run saved, so those jobs go on from their last save as
    written, or start over.
 2. Wait until nothing runs in a rebuilt form. In `myce status --sections jobs`,
@@ -2141,8 +2206,9 @@ job commitments, and caps lending at any installed slice. For example, a
 4 GiB slice can still lend 4 GiB with a 12 GiB reserve when physical room
 permits. A profile that leaves zero capacity
 is refused. An owner burst can delay a start.
-Shared hosts build environments inside each grant and follow the
-[no-retained-data policy](files.md#ephemeral-worker-data).
+Shared hosts delete each job's files with it, and keep only
+[environments, within a share of the free disk](files.md#environments-on-shared-machines).
+To keep none, install the worker with `--storage-role no-retained-data`.
 The installed reserve continues to govern memory stops for running attempts.
 
 An isolated installer that takes over two seconds to stop leaves a cleanup
@@ -2153,6 +2219,39 @@ the owner changes to `operator`. Follow `next` by draining the host with
 `myce host off HOST` and inspecting the worker logs for the stalled installer.
 The worker keeps the RAM reserved until both the stop call and the installer
 tree finish. Confirm quiescence before changing the profile or resuming.
+
+### Keep a computer's network quiet for a while
+
+Something on a shared Wi-Fi or a thin link can need steady timing for a few
+minutes, such as live video between two devices. On the computer whose uploads
+get in its way, run:
+
+```sh
+myce quiet 20m               # submissions from this computer share 5 MB/s
+myce quiet 20m --rate 0.5    # megabytes a second, from 0.1
+myce quiet                   # show it
+myce quiet off
+```
+
+It slows the files that `myce` and the Python client of this account submit
+from this computer. Together they stay within the rate, and running uploads
+follow within a tenth of a second. Jobs are still submitted. An upload held up
+for more than a second says why and until when on stderr, also with `--id-only`
+or `--summary`. Run it again to extend it or change the rate; the latest call
+wins. It ends by itself at the time given, at most an hour away, even if the
+program that asked has died or the computer restarted.
+
+These are not slowed:
+
+- Results and saves that this computer's worker sends. A finished job would
+  hold its cores and memory until they arrive. If that traffic is too much,
+  turn the worker off first: `myce host off --wait HOST`.
+- Files that only this computer has and another one needs. While it is quiet,
+  another computer or the queue sends every file it also has.
+- Downloads.
+- `myce` and Python clients older than this command.
+
+On Windows each Python process keeps the rate by itself.
 
 ### Network and discovery
 

@@ -3,6 +3,7 @@
 import datetime
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -23,13 +24,84 @@ class AgentUsageTest(unittest.TestCase):
             ("if ! A=1 ~/.local/bin/myce wait a; then", ["wait"]),
             ('x = ["myce logs abc", "ls"]', ["logs"]),
             ('ssh host "~/.local/bin/myce feedback review"', ["feedback"]),
+            ('ssh host "myce logs abc"; myce status abc', ["logs", "status"]),
+            ('myce status abc && ssh host "myce logs abc"', ["status", "logs"]),
+            ('ssh host "myce logs abc"; ssh host "myce status abc"', ["logs", "status"]),
+            ('ssh host "cd x && myce status abc"; myce wait abc', ["status", "wait"]),
+            ('myce wait abc; ssh host true; rg "myce status" docs', ["wait"]),
+            ('ssh host echo myce logs abc; myce status abc', ["status"]),
+            ('ssh host sudo -n /usr/local/bin/myce logs abc; myce status abc', ["logs", "status"]),
+            ('ssh host sudo -u runner -n myce wait abc', ["wait"]),
+            ('ssh host sudo -n echo myce logs abc; myce status abc', ["status"]),
+            ('ssh -p 2222 -oUser=fixture -- host myce status abc', ["status"]),
+            ('ssh -4p2222 host myce status abc', ["status"]),
+            ('ssh -vnJ jump host sudo -n myce logs abc', ["logs"]),
+            ('ssh -4p2222 host echo myce logs abc', []),
             ('rg -n "myce status" .', []),
             ("grep 'myce run' docs", []),
         ):
             self.assertEqual(usage.commands(text), want, text)
 
+    def test_ssh_option_can_contain_shell_operators(self):
+        text = 'ssh -o "ProxyCommand=nc %h %p || exit 1" host "myce logs abc"'
+        self.assertEqual(usage.commands(text), ["logs"])
+
+    def test_says_why_an_agent_asked_again(self):
+        job, session = "0123456789abcdef", usage.Follow()
+
+        def call(name, command, reply):
+            for part in ({"type": "tool_use", "id": name, "input": {"command": command}},
+                         {"type": "tool_result", "tool_use_id": name, "content": reply}):
+                session.line(json.dumps({"timestamp": "2026-01-01T00:00:00Z", "message": {"content": [part]}}))
+
+        call("a", "myce run --id-only -- true; myce wait --help", job + "\nExit codes: 0 succeeded")
+        call("b", f"myce wait --timeout 9m {job}", "wait timed out; jobs continue")
+        call("c", f"myce wait {job}", "Command running in background with ID: b1234567x. Output is in b1234567x.output")
+        session.ask("t3", 0, 0, {"taskIds": ["b1234567x"]}, "")
+        call("d", "cat b1234567x.output", "")
+        call("e", f"sleep 60; myce status {job}", f"{job} running for 1m")
+        session.line('{"content": "<task-id>b1234567x</task-id>"}')
+        call("f", f"myce logs {job}", "hello")
+        self.assertEqual([(r[3], r[4], r[5]) for r in session.rows], [
+            ("run", "", 0), ("wait", "", 0), ("wait", "cut", 0), ("look", "watched", 0), ("status", "watched", 60), ("logs", "ended", 0)])
+
+    def test_per_job_rates_are_unknown_until_a_job_is_seen(self):
+        calls = [("call", "session", ["status"], 12, 80, 0, False, False, set(), set())]
+        counts = usage.summary(calls)
+        self.assertEqual((counts["calls"], counts["jobs_seen"], counts["output_tokens"]), (1, 0, 20))
+        self.assertIsNone(counts["calls_per_job"])
+        self.assertIsNone(counts["output_tokens_per_job"])
+        self.assertIsNone(usage.following([])["repeated_checks_per_job"])
+
+    def test_report_window_distinguishes_dst_fold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = subprocess.run(
+                [sys.executable, str(SCRIPT.resolve()), "--root", ".", "--ended", "2027-11-07T01:30:00-05:00",
+                 "--days", str(1 / 24)],
+                cwd=directory, env=dict(os.environ, TZ="America/New_York"), capture_output=True, text=True, check=True,
+            ).stdout
+        report = json.loads(out)
+        self.assertEqual(report["from"], "2027-11-07T01:30-04:00")
+        self.assertEqual(report["to"], "2027-11-07T01:30-05:00")
+
+    def test_report_counts_calls_with_submicrosecond_timestamps(self):
+        timestamp = "2026-12-31T19:00:00.123456789-05:00"
+        entries = [
+            {"type": "function_call", "call_id": "one", "arguments": {"cmd": "myce status"}},
+            {"type": "function_call_output", "call_id": "one", "output": "queued"},
+        ]
+        expected = datetime.datetime(2027, 1, 1, 0, 0, 0, 123456, datetime.timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "session.jsonl")
+            path.write_text("\n".join(json.dumps({"timestamp": timestamp, "payload": entry}) for entry in entries))
+            rows, follow = usage.scan((str(path), expected - 1, expected + 1, True))
+        self.assertEqual(usage.summary([row[1:] for row in rows])["calls"], 1)
+        self.assertAlmostEqual(follow[0][3], expected, places=6)
+
     def test_report_holds_counts_only(self):
-        job, now = "0123456789abcdef", datetime.datetime.now(datetime.timezone.utc)
+        job = "0123456789abcdef"
+        end = datetime.datetime(2027, 1, 1, tzinfo=datetime.timezone.utc)
+        recent_at = end - datetime.timedelta(seconds=1)
 
         def line(at, content, **message):
             return json.dumps({"timestamp": at.isoformat(), "message": {"content": content, **message}})
@@ -41,12 +113,18 @@ class AgentUsageTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder = pathlib.Path(directory, "someproject")
             folder.mkdir()
-            recent = call("a", now) + call("old", now - datetime.timedelta(days=30))
-            (folder / "one.jsonl").write_text("\n".join(recent))
-            (folder / "fork.jsonl").write_text("\n".join(recent + call("b", now)))
-            out = subprocess.run([sys.executable, str(SCRIPT), "--root", directory], capture_output=True, text=True, check=True).stdout
+            recent = call("a", recent_at) + call("old", end - datetime.timedelta(days=30))
+            for name, lines in (("one.jsonl", recent), ("fork.jsonl", recent + call("b", recent_at))):
+                transcript = folder / name
+                transcript.write_text("\n".join(lines))
+                os.utime(transcript, (recent_at.timestamp(), recent_at.timestamp()))
+            out = subprocess.run(
+                [sys.executable, str(SCRIPT.resolve()), "--root", ".", "--ended", end.isoformat()],
+                cwd=directory, capture_output=True, text=True, check=True,
+            ).stdout
         counts = json.loads(out)["other_projects"]
         self.assertEqual((counts["calls"], counts["jobs_seen"], counts["context_carried_median"]), (2, 1, 1000))
+        self.assertEqual(counts["calls_per_job"], 2)
         for private in (job, "private", "someproject"):
             self.assertNotIn(private, out)
 

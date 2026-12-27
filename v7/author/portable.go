@@ -3,6 +3,7 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"debug/elf"
 	"debug/macho"
@@ -21,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
@@ -272,15 +274,20 @@ var pythonCommands = map[string]*regexp.Regexp{
 var requirementPin = regexp.MustCompile(`(?m)^([a-zA-Z0-9._-]+)(?:\[[^\]\n]*\])?==([0-9][^\s;,*]*)(?:[ \t]+--hash=\S+)*[ \t]*(?:[ \t]#.*)?\r?$`)
 
 // provided reports whether the frozen lock is known to install the tool.
-// Without that evidence the worker must supply it. uv.lock and pixi.lock
-// commands never required one, and changing that would change their keys.
-func provided(e environment, tool string) bool {
+// Without that evidence the worker must supply it. A uv.lock command never
+// required one, and changing that would change its key. Of the tools a
+// pixi.lock may install, only those with a known package can be missing.
+func provided(e environment, tool string, on []target) bool {
 	family, _ := commandRuntime(tool)
-	switch e.LockFile {
-	case "uv.lock", "pixi.lock":
+	file := path.Base(filepath.ToSlash(e.LockFile))
+	switch file {
+	case "uv.lock":
 		return true
+	case "pixi.lock":
+		// Every worker has a python3.
+		return packages[tool] == "" || tool == "python3" || pixiInstalls(e.Files[file], packages[tool], on)
 	case "package-lock.json":
-		return family == "node" || tool == "npm" || tool == "npx" || npmBin(e.Files[e.LockFile], tool)
+		return family == "node" || tool == "npm" || tool == "npx" || npmBin(e.Files[file], tool)
 	case "pylock.toml", "requirements.txt":
 		if family == "python" {
 			return true
@@ -292,8 +299,8 @@ func provided(e environment, tool string) bool {
 	if pin == nil {
 		return false
 	}
-	if e.LockFile == "requirements.txt" {
-		text := regexp.MustCompile(`\\\r?\n`).ReplaceAll(e.Files[e.LockFile], []byte(" "))
+	if file == "requirements.txt" {
+		text := regexp.MustCompile(`\\\r?\n`).ReplaceAll(e.Files[file], []byte(" "))
 		return slices.ContainsFunc(requirementPin.FindAllSubmatch(text, -1), func(m [][]byte) bool {
 			return pin.MatchString(strings.ToLower(string(m[1])) + "==" + string(m[2]))
 		})
@@ -301,7 +308,7 @@ func provided(e environment, tool string) bool {
 	var lock struct {
 		Packages []struct{ Name, Version, Marker string }
 	}
-	if toml.Unmarshal(e.Files[e.LockFile], &lock) != nil {
+	if toml.Unmarshal(e.Files[file], &lock) != nil {
 		return false
 	}
 	for _, pkg := range lock.Packages {
@@ -310,6 +317,49 @@ func provided(e environment, tool string) bool {
 		}
 	}
 	return false
+}
+
+var condaPackage = regexp.MustCompile(`^(.+)-[^-]+-[^-]+\.(?:conda|tar\.bz2)$`)
+
+// pixiInstalls reports that the default environment, the one a command gets,
+// has the package on every platform in the lock that the job can use. A lock can
+// have several for one kind of machine, and any of them may be the one installed.
+func pixiInstalls(lock []byte, pkg string, on []target) bool {
+	var l struct {
+		Platforms    []struct{ Name, Subdir string }
+		Environments map[string]struct {
+			Packages map[string][]struct{ Conda, Pypi string }
+		}
+	}
+	if yaml.Unmarshal(lock, &l) != nil {
+		return false
+	}
+	covered := 0
+	for platform, packages := range l.Environments["default"].Packages {
+		for _, p := range l.Platforms {
+			if p.Name == platform && p.Subdir != "" {
+				platform = p.Subdir
+			}
+		}
+		is, ok := pixiPlatforms[platform]
+		if !ok || len(on) > 0 && !slices.ContainsFunc(on, func(t target) bool {
+			return (t.OS == "" || t.OS == is.OS) && (t.Arch == "" || t.Arch == is.Arch)
+		}) {
+			continue
+		}
+		covered++
+		if !slices.ContainsFunc(packages, func(p struct{ Conda, Pypi string }) bool {
+			if m := condaPackage.FindStringSubmatch(path.Base(p.Conda)); m != nil {
+				return m[1] == strings.TrimSuffix(pkg, "-cgo") || m[1] == pkg
+			}
+			// These wheels hold the program itself.
+			name, _, _ := strings.Cut(path.Base(p.Pypi), "-")
+			return name == pkg && slices.Contains([]string{"uv", "cmake", "ninja"}, name)
+		}) {
+			return false
+		}
+	}
+	return covered > 0
 }
 
 // npm links the bin entries of top-level packages. Packages it may skip on
@@ -828,7 +878,7 @@ func (d *Discovery) lockError(err error) error {
 // Inspect the exact archive. Git export rules can omit a tracked file.
 // Never execute the command, source the environment or contact an external
 // dependency to discover a requirement.
-func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[string]bool) error {
+func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manifest, files map[string]bool) error {
 	d := pl.discovery
 	uv, err := pl.prepareUV(s, files)
 	if err != nil {
@@ -882,34 +932,22 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		}
 		args[path.Clean(arg)] = true
 	}
-	f, err := os.Open(archive)
+	f, done, err := openSource(stage, source)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer done()
 	tree.archive = f
 	tr := tar.NewReader(f)
 	var sources []string
 	found := false
 	for {
-		h, err := tr.Next()
+		h, err := pl.nextSourceFile(tr)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return err
-		}
-		why := "looks like a credential"
-		stop := credentialFile(h.Name)
-		if !stop && settingsFile.MatchString(h.Name) && h.Typeflag == tar.TypeReg {
-			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
-			if err != nil {
-				return err
-			}
-			stop, why = secretSetting(data), "holds a password or token"
-		}
-		if stop {
-			return fmt.Errorf("nothing was sent: %s %s, and those stay on this machine. Take it out of Git, or add this line to .gitattributes to leave it out of jobs: /%s export-ignore", h.Name, why, h.Name)
 		}
 		if _, output := s.Reference[h.Name]; output || slices.Contains(d.localReferences, h.Name) {
 			return errors.New("keep reference files and expected output paths outside frozen source, use export-ignore in .gitattributes")
@@ -964,8 +1002,14 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		}
 		if direct {
 			span := tree.index[name]
-			if err := executableTargets(s, data, io.NewSectionReader(f, span.offset, span.size)); err != nil {
+			var detected spec
+			if err := executableTargets(&detected, data, io.NewSectionReader(f, span.offset, span.size)); err != nil {
 				return err
+			}
+			if len(detected.Targets) > 0 {
+				if s.Targets = intersectTargets(s.Targets, detected.Targets); len(s.Targets) == 0 {
+					return errors.New("executable has no build matching the requested OS and architecture")
+				}
 			}
 			if scriptTool(data) != d.tool {
 				return errors.New("interpreter differs from committed source, check Git export rules and retry")
@@ -977,7 +1021,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 				if path.IsAbs(d.tool) && (family == "python" || node) && s.Environment.LockFile != "" {
 					return fmt.Errorf("absolute interpreter bypasses the project lock, invoke %s %s or use #!/usr/bin/env %s", tool, name, tool)
 				}
-				if !provided(s.Environment, d.tool) {
+				if !provided(s.Environment, d.tool, s.Targets) {
 					requireTool(s, tool)
 				}
 			}
@@ -1111,6 +1155,8 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 	script.WriteString("case \"${MYCE_PLATFORM:-}\" in\n")
 	d.Inferred.Builds = make(map[string][]string, len(units))
 	s.Run.PlatformTools = make(map[string][]string, len(units))
+	declared := s.Targets
+	s.Targets = nil
 	for _, backend := range backends {
 		u := units[backend]
 		fmt.Fprintf(&script, "%s) %s -o \"$1\" \"$1\"%s ;;\n", backend, strings.Join(u.compiler, " "), u.suffix)
@@ -1119,6 +1165,9 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 		if backend != "cpu" || !hardGPU {
 			s.Targets = append(s.Targets, target{Platform: backend})
 		}
+	}
+	if s.Targets = intersectTargets(declared, s.Targets); len(s.Targets) == 0 {
+		return errors.New("native builds and requested targets leave no way to run this job")
 	}
 	script.WriteString("*) echo 'no native implementation for the awarded platform' >&2; exit 1 ;;\nesac\nexec \"$@\"")
 	s.Run.Command = append([]string{"sh", "-ec", script.String(), "myce-build", "./" + name}, s.Run.Command[1:]...)
@@ -1223,4 +1272,27 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 		return noBuild
 	}
 	return nil
+}
+
+// A discovered build and a declared target both constrain the final route.
+func intersectTargets(declared, discovered []target) []target {
+	if len(declared) == 0 {
+		return discovered
+	}
+	conflicts := func(a, b string) bool { return a != "" && b != "" && a != b }
+	var compatible []target
+	for _, build := range discovered {
+		for _, requested := range declared {
+			if conflicts(requested.OS, build.OS) || conflicts(requested.Arch, build.Arch) ||
+				conflicts(requested.Platform, build.Platform) {
+				continue
+			}
+			t := target{OS: cmp.Or(build.OS, requested.OS), Arch: cmp.Or(build.Arch, requested.Arch),
+				Platform: cmp.Or(build.Platform, requested.Platform)}
+			if !slices.Contains(compatible, t) {
+				compatible = append(compatible, t)
+			}
+		}
+	}
+	return compatible
 }

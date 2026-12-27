@@ -3,6 +3,7 @@ package wsl
 import (
 	"context"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -131,6 +132,7 @@ func (p *process) watch(logs io.Writer, from int64) {
 		}
 		if !transportError(err) {
 			// A missing bridge record proves nothing about Linux custody.
+			log.Printf("wsl: could not confirm WSL attempt exit for %v", p.Ref())
 			return
 		}
 		select {
