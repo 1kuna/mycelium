@@ -1024,7 +1024,15 @@ func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(exitPath(s.Dirs.Root), "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	e := waitExitOf(t, start(t, New(Config{}), s))
+	proc, err := New(Config{}).Start(context.Background(), s)
+	if err != nil {
+		var cause *contract.CauseError
+		if !errors.As(err, &cause) || cause.Cause.Class != "host" || cause.Cause.Code != faultSuper {
+			t.Fatalf("launch error %v", err)
+		}
+		return
+	}
+	e := waitExitOf(t, proc)
 	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
 		t.Fatalf("exit %+v cause %+v", e, e.Cause)
 	}
