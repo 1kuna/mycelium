@@ -287,6 +287,20 @@ func TestAnotherMachineHoldsNothingReadable(t *testing.T) {
 			if err != nil || !e.Type().IsRegular() {
 				return err
 			}
+			// A prepared run stays mode 000 until promotion. Inspect
+			// those bytes too, then restore the protection.
+			if e.Name() == "queue.db" && strings.HasPrefix(filepath.Base(filepath.Dir(path)), "run-") {
+				info, err := e.Info()
+				if err != nil {
+					return err
+				}
+				if info.Mode().Perm() == 0 {
+					if err := os.Chmod(path, 0400); err != nil {
+						return err
+					}
+					defer func() { must(t, os.Chmod(path, 0)) }()
+				}
+			}
 			data, err := os.ReadFile(path)
 			silent(e.Name(), data)
 			bytes += len(data)
