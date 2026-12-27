@@ -216,6 +216,12 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	} else if s.EnvironmentStatus != nil {
 		s.EnvironmentStatus(contract.EnvironmentView{Method: "filesystem", Reason: "volatile temporary storage is unavailable on this worker"})
 	}
+	cleanupVolatile := len(p.VolatileOverlays) > 0
+	defer func() {
+		if cleanupVolatile {
+			cleanupVolatileOverlays(p)
+		}
+	}()
 	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
 	var mounts, leases []*os.File
 	for _, view := range views {
@@ -386,6 +392,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 		return cmd.Wait()
 	})
+	cleanupVolatile = false
 	return proc, nil
 }
 

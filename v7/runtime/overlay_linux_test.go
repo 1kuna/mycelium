@@ -232,6 +232,27 @@ printf temporary > "$TMPDIR/temporary"
 	}
 }
 
+func TestVolatileAttemptLaunchFailureCleansUpper(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap is required for volatile attempt directories")
+	}
+	r := New(Config{}).(*Runner)
+	s := spec(t, `true`)
+	s.Isolation = "sandboxed"
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["TMPDIR"] = s.Dirs.Tmp
+	s.EnvOverlay = &contract.EnvironmentOverlay{
+		Image: s.Dirs.Work,
+		Root:  filepath.Join(s.Dirs.Root, "missing-environment-view"),
+	}
+	if _, err := r.Start(t.Context(), s); err == nil {
+		t.Fatal("launch with a missing environment attachment unexpectedly succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Root, ".myce-volatile")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("volatile upper survived failed launch: %v", err)
+	}
+}
+
 func TestVolatileAttemptTwentyGBDoesNotStallPeer(t *testing.T) {
 	if os.Getenv("MYCE_TEST_VOLATILE_LARGE") != "1" {
 		t.Skip("set MYCE_TEST_VOLATILE_LARGE=1 for the 20 GiB dirty-memory trial")
