@@ -1,34 +1,47 @@
 package standby
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"net/url"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/hashicorp/raft"
+	"modernc.org/sqlite"
 
 	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/store"
 )
 
 // raftLog keeps the replicated log and this member's vote in a SQLite file of
-// its own. A call returns once its change is synced, with one sync for each
-// batch.
+// its own. A call returns once its change is synced, with two syncs for each
+// batch: the log's and the proof's.
 type raftLog struct {
 	db   *sql.DB
 	base *baseStore
+
+	mu    sync.Mutex
+	now   record // of the last change
+	voted []byte // the term of a vote that Set is about to write
+	proof *proof // nil if the log is only read
+
 	part atomic.Pointer[raft.Raft] // once this member takes part
 }
 
 // baseMark is the kind of an entry that only stands for the starting point.
 const baseMark raft.LogType = 255
 
-func openLog(path string) (*raftLog, error) {
+// openLog opens the log of q, or an empty one. It can't change before proven or
+// begin.
+func openLog(q *store.Claim) (*raftLog, error) {
+	path := logPath(q)
 	u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=page_size(16384)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)" +
 		"&_pragma=fullfsync(ON)&_pragma=checkpoint_fullfsync(ON)&_pragma=busy_timeout(10000)&_txlock=immediate"}
 	db := quietsql.Open(u.String())
@@ -41,11 +54,27 @@ func openLog(path string) (*raftLog, error) {
 	return l, nil
 }
 
-func (l *raftLog) Close() error { return l.db.Close() }
+func (l *raftLog) Close() error {
+	err := l.db.Close()
+	if l.proof != nil {
+		err = errors.Join(err, l.proof.f.Close())
+	}
+	return err
+}
+
+// misread marks a value of another kind than was written. SQLite hands out what
+// a damaged page holds.
+func misread(err error) error {
+	var native *sqlite.Error
+	if err == nil || errors.Is(err, sql.ErrNoRows) || errors.As(err, &native) || errors.Is(err, store.ErrCorrupt) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", store.ErrCorrupt, err)
+}
 
 func (l *raftLog) end(which string) (i uint64, err error) {
 	err = l.db.QueryRow("SELECT coalesce(" + which + "(i),0) FROM log").Scan(&i)
-	return i, err
+	return i, misread(err)
 }
 
 func (l *raftLog) FirstIndex() (uint64, error) { return l.end("min") }
@@ -55,13 +84,9 @@ func (l *raftLog) LastIndex() (uint64, error)  { return l.end("max") }
 // a gap. It returns the last entry that has pages for the file, or 0, and all
 // the pages that these entries bring.
 func (l *raftLog) prove(start base) (pages uint64, newer map[uint32]bool, err error) {
-	term, err := l.GetUint64([]byte("CurrentTerm"))
-	if err == nil && term < start.Term {
-		err = fmt.Errorf("%w: this is not the log that belongs to this copy", store.ErrCorrupt)
-	}
-	last, old, failed := l.old(&start.SnapshotMeta)
-	if err = errors.Join(err, failed); err != nil || old {
-		return 0, nil, err
+	last, old, err := l.old(&start.SnapshotMeta)
+	if err != nil || old {
+		return 0, nil, err // follow drops these
 	}
 	newer = map[uint32]bool{}
 	for i := start.Index + 1; i <= last; i++ {
@@ -95,7 +120,7 @@ func entrySum(e *raft.Log) uint32 {
 func (l *raftLog) GetLog(i uint64, out *raft.Log) error {
 	*out = raft.Log{Index: i}
 	var sum uint32
-	err := l.db.QueryRow("SELECT term, kind, data, sum FROM log WHERE i=?", i).Scan(&out.Term, &out.Type, &out.Data, &sum)
+	err := misread(l.db.QueryRow("SELECT term, kind, data, sum FROM log WHERE i=?", i).Scan(&out.Term, &out.Type, &out.Data, &sum))
 	if errors.Is(err, sql.ErrNoRows) {
 		err = raft.ErrLogNotFound
 		// A leader may ask a follower whether it has the entry its copy ends
@@ -113,10 +138,44 @@ func (l *raftLog) GetLog(i uint64, out *raft.Log) error {
 	return err
 }
 
-// clear drops every entry, but keeps the vote.
-func (l *raftLog) clear() error {
-	_, err := l.db.Exec("DELETE FROM log")
+// clear drops every entry for the starting point at, but keeps the vote.
+func (l *raftLog) clear(at *raft.SnapshotMeta) {
+	l.change(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM log"); err != nil {
+			return err
+		}
+		return note(tx, at)
+	})
+}
+
+// startKey is where the log keeps what raft must know of the starting point: its
+// place and the members then. The log is of use without the copy, but not
+// without that. The entries that follow the noted one are always here.
+var startKey = []byte("Start")
+
+func (l *raftLog) note(at *raft.SnapshotMeta) {
+	l.change(func(tx *sql.Tx) error { return note(tx, at) })
+}
+
+func note(tx *sql.Tx, at *raft.SnapshotMeta) error {
+	raw, err := json.Marshal(at)
+	if err == nil {
+		_, err = tx.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", startKey, binary.LittleEndian.AppendUint32(raw, pageSum(raw)))
+	}
 	return err
+}
+
+// noted is nil before there was a starting point.
+func (l *raftLog) noted() (*raft.SnapshotMeta, error) {
+	raw, err := l.Get(startKey)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	end, at := len(raw)-4, &raft.SnapshotMeta{}
+	if end < 0 || pageSum(raw[:end]) != binary.LittleEndian.Uint32(raw[end:]) {
+		return nil, fmt.Errorf("%w: the log's note of where it begins is not what the queue wrote there", store.ErrCorrupt)
+	}
+	return at, json.Unmarshal(raw[:end], at)
 }
 
 // has reports whether the log holds this very entry.
@@ -128,11 +187,11 @@ func (l *raftLog) has(i, term uint64) (bool, error) {
 // term is that of an entry, or 0 without one.
 func (l *raftLog) term(i uint64) (term uint64, err error) {
 	err = l.db.QueryRow("SELECT coalesce(max(term), 0) FROM log WHERE i=?", i).Scan(&term)
-	return term, err
+	return term, misread(err)
 }
 
-// old reports a log that is older than the starting point, or went another way.
-// A received copy replaced that just before a crash. A log that goes on after
+// old reports a log that ends before the starting point, or went another way: a
+// received copy replaced that just before a crash. A log that goes on after
 // the starting point isn't old, though an entry may be missing: what follows
 // can be confirmed, and prove reports a gap.
 func (l *raftLog) old(at *raft.SnapshotMeta) (last uint64, old bool, err error) {
@@ -151,45 +210,63 @@ func (l *raftLog) follow(at *raft.SnapshotMeta) error {
 	if _, old, err := l.old(at); err != nil || !old {
 		return err
 	}
-	return l.clear()
+	l.clear(at)
+	return nil
 }
 
 func (l *raftLog) StoreLog(e *raft.Log) error { return l.StoreLogs([]*raft.Log{e}) }
 
 func (l *raftLog) StoreLogs(logs []*raft.Log) error {
-	if slices.ContainsFunc(logs, func(e *raft.Log) bool { return e.Type == baseMark }) {
-		return errors.New("standby: a leader that lost its place sent no real entry")
-	}
-	tx, err := l.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	put, err := tx.Prepare("INSERT OR REPLACE INTO log VALUES(?,?,?,?,?)")
-	if err != nil {
-		return err
-	}
-	defer put.Close()
-	for _, e := range logs {
-		data := e.Data
-		if data == nil {
-			data = []byte{}
+	l.change(func(tx *sql.Tx) error {
+		if slices.ContainsFunc(logs, func(e *raft.Log) bool { return e.Type == baseMark }) {
+			return errors.New("a leader that lost its place sent no real entry")
 		}
-		if _, err := put.Exec(e.Index, e.Term, e.Type, data, entrySum(e)); err != nil {
+		put, err := tx.Prepare("INSERT OR REPLACE INTO log VALUES(?,?,?,?,?)")
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		defer put.Close()
+		for _, e := range logs {
+			data := e.Data
+			if data == nil {
+				data = []byte{}
+			}
+			if _, err := put.Exec(e.Index, e.Term, e.Type, data, entrySum(e)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return nil
 }
 
 func (l *raftLog) DeleteRange(first, last uint64) error {
-	_, err := l.db.Exec("DELETE FROM log WHERE i BETWEEN ? AND ?", first, last)
-	return err
+	l.change(func(tx *sql.Tx) error {
+		_, err := tx.Exec("DELETE FROM log WHERE i BETWEEN ? AND ?", first, last)
+		return err
+	})
+	return nil
 }
 
+// Raft writes a vote's term and then for whom, in two calls. Both go to disk with
+// the second: a crash in between would leave the new term beside the candidate of
+// an earlier vote, whom raft would then elect without a look at their log.
+var (
+	voteTermKey = []byte("LastVoteTerm")
+	voteForKey  = []byte("LastVoteCand")
+)
+
 func (l *raftLog) Set(k, v []byte) error {
-	_, err := l.db.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", k, v)
-	return err
+	l.change(func(tx *sql.Tx) error {
+		if bytes.Equal(k, voteForKey) {
+			if _, err := tx.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", voteTermKey, l.voted); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", k, v)
+		return err
+	})
+	return nil
 }
 
 // Get answers a missing key with nothing, as raft asks.
@@ -198,11 +275,18 @@ func (l *raftLog) Get(k []byte) (v []byte, err error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return v, err
+	return v, misread(err)
 }
 
 func (l *raftLog) SetUint64(k []byte, v uint64) error {
-	return l.Set(k, binary.BigEndian.AppendUint64(nil, v))
+	raw := binary.BigEndian.AppendUint64(nil, v)
+	if bytes.Equal(k, voteTermKey) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.voted = raw
+		return nil
+	}
+	return l.Set(k, raw)
 }
 
 func (l *raftLog) GetUint64(k []byte) (uint64, error) {

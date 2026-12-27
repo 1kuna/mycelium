@@ -73,6 +73,55 @@ right. It hands the lead on once, unless it ran the queue last. So a machine
 whose disk was put back to an older state doesn't win over the one that has
 everything.
 
+**A machine may use its name, and vote, only if it can prove that its log holds all
+it ever confirmed and every vote it gave.** If it can't, a member takes a new name
+and a new copy from the machine that runs the queue. If no other machine runs it, or
+at a home that nobody replaced, it stops and
+[says what to do](operations.md#send-the-queues-commits-through-a-log).
+
+The proof is `standby.proof`, one small file beside the `standby/` folder. Every
+change of the log, a vote as much as an entry, counts one up. It writes the count,
+the last entry and a checksum of the votes into the log, then syncs the same record
+to that file, and only then does the change count as made. Raft answers another
+machine after that, so nothing anyone heard of is missing from the proof. An
+ordinary crash can only leave the file one change behind the log, which is fine. A
+write cut short harms one of the file's two slots, and the other is whole. A log
+that is behind the file, or isn't what its own record says, has lost something. A
+missing file proves nothing. A log from a version without the file gets one at the
+first start.
+
+**If a write of the log, the proof or the copy fails, the process ends.** Raft doesn't
+expect that: it would go on with entries that aren't here, or without some that are.
+The next start sorts it out as after a crash, and until then the other members go on
+without this machine. A received copy is put in place before the log it replaces is
+dropped, so a full disk never costs both. Only what nothing relies on may fail and
+go on. A new starting point is one, since the log then keeps what it would have
+dropped.
+
+A machine that begins anew has the address of the member it was, and the others may
+still ask there for that member's vote. It gives none until the log it received
+names it as a member. Before that it could elect a machine that lacks what it had
+helped to confirm.
+
+Raft tells the candidates of a term apart by the address that each gives for itself,
+not by its ID, and gives a second vote to one that it takes for the first. An
+installed member listens at every address of its machine, so all of them would give
+the same. Each gives its name instead, which is never used again. Two members that
+still give the address could both win one term.
+
+The machine's name is in the log too, so it's proven with the rest. The file `id`
+only repeats it for an older release, and is written again if it's lost. A home
+never deletes a copy unless the same queue runs elsewhere at that moment.
+
+So a member whose copy is gone or damaged still votes if its log is proven. The log
+also notes where the copy begins and who the members were. With two voters left the
+other one gets the queue, and sends it a new copy. If that member can't prove its
+log, the other one
+[waits for the owner](operations.md#run-the-queue-on-more-than-one-machine).
+
+Only one thing goes unseen: the proof put back to an earlier state together with the
+log, as when the whole disk is put back.
+
 A machine whose clock most others disagree with is never a member,
 since deadlines would pass at once if the queue ran there.
 
@@ -199,8 +248,18 @@ programs on a member reach the queue at the same local address as before.
 **What a member takes in.** While the queue runs away from home, new files and
 feedback reports land there. Files count as confirmed by the same rule as at
 home. Files whose owner doesn't allow that machine stay there only until the
-NAS has a copy that was read back. Once the queue is home again, the member hands
-the rest back.
+NAS has a copy that was read back. If the NAS can't be reached either, such work is
+refused with `file_stays_home` before it is decided, and an upload that came with it
+is deleted within minutes. A job without files still goes in, and a finished one's
+worker keeps the result and asks again until home or the NAS is back. Other work
+goes on.
+
+As soon as another machine runs the queue, the member sends it what it took in and
+deletes that, with damaged files and uploads that never ended. The queue's home
+takes everything. If yet another member runs the queue, it takes the files and
+wheels that their owners let it keep. The others stay where they are until home is
+back, or the NAS has a copy that was read back and is still that file. A file that
+no job has named yet stays too, because nobody knows whose it is. The member asks every minute.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only
@@ -227,24 +286,17 @@ not what they say. These stay readable:
 | The key's ID and the page size, in the file's first 32 bytes | To find the key, and to refuse a wrong one before anything is written |
 | The number of pages and of changes, there too | SQLite reads them there before it has a page |
 | Which page numbers a commit changed, how many, and their checksums | The members apply and check pages without the key |
-| Terms, positions, times and the members' names and addresses, in `log.db` and `base` | The members agree by these |
+| Terms, positions, times and the members' names and addresses, in `log.db`, `base` and `standby.proof` | The members agree by these |
 | `settings.json`: planner and retention settings, the allowed receiver addresses and the NAS folder | A member needs them to start as the queue, before it reaches the queue |
+| Checksums of each page before encryption, in SQLite's write-ahead log on a machine that runs the queue or did last | SQLite computes them. They're no key to unknown text, but can confirm a guess of a whole page. They aren't sent to other members |
+| Uploads, wheels and feedback taken in while a member runs the queue | They're plain files, as at home, until home, the NAS or a member that may keep them has them |
 | The service's own log: IDs of jobs, machine names, hashes of files, sizes | To find out what went wrong |
 | The fleet token and the joining identity | Without them it can't become the queue. The runbook says [when to replace them](operations.md#run-the-queue-on-more-than-one-machine) |
 
 Encrypted pages don't compress, so what is sent is larger: 59 KB for each entry
-instead of 23 KB. The database keeps its size. The largest cost is at a takeover: a
-start reads every job's record, and decrypts it at a few hundred MB a second. On one
-busy computer with all three members and 19,370 jobs:
-
-| Longest time without a confirmed submission | Leader killed | Planned move |
-| --- | --- | --- |
-| 4.1 GB, not encrypted | 6.6–9.0 s | 2.7–3.1 s |
-| 4.1 GB, of which 2.4 GB are lock files repeated in each job | 13–25 s | 9–32 s |
-| 1.5 GB, the same jobs without them | 4.8–8.7 s | 2.2–3.1 s |
-
-So before another machine may take over, a queue like the second should keep each lock
-once. Turning the setting on took 33–40 s, 10 s without the locks, and off 21 s.
+instead of 23 KB. The database keeps its size. Decrypting costs little: 4–10% of
+the new leader's CPU time in the 20 s around a [takeover](#takeover). Turning the
+setting on took 33–40 s at 4.1 GB and 10 s at 1.5 GB, and turning it off 21 s and 8 s.
 
 The key is stored in two places only: beside the database at the queue's home,
 and in the NAS folder of its files. The database names the key it needs, so a
@@ -253,9 +305,10 @@ it from the queue over TLS while they belong to the group, and keep it in memory
 If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
 from the NAS or the home is back. A home that is up but can't run the queue still
-gives the key to the members, over the link that only they can open. Without a
-NAS, lose the home and restart both others, and the key is gone unless the owner
-kept a copy.
+gives the key to the members, over the link that only they can open. That needs
+its list of them, from its log or `base`. Without a NAS, lose the home, or both of
+those files there, and restart both others, and they wait for the owner, who has
+the key at home or kept a copy.
 
 This follows MY-40: the state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
@@ -363,9 +416,31 @@ three members again ran on one computer:
 | Planned move | 1.3–1.9 s, 3 times | 0.5–0.6 s, 3 times |
 | Turning the log on | 36 s | |
 
-On three machines each has a disk of its own, so this has to be measured there. If
-a slow disk still makes it too long, a standby can keep that database ready ahead
-of time.
+Encrypted, with 19,370 jobs and all three members on one computer, the time went
+here:
+
+| | Linux, busy disk, 4.1 GB | The same, 1.9 GB | Small Mac, 4.1 GB | Small Mac, 1.9 GB |
+| --- | --- | --- | --- | --- |
+| Elected, until it has every entry and the key | Under 0.1 s | 0.01–1.1 s | Under 0.1 s | Under 0.1 s |
+| Making the working database | 7.4–14.4 s | 1.4–8.8 s | 1.2–1.6 s | 0.6–0.9 s |
+| Opening it | 0.02–0.06 s | 0.02–0.05 s | 0.02–0.05 s | 0.01–0.03 s |
+| **Longest time without a confirmed submission**, leader killed | 13–21 s | 8.0–8.6 s | 5.9–6.7 s | 5.5–6.8 s |
+| The same, planned move | 6.6–19 s | 5.1–10.7 s | 2.0–2.6 s | 0.8–0.9 s |
+
+So nearly all of what a takeover adds to the vote is one write of the whole file.
+A CPU profile shows about 2 s of work in the 12 s that it took at 4.1 GB. The
+rest is waiting for the disk, since every 32 MB are synced before the next, so
+that the log's own syncs aren't held up. A Mac clones the file and only reads
+it. What a start loads into memory hardly counts: it reads only unfinished jobs.
+The full check of the database used to begin right after a takeover, and doubled
+the new leader's CPU time in those 20 s. Every page was just proven, so it now waits
+10 minutes. That didn't make the takeover itself shorter.
+
+The time therefore grows with the file and shrinks with a faster disk. Storing
+each set of environment files once halves the file. Do that before another
+machine may take over. On three machines each has a disk of its own, so this has
+to be measured there. If a slow disk still makes it too long, a standby can keep
+that database ready ahead of time.
 
 ### Power cuts and splits
 
@@ -421,6 +496,11 @@ Speed on one computer, medians of two runs each:
 | Submit | 7.5 | 13.4 | 22.5 |
 | Result | 7.0 | 7.5 | 16.3 |
 | Status | 57 | 54 | 53 |
+
+The [proof of the log](#how-many-machines) came after these figures and adds one more sync to
+each change. With three members on one computer, a submission took about 10 to 30 ms
+longer, with the disk of a busy Linux machine and on a small Mac. Takeovers took as
+long as before.
 
 Three deliberately broken versions show that the test can see these failures.
 Replying before the majority had the decision lost confirmed jobs. Skipping the

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -112,7 +113,10 @@ type pageFile struct {
 	// an earlier run wrote it. The log had every entry before the file did.
 	until uint64
 	newer map[uint32]bool // the pages that can be
+	lost  error           // why there is no copy although the log is whole (see files)
 }
+
+func (p *pageFile) missing() error { p.mu.Lock(); defer p.mu.Unlock(); return p.lost }
 
 type mark struct{ index, digest uint64 }
 
@@ -189,7 +193,7 @@ func (p *pageFile) open(b base) error {
 	if p.f != nil {
 		p.f.Close()
 	}
-	p.f, p.pageSize, p.sums, p.part, p.since = f, b.PageSize, b.sums, nil, 0
+	p.f, p.pageSize, p.sums, p.part, p.since, p.lost = f, b.PageSize, b.sums, nil, 0, nil
 	p.index, p.last, p.digest = b.Index, b.Term, 0
 	for i, sum := range p.sums {
 		p.digest ^= mix(i, sum)
@@ -223,6 +227,9 @@ func (p *pageFile) Apply(l *raft.Log) any {
 	if p.leads != 0 && l.Term != p.leads {
 		log.Fatalf("standby: another machine ran the queue meanwhile (term %d after %d)", l.Term, p.leads)
 	}
+	if p.lost != nil {
+		return nil
+	}
 	if p.f == nil {
 		log.Fatalf("standby: entry %d came before a copy of the queue", l.Index)
 	}
@@ -235,9 +242,7 @@ func (p *pageFile) Apply(l *raft.Log) any {
 	}
 	if p.part = append(p.part, pages); !more {
 		for _, pages := range p.part {
-			if err := p.write(pages); err != nil {
-				log.Fatalf("standby: %v", err)
-			}
+			orEnd(p.write(pages))
 		}
 		p.part, p.index, p.last = nil, l.Index, l.Term
 		if p.leads != 0 {
@@ -392,17 +397,9 @@ func (p *pageFile) due() bool {
 	f, due := p.f, len(p.part) == 0 && p.since > 32<<20
 	p.mu.Unlock()
 	if due {
-		syncOrEnd(f)
+		orEnd(f.Sync()) // asked again, it could say that all is well although the pages are gone
 	}
 	return due
-}
-
-// syncOrEnd ends the process if the disk fails: asked again, it could say that
-// all is well although the pages are gone.
-func syncOrEnd(f *os.File) {
-	if err := f.Sync(); err != nil {
-		log.Fatalf("standby: %v", err)
-	}
 }
 
 // Snapshot copies nothing: the file itself is the snapshot once synced.
@@ -419,11 +416,12 @@ func (p *pageFile) Snapshot() (raft.FSMSnapshot, error) {
 		return nil, errors.New("what an earlier run wrote is still being replayed")
 	}
 	p.since = 0
-	syncOrEnd(p.f)
+	orEnd(p.f.Sync())
 	return copyState{copyID(p.f.Name()), p.pageSize, slices.Clone(p.sums)}, nil
 }
 
-// Restore follows a received copy, which the store already put in place.
+// Restore follows a received copy, which the store already put in place. There is
+// no way back from that.
 func (p *pageFile) Restore(in io.ReadCloser) error {
 	in.Close()
 	b, err := (&baseStore{queue: p.queue}).load()
@@ -436,7 +434,8 @@ func (p *pageFile) Restore(in io.ReadCloser) error {
 		p.mu.Unlock()
 		err = removeOthers(p.queue, b.Copy)
 	}
-	return err
+	orEnd(err)
+	return nil
 }
 
 // removeOthers removes copies that never became this machine's or no longer
@@ -520,7 +519,8 @@ type baseStore struct {
 	live  *pageFile
 	log   *raftLog
 	mu    sync.Mutex
-	fail  func(error) // ends the member
+	fail  func(error)                       // ends the member
+	noted atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
 }
 
 var (
@@ -567,13 +567,11 @@ func (b *baseStore) take(received base) error {
 	} else if at != nil && at.Index == received.Index && last > received.Index {
 		return errHere
 	}
-	// After a crash in between, raftLog.follow does the last step.
-	if err := b.save(received); err != nil {
-		return err
-	}
-	if err := b.log.clear(); err != nil {
-		return err
-	}
+	// The log goes only once the copy is in place. After a crash in between,
+	// raftLog.follow drops it.
+	orEnd(b.save(received))
+	b.log.clear(&received.SnapshotMeta)
+	b.noted.Store(nil)
 	if last >= received.Index { // raft would go on believing that it has these entries
 		b.fail(errAgain)
 		return errAgain
@@ -620,6 +618,9 @@ func (b *baseStore) load() (*base, error) {
 }
 
 func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
+	if at := b.noted.Load(); at != nil {
+		return []*raft.SnapshotMeta{at}, nil
+	}
 	at, err := b.load()
 	if err != nil || at == nil {
 		return nil, err
@@ -629,6 +630,9 @@ func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
 
 // Open has raft send the live file, proven page by page.
 func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
+	if err := b.live.missing(); err != nil {
+		return nil, nil, err
+	}
 	at, err := b.load()
 	if err != nil {
 		return nil, nil, err
@@ -694,31 +698,40 @@ func (s *baseSink) Write(p []byte) (n int, err error) {
 	return s.f.Write(p)
 }
 
+// Close puts the starting point in place. If it fails, this machine goes on
+// as it was: raft keeps the log that a newer point would have shortened.
 func (s *baseSink) Close() (err error) {
 	if s.f != nil {
-		if err := errors.Join(s.f.Sync(), s.f.Close(), localfs.SyncParent(s.f.Name())); err != nil {
-			return err
-		}
-		if s.copyState, err = s.seen.state(); err != nil {
-			return err
-		}
-	}
-	s.b.mu.Lock()
-	defer s.b.mu.Unlock()
-	err = s.b.newer(s.SnapshotMeta)
-	if s.f == nil {
-		if err == nil {
-			err = s.b.save(s.base)
+		if err = s.received(); err != nil && !errors.Is(err, errAgain) { // with which the copy is in place
+			err = errors.Join(err, os.Remove(s.f.Name())) // raft doesn't call Cancel now
 		}
 		return err
 	}
-	if err == nil {
-		err = s.b.take(s.base)
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	if err := s.b.newer(s.SnapshotMeta); err != nil {
+		return err
 	}
-	if errors.Is(err, errOlder) || errors.Is(err, errHere) {
-		err = errors.Join(err, os.Remove(s.f.Name()))
+	if err := s.b.save(s.base); err != nil {
+		return err
 	}
-	return err
+	s.b.log.note(&s.SnapshotMeta)
+	return nil
+}
+
+func (s *baseSink) received() (err error) {
+	if err := errors.Join(s.f.Sync(), s.f.Close(), localfs.SyncParent(s.f.Name())); err != nil {
+		return err
+	}
+	if s.copyState, err = s.seen.state(); err != nil {
+		return err
+	}
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	if err := s.b.newer(s.SnapshotMeta); err != nil {
+		return err
+	}
+	return s.b.take(s.base)
 }
 
 func (s *baseSink) Cancel() error {

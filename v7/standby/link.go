@@ -36,7 +36,8 @@ const keyProtocol = "mycelium-standby-key/"
 
 var errStranger = errors.New("standby: not a member of this queue")
 
-func newLink(addr string, id tls.Certificate, lineage func() (string, error)) (*link, error) {
+// newLink listens for both protocols, or for only one.
+func newLink(addr string, id tls.Certificate, only string, lineage func() (string, error)) (*link, error) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -61,7 +62,7 @@ func newLink(addr string, id tls.Certificate, lineage func() (string, error)) (*
 			},
 		}, nil
 	}
-	serve := &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return config("") }}
+	serve := &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return config(only) }}
 	in := &link{Listener: tls.NewListener(l, serve), config: config, over: make(chan struct{}),
 		heard: map[string]chan net.Conn{linkProtocol: make(chan net.Conn), keyProtocol: make(chan net.Conn)}}
 	go in.hear()
@@ -127,23 +128,37 @@ func (l *link) dial(protocol string, to raft.ServerAddress, timeout time.Duratio
 	return (&tls.Dialer{Config: c}).DialContext(ctx, "tcp", string(to))
 }
 
-// giveKey hands the key to the members that ask, if this machine keeps it.
-func (n *Node) giveKey() {
+// giveKey hands the key to the members that ask. Without it on this machine they
+// hear so at once.
+func (l *link) giveKey(members func() []raft.Server, key func() string) {
 	for {
-		c, err := n.link.accept(keyProtocol)
+		c, err := l.accept(keyProtocol)
 		if err != nil {
 			return
 		}
 		c.SetDeadline(time.Now().Add(2 * time.Second))
 		from, _, _ := net.SplitHostPort(c.RemoteAddr().String())
-		if slices.ContainsFunc(n.Servers(), func(s raft.Server) bool {
+		if key != nil && slices.ContainsFunc(members(), func(s raft.Server) bool {
 			at, _, _ := net.SplitHostPort(string(s.Address))
 			return at == from
 		}) {
-			io.WriteString(c, n.cfg.Key())
+			io.WriteString(c, key())
 		}
 		c.Close()
 	}
+}
+
+// GiveKey does only that until ctx ends, for a home that can't take part. The
+// others may all have started anew, and wait for the key, as it does for them. To
+// raft it isn't there, so nobody hands it the lead.
+func GiveKey(ctx context.Context, c Config, members []raft.Server) {
+	l, err := newLink(c.Listen, *c.Identity, keyProtocol, func() (string, error) { return Lineage(c.Queue) })
+	if err != nil {
+		log.Printf("standby: %v", err)
+		return
+	}
+	defer context.AfterFunc(ctx, func() { l.Close() })()
+	l.giveKey(func() []raft.Server { return members }, c.Key)
 }
 
 // AskKey asks the other members for the key to the queue's copies. The queue's

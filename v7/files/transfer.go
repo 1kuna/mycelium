@@ -43,6 +43,7 @@ type transfer struct {
 	hc        *http.Client
 	writePart func(*os.File, []byte) (int, error)
 	syncPart  func(*os.File) error
+	handsBack bool
 	say       func(string) // tells a waiting person; nil for a worker
 	slowed    func(string) // the same, when myce quiet slows the upload
 	gentle    bool         // a submission, which myce quiet slows
@@ -175,6 +176,9 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 		key = cmp.Or(src.peer.Key, t.token)
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
+	if t.handsBack {
+		req.Header.Set(handsBack, "1")
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -324,25 +328,29 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 
 func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (contract.FileRef, error) {
 	ref, err := hashContent(contextReader{ctx, io.NewSectionReader(f, 0, math.MaxInt64)})
-	if err != nil {
-		return ref, err
+	if err == nil {
+		err = t.putRef(ctx, f, ref, waitForCapacity)
 	}
+	return ref, err
+}
+
+func (t *transfer) putRef(ctx context.Context, f *os.File, ref contract.FileRef, waitForCapacity bool) error {
 	p := &pace{}
 	var accepted int64
 	for {
 		offset, err := t.send(ctx, p, f, ref)
 		if err == nil {
-			return ref, nil
+			return nil
 		}
 		if ctx.Err() != nil {
-			return ref, ctx.Err()
+			return ctx.Err()
 		}
 		if !retryable(err) {
-			return ref, err
+			return err
 		}
 		var api *contract.APIError
 		if !waitForCapacity && errors.As(err, &api) && api.Status == http.StatusInsufficientStorage {
-			return ref, err
+			return err
 		}
 		if offset > accepted {
 			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
@@ -356,7 +364,7 @@ func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (c
 			}
 		}
 		if err := p.wait(ctx, err); err != nil {
-			return ref, err
+			return err
 		}
 	}
 }

@@ -424,7 +424,7 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 		if other == g.self() {
 			other = vote[1]
 		}
-		// The home, which has the key to private work on its disk, if it can.
+		// The home, which has the key to the copies on its disk, if it can.
 		// One not heard yet since this machine leads may be the home.
 		if home, known := g.heard[other]; known && !g.anyoneElse(fleet, servers) && !g.gone(other) && !(home.Home && home.Ready && g.heardLately(other)) {
 			g.onlyCopies(other)
