@@ -731,7 +731,7 @@ func (s *server) picture(w http.ResponseWriter, r *http.Request) {
 	}
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
-	h.Set("Cache-Control", "no-cache")
+	h.Set("Cache-Control", "no-store")
 	h.Set("Vary", "Accept-Encoding")
 	h.Set("ETag", tag)
 	if r.Header.Get("If-None-Match") == tag {

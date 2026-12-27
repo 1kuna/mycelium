@@ -313,6 +313,8 @@ func alertNext(a contract.Alert) string {
 		return "install the queue's release on " + a.Machine
 	case contract.AlertPlannerFailed:
 		return "read the crash in the queue's log; the queue plans again on its own once the cause is gone"
+	case contract.AlertMemoryUnreadable:
+		return "check that the worker on " + a.Machine + " can read the RAM counters in /proc/meminfo"
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":
@@ -869,6 +871,7 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Add("Vary", "Accept-Encoding")
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
 		w.Header().Set("Content-Encoding", "gzip")
 		z := statusGzipWriters.Get().(*gzip.Writer)

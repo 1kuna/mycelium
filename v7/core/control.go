@@ -455,7 +455,9 @@ func (q *Queue) leave(machine string, now bool) (bool, error) {
 	}
 	var waiting bool
 	err := q.tx(func(w *txn) error {
-		w.machine(machine).Leaving = true
+		m := w.machine(machine)
+		m.Leaving = true
+		m.RAMFault = store.RAMReadingFault{Reading: m.RAMFault.Reading}
 		waiting = q.stopMachine(w, machine, "", contract.StopLeave, now)
 		return nil
 	})
@@ -545,6 +547,7 @@ func (q *Queue) setHostOff(r contract.HostOff) (contract.HostState, error) {
 			m.Off, m.ExpectedReturn = "", nil
 			if r.Off {
 				m.Off, m.ExpectedReturn = reason, r.ExpectedReturn
+				m.RAMFault = store.RAMReadingFault{Reading: m.RAMFault.Reading}
 			}
 		} else {
 			off := map[string]string{}

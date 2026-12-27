@@ -584,19 +584,40 @@ func TestReturnFilesFailsWhenItCannotWriteStartMarkers(t *testing.T) {
 			if err := os.Mkdir(filepath.Join(work, name), 0700); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			defer cancel()
-			argv := returnFiles([]string{"sh", "-c", "touch ran"}, nil, nil, nil)
-			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-			cmd.Dir = work
-			out, err := cmd.CombinedOutput()
-			if ctx.Err() != nil || err == nil || !strings.Contains(string(out), name) {
-				t.Fatalf("marker failure: %v (context: %v)", err, ctx.Err())
-			}
-			if _, err := os.Stat(filepath.Join(work, "ran")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("command ran without its marker: %v", err)
-			}
+			checkReturnFilesMarkerFailure(t, work, name)
 		})
+	}
+	t.Run("comparison", func(t *testing.T) {
+		bin := t.TempDir()
+		// A search can emit a match before reporting a traversal error.
+		const find = `#!/bin/sh
+if [ "$1" = .myce-tick ]; then
+	printf '%s\n' .myce-tick
+	printf '%s\n' 'fixture: marker comparison failed' >&2
+	exit 1
+fi
+`
+		if err := os.WriteFile(filepath.Join(bin, "find"), []byte(find), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		checkReturnFilesMarkerFailure(t, t.TempDir(), "fixture: marker comparison failed")
+	})
+}
+
+func checkReturnFilesMarkerFailure(t *testing.T, work, diagnostic string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	argv := returnFiles([]string{"sh", "-c", "touch ran"}, nil, nil, nil)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = work
+	out, err := cmd.CombinedOutput()
+	if _, err := os.Stat(filepath.Join(work, "ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("command ran after marker failure: %v", err)
+	}
+	if ctx.Err() != nil || err == nil || !strings.Contains(string(out), diagnostic) {
+		t.Fatalf("marker failure: %v (context: %v), output %q", err, ctx.Err(), out)
 	}
 }
 

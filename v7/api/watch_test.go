@@ -234,8 +234,22 @@ func TestWatchNeedsTheFleetTokenAndAnswersOncePerPlan(t *testing.T) {
 	}
 	w.last.Store(&seen{snap: contract.Snapshot{Now: t0}})
 	first := get("/api/watch", "", true)
-	if first.Code != http.StatusOK || get("/api/watch", first.Header().Get("ETag"), true).Code != http.StatusNotModified {
+	unchanged := get("/api/watch", first.Header().Get("ETag"), true)
+	if first.Code != http.StatusOK || unchanged.Code != http.StatusNotModified {
 		t.Fatal("an unchanged picture was sent twice")
+	}
+	alerts := get("/api/status?sections=alerts", "", true)
+	if alerts.Code != http.StatusOK {
+		t.Fatalf("status alerts: %d", alerts.Code)
+	}
+	for name, response := range map[string]*httptest.ResponseRecorder{
+		"picture":       first,
+		"not modified":  unchanged,
+		"status alerts": alerts,
+	} {
+		if got := response.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s Cache-Control = %q, want no-store", name, got)
+		}
 	}
 	page := get("/", "", true)
 	if page.Code != http.StatusOK || !strings.Contains(page.Header().Get("Content-Security-Policy"), "connect-src 'self'") {

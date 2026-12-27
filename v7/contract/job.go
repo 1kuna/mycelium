@@ -515,18 +515,19 @@ type WaitReply struct {
 }
 
 type WaitState struct {
-	Priority      string      `json:"priority,omitempty"`
-	Next          string      `json:"next,omitempty"`
-	Hold          *Hold       `json:"hold,omitempty"`
-	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
-	ID            string      `json:"id"`
-	State         JobState    `json:"state"`
-	Reason        string      `json:"reason,omitempty"`
-	VariantAdvice []string    `json:"variant_advice,omitempty"`
-	Revision      uint64      `json:"revision"`
-	Spec          *WaitSpec   `json:"spec,omitempty"`
-	StartedAt     *time.Time  `json:"started_at,omitempty"`
-	Stall         *Stall      `json:"stall,omitempty"`
+	NoStartRecorded bool        `json:"no_start_recorded,omitempty"`
+	Priority        string      `json:"priority,omitempty"`
+	Next            string      `json:"next,omitempty"`
+	Hold            *Hold       `json:"hold,omitempty"`
+	PieceHolds      []PieceHold `json:"piece_holds,omitempty"`
+	ID              string      `json:"id"`
+	State           JobState    `json:"state"`
+	Reason          string      `json:"reason,omitempty"`
+	VariantAdvice   []string    `json:"variant_advice,omitempty"`
+	Revision        uint64      `json:"revision"`
+	Spec            *WaitSpec   `json:"spec,omitempty"`
+	StartedAt       *time.Time  `json:"started_at,omitempty"`
+	Stall           *Stall      `json:"stall,omitempty"`
 }
 
 type WaitSpec struct {
@@ -676,6 +677,7 @@ type CompactLocal struct {
 const (
 	AlertQueueMovePending = "queue_move_pending"
 	AlertPlannerFailed    = "planner_failed"
+	AlertMemoryUnreadable = "memory_unreadable"
 )
 
 type Alert struct {

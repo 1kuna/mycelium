@@ -221,6 +221,8 @@ type machine struct {
 	lost     bool
 	away     bool // see markAway
 
+	ramReading store.RAMReading // latest completed reading, even between writes of the fault record
+
 	unsized []contract.UnsizedRun // see contract.MachineView
 	setUp   map[string]time.Time  // the same
 	written map[contract.AttemptRef]written
@@ -956,6 +958,9 @@ func (w *txn) install() {
 	}
 	for id, m := range w.machines {
 		if mm := q.machines[id]; mm != nil {
+			if mm.rec.Session != m.Session {
+				mm.ramReading = store.RAMReading{}
+			}
 			mm.rec = *m
 		} else {
 			q.machines[id] = &machine{rec: *m}

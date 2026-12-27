@@ -304,7 +304,7 @@ def _wait_notice(job: Mapping[str, Any], *, actionable_only: bool = False) -> st
 
     def show(hold):
         return hold.get("code") and (not actionable_only or
-            hold.get("owner") == "consumer" and hold["code"] in {"needs_you", "cant_run_anywhere"})
+            hold.get("owner") == "consumer" and hold["code"] in {"needs_you", "cant_run_anywhere", "parity_required"})
 
     def describe(hold):
         text = f"{hold['code']} (owner {hold['owner']})"
@@ -334,7 +334,12 @@ def _failure_message(job):
     advice = _wait_notice(job) or job.get("next")
     if not advice:
         advice = f"run myce logs {short} for the traceback" if job.get("attempt") else f"check myce status {short} for recovery"
-    return f"job {short} {job['state']}: {job.get('reason', '')}; {advice}"
+    reason = job.get("reason") or ""
+    if (job["state"] == "failed" and job.get("starts") == 0
+            and job.get("started_at") is None and job.get("exit_code") is None
+            and not (job.get("fan_out") or job.get("pipeline") or job.get("pipeline_tasks"))):
+        reason = ". ".join(filter(None, (reason, "No command start recorded")))
+    return f"job {short} {job['state']}: {reason}; {advice}"
 
 
 def _report_wait(job, previous):
@@ -893,6 +898,9 @@ class Client:
                queue_replicas: bool = False) -> dict[str, Any]:
         """Submit a mapping, YAML text, or a pathlib.Path to a YAML file.
 
+        An identical project, submission_key and spec return the retained job,
+        even if it has ended. Use a fresh key for new work; reuse it after an
+        uncertain submit. A different spec under the same key raises APIError.
         notify names a registered completion receiver for the job's project.
         replicas requests immediate, all-or-nothing admission of that many
         copies of a keyed preemptible interactive job. With queue_replicas=True
@@ -1106,7 +1114,8 @@ class Client:
 
         Submission is myce run --entry itself, so source freezing, the key,
         environment locks and the local receipt match the CLI exactly: the same
-        entry and key from Python or the CLI is one job. name defaults to the
+        entry and key from Python or the CLI reuse a retained job.
+        Use a fresh key for a repeat. name defaults to the
         adapter's default entry; args are appended to its command; inputs add
         per-submission files {DEST: PATH}. root is the project directory (default:
         the current directory); adapter overrides root/.mycelium/adapter.yaml.
@@ -1574,7 +1583,7 @@ class Client:
         this method materializes the returned dict in client memory.
         jobs="recent" adds a capacity-sized terminal
         page; jobs="all" pages history; jobs="active" keeps current/cleanup work.
-        Absence from status does not prove completion: use get() or wait_many().
+        For completion, wait() or wait_many() blocks until a job ends.
         project/since (queued-at RFC3339) filter jobs only.
         """
         query = {key: value for key, value in {
@@ -1761,12 +1770,13 @@ class Client:
 
     def wait_many(self, job_ids, *, timeout: float | None = None, verbose: bool = False,
                   stop_on_intervention: bool = False) -> list[dict[str, Any]]:
-        """Wait for all named jobs, returning full terminal Jobs in input order.
+        """Wait for terminal Jobs in input order, including failures and cancellations.
 
-        Ordinary waits and transport recovery are quiet unless verbose=True.
-        Submitter-owned repair holds produce a notice. With stop_on_intervention=True,
-        the holds instead raise WaitIntervention with the affected Jobs and original
-        IDs to wait on after repair. A timeout or interrupted wait leaves jobs alive.
+        Pass seconds as timeout or None to wait without a caller deadline.
+        Empty input returns []. An interrupted wait or timeout leaves jobs alive.
+        Submitter repair holds print a notice. stop_on_intervention=True raises
+        WaitIntervention with those rows and the original IDs for reattaching.
+        Use verbose=True for state and retry notices.
         """
         if isinstance(job_ids, (str, bytes)):
             raise ValueError("pass an iterable of job IDs, such as [job_id], or call wait(job_id)")

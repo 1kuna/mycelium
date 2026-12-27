@@ -379,6 +379,7 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 	err := change(func(w *txn) error {
 		w.reportFence = c.Machine
 		rec := q.checkinMachine(w, m, c)
+		w.noteRAMReading(rec, c)
 		if len(rec.CachedResults) > 0 {
 			rec = w.machine(c.Machine)
 			rec.CachedResults = nil
@@ -632,6 +633,9 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	opened := m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := len(c.Attempts) < m.reported
 	m.noteWritten(c)
+	if reading := completedRAMReading(c); reading.After(m.ramReading) {
+		m.ramReading = reading
+	}
 	m.held = map[contract.AttemptRef]string{}
 	for _, r := range c.Attempts {
 		if r.Held != "" {
@@ -793,6 +797,12 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
+			// Only a confirmed fault can carry over to a worker adopting
+			// this session. Every worker starts its own sample sequence.
+			rec.RAMFault.Reading = store.RAMReading{}
+			if !rec.RAMFault.Confirmed || !m.succeeds(c.PreviousSession) {
+				rec.RAMFault = store.RAMReadingFault{}
+			}
 			// A replacement worker must advertise what it can build and unpack itself.
 			rec.Inventory.TargetedIsolatedStaging, rec.Inventory.UnhashedImages, rec.Inventory.SourceParts = false, false, false
 			rec.Leaving, rec.Previous = false, nil
@@ -817,9 +827,45 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		rec.Session, rec.Ledger, rec.Version = c.Session, c.Ledger, c.Version
 		if c.Inventory != nil {
 			rec.Inventory = *c.Inventory
+			if rec.Inventory.Kind.OS != "linux" {
+				rec.RAMFault = store.RAMReadingFault{}
+			}
 		}
 	}
 	return rec
+}
+
+func (w *txn) noteRAMReading(m *store.Machine, c contract.Checkin) {
+	if m.Inventory.Kind.OS != "linux" || m.Off != "" || m.Leaving {
+		return
+	}
+	fault := m.RAMFault
+	reading := completedRAMReading(c)
+	if !reading.After(fault.Reading) {
+		return
+	}
+	if prev := w.q.machines[m.ID]; prev != nil && prev.rec.Session == m.Session && !reading.After(prev.ramReading) {
+		return
+	}
+	if slices.ContainsFunc(c.Sample.Pools, func(p contract.Pool) bool { return p.Name == "ram" }) {
+		if !fault.Since.IsZero() {
+			w.machine(m.ID).RAMFault = store.RAMReadingFault{Reading: reading}
+		}
+		return
+	}
+	if fault.Since.IsZero() {
+		fault.Since = w.now
+	}
+	fault.Reading = reading
+	fault.Confirmed = fault.Confirmed || w.now.Sub(fault.Since) >= machineLossGrace
+	w.machine(m.ID).RAMFault = fault
+}
+
+func completedRAMReading(c contract.Checkin) store.RAMReading {
+	if c.Retry || c.Sample.MemoryStale {
+		return store.RAMReading{}
+	}
+	return store.RAMReading{At: c.Sample.At, Sequence: c.Sample.Sequence}
 }
 
 // reconcile applies one reported attempt that this session holds. It

@@ -451,8 +451,35 @@ type Machine struct {
 	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
+
+	RAMFault RAMReadingFault `json:"ram_fault,omitzero"`
+
 	// Refusals outlive each engine that failed to load, so its recipe isn't tried here again.
 	Refusals map[contract.WorkKey]contract.Refusals `json:"refusals,omitempty"`
+}
+
+// RAMReading identifies a completed sample within the machine's bound session.
+type RAMReading struct {
+	At       time.Time `json:"at"`
+	Sequence uint64    `json:"sequence,omitempty"`
+}
+
+func (r RAMReading) After(last RAMReading) bool {
+	if r.At.IsZero() {
+		return false
+	}
+	// Prefer sequence even if the worker's clock moved. Older workers only
+	// provide a timestamp, which orders samples but does not measure grace.
+	if r.Sequence != 0 || last.Sequence != 0 {
+		return r.Sequence > last.Sequence
+	}
+	return r.At.After(last.At)
+}
+
+type RAMReadingFault struct {
+	Reading   RAMReading `json:"reading,omitzero"`
+	Since     time.Time  `json:"since,omitzero"` // queue receipt of the first sample without RAM
+	Confirmed bool       `json:"confirmed,omitempty"`
 }
 
 func (m *Machine) Worker() contract.WorkerID {
