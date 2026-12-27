@@ -45,7 +45,8 @@ type fleet struct {
 	leader   string
 	line     string
 	group    *Group
-	full     bool                     // no machine has room to run the queue
+	full     bool // no machine has room to run the queue
+	give     map[string]func() string
 	off      map[string]time.Duration // how far a machine's clock is off
 }
 
@@ -59,7 +60,7 @@ func newFleet(t *testing.T, machines ...string) *fleet {
 
 func (f *fleet) start(machine string, seeds bool) {
 	f.t.Helper()
-	c := Config{Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
+	c := Config{Key: f.give[machine], Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
 	if seeds {
 		seed(f.t, c)
 	}
@@ -679,7 +680,7 @@ func TestALoneMachineNeedsItsCopy(t *testing.T) {
 	}
 }
 
-// Only home gives the key. Asking another member leaves nothing open there.
+// Asking a member without the key leaves nothing open there.
 func TestAMemberWithoutTheKeySaysSo(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, "home", "b", "c")
@@ -813,4 +814,31 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 	time.Sleep(700 * time.Millisecond)
 	close(over)
 	must(t, n.Err())
+}
+
+// The machine that just led lost its in-memory key when it restarted.
+// A frozen home cannot hold up the other member's reply.
+func TestAStandbyCanAnswerWhileHomeIsFrozen(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b", "c")
+	thaw := make(chan struct{})
+	f.give = map[string]func() string{
+		"home": func() string { <-thaw; return "stale" },
+		"c":    func() string { return "in memory" },
+	}
+	f.start("home", true)
+	f.becomes("home b c", "")
+	b := f.members["b"]
+	start := time.Now()
+	key := b.AskMatchingKey(func(k string) bool { return k == "in memory" })
+	close(thaw)
+	if time.Since(start) >= 2*time.Second {
+		t.Fatal("waited out the frozen member’s read deadline")
+	}
+	if key != "in memory" {
+		t.Fatal("no key from the available voter")
+	}
+	if b.AskMatchingKey(func(k string) bool { return false }) != "" {
+		t.Fatal("accepted an unrelated key")
+	}
 }

@@ -58,7 +58,7 @@ type Config struct {
 	// Lacks says what this machine is missing to run the queue in file, if
 	// anything. Another member then leads.
 	Lacks func(file string) error
-	// Key returns the key to the copies, if this machine keeps it on disk.
+	// Key returns the key to the copies, if this machine has it.
 	Key func() string
 	// Silence is how long a leader may be unheard before others elect one.
 	Silence time.Duration

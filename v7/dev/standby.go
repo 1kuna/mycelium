@@ -496,14 +496,31 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 			return err
 		}
 		// The home may be up, but with a copy that can't run the queue.
-		if given, bad := store.NewSeal(m.at().AskKey()); bad == nil {
-			m.keys.set(given)
-			err = m.keys.open(file)
+		id, bad := store.KeyID(file)
+		if bad == nil && id != "" {
+			m.at().AskMatchingKey(func(key string) bool {
+				given, bad := store.NewSeal(key)
+				if bad != nil || given.ID() != id {
+					return false
+				}
+				m.keys.set(given)
+				err = m.keys.open(file)
+				return err == nil
+			})
 		}
 		return err
 	}
 	if m.home {
 		c.Key = m.key
+	} else {
+		// A peer that just restarted may win the vote while the home
+		// is frozen. Share only the in-memory key over the member link.
+		c.Key = func() string {
+			if seal := m.keys.now(); seal != nil {
+				return seal.Key()
+			}
+			return ""
+		}
 	}
 	n, err := standby.Start(c)
 	if err != nil {
