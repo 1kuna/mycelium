@@ -91,7 +91,9 @@ func decode(raw []byte) (p store.Pages, more bool, err error) {
 // is harmless, so a restart replays from any earlier point. A member that can't
 // write its file has nothing to offer and exits.
 type pageFile struct {
-	queue *store.Claim
+	queue  *store.Claim
+	prep   *prepared
+	noPrep bool
 
 	mu       sync.Mutex
 	f        *os.File // nil until this machine has a copy
@@ -191,9 +193,15 @@ func (p *pageFile) open(b base) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.f != nil {
+		if p.pageSize != b.PageSize {
+			f.Close()
+			return fmt.Errorf("the same queue changed page size from %d to %d", p.pageSize, b.PageSize)
+		}
 		p.f.Close()
+	} else {
+		p.pageSize = b.PageSize
 	}
-	p.f, p.pageSize, p.sums, p.part, p.since, p.lost = f, b.PageSize, b.sums, nil, 0, nil
+	p.f, p.sums, p.part, p.since, p.lost = f, b.sums, nil, 0, nil
 	p.index, p.last, p.digest = b.Index, b.Term, 0
 	for i, sum := range p.sums {
 		p.digest ^= mix(i, sum)
@@ -202,6 +210,9 @@ func (p *pageFile) open(b base) error {
 }
 
 func (p *pageFile) close() error {
+	if f := p.takePrepared(); f != nil {
+		f.Close()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.f == nil {
@@ -270,6 +281,7 @@ func (p *pageFile) write(s store.Pages) error {
 		p.digest ^= mix(int(no-1), p.sums[no-1]) ^ mix(int(no-1), sum)
 		p.sums[no-1] = sum
 	}
+	p.changed(s)
 	p.since += len(s.Data)
 	p.size(int(s.Size))
 	info, err := p.f.Stat()
@@ -352,15 +364,19 @@ const syncEvery = 32 << 20
 // Until it is whole and has the time that store.Shipping asks for, its mode
 // keeps other programs out. It calls gotOn as it goes.
 func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
-	if file, err = p.queue.NewRun(); err != nil {
+	f := p.takePrepared()
+	if f != nil {
+		file = f.Name()
+	} else if file, err = p.queue.NewRun(); err != nil {
 		return "", made, err
 	}
 	p.mu.Lock()
 	from, size := p.f.Name(), uint64(len(p.sums))*uint64(p.pageSize)
 	p.mu.Unlock()
 	rest := func(time.Time, int) error { gotOn(); return nil }
-	var f *os.File
-	if localfs.Clone(from, file) == nil {
+	if f != nil {
+		err = errors.Join(p.repair(f, gotOn), f.Close())
+	} else if localfs.Clone(from, file) == nil {
 		if f, err = os.Open(file); err == nil {
 			err = errors.Join(os.Chmod(file, 0), p.proveTo(f, io.Discard, rest, nil), f.Close())
 		}

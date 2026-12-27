@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/standby"
 	"mycelium/v7/store"
 )
 
@@ -155,6 +156,7 @@ func (m *machine) cut() {
 }
 
 type nodeState struct {
+	Report    standby.Report
 	ID, State string
 	Votes     []string
 	Applied   uint64

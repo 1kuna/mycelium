@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,6 +168,11 @@ func itoa(n int) string {
 }
 
 func (f *lossyFile) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	if os.Getenv("LAB_SLOW_DISK") != "" && strings.Contains(f.path, "/run-") && filepath.Base(f.path) == "queue.db" {
+		if _, err := os.Stat(os.Getenv("LAB_SLOW_DISK")); err == nil {
+			time.Sleep(time.Duration(len(data)) * time.Second / 10000000)
+		}
+	}
 	disk.mu.Lock()
 	defer disk.mu.Unlock()
 	if disk.full.Load() {

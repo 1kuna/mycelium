@@ -250,6 +250,7 @@ func Start(c Config) (*Node, error) {
 	}
 	go n.follow(ctx)
 	go n.prove(ctx)
+	go n.prepare(ctx)
 	if n.link != nil {
 		go n.link.giveKey(n.Servers, c.Key)
 	}
@@ -691,14 +692,22 @@ func (t tries) rests() bool { return t.Failed > 0 && time.Since(t.At) <= homeAft
 func (n *Node) Ready() bool {
 	n.file.mu.Lock()
 	size := uint64(len(n.file.sums)) * uint64(n.file.pageSize)
+	ready := n.file.prep != nil && n.file.prep.state == "ready"
 	n.file.mu.Unlock()
-	return size > 0 && store.RoomFor(size+spareRoom, n.cfg.Queue.Copy("")) == nil && !n.cfg.tries().rests()
+	if size == 0 {
+		return false
+	}
+	if ready {
+		size = 0
+	}
+	return store.RoomFor(size+spareRoom, n.cfg.Queue.Copy("")) == nil && !n.cfg.tries().rests()
 }
 
 // Report is what this machine tells the leader of itself.
 func (n *Node) Report() Report {
 	at := n.file.at()
-	return Report{ID: string(n.ID()), Applied: n.Raft.AppliedIndex(), Ready: n.Ready(), Now: time.Now(), At: at.index, Digest: at.digest, Bad: n.bad.Load()}
+	state, written := n.file.preparation()
+	return Report{Preparation: state, PreparedBytes: written, ID: string(n.ID()), Applied: n.Raft.AppliedIndex(), Ready: n.Ready(), Now: time.Now(), At: at.index, Digest: at.digest, Bad: n.bad.Load()}
 }
 
 var errDiffers = fmt.Errorf("%w: it differs from the one of the computer that runs the queue. Was this computer's disk put back to an earlier state?", store.ErrCorrupt)

@@ -29,13 +29,15 @@ type Machine struct {
 
 // Report is what a member tells the leader every couple of seconds.
 type Report struct {
-	ID      string    `json:"id"`
-	Port    int       `json:"port"` // where it hears the others
-	Applied uint64    `json:"applied"`
-	Lineage string    `json:"lineage,omitempty"`
-	Home    bool      `json:"home,omitempty"`  // the queue belongs there
-	Ready   bool      `json:"ready,omitempty"` // it could run the queue now
-	Now     time.Time `json:"now,omitzero"`    // its clock
+	Preparation   string    `json:"preparation,omitempty"`
+	PreparedBytes uint64    `json:"prepared_bytes,omitempty"`
+	ID            string    `json:"id"`
+	Port          int       `json:"port"` // where it hears the others
+	Applied       uint64    `json:"applied"`
+	Lineage       string    `json:"lineage,omitempty"`
+	Home          bool      `json:"home,omitempty"`  // the queue belongs there
+	Ready         bool      `json:"ready,omitempty"` // it could run the queue now
+	Now           time.Time `json:"now,omitzero"`    // its clock
 	// At is the last entry in its copy, and Digest what the copy then holds.
 	At     uint64 `json:"at"`
 	Digest uint64 `json:"digest"`
@@ -477,6 +479,7 @@ func (g *Group) Holders() (out []contract.QueueHolder) {
 		h := contract.QueueHolder{Machine: MachineOf(s.ID), Votes: s.Suffrage == raft.Voter, Runs: s.ID == g.self()}
 		if !h.Runs {
 			was := g.heard[s.ID]
+			h.Preparation = was.Preparation
 			h.Heard, h.Silent = was.at, g.Now().Sub(g.lastSeen(s.ID)) > silentFor
 			if was.Applied < last {
 				h.Behind = last - was.Applied
@@ -519,4 +522,17 @@ func (g *Group) homeward(vote []raft.ServerID) raft.ServerID {
 	}
 	g.ready = time.Time{}
 	return vote[i]
+}
+
+// Prepared returns a voter with a verified matching copy and a working
+// database ready for a planned restart. Move checks reachability again.
+func (g *Group) Prepared() raft.ServerID {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, id := range g.voters() {
+		if h := g.heard[id]; id != g.self() && h.Ready && h.Preparation == "ready" && g.upToDate(id) {
+			return id
+		}
+	}
+	return ""
 }

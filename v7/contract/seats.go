@@ -30,12 +30,13 @@ func (n *NodeConfig) Use(s QueueSettings) {
 
 // QueueHolder is one machine that holds the queue, for status and health.
 type QueueHolder struct {
-	Machine string    `json:"machine"`
-	Runs    bool      `json:"runs,omitempty"`   // the queue runs there now
-	Votes   bool      `json:"votes,omitempty"`  // it can take over by itself
-	Behind  uint64    `json:"behind,omitempty"` // decisions its copy lacks
-	Heard   time.Time `json:"heard,omitzero"`
-	Silent  bool      `json:"silent,omitempty"`
+	Preparation string    `json:"preparation,omitempty"`
+	Machine     string    `json:"machine"`
+	Runs        bool      `json:"runs,omitempty"`   // the queue runs there now
+	Votes       bool      `json:"votes,omitempty"`  // it can take over by itself
+	Behind      uint64    `json:"behind,omitempty"` // decisions its copy lacks
+	Heard       time.Time `json:"heard,omitzero"`
+	Silent      bool      `json:"silent,omitempty"`
 }
 
 // SeatAsk is a machine's worker asking whether it should hold a copy of the

@@ -473,7 +473,7 @@ func (n *QueueNode) HandOver() {
 		return
 	}
 	moved := make(chan error, 1)
-	go func() { moved <- n.standby.Move("") }()
+	go func() { moved <- n.standby.Move(n.members.group.Prepared()) }()
 	select {
 	case err := <-moved:
 		if err != nil {

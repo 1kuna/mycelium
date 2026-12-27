@@ -1164,3 +1164,53 @@ func TestAMemberVotesForOnlyOne(t *testing.T) {
 		t.Error("it doesn't vote for b, which has everything")
 	}
 }
+
+// Even after preparation, nothing is served from the second file until
+// compared with the log's copy. It may be short, stale or damaged.
+func TestPreparedRun(t *testing.T) {
+	t.Parallel()
+	q := take(t, t.TempDir())
+	defer q.Close()
+	must(t, q.MakeDir())
+	const size = 4096
+	pages := bytes.Repeat([]byte("0123456789abcdef"), chunk/16+size/16)
+	must(t, os.WriteFile(q.Copy("1"), pages, 0600))
+	at := base{copyState: copyState{Copy: "1", PageSize: size}}
+	for i := 0; i < len(pages); i += size {
+		at.sums = append(at.sums, pageSum(pages[i:i+size]))
+	}
+	p := &pageFile{queue: q}
+	must(t, p.open(at))
+	defer p.close()
+	for _, length := range []int{0, 17, len(pages), len(pages) * 2} {
+		path, err := q.NewRun()
+		must(t, err)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0)
+		must(t, err)
+		_, err = f.Write(pages)
+		must(t, err)
+		_, err = f.WriteAt([]byte("changed"), size+3)
+		must(t, err)
+		must(t, f.Truncate(int64(length)))
+		w := &prepared{f: f, stop: func() {}, done: make(chan struct{})}
+		close(w.done)
+		p.prep = w
+		file, _, err := p.run(func() {})
+		must(t, err)
+		got, err := os.ReadFile(file)
+		must(t, err)
+		if file != path || !bytes.Equal(got, pages) {
+			t.Fatalf("prepared file of length %d served wrong bytes", length)
+		}
+	}
+	f, err := os.OpenFile(q.Copy("1"), os.O_WRONLY, 0)
+	must(t, err)
+	_, err = f.WriteAt([]byte("different"), 0)
+	must(t, errors.Join(err, f.Close()))
+	cache, err := os.CreateTemp(q.Dir(), "stale")
+	must(t, err)
+	defer cache.Close()
+	if err := p.repair(cache, func() {}); !errors.Is(err, store.ErrCorrupt) {
+		t.Fatalf("ignored damage to the authoritative copy: %v", err)
+	}
+}
