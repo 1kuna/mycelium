@@ -99,11 +99,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		}
 		v.CompareTools = len(s.Reference) != 0 && len(v.Tools) != 0
 		if s.Disk != nil {
-			v.MinScratch = max(s.Disk.MinScratchBytes, s.Disk.ScratchBytes)
-			v.MemoryBackedScratch = s.Disk.MemoryBackedScratch
-			if v.MemoryBackedScratch {
-				v.MinHostBytes = contract.AddBytes(v.MinHostBytes, max(s.Disk.ScratchBytes, s.Disk.MinScratchBytes))
-			}
+			v.MinScratch = s.Disk.MinScratchBytes
 		}
 		if t.Platform == "cpu" {
 			v.PlatformConflict = n.RequiresDevice(s.AllowCPUFallback)

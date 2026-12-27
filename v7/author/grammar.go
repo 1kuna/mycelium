@@ -412,12 +412,11 @@ type modelSnapshot struct {
 }
 
 type diskNeeds struct {
-	InputBytes          uint64 `json:"input_bytes,omitempty" yaml:"input_bytes,omitempty"`
-	OutputBytes         uint64 `json:"output_bytes,omitempty" yaml:"output_bytes,omitempty"`
-	CheckpointBytes     uint64 `json:"checkpoint_bytes,omitempty" yaml:"checkpoint_bytes,omitempty"`
-	ScratchBytes        uint64 `json:"scratch_bytes,omitempty" yaml:"scratch_bytes,omitempty"`
-	MinScratchBytes     uint64 `json:"min_scratch_bytes,omitempty" yaml:"min_scratch_bytes,omitempty"`
-	MemoryBackedScratch bool   `json:"memory_backed_scratch,omitempty" yaml:"memory_backed_scratch,omitempty"`
+	InputBytes      uint64 `json:"input_bytes,omitempty" yaml:"input_bytes,omitempty"`
+	OutputBytes     uint64 `json:"output_bytes,omitempty" yaml:"output_bytes,omitempty"`
+	CheckpointBytes uint64 `json:"checkpoint_bytes,omitempty" yaml:"checkpoint_bytes,omitempty"`
+	ScratchBytes    uint64 `json:"scratch_bytes,omitempty" yaml:"scratch_bytes,omitempty"`
+	MinScratchBytes uint64 `json:"min_scratch_bytes,omitempty" yaml:"min_scratch_bytes,omitempty"`
 }
 
 type sizeHint struct {

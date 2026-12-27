@@ -299,9 +299,6 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		for _, n := range pol.Nodes {
 			a = append(a, "--dev-bind-try", n, n)
 		}
-		if p.MemoryBackedScratchBytes > 0 {
-			a = append(a, "--size", strconv.FormatUint(p.MemoryBackedScratchBytes, 10), "--tmpfs", "/dev/shm", "--dir", "/dev/shm/myce-scratch")
-		}
 		bound = append(append([]string{}, pol.Read...), pol.Write...)
 		a = append(a, rootLinks("/", bound)...)
 		if pol.IsolatedBuild {

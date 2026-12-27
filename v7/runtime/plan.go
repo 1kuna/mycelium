@@ -21,18 +21,17 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
-	Ref                      contract.AttemptRef  `json:"ref"`
-	Dirs                     contract.AttemptDirs `json:"dirs"`
-	Members                  []member             `json:"members"` // sidecars in start order, then main (last)
-	Devices                  []contract.Device    `json:"devices,omitempty"`
-	Eval                     *contract.EvalInputs `json:"eval,omitempty"`
-	OOMScoreAdj              int                  `json:"oom_score_adj,omitempty"`
-	MemoryLimit              uint64               `json:"memory_limit,omitempty"`
-	MemoryBackedScratchBytes uint64               `json:"memory_backed_scratch_bytes,omitempty"`
-	Cores                    float64              `json:"cores"`
-	Background               bool                 `json:"background,omitempty"`
-	Share                    int                  `json:"share,omitempty"`
-	KernelGroup              bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
+	Ref         contract.AttemptRef  `json:"ref"`
+	Dirs        contract.AttemptDirs `json:"dirs"`
+	Members     []member             `json:"members"` // sidecars in start order, then main (last)
+	Devices     []contract.Device    `json:"devices,omitempty"`
+	Eval        *contract.EvalInputs `json:"eval,omitempty"`
+	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
+	MemoryLimit uint64               `json:"memory_limit,omitempty"`
+	Cores       float64              `json:"cores"`
+	Background  bool                 `json:"background,omitempty"`
+	Share       int                  `json:"share,omitempty"`
+	KernelGroup bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
@@ -140,9 +139,6 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	if base["TMPDIR"] == "" {
 		base["TMPDIR"] = s.Dirs.Tmp
 	}
-	if s.MemoryBackedScratchBytes > 0 && sandbox {
-		base[contract.EnvScratch] = "/dev/shm/myce-scratch"
-	}
 	if sandbox {
 		base["HOME"] = s.Dirs.Tmp // the real home is not visible inside the sandbox
 	}
@@ -207,8 +203,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
-		MemoryBackedScratchBytes: s.MemoryBackedScratchBytes,
-		Cores:                    s.Cores, Background: s.Background, Share: s.Share, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+		Cores: s.Cores, Background: s.Background, Share: s.Share, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")

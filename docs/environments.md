@@ -1,19 +1,5 @@
 # Software environments
 
-## Memory-backed disposable scratch
-
-Jobs that create a large disposable working tree can set
-`disk.memory_backed_scratch: true` beside `disk.scratch_bytes`. On a Linux
-sandboxed worker, Mycelium gives the job an empty scratch view in a private
-tmpfs and charges the declared scratch size to the job's host-memory
-placement. Private staged inputs and environment views remain on their normal
-protected volume. If scratch already contains anything besides the private
-input directory, the launch keeps the ordinary scratch path. Disk reservation
-is retained in both cases, so a job never trades memory safety for less disk
-headroom. This mode requires a declared scratch size and is intended for
-throwaway files, guest overlays and build intermediates. Results and
-checkpoints keep their existing durable paths.
-
 A job runs a plain command with a prepared environment first on `PATH`. There
 are no containers and no automatic fallback between platforms: a required
 platform is strict, a preferred one permits others the environment has a
