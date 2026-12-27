@@ -496,6 +496,51 @@ relay. A change in pool membership or relay connections invalidates the pin.
 - HTTP 503: no ready engine could complete the turn. Back off and check
   readiness again. Production can temporarily reduce ready capacity.
 
+### Pick a fleet model in T3 Code
+
+Install the Python client with the `agent` extra and configure
+[caller access](#configure-a-caller-once). Choose an unused loopback
+port and a new dedicated Codex home outside projects. Set `PICKER_HOME`
+and `PORT` accordingly. Run the first command once and supervise the
+second with your service manager.
+
+```sh
+python -m mycelium.picker --home "$PICKER_HOME" --port "$PORT" --setup
+python -m mycelium.picker --home "$PICKER_HOME" --port "$PORT"
+```
+
+Alternatively supply `--origin`, `--cert` and `--key` together to both
+commands, as for [one session](#run-codex-on-the-shared-model).
+Only the service needs the gateway credentials. Codex uses a separate
+private loopback token. Protect the dedicated home like your Codex home.
+
+Merge the printed `mycelium` entry into T3 Code's `providerInstances`.
+Keep the other entries and defaults. Choose Mycelium in a new thread
+and select an alias. Agents can use `--provider mycelium --model ALIAS`
+with `t3 thread start`, or run
+`CODEX_HOME="$PICKER_HOME" codex --no-daemon -m ALIAS`.
+To undo, remove only that entry and stop the picker.
+
+`--setup` snapshots the gateway's streaming tool profiles for Codex's
+`model/list`. Repeat it after a catalog change and refresh the provider.
+Authenticated `GET /v1/models` reads the current list without loading.
+Legacy deployments supply one context and use engine defaults for
+reasoning. The picker checks the selected alias on every turn.
+
+During loading Codex shows a waiting message. Every five seconds, the
+gateway's default retry interval, `response.in_progress` keeps the
+stream active. SSE comments alone do not reset Codex's five-minute
+idle timer. The provider also sets that timer to the existing 30-minute
+admission budget. Progress never extends the gateway's deadlines.
+
+Only [confirmed admission waits](#waiting-for-admission) can retry a
+prompt. A legacy gateway can return the same 503 before and after
+dispatch, so the picker requests a load with a separate one-token
+probe and checks readiness before sending user input. Discovery can
+recover from a gateway restart. Losing a dispatched stream ends the
+turn with an error. Both Codex retry counts are zero. Check any tool
+effects before starting another turn.
+
 ### Run Codex on the shared model
 
 On macOS or Linux, install Codex CLI (tested with 0.179.0) and the Python client with
