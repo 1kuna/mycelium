@@ -842,3 +842,28 @@ func TestAStandbyCanAnswerWhileHomeIsFrozen(t *testing.T) {
 		t.Fatal("accepted an unrelated key")
 	}
 }
+
+func TestTwoSharedVotingAddressesAreRefused(t *testing.T) {
+	n := &Node{cfg: Config{ID: "home"}}
+	g := Group{Node: n}
+	votes := []raft.ServerID{"home", "a", "b"}
+	reply := func(id, addr string) {
+		n.noteAddress(raft.ServerID(id), raft.RPCHeader{ID: []byte(id), Addr: []byte(addr)})
+	}
+	if g.distinct(votes, true) || !g.distinct(votes, false) {
+		t.Fatal("silence should prevent promotion, not demote voters")
+	}
+	reply("a", ":7333")
+	reply("b", ":7333")
+	if g.distinct(votes, true) || g.distinct(votes, false) {
+		t.Fatal("two old voters could elect two leaders")
+	}
+	reply("b", "b")
+	if !g.distinct(votes, true) {
+		t.Fatal("one old voter is safe")
+	}
+	n.noteAddress("b", raft.RPCHeader{ID: []byte("new"), Addr: []byte("new")})
+	if g.distinct(votes, true) {
+		t.Fatal("used a replacement's reply for the previous voter")
+	}
+}

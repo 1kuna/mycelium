@@ -107,6 +107,7 @@ type Node struct {
 	failed  chan struct{}
 	traffic Traffic
 
+	named   sync.Map // ServerID -> bool: asks for votes under its own name (#4178)
 	trans   raft.Transport
 	asks    asks
 	link    *link        // nil in the lab

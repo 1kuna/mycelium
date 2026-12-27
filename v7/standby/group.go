@@ -365,8 +365,48 @@ func (g *Group) onlyCopies(id raft.ServerID) bool {
 	return g.without(id) && g.did("holds only a copy among", id, g.Node.Raft.DemoteVoter(id, 0, changeWait))
 }
 
+// Raft puts the same address in every RPC header that it asks for a
+// vote under. Read this on heartbeats too, so a rolling change is noticed
+// even if no entries are sent. A reply from a new occupant of an old
+// address says nothing about the member that used to be there.
+func (n *Node) noteAddress(id raft.ServerID, h raft.RPCHeader) {
+	if raft.ServerID(h.ID) != id {
+		n.named.Delete(id)
+		return
+	}
+	named := raft.ServerID(h.Addr) == id
+	if was, _ := n.named.Load(id); was != named {
+		n.named.Store(id, named)
+		if !named {
+			log.Printf("queue: %s needs an update before it can vote alongside another older member", MachineOf(id))
+		}
+	}
+}
+
+// Before #4178 two machines used the same listening address. A voter
+// could mistake a second candidate for the one it had already voted for.
+// Count a member we have not heard from as old when granting new votes.
+func (g *Group) distinct(vote []raft.ServerID, unknown bool) bool {
+	old := false
+	for _, id := range vote {
+		if id == g.self() {
+			continue
+		}
+		named, seen := g.Node.named.Load(id)
+		if named == true || !seen && !unknown {
+			continue
+		}
+		if old {
+			return false
+		}
+		old = true
+	}
+	return true
+}
+
 func (g *Group) votes(id raft.ServerID) bool {
-	return g.safe(append(g.voters(), id)) && g.did("votes among", id, g.Node.Raft.AddVoter(id, g.Node.addressOf(id), 0, changeWait))
+	vote := append(g.voters(), id)
+	return g.distinct(vote, true) && g.safe(vote) && g.did("votes among", id, g.Node.Raft.AddVoter(id, g.Node.addressOf(id), 0, changeWait))
 }
 
 func (g *Group) did(what string, id raft.ServerID, f raft.IndexFuture) bool {
@@ -422,8 +462,20 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 			wait = append(wait, s.ID)
 		}
 	}
+	if !g.distinct(vote, false) {
+		for _, id := range vote {
+			if named, _ := g.Node.named.Load(id); named == false && g.onlyCopies(id) {
+				break
+			}
+		}
+		return ""
+	}
 	switch {
 	case len(vote) == 1 && len(wait) >= Members-1:
+		// Don't enter a two-voter configuration if the third is ineligible.
+		if !g.distinct(wait[:2], true) {
+			return ""
+		}
 		// Both at once: with two votes, either death would stop the queue.
 		if g.votes(wait[0]) {
 			g.votes(wait[1])

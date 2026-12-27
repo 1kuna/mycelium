@@ -47,6 +47,9 @@ func (t transport) InstallSnapshot(id raft.ServerID, at raft.ServerAddress, req 
 
 func (t transport) AppendEntries(id raft.ServerID, at raft.ServerAddress, req *raft.AppendEntriesRequest, resp *raft.AppendEntriesResponse) error {
 	err := t.NetworkTransport.AppendEntries(id, at, req, resp)
+	if err == nil {
+		t.n.noteAddress(id, resp.RPCHeader)
+	}
 	if req.PrevLogEntry == 0 && len(req.Entries) == 0 {
 		return err
 	}
