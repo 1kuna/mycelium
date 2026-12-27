@@ -79,8 +79,8 @@ const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exe
 const returnScript = findGit + `mkdir -p .%s || exit
 myce_list() { GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o "$@" -x '.myce-*' -x ` + WrittenFiles + ` -x __pycache__ -x node_modules -x .DS_Store; }
 myce_repo=$(mktemp -d "${TMPDIR:-/tmp}/myce-files.XXXXXX") && "$myce_git" init -q "$myce_repo" || exit
-: > "$myce_repo/before" || exit
-if [ %d -gt 0 ]; then myce_list > "$myce_repo/before" || exit; fi
+myce_measure=yes
+if [ %d -gt 0 ]; then myce_list > "$myce_repo/before" || myce_measure=no; fi
 : > .myce-start || exit
 while :; do
 	: > .myce-tick || exit
@@ -99,14 +99,31 @@ myce_collect() {
 		case "/$f" in /.myce-*|*/__pycache__/|*/node_modules/|*.pyc|*/.DS_Store) continue ;; esac
 		[ -z "$(find "./${f%%/}"%s ` + returnCaches + ` -prune -o -type f -cnewer .myce-start -print | head -n 1)" ] || printf "%%s\n" "$f"
 	done' sh > .myce-left 2>/dev/null
-	if command -v python3 >/dev/null; then
-		python3 -I -S - "$myce_repo" "$code" %d %d%s >> .myce-left <<'MYCE_SIZES' || return
+	# A launcher may be present without a working interpreter. Probe each
+	# PATH entry in isolation and publish only a completed selection.
+	myce_sizes() (
+		[ "$myce_measure" = yes ] || exit 1
+		set -f
+		IFS=:
+		for dir in $PATH; do
+			py="$dir/python3"
+			[ -x "$py" ] && "$py" -I -S -c 'import fnmatch, shlex, sys; sys.exit(sys.version_info < (3, 6))' >/dev/null || continue
+			"$py" -I -S - "$myce_repo" "$code" %d %d%s <<'MYCE_SIZES' || exit 1
 %s
 MYCE_SIZES
-	else
-		note='No python3 on this worker to check sizes. Returning all project files.'
-		echo "myce: $note" >&2
-		echo "/myce/$note" >> .myce-left
+			[ ! -f "$myce_repo/selected" ] || mv "$myce_repo/selected" "$myce_repo/list"
+			exit $?
+		done
+		exit 1
+	)
+	notes=$(myce_sizes 2>/dev/null) || notes='Could not check result sizes. Returning all project files.'
+	if [ -n "$notes" ]; then
+		while IFS= read -r note; do
+			printf 'myce: %%s\n' "$note" >&2
+			printf '/myce/%%s\n' "$note" >> .myce-left
+		done <<MYCE_NOTES
+$notes
+MYCE_NOTES
 	fi
 	COPYFILE_DISABLE=1 tar -cf ` + WrittenFiles + ` --null -T "$myce_repo/list" .myce-left
 }

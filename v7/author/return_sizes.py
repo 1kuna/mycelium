@@ -30,13 +30,12 @@ def declared(name):
 
 
 def notice(text):
-    # Git's ignored paths are relative, so this tag cannot be a path.
-    print("/myce/" + text)
-    print("myce: " + text, file=sys.stderr)
+    # The wrapper publishes notices only after selection succeeds.
+    print(text)
 
 
 files = paths("list")
-before = set(paths("before"))
+before = set(paths("before")) if outputs else set()
 extras = []
 for file in files:
     name = file[2:]  # find starts at ./...
@@ -79,7 +78,7 @@ elif total > limit:
         notice(f"Left out {count} more files in {path} ({size_sum} bytes). Rerun with --output {path}")
     if remaining:
         notice(f"Left out {remaining} other files ({remaining_bytes} bytes). Rerun without --output to return all.")
-    with open(os.path.join(repo, "list"), "wb") as dst:
+    with open(os.path.join(repo, "selected"), "wb") as dst:
         for file in files:
             if file not in omit:
                 dst.write(file + b"\0")

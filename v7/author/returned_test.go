@@ -128,3 +128,67 @@ python3 -c 'for i in range(100): open("big folder/%03d" % i, "wb").truncate(2)'`
 		}
 	}
 }
+
+func TestReturnSizeCheckIsOptional(t *testing.T) {
+	real, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, launcher string
+		another        bool
+	}{
+		{"broken launcher", "exit 1", false},
+		{"later interpreter", "exit 1", true},
+		{"interrupted selection", `if [ "$3" = -c ]; then exec "$REAL" "$@"; fi
+sed '/dst.write/a\
+                open(os.environ["INTERRUPTED"], "w").close(); raise SystemExit(1)
+' | "$REAL" "$@"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			for _, tool := range strings.Fields("mkdir git mktemp find xargs sh sort head tar sed mv") {
+				path, err := exec.LookPath(tool)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\n"+tc.launcher+"\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			path := bin
+			if tc.another {
+				path += ":" + os.Getenv("PATH")
+			}
+			work := t.TempDir()
+			argv := returnFiles([]string{"sh", "-c", "echo ok > log; echo small > extra; echo 12345678901234567890 > large"}, []string{"log"}, nil, []string{"log"})
+			argv[2] = strings.Replace(argv[2], fmt.Sprint(ExtraMiB<<20), "18", 1)
+			cmd := exec.Command(argv[0], argv[1:]...)
+			cmd.Dir = work
+			marker := filepath.Join(bin, "interrupted")
+			cmd.Env = append(os.Environ(), "PATH="+path, "REAL="+real, "INTERRUPTED="+marker)
+			log, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, log)
+			}
+			names, left, err := Unpack(filepath.Join(work, WrittenFiles), t.TempDir())
+			if tc.name == "interrupted selection" {
+				if _, err := os.Stat(marker); err != nil {
+					t.Fatal("the selector never reached its first write")
+				}
+			}
+			want := []string{"extra", "large", "log"}
+			note := "Returning all project files"
+			if tc.another {
+				want = []string{"extra", "log"}
+				note = "--output large"
+			}
+			if err != nil || !slices.Equal(names, want) || len(left) != 1 || !strings.Contains(left[0], note) || !strings.Contains(string(log), note) || bytes.Count(log, []byte("\n")) != 1 {
+				t.Fatalf("returned %q, notices %q, log %q: %v", names, left, log, err)
+			}
+		})
+	}
+}
