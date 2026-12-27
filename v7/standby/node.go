@@ -398,7 +398,8 @@ func (c *Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err err
 		return nil, nil, nil, err
 	}
 	f = &pageFile{queue: c.Queue}
-	starts = &baseStore{queue: c.Queue, live: f}
+	dir := c.Queue.Dir()
+	starts = &baseStore{queue: c.Queue, live: f, room: func() bool { return roomToGrow(dir, 0) }}
 	if logs, err = openLog(c.Queue); err != nil {
 		return nil, nil, nil, damaged(err)
 	}

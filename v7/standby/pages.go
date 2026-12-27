@@ -537,6 +537,7 @@ type baseStore struct {
 	live     *pageFile
 	open     int
 	catching map[raft.ServerID]uint64
+	room     func() bool // whether an active transfer may retain more log
 	log      *raftLog
 	mu       sync.Mutex
 	fail     func(error)                       // ends the member

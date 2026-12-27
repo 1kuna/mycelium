@@ -99,7 +99,7 @@ func (b *baseStore) holding() bool {
 			}
 		}
 	}
-	return (b.open > 0 || len(b.catching) > 0) && roomToGrow(b.queue.Dir(), 0)
+	return (b.open > 0 || len(b.catching) > 0) && b.room()
 }
 
 // Keep the disk floor and the log reserve from dev.newMembers.

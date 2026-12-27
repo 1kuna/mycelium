@@ -473,7 +473,13 @@ func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
 	must(t, away.Close())
 	// Reading to EOF is not installation. The receiver may still be
 	// checking and syncing the file when the next snapshot comes due.
-	at, stream, err := ahead.logs.base.Open("")
+	// Exercise both sides of the disk floor regardless of how much
+	// space the developer or test runner happens to have.
+	b := ahead.logs.base
+	b.mu.Lock()
+	b.room = func() bool { return true }
+	b.mu.Unlock()
+	at, stream, err := b.Open("")
 	must(t, err)
 	_, err = io.Copy(io.Discard, stream)
 	must(t, err)
@@ -482,6 +488,14 @@ func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
 		t.Fatal("advanced the starting point during installation")
 	}
 	must(t, ahead.logs.GetLog(at.Index+1, &raft.Log{}))
+	b.mu.Lock()
+	b.room = func() bool { return false }
+	held := b.holding()
+	b.room = func() bool { return true }
+	b.mu.Unlock()
+	if held {
+		t.Fatal("an active transfer could consume the disk reserve")
+	}
 	must(t, stream.Close()) // the receiver disappeared
 	must(t, stream.Close())
 	must(t, ahead.Raft.Snapshot().Error()) // the log no longer reaches back to the one away
