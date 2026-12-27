@@ -971,3 +971,49 @@ func TestVisitingFilesLeaveOnceTheShareHasThem(t *testing.T) {
 	assertHot(t, s, may, true)
 	readBlob(t, s, mayNot, "someone's private work")
 }
+
+func TestMakeRoomDuringLongCopy(t *testing.T) {
+	for _, startShort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("startShort=%t", startShort), func(t *testing.T) {
+			s, c, _, clock := secondCopies(t)
+			s.disk = roomy
+			old := store(t, s, "aged result")
+			copyAll(t, c)
+			clock.Advance(coldMinAge - time.Minute)
+			large := store(t, s, strings.Repeat("x", 4*mib))
+			if startShort {
+				forceCold(s) // making room itself starts the transfer
+			}
+			c.disk = func(*os.Root) (uint64, uint64, error) {
+				forceCold(s) // otherwise the shortage starts during the background copy
+				return 1 << 40, 1 << 41, nil
+			}
+			// Each MiB takes just over a minute on the simulated slow share.
+			start := clock.Now()
+			c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+			verify := c.verify
+			c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+				if ref == old {
+					if elapsed := clock.Now().Sub(start); elapsed < time.Minute || elapsed > 2*time.Minute {
+						t.Errorf("old result checked after %v, want the first minute boundary after aging", elapsed)
+					}
+				}
+				return verify(root, path, ref, ctx, turn)
+			}
+			flush := c.flush
+			c.flush = func(root *os.Root, path string) error {
+				if path == blobFile(large).path() {
+					assertHot(t, s, old, false)
+				}
+				return flush(root, path)
+			}
+			copyAll(t, c)
+			assertHot(t, s, old, false)
+			assertHot(t, s, large, true)
+			readBlob(t, s, old, "aged result")
+			if !c.copies.get(large.SHA256).coldGood() {
+				t.Fatal("long copy did not finish")
+			}
+		})
+	}
+}

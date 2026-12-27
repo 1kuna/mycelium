@@ -87,7 +87,7 @@ func forceCold(s *Store) {
 
 func runCold(t *testing.T, c *ColdTier, want int) {
 	t.Helper()
-	n, _, err := c.demote(t.Context(), noPause)
+	n, _, err := c.demote(t.Context(), noPause, false)
 	if n != want || err != nil {
 		t.Fatalf("demoted %d, %v; want %d", n, err, want)
 	}
@@ -123,7 +123,7 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 					cancel()
 					return nil
 				}
-				n, _, err := c.demote(ctx, noPause)
+				n, _, err := c.demote(ctx, noPause, false)
 				if n != 0 || !errors.Is(err, context.Canceled) {
 					t.Fatalf("canceled demotion = %d, %v", n, err)
 				}
@@ -174,7 +174,7 @@ func TestColdTierLocalReaderCanOutliveDemotion(t *testing.T) {
 	}
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := c.demote(t.Context(), noPause)
+		_, _, err := c.demote(t.Context(), noPause, false)
 		finished <- err
 	}()
 	<-entered
@@ -216,7 +216,7 @@ func TestColdTierUnavailableAndReadOnly(t *testing.T) {
 		access.Add(1)
 		return nil, fs.ErrNotExist
 	}
-	if n, _, err := c.demote(t.Context(), noPause); n != 0 || err == nil {
+	if n, _, err := c.demote(t.Context(), noPause, false); n != 0 || err == nil {
 		t.Fatalf("offline demoted %d, %v", n, err)
 	}
 	count := access.Load()

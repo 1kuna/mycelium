@@ -104,7 +104,7 @@ type copyList struct {
 	proven provenCopies
 
 	// The driver's own, used by one goroutine.
-	nextScan, nextMinute time.Time
+	nextScan, nextMinute, nextRoom time.Time
 
 	// Why files wait, for health. A trouble never ends a pass.
 	scanTrouble, roomTrouble error
@@ -433,7 +433,19 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	l.backlog, l.held = append(l.held, l.backlog...), nil
 	l.unindexed, l.rowless = append(l.unindexed, ready...), rowless
 	l.mu.Unlock()
-	count, bytes, err := c.demote(ctx, paused)
+	return c.makeRoom(ctx, root, paused, false)
+}
+
+// During a transfer only use copies that have already aged. Keep retries
+// and preparation on the outer loop, even if the transfer runs for hours.
+func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, readyOnly bool) error {
+	l := &c.copies
+	now := c.clock.Now()
+	if readyOnly && now.Before(l.nextRoom) {
+		return nil
+	}
+	l.nextRoom = now.Add(time.Minute)
+	count, bytes, err := c.demote(ctx, paused, readyOnly)
 	if count > 0 {
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}
@@ -446,8 +458,8 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	return nil
 }
 
-// copyMissing gives every file without a copy one, making room on time in
-// between: room for uploads comes before a backlog that can take hours.
+// copyMissing gives every file without a copy one, making room even
+// during a copy: room for uploads comes before a backlog that can take hours.
 // It returns only errors that end the pass.
 func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
@@ -470,7 +482,7 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 			l.hold(file)
 			return cmp.Or(err, errColdPaused)
 		}
-		prepared, err := c.saveOne(ctx, root, file, paused, speed{rests: always})
+		prepared, err := c.saveOne(ctx, root, file, paused, c.background(ctx, root, paused, always))
 		var floor *nasFloorError
 		switch {
 		case prepared:
@@ -1202,8 +1214,8 @@ type turn struct {
 	ctx   context.Context
 	clock contract.Clock
 	speed
-	between func() error // other work to let in after each MiB
-	src     *os.File     // read through the page cache, when set
+
+	src     *os.File // read through the page cache, when set
 	start   time.Time
 	busy    time.Duration
 	bytes   int64
@@ -1213,8 +1225,16 @@ type turn struct {
 
 // speed is how fast one copy goes.
 type speed struct {
-	rests func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
-	moved *atomic.Int64 // when bytes last moved, for whoever waits for them
+	between func() error  // other work to let in after each MiB
+	rests   func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
+	moved   *atomic.Int64 // when bytes last moved, for whoever waits for them
+}
+
+// Only the driver can run a room check. Concurrent errands never enter it.
+func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() bool, rests func() bool) speed {
+	return speed{rests: rests, between: func() error {
+		return c.makeRoom(ctx, root, paused, true)
+	}}
 }
 
 func always() bool { return true }

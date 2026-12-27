@@ -280,7 +280,7 @@ func (c *ColdTier) visiting() (map[string]bool, error) {
 
 // demote removes local files whose copies have aged, and copies more to age.
 // A file that fails is set aside. An error means none can make room now.
-func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, error) {
+func (c *ColdTier) demote(ctx context.Context, paused func() bool, readyOnly bool) (int, int64, error) {
 	worker := c.workerTarget()
 	need, err := c.shortfall(worker)
 	if err != nil {
@@ -335,8 +335,11 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		if f := c.copies.get(ref.SHA256); c.hot.bad(ref.SHA256) || f.tries > 0 && (f.cold == nil || f.cold.checked) {
 			continue // it failed: copying it again comes first, and removing it waits for the next scan
 		}
-		previous, _ := c.copies.cold(ref.SHA256)
-		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, worker, leave[ref.SHA256])
+		previous, known := c.copies.cold(ref.SHA256)
+		if readyOnly && (!known || c.clock.Now().Before(previous.ready)) {
+			continue
+		}
+		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, worker, leave[ref.SHA256], readyOnly)
 		if errors.Is(err, errColdPaused) {
 			break
 		}
@@ -369,7 +372,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 	return count, reclaimed, ctx.Err()
 }
 
-func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, worker uint64, visiting bool) (prepared, removed bool, err error) {
+func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, worker uint64, visiting, readyOnly bool) (prepared, removed bool, err error) {
 	if !validRef(ref) {
 		return false, false, sourceError{ErrIntegrity}
 	}
@@ -435,7 +438,12 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 	}
 
 	c.copies.coldGone(ref.SHA256)
-	prepared, err = c.save(ctx, root, src, info, file, current, paused, speed{rests: func() bool { return c.hot.Demand() == 0 }})
+	if readyOnly {
+		// Leave repairs to the outer loop. Never start a nested copy.
+		c.copies.queue(file)
+		return false, false, nil
+	}
+	prepared, err = c.save(ctx, root, src, info, file, current, paused, c.background(ctx, root, paused, func() bool { return c.hot.Demand() == 0 }))
 	return prepared, false, err
 }
 
