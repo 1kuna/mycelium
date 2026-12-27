@@ -457,7 +457,19 @@ func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
 	}
 	write(0, 10)
 	must(t, away.Close())
+	// Reading to EOF is not installation. The receiver may still be
+	// checking and syncing the file when the next snapshot comes due.
+	at, stream, err := ahead.logs.base.Open("")
+	must(t, err)
+	_, err = io.Copy(io.Discard, stream)
+	must(t, err)
 	write(10, 20)
+	if err := ahead.Raft.Snapshot().Error(); err == nil {
+		t.Fatal("advanced the starting point during installation")
+	}
+	must(t, ahead.logs.GetLog(at.Index+1, &raft.Log{}))
+	must(t, stream.Close()) // the receiver disappeared
+	must(t, stream.Close())
 	must(t, ahead.Raft.Snapshot().Error()) // the log no longer reaches back to the one away
 	write(20, 50)
 	must(t, members[2].Close())
