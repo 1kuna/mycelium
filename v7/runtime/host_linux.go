@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -228,6 +229,24 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 
 func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, error) {
 	return deviceUse(p.Devices, pids, cuda)
+}
+
+var coreWarning sync.Once
+
+// The supervisor is suspended and unreaped. Set one cookie on all its
+// threads before any of them can start the launcher. Sidecars and the
+// command inherit it across fork and exec, even if the worker restarts.
+func preferWholeCores(pid int) {
+	if data, err := os.ReadFile("/sys/devices/system/cpu/smt/active"); err == nil && strings.TrimSpace(string(data)) != "1" {
+		coreWarning.Do(func() { log.Printf("worker: SMT is inactive, keeping ordinary CPU sharing") })
+		return
+	}
+	err := unix.Prctl(unix.PR_SCHED_CORE, unix.PR_SCHED_CORE_CREATE, uintptr(pid), unix.PR_SCHED_CORE_SCOPE_THREAD_GROUP, 0)
+	if err != nil {
+		coreWarning.Do(func() {
+			log.Printf("worker: core scheduling unavailable (%v), keeping CPU weights alone", err)
+		})
+	}
 }
 
 // setOOMScore gives this process and what it starts their place when memory

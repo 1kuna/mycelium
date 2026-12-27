@@ -484,6 +484,7 @@ type ProcessSpec struct {
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
+	Production      bool     // internal: give this production tree a core-scheduling cookie
 	Share           int      // of the processors and disk, see Share; zero is the least
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer

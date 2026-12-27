@@ -229,6 +229,8 @@ func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
 
 func setOOMScore(int) error { return nil }
 
+func preferWholeCores(int) {}
+
 func (darwinHost) devices(*plan, []int, computeMemory) (deviceUsage, error) {
 	return deviceUsage{}, nil // unified: phys_footprint already counts Metal memory
 }
