@@ -451,12 +451,13 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	return devs, devs != nil
 }
 
-// bears says whether what someone is waiting on keeps its room even if every
-// job of unknown size beside it turns out large, as one like it may have. More
-// such work starts whatever others may take: should memory run short, what it
-// outranks goes back, and stopping that beforehand would cost it for nothing.
+// bears leaves room beside a service for each unknown job to turn out
+// large. Once the worker can report level use and can stop work itself,
+// those jobs share room for the largest late jump. A jump can outrun
+// the next reading. A new or climbing job still needs its own room.
 func (m *machine) bears(r *route, g gone) bool {
 	left, room := m.freeFor(r, "ram", g)-r.ram, m.lends(g)
+	var jump int64
 	serves, guess := false, r.guessed
 	if guess {
 		left -= max(0, m.reach(r.j, room)-r.ram)
@@ -468,10 +469,17 @@ func (m *machine) bears(r *route, g gone) bool {
 			serves = true
 		case h.guesses():
 			guess = true
-			left -= max(0, max(m.reach(h.j, room), m.like(h.j).usual)-h.need["ram"])
+			usual := max(h.need["ram"], m.like(h.j).usual)
+			left -= usual - h.need["ram"]
+			extra := max(0, m.reach(h.j, room)-usual)
+			if m.relief && h.read && !h.climbs() && !m.v.Sample.At.Before(m.news(h)) {
+				jump = max(jump, extra)
+			} else {
+				left -= extra
+			}
 		}
 	}
-	return !serves || !guess || urgent(r.j) || left >= 0
+	return !serves || !guess || urgent(r.j) || left >= jump
 }
 
 // widens says whether one more job of unknown size may start. What others have
