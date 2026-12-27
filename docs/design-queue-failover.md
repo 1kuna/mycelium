@@ -77,7 +77,7 @@ everything.
 it ever confirmed and every vote it gave.** If it can't, a member takes a new name
 and a new copy from the machine that runs the queue. If no other machine runs it, or
 at a home that nobody replaced, it stops and
-[says what to do](operations.md#send-the-queues-commits-through-a-log).
+[says what to do](operations.md#run-the-queue-on-more-than-one-machine).
 
 The proof is `standby.proof`, one small file beside the `standby/` folder. Every
 change of the log, a vote as much as an entry, counts one up. It writes the count,

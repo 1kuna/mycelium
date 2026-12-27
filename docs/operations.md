@@ -1678,7 +1678,7 @@ clean-up goes on by itself, later.
 machine has then forgotten decisions it helped to confirm and votes it gave, and
 nothing on it shows that. If a machine that lacks the last decisions is all this one
 finds, the two can run the queue without them. If a disk was put back,
-[do this first](#send-the-queues-commits-through-a-log).
+[do this first](#run-the-queue-on-more-than-one-machine).
 
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and
