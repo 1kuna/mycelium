@@ -147,6 +147,12 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 		return head, detail
 	}
+	if missingModule.MatchString(log) {
+		command, lock := author.JobCommand(j.ID)
+		if next := moduleRetry(log, command, lock); next != "" {
+			return head, next
+		}
+	}
 	parts := []string{detail}
 	if root, err := os.Getwd(); err == nil {
 		id := j.ID
@@ -274,4 +280,48 @@ func withOutput(ctx context.Context, c *client.Client, outcome string, ids []str
 		}
 	}
 	return strings.Join(append(said, outcome), "\n")
+}
+
+var missingModule = regexp.MustCompile(`(?m)^ModuleNotFoundError: No module named '([A-Za-z_][A-Za-z_0-9]*)'\s*$`)
+var simpleWord = regexp.MustCompile(`^[a-zA-Z0-9_./+-]+$`)
+
+// Suggest only known distribution names. An import is never permission to
+// install a package of the same name, especially for private modules.
+func moduleRetry(log string, command []string, lock string) string {
+	m := missingModule.FindStringSubmatch(log)
+	if m == nil {
+		return ""
+	}
+	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
+		switch command[3] {
+		case "myce-files", "myce-git":
+			command = command[4:]
+		case "myce-cd":
+			command = command[5:]
+		default:
+			return ""
+		}
+	}
+	if len(command) < 2 || command[0] != "python3" && command[0] != "python" {
+		return ""
+	}
+	pkg := map[string]string{"numpy": "numpy", "yaml": "PyYAML", "PIL": "Pillow", "cv2": "opencv-python-headless", "pandas": "pandas", "requests": "requests", "sklearn": "scikit-learn", "scipy": "scipy", "matplotlib": "matplotlib", "torch": "torch", "pytest": "pytest"}[m[1]]
+	if pkg == "" {
+		return fmt.Sprintf("Missing %s. Check its local distribution with python3 -c 'import importlib.metadata as m; print(m.packages_distributions().get(\"%s\"))'", m[1], m[1])
+	}
+	args := []string{"myce", "run"}
+	if lock == "uv.lock" {
+		args = append(args, "--lock", "none")
+	}
+	args = append(args, "--", "uv", "run", "--with", pkg)
+	for _, word := range command {
+		if strings.ContainsAny(word, "\n\r") {
+			return ""
+		}
+		if !simpleWord.MatchString(word) {
+			word = "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
+		}
+		args = append(args, word)
+	}
+	return "Missing " + m[1] + ". Try " + strings.Join(args, " ")
 }

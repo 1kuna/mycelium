@@ -4,8 +4,16 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
 
 ## Run a project command
 
-Put `myce run --` in front of the command you would run locally, from the root
-of the checkout or worktree:
+Run from the same folder you use locally. In a checkout, Mycelium finds the
+project and locks at the root and runs in your subfolder. A local Python,
+shell, JavaScript or TypeScript file can stand alone. A program on PATH
+wins over a bare filename.
+
+Outside Git, only named regular files and local Python imports go along
+(up to 100 MiB total). Hidden files, symlinks and ignored files stay here.
+Name extra data with `--input FILE`. For a missing Python module, check the
+suggested distribution before retrying. Mycelium never installs a package
+based on an import name alone.
 
 ```sh
 myce run -- ./scripts/test-all.sh
@@ -24,7 +32,7 @@ the command to rejoin the same job. Repeating a finished command with the same
 files returns its saved result. To run it again, for example to time it, add a
 new `--key`.
 
-- **Files.** Every tracked file goes with its edits, and so does every new file
+- **Files in Git.** Every tracked file goes with its edits, and so does every new file
   Git doesn't ignore. A file the command names goes too when Git ignores it or
   it lies outside the project. An outside file lands in the project's root and
   its argument is rewritten to match. For a file or folder that only the script
@@ -81,7 +89,7 @@ new `--key`.
 
 ## Ways to submit
 
-- **Command details** — From a Git root, run
+- **Command details** — In a checkout, run
   `myce run --output result.txt --out ../accepted -- python3 measure.py`.
   To check first, use `myce run --resolve -- python3 measure.py` with the
   same input, output and GPU requirements. This asks the queue about live

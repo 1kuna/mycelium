@@ -190,7 +190,8 @@ func jobReceipts(ids []string) map[string]*receipt {
 		found[id] = nil
 	}
 	remaining := len(found)
-	names, _ := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "receipt.json"))
+	root := receiptRoot()
+	names, _ := filepath.Glob(filepath.Join(root, ".mycelium", "receipts", "*", "receipt.json"))
 	for _, name := range names {
 		var r receipt
 		if readJSON(name, &r) != nil || r.Source == nil {
@@ -202,7 +203,7 @@ func jobReceipts(ids []string) map[string]*receipt {
 		if info, err := os.Stat(name); err == nil {
 			r.asked = info.ModTime()
 		}
-		r.dir = filepath.Dir(name)
+		r.dir, r.root = filepath.Dir(name), root
 		found[r.JobID] = &r
 		remaining--
 		if remaining == 0 {
@@ -249,4 +250,32 @@ func Unsent(ctx context.Context, root, id string, names []string) []string {
 		}
 	}
 	return found
+}
+
+func receiptRoot() string {
+	root := checkoutRoot(context.Background())
+	if root == "" {
+		return "."
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	cwd, err = filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "."
+	}
+	up, err := filepath.Rel(cwd, root)
+	if err != nil {
+		return "."
+	}
+	return up
+}
+
+// JobCommand reads the local submission. Queue status omits the command.
+func JobCommand(id string) ([]string, string) {
+	if r := jobReceipt(id); r != nil {
+		return r.Spec.Run.Command, r.Spec.Environment.LockFile
+	}
+	return nil, ""
 }

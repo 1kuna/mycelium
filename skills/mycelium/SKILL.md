@@ -5,7 +5,7 @@ description: "Run a script, trials with different arguments, a test suite or any
 
 # Mycelium
 
-Put `myce run --` in front of the command you would run here, from the project's root. Mycelium picks the machine. No commit, entry or setup.
+Put `myce run --` in front of the command you would run here. A script alone works too, like `myce run hello.py`. In Git, the command runs in the same subfolder with the project from the root. Outside Git, only named files and local Python modules go along. Mycelium picks the machine. No commit, entry or setup.
 
 ```sh
 myce run -- ./scripts/test.sh                                       # whatever runs your tests here
