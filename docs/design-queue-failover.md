@@ -171,10 +171,13 @@ since deadlines would pass at once if the queue ran there.
    on demand. Elsewhere a follower prepares the working file in the background.
    It writes a hot page once per batch, when the distinct changes reach
    about one second of repairs on the slow disk in the trial (10 MB).
-   At election it checks the authoritative pages and compares every byte
-   of the prepared file, replacing stale or missing pages and truncating
-   any excess. Nothing depends on the hints surviving a crash. A prepared
-   file has never been open to SQLite. The next start discards it.
+   It reads back the synced pages and holds their checksums in memory.
+   At election it compares every checksum with the one from the log,
+   replacing stale or missing pages with checked pages and truncating
+   any excess. This shortcut requires the same private, still-open file
+   with the same length and modification time. An interrupted preparation
+   or a changed file gets a full comparison. SQLite has never opened the
+   prepared file. The next start discards it.
 
 5. A member keeps a checksum of every page and saves them with its synced point.
    Log entries carry one too. A leader proves every page while it makes its

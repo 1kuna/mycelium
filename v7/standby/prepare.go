@@ -32,6 +32,9 @@ type prepared struct {
 	dirty   map[uint32]bool
 	state   string
 	written uint64
+	// Read back after sync. Only valid on this open file, until the next write.
+	checked os.FileInfo
+	sums    []uint32
 }
 
 func (p *pageFile) changed(s store.Pages) {
@@ -50,7 +53,7 @@ func (p *pageFile) changed(s store.Pages) {
 	}
 }
 
-func (p *pageFile) takePrepared() *os.File {
+func (p *pageFile) takePrepared() *prepared {
 	p.mu.Lock()
 	w := p.prep
 	p.prep = nil
@@ -61,7 +64,10 @@ func (p *pageFile) takePrepared() *os.File {
 	}
 	w.stop()
 	<-w.done
-	return w.f
+	if w.f == nil {
+		return nil
+	}
+	return w
 }
 
 func (p *pageFile) preparation() (string, uint64) {
@@ -167,11 +173,11 @@ func (w *prepared) fill(ctx context.Context, p *pageFile, from string, pageSize 
 	if err != nil {
 		return err
 	}
+	if err := w.check(ctx, pageSize, nil); err != nil {
+		return err
+	}
 	buf := make([]byte, pageSize)
 	for {
-		if err := f.Sync(); err != nil {
-			return err
-		}
 		p.mu.Lock()
 		if len(w.dirty)*pageSize < repairBytes {
 			w.state = "ready"
@@ -189,7 +195,16 @@ func (w *prepared) fill(ctx context.Context, p *pageFile, from string, pageSize 
 		p.mu.Unlock()
 		start := time.Now()
 		batch := 0
-		for _, no := range slices.Sorted(maps.Keys(changes)) {
+		changed := slices.Sorted(maps.Keys(changes))
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !w.unchanged(info) {
+			return errors.New("the prepared database changed outside replication")
+		}
+		w.checked = nil
+		for _, no := range changed {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -217,13 +232,75 @@ func (w *prepared) fill(ctx context.Context, p *pageFile, from string, pageSize 
 				batch, start = 0, time.Now()
 			}
 		}
+		if err := w.check(ctx, pageSize, changed); err != nil {
+			return err
+		}
 	}
 }
 
-// repair checks the authoritative file as usual, and compares every byte
-// with the unopened run, including pages not in the hints from Apply. A
-// missed refresh, short write, changed size or bad cache cannot pass.
-func (p *pageFile) repair(f *os.File, gotOn func()) error {
+// check records what reached the file, not what we meant to write. The
+// file is private (mode 000), has a unique name, and is never reopened.
+// On the initial pass read back every page. Later, refresh just the pages
+// written since the last check. A cancelled pass has no valid stamp.
+func (w *prepared) check(ctx context.Context, size int, changed []uint32) error {
+	if err := w.f.Sync(); err != nil {
+		return err
+	}
+	info, err := w.f.Stat()
+	if err != nil {
+		return err
+	}
+	pages := int(info.Size() / int64(size))
+	if changed != nil && pages > len(w.sums) {
+		// Sparse extension can leave holes among the pages just written.
+		for i := len(w.sums); i < pages; i++ {
+			changed = append(changed, uint32(i+1))
+		}
+		slices.Sort(changed)
+		changed = slices.Compact(changed)
+	}
+	if pages > len(w.sums) {
+		w.sums = append(w.sums, make([]uint32, pages-len(w.sums))...)
+	}
+	buf := make([]byte, chunk)
+	for i := 0; ; {
+		if ctx.Err() != nil {
+			return nil
+		}
+		first, n := i, min(pages-i, len(buf)/size)
+		if changed != nil {
+			if i >= len(changed) {
+				break
+			}
+			first, n = int(changed[i])-1, 1
+			if first >= pages {
+				break
+			}
+		}
+		if n <= 0 {
+			break
+		}
+		if _, err := w.f.ReadAt(buf[:n*size], int64(first)*int64(size)); err != nil {
+			return err
+		}
+		for j := range n {
+			w.sums[first+j] = pageSum(buf[j*size : (j+1)*size])
+		}
+		i += n
+	}
+	w.checked = info
+	return nil
+}
+
+func (w *prepared) unchanged(info os.FileInfo) bool {
+	return w.checked != nil && os.SameFile(w.checked, info) && info.Size() == w.checked.Size() && info.ModTime().Equal(w.checked.ModTime()) && info.Mode().Perm() == 0
+}
+
+// Compare the checksums of the synced working file with the log's current
+// checksum for every page. Repair differences from checked source pages.
+// A partial or externally modified file requires the full comparison.
+func (p *pageFile) repair(w *prepared, gotOn func()) error {
+	f := w.f
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -231,6 +308,26 @@ func (p *pageFile) repair(f *os.File, gotOn func()) error {
 	named, err := os.Lstat(f.Name())
 	if err != nil || !os.SameFile(info, named) {
 		return errors.New("the prepared database was replaced")
+	}
+	if w.unchanged(info) {
+		p.mu.Lock()
+		sums := slices.Clone(p.sums)
+		p.mu.Unlock()
+		page := make([]byte, p.pageSize)
+		for i, sum := range sums {
+			if i < len(w.sums) && w.sums[i] == sum {
+				continue
+			}
+			data, err := p.read(nil, i, page, nil)
+			if err != nil {
+				return err
+			}
+			if _, err = f.WriteAt(data, int64(i)*int64(p.pageSize)); err != nil {
+				return err
+			}
+			gotOn()
+		}
+		return f.Truncate(int64(len(sums)) * int64(p.pageSize))
 	}
 	buf, old := make([]byte, chunk), make([]byte, chunk)
 	for first := 0; ; {

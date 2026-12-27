@@ -20,6 +20,7 @@ func busy(fs *flag.FlagSet, args []string) error {
 	root, db := fs.String("root", "", ""), fs.String("db", "", "")
 	rate := fs.String("rate", "", "throttle a returning member's link, e.g. 20mbit")
 	disk := fs.Bool("disk", false, "write 7 GB alongside each takeover")
+	measure := fs.Duration("measure", 20*time.Second, "measure follower writes under load before each fault")
 	faults := fs.String("faults", "kill,move,restart,freeze", "")
 	fs.Parse(args)
 	isolate()
@@ -59,7 +60,14 @@ func busy(fs *flag.FlagSet, args []string) error {
 			if !c.whole() {
 				return fmt.Errorf("not all members vote")
 			}
-			old := c.leader()
+			// Let the normal move back home finish before measuring the next
+			// fault. It can fall in the middle of a long preparation.
+			old := c.m[0]
+			for start := time.Now(); c.leader() != old; time.Sleep(time.Second) {
+				if time.Since(start) > 3*time.Minute {
+					return fmt.Errorf("did not return home before %s", fault)
+				}
+			}
 			for _, m := range c.m {
 				if m == old {
 					continue
@@ -77,7 +85,7 @@ func busy(fs *flag.FlagSet, args []string) error {
 			for _, m := range c.m {
 				first[m] = m.state()
 			}
-			time.Sleep(20 * time.Second)
+			time.Sleep(*measure)
 			for _, m := range c.m {
 				now, was := m.state(), first[m]
 				if m == old {

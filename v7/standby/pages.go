@@ -210,8 +210,8 @@ func (p *pageFile) open(b base) error {
 }
 
 func (p *pageFile) close() error {
-	if f := p.takePrepared(); f != nil {
-		f.Close()
+	if w := p.takePrepared(); w != nil {
+		w.f.Close()
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -364,8 +364,10 @@ const syncEvery = 32 << 20
 // Until it is whole and has the time that store.Shipping asks for, its mode
 // keeps other programs out. It calls gotOn as it goes.
 func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
-	f := p.takePrepared()
-	if f != nil {
+	w := p.takePrepared()
+	var f *os.File
+	if w != nil {
+		f = w.f
 		file = f.Name()
 	} else if file, err = p.queue.NewRun(); err != nil {
 		return "", made, err
@@ -375,7 +377,7 @@ func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
 	p.mu.Unlock()
 	rest := func(time.Time, int) error { gotOn(); return nil }
 	if f != nil {
-		err = errors.Join(p.repair(f, gotOn), f.Close())
+		err = errors.Join(p.repair(w, gotOn), f.Close())
 	} else if localfs.Clone(from, file) == nil {
 		if f, err = os.Open(file); err == nil {
 			err = errors.Join(os.Chmod(file, 0), p.proveTo(f, io.Discard, rest, nil), f.Close())

@@ -1207,6 +1207,15 @@ func TestPreparedRun(t *testing.T) {
 		must(t, err)
 		must(t, f.Truncate(int64(length)))
 		w := &prepared{f: f, stop: func() {}, done: make(chan struct{})}
+		if length >= len(pages) {
+			must(t, w.check(t.Context(), size, nil))
+			if length > len(pages) {
+				// Even a page that matched at the last sync can have changed.
+				_, err = f.WriteAt([]byte("later damage"), 0)
+				must(t, err)
+				must(t, os.Chtimes(path, time.Time{}, time.Unix(1, 0)))
+			}
+		}
 		close(w.done)
 		p.prep = w
 		file, _, err := p.run(func() {})
@@ -1224,7 +1233,7 @@ func TestPreparedRun(t *testing.T) {
 	cache, err := os.CreateTemp(q.Dir(), "stale")
 	must(t, err)
 	defer cache.Close()
-	if err := p.repair(cache, func() {}); !errors.Is(err, store.ErrCorrupt) {
+	if err := p.repair(&prepared{f: cache}, func() {}); !errors.Is(err, store.ErrCorrupt) {
 		t.Fatalf("ignored damage to the authoritative copy: %v", err)
 	}
 }
