@@ -878,7 +878,7 @@ func TestLooseScript(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("HOME", dir)
-	writeFiles(t, dir, map[string]string{"hello.py": "import helper", "helper.py": "from pkg import other", "pkg/__init__.py": "", "pkg/other.py": "import helper", "pkg/private.py": "pass", ".env": "secret", ".gitignore": "omit.py\n", "omit.py": "pass", "private": "local", "big/data": "data"})
+	writeFiles(t, dir, map[string]string{"hello.py": "import helper\nprint('omit.py', 'big/data')", "helper.py": "from pkg import other", "pkg/__init__.py": "", "pkg/other.py": "import helper", "pkg/private.py": "pass", ".env": "secret", ".gitignore": "omit.py\n", "omit.py": "pass", "private": "local", "big/data": "data"})
 	if err := os.Truncate("big/data", 2<<30); err != nil {
 		t.Fatal(err)
 	}
@@ -889,6 +889,9 @@ func TestLooseScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		release()
+		if len(d.Notes) != 0 {
+			t.Fatalf("unexpected advice for excluded inputs: %v", d.Notes)
+		}
 		var sent []string
 		for name := range sub.Spec.Files {
 			if !contract.SourcePart(name) {

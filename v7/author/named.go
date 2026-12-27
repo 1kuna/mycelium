@@ -660,7 +660,7 @@ func (n *named) mentions() error {
 		stays := func(local string) (string, bool) {
 			local = n.abs(local)
 			info, err := os.Stat(local)
-			if err != nil || n.empty == "" && systemFile(info) || credentialFile(filepath.ToSlash(local)) {
+			if err != nil || systemFile(info) || credentialFile(filepath.ToSlash(local)) {
 				return "", false
 			}
 			name, in := n.inside(local)
@@ -714,6 +714,11 @@ func (n *named) mentions() error {
 				}
 			}
 		}
+		// Outside a checkout a quoted word is not evidence that a file
+		// is safe to send, or even that the script reads it.
+		if n.empty != "" {
+			continue
+		}
 		var words []string
 		for _, m := range quotedText.FindAllStringSubmatch(string(text), -1) {
 			words = append(words, cmp.Or(m[1], m[2]))
@@ -751,7 +756,7 @@ func (n *named) mentions() error {
 			return fmt.Errorf("%s imports %s, which Git ignores or lies outside the project. Nothing was sent. Add %s", script, strings.Join(imports, ", "), add(imports))
 		}
 		if len(reads) > 0 {
-			n.notes = append(n.notes, fmt.Sprintf("%s mentions files that stay here. If it reads them, add %s", script, add(reads)))
+			n.notes = append(n.notes, fmt.Sprintf("%s mentions files that stay here because Git ignores them. If it reads them, add %s", script, add(reads)))
 		}
 		if len(fixed) > 0 {
 			n.notes = append(n.notes, fmt.Sprintf("%s names %s, a path only this machine has. If it reads it, pass the path as an argument", script, strings.Join(fixed, ", ")))
