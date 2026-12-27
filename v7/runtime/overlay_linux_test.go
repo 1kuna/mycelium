@@ -202,6 +202,67 @@ printf adopted > result`)
 	}
 }
 
+func TestVolatileAttemptSupervisorCrashDiscardsUpper(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap is required for volatile attempt directories")
+	}
+	s := spec(t, `set -eu
+printf live > "$TMPDIR/live"
+touch ready
+while true; do sleep 0.05; done`)
+	s.Isolation = "sandboxed"
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["TMPDIR"] = s.Dirs.Tmp
+	r := New(Config{}).(*Runner)
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), self)
+	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("worker: %v: %s", err, out)
+	}
+	var custody contract.Custody
+	if err := json.Unmarshal(out, &custody); err != nil {
+		t.Fatal(err)
+	}
+	proc, err := r.Adopt(t.Context(), custody, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "volatile attempt running", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
+		return err == nil
+	})
+	if err := syscall.Kill(custody.Leader, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, proc); !lostExit(exit) {
+		t.Fatalf("crashed supervisor exit: %+v", exit)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Root, ".myce-volatile")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale volatile upper survived supervisor crash: %v", err)
+	}
+
+	s2 := s
+	s2.Command = []string{"/bin/sh", "-c", `set -eu
+test ! -e "$TMPDIR/live"
+printf fresh > "$TMPDIR/fresh"`}
+	p2, err := r.Start(t.Context(), s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p2); exit.Code != 0 {
+		t.Fatalf("fresh volatile attempt failed: %+v", exit)
+	}
+}
+
 func TestResidentPipelineKeepsScratchProtocolVisible(t *testing.T) {
 	if sandboxMode().enforcer != "bwrap" {
 		t.Skip("bubblewrap is required for volatile attempt directories")
