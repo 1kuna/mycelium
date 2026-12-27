@@ -115,6 +115,7 @@ type Queue struct {
 	saveOnly map[string]time.Time // replaced saves awaiting a sweep
 
 	planPolicyRevision uint64
+	holdsChanged       bool
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
 
 	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell

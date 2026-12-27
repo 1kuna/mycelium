@@ -49,6 +49,19 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		}
 		j, err := q.admit(a, rows)
 		if err != errProducerChanged {
+			// A receipt normally precedes the first plan. When a hold might
+			// matter, let the planner test every route before naming a cause.
+			if err == nil && !r.Replicas && j.State == contract.StateQueued {
+				now := q.clock.Now()
+				for _, m := range q.machines {
+					if m.rec.Holds.Active(now).Blocking(j.Spec.Project, j.Spec.EffectiveClass()) != nil {
+						id := j.ID
+						q.mu.Unlock()
+						_ = q.planPass() // acceptance already committed, even if planning fails
+						return q.Job(ctx, id)
+					}
+				}
+			}
 			return q.readJob(j, err)
 		}
 		q.mu.Unlock()

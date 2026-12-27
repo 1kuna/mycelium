@@ -296,8 +296,11 @@ func (o WebhookOutcome) AfterPost(now time.Time, digest, failure string, submiss
 }
 
 type HostOff struct {
-	Action               string `json:"action,omitempty"` // profile or clear_profile, empty for off/on
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`
+	Hold                 *HostHold `json:"hold,omitempty"`
+	Lift                 string    `json:"lift,omitempty"`
+	Yes                  bool      `json:"yes,omitempty"`
+	Action               string    `json:"action,omitempty"` // hold, lift, profile or clear_profile, empty for off/on
+	InteractiveReserveGB uint64    `json:"interactive_reserve_gb,omitempty"`
 
 	Machine        string     `json:"machine"`
 	Device         string     `json:"device,omitempty"` // one device; "" = whole host
@@ -308,6 +311,7 @@ type HostOff struct {
 }
 
 type HostState struct {
+	Holds                HostHolds         `json:"holds,omitempty"`
 	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
 	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
 

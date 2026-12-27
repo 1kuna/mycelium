@@ -433,8 +433,9 @@ type CachedResult struct {
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {
-	CachedResults        []CachedResult `json:"cached_results,omitempty"` // transfer hints until the next inventory
-	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"`
+	Holds                contract.HostHolds `json:"holds,omitempty"`
+	CachedResults        []CachedResult     `json:"cached_results,omitempty"` // transfer hints until the next inventory
+	InteractiveReserveGB uint64             `json:"interactive_reserve_gb,omitempty"`
 
 	ID             string             `json:"id"`
 	Session        string             `json:"session,omitempty"`

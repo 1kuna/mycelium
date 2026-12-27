@@ -20,7 +20,7 @@ import (
 
 // Worker transfers use the policy that selected their plan.
 func (q *Queue) currentTransferPlan() bool {
-	return q.planPolicyRevision == q.policy.Revision
+	return !q.holdsChanged && q.planPolicyRevision == q.policy.Revision
 }
 
 // kickLocked asks for a plan pass. Passes are coalesced: at most one runs
@@ -499,6 +499,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || m.away || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
+		Holds:    m.rec.Holds.Active(now),
 		LastSeen: m.lastSeen,
 		ID:       m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Lost: m.lost, Allowance: allowance,
@@ -1063,6 +1064,7 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 	return func() {
 		p.Tools = q.liveTools()
 		q.plan, q.planPolicyRevision = p, q.policy.Revision
+		q.holdsChanged = false
 		q.capacitySpells = spells
 	}, err
 }

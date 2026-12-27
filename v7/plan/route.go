@@ -555,6 +555,9 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 			r.block = &reason
 		}
 	}
+	if r.block == nil {
+		r.block = m.v.HoldReason(j.v)
+	}
 	if m.block != nil {
 		r.block = m.block
 		if placement := r.placement(nil); placement != "" {

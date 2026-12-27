@@ -2072,6 +2072,25 @@ myce host off HOST DEVICE --reason TEXT
 myce host on HOST DEVICE
 ```
 
+For a **timed hold**, name the exceptions once on the machine.
+
+```sh
+myce host off HOST --until 21:00 --only PROJECT,OTHER/eval,'*/interactive' --reason "release test"
+myce host status HOST
+myce host on HOST --hold ID
+```
+
+Use today's future local HH:MM or an RFC3339 timestamp with offset. The
+queue stores the absolute end in UTC. Unlike the informational
+`--expected-return`, this expires automatically. Without `--only`, all new
+non-production work waits or runs elsewhere. Repeat `--only` or separate
+exceptions with commas. A project matches all its classes, `PROJECT/CLASS`
+matches one and `*/CLASS` matches that class for every project. Names are
+exact. Every active hold and the normal policy must allow a job. Plain
+`host on` leaves timed holds alone. Running work continues unless you add
+`--stop`. Production is exempt unless you give both `--block-production`
+and `--yes`, even when this is its only machine.
+
 Production waits when its eligible hosts are disabled. Explicit start and
 give-up deadlines still apply. Resume only maintenance you created. Host status shows the installed
 role and slice, interactive reserve, attempts and holds. With `--wait`, host

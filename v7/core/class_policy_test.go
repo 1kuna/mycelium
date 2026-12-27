@@ -209,7 +209,7 @@ func TestMachineClasses(t *testing.T) {
 // it comes back.
 func TestStagingWithdrawal(t *testing.T) {
 	t.Parallel()
-	for by, policy := range map[string]string{"policy": classMachinePolicy, "machine classes": "version: 1\nmachines: {worker: {classes: [experiment]}}", "parity": ""} {
+	for by, policy := range map[string]string{"timed hold": "hold", "policy": classMachinePolicy, "machine classes": "version: 1\nmachines: {worker: {classes: [experiment]}}", "parity": ""} {
 		t.Run(by, func(t *testing.T) {
 			testStagingWithdrawal(t, liveRig(t), policy)
 		})
@@ -301,6 +301,18 @@ func testStagingWithdrawal(t *testing.T, r *rig, policy string) {
 				t.Fatalf("new plan stages on a withdrawn route: %+v", p)
 			}
 		}
+	}
+	if policy == "hold" {
+		req := timedHold(r)
+		req.Yes, req.Hold.BlockProduction = true, true
+		state, err := r.SetHostOff(ctx, req)
+		must(t, err)
+		withdrawn()
+		_, err = r.SetHostOff(ctx, contract.HostOff{Machine: w.Machine, Action: "lift", Lift: state.Holds[0].ID})
+		must(t, err)
+		replan()
+		staged(check())
+		return
 	}
 	if !parity {
 		_, err = r.SetPolicy(ctx, []byte(policy), 0)

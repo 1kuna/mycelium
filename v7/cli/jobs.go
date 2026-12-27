@@ -1198,6 +1198,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 		terminalSubmission(s.err, job, "a new submission_key in the YAML")
 	}
 	_ = printPortability(s.err, job.Portability)
+	printHostHold(s.err, job)
 	_, err = fmt.Fprintln(s.out, job.ID)
 	if err == nil && *target == "" && !job.State.Terminal() {
 		fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
