@@ -752,6 +752,10 @@ func TestHostPressureWhileRecordingCustody(t *testing.T) {
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			s := spec(t, "touch ran")
+			// This test exercises custody's host-pressure cause. Keep its
+			// disposable paths on the ordinary work tree so the test does not
+			// add overlay attachment teardown to the simulated pressure path.
+			s.Dirs.Tmp, s.Dirs.Scratch = s.Dirs.Work, s.Dirs.Work
 			s.Record = func(c contract.Custody) error {
 				return &os.PathError{Op: "write", Path: "private-record", Err: tc.err}
 			}

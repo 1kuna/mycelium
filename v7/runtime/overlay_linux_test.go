@@ -355,7 +355,9 @@ with open(path, "wb", buffering=0) as f:
 os.unlink(path)
 PY`)
 	writer.Isolation = "sandboxed"
-	writer.MemoryLimit = 64 << 20
+	// Exercise the dirty-memory ceiling used by the affected hosts while
+	// leaving enough cache for the writer to make normal writeback progress.
+	writer.MemoryLimit = 1 << 30
 	writer.Env[contract.EnvScratch] = writer.Dirs.Scratch
 	writer.Env["TMPDIR"] = writer.Dirs.Tmp
 	peer := spec(t, `set -eu
