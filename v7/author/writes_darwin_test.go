@@ -46,3 +46,34 @@ func TestUnchangedSubmitWritesNoSource(t *testing.T) {
 		t.Fatalf("repeat wrote %d bytes for %d source bytes", n, size)
 	}
 }
+
+func TestReadOnlySourceCloneFallsBack(t *testing.T) {
+	stage, cache := t.TempDir(), t.TempDir()
+	old := filepath.Join(cache, "000000")
+	if err := os.WriteFile(old, []byte("old"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(stage, "probe")
+	if err := localfs.Clone(old, probe); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.OpenFile(probe, os.O_RDWR, 0); err == nil {
+		f.Close()
+		t.Fatal("fixture clone unexpectedly writable")
+	}
+	p, err := newParts(stage, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Write([]byte("fresh")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{old: "old", filepath.Join(stage, stagedSource): "fresh"} {
+		if got, err := os.ReadFile(name); err != nil || string(got) != want {
+			t.Fatalf("%s: %q %v", name, got, err)
+		}
+	}
+}

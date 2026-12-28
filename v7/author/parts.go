@@ -105,15 +105,19 @@ func (p *parts) open() error {
 			if info, err := os.Lstat(at); err != nil || !info.Mode().IsRegular() {
 				return errors.New("invalid source clone")
 			}
-			p.matching = true
+			if f, err := os.OpenFile(at, os.O_RDWR, 0); err == nil {
+				p.out, p.matching = f, true
+				return nil
+			}
+			// A clone can inherit read-only permissions. Discard only the
+			// private clone, leaving the shared snapshot untouched.
+			if err := os.Remove(at); err != nil {
+				return err
+			}
 		}
 	}
-	flags := os.O_RDWR
-	if !p.matching {
-		flags |= os.O_CREATE | os.O_EXCL
-	}
 	var err error
-	p.out, err = os.OpenFile(at, flags, 0600)
+	p.out, err = os.OpenFile(at, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	return err
 }
 
