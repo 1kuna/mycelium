@@ -647,29 +647,58 @@ func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
 	}
 }
 
+// Standalone worker fixtures own the same teardown as Session once
+// their disposable queue and worker have both stopped.
+func disposableWorkerDir(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	t.Cleanup(func() {
+		if err := localfs.RemoveTree(root); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}
+
+func TestDevRemovesRestrictedWorkDirectory(t *testing.T) {
+	t.Setenv("TMPDIR", disposableWorkerDir(t))
+	var root string
+	startErr := errors.New("generated startup failure")
+	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
+		root = o.Root
+		dir := filepath.Join(root, "work")
+		if err := os.MkdirAll(filepath.Join(dir, "incompat", "volatile"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		return Running{}, startErr
+	})
+	if code != 1 || !errors.Is(err, startErr) || errors.Is(err, os.ErrPermission) {
+		t.Fatalf("startup failure returned code %d and error %v", code, err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("temporary root remains: %v", err)
+	}
+}
+
 func TestDevReportsFailureToRemoveItsTemporaryRoot(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses the generated directory permission failure")
 	}
+	// The session can repair permissions within its own tree only.
+	parent := t.TempDir()
+	t.Setenv("TMPDIR", parent)
+	t.Cleanup(func() {
+		if err := os.Chmod(parent, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
 	startErr := errors.New("generated startup failure")
 	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
-		dir := filepath.Join(o.Root, "blocked")
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			return Running{}, err
-		}
-		if err := os.WriteFile(filepath.Join(dir, "generated"), nil, 0o600); err != nil {
-			return Running{}, err
-		}
-		t.Cleanup(func() {
-			if err := os.Chmod(dir, 0o700); err != nil {
-				t.Error(err)
-			}
-			if err := os.RemoveAll(o.Root); err != nil {
-				t.Error(err)
-			}
-		})
-		if err := os.Chmod(dir, 0o500); err != nil {
-			return Running{}, err
+		if err := os.Chmod(parent, 0o500); err != nil {
+			t.Fatal(err)
 		}
 		return Running{}, startErr
 	})
