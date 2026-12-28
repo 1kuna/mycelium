@@ -90,7 +90,9 @@ func TestSuiteDeathEndsSupervisors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			cmd := exec.CommandContext(t.Context(), exe, "-test.run", fixture, "-test.timeout", "12s")
+			// waitFor leaves 10 seconds of the child's timeout for cleanup.
+			// Starting the fixture on ordinary storage can take over two seconds.
+			cmd := exec.CommandContext(t.Context(), exe, "-test.run", fixture, "-test.timeout", "30s")
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			env := slices.DeleteFunc(os.Environ(), func(v string) bool {
 				return strings.HasPrefix(v, testScratchEnv+"=")
