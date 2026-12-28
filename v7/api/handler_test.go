@@ -58,6 +58,9 @@ func TestRouteTable(t *testing.T) {
 	}{
 		{call: call{method: "GET", path: "/api/ping"}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs", body: spec}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":"cpu"}}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":["fake","cpu"]}}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":{"unknown":true}}}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","bogus":1}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","run":{"command":["true"],"bogus":1}}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: strings.TrimSuffix(spec, "}") + `,"diagnostics":{"reports":[{"path":"junit.xml","format":"pytest-junit"}]}}`}, status: 200}, // r6.77's field
@@ -83,6 +86,7 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":""}`}, status: 400, code: "submission_key_invalid"},
 		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"]}`}, status: 200},
 		{call: call{method: "POST", path: "/api/wait", body: `{"ids":[]}`}, status: 413, code: "wait_capacity_exceeded"},
+		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"],"seconds":9223372037}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "GET", path: "/api/status"}, status: 200},
 		{call: call{method: "GET", path: "/api/status?sections=nonsense"}, status: 400, code: "status_query_invalid"},
 		{call: call{method: "GET", path: "/"}, status: 200},
@@ -339,7 +343,7 @@ func allRoutes() []string {
 	sha := strings.Repeat("b", 64)
 	out := []string{}
 	for _, r := range []string{
-		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
+		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmission, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
 		contract.RouteJobLogs, contract.RouteAttachNotify, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteWithdrawReplica, contract.RouteCancelKey,
 		contract.RouteWait, contract.RouteStatus, contract.RouteStatusPage, contract.RouteWatch, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
@@ -556,6 +560,9 @@ func TestBodyLimitsAndStrictDecoding(t *testing.T) {
 	}
 	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"} {}`}); w.Code != 400 {
 		t.Errorf("two JSON values accepted: %d", w.Code)
+	}
+	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"}]`}); w.Code != 400 {
+		t.Errorf("trailing delimiter accepted: %d", w.Code)
 	}
 }
 

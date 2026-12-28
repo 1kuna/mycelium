@@ -106,8 +106,23 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 	if len(l.Earlier) > 0 {
 		parts = append(parts, fmt.Sprintf("%s came back before, so nothing was changed now. For another copy, add --out DIR", shortList(l.Earlier)))
 	}
-	if len(l.Left) > 0 {
-		parts = append(parts, fmt.Sprintf("Stayed on the worker because Git ignores them: %s. To get them, run again with --output %s", shortList(l.Left), strings.TrimSuffix(l.Left[0], "/")))
+	ignored, notes := returnNotes(l.Left)
+	parts = append(parts, notes...)
+	if len(ignored) > 0 {
+		parts = append(parts, fmt.Sprintf("Stayed on the worker because Git ignores them: %s. To return them on the next run, add --output for each file or folder you want back. Keep the trailing slash for folders", shortList(ignored)))
 	}
 	return strings.Join(parts, "\n"), nil
+}
+
+// Older archives contain only relative ignored paths. Keep size notices out
+// of shortList so every omitted file has its own recovery instruction.
+func returnNotes(left []string) (ignored, notes []string) {
+	for _, name := range left {
+		if note, ok := strings.CutPrefix(name, "/myce/"); ok {
+			notes = append(notes, note)
+		} else {
+			ignored = append(ignored, name)
+		}
+	}
+	return ignored, notes
 }

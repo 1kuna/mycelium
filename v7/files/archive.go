@@ -172,7 +172,10 @@ func archiveDiskBytes(ctx context.Context, archive, volume string, gz bool, limi
 // placeCopy gives dst its own copy of the cached file src: a copy-on-write
 // clone where the filesystem offers one, else a byte copy. The job may
 // change its copy; the cache stays as verified.
-func placeCopy(src, dst string, mode os.FileMode) error {
+func placeCopy(ctx context.Context, src, dst string, mode os.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -180,6 +183,10 @@ func placeCopy(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	if localfs.Clone(src, dst) == nil {
+		if err := ctx.Err(); err != nil {
+			_ = os.Remove(dst)
+			return err
+		}
 		return os.Chmod(dst, mode)
 	}
 	in, err := os.Open(src)
@@ -191,9 +198,24 @@ func placeCopy(src, dst string, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, in)
+	// Bound each copy so cancellation can stop a large cached input while
+	// keeping the file-to-file fast path available.
+	for err = ctx.Err(); err == nil; err = ctx.Err() {
+		var copyErr error
+		_, copyErr = io.CopyN(out, in, 8*mib)
+		if copyErr == io.EOF {
+			break
+		}
+		if copyErr != nil {
+			err = copyErr
+			break
+		}
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
 	}
 	return err
 }

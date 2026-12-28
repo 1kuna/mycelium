@@ -121,10 +121,32 @@ func TestRestartKeepsTheFingerprint(t *testing.T) {
 	}
 }
 
+func TestDamagedFingerprintReceiptDoesNotReusePartialData(t *testing.T) {
+	root := t.TempDir()
+	inv := contract.Inventory{LogicalCPUs: 4, RAMBytes: 8 << 30}
+	want := fingerprint(inv, "test")
+	keyInventory := inv
+	keyInventory.RAMBytes = 0
+	key := fingerprint(keyInventory, "test")
+	path := filepath.Join(root, fingerprintsFile)
+	receipt := `{"` + key + `":"0123456789abcdef","another-key":false}`
+	if err := os.WriteFile(path, []byte(receipt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := keptFingerprint(root, inv, "test"); got != want {
+		t.Fatalf("fingerprint = %q, want %q", got, want)
+	}
+	inv.RAMBytes--
+	if got := keptFingerprint(root, inv, "test"); got != want {
+		t.Fatalf("recovered fingerprint = %q, want %q", got, want)
+	}
+}
+
 // The local prober reads this machine.
 func TestLocalReadsThisMachine(t *testing.T) {
 	root := t.TempDir()
 	p := Local(contract.NodeConfig{StateRoot: root, CacheRoot: root})
+	t.Cleanup(p.Close)
 	inv, err := p.Inventory(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +160,7 @@ func TestLocalReadsThisMachine(t *testing.T) {
 		}
 	}
 	p.Sample(context.Background(), nil, func(contract.Sample) {})
-	base := p.(*local).cpu.base
+	base := p.cpu.base
 	time.Sleep(cpuInterval)
 	s, err := p.Sample(context.Background(), nil, func(contract.Sample) {})
 	if err != nil {
@@ -146,7 +168,7 @@ func TestLocalReadsThisMachine(t *testing.T) {
 	}
 	// The CPU counters measure a full interval: the meter took a new
 	// base instead of standing on the last reading.
-	if got := p.(*local).cpu.base; got.total <= base.total {
+	if got := p.cpu.base; got.total <= base.total {
 		t.Fatalf("CPU counters did not advance in %v: %+v then %+v", cpuInterval, base, got)
 	}
 	if len(s.Pools) == 0 || s.Pools[0].Name != "ram" || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].FreeBytes == 0 {
@@ -194,6 +216,7 @@ func TestCPUMeterKeepsLastReadingUntilAnIntervalMeasures(t *testing.T) {
 // keeps the CPU cap the cutover imported once the worker checks in.
 func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 	probe := Local(contract.NodeConfig{Role: "interactive", SliceGB: 6, SliceCores: 3})
+	t.Cleanup(probe.Close)
 	inv, err := probe.Inventory(context.Background())
 	if err != nil || inv.Role != "interactive" || inv.SliceGB != 6 || inv.SliceCores != 3 {
 		t.Fatalf("inventory role %q slice %v GB %v cores: %v", inv.Role, inv.SliceGB, inv.SliceCores, err)
@@ -204,5 +227,18 @@ func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 	s, err := probe.Memory(t.Context(), nil)
 	if err != nil || len(s.Pools) == 0 || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].SliceBytes != 6<<30 {
 		t.Fatalf("physical pool and slice: %+v %v", s.Pools, err)
+	}
+}
+
+func TestLocalProbeClosesSignalStream(t *testing.T) {
+	p := Local(contract.NodeConfig{})
+	closer, ok := any(p).(interface{ Close() })
+	if !ok {
+		t.Fatal("local probe has no way to stop its watcher")
+	}
+	closer.Close()
+	closer.Close()
+	for range p.Signals() {
+		// Signals sent before close may still be buffered.
 	}
 }

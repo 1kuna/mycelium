@@ -52,6 +52,7 @@ type Options struct {
 	Replaced        func() bool // the queue's executable changed since it started
 	NotifyAllow     []string    // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
 	RecordRetention func() contract.RecordRetentionHealth
+	HookRetrying    func() bool
 	QueueBackup     func() contract.QueueBackupHealth
 	FileCopies      func() contract.FileCopiesHealth
 	Standbys        http.Handler                  // /api/standbys/*: machines that hold the queue, and could
@@ -302,8 +303,8 @@ func strictJSON(data []byte, v any) error {
 	if err := d.Decode(v); err != nil {
 		return err
 	}
-	if d.More() {
-		return errors.New("body holds more than one JSON value")
+	if err := d.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("body must contain exactly one JSON value")
 	}
 	return nil
 }
@@ -321,8 +322,17 @@ func unknownField(err error) string {
 }
 
 func reply(w http.ResponseWriter, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
+	if _, err := w.Write(append(data, '\n')); err != nil {
+		if f, ok := w.(*failure); ok {
+			f.cause = err
+		}
+	}
 }
 
 // messages are the public texts of the codes this package writes itself. A

@@ -23,6 +23,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteQueueReplicas, s.submit)
 	m.HandleFunc(contract.RouteSubmitNotify, s.submit)
 	m.HandleFunc(contract.RouteJob, s.job)
+	m.HandleFunc(contract.RouteSubmission, s.submission)
 	m.HandleFunc(contract.RouteJobLedger, s.ledger)
 	m.HandleFunc(contract.RouteJobLogs, s.logs)
 	m.HandleFunc(contract.RouteAttachNotify, s.attachNotify)
@@ -165,6 +166,23 @@ type replySpec struct {
 func publicJob(j contract.Job) jobReply {
 	j = j.Public()
 	return jobReply{Job: j, Spec: replySpec{Spec: j.Spec}}
+}
+
+func (s *server) submission(w http.ResponseWriter, r *http.Request) {
+	var lookup contract.SubmissionLookup
+	if !decode(w, r, &lookup) {
+		return
+	}
+	if !contract.ValidSubmissionKey(lookup.Key) || lookup.Project == "" || lookup.Fingerprint == "" {
+		fail(w, refusal(http.StatusBadRequest, contract.CodeSubmissionInvalid))
+		return
+	}
+	j, err := s.q.SubmissionJob(r.Context(), lookup)
+	if err != nil {
+		s.failJob(w, err, "")
+		return
+	}
+	reply(w, publicJob(j))
 }
 
 func (s *server) job(w http.ResponseWriter, r *http.Request) {
@@ -644,12 +662,32 @@ func (s *server) hostOff(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) hostState(w http.ResponseWriter, r *http.Request) {
-	st, err := s.q.HostState(r.Context(), r.PathValue("id"))
+	machine := r.PathValue("id")
+	st, err := s.q.HostState(r.Context(), machine)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	reply(w, st)
+	if r.URL.Query().Get("detail") != "full" {
+		reply(w, st)
+		return
+	}
+	history, err := s.q.HostHistory(r.Context(), machine)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	// A completion may commit after the current-state read. Keep that
+	// attempt in the running snapshot and show its ending on the next read.
+	running := make(map[contract.AttemptRef]bool, len(st.Running))
+	for _, ref := range st.Running {
+		running[ref] = true
+	}
+	history = slices.DeleteFunc(history, func(a contract.HostAttempt) bool { return running[a.Ref] })
+	reply(w, struct {
+		contract.HostState
+		History []contract.HostAttempt `json:"history"`
+	}{HostState: st, History: history})
 }
 
 func (s *server) policy(w http.ResponseWriter, r *http.Request) {

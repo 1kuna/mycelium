@@ -1,10 +1,12 @@
 package contract
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"path"
 	"slices"
 	"time"
@@ -287,7 +289,7 @@ type ExecutionMember struct {
 }
 
 // ResourceNeeds: declared sizes are estimates for a first run, never a
-// charge once the work has a measured peak (memory v2, MY-60, MY-61).
+// charge once the work has a measured peak (memory v2).
 type ResourceNeeds struct {
 	Platform          Platform      `json:"platform" yaml:"platform"`
 	CPUCores          int           `json:"cpu_cores,omitempty" yaml:"cpu_cores,omitempty"`
@@ -308,12 +310,44 @@ func (n ResourceNeeds) RequiresDevice(allowCPUFallback bool) bool {
 	return n.MinDeviceMemoryGB > 0 || n.GPU != nil && (!allowCPUFallback || len(n.GPU.Devices) > 0)
 }
 
-// Platform accepts the YAML shorthands cuda|xpu|metal|cpu|fake|any in
-// package author; on the wire it is always this object.
+// Platform is encoded as an object. Queue requests also accept the
+// shorthand string or list used by older clients and authored files.
 type Platform struct {
 	Required  []string `json:"required,omitempty" yaml:"required,omitempty"`
 	Preferred []string `json:"preferred,omitempty" yaml:"preferred,omitempty"`
 	Any       bool     `json:"any,omitempty" yaml:"any,omitempty"`
+}
+
+// UnmarshalJSON accepts legacy shorthands without weakening strict object
+// decoding for requests.
+func (p *Platform) UnmarshalJSON(data []byte) error {
+	switch data[0] {
+	case '"':
+		var name string
+		if err := json.Unmarshal(data, &name); err != nil {
+			return err
+		}
+		if name == "any" {
+			*p = Platform{Any: true}
+		} else {
+			*p = Platform{Required: []string{name}}
+		}
+	case '[':
+		var names []string
+		if err := json.Unmarshal(data, &names); err != nil {
+			return err
+		}
+		if len(names) == 0 {
+			return fmt.Errorf("needs.platform must name at least one platform")
+		}
+		*p = Platform{Required: names}
+	default:
+		type object Platform
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		return decoder.Decode((*object)(p))
+	}
+	return nil
 }
 
 type GPUSelection struct {
@@ -447,7 +481,7 @@ type ResumeTarget struct {
 	ResultCheck string          `json:"result_check" yaml:"result_check"`
 }
 
-// Advanced is the authoring section (MY-54). Every field folds onto Spec.
+// Advanced is the authoring section. Every field folds onto Spec.
 type Advanced struct {
 	Resumable           bool                 `json:"resumable,omitempty" yaml:"resumable,omitempty"`
 	CheckpointPolicy    string               `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
@@ -477,7 +511,7 @@ type Advanced struct {
 	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
 }
 
-// Pin is the one reasoned hard placement (MY-27, MY-31, MY-69).
+// Pin is the one reasoned hard placement.
 type Pin struct {
 	Host   string `json:"host,omitempty" yaml:"host,omitempty"`
 	Device string `json:"device,omitempty" yaml:"device,omitempty"`

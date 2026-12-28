@@ -57,7 +57,14 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
+	return statusLineWithStart(j, j.NoStartRecorded())
+}
+
+func statusLineWithStart(j contract.Job, noStartRecorded bool) string {
 	reason, next := jobReason(j)
+	if noStartRecorded {
+		reason = clauses(". ", reason, "No command start recorded")
+	}
 	attempt := ""
 	if j.Attempt > 0 {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
@@ -73,8 +80,13 @@ func statusLine(j contract.Job) string {
 			environment += " (" + p.Detail + ")"
 		}
 	}
-	if v := j.EnvironmentView; v != nil && v.Method == "" && v.Reason != "" && !j.State.Terminal() {
-		environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
+	if v := j.EnvironmentView; v != nil && !j.State.Terminal() {
+		if v.Method == "" && v.Reason != "" {
+			environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
+		}
+		if v.TemporaryReason != "" {
+			environment = clauses(". ", environment, "Temporary storage: "+oneLine(v.TemporaryReason))
+		}
 	}
 	if c := j.ExecutionCause; (j.State == contract.StateQueued || j.State == contract.StateFailed) &&
 		c != nil && c.Operation == "environment" && c.DetailCode != "" &&
@@ -90,7 +102,7 @@ func statusLine(j contract.Job) string {
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
-		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(time.Duration(p.AgeSeconds)*time.Second)))
+		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(seconds(p.AgeSeconds))))
 	}
 	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds >= 60 && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("No CPU, disk, GPU or output for %s, which earlier runs do not show to be a stall", time.Duration(j.QuietSeconds)*time.Second))
@@ -121,7 +133,7 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
+	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall}, s.NoStartRecorded)
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 
@@ -209,7 +221,7 @@ func projectLines(project string, jobs []contract.CompactJob) string {
 	if len(running) > named {
 		running = append(running[:named], fmt.Sprintf("%d more running", len(running)-named))
 	}
-	head := project + ": " + strings.Join(parts, ", ")
+	head := project + ": " + cmpOr(strings.Join(parts, ", "), "no active jobs")
 	if others > 0 {
 		head += fmt.Sprintf(". Other projects have %d jobs here (all of them: myce status --sections jobs)", others)
 	}
@@ -331,7 +343,11 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		}
 	}
 	if len(s.Alerts) > 0 {
-		attention(fmt.Sprintf("alerts active in %d kinds", len(s.Alerts)), "myce status --sections alerts")
+		kinds := make(map[string]struct{})
+		for _, a := range s.Alerts {
+			kinds[a.Code] = struct{}{}
+		}
+		attention(fmt.Sprintf("alerts active in %d %s", len(kinds), plural(len(kinds), "kind")), "myce status --sections alerts")
 	}
 	return state, sentence, next
 }

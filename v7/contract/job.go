@@ -182,7 +182,7 @@ type Stall struct {
 }
 
 func (s Stall) String() string {
-	span := func(seconds float64) string { return (time.Duration(seconds) * time.Second).String() }
+	span := func(seconds float64) string { return time.Duration(seconds * float64(time.Second)).String() }
 	what := "no CPU, disk, GPU or output for " + span(s.QuietSeconds)
 	if s.WaitedSeconds > 0 {
 		what = "other work had the processors for " + span(s.WaitedSeconds) + " of its run"
@@ -510,22 +510,24 @@ type WaitRequest struct {
 }
 
 type WaitReply struct {
-	Jobs []WaitState `json:"jobs"`
+	Jobs      []WaitState `json:"jobs"`
+	QueueTime time.Time   `json:"queue_time,omitzero"` // queue clock when these job states were read
 }
 
 type WaitState struct {
-	Priority      string      `json:"priority,omitempty"`
-	Next          string      `json:"next,omitempty"`
-	Hold          *Hold       `json:"hold,omitempty"`
-	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
-	ID            string      `json:"id"`
-	State         JobState    `json:"state"`
-	Reason        string      `json:"reason,omitempty"`
-	VariantAdvice []string    `json:"variant_advice,omitempty"`
-	Revision      uint64      `json:"revision"`
-	Spec          *WaitSpec   `json:"spec,omitempty"`
-	StartedAt     *time.Time  `json:"started_at,omitempty"`
-	Stall         *Stall      `json:"stall,omitempty"`
+	NoStartRecorded bool        `json:"no_start_recorded,omitempty"`
+	Priority        string      `json:"priority,omitempty"`
+	Next            string      `json:"next,omitempty"`
+	Hold            *Hold       `json:"hold,omitempty"`
+	PieceHolds      []PieceHold `json:"piece_holds,omitempty"`
+	ID              string      `json:"id"`
+	State           JobState    `json:"state"`
+	Reason          string      `json:"reason,omitempty"`
+	VariantAdvice   []string    `json:"variant_advice,omitempty"`
+	Revision        uint64      `json:"revision"`
+	Spec            *WaitSpec   `json:"spec,omitempty"`
+	StartedAt       *time.Time  `json:"started_at,omitempty"`
+	Stall           *Stall      `json:"stall,omitempty"`
 }
 
 type WaitSpec struct {
@@ -624,7 +626,7 @@ type ReplicaDevice struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-// FleetNumbers are MY-52's three numbers, live.
+// FleetNumbers are the three fleet metrics, live.
 type FleetNumbers struct {
 	IdleWhileWaitingDefectSlotHours      float64 `json:"idle_while_waiting_defect_slot_hours"`
 	IdleWhileWaitingLegitimateSlotHours  float64 `json:"idle_while_waiting_legitimate_slot_hours"`
@@ -675,6 +677,7 @@ type CompactLocal struct {
 const (
 	AlertQueueMovePending = "queue_move_pending"
 	AlertPlannerFailed    = "planner_failed"
+	AlertMemoryUnreadable = "memory_unreadable"
 )
 
 type Alert struct {
@@ -783,6 +786,7 @@ const (
 	CodeQueueStandsBy      = "queue_stands_by"     // HTTP 503: asked at a computer that holds a copy of the queue while none runs it
 	CodeFileCopyPending    = "file_copy_pending"   // HTTP 503: named files are still being copied to a second machine; nothing was decided, send it again
 	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: a named file was removed, is being removed or is damaged; upload it again
+	CodeFileStaysHome      = "file_stays_home"     // HTTP 507: the file's owner lets only the queue's home and its NAS keep it, and neither can be reached
 	CodeFileDamaged        = "file_damaged"        // HTTP 422: the only copy of a file is damaged; asking again doesn't help
 	CodeAuthRequired       = "authentication_required"
 	CodeQueueStalled       = "queue_stalled" // client-side: /api/ping progress stopped

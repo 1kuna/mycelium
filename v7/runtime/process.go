@@ -212,7 +212,14 @@ func (p *process) Kill() error {
 	if p.plan.hasDevice("xpu") {
 		return p.Terminate()
 	}
-	return custodyError(p.g.kill())
+	err := p.g.kill()
+	if err == nil {
+		// Kill waits for the payload cgroup, but the supervisor can still be
+		// draining its exit record. Remove non-private views before returning
+		// so callers can safely remove the attempt directory immediately.
+		cleanupVolatileOverlays(p.plan)
+	}
+	return custodyError(err)
 }
 
 // Background changes the priority alone: what the job itself has paused stays
@@ -256,7 +263,7 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 		if r.Ref == (contract.AttemptRef{}) {
 			r.Ref = attempt.Ref()
 		}
-		r.Incomplete = err != nil
+		r.Incomplete = r.Incomplete || err != nil
 		r.Clean = r.Clean && !r.Incomplete
 		readings = append(readings, r)
 	}
@@ -274,21 +281,33 @@ type deviceUsage struct {
 
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
-	foot := map[string]uint64{"ram": use.ram}
 	pids, perr := p.g.members()
-	var dev deviceUsage
+	own, baseRAM := len(pids), use.ram
+	containers, incomplete := p.addContainers(&use, &pids)
+	var held map[string]uint64
+	if len(pids) > own || use.ram > baseRAM {
+		held = map[string]uint64{"ram": use.ram - baseRAM}
+	}
+	foot := map[string]uint64{"ram": use.ram}
+	var dev, extra deviceUsage
 	var derr error
 	if perr == nil {
 		dev, derr = p.host.devices(p.plan, pids, cuda)
+		if derr == nil && len(pids) > own {
+			extra, derr = p.host.devices(p.plan, pids[own:], cuda)
+		}
 	}
 	for _, d := range p.plan.Devices {
 		if d.Guest {
 			continue
 		}
+		pool := d.ID
 		if d.Unified {
-			foot["ram"] += dev.memory[d.ID]
-		} else {
-			foot[d.ID] = dev.memory[d.ID]
+			pool = "ram"
+		}
+		foot[pool] += dev.memory[d.ID]
+		if held != nil {
+			held[pool] += extra.memory[d.ID]
 		}
 	}
 	p.mu.Lock()
@@ -300,7 +319,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		p.wait(use, time.Now())
 	}
 	use.waited = p.waited
-	complete := err == nil && perr == nil && derr == nil
+	complete := err == nil && perr == nil && derr == nil && !incomplete
 	p.clean = p.clean && complete
 	high := map[string]uint64{}
 	if complete {
@@ -309,7 +328,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
+	r := contract.AttemptReading{Containers: containers, ContainerUse: held, Incomplete: incomplete, Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
 		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr
@@ -449,14 +468,32 @@ func (p *process) watch(wait func() error) {
 	if watched {
 		go p.watchGPUServer(ended)
 	}
+	var records chan []byte
+	if p.exits != nil {
+		// The supervisor writes its exit record before it can exit. A
+		// diagnostic larger than the pipe's buffer needs a concurrent reader.
+		records = make(chan []byte, 1)
+		go func() {
+			data, _ := io.ReadAll(io.LimitReader(p.exits, 1<<20))
+			p.exits.Close()
+			records <- data
+		}()
+	}
 	var exited *exec.ExitError
 	err := wait()
 	close(ended) // before the cleanup below takes the server too
 	if err != nil && !errors.As(err, &exited) {
+		if records != nil {
+			p.exits.Close()
+		}
 		p.retain(err)
 		return
 	}
-	exit := p.recordedExit()
+	var liveRecord []byte
+	if records != nil {
+		liveRecord = <-records
+	}
+	exit := p.recordedExit(liveRecord)
 	p.mu.Lock()
 	lost := p.serverLost
 	p.mu.Unlock()
@@ -496,6 +533,10 @@ func (p *process) watch(wait func() error) {
 		exit.At = time.Now()
 	}
 	p.g.close()
+	// A killed supervisor cannot run its own deferred cleanup. Once the
+	// process group is proven empty, discard non-private views. The worker
+	// settles private data under its deletion journal.
+	cleanupVolatileOverlays(p.plan)
 	if p.plan.GPUServer != "" {
 		os.RemoveAll(p.plan.GPUServer) // the server went with the tree
 	}
@@ -555,21 +596,21 @@ func stillMember(g group, pid int) (bool, error) {
 // to the worker that started the tree, or written in its record file for
 // one that adopted it. An exit neither holds was lost by Mycelium, not the
 // command: it is the host's fault, never a guessed failure of the job.
-func (p *process) recordedExit() contract.Exit {
-	var sources [][]byte
-	if p.exits != nil {
-		data, _ := io.ReadAll(io.LimitReader(p.exits, 1<<20))
-		p.exits.Close()
-		sources = append(sources, data)
-	}
+func (p *process) recordedExit(liveRecord []byte) contract.Exit {
+	sources := [][]byte{liveRecord}
 	if data, err := os.ReadFile(exitPath(p.plan.Dirs.Root)); err == nil {
 		sources = append(sources, data)
 	}
 	for _, data := range sources {
-		var rec exitRecord
-		if json.Unmarshal(data, &rec) != nil || rec.Pending {
+		var record struct {
+			exitRecord
+			Code *int `json:"code"`
+		}
+		if json.Unmarshal(data, &record) != nil || record.Pending || record.Code == nil || record.At.IsZero() {
 			continue
 		}
+		rec := record.exitRecord
+		rec.Code = *record.Code
 		// Keep the diagnostic on the worker. Passing the worker's stderr
 		// to a long-lived supervisor could hold its pipe across a restart.
 		if !p.plan.Policy.IsolatedBuild && rec.Fault != "" && rec.Cause != "" {

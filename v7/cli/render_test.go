@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,32 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/contract"
 )
+
+func TestHealthShowsTheReportedWindow(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		window  time.Duration
+		through time.Time
+		want    string
+	}{
+		{"short", 15 * time.Minute, now, "the last 15m"},
+		{"historical", 90 * time.Minute, now.Add(-time.Hour), "the 1h30m to 2026-01-02T11:00:00Z"},
+		{"default", 24 * time.Hour, now, "the last 24 h"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			report := contract.HealthReport{Now: now, Through: tc.through, From: tc.through.Add(-tc.window)}
+			if err := printHealth(&out, report, false); err != nil {
+				t.Fatal(err)
+			}
+			header, _, _ := strings.Cut(out.String(), "\n")
+			if !strings.HasPrefix(header, "Capacity evidence for "+tc.want+".") {
+				t.Fatalf("got %q, want a period of %q", header, tc.want)
+			}
+		})
+	}
+}
 
 func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	f, url := newFake(t)
@@ -86,6 +114,34 @@ func TestStatusSaysASharedHoldOnce(t *testing.T) {
 	lines := groupLines(rows, 12, 5, "elsewhere")
 	if len(lines) != 13 || lines[0] != "j0 j1 j2 j3 j4 and 35 more queued. same reason" || lines[12] != "9 more: elsewhere" {
 		t.Fatalf("%q", lines)
+	}
+}
+
+func TestStatusReportsOtherJobsAfterMalformedReply(t *testing.T) {
+	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/jobs/broken":
+			fmt.Fprint(w, `{"id":`)
+		case "/api/jobs/nonobject":
+			fmt.Fprint(w, `null`)
+		case "/api/jobs/done":
+			fmt.Fprint(w, `{"id":"done","state":"succeeded"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer queue.Close()
+	for _, jsonOutput := range []bool{false, true} {
+		args := []string{"status", "broken", "nonobject", "done"}
+		want := "done succeeded\n"
+		if jsonOutput {
+			args = append(args, "--json")
+			want = `{"id":"done","state":"succeeded"}` + "\n"
+		}
+		out, diagnostic, code := runCLI(t, queue.URL, "", args...)
+		if code != 1 || out != want || !strings.Contains(diagnostic, "broken: ") || !strings.Contains(diagnostic, "nonobject: ") {
+			t.Errorf("json=%v: exit %d, output %q, diagnostic %q", jsonOutput, code, out, diagnostic)
+		}
 	}
 }
 
@@ -193,6 +249,19 @@ func TestAttachedFailureShowsCauseOnceAndKeepsExitCode(t *testing.T) {
 	}
 }
 
+func TestAttachedFailureKeepsR677ExitCode(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	f.finish = func(j *contract.Job) {
+		j.State, j.Attempt = contract.StateFailed, 1
+		j.ExecutionCause = &contract.Cause{Class: "command_exit", ExitCode: ptr(37)}
+	}
+	_, diagnostic, code := runCLI(t, url, "", "run", "--wait", "--", "false")
+	if code != 37 {
+		t.Fatalf("attached failure exit %d, want 37: %q", code, diagnostic)
+	}
+}
+
 // From a project's folder, plain status is about that project.
 func TestStatusStartsWithTheCallersProject(t *testing.T) {
 	t.Chdir(project(t))
@@ -211,5 +280,41 @@ func TestStatusStartsWithTheCallersProject(t *testing.T) {
 	}
 	if code != 0 || strings.Contains(out, "b1") || strings.Contains(out, "theirs") {
 		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
+	}
+}
+
+func TestStatusHidesOtherProjectsWhenTheCallersProjectHasNoJobs(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	f.status = contract.CompactStatus{Jobs: []contract.CompactJob{{
+		ID: "b1", Name: "secret", Project: "other", State: contract.StateQueued,
+		Hold: &contract.Hold{Kind: contract.ReasonWaitingForRoom, Reason: "private hold"},
+	}}}
+	out, diagnostic, code := runCLI(t, url, "", "status")
+	if code != 0 || diagnostic != "" {
+		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
+	}
+	if !strings.Contains(out, "no active jobs. Other projects have 1 jobs here") ||
+		strings.Contains(out, "b1") || strings.Contains(out, "private hold") {
+		t.Fatalf("expected a count for the other project: %s", out)
+	}
+}
+
+func TestStatusRoundsFractionalProgressAge(t *testing.T) {
+	j := contract.Job{State: contract.StateRunning, Attempt: 2, ApplicationProgress: &contract.ApplicationProgress{
+		Attempt: 2, Completed: 1, Total: 2, TotalWorkKnown: true, Unit: "pieces", AgeSeconds: 1.5,
+	}}
+	if line := statusLine(j); !strings.Contains(line, "1 of 2 pieces, reported 2s ago") {
+		t.Fatalf("status line: %s", line)
+	}
+}
+func TestStatusCountsDistinctAlertKinds(t *testing.T) {
+	_, sentence, _ := fleetSummary(contract.CompactStatus{Alerts: []contract.Alert{
+		{Code: "machine_silent", Machine: "worker-a"},
+		{Code: "machine_silent", Machine: "worker-b"},
+		{Code: "device_fault", Machine: "worker-a"},
+	}})
+	if !strings.Contains(sentence, "alerts active in 2 kinds") {
+		t.Fatalf("status summary: %s", sentence)
 	}
 }

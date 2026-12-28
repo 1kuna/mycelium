@@ -4,13 +4,21 @@ import unittest
 from unittest.mock import Mock, patch
 
 from mycelium import llama
-
-if importlib.util.find_spec("aiohttp"):
-    from mycelium.gguf import Model, Refusal, TARGETS, capacity, measured, plan, project
+from mycelium.gguf import Model, Refusal, TARGETS, capacity, measured, plan, project
 
 
 def shard(name):
     return {"rfilename": name, "size": 100, "lfs": {"size": 100, "sha256": "a" * 64}}
+
+
+class GGUFSelectionTests(unittest.TestCase):
+    def test_revision_without_weights_does_not_ask_for_quantization(self):
+        model = Model.parse(dict(model="chat", repo="ggml-org/Example", revision="a" * 40, context=4096))
+        info = dict(id=model.repo, sha=model.revision, private=False, gguf={"context_length": 8192},
+                    siblings=[shard("mmproj-Example-Q4_K_M.gguf")])
+        with self.assertRaisesRegex(Refusal, "no supported top-level GGUF weights") as raised:
+            model.select(info)
+        self.assertEqual(raised.exception.details["code"], "unsupported_model")
 
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
@@ -191,8 +199,24 @@ class GGUFTests(unittest.TestCase):
         with (patch.dict(os.environ, MYCE_PLATFORM="metal", MYCE_GPU_COUNT="1"),
               patch.object(llama.platform, "machine", return_value="arm64"),
               patch.object(llama.urllib.request, "urlopen", return_value=BytesIO(b"broken")),
-              patch.object(llama.Path, "open", return_value=BytesIO()),
+              patch.object(llama.tempfile, "TemporaryFile", return_value=BytesIO()),
               patch.object(llama.tarfile, "open") as unpack,
               self.assertRaisesRegex(ValueError, "digest mismatch")):
             llama.install()
         unpack.assert_not_called()
+
+    def test_runtime_archive_is_removed_after_checksum_failure(self):
+        import tempfile
+        from io import BytesIO
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, MYCE_PLATFORM="metal", MYCE_GPU_COUNT="1"),
+              patch.object(llama.platform, "machine", return_value="arm64"),
+              patch.object(llama.urllib.request, "urlopen", return_value=BytesIO(b"broken"))):
+            previous = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                    llama.install()
+                self.assertEqual(os.listdir(tmp), [])
+            finally:
+                os.chdir(previous)

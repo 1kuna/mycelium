@@ -12,6 +12,7 @@ import sys
 import time
 
 MAX_QUIET = 3600
+_MAX_INT64 = (1 << 63) - 1
 _RECHECK, _BACKLOG, _LOCK = 0.1, 10, 0.2  # as in quiet.go
 _seen: tuple[float, tuple[int, int] | None] = (float("-inf"), None)
 _said = None
@@ -28,8 +29,9 @@ def _current() -> tuple[int, int] | None:
     if time.monotonic() - checked >= _RECHECK:
         try:
             data = json.loads(_path("quiet.json").read_text())
-            found = int(data["until"]), int(data["bytes_per_second"])
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            until, rate = int(data["until"]), int(data["bytes_per_second"])
+            found = (until, rate) if 0 < until <= _MAX_INT64 and 0 < rate <= _MAX_INT64 else None
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError):
             found = None
         _seen = time.monotonic(), found
     if found and found[1] > 0 and 0 < found[0] - time.time() <= MAX_QUIET + 1:

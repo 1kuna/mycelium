@@ -207,8 +207,7 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 		status, code, reason := 502, "release_refused", "the queue cannot install this release: "
 		commit := func() error {
 			if !same {
-				value, _ := json.Marshal(r)
-				if err := q.SetSetting(req.Context(), contract.SettingRelease, value); err != nil {
+				if err := storeRelease(req.Context(), q, r); err != nil {
 					status, code, reason = 500, "request_failed", "release not stored: "
 					return err
 				}
@@ -670,7 +669,7 @@ func Sign(m Manifest, keyFile string) ([]byte, error) {
 // Upgrade makes the myce at exe the release the queue names for this machine.
 // It reads the signed release from the queue, verifies it with the publisher
 // key and fetches the artifact through the queue. A worker then re-executes
-// and adopts its running attempts (MY-55).
+// and adopts its running attempts.
 func Upgrade(ctx context.Context, c *client.Client, target contract.ReleaseTarget, exe string) error {
 	var r Release
 	if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &r); err != nil {

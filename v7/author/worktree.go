@@ -75,13 +75,25 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	if err != nil {
 		return "", nil, errors.New("this isn't a Git checkout")
 	}
-	data, err := os.ReadFile(under(root, strings.TrimRight(string(current), "\r\n")))
+	real, err := os.Open(under(root, strings.TrimRight(string(current), "\r\n")))
 	if err == nil {
-		if err = os.WriteFile(index, data, 0600); err == nil {
-			_, err = run("", "add", "-u")
+		// Git rechecks same-size edits when the file is as new as the index.
+		// A freshly timestamped copy would make those entries look clean.
+		info, statErr := real.Stat()
+		data, readErr := io.ReadAll(real)
+		if err := errors.Join(statErr, readErr, real.Close()); err != nil {
+			return "", nil, err
 		}
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) { // nothing was ever added
+		if err := os.WriteFile(index, data, 0600); err != nil {
+			return "", nil, err
+		}
+		if err := os.Chtimes(index, info.ModTime(), info.ModTime()); err != nil {
+			return "", nil, err
+		}
+		if _, err := run("", "add", "-u"); err != nil {
+			return "", nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) { // nothing was ever added
 		return "", nil, err
 	}
 	untracked, err := run("", append([]string{"ls-files", "--others", "--exclude-standard", "-z", "--"}, paths...)...)
@@ -156,6 +168,21 @@ func JobReturns(id string) bool {
 	return r != nil && r.Spec.Outputs[WrittenFiles] != ""
 }
 
+// JobSourceInfo is the local source and return policy for a submitted job.
+type JobSourceInfo struct {
+	Source  *Sent
+	Returns bool
+}
+
+// JobSources reads the checkout's source information for a batch of job IDs.
+func JobSources(ids []string) map[string]JobSourceInfo {
+	found := make(map[string]JobSourceInfo, len(ids))
+	for id, r := range jobReceipts(ids) {
+		found[id] = JobSourceInfo{Source: r.Source, Returns: r.Spec.Outputs[WrittenFiles] != ""}
+	}
+	return found
+}
+
 // ReceiptSource is what a submission about to be uploaded sends.
 func ReceiptSource(receiptPath string) *Sent {
 	var r receipt
@@ -166,18 +193,41 @@ func ReceiptSource(receiptPath string) *Sent {
 }
 
 func jobReceipt(id string) *receipt {
-	names, _ := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "receipt.json"))
+	return jobReceipts([]string{id})[id]
+}
+
+func jobReceipts(ids []string) map[string]*receipt {
+	found := make(map[string]*receipt, len(ids))
+	for _, id := range ids {
+		found[id] = nil
+	}
+	remaining := len(found)
+	root := receiptRoot()
+	names, _ := filepath.Glob(filepath.Join(root, ".mycelium", "receipts", "*", "receipt.json"))
 	for _, name := range names {
 		var r receipt
-		if readJSON(name, &r) == nil && r.JobID == id && r.Source != nil {
-			if info, err := os.Stat(name); err == nil {
-				r.asked = info.ModTime()
-			}
-			r.dir = filepath.Dir(name)
-			return &r
+		if readJSON(name, &r) != nil || r.Source == nil {
+			continue
+		}
+		if current, wanted := found[r.JobID]; !wanted || current != nil {
+			continue
+		}
+		if info, err := os.Stat(name); err == nil {
+			r.asked = info.ModTime()
+		}
+		r.dir, r.root = filepath.Dir(name), root
+		found[r.JobID] = &r
+		remaining--
+		if remaining == 0 {
+			break
 		}
 	}
-	return nil
+	for id, r := range found {
+		if r == nil {
+			delete(found, id)
+		}
+	}
+	return found
 }
 
 // privateKey reports a new file that opens with a PEM private key, whatever
@@ -212,4 +262,32 @@ func Unsent(ctx context.Context, root, id string, names []string) []string {
 		}
 	}
 	return found
+}
+
+func receiptRoot() string {
+	root := checkoutRoot(context.Background())
+	if root == "" {
+		return "."
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	cwd, err = filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "."
+	}
+	up, err := filepath.Rel(cwd, root)
+	if err != nil {
+		return "."
+	}
+	return up
+}
+
+// JobCommand reads the local submission. Queue status omits the command.
+func JobCommand(id string) ([]string, string) {
+	if r := jobReceipt(id); r != nil {
+		return r.Spec.Run.Command, r.Spec.Environment.LockFile
+	}
+	return nil, ""
 }

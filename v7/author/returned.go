@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bufio"
 	"context"
+	"crypto/rand"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -18,22 +20,36 @@ import (
 	"time"
 )
 
-// WrittenFiles is the output that holds every file a project command wrote,
+// WrittenFiles holds the files returned by a project command,
 // whether it passed or failed.
 const WrittenFiles = ".mycelium-files.tar"
 
 const leftFile = ".myce-left"
 
+// In 5,000 jobs, 44 of 2,639 runs with named outputs (1.7%) returned
+// over 100 MiB extra, accounting for 98% of extra bytes (45.7 of 46.7 GiB).
+// The 99th percentile was 149 MiB. Without names, 15 of 612 crossed 100 MiB.
+const ExtraMiB = 100
+
+// ShortListLength bounds both CLI lists and notices stored in the archive.
+const ShortListLength = 5
+
+//go:embed return_sizes.py
+var returnSizes string
+
 var notPlain = regexp.MustCompile(`[^A-Za-z0-9_./-]`)
 var plainGlob = regexp.MustCompile(`^[A-Za-z0-9_./*?\[\]-]+$`)
 
-// returnFiles wraps a command so the files it writes come back as if it had
-// run here: those Git doesn't ignore, and the ignored places in keep. The
+// returnFiles gathers edits and new files outside ignored paths, plus the
+// ignored places in keep. Named places and edits bypass size selection. The
 // job's own repository may hold the caller's sources, so this one is separate.
 //
 // makes are folders that are empty for the job, as Git leaves them out.
-func returnFiles(command, keep, makes []string) []string {
-	var places, prune, folders strings.Builder
+func returnFiles(command, keep, makes, outputs []string) []string {
+	var places, prune, folders, declared strings.Builder
+	for _, name := range outputs {
+		declared.WriteString(" '" + strings.ReplaceAll(name, "'", `'\''`) + "'")
+	}
 	for _, name := range makes {
 		folders.WriteString(" ./'" + strings.ReplaceAll(name, "'", `'\''`) + "'")
 	}
@@ -50,7 +66,7 @@ func returnFiles(command, keep, makes []string) []string {
 	if places.Len() > 0 {
 		collect = "find" + places.String() + " " + returnCaches + " -prune -o -type f -cnewer .myce-start -print0"
 	}
-	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), collect, prune.String()), "myce-files"}, command...)
+	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), len(outputs), collect, prune.String(), ExtraMiB<<20, ShortListLength, declared.String(), returnSizes), "myce-files"}, command...)
 }
 
 const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exec test -e {}/CACHEDIR.TAG \; -o -exec test -e {}/pyvenv.cfg \; \)`
@@ -60,32 +76,66 @@ const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exe
 //
 // A stop signals the whole process group, so the command gets it too and this
 // shell only has to outlive it.
-const returnScript = findGit + `mkdir -p .%s
-: > .myce-start
-until : > .myce-tick && [ -n "$(find .myce-tick -cnewer .myce-start)" ]; do :; done
+const returnScript = findGit + `mkdir -p .%s || exit
+myce_list() { GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o "$@" -x '.myce-*' -x ` + WrittenFiles + ` -x __pycache__ -x node_modules -x .DS_Store; }
+myce_repo=$(mktemp -d "${TMPDIR:-/tmp}/myce-files.XXXXXX") && "$myce_git" init -q "$myce_repo" || exit
+myce_measure=yes
+if [ %d -gt 0 ]; then myce_list > "$myce_repo/before" || myce_measure=no; fi
+: > .myce-start || exit
+while :; do
+	: > .myce-tick || exit
+	newer=$(find .myce-tick -cnewer .myce-start) || exit
+	[ -z "$newer" ] || break
+done
 trap : TERM INT HUP
 "$@"
 code=$?
-myce_list() { GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o "$@" -x '.myce-*' -x ` + WrittenFiles + ` -x __pycache__ -x node_modules -x .DS_Store; }
 myce_collect() {
-	myce_repo=$(mktemp -d "${TMPDIR:-/tmp}/myce-files.XXXXXX") && "$myce_git" init -q "$myce_repo" || return
 	{
 		myce_list --exclude-standard | xargs -0 sh -c '[ $# = 0 ] && exit; for f; do set -- "$@" "./$f"; shift; done; find "$@" -prune -type f -cnewer .myce-start -print0' sh
 		%s
-	} 2>/dev/null | LC_ALL=C sort -zu > "$myce_repo/list"
+	} 2>/dev/null | LC_ALL=C sort -zu > "$myce_repo/list" || return 1
 	GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o -i --exclude-standard --directory | xargs -0 sh -c 'for f; do
 		case "/$f" in /.myce-*|*/__pycache__/|*/node_modules/|*.pyc|*/.DS_Store) continue ;; esac
 		[ -z "$(find "./${f%%/}"%s ` + returnCaches + ` -prune -o -type f -cnewer .myce-start -print | head -n 1)" ] || printf "%%s\n" "$f"
 	done' sh > .myce-left 2>/dev/null
-	COPYFILE_DISABLE=1 tar -cf ` + WrittenFiles + ` --null -T "$myce_repo/list" .myce-left
+	# A launcher may be present without a working interpreter. Probe each
+	# PATH entry in isolation and publish only a completed selection.
+	(
+		[ "$myce_measure" = yes ] || exit 1
+		set -f
+		IFS=:
+		for dir in $PATH; do
+			py="$dir/python3"
+			[ -x "$py" ] && "$py" -I -S -c 'import fnmatch, shlex, sys; sys.exit(sys.version_info < (3, 6))' >/dev/null || continue
+			exec "$py" -I -S - "$myce_repo" "$code" %d %d%s <<'MYCE_SIZES'
+%s
+MYCE_SIZES
+		done
+	) >/dev/null 2>&1
+	list="$myce_repo/list"
+	if notes=$(cat "$myce_repo/complete" 2>/dev/null); then
+		[ ! -f "$myce_repo/selected" ] || list="$myce_repo/selected"
+	else
+		notes='Could not check result sizes. Returning all project files.'
+	fi
+	if [ -n "$notes" ]; then
+		while IFS= read -r note; do
+			printf 'myce: %%s\n' "$note" >&2
+			printf '/myce/%%s\n' "$note" >> .myce-left || return 1
+		done <<MYCE_NOTES
+$notes
+MYCE_NOTES
+	fi
+	COPYFILE_DISABLE=1 tar -cf ` + WrittenFiles + ` --null -T "$list" .myce-left
 }
 myce_collect || { echo 'myce: could not collect the files the command wrote' >&2; [ "$code" != 0 ] || code=1; }
 trap - TERM INT HUP
 [ "$code" -le 128 ] || kill -"$((code - 128))" $$ 2>/dev/null
 exit "$code"`
 
-// Unpack writes the files a command left into dir. left names ignored files
-// that stayed on the worker.
+// Unpack writes the files a command left into dir. left contains ignored
+// paths and size notices tagged with /myce/ for newer clients.
 func Unpack(archive, dir string) (names, left []string, err error) {
 	f, err := os.Open(archive)
 	if err != nil {
@@ -116,33 +166,44 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 			}
 			continue
 		}
-		var data io.Reader = tr
-		if h.Typeflag == tar.TypeLink { // a second name for a file above
-			first, err := root.Open(path.Clean(h.Linkname))
-			if err != nil {
-				return names, left, err
-			}
-			defer first.Close()
-			data = first
-		} else if h.Typeflag != tar.TypeReg {
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeLink {
 			continue
 		}
 		if !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
 			continue
 		}
-		if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-			return names, left, err
-		}
-		out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fs.FileMode(h.Mode)&0777|0400)
-		if err != nil {
-			return names, left, err
-		}
-		_, err = io.Copy(out, data)
-		if err = errors.Join(err, out.Close()); err != nil {
+		if err := unpackFile(root, name, h, tr); err != nil {
 			return names, left, err
 		}
 		names = append(names, name)
 	}
+}
+
+func unpackFile(root *os.Root, name string, h *tar.Header, data io.Reader) (err error) {
+	if h.Typeflag == tar.TypeLink { // a second name for a file above
+		first, openErr := root.Open(path.Clean(h.Linkname))
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { err = errors.Join(err, first.Close()) }()
+		data = first
+	}
+	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
+		return err
+	}
+	// A valid archive digest does not prove that the tar member is complete.
+	// Publish only after copying it, preserving an earlier result on error.
+	tmp := path.Join(path.Dir(name), ".myce-unpack-"+rand.Text())
+	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(h.Mode)&0777|0400)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	_, err = io.Copy(out, data)
+	if err := errors.Join(err, out.Close()); err != nil {
+		return err
+	}
+	return root.Rename(tmp, name)
 }
 
 // Landed says where a job's files went.
@@ -153,7 +214,7 @@ type Landed struct {
 	Locked  []string
 	Earlier []string // put back by an earlier call, and left as they are now
 	Dir     string
-	Left    []string // ignored files that stayed on the worker
+	Left    []string // ignored paths and size notices from Unpack
 }
 
 // landing is the last file put in one place. A later run may replace it, as
@@ -168,12 +229,13 @@ type landing struct {
 // replaces an edit, or the result of a run requested later. A file it put back
 // once stays as it is now, unless again says the caller wants it anew.
 func Land(ctx context.Context, id string, archives map[string]string, again bool) (l Landed, err error) {
-	results := filepath.Join(".mycelium", "results")
-	l.Dir = filepath.Join(results, id)
 	r := jobReceipt(id)
 	if r == nil {
 		return l, errors.New("this checkout didn't submit " + id)
 	}
+	root := r.root
+	results := filepath.Join(root, ".mycelium", "results")
+	l.Dir = filepath.Join(results, id)
 	if err := ownFolder(results); err != nil {
 		return l, err
 	}
@@ -242,14 +304,15 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 			}
 			continue
 		}
-		target := home
-		if real, err := filepath.EvalSymlinks(home); err == nil {
+		target := under(root, home)
+		if real, err := filepath.EvalSymlinks(target); err == nil {
 			target = real // write through a link, as the command would
 		}
 		aside := &l.Aside
 		same := false
+		last := landed[home]
 		if agree {
-			agree, same, err = r.replaces(ctx, name, home, target, ref, landed[home])
+			agree, same, err = r.replaces(ctx, name, home, target, ref, last)
 			if errors.Is(err, fs.ErrPermission) {
 				agree, aside = false, &l.Locked
 			} else if err != nil {
@@ -273,7 +336,12 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 			}
 			continue
 		}
-		landed[home], done[name] = landing{ref.SHA256, r.asked}, ref.SHA256
+		// An older run with identical output must not lower the timestamp
+		// that protects those bytes from other late results.
+		if !same || last.SHA256 != ref.SHA256 || !r.asked.Before(last.Asked) {
+			landed[home] = landing{ref.SHA256, r.asked}
+		}
+		done[name] = ref.SHA256
 		if !same {
 			keys = keys[1:]
 		}
@@ -326,7 +394,7 @@ func (r *receipt) replaces(ctx context.Context, name, home, target string, writt
 	if err != nil {
 		return false, false, nil // the job never had it
 	}
-	now, err := git(ctx, ".", "hash-object", "--", home).Output()
+	now, err := git(ctx, ".", "hash-object", "--", target).Output()
 	return string(now) == string(blob), false, err
 }
 

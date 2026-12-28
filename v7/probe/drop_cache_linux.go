@@ -52,9 +52,15 @@ func (k *keptCache) outOf(clean uint64, now time.Time) uint64 {
 
 // cleanCache is the file cache that no program has mapped and that needs no
 // writing first. Shared memory is not on these lists.
-func cleanCache(meminfo map[string]uint64) uint64 {
-	cache := meminfo["Active(file)"] + meminfo["Inactive(file)"]
-	return cache - min(cache, meminfo["Mapped"]+meminfo["Dirty"]+meminfo["Writeback"])
+func cleanCache(meminfo map[string]uint64) (uint64, bool) {
+	for _, key := range [...]string{"Active(file)", "Inactive(file)", "Mapped", "Dirty", "Writeback"} {
+		if _, ok := meminfo[key]; !ok {
+			return 0, false
+		}
+	}
+	cache := contract.AddBytes(meminfo["Active(file)"], meminfo["Inactive(file)"])
+	unavailable := contract.AddBytes(contract.AddBytes(meminfo["Mapped"], meminfo["Dirty"]), meminfo["Writeback"])
+	return cache - min(cache, unavailable), true
 }
 
 func mayDrop() bool { return unix.Access(dropSocket(os.Getuid()), unix.W_OK) == nil }
@@ -78,8 +84,9 @@ func (p *local) DropCache(ctx context.Context) error {
 		return ctx.Err()
 	}
 	m, readErr := meminfo()
-	if readErr == nil { // what is left can't be freed now, also where the helper failed
-		kept.set(cleanCache(m), time.Now())
+	if clean, ok := cleanCache(m); readErr == nil && ok {
+		// What is left can't be freed now, also where the helper failed.
+		kept.set(clean, time.Now())
 	}
 	return errors.Join(err, readErr)
 }

@@ -1311,7 +1311,7 @@ func TestProductionMakesRoom(t *testing.T) {
 }
 
 // Rank is a hard order: a lower-ranked job never takes room a higher-ranked
-// one can use (MY-70), and the idle ledger names the code that leaves a slot
+// one can use, and the idle ledger names the code that leaves a slot
 // idle.
 func TestRankOrderAndIdleLedger(t *testing.T) {
 	m := node("a", 4, 32)
@@ -1335,7 +1335,7 @@ func TestRankOrderAndIdleLedger(t *testing.T) {
 	}
 }
 
-// CPU work keeps off card machines when nothing else decides (MY-18), and
+// CPU work keeps off card machines when nothing else decides, and
 // a personal machine lends only while its owner's switch is on.
 func TestTieOrderAndLending(t *testing.T) {
 	j := cpuJob("j", 2, 4)
@@ -1428,6 +1428,12 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 			p.Stops = append(p.Stops, contract.Stop{Ref: contract.AttemptRef{Job: "prodrun", Attempt: 1}, Cause: contract.StopRank, For: "low"})
 		}},
 		{"idle slot dropped", limited, func(p *contract.Plan) { p.Idle = nil }},
+		{"unknown job started", limited, func(p *contract.Plan) {
+			p.Starts = append(p.Starts, contract.Start{Job: "unknown", Machine: "a", Expected: map[string]uint64{"ram": gb}, Cores: 1})
+		}},
+		{"running job started", limited, func(p *contract.Plan) {
+			p.Starts = append(p.Starts, contract.Start{Job: "exp", Machine: "a", Expected: map[string]uint64{"ram": gb}, Cores: 1})
+		}},
 	} {
 		p := New().Plan(c.s)
 		c.mutate(&p)
@@ -1523,7 +1529,7 @@ func metalJob(id string, cores int, ramGiB uint64) contract.JobView {
 	return j
 }
 
-// MY-70 on a unified machine: a production head due to take the Metal
+// On a unified machine: a production head due to take the Metal
 // device whole when its same-tier holder ends keeps that device. Ordinary
 // Metal work of unknown duration with RAM and cores to spare does not start
 // beside the holder on it.
@@ -1579,7 +1585,7 @@ func TestLowerWorkLeavesAPinnedHeadItsCard(t *testing.T) {
 	}
 }
 
-// MY-30: making room on one card stops only work on that card. Production
+// Making room on one card stops only work on that card. Production
 // that can use only cuda:0 stops the lower-tier job there and leaves the
 // newer one on cuda:1, which stop order would otherwise take first.
 func TestMakingRoomStopsOnlyWorkTheBeneficiaryCanUse(t *testing.T) {
@@ -1730,7 +1736,7 @@ func TestProductionReplacesOverdueInteractiveStopOnAnotherHost(t *testing.T) {
 	}
 }
 
-// MY-30: making room picks the fewest stops across every card the
+// Making room picks the fewest stops across every card the
 // beneficiary can use. Two measured 8 GiB holders share cuda:0 and one
 // measured 16 GiB holder is on cuda:1; a 20 GiB production job can use
 // either card. Stop order takes the newer cuda:0 pair first, but stopping
@@ -1756,7 +1762,7 @@ func TestMakingRoomStopsTheFewestAcrossCards(t *testing.T) {
 	}
 }
 
-// MY-30, round-9 NB1: the fewest stops within one card too. On one 24 GiB
+// The fewest stops within one card too. On one 24 GiB
 // card, experiment holders use 4, 4 and 12 GiB, and a 12 GiB production job
 // needs 8 GiB freed. Stop order takes the newer 4 GiB pair first, but
 // stopping the 12 GiB holder alone is enough.
@@ -1781,7 +1787,7 @@ func TestMakingRoomStopsTheFewestOnOneCard(t *testing.T) {
 	}
 }
 
-// MY-30: protect a higher tier even if a cheaper move is available.
+// Protect a higher tier even if a cheaper move is available.
 func TestMakingRoomAcrossMachines(t *testing.T) {
 	for _, tc := range []struct {
 		name, priority, want string
@@ -1886,7 +1892,7 @@ func TestMakingRoomKeepsTierOrderAcrossCards(t *testing.T) {
 	}
 }
 
-// MY-30, MY-70: production shares a card a lower-tier attempt uses with
+// Production shares a card a lower-tier attempt uses with
 // room to spare, and the grant is one the worker launches. Neither attempt
 // asks for exclusive device access, so SharesDevice admits it beside the
 // holder. A holder that explicitly holds the card whole (exclusive: device)
@@ -1924,7 +1930,7 @@ func TestSharedCardGrantIsOneTheWorkerLaunches(t *testing.T) {
 	}
 }
 
-// Round-7 non-blocking 1 (MY-70): backfill tries every card before it waits.
+// Round-7 non-blocking 1: backfill tries every card before it waits.
 // Both cards have 5 GiB free and both are candidates for the production
 // head. On cuda:0 a production holder due to end frees the 8 GiB the head
 // needs; the rest of cuda:1 is used outside Mycelium, so the head can never
@@ -2532,6 +2538,36 @@ func TestProductionParityOnConcreteKind(t *testing.T) {
 	}
 }
 
+func TestCardMaintenanceRecovery(t *testing.T) {
+	m := node("worker", 8, 32, card{"cuda:0", "cuda", 16})
+	j := cardJob("render", "cuda", 1, 1, 1, 4)
+	s := snapshot([]contract.MachineView{m}, j)
+	host := &s.Machines[0]
+	host.DevicesOff = map[string]string{"cuda:0": "maintenance"}
+	r := planChecked(t, s).Reasons[j.ID]
+	if r.Code != contract.ReasonMachineOff || r.Next != "myce host on worker cuda:0" {
+		t.Errorf("card maintenance recovery: %+v", r)
+	}
+	host.Off = "" // What whole-host on clears.
+	if st := startOf(planChecked(t, s), j.ID); st != nil {
+		t.Fatal("whole-host on unexpectedly cleared card maintenance")
+	}
+	delete(host.DevicesOff, "cuda:0") // What device on clears.
+	if st := startOf(planChecked(t, s), j.ID); st == nil {
+		t.Fatal("job did not start after clearing device maintenance")
+	}
+
+	host.Inventory.Devices[0].Fault = "driver_unavailable"
+	r = planChecked(t, s).Reasons[j.ID]
+	if !strings.Contains(r.Next, "repair") || strings.Contains(r.Next, "myce host on") {
+		t.Errorf("worker quarantine recovery: %+v", r)
+	}
+	host.Inventory.Devices[0].Fault = ""
+	if st := startOf(planChecked(t, s), j.ID); st == nil {
+		t.Fatal("job did not start after a healthy inventory report")
+	}
+}
+
 func TestFailedQualificationOnShardSet(t *testing.T) {
 	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16}, card{"cuda:2", "cuda", 16})
 	j := cardJob("shards", "cuda", 1, 1, 1, 24)
@@ -2645,6 +2681,14 @@ func TestExtensionDeviceHold(t *testing.T) {
 	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != "" {
 		t.Fatalf("reserved check refused: %s", why)
 	}
+	s.Machines[0].Holds = contract.HostHolds{{ID: "reserved", Until: t0.Add(time.Hour), Reason: "release"}}
+	if p := planChecked(t, s); len(p.Starts) != 0 || p.Reasons[j.ID].Code != contract.ReasonMachineOff {
+		t.Fatalf("extension check crossed host hold: %+v", p)
+	}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonMachineOff {
+		t.Fatal(why)
+	}
+	s.Machines[0].Holds = nil
 	s.Jobs[0].CheckIdentity = "left"
 	s.Machines[0].Inventory.Devices[0].Identity = "replacement"
 	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {

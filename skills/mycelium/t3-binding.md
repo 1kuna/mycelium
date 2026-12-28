@@ -77,9 +77,10 @@ myce run --notify ORCHESTRATOR_TARGET --entry NAME
 myce run --notify ORCHESTRATOR_TARGET --project PROJECT -- COMMAND ARGS
 ```
 
-Entries use the adapter's project. Inline commands use `default` unless
-you pass `--project PROJECT`, even when run from a project checkout. Use the
-project where the receiver is registered.
+Entries use the adapter's project. Commands in a checkout use the project
+inferred from that checkout. One-off commands outside a checkout use
+`default`. Pass `--project PROJECT` with a command to use the project where
+the receiver is registered.
 
 With `MYCE_NOTIFY` set to the receiver name, you can omit the flag.
 Use `myce submit --notify ORCHESTRATOR_TARGET FILE` for a job file with both

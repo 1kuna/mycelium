@@ -172,6 +172,47 @@ func TestWaitPieces(t *testing.T) {
 	}
 }
 
+func TestRetainedFanOutRefusesIncompleteResults(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		parent := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateSucceeded,
+			Children: []string{"first", "second"}, FinishedAt: tptr(t0)}
+		if err := tx.PutJob(parent); err != nil {
+			return err
+		}
+		for _, id := range parent.Children {
+			if err := tx.PutJob(&store.Job{ID: id, Parent: parent.ID, Piece: id, Spec: parent.Spec,
+				State: contract.StateSucceeded, FinishedAt: tptr(t0), Attempt: 1,
+				Outputs: contract.FileManifest{"out": ref(1)}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e.reopen()
+	job, err := e.q.Job(t.Context(), "parent")
+	must(t, err)
+	if job.FanOut == nil || len(job.FanOut.Results) != 2 || job.CancellationScope == nil || len(job.CancellationScope.Pieces) != 2 {
+		t.Fatalf("retained fan-out did not return both pieces: %+v", job)
+	}
+	_, err = e.q.db.Write(func(tx *store.Tx) error {
+		return tx.Put(store.Jobs, "second", "invalid retained job row", "", 0, 0)
+	})
+	must(t, err)
+	if job, err := e.q.Job(t.Context(), "parent"); err == nil || job.ID != "" {
+		t.Fatalf("retained fan-out returned partial success: %+v, %v", job, err)
+	}
+	_, err = e.q.db.Write(func(tx *store.Tx) error {
+		return tx.Delete(store.Jobs, "second")
+	})
+	must(t, err)
+	if job, err := e.q.Job(t.Context(), "parent"); err == nil || job.ID != "" {
+		t.Fatalf("retained fan-out returned success with a missing child: %+v, %v", job, err)
+	}
+}
+
 func TestPruneSubmissionOwnership(t *testing.T) {
 	t.Parallel()
 	env := newEnv(t)
@@ -316,5 +357,43 @@ func TestAQueueThatWasOffCleansUp(t *testing.T) {
 	must(t, env.q.PruneRecords(t.Context()))
 	if _, err := env.q.Job(t.Context(), "done"); err == nil {
 		t.Error("the job is still there")
+	}
+}
+
+func TestResumeRefusesExpiredCheckpoint(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	save := ref(9)
+	e.blobs.add(save)
+	must(t, e.q.FileStored(e.ctx, save))
+	// Older queues saved this terminal state on infrastructure failure.
+	// The retained row remains readable after the file retention window.
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "failed-save", Spec: spec("resume"), State: contract.StateFailed,
+			Diagnostic: "infrastructure_retries_exhausted", Queued: t0, FinishedAt: tptr(t0), Revision: 2,
+			Checkpoint: &store.Checkpoint{Generation: 1, Files: contract.FileManifest{"save": save}}})
+	})
+	must(t, err)
+	e.reopen()
+	e.clock.Advance(DefaultFileRetention + time.Second)
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-DefaultFileRetention))
+	must(t, err)
+	if len(condemned) != 1 || condemned[0] != save {
+		t.Fatalf("expected the sweep to condemn the saved file, got %v", condemned)
+	}
+	e.blobs.expire(condemned...)
+	must(t, e.q.FinishFileSweep(e.ctx, condemned))
+	j := e.job("failed-save")
+	if !j.FilesExpired {
+		t.Fatal("fixture should report expired files")
+	}
+	if action := j.FailureAction(); strings.Contains(action, "resume") || !strings.Contains(action, "resubmit") {
+		t.Errorf("failure action still promises a checkpoint: %q", action)
+	}
+	if got, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: j.PauseRevision}); code(err) != contract.CodeResultExpired {
+		t.Errorf("resume with expired files: state %q, error %v", got.State, err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.Revision != j.Revision {
+		t.Fatalf("refused resume changed the retained job: state %q, revision %d", got.State, got.Revision)
 	}
 }

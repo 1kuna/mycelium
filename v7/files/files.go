@@ -1,7 +1,7 @@
 // Package files moves verified bytes: the queue's content-addressed store
 // and its tus uploads, the client and worker transfer, the per-machine input
 // cache and stager, output collection, the worker side of the checkpoint
-// folder protocol, and the one disk sweep per machine (MY-58).
+// folder protocol, and the one disk sweep per machine.
 //
 // Every byte that crosses a machine is named by its SHA-256 and size and is
 // verified where it lands. Nothing here holds the queue lock: the queue calls
@@ -81,7 +81,7 @@ const (
 	mib = 1 << 20
 )
 
-// Floor is the worker and checkpoint reserve (MY-58).
+// Floor is the worker and checkpoint reserve.
 func Floor(total uint64) uint64 {
 	return localfs.DiskFloor(total)
 }
@@ -183,17 +183,27 @@ func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
 	}, os.Rename)
 }
 
+// With no destination, verify a peer checkpoint without keeping a copy.
 func writeVerified(src io.Reader, tmp *os.File, ref contract.FileRef) error {
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(drainingFile{newDrain(tmp, 0)}, h), io.LimitReader(src, ref.SizeBytes))
+	var dst io.Writer = h
+	if tmp != nil {
+		dst = io.MultiWriter(drainingFile{newDrain(tmp, 0)}, h)
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, ref.SizeBytes))
 	if err == nil && n == ref.SizeBytes {
 		var extra [1]byte
 		switch _, readErr := io.ReadFull(src, extra[:]); readErr {
 		case nil:
 			err = ErrIntegrity
 		case io.EOF:
-			err = tmp.Sync()
+			if tmp != nil {
+				err = tmp.Sync()
+			}
 		default:
+			if tmp == nil && hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
+				return ErrIntegrity
+			}
 			err = readErr
 		}
 	}

@@ -21,6 +21,7 @@ type oldRefusals struct {
 		Blocked bool      `json:"blocked"`
 		Reason  string    `json:"reason"`
 		Needs   uint64    `json:"needs"`
+		Held    uint64    `json:"held"`
 	} `json:"ram_retries"`
 }
 
@@ -73,6 +74,10 @@ func (o *oldRefusals) ofJob() (rs contract.Refusals) {
 		}
 		if f.Needs > 0 {
 			r.Room, r.Need = nil, map[string]uint64{"ram": f.Needs}
+		}
+		if f.Held > 0 {
+			r.Tried = map[string]uint64{"ram": f.Usable}
+			r = r.Freed(f.Held)
 		}
 		rs = rs.With(r)
 	}

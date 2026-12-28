@@ -25,6 +25,7 @@ var (
 type directWheel struct {
 	source, filename, digest string
 	size                     int64  // positive for a project wheel
+	pixi                     bool   // serialize a cold download across private Pixi installs
 	local                    string // a wheel built here, already on this disk
 }
 
@@ -117,7 +118,7 @@ func publicUVLock(lock, manifest []byte) bool {
 		if len(p.Source) != 1 {
 			return false
 		}
-		if p.Name == strings.ToLower(strings.NewReplacer("_", "-", ".", "-").Replace(project.Project.Name)) &&
+		if p.Name == normalizedPackage(project.Project.Name) &&
 			(p.Source["virtual"] == "." || p.Source["editable"] == ".") {
 			// uv sync --no-install-project excludes this exact root.
 			continue
@@ -161,6 +162,9 @@ func publicRegistryURL(raw string) bool { return parsePublicRegistryURL(raw) != 
 // wheel-only plan. Requirements use the default registry. The offline
 // uv.lock export can also select direct wheel artifacts.
 func publicWheelFinding(r contract.EnvironmentRecipe) string {
+	if r.Backend == "pixi" {
+		return "Pixi installs privately for each attempt because packages can embed the installation path. For public wheels, specify a Python version and use uv.lock or hash-pinned requirements.txt to enable reuse"
+	}
 	if (r.Backend != "" && r.Backend != "uv") || !publicPython.MatchString(r.Python) {
 		return "verified wheel images require uv and an explicit Python version"
 	}

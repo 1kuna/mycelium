@@ -109,10 +109,16 @@ func printRetryCauses(out io.Writer, event string, causes contract.WebhookRetrie
 
 func printHealth(out io.Writer, report contract.HealthReport, summary bool) error {
 	var text strings.Builder
-	window := report.Through.Sub(report.From).Hours()
-	period := fmt.Sprintf("the last %.0f h", window)
+	window := report.Through.Sub(report.From)
+	length := window.String()
+	if window%time.Hour == 0 {
+		length = fmt.Sprintf("%d h", window/time.Hour)
+	} else if window%time.Minute == 0 {
+		length = strings.TrimSuffix(length, "0s")
+	}
+	period := "the last " + length
 	if report.Through.Before(report.Now) {
-		period = fmt.Sprintf("the %.0f h to %s", window, report.Through.Format(time.RFC3339))
+		period = "the " + length + " to " + report.Through.Format(time.RFC3339)
 	}
 	if report.Project != "" {
 		fmt.Fprintf(&text, "Jobs in project %s that machines could not take in %s, by missing variant or restrictive placement. Fix the job; Mycelium places it.\n",
@@ -126,6 +132,16 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	}
 	printReliability(&text, report.Reliability)
 	_ = printPipelines(&text, report.Pipelines)
+	if failure := report.AlertFailure; failure != nil {
+		action := "Retrying automatically."
+		if failure.Paused {
+			action = "Paused. Fix the destination and run myce queue alerts set again."
+		}
+		fmt.Fprintf(&text, "Machine alerts failing for %s (%s). %s\n", report.Now.Sub(failure.Since).Round(time.Second), failure.Reason, action)
+	}
+	if report.HookRetrying {
+		fmt.Fprintln(&text, "Health hook failed. Retrying automatically. Check the queue log.")
+	}
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
@@ -190,6 +206,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	for _, m := range report.Machines {
 		if report.Project == "" {
 			fmt.Fprintf(&text, "\n%s\n", m.ID)
+			if m.MachineCare != "" && m.MachineCare != "current" {
+				fmt.Fprintf(&text, "  Machine care: %s\n", m.MachineCare)
+			}
 			if m.Down {
 				seen := "since the queue started"
 				if !m.LastSeen.IsZero() {
@@ -268,7 +287,7 @@ func printReliability(out io.Writer, r *contract.Reliability) {
 	if r == nil || r.Ran == 0 {
 		return
 	}
-	fmt.Fprintf(out, "Mycelium delayed or broke %d of %d jobs that ran (%.1f%%), %d of them after the command had started.\n",
+	fmt.Fprintf(out, "Mycelium delayed or broke %d of %d jobs with an attempt that ended (%.1f%%). For %d of those jobs, the command had already started.\n",
 		r.Affected, r.Ran, 100*float64(r.Affected)/float64(r.Ran), r.Interrupted)
 	for _, t := range r.Faults {
 		fmt.Fprintf(out, "  %s: %d %s, %d %s, %.1f h.\n", strings.ReplaceAll(t.Cause, "_", " "),

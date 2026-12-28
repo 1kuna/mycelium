@@ -10,7 +10,7 @@ import (
 
 // Environment builds can run while the payload waits for a job account.
 func (r *route) allowsPreparation() bool {
-	return r.ruled == "" && r.m.block == nil &&
+	return r.ruled == "" && r.m.block == nil && r.m.v.Holds.Blocking(r.j.v.Project, r.j.v.Class) == nil &&
 		(r.block == nil || r.block.Code == contract.ReasonWaitingForRoom || r.block.Code == contract.ReasonDarwinRepair || r.block.Code == contract.ReasonDarwinJobCleanup)
 }
 

@@ -14,14 +14,18 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -70,9 +74,6 @@ func New(c Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.HTTP == nil && c.JoiningFile != "" && pin != "" {
-		c.HTTP = &http.Client{Transport: savedAddress(c.Queue, c.JoiningFile, pin)}
-	}
 	return build(c, pin)
 }
 
@@ -107,7 +108,9 @@ func build(c Config, pin string) (*Client, error) {
 	hc := c.HTTP
 	if hc == nil {
 		hc = &http.Client{Transport: http.DefaultTransport}
-		if pin != "" {
+		if pin != "" && c.JoiningFile != "" {
+			hc.Transport = savedAddress(c.Queue, c.JoiningFile, pin)
+		} else if pin != "" {
 			hc.Transport = contract.PinnedTransport(pin)
 		}
 	}
@@ -284,6 +287,7 @@ type request struct {
 	header        http.Header
 	replay        bool
 	singleAttempt bool
+	wrote         *atomic.Bool // optional record of the current attempt's completed HTTP write
 	hold          time.Duration
 }
 
@@ -369,6 +373,11 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		} else {
 			delay = min(10*time.Second, 2*delay)
 		}
+		// Wait clients can lose their polls together. Spread the next round
+		// over one recovery period without retrying before Retry-After.
+		if r.method+" "+r.path == contract.RouteWait && c.period > 0 {
+			pause += min(rand.N(c.period), time.Duration(math.MaxInt64)-pause)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -437,6 +446,16 @@ func (c *Client) watchedAttempt(ctx context.Context, r request, read func(*http.
 }
 
 func (c *Client) attempt(ctx context.Context, r request) (*http.Response, error) {
+	if r.wrote != nil {
+		r.wrote.Store(false)
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					r.wrote.Store(true)
+				}
+			},
+		})
+	}
 	var body io.Reader
 	if r.body != nil {
 		body = bytes.NewReader(r.body)

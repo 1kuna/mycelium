@@ -593,6 +593,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			a.rec.PublicEnvironment = key
 			return w.writeRecordLocked(a, a.rec)
 		}
+		if req.Recipe.Backend == "pixi" {
+			req.RecordPublicEnvironment = view.RecordPublicEnvironment
+		}
 		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
 		if err == nil {
 			if act.View == nil && req.PrivateRoot == "" {
@@ -602,7 +605,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
 			if act.View == nil || !ownsView {
 				act.CloseViews()
-				w.cfg.Envs.Release(act.Key)
+				w.cfg.Envs.Release(act.ReleaseKey())
 				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
 			}
 			return act, nil
@@ -841,9 +844,11 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
 		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
-		if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
+		if err == nil && act.Loan != "" {
+			a.envKeys = append(a.envKeys, act.Loan)
+		} else if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
 			a.envKeys = append(a.envKeys, act.SidecarKeys...)
-			a.envKeys = append(a.envKeys, act.Key)
+			a.envKeys = append(a.envKeys, act.ReleaseKey())
 		}
 		if res, stopped := w.interrupted(a); stopped {
 			return res, nil
@@ -911,18 +916,36 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		MemoryLimit:     l.MemoryLimit,
 		Isolation:       l.Variant.Isolation,
 		Network:         l.Variant.Network,
+		EnvironmentLoan: act.Loan,
 		ReadRoots:       append(withRoot(w.cfg.Node.ReadRoots, act.Dir), act.SidecarRoots...),
 		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
+		PreserveScratch: workerUsesScratch(l),
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
+		Production:      l.Class == "production",
 		Share:           contract.Share(l.Class, l.Priority),
 		Logs:            a.spool,
 		LogAt:           a.spool.length() - a.spool.base,
 
+		PrivateData:  a.rec.PrivateData,
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
+		EnvironmentStatus: func(status contract.EnvironmentView) {
+			w.mu.Lock()
+			view := a.rec.EnvironmentView
+			if view == nil {
+				view = &contract.EnvironmentView{}
+			} else {
+				copy := *view
+				view = &copy
+			}
+			view.TemporaryMethod = status.Method
+			view.TemporaryReason = status.Reason
+			a.rec.EnvironmentView = view
+			w.mu.Unlock()
+		},
 	}
 	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
@@ -1370,7 +1393,7 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	planned := a.launch.PlannedOn
 	// A prewarm can enter cleanup without advancing the sample sequence.
-	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
+	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDALocked(a) {
 		return nil
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
@@ -1383,6 +1406,12 @@ func (w *worker) admitStart(a *attempt) error {
 }
 
 func (w *worker) sharedCUDA(a *attempt) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sharedCUDALocked(a)
+}
+
+func (w *worker) sharedCUDALocked(a *attempt) bool {
 	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
 		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
 	})
@@ -1940,6 +1969,9 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 		cause, ok := files.CauseOf(err)
 		if ok && cause.Class == "host" {
 			return nil, false, &cause, err
+		}
+		if cause.Operation == "output_contract" && cause.Reason != "" {
+			cause.Reason = "the command exited with code 0, but its " + cause.Reason
 		}
 		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract", Reason: cause.Reason}, err
 	}

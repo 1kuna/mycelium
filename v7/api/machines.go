@@ -107,8 +107,7 @@ func machineRowOf(v contract.View, m contract.MachineView) machineRow {
 			r.Release.Commit = c
 		}
 	}
-	if !m.Sample.At.IsZero() {
-		at := m.Sample.At
+	if at := m.LastSeen; !at.IsZero() {
 		r.LastSeen = &at
 	}
 	free := map[string]uint64{}

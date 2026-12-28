@@ -60,14 +60,38 @@ func TestRestartKeepsARecentBackup(t *testing.T) {
 	}
 	defer root.Close()
 	n.backup.status.Store(nil) // as after a restart
-	if wait := n.backup.recent(root, time.Hour); wait <= 59*time.Minute || wait > time.Hour {
+	if wait := n.backup.recent(t.Context(), root, time.Hour); wait <= 59*time.Minute || wait > time.Hour {
 		t.Fatalf("next backup in %s", wait)
 	}
 	if got := n.backup.health(); got.State != "ready" || got.SnapshotAt.After(info.ModTime()) || got.SnapshotAt.IsZero() {
 		t.Fatalf("health %+v", got)
 	}
-	if wait := n.backup.recent(root, time.Nanosecond); wait != 0 {
+	if wait := n.backup.recent(t.Context(), root, time.Nanosecond); wait != 0 {
 		t.Fatalf("an old backup postponed the next one by %s", wait)
+	}
+}
+
+func TestTruncatedQueueBackupIsNotReady(t *testing.T) {
+	n, mount := plainNode(t, t.TempDir()), t.TempDir()
+	defer n.Close()
+	if err := publishPlain(t.Context(), n, mount); err != nil {
+		t.Fatal(err)
+	}
+	image := filepath.Join(mount, backupName)
+	if err := os.Truncate(image, int64(binary.Size(backupHeader{}))); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	n.backup.status.Store(nil)
+	if wait := n.backup.recent(t.Context(), root, time.Hour); wait != 0 || n.backup.health().State == "ready" {
+		t.Errorf("recent truncated backup reported ready and postponed repair by %s", wait)
+	}
+	if err := publishPlain(t.Context(), n, mount); !errors.Is(err, errDamagedBackup) {
+		t.Errorf("unchanged queue accepted a truncated backup: %v", err)
 	}
 }
 
@@ -317,5 +341,63 @@ func TestKilledBackupKeepsPublishedImage(t *testing.T) {
 		if err := r.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestDisabledBackupReclaimsAbandonedStaging(t *testing.T) {
+	dir := t.TempDir()
+	b := &queueBackup{dir: dir, stage: filepath.Join(dir, "queue-backup.staging")}
+	for _, suffix := range []string{"", "-wal"} {
+		if err := os.WriteFile(b.stage+suffix, []byte("interrupted copy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.run(t.Context())
+	if got := b.health(); got.State != "disabled" {
+		t.Fatalf("backup health = %+v, want disabled", got)
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		if _, err := os.Stat(b.stage + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("abandoned staging %q remains: %v", suffix, err)
+		}
+	}
+}
+
+type backupClock struct {
+	*contract.FakeClock
+	onWait func(time.Duration)
+}
+
+func (c backupClock) After(d time.Duration) <-chan time.Time {
+	timer := c.FakeClock.After(d)
+	c.onWait(d)
+	c.Advance(d)
+	return timer
+}
+
+func TestBackupRetriesBeforeNextInterval(t *testing.T) {
+	n := plainNode(t, t.TempDir())
+	defer n.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dir := filepath.Join(t.TempDir(), "offline")
+	var waits []time.Duration
+	n.backup.clock = backupClock{contract.NewFakeClock(time.Now()), func(d time.Duration) {
+		waits = append(waits, d)
+		switch len(waits) {
+		case 1:
+			if n.backup.health().State != "refused" {
+				t.Fatal("expected a failed pass")
+			}
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			cancel()
+		}
+	}}
+	n.backup.runPasses(ctx, backupConfig{Directory: dir, IntervalSeconds: 3600})
+	if len(waits) != 2 || waits[0] != time.Minute || waits[1] != time.Hour || n.backup.health().State != "ready" {
+		t.Fatalf("waits %v, health %+v", waits, n.backup.health())
 	}
 }

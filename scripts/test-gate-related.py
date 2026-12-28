@@ -19,7 +19,8 @@ class SelectorTests(unittest.TestCase):
         packages = ["mycelium/skills", "mycelium/v7/api", "mycelium/v7/cli",
                     "mycelium/v7/contract", "mycelium/v7/core", "mycelium/v7/plan",
                     "mycelium/v7/scenario"]
-        with patch.object(selector, "output", side_effect=[["base"], changed, untracked, packages]):
+        with patch.object(selector, "output", side_effect=[["base"], packages]), \
+                patch.object(selector, "git_paths", side_effect=[changed, untracked]):
             return dict(selector.select("origin/main"))
 
     def test_canaries_run_without_go_changes(self):
@@ -51,6 +52,42 @@ class SelectorTests(unittest.TestCase):
                             ("docs/v7/pipelines.md", "v7/author")):
             with self.subTest(path=path):
                 self.assertIn(suite, self.selection([path]))
+
+    def test_quick_selects_python_for_quoted_git_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", folder, *args])
+
+            git("init", "-q")
+            git("config", "core.quotePath", "true")
+            git("config", "core.precomposeUnicode", "true")
+            tracked = Path(folder) / "clients/python/tests/café.json"
+            tracked.parent.mkdir(parents=True)
+            tracked.write_text("{}")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-qm", "Fixture")
+            untracked = tracked.with_name("multiline\nfixture.json")
+            real_output = selector.output
+
+            def output(*args, **kwargs):
+                if args[0] == "go":
+                    return []
+                return real_output(*args, **kwargs)
+
+            original = Path.cwd()
+            with patch.object(selector, "output", side_effect=output):
+                try:
+                    os.chdir(folder)
+                    tracked.write_text('{"changed": true}')
+                    with self.subTest("tracked"):
+                        self.assertIn("@python-client", dict(selector.select("HEAD")))
+                    git("restore", "--", "clients/python")
+                    untracked.touch()
+                    with self.subTest("untracked"):
+                        self.assertIn("@python-client", dict(selector.select("HEAD")))
+                finally:
+                    os.chdir(original)
 
 
 class PullRequestSelectorTests(unittest.TestCase):
@@ -203,6 +240,30 @@ class ReleaseSelectorTests(unittest.TestCase):
             self.assertEqual(dict(selector.linux_only(set())), linux)
             self.assertEqual(dict(selector.linux_only({"./v7/runtime"})),
                              {"./v7/wsl": ["server_linux_test.go"]})
+
+
+class RevertCheckTests(unittest.TestCase):
+    def test_reports_restored_files_with_quoted_git_paths(self):
+        script = Path(__file__).resolve().with_name("gate-revert-check.py")
+        with tempfile.TemporaryDirectory() as folder:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", folder, *args], text=True)
+
+            paths = [Path(folder, name) for name in ("caf\u00e9.md", "release\nnotes.md", "[release].md")]
+            git("init", "-q")
+            for name, value in (("user.name", "Test"), ("user.email", "test@example.test"),
+                                ("core.quotePath", "true"), ("core.precomposeUnicode", "true")):
+                git("config", name, value)
+            for content in ("first version", "second version", "first version"):
+                for path in paths:
+                    path.write_text(content)
+                git("add", ".")
+                git("commit", "-qm", content)
+            result = subprocess.run(
+                ["python3", str(script), "HEAD^"], cwd=folder, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("3 file(s) restored", result.stdout)
 
 
 if __name__ == "__main__":

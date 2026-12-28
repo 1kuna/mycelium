@@ -29,7 +29,11 @@ func quiet(_ context.Context, s stdio, args []string) error {
 	var q files.Quiet
 	switch {
 	case f.NArg() == 0 && !isSet(f, "rate"):
-		if q = files.ReadQuiet(); q == (files.Quiet{}) {
+		var err error
+		if q, err = files.ReadQuietStatus(); err != nil {
+			return fmt.Errorf("read quiet state: %w", err)
+		}
+		if q == (files.Quiet{}) {
 			fmt.Fprintln(s.out, "off")
 			return nil
 		}

@@ -20,7 +20,7 @@ import (
 
 // Worker transfers use the policy that selected their plan.
 func (q *Queue) currentTransferPlan() bool {
-	return q.planPolicyRevision == q.policy.Revision
+	return q.plan.Failed == nil && !q.holdsChanged && q.planPolicyRevision == q.policy.Revision
 }
 
 // kickLocked asks for a plan pass. Passes are coalesced: at most one runs
@@ -46,7 +46,9 @@ func (q *Queue) kickLocked() {
 			}
 			q.dirty = false
 			q.mu.Unlock()
-			q.planPass()
+			if err := q.planPass(); err != nil {
+				log.Printf("queue: background planning failed: %v", err)
+			}
 		}
 	}()
 }
@@ -55,7 +57,7 @@ func (q *Queue) kickLocked() {
 // one hold of q.mu. The plan reads exactly the state its grants and stops
 // commit on, so no input it ranks, admits or routes by (a submit, a tool, a
 // limit, the policy, a device, a cancel) can change between its decision and
-// its commit (MY-30, MY-70). The pass is CPU only: about 4 ms over 500
+// its commit. The pass is CPU only: about 4 ms over 500
 // queued jobs on 12 machines.
 func (q *Queue) planPass() error {
 	q.planMu.Lock()
@@ -158,7 +160,28 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 		fillEstimates(&snap, q.estimator)
 	}
 	p := q.decide(snap)
+	if id := p.ColdJob; id != "" && p.Failed == nil {
+		r := p.Reasons[id]
+		if store, ok := q.cfg.Blobs.(interface{ ColdWait() string }); ok && r.Machine == snap.StoreHost && r.Code == contract.ReasonDiskHeadroom {
+			if why := store.ColdWait(); why != "" {
+				r.Detail += "; cold storage: " + why
+				p.Reasons[id] = r
+			}
+		}
+	}
 	at := q.standby(snap, &p)
+	saves := q.standbySaves
+	if p.Failed == nil {
+		saves = nil
+		if len(p.Standby) > 0 {
+			saves = make(map[string]*store.Checkpoint, len(p.Standby))
+			for id := range p.Standby {
+				if j := q.jobs[id]; j != nil {
+					saves[id] = j.Checkpoint
+				}
+			}
+		}
+	}
 
 	publish, err := q.apply(p)
 	if err != nil {
@@ -176,6 +199,7 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 	return func() {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
+		q.standbySaves = saves
 		if b, ok := q.cfg.Blobs.(interface{ StandBy(map[string]string) }); ok {
 			b.StandBy(at)
 		}
@@ -264,10 +288,24 @@ func gatheredOutput(parent, output string) outputSource {
 	return outputSource{parent, piece}
 }
 
+// ColdTarget follows the current plan, including withdrawals during a long copy.
+func (q *Queue) ColdTarget() uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	j := q.jobs[q.plan.ColdJob]
+	if j == nil || j.State != contract.StateQueued || q.plan.Failed != nil || q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})] != nil {
+		return 0
+	}
+	return q.plan.ColdFree
+}
+
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
 	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers(), RebuildFor: q.rebuildFor()}
+	if q.cfg.StoreVolume != nil {
+		s.StoreHost, s.StoreVolume = q.cfg.StoreHost, q.cfg.StoreVolume()
+	}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
@@ -366,6 +404,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 		s.Jobs = append(s.Jobs, v)
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
+	q.viewCopies(&s)
 	return s
 }
 
@@ -449,6 +488,17 @@ func admissionInventory(rec *store.Machine) contract.Inventory {
 	return inv
 }
 
+// AlertMachines avoids loading jobs and retained results on every alert tick.
+func (q *Queue) AlertMachines() contract.View {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	v := contract.View{At: q.clock.Now(), OpenedAt: q.openedAt}
+	for _, m := range q.machines {
+		v.Machines = append(v.Machines, q.machineView(m, v.At, nil))
+	}
+	return v
+}
+
 func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
 	allowance := m.allowance()
 	// Silence uses the measured allowance that admission and host state
@@ -460,8 +510,11 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || m.away || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
-		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
+		AgentHost: m.rec.AgentHost,
+		Holds:     q.hostHolds[m.rec.ID].Active(now),
+		LastSeen:  m.lastSeen,
+		ID:        m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
+		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Lost: m.lost, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		Unsized:           m.unsized,
 		SetUp:             m.setUp,
@@ -503,9 +556,10 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
+	_, inParts := j.Spec.Files[contract.FirstSourcePart]
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
-		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses}
+		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
 	v.Allowed, v.Excluded, v.Closed = q.policy.AllowedMachines(s), s.ExcludedMachines, q.policy.Closed(s.EffectiveClass())
 	v.PinHost, v.PinDevice = pinsOf(s)
@@ -571,6 +625,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.RAMLimit = s.ColdRAMLimit()
 	setDisk(&v, j)
 	v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
+	v.ModelInputs = contract.InputKeys(nil, nil, s.ModelSnapshots)
 	v.PriceInputs = len(s.ModelSnapshots) != 0 || v.SetupDisk != nil && (len(v.Inputs) > 0 || j.NewestSave() != nil)
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
@@ -860,7 +915,8 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{
-		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
+		HostChoice: st.HostChoice,
+		Ref:        contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
@@ -886,7 +942,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	bindResident := pipelineResident(wj)
 	if identity := wj.Spec.CheckIdentity(); identity != "" && len(st.Devices) == 1 {
 		a.DeviceIdentities = map[string]string{st.Devices[0]: identity}
-	} else if len(st.Devices) != 0 && (len(w.q.policy.ExtensionDeviceHolds) != 0 || bindResident) {
+	} else if len(st.Devices) != 0 {
 		a.DeviceIdentities = make(map[string]string, len(st.Devices))
 		if bindResident {
 			a.PipelineFingerprints = make(map[string]string, len(st.Devices))
@@ -909,7 +965,11 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning
-	w.note(wj.ID, "granted: "+st.Why)
+	reason := "granted: " + st.Why
+	if st.HostChoice != "" {
+		reason += " " + st.HostChoice
+	}
+	w.note(wj.ID, reason)
 	return a
 }
 
@@ -1022,6 +1082,7 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 	return func() {
 		p.Tools = q.liveTools()
 		q.plan, q.planPolicyRevision = p, q.policy.Revision
+		q.holdsChanged = false
 		q.capacitySpells = spells
 	}, err
 }

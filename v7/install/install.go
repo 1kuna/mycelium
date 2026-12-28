@@ -202,7 +202,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			list(&n.NotifyAllow, "notify-allow", "hosts, addresses or CIDRs a completion receiver may use besides public HTTPS (comma-separated or repeat)")
 		} else {
 			f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", n.ReserveGB, "host RAM the owner keeps for itself")
-			f.StringVar(&n.Role, "role", cmpOr(n.Role, "node"), "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
+			f.StringVar(&n.Role, "role", cmpOr(n.Role, "node"), "node, services, or interactive (a shared host that lends a slice)")
 			f.StringVar(&n.StorageRole, "storage-role", n.StorageRole, "storage prefers this machine for the fleet's kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
 			f.Float64Var(&n.SliceGB, "slice-gb", n.SliceGB, "interactive host: the RAM slice it lends")
 			f.Float64Var(&n.StorageGB, "storage-gb", n.StorageGB, storageUsage)
@@ -275,7 +275,12 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New("storage-disk and storage-disk-gb go together")
 	}
 	if isSet(f, "storage-disk") && n.StorageDisk != "" {
-		if err := files.PrepareDisk(n.StorageDisk); err != nil {
+		if dry {
+			info, err := os.Stat(n.StorageDisk)
+			if err != nil || !info.IsDir() {
+				return errors.Join(err, errors.New("storage disk must be an existing folder"))
+			}
+		} else if err := files.PrepareDisk(n.StorageDisk); err != nil {
 			return err
 		}
 	}
@@ -475,7 +480,7 @@ func (s Setup) Describe() string {
 
 // Apply writes the binary, credential, configuration and unit, then
 // (without a root override) loads the unit so the role starts now. The
-// queue claims its own state root when it opens it (MY-03).
+// queue claims its own state root when it opens it.
 func (s Setup) Apply(ctx context.Context) error {
 	if s.Role == "worker" && s.Root == "" {
 		unlock, err := s.lockWorkerInstall()
@@ -612,7 +617,7 @@ func (s Setup) UnitText() string {
 			// The worker runs in the unit's "worker" subgroup and puts each
 			// attempt in a cgroup beside it. Stopping or restarting the worker
 			// signals only the worker; attempts keep running for the next
-			// worker process to adopt (MY-55).
+			// worker process to adopt.
 			extra = "Delegate=memory cpu io\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
 		}
 		if s.Role == "queue" {
@@ -799,7 +804,7 @@ func Ending(config string) bool {
 func Started(config string) { os.Remove(ending(config)) }
 
 // remove deletes what install wrote, never r6.77's state beside it (its
-// database stays for rollback, MY-28). binary: the shared myce goes too,
+// database stays for rollback). binary: the shared myce goes too,
 // unless the other role uses it.
 func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	var errs []error
@@ -883,7 +888,7 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 	switch {
 	case ended(err):
 		return nil
-	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
+	case err != nil && now && ctx.Err() == nil && (!errors.As(err, &api) || api.Status == 0):
 		return nil // the queue is out of reach: it moves the work itself once this computer is silent
 	case err != nil:
 		return err
@@ -990,7 +995,7 @@ func isSet(f *flag.FlagSet, name string) bool {
 	return set
 }
 
-// laptop reads the chassis: a laptop makes a personal machine (MY-65).
+// laptop reads the chassis: a laptop makes a personal machine.
 func laptop() bool {
 	if runtime.GOOS == "darwin" {
 		out, _ := exec.Command("sysctl", "-n", "hw.model").Output()

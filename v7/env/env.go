@@ -65,6 +65,8 @@ type Cache struct {
 	project         *Cache
 	buildsIsolated  atomic.Bool // the last IsolatedBuildStatus passed
 	sharedWheels    *Cache
+	pixiFallback    func()
+	pixiArchives    *Cache // only for private attempts allowed to retain public downloads
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	images          ImageShare    // publishes and fetches built images; nil keeps them local
 	shareSlot       chan struct{} // one image upload at a time per machine
@@ -338,7 +340,7 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 
 // Attempt-owned installers use the same disk admission without adding
 // their working trees to retention.
-func (c *Cache) privateCache(root string) *Cache {
+func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
 	return private
@@ -428,7 +430,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		}
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
-		c = c.privateCache(r.PrivateRoot)
+		c = c.privateCache(r.PrivateRoot, r.Logs)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
 	}
@@ -533,7 +535,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 			r.ViewRoot = "" // ordinary recipes retry through their regular installer
 		}
 		if r.PrivateRoot != "" {
-			private := c.privateCache(r.PrivateRoot)
+			private := c.privateCache(r.PrivateRoot, r.Logs)
 			r.CacheOnly = false
 			r.ViewRoot = ""
 			recipe.PublicPackages = false
@@ -556,8 +558,7 @@ func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, e
 
 // command resolves an extension variant's main command and sidecars for
 // one launch: placeholders filled from the environments they name (each
-// built and held with the main one), the job's arguments appended (MY-12:
-// only the exact target's variant, never a fallback).
+// built and held with the main one), the job's arguments appended (only the exact target's variant, never a fallback).
 func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
 	x := r.Extension
 	v, ok := requestVariant(r)
@@ -694,7 +695,10 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	argv = expand(argv, extDir, cache, map[string]contract.Activation{v.Execution.Main.Environment: act})
 	sum := sha256.Sum256([]byte(x.Digest + "\x00" + strings.Join(argv, "\x00")))
 	done := filepath.Join(cache, ".myce-setup-"+hex.EncodeToString(sum[:8])+".json")
-	unlock := c.lockKey(act.Key)
+	unlock, err := c.lockKeyContext(ctx, act.Key)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	if _, err := os.Stat(done); err == nil {
 		return nil
@@ -1154,6 +1158,17 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
+	}
+	if r.Backend == "pixi" && c.pixiArchives != nil && req.RecordPublicEnvironment != nil && !req.AttemptOnly {
+		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment, c.pixiFallback)
+		if err != nil {
+			return marker{}, err
+		}
+		if server != nil {
+			defer server.release()
+			r.Files = maps.Clone(r.Files)
+			r.Files["pixi.lock"] = lock
+		}
 	}
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))
@@ -1618,6 +1633,10 @@ func IsInstallerExit(err error) bool {
 // qualificationFailure says whether err is a verdict on the extension. A check
 // that the machine ended is none.
 func qualificationFailure(err error) bool {
+	var refusal *contract.CauseError
+	if errors.As(err, &refusal) && refusal.Cause.Class == "host" {
+		return false
+	}
 	var exit *buildStepExit
 	if errors.As(err, &exit) && exit.exit.Cause != nil && exit.exit.Cause.Class == "host" {
 		return false
@@ -1727,8 +1746,12 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 			verdict := base
 			verdict.At, verdict.Failed = time.Now().UTC(), reason
 			rec, _ := json.Marshal(verdict)
-			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
-				_ = writeFile(failed, rec)
+			saveErr := os.MkdirAll(filepath.Dir(failed), 0700)
+			if saveErr == nil {
+				saveErr = writeFile(failed, rec)
+			}
+			if saveErr != nil {
+				fmt.Fprintln(logs, "could not save the failed qualification")
 			}
 		}
 		return err
@@ -1780,6 +1803,12 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		defer cancel()
 	}
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r, 0, logs, custody, &act, r.ViewRoot, contract.OverlayQualification); err != nil {
+		var refusal *contract.CauseError
+		if errors.As(err, &refusal) && refusal.Cause.Class == "host" && preparationHeadroom(err) == nil {
+			cause := refusal.Cause
+			cause.Operation = "qualification"
+			return &contract.CauseError{Cause: cause, Err: err}
+		}
 		var exit *buildStepExit
 		if !qualificationFailure(err) && errors.As(err, &exit) && exit.exit.Cause != nil && preparationHeadroom(err) == nil {
 			return &contract.CauseError{Cause: contract.Cause{Operation: "qualification", Class: "host", Code: exit.exit.Cause.Code,

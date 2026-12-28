@@ -23,7 +23,6 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
-	"mycelium/v7/follow"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/runtime"
 )
@@ -671,7 +670,6 @@ func TestStopDuringRAMProbe(t *testing.T) {
 		}
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
-		api.edit = nil
 		synctest.Wait()
 		if !h.w.mu.TryLock() {
 			t.Fatal("RAM probe held the heartbeat lock")
@@ -843,7 +841,7 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
 			prober := &dropProber{fakeProber: h.prober, keeps: tt.keeps * gib, err: tt.err}
-			h.w.cfg.Prober = &follow.Mover{Prober: prober} // as on a machine whose jobs can move
+			h.w.cfg.Prober = cacheDropTestProber(prober)
 			h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
 			fill := func() {
 				h.prober.set(func(s *contract.Sample) {
@@ -2139,4 +2137,103 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			t.Fatalf("lost tool request while attaching worker details: %s", got)
 		}
 	})
+}
+
+func TestDeclinedLaunchPinReclaimedWhenOfferWithdrawn(t *testing.T) {
+	h, _ := replicatedWorker(t)
+	w := h.w
+	d := start(ref1)
+	desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *d.Launch}
+	version, raw, err := desc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, ok := pinPath(h.root, version)
+	if !ok {
+		t.Fatal("invalid pin path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0400); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := readPin(path, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.launches.pins = []launchPin{pin}
+	expired := w.clock.Now().Add(-time.Second)
+	d.Permit = &contract.LaunchPermit{Digest: version.Digest, StartBy: &expired}
+	c := contract.Checkin{Staged: w.stagedVersions()}
+	reply := contract.CheckinReply{Offers: c.Staged, Directives: []contract.Directive{d}}
+	w.resolveLaunches(c, &reply)
+	if reply.Directives[0].Launch == nil {
+		t.Fatal("fixture did not resolve the launch pin")
+	}
+	w.apply(reply)
+	if len(w.attempts) != 0 {
+		t.Fatal("the expired launch started")
+	}
+	c.Staged = w.stagedVersions()
+	w.resolveLaunches(c, &contract.CheckinReply{})
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("withdrawn launch pin remains: %v", err)
+	}
+}
+
+func TestRepeatedPermitKeepsPinOwnedByAttempt(t *testing.T) {
+	root := t.TempDir()
+	w := &worker{
+		cfg:      Config{Node: contract.NodeConfig{Host: "worker", StateRoot: root}},
+		ctx:      t.Context(),
+		session:  "session",
+		ledger:   "ledger",
+		attempts: map[contract.AttemptRef]*attempt{},
+	}
+	d := start(ref1)
+	desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *d.Launch}
+	version, raw, err := desc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, _ := pinPath(root, version)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0400); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Ref: ref1, Session: w.session, Pin: &version, Launch: desc.Launch}
+	name, _ := attemptName(ref1)
+	rec.Dirs = attemptDirs(root, name)
+	if err := os.MkdirAll(custodyDir(root), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exercise a pin present in both staging and custody when a repeated
+	// permit arrives. Losing the offer must leave the journal readable.
+	w.resolveLaunches(contract.Checkin{}, &contract.CheckinReply{Offers: []contract.LaunchVersion{version}})
+	w.wg.Wait()
+	c := contract.Checkin{Staged: w.stagedVersions()}
+	if len(c.Staged) != 1 {
+		t.Fatalf("offer did not stage the pin: %v", c.Staged)
+	}
+	w.attempts[ref1] = &attempt{ref: ref1, rec: rec}
+	d.Permit = &contract.LaunchPermit{Digest: version.Digest}
+	reply := contract.CheckinReply{Directives: []contract.Directive{d}}
+	w.resolveLaunches(c, &reply)
+	if reply.Directives[0].Launch == nil {
+		t.Fatal("repeated permit did not resolve")
+	}
+	w.apply(reply)
+	c.Staged = w.stagedVersions()
+	w.resolveLaunches(c, &contract.CheckinReply{})
+
+	if _, err := readRecords(root); err != nil {
+		t.Fatalf("attempt lost its verified launch on recovery: %v", err)
+	}
 }

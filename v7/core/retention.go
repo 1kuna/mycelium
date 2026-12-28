@@ -155,10 +155,20 @@ func (q *Queue) PruneRecords(context.Context) (err error) {
 		}
 		q.publishRetentionStatus(status)
 	}()
-	if _, err := db.Write(func(tx *store.Tx) error {
-		return tx.ExpireCompletions(now.Add(-contract.WebhookRetention), pruneBatch)
-	}); err != nil {
-		return err
+	// Drain the receipt backlog in bounded writes, just like the journal below.
+	completionCutoff := now.Add(-contract.WebhookRetention)
+	for {
+		var removed int
+		if _, err := db.Write(func(tx *store.Tx) error {
+			var err error
+			removed, err = tx.ExpireCompletions(completionCutoff, pruneBatch)
+			return err
+		}); err != nil {
+			return err
+		}
+		if removed < pruneBatch {
+			break
+		}
 	}
 	for {
 		n, err := db.Prune(now.Add(-HistoryRetention), pruneBatch)
@@ -194,6 +204,10 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 				picked = append(picked, i)
 			}
 		}
+		if len(picked) == 0 {
+			q.mu.Unlock()
+			return nil
+		}
 		batch := make([]contract.Observation, len(picked))
 		for k, i := range picked {
 			batch[k] = q.obs[i]
@@ -204,14 +218,14 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 			live[id] = true
 		}
 		q.mu.Unlock()
-		if len(picked) == 0 {
-			return nil
-		}
 		next.Fold(batch, func(job string) bool { return live[job] })
 		if _, err := db.Write(func(tx *store.Tx) error {
 			var rows []any
 			i, k := 0, 0
-			if err := tx.Scan(store.Observations, "n > 0 ORDER BY n", nil, func(n string, data []byte) error {
+			// Positions refer to the entire row order, including newer rows
+			// interleaved with older ones. Stop at the last selected position.
+			through := picked[len(picked)-1] + 1
+			if err := tx.Scan(store.Observations, "n > 0 ORDER BY n LIMIT ?", []any{through}, func(n string, data []byte) error {
 				if k < len(picked) && i == picked[k] {
 					var o contract.Observation
 					if err := json.Unmarshal(data, &o); err != nil {
@@ -244,7 +258,7 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 			return err
 		}
 		q.mu.Lock()
-		kept := q.obs[:0:0]
+		kept := make([]contract.Observation, 0, len(q.obs)-len(picked))
 		for i, o := range q.obs {
 			if len(picked) > 0 && picked[0] == i {
 				picked = picked[1:]
@@ -304,9 +318,25 @@ func (q *Queue) expireJobs(db pruningStore, status *contract.RecordRetentionHeal
 		}
 		q.publishRetentionStatus(*status)
 		if seen < pruneBatch {
-			return nil
+			return expireContent(db)
 		}
 	}
+}
+
+// expireContent removes the inputs and environment files that no job names.
+func expireContent(db pruningStore) error {
+	var parts [][]string
+	err := db.Read(func(tx *store.Tx) (err error) {
+		parts, err = tx.UnnamedContent(pruneBatch)
+		return err
+	})
+	for _, part := range parts {
+		if err != nil {
+			break
+		}
+		_, err = db.Write(func(tx *store.Tx) error { return tx.ExpireContent(part) })
+	}
+	return err
 }
 
 // expireFamily deletes a job and its pieces in one transaction. It checks
@@ -368,11 +398,6 @@ func expireFamily(db pruningStore, id string, cutoff time.Time) (removed int, er
 			}
 		}
 		removed = len(family)
-		if root.Inputs != "" {
-			if err := tx.ExpireInputs(root.Inputs); err != nil {
-				return err
-			}
-		}
 		if root.Spec.SubmissionKey == "" {
 			return nil
 		}

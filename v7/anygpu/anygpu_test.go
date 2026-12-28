@@ -51,6 +51,9 @@ func TestCompare(t *testing.T) {
 		{"small number listed beside a large one", "r.json", []byte(`{"p":[1000.5,0.01]}`), []byte(`{"p":[1000.5,0.011]}`), []byte(`{"p":[1000.6,0.011]}`), Differs, "near 1e-2", NeedsNoise},
 		{"small number far past its own movement", "r.json", []byte(`{"p":[0.9123,0.0100]}`), []byte(`{"p":[0.9123,0.0130]}`), []byte(`{"p":[0.9134,0.01306]}`), Differs, "near 1e-2", NeedsNoise},
 		{"small number that moves with the large one", "r.json", []byte(`{"p":[1000.5,0.01]}`), []byte(`{"p":[1000.6,0.010001]}`), []byte(`{"p":[1000.7,0.010002]}`), Same, "", NeedsNoise},
+		{"tiny numbers", "r.json", []byte(`{"p":[1e-200]}`), []byte(`{"p":[2e-200]}`), []byte(`{"p":[2.001e-200]}`), Differs, "off", NeedsNoise},
+		{"huge numbers", "r.json", []byte(`{"p":[1e200,1e200,1e200,1e200]}`), []byte(`{"p":[1.001e200,1.001e200,1.001e200,1.001e200]}`), []byte(`{"p":[1.0015e200,1.001e200,1.001e200,1.001e200]}`), Differs, "off", NeedsNoise},
+		{"tiny number beside a huge one", "r.json", []byte(`{"p":[1e200,1e-200]}`), []byte(`{"p":[1e200,2e-200]}`), []byte(`{"p":[1e200,2e-200]}`), Differs, "near", NeedsNoise},
 		{"another word", "r.json", []byte(`{"text":"four"}`), []byte(`{"text":"for"}`), []byte(`{"text":"for"}`), Differs, "words", NeedsNoise},
 		{"a choice that noise flips too", "r.json", []byte(`{"text":"four"}`), []byte(`{"text":"for"}`), []byte(`{"text":"fore"}`), Unproven, "rounding noise alone", NeedsNoise},
 		{"another whole number", "r.json", []byte(`{"id":7}`), []byte(`{"id":8}`), []byte(`{"id":8}`), Differs, "words", NeedsNoise},
@@ -222,6 +225,20 @@ func TestInstallAndReport(t *testing.T) {
 	r, err := ReadReport(dir)
 	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 {
 		t.Errorf("report = %+v, %v", r, err)
+	}
+}
+
+func TestReadReportRejectsNull(t *testing.T) {
+	dir := t.TempDir()
+	reports := filepath.Join(dir, "reports")
+	if err := os.Mkdir(reports, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reports, "1.json"), []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadReport(dir); err == nil || got.Loaded {
+		t.Fatalf("null report = %+v, %v; want an error and no loaded evidence", got, err)
 	}
 }
 

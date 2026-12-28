@@ -1,7 +1,7 @@
 // Package store is the queue's SQLite database: one table per fact, WAL with
 // synchronous=FULL, short transactions, and an ordered change log. Every
 // committed write is one change set with one sequence number, stable IDs and
-// explicit deletes, published to subscribers after commit (MY-40 stage 1).
+// explicit deletes, published to subscribers after commit.
 package store
 
 import (
@@ -95,9 +95,6 @@ func schema() []string {
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
 	out = append(out, `CREATE INDEX IF NOT EXISTS jobs_inputs ON jobs(`+jobInputs+`) WHERE `+jobInputs+` IS NOT NULL`)
-	// The next release sets these once no job holds its environment's files
-	// itself (#4164). This one's jobs do, so it must look at them all again.
-	out = append(out, `DROP INDEX IF EXISTS jobs_environment`, `DELETE FROM meta WHERE key='environments'`)
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
 }
@@ -298,8 +295,12 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 	if checked {
 		d.markChecked()
 	} else if suspect || replaced || unproven != nil || !d.checkedLately() {
+		var after time.Duration
+		if s != nil && !suspect && !replaced {
+			after = provenFor
+		}
 		d.background.Add(1)
-		go d.verify(ctx)
+		go d.verify(ctx, after)
 	}
 	if err := d.identify(); err != nil {
 		d.Close()
@@ -333,7 +334,7 @@ func createSchema(tx *sql.Tx) error {
 			return err
 		}
 	}
-	return nil
+	return indexEnvironments(tx)
 }
 
 func sqliteDSN(seal *Seal, path, query string) string {
@@ -686,6 +687,8 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 func changeData(v any) json.RawMessage {
 	var said any
 	switch v := v.(type) {
+	case storedJob:
+		return changeData(&v.Job)
 	case Job:
 		return changeData(&v)
 	case *Job:

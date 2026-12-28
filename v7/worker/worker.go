@@ -132,7 +132,7 @@ const localNetworkHint = "worker: macOS is blocking this worker's local network 
 const firstPeriod = time.Second
 
 // Run is the worker role. It returns when ctx ends, normally leaving running
-// attempts alive for the next worker process to adopt (MY-55), and with nil
+// attempts alive for the next worker process to adopt, and with nil
 // once the machine has left the fleet (myce leave) and holds nothing: the
 // service stays down until it is started again, which rejoins.
 func Run(ctx context.Context, cfg Config) error {
@@ -216,6 +216,9 @@ type worker struct {
 	sharedAsked       time.Time         // when kept environments last woke the cleaner
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	productionDisk    map[string]uint64 // the same for waiting production
+	prefetchFailed    string
+	prefetchFailure   string
+	modelProgress     *files.ModelProgress
 	prefetchEvictions uint64
 	prefetchHint      string             // coalesce an uninterrupted series of successful hints
 	prefetchActive    string             // may still be finishing after a hint was withdrawn
@@ -229,6 +232,7 @@ type worker struct {
 	// consumes the pressure event, so readings apply once and in order.
 	memoryRead        sync.Mutex
 	memoryProbes      int           // a read in progress can supersede the last sample
+	retryMemory       chan struct{} // missing RAM at check-in, no probe in progress
 	ramFalling        chan struct{} // the next reading has to come before its period
 	ramFree           uint64        // free RAM in the last reading, at ramAt
 	ramAt             time.Time
@@ -298,6 +302,7 @@ func newWorker(cfg Config) (*worker, error) {
 		tools:       env.NativeToolProbe(),
 		wake:        make(chan struct{}, 1),
 		sampleWake:  make(chan struct{}, 1),
+		retryMemory: make(chan struct{}, 1),
 		ramFalling:  make(chan struct{}, 1),
 		memoryWait:  contract.MemoryPeriod,
 		diskWake:    make(chan struct{}, 1),
@@ -490,7 +495,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 	next := w.clock.After(0)
 	var repair <-chan time.Time
 	for ctx.Err() == nil {
-		var trim, all, asked bool
+		var all, asked bool
 		select {
 		case <-ctx.Done():
 			return
@@ -526,21 +531,17 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				}
 			}
 			next = w.clock.After(time.Hour)
-			trim = true
 		case <-w.cfg.DiskTrim:
 			w.reclaimPreserved(ctx)
-			trim, all, asked = true, true, true
+			all, asked = true, true
 		case <-w.diskWake:
-			trim = true
 		}
-		if w.lend() {
-			trim = true
-		}
+		w.lend()
 		w.mu.Lock()
 		disk, need, production := w.sample.Disk, w.diskNeed, w.productionDisk
 		idlePackages := w.noRetainedData && len(w.attempts) == 0 && len(w.preparations) == 0 && len(w.buildCleanup) == 0
 		if w.noRetainedData {
-			trim, all = true, true
+			all = true
 		}
 		shared := w.noRetainedData && w.inventory.KeepsEnvironments() && !asked
 		w.mu.Unlock()
@@ -570,22 +571,20 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				sweep(ctx, root, 0)
 			}
 		}
-		if trim {
-			var err error
-			if shared {
-				err = files.TrimShared(ctx, w.cfg.Sweeper, w.cfg.Node.CacheRoot)
-			} else {
-				err = w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
-			}
-			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
-				err = cache.TrimIdlePackages(ctx)
-			}
-			if ctx.Err() == nil {
-				if err != nil {
-					log.Printf("worker: cache trim: %v", err)
-				} else if all {
-					log.Printf("worker: idle cache trim complete")
-				}
+		var err error
+		if shared {
+			err = files.TrimShared(ctx, w.cfg.Sweeper, w.cfg.Node.CacheRoot)
+		} else {
+			err = w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
+		}
+		if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
+			err = cache.TrimIdlePackages(ctx)
+		}
+		if ctx.Err() == nil {
+			if err != nil {
+				log.Printf("worker: cache trim: %v", err)
+			} else if all {
+				log.Printf("worker: idle cache trim complete")
 			}
 		}
 		w.requestSample()
@@ -644,6 +643,8 @@ func (w *worker) sampleLoop(ctx context.Context) {
 			return
 		case <-w.sampleWake:
 			full = true
+		case <-w.retryMemory:
+			tick = true
 		case <-w.ramFalling: // seen by a full sample while the loop waited
 		case <-running:
 			running, sampled = nil, w.clock.Now()
@@ -771,7 +772,7 @@ func (w *worker) start(ctx context.Context) error {
 		return err
 	}
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
-	inv.WheelImages = false
+	inv.WheelImages, inv.SourceParts = false, true
 	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
@@ -1147,11 +1148,11 @@ func (w *worker) cycle(ctx context.Context) {
 		}
 	}
 	w.diskBuilds = nil
-	// A build can withdraw its capability while the old inventory is in flight.
-	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
-		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageProbePending == w.inventory.WheelImageProbePending &&
-		c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure && sameTools(*c.Inventory, w.inventory) {
-		w.sentInv = true
+	// Inventory can change while the queue acknowledges an earlier report.
+	if c.Inventory != nil {
+		current := w.inventory
+		_, current.ResidentStages = w.cfg.API.(contract.PipelineControl)
+		w.sentInv = sameInventory(*c.Inventory, current)
 	}
 	if !w.saved {
 		w.saved = writeAtomic(sessionPath(w.cfg.Node.StateRoot), []byte(w.session)) == nil
@@ -1210,6 +1211,7 @@ func (w *worker) cycle(ctx context.Context) {
 		if w.prefetching != nil {
 			w.prefetchEnd()
 		}
+		w.prefetchFailed, w.prefetchFailure, w.modelProgress = "", "", nil
 		w.prefetchHint, w.prefetchActive, w.prefetchStop, w.prefetching = "", "", nil, nil
 	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
@@ -1324,7 +1326,9 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		w.prefetching, w.prefetchEnd = context.WithCancel(ctx)
 	}
 	all := w.prefetching
-	run, stop := context.WithCancel(all)
+	progress := new(files.ModelProgress)
+	w.modelProgress = progress
+	run, stop := context.WithCancel(progress.Track(all))
 	w.prefetchHint, w.prefetchEvictions = job, evictions
 	w.prefetchActive, w.prefetchStop = job, stop
 	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
@@ -1332,7 +1336,11 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		defer stop()
 		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
-			err = stager.Prefetch(all, run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
+			fetch := run
+			if len(inputs.Models) > 0 && !inputs.AllowGatedModels {
+				fetch = files.PublicModelsOnly(fetch)
+			}
+			err = stager.Prefetch(all, fetch, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
 		}
 		w.mu.Lock()
 		// Replacement cancels run under this lock, even if the queue
@@ -1340,15 +1348,41 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		current := run.Err() == nil
 		if current {
 			w.prefetchActive, w.prefetchStop = "", nil
+			if err == nil && w.prefetchFailed == job {
+				w.prefetchFailed, w.prefetchFailure = "", ""
+			} else if err != nil && !requestStale(err) && !strings.Contains(job, "@") {
+				w.prefetchFailed = job
+				w.prefetchFailure = prefetchFailure(err)
+			}
 			if err != nil {
 				w.prefetchHint = ""
 			}
 		}
 		w.mu.Unlock()
-		if current && err != nil {
+		if current && err == nil {
+			w.requestSample()
+		}
+		if current && err != nil && !requestStale(err) {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
 	})
+}
+
+func prefetchFailure(err error) string {
+	if cause, ok := files.CauseOf(err); ok {
+		switch cause.Code {
+		case "model_requires_launch":
+			return "model access requires launch"
+		case "model_snapshot_access":
+			return "the model hub denied access"
+		case "model_snapshot_revision":
+			return "model revision unavailable"
+		case "model_snapshot_mismatch":
+			return "model verification failed"
+		}
+		return strings.ReplaceAll(cause.Class, "_", " ")
+	}
+	return "transfer failed"
 }
 
 func sameJob(a, b string) bool {
@@ -1584,7 +1618,7 @@ func (w *worker) leavingLocked() bool {
 
 // observe takes one sample, or with full false only the memory reading, and
 // applies the worker's own rules to it: memory v2 R4's immediate stop as soon
-// as memory is read, and on a full sample what gives way to the owner (MY-72)
+// as memory is read, and on a full sample what gives way to the owner
 // once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
 	if full {
@@ -1660,7 +1694,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				continue
 			}
 			if i := slices.IndexFunc(s.Attempts, func(r contract.AttemptReading) bool { return r.Ref == a.ref && !r.Incomplete }); i >= 0 {
-				back = contract.AddBytes(back, s.Attempts[i].Footprint["ram"])
+				back = contract.AddBytes(back, s.Attempts[i].Releasable("ram"))
 			} else {
 				back = math.MaxUint64 // nobody knows how much
 			}
@@ -1760,6 +1794,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	}
 	matched := pairedLocked()
 	if matched {
+		if w.prefetchHint != "" && !slices.Equal(w.diskCached, cached) {
+			w.poke()
+		}
 		w.diskReady, w.diskCached = ready, cached
 		w.diskBuilds = builds
 	}
@@ -1801,6 +1838,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 			incomplete := r.Incomplete
 			if incomplete {
 				r = a.reading
+				r.Containers = s.Attempts[i].Containers
 				r.Ref, r.Clean = a.ref, false
 			} else if a.reading.Ref == a.ref {
 				r.Clean = r.Clean && a.reading.Clean
@@ -1847,7 +1885,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 		w.sample.Sequence++
 		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 		w.sample.MemoryStale = s.MemoryStale
-		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost {
+		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost && hasRAM(s) {
 			// A heartbeat can miss each fresh sample when the two loops
 			// run at the same cadence. Send the paired reading promptly.
 			w.refreshRAM, w.reportFreshMemory = false, false
@@ -2078,6 +2116,10 @@ func (w *worker) checkin() contract.Checkin {
 		Attempts:           []contract.AttemptReport{},
 		NeededVersion:      w.neededVersion,
 	}
+	if _, ok := w.cfg.API.(contract.PrefetchSource); ok && retain && w.ledger != "" {
+		c.Sample.InputFetch = &contract.InputFetch{Job: w.prefetchActive, Failed: w.prefetchFailed, Failure: w.prefetchFailure}
+		w.modelProgress.Report(c.Sample.InputFetch)
+	}
 	c.Sample.Relieves = true
 	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = w.stoppingLocked() > 0
@@ -2154,7 +2196,16 @@ func (w *worker) checkin() contract.Checkin {
 	// room before staging or reserving bytes for a build.
 	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed
 	c.Sample.MemoryStale = w.memoryStaleLocked()
-	w.reportFreshMemory = c.Sample.MemoryStale
+	w.reportFreshMemory = c.Sample.MemoryStale || !hasRAM(c.Sample)
+	// An idle worker has no memory ticks. Repair a failed or absent
+	// reading alongside this check-in. A launch and a probe in progress
+	// already arrange their own replacement. Only recovery wakes a report.
+	if w.reportFreshMemory && !w.awaitingHost && w.unpaired == 0 && w.memoryProbes == 0 {
+		select {
+		case w.retryMemory <- struct{}{}:
+		default:
+		}
+	}
 	w.reportFreshHost = w.hostProbes != 0
 	if !w.sentInv {
 		inv := w.inventory
@@ -2190,6 +2241,10 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
 	return c
+}
+
+func hasRAM(s contract.Sample) bool {
+	return slices.ContainsFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
 }
 
 func (w *worker) memoryStaleLocked() bool {
@@ -2298,10 +2353,12 @@ func recordToolChecks(asked, found *[]string, versions *map[string]string, check
 	return true
 }
 
-func sameTools(sent, current contract.Inventory) bool {
-	return slices.EqualFunc(sent.ExecutionLanes(), current.ExecutionLanes(), func(a, b contract.ExecutionLane) bool {
-		return a.ToolProbeFailed == b.ToolProbeFailed && slices.Equal(a.ToolsAsked, b.ToolsAsked) && maps.Equal(a.ToolVersions, b.ToolVersions)
-	})
+func sameInventory(sent, current contract.Inventory) bool {
+	// A durable check-in can round-trip through JSON, where omitted fields
+	// can make nil and empty slices indistinguishable.
+	a, aErr := json.Marshal(sent)
+	b, bErr := json.Marshal(current)
+	return aErr == nil && bErr == nil && bytes.Equal(a, b)
 }
 
 // apply carries out a reply. Every directive is idempotent by Ref.
@@ -2320,6 +2377,11 @@ func (w *worker) apply(reply contract.CheckinReply) {
 			if a == nil && !w.off && !w.reclaiming[d.Ref] && d.Launch != nil && d.Launch.Ref == d.Ref {
 				if d.Permit != nil && d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy) {
 					continue
+				}
+				if version := d.Launch.Pin; version != nil {
+					w.launches.pins = slices.DeleteFunc(w.launches.pins, func(pin launchPin) bool {
+						return pin.version == *version
+					})
 				}
 				w.startLocked(*d.Launch)
 			}
@@ -2381,6 +2443,9 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		log.Printf("worker: inventory: %v", err)
+		w.mu.Lock()
+		w.readInv = true
+		w.mu.Unlock()
 		return
 	}
 	w.mu.Lock()
@@ -2390,7 +2455,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
-	inv.WheelImages = w.inventory.WheelImages
+	inv.WheelImages, inv.SourceParts = w.inventory.WheelImages, w.inventory.SourceParts
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
@@ -2448,13 +2513,28 @@ func (w *worker) letAllGo() {
 // goodbye tells the queue this machine is going, with the notice a machine
 // sends before it sleeps, so the queue gives it nothing more and moves its
 // work at once. A plain stop or restart with attempts here says nothing:
-// they keep running for the next worker process (MY-55), and moving them
+// they keep running for the next worker process, and moving them
 // would run them twice.
 func (w *worker) goodbye() {
+	final := w.cfg.Final != nil && w.cfg.Final()
 	if w.lastCheckin.IsZero() {
+		if final {
+			// The recovered attempts still belong to the prior session.
+			// Stop their processes and keep custody until the queue can reconcile them.
+			w.mu.Lock()
+			for _, a := range w.attempts {
+				if proc, ok := a.proc.(treeTiming); ok && !proc.TreeExitAt().IsZero() {
+					continue // the result may still be draining its logs
+				}
+				// A recovered save has already received TERM. Do not leave its
+				// escalation to a timer that ends with this worker.
+				w.haltLocked(a, stopReq{cause: contract.StopLeave, kill: a.stop != nil && !a.xpu})
+			}
+			w.mu.Unlock()
+			w.waitForTrees(true)
+		}
 		return
 	}
-	final := w.cfg.Final != nil && w.cfg.Final()
 	ends := final || w.cfg.Ends != nil && w.cfg.Ends()
 	w.mu.Lock()
 	if w.asleep {
@@ -2481,11 +2561,15 @@ func (w *worker) endTrees(all bool) {
 	if all {
 		w.letAllGo()
 	}
+	w.waitForTrees(false)
+}
+
+func (w *worker) waitForTrees(held bool) {
 	for deadline := time.Now().Add(goodbyeFor); time.Now().Before(deadline); {
 		w.mu.Lock()
 		busy := false
 		for _, a := range w.attempts {
-			busy = busy || a.letGo && a.holdsResources()
+			busy = busy || (held || a.letGo) && a.holdsResources()
 		}
 		w.mu.Unlock()
 		if !busy {

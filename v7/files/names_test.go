@@ -108,13 +108,7 @@ func TestNamesThatThisDiskMerges(t *testing.T) {
 // A shared folder that an older release unpacked, and that lost a file then, is
 // not used again.
 func TestAMergedTreeInTheCacheIsNotUsed(t *testing.T) {
-	probe := t.TempDir()
-	if err := os.WriteFile(filepath.Join(probe, "a"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(probe, "A")); err != nil {
-		t.Skip("this disk keeps both")
-	}
+	folds(t)
 	nas, cache := t.TempDir(), t.TempDir()
 	in := contract.SharedInput{Archive: "tar", NAS: "in.tar", UnpackedBytes: 1 << 20}
 	packed(t, filepath.Join(nas, in.NAS), []string{"Data.txt", "data.txt"})

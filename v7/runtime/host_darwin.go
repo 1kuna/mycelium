@@ -74,6 +74,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -132,7 +133,7 @@ func mountEnvironment([]string, bool) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 
-func openEnvironmentOverlay([]string) error {
+func openEnvironmentOverlay([]string, int, bool) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 
@@ -228,6 +229,8 @@ type computeMemory struct{}
 func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
 
 func setOOMScore(int) error { return nil }
+
+func preferWholeCores(int) {}
 
 func (darwinHost) devices(*plan, []int, computeMemory) (deviceUsage, error) {
 	return deviceUsage{}, nil // unified: phys_footprint already counts Metal memory
@@ -399,3 +402,9 @@ func reapOrphans(bool) error { return nil }
 func confine(string, []string) error { return fmt.Errorf("runtime: no Landlock confiner on macOS") }
 
 func ownCgroup() (string, error) { return "", nil } // no cgroups on macOS
+
+func engineEnv(*plan)                                        {}
+func superviseEngines(*plan, io.Writer) func()               { return func() {} }
+func (*process) addContainers(*usage, *[]int) (string, bool) { return "", false }
+
+func useEngines(*plan) {}

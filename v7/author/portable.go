@@ -3,6 +3,7 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"debug/elf"
 	"debug/macho"
@@ -67,6 +68,8 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 // Discovery stays on the submitter. Report names from the approved snapshot,
 // never inferred contents, environment values or local input paths.
 type Discovery struct {
+	dir              string
+	loose            bool
 	platformDeclared bool
 	preview          bool
 	localReferences  []string
@@ -76,6 +79,7 @@ type Discovery struct {
 	trial            []string // the first trial's arguments, inspected with the shared command
 	returns          bool
 	keep, makes      []string
+	outputs          []string // explicit outputs and inferred paths protected from omission
 	Named            []string `json:"-"` // sent because the command names them
 	Notes            []string `json:"-"`
 	Observed         struct {
@@ -229,6 +233,14 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 			path.Base(tool), a, b, a, b)
 	}
 	launcher := slices.Contains(launchers, path.Base(tool))
+	// An unversioned requirements file cannot supply a general launcher.
+	// Python and explicitly selected environments still require a version.
+	if launcher && python == "requirements.txt" && !uv && !pixi {
+		if version, err := projectPython(root); err == nil && version == "" {
+			unused = append(unused, python)
+			python = ""
+		}
+	}
 	switch {
 	case npm && family == "node":
 		return "package-lock.json", nil, nil
@@ -478,7 +490,7 @@ options:
 			if arg == "-" || arg == "" {
 				break
 			}
-			file, err := t.nodeEntry(arg)
+			file, err := t.nodeEntry(d.projectPath(arg))
 			if err != nil {
 				return nil, err
 			}
@@ -608,7 +620,7 @@ func (t *scriptTree) nodeEntry(name string) (string, error) {
 // Installed modules can come from the environment. For project modules,
 // check the committed tree so export-ignore cannot hide a missing entry.
 func (pl *plan) moduleFile(ctx context.Context, module string, present func(string) bool) (string, error) {
-	base := strings.ReplaceAll(module, ".", "/")
+	base := pl.discovery.projectPath(strings.ReplaceAll(module, ".", "/"))
 	script, main, init := base+".py", base+"/__main__.py", base+"/__init__.py"
 	files, err := git(ctx, pl.root, "--literal-pathspecs", "ls-tree", "--name-only", "-z", pl.Source.Git,
 		"--", script, main, init).Output()
@@ -647,7 +659,7 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTre
 			if arg == "" || arg == "-" {
 				return "", nil
 			}
-			file := path.Clean(strings.ReplaceAll(arg, "\\", "/"))
+			file := path.Clean(strings.ReplaceAll(pl.discovery.projectPath(arg), "\\", "/"))
 			main := path.Join(file, "__main__.py")
 			if file == "." || strings.HasSuffix(arg, "/") || tree.present(main) {
 				file = main
@@ -685,7 +697,7 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTre
 			if !local {
 				return "", nil
 			}
-			tree.pythonRoot = "."
+			tree.pythonRoot = pl.discovery.projectPath(".")
 			return pl.moduleFile(ctx, module, tree.present)
 		default:
 			return "", nil
@@ -703,12 +715,13 @@ type uvRun struct{ script, check bool }
 // only when the command needs the same environment as the builder.
 func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error) {
 	args := s.Run.Command
-	if len(args) < 2 || args[0] != "uv" || args[1] != "run" || s.Environment.LockFile != "uv.lock" {
+	if len(args) < 2 || args[0] != "uv" || args[1] != "run" || path.Base(s.Environment.LockFile) != "uv.lock" {
 		return mode, nil
 	}
 	// uv.toml overrides pyproject.toml, but isn't part of the worker's
 	// locked environment. Even an ignored local file changes uv run.
-	if _, err := os.Lstat(filepath.Join(pl.root, "uv.toml")); !os.IsNotExist(err) || files["uv.toml"] || s.Inputs["uv.toml"] != "" {
+	config := lockDir(s.Environment) + "uv.toml"
+	if _, err := os.Lstat(filepath.Join(pl.root, config)); !os.IsNotExist(err) || files[config] || s.Inputs[config] != "" {
 		return mode, errors.New("uv run uses uv.toml outside the locked pair, move its settings into [tool.uv] in pyproject.toml or use an adapter")
 	}
 	args = args[2:]
@@ -877,7 +890,7 @@ func (d *Discovery) lockError(err error) error {
 // Inspect the exact archive. Git export rules can omit a tracked file.
 // Never execute the command, source the environment or contact an external
 // dependency to discover a requirement.
-func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[string]bool) error {
+func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manifest, files map[string]bool) error {
 	d := pl.discovery
 	uv, err := pl.prepareUV(s, files)
 	if err != nil {
@@ -895,7 +908,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	var name string
 	tree := scriptTree{files: files, inputs: s.Inputs, index: map[string]scriptRange{}, imports: map[string]bool{}, remaining: maxDocument}
 	if direct {
-		name = cmd[0]
+		name = d.projectPath(cmd[0])
 		python = python || strings.HasSuffix(name, ".py")
 		tree.pythonRoot = path.Dir(name)
 	} else if python {
@@ -904,7 +917,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 			return err
 		}
 	} else if (cmd[0] == "sh" || cmd[0] == "bash") && len(cmd) > 1 && !strings.HasPrefix(cmd[1], "-") {
-		name = cmd[1]
+		name = d.projectPath(cmd[1])
 	}
 	if name != "" {
 		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
@@ -916,7 +929,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 				return errInlineScript
 			}
 		}
-		if !portable(name) || direct && cmd[0] != name && cmd[0] != "./"+name {
+		if !portable(name) || direct && d.dir == "" && cmd[0] != name && cmd[0] != "./"+name {
 			return errors.New("use a path inside the project or stage the file with --input")
 		}
 	}
@@ -929,36 +942,24 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		if strings.HasPrefix(arg, "https://") || strings.HasPrefix(arg, "http://") {
 			d.Inferred.Network = true
 		}
-		args[path.Clean(arg)] = true
+		args[path.Clean(d.projectPath(arg))] = true
 	}
-	f, err := os.Open(archive)
+	f, done, err := openSource(stage, source)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer done()
 	tree.archive = f
 	tr := tar.NewReader(f)
 	var sources []string
 	found := false
 	for {
-		h, err := tr.Next()
+		h, err := pl.nextSourceFile(tr)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return err
-		}
-		why := "looks like a credential"
-		stop := credentialFile(h.Name)
-		if !stop && settingsFile.MatchString(h.Name) && h.Typeflag == tar.TypeReg {
-			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
-			if err != nil {
-				return err
-			}
-			stop, why = secretSetting(data), "holds a password or token"
-		}
-		if stop {
-			return fmt.Errorf("nothing was sent: %s %s, and those stay on this machine. Take it out of Git, or add this line to .gitattributes to leave it out of jobs: /%s export-ignore", h.Name, why, h.Name)
 		}
 		if _, output := s.Reference[h.Name]; output || slices.Contains(d.localReferences, h.Name) {
 			return errors.New("keep reference files and expected output paths outside frozen source, use export-ignore in .gitattributes")
@@ -1013,8 +1014,14 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		}
 		if direct {
 			span := tree.index[name]
-			if err := executableTargets(s, data, io.NewSectionReader(f, span.offset, span.size)); err != nil {
+			var detected spec
+			if err := executableTargets(&detected, data, io.NewSectionReader(f, span.offset, span.size)); err != nil {
 				return err
+			}
+			if len(detected.Targets) > 0 {
+				if s.Targets = intersectTargets(s.Targets, detected.Targets); len(s.Targets) == 0 {
+					return errors.New("executable has no build matching the requested OS and architecture")
+				}
 			}
 			if scriptTool(data) != d.tool {
 				return errors.New("interpreter differs from committed source, check Git export rules and retry")
@@ -1086,8 +1093,11 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		}
 		s.Run.Command = slices.Clone(s.Run.Command[:shared])
 	}
+	if d.dir != "" {
+		s.Run.Command = append([]string{"sh", "-c", inDirectory, "myce-cd", "./" + d.dir}, s.Run.Command...)
+	}
 	if d.returns {
-		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes)
+		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes, d.outputs)
 	}
 	if d.suite.git {
 		s.Run.Command = gitCheckout(s.Run.Command, slices.Sorted(maps.Keys(s.Inputs)))
@@ -1160,6 +1170,8 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 	script.WriteString("case \"${MYCE_PLATFORM:-}\" in\n")
 	d.Inferred.Builds = make(map[string][]string, len(units))
 	s.Run.PlatformTools = make(map[string][]string, len(units))
+	declared := s.Targets
+	s.Targets = nil
 	for _, backend := range backends {
 		u := units[backend]
 		fmt.Fprintf(&script, "%s) %s -o \"$1\" \"$1\"%s ;;\n", backend, strings.Join(u.compiler, " "), u.suffix)
@@ -1168,6 +1180,9 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 		if backend != "cpu" || !hardGPU {
 			s.Targets = append(s.Targets, target{Platform: backend})
 		}
+	}
+	if s.Targets = intersectTargets(declared, s.Targets); len(s.Targets) == 0 {
+		return errors.New("native builds and requested targets leave no way to run this job")
 	}
 	script.WriteString("*) echo 'no native implementation for the awarded platform' >&2; exit 1 ;;\nesac\nexec \"$@\"")
 	s.Run.Command = append([]string{"sh", "-ec", script.String(), "myce-build", "./" + name}, s.Run.Command[1:]...)
@@ -1272,4 +1287,38 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 		return noBuild
 	}
 	return nil
+}
+
+// A discovered build and a declared target both constrain the final route.
+func intersectTargets(declared, discovered []target) []target {
+	if len(declared) == 0 {
+		return discovered
+	}
+	conflicts := func(a, b string) bool { return a != "" && b != "" && a != b }
+	var compatible []target
+	for _, build := range discovered {
+		for _, requested := range declared {
+			if conflicts(requested.OS, build.OS) || conflicts(requested.Arch, build.Arch) ||
+				conflicts(requested.Platform, build.Platform) {
+				continue
+			}
+			t := target{OS: cmp.Or(build.OS, requested.OS), Arch: cmp.Or(build.Arch, requested.Arch),
+				Platform: cmp.Or(build.Platform, requested.Platform)}
+			if !slices.Contains(compatible, t) {
+				compatible = append(compatible, t)
+			}
+		}
+	}
+	return compatible
+}
+
+// The checkout and collection scripts operate at the root. Only the user's
+// program changes directory. Pass the path as data, including spaces and quotes.
+const inDirectory = `CDPATH= cd "$1" || exit; shift; exec "$@"`
+
+func (d *Discovery) projectPath(arg string) string {
+	if d == nil || d.dir == "" || path.IsAbs(arg) {
+		return arg
+	}
+	return path.Join(d.dir, arg)
 }

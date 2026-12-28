@@ -2798,7 +2798,7 @@
         },
         "advanced": {
           "$ref": "#/$defs/Advanced",
-          "description": "Read-only MY-54 view: the advanced settings this job changed from their defaults; absent when all keep their defaults. Never persisted. Disk, size, resume, failure-evidence and requirement-reason payloads keep their own fields.",
+          "description": "Read-only view: the advanced settings this job changed from their defaults; absent when all keep their defaults. Never persisted. Disk, size, resume, failure-evidence and requirement-reason payloads keep their own fields.",
           "x-contract": "diagnostic"
         },
         "allocated_devices": {
@@ -5872,7 +5872,7 @@
       "properties": {
         "advanced": {
           "$ref": "#/$defs/Advanced",
-          "description": "Authoring section (MY-54). Stored and replied specs carry these values in their flat fields for one release, so this is absent from replies; read job.advanced instead.",
+          "description": "Authoring section. Stored and replied specs carry these values in their flat fields for one release, so this is absent from replies; read job.advanced instead.",
           "x-contract": "diagnostic"
         },
         "after": {

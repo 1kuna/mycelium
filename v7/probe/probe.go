@@ -26,19 +26,24 @@ import (
 	"mycelium/v7/runtime"
 )
 
-// Local is the prober for this machine.
-func Local(cfg contract.NodeConfig) contract.Prober {
-	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pressure: openPressure()}
+// Local is the prober for this machine. The caller closes it when done.
+func Local(cfg contract.NodeConfig) *local {
+	ctx, stop := context.WithCancel(context.Background())
+	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pressure: openPressure(),
+		stop: stop, done: make(chan struct{})}
 	p.cpu.base.busy, p.cpu.base.total, _ = readCPU() // the first sample's base
-	go p.watch()
+	go p.watch(ctx)
 	return p
 }
 
 type local struct {
 	cfg     contract.NodeConfig
 	signals chan contract.HostSignal
+	stop    context.CancelFunc
+	done    chan struct{}
 
 	mu       sync.Mutex
+	closed   bool
 	inv      *contract.Inventory
 	cpu      cpuMeter
 	lastAt   time.Time
@@ -51,7 +56,18 @@ func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
 
 func (p *local) AllowSleep() { allowSleep() }
 
+// Close stops this probe's watcher and releases its pressure reader.
+func (p *local) Close() {
+	p.stop()
+	<-p.done
+}
+
 func (p *local) emit(s contract.HostSignal) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
 	select {
 	case p.signals <- s:
 	default: // the next sample carries the same state
@@ -61,7 +77,12 @@ func (p *local) emit(s contract.HostSignal) {
 // CurrentInventory takes one local reading without starting a watcher.
 // stateRoot is the installed worker's, whose fingerprint it reports.
 func CurrentInventory(ctx context.Context, stateRoot string) (contract.Inventory, error) {
-	return (&local{cfg: contract.NodeConfig{StateRoot: stateRoot}}).Inventory(ctx)
+	return InventoryFor(ctx, contract.NodeConfig{StateRoot: stateRoot})
+}
+
+// InventoryFor takes one reading using the supplied worker configuration.
+func InventoryFor(ctx context.Context, cfg contract.NodeConfig) (contract.Inventory, error) {
+	return (&local{cfg: cfg}).Inventory(ctx)
 }
 
 // Inventory reads the machine's hardware, devices, tools and isolation.
@@ -140,7 +161,10 @@ func keptFingerprint(stateRoot string, inv contract.Inventory, osVer string) str
 	path := filepath.Join(stateRoot, fingerprintsFile)
 	kept := map[string]string{}
 	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &kept)
+		if err := json.Unmarshal(b, &kept); err != nil {
+			log.Printf("probe: decode %s: %v", path, err)
+			kept = nil
+		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("probe: read %s: %v", path, err)
 		return now
@@ -172,14 +196,18 @@ func fingerprint(inv contract.Inventory, osVer string) string {
 
 // Sample takes one live reading of the machine and its attempts.
 func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	return p.sample(ctx, attempts, memory, readCPU)
+}
+
+func (p *local) sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample), cpu func() (uint64, uint64, error)) (contract.Sample, error) {
 	s, err := p.Memory(ctx, attempts)
 	if err != nil {
 		return s, err
 	}
 	memory(s)
-	busy, all, err := readCPU()
-	if err != nil {
-		return s, err
+	busy, all, cpuErr := cpu()
+	if cpuErr != nil {
+		log.Printf("probe: CPU reading: %v", cpuErr)
 	}
 	p.mu.Lock()
 	inv := *p.inv // Memory read it
@@ -195,7 +223,11 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 		interval = 0
 	}
 	p.lastAt = s.At
-	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all}, s.At)
+	idle := p.cpu.last
+	if cpuErr == nil {
+		idle = p.cpu.idle(cpuTicks{busy, all}, s.At)
+	}
+	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
@@ -206,7 +238,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 	}
 	s.DiskStale = p.cfg.StateRoot != "" && !state || p.cfg.CacheRoot != "" && !cache
 
-	o := ownerSignals()
+	o := ownerSignals(ctx)
 	s.Owner = pres
 	s.Owner.OnExternal, s.Owner.Cool = o.ac, o.cool
 	if pres.Personal {
@@ -248,6 +280,12 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		// own limit, so it says nothing about room. A macOS warning is a
 		// sustained level.
 		ram.Pressure = ram.OSWarning && goruntime.GOOS != "linux"
+		// Installed memory does not change while the worker runs. When this
+		// reading lost the total, the inventory's still applies, so measured
+		// low memory keeps protecting the machine.
+		if ram.CapacityBytes == 0 {
+			ram.CapacityBytes = inv.RAMBytes
+		}
 		s.Pools = append(s.Pools, ram)
 	}
 	// A missing reading is different from a measured zero. Omit the pool
@@ -264,7 +302,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	return s, nil
 }
 
-// presence is the machine's kind and the owner's switch (MY-65, MY-72). A
+// presence is the machine's kind and the owner's switch. A
 // personal machine's switch is its worker itself: the menu-bar app's On
 // starts the worker's launch agent and Off runs myce leave --now, so a
 // running worker is a machine switched On, which lends fully.
@@ -309,15 +347,25 @@ func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 }
 
 // watch is the probe's own loop for what must not wait for the worker's
-// next sample: the owner's return on a personal machine (MY-65 freezes
+// next sample: the owner's return on a personal machine (work freezes
 // within a second) and the machine waking. Sleep notices arrive from the
 // platform as they happen.
-func (p *local) watch() {
+func (p *local) watch(ctx context.Context) {
+	defer close(p.done)
+	defer func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.pressure.close()
+		p.closed = true
+		close(p.signals)
+	}()
 	sleepSoon := sleepNotices()
 	awake, asleep := clocks()
 	period := watchPeriod
-	for {
+	for ctx.Err() == nil {
 		select {
+		case <-ctx.Done():
+			return
 		case <-sleepSoon:
 			p.emit(contract.SignalSleepSoon)
 		case <-time.After(period):
@@ -333,7 +381,7 @@ func (p *local) watch() {
 		if inv == nil || !presence(p.cfg, inv.Chassis).Personal {
 			continue
 		}
-		o := ownerSignals()
+		o := ownerSignals(ctx)
 		p.mu.Lock()
 		was := p.here
 		here := p.ownerHere(o.idle, period)
@@ -347,7 +395,7 @@ func (p *local) watch() {
 }
 
 // watchPeriod is how often the owner's input and the clocks are read: under
-// MY-65's one second to freeze, with input idle time cheap to read.
+// one second to freeze, with input idle time cheap to read.
 const watchPeriod = 250 * time.Millisecond
 
 // ownerHere decides presence from input idle time against the owner's usual
@@ -393,5 +441,8 @@ func (p *pauses) usual() time.Duration {
 // FreeRAM is memory no program holds, and the machine's memory in all.
 func FreeRAM() (free, total uint64, err error) {
 	p, err := hostMemory()
+	if err == nil && p.CapacityBytes == 0 {
+		return 0, 0, errors.New("probe: total RAM unavailable")
+	}
 	return p.FreeBytes, p.CapacityBytes, err
 }

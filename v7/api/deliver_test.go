@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -123,6 +125,22 @@ func TestWebhookWaitsForPiecesAndRetries(t *testing.T) {
 	}
 }
 
+type observeRecordFailure struct {
+	*fakeQueue
+	failed chan<- error
+}
+
+func (q observeRecordFailure) RecordCompletionDelivery(ctx context.Context, id string, outcome contract.WebhookOutcome) error {
+	err := q.fakeQueue.RecordCompletionDelivery(ctx, id, outcome)
+	if err != nil {
+		select {
+		case q.failed <- err:
+		default:
+		}
+	}
+	return err
+}
+
 // Delivery never stops the queue: an ended event stream resumes from the
 // last sequence delivered, and a pass whose record can't be saved is logged
 // and run again until the record is saved.
@@ -135,15 +153,17 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Deliver(ctx, f, "", []string{"127.0.0.0/8", "::1"}, clock) }()
+	failed := make(chan error, 1)
+	observed := observeRecordFailure{f, failed}
+	go func() { done <- Deliver(ctx, observed, "", []string{"127.0.0.0/8", "::1"}, clock) }()
 	eventually(t, "Deliver to subscribe", func() bool { return f.subscribers() == 1 })
 	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateRunning})
-	time.Sleep(20 * time.Millisecond)
 
+	writeErr := errors.New("database is locked")
 	f.mu.Lock()
 	close(f.subs[0]) // the stream ends without ctx ending
 	f.subs = nil
-	f.errs["RecordCompletionDelivery"] = errors.New("database is locked")
+	f.errs["RecordCompletionDelivery"] = writeErr
 	f.mu.Unlock()
 	eventually(t, "Deliver to resubscribe", func() bool { return f.subscribers() == 1 })
 	f.mu.Lock()
@@ -157,7 +177,16 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	f.setView(j)
 	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateSucceeded})
 	eventually(t, "the completion", func() bool { return len(rcv.events()) == 1 })
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case err := <-failed:
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("saving the completion: %v", err)
+		}
+	case err := <-done:
+		t.Fatalf("Deliver returned before saving the completion: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery never attempted to save the completion")
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("Deliver returned: %v", err)
@@ -290,13 +319,12 @@ func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
 }
 
 // Health alerts reach the hook once on opening and once on closing, as JSON
-// on stdin, without the fleet token in its environment; a restart sends
-// nothing again, and a failing --check refuses to start.
+// on stdin, without the fleet token in its environment. A restart sends nothing again.
 func TestHealthHook(t *testing.T) {
 	t.Setenv(contract.EnvToken, token)
 	dir := t.TempDir()
 	hook := filepath.Join(dir, "hook")
-	script := "#!/bin/sh\nif [ \"$1\" = --check ]; then exit 0; fi\nn=$(ls " + dir + " | wc -l | tr -d ' ')\ncat > " + dir + "/$n.json\nenv > " + dir + "/$n.env\n"
+	script := "#!/bin/sh\nif [ \"$1\" = --check ]; then exit 3; fi\nn=$(ls " + dir + " | wc -l | tr -d ' ')\ncat > " + dir + "/$n.json\nenv > " + dir + "/$n.env\n"
 	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -343,11 +371,62 @@ func TestHealthHook(t *testing.T) {
 			t.Errorf("the hook saw the fleet token")
 		}
 	}
-	broken := filepath.Join(dir, "broken")
-	_ = os.WriteFile(broken, []byte("#!/bin/sh\nexit 3\n"), 0o755)
-	if err := Deliver(context.Background(), f, broken, nil, clock); err == nil || !strings.Contains(err.Error(), "check failed") {
-		t.Errorf("broken hook: %v", err)
+}
+
+func TestBlockedHealthCheckDoesNotDelayCompletion(t *testing.T) {
+	hook := filepath.Join(t.TempDir(), "hook")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\ntouch \"$0.started\"\nexec sleep 60\n"), 0700); err != nil {
+		t.Fatal(err)
 	}
+	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
+	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
+	stop := start(t, f, hook, clock)
+	defer func() {
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	eventually(t, "blocked check", func() bool { _, err := os.Stat(hook + ".started"); return err == nil })
+	job := finished("example", contract.StateFailed)
+	job.CompletionTarget = "agent"
+	f.setView(job)
+	f.publish(contract.Event{Kind: "job", Job: job.ID, State: job.State})
+	eventually(t, "completion during check", func() bool { return f.completionOutcome(job.ID).Delivered })
+}
+
+func TestHealthHookFailureIsLoggedAndRetried(t *testing.T) {
+	hook := filepath.Join(t.TempDir(), "hook")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 3\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	f, clock := newFake(), contract.NewFakeClock(t0)
+	f.view.Machines = []contract.MachineView{{ID: "fixture", Silent: true, Sample: contract.Sample{At: t0.Add(-time.Hour)}}}
+	d := healthDelivery{q: f, clock: clock, hook: hook, due: map[string]time.Time{}, health: map[string]healthRecord{}}
+	next, err := d.pass(t.Context())
+	if err != nil || !next.After(t0) || d.health["machine_silent/fixture"].Failures != 1 {
+		t.Fatalf("health hook failure did not schedule a retry: %v, %v, %+v", next, err, d.health)
+	}
+	if !strings.Contains(logs.String(), "machine_silent/fixture") || !strings.Contains(logs.String(), "exit status 3") {
+		t.Fatalf("health hook failed without a diagnostic: %q", logs.String())
+	}
+	for range 6 {
+		clock.Advance(next.Sub(clock.Now()))
+		next, err = d.pass(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.errs["SetSetting"] = errors.New("unchanged backoff must not rewrite the map")
+	clock.Advance(next.Sub(clock.Now()))
+	next, err = d.pass(t.Context())
+	if err != nil || next.Sub(clock.Now()) != 320*time.Second {
+		t.Fatalf("steady retry: %v, %v", next, err)
+	}
+
 }
 
 type observedWait struct {
@@ -379,9 +458,14 @@ func TestWaitLongPoll(t *testing.T) {
 	}
 	reply := make(chan map[string]any, 1)
 	go func() { reply <- post(`{"ids":["example"],"after":{"example":3},"seconds":30}`) }()
-	eventually(t, "the waiter to subscribe", func() bool { return f.subscribers() == 1 })
+
 	select {
 	case <-read:
+		// The fake retains canceled subscriptions. The immediate reply
+		// opened the first one. This poll must subscribe before reading.
+		if got := f.subscribers(); got != 2 {
+			t.Fatalf("got %d subscriptions, want one per poll", got)
+		}
 	case <-t.Context().Done():
 		t.Fatal(t.Context().Err())
 	}

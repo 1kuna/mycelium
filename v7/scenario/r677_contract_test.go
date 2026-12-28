@@ -36,7 +36,10 @@ func (f *fleet) call(method, path string, body any) (int, []byte) {
 		f.t.Fatal(err)
 	}
 	defer res.Body.Close()
-	data, _ := io.ReadAll(res.Body)
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	return res.StatusCode, data
 }
 
@@ -54,7 +57,7 @@ func like(t *testing.T, kind pinned.Kind, example string, body []byte) map[strin
 		t.Fatal(err)
 	}
 	if kind == pinned.Job {
-		// MY-78 replaces the project policy with spec.job_priority in job-v2.
+		// Job priority replaces the project policy with spec.job_priority in job-v2.
 		delete(want, "priority_policy")
 	}
 	var got map[string]any

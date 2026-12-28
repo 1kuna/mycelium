@@ -8,14 +8,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -51,21 +54,10 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 		n.Close()
 		t.Fatal(err)
 	}
-	listen := func(addr string) net.Listener {
-		t.Helper()
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { l.Close() })
-		return l
-	}
-	listener := listen("127.0.0.1:0")
-	addr := listener.Addr().String()
 	const prefix = 8
 	path := "/api/files/blobs/" + ref.SHA256
 	stream := make(chan net.Conn, 1)
-	first := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	first := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/jobs/fixture" {
 			json.NewEncoder(w).Encode(contract.Job{ID: "fixture", State: contract.StateSucceeded,
 				OutputRefs: contract.FileManifest{"result": ref}})
@@ -86,9 +78,14 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 			t.Error(err)
 		}
 		stream <- conn
-	})}
-	go first.Serve(listener)
-	t.Cleanup(func() { first.Close() })
+	})
+	var current atomic.Value
+	current.Store(first)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current.Load().(http.HandlerFunc).ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	addr := server.Listener.Addr().String()
 	queueClosed := false
 	t.Cleanup(func() {
 		if !queueClosed {
@@ -104,7 +101,15 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 	}()
 	select {
 	case conn := <-stream:
-		first.Close()
+		current.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Keep ownership of the address, but drop every request while the queue is down.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+		}))
 		conn.Close()
 	case <-ctx.Done():
 		t.Fatal("download never started")
@@ -113,7 +118,11 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	queueClosed = true
-	// Leave the listener down longer than the four-second stall window.
+	if other, err := net.Listen("tcp", addr); err == nil {
+		other.Close()
+		t.Fatal("another listener could claim the queue address during its outage")
+	}
+	// Leave the queue down longer than the four-second stall window.
 	select {
 	case code := <-done:
 		t.Fatalf("download exited %d while the queue was down: %s", code, &notice)
@@ -121,14 +130,12 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 	}
 	reopened := openQueue()
 	t.Cleanup(func() { reopened.Close() })
-	restarted := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	current.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == path && r.Header.Get("Range") != "bytes=8-" {
 			t.Errorf("download did not resume: Range = %q", r.Header.Get("Range"))
 		}
 		reopened.Handler.ServeHTTP(w, r)
-	})}
-	go restarted.Serve(listen(addr))
-	t.Cleanup(func() { restarted.Close() })
+	}))
 	select {
 	case code := <-done:
 		if code != 0 {
@@ -604,6 +611,102 @@ func TestDevExitCodeAndUsage(t *testing.T) {
 	}
 }
 
+func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
+	workerErr := errors.New("fixture worker failed")
+	closed := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard,
+			func(Options) (Running, error) {
+				return Running{
+					Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						_, _ = io.WriteString(w, `{"machines":[]}`)
+					}),
+					Workers: func(context.Context, string) error { return workerErr },
+					Close:   func() error { close(closed); return nil },
+				}, nil
+			})
+		if code != 1 {
+			done <- fmt.Errorf("startup returned exit %d, want 1: %v", code, err)
+			return
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, workerErr) {
+			t.Fatalf("startup returned %v, want %v", err, workerErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup hung after the worker stopped")
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("test queue did not close")
+	}
+}
+
+// Standalone worker fixtures own the same teardown as Session once
+// their disposable queue and worker have both stopped.
+func disposableWorkerDir(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	t.Cleanup(func() {
+		if err := localfs.RemoveTree(root); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}
+
+func TestDevRemovesRestrictedWorkDirectory(t *testing.T) {
+	t.Setenv("TMPDIR", disposableWorkerDir(t))
+	var root string
+	startErr := errors.New("generated startup failure")
+	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
+		root = o.Root
+		dir := filepath.Join(root, "work")
+		if err := os.MkdirAll(filepath.Join(dir, "incompat", "volatile"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		return Running{}, startErr
+	})
+	if code != 1 || !errors.Is(err, startErr) || errors.Is(err, os.ErrPermission) {
+		t.Fatalf("startup failure returned code %d and error %v", code, err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("temporary root remains: %v", err)
+	}
+}
+
+func TestDevReportsFailureToRemoveItsTemporaryRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the generated directory permission failure")
+	}
+	// The session can repair permissions within its own tree only.
+	parent := t.TempDir()
+	t.Setenv("TMPDIR", parent)
+	t.Cleanup(func() {
+		if err := os.Chmod(parent, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	startErr := errors.New("generated startup failure")
+	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
+		if err := os.Chmod(parent, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		return Running{}, startErr
+	})
+	if code != 1 || !errors.Is(err, startErr) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("temporary-root failure returned code %d and error %v", code, err)
+	}
+}
+
 func TestDevClockAdvancesAndFiresTimers(t *testing.T) {
 	c := &Clock{}
 	before := c.Now()
@@ -623,6 +726,20 @@ func TestDevClockAdvancesAndFiresTimers(t *testing.T) {
 	c.Handler().ServeHTTP(rec, bad)
 	if rec.status != 400 {
 		t.Fatalf("negative advance status %d", rec.status)
+	}
+}
+
+func TestDevClockDropsTimersAfterRealTimeExpiry(t *testing.T) {
+	c := &Clock{}
+	select {
+	case <-c.After(time.Millisecond):
+	case <-time.After(time.Second):
+		t.Fatal("timer did not fire")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.timers) != 0 {
+		t.Fatalf("expired timers retained: %d", len(c.timers))
 	}
 }
 
@@ -650,5 +767,87 @@ func TestQueueOpensTheConfiguredDatabase(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "queue.db")); !os.IsNotExist(err) {
 		t.Fatal("opened queue.db instead of the configured database")
+	}
+}
+
+type failedDevListener struct {
+	net.Listener
+	err error
+}
+
+func (l failedDevListener) Accept() (net.Conn, error) { return nil, l.err }
+
+func TestDevReportsListenerFailureAfterBind(t *testing.T) {
+	listenerErr := errors.New("generated listener failure")
+	closed := false
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	code, err := sessionWithListener(ctx, []string{"--", "unused"}, nil, io.Discard, io.Discard,
+		func(Options) (Running, error) {
+			return Running{
+				Handler: http.NotFoundHandler(),
+				Workers: func(ctx context.Context, _ string) error { <-ctx.Done(); return nil },
+				Close:   func() error { closed = true; return nil },
+			}, nil
+		}, func(network, addr string) (net.Listener, error) {
+			l, err := net.Listen(network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return failedDevListener{l, listenerErr}, nil
+		})
+	if code != 1 || !errors.Is(err, listenerErr) || !closed {
+		t.Fatalf("listener failure returned code %d, error %v, queue closed %t", code, err, closed)
+	}
+}
+
+func TestDevTimedHostHold(t *testing.T) {
+	exe, _ := os.Executable()
+	bin := t.TempDir()
+	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	t.Chdir(t.TempDir())
+	var out, stderr bytes.Buffer
+	code := Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
+echo 'version: 1
+projects:
+  known:
+    classes:
+      test: {allowed_machines: [other]}' > rules.yaml
+myce policy set rules.yaml --if-revision 0 >/dev/null
+myce run --portable=false --project clone --class test -- sh -c 'echo before-clone-ran'
+myce host off fake-1 --until 2099-01-01T00:00:00Z --reason guest --only kept --only guest/eval,guest/ci,'*/interactive' > created
+id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' created)
+test -n "$id"
+myce host status fake-1 | grep -q "$id"
+mkdir source
+cat > adapter.yaml <<'YAML'
+project: clone
+entries:
+  check:
+    source: {directory: source}
+    run:
+      command: [sh, -c, "echo after-lift"]
+YAML
+myce run --adapter adapter.yaml --entry check > receipt
+grep -q "$id" receipt
+grep -q 2099-01-01 receipt
+job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt)
+myce status "$job" > status
+cat status
+grep -q "$id" status
+grep -Eq '2099-01-01|2098-12-31' status
+myce run --portable=false --project kept --class test -- sh -c 'echo kept-ran'
+myce run --portable=false --project guest --class eval -- sh -c 'echo guest-ran'
+myce run --portable=false --project guest --class ci -- sh -c 'echo ci-ran'
+myce host on fake-1 --hold "$id" >/dev/null
+myce wait "$job" --timeout 30s
+`}, nil, &out, &stderr)
+	t.Logf("exit %d\n%s%s", code, &out, &stderr)
+	if code != 0 || !strings.Contains(out.String(), "after-lift") {
+		t.Fail()
 	}
 }

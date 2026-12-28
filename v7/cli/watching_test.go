@@ -1,7 +1,14 @@
 package cli
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,5 +56,59 @@ func TestCutWaitSaysWhatIsLeftAndHowToWaitOnce(t *testing.T) {
 		if code != 3 || !strings.Contains(diagnostic, want) {
 			t.Fatalf("exit %d, missing %q in %s", code, want, diagnostic)
 		}
+	}
+}
+
+func TestWaitReleasesFinishedJobWatchFiles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("LocalAppData", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "fixture")
+
+	ids := make([]string, 49)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("job-%02d", i)
+	}
+	dir := filepath.Dir(watchFile(ids[0]))
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/ping" {
+			send(w, struct{}{})
+			return
+		}
+		var req contract.WaitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		call := calls.Add(1)
+		if call > 1 {
+			files, err := os.ReadDir(dir)
+			if err != nil {
+				t.Error(err)
+			}
+			t.Logf("poll %d: %d watch files for %d pending jobs", call, len(files), len(req.IDs))
+			if len(files) != len(req.IDs) {
+				t.Errorf("poll %d: %d watch files for %d pending jobs", call, len(files), len(req.IDs))
+			}
+		}
+		var reply contract.WaitReply
+		for i, id := range req.IDs {
+			state := contract.StateRunning
+			if call == 5 || call > 1 && i < min(16, len(req.IDs)-1) {
+				state = contract.StateSucceeded
+			}
+			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: id, State: state, Revision: uint64(call)})
+		}
+		send(w, reply)
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", append([]string{"wait"}, ids...)...)
+	if code != 0 || calls.Load() != 5 || out != "49 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
+		t.Fatalf("wait exit %d after %d polls: %q %q", code, calls.Load(), out, diagnostic)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("watch files after wait: %v, %v", files, err)
 	}
 }

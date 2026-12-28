@@ -225,7 +225,7 @@ const (
 	PhasePreparing  AttemptPhase = "preparing"  // environment build or qualification check
 	PhaseRecovering AttemptPhase = "recovering" // durable custody survives, but the tree could not be adopted or proven gone
 	PhaseRunning    AttemptPhase = "running"
-	PhaseFrozen     AttemptPhase = "frozen"   // owner returned (MY-65)
+	PhaseFrozen     AttemptPhase = "frozen"   // owner returned
 	PhaseSaving     AttemptPhase = "saving"   // asked to save and exit
 	PhaseExited     AttemptPhase = "exited"   // process tree gone; result not yet acknowledged
 	PhaseReleased   AttemptPhase = "released" // devices, memory and processes released exactly
@@ -361,9 +361,11 @@ const (
 
 // EnvironmentView describes a copy-on-write activation or why it was skipped.
 type EnvironmentView struct {
-	Method   string        `json:"method,omitempty"`
-	Duration time.Duration `json:"duration,omitempty"`
-	Reason   string        `json:"reason,omitempty"`
+	Method          string        `json:"method,omitempty"`
+	Duration        time.Duration `json:"duration,omitempty"`
+	Reason          string        `json:"reason,omitempty"`
+	TemporaryMethod string        `json:"temporary_method,omitempty"`
+	TemporaryReason string        `json:"temporary_reason,omitempty"`
 }
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
@@ -512,10 +514,12 @@ type PrefetchRequest struct {
 
 // PrefetchInputs contains only the cacheable part of a launch.
 type PrefetchInputs struct {
-	Inputs       FileManifest             `json:"inputs,omitempty"`
-	Source       *FileRef                 `json:"source,omitempty"`
-	SharedInputs map[string]SharedInput   `json:"shared_inputs,omitempty"`
-	Models       map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	// Older queues omit this permission. Require a public, ungated listing then.
+	AllowGatedModels bool                     `json:"allow_gated_models,omitempty"`
+	Inputs           FileManifest             `json:"inputs,omitempty"`
+	Source           *FileRef                 `json:"source,omitempty"`
+	SharedInputs     map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models           map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
 }
 
 type PrefetchSource interface {
@@ -1094,7 +1098,7 @@ type ReleaseTarget struct {
 	Version  string `json:"version"`
 	URL      string `json:"url"`
 	SHA256   string `json:"sha256"`
-	Critical bool   `json:"critical,omitempty"` // may stop work to apply (MY-35, MY-39)
+	Critical bool   `json:"critical,omitempty"` // may stop work to apply
 }
 
 // WorkerAPI is what a worker calls. The HTTP client (package client) and an

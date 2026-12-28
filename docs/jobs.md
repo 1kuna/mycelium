@@ -1,9 +1,10 @@
 # Jobs
 
-Run `myce run -- CMD` from the root of a Git checkout to run the project as it is
-on disk, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
-Outside a checkout it runs one installed command in an empty directory. For
-reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
+Run `myce run -- CMD` from your usual folder in a Git checkout. The job gets
+the project from the root, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
+Outside Git, [named files and local Python imports](../skills/mycelium/references/submit.md#run-a-project-command)
+can go along. With no local files, the command runs in an empty directory.
+For reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
 fields, pieces, stages and control.
 
 ## One-line commands
@@ -313,8 +314,8 @@ and routes receive generic unknown-command or unknown-route errors.
 
 `myce logs JOB [--follow]` prints what the job printed, unchanged. When the job
 ran more than once, an `[attempt N]` line comes where the next attempt begins.
-`myce wait JOB...` follows up to 256
-jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
+`myce wait JOB...` follows the named jobs through queue stalls and restarts.
+It sends queue requests of up to 256 IDs each. It exits 0 on success, 1 on failure
 or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
 interruption and 5 for a hold you need to fix or when only
 [stalled jobs](../skills/mycelium/references/waiting.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
@@ -323,6 +324,6 @@ history as JSON.
 
 ## Containers
 
-Managed Docker was retired ([MY-49](DECISIONS.md#my-49)); `run.docker*` fields
+Managed Docker was retired; `run.docker*` fields
 receive the generic unknown-field error. Run the software natively with a
 locked environment and [native sidecars](services.md).

@@ -50,7 +50,7 @@ type QueueConfig struct {
 	Leaves      *StandbyConfig // how those machines are reached when Standby is turned off
 	FileStore   FileStoreConfig
 	Clock       contract.Clock
-	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
+	Retention   time.Duration // file retention, 72 h by default; 0 keeps everything
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
 	Planner     string        // "plan" for the old planner
@@ -74,7 +74,8 @@ type QueueNode struct {
 	pressure     <-chan struct{}
 	cold         *files.ColdTier
 	secondCopies func(context.Context) // drives cold; nil without a NAS
-	pictures     *api.Watch            // what the web page draws
+	hookStatus   api.HookStatus
+	pictures     *api.Watch // what the web page draws
 	store        *files.Store
 	host         string // this machine, as its worker reports its holdings
 }
@@ -176,8 +177,13 @@ func (n *QueueNode) open() error {
 						Message: "upload the project wheel with SHA-256 " + ref.SHA256 + " and the locked size before submitting"})
 				}
 			}
+			if len(refs) != 0 {
+				if err := blobs.Takes(s.FileOwners()); err != nil {
+					return append(findings, err)
+				}
+			}
 			if len(findings) == missing {
-				if err := blobs.ProtectProjectWheels(ctx, s.Project, slices.Collect(maps.Keys(checked))); err != nil {
+				if err := blobs.ProtectProjectWheels(ctx, s.Project, s.FileOwners(), slices.Collect(maps.Keys(checked))); err != nil {
 					findings = append(findings, err)
 				}
 			}
@@ -198,6 +204,15 @@ func (n *QueueNode) open() error {
 	n.Queue, n.Blobs, n.store, n.host = q, blobs, blobs, host
 	if n.standby != nil {
 		blobs.RequireSecondCopies()
+		if !n.standing.home {
+			blobs.Visits(func(owners map[string]int) bool { return q.MayStore(owners, cfg.Standby.Machine) },
+				func(sha, scope string) (map[string]int, error) {
+					if scope != "" {
+						return q.ProjectOwners(func(project string) bool { return files.WheelScope(project) == scope }), nil
+					}
+					return q.FileOwners(sha)
+				})
+		}
 	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
 	n.backup = &queueBackup{queue: q, stage: filepath.Join(local, "queue-backup.staging"), clock: cfg.Clock, budget: budget, dir: local}
@@ -205,6 +220,7 @@ func (n *QueueNode) open() error {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 	}
 	if n.cold != nil {
+		n.cold.WorkerTarget = q.ColdTarget
 		if n.standby != nil && !n.standing.home {
 			n.cold.Visited(func() (map[string]bool, error) { return q.FilesBarredFrom(cfg.Standby.Machine) })
 		}
@@ -243,6 +259,7 @@ func noMember(dir string) error {
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
 	o.Watch = n.pictures
+	o.HookRetrying = n.hookStatus.Retrying
 	o.QueueBackup = n.backup.health
 	if n.cold != nil {
 		o.FileCopies = n.cold.Health
@@ -298,7 +315,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		}()
 	}
 	loop(&deliverErr, func() error {
-		return wrapLoop("delivery", api.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
+		return wrapLoop("delivery", n.hookStatus.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
 	joined.Add(1)
@@ -310,6 +327,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	if n.secondCopies != nil {
 		go n.secondCopies(ctx)
 	}
+	joined.Go(func() { api.RunAlerts(ctx, n.Queue, n.cfg.DB, n.cfg.Clock, n.Queue.AlertMachines) })
 	go n.backup.run(ctx)
 	if n.members != nil {
 		go n.members.run(ctx)
@@ -398,7 +416,7 @@ func (n *QueueNode) pruneRecords(ctx context.Context) {
 
 // Hidden is what attempts never read: what every installed role keeps (its
 // config, credentials, joining file and identity, a co-installed queue's
-// database), the operator's fleet secrets (MY-23), and every credential file
+// database), the operator's fleet secrets, and every credential file
 // an installed role names, wherever it lives: this worker's, a co-installed
 // role's, and those an earlier install of either used (r6.77's fleet
 // environment file, credentials, joining file, secret root and shared
@@ -510,8 +528,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	home, _ := os.UserHomeDir()
 	environments := filepath.Join(n.CacheRoot, "environments")
 	projectWheels := env.ProjectWheelCache(environments)
+	// Create the mount point before launching even the first plain job.
+	archives := env.PublicArchiveRoot(environments)
 	if err := startup.Wait(ctx, "the worker's folders", func() error {
-		return errors.Join(os.MkdirAll(n.StateRoot, 0o700), os.MkdirAll(n.CacheRoot, 0o700), os.MkdirAll(projectWheels, 0o700))
+		return errors.Join(os.MkdirAll(n.StateRoot, 0o700), os.MkdirAll(n.CacheRoot, 0o700), os.MkdirAll(projectWheels, 0o700), os.MkdirAll(archives, 0o700))
 	}); err != nil {
 		return err
 	}
@@ -519,6 +539,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	var native runtime.Config
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
+		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
 		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
 			Slice: n.Slice, SetupPermits: n.SetupPermits, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,

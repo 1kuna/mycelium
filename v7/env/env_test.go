@@ -567,6 +567,37 @@ esac
 	}
 }
 
+func TestPixiRejectsPartiallyDecodedActivation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses shell executables")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/bin")
+	pixi := `#!/bin/sh
+case "$1" in
+install) /bin/mkdir -p .pixi/envs/default/bin ;;
+shell-hook) echo '{"environment_variables":{"TOOL_HOME":"valid","PATH":42}}' ;;
+*) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "pixi"), []byte(pixi), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ := newCache(t)
+	recipe := contract.EnvironmentRecipe{Backend: "pixi", LockFile: "env/pixi.lock", Files: map[string][]byte{
+		"pixi.toml": []byte("[workspace]"),
+		"pixi.lock": []byte("version: 7\nenvironments: {default: {}}\npackages: []"),
+	}}
+	recipe.Key = RecipeKey(recipe)
+	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+	if err == nil || !strings.Contains(err.Error(), "pixi shell-hook printed no activation") {
+		t.Fatalf("invalid activation should fail the build, got %v", err)
+	}
+	if slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+		t.Fatal("published an environment with an invalid activation")
+	}
+}
+
 func lookPath(name, path string) (string, error) {
 	for _, d := range filepath.SplitList(path) {
 		if p := filepath.Join(d, name); exists(p) {
@@ -763,6 +794,32 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 4 {
 		t.Fatalf("eviction did not lead to rebuild and recheck: %v", err)
 	}
+}
+
+func TestExtensionSetupStopsWaitingOnCancellation(t *testing.T) {
+	c, _, _ := newCache(t)
+	target := contract.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}
+	x := contract.Extension{Digest: "fixture", Variants: []contract.ExtensionVariant{{Target: target, Setup: []string{"true"}}}}
+	act := contract.Activation{Key: "fixture", Dir: t.TempDir()}
+	synctest.Test(t, func(t *testing.T) {
+		unlock := c.lockKey(act.Key)
+		defer unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.setup(ctx, contract.EnvRequest{Target: target, Extension: &x}, act, io.Discard) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("setup returned %v, want cancellation", err)
+			}
+		default:
+			t.Error("setup still waits for the first holder")
+		}
+	})
 }
 
 // Found live at the v7 re-cutover: r6.77 ran a variant's setup once per
@@ -1181,11 +1238,13 @@ func TestQualificationRecoversAfterHostFailure(t *testing.T) {
 		return refusedCheck{exit: &contract.Exit{Code: -1, Signaled: true, Cause: &c}}
 	}
 	for code, fail := range map[string]refusedCheck{
-		contract.CauseDiskHeadroom:   refused(contract.CauseDiskHeadroom),
-		contract.CauseMemoryHeadroom: refused(contract.CauseMemoryHeadroom),
-		contract.CauseGPUServerLost:  ended(contract.CauseGPUServerLost),
-		contract.CauseExitUnknown:    ended(contract.CauseExitUnknown),
-		"":                           {err: contract.ErrPublicViewUnavailable},
+		contract.CauseDiskHeadroom:    refused(contract.CauseDiskHeadroom),
+		contract.CauseMemoryHeadroom:  refused(contract.CauseMemoryHeadroom),
+		contract.CauseContactLost:     refused(contract.CauseContactLost),
+		contract.CauseProcessCapacity: refused(contract.CauseProcessCapacity),
+		contract.CauseGPUServerLost:   ended(contract.CauseGPUServerLost),
+		contract.CauseExitUnknown:     ended(contract.CauseExitUnknown),
+		"":                            {err: contract.ErrPublicViewUnavailable},
 	} {
 		t.Run(code, func(t *testing.T) {
 			x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
@@ -1199,6 +1258,9 @@ func TestQualificationRecoversAfterHostFailure(t *testing.T) {
 			if known := errors.As(err, &host) && host.Cause.Class == "host" && host.Cause.Code == code; errors.Is(err, ErrQualification) ||
 				!known && (code != "" || !errors.Is(err, fail.err)) {
 				t.Errorf("the check's failure became a verdict or lost its cause: %v", err)
+			}
+			if host != nil && preparationHeadroom(err) == nil && host.Cause.Operation != "qualification" {
+				t.Errorf("qualification refusal was reported as %q", host.Cause.Operation)
 			}
 			c.run = runner
 			act, err := c.Prepare(t.Context(), req)

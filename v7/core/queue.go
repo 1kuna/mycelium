@@ -58,7 +58,7 @@ type Config struct {
 	StoreDemand   func() uint64                                        // atomic read of upload admission demand
 }
 
-// DefaultFileRetention is MY-47's 72 hours.
+// DefaultFileRetention is 72 hours.
 const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
@@ -93,6 +93,7 @@ type Queue struct {
 	estimator                  contract.Estimator
 	estAt                      int // len(obs) the estimator was built from
 	plan                       contract.Plan
+	standbySaves               map[string]*store.Checkpoint // copies that selected the current standby destinations
 	portAdvice                 plan.PortAdvice
 	fleet                      contract.FleetRelease
 	moved                      *contract.QueueMove // the replicated queue this one continues; set only while opening
@@ -108,7 +109,14 @@ type Queue struct {
 	dropped                    chan struct{}   // FilesDropped
 	olderNamed                 atomic.Bool     // nameOlderFiles is done
 
+	// Only a first upload used by one chain of application saves can be
+	// reclaimed early. Any reuse, other owner, restore or restart opts out.
+	fresh    map[string]time.Time // zero until acceptance, then the save's Seen
+	saveOnly map[string]time.Time // replaced saves awaiting a sweep
+
 	planPolicyRevision uint64
+	hostHolds          map[string]contract.HostHolds
+	holdsChanged       bool
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
 
 	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell
@@ -215,6 +223,8 @@ type machine struct {
 	lost     bool
 	away     bool // see markAway
 
+	ramReading store.RAMReading // latest completed reading, even between writes of the fault record
+
 	unsized []contract.UnsizedRun // see contract.MachineView
 	setUp   map[string]time.Time  // the same
 	written map[contract.AttemptRef]written
@@ -255,6 +265,7 @@ func queueImage(cfg Config) *Queue {
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
+		fresh: map[string]time.Time{}, saveOnly: map[string]time.Time{},
 		condemned: map[string]bool{}, fence: map[string]uint64{}, dropped: make(chan struct{}, 1),
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
@@ -294,6 +305,7 @@ func Open(cfg Config) (*Queue, error) {
 		return nil, err
 	}
 	q.openedAt = q.clock.Now()
+	db.ShareEnvironments()
 	return q, nil
 }
 
@@ -358,7 +370,7 @@ func (q *Queue) resolveOpened() error {
 }
 
 // claimStateRoot writes the .myce-format marker into a new state root and
-// refuses a non-empty root without it (MY-03). The marker is synced before it
+// refuses a non-empty root without it. The marker is synced before it
 // gets its name: a power cut that left it empty would keep the queue closed.
 func claimStateRoot(dir, dbName string) error {
 	marker := filepath.Join(dir, ".myce-format")
@@ -508,6 +520,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Settings, learnedSetting, &q.learned); err != nil {
 		return err
 	}
+	if _, err := tx.Get(store.Settings, hostHoldsSetting, &q.hostHolds); err != nil {
+		return err
+	}
 	if _, err := tx.Get(store.Settings, trialsSetting, &q.trials); err != nil {
 		return err
 	}
@@ -613,6 +628,7 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
+	hostHolds       map[string]contract.HostHolds
 	frontier        *[]jobTask
 	q               *Queue
 	now             time.Time
@@ -626,6 +642,9 @@ type txn struct {
 	usage           map[string]store.Use
 	obs             []contract.Observation
 	observed        []contract.AttemptRef
+	upload          bool // first placement of a file
+	save            bool // accepting an application save
+	replaced        *store.Checkpoint
 	see             []contract.OwnedFile
 	drop            []contract.FileRef    // named by nobody from this write on
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
@@ -832,6 +851,14 @@ func (w *txn) persist(tx *store.Tx) error {
 			return err
 		}
 	}
+	if w.upload {
+		var row store.File
+		found, err := tx.Get(store.Files, w.see[0].SHA256, &row)
+		if err != nil {
+			return err
+		}
+		w.upload = !found
+	}
 	if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
 	}
@@ -854,7 +881,23 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
-	if len(w.drop) > 0 {
+	if w.hostHolds != nil {
+		q.hostHolds = w.hostHolds
+		q.holdsChanged = true
+	}
+	// Only the save being replaced can pass eligibility to its successor.
+	// Unrelated saves may have exactly the same acceptance time.
+	carried := map[string]bool{}
+	if c := w.replaced; c != nil {
+		for _, f := range append(refs(c.Files), c.Marker) {
+			if at, ok := q.fresh[f.SHA256]; ok && at.Equal(c.At) {
+				q.saveOnly[f.SHA256] = at
+				delete(q.fresh, f.SHA256)
+				carried[f.SHA256] = true
+			}
+		}
+	}
+	if w.replaced != nil || len(w.drop) > 0 {
 		select {
 		case q.dropped <- struct{}{}:
 		default:
@@ -866,9 +909,22 @@ func (w *txn) install() {
 	if b, ok := q.cfg.Blobs.(copyKeeper); ok && len(w.see) > 0 {
 		b.Named(w.see)
 	}
-	if q.named != nil {
-		for _, r := range w.see {
-			q.named[r.SHA256] = true
+	// Any other name, even at the same clock tick, cancels early removal.
+	// A restart forgets both sets and leaves the normal retention intact.
+	for _, r := range w.see {
+		sha := r.SHA256
+		if q.named != nil {
+			q.named[sha] = true
+		}
+		delete(q.saveOnly, sha)
+		at, fresh := q.fresh[sha]
+		switch {
+		case w.upload:
+			q.fresh[sha] = time.Time{}
+		case w.save && (carried[sha] || fresh && at.IsZero()):
+			q.fresh[sha] = w.now
+		default:
+			delete(q.fresh, sha)
 		}
 	}
 	for id, out := range w.pieces {
@@ -912,6 +968,9 @@ func (w *txn) install() {
 	}
 	for id, m := range w.machines {
 		if mm := q.machines[id]; mm != nil {
+			if mm.rec.Session != m.Session {
+				mm.ramReading = store.RAMReading{}
+			}
 			mm.rec = *m
 		} else {
 			q.machines[id] = &machine{rec: *m}

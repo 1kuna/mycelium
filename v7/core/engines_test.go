@@ -564,3 +564,18 @@ func TestGrantWithoutItsEnvironment(t *testing.T) {
 		t.Fatalf("started %+v", ref)
 	}
 }
+
+func TestSubmitRejectsUnrepresentableMemoryLimit(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []float64{0.5 / (1 << 30), 1 << 34} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("true")
+			s.MemoryLimitGB = &limit
+			job, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s})
+			if code(err) != contract.CodeRequestInvalid || !strings.Contains(err.Error(), "memory_limit_gb") {
+				t.Fatalf("memory_limit_gb %g: submitted job %q with error %v", limit, job.ID, err)
+			}
+		})
+	}
+}

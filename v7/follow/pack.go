@@ -38,7 +38,7 @@ type span struct{ Off, Len int64 }
 // pack leaves out free, which the disk's file system has no use for but
 // still holds what was deleted there. With only, it takes no more than those
 // pieces, whatever they hold. Both must be sorted.
-func pack(f *os.File, about saved, free, only []span, to io.Writer) error {
+func pack(f *os.File, about saved, free, only []span, to io.Writer) (err error) {
 	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return err
@@ -47,6 +47,13 @@ func pack(f *os.File, about saved, free, only []span, to io.Writer) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			// Join in-flight writes and discard buffered data without
+			// finishing a stream whose disk could not be read.
+			z.Reset(nil)
+		}
+	}()
 	hdr, err := json.Marshal(about)
 	if err != nil {
 		return err

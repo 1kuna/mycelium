@@ -110,6 +110,11 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 		}
 		n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, ref.SizeBytes-have+1))
 		have += n
+		if have == ref.SizeBytes && errors.Is(err, io.ErrUnexpectedEOF) {
+			// The connection can lose its HTTP terminator after yielding
+			// every byte. The digest below still has to verify.
+			return nil
+		}
 		if have > 0 && have < ref.SizeBytes {
 			r.header.Set("Range", fmt.Sprintf("bytes=%d-", have))
 		}

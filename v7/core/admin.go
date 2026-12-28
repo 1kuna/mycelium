@@ -20,7 +20,7 @@ import (
 	"mycelium/v7/store"
 )
 
-// policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
+// policyDoc is the r6.77 owner policy document.
 type policyDoc struct {
 	ExtensionDeviceHolds []contract.ExtensionDeviceHold `yaml:"extension_device_holds,omitempty"`
 	Version              int                            `yaml:"version"`
@@ -226,7 +226,7 @@ func (q *Queue) strangers(p contract.Policy) string {
 		strings.Join(slices.Sorted(maps.Keys(q.machines)), ", ")
 }
 
-// Parity lists production parity approvals (MY-19, MY-51).
+// Parity lists production parity approvals.
 func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {
@@ -537,14 +537,42 @@ func (q *Queue) extensions() ([]contract.Extension, error) {
 
 // IndexedFile identifies a blob from the same durable index retention uses.
 func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
-	var row store.File
-	var found bool
-	err := q.read(func(tx *store.Tx) error {
+	row, found, err := q.file(sha)
+	return row.FileRef, found, err
+}
+
+func (q *Queue) file(sha string) (row store.File, found bool, err error) {
+	err = q.read(func(tx *store.Tx) error {
 		var err error
 		found, err = tx.Get(store.Files, sha, &row)
 		return err
 	})
-	return row.FileRef, found, err
+	return row, found, err
+}
+
+// FileOwners names everyone a file was stored for. There are none while nothing
+// has named an upload.
+func (q *Queue) FileOwners(sha string) (map[string]int, error) {
+	row, _, err := q.file(sha)
+	return row.For, err
+}
+
+// ProjectOwners names the owners of all files of the projects that is picks, as
+// far as the jobs here show.
+func (q *Queue) ProjectOwners(is func(project string) bool) map[string]int {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	owners, picked := map[string]int{}, map[string]bool{}
+	for _, j := range q.jobs {
+		p := j.Spec.Project
+		if _, asked := picked[p]; !asked {
+			picked[p] = is(p)
+		}
+		if picked[p] {
+			maps.Copy(owners, j.Spec.FileOwners())
+		}
+	}
+	return owners
 }
 
 // OldestFiles snapshots age order without q.mu or any filesystem I/O in
@@ -615,12 +643,26 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	if dropped := store.Dropped.Add(1); before.Before(dropped) {
 		before = dropped
 	}
+	early := maps.Clone(q.saveOnly)
 	q.sweepBefore = before
 	q.named = map[string]bool{}
 	q.mu.Unlock()
 
 	var found []contract.FileRef
 	err := q.db.Read(func(tx *store.Tx) error {
+		for sha, at := range early {
+			if at.Before(before) {
+				continue // already in the ordinary scan
+			}
+			var row store.File
+			ok, err := tx.Get(store.Files, sha, &row)
+			if err != nil {
+				return err
+			}
+			if ok && row.Seen.Equal(at) {
+				found = append(found, row.FileRef)
+			}
+		}
 		return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
 			var f store.File
 			if err := json.Unmarshal(data, &f); err != nil {
@@ -708,7 +750,7 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 				if err != nil {
 					return err
 				}
-				if ok && sweepExpired(row, q.sweepBefore) {
+				if ok && (sweepExpired(row, q.sweepBefore) || row.Seen.Equal(q.saveOnly[f.SHA256])) {
 					if err := tx.Delete(store.Files, f.SHA256); err != nil {
 						return err
 					}
@@ -719,6 +761,12 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 		if err != nil {
 			return err
 		}
+		q.mu.Lock()
+		for _, f := range rows {
+			delete(q.saveOnly, f.SHA256)
+			delete(q.fresh, f.SHA256)
+		}
+		q.mu.Unlock()
 	}
 	return nil
 }
@@ -847,8 +895,9 @@ func atoi64(s string) int64 {
 
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
-func (q *Queue) seeFile(ref contract.FileRef) error {
+func (q *Queue) seeFile(ref contract.FileRef, upload bool) error {
 	return q.tx(func(w *txn) error {
+		w.upload = upload
 		w.nameFor(nil, ref)
 		return nil
 	})
@@ -882,7 +931,7 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
 		return false, err
 	}
-	return true, q.seeFile(ref)
+	return true, q.seeFile(ref, false)
 }
 
 // FileStored indexes bytes the store just placed, so an upload no job ever
@@ -894,5 +943,5 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 func (q *Queue) FileStored(ctx context.Context, ref contract.FileRef) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.seeFile(ref)
+	return q.seeFile(ref, true)
 }

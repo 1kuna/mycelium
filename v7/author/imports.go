@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
+	"io"
 	"path"
 	"regexp"
 	"strings"
@@ -13,7 +13,7 @@ import (
 // Only the already exported archive is readable here. Explicit inputs can
 // satisfy an entry path but discovery never opens them to infer dependencies.
 type scriptTree struct {
-	archive    *os.File
+	archive    io.ReaderAt
 	index      map[string]scriptRange
 	files      map[string]bool
 	inputs     map[string]string
@@ -25,7 +25,7 @@ type scriptTree struct {
 
 type scriptRange struct{ offset, size int64 }
 
-func (r scriptRange) read(f *os.File, size int64) ([]byte, error) {
+func (r scriptRange) read(f io.ReaderAt, size int64) ([]byte, error) {
 	data := make([]byte, size)
 	_, err := f.ReadAt(data, r.offset)
 	return data, err
@@ -145,13 +145,13 @@ func (t *scriptTree) scan(ctx context.Context, d *Discovery, entries []string, n
 				}
 			}
 		} else {
-			t.pythonImports(name, source, add)
+			t.pythonImports(name, source, t.present, add)
 		}
 	}
 	return nil
 }
 
-func (t *scriptTree) pythonImports(name, source string, add func(string)) {
+func (t *scriptTree) pythonImports(name, source string, present func(string) bool, add func(string)) {
 	root := t.pythonRoot
 	// python -m and package imports execute parent initializers.
 	for dir := path.Dir(name); root != "" && dir != "." && dir != root; dir = path.Dir(dir) {
@@ -168,9 +168,9 @@ func (t *scriptTree) pythonImports(name, source string, add func(string)) {
 			return "" // interpreter omitted the project search path
 		}
 		file := path.Join(base, strings.ReplaceAll(mod, ".", "/"))
-		if init := path.Join(file, "__init__.py"); t.present(init) {
+		if init := path.Join(file, "__init__.py"); present(init) {
 			add(init)
-		} else if t.present(file + ".py") {
+		} else if present(file + ".py") {
 			add(file + ".py")
 			return "" // plain module, not a package
 		}
@@ -191,8 +191,8 @@ func (t *scriptTree) pythonImports(name, source string, add func(string)) {
 		if from != "" {
 			base = module(base, from, from == m[1])
 		}
-		// "from pkg import child" can import a submodule. Only probe
-		// names in the frozen tree, never report attributes as packages.
+		// "from pkg import child" can import a submodule. Never report
+		// attributes as packages.
 		for item := range strings.SplitSeq(m[2], ",") {
 			if words := strings.Fields(strings.Trim(item, "() \t")); len(words) != 0 {
 				module(base, words[0], m[1] == "")

@@ -64,3 +64,25 @@ func TestFormReportDecides(t *testing.T) {
 		})
 	}
 }
+
+func TestIncompleteFormReportDoesNotAcceptResult(t *testing.T) {
+	a := &attempt{dirs: contract.AttemptDirs{Scratch: t.TempDir()}}
+	a.launch.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
+	reports := filepath.Join(formDir(a.dirs), "reports")
+	if err := os.MkdirAll(reports, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"1.json": `{"checked":3}`,
+		"2.json": `{"refused":[`,
+	} {
+		if err := os.WriteFile(filepath.Join(reports, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := contract.AttemptResult{Success: true, Outcome: contract.OutcomeAccepted, Outputs: contract.FileManifest{"answer": {}}}
+	(&worker{}).formResult(a, &res)
+	if res.Success || res.Outputs != nil || res.Outcome != contract.OutcomeHostFault || res.Cause == nil || res.Cause.Code == contract.CauseFormRefused {
+		t.Fatalf("incomplete translation report accepted or treated as a verdict: %+v", res)
+	}
+}

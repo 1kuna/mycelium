@@ -21,7 +21,7 @@ import (
 //     (room, fences, blocks), and no waiting job could have started then
 //     unless it waits for a clearly faster route, its project's limit or a
 //     preparable route with fewer host refusals, so
-//     no lower-ranked start takes room a higher-ranked job can use (MY-70);
+//     no lower-ranked start takes room a higher-ranked job can use;
 //   - a job with no history starts on the tie order's first route unless
 //     a measured service range favors a different placement;
 //   - production is never stopped to make room for another job;
@@ -79,6 +79,10 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	}
 	starts := map[string]contract.Start{}
 	for _, st := range pl.Starts {
+		j := p.jobs[st.Job]
+		if j == nil || j.v.State != contract.StateQueued || j.v.Running != nil {
+			fail("start of %s names no queued job without an attempt", st.Job)
+		}
 		if _, dup := starts[st.Job]; dup {
 			fail("job %s started twice", st.Job)
 		}

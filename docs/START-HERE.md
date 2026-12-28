@@ -44,11 +44,10 @@ The hub then shows which computer is asking. Answer yes. See
 [add a computer](../README.md#add-a-computer) for what the line does and what to
 do when the two computers are of different kinds.
 
-From either machine, check that both joined (`~/.local/bin/myce` on the new
-one):
+From either machine, use the installed command to check that both joined:
 
 ```sh
-./myce status
+"$HOME/.local/bin/myce" status
 ```
 
 Each one is listed as a hypha, the name for a machine that runs jobs. Mycelium
@@ -56,10 +55,10 @@ detects laptops by itself and lends them only when idle, plugged in and cool.
 
 ## 3. Run a first real job
 
-From either machine:
+From either machine, in the folder where you want the result:
 
 ```sh
-./myce run --out accepted --output report.txt -- sh -c 'uname -sm > report.txt'
+"$HOME/.local/bin/myce" run --portable=false --out accepted --output report.txt -- sh -c 'uname -sm > report.txt'
 cat accepted/report.txt
 ```
 

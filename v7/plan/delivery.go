@@ -94,6 +94,9 @@ func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64, repla
 // out of that entry, including text retained from an earlier refusal.
 func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
+	if m.v.Holds.Blocking(j.v.Project, j.v.Class) != nil {
+		return contract.ReasonMachineOff, false
+	}
 	r := grantRoute(m, j, &st)
 	v := *r.v
 	if launchFailure(j.v, m.v, v, d.p.now).Kind != "" {

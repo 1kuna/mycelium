@@ -22,7 +22,7 @@ discrete GPU job separately on each candidate card. It charges the selected
 card's usable reach after managed attempts release, leaving out bytes the
 driver reports as unavailable. Explicit exclusive-device jobs and execution
 lanes that require exclusive access hold their assigned cards whole.
-[GPU placement ruling](../DECISIONS.md#gpu-placement-2026-12-09)
+[GPU placement ruling](../DECISIONS.md#jobs-and-placement)
 
 For each pool, an attempt starts with expected peak `E`, commits
 `c = max(E, footprint, high_water)` and holds `h = c − footprint`. A missing
@@ -191,6 +191,6 @@ another tmpfs count too, but stay until someone deletes them.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
-then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)
+then production attempts, before host programs.
 `systemd-oomd` ignores that preference, so it must
 [leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).
