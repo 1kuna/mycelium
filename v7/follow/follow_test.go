@@ -564,8 +564,11 @@ func TestAShortFileOnTheShelfIsNotUsed(t *testing.T) {
 		}
 	}
 	n, err = newShelf(t.Context(), d, Plan{Cache: cache}).place(root+"/a", sig) // the next job
-	if b, _ := os.ReadFile(filepath.Join(cache, n)); err == nil && string(b) != "all of it" {
-		t.Errorf("a job is given %q for %q", b, "all of it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(cache, n)); err != nil || string(b) != "all of it" {
+		t.Errorf("a job is given %q for %q: %v", b, "all of it", err)
 	}
 }
 
