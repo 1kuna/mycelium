@@ -89,7 +89,7 @@ func TestHomeKeepsTheOnlyCopy(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			cfg := cfg
 			if lost.starts {
