@@ -13,6 +13,33 @@ The queue and every worker keep that file on the fleet's release. On a computer 
 
 Ask the owner for custom install paths. Leave credential files private.
 
+## Make the usual test command use Mycelium
+
+Put the choice in the project's existing test script. For a pytest script run
+from the project root, keep a single test or file local and send larger runs
+with the working files, including edits. Use the project's own lock path.
+
+```sh
+case "$#:${1-}" in
+  1:*.py|1:*::*) ;;
+  *) if [ -z "${MYCE_JOB_ID:-}" ] && command -v myce >/dev/null 2>&1; then
+         exec myce run --wait --lock tools/tests/uv.lock -- python -m pytest "$@"
+     fi ;;
+esac
+exec uv run --locked --project tools/tests python -m pytest "$@"
+```
+
+Once submitted, return the job's exit code. Never retry locally on failure
+or a lost connection. For four groups with `pytest-split` in the lock, append
+`--splits 4 --group {} ::: 1 2 3 4` to the remote pytest arguments.
+
+Check a passing and failing run with uncommitted edits. In the same change,
+remove reminders and hooks whose only purpose was to send tests to Mycelium.
+Keep real data, machine and local testing requirements. Ask a fresh agent to
+run the tests and to start several groups by hand without naming Mycelium.
+Check the commands, job IDs and each result. If work stayed local unexpectedly,
+fix the default command.
+
 ## Try a fresh project on a laptop
 
 In a throwaway folder, create `input.txt` containing `fresh project` and this
