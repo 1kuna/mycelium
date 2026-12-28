@@ -1314,6 +1314,8 @@ type Snapshot struct {
 }
 
 type MachineView struct {
+	PendingProduction bool `json:"-"` // production grant awaiting delivery in this check-in
+
 	AgentHost    bool              `json:"agent_host,omitempty"`
 	Holds        HostHolds         `json:"holds,omitempty"`
 	LastSeen     time.Time         `json:"-"`          // when the queue accepted the last check-in

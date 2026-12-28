@@ -127,13 +127,18 @@ func TestProjectClassPolicy(t *testing.T) {
 	experiment.AllowedMachines = []string{"worker"}
 	experimentID := r.queue(t, experiment).ID
 	r.plan(t)
-	if got := w.start(t, running(active)); got.Job != experimentID {
-		t.Fatalf("worker started %v, want the experiment", got)
+	w.idle(t, running(active))
+	if j := r.read(t, experimentID); j.Hold == nil || !strings.Contains(j.Hold.Detail, "production") {
+		t.Fatalf("want a production wait, got %+v", j.Hold)
 	}
 	if next := peer.start(t); next.Job != granted.ID || next.Attempt <= granted.Attempt {
 		t.Fatalf("replacement reused a withdrawn grant: old attempt %d new %v", granted.Attempt, next)
 	}
 	w.finish(t, contract.AttemptResult{Ref: active, Success: true, Released: true})
+	r.plan(t)
+	if got := w.start(t); got.Job != experimentID {
+		t.Fatalf("worker started %v, want the experiment", got)
+	}
 	if child := r.read(t, active.Job); child.State != contract.StateSucceeded || child.Starts != 1 {
 		t.Fatalf("active child lost its custody: %+v", child)
 	}
@@ -551,5 +556,36 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 	must(t, err)
 	if _, err = e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
 		t.Fatalf("nonretaining worker fetched inputs: %v", err)
+	}
+}
+
+// A worker can collect an older unsent grant and a new production grant
+// in the same check-in. The older one must not get the first slot.
+func TestProductionBeforeFirstOffer(t *testing.T) {
+	t.Parallel()
+	r := liveRig(t)
+	w := r.station("worker")
+	w.SetupPermits = 4
+	w.report(t)
+	submit := func(class string) string {
+		s := spec(class)
+		s.Class, s.Needs.CPUCores, s.Needs.MemoryGB = class, 1, 1
+		id := r.queue(t, s).ID
+		r.plan(t)
+		return id
+	}
+	job := submit("experiment")
+	if j := r.read(t, job); j.Attempt != 1 {
+		t.Fatalf("missing initial grant: %d", j.Attempt)
+	}
+	prod := submit("production")
+	ref := w.start(t)
+	if ref.Job != prod {
+		t.Fatalf("stale offer %+v", ref)
+	}
+	w.finish(t, contract.AttemptResult{Ref: ref, Success: true, Released: true})
+	r.plan(t)
+	if ref := w.start(t); ref.Job != job || ref.Attempt != 2 {
+		t.Fatalf("withdrawn work lost: %+v", ref)
 	}
 }

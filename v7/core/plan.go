@@ -557,7 +557,7 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	_, inParts := j.Spec.Files[contract.FirstSourcePart]
-	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
+	v := contract.JobView{ID: j.ID, Queued: j.Queued, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
@@ -637,7 +637,6 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		v.Entry = parent.Spec.Name
 	}
 	v.Opening = j.Opening
-	v.Queued = j.Queued
 	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
 	v.GiveUpAt = s.GiveUpAt

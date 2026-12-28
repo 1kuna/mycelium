@@ -60,6 +60,9 @@ func (p *pass) place(j *job) {
 		return
 	}
 	shape := j.shape()
+	if ordinary(v) && p.waited(v) {
+		shape = "aged|" + shape // a younger job of this shape may have to wait
+	}
 	if s, ok := p.stuck[shape]; ok {
 		p.out.Reasons[v.ID], j.aim = s.why, s.j.aim
 		p.prepareToo(j, s.j)
@@ -334,6 +337,7 @@ func (p *pass) routes(j *job) []*route {
 			out = append(out, r)
 		}
 	}
+	p.besideProduction(j, out)
 	if fails && slices.ContainsFunc(out, func(r *route) bool {
 		if r.never != "" || r.trial || r.block != nil || r.worse || r.squeezed && !r.holds || r.m.fails(p.now, r) {
 			return false
@@ -864,6 +868,9 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		return l, false
 	}
 	if h.a == nil { // started a moment ago in this pass: it can still go elsewhere
+		if h.production() && ordinary(j.v) {
+			return l, false // moving production could put it beside an earlier ordinary start
+		}
 		if h.j.start != h {
 			return l, false // it holds a place for work on its way
 		}
@@ -1421,7 +1428,7 @@ func (p *pass) try() {
 		builds := map[string]*route{}
 		building := map[string]builders{}
 		for _, r := range p.routes(j) {
-			if r.m.v.Holds.Blocking(j.v.Project, "experiment") != nil || r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
+			if r.block != nil || r.m.v.Holds.Blocking(j.v.Project, "experiment") != nil || r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
 				continue
 			}
 			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {

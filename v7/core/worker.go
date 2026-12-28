@@ -1226,6 +1226,12 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.Session, mv.Version = rec.Session, rec.Version
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
 	mv.Holds = q.hostHolds[rec.ID].Active(w.now)
+	for _, b := range q.plan.Builds[rec.ID] {
+		if j := w.jobOr(b.Lead); j != nil && j.Spec.Class == "production" && j.State == contract.StateQueued && coreReason(j) == nil {
+			mv.PendingProduction = true
+			break
+		}
+	}
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
 	var peers, granted []*store.Attempt
@@ -1246,6 +1252,9 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		}
 		held := !pending[a.Ref] || !a.Unsent
 		ra := q.attemptView(a)
+		if a.Machine == rec.ID && !held && a.Class == "production" && !ra.Stopping && !ra.Exited {
+			mv.PendingProduction = true
+		}
 		if a.Machine == rec.ID && held {
 			mv.Running = append(mv.Running, ra)
 		} else if len(heads) > 0 && a.Machine != rec.ID && !a.Unsent {
@@ -1385,12 +1394,15 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// on both sides of them. A failed probe leaves no reservation. Each
 	// check-in begins one build, so the next is judged by a reading that
 	// already shows it.
+	// A planner with its own delivery checks also checks the class of a
+	// build on workers without volume accounting.
+	_, checksBuilds := q.cfg.Planner.(contract.Deliverer)
 	offerBuilds := func(n int) {
 		for _, b := range builds[:n] {
 			if reply.PrepareKey != "" {
 				break
 			}
-			if sample.HasVolumeLedger() && (b.Stage == nil || !delivery.CanStage(*b.Stage, b.Recipe.Key)) {
+			if (sample.HasVolumeLedger() || checksBuilds) && (b.Stage == nil || !delivery.CanStage(*b.Stage, b.Recipe.Key)) {
 				continue
 			}
 			disk := b.Recipe.PreparationDisk(b.Scratch, c.BuildStaging)

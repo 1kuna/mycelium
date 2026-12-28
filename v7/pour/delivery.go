@@ -72,6 +72,9 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	if b := p.blocked(r, lane, pending); b != nil {
 		return b.Code, b.Code == contract.ReasonDiskHeadroom
 	}
+	if r.width == 0 && d.waitForProduction(j.v) {
+		return "waiting for production work", false
+	}
 	if limit := p.limit(j.v); limit != "" {
 		return limit, false
 	}
@@ -121,8 +124,20 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 	return true
 }
 
+// The plan checked alternatives. Recheck local neighbours, including
+// earlier offers in this round, before spending any room.
+func (d *delivery) waitForProduction(v *contract.JobView) bool {
+	return ordinary(v) && d.p.production(d.m) && (!d.p.waited(v) || d.m.ordinary())
+}
+
 // CanStage says whether the job a build is for could still use it here.
 func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
+	if d.waitForProduction(&v) {
+		return false
+	}
+	if !d.m.v.Sample.HasVolumeLedger() {
+		return true
+	}
 	j := &job{v: &v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority)}
 	for vi := range v.Variants {
 		r := d.p.price(j, vi, d.m)

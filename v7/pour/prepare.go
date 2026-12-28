@@ -52,6 +52,9 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		}
 	}
 	for _, r := range routes {
+		if r.block != nil && r.block.Code == contract.ReasonWaitingForRoom && r.block.By == nil && !r.building() {
+			continue
+		}
 		if r.m.v.Holds.Blocking(j.v.Project, j.v.Class) != nil {
 			continue
 		}
