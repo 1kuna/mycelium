@@ -42,7 +42,9 @@ func peerHolding(t *testing.T, q *queueSide, machine string, data []byte) *Peers
 // queue's store serves no bytes for it, though it holds them too.
 func TestGetReadsFromAPeerNotTheQueue(t *testing.T) {
 	q := newQueueSide(t)
-	data := pattern(3 << 20)
+	// Keep source selection separate from the writeback waits exercised by
+	// the drain tests. A slow disk can otherwise trigger a queue fallback.
+	data := pattern(int(drainWindow / 4))
 	ref := refOf(data)
 	if _, err := putBytes(t, q, data); err != nil {
 		t.Fatal(err)
