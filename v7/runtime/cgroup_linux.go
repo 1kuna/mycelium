@@ -299,6 +299,13 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		g.close()
 		return nil, err
 	}
+	if p.RAMProbe {
+		got, err := os.ReadFile(filepath.Join(g.path, "memory.max"))
+		if err != nil || strings.TrimSpace(string(got)) != strconv.FormatUint(p.MemoryLimit, 10) {
+			g.close()
+			return nil, errors.New("runtime: the trial RAM limit could not be confirmed")
+		}
+	}
 	if err := setShare(g.attemptPath(), p.Share, p.Cores); err != nil {
 		g.close()
 		return nil, err

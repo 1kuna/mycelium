@@ -90,6 +90,7 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
+	RAMProbes      bool   `json:"ram_probes,omitempty"` // worker supports enforced limits on native CPU payloads
 	ResidentStages bool   `json:"resident_stages,omitempty"`
 	BinarySHA256   string `json:"binary_sha256,omitempty"`
 	WorkerService  string `json:"worker_service,omitempty"`
@@ -279,6 +280,17 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 		slices.Contains(lane.Sandbox, "bwrap") &&
 		v.Target.Platform == "cpu" && v.Cards == 0 && (v.Isolation == "sandboxed" || v.Isolation == "ci") &&
 		v.Environment == nil && v.Extension == "" && !v.Sidecars
+}
+
+// EnforcesRAMProbe checks that this route uses the native Linux payload runner.
+func (i Inventory) EnforcesRAMProbe(v Variant) bool {
+	lane, ok := i.Lane(v.Target)
+	return ok && i.RAMProbes && i.Kind.OS == "linux" && i.Containment == "cgroup-v2" &&
+		lane.Kind.OS == "linux" && lane.From == "" && lane.RAMPool == "" && !lane.PlainCommands &&
+		!slices.Contains(lane.Sandbox, SandboxGuest) && !slices.Contains(lane.Sandbox, SandboxMoves) &&
+		v.Target.Platform == "cpu" && v.Cards == 0 && v.FirstRunHost == 0 &&
+		v.Form == nil && v.Extension == "" && !v.Sidecars &&
+		!slices.ContainsFunc(i.Devices, func(d Device) bool { return d.Platform == "xpu" })
 }
 
 // SandboxGuest marks a lane that runs each job in a guest of its own.
@@ -1353,6 +1365,7 @@ type UnsizedRun struct {
 	Work       WorkKey
 	Start, End time.Time
 	RAM        uint64 // the most it was seen to use
+	CPU        bool   // native CPU payload with no assigned device
 	Well, Over bool   // it ended by itself, or in trouble over memory
 }
 
@@ -1431,6 +1444,7 @@ type JobView struct {
 	Work          WorkKey
 	MemoryWork    WorkKey
 	Program       WorkKey // Spec.ProgramRecipe
+	RAMProbeTried bool    `json:"-"`
 	RAMLimit      uint64  `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
@@ -2073,6 +2087,7 @@ const (
 	MemoryWhole     MemorySource = "whole_device"
 	MemoryMinimum   MemorySource = "minimum"
 	MemoryHardLimit MemorySource = "hard_limit"
+	MemoryRAMProbe  MemorySource = "ram_probe"
 	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 

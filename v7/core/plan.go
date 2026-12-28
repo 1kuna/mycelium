@@ -623,7 +623,7 @@ func (q *Queue) resumeTargets(j *store.Job, c *store.Checkpoint, variants []cont
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
-	v.RAMLimit = s.ColdRAMLimit()
+	v.RAMLimit, v.RAMProbeTried = s.ColdRAMLimit(), j.RAMProbeTried
 	setDisk(&v, j)
 	v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
 	v.ModelInputs = contract.InputKeys(nil, nil, s.ModelSnapshots)
@@ -911,6 +911,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		wj.NoGuest = est.Unsuited(w.q.program(wj)) // as the plan had it
 	}
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
+	wj.RAMProbeTried = wj.RAMProbeTried || st.MemorySources["ram"] == contract.MemoryRAMProbe
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{
 		HostChoice: st.HostChoice,

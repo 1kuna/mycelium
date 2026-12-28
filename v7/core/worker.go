@@ -1432,8 +1432,12 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		lostRAMLimit := a.MemorySources["ram"] == contract.MemoryHardLimit &&
 			(d.Launch.MemoryLimit != a.Expected["ram"] || !inv.EnforcesColdRAMLimit(d.Launch.Variant))
+		lostRAMProbe := a.MemorySources["ram"] == contract.MemoryRAMProbe &&
+			(!d.Launch.RAMProbe || d.Launch.MemoryLimit != a.Expected["ram"] || !inv.EnforcesRAMProbe(d.Launch.Variant))
 		var withdrawn string
 		switch {
+		case lostRAMProbe:
+			withdrawn = "worker can no longer enforce the trial RAM limit"
 		case a.Session != c.Session:
 			withdrawn = "worker session changed"
 		case a.Stop != nil:
@@ -2078,7 +2082,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if len(s.ExtensionCheck) > 0 && v.Extension != "" {
 		l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else
 	}
-	if s.MemoryLimitGB != nil {
+	if a.MemorySources["ram"] == contract.MemoryRAMProbe {
+		l.RAMProbe, l.MemoryLimit = true, a.Expected["ram"]
+	} else if s.MemoryLimitGB != nil {
 		l.MemoryLimit = uint64(*s.MemoryLimitGB * (1 << 30))
 	}
 	l.CheckpointGrace, _ = time.ParseDuration(s.CheckpointGrace)

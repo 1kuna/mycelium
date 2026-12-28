@@ -45,6 +45,7 @@ type machine struct {
 	agreed  bool                  // its starts were weighed when they were planned
 	took    []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
 	likes   map[*job]sizes
+	cpuPeak int64 // largest recent measured CPU peak for an enforced trial
 }
 
 type card struct {
@@ -616,6 +617,13 @@ func (m *machine) like(j *job) sizes {
 // tally puts the sizes of jobs of unknown size, ended or not, in order.
 func (m *machine) tally() {
 	m.took, m.likes = slices.Clone(m.v.Unsized), map[*job]sizes{}
+	if m.v.Inventory.RAMProbes {
+		for _, run := range m.v.Unsized {
+			if run.CPU && run.Well {
+				m.cpuPeak = max(m.cpuPeak, clamp(run.RAM))
+			}
+		}
+	}
 	for _, h := range m.holds {
 		if h.read && h.guesses() {
 			x := contract.UnsizedRun{Start: h.start, RAM: uint64(h.need["ram"])}

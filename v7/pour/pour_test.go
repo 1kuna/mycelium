@@ -2871,6 +2871,8 @@ func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 16, 101, "linux", gpu("cuda:0", "cuda", 64)))
 	w.median = 3 * gb / 10
+	w.machines[0].Inventory.Containment = "cgroup-v2"
+	w.machines[0].Inventory.RAMProbes = true
 	for i, size := range []uint64{61, 16, 4} {
 		model := onGPU(work(fmt.Sprint("model", i), time.Hour, 1, size, "linux"), "cuda", 1)
 		model.v.Class, model.v.Variants[0].FirstRunHost = "interactive", model.ram
@@ -2886,16 +2888,35 @@ func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 	}
 	for i := range 10 {
 		w.machines[0].Unsized = append(w.machines[0].Unsized, contract.UnsizedRun{
-			Work: contract.WorkKey(fmt.Sprint("past CPU command", i)), RAM: gb, Well: true,
+			Work: contract.WorkKey(fmt.Sprint("past CPU command", i)), RAM: 11 * gb, Well: true, CPU: true,
 			Start: w.now.Add(-time.Hour), End: w.now.Add(-time.Minute),
 		})
 	}
 	small := work("new CPU command", 10*time.Second, 1, 1, "linux")
 	small.ram = w.median
 	w.submit(small)
+	w.submit(work("second CPU command", 10*time.Second, 1, 1, "linux"))
+	for name, change := range map[string]func(*contract.Snapshot){
+		"unsupported kernel limit": func(s *contract.Snapshot) { s.Machines[0].Inventory.RAMProbes = false },
+		"Intel card": func(s *contract.Snapshot) {
+			s.Machines[0].Inventory.Devices = append(s.Machines[0].Inventory.Devices, gpu("xpu:0", "xpu", 32))
+		},
+		"no history": func(s *contract.Snapshot) { s.Machines[0].Unsized = nil },
+		"already tried": func(s *contract.Snapshot) {
+			for i := range s.Jobs {
+				s.Jobs[i].RAMProbeTried = true
+			}
+		},
+	} {
+		s := w.snapshot()
+		change(&s)
+		if pl := New().Plan(s); len(pl.Starts) != 0 {
+			t.Errorf("%s: started %+v", name, pl.Starts)
+		}
+	}
 	pl := New().Plan(w.snapshot())
-	if !slices.ContainsFunc(pl.Starts, func(s contract.Start) bool { return s.Job == small.v.ID }) {
-		t.Fatalf("0.3 GiB CPU test did not start with 20 GiB available: %+v", pl.Reasons[small.v.ID])
+	if len(pl.Starts) != 1 || pl.Starts[0].Expected["ram"] != 11*gb || pl.Starts[0].MemorySources["ram"] != contract.MemoryRAMProbe {
+		t.Fatalf("want one 11 GiB capped start with 20 GiB available: %+v, %+v", pl.Starts, pl.Reasons)
 	}
 }
 

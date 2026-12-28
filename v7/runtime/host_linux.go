@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -195,7 +196,49 @@ func (h linuxHost) renumbers(sandbox bool) bool { return sandbox && h.enforcer =
 
 func (h linuxHost) protectsPublicImages() bool { return h.enforcer == "bwrap" }
 
+// SupportsRAMProbe is advertised only by runners that can require a Linux cgroup
+// before launch and have no Intel graphics or compute device on this host.
+func (r *Runner) SupportsRAMProbe() bool {
+	return r.cfg.Slice != "" && sandboxMode().enforcer == "bwrap" && ramProbeHardware()
+}
+
+func ramProbeHardware() bool {
+	const root = "/sys/bus/pci/devices"
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		class, err := os.ReadFile(filepath.Join(root, e.Name(), "class"))
+		if err != nil {
+			return false
+		}
+		code, err := strconv.ParseUint(strings.TrimSpace(string(class)), 0, 32)
+		if err != nil {
+			return false
+		}
+		if code>>16 != 0x03 && code>>16 != 0x12 {
+			continue
+		}
+		vendor, err := os.ReadFile(filepath.Join(root, e.Name(), "vendor"))
+		if err != nil || strings.TrimSpace(string(vendor)) == "0x8086" {
+			return false
+		}
+	}
+	return true
+}
+
 func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	if p.RAMProbe && (h.slice == "" || h.enforcer != "bwrap" || p.MemoryLimit == 0 || len(p.Devices) != 0 || !ramProbeHardware()) {
+		return nil, nil, errors.New("runtime: the CPU payload RAM limit is unavailable")
+	}
+	if p.RAMProbe {
+		page := uint64(os.Getpagesize())
+		p.MemoryLimit -= p.MemoryLimit % page // the kernel rounds up
+		if p.MemoryLimit == 0 {
+			return nil, nil, errors.New("runtime: the trial RAM limit is below one page")
+		}
+	}
 	if h.slice == "" {
 		return newSessionGroup(0, nil), &syscall.SysProcAttr{Setsid: true}, nil
 	}
@@ -340,6 +383,11 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
 		a = append(a, pol.Shm...)
+		if p.RAMProbe {
+			// A plain payload sees the host files, but must not change the
+			// cgroup settings delegated to the worker.
+			a = append(a, "--ro-bind", cgroupRoot, cgroupRoot)
+		}
 		for _, root := range pol.ReadOnly {
 			a = append(a, "--ro-bind", root, root)
 		}

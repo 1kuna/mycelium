@@ -777,6 +777,7 @@ func (w *worker) start(ctx context.Context) error {
 		return err
 	}
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
+	w.ramProbeInventory(&inv)
 	inv.WheelImages, inv.SourceParts = false, true
 	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
@@ -2461,6 +2462,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 		w.mu.Unlock()
 		return
 	}
+	w.ramProbeInventory(&inv)
 	w.mu.Lock()
 	// PATH checks refresh independently of hardware.
 	inv.ToolVersions = w.inventory.ToolVersions
@@ -2484,6 +2486,11 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	w.inventory, w.sentInv = inv, false
 	w.mu.Unlock()
 	w.poke()
+}
+
+func (w *worker) ramProbeInventory(inv *contract.Inventory) {
+	r, ok := w.cfg.Runner.(interface{ SupportsRAMProbe() bool })
+	inv.RAMProbes = ok && inv.Containment == "cgroup-v2" && r.SupportsRAMProbe()
 }
 
 // sleep announces sleep. Once the queue has the notice it resumes this

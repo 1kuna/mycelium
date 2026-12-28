@@ -931,6 +931,7 @@ type Launch struct {
 	Expected         map[string]uint64        `json:"expected"`             // pool -> E; the worker's own stop rule uses it
 	DiskBytes        uint64                   `json:"disk_bytes,omitempty"` // held for what its command writes, until that ends
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
+	RAMProbe         bool                     `json:"ram_probe,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`
 	CheckpointGrace  time.Duration            `json:"checkpoint_grace,omitempty"` // owner-supplied cap on a cooperative checkpoint stop
