@@ -43,7 +43,7 @@ func TestDarwinPrivateView(t *testing.T) {
 		return entries
 	}
 	sharedACL := acl(file)
-	prepare := func(layout string) (*plan, string) {
+	prepare := func(layout string, interrupted bool) (*plan, string) {
 		s := darwinTestSpec(t, "")
 		d := s.Dirs
 		for _, path := range []string{d.Work, d.Scratch, d.Tmp} {
@@ -64,6 +64,22 @@ func TestDarwinPrivateView(t *testing.T) {
 		if !darwinFreshClone(t.Context(), d.Scratch, view) || darwinFreshClone(t.Context(), d.Scratch, control) {
 			t.Fatal("fresh view classification")
 		}
+		if interrupted {
+			// Only the first file batch completed. Give the control exactly
+			// the same starting ACL, then retry both with the real launcher.
+			account, err := darwinJobAccount(pool.uids[0])
+			check(err)
+			worker, err := user.Current()
+			check(err)
+			for _, root := range []string{view, control} {
+				first := filepath.Join(root, "lib", "package")
+				check(darwinCloneACL(t.Context(), first, "user:"+account.Username+" allow read,write", "user:"+worker.Username+" allow read,file_inherit,directory_inherit", "user:"+worker.Username+" allow search,directory_inherit"))
+			}
+			if darwinFreshClone(t.Context(), d.Scratch, view) {
+				t.Fatal("partly granted view accepted as fresh")
+			}
+		}
+		defer expectBatchedPermissions(t, s.Ref, !interrupted)()
 		check((darwinHost{}).prepJobDirectories(p, pool))
 		if darwinFreshClone(t.Context(), d.Scratch, view) {
 			t.Fatal("reused view was mistaken for a fresh clone")
@@ -90,8 +106,8 @@ func TestDarwinPrivateView(t *testing.T) {
 		compareACLs(control, view)
 		return p, view
 	}
-	a, av := prepare("environment-views/main")
-	b, bv := prepare("environment-view")
+	a, av := prepare("environment-views/main", false)
+	b, bv := prepare("environment-view", false)
 	if a.Policy.JobUID == b.Policy.JobUID {
 		t.Fatal("expected distinct job accounts")
 	}
@@ -147,6 +163,12 @@ if (echo write > "$3/scratch/inputs/data"); then exit 54; fi
 		if err := darwinSudo(p.Policy.JobUser, "/bin/sh", "-c", `test ! -w "$1" && test ! -r "$2" && test ! -w "$2"`, "check", file, pool.dir).Run(); err != nil {
 			t.Fatal("unexpected access to worker files after cleanup", err)
 		}
+	}
+	for _, layout := range []string{"environment-views/main", "environment-view"} {
+		pool = &darwinJobPool{dir: t.TempDir(), uids: []uint32{1<<30 + 1}}
+		p, _ := prepare(layout, true)
+		check(darwinFenceAttempt(t.Context(), p.Dirs.Root))
+		check(os.RemoveAll(p.Dirs.Root))
 	}
 }
 

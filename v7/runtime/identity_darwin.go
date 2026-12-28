@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"os/user"
@@ -364,7 +365,11 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	var grant func(string) error
 	grant = func(dir string) error {
 		if view != "" && dir == view {
-			return darwinCloneACL(ctx, dir, job+" allow "+write, workerRead, workerDirectory)
+			if err := darwinCloneACL(ctx, dir, job+" allow "+write, workerRead, workerDirectory); err != nil {
+				return err
+			}
+			log.Printf("worker: %s attempt %d applied batched environment permissions", p.Ref.Job, p.Ref.Attempt)
+			return nil
 		}
 		protectInputs := dir == scratch && hasPrivateInputs
 		if !protectInputs && (view == "" || !within(dir, view)) {
