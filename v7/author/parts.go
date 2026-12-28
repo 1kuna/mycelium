@@ -170,7 +170,6 @@ func (p *parts) finish(tw *tar.Writer) (fileRef, error) {
 	if len(p.refs) > 0 {
 		if err = tw.Flush(); err == nil {
 			err = p.cut()
-
 		}
 		err = errors.Join(err, tw.WriteHeader(&tar.Header{Typeflag: tar.TypeXGlobalHeader,
 			PAXRecords: map[string]string{"MYCE.parts": digest(p.refs)}}))

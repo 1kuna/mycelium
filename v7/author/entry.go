@@ -593,7 +593,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	}
 	defer os.RemoveAll(stage)
 	defer guard.Close()
-	r, err = pl.prepare(ctx, stage, key)
+	r, err = pl.prepare(ctx, stage, key, beforePublish == nil)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -771,7 +771,7 @@ func beginFreeze(receipts string) (string, *os.File, error) {
 	return "", nil, err
 }
 
-func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error) {
+func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (receipt, error) {
 	// Share only the last validated freeze. The separate lock leaves receipt
 	// updates and uploads independent. A crash can leave fewer cache hits,
 	// but each pending receipt has its own links to all its parts.
@@ -781,12 +781,12 @@ func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error)
 		return receipt{}, err
 	}
 	defer release()
-	pl.partCache = filepath.Join(filepath.Dir(parent), ".source-parts")
+	pl.partCache = filepath.Join(parent, ".source-parts")
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err
 	}
-	if os.RemoveAll(pl.partCache) == nil && os.Mkdir(pl.partCache, 0700) == nil {
+	if cache && os.RemoveAll(pl.partCache) == nil && os.Mkdir(pl.partCache, 0700) == nil {
 		for i := 0; ; i++ {
 			slot := fmt.Sprintf("%06d", i)
 			file, ok := f.uploads["files/"+contract.SourceBundle+"."+slot]
