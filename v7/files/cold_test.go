@@ -478,7 +478,7 @@ func TestStorageQualification(t *testing.T) {
 	var samples []rootSample
 	for i, role := range []string{"control", "service", "store", "state", "cache"} {
 		l.Roots = append(l.Roots, StorageRoot{Role: role, Pool: "shared", Backing: []string{"disk"}})
-		samples = append(samples, rootSample{Volume: strconv.Itoa(i), Directory: role, Mount: role, Free: 50 * gib, Total: 200 * gib})
+		samples = append(samples, rootSample{Volume: strconv.Itoa(i), Directory: role, Mount: role, Free: Floor(200*gib) + 10*gib, Total: 200 * gib})
 	}
 	inspect := func() (string, error) { return l.inspect(samples) }
 	id, err := inspect()
@@ -494,7 +494,7 @@ func TestStorageQualification(t *testing.T) {
 		t.Fatal("cache overlaps control")
 	}
 	samples[4].Volume = "4"
-	samples[0].Free = 44 * gib
+	samples[0].Free = Floor(200*gib) + 4*gib
 	if _, err := inspect(); err == nil {
 		t.Fatal("admitted with reserve full")
 	}

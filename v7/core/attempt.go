@@ -203,6 +203,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if c := j.SaveFor(a.VariantKey); c != nil && c.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = c.SaveSeconds
 	}
+	ramProbeKilled := a.MemorySources["ram"] == contract.MemoryRAMProbe && cause != nil && cause.Code == "memory_killed"
+	if ramProbeKilled {
+		// The kernel found the cap too low. This does not establish a peak.
+		o.Peaks = nil
+	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
 	// A memory stop recast as planned above is still no evidence of need.
@@ -223,7 +228,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		return
 	}
 	switch {
-	case a.StartedAt == nil:
+	case a.StartedAt == nil || ramProbeKilled:
 	case o.Peaks["ram"].Killed:
 		j.MemoryKills++
 	case !ranShort(a) && (a.Stop == nil || !priorityStop(a.Stop.Cause)): // else it hasn't shown that it can run
@@ -273,6 +278,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			j.Checkpoint = nil
 		}
 		q.requeue(w, j, "a guest can't run it: "+j.NoGuest)
+	case ramProbeKilled:
+		j.RAMProbeFloor = a.Expected["ram"]
+		j.Cause = cause
+		q.requeue(w, j, fmt.Sprintf("memory stop: it needed more than the %.3g GiB this try was limited to, so it runs again without that limit", memoryGiB(a.Expected["ram"])))
+	case a.MemorySources["ram"] == contract.MemoryRAMProbe && cause != nil && cause.Code == contract.CauseRAMProbeUnavailable:
+		j.Cause = cause
+		q.requeue(w, j, "the memory limit could not be set, so the command never ran and will wait for normal RAM placement")
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
 		// spends no retry, and its next attempt waits for the raised E
@@ -751,10 +763,10 @@ func (q *Queue) requeue(w *txn, j *store.Job, why string) {
 		j.WaitingSince = w.now
 	}
 	j.State = contract.StateQueued
-	w.note(j.ID, why)
 	if h := store.PieceHold(w.jobOr(j.Parent)); h != nil {
 		q.pause(w, j, *h)
 	}
+	w.note(j.ID, why)
 }
 
 // retainedJobFiles lists what the job keeps after finishing.

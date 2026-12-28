@@ -276,6 +276,7 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 
 // Distributions that install a command in every version matched here.
 var pythonCommands = map[string]*regexp.Regexp{
+	"uv":       regexp.MustCompile(`^uv==[0-9]`),
 	"pytest":   regexp.MustCompile(`^pytest==([3-9]|[1-9][0-9])(\.|$)`),
 	"py.test":  regexp.MustCompile(`^pytest==([3-9]|[1-9][0-9])(\.|$)`),
 	"torchrun": regexp.MustCompile(`^torch==([2-9]|[1-9][0-9])(\.|$)`),

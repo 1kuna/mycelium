@@ -79,6 +79,18 @@ commands on a worker that enforces the cap with cgroup v2. The queue
 rechecks containment before granting the start. Live RAM, the owner
 reserve, and the job's hard minimum still apply.
 
+When the growth guard is the only thing blocking an unsized CPU command,
+a Linux worker with no Intel GPU can try the payload under a kernel limit.
+It reserves the largest measured peak among recent unsized CPU runs there,
+at least the ordinary estimate. That whole charge must fit and stays
+reserved until the attempt ends. The worker confirms `memory.max` on the
+parent cgroup before the payload starts. The payload sees its own cgroup
+namespace, so runtimes can size their heaps as they do on ordinary attempts.
+Environment setup has the same admission and accounting as for a stated-size
+job. A job gets one capped attempt at most. A cap kill establishes a lower
+bound for the retry, which stays subject to the growth guard and spends no
+command retry.
+
 An accepted run teaches its clean peak. An attempt that was stopped might
 still have grown, so its peak counts only when it passed the job's charge. It
 can raise the next charge, never lower it. A model engine is no exception: one

@@ -169,6 +169,9 @@ func maintainDarwinRotations(ctx context.Context) error {
 	}
 	sweep, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+	publicTemp, stopTemp := context.WithTimeout(sweep, 10*time.Second)
+	batch.cleanPublicTemp(publicTemp, roster)
+	stopTemp()
 	if !batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue) {
 		return nil
 	}

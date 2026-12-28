@@ -453,16 +453,16 @@ class ExtensionClientTests(unittest.TestCase):
 
     def test_verbose_wait_and_log_follow_render_identical_holds(self):
         for code, owner in (("darwin_job_repair", "mycelium"), ("darwin_job_cleanup", "operator"),
-                            ("cant_run_anywhere", "consumer")):
+                            ("cant_run_anywhere", "consumer"), ("machine_off", "operator")):
             client = Client(token="fixture")
             client._clock = Clock()
-            deadline = "2026-01-02T03:04:05Z" if owner == "mycelium" else None
+            deadline = "2099-01-02T03:04:05Z" if code in {"darwin_job_repair", "machine_off"} else None
             hold = dict(code=code, owner=owner, detail="fixture detail", next="fixture action",
                         deadline=deadline, scope="fixture scope")
             job = dict(id="example", state="queued", hold=hold)
             want = f"{code} (owner {owner}) on fixture scope: fixture detail"
-            if deadline:
-                want += f" by {deadline}"
+            if code == "machine_off":
+                want += f" (scheduled return {deadline})"
             want += "; next: fixture action"
             for verbose in (False, True):
                 with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \

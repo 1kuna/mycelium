@@ -8,7 +8,7 @@ break and how its parts fit. The shared Go contract is
 
 ## 1. Hard constraints
 
-Carried from the rulings.
+Design constraints, chosen by agents unless [DECISIONS](../DECISIONS.md) quotes the maintainer.
 
 1. **Jobs never see secrets**. `MYCE_TOKEN`, `MYCE_QUEUE` and
    `MYCE_JOINING_FILE` never reach a job process. The job environment starts
@@ -353,7 +353,7 @@ maintenance:
   work or cleanup left). Survives restart.
 - **Disk**: each worker lends one storage reservation, set at join and
   changeable later (#3372). Everything the worker stores lives inside it,
-  and no machine goes below about 40 GiB free. Without a
+  and no machine goes below 50 GB free. Without a
   reservation the hourly pass keeps the default headroom instead. Only entries
   a live attempt holds and reserved writes are pinned. A job's declared disk
   is reserved until its command ends, less what the command has on disk.

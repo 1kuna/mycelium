@@ -59,9 +59,11 @@ type Job struct {
 	// Thrown is what stops for other work cost it since its last save.
 	Thrown time.Duration `json:"thrown,omitempty"`
 	// GPUServerLosses counts attempts that lost their GPU server.
-	GPUServerLosses int `json:"gpu_server_losses,omitempty"`
-	OutputLosses    int `json:"output_losses,omitempty"` // attempts whose outputs could not be read
-	MemoryKills     int `json:"memory_kills,omitempty"`  // runs in a row that the kernel killed for memory
+	GPUServerLosses int    `json:"gpu_server_losses,omitempty"`
+	OutputLosses    int    `json:"output_losses,omitempty"` // attempts whose outputs could not be read
+	RAMProbeTried   bool   `json:"ram_probe_tried,omitempty"`
+	RAMProbeFloor   uint64 `json:"ram_probe_floor,omitempty"`
+	MemoryKills     int    `json:"memory_kills,omitempty"` // runs in a row that the kernel killed for memory
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`

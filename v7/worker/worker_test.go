@@ -2778,6 +2778,7 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 		h := makeHarness(t)
 		cfg := h.config()
 		entered, canceled, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		viewEntered := make(chan struct{})
 		releaseCleanup := sync.OnceFunc(func() { close(release) })
 		var viewCleaned atomic.Bool
 		cfg.Envs = blockedProbes{
@@ -2787,6 +2788,7 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 				close(cleaned)
 			}},
 			wheelProbeEnvs{probe: func(ctx context.Context, _ string) error {
+				close(viewEntered)
 				<-ctx.Done()
 				<-release
 				time.Sleep(time.Second)
@@ -2795,12 +2797,16 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 			}},
 		}
 		cfg.Upgrade = func(ctx context.Context, _ contract.ReleaseTarget) error {
-			select {
-			case <-entered:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			// Exercise cleanup with both probes in flight. If cancellation
+			// reaches a probe before it starts, there's nothing to clean up.
+			for _, started := range []<-chan struct{}{entered, viewEntered} {
+				select {
+				case <-started:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
+			return nil
 		}
 		restart := errors.New("restart reached")
 		cfg.Restart = func() error {
@@ -4926,7 +4932,7 @@ func TestSharedMachineWaitsToCleanWithoutContact(t *testing.T) {
 			if looks.Add(1) > maxReads {
 				h.stop() // let a busy loop settle so the test can report it
 			}
-			return 43 << 30, 926 << 30, nil
+			return files.Floor(926<<30) + 3<<30, 926 << 30, nil
 		})
 		sweep.Register(keptEnvironment{entry: contract.CacheEntry{Key: "env", Volume: cache, Bytes: 5 << 30, Environment: true}})
 		sweep.(contract.GuardedSweeper).SetEvictionGuard(h.w.guardEviction)

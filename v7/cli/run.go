@@ -622,8 +622,12 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	var cursor int64
 	var last contract.WaitState
 	var progress waitProgress
+	retries := retryNotes{client: c, job: id}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
+		if err := retries.show(ctx, s.err, retryAttempt(w.Attempt, w.State)); err != nil {
+			return err
+		}
 		if summary {
 			progress.show(s.err, w)
 			return nil
@@ -635,6 +639,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 			return nil
 		}
 		return drainLogs(ctx, c, w.ID, &cursor, func(l contract.Log) error {
+			if err := retries.show(ctx, s.err, l.Attempt); err != nil {
+				return err
+			}
 			_, err := fmt.Fprint(s.out, l.Text)
 			return err
 		})

@@ -605,7 +605,7 @@ func (q *Queue) resumeTargets(j *store.Job, c *store.Checkpoint, variants []cont
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
-	v.RAMLimit = s.ColdRAMLimit()
+	v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor = s.ColdRAMLimit(), j.RAMProbeTried, j.RAMProbeFloor
 	setDisk(&v, j)
 	v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
 	v.ModelInputs = contract.InputKeys(nil, nil, s.ModelSnapshots)

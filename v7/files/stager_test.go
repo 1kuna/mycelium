@@ -97,7 +97,7 @@ func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	sweep := NewSweeper(0).(*sweeper)
 	sampledAfterDownload := false
 	sweep.disk = func(string) (uint64, uint64, error) {
-		free := uint64(40*gib + 12*mib)
+		free := uint64(50e9 + 12*mib)
 		archives, err := filepath.Glob(filepath.Join(cache, "tmp", "tree-*", "data.archive"))
 		if err != nil {
 			return 0, 0, err
@@ -141,7 +141,7 @@ func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 		}
 		remaining += row.Remaining
 	}
-	if finished != 1 || remaining < 7*mib || remaining >= 8*mib || extracting.FreeBytes != 40*gib+12*mib-uint64(len(archive)) {
+	if finished != 1 || remaining < 7*mib || remaining >= 8*mib || extracting.FreeBytes != 50e9+12*mib-uint64(len(archive)) {
 		t.Fatalf("archive and tree receipts during extraction: %+v", extracting)
 	}
 	if len(SampleWrites(sweep, volumes)[0].Writes) != 0 {
@@ -677,7 +677,7 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 				}
 				sweep := NewSweeper(0).(*sweeper)
 				sweep.disk = func(string) (uint64, uint64, error) {
-					return 40*gib + 3*mib, 1000 * gib, nil
+					return 50e9 + 3*mib, 1000 * gib, nil
 				}
 				stager := NewStager(root, "", nil, sweep, WithHub(defaultHub, "", hc))
 				stager.hub.idle = 250 * time.Millisecond

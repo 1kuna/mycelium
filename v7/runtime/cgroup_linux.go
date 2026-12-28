@@ -36,8 +36,9 @@ const (
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
 type cgroupGroup struct {
-	path string
-	fd   *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+	path  string
+	fd    *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+	probe bool     // its limit is outside the payload namespace
 
 	mu      sync.Mutex
 	tasks   map[int]taskTime // as last read
@@ -278,7 +279,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 	newCgroups.Lock()
 	defer newCgroups.Unlock()
 	name := attemptCgroup(p.Ref)
-	g := &cgroupGroup{path: filepath.Join(h.slice, name)}
+	g := &cgroupGroup{path: filepath.Join(h.slice, name), probe: p.RAMProbe}
 	err := os.Mkdir(g.path, 0o755)
 	if errors.Is(err, fs.ErrExist) {
 		// A worker that died while it launched this attempt left its group.
@@ -299,6 +300,15 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		g.close()
 		return nil, err
 	}
+	if p.RAMProbe {
+		outer, outerErr := os.ReadFile(filepath.Join(g.attemptPath(), "memory.max"))
+		inner, innerErr := os.ReadFile(filepath.Join(g.path, "memory.max"))
+		if outerErr != nil || innerErr != nil || strings.TrimSpace(string(outer)) != strconv.FormatUint(p.MemoryLimit, 10) ||
+			strings.TrimSpace(string(inner)) != "max" {
+			g.close()
+			return nil, errors.New("runtime: the trial RAM limit could not be confirmed")
+		}
+	}
 	if err := setShare(g.attemptPath(), p.Share, p.Cores); err != nil {
 		g.close()
 		return nil, err
@@ -316,6 +326,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 // the OOM domain. Give each capped job two boundaries. An ancestor or
 // global OOM selects the outer group (or higher). Only the job's own
 // memory.max can select the inner group. Both contain just this attempt.
+// A RAM probe bounds the outer group and shows the payload only the inner one.
 const limitLeaf = "limit"
 
 func (g *cgroupGroup) configure(limit uint64) error {
@@ -344,18 +355,22 @@ func (g *cgroupGroup) restore(limit uint64) error {
 }
 
 func (g *cgroupGroup) limit(limit uint64) error {
+	target := g
 	if outer := (&cgroupGroup{path: g.attemptPath()}); outer.path != g.path {
 		if err := errors.Join(outer.write("memory.oom.group", "1"), outer.write("cgroup.subtree_control", "+memory")); err != nil {
 			return err
 		}
+		if g.probe {
+			target = outer
+		}
 	}
-	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
+	if err := target.write("memory.oom.group", "1"); err != nil || limit == 0 {
 		return err
 	}
-	if err := g.write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
+	if err := target.write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
 		return err
 	}
-	return g.write("memory.swap.max", "0")
+	return target.write("memory.swap.max", "0")
 }
 
 // setShare gives a group, a sibling of the others here, its share of the
@@ -887,7 +902,12 @@ func (g *cgroupGroup) oomKilled() (killed, atLimit bool) {
 	// even after a failed local allocation. Older kernels and single-level
 	// custody record only local OOMs and victims as evidence of a cap hit.
 	local := ev["oom"] > 0
-	if counted && g.attemptPath() != g.path {
+	if g.probe {
+		// The outer group reports the allocation failure. The leaf reports
+		// the victim, which can also be killed by a host-wide shortage.
+		outer, _ := (&cgroupGroup{path: g.attemptPath()}).keyed("memory.events.local")
+		local = outer["oom"] > 0
+	} else if counted && g.attemptPath() != g.path {
 		local = groups > 0
 	}
 	return victim || groups > 0, victim && local
@@ -903,6 +923,18 @@ func (g *cgroupGroup) attemptPath() string {
 
 func (g *cgroupGroup) close() {
 	g.started(0, "")
+	if g.probe {
+		var dirs []string
+		_ = filepath.WalkDir(g.path, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && entry.IsDir() && path != g.path {
+				dirs = append(dirs, path)
+			}
+			return nil
+		})
+		for _, path := range slices.Backward(dirs) {
+			_ = os.Remove(path)
+		}
+	}
 	os.Remove(g.path)
 	if outer := g.attemptPath(); outer != g.path {
 		os.Remove(outer)

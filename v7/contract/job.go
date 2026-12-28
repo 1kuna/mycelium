@@ -335,6 +335,8 @@ func (c *Cause) LaunchFaultCode() string {
 // peak (memory v2 R4). The job moves and retries at the raised E (R5).
 const CauseMemoryOverExpected = "memory_over_expected"
 
+const CauseRAMProbeUnavailable = "ram_probe_unavailable"
+
 type JobPause struct {
 	Reason string     `json:"reason"`
 	Until  *time.Time `json:"until,omitempty"`
@@ -525,6 +527,7 @@ type WaitReply struct {
 }
 
 type WaitState struct {
+	Attempt         int         `json:"attempt,omitempty"`
 	ExitCode        *int        `json:"exit_code,omitempty"`
 	Logs            string      `json:"logs,omitempty"`
 	NoStartRecorded bool        `json:"no_start_recorded,omitempty"`

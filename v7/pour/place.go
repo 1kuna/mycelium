@@ -80,6 +80,9 @@ func (p *pass) place(j *job) {
 			return
 		}
 	}
+	if best.r == nil {
+		best = p.probeRAM(routes)
+	}
 	if best.r != nil {
 		c := p.sooner(j, routes, best)
 		if c == nil {
@@ -272,9 +275,9 @@ func (j *job) shaped() string {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v|%d|%t|%d", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
 		v.Allowed == nil, v.Allowed, v.Excluded, v.Closed, // nil allows any machine, and empty none
-		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk)
+		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk, v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor)
 	for i := range v.Variants {
 		x := &v.Variants[i]
 		fmt.Fprintf(&b, "|%s,%d,%d,%d,%d,%d,%t,%s", contract.VariantKey(*x), x.CPUCores, x.FirstRunHost, x.FirstRunDevice, x.MinHostBytes, x.MinDeviceBytes, x.Exclusive, x.Isolation)
@@ -371,6 +374,31 @@ func (p *pass) best(routes []*route, skip *machine) choice {
 			continue
 		}
 		if c, ok := p.canStart(r); ok {
+			now = append(now, c)
+		}
+	}
+	return pick(p.lastly(now))
+}
+
+// probeRAM tries a bounded CPU payload only when ordinary placement found no start.
+func (p *pass) probeRAM(routes []*route) choice {
+	var now []choice
+	for _, r := range routes {
+		v, m := r.j.v, r.m
+		if m.cpuPeak == 0 || !r.open() || !r.guessed || r.squeezed || r.width != 0 || r.guest != "" ||
+			v.Running != nil || v.RAMProbeTried || v.RAMLimit != 0 || v.Replica || v.ResidentStage || v.Spare ||
+			v.Class == "production" || v.Class == "interactive" ||
+			!m.v.Inventory.EnforcesRAMProbe(*r.v) ||
+			slices.ContainsFunc(v.Variants, func(x contract.Variant) bool {
+				return x.Target.Platform != "cpu" || x.Cards != 0 || x.FirstRunHost != 0
+			}) || m.bears(r, nil) || !m.widens(r, nil) {
+			continue
+		}
+		capped := *r
+		capped.ram = max(m.cpuPeak, r.ram)
+		capped.guessed, capped.unsized[0] = false, false
+		capped.est.HostSource = contract.MemoryRAMProbe
+		if c, ok := p.canStart(&capped); ok {
 			now = append(now, c)
 		}
 	}

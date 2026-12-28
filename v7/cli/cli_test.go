@@ -527,6 +527,7 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 		{Code: contract.ReasonDarwinRepair, Owner: contract.OwnerMycelium, By: &deadline},
 		{Code: contract.ReasonDarwinJobCleanup, Owner: contract.OwnerOperator},
 		{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou},
+		{Code: contract.ReasonMachineOff, Owner: contract.OwnerOperator, By: &deadline},
 	} {
 		if reason.Detail == "" {
 			reason.Detail = "fixture detail"
@@ -534,8 +535,8 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 		reason.Next, reason.Machine = "fixture action", "fixture scope"
 		h := reason.Hold()
 		want := h.Code + " (owner " + string(h.Owner) + ") on fixture scope: " + reason.Detail
-		if h.Deadline != nil {
-			want += " (expected to clear by " + deadline.Format(time.RFC3339) + ")"
+		if h.Code == contract.ReasonMachineOff {
+			want += " (scheduled return " + deadline.Local().Format("2006-01-02 15:04:05 MST -07:00") + ")"
 		}
 		want += "; next: fixture action"
 		for _, args := range [][]string{
@@ -557,6 +558,9 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 					j.Hold, shown = h, true
 				}
 				out, diagnostic, code := runCLI(t, url, "", args...)
+				if h.Code != contract.ReasonMachineOff && strings.Contains(out+diagnostic, deadline.Format(time.RFC3339)) {
+					t.Fatalf("ordinary wait showed a forecast: %q %q", out, diagnostic)
+				}
 				if args[0] == "extension" && (diagnostic != jobID+" queued. "+want+"\n" || !strings.Contains(out, "PASS check fixture@1")) {
 					t.Fatalf("extension check: %q %q", out, diagnostic)
 				}
@@ -2281,7 +2285,7 @@ await import('https://example.org/private')`,
 func TestPortableLockSelection(t *testing.T) {
 	standInPixi(t)
 	files := map[string]string{
-		"requirements.txt": "docker==7.1.0\nruff==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
+		"requirements.txt": "docker==7.1.0\nruff==0.14.0\nuv==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
 		"pylock.toml":      "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'pytest'\nversion = '9.0.0'\nwheels = [{ url = 'https://files.pythonhosted.org/packages/pytest-9.0.0-py3-none-any.whl', size = 1, hashes = { sha256 = '" + strings.Repeat("a", 64) + "' } }]\n",
 		"uv.lock":          "version = 1\n[[package]]\nname = \"demo\"\nsource = { virtual = \".\" }\n",
 		"pyproject.toml":   "[project]\nname = 'demo'\nversion = '1'\nrequires-python = '>=3.12'\n",
@@ -2338,6 +2342,7 @@ func TestPortableLockSelection(t *testing.T) {
 		{name: "executable shell script", files: py, command: "./run.sh", lock: reqs, tools: "sh"},
 		{name: "shell installs npm", files: npm, command: "sh run.sh", lock: npmLock, tools: "sh"},
 		{name: "pinned pytest", files: py, command: "pytest -q", lock: reqs},
+		{name: "pinned uv executable", files: py, command: "--lock requirements.txt uv --version", lock: reqs},
 		{name: "pinned pylock pytest", files: []string{"pylock.toml", ".python-version"}, command: "pytest", lock: "pylock.toml"},
 		{name: "conditional torch", files: py, command: "torchrun run.py", lock: reqs, tools: "torchrun"},
 		{name: "tsx outside the lock", files: npm, command: "tsx run.ts", lock: npmLock, tools: "tsx"},

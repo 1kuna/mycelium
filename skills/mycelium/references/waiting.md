@@ -18,6 +18,7 @@ When a job is still active, `myce wait` says it will report the outcome.
 For one job, `myce wait ID` and ordinary project commands also show a short
 waiting line and a running line if they see those stages. Progress goes to
 stderr. `myce wait --summary` and multi-job waits skip the individual stages.
+An attached `myce run` and `myce logs ID` show the recorded reason for each retry.
 Failed commands include the cause, exit code, available last output and
 next step. With `myce wait --summary`, success reports only outcome counts.
 For production jobs and jobs with `worker_data: ephemeral`, summary reports
@@ -103,8 +104,8 @@ after an unconfirmed submit.
 
 A waiting job has exactly one reason from the queue's current plan, shown as
 `hold` in `myce status JOB_ID --json`. `hold.owner` says who clears it and
-`hold.next` is their next action. When Mycelium owns the wait, `hold.deadline` is
-when it expects to clear it, and a wait past `deadline` is Mycelium's defect.
+`hold.next` is their next action. When Mycelium owns the wait, let it continue.
+Scheduled machine returns are shown when there is one.
 `hold.detail` can name the measured requirement or the job it waits behind.
 Read `variant_advice` beside the hold for possible changes or a predicted
 opening. For a fan-out, check `piece_holds` for the remaining pieces and

@@ -264,12 +264,15 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if kindHost > r.ram {
 		r.guessed, r.ram = true, kindHost
 	}
+	if floor := r.j.v.RAMProbeFloor; floor > 0 {
+		r.ram, r.guessed = max(r.ram, clamp(floor)), true
+	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
 		r.ram = max(r.ram, min(size, m.like(r.j).usual)) // or what those like it there are on their way to
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
-	least += clamp(lane.GuestRAM)
+	least = max(least+clamp(lane.GuestRAM), clamp(r.j.v.RAMProbeFloor))
 	if least > could {
 		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
 	}

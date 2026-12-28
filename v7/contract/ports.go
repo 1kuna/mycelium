@@ -473,6 +473,7 @@ type ProcessSpec struct {
 	Cores           float64
 	Threads         int // the most it was told to run, for a host that caps cores rather than weighing them
 	OOMScoreAdj     int
+	RAMProbe        bool
 	MemoryLimit     uint64
 	Isolation       string // "" | sandboxed | ci | unsandboxed
 	IsolatedBuild   bool   // internal build policy, with a private writable tree and allow-listed read roots

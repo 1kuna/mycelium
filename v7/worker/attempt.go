@@ -503,7 +503,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			// Priority is independent of prewarm's CPU-only environment.
 			// Qualification must keep the grant's devices and sidecars.
 			spec.Background = true
-			spec.MemoryLimit = a.launch.MemoryLimit
+			if !a.launch.RAMProbe {
+				spec.MemoryLimit = a.launch.MemoryLimit
+			}
 		}
 		w.freeRoom(a.launchCtx, a)
 		spec.Background = spec.Background || ownerHere
@@ -688,6 +690,15 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	if !admitted {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil)
+	}
+	if l.RAMProbe {
+		w.mu.Lock()
+		eligible := w.inventory.EnforcesRAMProbe(l.Variant)
+		w.mu.Unlock()
+		if !eligible || l.MemoryLimit == 0 || l.MemoryLimit != l.Expected["ram"] || len(l.Devices) > 0 ||
+			len(l.Sidecars) > 0 || l.Extension != nil || l.Pipeline != nil || l.SavesWhole || l.Class == "production" || l.Class == "interactive" {
+			return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseRAMProbeUnavailable}, nil)
+		}
 	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {
@@ -931,6 +942,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Threads:         l.Threads,
 		OOMScoreAdj:     l.OOMScoreAdj,
 		MemoryLimit:     l.MemoryLimit,
+		RAMProbe:        l.RAMProbe,
 		Isolation:       l.Variant.Isolation,
 		Network:         l.Variant.Network,
 		EnvironmentLoan: act.Loan,
