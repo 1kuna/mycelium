@@ -1642,11 +1642,16 @@ func TestMachineThatCannotMove(t *testing.T) {
 
 	// A write in progress must not let the round pass as an ordinary check-in.
 	writing, release := make(chan struct{}), make(chan struct{})
-	go func() {
+	defer func() {
+		if release != nil {
+			close(release)
+		}
+	}()
+	go func(release <-chan struct{}) {
 		e.q.mu.Lock()
 		e.q.mu.outside(func() { close(writing); <-release })
 		e.q.mu.Unlock()
-	}()
+	}(release)
 	<-writing
 	replies := make(chan contract.CheckinReply, 1)
 	go func() {
@@ -1656,8 +1661,27 @@ func TestMachineThatCannotMove(t *testing.T) {
 		}
 		replies <- reply
 	}()
-	time.Sleep(20 * time.Millisecond)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for {
+		e.q.mu.state.Lock()
+		waiting := len(e.q.mu.ordinary) == 1
+		e.q.mu.state.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case reply := <-replies:
+			t.Fatalf("answered before the previous write finished: %+v", reply)
+		case <-deadline.C:
+			t.Fatal("the moved check-in did not wait for the previous write")
+		case <-poll.C:
+		}
+	}
 	close(release)
+	release = nil
 	if reply := <-replies; reply.Moved == nil || !e.q.machines["m2"].lastSeen.IsZero() {
 		t.Fatalf("answered as an ordinary check-in: %+v", reply)
 	}
@@ -3698,8 +3722,10 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 		close(block)
 		return <-done
 	}
+	var ack contract.CheckpointAck
 	save := func() error {
-		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+		var err error
+		ack, err = e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
 			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
 		return err
 	}
@@ -3719,8 +3745,8 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 	}
 	e.q.CondemnFiles(e.ctx, time.Time{}) // bytes removed; the worker uploads them again
 	stored(ref(8), ref(9))
-	if err := race(false, save); err != nil {
-		t.Fatalf("checkpoint sent again: %v", err)
+	if err := race(false, save); err != nil || !ack.Accepted || ack.Generation != 1 {
+		t.Fatalf("checkpoint sent again: %+v, %v", ack, err)
 	}
 
 	stored(ref(7))
@@ -3768,18 +3794,17 @@ func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
 			t.Fatalf("reuse after the removal: %v %v", ok, err)
 		}
 	}
-	save := func() error {
-		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+	save := func() (contract.CheckpointAck, error) {
+		return e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
 			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
-		return err
 	}
 	sweep(ref(8), ref(9))
-	if err := save(); code(err) != contract.CodeFileStoreBusy {
+	if _, err := save(); code(err) != contract.CodeFileStoreBusy {
 		t.Fatalf("checkpoint after its files were swept: %v", err)
 	}
 	e.blobs.add(ref(8), ref(9))
-	if err := save(); err != nil {
-		t.Fatalf("checkpoint uploaded again: %v", err)
+	if ack, err := save(); err != nil || !ack.Accepted || ack.Generation != 1 {
+		t.Fatalf("checkpoint uploaded again: %+v, %v", ack, err)
 	}
 	result := func() error {
 		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
@@ -5919,8 +5944,8 @@ func TestHostHistoryDoesNotAlsoListFinishedAttemptAsRunning(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("host response: %d %s (%v)", w.Code, w.Body, err)
 	}
-	if slices.Contains(got.Running, at) && slices.ContainsFunc(got.History, func(a contract.HostAttempt) bool { return a.Ref == at }) {
-		t.Fatal("same attempt reported both running and ended")
+	if !slices.Contains(got.Running, at) || slices.ContainsFunc(got.History, func(a contract.HostAttempt) bool { return a.Ref == at }) {
+		t.Fatalf("expected the attempt in the running snapshot only: %+v", got)
 	}
 }
 
