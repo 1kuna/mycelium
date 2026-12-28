@@ -327,6 +327,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	if n.secondCopies != nil {
 		go n.secondCopies(ctx)
 	}
+	joined.Go(func() { api.RunAlerts(ctx, n.Queue, n.cfg.DB, n.cfg.Clock, n.Queue.AlertMachines) })
 	go n.backup.run(ctx)
 	if n.members != nil {
 		go n.members.run(ctx)

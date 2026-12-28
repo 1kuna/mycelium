@@ -282,6 +282,9 @@ of diagnostics and logs.
 
 ## Queue health notification
 
+See [machine alerts](machine-alerts.md) for the person-facing destination that only reports sustained machine loss and recovery.
+
+
 `myce install queue --health-hook EXECUTABLE` sends host
 problems to an operator receiver with the same `--check` and stdin contract. The
 queue checks the hook in the background. Failed checks and deliveries retry
