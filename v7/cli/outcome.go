@@ -35,7 +35,7 @@ const readBack = 8
 var (
 	ansi = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 	// How test tools print totals: pytest, node, jest, vitest, cargo, swift, unittest.
-	countLine = regexp.MustCompile(`(?i)\b\d+ (passed|failed|failures?|errors?|skipped)\b|^(ℹ|#) (tests|pass|fail|skipped) \d+|^Ran \d+ tests?|^Executed \d+ tests?|^Test run with \d+ tests?`)
+	countLine = regexp.MustCompile(`(?i)\b\d+ (passed|failed|failures?|errors?|skipped)\b|^(ℹ|#) (tests|pass|fail|skipped) \d+|^Ran \d+ tests?`)
 	// The first line of one failure.
 	failLine = regexp.MustCompile(`^\s*(--- FAIL|FAIL\b|FAILED\b|ERROR\b|E  |not ok\b|✖|✗|×|●|panic:|fatal:|error(\[\w+\])?:)|(?i)\b(command not found|no such file or directory|missing required|modulenotfounderror|cannot find (module|package))|: error: |: Test.* failed`)
 	// How shells and languages report a program they can't find.
@@ -50,13 +50,7 @@ func outcomeText(log string, failed bool, limit int) (counts, detail string, sho
 		return "", "", false
 	}
 	lines := strings.Split(strings.TrimSpace(log), "\n")
-	var totals []string
-	for _, line := range lines[max(0, len(lines)-40):] {
-		if countLine.MatchString(line) && !failLine.MatchString(line) {
-			totals = append(totals, strings.Trim(line, "= \t"))
-		}
-	}
-	counts = strings.Join(slices.Compact(totals), "; ")
+	counts = testCounts(lines)
 	if !failed && counts != "" {
 		return counts, "", false
 	}
