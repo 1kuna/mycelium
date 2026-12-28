@@ -172,16 +172,18 @@ class Workflow:
         if self._lookup is not None:
             self._lookup.cancel()
         self.renewal.cancel()
-        with suppress(asyncio.CancelledError):
-            await self.renewal
-        # A lost close reply is safe to retry. Expiry is the final fallback
-        # if the controller has lost connectivity or cannot finish cleanup.
-        for _ in range(2):
-            with suppress(ClientError, asyncio.TimeoutError):
-                async with self.session.delete(f"{self.url}/{key}", headers=self.authorization, json=self.body,
-                                               timeout=5, allow_redirects=False) as response:
-                    if response.status < 500:
-                        return
+        try:
+            with suppress(asyncio.CancelledError):
+                await self.renewal
+        finally:
+            # A lost close reply is safe to retry. Expiry is the final fallback
+            # if the controller has lost connectivity or cannot finish cleanup.
+            for _ in range(2):
+                with suppress(ClientError, asyncio.TimeoutError):
+                    async with self.session.delete(f"{self.url}/{key}", headers=self.authorization, json=self.body,
+                                                   timeout=5, allow_redirects=False) as response:
+                        if response.status < 500:
+                            break
 
 
 async def _deployments(client, base_url, headers):

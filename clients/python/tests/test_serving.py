@@ -1890,6 +1890,32 @@ class QualificationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_load_time_keeps_fractional_grant_across_year_boundary(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState
+
+        client = self.one_worker()
+        running = client.get.side_effect
+        client.get.side_effect = lambda job: dict(
+            running(job), assigned_at="2026-12-31T19:00:00.750000001-05:00",
+        )
+        with tempfile.TemporaryDirectory() as root:
+            state = PoolState(Path(root, "state"), client, "fixture")
+            state.keys = {"set": ["engine"]}
+            # 2027-01-01T00:00:01.25Z, half a second after grant.
+            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1,
+                           clock=lambda: 1798761601.25)
+            pool.loading["engine"] = time.monotonic() - 2
+            app = web.Application()
+            app.router.add_get("/replica/{job}/{attempt}", pool.connect)
+            async with TestClient(TestServer(app)) as http:
+                async with http.ws_connect("/replica/engine/1", headers={
+                    "Authorization": "Bearer " + state.relay_key,
+                }):
+                    self.assertEqual(state.reload_ms["engine"], 500)
+                    self.assertEqual(state.cold_ms, 500)
+
     async def test_relay_reports_one_outage_and_its_recovery(self):
         errors = io.StringIO()
         await self.relay_outage(errors)
