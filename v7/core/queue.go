@@ -502,6 +502,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	}); err != nil {
 		return err
 	}
+	if err := q.loadUnsized(tx); err != nil {
+		return err
+	}
 	if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
 		environment.RestoreExtensionFiles(&e) // older registrations stored them once
 		q.exts[e.Digest] = e
@@ -999,21 +1002,34 @@ const unsizedKept = 256
 
 // noteUnsized remembers how a job of unknown size that ended here did.
 func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKey) {
-	probeSucceeded := a.MemorySources["ram"] == contract.MemoryRAMProbe && a.Outcome == contract.OutcomeAccepted
-	if !guessed(a) && !probeSucceeded || was == nil || was.EndedAt != nil || a.EndedAt == nil || a.StartedAt == nil {
+	if was == nil || was.EndedAt != nil {
 		return
+	}
+	run, ok := unsizedRun(a)
+	if !ok {
+		return
+	}
+	run.Work = work()
+	// A new slice each time: a plan may still read the old one.
+	m.unsized = slices.Concat(m.unsized, []contract.UnsizedRun{run})
+	keepRecentUnsized(m)
+}
+
+func unsizedRun(a *store.Attempt) (contract.UnsizedRun, bool) {
+	probeSucceeded := a.MemorySources["ram"] == contract.MemoryRAMProbe && a.Outcome == contract.OutcomeAccepted
+	if !guessed(a) && !probeSucceeded || a.EndedAt == nil || a.StartedAt == nil {
+		return contract.UnsizedRun{}, false
 	}
 	code := ""
 	if a.Cause != nil {
 		code = a.Cause.Code
 	}
-	run := contract.UnsizedRun{Work: work(), Start: *a.StartedAt, End: *a.EndedAt, RAM: max(a.PeakSamples["ram"], a.Peaks["ram"].Bytes),
+	run := contract.UnsizedRun{Start: *a.StartedAt, End: *a.EndedAt, RAM: max(a.PeakSamples["ram"], a.Peaks["ram"].Bytes),
 		CPU: a.Target.Platform == "cpu" && len(a.Devices) == 0,
 		Over: a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory ||
 			code == "memory_killed" || code == contract.CauseMemoryOverExpected || code == contract.CauseMemoryHeadroom}
 	run.Well = !run.Over && (a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault)
-	// A new slice each time: a plan may still read the old one.
-	m.unsized = append(slices.Clone(m.unsized[max(0, len(m.unsized)+1-unsizedKept):]), run)
+	return run, true
 }
 
 // noteSetUp remembers that a command began in the environment of v, set up here

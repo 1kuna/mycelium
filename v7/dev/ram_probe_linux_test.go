@@ -2,6 +2,7 @@ package dev
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/probe"
+	"mycelium/v7/store"
 )
 
 type ramProbeTestHost struct{ contract.Prober }
@@ -42,7 +44,41 @@ func TestRAMProbeBesideService(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 
-	r, err := startWithWorker(Options{Root: t.TempDir(), Clock: &Clock{}, Token: "fixture", Workers: 1, MemoryGB: 1},
+	root, clock := t.TempDir(), &Clock{}
+	queueDir := filepath.Join(root, "queue")
+	if err := os.Mkdir(queueDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(queueDir, "queue.db"), clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := clock.Now().Add(-time.Minute)
+	started := ended.Add(-time.Second)
+	// Fill the history window without launching hundreds of fixture processes.
+	// The real seed below sets the highest peak used for the cap.
+	_, seedErr := db.Write(func(tx *store.Tx) error {
+		if err := tx.PutMachine(&store.Machine{ID: workerName(0)}); err != nil {
+			return err
+		}
+		for i := range 256 {
+			a := &store.Attempt{
+				Ref:     contract.AttemptRef{Job: fmt.Sprintf("seed-%d", i), Attempt: 1},
+				Machine: workerName(0), Target: contract.ExecutionTarget{Platform: "cpu"},
+				StartedAt: &started, EndedAt: &ended, Released: true, Outcome: contract.OutcomeAccepted,
+				MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryGuess},
+				PeakSamples:   map[string]uint64{"ram": 32 << 20},
+			}
+			if err := tx.PutAttempt(a); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err := errors.Join(seedErr, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := startWithWorker(Options{Root: root, Clock: clock, Token: "fixture", Workers: 1, MemoryGB: 1},
 		func(ctx context.Context, cfg WorkerConfig) error {
 			cfg.Node.Slice = filepath.Join("/sys/fs/cgroup", group)
 			cfg.Prober = ramProbeTestHost{probe.Fake(8, 1, nil)}
