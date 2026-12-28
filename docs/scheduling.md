@@ -310,7 +310,7 @@ protects future starts while running attempts finish. Single-variant
 extensions and plain commands still rely on
 authored target restrictions (#3123).
 
-In v8, `myce spec check --resolve` checks this approval before offering a
+`myce spec check --resolve` checks this approval before offering a
 production target. When approval is the missing step, the report names the
 execution kind and returns a `parity_required` hold. Approval can change
 after preview. The queue checks it again before delivery.
