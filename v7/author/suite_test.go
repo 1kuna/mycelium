@@ -976,3 +976,31 @@ func TestRunFromSubfolder(t *testing.T) {
 		t.Fatalf("project=%s files=%v command=%v", sub.Spec.Project, d.Observed.Files, cmd)
 	}
 }
+
+func TestPlainCommandHostHold(t *testing.T) {
+	hold := contract.HostHold{Only: []string{"example", "other/eval"}}
+	root, _ := checkout(t, map[string]string{".mycelium/adapter.yaml": "project: example\n", "sub/hello.py": "pass"})
+	loose := t.TempDir()
+	writeFiles(t, loose, map[string]string{".mycelium/adapter.yaml": "project: other\n", "hello.py": "pass"})
+	eval := "eval"
+	for _, tc := range []struct {
+		dir     string
+		command []string
+		class   *string
+		blocked bool
+	}{
+		{filepath.Join(root, "sub"), []string{"hello.py"}, nil, false},
+		{loose, []string{"python3", "hello.py"}, nil, true},
+		{loose, []string{"hello.py"}, &eval, false},
+	} {
+		t.Chdir(tc.dir)
+		sub, release, err := Portable(t.Context(), PortableOptions{Command: tc.command, Return: true}, contract.Overrides{Class: tc.class})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if hold.Blocks(sub.Spec.Project, sub.Spec.Class) != tc.blocked {
+			t.Errorf("%v sent as %s/%s, want blocked=%v", tc.command, sub.Spec.Project, sub.Spec.Class, tc.blocked)
+		}
+	}
+}
