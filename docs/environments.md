@@ -92,9 +92,8 @@ because the build sandbox can't see the worker's SSH key. Public wheel images ar
 source builds use a project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
 an extension's main command or sidecars. Cache trim protects ordinary recipes
-and isolated images for each extension's most recently registered version,
-versions referenced by queued or running work, and versions that ran in a
-production attempt within the last seven days.
+and isolated images for each extension's most recently registered version
+and versions referenced by queued or running work.
 
 When every package has a wheel on a public registry, no package code runs
 during the install, and what it writes is known in advance. The worker
