@@ -548,6 +548,9 @@ func freezeExtension(x extension, stage string, source manifest) (*contract.Exte
 // receipt is .mycelium/receipts/DIGEST/receipt.json, the r6.77 form: a
 // repeat finds it by (project, key) and resumes without refreezing.
 type receipt struct {
+	PieceHolds []contract.PieceHold `json:"piece_holds,omitempty"`
+	Hold       *contract.Hold       `json:"hold,omitempty"`
+
 	reusedStage       bool              // read from disk, possibly frozen by an older client
 	dir               string            // where it is kept
 	root              string            // checkout or loose folder to receive this job’s files
@@ -614,6 +617,8 @@ func RecordJob(receiptPath string, job contract.Job) error {
 		return nil
 	}
 	r.JobID, r.Status, r.FilesExpired = job.ID, string(job.State), job.FilesExpired
+	r.Hold = job.Hold
+	r.PieceHolds = job.PieceHolds
 	r.SubmitUnconfirmed, r.RefusalCode, r.RefusalReason = "", "", ""
 	if err := writeJSON(receiptPath, r); err != nil {
 		return err

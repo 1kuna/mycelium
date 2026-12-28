@@ -578,7 +578,7 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 		}
 		r.cards = live
 	}
-	return nil
+	return m.v.HoldReason(j)
 }
 
 // blockOf is what keeps any new work off a machine now.

@@ -13,7 +13,7 @@ import (
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
 	t.Parallel()
-	for _, change := range []string{"host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
+	for _, change := range []string{"timed hold", "host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
 		t.Run(change, func(t *testing.T) {
 			e, inv, _ := wholeDeviceFixture(t)
 			inv.Devices[0].Fingerprint = "model GPU-first driver 1"
@@ -28,6 +28,9 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 					f.inventory.Devices[0].Fingerprint = "model GPU-second driver 1"
 				}
 				f.checkin("m1", "initial", "", running(f.worker.Replica))
+			case "timed hold":
+				_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: "hold", Hold: &contract.HostHold{Reason: "quiet", Until: e.clock.Now().Add(time.Hour)}})
+				must(t, err)
 			case "qualification window":
 				doc := "version: 1\nextension_device_holds:\n- {machine: m1, identity: original, qualification_only: true, digest: " + strings.Repeat("a", 64) + "}\n"
 				_, err := e.q.SetPolicy(e.ctx, []byte(doc), 0)

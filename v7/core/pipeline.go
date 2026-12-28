@@ -289,7 +289,7 @@ func (q *Queue) pullPipeline(ctx context.Context, r contract.PipelinePull) (cont
 	if !held && !reply.Drain {
 		s := resident.Spec
 		kinds := productionKinds(q.approvals, s.Project, s.EffectiveClass(), q.extensionFor(s))
-		reply.Drain = !q.policyAllows(s, r.Machine) || !a.Target.ApprovedBy(kinds) || !q.residentRouteAvailable(a, s)
+		reply.Drain = !q.policyAllows(s, r.Machine) || !a.Target.ApprovedBy(kinds) || !q.residentRouteAvailable(a, s, now)
 	}
 	if r.Observe || reply.Drain || len(reply.Tasks) > 0 {
 		return reply, nil
@@ -380,9 +380,9 @@ func pipelineInputRoom(sample contract.Sample) uint64 {
 
 // A resident can outlive its original placement. Check new batches against
 // current maintenance and holds, keeping issued leases in the same custody.
-func (q *Queue) residentRouteAvailable(a *store.Attempt, s contract.Spec) bool {
+func (q *Queue) residentRouteAvailable(a *store.Attempt, s contract.Spec, now time.Time) bool {
 	m := q.machines[a.Machine]
-	if m.rec.Off != "" {
+	if !q.hostOpen(&m.rec, s, now) {
 		return false
 	}
 	// Pipeline stages cannot be qualification jobs.

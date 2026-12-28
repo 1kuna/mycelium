@@ -80,8 +80,13 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool) string {
 			environment += " (" + p.Detail + ")"
 		}
 	}
-	if v := j.EnvironmentView; v != nil && v.Method == "" && v.Reason != "" && !j.State.Terminal() {
-		environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
+	if v := j.EnvironmentView; v != nil && !j.State.Terminal() {
+		if v.Method == "" && v.Reason != "" {
+			environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
+		}
+		if v.TemporaryReason != "" {
+			environment = clauses(". ", environment, "Temporary storage: "+oneLine(v.TemporaryReason))
+		}
 	}
 	if c := j.ExecutionCause; (j.State == contract.StateQueued || j.State == contract.StateFailed) &&
 		c != nil && c.Operation == "environment" && c.DetailCode != "" &&

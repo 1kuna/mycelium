@@ -20,6 +20,18 @@ the job's memory, and it is gone when they end. Pass files to another job as out
 Read these paths from the environment. A path built from the working
 directory, such as `./.scratch`, writes into `work/` instead.
 
+On Linux workers with bubblewrap and a kernel that supports it, `tmp/` and
+`scratch/` use a volatile overlay view by default. The view avoids forcing
+short-lived synced files to the device, then is discarded when the attempt
+ends. For private jobs, the underlying files remain part of the attempt tree
+until the queue confirms acceptance or release. If mounting fails, the worker
+uses ordinary folders and records why in the job environment status. `work/` stays
+on ordinary storage because it contains source, outputs and restart state.
+Tools that require an ordinary filesystem can use `MYCE_WORK_DIR`.
+Resident pipelines and translated GPU jobs keep scratch on ordinary storage
+so workers can read live pipeline messages and post-exit translation reports.
+Their temporary directories still use the volatile view.
+
 ## Checkpoints
 
 `advanced: {resumable: true, checkpoint: local_files}` makes an individual

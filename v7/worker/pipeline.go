@@ -15,6 +15,7 @@ import (
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 )
 
 const pipelineDir = "scratch/pipeline"
@@ -346,7 +347,7 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 		}
 	}
 	for _, path := range []string{dir, pipelineStage + name} {
-		if err := makeDirsRemovable(root, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := localfs.MakeDirsRemovable(root, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return false, false, err
 		}
 		if err := root.RemoveAll(path); err != nil {

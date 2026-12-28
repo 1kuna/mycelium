@@ -47,7 +47,7 @@ func (p *pipelineTransfer) Get(ctx context.Context, ref contract.FileRef, dest s
 func TestNativeResidentPipeline(t *testing.T) {
 	ctx, stop := testhost.Context(t)
 	defer stop()
-	root := t.TempDir()
+	root := disposableWorkerDir(t)
 	token := "synthetic-pipeline"
 	node, err := NewQueue(QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: contract.SystemClock{}, API: api.Options{Token: token}})
 	if err != nil {

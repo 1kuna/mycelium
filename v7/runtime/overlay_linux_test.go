@@ -30,6 +30,388 @@ func TestRootlessVolatileOverlayKernel(t *testing.T) {
 	}
 }
 
+func TestVolatileAttemptDirectories(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap is required for volatile attempt directories")
+	}
+	r := New(Config{}).(*Runner)
+	s := spec(t, `set -eu
+python3 - "$TMPDIR" "$MYCE_SCRATCH_DIR" "$PWD" <<'PY'
+import errno
+import mmap
+import os
+import shutil
+import socket
+import subprocess
+import sys
+
+tmp, scratch, work = sys.argv[1:]
+mounts = [line.split() for line in open("/proc/self/mountinfo")]
+for directory in (tmp, scratch):
+    assert any(m[4] == directory and "overlay" in m and {"volatile", "fsync=volatile"}.intersection(m[-1].split(","))
+               for m in mounts), [m for m in mounts if m[4] == directory]
+path = os.path.join(tmp, "file")
+with open(path, "w+b") as f:
+    f.write(b"volatile")
+    f.flush()
+    os.fsync(f.fileno())
+    os.link(path, os.path.join(tmp, "hard-link"))
+    assert os.stat(path).st_ino == os.stat(os.path.join(tmp, "hard-link")).st_ino
+    with mmap.mmap(f.fileno(), 0) as mapped:
+        assert mapped[:] == b"volatile"
+sock = socket.socket(socket.AF_UNIX)
+os.chdir(tmp)
+sock.bind("socket")
+sock.close()
+with open(os.path.join(scratch, "sparse"), "wb") as f:
+    f.seek(5 << 30)
+    f.write(b"x")
+    f.flush()
+    os.fsync(f.fileno())
+    assert os.fstat(f.fileno()).st_size == (5 << 30) + 1
+    assert os.fstat(f.fileno()).st_blocks * 512 < 1 << 20
+def direct_write(directory):
+    fd = os.open(os.path.join(directory, "direct"), os.O_CREAT | os.O_WRONLY | os.O_DIRECT, 0o600)
+    try:
+        with mmap.mmap(-1, 4096) as aligned:
+            assert os.write(fd, aligned) == 4096
+    finally:
+        os.close(fd)
+direct_write(tmp)
+direct_write(scratch)
+source = os.path.join(scratch, "moved")
+dest = os.path.join(work, "moved")
+with open(source, "wb") as f:
+    f.write(b"moved from volatile scratch")
+    f.flush()
+    os.fsync(f.fileno())
+try:
+    os.rename(source, dest)
+    raise AssertionError("expected cross-mount rename")
+except OSError as e:
+    if e.errno != errno.EXDEV:
+        raise
+    with open(source, "rb") as src, open(dest, "wb") as out:
+        shutil.copyfileobj(src, out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.unlink(source)
+dirfd = os.open(work, os.O_DIRECTORY)
+try:
+    os.fsync(dirfd)
+finally:
+    os.close(dirfd)
+if shutil.which("qemu-img") and shutil.which("qemu-io"):
+    image = os.path.join(scratch, "qemu-direct.qcow2")
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", image, "16M"], check=True)
+    subprocess.run(["qemu-io", "-t", "none", "-f", "qcow2", "-c", "write -P 0x42 0 4096",
+                    "-c", "read -P 0x42 0 4096", image], check=True)
+    print("verified direct QEMU I/O")
+with open(os.path.join(work, "result"), "wb") as f:
+    f.write(b"durable output")
+    f.flush()
+    os.fsync(f.fileno())
+PY`)
+	s.Isolation = "sandboxed"
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["TMPDIR"] = s.Dirs.Tmp
+	logs := &logBuf{}
+	s.Logs = logs
+	var status contract.EnvironmentView
+	s.EnvironmentStatus = func(view contract.EnvironmentView) { status = view }
+	p := start(t, r, s)
+	if exit := waitExitOf(t, p); exit.Code != 0 {
+		t.Fatalf("volatile attempt failed: %+v\n%s", exit, logs.String())
+	}
+	if _, err := exec.LookPath("qemu-io"); err == nil && !strings.Contains(logs.String(), "verified direct QEMU I/O") {
+		t.Fatal("QEMU did not verify the image in scratch")
+	}
+	if status.Method != "overlayfs_volatile" {
+		t.Fatalf("temporary storage status = %+v", status)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.Dirs.Work, "moved")); err != nil || string(got) != "moved from volatile scratch" {
+		t.Fatalf("moved output = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.Dirs.Work, "result")); err != nil || string(got) != "durable output" {
+		t.Fatalf("durable output = %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Tmp, "file")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("volatile tmp survived outside the mount: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Root, ".myce-volatile")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("volatile upper was not discarded after exit: %v", err)
+	}
+	if err := os.RemoveAll(s.Dirs.Root); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startInDepartedWorker(t *testing.T, s contract.ProcessSpec) contract.Custody {
+	t.Helper()
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), self)
+	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("worker: %v: %s", err, out)
+	}
+	var custody contract.Custody
+	if err := json.Unmarshal(out, &custody); err != nil {
+		t.Fatal(err)
+	}
+	return custody
+}
+
+func TestVolatileAttemptSurvivesWorkerAdoption(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap is required for volatile attempt directories")
+	}
+	s := spec(t, `set -eu
+printf live > "$TMPDIR/live"
+touch ready
+while [ ! -e release ]; do
+    test "$(cat "$TMPDIR/live")" = live
+    sleep 0.01
+done
+test "$(cat "$TMPDIR/live")" = live
+printf more >> "$TMPDIR/live"
+test "$(cat "$TMPDIR/live")" = livemore
+printf adopted > result`)
+	s.Isolation = "sandboxed"
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["TMPDIR"] = s.Dirs.Tmp
+	custody := startInDepartedWorker(t, s)
+	var logs logBuf
+	p2, err := New(Config{}).Adopt(t.Context(), custody, &logs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Kill()
+	waitFor(t, "adoptable command", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
+		return err == nil
+	})
+	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p2); exit.Code != 0 {
+		t.Fatalf("adopted volatile attempt failed: %+v\n%s", exit, logs.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(s.Dirs.Work, "result")); err != nil || string(got) != "adopted" {
+		t.Fatalf("adopted result = %q, %v", got, err)
+	}
+}
+
+func TestVolatileAttemptSupervisorCrashDiscardsUpper(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap is required for volatile attempt directories")
+	}
+	s := spec(t, `set -eu
+printf live > "$TMPDIR/live"
+touch ready
+while true; do sleep 0.05; done`)
+	s.Isolation = "sandboxed"
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["TMPDIR"] = s.Dirs.Tmp
+	r := New(Config{}).(*Runner)
+	custody := startInDepartedWorker(t, s)
+	proc, err := r.Adopt(t.Context(), custody, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "volatile attempt running", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
+		return err == nil
+	})
+	if err := syscall.Kill(custody.Leader, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, proc); !lostExit(exit) {
+		t.Fatalf("crashed supervisor exit: %+v", exit)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Root, ".myce-volatile")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale volatile upper survived supervisor crash: %v", err)
+	}
+
+	s2 := s
+	s2.Command = []string{"/bin/sh", "-c", `set -eu
+test ! -e "$TMPDIR/live"
+printf fresh > "$TMPDIR/fresh"`}
+	p2, err := r.Start(t.Context(), s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, p2); exit.Code != 0 {
+		t.Fatalf("fresh volatile attempt failed: %+v", exit)
+	}
+}
+
+func TestResidentPipelineKeepsScratchProtocolVisible(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap is required for volatile attempt directories")
+	}
+	r := New(Config{}).(*Runner)
+	s := spec(t, `set -eu
+printf protocol > "$MYCE_SCRATCH_DIR/pipeline-protocol"
+printf temporary > "$TMPDIR/temporary"
+`)
+	s.PreserveScratch = true
+	s.Isolation = "sandboxed"
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["TMPDIR"] = s.Dirs.Tmp
+	var status contract.EnvironmentView
+	s.EnvironmentStatus = func(view contract.EnvironmentView) { status = view }
+	p := start(t, r, s)
+	if exit := waitExitOf(t, p); exit.Code != 0 {
+		t.Fatalf("pipeline-compatible launch failed: %+v", exit)
+	}
+	if status.Method != "overlayfs_volatile" || status.Reason == "" {
+		t.Fatalf("pipeline temporary status = %+v", status)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.Dirs.Scratch, "pipeline-protocol")); err != nil || string(got) != "protocol" {
+		t.Fatalf("scratch protocol = %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Tmp, "temporary")); !os.IsNotExist(err) {
+		t.Fatalf("temporary file survived outside volatile view: %v", err)
+	}
+}
+
+func TestVolatileAttemptLaunchFailureCleansUpper(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap is required for volatile attempt directories")
+	}
+	r := New(Config{}).(*Runner)
+	s := spec(t, `true`)
+	s.Isolation = "sandboxed"
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["TMPDIR"] = s.Dirs.Tmp
+	s.EnvOverlay = &contract.EnvironmentOverlay{
+		Image: s.Dirs.Work,
+		Root:  filepath.Join(s.Dirs.Root, "missing-environment-view"),
+	}
+	if _, err := r.Start(t.Context(), s); err == nil {
+		t.Fatal("launch with a missing environment attachment unexpectedly succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Root, ".myce-volatile")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("volatile upper survived failed launch: %v", err)
+	}
+}
+
+func TestCleanupVolatileTreeRepairsKernelMarker(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".myce-volatile")
+	marker := filepath.Join(root, "scratch", "work", "incompat", "volatile")
+	if err := os.MkdirAll(marker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(marker), 0); err != nil {
+		t.Fatal(err)
+	}
+	cleanupVolatileOverlays(&plan{
+		Dirs:             contract.AttemptDirs{Root: filepath.Dir(root)},
+		VolatileOverlays: []contract.EnvironmentOverlay{{Root: filepath.Join(root, "scratch")}},
+	})
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("volatile tree remains after marker cleanup: %v", err)
+	}
+}
+
+func TestLateCleanupKeepsNextLaunch(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, ".myce-volatile")
+	next := filepath.Join(base, "next")
+	if err := os.MkdirAll(next, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cleanupVolatileOverlays(&plan{Dirs: contract.AttemptDirs{Root: root},
+		VolatileOverlays: []contract.EnvironmentOverlay{{Root: filepath.Join(base, "old")}}})
+	if _, err := os.Stat(next); err != nil {
+		t.Fatalf("old launch removed the new view: %v", err)
+	}
+}
+
+func TestVolatileAttemptTwentyGBDoesNotStallPeer(t *testing.T) {
+	if os.Getenv("MYCE_TEST_VOLATILE_LARGE") != "1" {
+		t.Skip("set MYCE_TEST_VOLATILE_LARGE=1 for the 20 GiB dirty-memory trial")
+	}
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap is required for volatile attempt directories")
+	}
+	r := New(Config{}).(*Runner)
+	peer := spec(t, `exec python3 - <<'PY'
+import os, time
+samples = []
+with open("peer", "wb", buffering=0) as f:
+    while not os.path.exists("done"):
+        f.seek(0)
+        f.write(b"x" * 4096)
+        start = time.monotonic_ns()
+        os.fsync(f.fileno())
+        samples.append((time.monotonic_ns() - start) / 1e6)
+        if len(samples) == 1:
+            open("ready", "w").close()
+        time.sleep(0.01)
+samples.sort()
+print("peer fsync: n=%d p50=%.3fms p99=%.3fms max=%.3fms" %
+      (len(samples), samples[len(samples)//2], samples[len(samples)*99//100], samples[-1]))
+assert len(samples) >= 10
+# The opt-in trial runs on a local SSD. Fail on prolonged stalls, even
+# when the peer eventually completes and the writer exits successfully.
+assert samples[len(samples)*99//100] < 250 and samples[-1] < 1000, samples[-10:]
+PY`)
+	peer.Isolation = "sandboxed"
+	var logs logBuf
+	peer.Logs = &logs
+	pp := start(t, r, peer)
+	waitFor(t, "peer to start syncing", func() bool {
+		select {
+		case exit := <-pp.Done():
+			t.Fatalf("peer failed to start: %+v, %s", exit, logs.String())
+		default:
+		}
+		_, err := os.Stat(filepath.Join(peer.Dirs.Work, "ready"))
+		return err == nil
+	})
+	writer := spec(t, `exec python3 - <<'PY'
+import os
+tmp = os.environ["TMPDIR"]
+assert any(m[4] == tmp and "overlay" in m and {"volatile", "fsync=volatile"}.intersection(m[-1].split(",")) for m in map(str.split, open("/proc/self/mountinfo")))
+path = os.path.join(tmp, "twenty-gib")
+block = b"x" * (4 << 20)
+with open(path, "wb", buffering=0) as f:
+    for i in range(5120):
+        assert f.write(block) == len(block)
+        if i % 16 == 15:
+            os.fsync(f.fileno())
+    assert f.tell() == 20 << 30
+os.unlink(path)
+PY`)
+	writer.Isolation = "sandboxed"
+	writer.MemoryLimit = 1 << 30
+	var writerLogs logBuf
+	writer.Logs = &writerLogs
+	started := time.Now()
+	writer.Env["TMPDIR"] = writer.Dirs.Tmp
+	wp := start(t, r, writer)
+	if exit := waitExitOf(t, wp); exit.Code != 0 {
+		t.Fatalf("20 GiB writer failed: %+v, %s", exit, writerLogs.String())
+	}
+	t.Logf("20 GiB in %v", time.Since(started))
+	if err := os.WriteFile(filepath.Join(peer.Dirs.Work, "done"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if exit := waitExitOf(t, pp); exit.Code != 0 {
+		t.Fatalf("peer failed: %+v, %s", exit, logs.String())
+	}
+	t.Log(logs.String())
+}
+
 func TestPrepareOverlayReportsMountError(t *testing.T) {
 	for _, shared := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shared=%v", shared), func(t *testing.T) {
@@ -614,4 +996,109 @@ func TestLegacySupervisorOverlayInvocation(t *testing.T) {
 	if err != nil || string(out) != "upgraded\n" {
 		t.Fatalf("legacy supervisor lost its launch during upgrade: %v, %s", err, out)
 	}
+}
+
+func TestTemporaryAttachRefusal(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("needs bubblewrap")
+	}
+	for _, withImage := range []bool{false, true} {
+		for _, index := range []int{-1, 0, 1} {
+			t.Run(fmt.Sprintf("image=%t/mount=%d", withImage, index), func(t *testing.T) {
+				r := New(Config{}).(*Runner)
+				if err := r.init(); err != nil {
+					t.Fatal(err)
+				}
+				s := spec(t, `set -eu
+echo retained > "$TMPDIR/file"
+echo retained > "$MYCE_SCRATCH_DIR/file"
+if [ -n "${IMAGE:-}" ]; then echo changed > "$IMAGE/test"; fi`)
+				s.Isolation = "sandboxed"
+				s.Env["TMPDIR"] = s.Dirs.Tmp
+				s.Env[contract.EnvScratch] = s.Dirs.Scratch
+				fd := 4 + index
+				if withImage {
+					view := &contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(s.Dirs.Scratch, "view")}
+					requireOverlay(t, r, view, s.Dirs.Root, s.Isolation)
+					s.EnvOverlay = view
+					s.Env["IMAGE"] = view.Image
+					s.ReadRoots = []string{view.Image}
+					fd++
+				}
+				// Spoil exactly one launch descriptor after the standalone
+				// proofs. Exercise the real move_mount and rollback.
+				h := r.host.(linuxHost)
+				script := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in *' --temporary '*) exec %d</dev/null;; esac\nexec %q \"$@\"\n", fd, h.tool)
+				wantReason := "attached"
+				if index < 0 {
+					// A kernel or policy refusal during preparation must
+					// have the same ordinary-directory behavior.
+					script = fmt.Sprintf("#!/bin/sh\ncase \" $* \" in *' overlay-open-volatile '*) exit 1;; esac\nexec %q \"$@\"\n", h.tool)
+					wantReason = "unavailable"
+				}
+				h.tool = filepath.Join(t.TempDir(), "bwrap")
+				if err := os.WriteFile(h.tool, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				r.host = h
+				var status contract.EnvironmentView
+				s.EnvironmentStatus = func(v contract.EnvironmentView) { status = v }
+				s.Record = func(contract.Custody) error {
+					if status.Method != "filesystem" || !strings.Contains(status.Reason, wantReason) {
+						return fmt.Errorf("no fallback before custody: %+v", status)
+					}
+					return nil
+				}
+				if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 {
+					t.Fatalf("late fallback: %+v", exit)
+				}
+				for _, dir := range []string{s.Dirs.Tmp, s.Dirs.Scratch} {
+					if b, err := os.ReadFile(filepath.Join(dir, "file")); err != nil || string(b) != "retained\n" {
+						t.Fatalf("ordinary directory: %q, %v", b, err)
+					}
+				}
+				if withImage {
+					if _, err := os.Stat(filepath.Join(s.EnvOverlay.Root, "upper", "test")); err != nil {
+						t.Fatalf("lost environment overlay: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNestedOverlayUsesWorkWhenScratchUpperRefused(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("needs bubblewrap")
+	}
+	s := spec(t, `set -eu
+exec bwrap --unshare-user --uid 0 --gid 0 --cap-add ALL --dev-bind / / sh -ec '
+    grep -F " $MYCE_SCRATCH_DIR " /proc/self/mountinfo | grep " - overlay " | grep -Eq "(,|=)volatile(,|$)"
+    mkdir lower merged
+    echo lower > lower/source
+    nested() {
+        mkdir "$1/upper" "$1/work"
+        mount -t overlay overlay -o "lowerdir=$PWD/lower,upperdir=$1/upper,workdir=$1/work,userxattr" merged
+    }
+    root="$MYCE_SCRATCH_DIR"
+    if ! nested "$root"; then
+        root="$MYCE_WORK_DIR"
+        nested "$root"
+    fi
+    test "$(stat -f -c %T merged)" = overlayfs
+    test "$(cat merged/source)" = lower
+    echo nested > merged/source
+    test "$(cat "$root/upper/source")" = nested
+    test "$(cat lower/source)" = lower
+    umount merged
+    chmod -R u+rwx "$root/work"
+'`)
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["MYCE_WORK_DIR"] = s.Dirs.Work
+	var logs logBuf
+	s.Logs = &logs
+	if e := waitExitOf(t, start(t, New(Config{}), s)); e.Code != 0 {
+		t.Fatalf("nested mount failed: %+v\n%s", e, logs.String())
+	}
+	t.Log(logs.String())
 }
