@@ -125,7 +125,7 @@ observed by the planner.
 | `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. |
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
-| `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
+| `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. A job with a saved place keeps its turn during a memory or disk refresh and can still start elsewhere. |
 | `memory_headroom` | operator | A worker could not allocate RAM. It can retry when a fresh reading shows more usable RAM or that memory pressure cleared. |
 | `disk_headroom` | operator | A worker could not allocate disk space, or the job needs more than it can free now; the detail gives both sizes. The job starts when a fresh reading shows room. |
 | `retrying` | mycelium | Requeued after an attempt ended, or a machine could not start the job, including a failed package build. Mycelium tries that machine again after a minute, then waits twice as long each time in a row it fails, up to 32 minutes. A launch that works or a restarted worker clears the delay. Other eligible machines can take the job sooner. |
