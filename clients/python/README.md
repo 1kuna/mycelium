@@ -189,9 +189,9 @@ for excess latency over the fastest route are 5% median and 10% p90.
 Exact wins and replay with known output length are diagnostics. Arrival-time
 forecast error must also meet the 20% median and 40% p90 limits.
 
-## Run a portable command (v8 preview)
+## Run a portable command
 
-Use the installed v8 CLI and client from a Git project. It sends the files as
+Use the installed CLI and client from a Git project. It sends the files as
 they are on disk. Pass arguments as a list. The default runs the command once.
 
 ```python
@@ -293,9 +293,9 @@ Mappings and YAML strings must carry their own environment files.
 
 - For [shared chat](../../docs/services.md#shared-inference-for-a-workflow),
   use `async with Workflow.open(base_url, api_key, model) as scope` and
-  `async with scope.chat(messages) as reply` for each turn. The v8 gateway
+  `async with scope.chat(messages) as reply` for each turn. The gateway
   chooses a qualified window. Add `context=262144` to require that window.
-  The client renews the lease and waits for admission. On direct v8 HTTP
+  The client renews the lease and waits for admission. On direct HTTP
   requests, retry a 503 after `Retry-After` only when the gateway returns
   `X-Mycelium-Admission: waiting`.
 - For general interactive jobs, `client.submit(job, replicas=N)` requests

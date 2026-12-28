@@ -466,7 +466,7 @@ advanced:
         result_check: restore-orders
 ```
 
-In v8, list each tested target once. Include both the writer and reader.
+List each tested target once. Include both the writer and reader.
 Use `none` for installed tools, the frozen recipe key for a project lock,
 or `qualified` for an extension. A changed key requires a new restore test.
 Use short lowercase identifiers for the format, result contract and checks.
