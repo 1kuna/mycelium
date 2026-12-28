@@ -40,12 +40,11 @@ type darwinResidue struct {
 }
 
 type darwinRetiredAccount struct {
-	UID               uint32
-	Replacement       uint32          `json:",omitempty"`
-	Name              string          `json:",omitempty"`
-	Residue           []darwinResidue `json:",omitempty"`
-	RetryCleanup      int64           `json:",omitempty"`
-	PublicTempScanned bool            `json:",omitempty"`
+	UID          uint32
+	Replacement  uint32          `json:",omitempty"`
+	Name         string          `json:",omitempty"`
+	Residue      []darwinResidue `json:",omitempty"`
+	RetryCleanup int64           `json:",omitempty"`
 }
 
 // Record a replacement before importing its account. Keep retired UIDs even
@@ -171,10 +170,9 @@ func maintainDarwinRotations(ctx context.Context) error {
 	sweep, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	publicTemp, stopTemp := context.WithTimeout(sweep, 10*time.Second)
-	tempChanged := batch.cleanPublicTemp(publicTemp, roster)
+	batch.cleanPublicTemp(publicTemp, roster)
 	stopTemp()
-	cacheChanged := batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue)
-	if !tempChanged && !cacheChanged {
+	if !batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue) {
 		return nil
 	}
 	return withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {

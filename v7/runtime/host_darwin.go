@@ -34,7 +34,14 @@ static int myce_same_acl_file(struct stat *st, dev_t dev, ino_t ino, mode_t mode
 	return st->st_dev == dev && st->st_ino == ino && st->st_mode == mode && st->st_uid == uid;
 }
 
-static int myce_fd_acl_cannot_grant(int fd) {
+static int myce_acl_cannot_grant(const char *path, dev_t dev, ino_t ino, mode_t mode, uid_t uid) {
+	int fd = open(path, O_EVTONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !myce_same_acl_file(&st, dev, ino, mode, uid)) {
+		close(fd);
+		return 0;
+	}
 	acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
 	int safe = 0;
 	if (acl == NULL) {
@@ -54,16 +61,7 @@ static int myce_fd_acl_cannot_grant(int fd) {
 		}
 		acl_free(acl);
 	}
-	return safe;
-}
-
-static int myce_acl_cannot_grant(const char *path, dev_t dev, ino_t ino, mode_t mode, uid_t uid) {
-	int fd = open(path, O_EVTONLY | O_CLOEXEC);
-	if (fd < 0) return 0;
-	struct stat st;
-	int safe = fstat(fd, &st) == 0 && myce_same_acl_file(&st, dev, ino, mode, uid)
-		&& myce_fd_acl_cannot_grant(fd)
-		&& stat(path, &st) == 0 && myce_same_acl_file(&st, dev, ino, mode, uid);
+	safe = safe && stat(path, &st) == 0 && myce_same_acl_file(&st, dev, ino, mode, uid);
 	close(fd);
 	return safe;
 }
@@ -129,10 +127,6 @@ func darwinACLCannotGrant(path string, info os.FileInfo) bool {
 	defer C.free(unsafe.Pointer(name))
 	st := info.Sys().(*syscall.Stat_t)
 	return C.myce_acl_cannot_grant(name, C.dev_t(st.Dev), C.ino_t(st.Ino), C.mode_t(st.Mode), C.uid_t(st.Uid)) != 0
-}
-
-func darwinFDACLCannotGrant(fd int) bool {
-	return C.myce_fd_acl_cannot_grant(C.int(fd)) != 0
 }
 
 func mountEnvironment([]string, bool) error {

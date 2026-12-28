@@ -88,7 +88,6 @@ type darwinDeletion struct {
 	verify         func() error
 	clearUserFlags bool
 	keepPinned     bool
-	owner          uint32 // when set, descend only into this UID's private directories
 }
 
 // Descend only into the directory that was inspected, on the parent's volume.
@@ -110,9 +109,6 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 	if st.Dev != expected.Dev || st.Ino != expected.Ino {
 		return unix.ESTALE
 	}
-	if d.owner != 0 && (st.Uid != d.owner || st.Mode&0022 != 0 || !darwinFDACLCannotGrant(fd)) {
-		return unix.EPERM
-	}
 	if d.clearUserFlags {
 		_ = clearDarwinUserFlags(fd, st)
 	}
@@ -126,9 +122,6 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 			err := unix.Fstatat(fd, child, &entry, unix.AT_SYMLINK_NOFOLLOW)
 			if err == nil && entry.Dev != expected.Dev {
 				err = unix.EXDEV
-			}
-			if err == nil && d.owner != 0 && entry.Uid != d.owner {
-				err = unix.EPERM
 			}
 			if err == nil && entry.Mode&unix.S_IFMT == unix.S_IFDIR {
 				err = d.emptyFolder(ctx, fd, child, entry)

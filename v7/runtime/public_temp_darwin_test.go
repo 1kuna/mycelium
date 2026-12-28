@@ -2,59 +2,82 @@ package runtime
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
-func TestDarwinPublicTempRemovesOnlyTheInspectedOwnersTree(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("cleanup runs as an unprivileged UID")
-	}
-	outside := filepath.Join(t.TempDir(), "outside")
-	if err := os.WriteFile(outside, []byte("keep"), 0600); err != nil {
+func TestDarwinPublicTempFind(t *testing.T) {
+	base := t.TempDir()
+	tree := filepath.Join(base, "retired", "nested")
+	if err := os.MkdirAll(tree, 0700); err != nil {
 		t.Fatal(err)
 	}
-	// The public cleanup requires the real sticky directory. Use a unique
-	// entry and pass only that entry to the same routine maintenance uses.
-	path, err := os.MkdirTemp(darwinPublicTemp[0], "myce-test-temp-")
-	if err != nil {
+	marker := filepath.Join(tree, "remove")
+	target := filepath.Join(base, "link-target")
+	for _, path := range []string{marker, target} {
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(target, filepath.Join(tree, "link")); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(path) })
-	if err := os.Symlink(outside, filepath.Join(path, "link")); err != nil {
-		t.Fatal(err)
+	uid := uint32(os.Getuid())
+	root := filepath.Dir(tree)
+	paths := []string{root}
+	if output, err := darwinTempFind(t.Context(), uid+1, paths).CombinedOutput(); err != nil {
+		t.Fatalf("find another owner: %v: %s", err, output)
 	}
-	root, err := os.Open(darwinPublicTemp[0])
-	if err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("different owner touched the tree: %v", err)
 	}
-	defer root.Close()
-	fd := int(root.Fd())
-	name := filepath.Base(path)
-	var info unix.Stat_t
-	if err := unix.Fstatat(fd, name, &info, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		t.Fatal(err)
+	if output, err := darwinTempFind(t.Context(), uid, paths).CombinedOutput(); err != nil {
+		t.Fatalf("find fixture owner: %v: %s", err, output)
 	}
-	entry := darwinTempEntry{Name: name, Inode: info.Ino}
-	if err := removeDarwinTempEntry(t.Context(), fd, 0, entry); !errors.Is(err, unix.ESTALE) {
-		t.Fatalf("wrong owner: %v", err)
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture tree survived: %v", err)
 	}
-	stale := entry
-	stale.Inode++
-	if err := removeDarwinTempEntry(t.Context(), fd, info.Uid, stale); !errors.Is(err, unix.ESTALE) {
-		t.Fatalf("changed inode: %v", err)
+	if data, err := os.ReadFile(target); err != nil || string(data) != "fixture" {
+		t.Fatalf("link target changed: %q, %v", data, err)
 	}
-	if err := removeDarwinTempEntry(t.Context(), fd, info.Uid, entry); err != nil {
-		t.Fatal(err)
+}
+
+func TestDarwinPublicTempSelectsOnlyVerifiedRetiredOwners(t *testing.T) {
+	const (
+		retired uint32 = 1<<30 + iota
+		active
+		pending
+		replacement
+		busy
+		unseen
+		foreign
+	)
+	ledger := darwinRotationLedger{
+		Pending: &darwinRetiredAccount{UID: pending, Replacement: replacement},
 	}
-	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("inspected entry survived: %v", err)
+	for _, uid := range []uint32{retired, active, pending, replacement, busy, unseen} {
+		ledger.Retired = append(ledger.Retired, darwinRetiredAccount{UID: uid})
 	}
-	if data, err := os.ReadFile(outside); err != nil || string(data) != "keep" {
-		t.Fatalf("symlink target changed: %q, %v", data, err)
+	paths := make(map[uint32][]string)
+	for _, uid := range []uint32{retired, active, pending, replacement, busy, foreign} {
+		paths[uid] = []string{"/fixture"}
+	}
+	var cleaned []uint32
+	ledger.sweepPublicTemp(t.Context(), paths, []uint32{active}, func(uid uint32) error {
+		switch uid {
+		case retired:
+			return nil
+		case busy:
+			return errors.New("account still in use")
+		default:
+			t.Fatalf("unexpected UID verification: %d", uid)
+			return nil
+		}
+	}, func(uid uint32, _ []string) {
+		cleaned = append(cleaned, uid)
+	})
+	if len(cleaned) != 1 || cleaned[0] != retired {
+		t.Fatalf("cleaned UIDs %v, expected only %d", cleaned, retired)
 	}
 }
