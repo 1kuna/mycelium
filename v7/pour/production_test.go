@@ -109,43 +109,45 @@ func TestProductionDelivery(t *testing.T) {
 	}
 }
 
-// A piece's result is settling. The next runnable stage already holds its
-// place, but a dependency by itself never reserves the previous machine.
-func TestProductionHandoff(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		hold            string
-		elsewhere, wait bool
-	}{
-		{name: "next stage here", wait: true},
-		{name: "paused", hold: contract.ReasonPaused},
-		{name: "needs a fix", hold: contract.ReasonNeedsYou},
-		{name: "next stage elsewhere", elsewhere: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := newWorld(box("a", 8, 32, "linux"), box("b", 8, 32, "linux"))
-			step := work("next", time.Minute, 1, 1, "linux")
-			step.v.Class, step.v.Ready, step.v.Upstream, step.v.PinHost = "production", false, "piece", "a"
-			if tc.elsewhere {
-				step.v.PinHost = "b"
-			}
-			if tc.hold != "" {
-				step.v.Reason = &contract.Reason{Code: tc.hold, Owner: contract.OwnerYou, Clears: "resume", Next: "resume"}
-			}
-			cpu := work("local", time.Minute, 1, 1, "linux")
-			cpu.v.PinHost = "a"
-			w.submit(step, cpu)
-			s := w.snapshot()
-			s.Machines[0].Running = []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "piece"}, Machine: "a", Class: "production", Exited: true, ExitedAt: s.Now.Add(-time.Hour)}}
-			pl := New().Plan(s)
-			if (len(pl.Starts) == 0) != tc.wait {
-				t.Fatalf("starts %+v reasons %+v", pl.Starts, pl.Reasons)
-			}
-			s.Machines[0].Running = nil
-			if got := New().Plan(s); len(got.Starts) != 1 || got.Starts[0].Job != "local" {
-				t.Fatalf("stale reservation %+v", got.Reasons)
-			}
-		})
+func TestProductionLinger(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux"))
+	w.submit(work("local", time.Minute, 1, 1, "linux"))
+	s := w.snapshot()
+	m := &s.Machines[0]
+	m.Running = []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "piece"}, Machine: "a", Class: "production", Exited: true, ExitedAt: s.Now.Add(-time.Hour)}}
+	if len(New().Plan(s).Starts) != 0 {
+		t.Fatal("started during upload")
+	}
+	m.Running = nil
+	m.LastProductionEnd = s.Now
+	v := &s.Jobs[0]
+	v.Queued = s.Now.Add(-2 * time.Hour)
+	v.WaitingSince = s.Now
+	p := newPass(&s)
+	if len(New().Plan(s).Starts) != 0 || p.canPrefetch(v, p.machines[0]) {
+		t.Fatal("old submission bypassed priority")
+	}
+	limit := s.Now.Add(time.Minute)
+	v.GiveUpAt = &limit
+	if len(New().Plan(s).Starts) != 1 {
+		t.Fatal("held timed work")
+	}
+	v.GiveUpAt = nil
+	v.Class = "deadline"
+	if len(New().Plan(s).Starts) != 1 {
+		t.Fatal("held deadline work")
+	}
+	v.Class = "experiment"
+	v.WaitingSince = v.Queued
+	v.Running = &contract.RunningAttempt{}
+	if !p.waitForProduction(p.machines[0], v, 0, "") {
+		t.Fatal("moved running work into production")
+	}
+	v.Running = nil
+	v.WaitingSince = s.Now
+	s.Now = limit
+	if len(New().Plan(s).Starts) != 1 {
+		t.Fatal("failed to reopen")
 	}
 }
 

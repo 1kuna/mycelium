@@ -45,18 +45,9 @@ func (p *pass) place(j *job) {
 			at = later(at, u.on.end)
 		}
 		p.out.Reasons[v.ID] = p.reason(contract.ReasonUpstream, "", &at, v.Upstream)
-		producer := p.uploads[v.Upstream]
-		if (p.next(v) || v.Class == "production" && producer != "") && p.limit(v) == "" {
+		if p.next(v) && v.Reason == nil && p.limit(v) == "" {
 			// Its turn comes in a moment. Nothing behind it takes the room first.
 			if c := p.best(slices.DeleteFunc(p.roomy(j), worse), nil); c.r != nil {
-				if v.Class == "production" && c.r.m.v.ID == producer {
-					p.reserveProduction(c.r.m, j)
-				}
-				// Only production priority survives a slow upload. The usual
-				// resource hold still expires after one check-in allowance.
-				if !p.next(v) {
-					return
-				}
 				h := c.r.m.add(c.r, c.devs, p.now.Add(c.r.ready))
 				h.end, h.sure = p.endOf(h), p.hardEnd(h)
 				p.count(v, 1)
@@ -1014,7 +1005,7 @@ func (p *pass) elsewhere(h *hold) choice {
 	if h.production() {
 		routes = slices.DeleteFunc(routes, func(r *route) bool {
 			return slices.ContainsFunc(r.m.holds, func(other *hold) bool {
-				return other.a == nil && other.j.start == other && len(other.devs) == 0 && p.yieldsToProduction(other.j.v)
+				return other.isStart() && len(other.devs) == 0 && p.yieldsToProduction(other.j.v)
 			})
 		})
 	}

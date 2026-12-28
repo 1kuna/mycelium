@@ -1314,7 +1314,8 @@ type Snapshot struct {
 }
 
 type MachineView struct {
-	PendingProduction bool `json:"-"` // production reservation or first offer in this check-in
+	LastProductionEnd time.Time `json:"-"`
+	PendingProduction bool      `json:"-"` // production reservation or first offer in this check-in
 
 	AgentHost    bool              `json:"agent_host,omitempty"`
 	Holds        HostHolds         `json:"holds,omitempty"`
@@ -1430,6 +1431,7 @@ type JobView struct {
 	Ready         bool   // dependencies accepted; false => ReasonUpstream
 	Upstream      string // the producer job while not Ready: of one split into pieces, the last piece still to come
 	Queued        time.Time
+	WaitingSince  time.Time
 	Deadline      *time.Time
 	StartBy       *time.Time
 	GiveUpAt      *time.Time

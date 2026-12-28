@@ -577,7 +577,7 @@ func missingModel(v *contract.JobView, m *machine) bool {
 }
 
 func (p *pass) canPrefetch(v *contract.JobView, m *machine) bool {
-	return !v.Ephemeral && m.v.Inventory.RetainsData(0) &&
+	return !v.Ephemeral && m.v.Inventory.RetainsData(0) && !p.waitForProduction(m, v, 0, "") &&
 		m.v.Holds.Blocking(v.Project, v.Class) == nil && p.s.Policy.MachineRestriction(v.Project, v.Class, m.v.ID) == ""
 }
 

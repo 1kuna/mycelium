@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -21,17 +22,21 @@ func (p *pass) reserveProduction(m *machine, j *job) {
 	p.out.ProductionReservations[m.v.ID] = append(p.out.ProductionReservations[m.v.ID], j.v.ID)
 }
 
+const productionLinger = time.Minute
+
 // Placement and first delivery use the same rule. A ready GPU start
 // needs no CPU-only build. A build already chosen can serve both jobs.
 func (p *pass) waitForProduction(m *machine, v *contract.JobView, cards int, recipe string) bool {
-	if !p.yieldsToProduction(v) || cards > 0 && recipe == "" || recipe != "" && p.out.Build(m.v.ID, recipe) != nil {
+	if !p.yieldsToProduction(v) || v.Running == nil && cards > 0 && recipe == "" || recipe != "" && p.out.Build(m.v.ID, recipe) != nil {
 		return false
 	}
-	if m.v.PendingProduction || len(p.out.ProductionReservations[m.v.ID]) > 0 {
+	if !m.v.LastProductionEnd.IsZero() && p.now.Sub(m.v.LastProductionEnd) < productionLinger || m.v.PendingProduction {
 		return true
 	}
-	if slices.ContainsFunc(m.holds, func(h *hold) bool {
-		return h.production() && (h.a == nil && h.j.start == h || h.a != nil && !h.a.Exited && !h.a.Stopping && !h.a.Inactive)
+	if slices.ContainsFunc(m.v.Running, func(a contract.RunningAttempt) bool {
+		return a.Class == "production" && !a.Inactive
+	}) || slices.ContainsFunc(m.holds, func(h *hold) bool {
+		return h.isStart() && h.production()
 	}) {
 		return true
 	}
@@ -41,22 +46,20 @@ func (p *pass) waitForProduction(m *machine, v *contract.JobView, cards int, rec
 	})
 }
 
-func ordinary(v *contract.JobView) bool { return v.Class != "production" && v.Class != "interactive" }
+func ordinary(v *contract.JobView) bool {
+	return v.Class != "production" && v.Class != "interactive" && v.Class != "deadline" && v.Deadline == nil && v.GiveUpAt == nil
+}
 
-// The longest wait to reopen in a week of grants was 57 minutes.
+// A running job has no queue wait to bound when choosing a move.
 // After one hour normal placement applies even during continuous production.
 func (p *pass) yieldsToProduction(v *contract.JobView) bool {
-	return ordinary(v) && !v.ProductionHelper && (v.Queued.IsZero() || p.now.Sub(v.Queued) < time.Hour)
+	return ordinary(v) && !v.ProductionHelper && (v.Running != nil || p.now.Sub(cmp.Or(v.WaitingSince, v.Queued, p.now)) < time.Hour)
 }
 
 const productionWait = "giving production priority on this machine"
 
 func (p *pass) productionReason(v *contract.JobView, machine string) contract.Reason {
-	at := v.Queued
-	if at.IsZero() {
-		at = p.now
-	}
-	by := at.Add(time.Hour)
+	by := cmp.Or(v.WaitingSince, v.Queued, p.now).Add(time.Hour)
 	why := p.reason(contract.ReasonBehindHigher, machine, &by, productionWait)
 	why.Clears = "production no longer needs this machine or the job has waited an hour"
 	why.Next = "Mycelium checks placement again automatically"

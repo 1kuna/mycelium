@@ -91,6 +91,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		ended = *a.ExpiredAt
 	}
 	a.EndedAt, a.Outcome, a.Cause = tptr(ended), outcome, cause
+	// Keep the latest end with the machine so a restart needs no history scan.
+	if a.Class == "production" {
+		if m := w.machine(a.Machine); m != nil && ended.After(m.LastProductionEnd) {
+			m.LastProductionEnd = ended
+		}
+	}
 	var j *store.Job
 	if !expired || w.view(a.Ref.Job) != nil {
 		j = w.job(a.Ref.Job)

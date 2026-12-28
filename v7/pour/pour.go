@@ -70,9 +70,8 @@ type pass struct {
 	running  map[string]int
 	group    map[string]int
 	typical  typical
-	uploads  map[string]string // exited production job -> machine until result acceptance
-	ended    map[string]bool   // jobs whose processes have just gone, with the result about to be accepted
-	stuck    map[string]stuck  // shape -> why its last job found no room, until room appears
+	ended    map[string]bool  // jobs whose processes have just gone, with the result about to be accepted
+	stuck    map[string]stuck // shape -> why its last job found no room, until room appears
 	starts   []*hold
 	out      contract.Plan
 }
@@ -108,16 +107,12 @@ type typical struct {
 
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
-		uploads: map[string]string{}, ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
+		ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Machines {
 		m := &s.Machines[i]
 		for k := range m.Running {
-			a := &m.Running[k]
-			if a.Exited && !a.Stopping && !a.Inactive && a.Class == "production" {
-				p.uploads[a.Ref.Job] = m.ID
-			}
-			if a.Exited && !a.Stopping && !a.ExitedAt.IsZero() && s.Now.Sub(a.ExitedAt) <= m.Allowance {
+			if a := &m.Running[k]; a.Exited && !a.Stopping && !a.ExitedAt.IsZero() && s.Now.Sub(a.ExitedAt) <= m.Allowance {
 				p.ended[a.Ref.Job] = true
 			}
 		}

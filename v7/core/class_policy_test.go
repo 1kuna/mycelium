@@ -473,6 +473,7 @@ func TestProductionParityWithdrawnBeforeStart(t *testing.T) {
 	must(t, r.SetParity(ctx, approval, true))
 	w.idle(t)
 	r.restart(t)
+	r.clock.Advance(time.Minute) // past the withdrawn production grant
 	w.idle(t)
 	experiment := submit("experiment")
 	if p := replan(); len(p.Starts) != 1 || p.Starts[0].Job != experiment || p.Reasons[id].Code != contract.ReasonParityRequired {
@@ -584,6 +585,13 @@ func TestProductionBeforeFirstOffer(t *testing.T) {
 		t.Fatalf("stale offer %+v", ref)
 	}
 	w.finish(t, contract.AttemptResult{Ref: ref, Success: true, Released: true})
+	r.restart(t)
+	r.clock.Advance(58 * time.Second)
+	w.report(t)
+	r.plan(t)
+	if r.read(t, job).Attempt != 1 {
+		t.Fatal("restart lost production priority")
+	}
 	r.plan(t)
 	if ref := w.start(t); ref.Job != job || ref.Attempt != 2 {
 		t.Fatalf("withdrawn work lost: %+v", ref)
