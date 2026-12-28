@@ -1583,7 +1583,10 @@ release with its default planner. Running attempts keep their grants.
 The queue accepts the old `rebuild_for` and `rebuild_projects` settings for
 configuration compatibility. It ignores them. Historical GPU translation
 records and proofs remain readable. Keep `"rebuild_for": []` if rolling back to
-a release that could start translated jobs.
+a release that could start translated jobs. Releases from before translation
+support can accept old translated results as inputs to production. Run those
+producers again as written before production takes their results on such a
+release.
 
 If the planner crashes, nothing new starts, running work goes
 on, and `myce health` shows `planner_failed` with the cause. The queue tries

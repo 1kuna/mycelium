@@ -1149,7 +1149,6 @@ type Estimate struct {
 	FormLeft int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
 	Refused  string    `json:"refused,omitempty"`   // why this form can never run this work here
 	TryAfter time.Time `json:"-"`                   // tries of this form settled nothing, so the next waits until then
-	Checking bool      `json:"-"`                   // a try of this form has yet to be judged
 	KindRuns uint64    `json:"-"`                   // jobs of its kind that ended well as written
 }
 
@@ -1254,9 +1253,6 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 // The job's own attempts outrank its work's.
 type Estimator interface {
 	Estimate(input EstimateInput, variant Variant, machine MachineView) Estimate
-	// Met reports whether this job, or one whose work or recipe is the same,
-	// ever ran in this form. The rest of its kind are estimated alike.
-	Met(input EstimateInput, variant Variant, machine MachineView) bool
 	// Refused is why a rebuilt form was found wrong, "" if it was not.
 	Refused(RebuiltBy) string
 	// Unsuited is why a guest couldn't run this program, "" if none has tried
@@ -1287,10 +1283,8 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	StoreHost   string          `json:"-"`
-	StoreVolume string          `json:"-"`
-	RebuildFor  []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
-	Checking    map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
+	StoreHost   string `json:"-"`
+	StoreVolume string `json:"-"`
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
@@ -1473,8 +1467,6 @@ type JobView struct {
 	Refusals Refusals `json:"-"` // why machines could not take it, until it starts there
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
-
-	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
 	CutOff  bool   `json:",omitempty"` // it ran until its machine went silent: its room elsewhere is due now
@@ -1958,13 +1950,6 @@ type Plan struct {
 	// Paused is a wanted state, not an event: attempt -> the job it makes
 	// room for, "" for pressure. An attempt left out runs.
 	Paused map[AttemptRef]string `json:"-"`
-	// Trials run an unproven form on capacity nothing else wants. Each is
-	// checked against the job's normal result and never delivered.
-	Trials []Start `json:",omitempty"`
-	// Quiet are the machines no waiting job could use. A rebuild that began
-	// for a trial may finish there after its job has ended.
-	Quiet []string `json:",omitempty"`
-
 	// Failed is a crash of the planner. The queue sets it on the last plan
 	// that worked, with nothing in it left to do, and keeps going.
 	Failed *PlanFailure `json:",omitempty"`
@@ -2161,12 +2146,6 @@ type IdleSlot struct {
 // Planner is the pure placement function (package pour).
 type Planner interface {
 	Plan(s Snapshot) Plan
-}
-
-// Rebuilder is a planner that tries programs rebuilt for another GPU. Under
-// any other, a job has only the variants its author wrote.
-type Rebuilder interface {
-	Rebuilds()
 }
 
 // Deliverer is a planner that also rechecks its own grants.

@@ -657,6 +657,16 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	}
 }
 
+func TestWithoutHashesKeepsTheRequirement(t *testing.T) {
+	const requirement = "fixture-pkg==1.0"
+	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, flags := range []string{" --hash sha256:" + digest, "\t--hash\tsha256:" + digest} {
+		if got := withoutHashes(requirement + flags); got != requirement {
+			t.Errorf("hash flags %q left %q, want %q", flags, got, requirement)
+		}
+	}
+}
+
 // uvLockRecipe locks the registry's wheels as uv does. PyPI lists a source
 // archive beside most wheels, which makes the image the project's own.
 func uvLockRecipe(wheels map[string][]byte) contract.EnvironmentRecipe {

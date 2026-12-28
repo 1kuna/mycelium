@@ -86,7 +86,7 @@ func (q *Queue) decide(s contract.Snapshot) (p contract.Plan) {
 			}
 			log.Printf("queue: ALERT: the planner crashed: %v\n%s", r, debug.Stack())
 			p = q.plan
-			p.At, p.Starts, p.Stops, p.Trials, p.Fences = s.Now, nil, nil, nil, nil
+			p.At, p.Starts, p.Stops, p.Fences = s.Now, nil, nil, nil
 			p.Failed = &contract.PlanFailure{Since: since, Text: fmt.Sprint(r)}
 		}
 	}()
@@ -242,10 +242,6 @@ func (p *pendingEstimator) Refused(r contract.RebuiltBy) string { return p.build
 
 func (p *pendingEstimator) Unsuited(program contract.WorkKey) string {
 	return p.build().Unsuited(program)
-}
-
-func (p *pendingEstimator) Met(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) bool {
-	return p.build().Met(input, variant, machine)
 }
 
 // The caller holds q.mu. Retention replaces both the prefix and its slice.
@@ -1145,10 +1141,6 @@ func (q *Queue) recipeTiers() map[string]int {
 		}
 		tier := contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority)
 		for _, v := range q.variants[j.ID] {
-			tier := tier
-			if v.Form != nil && v.Form.Check {
-				tier = contract.TrialTier // it was rebuilt for a trial, and yields to any job's own
-			}
 			variantDemand([]contract.Variant{v}, j.Spec.Class, func(key, _ string) {
 				recordRecipeTier(tiers, key, tier)
 			})

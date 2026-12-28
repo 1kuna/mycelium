@@ -690,22 +690,6 @@ func (w *window) current() uint64 {
 	return w.e()
 }
 
-// Met reports whether anything was learned of this job itself in form v.
-func (e *estimator) Met(input contract.EstimateInput, v contract.Variant, m contract.MachineView) bool {
-	kind := m.Inventory.KindFor(v.Target)
-	vk := contract.VariantKeyOn(v, kind)
-	if e.Routes[jobKey(input.Job, vk, m.ID)] != nil || e.Routes[platformKey(input.Work, vk, kind.MemoryLayout)] != nil {
-		return true
-	}
-	fam := family(vk, kind.MemoryLayout)
-	for _, pool := range []string{"ram", "card"} {
-		if lookup(e.Windows, input.MemoryWork, fam, pool) != nil || lookup(e.Siblings, input.Work, fam, pool) != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // Refused answers for one form of one kind of work under one translation.
 func (e *estimator) Refused(r contract.RebuiltBy) string {
 	return e.Forms[formKey(r.Program, r.Form, "", r.Version)].Refused
