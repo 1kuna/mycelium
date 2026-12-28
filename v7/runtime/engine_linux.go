@@ -184,6 +184,9 @@ func superviseEngines(p *plan, log io.Writer) func() {
 			e := &engineProxy{upstream: upstream}
 			proxies = append(proxies, e)
 			go e.serve(l, upstream)
+		} else {
+			_ = os.WriteFile(filepath.Join(p.EngineDir, "fallback"), []byte("engine socket unavailable\n"), 0600)
+			fmt.Fprintln(log, "mycelium: container accounting fallback to the engine socket")
 		}
 	}
 	return func() {
@@ -254,6 +257,9 @@ func (p *process) addContainers(u *usage, pids *[]int) string {
 	}
 	if p.plan.EngineDir == "" {
 		return ""
+	}
+	if _, err := os.Stat(filepath.Join(p.plan.EngineDir, "fallback")); err == nil {
+		return "Container accounting fallback to the engine socket"
 	}
 	unknown := false
 	n := 0
