@@ -354,7 +354,17 @@ omits. The v7 hotfix tool updates Go services separately.
    drain that still sends `hold_id` or `hold_until` gets HTTP 400 naming the
    field, so tell those callers before the switch.
 
+## Customer data
+
+Respect each project's processing and storage permissions separately. Permission
+to process data temporarily does not authorize retaining files or queue copies.
+If no second storage location is allowed, report the gap in redundancy and
+keep copies within the approved locations. Production jobs use committed source
+and approved machine kinds with matching output.
+
 ## Deploy a v7 hotfix
+
+Install only approved signed fleet releases.
 
 On the signing Mac, use a clean checkout of the v7 commit to deploy and run:
 

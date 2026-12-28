@@ -347,8 +347,8 @@ approval is needed to run what a host can run.
 
 ### Shared interactive host profile
 
-A shared host such as the agents' workstation lends a small measured slice for
-light CPU work, including tests and CI, at background priority and only
+Where fleet policy allows tests and CI, a shared host can lend a small measured
+slice for light CPU work at background priority and only
 when ordinary hosts can't take the work. Its owner outranks every tier: measured
 memory pressure or scheduling latency moves its jobs off through the move path.
 Setup and limits: [personal and shared hosts](operations.md#shared-interactive-hosts).
