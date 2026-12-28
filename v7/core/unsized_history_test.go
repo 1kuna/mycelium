@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -9,6 +10,34 @@ import (
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
+
+func TestRestartKeepsPeakFromUnreadableArchivedJob(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	must(t, e.q.write(func(tx *store.Tx) error {
+		if err := tx.PutMachine(&store.Machine{ID: "worker"}); err != nil {
+			return err
+		}
+		// A completed job from a newer release can contain fields this
+		// release does not understand. Its measured peak is still readable.
+		raw := json.RawMessage(`{"id":"finished","state":"succeeded","spec":{"needs":{"platform":{"future_field":true}}}}`)
+		if err := tx.Put(store.Jobs, "finished", raw, "p", 0, t0.UnixNano()); err != nil {
+			return err
+		}
+		return tx.PutAttempt(&store.Attempt{
+			Ref: contract.AttemptRef{Job: "finished", Attempt: 1}, Machine: "worker",
+			Target: contract.ExecutionTarget{Platform: "cpu"}, StartedAt: tptr(t0.Add(-time.Second)),
+			EndedAt: tptr(t0), Outcome: contract.OutcomeAccepted, Released: true,
+			MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryGuess},
+			PeakSamples:   map[string]uint64{"ram": 1 << 30},
+		})
+	}))
+	e.reopen()
+	got := e.q.machines["worker"].unsized
+	if len(got) != 1 || got[0].RAM != 1<<30 || got[0].Work != "" {
+		t.Fatalf("want the measured peak without a work recipe, got %+v", got)
+	}
+}
 
 func TestRestartRestoresRAMProbeLimit(t *testing.T) {
 	t.Parallel()

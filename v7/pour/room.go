@@ -625,7 +625,7 @@ func (m *machine) tally() {
 		var count int
 		var peak int64
 		for _, run := range m.v.Unsized {
-			if run.CPU && run.Well && run.RAM > 0 && !run.End.IsZero() {
+			if run.CPU && run.Well && run.RAM > 0 {
 				count++
 				peak = max(peak, clamp(run.RAM))
 			}

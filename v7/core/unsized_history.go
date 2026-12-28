@@ -2,7 +2,6 @@ package core
 
 import (
 	"cmp"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -59,11 +58,9 @@ func (q *Queue) loadUnsized(tx *store.Tx) error {
 			var err error
 			j, err = tx.Job(id)
 			if err != nil {
-				// A retained attempt can outlive the files needed to recover
-				// its recipe. The peak still says what ran on this machine.
-				var syntax *json.SyntaxError
-				var field *json.UnmarshalTypeError
-				if !errors.Is(err, sql.ErrNoRows) && !errors.As(err, &syntax) && !errors.As(err, &field) {
+				// The old job or its files may be unavailable. Its peak
+				// still says what ran on this machine.
+				if errors.Is(store.Corrupt(err), store.ErrCorrupt) {
 					return nil, err
 				}
 				j = nil
