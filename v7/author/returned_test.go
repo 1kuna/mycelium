@@ -3,7 +3,9 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -211,5 +213,63 @@ sed '/dst.write(file/a\
 				t.Fatalf("returned %q, notices %q, log %q: %v", names, left, log, err)
 			}
 		})
+	}
+}
+
+// Simulate a second trial losing the connection while the first is already
+// unpacked. Even staging every file must only pick up the user's own fixture.
+func TestReturnStaysOutsideGitUntilVerified(t *testing.T) {
+	dir, run := checkout(t, map[string]string{"tracked": "ok"})
+	writeFiles(t, dir, map[string]string{"fixtures/.myce-result-expected/data": "fixture"})
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "answer", Size: 3, Mode: 0600}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lost := errors.New("connection lost")
+	streams := Archives{
+		"a": func(w io.Writer) error { _, err := w.Write(buf.Bytes()); return err },
+		"b": func(w io.Writer) error {
+			cmd := exec.Command("git", "-C", dir, "add", "-A")
+			if err := cmd.Run(); err != nil {
+				return err
+			}
+			return lost
+		},
+	}
+	if _, err := Receive(t.Context(), "", streams, dir, false); !errors.Is(err, lost) {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(run("ls-files")); got != "fixtures/.myce-result-expected/data\ntracked" {
+		t.Fatalf("staged %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a", "answer")); !os.IsNotExist(err) {
+		t.Fatalf("published failed trial: %v", err)
+	}
+}
+
+func TestReturnAcrossVolumes(t *testing.T) {
+	other, err := os.MkdirTemp("/dev/shm", "myce-test-")
+	if err != nil {
+		t.Skip("no second writable volume")
+	}
+	defer os.RemoveAll(other)
+	stage := t.TempDir()
+	writeFiles(t, stage, map[string]string{"sub/answer": "complete", "probe": "test"})
+	if os.Rename(filepath.Join(stage, "probe"), filepath.Join(other, "probe")) == nil {
+		t.Skip("same volume")
+	}
+	writeFiles(t, other, map[string]string{"sub/answer": "previous"})
+	if err := publishReturns(stage, other, map[string][]string{"sub/answer": {""}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(other, "sub", "answer")); err != nil || string(got) != "complete" {
+		t.Fatalf("got %q %v", got, err)
 	}
 }

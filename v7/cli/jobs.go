@@ -818,31 +818,12 @@ func unpackResult(ctx context.Context, notices io.Writer, c *client.Client, ref 
 	if err := os.MkdirAll(out, 0o700); err != nil {
 		return 0, err
 	}
-	// Prefer staging on the destination's volume, as for other results.
-	// A sibling keeps the archive out of its own extraction tree.
-	parent := filepath.Dir(filepath.Clean(out))
-	var tmp string
-	var err error
-	if parent != filepath.Clean(out) {
-		tmp, err = os.MkdirTemp(parent, ".myce-result-")
-	}
-	if tmp == "" {
-		tmp, err = os.MkdirTemp("", "myce-result-")
-		if err != nil {
-			return 0, err
-		}
-	}
-	defer os.RemoveAll(tmp)
-	archive := filepath.Join(tmp, author.WrittenFiles)
-	if err := c.Get(ctx, ref, archive); err != nil {
-		return 0, err
-	}
-	names, left, err := author.Unpack(archive, out)
-	_, notes := returnNotes(left)
+	l, err := author.Receive(ctx, "", author.Archives{"": func(dst io.Writer) error { return c.Download(ctx, ref, dst) }}, out, false)
+	_, notes := returnNotes(l.Left)
 	for _, note := range notes {
 		fmt.Fprintln(notices, note)
 	}
-	return len(names), err
+	return len(l.Files), err
 }
 
 // resultFiles names every file to fetch: the accepted outputs, each piece's

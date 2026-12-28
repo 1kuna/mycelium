@@ -142,6 +142,10 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 		return nil, nil, err
 	}
 	defer f.Close()
+	return unpack(f, dir)
+}
+
+func unpack(f io.Reader, dir string) (names, left []string, err error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, nil, err
 	}
@@ -229,16 +233,87 @@ type landing struct {
 // replaces an edit, or the result of a run requested later. A file it put back
 // once stays as it is now, unless again says the caller wants it anew.
 func Land(ctx context.Context, id string, archives map[string]string, again bool) (l Landed, err error) {
-	r := jobReceipt(id)
-	if r == nil {
-		return l, errors.New("this checkout didn't submit " + id)
+	streams := Archives{}
+	for key, file := range archives {
+		streams[key] = func(dst io.Writer) error {
+			f, err := os.Open(file)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = io.Copy(dst, f)
+			return err
+		}
 	}
-	root := r.root
-	results := filepath.Join(root, ".mycelium", "results")
-	l.Dir = filepath.Join(results, id)
-	if err := ownFolder(results); err != nil {
+	return Receive(ctx, id, streams, "", again)
+}
+
+// Archives maps trial keys to downloads that verify the entire stream.
+type Archives map[string]func(io.Writer) error
+
+// Receive extracts every trial outside the working tree. A failed
+// transfer must not replace even an earlier trial or a previous conflict copy.
+func Receive(ctx context.Context, id string, archives Archives, out string, again bool) (l Landed, err error) {
+	var r *receipt
+	base := out
+	if out == "" {
+		r = jobReceipt(id)
+		if r == nil {
+			return l, errors.New("this checkout didn't submit " + id)
+		}
+		base = filepath.Join(r.root, ".mycelium", "results")
+		if err := ownFolder(base); err != nil {
+			return l, err
+		}
+	} else if err := os.MkdirAll(base, 0755); err != nil {
 		return l, err
 	}
+	// Git metadata cannot enter a worktree snapshot, even through git add -A.
+	// Outside a checkout keep unverified files in the system temp directory.
+	parent := os.TempDir()
+	if gitDir, e := git(ctx, base, "rev-parse", "--absolute-git-dir").Output(); e == nil {
+		parent = strings.TrimSuffix(string(gitDir), "\n")
+	}
+	stage, err := os.MkdirTemp(parent, "myce-return-")
+	if err != nil && parent != os.TempDir() {
+		stage, err = os.MkdirTemp("", "myce-return-")
+	}
+	if err != nil {
+		return l, err
+	}
+	defer os.RemoveAll(stage)
+	writers := map[string][]string{}
+	for _, key := range slices.Sorted(maps.Keys(archives)) {
+		if key != "" && !filepath.IsLocal(key) {
+			return l, errors.New("invalid trial name")
+		}
+		names, left, err := extract(archives[key], filepath.Join(stage, key))
+		if err != nil {
+			return l, err
+		}
+		for _, name := range names {
+			if !slices.Contains(writers[name], key) {
+				writers[name] = append(writers[name], key)
+			}
+		}
+		l.Left = append(l.Left, left...)
+	}
+	slices.Sort(l.Left)
+	l.Left = slices.Compact(l.Left)
+	if out != "" {
+		if err := publishReturns(stage, out, writers); err != nil {
+			return l, err
+		}
+		for name, keys := range writers {
+			for _, key := range keys {
+				l.Files = append(l.Files, path.Join(filepath.ToSlash(out), key, name))
+			}
+		}
+		slices.Sort(l.Files)
+		return l, nil
+	}
+	root, results := r.root, base
+	l.Dir = filepath.Join(results, id)
 	unlock, err := lockCheckout(ctx, filepath.Join(results, "land.lock"), nil, "", id)
 	if err != nil {
 		return l, err
@@ -255,22 +330,15 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		return l, err
 	}
 	defer func() { err = errors.Join(err, writeJSON(record, landed), writeJSON(own, done)) }()
-	if err := os.RemoveAll(l.Dir); err != nil { // what an earlier call unpacked
+	if err := os.RemoveAll(l.Dir); err != nil {
 		return l, err
 	}
-	writers := map[string][]string{} // name -> trials
-	for _, key := range slices.Sorted(maps.Keys(archives)) {
-		names, left, err := Unpack(archives[key], filepath.Join(l.Dir, key))
-		if err != nil {
+	if err := os.Rename(stage, l.Dir); err != nil {
+		if err := os.Mkdir(l.Dir, 0700); err != nil {
 			return l, err
 		}
-		for _, name := range names {
-			writers[name] = append(writers[name], key)
-		}
-		for _, name := range left {
-			if !slices.Contains(l.Left, name) {
-				l.Left = append(l.Left, name)
-			}
+		if err := publishReturns(stage, l.Dir, writers); err != nil {
+			return l, err
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(writers)) {
@@ -353,6 +421,52 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 	return l, removeEmpty(l.Dir)
 }
 
+// Move the verified tree under the destination so os.Root confines each
+// rename. The destination or a nested mount can be on a different volume.
+// In that case unpackFile copies beside the target before renaming.
+func publishReturns(stage, out string, writers map[string][]string) error {
+	dest, err := os.OpenRoot(out)
+	if err != nil {
+		return err
+	}
+	defer dest.Close()
+	local := ".myce-verified-" + rand.Text()
+	if moved := filepath.Join(out, local); os.Rename(stage, moved) == nil {
+		stage = moved
+		defer os.RemoveAll(stage)
+	} else {
+		local = ""
+	}
+	for name, keys := range writers {
+		for _, key := range keys {
+			rel := filepath.Join(key, name)
+			if err := dest.MkdirAll(filepath.Dir(rel), 0755); err != nil {
+				return err
+			}
+			if local != "" && dest.Rename(filepath.Join(local, rel), rel) == nil {
+				continue
+			}
+			if err := copyReturn(filepath.Join(stage, rel), dest, rel); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func copyReturn(from string, dest *os.Root, rel string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	return unpackFile(dest, filepath.ToSlash(rel), &tar.Header{Mode: int64(info.Mode().Perm())}, in)
+}
+
 // home is where a file in the job belongs on this machine.
 func (s *Sent) home(name string) string {
 	for at := name; at != "."; at = path.Dir(at) {
@@ -401,8 +515,19 @@ func (r *receipt) replaces(ctx context.Context, name, home, target string, writt
 // put leaves from's bytes at to, as writing them there would: a file already
 // there keeps its mode and its links. opened is false when to isn't writable.
 func put(from, to string) (opened bool, err error) {
-	if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) && os.Rename(from, to) == nil {
-		return true, nil
+	if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
+		if os.Rename(from, to) == nil {
+			return true, nil
+		}
+		dir, err := os.OpenRoot(filepath.Dir(to))
+		if err != nil {
+			return false, err
+		}
+		defer dir.Close()
+		if err := copyReturn(from, dir, filepath.Base(to)); err != nil {
+			return true, err
+		}
+		return true, os.Remove(from)
 	}
 	in, err := os.Open(from)
 	if err != nil {
@@ -460,4 +585,21 @@ func removeEmpty(dir string) error {
 		return err
 	}
 	return os.Remove(dir)
+}
+
+// A tar end marker can precede padding. Drain through EOF to get the
+// downloader's verification result, and join it even on an unpack error.
+func extract(download func(io.Writer) error, dir string) ([]string, []string, error) {
+	in, out := io.Pipe()
+	done := make(chan error, 1)
+	go func() { err := download(out); out.CloseWithError(err); done <- err }()
+	names, left, err := unpack(in, dir)
+	if err == nil {
+		_, err = io.Copy(io.Discard, in)
+	}
+	in.CloseWithError(err)
+	if transfer := <-done; transfer != nil {
+		return nil, nil, transfer
+	}
+	return names, left, err
 }

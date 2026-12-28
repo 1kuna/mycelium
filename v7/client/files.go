@@ -98,17 +98,37 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
+	if err := c.download(ctx, path, ref, tmp); err != nil {
+		return err
+	}
+	if ref.Executable {
+		if err := tmp.Chmod(0o700); err != nil {
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dest)
+}
+
+// Download streams a resumable blob. Keep output private until it returns nil.
+func (c *Client) Download(ctx context.Context, ref contract.FileRef, dst io.Writer) error {
+	return c.download(ctx, "/api/files/blobs/"+ref.SHA256, ref, dst)
+}
+
+func (c *Client) download(ctx context.Context, path string, ref contract.FileRef, dst io.Writer) error {
 	h := sha256.New()
 	var have int64
 	r := request{method: http.MethodGet, path: path, replay: true, header: http.Header{}}
-	err = c.exchange(ctx, r, func(resp *http.Response) error {
+	err := c.exchange(ctx, r, func(resp *http.Response) error {
 		if have > 0 {
 			want := fmt.Sprintf("bytes %d-%d/%d", have, ref.SizeBytes-1, ref.SizeBytes)
 			if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != want {
 				return errors.New("queue returned an invalid download resume range")
 			}
 		}
-		n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, ref.SizeBytes-have+1))
+		n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(resp.Body, ref.SizeBytes-have+1))
 		have += n
 		if have == ref.SizeBytes && errors.Is(err, io.ErrUnexpectedEOF) {
 			// The connection can lose its HTTP terminator after yielding
@@ -123,18 +143,7 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 	if err != nil {
 		return err
 	}
-	if err := verify(h, have, ref); err != nil {
-		return err
-	}
-	if ref.Executable {
-		if err := tmp.Chmod(0o700); err != nil {
-			return err
-		}
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), dest)
+	return verify(h, have, ref)
 }
 
 func verify(h hash.Hash, n int64, ref contract.FileRef) error {
