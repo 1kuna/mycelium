@@ -59,8 +59,8 @@ myce run --out accepted
 ## Run the same entry from Python
 
 With the [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md)
-installed, run this from the same project. It adopts the same job and fetches
-the verified result again.
+installed, run this from the same project with an OpenSSL build of Python.
+It reuses the job when the frozen inputs and key match.
 
 ```python
 from pathlib import Path

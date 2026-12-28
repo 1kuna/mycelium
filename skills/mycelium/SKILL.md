@@ -14,15 +14,15 @@ myce run -- python3 try.py --seed {} --out out/{}.json ::: 1 2 3     # one run p
 myce run --gpu cuda -- python3 train.py                             # or xpu, metal. Default: CPU
 ```
 
-Run it from your usual folder. In Git, Mycelium sends the project with your edits and new, unignored files. It picks a computer, waits, prints output or test totals and brings back edits and new files. Run it in the background while you work.
+Run it from your usual folder. In Git, Mycelium sends the project with your edits and new, unignored files. It picks a computer, waits, prints output or test totals and brings back edits and new files. Let it finish in the background. One wait gives the result.
 
 Mycelium uses supported lockfiles and can supply common tools like uv, Node, Go and ffmpeg. It can miss tools called deep inside a test. [Tools and dependencies](references/submit.md#run-a-project-command)
 
-**Local work** includes a quick check or work that needs this computer's hardware, a signed-in app, a running database or container, or Git history. A project job gets just one commit.
+**Local work** includes a quick check or work that needs this computer's hardware, a signed-in app, a running database or container, or Git history. Jobs get one commit and no `origin/main`. Run a Git-based test selector here, then send the tests it names.
 
 ## Good to know
 
-- **Same project command and inputs:** you get the saved result, or rejoin the job if it's still running. That makes it safe to repeat after a lost connection. Use a fresh `--key NAME` to really run it again.
+- **Same project command and inputs:** you get the saved result, or rejoin the job if it's still running. Use a fresh `--key NAME` to really run it again.
 - **Ignored files in Git** go if the command names them. For one only the script reads, add `--input PATH`.
 - **Outside Git**, named regular files and local Python imports go along. With no local files, you get an empty folder, the worker's tools and a fresh job each time. [Examples](references/quickstart.md)
 - **Settings** go first: `myce run -- PYTHONPATH=src pytest`.
@@ -51,7 +51,7 @@ If Mycelium was confusing, slow or wrong, say so with [`myce feedback`](referenc
 | Task | How |
 | --- | --- |
 | Several different commands at once | Add `--id-only` to each to get its ID, then one `myce wait ID1 ID2 ...` |
-| Get the result of a job you have the ID of | `myce wait ID`. It prints the result or cause |
+| Get the result of a job you have the ID of | `myce wait ID`. It prints the result or cause without repeated log checks |
 | See this project's jobs | `myce status` in its folder |
 | Run a saved project entry | `myce run --summary --entry NAME`, with `--out DIR` for its files. [Create one](setup-project.md) |
 | Require a GPU with at least 16 GiB | `--needs '{platform: [cuda, xpu], min_device_memory_gb: 16}'`. [GPU recipes](references/gpu.md) |
