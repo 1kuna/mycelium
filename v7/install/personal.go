@@ -17,6 +17,16 @@ import (
 // Version is set by the binary so the first registration identifies the build.
 var Version = "dev"
 
+// enrolledMarker says beside an app worker's settings that it finished joining.
+const enrolledMarker = "personal-enrolled"
+
+// joined reports whether this computer finished joining. Without its settings
+// it has no fleet, so a marker that outlived them doesn't count.
+func joined(marker string, n contract.NodeConfig) bool {
+	_, err := os.Stat(marker)
+	return err == nil && n.Queue != ""
+}
+
 func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: myce personal join|move")
@@ -35,7 +45,7 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	if err != nil {
 		return err
 	}
-	marker := filepath.Join(l.base(), "personal-enrolled")
+	marker := filepath.Join(l.base(), enrolledMarker)
 	n, readErr := client.ReadInstalled(l.Config())
 	if readErr == nil && !n.PersonalApp {
 		return errors.New("this account already hosts a worker managed outside the app")
@@ -47,12 +57,12 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	case "discover":
 		return discoverFleet(ctx, stdout)
 	case "move":
-		if _, err := os.Stat(marker); err != nil {
+		if !joined(marker, n) {
 			return errors.New("join the fleet first")
 		}
 		return movePersonalData(ctx, l, *data)
 	case "join":
-		if _, err := os.Stat(marker); err == nil {
+		if joined(marker, n) {
 			return nil
 		}
 		step := stepWriter(stdout)

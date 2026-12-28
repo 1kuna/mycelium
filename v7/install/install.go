@@ -809,6 +809,9 @@ func Started(config string) { os.Remove(ending(config)) }
 func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	var errs []error
 	installed := []string{l.keepRunningFile(), l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
+	if l.Role == "worker" {
+		installed = append(installed, filepath.Join(l.base(), enrolledMarker))
+	}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
 	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
