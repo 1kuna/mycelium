@@ -162,7 +162,7 @@ func waitWindowsLauncher(ctx context.Context, process windows.Handle, listener n
 }
 
 func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net.Listener, launch windowsLaunch, timeout time.Duration, record func() error) (net.Conn, error) {
-	connect, cancel := context.WithCancel(ctx)
+	connect, cancel := windowsBootstrapContext(ctx, timeout, "the Windows launcher did not open its pipe")
 	conn, err := waitWindowsLauncher(connect, process, listener)
 	cancel()
 	if err != nil {
@@ -189,7 +189,7 @@ func confirmWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaun
 		return err
 	}
 	const missingAck = "the Windows launcher did not acknowledge the launch request"
-	handoff, cancel := context.WithCancel(ctx)
+	handoff, cancel := windowsBootstrapContext(ctx, timeout, missingAck)
 	defer cancel()
 	stop := context.AfterFunc(handoff, func() { conn.Close() })
 	err := json.NewEncoder(conn).Encode(launch)
