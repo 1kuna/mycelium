@@ -24,6 +24,7 @@ linux TestPrepareWithdrawsIsolationWithoutFuseAccess a host without /dev/fuse
 linux TestVolatileAttemptTwentyGBDoesNotStallPeer the opt-in 20 GiB dirty-memory trial
 linux TestDroppedMessagesAreNoAllClear root, to write to the kernel's log
 linux TestOtherFaultsLeaveTheRightResultOrNone minutes, for the kinds of fault it is given
+any TestReturnAcrossVolumes two writable volumes
 linux TestNativePublicClone a volume that can clone files
 linux TestWarmPublicImageRefreshesLastUsed/private_view a volume that can clone files
 any TestEphemeralSourceImageReuse public downloads

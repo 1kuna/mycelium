@@ -265,7 +265,7 @@ func Receive(ctx context.Context, id string, archives Archives, out string, agai
 		if err := ownFolder(base); err != nil {
 			return l, err
 		}
-	} else if err := os.MkdirAll(base, 0755); err != nil {
+	} else if err := os.MkdirAll(base, 0700); err != nil {
 		return l, err
 	}
 	// Git metadata cannot enter a worktree snapshot, even through git add -A.
@@ -275,8 +275,12 @@ func Receive(ctx context.Context, id string, archives Archives, out string, agai
 		parent = strings.TrimSuffix(string(gitDir), "\n")
 	}
 	stage, err := os.MkdirTemp(parent, "myce-return-")
-	if err != nil && parent != os.TempDir() {
-		stage, err = os.MkdirTemp("", "myce-return-")
+	if err != nil {
+		// TMPDIR may be missing, and Git metadata may be read-only.
+		// Keep the fallback outside the output directory as well.
+		if cache, e := os.UserCacheDir(); e == nil && os.MkdirAll(cache, 0700) == nil {
+			stage, err = os.MkdirTemp(cache, "myce-return-")
+		}
 	}
 	if err != nil {
 		return l, err
