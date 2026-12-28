@@ -156,3 +156,71 @@ func TestMachineAlertNoStalePairs(t *testing.T) {
 		}
 	}
 }
+
+func TestMachineAlertOnlyReportsActualReturns(t *testing.T) {
+	for _, change := range []string{"off", "held", "forgotten", "all off"} {
+		t.Run(change, func(t *testing.T) {
+			var s notices
+			steady := map[string]time.Time{}
+			v := contract.View{At: t0.Add(downWait), Machines: []contract.MachineView{
+				{ID: "a", Silent: true, LastSeen: t0}, {ID: "b", Silent: true, LastSeen: t0},
+			}}
+			s.observe(v, steady)
+			down := s.Pending[0]
+			s.Pending = nil // acknowledged
+			switch change {
+			case "off":
+				v.Machines[1].Off = "update"
+			case "held":
+				v.Machines[1].Holds = contract.HostHolds{{Reason: "update"}}
+			case "forgotten":
+				v.Machines = v.Machines[:1]
+			case "all off":
+				for i := range v.Machines {
+					v.Machines[i].Off = "update"
+				}
+			}
+			s.observe(v, steady)
+			if change == "all off" {
+				if len(s.Pending) != 0 || len(s.Open) != 0 {
+					t.Fatal(s)
+				}
+				return
+			}
+			// Restart with no fresh check-ins. Only the first worker returns.
+			raw, err := json.Marshal(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s = notices{}
+			if err := json.Unmarshal(raw, &s); err != nil {
+				t.Fatal(err)
+			}
+			steady = map[string]time.Time{}
+			v.OpenedAt = v.At
+			for i := range v.Machines {
+				v.Machines[i].LastSeen = time.Time{}
+			}
+			s.observe(v, steady)
+			v.Machines[0] = contract.MachineView{ID: "a", Fresh: true, LastSeen: v.At}
+			s.observe(v, steady)
+			v.At = v.At.Add(backWait)
+			s.observe(v, steady)
+			if len(s.Open) != 0 || len(s.Pending) != 1 {
+				t.Fatal(s)
+			}
+			back := s.Pending[0]
+			if back.Kind != "back" || back.OutageID != down.OutageID || !reflect.DeepEqual(back.Machines, down.Machines[:1]) || back.Title != "a is back" {
+				t.Fatal(back)
+			}
+			if change == "off" {
+				v.Machines[1].Off = ""
+				v.At = v.At.Add(downWait)
+				s.observe(v, steady)
+				if len(s.Pending) != 1 {
+					t.Fatal("still silent after maintenance", s.Pending)
+				}
+			}
+		})
+	}
+}

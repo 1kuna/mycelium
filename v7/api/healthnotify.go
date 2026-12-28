@@ -152,20 +152,21 @@ func (s *notices) observe(v contract.View, steady map[string]time.Time) {
 	s.Seen = seen
 	active := map[string]bool{}
 	s.Open = slices.DeleteFunc(s.Open, func(n contract.HealthNotification) bool {
-		fresh, watch := true, false
+		fresh := true
+		var returned []contract.HealthMachine
 		for _, host := range n.Machines {
 			if !seen[host.ID] {
 				continue
 			}
 			active[host.ID] = true
-			watch = true
+			returned = append(returned, host)
 			fresh = fresh && current[host.ID].Fresh
 		}
 		if !fresh {
 			delete(steady, n.OutageID)
 			return false
 		}
-		if watch {
+		if len(returned) > 0 {
 			start, ok := steady[n.OutageID]
 			if !ok {
 				steady[n.OutageID] = v.At
@@ -180,13 +181,14 @@ func (s *notices) observe(v contract.View, steady map[string]time.Time) {
 		// resolved incident when a destination returns days later.
 		before := len(s.Pending)
 		s.Pending = slices.DeleteFunc(s.Pending, func(p contract.HealthNotification) bool { return p.DeliveryID == n.DeliveryID })
-		if len(s.Pending) != before || !watch {
+		if len(s.Pending) != before || len(returned) == 0 {
 			return true
 		}
+		n.Machines = returned
 		n.Kind, n.DeliveryID = "back", n.OutageID+"/back"
 		n.Title = n.Machines[0].Name + " is back"
 		if len(n.Machines) > 1 {
-			n.Title = fmt.Sprintf("All %d machines are back", len(n.Machines))
+			n.Title = fmt.Sprintf("%d machines are back", len(n.Machines))
 		}
 		n.Text = n.Title + " and checking in normally."
 		s.Pending = append(s.Pending, n)
