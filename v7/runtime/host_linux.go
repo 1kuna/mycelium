@@ -112,7 +112,7 @@ const shm = "/dev/shm"
 // it, or the job needs something that the worker keeps there. Both can change
 // while the worker runs, so each launch tries it, in a few milliseconds.
 func (h linuxHost) ownShm(p *plan) []string {
-	uses := slices.Concat([]string{p.Exe, p.Dirs.Root}, p.Policy.Write, p.Policy.Read, p.Policy.ReadOnly, p.Policy.InputPaths, p.Policy.ImageCopies)
+	uses := slices.Concat([]string{p.Exe, p.Dirs.Root}, p.Policy.Write, p.Policy.Read, p.Policy.ReadOnly, p.Policy.ManagedReadOnly, p.Policy.InputPaths, p.Policy.ImageCopies)
 	for _, view := range p.launchOverlays() {
 		uses = append(uses, view.Image, view.Root)
 	}
@@ -165,6 +165,8 @@ func (h linuxHost) admit(p *plan) error {
 		return fmt.Errorf("runtime: environment overlay requires bubblewrap")
 	case h.enforcer != "bwrap" && len(p.Policy.ReadOnly) > 0:
 		return fmt.Errorf("runtime: a read-only worker cache requires bubblewrap")
+	case h.enforcer == "landlock" && len(p.Policy.ManagedReadOnly) > 0 && landlockABI() < 3:
+		return fmt.Errorf("runtime: a read-only worker cache requires bubblewrap or Landlock ABI 3")
 	case h.enforcer == "landlock" && p.Policy.Sandbox && !p.Policy.Network && len(p.Policy.Ports) > 0:
 		return fmt.Errorf("runtime: offline sidecars need a network namespace, which this host refuses")
 	}
@@ -340,7 +342,9 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
 		a = append(a, pol.Shm...)
-		for _, root := range pol.ReadOnly {
+		// The private mounts below may replace specific paths inside these
+		// roots with the attempt's own copies or overlay.
+		for _, root := range compact(slices.Concat(pol.ReadOnly, pol.ManagedReadOnly)) {
 			a = append(a, "--ro-bind", root, root)
 		}
 	}

@@ -93,6 +93,7 @@ type policy struct {
 	Write             []string `json:"write"`                         // the attempt's own directories
 	Read              []string `json:"read,omitempty"`                // sandbox only: readable and executable roots
 	ReadOnly          []string `json:"read_only,omitempty"`           // read-only even for plain commands
+	ManagedReadOnly   []string `json:"managed_read_only,omitempty"`   // worker-owned cache roots shared across attempts
 	PrivateWheelCache string   `json:"private_wheel_cache,omitempty"` // mask before exposing a selected overlay or launch copy
 	ImageCopies       []string `json:"image_copies,omitempty"`
 	Hide              []string `json:"hide,omitempty"` // never readable, whatever else is granted
@@ -266,13 +267,23 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	p.Members = append(p.Members, member{Argv: argv(s.Command, 0), Env: envList(base, 0), Dir: workdir})
 
 	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
-	readOnly := append(slices.Clone(s.ReadOnly), cfg.PublicImages)
-	pol := policy{Sandbox: sandbox, IsolatedBuild: s.IsolatedBuild, PlainPayload: s.PlainPayload, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
+	managedReadOnly := []string{cfg.PublicImages}
+	if cache := canonical(cfg.EnvironmentCache); cache != "" && !within(cache, canonical(s.Dirs.Root)) {
+		// Protect a stable parent so a running job also sees future installs
+		// as read-only. Pixi can hard-link to files in its download cache.
+		// Supervised builds rooted in the cache still populate it.
+		if within(cache, canonical(cfg.PublicImages)) {
+			managedReadOnly = nil
+		}
+		managedReadOnly = append(managedReadOnly, cache)
+	}
+	pol := policy{Sandbox: sandbox, IsolatedBuild: s.IsolatedBuild, PlainPayload: s.PlainPayload, Network: s.Network, Write: canonicalAll(write),
+		ReadOnly: canonicalAll(s.ReadOnly), ManagedReadOnly: canonicalAll(managedReadOnly), Ports: policyPorts}
 	if s.Eval != nil && sandbox && len(p.Members) == 2 && len(policyPorts) == 1 {
 		p.Eval = s.Eval
 		pol.StateRoot = canonical(cfg.StateRoot)
 	}
-	for _, root := range pol.ReadOnly {
+	for _, root := range slices.Concat(pol.ReadOnly, pol.ManagedReadOnly) {
 		for _, w := range pol.Write {
 			if within(root, w) || within(w, root) {
 				return nil, fmt.Errorf("runtime: attempt and read-only cache directories overlap")

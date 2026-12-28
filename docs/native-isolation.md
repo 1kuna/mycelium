@@ -21,6 +21,17 @@ Every job gets a managed working folder, `TMPDIR` and scratch, a filtered
 environment without `MYCE_TOKEN`, its assigned devices, and cgroup or RSS
 memory enforcement.
 
+### Supplied toolchains
+
+Ordinary jobs can run supplied compilers from the worker's environment cache.
+The cache is read-only to the job, including environments installed while it
+runs. Build outputs and the job's own Go build cache are writable.
+
+On Linux without bubblewrap, Landlock ABI 3 or later protects file contents and
+directory entries in the managed cache. Landlock does not restrict changes to
+permissions, owners, timestamps or extended attributes. Writes directly in
+ancestor directories of the managed cache are also restricted by its allow-list.
+
 ### Launch monitor guarantee
 
 On macOS, Linux and WSL2, the supervisor starts in `/` and starts the
