@@ -19,7 +19,7 @@ func testCounts(lines []string) string {
 	xctest, swiftTesting := swiftCounts(lines)
 	var totals []string
 	hasTests := xctest.count > 0 || swiftTesting.count > 0
-	for _, line := range lines {
+	for _, line := range lines[max(0, len(lines)-40):] {
 		line = strings.Trim(line, "= \t")
 		if xctestCount.MatchString(line) || swiftTestingCount.MatchString(line) {
 			continue
@@ -33,7 +33,6 @@ func testCounts(lines []string) string {
 		totals = slices.DeleteFunc(totals, emptyTestRun.MatchString)
 	}
 	totals = slices.Compact(totals)
-	totals = totals[max(0, len(totals)-40):]
 	if swift := swiftCountLine(xctest, swiftTesting, hasTests); swift != "" {
 		totals = append(totals, swift)
 	}

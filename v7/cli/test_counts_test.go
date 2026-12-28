@@ -57,3 +57,12 @@ func TestEmptyRunnerTotalsDoNotDisplaceTests(t *testing.T) {
 		}
 	}
 }
+
+func TestNonSwiftTotalsOnlyUseLogTail(t *testing.T) {
+	log := "2 errors\n" + strings.Repeat("progress\n", 50) + "==== 3 passed in 0.03s ====\n"
+	got, _, _ := outcomeText(log, false, outcomeBytes)
+	const want = "3 passed in 0.03s"
+	if got != want {
+		t.Fatalf("counts %q, want %q", got, want)
+	}
+}
