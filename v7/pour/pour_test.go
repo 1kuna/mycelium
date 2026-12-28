@@ -20,6 +20,19 @@ import (
 
 const gb = uint64(1) << 30
 
+func TestContainerStopReleasesOnlyProcessRAM(t *testing.T) {
+	w := newWorld(box("a", 4, 11, "linux"))
+	j := work("service", time.Hour, 1, 9, "linux")
+	j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID}, Machine: "a", Expected: map[string]uint64{"ram": 9 * gb}, StartedAt: t0}
+	w.submit(j)
+	s := w.snapshot()
+	s.Machines[0].Sample.Attempts[0].ContainerUse = map[string]uint64{"ram": 8 * gb}
+	m := newPass(&s).machines[0]
+	if got := m.free("ram", func(*hold) bool { return true }); got != int64(3*gb) {
+		t.Fatalf("stopping a job would leave %d GiB free, want 3", got/int64(gb))
+	}
+}
+
 // Worlds are small, so collecting at the usual pace is most of the work.
 func TestMain(m *testing.M) {
 	debug.SetGCPercent(400)

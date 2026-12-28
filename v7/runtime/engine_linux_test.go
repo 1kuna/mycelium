@@ -16,29 +16,28 @@ import (
 )
 
 func TestEngineProof(t *testing.T) {
-	var e engineProxy
 	id := strings.Repeat("a", 64)
 	for _, tc := range []struct {
-		path string
-		code int
-		id   string
-		want int
+		path           string
+		code           int
+		id             string
+		owned, unknown bool
 	}{
-		{"/containers/create", 409, id, 0},
-		{"/containers/start", 201, id, 0},
-		{"/v1.48/containers/create", 201, id[:12], 0},
-		{"/v1.48/containers/create", 201, id, 1},
-		{"/v5.3.1/libpod/containers/create", 201, strings.Repeat("b", 64), 2},
+		{"/containers/create", 502, id, false, true},
+		{"/containers/create", 409, id, false, false},
+		{"/containers/start", 201, id, false, false},
+		{"/v1.48/containers/create", 201, id[:12], false, true},
+		{"/v1.48/containers/create", 201, id, true, false},
+		{"/v5.3.1/libpod/containers/create", 201, id, true, false},
 	} {
+		var e engineProxy
 		req, _ := http.NewRequest("POST", "http://localhost"+tc.path, nil)
 		body := fmt.Sprintf(`{"Id":%q}`, tc.id)
 		r := &http.Response{Request: req, StatusCode: tc.code, Body: io.NopCloser(strings.NewReader(body))}
-		if err := e.observe(r); err != nil {
-			t.Fatal(err)
-		}
+		err := e.observe(r)
 		got, _ := io.ReadAll(r.Body)
-		if string(got) != body || len(e.ledger.IDs) != tc.want {
-			t.Fatal(tc, e.ledger)
+		if err != nil || string(got) != body || (len(e.ledger.IDs) > 0) != tc.owned || e.ledger.Unknown != tc.unknown {
+			t.Fatal(tc, e.ledger, err)
 		}
 	}
 }
@@ -77,13 +76,11 @@ func TestEngineAdoption(t *testing.T) {
 	for _, binary := range []string{"docker", "podman"} {
 		t.Run(binary, func(t *testing.T) {
 			p, _ := engineJob(t, binary, binary+run)
-			waitFor(t, "container RAM", func() bool { r, _ := p.Reading(); return r.ContainerRAM >= 110<<20 && !r.Incomplete })
+			waitFor(t, "container RAM", func() bool { r, _ := p.Reading(); return r.ContainerUse["ram"] >= 110<<20 && !r.Incomplete })
 			time.Sleep(2 * capPeriod)
 			if !p.LiveTree() {
 				t.Fatal("container triggered the process cap")
 			}
-			p.Terminate()
-			waitExitOf(t, p)
 		})
 	}
 }
@@ -99,13 +96,22 @@ func TestEngineSeparation(t *testing.T) {
 	}
 	outside := strings.TrimSpace(string(foreign))
 	defer exec.Command("docker", "rm", "-f", outside).Run()
-	a, id := engineJob(t, "docker", `docker run --rm -d "$IMAGE" sleep 90 >id`)
+	tag := "fixture-" + strings.ToLower(rand.Text())
+	defer exec.Command("docker", "image", "rm", tag).Run()
+	a, id := engineJob(t, "docker", `echo payload >payload
+printf 'FROM scratch\nCOPY payload /payload\n' >Dockerfile
+docker build -t `+tag+` .
+docker run --rm -d "$IMAGE" sleep 90 >id`)
+	if r := Readings(t.Context(), []contract.Process{a})[0]; !r.Incomplete || r.Clean || !strings.Contains(r.Containers, "outside") {
+		t.Fatal(r)
+	}
 	b, other := engineJob(t, "docker", `printf 'services:\n  payload:\n    image: %s\n    command: ["sleep","90"]\n' "$IMAGE" >compose.yaml
 docker compose -p "test$$" up -d
 docker compose -p "test$$" ps -q >id`)
 	for p, want := range map[*process]string{a: id, b: other} {
 		path := filepath.Join(p.plan.EngineDir, "docker.sock")
-		l, err := p.ledger(path)
+		var l engineLedger
+		err := engineGet(p, path, "/myce/ledger", time.Second, &l)
 		if err != nil || len(l.IDs) != 1 || l.IDs[0] != want {
 			t.Fatal(l, err)
 		}
@@ -118,34 +124,6 @@ docker compose -p "test$$" ps -q >id`)
 	if engineGroup(id, false) == nil || engineGroup(other, false) == nil || engineGroup(outside, false) == nil {
 		t.Fatal("cancellation stopped a container")
 	}
-	b.Terminate()
-	waitExitOf(t, b)
-}
-
-func TestEngineBuild(t *testing.T) {
-	if os.Getenv("MYCE_TEST_ENGINE_IMAGE") == "" {
-		t.Skip("requires isolated Docker")
-	}
-	image := "fixture-" + strings.ToLower(rand.Text())
-	defer exec.Command("docker", "image", "rm", image).Run()
-	s := spec(t, `set -e
-echo payload >payload
-printf 'FROM scratch\nCOPY payload /payload\n' >Dockerfile
-docker build -t "$TAG" .
-touch built; exec sleep 60`)
-	s.Env["TAG"] = image
-	s.Logs = os.Stderr
-	proc := start(t, New(Config{Slice: testSlice()}), s).(*process)
-	waitFor(t, "build", func() bool {
-		_, err := os.Stat(filepath.Join(s.Dirs.Work, "built"))
-		return err == nil || !proc.LiveTree()
-	})
-	r := Readings(t.Context(), []contract.Process{proc})[0]
-	if !r.Incomplete || r.Clean || !strings.Contains(r.Containers, "outside") {
-		t.Fatal(r)
-	}
-	proc.Terminate()
-	waitExitOf(t, proc)
 }
 
 func TestEngineCUDA(t *testing.T) {
@@ -160,10 +138,8 @@ func TestEngineCUDA(t *testing.T) {
 		if err != nil || !p.LiveTree() {
 			t.Fatal(r, err)
 		}
-		return r.ContainerRAM >= 1<<30 && r.Footprint["ram"] >= r.ContainerRAM && r.ReleasableRAM() < 96<<20 && len(r.Footprint) == 1
+		return r.ContainerUse["ram"] >= 1<<30 && r.Footprint["ram"] >= r.ContainerUse["ram"] && r.Releasable("ram") < 96<<20 && len(r.Footprint) == 1
 	})
-	p.Terminate()
-	waitExitOf(t, p)
 }
 
 func TestEngineSelection(t *testing.T) {

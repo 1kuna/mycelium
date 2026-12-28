@@ -561,9 +561,9 @@ type Load struct {
 
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
 type AttemptReading struct {
-	ContainerRAM  uint64        `json:"container_ram,omitempty"` // RAM held by containers outside the attempt cgroup
-	Containers    string        `json:"containers,omitempty"`
-	DeviceOverlap time.Duration `json:"device_overlap,omitempty"` // shared time through this sample
+	ContainerUse  map[string]uint64 `json:"container_use,omitempty"` // memory that survives a stop
+	Containers    string            `json:"containers,omitempty"`
+	DeviceOverlap time.Duration     `json:"device_overlap,omitempty"` // shared time through this sample
 
 	Ref        AttemptRef        `json:"ref"`
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes

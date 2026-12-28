@@ -284,7 +284,10 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	pids, perr := p.g.members()
 	own, baseRAM := len(pids), use.ram
 	containers, incomplete := p.addContainers(&use, &pids)
-	held := use.ram - baseRAM
+	var held map[string]uint64
+	if len(pids) > own || use.ram > baseRAM {
+		held = map[string]uint64{"ram": use.ram - baseRAM}
+	}
 	foot := map[string]uint64{"ram": use.ram}
 	var dev, extra deviceUsage
 	var derr error
@@ -298,11 +301,13 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		if d.Guest {
 			continue
 		}
+		pool := d.ID
 		if d.Unified {
-			foot["ram"] += dev.memory[d.ID]
-			held += extra.memory[d.ID]
-		} else {
-			foot[d.ID] = dev.memory[d.ID]
+			pool = "ram"
+		}
+		foot[pool] += dev.memory[d.ID]
+		if held != nil {
+			held[pool] += extra.memory[d.ID]
 		}
 	}
 	p.mu.Lock()
@@ -323,7 +328,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Containers: containers, ContainerRAM: held, Incomplete: incomplete, Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
+	r := contract.AttemptReading{Containers: containers, ContainerUse: held, Incomplete: incomplete, Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
 		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr

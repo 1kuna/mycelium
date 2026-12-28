@@ -73,7 +73,7 @@ type holder struct {
 	job       *job          // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
 	tier      int
-	commit    map[string]int64 // pool -> max(E, high-water)
+	commit    map[string]int64 // pool charge released on departure
 	cores     float64
 	jobSlot   bool
 	devices   []string
@@ -132,12 +132,13 @@ func accountMemory(mv *contract.MachineView) *machine {
 			// A listed attempt holds max(E, high-water) - footprint and
 			// commits max(E, high-water); one the sample doesn't list yet
 			// holds and commits its whole E (memory v2 R1).
-			hold, commit := int64(e), int64(e)
+			hold, commit, kept := int64(e), int64(e), int64(0)
 			if reading != nil {
+				kept = clampBytes(reading.ContainerUse[name])
 				c, held := reading.MemoryCharge(name, e)
 				commit, hold = clampBytes(c), clampBytes(held)
 				if name == "ram" {
-					h.over = max(0, clampBytes(reading.HighWater[name])-int64(e))
+					h.over = max(0, clampBytes(reading.HighWater[name])-kept-int64(e))
 				}
 			}
 			if name == "ram" {
@@ -146,7 +147,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 			if pl := m.pools[name]; pl != nil {
 				pl.slack -= hold
 			}
-			h.commit[name] = commit
+			h.commit[name] = max(0, commit-kept)
 			commits[name] += commit
 		}
 		charged += a.Cores

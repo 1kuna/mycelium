@@ -342,11 +342,7 @@ func supervise(path string, disposable bool) int {
 		return fault(err)
 	}
 	endEngines := superviseEngines(p, io.MultiWriter(log, os.Stdout))
-	defer func() {
-		if endEngines != nil {
-			endEngines()
-		}
-	}()
+	defer endEngines()
 	launchCommand := "launch"
 	if p.Policy.IsolatedBuild {
 		launchCommand = "launch-isolated-build"
@@ -521,7 +517,6 @@ func supervise(path string, disposable bool) int {
 	}
 	waitErr := cmd.Wait()
 	endEngines()
-	endEngines = nil
 	if !p.KernelGroup {
 		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
 			return fault(err)

@@ -1293,7 +1293,7 @@ func (p *pass) forestall() {
 		for len(able) > 1 && grows > free {
 			h := able[0]
 			able = able[1:]
-			grows, free = grows-h.grows, free+h.need["ram"]-h.grows
+			grows, free = grows-h.grows, free+max(0, h.need["ram"]-h.grows-clamp(h.kept["ram"]))
 			p.stop(h, contract.StopMemory, nil, choice{})
 		}
 	}

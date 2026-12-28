@@ -1658,7 +1658,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				continue
 			}
 			if i := slices.IndexFunc(s.Attempts, func(r contract.AttemptReading) bool { return r.Ref == a.ref && !r.Incomplete }); i >= 0 {
-				back = contract.AddBytes(back, s.Attempts[i].ReleasableRAM())
+				back = contract.AddBytes(back, s.Attempts[i].Releasable("ram"))
 			} else {
 				back = math.MaxUint64 // nobody knows how much
 			}

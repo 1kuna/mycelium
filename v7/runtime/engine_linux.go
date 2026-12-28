@@ -23,8 +23,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-const dockerSocket = "/var/run/docker.sock"
-
 func podmanSocket() string {
 	if os.Getuid() == 0 {
 		return "/run/podman/podman.sock"
@@ -32,21 +30,21 @@ func podmanSocket() string {
 	return fmt.Sprintf("/run/user/%d/podman/podman.sock", os.Getuid())
 }
 
-var engines = map[string]string{"DOCKER_HOST": dockerSocket, "CONTAINER_HOST": podmanSocket()}
+var engines = map[string]string{"DOCKER_HOST": "/var/run/docker.sock", "CONTAINER_HOST": podmanSocket()}
 
 func engineEnv(p *plan) {
 	// A host engine would let a sandboxed command bypass its filesystem policy.
 	if p.Policy.Sandbox {
 		return
 	}
-	custom := slices.ContainsFunc(p.Members, func(m member) bool {
-		return slices.ContainsFunc(m.Env, func(s string) bool {
-			return strings.HasPrefix(s, "DOCKER_HOST=") || strings.HasPrefix(s, "DOCKER_CONTEXT=") || strings.HasPrefix(s, "CONTAINER_HOST=")
-		})
-	})
-	if custom {
-		p.ExternalEngine = true
-		return
+	for _, m := range p.Members {
+		for _, entry := range m.Env {
+			key, _, _ := strings.Cut(entry, "=")
+			if key == "DOCKER_CONTEXT" || engines[key] != "" {
+				p.ExternalEngine = true
+				return
+			}
+		}
 	}
 	for _, socket := range engines {
 		if isSocket(socket) {
@@ -94,18 +92,18 @@ type engineProxy struct {
 var createPath = regexp.MustCompile("^/(v[0-9]+[.][0-9]+([.][0-9]+)?/)?(libpod/)?containers/create$")
 var fullID = regexp.MustCompile("^[0-9a-f]{64}$")
 
+func (e *engineProxy) incomplete() {
+	e.mu.Lock()
+	e.ledger.Unknown = true
+	e.mu.Unlock()
+}
+
 func (e *engineProxy) observe(r *http.Response) error {
-	req := r.Request
-	if req.Method != "POST" {
-		return nil
+	path := r.Request.URL.Path
+	if r.StatusCode >= 500 || strings.HasSuffix(path, "/build") || strings.HasSuffix(path, "/session") {
+		e.incomplete()
 	}
-	path := req.URL.Path
-	if strings.HasSuffix(path, "/build") || strings.HasSuffix(path, "/session") {
-		e.mu.Lock()
-		e.ledger.Unknown = true // shared builder, no proof for its executors
-		e.mu.Unlock()
-	}
-	if !createPath.MatchString(path) || r.StatusCode != http.StatusCreated {
+	if r.Request.Method != "POST" || !createPath.MatchString(path) || r.StatusCode != http.StatusCreated {
 		return nil
 	}
 	data, err := io.ReadAll(r.Body)
@@ -143,9 +141,11 @@ func (e *engineProxy) serve() {
 		return (&net.Dialer{}).DialContext(ctx, "unix", upstream)
 	}}
 	proxy := httputil.ReverseProxy{Transport: tr, Rewrite: func(r *httputil.ProxyRequest) {
-		r.Out.URL.Scheme = "http"
-		r.Out.URL.Host = "localhost"
-	}, ModifyResponse: e.observe}
+		r.Out.URL.Scheme, r.Out.URL.Host = "http", "localhost"
+	}, ModifyResponse: e.observe, ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+		e.incomplete()
+		http.Error(w, "engine unavailable", http.StatusBadGateway)
+	}}
 	var first sync.Once
 	type member struct{}
 	server := http.Server{ConnContext: func(ctx context.Context, c net.Conn) context.Context {
@@ -172,7 +172,7 @@ func (e *engineProxy) serve() {
 }
 
 func superviseEngines(p *plan, log io.Writer) func() {
-	if p.Policy.Sandbox || p.EngineDir == "" || os.Mkdir(p.EngineDir, 0700) != nil {
+	if p.EngineDir == "" || os.Mkdir(p.EngineDir, 0700) != nil {
 		return func() {}
 	}
 	var proxies []*engineProxy
@@ -189,7 +189,7 @@ func superviseEngines(p *plan, log io.Writer) func() {
 			fmt.Fprintln(log, "mycelium: container accounting fallback to the engine socket")
 		}
 	}
-	return func() {
+	return sync.OnceFunc(func() {
 		for _, e := range proxies {
 			e.listener.Close()
 			os.Remove(e.listener.Addr().String() + ".active")
@@ -201,30 +201,34 @@ func superviseEngines(p *plan, log io.Writer) func() {
 			}
 		}
 		os.Remove(p.EngineDir)
-	}
+	})
 }
 
-// Only read the ledger from the exact live supervisor, also after Adopt.
-func (p *process) ledger(path string) (engineLedger, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+// A worker must reach the exact live supervisor, including after adoption.
+func engineGet(p *process, path, url string, timeout time.Duration, result any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		c, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
-		if err == nil && (enginePeer(c) != p.leader || !p.LiveTree()) {
+		if err == nil && p != nil && (enginePeer(c) != p.leader || !p.LiveTree()) {
 			c.Close()
 			return nil, fmt.Errorf("engine ledger has a different supervisor")
 		}
 		return c, err
 	}}
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost/myce/ledger", nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost"+url, nil)
 	r, err := tr.RoundTrip(req)
 	if err != nil {
-		return engineLedger{}, err
+		return err
 	}
 	defer r.Body.Close()
-	var ledger engineLedger
-	err = json.NewDecoder(r.Body).Decode(&ledger)
-	return ledger, err
+	if r.StatusCode == 404 {
+		return os.ErrNotExist
+	}
+	if r.StatusCode != http.StatusOK {
+		return fmt.Errorf("engine returned %s", r.Status)
+	}
+	return json.NewDecoder(r.Body).Decode(result)
 }
 
 func engineGroup(id string, podman bool) *cgroupGroup {
@@ -259,12 +263,11 @@ func (p *process) addContainers(u *usage, pids *[]int) (string, bool) {
 		name := filepath.Base(upstream)
 		path := filepath.Join(p.plan.EngineDir, name)
 		if _, err := os.Lstat(path + ".active"); err != nil {
-			if !isSocket(path) && isSocket(upstream) {
-				unknown = true
-			}
+			unknown = unknown || !isSocket(path) && isSocket(upstream)
 			continue
 		}
-		ledger, err := p.ledger(path)
+		var ledger engineLedger
+		err := engineGet(p, path, "/myce/ledger", 50*time.Millisecond, &ledger)
 		unknown = unknown || err != nil || ledger.Unknown
 		for _, id := range ledger.IDs {
 			g := engineGroup(id, name == "podman.sock")
@@ -307,30 +310,19 @@ func (p *process) addContainers(u *usage, pids *[]int) (string, bool) {
 // not stop containers because leaving a service running may be intentional.
 // It reports proven leftovers by querying the exact ID from the ledger.
 func reportContainer(socket, id string, log io.Writer) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost/v1.44/containers/"+id+"/json", nil)
-	r, err := tr.RoundTrip(req)
-	if err == nil {
-		defer r.Body.Close()
-	}
 	var info struct {
-		ID    string
-		Name  string
-		State struct{ Running bool }
+		ID, Name string
+		State    struct{ Running bool }
 	}
-	if err == nil && r.StatusCode == 404 {
+	err := engineGet(nil, socket, "/v1.44/containers/"+id+"/json", 2*time.Second, &info)
+	if err == os.ErrNotExist {
 		return
 	}
-	if err != nil || r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&info) != nil || info.ID != id {
+	if err != nil || info.ID != id {
 		fmt.Fprintln(log, "mycelium: cannot confirm leftover container", id[:12])
 		return
 	}
 	if info.State.Running {
-		name := strings.TrimPrefix(info.Name, "/")
-		fmt.Fprintln(log, "mycelium: left container", name, "running")
+		fmt.Fprintln(log, "mycelium: left container", strings.TrimPrefix(info.Name, "/"), "running")
 	}
 }

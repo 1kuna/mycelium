@@ -140,7 +140,7 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 				h.prober.set(func(s *contract.Sample) {
 					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: free, ReserveBytes: reserve, Pressure: pressure}}
 					r := ramReading(ref1, over)
-					r.ContainerRAM = held
+					r.ContainerUse = map[string]uint64{"ram": held}
 					r.Incomplete = incomplete
 					s.Attempts = []contract.AttemptReading{r, ramReading(inside, memoryGiB)}
 				})
