@@ -79,5 +79,7 @@ If Mycelium was confusing, slow or wrong, say so with [`myce feedback`](referenc
 
 Run `myce dedicate` over SSH on a joined headless Ubuntu worker. Review
 `myce health` for security updates, pending restarts and watchdog state.
+If the health hook fails, the queue keeps serving and retries in the background.
+Check the queue log for the cause.
 Follow the [maintenance drain](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#dedicate-a-linux-gpu-worker)
 before a restart. Use `myce dedicate --undo` to restore settings.

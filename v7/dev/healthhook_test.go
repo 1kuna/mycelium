@@ -189,3 +189,75 @@ func TestInstalledHealthHookReachesTheQueue(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestQueueSurvivesUnavailableHealthHook(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "myce")
+	(&releaseWorkers{t: t}).build(bin, "../cmd", oldTestRelease)
+	for _, mode := range []string{"failing", "hanging", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			f := &releaseWorkers{t: t, root: t.TempDir()}
+			hook := filepath.Join(f.root, "notify")
+			script := `#!/bin/sh
+if [ "$1" = --check ]; then
+  touch "$0.check"
+  if [ ! -f "$0.ready" ]; then
+    if [ -f "$0.hang" ]; then exec sleep 90; fi
+    exit 3
+  fi
+  exit 0
+fi
+[ -f "$0.ready" ] || exit 4
+event=$(cat)
+case "$event" in *device_fault*) echo "$event" >> "$0.events";; esac
+exit 0
+`
+			if mode == "hanging" {
+				f.check(os.WriteFile(hook+".hang", nil, 0600))
+			}
+			installHook := func() { f.check(os.WriteFile(hook, []byte(script), 0700)) }
+			if mode != "missing" {
+				installHook()
+			}
+			f.installQueue(ctx, bin, "--health-hook", hook)
+			f.startQueue(ctx)
+			c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
+			f.check(err)
+			retrying := func() bool {
+				var h contract.HealthReport
+				f.check(c.Call(ctx, http.MethodGet, "/api/health", nil, &h))
+				return h.HookRetrying
+			}
+			if mode == "hanging" {
+				f.eventually(ctx, "check started", func() bool { _, err := os.Stat(hook + ".check"); return err == nil })
+			} else {
+				f.eventually(ctx, "failed check visible", retrying)
+			}
+			report := contract.Checkin{Machine: "fixture", Session: "test", Inventory: &contract.Inventory{
+				Kind:    contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cuda"}},
+				Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", Fault: "offline"}}}}
+			checkin := func() { report.Sample.At = time.Now(); _, err := c.Checkin(ctx, report); f.check(err) }
+			checkin()
+			f.eventually(ctx, "failed delivery logged", func() bool {
+				log, _ := os.ReadFile(filepath.Join(f.root, "busy", "queue.log"))
+				return bytes.Contains(log, []byte("health hook for health/device_fault/fixture/")) && retrying()
+			})
+			// Clear the fault before the receiver comes back.
+			report.Inventory.Devices = nil
+			checkin()
+			f.check(os.WriteFile(hook+".ready", nil, 0600))
+			if mode == "missing" {
+				installHook()
+			}
+			events := func() string { b, _ := os.ReadFile(hook + ".events"); return string(b) }
+			f.eventually(ctx, "alert delivered", func() bool { return strings.Contains(events(), `"state":"open"`) })
+			f.eventually(ctx, "alert closed", func() bool { return strings.Contains(events(), `"state":"closed"`) })
+			if got := events(); strings.Count(got, "\n") != 2 || strings.Index(got, `"state":"open"`) > strings.Index(got, `"state":"closed"`) {
+				t.Fatalf("deliveries: %s", got)
+			}
+			f.eventually(ctx, "hook recovered", func() bool { return !retrying() })
+		})
+	}
+}

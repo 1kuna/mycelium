@@ -249,6 +249,7 @@ type AttemptTally struct {
 }
 
 type HealthReport struct {
+	HookRetrying    bool                   `json:"health_hook_retrying,omitempty"`
 	Pipelines       []PipelineStageStatus  `json:"pipelines,omitempty"`
 	OldestReady     *ReadyWait             `json:"oldest_ready,omitempty"`
 	Openings        []OpeningProgress      `json:"openings,omitempty"`

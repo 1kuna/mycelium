@@ -42,12 +42,9 @@ func ReconcileHealth(records map[string]HealthDelivery, alerts []Alert) bool {
 		if current[key] || rec.Closing {
 			continue
 		}
-		if rec.Opened {
-			rec.Closing = true
-			records[key] = rec
-		} else {
-			delete(records, key)
-		}
+		// A short-lived alert still owes its opening before its close.
+		rec.Closing = true
+		records[key] = rec
 		changed = true
 	}
 	return changed
@@ -58,9 +55,12 @@ func (r *HealthDelivery) RecordResult(now time.Time, success bool) (due time.Tim
 		r.Failures++
 		return now.Add(5 * time.Second << min(r.Failures-1, 6)), true
 	}
-	if r.Closing {
+	if r.Closing && r.Opened {
 		return time.Time{}, false
 	}
 	r.Opened, r.Failures = true, 0
+	if r.Closing {
+		return now, true
+	}
 	return time.Time{}, true
 }
