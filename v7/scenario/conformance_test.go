@@ -9,15 +9,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/contract/pinned"
 	"mycelium/v7/core"
 	"mycelium/v7/dev"
+	"mycelium/v7/env"
 )
 
 // raw calls the queue's HTTP API and returns the reply body as sent.
@@ -45,6 +48,79 @@ func (f *fleet) conform(kind pinned.Kind, label string, body []byte) map[string]
 func (f *fleet) conformJob(label, id string) map[string]any {
 	f.t.Helper()
 	return f.conform(pinned.Job, label+" GET", f.raw("GET", "/api/jobs/"+id, nil))
+}
+
+func TestKeepOnFailureSubmissionShorthand(t *testing.T) {
+	t.Parallel()
+	for _, section := range []string{"top-level", "advanced"} {
+		t.Run(section, func(t *testing.T) {
+			f := newFleet(t)
+			s := keyed(command("keep"), "keep-files")
+			if section == "advanced" {
+				s.Advanced = &contract.Advanced{KeepOnFailure: []contract.KeepFile{{Path: "failure.json"}}}
+			} else {
+				s.KeepOnFailure = []contract.KeepFile{{Path: "failure.json"}}
+			}
+			long := f.raw("POST", "/api/jobs", s)
+			f.restart() // Reuse a key already bound to the canonical object form.
+			data, err := json.Marshal(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			short := strings.Replace(string(data), `{"path":"failure.json"}`, `"failure.json"`, 1)
+			replayed := f.raw("POST", "/api/jobs", json.RawMessage(short))
+			if string(replayed) != string(long) {
+				t.Fatalf("keyed replay changed the reply:\n%s\n%s", long, replayed)
+			}
+
+			newKey := strings.Replace(short, `"keep-files"`, `"keep-files-short"`, 1)
+			accepted := f.conform(pinned.Job, "short form", f.raw("POST", "/api/jobs", json.RawMessage(newKey)))
+			id := accepted["id"].(string)
+			f.restart()
+			stored, err := f.node.Queue.Job(f.ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(stored.Spec.KeepOnFailure)
+			if err != nil || string(got) != `[{"path":"failure.json"}]` || stored.Spec.Advanced != nil {
+				t.Fatalf("stored keep_on_failure = %s, advanced = %+v, err = %v", got, stored.Spec.Advanced, err)
+			}
+			s.SubmissionKey = "keep-files-short"
+			again := f.conform(pinned.Job, "long replay", f.raw("POST", "/api/jobs", s))
+			if again["id"] != id {
+				t.Fatalf("long form got job %v, want %s", again["id"], id)
+			}
+		})
+	}
+}
+
+func TestEnvironmentSubmissionShorthand(t *testing.T) {
+	t.Parallel()
+	k := cpuBox
+	k.os, k.arch = runtime.GOOS, runtime.GOARCH
+	k.sandbox = []string{"landlock"}
+	f := newFleet(t, k)
+	f.raw("POST", "/api/extensions", fixtureExtension())
+	jobFile := filepath.Join(t.TempDir(), "job.yaml")
+	if err := os.WriteFile(jobFile, []byte("name: keep\nproject: example\nextension: fixture@1\nenvironment: tools\nsubmission_key: keep-env\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := author.Advice(f.ctx, jobFile, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report env.ResolveReport
+	if err := f.c.Call(f.ctx, "POST", "/api/resolve", map[string]any{"spec": sub.Spec}, &report); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(report.Targets, func(target env.ResolveTarget) bool { return target.Eligible }) {
+		t.Fatalf("authored environment did not resolve: %+v", report)
+	}
+	long := f.raw("POST", "/api/jobs", sub.Spec)
+	short := f.raw("POST", "/api/jobs", json.RawMessage(`{"name":"keep","project":"example","extension":"fixture@1","environment":"tools","submission_key":"keep-env"}`))
+	if string(short) != string(long) {
+		t.Fatalf("keyed replay changed the reply:\n%s\n%s", long, short)
+	}
 }
 
 // Every job reply a consumer can receive satisfies the current job schema.
