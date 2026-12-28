@@ -235,23 +235,36 @@ func TestALinkedQueueIsTheOneTheSystemOpens(t *testing.T) {
 func TestReopenWhileProcessesStart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	stop := make(chan struct{})
+	ready := make(chan struct{}, 4)
 	var starting sync.WaitGroup
-	for range 4 {
+	for range cap(ready) {
 		starting.Go(func() {
+			first := true
 			for {
 				select {
 				case <-stop:
 					return
 				default:
-					cmd := exec.Command(os.Args[0], "-test.run=^$")
-					testhost.InheritSlot(cmd)
-					cmd.Run()
+				}
+				cmd := exec.Command(os.Args[0], "-test.run=^$")
+				testhost.InheritSlot(cmd)
+				err := cmd.Run()
+				if first {
+					ready <- struct{}{}
+					first = false
+				}
+				if err != nil {
+					t.Errorf("run test subprocess: %v", err)
+					return
 				}
 			}
 		})
 	}
 	defer starting.Wait()
 	defer close(stop)
+	for range cap(ready) {
+		<-ready
+	}
 	for n := range 200 {
 		lock, err := lockDatabase(path)
 		if err != nil {
