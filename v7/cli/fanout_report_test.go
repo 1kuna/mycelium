@@ -45,14 +45,14 @@ func TestReportsFindFailedPiecesAndGiveOverflowLogs(t *testing.T) {
 				}
 				for _, id := range failed {
 					key := strings.Replace(id, "child", "part", 1)
-					if !strings.Contains(diag, "error: "+key+" input rejected") && !strings.Contains(diag, "myce logs "+id) {
+					if !strings.Contains(diag, "error: "+key+" input rejected") && !strings.Contains(diag, id) {
 						t.Errorf("missing %s in %s", id, diag)
 					}
 				}
 				if !allFail && !strings.Contains(diag, "error: part-10 input rejected") {
 					t.Errorf("last failure has no excerpt: %s", diag)
 				}
-				if allFail && (!strings.Contains(diag, "myce logs child-09") || !strings.Contains(diag, "myce logs child-10")) {
+				if allFail && (!strings.Contains(diag, "myce logs child-09") || !strings.Contains(diag, "child-10")) {
 					t.Errorf("missing overflow commands: %s", diag)
 				}
 			})
@@ -70,7 +70,7 @@ func TestWaitNamesLogsBeyondExcerptBudget(t *testing.T) {
 		args = append(args, id)
 	}
 	_, diag, code := runCLI(t, url, "", args...)
-	if code != 1 || !strings.Contains(diag, "myce logs failure-09") || !strings.Contains(diag, "myce logs failure-10") {
+	if code != 1 || !strings.Contains(diag, "myce logs failure-09") || !strings.Contains(diag, "failure-10") {
 		t.Fatalf("exit %d: %s", code, diag)
 	}
 }
@@ -98,5 +98,53 @@ func TestReturnedDiagnosticsStillMentionsOtherKeptFiles(t *testing.T) {
 	j.KeptFiles[1]["other.txt"] = contract.FileRef{}
 	if next := afterFileReturn(j).FailureRecovery(); !strings.Contains(next, "myce result "+jobID+" --attempt 1") {
 		t.Fatalf("other diagnostics: %q", next)
+	}
+}
+
+func TestLargeFailureReportGroupsPiecesAndBatchesReads(t *testing.T) {
+	for _, logs := range []string{"", "none"} {
+		t.Run("logs="+logs, func(t *testing.T) {
+			f, url := newFake(t)
+			fan := &contract.FanOutState{}
+			f.add(contract.Job{ID: jobID, State: contract.StateFailed, FanOut: fan, Spec: contract.Spec{Logs: logs}})
+			for i := 1; i <= 200; i++ {
+				id := fmt.Sprintf("piece-%03d", i)
+				fan.Children = append(fan.Children, id)
+				code, reason := 7, "the command exited with code 7"
+				if i == 199 {
+					code, reason = 53, "the fixture ran out of quota"
+				}
+				f.add(contract.Job{ID: id, State: contract.StateFailed, ExitCode: ptr(code), Reason: reason, Attempt: 1})
+				f.logs[id] = []contract.Log{{Seq: 1, Attempt: 1, Text: "fixture log body\n"}}
+			}
+			_, diag, code := runCLI(t, url, "", "wait", "--summary", "--timeout", "3s", jobID)
+			if code != 1 || len(diag) > outcomeBytes ||
+				!strings.Contains(diag, "191 more failed with exit code 7:") ||
+				!strings.Contains(diag, "1 more failed with exit code 53. the fixture ran out of quota: piece-199") {
+				t.Fatalf("exit %d, %d byte report:\n%s", code, len(diag), diag)
+			}
+			var snapshots, reads, logReads int
+			for _, request := range f.requests {
+				switch {
+				case request == "POST /api/wait":
+					snapshots++
+				case strings.HasSuffix(request, "/logs"):
+					logReads++
+				case strings.HasPrefix(request, "GET /api/jobs/"):
+					reads++
+				}
+			}
+			wantLogs := readBack
+			if logs == "none" {
+				wantLogs = 0
+			}
+			if snapshots != 2 || reads != 1+readBack || logReads != wantLogs {
+				t.Fatalf("requests: %d snapshots, %d jobs, %d logs", snapshots, reads, logReads)
+			}
+			if wantLogs == 0 && (strings.Contains(diag, "fixture log body") || strings.Contains(diag, "myce logs")) {
+				t.Fatalf("logs disabled:\n%s", diag)
+			}
+			t.Log(diag)
+		})
 	}
 }

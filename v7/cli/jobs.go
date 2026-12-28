@@ -452,6 +452,8 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	var succeeded []string
 	var ended []outcome
+	var endStates []contract.WaitState
+	var overflow string
 	var progress waitProgress
 	open := map[string]contract.WaitState{}
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
@@ -462,6 +464,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
 		case contract.StateFailed, contract.StateCancelled:
+			endStates = append(endStates, w)
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
 		}
 		if !*verbose {
@@ -491,14 +494,14 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
 		}
-		ended = explainAll(ctx, c, ended, *summary)
-		failures := outcomeLines(ended)
+		details, overflow := explainAll(ctx, c, ended, endStates, *summary)
+		failures := append(outcomeLines(details), overflow)
 		stalled := ""
 		if action.stalled > 0 {
 			stalled = fmt.Sprintf(", %d stalled", action.stalled)
 		}
 		return fail(5, "%d succeeded, %d failed or cancelled%s so far. %s",
-			len(succeeded), len(ended), stalled, clauses("\n", action.Error(), strings.Join(failures, "\n")))
+			len(succeeded), len(ended), stalled, clauses("\n", action.Error(), clauses("\n", failures...)))
 	case err != nil:
 		return &exitError{2, fmt.Errorf("wait: %w", err)}
 	}
@@ -566,12 +569,15 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	// Once the jobs and file transfers settle, log readback is best effort.
 	if !*verbose && ctx.Err() == nil {
-		ended = explainAll(ctx, c, ended, *summary)
+		ended, overflow = explainAll(ctx, c, ended, endStates, *summary)
 		if !*summary && *outDir == "" {
 			outcome = withOutput(ctx, c, s.err, outcome, succeeded, f.NArg() == 1)
 		}
 	}
 	failures := outcomeLines(ended)
+	if overflow != "" {
+		failures = append(failures, overflow)
+	}
 	switch {
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)

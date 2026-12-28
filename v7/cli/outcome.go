@@ -28,8 +28,8 @@ const outcomeBytes = 6000
 // statusBytes is what the failures in one status reply may cost.
 const statusBytes = 3000
 
-// readBack is how many ended jobs one wait looks into. A larger batch keeps
-// its counts and causes, and the rest stays one command away.
+// readBack is how many ended jobs get a full report. Further failures
+// are grouped by the cause in their terminal snapshot.
 const readBack = 8
 
 var (
@@ -346,11 +346,19 @@ func explain(ctx context.Context, c *client.Client, j contract.Job, limit int) s
 // explainAll gives each failed command's own explanation, so its reader need
 // not ask status and then logs. Reading back is a courtesy: a job that can't
 // be read keeps the wait's reason.
-func explainAll(ctx context.Context, c *client.Client, ended []outcome, summary bool) []outcome {
+func explainAll(ctx context.Context, c *client.Client, ended []outcome, states []contract.WaitState, summary bool) ([]outcome, string) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out := slices.Clone(ended)
-	n := min(len(out), readBack)
+	n := min(len(ended), readBack)
+	out := slices.Clone(ended[:n])
+	overflow := failureGroups{}
+	for _, w := range states[n:] {
+		overflow.add(w, "", false)
+	}
+	limit := outcomeBytes
+	if len(states) > n {
+		limit -= overflowBytes
+	}
 	for i := range out {
 		j, err := c.Job(ctx, out[i].id, "")
 		if err != nil {
@@ -360,10 +368,7 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, summary 
 		if j.State != contract.StateFailed {
 			continue
 		}
-		budget := 0
-		if i < n {
-			budget = outcomeBytes / n
-		}
+		budget := limit / n
 		if j.FanOut != nil {
 			pieces, codes := pieceFailures(ctx, c, j, budget, summary, false)
 			text := strings.Replace(out[i].text, oneLine(j.Reason), oneLine(pieceReason(j, codes)), 1)
@@ -379,15 +384,15 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, summary 
 		head, detail := failedCommandOutcome(ctx, c, j, budget, len(out) == 1)
 		out[i].text = clauses("\n", strings.TrimPrefix(head, j.ID+" "), detail)
 	}
-	return out
+	return out, overflow.report("", overflowBytes)
 }
 
 func fullLog(id string) string {
 	return "full log: myce logs " + id
 }
 
-// pieceFailures starts with children that have no accepted result. The
-// limit caps excerpts. Every failed child still gets an outcome of its own.
+// pieceFailures skips the accepted children, then reads full jobs and logs
+// for the first few failures. The rest need only a batched terminal snapshot.
 func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, limit int, summary, filesReturned bool) (string, map[int]bool) {
 	succeeded := make(map[string]bool, len(parent.FanOut.Results))
 	for _, result := range parent.FanOut.Results {
@@ -407,8 +412,13 @@ func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, l
 	}
 	var lines []string
 	codes := map[int]bool{}
+	overflow := failureGroups{}
 	n := min(len(candidates), readBack)
-	for i, id := range candidates {
+	overflowLimit := min(overflowBytes, limit/3)
+	if len(candidates) > n {
+		limit -= overflowLimit
+	}
+	for _, id := range candidates[:n] {
 		j, err := c.Job(ctx, id, "")
 		if err != nil {
 			if parent.Spec.Logs != "none" {
@@ -422,10 +432,7 @@ func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, l
 		if parent.Spec.Logs == "none" {
 			j.Spec.Logs = "none"
 		}
-		budget := 0
-		if i < n {
-			budget = limit / n
-		}
+		budget := limit / n
 		if summary {
 			budget = summaryLogLimit(j.Spec, budget)
 		}
@@ -444,6 +451,27 @@ func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, l
 			head = key + ": " + head
 		}
 		lines = append(lines, clauses("\n", head, detail))
+	}
+	for ids := range slices.Chunk(candidates[n:], contract.WaitBatchSize) {
+		reply, err := c.WaitSnapshot(ctx, ids)
+		if err != nil || len(reply.Jobs) != len(ids) {
+			for _, id := range ids {
+				overflow.add(contract.WaitState{ID: id}, keys[id], true)
+			}
+			continue
+		}
+		for _, w := range reply.Jobs {
+			if w.State != contract.StateFailed && w.State != contract.StateCancelled {
+				continue
+			}
+			if w.ExitCode != nil && *w.ExitCode != 0 {
+				codes[*w.ExitCode] = true
+			}
+			overflow.add(w, keys[w.ID], parent.Spec.Logs == "none")
+		}
+	}
+	if text := overflow.report(parent.ID, max(overflowLimit, 256)); text != "" {
+		lines = append(lines, text)
 	}
 	return strings.Join(lines, "\n"), codes
 }
@@ -510,12 +538,7 @@ func failedCommandOutcome(ctx context.Context, c *client.Client, j contract.Job,
 	for _, piece := range j.PieceHolds {
 		reason = clauses(". ", reason, fmt.Sprintf("%d %s, last wait: %s", piece.Count, plural(piece.Count, "piece"), endedHold(piece.Hold)))
 	}
-	if code != nil && *code != 0 {
-		generic := fmt.Sprintf("the command exited with code %d", *code)
-		if reason == generic || strings.HasPrefix(reason, generic+". ") {
-			reason = strings.TrimPrefix(strings.TrimPrefix(reason, generic), ". ")
-		}
-	}
+	reason = withoutExitReason(reason, code)
 	next := ""
 	if j.State == contract.StateFailed {
 		next = j.FailureRecovery()

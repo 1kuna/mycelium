@@ -59,7 +59,7 @@ func TestOutcomeDoesNotReadDisabledLogsFromOldQueue(t *testing.T) {
 	j := contract.Job{ID: "job-1", State: contract.StateFailed, ExitCode: &code, Spec: contract.Spec{Logs: "none"}}
 	api.logs[j.ID] = []contract.Log{{Seq: 1, Attempt: 1, Text: marker}}
 	head, detail, note := commandOutcome(t.Context(), c, j, outcomeBytes)
-	if !strings.Contains(head, "exit code 4") || detail != "" {
+	if !strings.Contains(head, "exit code 4") || detail != "" || note != "" {
 		t.Fatalf("outcome %q, detail %q", head, detail)
 	}
 }

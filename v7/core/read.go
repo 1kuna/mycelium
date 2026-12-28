@@ -413,6 +413,10 @@ func (q *Queue) waitState(j *store.Job) contract.WaitState {
 		ended := q.record(j)
 		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next
 		s.NoStartRecorded = ended.NoStartRecorded()
+		s.ExitCode, s.Logs = ended.ExitCode, ended.Spec.Logs
+		if cause := ended.ExecutionCause; s.ExitCode == nil && cause != nil && cause.Class == "command_exit" {
+			s.ExitCode = cause.ExitCode
+		}
 		return s
 	}
 	if len(j.Children) > 0 {

@@ -808,6 +808,10 @@ func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Jo
 			failureReads++
 		}
 	}
+	overflow := failureGroups{}
+	if failureReads > readBack && limit > 0 {
+		limit -= min(limit/3, overflowBytes)
+	}
 	failureReads = min(failureReads, readBack)
 	successReads := min(len(jobs)-failureReads, readBack-failureReads)
 	budgetPerRead := limit / max(failureReads+successReads, 1)
@@ -831,9 +835,12 @@ func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Jo
 		if failureReads > 0 {
 			budget = summaryLogLimit(r.job.Spec, budgetPerRead)
 			failureReads--
+			head, detail := failedCommandOutcome(ctx, c, afterFileReturn(r.job), budget, true)
+			failures = append(failures, clauses("\n", "== "+r.key+": "+head, detail))
+		} else {
+			reason, _ := jobReason(r.job)
+			overflow.add(contract.WaitState{ID: r.job.ID, State: r.job.State, Reason: reason, ExitCode: reportedExit(r.job), Logs: r.job.Spec.Logs}, r.key, false)
 		}
-		head, detail := failedCommandOutcome(ctx, c, afterFileReturn(r.job), budget, true)
-		failures = append(failures, clauses("\n", "== "+r.key+": "+head, detail))
 		failed = append(failed, r.key)
 		if code == 0 {
 			code = commandExit(r.job)
@@ -842,7 +849,7 @@ func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Jo
 	if len(failed) > 0 || j.State != contract.StateSucceeded {
 		code = max(code, 1)
 		head := fmt.Sprintf("%s %s (exit %d): %d of %d trials failed: %s", j.ID, displayState(j.State), code, len(failed), len(jobs), shortList(failed))
-		return fail(code, "%s", clauses("\n", strings.Join(failures, "\n"), head))
+		return fail(code, "%s", clauses("\n", strings.Join(failures, "\n"), overflow.report(j.ID, overflowBytes), head))
 	}
 	_, err := fmt.Fprintf(s.err, "%s succeeded: %d trials\n", j.ID, len(jobs))
 	return err
