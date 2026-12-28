@@ -1,7 +1,8 @@
 # Machine alerts
 
-On the computer running the queue, choose **one** destination. The queue
-picks up changes within a few seconds without a restart.
+Sign in to the computer running the queue as the account that installed it.
+Choose **one** destination. The queue picks up changes within a few seconds
+without a restart.
 
 - **Webhook** — save the HTTPS URL in a private file, then run
   `myce queue alerts set < webhook-url`. The receiver gets a JSON POST.
@@ -22,14 +23,16 @@ picks up changes within a few seconds without a restart.
 
 Run `myce queue alerts test`. Look for “Destination accepted the test alert”
 and check the destination for a marked test. Acceptance confirms the receiver
-acknowledged it. Use `myce health` to see how long delivery has been failing.
+acknowledged it. If a real alert fails, `myce health` shows why and for how
+long. If delivery is paused, fix the destination and run `myce queue alerts test` again.
 Use `myce queue alerts off` to disable delivery.
 
 After five minutes without check-ins you get one down message. After two
 minutes of steady check-ins you get one back message. Machines lost together
 share a message. Queue downtime does not count. For longer planned restarts
 and upgrades use `myce host off HOST --reason maintenance` beforehand and
-`myce host on HOST` afterwards. Active host holds also suppress alerts.
+`myce host on HOST` afterwards. Replace `HOST` with the machine’s `id` under
+`hyphas` in `myce status --json`. Active host holds also suppress alerts.
 
 ## Receiver contract
 
