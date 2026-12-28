@@ -739,8 +739,9 @@ func (e *entry) defaultGoFlags(ctx context.Context, root, tree string, inputs ma
 // A test may locate fixtures relative to a caller's file. Check the same
 // Git tree we send, including edits. Keep paths if the search fails.
 func canTrimGoPaths(ctx context.Context, root, tree string, inputs map[string]string) bool {
-	const callers = `[.][[:space:]]*[C]aller(s|sFrames)?\b|\b[C]aller(s|sFrames)?[[:space:]]*\(`
-	err := git(ctx, root, "grep", "-q", "-E", callers, tree, "--", "*.go").Run()
+	// Apple Git uses POSIX ERE. Ignore prose such as "// Caller holds the lock".
+	const callers = `(^|[^[:alnum:]_])[C]aller(s|sFrames)?([^[:alnum:]_]|$)`
+	err := git(ctx, root, "grep", "-q", "-E", "-e", callers, "--and", "--not", "-e", `^[[:space:]]*//`, tree, "--", "*.go").Run()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
 		return false
