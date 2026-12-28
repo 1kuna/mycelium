@@ -2132,7 +2132,7 @@ type IdleSlot struct {
 	Opportunity bool // the author could add a route by adapting the job
 }
 
-// Planner is the pure placement function (package plan).
+// Planner is the pure placement function (package pour).
 type Planner interface {
 	Plan(s Snapshot) Plan
 }

@@ -3,7 +3,7 @@ package core
 import (
 	"fmt"
 	"slices"
-	"sync"
+
 	"testing"
 	"time"
 
@@ -20,16 +20,9 @@ func TestPourRunsTheQueue(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
-	watched, shown := 0, contract.Snapshot{}
+	shown := contract.Snapshot{}
 	var runs []contract.Observation
 	e.cfg.Show = func(s contract.Snapshot, _ contract.Plan, finished []contract.Observation) { shown, runs = s, finished }
-	// A shadow plans on what it was shown while the queue moves on.
-	var shadow sync.WaitGroup
-	defer shadow.Wait()
-	e.cfg.Watch = func(s contract.Snapshot, p contract.Plan) {
-		watched += len(p.Starts)
-		shadow.Go(func() { pour.New().Plan(s) })
-	}
 	r := newRig(t, e)
 	w := r.station("worker")
 	w.report(t)
@@ -96,9 +89,7 @@ func TestPourRunsTheQueue(t *testing.T) {
 	if live[out].Attempt != 2 {
 		t.Fatalf("the stopped job did not run again: %+v", r.read(t, out).Reason)
 	}
-	if watched < 5 {
-		t.Fatalf("a watcher saw %d starts, want all 5", watched)
-	}
+
 	for _, id := range small {
 		finish(id, contract.OutcomeAccepted)
 		if got := r.read(t, id); got.State != contract.StateSucceeded {

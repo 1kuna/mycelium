@@ -15,7 +15,6 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
@@ -54,9 +53,7 @@ func TestBackgroundPlanReportsFailedCommit(t *testing.T) {
 
 func TestPortableReferencePlacement(t *testing.T) {
 	t.Parallel()
-	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
-		t.Run(name, func(t *testing.T) { t.Parallel(); checkReferencePlacement(t, planner) })
-	}
+	checkReferencePlacement(t, pour.New())
 }
 
 func checkReferencePlacement(t *testing.T, planner contract.Planner) {
@@ -536,7 +533,7 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 		if got.Setup != want || got.MissingBytes != bytes {
 			t.Errorf("setup %v for %d bytes, want %v for %d", got.Setup, got.MissingBytes, want, bytes)
 		}
-		quote := plan.PreviewReplicas(s, 1)[0]
+		quote := pour.New().(contract.Previewer).PreviewReplicas(s, 1)[0]
 		if !quote.Ready || quote.MissingBytes != bytes || (quote.SetupUS == nil) != (want == contract.Unknown) ||
 			quote.SetupUS != nil && *quote.SetupUS != want.Microseconds() {
 			t.Errorf("serving preview disagrees with available transfer evidence: %+v", quote)
@@ -882,11 +879,11 @@ func TestPreparedOpeningRestart(t *testing.T) {
 	}
 }
 
-// The old planner keeps builds out of an opening's RAM. This goes with it.
+// The planner keeps builds out of an opening's RAM.
 func TestOpeningBuilderDelivery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
 		vs, err := cpuVariants(s, ext)
 		v := &vs[0]
@@ -968,7 +965,7 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 // as it needs, and don't come back for it before the job starts.
 func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+	{
 		for _, tc := range []struct {
 			class   string
 			scratch uint64
@@ -977,9 +974,9 @@ func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 		}{{"production", 30 * gib, 0, 1}, {"production", 60 * gib, 0, 2}, {"production", 95 * gib, 0, 0}, {"experiment", 30 * gib, 0, 0},
 			// Stopping a build frees what it wrote too.
 			{"production", 30 * gib, 25 * gib, 1}} {
-			t.Run(fmt.Sprint(name, " ", tc.class, " ", tc.scratch/gib, " ", tc.written/gib), func(t *testing.T) {
+			t.Run(fmt.Sprint(tc.class, " ", tc.scratch/gib, " ", tc.written/gib), func(t *testing.T) {
 				e := newEnv(t)
-				e.cfg.Planner = planner
+				e.cfg.Planner = pour.New()
 				e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
 					v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1}
 					if key := s.Run.Command[0]; key == "job" {

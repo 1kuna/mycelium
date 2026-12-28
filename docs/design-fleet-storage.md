@@ -62,9 +62,9 @@ the failing limit.
 
 ## One capacity ledger
 
-Replace minimum free space across roots in [room.go](../v7/plan/room.go)
+Replace minimum free space across roots in [room.go](../v7/pour/room.go)
 and separate store and [sweeper](../v7/files/sweeper.go) reservations.
-Placement, first delivery, [preparation](../v7/plan/prewarm.go) and
+Placement, first delivery, [preparation](../v7/pour/prepare.go) and
 reclamation use one ledger per host, partitioned by allocation pool.
 All NAS gateways charge one shared pool at the queue. Check narrower
 volume quotas too. Account in bytes.

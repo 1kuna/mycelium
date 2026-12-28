@@ -486,7 +486,8 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	}
 	target := v.Target.On(lane.Kind)
 	if j.ParityKinds != nil && !target.ApprovedBy(j.ParityKinds) {
-		return say(contract.ReasonParityRequired, nil, fmt.Sprintf("missing production approval for %s/%s/%s", target.OS, target.Arch, target.Platform))
+		why := ParityRequired(m.v.ID, target)
+		return &why
 	}
 	if m.block != nil {
 		return m.block

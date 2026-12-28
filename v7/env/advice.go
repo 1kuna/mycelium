@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	planner "mycelium/v7/plan"
 	"mycelium/v7/pour"
 )
 
@@ -187,7 +186,7 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			t := concrete(vt.Target, m)
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
 			if ok {
-				target.ResourceWait = planner.ResourceWait(&v, m, job, vt, estimate)
+				target.ResourceWait = pour.ResourceWait(&v, m, job, vt, estimate)
 			}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 				for _, d := range m.Inventory.Devices {
@@ -358,7 +357,7 @@ func (report *ResolveReport) compare(s *contract.Spec, job contract.JobView, m c
 		}
 		if target.Eligible {
 			job.VerifiedOnly = s.VerifiedOnly
-			target.ResourceWait = planner.ResourceWait(&view, selected, job, vt, estimate)
+			target.ResourceWait = pour.ResourceWait(&view, selected, job, vt, estimate)
 			report.Resolved = append(report.Resolved, m.ID+" "+t.OS+"/"+t.Arch+"/"+t.Platform)
 		}
 		report.Targets = append(report.Targets, target)
@@ -500,7 +499,7 @@ func admission(m contract.MachineView, v contract.Variant, j contract.JobView, v
 	if ok && j.ParityKinds != nil {
 		target := concrete(v.Target, m)
 		if !target.ApprovedBy(j.ParityKinds) {
-			block := planner.ParityRequired(m.ID, target)
+			block := pour.ParityRequired(m.ID, target)
 			return false, block.Detail, block.Hold()
 		}
 	}

@@ -1,4 +1,4 @@
-package plan
+package pour
 
 import (
 	"cmp"
@@ -25,16 +25,17 @@ func entry(j contract.JobView) entryKey {
 }
 
 func ComparePorts(s contract.Snapshot, planner contract.Planner, base contract.Plan) PortAdvice {
-	if !slices.ContainsFunc(base.Ranked, func(id string) bool { return canAdvise(base.Reasons[id].Code) }) {
+	if len(base.Reasons) == 0 {
 		return nil
 	}
 	index := sync.OnceValue(func() map[string]func() []string {
 		// Inspect room before grants so a port that displaces another piece is
 		// visible too. Keep the submitter’s selectors when pricing a port alone.
 		p := newPass(&s)
+		p.out.Reasons = base.Reasons
 		targets := map[entryKey]map[contract.ExecutionTarget]bool{}
-		for _, j := range p.order {
-			if !j.v.Ready || j.v.Reason != nil || !canAdvise(base.Reasons[j.v.ID].Code) {
+		for _, j := range p.waiting {
+			if base.Reasons[j.v.ID].Code == "" || base.Reasons[j.v.ID].Code == contract.ReasonStarting || !p.advisable(j) {
 				continue
 			}
 			key := entry(*j.v)
@@ -42,8 +43,8 @@ func ComparePorts(s contract.Snapshot, planner contract.Planner, base contract.P
 				if s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" {
 					continue
 				}
-				for _, a := range p.opportunities(j, j, m) {
-					if a.code != missingVariant || a.diskWait {
+				for _, a := range p.aboutJob(j, m) {
+					if a.cause != contract.CapacityVariant || a.pinned {
 						continue
 					}
 					if targets[key] == nil {

@@ -152,13 +152,13 @@ case "$1" in
         if [ "$1" = "$FAIL_STEP" ]; then exit 7; fi
         if [ "$1" = test ]; then
             case "$FAIL_STEP" in
-                no-tests) echo '? mycelium/v7/plan [no test files]' ;;
+                no-tests) echo '? mycelium/v7/pour [no test files]' ;;
                 skipped)
-                    echo '{"Action":"skip","Package":"mycelium/v7/plan","Test":"TestOnly"}'
-                    echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+                    echo '{"Action":"skip","Package":"mycelium/v7/pour","Test":"TestOnly"}'
+                    echo '{"Action":"pass","Package":"mycelium/v7/pour"}' ;;
                 none)
-                    echo '{"Action":"pass","Package":"mycelium/v7/plan","Test":"TestOnly"}'
-                    echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+                    echo '{"Action":"pass","Package":"mycelium/v7/pour","Test":"TestOnly"}'
+                    echo '{"Action":"pass","Package":"mycelium/v7/pour"}' ;;
             esac
         fi ;;
     *) exit 2 ;;
@@ -166,7 +166,7 @@ esac
 """)
                 tool.chmod(0o755)
                 env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], FAIL_STEP=failure)
-                gate = subprocess.run(["bash", Path(__file__).with_name("gate-checks.sh"), "release", "./v7/plan"],
+                gate = subprocess.run(["bash", Path(__file__).with_name("gate-checks.sh"), "release", "./v7/pour"],
                                       env=env, capture_output=True, text=True)
                 self.assertEqual(gate.returncode == 0, failure == "none", gate.stderr)
                 if failure in ("no-tests", "skipped"):
@@ -179,19 +179,19 @@ esac
             tool.write_text("""#!/bin/sh
 case "$*" in
     env*) echo "$PWD" ;;
-    *-list*) printf '%s\\n' $NAMES 'ok mycelium/v7/plan 0.1s' ;;
+    *-list*) printf '%s\\n' $NAMES 'ok mycelium/v7/pour 0.1s' ;;
     *)
         while [ "$1" != -run ]; do shift; done
         echo "$2" >> "$RAN"
-        echo '{"Action":"pass","Package":"mycelium/v7/plan","Test":"TestOnly"}'
-        echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+        echo '{"Action":"pass","Package":"mycelium/v7/pour","Test":"TestOnly"}'
+        echo '{"Action":"pass","Package":"mycelium/v7/pour"}' ;;
 esac
 """)
             tool.chmod(0o755)
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], NAMES=" ".join(names), RAN=str(ran))
             for shard in ("1/3", "2/3", "3/3"):
                 subprocess.run(["bash", Path(__file__).with_name("gate-checks.sh"), "release", "--shard", shard,
-                                "./v7/plan"], env=env, check=True, capture_output=True)
+                                "./v7/pour"], env=env, check=True, capture_output=True)
             shards = [line.removeprefix("^(").removesuffix(")$").split("|") for line in ran.read_text().splitlines()]
             self.assertEqual([len(shard) for shard in shards], [3, 2, 2])
             self.assertEqual(sorted(sum(shards, [])), names)
@@ -213,7 +213,7 @@ esac
         for name, expected in (("plan", 1), ("wsl", 0)):
             event = {"Action": "pass", "Package": "mycelium/v7/" + name}
             events.extend([dict(event, Test="TestFixture"), event])
-            proof = self.parse_gate_events(events, "./v7/plan", "./v7/wsl")
+            proof = self.parse_gate_events(events, "./v7/pour", "./v7/wsl")
             self.assertEqual(proof.returncode, expected, proof.stderr)
 
     def test_common_pass_cannot_substitute_for_linux_test(self):

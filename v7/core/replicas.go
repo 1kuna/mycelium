@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -210,7 +210,7 @@ func (q *Queue) quoteReplicas(s contract.Snapshot, count int) []contract.Replica
 	if p, ok := q.cfg.Planner.(contract.Previewer); ok {
 		return p.PreviewReplicas(s, count)
 	}
-	return plan.PreviewReplicas(s, count)
+	return pour.New().(contract.Previewer).PreviewReplicas(s, count)
 }
 
 // How close a load is to serving, nearest first.

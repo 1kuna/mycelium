@@ -214,9 +214,7 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
 
 The planner is package `v7/pour`. Nothing is refused, it is priced: getting
 ready, running and the chance of failing, for every way a job could run on
-every machine. `v7/plan`, which it replaced on 2026-12-24, stays only as the
-[way back](../operations.md#compare-or-switch-the-planner), and its rules are in
-the [older scheduling model](scheduling-model.md).
+every machine. The planner uses the same rules for placement and read-only explanations.
 
 1. **Rank.** Class band, then job priority. Then a job whose gathered room is
    due, so what others gave up for it isn't wasted. Then the project that has
@@ -754,7 +752,6 @@ v7/store      <- contract                  SQLite facts, replay batches and dura
 v7/core       <- contract, store           queue authority; implements contract.Queue
 v7/learn      <- contract                  estimates (pure)
 v7/pour       <- contract                  planner (pure)
-v7/plan       <- contract                  the planner before it, kept as the way back
 v7/files      <- contract                  blob store, NAS copies, tus, transfer, stager, sweep
 v7/api        <- contract                  HTTP handler, status, page, health, delivery
 v7/env        <- contract                  environments, extensions, variants, resolve, portability

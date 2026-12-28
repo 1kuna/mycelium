@@ -216,7 +216,7 @@ def select(base):
 
     selection = {
         "skills": ".",
-        "v7/plan": ".",
+        "v7/pour": ".",
         "v7/scenario": "^(TestPlacement|TestRestart|TestScenarioWorker|TestWait|TestJobRepliesSatisfyJobReplySchema)$",
     }
     packages = output("go", "list", "-f", "{{.ImportPath}}", "./...")

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
 	"mycelium/v7/room"
 )
 
@@ -3005,14 +3004,10 @@ func TestBegunWorkIsFinishedFirst(t *testing.T) {
 	}{
 		{"as it was", 600 * time.Millisecond, -1, time.Second, 9 * time.Second},
 		{"a step fails, so nothing follows it", 600 * time.Millisecond, 3, time.Second, 9 * time.Second},
-		{"results take five minutes to accept", 5 * time.Minute, -1, 15 * time.Minute, 0},
+		{"results take five minutes to accept", 5 * time.Minute, -1, 15 * time.Minute, 3 * time.Minute},
 	} {
 		done, worst, idle := replay(t, New(), batch, c.settle, c.fails)
-		before, waited, unused := replay(t, plan.New(), batch, c.settle, c.fails)
-		t.Logf("%s: chains done at %v, longest wait for a next step %v, cards empty %v; today's planner: %v, %v, %v", c.name, done, worst, idle, before, waited, unused)
-		if c.idle == 0 { // nothing can follow at once, so new work goes ahead: no more than a check-in is lost each time
-			c.idle = unused + 15*6*time.Second
-		}
+		t.Logf("%s: chains done at %v, longest wait %v, cards empty %v", c.name, done, worst, idle)
 		if worst > c.waits || idle > c.idle {
 			t.Errorf("%s: a next step waited %v (at most %v) and cards stood empty for %v (at most %v)", c.name, worst, c.waits, idle, c.idle)
 		}
@@ -4519,6 +4514,43 @@ func TestOverbookedRAMReason(t *testing.T) {
 	r.j.v.Refusals = contract.Refusals{{Machine: "a", Kind: contract.RefusedRAM, Need: map[string]uint64{"ram": 12 * gb}}}
 	r.opening = 12 << 30
 	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
+		t.Fatal(got)
+	}
+}
+
+func TestPortAdviceReranksSharedSlots(t *testing.T) {
+	m := box("peer", 4, 32, "linux", gpu("xpu:0", "xpu", 16))
+	m.SetupPermits = 1
+	first := onGPU(work("piece-1", time.Minute, 1, 2, "linux"), "cuda", 8).v
+	first.Group, first.Entry, first.Resumable = "batch", "train", true
+	second := first
+	second.ID = "piece-2"
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{first, second}}
+	base := New().Plan(s)
+	advice := ComparePorts(s, New(), base)
+	if advice == nil {
+		t.Fatal("missing port comparison")
+	}
+	lines := advice("batch", nil)
+	want := "linux/arm64/xpu via needs.platform could move the fleet from 0 to 1 jobs starting together"
+	if strings.Count(strings.Join(lines, " "), want) != 1 || !strings.Contains(strings.Join(lines, " "), "restore compatibility") || !slices.Equal(lines, advice(first.ID, nil)) {
+		t.Fatalf("shared port advice: %v", lines)
+	}
+	if len(s.Jobs[0].Variants) != 1 || len(New().Plan(s).Starts) != 0 {
+		t.Fatal("port changed live eligibility")
+	}
+	// An earlier port can displace work, even when the total is unchanged.
+	first.Class = "production"
+	peer := onGPU(work("peer", time.Minute, 1, 2, "linux"), "xpu", 8).v
+	s.Jobs = []contract.JobView{first, peer}
+	got := strings.Join(ComparePorts(s, New(), New().Plan(s))(first.ID, nil), " ")
+	for _, want := range []string{"1 to 1 jobs starting together", "adds 1, displaces 0", "adds 0, displaces 1", "production parity"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s", want, got)
+		}
+	}
+	s.Policy.Allow = map[string][]string{"p": {"elsewhere"}}
+	if got := strings.Join(ComparePorts(s, New(), New().Plan(s))(first.ID, nil), " "); got != "" {
 		t.Fatal(got)
 	}
 }

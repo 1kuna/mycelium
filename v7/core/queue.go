@@ -28,22 +28,22 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/learn"
 	"mycelium/v7/localfs"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	DB            string          // SQLite path
-	Claim         *store.Claim    // of DB, which the caller holds until after Close; nil to claim it here
-	Shipping      *store.Shipping // sends commits to standbys; nil without any
-	Confirm       func() error    // returns once the standbys have every decision so far; nil without any
-	Clock         contract.Clock
-	Blobs         contract.Blobs                               // Stat outside the lock only
-	CheckInputs   func(context.Context, contract.Spec) []error // outside the lock only
-	Planner       contract.Planner
-	Watch         func(contract.Snapshot, contract.Plan)                         // sees each committed plan, under the lock; optional
+	DB          string          // SQLite path
+	Claim       *store.Claim    // of DB, which the caller holds until after Close; nil to claim it here
+	Shipping    *store.Shipping // sends commits to standbys; nil without any
+	Confirm     func() error    // returns once the standbys have every decision so far; nil without any
+	Clock       contract.Clock
+	Blobs       contract.Blobs                               // Stat outside the lock only
+	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
+	Planner     contract.Planner
+
 	Show          func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn         func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants      contract.VariantCompiler
@@ -94,7 +94,7 @@ type Queue struct {
 	estAt                      int // len(obs) the estimator was built from
 	plan                       contract.Plan
 	standbySaves               map[string]*store.Checkpoint // copies that selected the current standby destinations
-	portAdvice                 plan.PortAdvice
+	portAdvice                 pour.PortAdvice
 	fleet                      contract.FleetRelease
 	moved                      *contract.QueueMove // the replicated queue this one continues; set only while opening
 	following                  map[string]follower // machines still sending that queue's numbered rounds
@@ -258,7 +258,7 @@ func newQueue(cfg Config) (*Queue, error) {
 
 func queueImage(cfg Config) *Queue {
 	if cfg.Planner == nil {
-		cfg.Planner = plan.New()
+		cfg.Planner = pour.New()
 	}
 	return &Queue{
 		cfg: cfg, clock: cfg.Clock,

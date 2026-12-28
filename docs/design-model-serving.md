@@ -258,7 +258,7 @@ candidate must qualify the whole placement the planner can choose.
 Refresh waiting shapes when membership changes.
 
 **Score every eligible placement before packing.** Give the
-[planner](../v7/plan/route.go) one optional generic input,
+[planner](../v7/pour/price.go) one optional generic input,
 `placement_cost`. For the turn's workload class the gateway reduces
 the measured curves to a bounded table of estimated service times and
 ranges in integer microseconds. Each row covers a variant and counts of
@@ -275,7 +275,7 @@ model logic and host preferences out of the table.
    fingerprint before using its row.
 2. The planner adds its own wait, staging and build forecast to each
    row. Compare these completion estimates before either
-   [card packing](../v7/plan/room.go) or machine packing can discard a
+   [card packing](../v7/pour/room.go) or machine packing can discard a
    faster choice. Use the planner's scarcity and packing order for
    overlapping ranges. Keep costs local to route comparison. They grant
    no priority, release time, backfill permission or right to move work.

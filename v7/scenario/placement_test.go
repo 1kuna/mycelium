@@ -450,12 +450,11 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
-	for _, planner := range []string{"plan", "pour"} {
-		t.Run("a GPU job waits for a GPU server and others don't "+planner, func(t *testing.T) {
+	{
+		t.Run("a GPU job waits for a GPU server and others don't", func(t *testing.T) {
 			unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 				devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
 			f := newFleet(t, unified)
-			f.planner = planner
 			f.restart()
 			m := f.machine("unified-a")
 			m.noGPUServer = true

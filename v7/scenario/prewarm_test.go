@@ -192,7 +192,6 @@ func TestCheckBeforeStartPausesProductionWindow(t *testing.T) {
 			host := cpuBox
 			host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 			f := newFleet(t, host)
-			f.planner = "pour"
 			f.restart()
 			m := f.machine("cpu-a")
 			m.checks = true
@@ -280,7 +279,6 @@ func productionStartsPastStagingWork(t *testing.T, jobs int, ram float64, room u
 	host := xpuHost
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 	f := newFleet(t, host)
-	f.planner = "pour"
 	f.restart()
 	m := f.machine("xpu-a")
 	m.setups = host.cpus
@@ -424,7 +422,6 @@ variants:
 func TestBuildsBeginOnABusyMachine(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
-	f.planner = "pour"
 	f.restart()
 	m := f.machine("small-gpu-a")
 	m.ownerCPUs = float64(m.k.cpus)
