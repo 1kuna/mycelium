@@ -192,6 +192,23 @@ func TestDarwinRetiredCleanupKeepsRosterAndPendingUIDs(t *testing.T) {
 	}
 }
 
+func TestDarwinRetiredCleanupRetriesSoonWhenBusyMidPass(t *testing.T) {
+	ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{UID: 1 << 30, Residue: []darwinResidue{{Name: "T"}}}}}
+	busy := false
+	ledger.refreshRetiredResidue(t.Context(), nil, func(uint32) error {
+		if busy {
+			return errors.New("account has a process")
+		}
+		return nil
+	}, func(_ context.Context, _ uint32, dir darwinResidue) (darwinResidue, bool) {
+		busy = true
+		return dir, true
+	})
+	if wait := time.Until(time.Unix(ledger.Retired[0].RetryCleanup, 0)); wait > 2*time.Minute {
+		t.Fatalf("an account that became busy waits %v", wait)
+	}
+}
+
 func TestDarwinRetiredCleanupPrioritizesLargeTemp(t *testing.T) {
 	const first = uint32(1 << 30)
 	retired := make([]darwinRetiredAccount, 8192)
