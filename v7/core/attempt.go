@@ -296,7 +296,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		// spends no retry, and its next attempt waits for the raised E
 		// (memory v2 R5). When what ended it already meets or exceeds every
 		// compatible machine's static RAM ceiling, fail cleanly instead of
-		// stranding the job in the queue (MY-75).
+		// stranding the job in the queue.
 		j.Cause = cause
 		if msg := q.memoryExceedsFleet(j, a); msg != "" {
 			q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
@@ -465,7 +465,7 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 
 // refuseEnvironment keeps a job off a machine whose platform its packages
 // don't support. Repeating the install there can't help, so the job waits for
-// a machine that hasn't refused it, and fails once every machine has (MY-75).
+// a machine that hasn't refused it, and fails once every machine has.
 // Packages that can't be solved at all are refused for every machine at once.
 func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
 	finding := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
@@ -1212,7 +1212,7 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 	return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled}
 }
 
-// expired reports a terminal job whose files passed retention (MY-47).
+// expired reports a terminal job whose files passed retention.
 func (q *Queue) expired(j *store.Job) bool {
 	return q.cfg.FileRetention > 0 && j.FinishedAt != nil && q.agedNow().After(j.FinishedAt.Add(q.cfg.FileRetention))
 }

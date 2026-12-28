@@ -626,7 +626,7 @@ type ReplicaDevice struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-// FleetNumbers are MY-52's three numbers, live.
+// FleetNumbers are the three fleet metrics, live.
 type FleetNumbers struct {
 	IdleWhileWaitingDefectSlotHours      float64 `json:"idle_while_waiting_defect_slot_hours"`
 	IdleWhileWaitingLegitimateSlotHours  float64 `json:"idle_while_waiting_legitimate_slot_hours"`

@@ -1,7 +1,7 @@
 # The queue survives its own machine
 
 Design for [#1176](https://github.com/1kuna/mycelium/issues/1176) and
-[MY-40](DECISIONS.md#my-40), 2026-12-24. It replaces the replicated queue
+[queue survival](DECISIONS.md#queue-and-files), 2026-12-24. It replaces the replicated queue
 removed that day. [Build steps](#build-steps) says what is built. Everything
 stays off until it's configured.
 
@@ -328,7 +328,7 @@ its list of them, from its log or `base`. Without a NAS, lose the home, or both 
 those files there, and restart both others, and they wait for the owner, who has
 the key at home or kept a copy.
 
-This follows MY-40: the state lives on several fleet machines and no two can
+The state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
 database instead of a share of it.
 

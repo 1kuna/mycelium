@@ -1108,7 +1108,7 @@
     "error": "needs.platform requires one valid platform string, list, or required/preferred/any mapping"
   },
   "refuse/production-no-targets.yaml": {
-    "error": "entry e: production entries declare explicit targets (MY-19 parity); only non-production entries may omit them"
+    "error": "entry e: production entries declare explicit targets (output parity); only non-production entries may omit them"
   },
   "refuse/two-docs.yaml": {
     "error": "expected one YAML adapter"

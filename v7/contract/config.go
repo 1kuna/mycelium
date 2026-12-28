@@ -27,8 +27,8 @@ type NodeConfig struct {
 	CopiesJobs    bool          `json:"copies_jobs,omitempty"`  // a Mac with MovesJobs also saves copies of such jobs while they run
 	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`
-	ReserveGB     float64       `json:"reserve_gb,omitempty"`      // ruled owner reserve (MY-48)
-	SliceGB       float64       `json:"slice_gb,omitempty"`        // shared host slice (MY-45, MY-62): RAM
+	ReserveGB     float64       `json:"reserve_gb,omitempty"`      // ruled owner reserve
+	SliceGB       float64       `json:"slice_gb,omitempty"`        // shared host slice: RAM
 	StorageGB     float64       `json:"storage_gb,omitempty"`      // disk the worker lends Mycelium; everything it stores lives inside (#3372)
 	StorageDisk   string        `json:"storage_disk,omitempty"`    // a folder on another disk or a mounted share, lent only to keep the fleet's files
 	StorageDiskGB float64       `json:"storage_disk_gb,omitempty"` // how much of it
@@ -40,7 +40,7 @@ type NodeConfig struct {
 	Listen        string        `json:"listen,omitempty"`                // queue role: plain HTTP for this machine
 	JoiningListen string        `json:"joining_listen,omitempty"`        // queue role: the pinned TLS endpoint other machines join and work through
 	DB            string        `json:"db,omitempty"`                    // queue role: SQLite path, or the shared authority DSN file
-	FileRetention time.Duration `json:"file_retention,omitempty"`        // default 72h (MY-47)
+	FileRetention time.Duration `json:"file_retention,omitempty"`        // default 72h
 	Path          string        `json:"path,omitempty"`                  // the service PATH, after tools from completed environment build steps
 	UnitEnv       string        `json:"unit_environment_file,omitempty"` // Linux: non-secret variables the unit loads, such as GPU library paths
 	HealthHook    string        `json:"health_hook,omitempty"`           // queue role: executable that receives health alerts
@@ -55,7 +55,7 @@ type NodeConfig struct {
 }
 
 // StateFormat is the content of .myce-format in a v7 state root. A non-empty
-// root without it stops startup with legacy_state_present (MY-03).
+// root without it stops startup with legacy_state_present.
 const StateFormat = "v7"
 
 // FileStoreConfigName is the optional queue file-store configuration beside the database.

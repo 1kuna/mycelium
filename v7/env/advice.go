@@ -19,7 +19,7 @@ import (
 
 // The read-only advice behind `myce spec check --resolve` and
 // `myce portability`, in r6.77's JSON shapes, answered from live inventory.
-// Production approval names a machine kind, never a host (MY-19, MY-51).
+// Production approval names a machine kind, never a host.
 
 type resolveRequest struct {
 	SourceUnverified   bool                `json:"source_unverified,omitempty"`

@@ -186,7 +186,7 @@ command starts. For a failed parent, read its pieces or stages.
 
 | Class | Use |
 | --- | --- |
-| `production` | Work a person or customer waits on. Explicit targets, on machine kinds with accepted output parity (MY-19, MY-51). |
+| `production` | Work a person or customer waits on. Explicit targets, on machine kinds with accepted output parity. |
 | `interactive` | A server used live: a live-hardware service, or a local model server for agents. Never batch work. |
 | `deadline` | A real owner-set date: `--class deadline --deadline RFC3339`. |
 | `experiment` | The default: research, previews, sweeps. |

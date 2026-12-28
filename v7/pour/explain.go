@@ -207,6 +207,13 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, LetInBy: h.beside, Cores: h.cores,
 		ForecastStart: h.start, Expected: map[string]uint64{}, MemorySources: map[string]contract.MemorySource{},
 		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, Why: why}
+	if p.agents && !urgent(r.j) {
+		if r.m.v.AgentHost {
+			s.HostChoice = "Used the agent host because no other suitable machine could start soon enough."
+		} else {
+			s.HostChoice = "Preferred an available worker over the agent host."
+		}
+	}
 	for _, o := range r.m.holds {
 		if o.a != nil && o.known != nil {
 			s.Guesses = append(s.Guesses, contract.Sized{Ref: o.a.Ref, Need: o.known})

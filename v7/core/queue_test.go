@@ -2001,7 +2001,7 @@ func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
 // The planner's whole-device decision travels with the attempt: the
 // worker's launch and the next pass's running attempt carry it, across a
 // reopen, so both apply contract.SharesDevice to the same fact. A launch the
-// worker refuses for device state (MY-30) is no host fault: nothing is
+// worker refuses for device state is no host fault: nothing is
 // charged and the route's success is not lowered.
 func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	t.Parallel()
@@ -3926,6 +3926,45 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 	}
 	if v, _ := e.q.Setting(e.ctx, "release"); string(v) != `{"v":1}` {
 		t.Fatalf("setting %s", v)
+	}
+}
+
+func TestAgentHostOnOlderWorker(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	// A worker from before the shared profile never sends SupportsSharedHost.
+	check := func(reports ...contract.AttemptReport) contract.CheckinReply {
+		c := workerReport()
+		c.Machine, c.Session, c.SupportsSharedHost, c.Attempts = "m1", "s1", false, reports
+		c.Sample.At = e.clock.Now()
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	check()
+	set := func(action string, want bool) {
+		st, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: action})
+		if err != nil || st.AgentHost != want || st.InteractiveReserveGB != 0 || st.Off != "" {
+			t.Fatalf("%s: %+v %v", action, st, err)
+		}
+	}
+	set("agents", true)
+	e.cfg.Planner = pour.New()
+	e.reopen()
+	check()
+	j := e.submit(spec("ordinary"))
+	e.tick()
+	d := find(check(), contract.ActStart)
+	if d == nil || d.Launch.InteractiveReserveGB != 0 {
+		t.Fatalf("expected ordinary launch: %+v", d)
+	}
+	check(running(d.Ref))
+	set("clear_agents", false)
+	got, err := e.q.Job(e.ctx, j.ID)
+	if err != nil || got.State != contract.StateRunning || !strings.Contains(got.Reason, "agent host") {
+		t.Fatalf("lost grant explanation: %q %s %v", got.Reason, got.State, err)
 	}
 }
 

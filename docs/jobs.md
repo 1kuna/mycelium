@@ -323,6 +323,6 @@ history as JSON.
 
 ## Containers
 
-Managed Docker was retired ([MY-49](DECISIONS.md#my-49)); `run.docker*` fields
+Managed Docker was retired; `run.docker*` fields
 receive the generic unknown-field error. Run the software natively with a
 locked environment and [native sidecars](services.md).

@@ -25,7 +25,7 @@ import (
 	"mycelium/v7/localfs"
 )
 
-// Stager copies an attempt's inputs to this machine's disk first (MY-36),
+// Stager copies an attempt's inputs to this machine's disk first,
 // through a cache shared by every attempt on the machine. Layout under the
 // cache root:
 //

@@ -482,7 +482,7 @@ stopped at the host's free-space floor and retried where there is room.
 
 ## Isolation
 
-Plain commands default to credential protection (MY-25). Pass any access a job
+Plain commands default to credential protection. Pass any access a job
 needs as a declared input. Use `advanced: {isolation: ci}` for builds and tests
 that need a private `HOME`, with network access off unless
 `needs.network: true`. On configured macOS workers, plain commands run
@@ -545,7 +545,7 @@ transfer savings against waiting for the producer’s machine. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
 After comparing outputs on a new machine kind (OS, architecture, platform),
-[record its production approval](../SKILL.md#make-the-job-portable) (MY-51).
+[record its production approval](../SKILL.md#make-the-job-portable).
 
 ## Several jobs, recovery and shared model loads
 

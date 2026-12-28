@@ -3,7 +3,7 @@
 // "Never stuck: one estimate, one objective", and memory v2's R5 and R6).
 //
 // Build is pure: a learned State and observations in, an Estimator out. No benchmark, probe or
-// forecast feeds it (MY-49). Only job or machine causes and completed
+// forecast feeds it. Only job or machine causes and completed
 // background builds teach it. Planned and cancelled ends teach nothing.
 package learn
 

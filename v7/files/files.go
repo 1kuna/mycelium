@@ -1,7 +1,7 @@
 // Package files moves verified bytes: the queue's content-addressed store
 // and its tus uploads, the client and worker transfer, the per-machine input
 // cache and stager, output collection, the worker side of the checkpoint
-// folder protocol, and the one disk sweep per machine (MY-58).
+// folder protocol, and the one disk sweep per machine.
 //
 // Every byte that crosses a machine is named by its SHA-256 and size and is
 // verified where it lands. Nothing here holds the queue lock: the queue calls
@@ -81,7 +81,7 @@ const (
 	mib = 1 << 20
 )
 
-// Floor is the worker and checkpoint reserve (MY-58).
+// Floor is the worker and checkpoint reserve.
 func Floor(total uint64) uint64 {
 	return localfs.DiskFloor(total)
 }

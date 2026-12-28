@@ -58,7 +58,7 @@ type Config struct {
 	StoreDemand   func() uint64                                        // atomic read of upload admission demand
 }
 
-// DefaultFileRetention is MY-47's 72 hours.
+// DefaultFileRetention is 72 hours.
 const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
@@ -370,7 +370,7 @@ func (q *Queue) resolveOpened() error {
 }
 
 // claimStateRoot writes the .myce-format marker into a new state root and
-// refuses a non-empty root without it (MY-03). The marker is synced before it
+// refuses a non-empty root without it. The marker is synced before it
 // gets its name: a power cut that left it empty would keep the queue closed.
 func claimStateRoot(dir, dbName string) error {
 	marker := filepath.Join(dir, ".myce-format")
