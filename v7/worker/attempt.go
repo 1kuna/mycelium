@@ -809,6 +809,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		return attemptEnv(act, checkInputs)
 	}
 	var act contract.Activation
+	var err error
 	var logs io.Writer = a.spool
 	if l.Logs == "none" {
 		logs = io.Discard
