@@ -1223,9 +1223,16 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.Ready, mv.Cached, mv.AwaitingRAM = c.Ready, c.Cached, awaitingRAM(rec, sample)
 	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
+	mv.LastProductionEnd = rec.LastProductionEnd
 	mv.Session, mv.Version = rec.Session, rec.Version
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
 	mv.Holds = q.hostHolds[rec.ID].Active(w.now)
+	for _, id := range q.plan.ProductionReservations[rec.ID] {
+		if j := w.jobOr(id); j != nil && j.State == contract.StateQueued && j.CancelledAt == nil && coreReason(j) == nil {
+			mv.PendingProduction = true
+			break
+		}
+	}
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
 	var peers, granted []*store.Attempt
@@ -1246,6 +1253,9 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		}
 		held := !pending[a.Ref] || !a.Unsent
 		ra := q.attemptView(a)
+		if a.Machine == rec.ID && !held && a.Class == "production" && !ra.Stopping && !ra.Exited {
+			mv.PendingProduction = true
+		}
 		if a.Machine == rec.ID && held {
 			mv.Running = append(mv.Running, ra)
 		} else if len(heads) > 0 && a.Machine != rec.ID && !a.Unsent {
@@ -1298,6 +1308,11 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
 		index[id] = len(jobs)
 		jobs = append(jobs, v)
+	}
+	fed := q.forProduction()
+	for i := range jobs {
+		j := w.jobOr(jobs[i].ID)
+		jobs[i].ProductionHelper = fed[j.ID] || fed[j.Parent]
 	}
 	learned(mv.Running, granted)
 	room := q.rechecks(w.now, *mv, jobs)
@@ -1385,12 +1400,15 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// on both sides of them. A failed probe leaves no reservation. Each
 	// check-in begins one build, so the next is judged by a reading that
 	// already shows it.
+	// A planner with its own delivery checks also checks the class of a
+	// build on workers without volume accounting.
+	_, checksBuilds := q.cfg.Planner.(contract.Deliverer)
 	offerBuilds := func(n int) {
 		for _, b := range builds[:n] {
 			if reply.PrepareKey != "" {
 				break
 			}
-			if sample.HasVolumeLedger() && (b.Stage == nil || !delivery.CanStage(*b.Stage, b.Recipe.Key)) {
+			if (sample.HasVolumeLedger() || checksBuilds) && (b.Stage == nil || !delivery.CanStage(*b.Stage, b.Recipe.Key)) {
 				continue
 			}
 			disk := b.Recipe.PreparationDisk(b.Scratch, c.BuildStaging)

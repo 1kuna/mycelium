@@ -107,6 +107,8 @@ func by(t time.Time) gone {
 
 func leaving(h *hold) bool { return h.leaves }
 
+func (h *hold) isStart() bool { return h.a == nil && h.j != nil && h.j.start == h }
+
 func (h *hold) production() bool { return h.class() == "production" }
 
 func (h *hold) class() string {
@@ -757,7 +759,7 @@ func (m *machine) spare(g gone) float64 {
 func (m *machine) launches(g gone) int {
 	n := m.setups
 	for _, h := range m.holds {
-		if g(h) && (h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited) {
+		if g(h) && (h.isStart() || h.a != nil && h.a.Launching && !h.a.Exited) {
 			n++
 		}
 	}

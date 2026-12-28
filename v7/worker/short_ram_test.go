@@ -17,6 +17,7 @@ import (
 // ramSim is some machines with the real worker, and the real planner. Their
 // builds and jobs only take time and RAM.
 type ramSim struct {
+	timed    bool
 	machines []*simMachine
 	items    []*simItem
 	plan     contract.Plan
@@ -284,6 +285,10 @@ func (s *ramSim) snapshot() contract.Snapshot {
 		}
 		j := contract.JobView{ID: it.id, Project: "p", Class: it.class, Priority: it.priority, State: contract.StateQueued, Ready: true, Queued: s.open.Add(it.at),
 			Work: contract.WorkKey(it.id), MemoryWork: contract.WorkKey(it.id), Opening: s.plan.Openings[it.id], Replica: it.service}
+		if s.timed {
+			limit := s.open.Add(24 * time.Hour)
+			j.GiveUpAt = &limit
+		}
 		x := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}, CPUCores: 1, FirstRunHost: it.ram << 20}
 		run := cmp.Or(it.takes, 1000*time.Hour)
 		if it.build { // for a GPU job, which has it built before a start
@@ -385,6 +390,15 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 	}
 }
 
+func TestOrdinaryBuildBesideProductionService(t *testing.T) {
+	items := simBuilds(1, "experiment", "normal", 1024, 30*time.Second, 0, 0)
+	service := &simItem{id: "service", class: "production", priority: "normal", service: true, ram: 1024}
+	m := &ramSim{items: append(items, service), machines: []*simMachine{{id: "a", ram: 4096, reserve: 512, reads: 1}}}
+	if !m.run(t, 65*time.Minute, items) || items[0].ended.Sub(m.open) < time.Hour || m.stops != 0 {
+		t.Fatalf("build finished at %s with %d stops", items[0].ended.Sub(m.open), m.stops)
+	}
+}
+
 // Whatever comes to some machines, whenever other programs there take RAM and
 // let it go, and whichever is full or away for a while: a build gets done soon
 // once one of them has room for it. One that never fits is given up after a few
@@ -453,7 +467,10 @@ func (s *ramSim) endAllBut(these []*simItem) {
 func anyRAMSim(seed uint64) (*ramSim, []*simItem) {
 	r := mrand.New(mrand.NewPCG(seed, 4037))
 	upTo := func(d time.Duration) time.Duration { return time.Duration(r.Int64N(int64(d))) }
-	s := &ramSim{}
+	// The RAM test measures service within 20 minutes even beside permanent
+	// production services. Give jobs a time limit so they compete for RAM
+	// immediately, including the final probe that uses all free memory.
+	s := &ramSim{timed: true}
 	var rooms []uint64
 	for i := range 1 + r.IntN(3) {
 		m := &simMachine{id: string(rune('a' + i)), ram: 2048 + r.Uint64N(14<<10), reserve: 512 + r.Uint64N(2048), reads: 0.9 + 0.18*r.Float64()}

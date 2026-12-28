@@ -576,7 +576,9 @@ func missingModel(v *contract.JobView, m *machine) bool {
 	return bytes >= small
 }
 
-func (p *pass) canPrefetch(v *contract.JobView, m *machine) bool {
+// A temporary wait for production delays a download without removing
+// the requirement to finish it before taking a GPU.
+func (p *pass) supportsPrefetch(v *contract.JobView, m *machine) bool {
 	return !v.Ephemeral && m.v.Inventory.RetainsData(0) &&
 		m.v.Holds.Blocking(v.Project, v.Class) == nil && p.s.Policy.MachineRestriction(v.Project, v.Class, m.v.ID) == ""
 }
@@ -587,7 +589,7 @@ func (p *pass) prefetch() {
 		id := j.v.ID
 		m := p.byID[p.out.Reasons[id].Machine]
 		v := j.v
-		if m == nil || j.start != nil || !p.canPrefetch(v, m) {
+		if m == nil || j.start != nil || !p.supportsPrefetch(v, m) || p.waitForProduction(m, v, 0, "") {
 			continue
 		}
 		// A producer's accepted cache receipt precedes the next disk report.

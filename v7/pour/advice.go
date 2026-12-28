@@ -67,7 +67,7 @@ func (p *pass) advise() {
 		if j.start != nil {
 			continue
 		}
-		shape := j.shape()
+		shape := p.shape(j)
 		a, seen := before[shape]
 		if !seen {
 			for _, s := range slots {

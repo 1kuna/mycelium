@@ -181,8 +181,8 @@ func TestAWholeSaveIsKeptNoLongerThanItsJob(t *testing.T) {
 		kept bool
 	}{
 		{"plain", func(*contract.Spec) {}, true},
-		{"production", func(s *contract.Spec) { s.Class = "production" }, false},
 		{"private", func(s *contract.Spec) { s.WorkerData = contract.WorkerDataEphemeral }, false},
+		{"production", func(s *contract.Spec) { s.Class = "production" }, false},
 	} {
 		base := 1000 * (i + 1)
 		s := spec("sh", "-c", c.name)

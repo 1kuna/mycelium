@@ -272,6 +272,18 @@ func (p *pass) starting(h *hold) contract.Reason {
 
 // finish writes the plan down, with one reason for every job that waits.
 func (p *pass) finish() contract.Plan {
+	for _, m := range p.machines {
+		for _, c := range m.claims {
+			if c.protects() {
+				p.reserveProduction(m, c.j)
+			}
+		}
+		for _, b := range p.out.Builds[m.v.ID] {
+			if j := p.jobs[b.Lead]; j != nil && j.v.Class == "production" {
+				p.reserveProduction(m, j)
+			}
+		}
+	}
 	slices.SortStableFunc(p.starts, func(a, b *hold) int { return cmp.Compare(a.j.pos, b.j.pos) })
 	for _, h := range p.starts {
 		p.out.Starts = append(p.out.Starts, p.startOf(h, h.r.why()))

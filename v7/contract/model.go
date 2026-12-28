@@ -1305,6 +1305,9 @@ type Snapshot struct {
 }
 
 type MachineView struct {
+	LastProductionEnd time.Time `json:"-"`
+	PendingProduction bool      `json:"-"` // production reservation or first offer in this check-in
+
 	AgentHost    bool              `json:"agent_host,omitempty"`
 	Holds        HostHolds         `json:"holds,omitempty"`
 	LastSeen     time.Time         `json:"-"`          // when the queue accepted the last check-in
@@ -1402,6 +1405,8 @@ const (
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	ProductionHelper bool `json:"-"` // an upstream job that production needs
+
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
@@ -1417,6 +1422,7 @@ type JobView struct {
 	Ready         bool   // dependencies accepted; false => ReasonUpstream
 	Upstream      string // the producer job while not Ready: of one split into pieces, the last piece still to come
 	Queued        time.Time
+	WaitingSince  time.Time
 	Deadline      *time.Time
 	StartBy       *time.Time
 	GiveUpAt      *time.Time
@@ -1914,6 +1920,8 @@ type ReplicaLocation struct {
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
+	ProductionReservations map[string][]string `json:"-"` // machine -> queued production jobs protecting it at delivery
+
 	ColdJob        string                     `json:"-"`
 	ColdFree       uint64                     `json:"-"` // physical free space needed for ColdJob, including the floor
 	Openings       map[string]*Opening        `json:",omitempty"`

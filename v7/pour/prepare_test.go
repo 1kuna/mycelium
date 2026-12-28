@@ -164,11 +164,11 @@ func TestStoppedBuildClaimsItsRAM(t *testing.T) {
 		w.submit(urgent)
 		for i := range 4 {
 			low := work(fmt.Sprint("low-", i), time.Hour, 1, 2, "linux")
-			low.v.Priority, low.v.Variants[0].FirstRunHost = "low", 2*gb
+			low.v.Class, low.v.Priority, low.v.Variants[0].FirstRunHost = "interactive", "low", 2*gb
 			w.submit(low)
 		}
 		build := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
-		build.v.Priority, build.v.PinDevice, build.v.Variants[0].FirstRunHost = "low", "cuda:1", gb
+		build.v.Class, build.v.Priority, build.v.PinDevice, build.v.Variants[0].FirstRunHost = "interactive", "low", "cuda:1", gb
 		build.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "small", StagingEstimate: gb}
 		w.submit(build)
 		p := New().Plan(w.snapshot())
@@ -330,6 +330,7 @@ func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
 			next.v.Class = "production"
 			next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: need * gb}
 			another := copies("another")
+			another.v.Class = "interactive"
 			if tc.same {
 				another.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/copy-0": 20 * gb}}
 			}
