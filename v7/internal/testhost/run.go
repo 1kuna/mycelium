@@ -20,9 +20,10 @@ func Run(m *testing.M) int {
 	base := os.TempDir()
 	if runtime.GOOS == "linux" && os.Getenv(contract.EnvJobID) != "" {
 		// A Linux job's TMPDIR may be a volatile overlay. Fixtures for
-		// nested workers need ordinary storage for their overlay uppers.
-		if work := os.Getenv(contract.EnvWorkDir); work != "" {
-			base = work
+		// nested workers need ordinary storage, and tests of Git discovery
+		// need a location outside the source checkout.
+		if checkpoint := os.Getenv(contract.EnvCheckpointDir); checkpoint != "" {
+			base = checkpoint
 		}
 	}
 	cleanup, err := scratch(base)

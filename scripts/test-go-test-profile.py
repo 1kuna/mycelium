@@ -298,10 +298,10 @@ esac
             binary = root / 'fixture.test'
             binary.write_text('#!/bin/sh\nprintf "%s\\n" "$TMPDIR" "$GOTMPDIR"\n')
             binary.chmod(0o755)
-            for work in ('', folder):
-                env = dict(os.environ, TMPDIR='fixtures', GOTMPDIR='build', GATE_TEST_WORK=work)
+            for temp in ('', folder):
+                env = dict(os.environ, TMPDIR='fixtures', GOTMPDIR='build', GATE_TEST_TMPDIR=temp)
                 run = subprocess.run([wrapper, binary], env=env, capture_output=True, text=True, check=True)
-                self.assertEqual(run.stdout.splitlines()[:2], [work or 'fixtures', 'build'])
+                self.assertEqual(run.stdout.splitlines()[:2], [temp or 'fixtures', 'build'])
 
     def test_worker_uses_attempt_scratch(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')

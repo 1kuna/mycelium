@@ -41,7 +41,7 @@ fi
 # Keep builds on scratch. Give test binaries ordinary storage for disk
 # identity and for the upper layers of nested workers' overlays.
 if [[ $OSTYPE == linux* && -n ${MYCE_JOB_ID:-} ]]; then
-  export GATE_TEST_WORK=${MYCE_WORK_DIR:?missing job work directory}
+  export GATE_TEST_TMPDIR=${MYCE_CHECKPOINT_DIR:?missing job checkpoint directory}
 fi
 
 # Isolate dev fixtures from installed config and credentials.
