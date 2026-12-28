@@ -85,6 +85,10 @@ func TestPourRunsTheQueue(t *testing.T) {
 	}
 	out := stopping[0].Job
 	finish(out, contract.OutcomePlanned)
+	// Unlike a withdrawn grant, a preempted job ran and begins a new wait.
+	if since := r.read(t, out).WaitingSince; !since.Equal(r.clock.Now()) {
+		t.Fatalf("preempted job still waiting since %v, want %v", since, r.clock.Now())
+	}
 	round()
 	if live[prod].Job == "" {
 		t.Fatalf("production waits after its room was cleared: %+v", r.read(t, prod).Reason)
