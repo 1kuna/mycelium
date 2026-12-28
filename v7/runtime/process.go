@@ -447,7 +447,7 @@ var errDrainBlocked = errors.New("runtime: attempt threads remain in uninterrupt
 func (p *process) watch(wait func() error) {
 	// Only a released or adopted supervisor has a watcher to end sampling.
 	// A failed custody write must leave neither a payload nor a cap monitor.
-	if p.plan.MemoryLimit > 0 && !p.g.contained() {
+	if p.plan.MemoryLimit > 0 && (!p.g.contained() || p.plan.EngineDir != "") {
 		go p.enforceCap()
 	}
 	ended := make(chan struct{})
@@ -631,6 +631,8 @@ func (p *process) enforceCap() {
 		case <-time.After(capPeriod):
 		}
 		use, err := p.g.usage()
+		var pids []int
+		p.addContainers(&use, &pids)
 		if err == nil && use.ram > p.plan.MemoryLimit {
 			p.mu.Lock()
 			p.capRAM = use.ram

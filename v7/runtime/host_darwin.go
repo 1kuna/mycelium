@@ -74,6 +74,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -403,5 +404,5 @@ func confine(string, []string) error { return fmt.Errorf("runtime: no Landlock c
 func ownCgroup() (string, error) { return "", nil } // no cgroups on macOS
 
 func engineEnv(*plan)                                {}
-func superviseEngines(*plan) func()                  { return func() {} }
+func superviseEngines(*plan, io.Writer) func()       { return func() {} }
 func (*process) addContainers(*usage, *[]int) string { return "" }

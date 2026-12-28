@@ -62,7 +62,7 @@ func TestContainerRoom(t *testing.T) {
 			root := t.TempDir()
 			p := &containerProbe{file: filepath.Join(root, "container")}
 			const token = "fixture-container"
-			session, err := startWithWorker(Options{Root: root, Clock: &Clock{}, Workers: 1, Cards: 1, MemoryGB: 192.0 / 1024, Token: token}, func(ctx context.Context, cfg WorkerConfig) error {
+			session, err := startWithWorker(Options{Root: root, Clock: &Clock{}, Workers: 1, Cards: 1, MemoryGB: 224.0 / 1024, Token: token}, func(ctx context.Context, cfg WorkerConfig) error {
 				p.Prober = cfg.Prober
 				cfg.Prober = p
 				return RunWorker(ctx, cfg)

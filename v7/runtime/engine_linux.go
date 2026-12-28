@@ -16,9 +16,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
 	"mycelium/v7/contract"
 )
 
@@ -59,8 +61,9 @@ type engineLedger struct {
 	Unknown bool
 }
 type engineProxy struct {
-	mu     sync.Mutex
-	ledger engineLedger
+	upstream string
+	mu       sync.Mutex
+	ledger   engineLedger
 }
 
 var createPath = regexp.MustCompile("^/(v[0-9]+[.][0-9]+([.][0-9]+)?/)?(libpod/)?containers/create$")
@@ -139,11 +142,12 @@ func (e *engineProxy) serve(l net.Listener, upstream string) {
 	server.Serve(l)
 }
 
-func superviseEngines(p *plan) func() {
+func superviseEngines(p *plan, log io.Writer) func() {
 	if p.EngineDir == "" || p.Policy.Sandbox || os.Mkdir(p.EngineDir, 0700) != nil {
 		return func() {}
 	}
 	var listeners []net.Listener
+	var proxies []*engineProxy
 	for _, upstream := range []string{dockerSocket, podmanSocket()} {
 		if f, err := os.Stat(upstream); err != nil || f.Mode()&os.ModeSocket == 0 {
 			continue
@@ -151,12 +155,22 @@ func superviseEngines(p *plan) func() {
 		l, err := net.Listen("unix", filepath.Join(p.EngineDir, filepath.Base(upstream)))
 		if err == nil {
 			listeners = append(listeners, l)
-			go new(engineProxy).serve(l, upstream)
+			e := &engineProxy{upstream: upstream}
+			proxies = append(proxies, e)
+			go e.serve(l, upstream)
 		}
 	}
 	return func() {
 		for _, l := range listeners {
 			l.Close()
+		}
+		for _, e := range proxies {
+			e.mu.Lock()
+			ids := slices.Clone(e.ledger.IDs)
+			e.mu.Unlock()
+			for _, id := range ids {
+				endContainer(e.upstream, id, log)
+			}
 		}
 		os.Remove(p.EngineDir)
 	}
@@ -252,7 +266,55 @@ func (p *process) addContainers(u *usage, pids *[]int) string {
 		return "Unverified container or build work counts as outside use"
 	}
 	if n > 0 {
+		if n == 1 {
+			return "Counting one job container"
+		}
 		return fmt.Sprintf("Counting %d job containers", n)
 	}
 	return ""
+}
+
+// Detaching from a CLI is common for job-local services. A restart policy
+// explicitly asks the engine to keep the service alive beyond the command.
+// Never stop via a name (even a full ID can become another container's name).
+func endContainer(socket, id string, log io.Writer) {
+	g := engineGroup(id, socket == podmanSocket())
+	if g == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost/v1.44/containers/"+id+"/json", nil)
+	r, err := tr.RoundTrip(req)
+	if err != nil {
+		fmt.Fprintln(log, "mycelium: cannot confirm leftover container", id[:12])
+		return
+	}
+	defer r.Body.Close()
+	var info struct {
+		ID         string
+		State      struct{ Pid int }
+		HostConfig struct{ RestartPolicy struct{ Name string } }
+	}
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&info) != nil || info.ID != id || info.State.Pid <= 0 {
+		fmt.Fprintln(log, "mycelium: cannot confirm leftover container", id[:12])
+		return
+	}
+	if policy := info.HostConfig.RestartPolicy.Name; policy != "" && policy != "no" {
+		fmt.Fprintln(log, "mycelium: leaving container with restart policy", id[:12])
+		return
+	}
+	pid := info.State.Pid
+	birth, err := birthOf(pid)
+	if err == nil {
+		err = signalMember(g, pid, birth, syscall.SIGTERM)
+	}
+	if err != nil {
+		fmt.Fprintln(log, "mycelium: could not stop leftover container", id[:12], err)
+		return
+	}
+	fmt.Fprintln(log, "mycelium: requested shutdown of leftover container", id[:12])
 }

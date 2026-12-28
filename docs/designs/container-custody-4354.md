@@ -1,6 +1,6 @@
 # Container custody for issue 4354
 
-Status: investigation only. This records why the safe implementation is an engine integration change, rather than a memory-accounting patch.
+Status: implementation on branch `fix/container-custody-4354`. Independent review is required before merge because this changes resource accounting and cleanup boundaries.
 
 ## Current paths
 
@@ -22,14 +22,14 @@ The job memory limit has the same boundary. Linux cgroup enforcement applies to 
 
 ## Design decision
 
-The safe design is a per-attempt container service boundary. The worker starts a rootless Podman service, or a rootful engine with a private socket and a cgroup parent delegated to that attempt. It gives the command a job-local `DOCKER_HOST` or Podman socket and an immutable attempt label. The service creates every container below the attempt cgroup. The worker samples the attempt cgroup and rejects the attempt with `container_custody_unresolved` if the engine reports a container outside it. On end or cancel, it removes only containers whose engine record and cgroup path both prove the attempt label and parent. Detached containers are reported as retained until that proof exists.
+The implementation uses a per-attempt Unix socket proxy in the supervisor. The proxy accepts requests only from the attempt session, forwards them to the existing engine, and keeps the exact IDs returned by successful container-create responses. Compose therefore uses the same path as direct Docker clients. The worker samples those proven container cgroups alongside the attempt cgroup. Unverified engine or build activity is surfaced in the job reason as outside use.
 
 This keeps foreign containers foreign, makes RAM, CPU, I/O and memory limits line up, and gives Compose the same path as direct Docker clients. It also works without changing the user's command. A PATH wrapper that merely appends `--cgroup-parent` is insufficient because Compose and absolute engine paths bypass it. A shared daemon socket with labels is insufficient because labels alone do not control cgroup accounting.
 
-No live daemon or host configuration was changed. The worker must gain an engine lifecycle and status field before this can be merged. The change needs independent review because it changes admission and cleanup safety.
+No live daemon or host configuration was changed. Containers without a restart policy receive a best-effort shutdown request after the attempt ends. Containers with an explicit restart policy are left running. The implementation does not remove an unproven container. The change needs independent review because it changes admission and cleanup safety.
 
 ## Verification
 
-The repository code paths were read on Linux. A Linux fleet probe confirmed cgroup v2 and systemd as the cgroup driver. The development environment has no usable local Docker daemon and no Podman installation. Fleet probes were queued but did not start before handback, so no container-engine test or synthetic placement run is claimed here.
+The repository code paths were read on Linux. A Linux fleet probe confirmed cgroup v2 and systemd as the cgroup driver. The development environment has no usable local Docker daemon. A disposable Linux VM with Docker, Compose and Podman was used for the engine tests.
 
-The reported incident supplies the before numbers: a 58 GB booking, about 30 GB of accelerator memory and about 4 GB of RAM in the foreign container, and about 31 GB apparently free while four approximately 0.3 GB jobs waited. A before/after synthetic run has not been performed. It must be a gate for the implementation and must cover direct and detached containers, `--rm`, Compose, Docker and Podman where installed, outside containers, two simultaneous jobs, worker restart, cancellation, and an engine-free host.
+The reported incident supplies the before numbers: a 58 GB booking, about 30 GB of accelerator memory and about 4 GB of RAM in the foreign container, and about 31 GB apparently free while four approximately 0.3 GB jobs waited. The isolated engine test passed direct Docker, Podman and Compose, and worker adoption. The placement fixture reproduced the before case with about 130 MB in a container and a 32 MB job held. With the proxy, the small job succeeded beside it in about 53 ms. The test matrix still needs detached containers, `--rm`, outside containers, two simultaneous jobs, cancellation, and an engine-free host.
