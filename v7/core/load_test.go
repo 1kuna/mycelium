@@ -10,6 +10,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -71,20 +72,30 @@ func TestLoadOpensRetainedQueueQuickly(t *testing.T) {
 }
 
 func TestLoadCheckinLatency(t *testing.T) {
-	store.NoPowerCuts(false) // a commit more per check-in has to show in its time
-	defer store.NoPowerCuts(true)
+	// Measure durable check-ins on a laptop. On shared Actions runners keep
+	// the suite's SQLite setting so the host's fsync latency can't decide
+	// the result. Count commits directly in both cases.
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		store.NoPowerCuts(false)
+		defer store.NoPowerCuts(true)
+	}
 	e := newEnv(t)
 	e.q.Close()
 	seed(t, e.cfg.DB, 0, 500)
 	e.open()
 	var lat []time.Duration
+	var steadyCommits uint64
 	held := map[string][]contract.AttemptReport{}
 	for round := range 100 {
 		for m := range 10 {
 			id := fmt.Sprintf("m%02d", m)
+			seq := e.q.db.Seq()
 			start := time.Now()
 			r := e.checkin(id, "s", held[id]...)
 			lat = append(lat, time.Since(start))
+			if round >= 10 {
+				steadyCommits += e.q.db.Seq() - seq
+			}
 			for _, d := range r.Directives {
 				if d.Action == contract.ActStart {
 					held[id] = append(held[id], running(d.Ref))
@@ -97,6 +108,11 @@ func TestLoadCheckinLatency(t *testing.T) {
 		e.clock.Advance(time.Second)
 	}
 	slices.Sort(lat)
+	// Registration, starts and periodic planning may commit. Once every
+	// machine is established, an unchanged check-in needs no write.
+	if steadyCommits != 0 {
+		t.Errorf("%d commits during steady check-ins, want none", steadyCommits)
+	}
 	if p99 := lat[len(lat)*99/100]; p99 > 50*time.Millisecond {
 		t.Fatalf("check-in p99 %s with 10 machines and 500 queued jobs", p99)
 	}

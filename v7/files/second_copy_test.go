@@ -36,12 +36,7 @@ func secondCopies(t *testing.T) (*Store, *ColdTier, *copyIndex, *contract.FakeCl
 	s, c, _, clock := coldFixture(t)
 	index := &copyIndex{owed: map[string]bool{}}
 	c.index = index
-	s.stored = func(ref contract.FileRef) error {
-		if _, ok, _ := index.IndexedFile(ref.SHA256); !ok {
-			index.coldInventory = append(index.coldInventory, ref)
-		}
-		return nil
-	}
+	s.stored = index.store
 	return s, c, index, clock
 }
 
@@ -414,7 +409,7 @@ func TestFoundCopiesCountOnceReadBack(t *testing.T) {
 	s, c, index, _ := secondCopies(t)
 	fine, rotten := store(t, s, "fine"), store(t, s, "good bytes")
 	lost := refOf([]byte("only here"))
-	index.coldInventory = append(index.coldInventory, lost)
+	index.store(lost)
 	writeFile(t, blobPath(c.path, fine.SHA256), []byte("fine"))
 	writeFile(t, blobPath(c.path, rotten.SHA256), []byte("GOOD bytes"))
 	writeFile(t, blobPath(c.path, lost.SHA256), []byte("ONLY here"))
@@ -648,10 +643,12 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	if err := s.Remove(t.Context(), big); err != nil {
 		t.Fatal(err)
 	}
-	index.coldInventory = slices.DeleteFunc(index.coldInventory, func(ref contract.FileRef) bool { return ref == big })
+	index.mu.Lock()
+	index.refs = slices.DeleteFunc(index.refs, func(ref contract.FileRef) bool { return ref == big })
+	index.mu.Unlock()
 	readBlob(t, s, kept, "stored after the backup")
-	if len(index.coldInventory) != 1 || index.coldInventory[0] != kept {
-		t.Fatalf("indexed %+v, want only %+v", index.coldInventory, kept)
+	if refs, _ := index.OldestFiles(); len(refs) != 1 || refs[0] != kept {
+		t.Fatalf("indexed %+v, want only %+v", refs, kept)
 	}
 	if _, err := os.Stat(blobPath(c.path, owed.SHA256)); err != nil {
 		t.Fatalf("adoption touched a file whose removal is owed: %v", err)
@@ -764,7 +761,7 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 	if root := os.Getenv("MYCE_TEST_COPY_ROOT"); root != "" {
 		index := &copyIndex{}
 		for i := range files {
-			index.coldInventory = append(index.coldInventory, refOf(killFile(i, size)))
+			index.store(refOf(killFile(i, size)))
 		}
 		s, err := OpenStore(filepath.Join(root, "hot"), 1)
 		if err != nil {
