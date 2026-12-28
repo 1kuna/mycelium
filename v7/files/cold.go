@@ -27,8 +27,6 @@ type ColdIndex interface {
 	OldestFiles() ([]contract.FileRef, error)
 	// LiveCheckpoints are the files unfinished jobs would resume from.
 	LiveCheckpoints() ([]contract.FileRef, error)
-	// ReclaimPending reports an expired file whose removal is still owed.
-	ReclaimPending(sha string) (bool, error)
 }
 
 // ColdTier keeps a second copy of every indexed file on the share, and

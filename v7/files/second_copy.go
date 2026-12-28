@@ -1097,13 +1097,6 @@ func (e indexError) Unwrap() error { return e.error }
 func (c *ColdTier) adopt(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool) error {
 	l := &c.copies
 	file := blobFile(ref)
-	owed, err := c.index.ReclaimPending(ref.SHA256)
-	if err != nil {
-		return indexError{err}
-	}
-	if owed {
-		return nil // expired: its removal is already ordered
-	}
 	info, err := c.shared(root, file)
 	if err != nil || info == nil {
 		return err
@@ -1138,11 +1131,6 @@ func (c *ColdTier) adopt(ctx context.Context, root *os.Root, ref contract.FileRe
 	if _, indexed, err := c.index.IndexedFile(ref.SHA256); err != nil {
 		return indexError{err}
 	} else if indexed {
-		return nil
-	}
-	if owed, err := c.index.ReclaimPending(ref.SHA256); err != nil {
-		return indexError{err}
-	} else if owed {
 		return nil
 	}
 	if damaged {
