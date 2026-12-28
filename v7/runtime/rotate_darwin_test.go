@@ -170,8 +170,9 @@ func TestDarwinRotationCountsReadableSiblingsOfOpaqueResidue(t *testing.T) {
 func TestDarwinRetiredCleanupKeepsRosterAndPendingUIDs(t *testing.T) {
 	const active, pending, clean, busy, replacement = uint32(1 << 30), uint32(1<<30 + 1), uint32(1<<30 + 2), uint32(1<<30 + 3), uint32(1<<30 + 4)
 	ledger := darwinRotationLedger{Pending: &darwinRetiredAccount{UID: pending, Replacement: replacement}, Retired: []darwinRetiredAccount{
-		{UID: active, Residue: []darwinResidue{{}}}, {UID: pending, Residue: []darwinResidue{{}}},
-		{UID: clean, Residue: []darwinResidue{{}}}, {UID: busy, Residue: []darwinResidue{{}}}, {UID: replacement, Residue: []darwinResidue{{}}},
+		{UID: active, Residue: []darwinResidue{{Name: "T"}}}, {UID: pending, Residue: []darwinResidue{{Name: "T"}}},
+		{UID: clean, Residue: []darwinResidue{{Name: "T"}}}, {UID: busy, Residue: []darwinResidue{{Name: "T"}}}, {UID: replacement, Residue: []darwinResidue{{Name: "T"}}},
+		{UID: replacement + 1, Residue: []darwinResidue{{Name: "0"}}},
 	}}
 	var pruned []uint32
 	ledger.refreshRetiredResidue(t.Context(), []uint32{active}, func(uid uint32) error {
@@ -188,6 +189,89 @@ func TestDarwinRetiredCleanupKeepsRosterAndPendingUIDs(t *testing.T) {
 	}
 	if err := verifyDarwinRetiredUID(uint32(os.Getuid())); err == nil {
 		t.Fatal("accounting accepted a UID that still has an account")
+	}
+}
+
+func TestDarwinRetiredCleanupPrioritizesLargeTemp(t *testing.T) {
+	const first = uint32(1 << 30)
+	retired := make([]darwinRetiredAccount, 8192)
+	for i := range retired {
+		retired[i] = darwinRetiredAccount{UID: first + uint32(i), Residue: []darwinResidue{{Name: "C"}, {Name: "T"}}}
+	}
+	last := &retired[len(retired)-1]
+	last.Residue[1].Bytes = 300_000_000
+	ledger := darwinRotationLedger{Retired: retired}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var visited uint32
+	ledger.refreshRetiredResidue(ctx, nil, func(uint32) error { return nil }, func(_ context.Context, uid uint32, dir darwinResidue) (darwinResidue, bool) {
+		visited = uid
+		cancel()
+		return dir, true
+	})
+	if visited != last.UID {
+		t.Fatalf("visited older UID %d before the large temp folder at UID %d", visited, last.UID)
+	}
+}
+
+func TestDarwinRetiredCleanupLargeTempFixture(t *testing.T) {
+	base := t.TempDir()
+	temp := filepath.Join(base, "T")
+	if err := os.Mkdir(temp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5836 {
+		if err := os.WriteFile(filepath.Join(temp, strconv.Itoa(i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := root.Lstat("T")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	// Exercise the native census on an unused UID and the deletion walk on
+	// test-owned files, without needing administrator access or a job pool.
+	const uid = 1<<31 - 1
+	ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{UID: uid, Residue: []darwinResidue{
+		{Name: "T", Device: st.Dev, Bytes: 300_000_000},
+	}}}}
+	start := time.Now()
+	passes := 0
+	for ; passes < 3 && ledger.status().PendingCleanup != 0; passes++ {
+		ledger.Retired[0].RetryCleanup = 0 // the retry interval has elapsed
+		ledger.refreshRetiredResidue(t.Context(), nil, verifyDarwinRetiredUID, func(ctx context.Context, uid uint32, dir darwinResidue) (darwinResidue, bool) {
+			return emptyDarwinCache(ctx, root, dir, st.Ino, func() error { return verifyDarwinRetiredUID(uid) })
+		})
+	}
+	if files, err := os.ReadDir(temp); err != nil || len(files) != 0 || ledger.status().PendingCleanup != 0 {
+		t.Fatalf("%d maintenance passes left %d files: %v", passes, len(files), err)
+	}
+	t.Logf("cleaned 5836 entries in %d passes over %v", passes, time.Since(start))
+}
+
+func TestDarwinRetiredContainerAfterDeviceRenumber(t *testing.T) {
+	const uid = 1 << 30
+	const volume = 20
+	dir := darwinResidue{Device: 19, Inode: 41}
+	st := syscall.Stat_t{Uid: uid, Dev: volume, Ino: dir.Inode, Flags: unix.SF_NOUNLINK}
+	if !sameDarwinRetiredContainer(&st, uid, dir, volume) {
+		t.Fatal("rejected a pinned container after its device number changed")
+	}
+	for _, other := range []syscall.Stat_t{
+		{Uid: uid, Dev: 19, Ino: dir.Inode, Flags: unix.SF_NOUNLINK},
+		{Uid: uid, Dev: volume, Ino: dir.Inode + 1, Flags: unix.SF_NOUNLINK},
+		{Uid: uid + 1, Dev: volume, Ino: dir.Inode, Flags: unix.SF_NOUNLINK},
+		{Uid: uid, Dev: volume, Ino: dir.Inode},
+	} {
+		if sameDarwinRetiredContainer(&other, uid, dir, volume) {
+			t.Fatalf("accepted a different or unpinned container: %+v", other)
+		}
 	}
 }
 
@@ -526,12 +610,20 @@ func TestDarwinRetiredCacheRetry(t *testing.T) {
 	if got := ledger.status(); got.PendingCleanup != 1 || got.KnownBytes != 65536 {
 		t.Fatalf("stale accounting: %+v", got)
 	}
+	if retry := time.Unix(ledger.Retired[0].RetryCleanup, 0); time.Until(retry) < 59*time.Minute {
+		t.Fatalf("protected residue will be retried too soon: %v", time.Until(retry))
+	}
 	if names, err := darwinNames(root, "C"); err != nil || !slices.Equal(names, []string{"locked"}) {
 		t.Fatalf("unexpected survivors %v %v", names, err)
 	}
 	if err := unix.Chflags(locked, 0); err != nil {
 		t.Fatal(err)
 	}
+	run()
+	if _, err := os.Stat(locked); err != nil {
+		t.Fatalf("cleanup retried a protected file without waiting: %v", err)
+	}
+	ledger.Retired[0].RetryCleanup = 0 // the retry interval has elapsed
 	run()
 	if got := ledger.status(); got.PendingCleanup != 0 || got.KnownBytes != 0 || got.Retired != 1 {
 		t.Fatalf("retry: %+v", got)
@@ -581,7 +673,7 @@ func TestDarwinRetiredCacheRefusesSwappedDirectory(t *testing.T) {
 	if err := os.WriteFile(marker, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := emptyDarwinFolder(t.Context(), int(parent.Fd()), "C", st.Dev, st.Ino, func() error { return nil }); !errors.Is(err, unix.ESTALE) {
+	if err := (darwinDeletion{}).emptyFolder(t.Context(), int(parent.Fd()), "C", unix.Stat_t{Dev: st.Dev, Ino: st.Ino}); !errors.Is(err, unix.ESTALE) {
 		t.Fatalf("swapped directory: %v", err)
 	}
 	if _, err := os.Stat(marker); err != nil {
@@ -637,8 +729,10 @@ func TestDarwinRetiredAccountCleanup(t *testing.T) {
 	if len(ledger.Retired[0].Residue) != 2 {
 		t.Fatal("lost records for a different container")
 	}
-	ledger.Retired[0].Residue[0] = cache
-	ledger.Retired[0].Residue[1] = temp
+	cache.Device--
+	temp.Device--
+	ledger.Retired[0].RetryCleanup = 0
+	ledger.Retired[0].Residue = []darwinResidue{cache, temp}
 	assertIntact := func() {
 		t.Helper()
 		for _, name := range []string{"C", "T"} {
@@ -658,7 +752,9 @@ func TestDarwinRetiredAccountCleanup(t *testing.T) {
 	if err := verifyDarwinRetiredUID(other); err != nil {
 		t.Fatal(err)
 	}
-	if _, pending := clearDarwinCache(t.Context(), root, other, cache); !pending {
+	current := cache
+	current.Device = st.Dev
+	if _, pending := clearDarwinCache(t.Context(), root, other, current); !pending {
 		t.Fatal("accepted a different owner")
 	}
 	assertIntact()
@@ -701,6 +797,7 @@ func TestDarwinRetiredAccountCleanup(t *testing.T) {
 		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 		assertIntact()
 	}()
+	ledger.Retired[0].RetryCleanup = 0
 	run()
 	if got := ledger.status(); got.PendingCleanup != 0 || got.KnownBytes != 0 || got.Retired != 1 {
 		t.Fatalf("cleanup: %+v", got)
@@ -712,18 +809,54 @@ func TestDarwinRetiredAccountCleanup(t *testing.T) {
 	}
 }
 
-func TestDarwinRetiredCachesBeforeRecount(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	account := darwinRetiredAccount{Residue: []darwinResidue{{Name: "0"}, {Name: "C"}, {Name: "T"}}}
-	account.refresh(ctx, func(ctx context.Context, _ uint32, dir darwinResidue) (darwinResidue, bool) {
-		if dir.Name == "0" {
-			cancel()
+func TestDarwinRetiredCleanupKeepsEmptyPinnedFolders(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getenv("MYCE_TEST_RETIRED_CONTAINER") == "" {
+		t.Skip("requires root on a disposable macOS runner")
+	}
+	base := t.TempDir()
+	temp := filepath.Join(base, "T")
+	pinned := filepath.Join(temp, "pinned")
+	child := filepath.Join(pinned, "pinned-child")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{pinned, child} {
+		if err := unix.Chflags(path, unix.SF_NOUNLINK); err != nil {
+			t.Fatal(err)
 		}
-		return dir, ctx.Err() != nil
+		t.Cleanup(func() { _ = unix.Chflags(path, 0) })
+	}
+	if err := os.WriteFile(filepath.Join(child, "remove"), []byte("residue"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := root.Lstat("T")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	dir := darwinResidue{Name: "T", Device: st.Dev}
+	if left, pending := emptyDarwinCache(t.Context(), root, dir, st.Ino, func() error { return nil }); pending {
+		t.Fatalf("empty pinned folders remained pending: %+v", left)
+	}
+	if files, err := os.ReadDir(child); err != nil || len(files) != 0 {
+		t.Fatalf("expected the pinned directory to remain empty: %v, %v", files, err)
+	}
+}
+
+func TestDarwinRetiredCleanupSkipsSiblingsAndStartsWithLargestFolder(t *testing.T) {
+	account := darwinRetiredAccount{Residue: []darwinResidue{{Name: "0", Bytes: 400}, {Name: "C", Bytes: 10}, {Name: "T", Bytes: 300}}}
+	var cleaned []string
+	account.refresh(t.Context(), func(_ context.Context, _ uint32, dir darwinResidue) (darwinResidue, bool) {
+		cleaned = append(cleaned, dir.Name)
+		return dir, false
 	})
-	if len(account.Residue) != 1 || account.Residue[0].Name != "0" {
-		t.Fatalf("recount starved cache cleanup: %+v", account.Residue)
+	if !slices.Equal(cleaned, []string{"T", "C"}) || len(account.Residue) != 1 || account.Residue[0].Name != "0" {
+		t.Fatalf("cleaned %v, retained %+v", cleaned, account.Residue)
 	}
 }
 

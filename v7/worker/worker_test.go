@@ -4794,6 +4794,43 @@ func (r *accountRepairRunner) DarwinJobSlots() (int, []contract.AttemptRef) {
 	return 1, nil
 }
 
+type accountCleanupRunner struct {
+	*accountRepairRunner
+	pending int
+	retired int
+}
+
+func (r *accountCleanupRunner) DarwinJobRetirement() contract.DarwinJobRetirement {
+	return contract.DarwinJobRetirement{PendingCleanup: r.pending, Retired: r.retired}
+}
+
+func TestDarwinAccountRepairSchedulesPendingCleanup(t *testing.T) {
+	h := newHarness(t)
+	runner := &accountCleanupRunner{accountRepairRunner: &accountRepairRunner{fakeRunner: h.runner}, pending: 1}
+	h.w.cfg.Runner = runner
+	h.w.checkin()
+	select {
+	case <-h.w.repairWake:
+	default:
+		t.Error("new retirement did not wake maintenance")
+	}
+	if got := h.w.repairDarwinAccounts(); got != time.Minute {
+		t.Errorf("pending cleanup retry = %v, want 1m", got)
+	}
+	runner.pending = 0
+	if got := h.w.repairDarwinAccounts(); got != 0 {
+		t.Errorf("empty cleanup retry = %v, want none", got)
+	}
+	// A new retirement can arrive before check-in observes the empty backlog.
+	runner.pending, runner.retired = 1, 2
+	h.w.checkin()
+	select {
+	case <-h.w.repairWake:
+	default:
+		t.Error("missed a retirement after cleanup finished between check-ins")
+	}
+}
+
 func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
 	h := newHarness(t)
 	runner := &accountRepairRunner{h.runner, errors.New("retire macOS job account: private helper output")}

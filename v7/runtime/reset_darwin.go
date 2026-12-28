@@ -336,21 +336,39 @@ func darwinResidueBytes(root *os.Root, name string) (bytes uint64, unmeasured in
 }
 
 func countDarwinResidue(ctx context.Context, root *os.Root, name string) (bytes uint64, unmeasured int) {
-	info, err := root.Lstat(name)
+	parent, err := root.Open(".")
 	if err != nil {
 		return 0, 1
 	}
-	bytes = uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
-	if !info.IsDir() {
+	defer parent.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(parent.Fd()), &st); err != nil {
+		return 0, 1
+	}
+	return countDarwinEntry(ctx, int(parent.Fd()), name, st.Dev)
+}
+
+func countDarwinEntry(ctx context.Context, parent int, name string, device int32) (bytes uint64, unmeasured int) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || st.Dev != device {
+		return 0, 1
+	}
+	bytes = uint64(st.Blocks) * 512
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return bytes, 0
 	}
-	f, err := root.Open(name)
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return bytes, 1
 	}
+	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
+	var opened unix.Stat_t
+	if err := unix.Fstat(fd, &opened); err != nil || opened.Dev != device || opened.Ino != st.Ino {
+		return bytes, 1
+	}
 	err = visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
-		more, missed := countDarwinResidue(ctx, root, filepath.Join(name, child))
+		more, missed := countDarwinEntry(ctx, fd, child, device)
 		bytes, unmeasured = bytes+more, unmeasured+missed
 		return nil
 	})
@@ -407,68 +425,15 @@ func emptyDarwinCache(ctx context.Context, root *os.Root, dir darwinResidue, ino
 		return dir, true
 	}
 	defer parent.Close()
-	if emptyDarwinFolder(ctx, int(parent.Fd()), dir.Name, dir.Device, inode, verify) == nil {
+	deletion := darwinDeletion{verify: verify, keepPinned: true}
+	if deletion.emptyFolder(ctx, int(parent.Fd()), dir.Name, unix.Stat_t{Dev: dir.Device, Ino: inode}) == nil {
 		return dir, false
 	}
 	if ctx.Err() == nil {
-		dir.Bytes, dir.Unmeasured = countDarwinResidue(ctx, root, dir.Name)
+		bytes, unmeasured := countDarwinResidue(ctx, root, dir.Name)
+		if ctx.Err() == nil {
+			dir.Bytes, dir.Unmeasured = bytes, unmeasured
+		}
 	}
 	return dir, true
-}
-
-// Compare the opened directory with the one inspected by the caller at
-// every level. A link is only ever the operand of unlinkat.
-func emptyDarwinFolder(ctx context.Context, parent int, name string, device int32, inode uint64, verify func() error) error {
-	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return err
-	}
-	if st.Dev != device || st.Ino != inode {
-		return unix.ESTALE
-	}
-	var first error
-	err = visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
-		flags := 0
-		err := unix.Fstatat(fd, child, &st, unix.AT_SYMLINK_NOFOLLOW)
-		if err == nil && st.Dev != device {
-			err = unix.EXDEV
-		}
-		if err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
-			err = emptyDarwinFolder(ctx, fd, child, device, st.Ino, verify)
-			flags = unix.AT_REMOVEDIR
-		}
-		if err == nil {
-			// Measuring a sibling or descending a subtree can make the
-			// initial account census stale. Check again at each unlink.
-			if err := verify(); err != nil {
-				return err
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			err = unix.Unlinkat(fd, child, flags)
-		}
-		if first == nil && err != nil && !errors.Is(err, os.ErrNotExist) {
-			first = err
-		}
-		return nil
-	})
-	if first != nil || err != nil {
-		return errors.Join(first, err)
-	}
-	// Removing entries can invalidate the directory offset. Only a fresh
-	// read from the beginning can establish that nothing remains.
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if _, err := f.Readdirnames(1); err != io.EOF {
-		return errors.Join(unix.ENOTEMPTY, err)
-	}
-	return nil
 }
