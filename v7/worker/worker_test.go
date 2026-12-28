@@ -6411,11 +6411,16 @@ func TestPrefetchRecoversPartialTransfer(t *testing.T) {
 		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"config": config, "model": model}}
 		h.w.cfg.API = prefetchAPI{h.api, inputs}
 		hint := contract.CheckinReply{Prefetch: "waiting"}
-		h.api.push(hint, hint)
+		h.api.push(hint, contract.CheckinReply{Prefetch: "other"}, hint)
 		h.cycle()
 		synctest.Wait()
 		if got := stager.Cached(); !slices.Equal(got, []string{contract.FileKey(config)}) {
 			t.Fatalf("partial transfer cached %v", got)
+		}
+		h.cycle()
+		synctest.Wait()
+		if f := h.w.checkin().Sample.InputFetch; f == nil || f.Refusal("waiting") == "" {
+			t.Fatalf("unrelated success cleared the refusal: %+v", f)
 		}
 		h.xfer.ref(data)
 		h.cycle()
@@ -6851,4 +6856,77 @@ func TestFinalShutdownPreservesAdoptedExitWhileLogsDrain(t *testing.T) {
 	if _, err := os.Stat(stopFile(p.dirs)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("final shutdown wrote a stop receipt for an exited process: %v", err)
 	}
+}
+
+type stalePrefetch struct {
+	*fakeAPI
+	calls int
+}
+
+func (a *stalePrefetch) FetchPrefetch(context.Context, contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	a.calls++
+	if a.calls == 1 {
+		return contract.PrefetchInputs{}, &contract.APIError{Status: 409, Code: contract.CodeRequestStale}
+	}
+	return contract.PrefetchInputs{}, nil
+}
+
+func TestStalePrefetchRetriesWithoutGrant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		api := &stalePrefetch{fakeAPI: h.api}
+		h.w.cfg.API = api
+		copies := 0
+		h.w.cfg.Stager = prefetchStager{fetch: func(context.Context, context.Context, contract.Launch) error { copies++; return nil }}
+		for i := range 2 {
+			h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+			h.cycle()
+			synctest.Wait()
+			f := h.w.checkin().Sample.InputFetch
+			if f == nil || f.Failed != "" || api.calls != i+1 || copies != i {
+				t.Fatalf("check-in %d, report %+v, calls %d, copies %d", i, f, api.calls, copies)
+			}
+		}
+	})
+}
+
+type privateModelHub struct {
+	revision string
+	payloads int
+}
+
+func (h *privateModelHub) RoundTrip(r *http.Request) (*http.Response, error) {
+	body := "private"
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		body = fmt.Sprintf(`{"sha":%q,"private":true,"gated":false,"siblings":[{"rfilename":"weights","lfs":{"size":7,"sha256":"%x"}}]}`, h.revision, sha256.Sum256([]byte(body)))
+	} else {
+		h.payloads++
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestOldQueueCannotPrefetchPrivateModel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		hub := &privateModelHub{revision: strings.Repeat("b", 40)}
+		token := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stager := files.NewStager(t.TempDir(), "", h.xfer, nil, files.WithHub("https://hub.invalid", token, &http.Client{Transport: hub}))
+		h.w.cfg.Stager = stager
+		// The previous queue sends only the launch inputs, with no model policy.
+		var inputs contract.PrefetchInputs
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"model_snapshots":{"m":{"repo":"org/model","revision":%q}}}`, hub.revision)), &inputs); err != nil {
+			t.Fatal(err)
+		}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
+		h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+		h.cycle()
+		synctest.Wait()
+		f := h.w.checkin().Sample.InputFetch
+		if hub.payloads != 0 || len(stager.Entries()) != 0 || f.Refusal("waiting") != "model access requires launch" {
+			t.Fatalf("old queue: %d payloads, entries %v, report %+v", hub.payloads, stager.Entries(), f)
+		}
+	})
 }

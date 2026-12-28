@@ -496,18 +496,29 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 	job := e.submit(consumer)
 	report := workerReport()
 	report.Sample.At = e.clock.Now()
+	report.Sample.InputFetch = &contract.InputFetch{}
 	_, err := e.q.Checkin(t.Context(), report)
 	must(t, err)
 	e.q.mu.Lock()
 	e.q.plan.Prefetch = map[string]string{report.Machine: job.ID}
+	e.q.plan.PublicModelsOnly = map[string]bool{report.Machine: true}
 	e.q.mu.Unlock()
 	r := contract.PrefetchRequest{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Job: job.ID}
 	inputs, err := e.q.FetchPrefetch(t.Context(), r)
 	must(t, err)
-	if inputs.Source == nil || *inputs.Source != ref(1) || len(inputs.Inputs) != 2 || inputs.Inputs["data"] != ref(2) || inputs.Inputs["bound"] != ref(3) ||
+	if inputs.AllowGatedModels || inputs.Source == nil || *inputs.Source != ref(1) || len(inputs.Inputs) != 2 || inputs.Inputs["data"] != ref(2) || inputs.Inputs["bound"] != ref(3) ||
 		inputs.SharedInputs["archive"].Manifest["record"] != ref(1) || inputs.Models["model"].Repo != "fixture/tiny" {
 		t.Fatalf("wrong launch inputs: %+v", inputs)
 	}
+	e.q.mu.Lock()
+	delete(e.q.plan.PublicModelsOnly, report.Machine)
+	e.q.mu.Unlock()
+	if got, err := e.q.FetchPrefetch(t.Context(), r); err != nil || !got.AllowGatedModels {
+		t.Fatalf("existing transfer lost its explicit permission: %+v %v", got, err)
+	}
+	e.q.mu.Lock()
+	e.q.plan.PublicModelsOnly[report.Machine] = true
+	e.q.mu.Unlock()
 	for _, change := range []func(*contract.PrefetchRequest){
 		func(r *contract.PrefetchRequest) { r.Job = parent.ID },
 		func(r *contract.PrefetchRequest) { r.Session = "old" },
@@ -521,6 +532,20 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 		}
 	}
 
+	for _, failed := range []string{job.ID, "other", "other"} {
+		report.Sample.InputFetch = &contract.InputFetch{Failed: failed}
+		reply, err := e.q.Checkin(t.Context(), report)
+		must(t, err)
+		if reply.Prefetch != "" {
+			t.Fatal("reissued refused hint", reply.Prefetch)
+		}
+	}
+	report.Sample.InputFetch = nil
+	_, err = e.q.Checkin(t.Context(), report)
+	must(t, err)
+	if _, err = e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("older worker could fetch restricted inputs: %v", err)
+	}
 	report.Inventory.StorageRole = contract.NoRetainedData
 	_, err = e.q.Checkin(t.Context(), report)
 	must(t, err)

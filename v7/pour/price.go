@@ -147,6 +147,14 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 			r.block = p.givenUp(r)
 		}
 	}
+	// A missing model is a prerequisite for GPU admission. Prefetch runs in the background,
+	// so a cold job keeps the device available to work that is already local.
+	if f := m.v.Sample.InputFetch; v.Cards > 0 && f != nil && f.Refusal(j.v.ID) == "" && r.block == nil && r.missing == nil && !r.trial && j.v.State == contract.StateQueued &&
+		j.v.Running == nil && !urgent(j) && !isPrivate(j.v, v) && missingModel(j.v, m) && p.canPrefetch(j.v, m) {
+		at := p.soon(m).Add(r.ready)
+		x := p.reason(contract.ReasonPreparing, m.v.ID, &at, "waiting for its model to be cached")
+		r.block = &x
+	}
 	if r.block == nil && p.now.Before(est.TryAfter) {
 		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
 		x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"

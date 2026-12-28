@@ -373,6 +373,16 @@ maintenance:
   work may take what waiting production reads.
   A waiting job's cached inputs prefetch onto the machine the plan expects
   it on, at idle I/O priority, evicting only entries nobody reads (#3378).
+  Workers reporting prefetch outcomes fetch one job at a time in rank order.
+  Ordinary GPU jobs wait for missing shared model snapshots of at least
+  128 MiB or unknown size. CPU jobs, source files and producer outputs
+  keep their usual launch path. Production,
+  interactive jobs and refused prefetches retain ordinary launch admission.
+  Projects on a worker share its hub credentials and retained model cache.
+  Without explicit queue permission, including on an older queue or a newly
+  eligible transfer, the hub must mark a revision public and ungated. Unpublished model files are evictable
+  and resume by byte range when supported.
+  Every file is verified against the pinned listing before publication (#4367).
   From the NAS it takes only spare network: it waits while a job starting there
   copies its inputs, unless that job needs the same one, and slows down while
   the queue's replies take well over what is usual for that machine at rest.

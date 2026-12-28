@@ -423,8 +423,30 @@ func (r AttemptReading) MemoryCharge(pool string, expected uint64) (commit, hold
 	return commit, commit - foot
 }
 
+// InputFetch is present on workers that report refused speculative transfers.
+type InputFetch struct {
+	Job     string            `json:"job,omitempty"`
+	Failed  string            `json:"failed,omitempty"`
+	Done    uint64            `json:"done,omitempty"`
+	Total   uint64            `json:"total,omitempty"`
+	ETA     time.Duration     `json:"eta,omitempty"`
+	Failure string            `json:"failure,omitempty"`
+	Refused map[string]string `json:"-"` // queue-local, immutable between plan passes
+}
+
+func (f *InputFetch) Refusal(id string) string {
+	if f == nil {
+		return ""
+	}
+	if f.Failed == id {
+		return cmp.Or(f.Failure, "transfer failed")
+	}
+	return f.Refused[id]
+}
+
 // Sample is one live reading, taken together.
 type Sample struct {
+	InputFetch     *InputFetch     `json:"input_fetch,omitempty"`
 	DiskAt         time.Time       `json:"disk_at,omitzero"`
 	DiskStale      bool            `json:"disk_stale,omitempty"`
 	Sequence       uint64          `json:"sequence,omitempty"` // monotone within the reporting worker session
@@ -1416,6 +1438,7 @@ type JobView struct {
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	PriceInputs   bool          `json:",omitempty"` // what it would download is worth pricing
+	ModelInputs   []string      `json:",omitempty"` // snapshot keys among Inputs
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
 	GroupLimit    int           // the parent's max_concurrency, 0 = none
@@ -1919,10 +1942,11 @@ type Plan struct {
 
 	// ProductionNeed is the same for waiting production, which alone may take
 	// the files that production reads. It leaves out the writes already held there.
-	ProductionNeed map[string]map[string]uint64 `json:",omitempty"`
-	Tools          []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
-	Prefetch       map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
-	Yields         map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
+	ProductionNeed   map[string]map[string]uint64 `json:",omitempty"`
+	Tools            []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
+	PublicModelsOnly map[string]bool              `json:",omitempty"` // newly eligible prefetch, no prior authority for gated downloads
+	Prefetch         map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
+	Yields           map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
 
 	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
 	Builds         map[string][]*Build               `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs

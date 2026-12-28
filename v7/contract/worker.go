@@ -514,10 +514,12 @@ type PrefetchRequest struct {
 
 // PrefetchInputs contains only the cacheable part of a launch.
 type PrefetchInputs struct {
-	Inputs       FileManifest             `json:"inputs,omitempty"`
-	Source       *FileRef                 `json:"source,omitempty"`
-	SharedInputs map[string]SharedInput   `json:"shared_inputs,omitempty"`
-	Models       map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	// Older queues omit this permission. Require a public, ungated listing then.
+	AllowGatedModels bool                     `json:"allow_gated_models,omitempty"`
+	Inputs           FileManifest             `json:"inputs,omitempty"`
+	Source           *FileRef                 `json:"source,omitempty"`
+	SharedInputs     map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models           map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
 }
 
 type PrefetchSource interface {

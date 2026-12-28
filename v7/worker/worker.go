@@ -216,6 +216,9 @@ type worker struct {
 	sharedAsked       time.Time         // when kept environments last woke the cleaner
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	productionDisk    map[string]uint64 // the same for waiting production
+	prefetchFailed    string
+	prefetchFailure   string
+	modelProgress     *files.ModelProgress
 	prefetchEvictions uint64
 	prefetchHint      string             // coalesce an uninterrupted series of successful hints
 	prefetchActive    string             // may still be finishing after a hint was withdrawn
@@ -1208,6 +1211,7 @@ func (w *worker) cycle(ctx context.Context) {
 		if w.prefetching != nil {
 			w.prefetchEnd()
 		}
+		w.prefetchFailed, w.prefetchFailure, w.modelProgress = "", "", nil
 		w.prefetchHint, w.prefetchActive, w.prefetchStop, w.prefetching = "", "", nil, nil
 	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
@@ -1322,7 +1326,9 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		w.prefetching, w.prefetchEnd = context.WithCancel(ctx)
 	}
 	all := w.prefetching
-	run, stop := context.WithCancel(all)
+	progress := new(files.ModelProgress)
+	w.modelProgress = progress
+	run, stop := context.WithCancel(progress.Track(all))
 	w.prefetchHint, w.prefetchEvictions = job, evictions
 	w.prefetchActive, w.prefetchStop = job, stop
 	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
@@ -1330,7 +1336,11 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		defer stop()
 		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
-			err = stager.Prefetch(all, run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
+			fetch := run
+			if len(inputs.Models) > 0 && !inputs.AllowGatedModels {
+				fetch = files.PublicModelsOnly(fetch)
+			}
+			err = stager.Prefetch(all, fetch, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
 		}
 		w.mu.Lock()
 		// Replacement cancels run under this lock, even if the queue
@@ -1338,15 +1348,41 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		current := run.Err() == nil
 		if current {
 			w.prefetchActive, w.prefetchStop = "", nil
+			if err == nil && w.prefetchFailed == job {
+				w.prefetchFailed, w.prefetchFailure = "", ""
+			} else if err != nil && !requestStale(err) && !strings.Contains(job, "@") {
+				w.prefetchFailed = job
+				w.prefetchFailure = prefetchFailure(err)
+			}
 			if err != nil {
 				w.prefetchHint = ""
 			}
 		}
 		w.mu.Unlock()
-		if current && err != nil {
+		if current && err == nil {
+			w.requestSample()
+		}
+		if current && err != nil && !requestStale(err) {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
 	})
+}
+
+func prefetchFailure(err error) string {
+	if cause, ok := files.CauseOf(err); ok {
+		switch cause.Code {
+		case "model_requires_launch":
+			return "model access requires launch"
+		case "model_snapshot_access":
+			return "the model hub denied access"
+		case "model_snapshot_revision":
+			return "model revision unavailable"
+		case "model_snapshot_mismatch":
+			return "model verification failed"
+		}
+		return strings.ReplaceAll(cause.Class, "_", " ")
+	}
+	return "transfer failed"
 }
 
 func sameJob(a, b string) bool {
@@ -1758,6 +1794,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	}
 	matched := pairedLocked()
 	if matched {
+		if w.prefetchHint != "" && !slices.Equal(w.diskCached, cached) {
+			w.poke()
+		}
 		w.diskReady, w.diskCached = ready, cached
 		w.diskBuilds = builds
 	}
@@ -2076,6 +2115,10 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 		NeededVersion:      w.neededVersion,
+	}
+	if _, ok := w.cfg.API.(contract.PrefetchSource); ok && retain && w.ledger != "" {
+		c.Sample.InputFetch = &contract.InputFetch{Job: w.prefetchActive, Failed: w.prefetchFailed, Failure: w.prefetchFailure}
+		w.modelProgress.Report(c.Sample.InputFetch)
 	}
 	c.Sample.Relieves = true
 	c.BuildRAM = w.cleanupRAMLocked()
