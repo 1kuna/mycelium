@@ -32,7 +32,8 @@ func TestProjectWheelUploadAndReuse(t *testing.T) {
 	if !slices.ContainsFunc(runtime.Sandboxes(), func(name string) bool { return name == "bwrap" || name == "seatbelt" }) {
 		t.Skip("the worker cannot isolate wheel images")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+	// A cold install can still be making progress after the old 70s limit.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	root := t.TempDir()
 	t.Chdir(root)
@@ -126,6 +127,13 @@ archive = {url = "https://myce.invalid/wheels/%d/%s", hashes = {sha256 = "%s"}}
 	}
 	awaitDeletion := func(job contract.Job) contract.DeletionReceipt {
 		t.Helper()
+		last := job
+		defer func() {
+			if t.Failed() {
+				preparation, _ := json.Marshal(last.EnvironmentPreparation)
+				t.Logf("last wheel job status: state=%s attempt=%d reason=%q preparation=%s", last.State, last.Attempt, last.Reason, preparation)
+			}
+		}()
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -133,6 +141,7 @@ archive = {url = "https://myce.invalid/wheels/%d/%s", hashes = {sha256 = "%s"}}
 			if err != nil {
 				t.Fatal(err)
 			}
+			last = current
 			if current.State.Terminal() && current.State != contract.StateSucceeded {
 				t.Fatalf("job %s: %s (%s)", job.ID, current.State, current.Reason)
 			}
