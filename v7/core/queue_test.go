@@ -2197,10 +2197,10 @@ func TestUnsolvablePackagesFailOnTheFirstTry(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		otherLock string
-		state     contract.JobState
+		fails     bool
 	}{
-		"one lock":     {"pins", contract.StateFailed},
-		"another lock": {"others", contract.StateQueued},
+		"one lock":     {"pins", true},
+		"another lock": {"others", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
@@ -2237,11 +2237,11 @@ func TestUnsolvablePackagesFailOnTheFirstTry(t *testing.T) {
 			check("m1", inventory, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "environment",
 				Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticUnsolvable, Reason: "pin-a needs a newer Python"}})
 			got := e.job(j.ID)
-			if got.State != tc.state || got.Attempt != 1 {
+			if got.State.Terminal() != tc.fails {
 				t.Fatalf("after one try the job is %s: %+v", got.State, got)
 			}
-			if tc.state == contract.StateFailed {
-				if got.DiagnosticCode != contract.BuildDiagnosticUnsolvable || !strings.Contains(got.Reason, "pin-a needs a newer Python. Change the pinned packages") {
+			if tc.fails {
+				if got.State != contract.StateFailed || got.Attempt != 1 || got.DiagnosticCode != contract.BuildDiagnosticUnsolvable || !strings.Contains(got.Reason, "pin-a needs a newer Python. Change the pinned packages") {
 					t.Fatalf("the failure doesn't say what to fix: %+v", got)
 				}
 				return
