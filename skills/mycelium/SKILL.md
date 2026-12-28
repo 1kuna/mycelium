@@ -5,7 +5,11 @@ description: "Use before running a test suite, build, render, training run, batc
 
 # Mycelium
 
-Put `myce run --` in front of the command you would run here:
+Use this project's own command. Put `myce run --` in front of it.
+If the project already names a saved suite in `.mycelium/adapter.yaml`,
+`myce run --summary --entry NAME` runs it and waits.
+
+Examples for different projects
 
 ```sh
 myce run -- ./scripts/test.sh
