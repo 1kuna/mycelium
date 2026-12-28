@@ -488,6 +488,17 @@ func admissionInventory(rec *store.Machine) contract.Inventory {
 	return inv
 }
 
+// AlertMachines avoids loading jobs and retained results on every alert tick.
+func (q *Queue) AlertMachines() contract.View {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	v := contract.View{At: q.clock.Now(), OpenedAt: q.openedAt}
+	for _, m := range q.machines {
+		v.Machines = append(v.Machines, q.machineView(m, v.At, nil))
+	}
+	return v
+}
+
 func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
 	allowance := m.allowance()
 	// Silence uses the measured allowance that admission and host state

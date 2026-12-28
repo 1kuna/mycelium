@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -85,6 +86,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, files.CheckStorage(context.Background(), stdin, stdout, inventory))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-file-store":
 			return roleExit(stderr, checkFileStore(args[2:], stdout, stderr))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "alerts":
+			return roleExit(stderr, queueAlerts(args[2:], stdin, stdout))
 		case args[0] == "queue":
 			err := queueRole(args[1:])
 			if errors.Is(err, errUpgraded) {
@@ -102,6 +105,33 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 	return cli.Main(args, stdin, stdout, stderr)
+}
+
+func queueAlerts(args []string, in io.Reader, out io.Writer) error {
+	if len(args) != 1 || (args[0] != "set" && args[0] != "test" && args[0] != "off") {
+		return errors.New("usage: myce queue alerts set < DESTINATION_FILE | test | off")
+	}
+	n, err := client.ReadInstalled(client.DefaultConfigs()[1])
+	if err != nil || n.DB == "" {
+		return errors.New("run this on the machine with the installed queue")
+	}
+	switch args[0] {
+	case "off":
+		return api.SetAlerts(n.DB, "")
+	case "set":
+		raw, err := io.ReadAll(io.LimitReader(in, 8193))
+		address := strings.TrimSpace(string(raw))
+		if err != nil || len(raw) > 8192 || address == "" || strings.ContainsAny(address, "\r\n") {
+			return errors.New("supply one webhook URL or executable path on stdin")
+		}
+		return api.SetAlerts(n.DB, address)
+	default:
+		if err := api.TestAlerts(context.Background(), n.DB); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "Destination accepted the test alert.")
+		return nil
+	}
 }
 
 func checkFileStore(args []string, stdout, stderr io.Writer) error {
