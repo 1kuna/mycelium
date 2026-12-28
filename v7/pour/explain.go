@@ -153,6 +153,8 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
 	case r.width > 0:
 		return "needs a " + r.v.Target.Platform + " card to itself until its size is known"
+	case slices.ContainsFunc(m.holds, func(h *hold) bool { return h.host }):
+		return "a running attempt has exclusive use of the machine"
 	}
 	return "needs the machine to itself"
 }
