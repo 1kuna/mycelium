@@ -15,6 +15,11 @@ func clauses(sep string, parts ...string) string {
 	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), sep)
 }
 
+func endedHold(h contract.Hold) string {
+	h.Deadline = nil
+	return h.Summary()
+}
+
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 var idleWords = map[contract.JobState]string{
@@ -35,11 +40,11 @@ func jobReason(j contract.Job) (reason, next string) {
 		return j.Stall.String(), j.Stall.Action(j.ID)
 	}
 	if h := j.Hold; h != nil {
-		reason = cmpOr(h.Summary(), strings.ReplaceAll(h.Kind, "_", " "))
+		fallback := strings.ReplaceAll(h.Kind, "_", " ")
 		if j.State.Terminal() {
-			return clauses(". ", j.Reason, "Last wait: "+reason), ""
+			return clauses(". ", j.Reason, "Last wait: "+cmpOr(endedHold(*h), fallback)), ""
 		}
-		return reason, h.Next
+		return cmpOr(h.Summary(), fallback), h.Next
 	}
 	if j.Reason != "" {
 		return j.Reason, ""
@@ -123,7 +128,7 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool) string {
 	for _, group := range j.PieceHolds {
 		detail := oneLine(group.Hold.Summary())
 		if j.State.Terminal() {
-			detail = "last wait: " + detail
+			detail = "last wait: " + oneLine(endedHold(group.Hold))
 		} else {
 			detail = clauses("; next: ", detail, oneLine(group.Hold.Next))
 		}

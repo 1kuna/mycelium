@@ -216,7 +216,7 @@ substituting another model.
 
 ### Qualified image input
 
-In a v8 chat request, send one inline PNG or JPEG as a user content part.
+In a chat request, send one inline PNG or JPEG as a user content part.
 Check that one model `coverage` entry lists `image-png` or `image-jpeg`
 together with the other requested features, and that the width times height
 fits `max_image_pixels`. The whole request must fit the 8 MiB body limit.
@@ -397,7 +397,7 @@ Only a local development gateway can use HTTP on loopback.
 
 Keep the coordinator's event loop free to renew the lease while a project
 command runs between turns. With an installed Python `Client` and an
-[already qualified command](../clients/python/README.md#run-a-portable-command-v8-preview), run
+[already qualified command](../clients/python/README.md#run-a-portable-command), run
 `result = await asyncio.to_thread(client.run_command, command, mode="verified", out="../accepted", **fixture)`
 inside the scope. Pass only the result fields needed by the next turn.
 Keep queue and model credentials on the coordinator.
@@ -871,12 +871,9 @@ the same schema as `execution.main` and `execution.sidecars`.
 
 Helpers share main's working directory and
 [attempt folders](jobs.md#what-a-job-sees). Put server caches in
-`MYCE_SCRATCH_DIR`; r6.77's `./.scratch` now lands in `work/`, beside the
-staged inputs that [folder and glob outputs](files.md#folder-and-glob-outputs) skip. To keep a helper's log from a failed attempt, write it to a
+`MYCE_SCRATCH_DIR`. To keep a helper's log from a failed attempt, write it to a
 file in `work/` and list it in
-[`advanced.keep_on_failure`](files.md#keep-files-from-a-failed-attempt), which
-replaces r6.77's `advanced.diagnostics`. Read a released attempt from the job
-reply's `release_confirmed`, not r6.77's `execution_release`.
+[`advanced.keep_on_failure`](files.md#keep-files-from-a-failed-attempt).
 
 ## A model server in a native job instead of a container image
 

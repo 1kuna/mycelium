@@ -20,21 +20,18 @@ import (
 	"mycelium/v7/contract"
 )
 
-// copyIndex is an inventory that follows the store, with live checkpoints
-// and removals still owed.
+// copyIndex is an inventory that follows the store and tracks live checkpoints.
 type copyIndex struct {
 	coldInventory
 	live []contract.FileRef
-	owed map[string]bool
 }
 
 func (i *copyIndex) LiveCheckpoints() ([]contract.FileRef, error) { return i.live, nil }
-func (i *copyIndex) ReclaimPending(sha string) (bool, error)      { return i.owed[sha], nil }
 
 func secondCopies(t *testing.T) (*Store, *ColdTier, *copyIndex, *contract.FakeClock) {
 	t.Helper()
 	s, c, _, clock := coldFixture(t)
-	index := &copyIndex{owed: map[string]bool{}}
+	index := &copyIndex{}
 	c.index = index
 	s.stored = index.store
 	return s, c, index, clock
@@ -269,7 +266,7 @@ func TestBrokenFoldersDoNotStopTheRest(t *testing.T) {
 // and the file is repaired once it can be.
 func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 	const good, damaged = "accepted bytes", "acCepted bytes"
-	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too", "found by a checkpoint check"} {
+	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too"} {
 		t.Run(stop, func(t *testing.T) {
 			s, c, index, clock := secondCopies(t)
 			ref := store(t, s, good)
@@ -317,20 +314,12 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 				}
 				return disk(root)
 			}
-			switch stop {
-			case "local file bad too":
+			if stop == "local file bad too" {
 				writeFile(t, s.blobPath(ref.SHA256), []byte(damaged))
-			case "found by a checkpoint check":
-				if err := os.Remove(s.blobPath(ref.SHA256)); err != nil {
-					t.Fatal(err)
-				}
-				if ok, err := s.VerifyCheckpoint(ctx, ref); ok || err == nil {
-					t.Fatalf("a damaged checkpoint passed: %v, %v", ok, err)
-				}
 			}
 			forceCold(s)
 			_, _ = c.pass(ctx, func() bool { return paused })
-			if !stopped && stop != "found by a checkpoint check" {
+			if !stopped {
 				t.Fatal("no repair began")
 			}
 			if stop != "restart" {
@@ -371,10 +360,6 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 			switch stop {
 			case "local file bad too":
 				if n.NoCopy != 1 || n.Unreadable != 1 {
-					t.Fatalf("no good copy is left: %+v", n)
-				}
-			case "found by a checkpoint check":
-				if n.NoCopy != 1 {
 					t.Fatalf("no good copy is left: %+v", n)
 				}
 			default:
@@ -608,9 +593,6 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	kept := refOf([]byte("stored after the backup"))
 	writeFile(t, blobPath(c.path, kept.SHA256), []byte("stored after the backup"))
 	writeFile(t, s.gonePath(kept.SHA256), nil) // it had expired once before
-	owed := refOf([]byte("expired, removal owed"))
-	writeFile(t, blobPath(c.path, owed.SHA256), []byte("expired, removal owed"))
-	index.owed[owed.SHA256] = true
 	damaged := refOf([]byte("whole"))
 	writeFile(t, blobPath(c.path, damaged.SHA256), []byte("hole"))
 	// A file too big for the share waits, and a queue without a leader
@@ -649,9 +631,6 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	readBlob(t, s, kept, "stored after the backup")
 	if refs, _ := index.OldestFiles(); len(refs) != 1 || refs[0] != kept {
 		t.Fatalf("indexed %+v, want only %+v", refs, kept)
-	}
-	if _, err := os.Stat(blobPath(c.path, owed.SHA256)); err != nil {
-		t.Fatalf("adoption touched a file whose removal is owed: %v", err)
 	}
 	if _, err := os.Stat(blobPath(c.path, damaged.SHA256)); !missing(err) {
 		t.Fatalf("a damaged file no row names stayed forever: %v", err)

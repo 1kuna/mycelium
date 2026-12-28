@@ -16,7 +16,7 @@ above runs in an empty folder using the worker's tools. Add `--portable=false`
 to get that behavior inside Git too.
 With `--wait`, the CLI streams its logs and returns its exit code, even with `MYCE_NOTIFY`
 set. Use `myce run --id-only -- COMMAND ARGS` to save an ID for a
-[single wait on several jobs](../t3-binding.md#wait-once-for-a-set-of-jobs).
+[single wait on several jobs](waiting.md#wait).
 
 ## Fetch a verified file
 

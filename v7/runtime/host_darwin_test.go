@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -239,6 +240,20 @@ func requireDisposableDarwinPool(t *testing.T) *darwinJobPool {
 	return pool
 }
 
+func expectBatchedPermissions(t *testing.T, ref contract.AttemptRef, want bool) func() {
+	t.Helper()
+	var setup logBuf
+	previous := log.Writer()
+	log.SetOutput(&setup)
+	return func() {
+		log.SetOutput(previous)
+		line := fmt.Sprintf("%s attempt %d applied batched environment permissions", ref.Job, ref.Attempt)
+		if strings.Contains(setup.String(), line) != want {
+			t.Errorf("expected batched permissions=%t for %v, got %s", want, ref, setup.String())
+		}
+	}
+}
+
 func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
 	state := darwinTestRoot(t)
 	images := filepath.Join(state, "cache", "environments", "public", "envs-v2")
@@ -320,10 +335,15 @@ fi
 					t.Fatal(err)
 				}
 				s.Env["VIRTUAL_ENV"] = view
+				s.ReadRoots = append(s.ReadRoots, view)
+			}
+			if mode.jobUID && mode.clone {
+				defer expectBatchedPermissions(t, s.Ref, true)()
 			}
 			if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 				t.Fatalf("write to the published image was not refused: %+v\n%s", exit, logs.String())
 			}
+
 		})
 		if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
 			t.Fatal(err)
@@ -1511,8 +1531,9 @@ func TestNoProcessStaysInTheBackground(t *testing.T) {
 // three fast cores had nothing to do. Those that fit stay there, the same ones
 // from one time to the next.
 func TestProcessesThatFitStayOutOfTheBackground(t *testing.T) {
-	s := spec(t, `for i in 1 2 3 4; do (while :; do :; done) & done; wait`)
+	s := spec(t, suiteDeathLoops)
 	p := start(t, New(Config{}), s).(*process)
+	holdSuiteDeathFixture(t, p)
 	outside := func(on bool, keep float64) (busy []int) {
 		t.Helper()
 		if err := p.Background(on, keep); err != nil {

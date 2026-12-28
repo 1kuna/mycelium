@@ -2232,6 +2232,73 @@ func TestALoanIsOwedToItsLender(t *testing.T) {
 	}
 }
 
+func TestOpeningSurvivesSampleRefresh(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 32, "linux"))
+	first := work("first", time.Hour, 10, 20, "linux")
+	first.v.Variants[0].FirstRunHost = 20 * gb
+	w.submit(first)
+	w.step(t, time.Minute)
+	big := work("big", time.Hour, 8, 16, "linux")
+	big.v.Variants[0].FirstRunHost = 16 * gb
+	w.submit(big)
+	w.step(t, time.Second)
+	if big.v.Opening == nil {
+		t.Fatal("no opening for the eight-core job")
+	}
+	want := *big.v.Opening
+	// Two launches interrupt the RAM readings while the same holder stays.
+	for range 2 {
+		w.machines[0].Sample.MemoryStale = true
+		p := w.step(t, time.Second)
+		why := p.Reasons["big"]
+		if len(p.Starts) != 0 || !reflect.DeepEqual(big.v.Opening, &want) || why.Code != contract.ReasonMemoryReading || !strings.Contains(why.Detail, "place") {
+			t.Fatalf("during refresh: starts %v, opening %+v, reason %+v", p.Starts, big.v.Opening, why)
+		}
+		w.machines[0].Sample.MemoryStale = false
+		w.step(t, 5*time.Second)
+		if o := big.v.Opening; o == nil || !o.Since.Equal(want.Since) || o.By.After(want.By) {
+			t.Fatalf("after refresh: opening %+v, want original turn %+v", o, want)
+		}
+	}
+	// Even an apparently empty machine must confirm its capacity first.
+	s := w.snapshot()
+	m := box("a", 16, 32, "linux")
+	s.Jobs = s.Jobs[1:]
+	for _, stale := range []string{"ram", "disk", "confirmation", "missing"} {
+		s.Machines[0] = m
+		switch stale {
+		case "ram":
+			s.Machines[0].Sample.MemoryStale = true
+		case "disk":
+			s.Machines[0].Sample.DiskStale = true
+		case "confirmation":
+			s.Machines[0].AwaitingRAM = true
+		case "missing":
+			s.Machines[0].Sample.Pools = nil
+		}
+		if p := New().Plan(s); len(p.Starts) != 0 || !reflect.DeepEqual(p.Openings["big"], &want) {
+			t.Fatalf("%s: starts %v, openings %v", stale, p.Starts, p.Openings)
+		}
+	}
+	s.Machines[0] = m
+	s.Machines[0].Lost, s.Machines[0].Silent = true, true
+	if New().Plan(s).Openings["big"] != nil {
+		t.Fatal("kept a place on a lost machine")
+	}
+	s.Machines[0] = m
+	s.Machines[0].Sample.Pools[0].FreeBytes = 0
+	if New().Plan(s).Openings["big"] != nil {
+		t.Fatal("kept a place when a fresh reading ruled out the opening")
+	}
+	w.machines[0].Sample.MemoryStale = true
+	w.machines = append(w.machines, box("b", 16, 32, "linux"))
+	w.step(t, time.Second)
+	if big.on == nil || big.on.Machine != "b" || big.v.Opening != nil {
+		t.Fatal("a saved place must not prevent a start elsewhere")
+	}
+}
+
 // Room gathered for a big job is of use until it is ready: a job known to be
 // done by then starts, though nothing could stop it. One that would still be
 // there, or whose time nobody knows, does not.

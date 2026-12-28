@@ -39,7 +39,7 @@ Each file is limited to 1 MiB. Optional
   For public wheels, an explicit Python version and a `uv.lock` or hash-pinned
   `requirements.txt` allow reuse of the whole image.
 
-An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the prepared package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree, which a job file can set and a saved entry can't, also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. On Linux workers with per-job memory accounting and OverlayFS, eligible jobs outside the production and deadline classes can write to a private view of this package tree. The writes count toward the job’s memory use and disappear when it ends. Where the private view is unavailable, the package tree is read-only.
 
 Submission checks the npm manifest, lock structure and optional Pixi file
 pair together. A proven recipe fault ends the job
@@ -92,9 +92,8 @@ because the build sandbox can't see the worker's SSH key. Public wheel images ar
 source builds use a project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
 an extension's main command or sidecars. Cache trim protects ordinary recipes
-and isolated images for each extension's most recently registered version,
-versions referenced by queued or running work, and versions that ran in a
-production attempt within the last seven days.
+and isolated images for each extension's most recently registered version
+and versions referenced by queued or running work.
 
 When every package has a wheel on a public registry, no package code runs
 during the install, and what it writes is known in advance. The worker

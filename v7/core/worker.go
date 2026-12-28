@@ -1847,21 +1847,30 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	var kept []contract.LogChunk
 	for _, c := range b.Chunks {
 		a := q.attempts[store.AttemptID(c.Ref)]
 		if a == nil || a.Machine != b.Machine || a.Session != b.Session || a.ExpiredAt != nil && a.EndedAt != nil { // another took over, and writes that again
 			return contract.ErrStale
 		}
+		j, err := q.find(c.Ref.Job) // a final chunk can arrive after Complete
+		if err != nil {
+			return err
+		}
+		if j.Spec.Logs == "none" {
+			continue // acknowledge the old worker without moving the stored cursor
+		}
 		if c.Span != nil && (c.Text != "" || !c.Span.Valid()) {
 			return fieldErr(contract.CodeRequestInvalid, "chunks", "log span is invalid")
 		}
+		kept = append(kept, c)
 	}
-	if len(b.Chunks) == 0 {
+	if len(kept) == 0 {
 		return nil
 	}
 	return q.tx(func(w *txn) error {
 		w.extra = append(w.extra, func(tx *store.Tx) error {
-			for _, c := range b.Chunks {
+			for _, c := range kept {
 				if err := appendLog(tx, c, w.now); err != nil {
 					return err
 				}

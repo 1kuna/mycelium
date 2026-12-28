@@ -366,6 +366,7 @@ type EnvironmentView struct {
 	Reason          string        `json:"reason,omitempty"`
 	TemporaryMethod string        `json:"temporary_method,omitempty"`
 	TemporaryReason string        `json:"temporary_reason,omitempty"`
+	NPMReason       string        `json:"npm_reason,omitempty"`
 }
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing

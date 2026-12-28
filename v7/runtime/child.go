@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -139,8 +140,10 @@ func RunChild() {
 			err = mountEnvironment(args, false)
 		}
 	case "overlay-open":
-		err = openEnvironmentOverlay(os.Args[3:], int(contract.OverlayStageCount), true)
+		err = openEnvironmentOverlay(os.Args[3:], int(contract.OverlayStageCount), false)
 	case "overlay-open-volatile":
+		err = openEnvironmentOverlay(os.Args[3:], 1, false)
+	case "overlay-open-npm":
 		err = openEnvironmentOverlay(os.Args[3:], 1, true)
 	case "overlay-set", "overlay-attach":
 		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-attach")
@@ -253,7 +256,7 @@ func supervise(path string, disposable bool) int {
 	finish := func(rec exitRecord) int {
 		// Publish only the typed cause, to both the live stream and the
 		// spool an adopting worker reads. Installer output is private.
-		if c := rec.cause(); c != nil && (p == nil || !p.Policy.IsolatedBuild) {
+		if c := rec.cause(); c != nil && (p == nil || !p.Policy.IsolatedBuild && !p.DiscardOutput) {
 			line := "mycelium: " + c.Code
 			if c.Reason != "" {
 				line += ": " + c.Reason
@@ -341,7 +344,11 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
-	endEngines := superviseEngines(p, io.MultiWriter(log, os.Stdout))
+	var live io.Writer = os.Stdout
+	if p.DiscardOutput {
+		live = io.Discard
+	}
+	endEngines := superviseEngines(p, io.MultiWriter(log, live))
 	defer endEngines()
 	launchCommand := "launch"
 	if p.Policy.IsolatedBuild {
@@ -401,17 +408,29 @@ func supervise(path string, disposable bool) int {
 	} else {
 		cmd.ExtraFiles = append([]*os.File{statusW}, mounts...)
 		cmd.Stderr = &setupStderr
+		if p.DiscardOutput {
+			cmd.Stderr = io.Discard
+		}
 		cmd.WaitDelay = time.Second
 	}
 	ctl, err := cmd.StdinPipe()
 	if err != nil {
 		return fault(err)
 	}
+	watchSuite := testChild && p.TestScratch != ""
+	var suiteEnded atomic.Bool
+	if watchSuite {
+		done := make(chan struct{})
+		defer close(done)
+		if err := watchTestSuite(p.TestScratch, ctl, done, &suiteEnded); err != nil {
+			return fault(err)
+		}
+	}
 	terms := make(chan os.Signal, 1)
 	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	// A cgroup survives the supervisor. Leave its teardown to the worker,
-	// which can reach even members hidden from a process table scan.
-	if !p.KernelGroup {
+	// The worker tears down cgroups. A test suite may take that worker
+	// with it, so its supervisor also collects orphaned children.
+	if !p.KernelGroup || watchSuite {
 		if err := track(); err != nil {
 			return fault(err)
 		}
@@ -434,7 +453,8 @@ func supervise(path string, disposable bool) int {
 	copied := make(chan struct{})
 	go func() {
 		defer close(copied)
-		relaySupervisorOutput(outR, log, os.Stdout, os.Stderr)
+		defer outR.Close()
+		relaySupervisorOutput(outR, log, live, os.Stderr)
 	}()
 	go func() {
 		for sig := range terms {
@@ -517,7 +537,9 @@ func supervise(path string, disposable bool) int {
 	}
 	waitErr := cmd.Wait()
 	endEngines()
-	if !p.KernelGroup {
+	// A live worker owns cgroup teardown. Waiting here would prevent it
+	// from receiving the exit it needs to start that teardown.
+	if !p.KernelGroup || suiteEnded.Load() {
 		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
 			return fault(err)
 		}

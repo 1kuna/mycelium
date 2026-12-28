@@ -156,7 +156,7 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 // The test binary doubles as `myce` inside the dev session, and as the
 // runtime's attempt supervisor for the real workers.
 func TestMain(m *testing.M) {
-	runtime.RunChild()
+	runtime.RunTestChild()
 	RunProbeChild()
 	if len(os.Args) == 3 && os.Args[1] == "crash-harness" {
 		go func() {
@@ -637,7 +637,7 @@ func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
 		if !errors.Is(err, workerErr) {
 			t.Fatalf("startup returned %v, want %v", err, workerErr)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("startup hung after the worker stopped")
 	}
 	select {

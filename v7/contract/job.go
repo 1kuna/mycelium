@@ -291,6 +291,16 @@ type Cause struct {
 	GuestVersion int      `json:"guest_version,omitempty"`  // with CauseGuestUnsuited: the GuestVersion of the program that said so
 }
 
+// WithoutBuildOutput removes diagnostic text that may have come from a job.
+func (c *Cause) WithoutBuildOutput() *Cause {
+	if c == nil || c.Code != CauseEnvironmentBuildFailed {
+		return c
+	}
+	out := *c
+	out.Reason = BuildDiagnosticReason(out.DetailCode)
+	return &out
+}
+
 // BuildTiming qualifies a failed preparation only when its worker reported a duration.
 func (c *Cause) BuildTiming() string {
 	if c.BuildSeconds == nil {
@@ -515,6 +525,8 @@ type WaitReply struct {
 }
 
 type WaitState struct {
+	ExitCode        *int        `json:"exit_code,omitempty"`
+	Logs            string      `json:"logs,omitempty"`
 	NoStartRecorded bool        `json:"no_start_recorded,omitempty"`
 	Priority        string      `json:"priority,omitempty"`
 	Next            string      `json:"next,omitempty"`
@@ -798,4 +810,3 @@ const CodeCompletionTargetUnregistered = "completion_target_unregistered"
 
 // CodeFileStoreUnavailable is a retryable HTTP 503 while the backing volume is unavailable.
 const CodeFileStoreUnavailable = "file_store_unavailable"
-const CodeCheckpointIntegrityFailed = "checkpoint_integrity_failed"

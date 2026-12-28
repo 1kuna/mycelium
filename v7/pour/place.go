@@ -106,12 +106,16 @@ func (p *pass) place(j *job) {
 		return
 	}
 	why, c := p.gather(j, routes)
-	p.out.Reasons[v.ID] = why
 	if o := v.Opening; o != nil && p.out.Openings[v.ID] == nil {
-		if m := p.byID[o.Machine]; m != nil && (m.v.Silent || !m.v.Fresh) {
-			p.keep(v.ID, o) // one late check-in must not cost it its place
+		// Keep the turn, never the old capacity.
+		if m := p.byID[o.Machine]; m != nil && !m.v.Lost && m.refresh {
+			p.keep(v.ID, o)
+			if why.Machine == o.Machine && why.Code == m.block.Code && m.v.Fresh && !m.v.Silent {
+				why.Detail = "keeping this job's place while the worker refreshes its readings"
+			}
 		}
 	}
+	p.out.Reasons[v.ID] = why
 	s := stuck{j: j, why: why}
 	if c != nil {
 		s.r, s.opens = c.r, c.at

@@ -356,7 +356,6 @@ type ParityApproval struct {
 // disk I/O and are never called under the queue lock.
 type Blobs interface {
 	Stat(ctx context.Context, ref FileRef) (bool, error)
-	VerifyCheckpoint(ctx context.Context, ref FileRef) (bool, error)
 	// Expired: retention removed these bytes and nothing stored them again.
 	Expired(ctx context.Context, ref FileRef) (bool, error)
 	Open(ctx context.Context, ref FileRef) (io.ReadCloser, error)
@@ -484,6 +483,7 @@ type ProcessSpec struct {
 	EnvOverlay      *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
 	OverlayStage    OverlayStage
+	NPMModules      string // published node_modules path eligible for a private Linux view
 	// PreserveScratch keeps worker protocols and post-exit reports on disk.
 	PreserveScratch bool
 	Check           bool     `json:"-"` // an extension's check, before the command
@@ -493,6 +493,7 @@ type ProcessSpec struct {
 	Background      bool     // shared host: background priority
 	Production      bool     // internal: give this production tree a core-scheduling cookie
 	Share           int      // of the processors and disk, see Share; zero is the least
+	DiscardOutput   bool     `json:"discard_output,omitempty"` // drain payload output without recording or relaying it
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
@@ -518,8 +519,8 @@ type ProcessSpec struct {
 	// Observe makes a suspended local supervisor available to the memory
 	// sampler before Record. It conveys no authority to run the command.
 	Observe func(Process) `json:"-"`
-	// EnvironmentStatus lets the runner record whether disposable temporary
-	// storage used a volatile view or the ordinary directories on this host.
+	// EnvironmentStatus reports the runner's disposable launch views and
+	// explains when a writable npm view was unavailable.
 	EnvironmentStatus func(EnvironmentView) `json:"-"`
 }
 
@@ -572,10 +573,11 @@ const ImageCopiesDir = "launch-copies"
 // leases the attempt directory until preparation hands off custody. Outputs,
 // checkpoints and kept files have separate attempt paths.
 type EnvironmentOverlay struct {
-	Image  string
-	Root   string
-	Mounts [OverlayStageCount]*os.File `json:"-"`
-	Lease  *os.File                    `json:"-"`
+	Image       string
+	Root        string
+	MemoryUpper bool                        `json:"memory_upper,omitempty"`
+	Mounts      [OverlayStageCount]*os.File `json:"-"`
+	Lease       *os.File                    `json:"-"`
 }
 
 func (v EnvironmentOverlay) Close() {
@@ -736,6 +738,7 @@ type EnvRequest struct {
 	Devices                 []Device // only these cards (#2832)
 	HostFingerprint         string   // a CPU variant's check requalifies when it changes
 	Args                    []string // an extension's job arguments
+	PrivateOutput           bool     // installer diagnostics stay in memory; discard setup and qualification output
 	Logs                    io.Writer
 	// JobEnv is the launching attempt's environment around an activation,
 	// as its command gets it (procenv.Attempt). Only a check job keeps its

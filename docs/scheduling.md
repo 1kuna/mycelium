@@ -310,7 +310,7 @@ protects future starts while running attempts finish. Single-variant
 extensions and plain commands still rely on
 authored target restrictions (#3123).
 
-In v8, `myce spec check --resolve` checks this approval before offering a
+`myce spec check --resolve` checks this approval before offering a
 production target. When approval is the missing step, the report names the
 execution kind and returns a `parity_required` hold. Approval can change
 after preview. The queue checks it again before delivery.
@@ -368,10 +368,6 @@ starts the command. If the room still isn't there, the job waits a minute or
 more before that computer tries again, and loses no attempt. The planner keeps that room available while a
 shared launch is pending. Even a CPU job can briefly wait for this reason.
 Once the commands start, CPU jobs can again use reclaimable file cache.
-
-While programs on such a machine stall on memory, a CPU job starts only if it
-fits in RAM nothing uses, not even file cache. GPU jobs wait until the
-stall has passed. At the RAM reserve nothing new starts.
 
 ## Usage and idle time
 

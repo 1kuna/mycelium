@@ -28,6 +28,39 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	return r.prepareOverlay(ctx, view, leaseRoot, isolation, int(contract.OverlayStageCount), "overlay-open")
 }
 
+func (r *Runner) prepareNPMOverlay(ctx context.Context, p *plan, path, isolation string) string {
+	if path == "" {
+		return ""
+	}
+	const readOnly = "node_modules stays read-only: "
+	h, ok := r.host.(linuxHost)
+	if !ok || h.slice == "" {
+		return readOnly + "the worker has no per-job memory accounting"
+	}
+	image := canonical(path)
+	if !filepath.IsAbs(path) ||
+		!containedIn(p.Policy.ReadOnly, image) || slices.ContainsFunc(p.Policy.Hide, func(hide string) bool {
+		return within(hide, image) || within(image, hide)
+	}) {
+		return readOnly + "the package directory cannot be mounted in this job"
+	}
+	base := filepath.Join(p.Dirs.Root, ".myce-volatile")
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return readOnly + "the worker could not create a writable package view"
+	}
+	root, err := os.MkdirTemp(base, "view-")
+	if err != nil {
+		return readOnly + "the worker could not create a writable package view"
+	}
+	view := contract.EnvironmentOverlay{Image: image, Root: root, MemoryUpper: true}
+	if err := r.prepareOverlay(ctx, &view, p.Dirs.Root, isolation, 1, "overlay-open-npm"); err != nil {
+		cleanupVolatileOverlays(&plan{Dirs: p.Dirs, VolatileOverlays: []contract.EnvironmentOverlay{view}})
+		return readOnly + "OverlayFS is unavailable on this worker"
+	}
+	p.VolatileOverlays = append(p.VolatileOverlays, view)
+	return ""
+}
+
 func (r *Runner) prepareVolatileOverlays(ctx context.Context, dirs contract.AttemptDirs, preserveScratch bool) ([]contract.EnvironmentOverlay, error) {
 	base := filepath.Join(dirs.Root, ".myce-volatile")
 	paths := []string{dirs.Tmp}
@@ -113,7 +146,7 @@ func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err != nil {
 		return err
 	}
-	prepared := contract.EnvironmentOverlay{Image: image, Root: root, Lease: lease}
+	prepared := contract.EnvironmentOverlay{Image: image, Root: root, MemoryUpper: view.MemoryUpper, Lease: lease}
 	defer func() {
 		if err != nil {
 			prepared.Close()
@@ -122,11 +155,13 @@ func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err := unix.Flock(int(lease.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("lease environment view: %w", err)
 	}
-	for _, dir := range []string{"upper", "work"} {
-		// A volatile workdir cannot be reused. Recovery must settle the
-		// previous attempt and remove its view, including both directories.
-		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
-			return err
+	if !view.MemoryUpper {
+		for _, dir := range []string{"upper", "work"} {
+			// A volatile workdir cannot be reused. Recovery must settle the
+			// previous attempt and remove its view, including both directories.
+			if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -241,13 +276,25 @@ func receiveOverlays(socket, attachments int) ([]int, error) {
 // openEnvironmentOverlay runs only inside the privileged, rootless mount
 // helper. Moving each detached attachment into a launch namespace consumes
 // that attachment. All attachments share one volatile overlay superblock.
-func openEnvironmentOverlay(args []string, stages int, volatile bool) error {
+func openEnvironmentOverlay(args []string, stages int, memoryUpper bool) error {
 	if len(args) != 2 {
 		return errors.New("runtime: overlay open needs an image and an attempt directory")
 	}
 	image, root := args[0], args[1]
 	goruntime.LockOSThread()
-	if err := mountOverlay(image, root, volatile); err != nil {
+	if memoryUpper {
+		// The job's cgroup pays for copy-up. The kernel's default tmpfs
+		// size also bounds writes from jobs without a memory limit.
+		if err := unix.Mount("tmpfs", root, "tmpfs", unix.MS_NODEV|unix.MS_NOSUID, "mode=0700"); err != nil {
+			return fmt.Errorf("mount npm overlay upper: %w", err)
+		}
+		for _, dir := range []string{"upper", "work"} {
+			if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+				return err
+			}
+		}
+	}
+	if err := mountOverlay(image, root, !memoryUpper); err != nil {
 		return err
 	}
 	var mounts []int

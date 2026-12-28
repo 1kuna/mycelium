@@ -126,7 +126,7 @@ func walkDirectory(ctx context.Context, root string, s source, visit func(name, 
 		if err != nil {
 			return err
 		}
-		if name == ".git" || name == filepath.Join(".mycelium", "receipts") {
+		if name == ".git" || name == filepath.Join(".mycelium", "receipts") || d.IsDir() && returnStaging(p) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -302,12 +302,6 @@ func (pl *plan) checkSource(stage string, source manifest) error {
 			return refusal(64, "entry_source_invalid: "+err.Error())
 		}
 	}
-}
-
-// freezeSource writes the source bundle to stage and returns its parts and
-// exported names. identifySource has resolved pl.Source.
-func (pl *plan) freezeSource(ctx context.Context, stage string) (manifest, map[string]bool, error) {
-	return pl.writeSource(ctx, stage, "")
 }
 
 func (pl *plan) writeSource(ctx context.Context, stage, cache string) (manifest, map[string]bool, error) {
