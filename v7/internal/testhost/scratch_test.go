@@ -31,6 +31,14 @@ func TestMain(m *testing.M) {
 	os.Exit(Run(m))
 }
 
+func TestTempDirUsesSuiteScratch(t *testing.T) {
+	dir, suite := t.TempDir(), os.TempDir()
+	relative, err := filepath.Rel(suite, dir)
+	if err != nil || !filepath.IsLocal(relative) {
+		t.Fatalf("test fixture %q is outside suite scratch %q", dir, suite)
+	}
+}
+
 func TestNextRunClearsOnlyKilledRuns(t *testing.T) {
 	temp := t.TempDir()
 	t.Cleanup(func() { remove(temp) })
