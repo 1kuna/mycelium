@@ -1748,8 +1748,14 @@ func TestCoresNow(t *testing.T) {
 				l = coreLog{}
 			}
 			use := l.now(start, start.Add(time.Duration(s+1)*time.Second), r)
-			if s < c.from || s >= restart && s < restart+120 || use == nil { // a new worker needs a while
+			// The estimate needs a second on a processor, and a restarted
+			// worker needs time to build a new sample history.
+			if s < c.from || float64(s+1)*c.share < 1 || s >= restart && s < restart+120 {
 				continue
+			}
+			if use == nil {
+				t.Errorf("%s: no estimate after %d s", name, s)
+				break
 			}
 			if got := use.wants; got < c.least-0.01 || got > c.most+0.01 || math.Abs(use.cores-got*c.share) > 0.01 {
 				t.Errorf("%s: after %d s it uses %.2f cores and wants %.2f", name, s, use.cores, got)
