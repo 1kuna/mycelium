@@ -38,6 +38,13 @@ if [[ $mode == quick && -z $selection ]]; then
   python3 scripts/gate-related.py "${2:-origin/main}" > "$selection"
 fi
 
+# Go 1.26 uses GOTMPDIR for both compilation and t.TempDir. Keep builds
+# on scratch, but let tests that need a disk identity or an overlay upper
+# layer use the job's ordinary filesystem.
+if [[ $OSTYPE == linux* && -n ${MYCE_JOB_ID:-} ]]; then
+  export GATE_TEST_WORK=${MYCE_WORK_DIR:?missing job work directory}
+fi
+
 # Isolate dev fixtures from installed config and credentials.
 for setting in ${!MYCE_@}; do
   unset "$setting"

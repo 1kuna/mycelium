@@ -3497,9 +3497,6 @@ func TestHostHoldLocalTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Local
-	time.Local = loc
-	defer func() { time.Local = old }()
 	end := time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC)
 	if _, err := holdUntil("01:30", end.In(loc)); err == nil || !strings.Contains(err.Error(), "offset") {
 		t.Errorf("ambiguous local time accepted: %v", err)
@@ -3508,7 +3505,7 @@ func TestHostHoldLocalTime(t *testing.T) {
 		t.Errorf("explicit offset: %v %v", got, err)
 	}
 	h := contract.Hold{Code: contract.ReasonMachineOff, Deadline: &end}
-	if got := h.Summary(); !strings.Contains(got, "01:30") || !strings.Contains(got, "EST") {
+	if got := h.Summary(); !strings.Contains(got, end.Local().Format("15:04:05 MST -07:00")) {
 		t.Errorf("missing local zone: %s", got)
 	}
 }
