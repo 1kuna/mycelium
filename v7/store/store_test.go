@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -35,14 +36,28 @@ func TestChangeLog(t *testing.T) {
 	if len(got) != 2 || got[1].Changes[0].Op != "delete" || got[1].Changes[0].ID != "k" {
 		t.Fatalf("published %+v", got)
 	}
-	commits, err := d.Changes(0, 10)
-	if err != nil || len(commits) != 2 || commits[0].Seq != 1 || len(commits[0].Changes) != 2 || commits[0].Changes[0].Table != Jobs {
-		t.Fatalf("%+v %v", commits, err)
+	var rows []Commit
+	err = d.VisitChanges(context.Background(), 0, seq2, func(row Commit) bool {
+		rows = append(rows, row)
+		return true
+	})
+	if err != nil || len(rows) != 3 || rows[0].Seq != seq1 || rows[1].Seq != seq1 || rows[2].Seq != seq2 {
+		t.Fatalf("replayed %+v: %v", rows, err)
+	}
+	for _, row := range rows {
+		if len(row.Changes) != 1 {
+			t.Fatalf("expected one change per replayed row, got %+v", row)
+		}
+	}
+	job, put, deleted := rows[0].Changes[0], rows[1].Changes[0], rows[2].Changes[0]
+	if job.Table != Jobs || job.ID != "j1" || put.Table != Settings || put.ID != "k" || put.Op != "put" ||
+		deleted.Table != Settings || deleted.ID != "k" || deleted.Op != "delete" {
+		t.Fatalf("unexpected replay order: %+v", rows)
 	}
 	// The log says what changed without copying it: a parent job's row is
 	// hundreds of kilobytes and changes with each of its pieces.
-	if job := string(commits[0].Changes[0].Data); job != `{"id":"j1","revision":0,"state":"queued"}` || commits[0].Changes[1].Data != nil {
-		t.Fatalf("logged %s and %s", job, commits[0].Changes[1].Data)
+	if string(job.Data) != `{"id":"j1","revision":0,"state":"queued"}` || put.Data != nil {
+		t.Fatalf("logged %s and %s", job.Data, put.Data)
 	}
 	if err := d.Read(func(tx *Tx) error { return tx.Put(Settings, "x", 1) }); err == nil {
 		t.Fatal("write in a read transaction")
