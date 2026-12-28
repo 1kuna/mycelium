@@ -202,3 +202,27 @@ touch built; exec sleep 60`)
 	proc.Terminate()
 	waitExitOf(t, proc)
 }
+
+func TestEngineSelection(t *testing.T) {
+	for _, key := range []string{"DOCKER_HOST", "DOCKER_CONTEXT", "CONTAINER_HOST"} {
+		env := key + "=explicit"
+		p := &plan{Members: []member{{Env: []string{env}}}}
+		engineEnv(p)
+		useEngines(p)
+		if p.EngineDir != "" || !p.ExternalEngine || len(p.main().Env) != 1 || p.main().Env[0] != env {
+			t.Fatalf("overrode %s", key)
+		}
+	}
+	p := &plan{Policy: policy{Sandbox: true}, Members: []member{{}}}
+	engineEnv(p)
+	if p.EngineDir != "" {
+		t.Fatal("sandbox gained host engine access")
+	}
+	p.Policy.Sandbox = false
+	p.EngineDir = t.TempDir() // already exists: supervisor cannot claim this folder
+	defer superviseEngines(p, io.Discard)()
+	useEngines(p)
+	if len(p.main().Env) != 0 {
+		t.Fatal("redirected to a missing socket")
+	}
+}

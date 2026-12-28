@@ -719,6 +719,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	if err != nil {
 		return 125, err
 	}
+	useEngines(p)
 	// Handled and dropped (never ignored, which members would inherit): only
 	// main receives the save request, and only through stdin.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)

@@ -34,6 +34,10 @@ func podmanSocket() string {
 }
 
 func engineEnv(p *plan) {
+	// A host engine would let a sandboxed command bypass its filesystem policy.
+	if p.Policy.Sandbox {
+		return
+	}
 	custom := slices.ContainsFunc(p.Members, func(m member) bool {
 		return slices.ContainsFunc(m.Env, func(s string) bool {
 			return strings.HasPrefix(s, "DOCKER_HOST=") || strings.HasPrefix(s, "DOCKER_CONTEXT=") || strings.HasPrefix(s, "CONTAINER_HOST=")
@@ -43,22 +47,32 @@ func engineEnv(p *plan) {
 		p.ExternalEngine = true
 		return
 	}
-	for key, upstream := range map[string]string{"DOCKER_HOST": dockerSocket, "CONTAINER_HOST": podmanSocket()} {
-		if f, err := os.Stat(upstream); err != nil || f.Mode()&os.ModeSocket == 0 {
+	for _, socket := range []string{dockerSocket, podmanSocket()} {
+		if isSocket(socket) {
+			p.EngineDir = "/tmp/mc-" + rand.Text()
+			return
+		}
+	}
+}
+
+func isSocket(path string) bool {
+	f, err := os.Lstat(path)
+	return err == nil && f.Mode()&os.ModeSocket != 0
+}
+
+// Set the endpoint inside the launcher only after the supervisor has bound
+// it. On setup failure leave the client's own default entirely untouched.
+func useEngines(p *plan) {
+	if p.EngineDir == "" || p.Policy.Sandbox {
+		return
+	}
+	for key, socket := range map[string]string{"DOCKER_HOST": dockerSocket, "CONTAINER_HOST": podmanSocket()} {
+		path := filepath.Join(p.EngineDir, filepath.Base(socket))
+		if !isSocket(path) {
 			continue
 		}
 		for i := range p.Members {
-			m := &p.Members[i]
-			if slices.ContainsFunc(m.Env, func(s string) bool { return strings.HasPrefix(s, key+"=") || strings.HasPrefix(s, "DOCKER_CONTEXT=") }) {
-				continue
-			}
-			if p.EngineDir == "" {
-				p.EngineDir = "/tmp/mc-" + rand.Text()[:16]
-				if p.Policy.Sandbox {
-					p.Policy.Write = append(p.Policy.Write, p.EngineDir)
-				}
-			}
-			m.Env = append(m.Env, key+"=unix://"+filepath.Join(p.EngineDir, filepath.Base(upstream)))
+			p.Members[i].Env = append(p.Members[i].Env, key+"=unix://"+path)
 		}
 	}
 }
@@ -155,7 +169,7 @@ func (e *engineProxy) serve(l net.Listener, upstream string) {
 }
 
 func superviseEngines(p *plan, log io.Writer) func() {
-	if p.EngineDir == "" || os.Mkdir(p.EngineDir, 0700) != nil {
+	if p.Policy.Sandbox || p.EngineDir == "" || os.Mkdir(p.EngineDir, 0700) != nil {
 		return func() {}
 	}
 	var listeners []net.Listener
@@ -170,18 +184,12 @@ func superviseEngines(p *plan, log io.Writer) func() {
 			e := &engineProxy{upstream: upstream}
 			proxies = append(proxies, e)
 			go e.serve(l, upstream)
-		} else if os.Symlink(upstream, filepath.Join(p.EngineDir, filepath.Base(upstream))) == nil {
-			_ = os.WriteFile(filepath.Join(p.EngineDir, "fallback"), []byte("engine socket unavailable\n"), 0600)
-			fmt.Fprintln(log, "mycelium: container accounting fallback to the engine socket")
 		}
 	}
 	return func() {
 		for _, l := range listeners {
 			l.Close()
 			os.Remove(l.Addr().String() + ".active")
-		}
-		for _, upstream := range []string{dockerSocket, podmanSocket()} {
-			_ = os.Remove(filepath.Join(p.EngineDir, filepath.Base(upstream)))
 		}
 		for _, e := range proxies {
 			e.mu.Lock()
@@ -247,14 +255,15 @@ func (p *process) addContainers(u *usage, pids *[]int) string {
 	if p.plan.EngineDir == "" {
 		return ""
 	}
-	if _, err := os.Stat(filepath.Join(p.plan.EngineDir, "fallback")); err == nil {
-		return "Container accounting fallback to the engine socket"
-	}
 	unknown := false
 	n := 0
-	for _, name := range []string{"docker.sock", "podman.sock"} {
+	for _, upstream := range []string{dockerSocket, podmanSocket()} {
+		name := filepath.Base(upstream)
 		path := filepath.Join(p.plan.EngineDir, name)
 		if _, err := os.Lstat(path + ".active"); err != nil {
+			if !isSocket(path) && isSocket(upstream) {
+				unknown = true
+			}
 			continue
 		}
 		ledger, err := p.ledger(path)

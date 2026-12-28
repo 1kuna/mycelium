@@ -406,3 +406,5 @@ func ownCgroup() (string, error) { return "", nil } // no cgroups on macOS
 func engineEnv(*plan)                                {}
 func superviseEngines(*plan, io.Writer) func()       { return func() {} }
 func (*process) addContainers(*usage, *[]int) string { return "" }
+
+func useEngines(*plan) {}

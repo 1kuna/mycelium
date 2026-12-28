@@ -32,3 +32,6 @@ any TestInterruptedSourceBuildIsNotReused public downloads
 any TestIsolatedUVSourceBuild public downloads
 any TestNativeRegistryWheelSelection public downloads
 any TestPixiBuild pixi and public downloads
+linux TestEngineAdoption disposable Docker and Podman engines
+linux TestEngineSeparation disposable Docker engine
+linux TestEngineBuild disposable Docker engine
