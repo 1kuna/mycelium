@@ -1260,3 +1260,121 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 		t.Run(name, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
+
+func TestModelResume(t *testing.T) {
+	for _, mode := range []string{"stop", "restart", "corrupt", "ignore range", "evict"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			weights := pattern(4 << 20)
+			const prefix = 2 << 20
+			rev := strings.Repeat("a", 40)
+			model := contract.ModelSnapshot{Repo: "org/model", Revision: rev}
+			launch := contract.Launch{Models: map[string]contract.ModelSnapshot{"test": model}}
+			var mu sync.Mutex
+			var ranges []string
+			configs := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					fmt.Fprintf(w, `{"sha":%q,"siblings":[{"rfilename":"config","size":3,"blobId":%q},{"rfilename":"weights","lfs":{"size":%d,"sha256":%q}}]}`, rev, gitBlob("cfg"), len(weights), refOf(weights).SHA256)
+					return
+				}
+				mu.Lock()
+				if strings.HasSuffix(r.URL.Path, "config") {
+					configs++
+					mu.Unlock()
+					io.WriteString(w, "cfg")
+					return
+				}
+				ranges = append(ranges, r.Header.Get("Range"))
+				first := len(ranges) == 1
+				mu.Unlock()
+				if first {
+					w.Write(weights[:prefix])
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				if mode == "ignore range" {
+					w.Write(weights)
+					return
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", prefix, len(weights)-1, len(weights)))
+				w.WriteHeader(http.StatusPartialContent)
+				data := bytes.Clone(weights[prefix:])
+				if mode == "corrupt" {
+					data[0] ^= 1
+				}
+				w.Write(data)
+			}))
+			defer srv.Close()
+			defer cancel()
+			root := t.TempDir()
+			open := func() *Stager { return NewStager(root, "", nil, NewSweeper(0), WithHub(srv.URL, "", srv.Client())) }
+			s := open()
+			var progress ModelProgress
+			done := make(chan error, 2)
+			go func() { done <- s.Prefetch(ctx, progress.Track(ctx), launch) }()
+			deadline := time.Now().Add(10 * time.Second)
+			var report contract.InputFetch
+			for report.Done != prefix+3 {
+				progress.Report(&report)
+				if time.Now().After(deadline) {
+					t.Fatalf("download stalled: %+v", report)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if report.Total != uint64(len(weights))+3 || report.ETA <= 0 {
+				t.Fatalf("progress %+v", report)
+			}
+			if entries := s.Entries(); len(entries) != 1 || !entries[0].InUse || len(s.Cached()) != 0 {
+				t.Fatalf("live partial: %+v", entries)
+			}
+			cancel()
+			if err := <-done; err == nil {
+				t.Fatal("interrupted download succeeded")
+			}
+			if mode == "restart" {
+				s = open()
+				if err := s.PruneStaging(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entries := s.Entries()
+			if len(entries) != 1 || entries[0].InUse || entries[0].ProtectionKey != contract.ModelKey(model) {
+				t.Fatalf("idle partial: %+v", entries)
+			}
+			if mode == "evict" {
+				if ok, err := s.RemoveIfUnchanged(t.Context(), entries[0]); err != nil || !ok || len(s.Entries()) != 0 {
+					t.Fatalf("eviction %v %v", ok, err)
+				}
+				return
+			}
+			go func() { done <- s.Prefetch(t.Context(), t.Context(), launch) }()
+			if mode == "corrupt" {
+				if err := <-done; !errors.Is(err, ErrIntegrity) || len(s.Cached()) != 0 {
+					t.Fatalf("wrong digest: %v %v", err, s.Cached())
+				}
+				return
+			}
+			go func() { done <- s.Prefetch(t.Context(), t.Context(), launch) }()
+			for range 2 {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := time.Now()
+			got, err := s.Stage(t.Context(), launch, t.TempDir())
+			elapsed := time.Since(start)
+			if err != nil || got.Bytes != 0 || elapsed > 2*time.Second || len(s.Entries()) != 1 {
+				t.Fatalf("warm launch: %v %d %v %+v", err, got.Bytes, elapsed, s.Entries())
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if configs != 1 || !slices.Equal(ranges, []string{"", fmt.Sprintf("bytes=%d-", prefix)}) {
+				t.Fatalf("configs %d, ranges %v", configs, ranges)
+			}
+			t.Logf("resume %v, warm staging %s, %d bytes fetched at launch", ranges, elapsed, got.Bytes)
+		})
+	}
+}

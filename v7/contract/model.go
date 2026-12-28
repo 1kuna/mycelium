@@ -422,8 +422,18 @@ func (r AttemptReading) MemoryCharge(pool string, expected uint64) (commit, hold
 	return commit, commit - foot
 }
 
+// InputFetch is present on workers that report refused speculative transfers.
+type InputFetch struct {
+	Job    string        `json:"job,omitempty"`
+	Failed string        `json:"failed,omitempty"`
+	Done   uint64        `json:"done,omitempty"`
+	Total  uint64        `json:"total,omitempty"`
+	ETA    time.Duration `json:"eta,omitempty"`
+}
+
 // Sample is one live reading, taken together.
 type Sample struct {
+	InputFetch     *InputFetch     `json:"input_fetch,omitempty"`
 	DiskAt         time.Time       `json:"disk_at,omitzero"`
 	DiskStale      bool            `json:"disk_stale,omitempty"`
 	Sequence       uint64          `json:"sequence,omitempty"` // monotone within the reporting worker session

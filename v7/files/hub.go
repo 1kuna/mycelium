@@ -2,8 +2,6 @@ package files
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,7 +78,11 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 		}
 	}
 	return s.tree(ctx, key, dir, 0, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
-		return s.hub.snapshot(ctx, m, tmp, func(files []sibling) error {
+		partial := ""
+		if !s.private {
+			partial = filepath.Join(s.root, "partial", filepath.Base(key))
+		}
+		return s.hub.snapshot(ctx, m, tmp, partial, func(files []sibling) error {
 			return s.apart(guest, tmp, func(a *apart) error {
 				for _, f := range files {
 					if err := a.add(f.Name); err != nil {
@@ -133,6 +135,8 @@ func (h hub) public(ctx context.Context, m contract.ModelSnapshot) (bool, error)
 
 // sibling is one file of a hub revision listing.
 type sibling struct {
+	part   string
+	offset int64
 	Name   string `json:"rfilename"`
 	Size   int64  `json:"size"`
 	BlobID string `json:"blobId"`
@@ -146,7 +150,7 @@ type sibling struct {
 // files are verified by the SHA-256 the hub lists; small files by their Git
 // blob SHA-1. keeps says whether the disk tells their names apart, and need
 // asks the sweep for the snapshot's room once its size is known.
-func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string, keeps func([]sibling) error, need func(uint64) error) (uint64, error) {
+func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, partial string, keeps func([]sibling) error, need func(uint64) error) (uint64, error) {
 	res, err := h.get(ctx, h.url("api", "models", m.Repo, "revision", m.Revision)+"?blobs=true")
 	if err != nil {
 		return 0, err
@@ -172,7 +176,12 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 	if err != nil {
 		return 0, err
 	}
-	var total uint64
+	var total, saved uint64
+	if partial != "" {
+		if err := budget.Add("partial/data", 0); err != nil {
+			return 0, err
+		}
+	}
 	for _, f := range info.Siblings {
 		if len(m.Files) > 0 && !want[f.Name] {
 			continue
@@ -181,15 +190,27 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 			return 0, mismatch(errors.New("a hub file name leaves the snapshot"))
 		}
 		want[f.Name] = false
-		picked = append(picked, f)
-		size := f.Size
-		if f.LFS != nil {
-			size = f.LFS.Size
+		size, digest := f.identity()
+		if size < 0 || f.LFS != nil && !validSHA(digest) || f.LFS == nil && (len(digest) != 40 || strings.Trim(digest, "0123456789abcdef") != "") {
+			return 0, mismatch(errors.New("the hub lists an invalid file"))
 		}
-		if err := budget.Add(f.Name, uint64(max(size, 0))); err != nil {
+		if partial != "" {
+			f.part = filepath.Join(partial, sha256Hex([]byte(f.Name+"\x00"+digest)))
+			if st, err := os.Lstat(f.part); err == nil {
+				if !st.Mode().IsRegular() || st.Size() > size {
+					return 0, mismatch(ErrIntegrity)
+				}
+				f.offset = st.Size()
+				saved += uint64(f.offset)
+			} else if !os.IsNotExist(err) {
+				return 0, err
+			}
+		}
+		picked = append(picked, f)
+		if err := budget.Add(f.Name, uint64(size-f.offset)); err != nil {
 			return 0, err
 		}
-		total += uint64(max(size, 0))
+		total += uint64(size)
 	}
 	var missing []string
 	for _, name := range slices.Sorted(maps.Keys(want)) {
@@ -209,51 +230,16 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 	if err := need(budget.Bytes); err != nil {
 		return 0, err
 	}
+	if p, _ := ctx.Value(progressKey{}).(*ModelProgress); p != nil {
+		p.current.Store(&download{start: time.Now(), saved: saved, total: total})
+		defer p.current.Store(nil)
+	}
 	for _, f := range picked {
 		if err := h.fetch(ctx, m, f, filepath.Join(dest, filepath.FromSlash(f.Name))); err != nil {
 			return 0, err
 		}
 	}
 	return total, nil
-}
-
-func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, dest string) error {
-	res, err := h.get(ctx, h.url(m.Repo, "resolve", m.Revision, f.Name))
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if f.LFS != nil {
-		ref := contract.FileRef{SHA256: f.LFS.SHA256, SizeBytes: f.LFS.Size}
-		if !validRef(ref) {
-			return mismatch(errors.New("the hub lists an invalid digest"))
-		}
-		if err := copyVerified(landingReader{ctx, res.Body}, dest, ref); errors.Is(err, ErrIntegrity) {
-			return mismatch(err)
-		} else if err != nil {
-			return fail("input_staging", "io_error", "", err)
-		}
-		h.moved.hub.Add(ref.SizeBytes)
-		return nil
-	}
-	if len(f.BlobID) != 40 {
-		return mismatch(errors.New("the hub lists an invalid blob id"))
-	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, f.Size+1))
-	if err != nil {
-		return fail("input_staging", "connection_refused", "", err)
-	}
-	blob := sha1.New()
-	fmt.Fprintf(blob, "blob %d\x00", len(data))
-	blob.Write(data)
-	if int64(len(data)) != f.Size || hex.EncodeToString(blob.Sum(nil)) != f.BlobID {
-		return mismatch(ErrIntegrity)
-	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
-	}
-	h.moved.hub.Add(int64(len(data)))
-	return os.WriteFile(dest, data, 0o644)
 }
 
 func mismatch(err error) error {
@@ -276,6 +262,10 @@ func (h hub) url(parts ...string) string {
 // download URLs). A refusal no other machine can repair is the job's; network
 // and server faults are this machine's.
 func (h hub) get(ctx context.Context, raw string) (*http.Response, error) {
+	return h.getRange(ctx, raw, 0, 0)
+}
+
+func (h hub) getRange(ctx context.Context, raw string, offset, size int64) (*http.Response, error) {
 	u, err := url.Parse(h.endpoint)
 	if err != nil || u.User != nil || !(u.Scheme == "https" || u.Scheme == "http" && loopback(u.Hostname())) {
 		return nil, fail("input_staging", "storage_unavailable", "", errors.New("the model hub endpoint is HTTPS"))
@@ -283,6 +273,9 @@ func (h hub) get(ctx context.Context, raw string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return nil, err
+	}
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
 	if h.tokenFile != "" {
 		if token, err := os.ReadFile(h.tokenFile); err == nil && len(strings.TrimSpace(string(token))) > 0 {
@@ -295,7 +288,7 @@ func (h hub) get(ctx context.Context, raw string) (*http.Response, error) {
 		done()
 		return nil, fail("input_staging", "connection_refused", "", err)
 	}
-	if res.StatusCode == http.StatusOK {
+	if res.StatusCode == http.StatusOK || offset > 0 && res.StatusCode == http.StatusPartialContent && res.Header.Get("Content-Range") == fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size) {
 		tick()
 		res.Body = &hubBody{ReadCloser: res.Body, tick: tick, done: done}
 		return res, nil

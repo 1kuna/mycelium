@@ -559,27 +559,42 @@ func (p *pass) yieldDisk(j *job, r *route) bool {
 	return ok
 }
 
-// prefetch sends each machine the inputs of the first job expected there, so
-// it starts with nothing left to fetch.
+// Use input identities, not the disk estimate. A snapshot need not
+// declare its size, and several snapshots can share one estimate.
+func (p *pass) needsInputs(j *job, m *machine) bool {
+	v := j.v
+	return !v.Ephemeral && m.v.Inventory.RetainsData(0) &&
+		m.v.Holds.Blocking(v.Project, v.Class) == nil && p.s.Policy.MachineRestriction(v.Project, v.Class, m.v.ID) == "" &&
+		slices.ContainsFunc(v.Inputs, func(key string) bool { return !m.disk.have[key] }) &&
+		slices.ContainsFunc(v.Variants, func(x contract.Variant) bool {
+			lane, ok := m.v.Inventory.Lane(x.Target)
+			return ok && !isPrivate(v, &x) && (v.ParityKinds == nil || x.Target.On(lane.Kind).ApprovedBy(v.ParityKinds))
+		})
+}
+
+// One download at a time. Each cache report advances the ranked list.
 func (p *pass) prefetch() {
 	for _, j := range p.waiting {
-		m := p.byID[p.out.Reasons[j.v.ID].Machine]
-		if m == nil || j.start != nil || j.v.Ephemeral || j.v.SetupDisk == nil || p.out.Prefetch[m.v.ID] != "" || !m.v.Inventory.RetainsData(0) ||
-			m.v.Holds.Blocking(j.v.Project, j.v.Class) != nil || p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" ||
-			!slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool {
-				lane, ok := m.v.Inventory.Lane(v.Target)
-				return ok && !isPrivate(j.v, &v) && (j.v.ParityKinds == nil || v.Target.On(lane.Kind).ApprovedBy(j.v.ParityKinds))
-			}) {
+		id := j.v.ID
+		m := p.byID[p.out.Reasons[id].Machine]
+		if m == nil || j.start != nil || p.out.Prefetch[m.v.ID] != "" || !p.needsInputs(j, m) {
 			continue
 		}
-		for key := range j.v.SetupDisk.Cache {
-			if !m.disk.have[key] {
-				if p.out.Prefetch == nil {
-					p.out.Prefetch = map[string]string{}
+		if p.out.Prefetch == nil {
+			p.out.Prefetch = map[string]string{}
+		}
+		p.out.Prefetch[m.v.ID] = id
+		if f := m.v.Sample.InputFetch; f != nil && f.Job == id && f.Total > 0 {
+			x := p.out.Reasons[id]
+			x.Detail = fmt.Sprintf("downloading its model, %.2f of %.2f GB", float64(f.Done)/1e9, float64(f.Total)/1e9)
+			if f.ETA > 0 {
+				x.Detail += fmt.Sprintf(", about %s left", f.ETA.Round(time.Second))
+				if x.Code == contract.ReasonPreparing {
+					at := p.now.Add(f.ETA)
+					x.By = &at
 				}
-				p.out.Prefetch[m.v.ID] = j.v.ID
-				break
 			}
+			p.out.Reasons[id] = x
 		}
 	}
 }

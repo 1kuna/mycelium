@@ -216,6 +216,8 @@ type worker struct {
 	sharedAsked       time.Time         // when kept environments last woke the cleaner
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	productionDisk    map[string]uint64 // the same for waiting production
+	prefetchFailed    string
+	modelProgress     *files.ModelProgress
 	prefetchEvictions uint64
 	prefetchHint      string             // coalesce an uninterrupted series of successful hints
 	prefetchActive    string             // may still be finishing after a hint was withdrawn
@@ -1208,6 +1210,7 @@ func (w *worker) cycle(ctx context.Context) {
 		if w.prefetching != nil {
 			w.prefetchEnd()
 		}
+		w.prefetchFailed, w.modelProgress = "", nil
 		w.prefetchHint, w.prefetchActive, w.prefetchStop, w.prefetching = "", "", nil, nil
 	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
@@ -1322,7 +1325,9 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		w.prefetching, w.prefetchEnd = context.WithCancel(ctx)
 	}
 	all := w.prefetching
-	run, stop := context.WithCancel(all)
+	progress := new(files.ModelProgress)
+	w.modelProgress = progress
+	run, stop := context.WithCancel(progress.Track(all))
 	w.prefetchHint, w.prefetchEvictions = job, evictions
 	w.prefetchActive, w.prefetchStop = job, stop
 	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
@@ -1338,12 +1343,20 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		current := run.Err() == nil
 		if current {
 			w.prefetchActive, w.prefetchStop = "", nil
+			if err == nil {
+				w.prefetchFailed = ""
+			} else if !requestStale(err) {
+				w.prefetchFailed = job
+			}
 			if err != nil {
 				w.prefetchHint = ""
 			}
 		}
 		w.mu.Unlock()
-		if current && err != nil {
+		if current && err == nil {
+			w.requestSample()
+		}
+		if current && err != nil && !requestStale(err) {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
 	})
@@ -1758,6 +1771,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	}
 	matched := pairedLocked()
 	if matched {
+		if w.prefetchHint != "" && !slices.Equal(w.diskCached, cached) {
+			w.poke()
+		}
 		w.diskReady, w.diskCached = ready, cached
 		w.diskBuilds = builds
 	}
@@ -2076,6 +2092,10 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 		NeededVersion:      w.neededVersion,
+	}
+	if _, ok := w.cfg.API.(contract.PrefetchSource); ok && retain && w.ledger != "" {
+		c.Sample.InputFetch = &contract.InputFetch{Job: w.prefetchActive, Failed: w.prefetchFailed}
+		w.modelProgress.Report(c.Sample.InputFetch)
 	}
 	c.Sample.Relieves = true
 	c.BuildRAM = w.cleanupRAMLocked()
