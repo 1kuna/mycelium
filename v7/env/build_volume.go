@@ -272,7 +272,8 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 	if err != nil {
 		return err
 	}
-	if !mounted {
+	// An unmounted macOS image can still hold the entire backing file.
+	if !mounted && runtime.GOOS != "darwin" {
 		return nil
 	}
 	if v, ok := buildVolumes.LoadAndDelete(work); ok {
@@ -291,7 +292,7 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 		}
 		time.Sleep(250 * time.Millisecond)
 		mounted, checkErr := mountedBuildVolume(stage, work)
-		if checkErr != nil || !mounted {
+		if checkErr != nil || !mounted && runtime.GOOS != "darwin" {
 			return checkErr
 		}
 		err = detach(ctx, work)
