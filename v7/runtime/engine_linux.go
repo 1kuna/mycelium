@@ -313,9 +313,9 @@ func (p *process) addContainers(u *usage, pids *[]int) string {
 	return ""
 }
 
-// Detaching from a CLI is common for job-local services. A restart policy
-// explicitly asks the engine to keep the service alive beyond the command.
-// Never stop via a name (even a full ID can become another container's name).
+// Detaching from a CLI is common for job-local services. The supervisor does
+// not stop containers because leaving a service running may be intentional.
+// It reports proven leftovers by querying the exact ID from the ledger.
 func reportContainer(socket, id string, log io.Writer) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
