@@ -142,6 +142,10 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 		return nil, nil, err
 	}
 	defer f.Close()
+	return unpack(f, dir)
+}
+
+func unpack(f io.Reader, dir string) (names, left []string, err error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, nil, err
 	}
@@ -229,16 +233,87 @@ type landing struct {
 // replaces an edit, or the result of a run requested later. A file it put back
 // once stays as it is now, unless again says the caller wants it anew.
 func Land(ctx context.Context, id string, archives map[string]string, again bool) (l Landed, err error) {
-	r := jobReceipt(id)
-	if r == nil {
-		return l, errors.New("this checkout didn't submit " + id)
+	streams := Archives{}
+	for key, file := range archives {
+		streams[key] = func(dst io.Writer) error {
+			f, err := os.Open(file)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = io.Copy(dst, f)
+			return err
+		}
 	}
-	root := r.root
-	results := filepath.Join(root, ".mycelium", "results")
-	l.Dir = filepath.Join(results, id)
-	if err := ownFolder(results); err != nil {
+	return Receive(ctx, id, streams, "", again)
+}
+
+// Archives maps trial keys to downloads that verify the entire stream.
+type Archives map[string]func(io.Writer) error
+
+// Receive extracts every trial privately on the destination volume. A failed
+// transfer must not replace even an earlier trial or a previous conflict copy.
+func Receive(ctx context.Context, id string, archives Archives, out string, again bool) (l Landed, err error) {
+	var r *receipt
+	base := out
+	if out == "" {
+		r = jobReceipt(id)
+		if r == nil {
+			return l, errors.New("this checkout didn't submit " + id)
+		}
+		base = filepath.Join(r.root, ".mycelium", "results")
+		if err := ownFolder(base); err != nil {
+			return l, err
+		}
+	} else if err := os.MkdirAll(base, 0755); err != nil {
 		return l, err
 	}
+	stage, err := os.MkdirTemp(base, ".myce-result-")
+	if err != nil {
+		return l, err
+	}
+	defer os.RemoveAll(stage)
+	writers := map[string][]string{}
+	for _, key := range slices.Sorted(maps.Keys(archives)) {
+		if key != "" && !filepath.IsLocal(key) {
+			return l, errors.New("invalid trial name")
+		}
+		names, left, err := extract(archives[key], filepath.Join(stage, key))
+		if err != nil {
+			return l, err
+		}
+		for _, name := range names {
+			if !slices.Contains(writers[name], key) {
+				writers[name] = append(writers[name], key)
+			}
+		}
+		l.Left = append(l.Left, left...)
+	}
+	slices.Sort(l.Left)
+	l.Left = slices.Compact(l.Left)
+	if out != "" {
+		dest, err := os.OpenRoot(out)
+		if err != nil {
+			return l, err
+		}
+		defer dest.Close()
+		for name, keys := range writers {
+			for _, key := range keys {
+				rel := filepath.Join(key, name)
+				if err := dest.MkdirAll(filepath.Dir(rel), 0755); err != nil {
+					return l, err
+				}
+				if err := dest.Rename(filepath.Join(filepath.Base(stage), rel), rel); err != nil {
+					return l, err
+				}
+				l.Files = append(l.Files, path.Join(filepath.ToSlash(out), key, name))
+			}
+		}
+		slices.Sort(l.Files)
+		return l, nil
+	}
+	root, results := r.root, base
+	l.Dir = filepath.Join(results, id)
 	unlock, err := lockCheckout(ctx, filepath.Join(results, "land.lock"), nil, "", id)
 	if err != nil {
 		return l, err
@@ -255,23 +330,11 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		return l, err
 	}
 	defer func() { err = errors.Join(err, writeJSON(record, landed), writeJSON(own, done)) }()
-	if err := os.RemoveAll(l.Dir); err != nil { // what an earlier call unpacked
+	if err := os.RemoveAll(l.Dir); err != nil {
 		return l, err
 	}
-	writers := map[string][]string{} // name -> trials
-	for _, key := range slices.Sorted(maps.Keys(archives)) {
-		names, left, err := Unpack(archives[key], filepath.Join(l.Dir, key))
-		if err != nil {
-			return l, err
-		}
-		for _, name := range names {
-			writers[name] = append(writers[name], key)
-		}
-		for _, name := range left {
-			if !slices.Contains(l.Left, name) {
-				l.Left = append(l.Left, name)
-			}
-		}
+	if err := os.Rename(stage, l.Dir); err != nil {
+		return l, err
 	}
 	for _, name := range slices.Sorted(maps.Keys(writers)) {
 		keys := writers[name]
@@ -460,4 +523,21 @@ func removeEmpty(dir string) error {
 		return err
 	}
 	return os.Remove(dir)
+}
+
+// A tar end marker can precede padding. Drain through EOF to get the
+// downloader's verification result, and join it even on an unpack error.
+func extract(download func(io.Writer) error, dir string) ([]string, []string, error) {
+	in, out := io.Pipe()
+	done := make(chan error, 1)
+	go func() { err := download(out); out.CloseWithError(err); done <- err }()
+	names, left, err := unpack(in, dir)
+	if err == nil {
+		_, err = io.Copy(io.Discard, in)
+	}
+	in.CloseWithError(err)
+	if transfer := <-done; transfer != nil {
+		return nil, nil, transfer
+	}
+	return names, left, err
 }
