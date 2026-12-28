@@ -25,6 +25,17 @@ func (j Job) NoStartRecorded() bool {
 // FailureAction is the recovery step shown in the CLI and delivered to the
 // submitting agent. A failure before the first attempt has no launch log.
 func (j Job) FailureAction() string {
+	if next := j.FailureRecovery(); next != "" {
+		return next
+	}
+	if j.Attempt > 0 && j.Spec.Logs != "none" {
+		return "read myce logs " + j.ID + ", fix the reported cause and resubmit"
+	}
+	return "fix the reported cause and resubmit"
+}
+
+// FailureRecovery names a specific recovery action, when one is known.
+func (j Job) FailureRecovery() string {
 	if j.Next != "" {
 		return j.Next
 	}
@@ -61,8 +72,5 @@ func (j Job) FailureAction() string {
 	if action := j.KeptFileAction(); action != "" {
 		return action
 	}
-	if j.Attempt > 0 && j.Spec.Logs != "none" {
-		return "read myce logs " + j.ID + ", fix the reported cause and resubmit"
-	}
-	return "fix the reported cause and resubmit"
+	return ""
 }

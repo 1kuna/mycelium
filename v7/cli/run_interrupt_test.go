@@ -62,7 +62,7 @@ func TestAttachedRunInterruptedAfterCompletion(t *testing.T) {
 			}
 			var stdout, stderr bytes.Buffer
 			out := t.TempDir()
-			err = follow(ctx, stdio{out: &stdout, err: &stderr}, c, jobID, "fixture", "same", true, false, out)
+			err = follow(ctx, stdio{out: &stdout, err: &stderr}, c, contract.Job{ID: jobID}, contract.Spec{Project: "fixture", SubmissionKey: "same"}, true, false, out)
 			var exit *exitError
 			if !errors.As(err, &exit) || exit.code != exitDetached || !strings.Contains(err.Error(), jobID+" succeeded") ||
 				!strings.Contains(err.Error(), "myce wait "+jobID+" --out DIR") {

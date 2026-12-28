@@ -207,6 +207,21 @@ func TestStatusDocument(t *testing.T) {
 	}
 }
 
+func TestStatusDropsPastHoldForecast(t *testing.T) {
+	v := statusFixture()
+	v.At = t0.Add(11 * time.Minute)
+	s := Status(v, nil)
+	for _, job := range s.Jobs {
+		if job.ID == "wait-room" {
+			if want := "waiting_for_room (owner mycelium) on m1: room frees (later than expected)"; job.Reason != want {
+				t.Fatalf("reason %q, want %q", job.Reason, want)
+			}
+			return
+		}
+	}
+	t.Fatal("missing waiting job")
+}
+
 // A defect idle slot alerts only after it survived a pass that followed the
 // machine's fresh check-in.
 func TestIdleAlertNeedsFreshCheckin(t *testing.T) {
