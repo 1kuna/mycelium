@@ -482,3 +482,15 @@ func TestCheckRefusesMisspelledFailureReportFields(t *testing.T) {
 		}
 	}
 }
+
+func TestEntryWorkdirRefusalNamesAFormThatWorks(t *testing.T) {
+	const head = "project: p\nentries:\n  demo:\n    "
+	_, err := decodeAdapter([]byte(head + "run: {command: [demo], workdir: web}\n"))
+	const instead = "execution: {main: {command: [...], workdir: web}}"
+	if err == nil || !strings.Contains(err.Error(), "run.workdir") || !strings.Contains(err.Error(), instead) {
+		t.Fatalf("run.workdir: %v", err)
+	}
+	if _, err = decodeAdapter([]byte(head + strings.Replace(instead, "...", "demo", 1) + "\n")); err != nil {
+		t.Fatalf("the suggested form: %v", err)
+	}
+}
