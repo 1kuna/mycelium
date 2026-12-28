@@ -4554,3 +4554,6 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// Replay saved grants after a restart. A busier CPU alone must not undo
+// a grant, while maintenance and a tighter project limit still apply.
