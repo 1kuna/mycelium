@@ -176,6 +176,7 @@ func superviseEngines(p *plan, log io.Writer) func() {
 		return func() {}
 	}
 	var proxies []*engineProxy
+	var release []func()
 	for _, upstream := range engines {
 		if !isSocket(upstream) {
 			continue
@@ -185,11 +186,17 @@ func superviseEngines(p *plan, log io.Writer) func() {
 			e := &engineProxy{upstream: upstream, listener: l}
 			proxies = append(proxies, e)
 			go e.serve()
+			if p.KernelGroup && p.ordinaryCPU() {
+				release = append(release, e.followCPU(log))
+			}
 		} else {
 			fmt.Fprintln(log, "mycelium: container accounting fallback to the engine socket")
 		}
 	}
 	return sync.OnceFunc(func() {
+		for _, stop := range release {
+			stop()
+		}
 		for _, e := range proxies {
 			e.listener.Close()
 			os.Remove(e.listener.Addr().String() + ".active")
@@ -206,6 +213,10 @@ func superviseEngines(p *plan, log io.Writer) func() {
 
 // A worker must reach the exact live supervisor, including after adoption.
 func engineGet(p *process, path, url string, timeout time.Duration, result any) error {
+	return engineRequest(p, path, url, timeout, nil, result)
+}
+
+func engineRequest(p *process, path, url string, timeout time.Duration, body io.Reader, result any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -216,7 +227,14 @@ func engineGet(p *process, path, url string, timeout time.Duration, result any) 
 		}
 		return c, err
 	}}
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost"+url, nil)
+	method := "GET"
+	if body != nil {
+		method = "POST"
+	}
+	req, _ := http.NewRequestWithContext(ctx, method, "http://localhost"+url, body)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	r, err := tr.RoundTrip(req)
 	if err != nil {
 		return err
@@ -227,6 +245,9 @@ func engineGet(p *process, path, url string, timeout time.Duration, result any) 
 	}
 	if r.StatusCode != http.StatusOK {
 		return fmt.Errorf("engine returned %s", r.Status)
+	}
+	if result == nil {
+		return nil
 	}
 	return json.NewDecoder(r.Body).Decode(result)
 }
@@ -285,6 +306,10 @@ func (p *process) addContainers(u *usage, pids *[]int) (string, bool) {
 			*pids = append(*pids, members...)
 			u.ram = contract.AddBytes(u.ram, v.ram)
 			u.cpu += v.cpu
+			if u.containerWait == nil {
+				u.containerWait = make(map[string]time.Duration)
+			}
+			u.containerWait[id] = v.waited
 			if d := v.disk; d != nil {
 				if u.disk == nil {
 					u.disk = &contract.DiskUse{}
@@ -296,6 +321,9 @@ func (p *process) addContainers(u *usage, pids *[]int) (string, bool) {
 				u.disk.StallSeconds += d.StallSeconds
 			}
 		}
+	}
+	if !unknown || n > 0 {
+		p.countContainers(n)
 	}
 	if unknown {
 		return "Unverified container or build work counts as outside use", true

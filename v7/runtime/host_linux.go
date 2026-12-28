@@ -21,6 +21,7 @@ import (
 // session where the host has none) and confines them with bubblewrap, or
 // with Landlock and seccomp where namespaces are refused.
 type linuxHost struct {
+	cpu        *productionCPU
 	probePidfd func() error
 	slice      string // "" = no containment
 	enforcer   string // bwrap | landlock | ""
@@ -55,6 +56,7 @@ func newHost(cfg Config) (host, error) {
 			return nil, err
 		}
 		h.slice = slice
+		h.cpu = &productionCPU{}
 	}
 	return h, nil
 }

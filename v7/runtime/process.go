@@ -34,9 +34,10 @@ type host interface {
 
 // usage is what a tree holds and has used so far.
 type usage struct {
-	ram  uint64            // footprint by the counting rule
-	cpu  float64           // seconds
-	disk *contract.DiskUse // nil without a kernel counter
+	containerWait map[string]time.Duration // full CPU pressure by engine scope
+	ram           uint64                   // footprint by the counting rule
+	cpu           float64                  // seconds
+	disk          *contract.DiskUse        // nil without a kernel counter
 
 	waited   time.Duration // it stood still because others had the processors
 	pressed  time.Duration // some of it did, where the kernel counts that
@@ -315,7 +316,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	if p.cleanupErr != nil {
 		err = p.cleanupErr
 	}
-	if err == nil && use.runnable > 0 {
+	if err == nil && (use.runnable > 0 || len(use.containerWait) > 0) {
 		p.wait(use, time.Now())
 	}
 	use.waited = p.waited
@@ -351,7 +352,15 @@ func (p *process) wait(use usage, now time.Time) {
 		if short = max(short, (use.waited - p.read.waited).Seconds()); use.pressed > 0 {
 			short = min(short, (use.pressed - p.read.pressed).Seconds())
 		}
-		p.waited += time.Duration(min(short, took) * float64(time.Second))
+		// Containers execute outside the parent group. A client can be
+		// sleeping the entire time a container needs the CPU. Overlapping
+		// waits count once, and an exited scope must not reset another.
+		for id, waited := range use.containerWait {
+			if before, ok := p.read.containerWait[id]; ok {
+				short = max(short, (waited - before).Seconds())
+			}
+		}
+		p.waited += time.Duration(max(0, min(short, took)) * float64(time.Second))
 	}
 	p.readAt, p.read = now, use
 }
@@ -480,7 +489,9 @@ func (p *process) watch(wait func() error) {
 		}()
 	}
 	var exited *exec.ExitError
+	releaseCPU := p.productionStarted()
 	err := wait()
+	releaseCPU()
 	close(ended) // before the cleanup below takes the server too
 	if err != nil && !errors.As(err, &exited) {
 		if records != nil {

@@ -408,3 +408,5 @@ func superviseEngines(*plan, io.Writer) func()               { return func() {} 
 func (*process) addContainers(*usage, *[]int) (string, bool) { return "", false }
 
 func useEngines(*plan) {}
+
+func (*process) productionStarted() func() { return func() {} }
