@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // Exit codes under --wait, --summary and --out: the command's own code when it failed,
@@ -509,9 +510,22 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 		if file := spec.Environment.LockFile; file != "" {
 			constraints = append(constraints, file)
 		}
+		// Submission replies may omit coverage. Ask the same resolver as
+		// --resolve, without local paths. Advice cannot undo an accepted job.
+		spec.Inputs = nil
+		var report env.ResolveReport
+		var targets []string
+		if len(spec.Reference) == 0 && c.Call(ctx, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &spec, Recipe: sub.Extension}, &report) == nil {
+			for _, t := range report.Targets {
+				if label := targetLabel(t.Target); t.Eligible && !slices.Contains(targets, label) {
+					targets = append(targets, label)
+				}
+			}
+		}
 		var details []string
-		if p := job.Portability; p != nil && p.FleetMachines > 0 {
-			details = append(details, fmt.Sprintf("%d of %d machines eligible for %s", p.EligibleMachines, p.FleetMachines, spec.Project))
+		if len(targets) > 0 {
+			slices.Sort(targets)
+			details = append(details, "Eligible on "+strings.Join(targets, ", "))
 		}
 		if len(constraints) > 0 {
 			details = append(details, "Requires "+strings.Join(constraints, ", "))
