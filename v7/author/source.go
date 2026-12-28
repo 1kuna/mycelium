@@ -126,7 +126,7 @@ func walkDirectory(ctx context.Context, root string, s source, visit func(name, 
 		if err != nil {
 			return err
 		}
-		if name == ".git" || name == filepath.Join(".mycelium", "receipts") {
+		if name == ".git" || name == filepath.Join(".mycelium", "receipts") || d.IsDir() && returnStaging(p) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
