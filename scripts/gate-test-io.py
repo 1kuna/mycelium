@@ -31,7 +31,7 @@ def die_with_parent():
 
 
 work = os.environ.pop("GATE_TEST_WORK", None)
-if work and os.path.basename(sys.argv[1]) in {"dev.test", "install.test", "runtime.test"}:
+if work:
     os.environ["GOTMPDIR"] = work
 
 before = io()

@@ -84,7 +84,7 @@ func TestLoadCheckinLatency(t *testing.T) {
 	seed(t, e.cfg.DB, 0, 500)
 	e.open()
 	var lat []time.Duration
-	var commits uint64
+	var steadyCommits uint64
 	held := map[string][]contract.AttemptReport{}
 	for round := range 100 {
 		for m := range 10 {
@@ -93,7 +93,9 @@ func TestLoadCheckinLatency(t *testing.T) {
 			start := time.Now()
 			r := e.checkin(id, "s", held[id]...)
 			lat = append(lat, time.Since(start))
-			commits += e.q.db.Seq() - seq
+			if round >= 10 {
+				steadyCommits += e.q.db.Seq() - seq
+			}
 			for _, d := range r.Directives {
 				if d.Action == contract.ActStart {
 					held[id] = append(held[id], running(d.Ref))
@@ -106,10 +108,10 @@ func TestLoadCheckinLatency(t *testing.T) {
 		e.clock.Advance(time.Second)
 	}
 	slices.Sort(lat)
-	// Each machine registers, receives a start and reports it running.
-	// Steady check-ins should need no more writes.
-	if commits > 3*10 {
-		t.Errorf("%d commits for 10 machines, want at most 3 per machine", commits)
+	// Registration, starts and periodic planning may commit. Once every
+	// machine is established, an unchanged check-in needs no write.
+	if steadyCommits != 0 {
+		t.Errorf("%d commits during steady check-ins, want none", steadyCommits)
 	}
 	if p99 := lat[len(lat)*99/100]; p99 > 50*time.Millisecond {
 		t.Fatalf("check-in p99 %s with 10 machines and 500 queued jobs", p99)

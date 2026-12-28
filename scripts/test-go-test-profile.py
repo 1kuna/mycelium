@@ -295,13 +295,13 @@ esac
         wrapper = Path(__file__).resolve().with_name('gate-test-io.py')
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            env = dict(os.environ, GOTMPDIR='scratch', GATE_TEST_WORK=folder)
-            for package in ('dev', 'install', 'runtime', 'cli'):
-                binary = root / (package + '.test')
-                binary.write_text('#!/bin/sh\necho "$GOTMPDIR"\n')
-                binary.chmod(0o755)
+            binary = root / 'fixture.test'
+            binary.write_text('#!/bin/sh\necho "$GOTMPDIR"\n')
+            binary.chmod(0o755)
+            for work in ('', folder):
+                env = dict(os.environ, GOTMPDIR='scratch', GATE_TEST_WORK=work)
                 run = subprocess.run([wrapper, binary], env=env, capture_output=True, text=True, check=True)
-                self.assertEqual(run.stdout.splitlines()[0], 'scratch' if package == 'cli' else folder)
+                self.assertEqual(run.stdout.splitlines()[0], work or 'scratch')
 
     def test_worker_uses_attempt_scratch(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')

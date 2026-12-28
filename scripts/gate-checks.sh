@@ -39,8 +39,8 @@ if [[ $mode == quick && -z $selection ]]; then
 fi
 
 # Go 1.26 uses GOTMPDIR for both compilation and t.TempDir. Keep builds
-# on scratch, but let tests that need a disk identity or an overlay upper
-# layer use the job's ordinary filesystem.
+# on scratch. Test binaries need ordinary storage for disk identity and
+# for the upper layers of nested workers' overlays.
 if [[ $OSTYPE == linux* && -n ${MYCE_JOB_ID:-} ]]; then
   export GATE_TEST_WORK=${MYCE_WORK_DIR:?missing job work directory}
 fi
