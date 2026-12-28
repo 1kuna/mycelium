@@ -308,22 +308,15 @@ func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) erro
 }
 
 // Only a new upload registers the file and may supersede expiry.
-// A checkpoint repair replaces a corrupt local copy.
 type publication int
 
 const (
 	uploadBlob publication = iota
 	returnBlob
-	repairBlob
 )
 
 func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, mode publication) error {
-	stage := "upload"
-	if mode == repairBlob {
-		stage = "checkpoint repair"
-		r = contextReader{ctx, r}
-	}
-	release, err := s.reserve(uint64(ref.SizeBytes), stage)
+	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
 	if err != nil {
 		return err
 	}
@@ -435,13 +428,10 @@ func (s *Store) placeLocked(ref contract.FileRef, path string, mode publication)
 	defer lock.Unlock()
 	if mode != uploadBlob {
 		if gone, err := exists(s.gonePath(sha)); gone || err != nil {
-			if gone && mode == repairBlob {
-				return errCheckpointExpired
-			}
 			return err
 		}
 	}
-	if err := s.install(ref, path, mode == repairBlob); err != nil {
+	if err := s.install(ref, path); err != nil {
 		return err
 	}
 	s.damaged.Delete(sha)
@@ -449,9 +439,9 @@ func (s *Store) placeLocked(ref contract.FileRef, path string, mode publication)
 	return nil
 }
 
-func (s *Store) install(ref contract.FileRef, path string, replace bool) error {
+func (s *Store) install(ref contract.FileRef, path string) error {
 	sha := ref.SHA256
-	if _, doubt := s.damaged.Load(sha); !replace && !doubt {
+	if _, doubt := s.damaged.Load(sha); !doubt {
 		if f, _, _, _ := openBlob(s.root, sha, ref.SizeBytes); f != nil {
 			f.Close()
 			if err := s.syncHotName(s.blobPath(sha)); err != nil {

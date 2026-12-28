@@ -266,7 +266,7 @@ func TestBrokenFoldersDoNotStopTheRest(t *testing.T) {
 // and the file is repaired once it can be.
 func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 	const good, damaged = "accepted bytes", "acCepted bytes"
-	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too", "found by a checkpoint check"} {
+	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too"} {
 		t.Run(stop, func(t *testing.T) {
 			s, c, index, clock := secondCopies(t)
 			ref := store(t, s, good)
@@ -314,20 +314,12 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 				}
 				return disk(root)
 			}
-			switch stop {
-			case "local file bad too":
+			if stop == "local file bad too" {
 				writeFile(t, s.blobPath(ref.SHA256), []byte(damaged))
-			case "found by a checkpoint check":
-				if err := os.Remove(s.blobPath(ref.SHA256)); err != nil {
-					t.Fatal(err)
-				}
-				if ok, err := s.VerifyCheckpoint(ctx, ref); ok || err == nil {
-					t.Fatalf("a damaged checkpoint passed: %v, %v", ok, err)
-				}
 			}
 			forceCold(s)
 			_, _ = c.pass(ctx, func() bool { return paused })
-			if !stopped && stop != "found by a checkpoint check" {
+			if !stopped {
 				t.Fatal("no repair began")
 			}
 			if stop != "restart" {
@@ -368,10 +360,6 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 			switch stop {
 			case "local file bad too":
 				if n.NoCopy != 1 || n.Unreadable != 1 {
-					t.Fatalf("no good copy is left: %+v", n)
-				}
-			case "found by a checkpoint check":
-				if n.NoCopy != 1 {
 					t.Fatalf("no good copy is left: %+v", n)
 				}
 			default:
