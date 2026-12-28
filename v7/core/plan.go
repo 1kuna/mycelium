@@ -377,6 +377,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
+		v.ProductionHelper = fed[j.ID] || fed[j.Parent]
 		if q.runsRebuilt(j.ID) {
 			v.AsWritten = takenBack(j, fed)
 		} else if len(s.RebuildFor) > 0 && slices.ContainsFunc(v.Variants, func(v contract.Variant) bool { return v.Form != nil }) {

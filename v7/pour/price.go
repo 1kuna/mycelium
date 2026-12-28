@@ -69,13 +69,23 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	if j.routes == nil {
 		j.routes = make([]*route, len(p.s.Machines)*len(j.v.Variants))
 	}
-	r := &j.routes[m.i*len(j.v.Variants)+vi]
-	if *r == nil {
-		if *r = p.unproven(j, vi, m); *r == nil {
-			*r = p.price(j, vi, m)
+	cached := &j.routes[m.i*len(j.v.Variants)+vi]
+	if *cached == nil {
+		if *cached = p.unproven(j, vi, m); *cached == nil {
+			*cached = p.price(j, vi, m)
 		}
 	}
-	return *r
+	r := *cached
+	// Keep the cached price independent of starts made during this pass.
+	if p.yieldsToProduction(j.v) && r.never == "" && r.block == nil && (r.width == 0 || r.missing != nil) && p.production(m) {
+		if r.missing == nil || p.out.Build(m.v.ID, r.missing.Key) == nil {
+			on := *r
+			why := p.productionReason(j.v, m.v.ID)
+			on.block = &why
+			return &on
+		}
+	}
+	return r
 }
 
 // unproven is the route of a rebuilt form that no job may take now, or nil

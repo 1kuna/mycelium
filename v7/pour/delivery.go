@@ -91,7 +91,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	if !m.holdsBeside(r) {
 		return p.lacks(r), false
 	}
-	m.add(r, st.Devices, p.now)
+	j.start = m.add(r, st.Devices, p.now)
 	m.setups--
 	m.disk = m.disk.spend(r.writes)
 	p.count(j.v, 1)
@@ -124,10 +124,9 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 	return true
 }
 
-// The plan checked alternatives. Recheck local neighbours, including
-// earlier offers in this round, before spending any room.
+// Recheck local neighbours, including earlier offers in this round.
 func (d *delivery) waitForProduction(v *contract.JobView) bool {
-	return ordinary(v) && d.p.production(d.m) && (!d.p.waited(v) || d.m.ordinary())
+	return d.p.yieldsToProduction(v) && d.p.production(d.m)
 }
 
 // CanStage says whether the job a build is for could still use it here.

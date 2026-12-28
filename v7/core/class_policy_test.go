@@ -589,3 +589,105 @@ func TestProductionBeforeFirstOffer(t *testing.T) {
 		t.Fatalf("withdrawn work lost: %+v", ref)
 	}
 }
+
+func TestProductionHelper(t *testing.T) {
+	r := liveRig(t)
+	w := r.station("worker")
+	w.SetupPermits = 4
+	w.report(t)
+	s := spec("prod")
+	s.Class, s.Needs.CPUCores, s.Needs.MemoryGB = "production", 1, 1
+	r.queue(t, s)
+	r.plan(t)
+	a := w.start(t)
+	w.report(t, running(a))
+	helper := spec("helper")
+	helper.Needs.CPUCores, helper.Needs.MemoryGB = 1, 1
+	helper.Outputs = map[string]string{"out.json": "results"}
+	id := r.queue(t, helper).ID
+	r.queue(t, forProductionAfter(id, ""))
+	r.plan(t)
+	if ref := w.start(t, running(a)); ref.Job != id {
+		t.Fatal(ref)
+	}
+}
+
+func TestProductionClearingRoomBeforeOffer(t *testing.T) {
+	r := liveRig(t)
+	w := r.station("worker")
+	w.SetupPermits = 4
+	w.report(t)
+	submit := func(name, class string, ram int) string {
+		s := spec(name)
+		s.Class, s.Needs.CPUCores, s.Needs.MemoryGB = class, 1, float64(ram)
+		s.Preemptible = name == "holder"
+		id := r.queue(t, s).ID
+		r.plan(t)
+		return id
+	}
+	submit("holder", "experiment", 20)
+	a := w.start(t)
+	w.Sample.Pools[0].FreeBytes = 10 << 30
+	used := map[string]uint64{"ram": 20 << 30}
+	w.Sample.Attempts = []contract.AttemptReading{{Ref: a, Footprint: used, HighWater: used, Clean: true}}
+	w.report(t, running(a))
+	id := submit("other", "experiment", 1)
+	if r.read(t, id).Attempt != 1 {
+		t.Fatal("no pending grant")
+	}
+	prod := submit("prod", "production", 18)
+	if r.q.jobs[prod].Opening == nil {
+		t.Fatalf("no opening: %+v", r.q.plan.Reasons)
+	}
+	reply := w.idle(t, running(a))
+	if find(reply, contract.ActStop) == nil {
+		t.Fatalf("no stop: %+v", reply.Directives)
+	}
+}
+
+func TestProductionBuildDelivery(t *testing.T) {
+	for _, buildProd := range []bool{true, false} {
+		e := newEnv(t)
+		e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+			vs, err := sizedVariants(s, ext)
+			if s.Name == "build" {
+				vs[0].Target.Platform, vs[0].Cards, vs[0].FirstRunDevice = "cuda", 1, 1<<30
+				vs[0].Environment = &contract.EnvironmentRecipe{Key: "env", Backend: "npm", LockFile: "package-lock.json", StagingEstimate: 1 << 30}
+			}
+			return vs, err
+		}
+		r := newRig(t, e)
+		w := gpuStation(r, "worker", "linux", "amd64", "cuda")
+		w.Prewarm, w.PrewarmReceipts, w.SetupPermits = true, true, 4
+		w.report(t)
+		submit := func(name, class string) string {
+			s := spec(name)
+			s.Name, s.Class = name, class
+			id := r.queue(t, s).ID
+			r.plan(t)
+			return id
+		}
+		if buildProd {
+			id := submit("cpu", "experiment")
+			if r.read(t, id).Attempt != 1 {
+				t.Fatal("no stale grant")
+			}
+			submit("build", "production")
+			if reply := w.idle(t); reply.PrepareKey != "env" {
+				t.Fatalf("missing production build: %+v", r.q.plan.Reasons)
+			}
+		} else {
+			submit("build", "experiment")
+			old := r.q.plan.Build("worker", "env")
+			if old == nil {
+				t.Fatalf("missing ordinary build: %+v", r.q.plan.Reasons)
+			}
+			submit("cpu", "production")
+			// Replay the earlier build at handover, on a worker without a volume ledger.
+			r.q.plan.Builds["worker"] = []*contract.Build{old}
+			if reply := w.report(t); reply.PrepareKey != "" || find(reply, contract.ActStart) == nil {
+				t.Fatalf("stale build %q, directives %+v", reply.PrepareKey, reply.Directives)
+			}
+		}
+	}
+}

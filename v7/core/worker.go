@@ -1226,8 +1226,8 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.Session, mv.Version = rec.Session, rec.Version
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
 	mv.Holds = q.hostHolds[rec.ID].Active(w.now)
-	for _, b := range q.plan.Builds[rec.ID] {
-		if j := w.jobOr(b.Lead); j != nil && j.Spec.Class == "production" && j.State == contract.StateQueued && coreReason(j) == nil {
+	for _, id := range q.plan.ProductionReservations[rec.ID] {
+		if j := w.jobOr(id); j != nil && j.State == contract.StateQueued && j.CancelledAt == nil && coreReason(j) == nil {
 			mv.PendingProduction = true
 			break
 		}
@@ -1307,6 +1307,11 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
 		index[id] = len(jobs)
 		jobs = append(jobs, v)
+	}
+	fed := q.forProduction()
+	for i := range jobs {
+		j := w.jobOr(jobs[i].ID)
+		jobs[i].ProductionHelper = fed[j.ID] || fed[j.Parent]
 	}
 	learned(mv.Running, granted)
 	room := q.rechecks(w.now, *mv, jobs)

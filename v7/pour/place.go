@@ -45,9 +45,18 @@ func (p *pass) place(j *job) {
 			at = later(at, u.on.end)
 		}
 		p.out.Reasons[v.ID] = p.reason(contract.ReasonUpstream, "", &at, v.Upstream)
-		if p.next(v) && v.Reason == nil && p.limit(v) == "" {
+		producer := p.uploads[v.Upstream]
+		if (p.next(v) || v.Class == "production" && producer != "") && p.limit(v) == "" {
 			// Its turn comes in a moment. Nothing behind it takes the room first.
 			if c := p.best(slices.DeleteFunc(p.roomy(j), worse), nil); c.r != nil {
+				if v.Class == "production" && c.r.m.v.ID == producer {
+					p.reserveProduction(c.r.m, j)
+				}
+				// Only production priority survives a slow upload. The usual
+				// resource hold still expires after one check-in allowance.
+				if !p.next(v) {
+					return
+				}
 				h := c.r.m.add(c.r, c.devs, p.now.Add(c.r.ready))
 				h.end, h.sure = p.endOf(h), p.hardEnd(h)
 				p.count(v, 1)
@@ -59,12 +68,12 @@ func (p *pass) place(j *job) {
 		p.out.Reasons[v.ID] = p.reason(contract.ReasonProjectLimit, "", nil, limit)
 		return
 	}
-	shape := j.shape()
-	if ordinary(v) && p.waited(v) {
-		shape = "aged|" + shape // a younger job of this shape may have to wait
-	}
+	shape := p.shape(j)
 	if s, ok := p.stuck[shape]; ok {
 		p.out.Reasons[v.ID], j.aim = s.why, s.j.aim
+		if s.why.Code == contract.ReasonBehindHigher && s.why.Detail == productionWait {
+			p.out.Reasons[v.ID] = p.productionReason(v, s.why.Machine)
+		}
 		p.prepareToo(j, s.j)
 		if s.r != nil {
 			j.hope = s.opens.Sub(p.now) + s.r.m.queued[s.r.width > 0] + s.r.ready + s.r.run
@@ -159,13 +168,13 @@ func (p *pass) long(j *job) bool {
 func (p *pass) makeDo(tier []*job) {
 	tried := map[string]bool{}
 	for _, j := range tier {
-		if j.start != nil || !j.placed || !j.v.Ready || j.v.Reason != nil || p.limit(j.v) != "" || tried[j.shape()] || p.out.Reasons[j.v.ID].Code == contract.ReasonReleasing {
+		if j.start != nil || !j.placed || !j.v.Ready || j.v.Reason != nil || p.limit(j.v) != "" || tried[p.shape(j)] || p.out.Reasons[j.v.ID].Code == contract.ReasonReleasing {
 			continue
 		}
 		long := p.long(j)
 		c := p.best(slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.worse && !r.squeezed || r.squeezed && !long }), nil)
 		if c.r == nil {
-			tried[j.shape()] = true
+			tried[p.shape(j)] = true
 			continue
 		}
 		if c.finish >= j.hope {
@@ -256,9 +265,12 @@ func (r *route) queue() {
 }
 
 // shape is the same for jobs that would meet the same obstacles.
-func (j *job) shape() string {
+func (p *pass) shape(j *job) string {
 	if j.look == "" {
 		j.look = j.shaped()
+		if p.yieldsToProduction(j.v) {
+			j.look = "yield|" + j.look
+		}
 	}
 	return j.look
 }
@@ -337,7 +349,6 @@ func (p *pass) routes(j *job) []*route {
 			out = append(out, r)
 		}
 	}
-	p.besideProduction(j, out)
 	if fails && slices.ContainsFunc(out, func(r *route) bool {
 		if r.never != "" || r.trial || r.block != nil || r.worse || r.squeezed && !r.holds || r.m.fails(p.now, r) {
 			return false
@@ -868,7 +879,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		return l, false
 	}
 	if h.a == nil { // started a moment ago in this pass: it can still go elsewhere
-		if h.production() && ordinary(j.v) {
+		if h.production() && p.yieldsToProduction(j.v) {
 			return l, false // moving production could put it beside an earlier ordinary start
 		}
 		if h.j.start != h {

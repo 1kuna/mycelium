@@ -1314,7 +1314,7 @@ type Snapshot struct {
 }
 
 type MachineView struct {
-	PendingProduction bool `json:"-"` // production grant awaiting delivery in this check-in
+	PendingProduction bool `json:"-"` // production reservation or first offer in this check-in
 
 	AgentHost    bool              `json:"agent_host,omitempty"`
 	Holds        HostHolds         `json:"holds,omitempty"`
@@ -1413,6 +1413,8 @@ const (
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	ProductionHelper bool `json:"-"` // an upstream job that production needs
+
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
@@ -1925,6 +1927,8 @@ type ReplicaLocation struct {
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
+	ProductionReservations map[string][]string `json:"-"` // machine -> queued production jobs protecting it at delivery
+
 	ColdJob        string                     `json:"-"`
 	ColdFree       uint64                     `json:"-"` // physical free space needed for ColdJob, including the floor
 	Openings       map[string]*Opening        `json:",omitempty"`
