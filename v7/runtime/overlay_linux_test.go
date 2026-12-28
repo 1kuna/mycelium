@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -561,13 +562,30 @@ func TestVolatileAttemptLaunchFailureCleansUpper(t *testing.T) {
 	s.Env[contract.EnvScratch] = s.Dirs.Scratch
 	s.Env["TMPDIR"] = s.Dirs.Tmp
 	s.EnvOverlay = &contract.EnvironmentOverlay{
-		Image: s.Dirs.Work,
-		Root:  filepath.Join(s.Dirs.Root, "missing-environment-view"),
+		Image: t.TempDir(),
+		Root:  filepath.Join(s.Dirs.Scratch, "missing-environment-view"),
 	}
-	if _, err := r.Start(t.Context(), s); err == nil {
-		t.Fatal("launch with a missing environment attachment unexpectedly succeeded")
+	base := filepath.Join(s.Dirs.Root, ".myce-volatile")
+	if err := os.Mkdir(base, 0700); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(s.Dirs.Root, ".myce-volatile")); !errors.Is(err, os.ErrNotExist) {
+	events, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(events)
+	if _, err := unix.InotifyAddWatch(events, base, unix.IN_CREATE|unix.IN_ONLYDIR); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Start(t.Context(), s); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+		t.Fatalf("expected the missing environment attachment to refuse the launch: %v", err)
+	}
+	var event [4096]byte
+	n, err := unix.Read(events, event[:])
+	if err != nil || n < unix.SizeofInotifyEvent || binary.NativeEndian.Uint32(event[4:8])&unix.IN_CREATE == 0 {
+		t.Fatalf("launch did not create a volatile view before it failed: %v", err)
+	}
+	if _, err := os.Stat(base); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("volatile upper survived failed launch: %v", err)
 	}
 }
@@ -593,12 +611,17 @@ func TestCleanupVolatileTreeRepairsKernelMarker(t *testing.T) {
 func TestLateCleanupKeepsNextLaunch(t *testing.T) {
 	root := t.TempDir()
 	base := filepath.Join(root, ".myce-volatile")
-	next := filepath.Join(base, "next")
-	if err := os.MkdirAll(next, 0700); err != nil {
-		t.Fatal(err)
+	old, next := filepath.Join(base, "old"), filepath.Join(base, "next")
+	for _, dir := range []string{old, next} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cleanupVolatileOverlays(&plan{Dirs: contract.AttemptDirs{Root: root},
-		VolatileOverlays: []contract.EnvironmentOverlay{{Root: filepath.Join(base, "old")}}})
+		VolatileOverlays: []contract.EnvironmentOverlay{{Root: old}}})
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old view survived cleanup: %v", err)
+	}
 	if _, err := os.Stat(next); err != nil {
 		t.Fatalf("old launch removed the new view: %v", err)
 	}

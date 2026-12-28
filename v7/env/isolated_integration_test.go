@@ -898,13 +898,16 @@ func TestIsolatedBuildGrowthKeepsWaitingInputs(t *testing.T) {
 				return nil
 			}}
 			c := newCacheAt(root, sweep, runner, contract.SystemClock{})
-			_, _ = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
+			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
+			if tries != 1 || !IsInstallerExit(err) {
+				t.Fatalf("first installer ran %d times and returned %v, want its injected failure", tries, err)
+			}
 			if evicted() != (class == "production") {
 				t.Errorf("evicted=%t", evicted())
 			}
 			// The next try reserves more from the start.
 			c.recordBytes(r.Key, 2*first)
-			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
+			_, err = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
 			if class == "experiment" && (!errors.Is(err, files.ErrNoRoom) || evicted()) {
 				t.Errorf("a larger reservation evicted=%t: %v", evicted(), err)
 			}

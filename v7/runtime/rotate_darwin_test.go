@@ -774,7 +774,7 @@ func TestDarwinRetiredDirectoryDeadline(t *testing.T) {
 		t.Fatalf("expected one unlink before process appeared: %d checks, %d files, pending %v, %v", calls, len(names), present, err)
 	}
 	_, present = emptyDarwinCache(t.Context(), root, left, info.Sys().(*syscall.Stat_t).Ino, func() error { return nil })
-	if names, err := darwinNames(root, "C"); err != nil || present != (len(names) > 0) {
-		t.Fatalf("fresh listing disagrees with cleanup: %d files, pending %v, %v", len(names), present, err)
+	if names, err := darwinNames(root, "C"); err != nil || present || len(names) != 0 {
+		t.Fatalf("cleanup did not finish: %d files, pending %v, %v", len(names), present, err)
 	}
 }
