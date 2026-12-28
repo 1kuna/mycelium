@@ -103,12 +103,20 @@ func (p *pass) place(j *job) {
 		return
 	}
 	why, c := p.gather(j, routes)
-	p.out.Reasons[v.ID] = why
 	if o := v.Opening; o != nil && p.out.Openings[v.ID] == nil {
-		if m := p.byID[o.Machine]; m != nil && (m.v.Silent || !m.v.Fresh) {
-			p.keep(v.ID, o) // one late check-in must not cost it its place
+		// A late check-in or an unpaired RAM sample cannot tell us that
+		// the opening is gone. Keep the turn, never the old capacity.
+		if m := p.byID[o.Machine]; m != nil && !m.v.Lost && m.block != nil {
+			switch m.block.Code {
+			case contract.ReasonMachineSilent, contract.ReasonMemoryReading:
+				p.keep(v.ID, o)
+				if why.Machine == o.Machine && why.Code == contract.ReasonMemoryReading {
+					why.Detail = "keeping this job's place while the worker refreshes its RAM reading"
+				}
+			}
 		}
 	}
+	p.out.Reasons[v.ID] = why
 	s := stuck{j: j, why: why}
 	if c != nil {
 		s.r, s.opens = c.r, c.at
