@@ -537,7 +537,7 @@ func TestPackageDownloadsGoBeforeWhatJobsRead(t *testing.T) {
 		mustWrite(t, path, make([]byte, 1<<20), 0600)
 	}
 	files.SetDisk(sweep, func(string) (uint64, uint64, error) {
-		free := 40 * gb
+		free := files.Floor(1000 * gb)
 		for _, path := range downloads {
 			if !exists(path) {
 				free += 1 << 20

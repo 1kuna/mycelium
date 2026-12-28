@@ -359,7 +359,7 @@ there as on any other machine.
 
 The kept environments, with the Python that `uv` installed for them, take at
 most a fifth of what would be free without them. That is measured from a quarter
-above the disk floor: from 50 GiB on a Mac, whose floor is 40. When there is less,
+above the disk floor: from 62.5 GB on a Mac, whose floor is 50 GB. When there is less,
 those that save the least build time for their size go first, and at that line none
 is left. The worker checks this after each job and with its disk readings, and
 removes them only while it is in contact with the queue. A local cache trim removes

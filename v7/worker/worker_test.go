@@ -4938,7 +4938,7 @@ func TestSharedMachineWaitsToCleanWithoutContact(t *testing.T) {
 			if looks.Add(1) > maxReads {
 				h.stop() // let a busy loop settle so the test can report it
 			}
-			return 43 << 30, 926 << 30, nil
+			return files.Floor(926<<30) + 3<<30, 926 << 30, nil
 		})
 		sweep.Register(keptEnvironment{entry: contract.CacheEntry{Key: "env", Volume: cache, Bytes: 5 << 30, Environment: true}})
 		sweep.(contract.GuardedSweeper).SetEvictionGuard(h.w.guardEviction)

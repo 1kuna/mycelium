@@ -73,7 +73,7 @@ volume quotas too. Account in bytes.
 
 `room = measured available bytes − floor − sum(remaining commitments)`
 
-- Keep [DiskFloor](../v7/localfs/budget.go), at least 40 GiB on Macs,
+- Keep [DiskFloor](../v7/localfs/budget.go), at least 50 GB on Macs,
   and any higher owner or share floor. Enforce an optional base quota on
   used plus promised space. No fixed per-cache slices. Reserve queue
   recovery and signed update staging space ahead of ordinary claims.
@@ -109,7 +109,7 @@ volume quotas too. Account in bytes.
   idle rebuildable entries oldest first, then eligible failed scratch
   after a fresh custody check. Protect active, queued, production and
   resume holds. Trim proactively toward the greater of floor and
-  `min(20% of capacity, 150 GiB)`. [#3240](https://github.com/1kuna/mycelium/pull/3240)
+  `min(25% of capacity, 100 GB)`. [#3240](https://github.com/1kuna/mycelium/pull/3240)
 - Apply ordered borrower claims **inside placement** across disk, RAM,
   cores and devices. Find ordinary plans and victims with the full
   candidate set. Test unrelated work against the remaining room on each

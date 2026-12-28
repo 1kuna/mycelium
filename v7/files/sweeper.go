@@ -1133,10 +1133,10 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 }
 
 // headroom is the default free-space target for a worker that lends no
-// reservation: 20% of the volume or 150 GiB, whichever is smaller, and
+// reservation: 100 GB or a quarter of the volume, whichever is smaller, and
 // never below the floor. A reservation replaces it.
 func headroom(total uint64) uint64 {
-	return max(Floor(total), min(total/5, 150*gib))
+	return max(Floor(total), min(total/4, 100e9))
 }
 
 type candidate struct {
