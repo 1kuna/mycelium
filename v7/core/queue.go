@@ -117,6 +117,7 @@ type Queue struct {
 	planPolicyRevision uint64
 	hostHolds          map[string]contract.HostHolds
 	holdsChanged       bool
+	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
 
 	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell
 
@@ -1075,6 +1076,7 @@ func (q *Queue) publish(c store.Commit) {
 			}
 		}
 	}
+	q.placementVersion.Add(1)
 	q.lastSeq = c.Seq
 	for s := range q.subs {
 		if s.lagging {

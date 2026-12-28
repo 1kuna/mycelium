@@ -21,7 +21,7 @@ Carried from AGENTS.md and the rulings. Each is checked at integration.
    written into an attempt directory. Same-user native jobs need a kernel
    boundary for the token file (bubblewrap or Seatbelt); `0700` alone is not
    enough.
-2. **Injected clock.** Packages `core`, `store`, `plan` and `learn` read time
+2. **Injected clock.** Packages `core`, `store`, `pour` and `learn` read time
    only through `contract.Clock.Now`. No `time.Now`, `time.Sleep`,
    `time.After` or `time.Ticker` there (a lint test in each package fails on
    them). Drivers (the tick loop in `cmd`, the worker's waits) use

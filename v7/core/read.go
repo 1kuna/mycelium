@@ -672,11 +672,18 @@ func (q *Queue) IdleRelease(ctx context.Context, engines []contract.IdleEngine) 
 func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, current func() bool) contract.IdleRelease {
 	q.mu.Lock()
 	s, est := q.snapshot(), q.estimatesAt(q.clock.Now())
+	version := q.placementVersion.Load()
 	q.mu.Unlock()
 	if est != nil {
 		fillEstimates(&s, est)
 	}
-	return pour.IdleRelease(s, engines, func() bool { return ctx.Err() == nil && (current == nil || current()) })
+	answer := pour.IdleRelease(s, engines, func() bool {
+		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
+	})
+	if q.placementVersion.Load() != version {
+		return contract.IdleRelease{}
+	}
+	return answer
 }
 
 // View is a consistent read of current facts and the latest plan, plus
