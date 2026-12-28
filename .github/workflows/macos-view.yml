@@ -4,6 +4,9 @@ on:
     paths:
       - .github/workflows/macos-view.yml
       - v7/runtime/*_darwin.go
+      - v7/runtime/plan.go
+      - v7/worker/attempt.go
+      - v7/env/clone_darwin.go
       - v7/runtime/view_darwin_test.go
   workflow_dispatch:
 

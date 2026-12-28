@@ -59,7 +59,7 @@ func TestDarwinPrivateView(t *testing.T) {
 		check(os.Mkdir(input, 0700))
 		check(os.WriteFile(filepath.Join(input, "data"), []byte("input"), 0600))
 		p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{
-			FreshClone: view, Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view, control}, InputPaths: []string{input},
+			Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view, control}, InputPaths: []string{input},
 		}}
 		if !darwinFreshClone(t.Context(), d.Scratch, view) || darwinFreshClone(t.Context(), d.Scratch, control) {
 			t.Fatal("fresh view classification")
@@ -68,6 +68,16 @@ func TestDarwinPrivateView(t *testing.T) {
 		if darwinFreshClone(t.Context(), d.Scratch, view) {
 			t.Fatal("reused view was mistaken for a fresh clone")
 		}
+		// Apply the previous additive four-walk procedure to the control clone.
+		job := "user:" + p.Policy.JobUser
+		worker, err := user.Current()
+		check(err)
+		workerRead := "user:" + worker.Username + " allow read,readattr,readextattr,readsecurity,file_inherit,directory_inherit"
+		workerDirectory := "user:" + worker.Username + " allow search,delete_child,add_subdirectory,directory_inherit"
+		check(darwinChmodACLContext(t.Context(), control, true, "+a#", "0", job+" allow read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity,delete,delete_child"))
+		check(darwinACL(t.Context(), control, workerRead, true))
+		check(darwinDirectoryACL(t.Context(), control, workerDirectory))
+		check(darwinACL(t.Context(), control, job+" allow read,execute,readattr,readextattr,readsecurity", true))
 		compareACLs := func(left, right string) {
 			t.Helper()
 			check(filepath.WalkDir(left, func(path string, entry os.DirEntry, err error) error {
@@ -155,9 +165,6 @@ func TestDarwinViewSetup(t *testing.T) {
 		view := filepath.Join(d.Scratch, "environment-views", "main")
 		check(os.Mkdir(filepath.Dir(view), 0700))
 		p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view}}}
-		if fast {
-			p.Policy.FreshClone = view
-		}
 		pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{1<<30 + 1}}
 		start := time.Now()
 		check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))

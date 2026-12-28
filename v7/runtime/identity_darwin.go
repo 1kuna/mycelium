@@ -351,9 +351,15 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	})
 	// Only the worker can mark a new clone. Never replace ACLs on a
 	// retained tree, on staged inputs or on a symlink's target.
-	view := p.Policy.FreshClone
-	if !darwinFreshClone(ctx, scratch, view) {
-		view = ""
+	view := ""
+	for _, candidate := range []string{
+		filepath.Join(scratch, "environment-views", "main"),
+		filepath.Join(scratch, "environment-view"),
+	} {
+		if darwinFreshClone(ctx, scratch, candidate) {
+			view = candidate
+			break
+		}
 	}
 	var grant func(string) error
 	grant = func(dir string) error {

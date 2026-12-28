@@ -486,7 +486,6 @@ type ProcessSpec struct {
 	OverlayStage    OverlayStage
 	// PreserveScratch keeps worker protocols and post-exit reports on disk.
 	PreserveScratch bool
-	FreshClone      string   // worker-created APFS view, before any job can modify it
 	Check           bool     `json:"-"` // an extension's check, before the command
 	ImageCopies     []string // grant only these launch copies from the otherwise masked cache
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
