@@ -300,8 +300,9 @@ Send an authenticated `POST /v1/chat/completions` with a body like this:
 ```
 
 The interactive pool serves Qwen4-35B-A3B with DFlash 2. To require a
-minimum window, include `context` in tokens. A window above the verified
-limit returns HTTP 422 with `error.max_context`.
+minimum window, include `context` in tokens. With a job-file gateway, a
+window above the verified limit returns HTTP 422 with `error.max_context`.
+For a qualified gateway, see [its context errors](#serve-approved-models-on-demand).
 
 - **Context:** each request has 256K usable context (262,144 tokens). Keep
   the rendered prompt, reasoning and output within 272,000 tokens total.
@@ -489,7 +490,8 @@ relay. A change in pool membership or relay connections invalidates the pin.
 ### Errors
 
 - HTTP 400: the template rejects `reasoning_effort` `medium`.
-- HTTP 404 `unknown_model`: the requested chat model is unknown.
+- HTTP 404 `unknown_model` on a job-file gateway or `model_not_found` on a
+  qualified gateway: the requested chat model is unavailable.
 - HTTP 409 `resident_unavailable`: the allocation changed or has no ready
   relay. Repeat the readiness check before trying again, and keep the header
   on resident-only retries.

@@ -421,9 +421,9 @@ An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If bo
   Seatbelt on macOS), offline unless `needs.network`. Plain commands default
   to credential protection and opt in to broader restrictions with
   `isolation: sandboxed`. Explicit `unsandboxed` needs a reason
-  and retains credential protection. On macOS, every mode uses
-  Seatbelt, so commands that apply their own Seatbelt profile must run
-  outside Mycelium. See [native isolation](../native-isolation.md).
+  and retains credential protection. On macOS, configured workers run
+  plain jobs under separate standard accounts. Jobs using Seatbelt cannot
+  start a second Seatbelt profile. See [native isolation](../native-isolation.md).
 
 ### 2.8 Status, health, upgrades
 
