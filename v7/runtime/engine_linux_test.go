@@ -209,17 +209,16 @@ func TestEngineCUDA(t *testing.T) {
 		t.Skip("requires an isolated CUDA engine and image")
 	}
 	s := spec(t, `set -e
-docker run --rm --gpus all --entrypoint python3 "$IMAGE" -c 'import torch,time; x=torch.empty((1024,1024,256),device="cuda"); print(x.numel()*x.element_size(),flush=True); time.sleep(60)' > cuda.out
+id=$(docker create --gpus all --entrypoint python3 "$IMAGE" -c 'import torch,time; x=torch.empty((1024,1024,256),device="cuda"); print(x.numel()*x.element_size(),flush=True); time.sleep(60)')
+trap 'docker rm -f "$id" >/dev/null 2>&1 || true' EXIT TERM
+docker start -a "$id" > cuda.out &
+wait $!
 touch ready
 exec sleep 60`)
 	s.Env["IMAGE"] = image
 	s.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Selector: "0", Identity: "0000000F:01:00.0"}}
 	proc := start(t, New(Config{Slice: testSlice()}), s).(*process)
 	t.Cleanup(func() {
-		id, _ := os.ReadFile(filepath.Join(s.Dirs.Work, "id"))
-		if len(id) > 0 {
-			_ = exec.Command("docker", "rm", "-f", strings.TrimSpace(string(id))).Run()
-		}
 	})
 	waitFor(t, "CUDA allocation", func() bool {
 		b, _ := os.ReadFile(filepath.Join(s.Dirs.Work, "cuda.out"))
