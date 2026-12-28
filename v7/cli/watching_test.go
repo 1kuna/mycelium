@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -52,10 +53,22 @@ func TestCutWaitSaysWhatIsLeftAndHowToWaitOnce(t *testing.T) {
 	f.add(contract.Job{ID: "going", State: contract.StateRunning, StartedAt: &started})
 	f.add(contract.Job{ID: "done", State: contract.StateSucceeded})
 	_, diagnostic, code := runCLI(t, url, "", "wait", "done", "going", "--timeout", "300ms")
-	for _, want := range []string{"wait timed out; jobs continue", "1 succeeded, 0 failed or cancelled so far", "going running", "without --timeout: myce wait going\n"} {
+	for _, want := range []string{"wait timed out; jobs continue", "1 succeeded, 0 failed or cancelled so far", "going running", "without --timeout: myce wait done going\n"} {
 		if code != 3 || !strings.Contains(diagnostic, want) {
 			t.Fatalf("exit %d, missing %q in %s", code, want, diagnostic)
 		}
+	}
+}
+
+func TestCutBeforeFirstWaitReplyStillNamesTheOriginalJobs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	_, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "100ms", "--summary", "first", "second")
+	if code != 3 || !strings.Contains(diagnostic, "without --timeout: myce wait --summary=true first second") {
+		t.Fatalf("exit %d: %s", code, diagnostic)
 	}
 }
 
@@ -105,7 +118,8 @@ func TestWaitReleasesFinishedJobWatchFiles(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", append([]string{"wait"}, ids...)...)
-	if code != 0 || calls.Load() != 5 || out != "49 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
+	if code != 0 || calls.Load() != 5 || out != "49 succeeded, 0 failed or cancelled\n" ||
+		diagnostic != waitNotice {
 		t.Fatalf("wait exit %d after %d polls: %q %q", code, calls.Load(), out, diagnostic)
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {

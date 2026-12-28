@@ -38,6 +38,10 @@ func TestRunWithFinishedKeyReportsExistingOutcome(t *testing.T) {
 
 func TestWaitSummaryDistinguishesFailureBeforeStart(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/jobs/") {
+			send(w, contract.Job{ID: strings.TrimPrefix(r.URL.Path, "/api/jobs/"), State: contract.StateFailed})
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != "/api/wait" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -50,6 +54,27 @@ func TestWaitSummaryDistinguishesFailureBeforeStart(t *testing.T) {
 	if code != 1 || !strings.Contains(diagnostic, "before-start failed. time limit elapsed. No command start recorded") ||
 		!strings.Contains(diagnostic, "worker-exit failed. time limit elapsed;") {
 		t.Fatalf("wait summary: code %d, stderr %q", code, diagnostic)
+	}
+}
+
+func TestWaitFailureIncludesReasonAndLastLines(t *testing.T) {
+	f, url := newFake(t)
+	code := 7
+	f.add(contract.Job{
+		ID: jobID, State: contract.StateFailed, Attempt: 1, ExitCode: &code,
+		Reason: "command reported invalid input", Next: "correct the input and resubmit",
+	})
+	f.logs[jobID] = []contract.Log{{Seq: 1, Attempt: 1, Text: strings.Repeat("error: "+strings.Repeat("x", 200)+"\n", 80) + "last line with the invalid value\n"}}
+	for _, opts := range [][]string{nil, {"--summary"}, {"--out", t.TempDir()}} {
+		_, diagnostic, exit := runCLI(t, url, "", append([]string{"wait", jobID}, opts...)...)
+		if exit != 1 {
+			t.Fatalf("%v exit %d: %s", opts, exit, diagnostic)
+		}
+		for _, want := range []string{"exit code 7", "command reported invalid input", "last line with the invalid value", "next: correct the input and resubmit"} {
+			if !strings.Contains(diagnostic, want) {
+				t.Fatalf("%v missing %q: %s", opts, want, diagnostic)
+			}
+		}
 	}
 }
 
@@ -73,7 +98,11 @@ func TestSingleWaitProgressAndSavedRun(t *testing.T) {
 				}
 			}
 			out, diag, code := runCLI(t, url, "", args...)
-			if code != 0 || !strings.HasPrefix(diag, jobID+" queued\n"+jobID+" running\n") ||
+			want := jobID + " queued\n" + jobID + " running\n"
+			if mode == "wait" {
+				want = waitNotice + want
+			}
+			if code != 0 || !strings.HasPrefix(diag, want) ||
 				strings.Count(diag, " queued") != 1 || strings.Count(diag, " running") != 1 {
 				t.Fatalf("exit %d: %q %q", code, out, diag)
 			}

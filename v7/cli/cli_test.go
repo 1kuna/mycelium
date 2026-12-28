@@ -190,7 +190,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b", "--history"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
-		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "print compact outcome counts without command output"},
+		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "print compact outcomes with details only for failures"},
 		{name: "wait includes command output by default", args: []string{"wait", "job4"}, setup: func(f *fakeAPI) {
 			succeed(f, nil)(f.jobs[done.ID])
 		}, stdout: "hi\njob4cccc succeeded\n"},
@@ -521,7 +521,7 @@ func TestJobPriorityCLI(t *testing.T) {
 
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	t.Chdir(t.TempDir()) // outside a checkout
-	deadline := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	for _, reason := range []contract.Reason{
 		{Code: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium, By: &deadline, Detail: "RAM is short"},
 		{Code: contract.ReasonDarwinRepair, Owner: contract.OwnerMycelium, By: &deadline},
@@ -535,7 +535,7 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 		h := reason.Hold()
 		want := h.Code + " (owner " + string(h.Owner) + ") on fixture scope: " + reason.Detail
 		if h.Deadline != nil {
-			want += " (expected to clear by 2026-01-02T03:04:05Z)"
+			want += " (expected to clear by " + deadline.Format(time.RFC3339) + ")"
 		}
 		want += "; next: fixture action"
 		for _, args := range [][]string{
@@ -713,13 +713,14 @@ func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
 	if !readingOutput.Load() || code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
 		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
-		!strings.Contains(diagnostic, "repeat the wait with the same IDs") || strings.Contains(diagnostic, "jobs continue") {
+		!strings.Contains(diagnostic, "without --timeout: myce wait "+jobID) || strings.Contains(diagnostic, "jobs continue") {
 		t.Fatalf("wait output read %t, code %d, stdout %q, stderr %q", readingOutput.Load(), code, out, diagnostic)
 	}
 	destination := filepath.Join(t.TempDir(), "private-output")
 	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "--timeout", "500ms", "--out", destination, jobID)
 	if code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
 		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
+		!strings.Contains(diagnostic, "Repeat the same wait in the background without --timeout.") ||
 		strings.Contains(diagnostic, "Outputs verified") || strings.Contains(diagnostic, destination) {
 		t.Fatalf("download timeout: exit %d, stdout %q, stderr %q", code, out, diagnostic)
 	}
@@ -764,7 +765,7 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", append([]string{"wait"}, ids...)...)
-	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
+	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != waitNotice {
 		t.Fatalf("exit %d, polls %d: %q %q", code, polls, out, diagnostic)
 	}
 	t.Run("documented batch limit", func(t *testing.T) {
@@ -3508,7 +3509,7 @@ func TestHostHoldLocalTime(t *testing.T) {
 		t.Errorf("explicit offset: %v %v", got, err)
 	}
 	h := contract.Hold{Code: contract.ReasonMachineOff, Deadline: &end}
-	if got := h.Summary(); !strings.Contains(got, "01:30") || !strings.Contains(got, "EST") {
+	if got := h.SummaryAt(end.Add(-time.Hour)); !strings.Contains(got, "01:30") || !strings.Contains(got, "EST") {
 		t.Errorf("missing local zone: %s", got)
 	}
 }

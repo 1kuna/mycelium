@@ -75,21 +75,26 @@ func outcomeText(log string, failed bool, limit int) (counts, detail string) {
 			pick[i] = true
 		}
 	}
+	// Spend the budget from the end so early errors cannot crowd out the
+	// final lines of a failed command.
 	var out []string
 	size, hidden := 0, 0
-	for i, line := range lines {
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
 		if !pick[i] || strings.TrimSpace(line) == "" {
 			continue
 		}
 		if len(line) > 400 {
 			line = strings.ToValidUTF8(line[:400], "") + "…"
 		}
-		if size += len(line) + 1; size > limit {
+		if size+len(line)+1 > limit {
 			hidden++
 			continue
 		}
+		size += len(line) + 1
 		out = append(out, line)
 	}
+	slices.Reverse(out)
 	if hidden > 0 {
 		out = append(out, fmt.Sprintf("… %d more lines", hidden))
 	}
@@ -153,13 +158,13 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	if file := missingInput(log); file != "" && author.RetryInput(ctx, file) {
 		command, _ := author.JobCommand(j.ID)
 		if argv := unwrapCommand(command); len(argv) > 0 {
-			return head, retryLine(file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))
+			return head, clauses("\n", detail, retryLine(file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...)))
 		}
 	}
 	if missingModule.MatchString(log) {
 		command, lock := author.JobCommand(j.ID)
 		if next := moduleRetry(log, command, lock); next != "" {
-			return head, next
+			return head, clauses("\n", detail, next)
 		}
 	}
 	parts := []string{detail}
@@ -191,7 +196,10 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. To declare what the project needs: %s", strings.Join(missing, ", "), how))
 	}
-	return head, clauses("\n", append(parts, "full log: myce logs "+j.ID)...)
+	if len(strings.TrimSpace(log)) > limit {
+		parts = append(parts, "full log: myce logs "+j.ID)
+	}
+	return head, clauses("\n", parts...)
 }
 
 // missingTools names programs a failed command couldn't find that this
@@ -254,17 +262,22 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome) []outcom
 		if err != nil || j.State != contract.StateFailed || j.ExitCode == nil || *j.ExitCode <= 0 {
 			continue
 		}
-		head, detail := commandOutcome(ctx, c, j, outcomeBytes/n)
-		if len(out) > 1 { // leave out times, so one shared cause is said once
-			head = fmt.Sprintf("%s failed with exit code %d", j.ID, *j.ExitCode)
-		}
-		next := ""
-		if j.Next != "" {
-			next = "next: " + oneLine(j.Next)
-		}
-		out[i].text = clauses("\n", strings.TrimPrefix(head, j.ID+" "), detail, next)
+		out[i].text = strings.TrimPrefix(failedCommandOutcome(ctx, c, j, outcomeBytes/n, len(out) == 1), j.ID+" ")
 	}
 	return out
+}
+
+func failedCommandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int, single bool) string {
+	head, detail := commandOutcome(ctx, c, j, limit)
+	if !single { // leave out times, so one shared cause is said once
+		head = fmt.Sprintf("%s failed with exit code %d", j.ID, *j.ExitCode)
+	}
+	reason, _ := jobReason(j)
+	next := j.FailureAction()
+	if next == "read myce logs "+j.ID+", fix the reported cause and resubmit" && detail != "" && !strings.HasPrefix(detail, "log unavailable:") {
+		next = "fix the reported cause and resubmit"
+	}
+	return clauses("\n", clauses(". ", head, oneLine(reason)), detail, "next: "+oneLine(next))
 }
 
 // withOutput adds what a few finished commands printed to a wait's outcome.

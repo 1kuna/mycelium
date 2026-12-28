@@ -681,8 +681,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
 		if summary && j.ExitCode != nil && *j.ExitCode > 0 {
-			head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-			return fail(commandExit(j), "%s", clauses("\n", detail, head))
+			return fail(commandExit(j), "%s", failedCommandOutcome(ctx, c, j, outcomeBytes, true))
 		}
 		if summary {
 			if last.Next == "" && j.State == contract.StateFailed {
@@ -763,8 +762,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return printOutcome(s, head, detail)
 	}
 	if summary && j.ExitCode != nil && *j.ExitCode > 0 {
-		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return fail(commandExit(j), "%s", clauses("\n", detail, head))
+		return fail(commandExit(j), "%s", failedCommandOutcome(ctx, c, j, outcomeBytes, true))
 	}
 	if last.Next == "" && j.State == contract.StateFailed {
 		last.Next = j.FailureAction()

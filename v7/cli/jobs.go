@@ -395,13 +395,15 @@ func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
 
 var errWaitTimeout = errors.New("wait timed out; jobs continue")
 
+const waitNotice = "Waiting. This command reports the outcome when ready.\n"
+
 // wait is the one way to wait. Exit codes: 0 succeeded, 1 failed or
 // cancelled, 2 usage or API error, 3 timeout, 4 interrupted, 5 action needed. Jobs keep
 // running whenever wait stops.
 func wait(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "wait")
 	timeout := f.Duration("timeout", 0, "maximum wait, including downloads (default: no time limit)")
-	summary := f.Bool("summary", false, "print compact outcome counts without command output")
+	summary := f.Bool("summary", false, "print compact outcomes with details only for failures")
 	verbose := f.Bool("verbose", false, "show state and retry notices; keep waiting through holds")
 	outDir := f.String("out", "", "fetch verified results from succeeded jobs into DIR")
 	f.Usage = func() {
@@ -438,6 +440,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	var ended []outcome
 	var progress waitProgress
 	open := map[string]contract.WaitState{}
+	announced := false
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		if open[w.ID] = w; w.State.Terminal() {
 			delete(open, w.ID)
@@ -447,6 +450,10 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			succeeded = append(succeeded, w.ID)
 		case contract.StateFailed, contract.StateCancelled:
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
+		}
+		if !announced && !w.State.Terminal() && (*verbose || w.Stall == nil && len(waitActions(w)) == 0) {
+			announced = true
+			fmt.Fprint(s.err, waitNotice)
 		}
 		if !*verbose && !*summary && f.NArg() == 1 {
 			progress.show(s.err, w)
@@ -461,16 +468,16 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		_, err := fmt.Fprintln(out, waitLine(w))
 		return err
 	})
-	if !*verbose && !*summary && context.Cause(ctx) == nil {
+	if !*verbose && context.Cause(ctx) == nil {
 		ended = explainAll(ctx, c, ended)
 	}
 	failures := outcomeLines(ended)
 	var action *waitIntervention
 	switch {
 	case err != nil && errors.Is(context.Cause(ctx), errWaitTimeout):
-		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open)))
+		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open), waitAgain(f)))
 	case err != nil && ctx.Err() != nil:
-		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open)))
+		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open), waitAgain(f)))
 	case errors.As(err, &action):
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
@@ -543,9 +550,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	switch {
 	case errors.Is(context.Cause(ctx), errWaitTimeout):
-		return fail(3, "%s\nwait timed out during output retrieval; repeat the wait with the same IDs", verdict)
+		return fail(3, "%s\nwait timed out during output retrieval\n%s", verdict, waitAgain(f))
 	case ctx.Err() != nil:
-		return fail(4, "%s\nwait interrupted during output retrieval; repeat the wait with the same IDs", verdict)
+		return fail(4, "%s\nwait interrupted during output retrieval\n%s", verdict, waitAgain(f))
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":
