@@ -38,6 +38,7 @@ type named struct {
 	sent       []string          // added because the command names them
 	keep       []string          // ignored places the command names, whose new files come back
 	notes      []string
+	projects   map[string]bool // projects that own named files outside root
 }
 
 // nameFiles finds the files the commands name that the snapshot lacks, and
@@ -49,7 +50,7 @@ func nameFiles(ctx context.Context, root, tree string, commands [][]string, vari
 		return nil, err
 	}
 	n := &named{ctx: ctx, dir: dir, empty: empty, root: real, spelled: root, outside: map[string]string{}, makes: map[string]bool{}, files: map[string]bool{}, folders: map[string]bool{".": true}, inputs: map[string]string{},
-		dest: map[string]string{}, production: production, scripts: map[string]string{}}
+		dest: map[string]string{}, production: production, scripts: map[string]string{}, projects: map[string]bool{}}
 	out, err := git(ctx, cmp.Or(empty, root), "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
 		return nil, err
@@ -184,9 +185,10 @@ func (n *named) give(dest, local string) error {
 				return err
 			}
 			skip := entry.Name() == ".git" || entry.Name() == "__pycache__"
-			if skip || !info.IsDir() && !info.Mode().IsRegular() || n.files[name] {
+			if skip || !info.IsDir() && !info.Mode().IsRegular() {
 				continue
 			}
+			externalLink := false
 			if entry.Type()&fs.ModeSymlink != 0 {
 				target, err := filepath.EvalSymlinks(file)
 				if err != nil {
@@ -195,7 +197,14 @@ func (n *named) give(dest, local string) error {
 				rel, err := filepath.Rel(top, target)
 				if _, in := n.inside(target); !in && (err != nil || !filepath.IsLocal(rel)) {
 					links = append(links, n.show(file)+" -> "+target)
+					externalLink = true
 				}
+			}
+			if externalLink {
+				continue
+			}
+			if n.files[name] {
+				continue
 			}
 			if info.IsDir() {
 				if err := walk(file, name, above); err != nil {
@@ -233,7 +242,7 @@ func (n *named) give(dest, local string) error {
 		n.sent = append(n.sent, fmt.Sprintf("%s (%d files, %s)", n.show(abs), count, size(bytes)))
 	}
 	if len(links) > 0 {
-		n.notes = append(n.notes, fmt.Sprintf("%s holds links to files elsewhere (%d), and what they lead to is sent: %s", n.show(abs), len(links), strings.Join(links[:min(5, len(links))], ", ")))
+		n.notes = append(n.notes, fmt.Sprintf("%s holds links to files elsewhere (%d), which stay here: %s", n.show(abs), len(links), strings.Join(links[:min(5, len(links))], ", ")))
 	}
 	return nil
 }
@@ -283,6 +292,7 @@ func (n *named) add(dest, abs string, meant bool) error {
 	if err != nil {
 		return err
 	}
+	n.rememberProject(real)
 	if n.inputs[dest] == real {
 		return nil
 	}
@@ -308,6 +318,32 @@ func (n *named) add(dest, abs string, meant bool) error {
 	}
 	n.inputs[dest] = real
 	return nil
+}
+
+func (n *named) rememberProject(abs string) {
+	dir := abs
+	if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+		dir = filepath.Dir(abs)
+	}
+	if root := checkoutAt(n.ctx, dir); root != "" && filepath.Clean(root) != filepath.Clean(n.root) {
+		if name, _ := projectName(root); name != "" {
+			n.projects[name] = true
+		}
+		return
+	}
+	if owner := adapterAncestor(dir); owner != "" && filepath.Clean(owner) != filepath.Clean(n.root) {
+		if name := adapterProject(owner); name != "" {
+			n.projects[name] = true
+		}
+	}
+}
+
+func checkoutAt(ctx context.Context, dir string) string {
+	out, err := git(ctx, dir, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return ""
+	}
+	return filepath.Clean(strings.TrimSpace(string(out)))
 }
 
 var shellWord = regexp.MustCompile("[^\\s'\"`=;|&<>(){}$,]+")
@@ -666,6 +702,7 @@ func (n *named) mentions() error {
 			name, in := n.inside(local)
 			dest := name
 			if !in {
+				n.rememberProject(local)
 				dest, name = path.Join(path.Dir(script), filepath.Base(local)), local
 			}
 			if info.IsDir() {
@@ -753,6 +790,9 @@ func (n *named) mentions() error {
 		}
 		add := func(names []string) string { return "--input " + strings.Join(names[:min(5, len(names))], " --input ") }
 		if len(imports) > 0 {
+			if len(n.projects) > 0 {
+				return fmt.Errorf("%s imports a file from another project. Run from that checkout or add it explicitly with %s", script, add(imports))
+			}
 			return fmt.Errorf("%s imports %s, which Git ignores or lies outside the project. Nothing was sent. Add %s", script, strings.Join(imports, ", "), add(imports))
 		}
 		if len(reads) > 0 {

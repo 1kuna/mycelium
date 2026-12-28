@@ -37,6 +37,9 @@ new `--key`.
   it lies outside the project. An outside file lands in the project's root and
   its argument is rewritten to match. For a file or folder that only the script
   names, add `--input PATH`, or `--input DEST=PATH` to choose its place.
+  A link inside an input folder that points outside stays on the submitter and
+  is listed in the receipt. A directly named link may be sent after the usual
+  credential checks.
   Mycelium reads the script first. It stops if an import would be missing and
   notes other files that stay here, with the flags to add. No other ignored
   file goes. A file that looks like a credential stops the submission. If a

@@ -220,6 +220,35 @@ func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
 	}
 }
 
+func TestNamedFilesKeepExternalOwnershipAndSkipEscapingLinks(t *testing.T) {
+	root, _ := checkout(t, map[string]string{"run.py": "pass\n", "data/keep.txt": "keep\n"})
+	other, _ := checkout(t, map[string]string{"run.py": "pass\n", ".mycelium/adapter.yaml": "project: restricted\n"})
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("private\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "data", "outside.txt")); err != nil {
+		t.Fatal(err)
+	}
+	tree, _, err := worktree(t.Context(), root, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := nameFiles(t.Context(), root, tree, [][]string{{"python3", filepath.Join(other, "run.py")}}, nil, nil, []string{"data"}, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !n.projects["restricted"] {
+		t.Fatalf("external project evidence missing: %v", n.projects)
+	}
+	if _, ok := n.inputs["data/outside.txt"]; ok {
+		t.Fatal("external symlink target was sent")
+	}
+	if !strings.Contains(strings.Join(n.notes, "\n"), "which stay here") {
+		t.Fatalf("missing skipped-link note: inputs=%v sent=%v notes=%v", n.inputs, n.sent, n.notes)
+	}
+}
+
 func TestSuiteTools(t *testing.T) {
 	ctx := context.Background()
 	bin := t.TempDir()
@@ -546,7 +575,7 @@ func TestNameFiles(t *testing.T) {
 	if err := errors.Join(os.Symlink(other+"/scene.json", other+"/set/link.json"), os.Symlink(other+"/set/deep", other+"/set/again"), os.Symlink(other+"/set", other+"/set/loop")); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 4 || !slices.Equal(n.sent, []string{other + "/set (4 files, 1 KB)"}) ||
+	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 3 || !slices.Equal(n.sent, []string{other + "/set (3 files, 1 KB)"}) ||
 		len(n.notes) != 1 || !strings.Contains(n.notes[0], "link.json -> "+other+"/scene.json") {
 		t.Fatalf("folder %v %q %q %v", n, n.sent, n.notes, err)
 	}

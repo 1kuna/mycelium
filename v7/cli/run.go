@@ -850,29 +850,56 @@ func checkProject(project string, hints []string, doc string) error {
 		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
 	}
 	var policy struct {
-		Projects map[string]struct {
-			Allowed []string       `yaml:"allowed_machines"`
-			Stored  []string       `yaml:"stored_on"`
-			Classes map[string]any `yaml:"classes"`
-		} `yaml:"projects"`
+		Projects map[string]policyProjectRule `yaml:"projects"`
 	}
 	if yaml.Unmarshal([]byte(doc), &policy) != nil {
 		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
 	}
-	if _, exact := policy.Projects[project]; exact {
-		return nil
-	}
+	selected, selectedOK := policy.Projects[project]
 	for key, rule := range policy.Projects {
 		if !restrictiveProjectRule(rule.Allowed, rule.Stored, rule.Classes) {
 			continue
 		}
+		if key == project || strings.EqualFold(key, project) {
+			continue
+		}
 		for _, hint := range hints {
 			if strings.EqualFold(key, hint) {
-				return fail(exitUsage, "nothing sent. Project %s has no matching data rules for this folder. Run from its checkout with --project %s", project, project)
+				if !selectedOK || projectRulesStricter(rule, selected) {
+					return fail(exitUsage, "nothing sent. Project %s has weaker data rules than this folder. Run from its checkout with --project %s", project, project)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+type policyProjectRule struct {
+	Allowed []string       `yaml:"allowed_machines"`
+	Stored  []string       `yaml:"stored_on"`
+	Classes map[string]any `yaml:"classes"`
+}
+
+func projectRulesStricter(owner, selected policyProjectRule) bool {
+	if owner.Stored != nil && (selected.Stored == nil || subset(owner.Stored, selected.Stored) && !subset(selected.Stored, owner.Stored)) {
+		return true
+	}
+	if owner.Allowed != nil && (selected.Allowed == nil || subset(owner.Allowed, selected.Allowed) && !subset(selected.Allowed, owner.Allowed)) {
+		return true
+	}
+	return len(owner.Classes) > 0 && len(selected.Classes) == 0
+}
+
+func subset(a, b []string) bool {
+	if slices.Contains(b, "*") {
+		return true
+	}
+	for _, item := range a {
+		if !slices.Contains(b, item) {
+			return false
+		}
+	}
+	return true
 }
 
 func restrictiveProjectRule(allowed, stored []string, classes map[string]any) bool {

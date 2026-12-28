@@ -3537,6 +3537,13 @@ func TestProjectPolicyDoesNotTreatSimilarNamesAsTheSame(t *testing.T) {
 	if err := checkProject("other", []string{"harmless-1"}, doc); err != nil {
 		t.Fatalf("harmless lookalike was refused: %v", err)
 	}
+	if err := checkProject("loose", []string{"Secret-App"}, doc); err == nil {
+		t.Fatal("explicit weaker project was allowed")
+	}
+	equal := doc + "  strict:\n    allowed_machines: [private]\n  loose:\n    allowed_machines: ['*']\n"
+	if err := checkProject("strict", []string{"Secret-App"}, equal); err != nil {
+		t.Fatalf("equal project rules were refused: %v", err)
+	}
 	if err := checkProject("default", []string{"unknown"}, doc); err != nil {
 		t.Fatalf("unrelated project was refused: %v", err)
 	}
