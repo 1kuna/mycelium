@@ -1150,7 +1150,7 @@ func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 // that is deleted after it ran too. Only a form made to leave its pin may.
 func TestPinsHold(t *testing.T) {
 	t.Parallel()
-	for name, leaves := range map[string]bool{"pinned": false, "allowed": false, "deleted after": false, "made to leave": true} {
+	for name, leaves := range map[string]bool{"pinned": false, "allowed": false, "deleted after": false, "after a memory stop": false, "made to leave": true} {
 		w := newWorld(box("home", 4, 16, "linux"), box("other", 4, 16, "linux"))
 		w.submit(work("busy", time.Hour, 4, 14, "linux"), work("pinned", time.Minute, 4, 8, "linux"))
 		for _, j := range w.jobs {
@@ -1158,6 +1158,7 @@ func TestPinsHold(t *testing.T) {
 		}
 		p := w.jobs["pinned"]
 		p.v.Ephemeral = name == "deleted after"
+		p.v.RAMProbeTried = name == "after a memory stop"
 		switch name {
 		case "allowed":
 			p.v.PinHost, p.v.Allowed = "", []string{"home"}

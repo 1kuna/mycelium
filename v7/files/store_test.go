@@ -505,7 +505,7 @@ func TestInputDownloadReleasesStagingAfterPersistentLocalFailure(t *testing.T) {
 				}
 			}
 			sweep := NewSweeper(0).(*sweeper)
-			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
+			sweep.disk = func(string) (uint64, uint64, error) { return 50e9 + 12*mib, 1000 * gib, nil }
 			s := NewStager(t.TempDir(), "", tr, sweep)
 			work := t.TempDir()
 			_, err := s.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"input": ref}}, work)

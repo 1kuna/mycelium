@@ -485,7 +485,7 @@ Feed predicted reuse into [base placement](files.md#two-kept-copies-with-or-with
 Charge the [same ledger](design-fleet-storage.md#one-capacity-ledger)
 for downloads, extraction, private copies, builds, qualification, scratch
 and overlap, once per shared allocation. Preserve disk floors including
-at least 40 GiB on Macs, owner reserves, I/O pacing and control isolation.
+at least 50 GB on Macs, owner reserves, I/O pacing and control isolation.
 The [agents' host](https://github.com/1kuna/mycelium/issues/3247) keeps
 no job data at rest. Exclude it as a base, peer cache and prewarm target.
 Permit eligible transient compute only with a fully charged private

@@ -661,7 +661,7 @@ Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
-space. Rotation stops only at the 40 GiB free-space floor. The inventory field
+space. Rotation stops only at the 50 GB free-space floor. The inventory field
 `pending_cleanup` counts cache and temp folders awaiting cleanup. Maintenance
 wakes when work first appears and runs about once a minute while work remains.
 It visits the largest measured folders first in bounded passes outside the
@@ -1241,7 +1241,7 @@ fsync commits through that transaction. [ext4 rename](https://github.com/torvald
 
 #### How the queue's disk gets room back
 
-Routine cleanup aims for 20% free up to 150 GiB, so copies can
+Routine cleanup aims for 100 GB free, or a quarter of a smaller disk, so copies can
 age before writes reach the disk floor. When the queue also runs a worker,
 a job ready except for disk space can raise that target on their shared
 volume. The planner includes outstanding writes and subtracts what the
@@ -1341,7 +1341,7 @@ config (`myce install worker --storage-gb N`).
 Its caches, environments, inputs, models and attempt writes all count
 against it, and it never takes the volume below the disk floor. Without
 `storage_gb`, writes may use the room above the floor and the hourly pass
-restores free space to 20% of the volume or 150 GiB, whichever is smaller.
+restores free space to 100 GB or a quarter of the volume, whichever is smaller.
 To change it,
 edit `storage_gb` in the installed config. The worker applies it at its
 next disk pass, at most an hour later. A lowered reservation trims the
@@ -2193,7 +2193,7 @@ rule back if it is gone.
 
 Each worker's storage reservation governs its admission (see
 [the worker storage reservation](#v7-worker-storage-reservation)). The queue
-file store keeps the disk floor (about 40 GiB free) as its limit.
+file store keeps the disk floor (50 GB free) as its limit.
 
 Inspect checkpoint evidence with `myce status JOB_ID --history`.
 

@@ -24,7 +24,6 @@ The maintainer’s words are in quotes. The [design](design-proposal.md) describ
 - 2026-12-15 · Per job, across projects. “i want some things to run immediately but queue up things that i may want to run when the machines are quiet and nothing important is waiting.”
 - 2026-12-02 · “lower ranked tasks do not run before higher ranked ones unless concurrent space is available and no other higher ranked tasks are remaining.”
 - 2026-11-12 and 2026-11-16 · GPU priority covers “only the gpu not the whole machine.” For production, “we can pause other projects or move them to other machines” so production can start immediately. Lower-ranked work never displaces production.
-- 2026-11-26 · Under [memory pressure](v7/memory-model.md), any tier may be stopped immediately if the attempt exceeds its expected peak while the host is inside its memory reserve. The [critical update exception](#development-and-releases) also applies.
 - 2026-12-24 · On interrupting lower priority work, “I thought we saved work at every step, and that was how it would continue on other machines.” Warn submitters about the risk of running without saves (2026-11-23).
 - 2026-12-09 and 2026-12-11 · “yes add an interactive tier” for live models. Approved preemption only by production or higher rank, with full grace to finish the request.
 
@@ -36,17 +35,15 @@ The maintainer’s words are in quotes. The [design](design-proposal.md) describ
 ## Machines
 
 - 2026-11-11 · Keep background services on the services machine. “everything else should just be, like, an on demand node.” The agents’ workstation has “harsher limits”.
-- 2026-12-24 · On the agents’ workstation, “keep whatever NEEDS to run on this mac here and offload whatever else possible to mycelium”. Fleet policy puts only production jobs there.
+- 2026-12-24 · On the agents’ workstation, “keep whatever NEEDS to run on this mac here and offload whatever else possible to mycelium”.
 - 2026-12-02 and 2026-12-03 · Personal machines lend by switch, “off by default”. While on, “keep it running even if im using it.”
-- 2026-11-26 · Keep about 40 GiB free on every fleet machine. “the floor is not only for the agents machine”. Keep the owner’s CUDA memory reserve (2026-11-12), “let’s do 4gb”.
+- 2026-12-22 · Disk space, one rule for every machine. “can we just have a global threshold... like 100gb where it's background work... and at 50gb it's like a 'stop and take care of the storage issue now before continuing?'”
+- 2026-11-12 · Memory held back on the shared-memory CUDA machine, and only there. “let’s do 4gb”.
 
 ## Queue and files
 
-- 2026-10-27 · Jobs never inherit `MYCE_TOKEN` or see the fleet token. Same-user jobs need a kernel boundary. See [native isolation](native-isolation.md).
-
 - 2026-12-12 · Share the queue. “sort of transactional, so there's no collisions... if one machine goes down, it doesn't take down that part of the queue”
 - 2026-12-13 · “if you dont have a NAS then you use the storage of the machines in the fleet. otherwise the nas is where the storage is or you can set certain machines to act as the storage areas.” “when that machine is offline, it needs to be able to recover somehow, so there needs to be redundancy.” Background file service and repair were approved only on already awake dedicated machines.
-- 2026-12-13 · Keep job data on the agents’ workstation only while an attempt runs.
 - 2026-11-08 · “files should transfer to the machines it's being processed on from the nas”. For checkpoint status, 2026-11-15, “shouldnt status come from the machine it runs on?”
 - 2026-11-11 and 2026-11-26 · “keep finished job files for 3 days” and “lets just exclude mycelium's job file folder from the recycle bin”. For queue records, 2026-12-14, “7 days is fine unless we need to use those records for learning.”
 
@@ -62,7 +59,7 @@ The maintainer’s words are in quotes. The [design](design-proposal.md) describ
 ## Development and releases
 
 - 2026-12-22 · “the way we test experimental stuff, it gets proven in a way before it's merged.” On uncommitted work, “mycelium should be able to run everything”. On trying new features, 2026-12-24, “you can enable the features that you added because we need to test them somehow.”
-- 2026-12-13 · “after every few changes, or like before every big release, we do a review”. For safety-critical changes, the approved option on 2026-12-09 was independent review until no likely problems remain, with rare cases tracked separately.
+- 2026-12-13 · “after every few changes, or like before every big release, we do a review”. Risky changes get one independent review. 2026-12-26, “lets cut adversarial reviews for things that arent risky.”
 - 2026-11-24 · “development should not depend on the fleet so we should instead just minimize those tests to the essentials.”
 - 2026-12-08 · For coordinated contract changes, “switchover period happens at night and we don’t keep a backwards compatibility”. For rolling updates, support the previous release only (2026-11-10).
 - 2026-10-27 and 2026-11-16 · One easy command updates every machine “without emptying them”. Running work continues through [signed updates](operations.md#deploy-a-v7-hotfix).

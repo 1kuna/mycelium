@@ -338,13 +338,14 @@ approval is needed to run what a host can run.
 - **CPU**. A job is charged the cores it actually uses, learned from
   comparable clean runs; with no history it is charged what it declared.
   CPU-only jobs run on GPU-less Linux and macOS workers.
-- **Disk**. Admission keeps about 40 GiB free. Every cache and store
+- **Disk**. Admission keeps 50 GB free. Every cache and store
   shares the room above the floor. Worker maintenance also frees idle cache
-  to target 20% free, up to 150 GiB, with the admission floor as a minimum.
+  to keep 100 GB free, or a quarter of a disk under 400 GB (Mycelium's choice).
   Running attempts, queued jobs and currently selected production digests keep
   their cache entries. A rollback can rebuild an evicted historical digest
   from its registration. Queue results follow their own retention window.
-- **Ruled exceptions.** The agents' workstation keeps its small slice and the CUDA node a 4 GB owner reserve. Host roles keep the
+- **Host exceptions.** The maintainer set a 4 GB memory reserve on one shared-memory CUDA node. These are Mycelium's own choices: the agents'
+  workstation keeps its small slice, takes only production jobs, and holds job data only while an attempt runs. Host roles keep the
   always-on services host light so its GPUs stay schedulable.
 
 ### Shared interactive host profile
