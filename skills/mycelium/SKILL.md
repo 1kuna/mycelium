@@ -22,7 +22,7 @@ Run it from your usual folder. In Git, Mycelium sends the project with your edit
 
 Mycelium uses supported lockfiles and can supply common tools like uv, Node, Go and ffmpeg. It can miss tools called deep inside a test. [Tools and dependencies](references/submit.md#run-a-project-command)
 
-**Local work** includes a quick check or work that needs this computer's hardware, a signed-in app, a running database or container, or Git history. Jobs get one commit and no `origin/main`. Run a Git-based test selector here, then send the tests it names.
+**Local work** can be one test file or a check that takes a few seconds. A whole suite is never a quick check. Run it with `myce run`, even when asked to check quickly. Keep work here if it needs this computer's hardware, a signed-in app, a running database or container, or Git history. Jobs get one commit and no `origin/main`. Run a Git-based test selector here, then send the tests it names.
 
 ## Good to know
 
