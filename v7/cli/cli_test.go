@@ -560,11 +560,46 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 				if args[0] == "extension" && (diagnostic != jobID+" queued. "+want+"\n" || !strings.Contains(out, "PASS check fixture@1")) {
 					t.Fatalf("extension check: %q %q", out, diagnostic)
 				}
-				if code != 0 || !strings.Contains(out+diagnostic, want) || args[0] == "logs" && out != "" {
-					t.Fatalf("exit %d: %q %q, want %q", code, out, diagnostic, want)
+				wantLine := want
+				if args[0] == "run" && reason.Code == contract.ReasonWaitingForRoom {
+					wantLine = jobID + " waiting for room (waiting_for_room)\n"
+				}
+				if code != 0 || !strings.Contains(out+diagnostic, wantLine) || args[0] == "logs" && out != "" {
+					t.Fatalf("exit %d: %q %q, want %q", code, out, diagnostic, wantLine)
 				}
 			})
 		}
+	}
+}
+
+func TestRunAnnouncesRoomWaitOnce(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, mode := range []string{"--wait", "--summary"} {
+		t.Run(mode, func(t *testing.T) {
+			f, url := newFake(t)
+			now := time.Now()
+			deadlines := []time.Time{now.Add(time.Minute), now.Add(time.Hour), now.Add(-time.Minute)}
+			f.finish = func(j *contract.Job) {
+				if len(deadlines) == 0 {
+					succeed(f, nil)(j)
+					j.Hold = nil
+					return
+				}
+				j.Hold = (contract.Reason{Code: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium,
+					Detail: "RAM is short", By: &deadlines[0]}).Hold()
+				deadlines = deadlines[1:]
+			}
+			_, diagnostic, code := runCLI(t, url, "", "run", mode, "--", "true")
+			want := jobID + " waiting for room (waiting_for_room)"
+			if mode == "--summary" {
+				want += ". " + waitPromise
+			}
+			if code != 0 || !strings.HasPrefix(diagnostic, want+"\n") ||
+				strings.Count(diagnostic, "waiting for room") != 1 ||
+				strings.Contains(diagnostic, "expected") {
+				t.Fatalf("exit %d: %q, wanted one %q", code, diagnostic, want)
+			}
+		})
 	}
 }
 

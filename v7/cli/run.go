@@ -622,16 +622,32 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	var cursor int64
 	var last contract.WaitState
 	var progress waitProgress
+	var waitingForRoom bool
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
-		if summary {
-			progress.show(s.err, w)
-			return nil
+		code := w.Reason
+		if h := w.Hold; h != nil {
+			code = cmpOr(h.Code, cmpOr(h.Kind, code))
 		}
-		if changed && !w.State.Terminal() {
+		room := w.State == contract.StateQueued && code == contract.ReasonWaitingForRoom
+		switch {
+		case room && !waitingForRoom:
+			// A hold's deadline can be a check-in or a reservation
+			// deadline, so it does not establish when this command starts.
+			line := w.ID + " waiting for room (" + code + ")"
+			if summary {
+				progress.waiting = true
+				progress.line(s.err, line)
+			} else {
+				fmt.Fprintln(s.err, line)
+			}
+		case !room && summary:
+			progress.show(s.err, w)
+		case !room && changed && !w.State.Terminal():
 			fmt.Fprintln(s.err, waitLine(w))
 		}
-		if logsOff {
+		waitingForRoom = room
+		if summary || logsOff {
 			return nil
 		}
 		return drainLogs(ctx, c, w.ID, &cursor, func(l contract.Log) error {
