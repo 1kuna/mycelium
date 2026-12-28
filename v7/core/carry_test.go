@@ -476,6 +476,9 @@ func TestDiscardedSaveKeepsReleasedAttemptsReport(t *testing.T) {
 			}
 			e.submit(movable())
 			sender := e.start("sender", "s1")
+			// This test sweeps a released attempt's report while its job is
+			// queued. Completion and Resume can both wake the planner.
+			e.planner.rest(true)
 			must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: at, Machine: "keeper", Session: "s1", Released: true,
 				Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Code: contract.CauseMemoryOverExpected},
 				Kept: contract.FileManifest{"report.log": report}}))
@@ -491,8 +494,11 @@ func TestDiscardedSaveKeepsReleasedAttemptsReport(t *testing.T) {
 				must(t, err)
 			}
 			got := e.job(job.ID)
-			if got.State != contract.StateQueued || got.KeptFiles[at.Attempt]["report.log"] != report {
-				t.Fatalf("queued job lost the report: %s, %v", got.State, got.KeptFiles)
+			if got.State != contract.StateQueued {
+				t.Fatalf("job state = %s, want queued", got.State)
+			}
+			if kept := got.KeptFiles[at.Attempt]["report.log"]; kept != report {
+				t.Fatalf("kept report = %v, want %v", kept, report)
 			}
 
 			e.clock.Advance(time.Minute)

@@ -96,9 +96,9 @@ func TestASealedQueueSaysNothing(t *testing.T) {
 	if _, err := d.r.Exec("SELECT data FROM (SELECT data FROM logs UNION ALL SELECT data FROM jobs) ORDER BY data"); err != nil {
 		t.Error(err)
 	}
-	// Use full plaintext markers. Short words can appear by chance in the
-	// many megabytes of ciphertext scanned below.
-	markers := []string{"secret-project", "secret-name-", "CREATE TABLE jobs(", `"state":"queued"`, sqliteIs}
+	// Use longer plaintext markers. Short words can appear by chance in
+	// the many megabytes of ciphertext scanned below.
+	markers := []string{"secret-", "CREATE TABLE ", "CREATE INDEX ", `"state":"queued"`, sqliteIs}
 	said := func(what string, data []byte) (n int) {
 		for _, marker := range markers {
 			if at := bytes.Index(data, []byte(marker)); at >= 0 {
