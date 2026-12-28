@@ -1,0 +1,258 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"mycelium/v7/contract"
+)
+
+const dockerSocket = "/var/run/docker.sock"
+
+func podmanSocket() string {
+	if os.Getuid() == 0 {
+		return "/run/podman/podman.sock"
+	}
+	return fmt.Sprintf("/run/user/%d/podman/podman.sock", os.Getuid())
+}
+
+func engineEnv(p *plan) {
+	if p.Policy.Sandbox {
+		return
+	}
+	for key, upstream := range map[string]string{"DOCKER_HOST": dockerSocket, "CONTAINER_HOST": podmanSocket()} {
+		if f, err := os.Stat(upstream); err != nil || f.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		for i := range p.Members {
+			m := &p.Members[i]
+			if slices.ContainsFunc(m.Env, func(s string) bool { return strings.HasPrefix(s, key+"=") || strings.HasPrefix(s, "DOCKER_CONTEXT=") }) {
+				continue
+			}
+			if p.EngineDir == "" {
+				p.EngineDir = "/tmp/myce-" + rand.Text()
+			}
+			m.Env = append(m.Env, key+"=unix://"+filepath.Join(p.EngineDir, filepath.Base(upstream)))
+		}
+	}
+}
+
+// The supervisor survives worker upgrades. Keep the proof there, never
+// in a client-writable file or a label another client could reproduce.
+type engineLedger struct {
+	IDs     []string
+	Unknown bool
+}
+type engineProxy struct {
+	mu     sync.Mutex
+	ledger engineLedger
+}
+
+var createPath = regexp.MustCompile("^/(v[0-9]+[.][0-9]+([.][0-9]+)?/)?(libpod/)?containers/create$")
+var fullID = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func (e *engineProxy) observe(r *http.Response) error {
+	req := r.Request
+	if req.Method != "POST" {
+		return nil
+	}
+	path := req.URL.Path
+	if strings.HasSuffix(path, "/build") || strings.HasSuffix(path, "/session") {
+		e.mu.Lock()
+		e.ledger.Unknown = true // shared builder, no proof for its executors
+		e.mu.Unlock()
+	}
+	if !createPath.MatchString(path) || r.StatusCode != http.StatusCreated {
+		return nil
+	}
+	data, err := io.ReadAll(r.Body)
+	r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	var result struct{ ID string }
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err != nil || json.Unmarshal(data, &result) != nil || !fullID.MatchString(result.ID) {
+		e.ledger.Unknown = true
+	} else if !slices.Contains(e.ledger.IDs, result.ID) {
+		e.ledger.IDs = append(e.ledger.IDs, result.ID)
+	}
+	return err
+}
+
+func enginePeer(c net.Conn) int {
+	raw, err := c.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var pid int
+	raw.Control(func(fd uintptr) {
+		u, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		if err == nil {
+			pid = int(u.Pid)
+		}
+	})
+	return pid
+}
+
+func (e *engineProxy) serve(l net.Listener, upstream string) {
+	tr := &http.Transport{DisableCompression: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", upstream)
+	}}
+	proxy := httputil.ReverseProxy{Transport: tr, Rewrite: func(r *httputil.ProxyRequest) {
+		r.Out.URL.Scheme = "http"
+		r.Out.URL.Host = "localhost"
+	}, ModifyResponse: e.observe}
+	type member struct{}
+	server := http.Server{ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+		pid := enginePeer(c)
+		sid, err := unix.Getsid(pid)
+		return context.WithValue(ctx, member{}, pid > 0 && err == nil && sid == os.Getpid())
+	}, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/myce/ledger" {
+			e.mu.Lock()
+			data, _ := json.Marshal(e.ledger)
+			e.mu.Unlock()
+			w.Write(data)
+			return
+		}
+		if r.Context().Value(member{}) != true {
+			http.Error(w, "outside attempt", http.StatusForbidden)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	})}
+	server.Serve(l)
+}
+
+func superviseEngines(p *plan) func() {
+	if p.EngineDir == "" || p.Policy.Sandbox || os.Mkdir(p.EngineDir, 0700) != nil {
+		return func() {}
+	}
+	var listeners []net.Listener
+	for _, upstream := range []string{dockerSocket, podmanSocket()} {
+		if f, err := os.Stat(upstream); err != nil || f.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		l, err := net.Listen("unix", filepath.Join(p.EngineDir, filepath.Base(upstream)))
+		if err == nil {
+			listeners = append(listeners, l)
+			go new(engineProxy).serve(l, upstream)
+		}
+	}
+	return func() {
+		for _, l := range listeners {
+			l.Close()
+		}
+		os.Remove(p.EngineDir)
+	}
+}
+
+// Only read the ledger from the exact live supervisor, also after Adopt.
+func (p *process) ledger(path string) (engineLedger, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+		if err == nil && (enginePeer(c) != p.leader || !p.LiveTree()) {
+			c.Close()
+			return nil, fmt.Errorf("engine ledger has a different supervisor")
+		}
+		return c, err
+	}}
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost/myce/ledger", nil)
+	r, err := tr.RoundTrip(req)
+	if err != nil {
+		return engineLedger{}, err
+	}
+	defer r.Body.Close()
+	var ledger engineLedger
+	err = json.NewDecoder(r.Body).Decode(&ledger)
+	return ledger, err
+}
+
+func engineGroup(id string, podman bool) *cgroupGroup {
+	if !fullID.MatchString(id) {
+		return nil
+	}
+	dirs := []string{"system.slice/docker-" + id + ".scope", "docker/" + id}
+	if podman {
+		uid := os.Getuid()
+		parent := fmt.Sprintf("user.slice/user-%d.slice/user@%d.service/user.slice", uid, uid)
+		if uid == 0 {
+			parent = "machine.slice"
+		}
+		dirs = []string{parent + "/libpod-" + id + ".scope"}
+	}
+	for _, dir := range dirs {
+		path := filepath.Join(cgroupRoot, dir)
+		if _, err := os.Stat(path); err == nil {
+			return &cgroupGroup{path: path}
+		}
+	}
+	return nil
+}
+
+func (p *process) addContainers(u *usage, pids *[]int) string {
+	if p.plan.EngineDir == "" {
+		return ""
+	}
+	unknown := false
+	n := 0
+	for _, name := range []string{"docker.sock", "podman.sock"} {
+		path := filepath.Join(p.plan.EngineDir, name)
+		if _, err := os.Lstat(path); err != nil {
+			continue
+		}
+		ledger, err := p.ledger(path)
+		unknown = unknown || err != nil || ledger.Unknown
+		for _, id := range ledger.IDs {
+			g := engineGroup(id, name == "podman.sock")
+			if g == nil {
+				unknown = true
+				continue
+			}
+			members, err := g.members()
+			v, readErr := g.usage()
+			if err != nil || readErr != nil {
+				unknown = true
+				continue
+			}
+			n++
+			*pids = append(*pids, members...)
+			u.ram = contract.AddBytes(u.ram, v.ram)
+			u.cpu += v.cpu
+			if d := v.disk; d != nil {
+				if u.disk == nil {
+					u.disk = &contract.DiskUse{}
+				}
+				u.disk.ReadBytes += d.ReadBytes
+				u.disk.WriteBytes += d.WriteBytes
+				u.disk.Reads += d.Reads
+				u.disk.Writes += d.Writes
+				u.disk.StallSeconds += d.StallSeconds
+			}
+		}
+	}
+	if unknown {
+		return "Unverified container or build work counts as outside use"
+	}
+	if n > 0 {
+		return fmt.Sprintf("Counting %d job containers", n)
+	}
+	return ""
+}

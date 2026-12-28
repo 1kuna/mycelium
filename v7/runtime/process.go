@@ -281,8 +281,9 @@ type deviceUsage struct {
 
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
-	foot := map[string]uint64{"ram": use.ram}
 	pids, perr := p.g.members()
+	containers := p.addContainers(&use, &pids)
+	foot := map[string]uint64{"ram": use.ram}
 	var dev deviceUsage
 	var derr error
 	if perr == nil {
@@ -316,7 +317,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
+	r := contract.AttemptReading{Containers: containers, Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
 		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr

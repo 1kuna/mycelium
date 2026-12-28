@@ -388,6 +388,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		}
 		if j.State == contract.StateRunning {
 			r := q.reading(cur)
+			if r.Containers != "" {
+				out.Reason = strings.TrimSpace(out.Reason + " " + r.Containers)
+			}
 			out.QuietSeconds, out.WaitedSeconds = r.Quiet.Seconds(), r.Waited.Seconds()
 		}
 	}

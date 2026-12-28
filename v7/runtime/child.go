@@ -341,6 +341,7 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
+	defer superviseEngines(p)()
 	launchCommand := "launch"
 	if p.Policy.IsolatedBuild {
 		launchCommand = "launch-isolated-build"

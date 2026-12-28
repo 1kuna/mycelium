@@ -401,3 +401,7 @@ func reapOrphans(bool) error { return nil }
 func confine(string, []string) error { return fmt.Errorf("runtime: no Landlock confiner on macOS") }
 
 func ownCgroup() (string, error) { return "", nil } // no cgroups on macOS
+
+func engineEnv(*plan)                                {}
+func superviseEngines(*plan) func()                  { return func() {} }
+func (*process) addContainers(*usage, *[]int) string { return "" }

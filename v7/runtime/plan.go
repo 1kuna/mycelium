@@ -21,6 +21,7 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
+	EngineDir   string               `json:"engine_dir,omitempty"`
 	Ref         contract.AttemptRef  `json:"ref"`
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)

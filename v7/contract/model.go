@@ -561,6 +561,7 @@ type Load struct {
 
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
 type AttemptReading struct {
+	Containers    string        `json:"containers,omitempty"`
 	DeviceOverlap time.Duration `json:"device_overlap,omitempty"` // shared time through this sample
 
 	Ref        AttemptRef        `json:"ref"`
