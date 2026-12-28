@@ -261,6 +261,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	p.KernelGroup = g.contained()
+	engineEnv(p)
 	if p.spoolsLogs() {
 		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
 			p.LogStart = info.Size() // nothing appends to it until this supervisor runs

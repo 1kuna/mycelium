@@ -1658,7 +1658,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				continue
 			}
 			if i := slices.IndexFunc(s.Attempts, func(r contract.AttemptReading) bool { return r.Ref == a.ref && !r.Incomplete }); i >= 0 {
-				back = contract.AddBytes(back, s.Attempts[i].Footprint["ram"])
+				back = contract.AddBytes(back, s.Attempts[i].Releasable("ram"))
 			} else {
 				back = math.MaxUint64 // nobody knows how much
 			}
@@ -1799,6 +1799,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 			incomplete := r.Incomplete
 			if incomplete {
 				r = a.reading
+				r.Containers = s.Attempts[i].Containers
 				r.Ref, r.Clean = a.ref, false
 			} else if a.reading.Ref == a.ref {
 				r.Clean = r.Clean && a.reading.Clean

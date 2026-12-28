@@ -135,10 +135,12 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			}})
 			h.cycle()
 			h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(inside, contract.PhaseRunning)() }, false)
+			var held uint64
 			set := func(free uint64, pressure bool, incomplete bool) {
 				h.prober.set(func(s *contract.Sample) {
 					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: free, ReserveBytes: reserve, Pressure: pressure}}
 					r := ramReading(ref1, over)
+					r.ContainerUse = map[string]uint64{"ram": held}
 					r.Incomplete = incomplete
 					s.Attempts = []contract.AttemptReading{r, ramReading(inside, memoryGiB)}
 				})
@@ -159,6 +161,14 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 					t.Fatalf("stopped on a roomy or incomplete reading: TERM=%d KILL=%d", term, kill)
 				}
 			}
+			held = memoryGiB
+			set(reserve, false, false)
+			h.clock.Advance(10 * time.Second)
+			h.w.observe(h.ctx, false)
+			if term, kill, _ := a.state(); term+kill != 0 {
+				t.Fatal("stopped for memory the container keeps")
+			}
+			held = 0
 			set(reserve, true, false)
 			h.clock.Advance(contract.MemoryPeriod)
 			h.w.observe(h.ctx, false)

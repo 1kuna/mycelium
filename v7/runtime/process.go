@@ -263,7 +263,7 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 		if r.Ref == (contract.AttemptRef{}) {
 			r.Ref = attempt.Ref()
 		}
-		r.Incomplete = err != nil
+		r.Incomplete = r.Incomplete || err != nil
 		r.Clean = r.Clean && !r.Incomplete
 		readings = append(readings, r)
 	}
@@ -281,21 +281,33 @@ type deviceUsage struct {
 
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
-	foot := map[string]uint64{"ram": use.ram}
 	pids, perr := p.g.members()
-	var dev deviceUsage
+	own, baseRAM := len(pids), use.ram
+	containers, incomplete := p.addContainers(&use, &pids)
+	var held map[string]uint64
+	if len(pids) > own || use.ram > baseRAM {
+		held = map[string]uint64{"ram": use.ram - baseRAM}
+	}
+	foot := map[string]uint64{"ram": use.ram}
+	var dev, extra deviceUsage
 	var derr error
 	if perr == nil {
 		dev, derr = p.host.devices(p.plan, pids, cuda)
+		if derr == nil && len(pids) > own {
+			extra, derr = p.host.devices(p.plan, pids[own:], cuda)
+		}
 	}
 	for _, d := range p.plan.Devices {
 		if d.Guest {
 			continue
 		}
+		pool := d.ID
 		if d.Unified {
-			foot["ram"] += dev.memory[d.ID]
-		} else {
-			foot[d.ID] = dev.memory[d.ID]
+			pool = "ram"
+		}
+		foot[pool] += dev.memory[d.ID]
+		if held != nil {
+			held[pool] += extra.memory[d.ID]
 		}
 	}
 	p.mu.Lock()
@@ -307,7 +319,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		p.wait(use, time.Now())
 	}
 	use.waited = p.waited
-	complete := err == nil && perr == nil && derr == nil
+	complete := err == nil && perr == nil && derr == nil && !incomplete
 	p.clean = p.clean && complete
 	high := map[string]uint64{}
 	if complete {
@@ -316,7 +328,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
+	r := contract.AttemptReading{Containers: containers, ContainerUse: held, Incomplete: incomplete, Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
 		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr

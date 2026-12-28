@@ -341,6 +341,8 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
+	endEngines := superviseEngines(p, io.MultiWriter(log, os.Stdout))
+	defer endEngines()
 	launchCommand := "launch"
 	if p.Policy.IsolatedBuild {
 		launchCommand = "launch-isolated-build"
@@ -514,6 +516,7 @@ func supervise(path string, disposable bool) int {
 		}
 	}
 	waitErr := cmd.Wait()
+	endEngines()
 	if !p.KernelGroup {
 		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
 			return fault(err)
@@ -711,6 +714,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	if err != nil {
 		return 125, err
 	}
+	useEngines(p)
 	// Handled and dropped (never ignored, which members would inherit): only
 	// main receives the save request, and only through stdin.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)

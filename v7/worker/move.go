@@ -612,7 +612,7 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 			continue
 		}
 		grant, ok := a.launch.Expected["ram"]
-		u := use{a: a, foot: r.Footprint["ram"], tier: contract.JobTier(a.launch.Class, a.priority)}
+		u := use{a: a, foot: r.Releasable("ram"), tier: contract.JobTier(a.launch.Class, a.priority)}
 		if a.goingLocked(u.foot, now) {
 			leaving = contract.AddBytes(leaving, u.foot)
 			continue
