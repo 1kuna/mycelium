@@ -414,11 +414,20 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
+	watchSuite := testChild && p.TestScratch != ""
+	if watchSuite {
+		done := make(chan struct{})
+		defer close(done)
+		if err := watchTestSuite(p.TestScratch, ctl, done); err != nil {
+			return fault(err)
+		}
+	}
 	terms := make(chan os.Signal, 1)
 	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	// A cgroup survives the supervisor. Leave its teardown to the worker,
-	// which can reach even members hidden from a process table scan.
-	if !p.KernelGroup {
+	// The worker tears down cgroups. A test suite may take that worker
+	// with it, so its supervisor also collects orphaned children.
+	reap := !p.KernelGroup || watchSuite
+	if reap {
 		if err := track(); err != nil {
 			return fault(err)
 		}
@@ -525,7 +534,7 @@ func supervise(path string, disposable bool) int {
 	}
 	waitErr := cmd.Wait()
 	endEngines()
-	if !p.KernelGroup {
+	if reap {
 		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
 			return fault(err)
 		}

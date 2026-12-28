@@ -156,7 +156,7 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 // The test binary doubles as `myce` inside the dev session, and as the
 // runtime's attempt supervisor for the real workers.
 func TestMain(m *testing.M) {
-	runtime.RunChild()
+	runtime.RunTestChild()
 	RunProbeChild()
 	if len(os.Args) == 3 && os.Args[1] == "crash-harness" {
 		go func() {

@@ -1531,8 +1531,9 @@ func TestNoProcessStaysInTheBackground(t *testing.T) {
 // three fast cores had nothing to do. Those that fit stay there, the same ones
 // from one time to the next.
 func TestProcessesThatFitStayOutOfTheBackground(t *testing.T) {
-	s := spec(t, `for i in 1 2 3 4; do (while :; do :; done) & done; wait`)
+	s := spec(t, suiteDeathLoops)
 	p := start(t, New(Config{}), s).(*process)
+	holdSuiteDeathFixture(t, p)
 	outside := func(on bool, keep float64) (busy []int) {
 		t.Helper()
 		if err := p.Background(on, keep); err != nil {

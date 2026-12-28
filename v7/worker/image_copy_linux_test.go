@@ -21,7 +21,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	run.RunChild()
+	run.RunTestChild()
 	os.Exit(testhost.Main(m))
 }
 
