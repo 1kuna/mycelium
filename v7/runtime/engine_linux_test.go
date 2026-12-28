@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,7 +44,7 @@ func TestEngineProof(t *testing.T) {
 }
 
 // Launch through a worker that exits, then sample through its replacement.
-func engineJob(t *testing.T, binary, script string) (*process, string) {
+func engineJob(t *testing.T, binary, script string, devices ...contract.Device) (*process, string) {
 	t.Helper()
 	image := os.Getenv("MYCE_TEST_ENGINE_IMAGE")
 	if image == "" {
@@ -54,18 +53,8 @@ func engineJob(t *testing.T, binary, script string) (*process, string) {
 	s := spec(t, "set -e\n"+script+"\nexec sleep 90")
 	s.Env["IMAGE"] = image
 	s.MemoryLimit = 96 << 20
-	data, _ := json.Marshal(s)
-	self, _ := os.Executable()
-	cmd := exec.Command(self)
-	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data), "RUNTIME_TEST_SLICE="+testSlice())
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var custody contract.Custody
-	if err = json.Unmarshal(out, &custody); err != nil {
-		t.Fatal(err)
-	}
+	s.Devices = devices
+	custody := workerCustody(t, s)
 	proc, err := New(Config{Slice: testSlice()}).Adopt(t.Context(), custody, os.Stderr, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -161,33 +150,21 @@ touch built; exec sleep 60`)
 }
 
 func TestEngineCUDA(t *testing.T) {
-	image := os.Getenv("MYCE_TEST_ENGINE_IMAGE")
-	if image == "" || os.Getenv("MYCE_TEST_CUDA") == "" {
-		t.Skip("requires an isolated CUDA engine and image")
+	pci := os.Getenv("MYCE_TEST_CUDA_PCI")
+	if pci == "" {
+		t.Skip("requires a unified CUDA device and local PyTorch image")
 	}
-	s := spec(t, `set -e
-id=$(docker create --gpus all --entrypoint python3 "$IMAGE" -c 'import torch,time; x=torch.empty((1024,1024,256),device="cuda"); print(x.numel()*x.element_size(),flush=True); time.sleep(60)')
-trap 'docker rm -f "$id" >/dev/null 2>&1 || true' EXIT TERM
-docker start -a "$id" > cuda.out &
-wait $!
-touch ready
-exec sleep 60`)
-	s.Env["IMAGE"] = image
-	s.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Selector: "0", Identity: "000f:01:00.0", Unified: true}}
-	proc := start(t, New(Config{Slice: testSlice()}), s).(*process)
-	t.Cleanup(func() { _ = proc.Terminate(); waitExitOf(t, proc) })
-	waitFor(t, "CUDA allocation", func() bool {
-		b, _ := os.ReadFile(filepath.Join(s.Dirs.Work, "cuda.out"))
-		return strings.Contains(string(b), "1073741824") || !proc.LiveTree()
+	p, _ := engineJob(t, "docker", `docker run --pull never --rm -d --gpus all --entrypoint python3 "$IMAGE" -c 'import torch,time; x=torch.ones((1024,1024,256),device="cuda"); time.sleep(60)' >id`,
+		contract.Device{ID: "cuda:0", Platform: "cuda", Selector: "0", Identity: pci, Unified: true})
+	waitFor(t, "CUDA in RAM", func() bool {
+		r, err := p.Reading()
+		if err != nil || !p.LiveTree() {
+			t.Fatal(r, err)
+		}
+		return r.ContainerRAM >= 1<<30 && r.Footprint["ram"] >= r.ContainerRAM && r.ReleasableRAM() < 96<<20 && len(r.Footprint) == 1
 	})
-	r, err := proc.Reading()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("CUDA container reading: %+v", r)
-	if r.Footprint["ram"] < 1<<30 || r.Footprint["cuda:0"] != 0 {
-		t.Fatalf("unified CUDA memory was not charged to RAM: %+v", r.Footprint)
-	}
+	p.Terminate()
+	waitExitOf(t, p)
 }
 
 func TestEngineSelection(t *testing.T) {

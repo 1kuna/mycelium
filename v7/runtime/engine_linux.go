@@ -86,6 +86,7 @@ type engineLedger struct {
 }
 type engineProxy struct {
 	upstream string
+	listener net.Listener
 	mu       sync.Mutex
 	ledger   engineLedger
 }
@@ -136,7 +137,8 @@ func enginePeer(c net.Conn) int {
 	return pid
 }
 
-func (e *engineProxy) serve(l net.Listener, upstream string) {
+func (e *engineProxy) serve() {
+	l, upstream := e.listener, e.upstream
 	tr := &http.Transport{DisableCompression: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", upstream)
 	}}
@@ -173,7 +175,6 @@ func superviseEngines(p *plan, log io.Writer) func() {
 	if p.Policy.Sandbox || p.EngineDir == "" || os.Mkdir(p.EngineDir, 0700) != nil {
 		return func() {}
 	}
-	var listeners []net.Listener
 	var proxies []*engineProxy
 	for _, upstream := range engines {
 		if !isSocket(upstream) {
@@ -181,21 +182,17 @@ func superviseEngines(p *plan, log io.Writer) func() {
 		}
 		l, err := net.Listen("unix", filepath.Join(p.EngineDir, filepath.Base(upstream)))
 		if err == nil {
-			listeners = append(listeners, l)
-			e := &engineProxy{upstream: upstream}
+			e := &engineProxy{upstream: upstream, listener: l}
 			proxies = append(proxies, e)
-			go e.serve(l, upstream)
+			go e.serve()
 		} else {
-			_ = os.WriteFile(filepath.Join(p.EngineDir, "fallback"), []byte("engine socket unavailable\n"), 0600)
 			fmt.Fprintln(log, "mycelium: container accounting fallback to the engine socket")
 		}
 	}
 	return func() {
-		for _, l := range listeners {
-			l.Close()
-			os.Remove(l.Addr().String() + ".active")
-		}
 		for _, e := range proxies {
+			e.listener.Close()
+			os.Remove(e.listener.Addr().String() + ".active")
 			e.mu.Lock()
 			ids := slices.Clone(e.ledger.IDs)
 			e.mu.Unlock()
@@ -203,7 +200,6 @@ func superviseEngines(p *plan, log io.Writer) func() {
 				reportContainer(e.upstream, id, log)
 			}
 		}
-		os.Remove(filepath.Join(p.EngineDir, "fallback"))
 		os.Remove(p.EngineDir)
 	}
 }
@@ -232,9 +228,6 @@ func (p *process) ledger(path string) (engineLedger, error) {
 }
 
 func engineGroup(id string, podman bool) *cgroupGroup {
-	if !fullID.MatchString(id) {
-		return nil
-	}
 	dirs := []string{"system.slice/docker-" + id + ".scope", "docker/" + id}
 	if podman {
 		uid := os.Getuid()
@@ -259,9 +252,6 @@ func (p *process) addContainers(u *usage, pids *[]int) (string, bool) {
 	}
 	if p.plan.EngineDir == "" {
 		return "", false
-	}
-	if _, err := os.Stat(filepath.Join(p.plan.EngineDir, "fallback")); err == nil {
-		return "Container accounting fallback to the engine socket", true
 	}
 	unknown := false
 	n := 0
@@ -308,10 +298,7 @@ func (p *process) addContainers(u *usage, pids *[]int) (string, bool) {
 		return "Unverified container or build work counts as outside use", true
 	}
 	if n > 0 {
-		if n == 1 {
-			return "Counting one job container", false
-		}
-		return fmt.Sprintf("Counting %d job containers", n), false
+		return fmt.Sprintf("Job containers: %d", n), false
 	}
 	return "", false
 }
@@ -327,28 +314,23 @@ func reportContainer(socket, id string, log io.Writer) {
 	}}
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost/v1.44/containers/"+id+"/json", nil)
 	r, err := tr.RoundTrip(req)
-	if err != nil {
-		fmt.Fprintln(log, "mycelium: cannot confirm leftover container", id[:12])
-		return
+	if err == nil {
+		defer r.Body.Close()
 	}
-	defer r.Body.Close()
 	var info struct {
 		ID    string
 		Name  string
 		State struct{ Running bool }
 	}
-	if r.StatusCode == 404 {
+	if err == nil && r.StatusCode == 404 {
 		return
 	}
-	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&info) != nil || info.ID != id {
+	if err != nil || r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&info) != nil || info.ID != id {
 		fmt.Fprintln(log, "mycelium: cannot confirm leftover container", id[:12])
 		return
 	}
 	if info.State.Running {
 		name := strings.TrimPrefix(info.Name, "/")
-		if name == "" {
-			name = id[:12]
-		}
 		fmt.Fprintln(log, "mycelium: left container", name, "running")
 	}
 }

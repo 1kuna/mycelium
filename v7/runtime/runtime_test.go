@@ -530,10 +530,8 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 	testAdoptAfterWorkerRestart(t, t.TempDir(), false)
 }
 
-func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
+func workerCustody(t *testing.T, s contract.ProcessSpec) contract.Custody {
 	t.Helper()
-	s := specIn(t, root, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
-	s.PlainPayload = plainDarwin
 	data, _ := json.Marshal(s)
 	self, _ := os.Executable()
 	cmd := exec.Command(self)
@@ -546,6 +544,14 @@ func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
 	if err := json.Unmarshal(out, &c); err != nil {
 		t.Fatal(err)
 	}
+	return c
+}
+
+func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
+	t.Helper()
+	s := specIn(t, root, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
+	s.PlainPayload = plainDarwin
+	c := workerCustody(t, s)
 	if plainDarwin && !strings.HasPrefix(c.Group, "darwin-uid:") {
 		t.Fatalf("expected distinct macOS UID, got %q", c.Group)
 	}
