@@ -3,9 +3,11 @@
 package runtime
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -163,4 +165,45 @@ func TestDarwinViewSetup(t *testing.T) {
 		check((darwinHost{}).prepJobDirectories(p, pool))
 		t.Logf("fresh=%t clone=%s total=%s", fast, clone, time.Since(start))
 	}
+	// Interrupt a real batch after the first file gets an ACL. The partial
+	// view must stay behind its private gate and be safe to discard.
+	d := darwinTestSpec(t, "").Dirs
+	view := filepath.Join(d.Scratch, "environment-views", "main")
+	check(os.MkdirAll(filepath.Dir(view), 0700))
+	check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))
+	worker, err := user.Current()
+	check(err)
+	account, err := darwinJobAccount(1<<30 + 1)
+	check(err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- darwinCloneACL(ctx, view, "user:"+account.Username+" allow read,write", "user:"+worker.Username+" allow read,file_inherit,directory_inherit", "user:"+worker.Username+" allow search,directory_inherit")
+	}()
+	first := filepath.Join(view, "package-0000", "- module 0")
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("setup finished before cancellation: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+		out, err := exec.Command("/bin/ls", "-lde", first).Output()
+		check(err)
+		if strings.Contains(string(out), account.Username) {
+			break
+		}
+	}
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("cancelled preparation succeeded")
+	}
+	if darwinFreshClone(t.Context(), d.Scratch, view) {
+		t.Fatal("partially granted clone classified as new")
+	}
+	if err := darwinSudo(account.Username, "/bin/cat", first).Run(); err == nil {
+		t.Fatal("account got through closed gate")
+	}
+	check(os.RemoveAll(d.Root))
+
 }

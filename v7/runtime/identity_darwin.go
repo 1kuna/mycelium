@@ -100,7 +100,7 @@ func darwinFreshClone(ctx context.Context, scratch, view string) bool {
 	if view == "" || view != filepath.Join(scratch, "environment-views", "main") || canonical(view) != view {
 		return false
 	}
-	cmd := procenv.CommandContext(ctx, "/usr/bin/find", "-P", view, "!", "-type", "l", "-acl", "-print")
+	cmd := procenv.CommandContext(ctx, "/usr/bin/find", "-P", view, "!", "-type", "l", "-acl", "-print", "-quit")
 	cmd.Env = []string{}
 	out, err := cmd.Output()
 	return err == nil && len(out) == 0
@@ -131,6 +131,9 @@ func darwinCloneACL(ctx context.Context, root, job, workerRead, workerDirectory 
 	}
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
