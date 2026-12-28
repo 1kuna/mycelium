@@ -9,8 +9,10 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"mycelium/v7/author"
 	"mycelium/v7/client"
@@ -41,8 +43,10 @@ var (
 
 // outcomeText reduces a command's log to its totals and, after a failure, what
 // failed and why. Unfamiliar output keeps its last lines.
-func outcomeText(log string, failed bool, limit int) (counts, detail string) {
-	log = strings.ReplaceAll(ansi.ReplaceAllString(log, ""), "\r\n", "\n")
+func outcomeText(log string, failed bool, limit int) (counts, detail string, shortened bool) {
+	if strings.TrimSpace(log) == "" {
+		return "", "", false
+	}
 	lines := strings.Split(strings.TrimSpace(log), "\n")
 	var totals []string
 	for _, line := range lines[max(0, len(lines)-40):] {
@@ -52,53 +56,103 @@ func outcomeText(log string, failed bool, limit int) (counts, detail string) {
 	}
 	counts = strings.Join(slices.Compact(totals), "; ")
 	if !failed && counts != "" {
-		return counts, ""
+		return counts, "", false
 	}
-	if whole := strings.TrimSpace(log); !failed && len(whole) <= limit {
-		return "", whole
+	if !failed && len(strings.TrimSpace(log)) <= limit {
+		return "", strings.TrimSpace(log), false
 	}
-	pick := map[int]bool{}
+
+	kept := make([]bool, len(lines))
+	const gapCost = len("… 999999 more lines\n")
+	lineLimit := min(400, max(0, limit-gapCost-1))
+	size := 0
+	keep := func(i int) {
+		if kept[i] {
+			return
+		}
+		// Each selected line can introduce one gap in the output.
+		cost := min(len(lines[i]), lineLimit) + gapCost + 1
+		if size+cost <= limit {
+			kept[i] = true
+			size += cost
+		}
+	}
 	summary := slices.IndexFunc(lines, func(line string) bool { return strings.Contains(line, "short test summary info") })
+	// Prioritize actual failures over cleanup and success lines. Walk backward
+	// so a long log of repeated failures keeps the last ones.
+	firstFailure := -1
+	if failed {
+		for i := len(lines) - 1; i > summary; i-- {
+			if failLine.MatchString(lines[i]) {
+				firstFailure = i
+				keep(i)
+				break
+			}
+		}
+	}
+	if summary < 0 {
+		keep(len(lines) - 1)
+	}
+	for i := firstFailure - 1; i > summary; i-- {
+		if failLine.MatchString(lines[i]) {
+			keep(i)
+		}
+	}
 	if summary >= 0 {
-		for i := summary + 1; i < len(lines); i++ {
-			pick[i] = !strings.HasPrefix(lines[i], "SKIPPED")
+		for i := len(lines) - 1; i > summary; i-- {
+			if !strings.HasPrefix(lines[i], "SKIPPED") {
+				keep(i)
+			}
 		}
 	} else {
 		for i, line := range lines {
 			if failed && failLine.MatchString(line) {
-				for j := i; j < min(i+4, len(lines)); j++ {
-					pick[j] = true
+				for j := i + 1; j < min(i+4, len(lines)); j++ {
+					keep(j)
 				}
 			}
 		}
-		for i := max(0, len(lines)-12); i < len(lines); i++ {
-			pick[i] = true
+		for i := len(lines) - 1; i >= max(0, len(lines)-12); i-- {
+			keep(i)
 		}
 	}
-	// Spend the budget from the end so early errors cannot crowd out the
-	// final lines of a failed command.
+
 	var out []string
-	size, hidden := 0, 0
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := lines[i]
-		if !pick[i] || strings.TrimSpace(line) == "" {
+	omitted := 0
+	flush := func() {
+		if omitted > 0 {
+			out = append(out, fmt.Sprintf("… %d more lines", omitted))
+			shortened, omitted = true, 0
+		}
+	}
+	for i, line := range lines {
+		if !kept[i] {
+			omitted++
 			continue
 		}
-		if len(line) > 400 {
-			line = strings.ToValidUTF8(line[:400], "") + "…"
+		flush()
+		if len(line) > lineLimit {
+			line = strings.ToValidUTF8(line[:lineLimit], "") + "…"
+			shortened = true
 		}
-		if size+len(line)+1 > limit {
-			hidden++
-			continue
-		}
-		size += len(line) + 1
 		out = append(out, line)
 	}
-	slices.Reverse(out)
-	if hidden > 0 {
-		out = append(out, fmt.Sprintf("… %d more lines", hidden))
+	flush()
+	return counts, strings.Join(out, "\n"), shortened
+}
+
+func reportLog(log string) string {
+	log = strings.ReplaceAll(ansi.ReplaceAllString(log, ""), "\r\n", "\n")
+	var text strings.Builder
+	for _, r := range log {
+		if r != '\n' && r != '\t' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+			quoted := strconv.QuoteRuneToASCII(r)
+			text.WriteString(quoted[1 : len(quoted)-1])
+		} else {
+			text.WriteRune(r)
+		}
 	}
-	return counts, strings.Join(out, "\n")
+	return text.String()
 }
 
 // What the worker says while it prepares the tools isn't the command's output.
@@ -126,8 +180,8 @@ func jobLog(ctx context.Context, c *client.Client, id string) (string, error) {
 func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int) (string, string) {
 	ok := j.State == contract.StateSucceeded
 	head := j.ID + " " + map[bool]string{true: "succeeded", false: displayState(j.State)}[ok]
-	if j.ExitCode != nil && *j.ExitCode != 0 {
-		head += fmt.Sprintf(" with exit code %d", *j.ExitCode)
+	if code := reportedExit(j); code != nil && *code != 0 {
+		head += fmt.Sprintf(" with exit code %d", *code)
 	}
 	if started := j.StartedAt; started != nil && j.FinishedAt != nil {
 		// The queue hears of a short command's start late, sometimes only with
@@ -143,16 +197,23 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 			head += fmt.Sprintf(" (%s/%s/%s)", t.OS, t.Arch, t.Platform)
 		}
 	}
+	if j.Spec.Logs == "none" || limit <= 0 {
+		return head, ""
+	}
 	log, err := jobLog(ctx, c, j.ID)
 	if err != nil {
-		return head, "log unavailable: " + err.Error()
+		if ctx.Err() != nil {
+			return head, "log read interrupted; full log: myce logs " + j.ID
+		}
+		return head, "log unavailable: " + oneLine(reportLog(err.Error()))
 	}
-	counts, detail := outcomeText(log, !ok, limit)
+	log = reportLog(log)
+	counts, detail, shortened := outcomeText(log, !ok, limit)
+	if shortened {
+		detail = clauses("\n", detail, "full log: myce logs "+j.ID)
+	}
 	head = clauses(": ", head, counts)
 	if ok {
-		if detail != "" && len(strings.TrimSpace(log)) > limit {
-			head += ". Last lines only, full log: myce logs " + j.ID
-		}
 		return head, detail
 	}
 	if file := missingInput(log); file != "" && author.RetryInput(ctx, file) {
@@ -196,10 +257,14 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. To declare what the project needs: %s", strings.Join(missing, ", "), how))
 	}
-	if len(strings.TrimSpace(log)) > limit {
-		parts = append(parts, "full log: myce logs "+j.ID)
-	}
 	return head, clauses("\n", parts...)
+}
+
+func summaryLogLimit(spec contract.Spec, limit int) int {
+	if spec.Logs == "none" || spec.EffectiveClass() == "production" || spec.WorkerData == contract.WorkerDataEphemeral {
+		return 0
+	}
+	return limit
 }
 
 // missingTools names programs a failed command couldn't find that this
@@ -252,32 +317,110 @@ func explain(ctx context.Context, c *client.Client, j contract.Job, limit int) s
 // explainAll gives each failed command's own explanation, so its reader need
 // not ask status and then logs. Reading back is a courtesy: a job that can't
 // be read keeps the wait's reason.
-func explainAll(ctx context.Context, c *client.Client, ended []outcome) []outcome {
+func explainAll(ctx context.Context, c *client.Client, ended []outcome, summary bool) []outcome {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	out := slices.Clone(ended)
 	n := min(len(out), readBack)
 	for i := range out[:n] {
 		j, err := c.Job(ctx, out[i].id, "")
-		if err != nil || j.State != contract.StateFailed || j.ExitCode == nil || *j.ExitCode <= 0 {
+		if err != nil || j.State != contract.StateFailed {
 			continue
 		}
-		out[i].text = strings.TrimPrefix(failedCommandOutcome(ctx, c, j, outcomeBytes/n, len(out) == 1), j.ID+" ")
+		limit := outcomeBytes / n
+		if summary {
+			limit = summaryLogLimit(j.Spec, limit)
+		}
+		if j.FanOut != nil {
+			out[i].text = clauses("\n", out[i].text, pieceFailures(ctx, c, j, limit, readBack/n, summary))
+			continue
+		}
+		if reportedExit(j) == nil && j.StartedAt == nil && j.Starts == 0 && j.ExecutionCause == nil {
+			continue
+		}
+		head, detail := failedCommandOutcome(ctx, c, j, limit, len(out) == 1)
+		out[i].text = clauses("\n", strings.TrimPrefix(head, j.ID+" "), detail)
 	}
 	return out
 }
 
-func failedCommandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int, single bool) string {
-	head, detail := commandOutcome(ctx, c, j, limit)
+// pieceFailures puts child failures beside the parent reason. The parent
+// does not own the pieces' command logs.
+func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, limit, maxPieces int, summary bool) string {
+	n := min(len(parent.FanOut.Children), maxPieces)
+	var lines []string
+	for _, id := range parent.FanOut.Children[:n] {
+		j, err := c.Job(ctx, id, "")
+		if err != nil || j.State != contract.StateFailed {
+			continue
+		}
+		if parent.Spec.Logs == "none" {
+			j.Spec.Logs = "none"
+		}
+		budget := limit / n
+		if summary {
+			budget = summaryLogLimit(j.Spec, budget)
+		}
+		head, detail := failedCommandOutcome(ctx, c, j, budget, false)
+		lines = append(lines, clauses("\n", head, detail))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func reportedExit(j contract.Job) *int {
+	if j.ExitCode == nil && j.ExecutionCause != nil && j.ExecutionCause.Class == "command_exit" {
+		return j.ExecutionCause.ExitCode
+	}
+	return j.ExitCode
+}
+
+func failedCommandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int, single bool) (head, detail string) {
+	code := reportedExit(j)
+	noStart := j.NoStartRecorded() && (j.ExecutionCause == nil || j.ExecutionCause.Class != "command_exit")
+	if noStart {
+		limit = 0
+	}
+	head, detail = commandOutcome(ctx, c, j, limit)
 	if !single { // leave out times, so one shared cause is said once
-		head = fmt.Sprintf("%s failed with exit code %d", j.ID, *j.ExitCode)
+		head = j.ID + " failed"
+		if code != nil && *code != 0 {
+			head += fmt.Sprintf(" with exit code %d", *code)
+		}
 	}
 	reason, _ := jobReason(j)
-	next := j.FailureAction()
-	if next == "read myce logs "+j.ID+", fix the reported cause and resubmit" && detail != "" && !strings.HasPrefix(detail, "log unavailable:") {
-		next = "fix the reported cause and resubmit"
+	if j.ExecutionCause != nil && j.ExecutionCause.Reason != "" && j.Hold == nil {
+		reason = j.ExecutionCause.Reason
 	}
-	return clauses("\n", clauses(". ", head, oneLine(reason)), detail, "next: "+oneLine(next))
+	if noStart {
+		reason = clauses(". ", reason, "No command start recorded")
+	}
+	for _, piece := range j.PieceHolds {
+		reason = clauses(". ", reason, fmt.Sprintf("%d %s, last wait: %s", piece.Count, plural(piece.Count, "piece"), endedHold(piece.Hold)))
+	}
+	if code != nil && *code != 0 {
+		generic := fmt.Sprintf("the command exited with code %d", *code)
+		if reason == generic || strings.HasPrefix(reason, generic+". ") {
+			reason = strings.TrimPrefix(strings.TrimPrefix(reason, generic), ". ")
+		}
+	}
+	next := j.FailureAction()
+	switch next {
+	case "fix the reported cause and resubmit":
+		next = ""
+	case "read myce logs " + j.ID + ", fix the reported cause and resubmit":
+		next = ""
+		if detail == "" || strings.HasPrefix(detail, "log unavailable:") {
+			next = "myce logs " + j.ID
+		}
+	}
+	if limit == 0 && j.Spec.Logs != "none" && (j.Attempt > 0 || code != nil || j.ExecutionCause != nil && j.ExecutionCause.Class == "command_exit") &&
+		!strings.Contains(next, "myce logs ") {
+		detail = clauses("\n", detail, "full log: myce logs "+j.ID)
+	}
+	if next != "" {
+		detail = clauses("\n", detail, "next: "+oneLine(next))
+	}
+	return clauses(". ", head, oneLine(reason)), detail
 }
 
 // withOutput adds what a few finished commands printed to a wait's outcome.
@@ -344,6 +487,13 @@ func unwrapCommand(command []string) []string {
 	return command
 }
 func retryLine(problem string, command []string) string {
+	if args := shellWords(command); args != "" {
+		return problem + " Try " + args
+	}
+	return ""
+}
+
+func shellWords(command []string) string {
 	var args []string
 	for _, word := range command {
 		if strings.ContainsAny(word, "\n\r") {
@@ -354,7 +504,7 @@ func retryLine(problem string, command []string) string {
 		}
 		args = append(args, word)
 	}
-	return problem + " Try " + strings.Join(args, " ")
+	return strings.Join(args, " ")
 }
 
 var missingInputPatterns = []*regexp.Regexp{

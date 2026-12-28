@@ -127,7 +127,11 @@ func waitAgain(f *flag.FlagSet) string {
 	f.Visit(func(o *flag.Flag) {
 		switch o.Name {
 		case "summary", "verbose":
-			args = append(args, "--"+o.Name+"="+o.Value.String())
+			if o.Value.String() == "true" {
+				args = append(args, "--"+o.Name)
+			}
+		case "out":
+			args = append(args, "--out="+o.Value.String())
 		case "timeout":
 		default:
 			private = true
@@ -138,8 +142,8 @@ func waitAgain(f *flag.FlagSet) string {
 			private = true
 		}
 	}
-	if private {
-		return again + "."
+	if command := shellWords(append(args, f.Args()...)); !private && command != "" {
+		return again + ": " + command
 	}
-	return again + ": " + strings.Join(append(args, f.Args()...), " ")
+	return again + "."
 }

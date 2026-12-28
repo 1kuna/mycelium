@@ -19,7 +19,10 @@ For one job, `myce wait ID` and ordinary project commands also show a short
 waiting line and a running line if they see those stages. Progress goes to
 stderr. `myce wait --summary` and multi-job waits skip the individual stages.
 Failed commands include the cause, exit code, available last output and
-next step. With `--summary`, success reports only outcome counts.
+next step. With `myce wait --summary`, success reports only outcome counts.
+For production jobs and jobs with `worker_data: ephemeral`, summary reports
+give the cause and exit code on failure, with a `myce logs ID` command when
+logs are enabled. Jobs with `logs: none` have no log excerpt.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
@@ -33,7 +36,9 @@ Waits recover through queue stalls and restarts. `myce wait` exits 0 on success,
 actionable hold, resolve it and repeat the wait with the same IDs. After
 timeout or interruption, repeat the same wait in the background. Leave off
 an explicit `--timeout` to wait until the outcome. A wait ending early
-leaves the jobs in the queue.
+leaves the jobs in the queue. Once the jobs settle, a log read cut short
+leaves their verdict intact. An interrupted file download can still end the
+wait early.
 
 It also exits 5 once every job still pending has stalled, with the counts,
 each stall's evidence and the finished jobs' failures in one report. Jobs that

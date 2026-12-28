@@ -26,7 +26,7 @@ func TestOutcomeText(t *testing.T) {
 		{name: "missing tool", failed: true, log: noise + "run.sh: line 3: deno: command not found\n", want: []string{"deno: command not found"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			counts, failures := outcomeText(tc.log, tc.failed, outcomeBytes)
+			counts, failures, _ := outcomeText(reportLog(tc.log), tc.failed, outcomeBytes)
 			if counts != tc.counts || !tc.failed && failures != "" || len(failures) > outcomeBytes+100 {
 				t.Fatalf("counts %q, %d bytes: %q", counts, len(failures), failures)
 			}
@@ -43,7 +43,7 @@ func TestOutcomeText(t *testing.T) {
 		})
 	}
 	many := "=== short test summary info ===\n" + strings.Repeat("FAILED a::b - "+strings.Repeat("x", 100)+"\n", 900)
-	if _, failures := outcomeText(many, true, outcomeBytes); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
+	if _, failures, _ := outcomeText(many, true, outcomeBytes); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
 		t.Fatalf("unbounded failure: %d bytes", len(failures))
 	}
 }
@@ -68,7 +68,7 @@ func TestTrialOutcomes(t *testing.T) {
 	trial := contract.Job{ID: "trial-1", State: contract.StateFailed, ExitCode: &code, AssignedAt: at(0), WorkerStartedAt: at(1), StartedAt: at(5), FinishedAt: at(5)}
 	api.jobs[trial.ID] = &trial
 	var out strings.Builder
-	err = trialOutcomes(t.Context(), stdio{out: &out, err: &out}, c, contract.Job{ID: "job-1", State: contract.StateFailed}, []ran{{"a", trial}})
+	err = trialOutcomes(t.Context(), stdio{out: &out, err: &out}, c, contract.Job{ID: "job-1", State: contract.StateFailed}, []ran{{"a", trial}}, outcomeBytes)
 	if exitCode(err) != 3 || !strings.Contains(err.Error(), "1 of 1 trials failed: a") || !strings.Contains(out.String(), "with exit code 3 in 4s") {
 		t.Fatalf("%v\n%s", err, &out)
 	}

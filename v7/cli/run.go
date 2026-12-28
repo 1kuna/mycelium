@@ -381,7 +381,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
-	return follow(ctx, s, c, job.ID, spec.Project, spec.SubmissionKey, waiting, *summary, *outDir)
+	return follow(ctx, s, c, job, spec, waiting, *summary, *outDir)
 }
 
 func printHostHold(out io.Writer, job contract.Job) {
@@ -532,7 +532,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if !opts.summary && !job.State.Terminal() {
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
-	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
+	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out)
 }
 
 // A submission acknowledgement can describe a job that already ended.
@@ -615,7 +615,10 @@ func writeJSON(path string, v any) error {
 
 // follow waits for a job and fetches its outputs. Attached runs stream logs
 // unless summary mode is selected. A signal detaches; the job continues.
-func follow(ctx context.Context, s stdio, c *client.Client, id, project, key string, strict, summary bool, out string) error {
+func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Job, submitted contract.Spec, strict, summary bool, out string) error {
+	id := accepted.ID
+	logsOff := accepted.Spec.Logs == "none" || submitted.Logs == "none"
+	limit := summaryLogLimit(accepted.Spec, summaryLogLimit(submitted, outcomeBytes))
 	var cursor int64
 	var last contract.WaitState
 	var progress waitProgress
@@ -628,6 +631,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		if changed && !w.State.Terminal() {
 			fmt.Fprintln(s.err, waitLine(w))
 		}
+		if logsOff {
+			return nil
+		}
 		return drainLogs(ctx, c, w.ID, &cursor, func(l contract.Log) error {
 			_, err := fmt.Fprint(s.out, l.Text)
 			return err
@@ -635,7 +641,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	})
 	if ctx.Err() != nil {
 		if !last.State.Terminal() {
-			return detached(id, project, key)
+			return detached(id, submitted.Project, submitted.SubmissionKey)
 		}
 		if err != nil {
 			return interruptedResult(last, out, "log retrieval")
@@ -665,29 +671,26 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		fmt.Fprintln(s.err, id+" source: "+note)
 	}
 	if author.JobReturns(id) {
-		return returned(ctx, s, c, id, last, summary, out)
+		return returned(ctx, s, c, id, last, summary, out, logsOff, limit)
 	}
-	if summary && out == "" && last.State == contract.StateSucceeded {
+	if summary && (out == "" || last.State != contract.StateSucceeded) {
 		j, err := c.Job(ctx, last.ID, "")
 		if err != nil {
-			return fail(exitInfra, "%s succeeded, but its details are unavailable: %s", id, err)
+			if accepted.State == last.State {
+				j = accepted
+			} else if last.State == contract.StateSucceeded {
+				_, err := fmt.Fprintln(s.err, waitLine(last))
+				return err
+			} else {
+				return fail(1, "%s", waitFailure(last))
+			}
 		}
-		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return printOutcome(s, head, detail)
+		return printSummary(ctx, s, c, j, logsOff, limit)
 	}
 	if last.State != contract.StateSucceeded {
 		j, err := c.Job(ctx, last.ID, "")
 		if err != nil {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
-		}
-		if summary && j.ExitCode != nil && *j.ExitCode > 0 {
-			return fail(commandExit(j), "%s", failedCommandOutcome(ctx, c, j, outcomeBytes, true))
-		}
-		if summary {
-			if last.Next == "" && j.State == contract.StateFailed {
-				last.Next = j.FailureAction()
-			}
-			return fail(commandExit(j), "%s", waitFailure(last))
 		}
 		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j)))
 	}
@@ -706,6 +709,19 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	return err
 }
 
+func printSummary(ctx context.Context, s stdio, c *client.Client, j contract.Job, logsOff bool, limit int) error {
+	if logsOff {
+		j.Spec.Logs = "none"
+	}
+	limit = summaryLogLimit(j.Spec, limit)
+	if j.State == contract.StateSucceeded {
+		head, detail := commandOutcome(ctx, c, j, limit)
+		return printOutcome(s, head, detail)
+	}
+	head, detail := failedCommandOutcome(ctx, c, j, limit, true)
+	return fail(commandExit(j), "%s", clauses("\n", detail, head))
+}
+
 // printOutcome keeps the command's own output on stdout, ready to pipe. The
 // verdict is last, where a caller that keeps only the tail still sees it.
 func printOutcome(s stdio, head, detail string) error {
@@ -720,7 +736,7 @@ func printOutcome(s stdio, head, detail string) error {
 
 // returned ends an attached project command: its answer, and the files it
 // wrote, whether it passed or not.
-func returned(ctx context.Context, s stdio, c *client.Client, id string, last contract.WaitState, summary bool, out string) error {
+func returned(ctx context.Context, s stdio, c *client.Client, id string, last contract.WaitState, summary bool, out string, logsOff bool, limit int) error {
 	j, err := c.Job(ctx, last.ID, "")
 	if err != nil {
 		return fail(exitInfra, "%s\n%s", waitLine(last), err)
@@ -748,21 +764,20 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return fail(exitInfra, "%s %s, but its files are not here: %s\nTry again with myce wait %s", id, displayState(j.State), err, id)
 	}
 	if note != "" {
-		defer fmt.Fprintln(s.err, note)
+		fmt.Fprintln(s.err, note)
 	}
-	if j.FanOut != nil && summary {
-		return trialOutcomes(ctx, s, c, j, jobs)
+	if summary {
+		if logsOff {
+			j.Spec.Logs = "none"
+		}
+		if j.FanOut != nil {
+			return trialOutcomes(ctx, s, c, j, jobs, limit)
+		}
+		return printSummary(ctx, s, c, j, logsOff, limit)
 	}
 	if last.State == contract.StateSucceeded {
-		if !summary {
-			_, err := fmt.Fprintln(s.err, waitLine(last))
-			return err
-		}
-		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return printOutcome(s, head, detail)
-	}
-	if summary && j.ExitCode != nil && *j.ExitCode > 0 {
-		return fail(commandExit(j), "%s", failedCommandOutcome(ctx, c, j, outcomeBytes, true))
+		_, err := fmt.Fprintln(s.err, waitLine(last))
+		return err
 	}
 	if last.Next == "" && j.State == contract.StateFailed {
 		last.Next = j.FailureAction()
@@ -771,18 +786,22 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 }
 
 // trialOutcomes prints what each trial said under its name.
-func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Job, jobs []ran) error {
+func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Job, jobs []ran, limit int) error {
 	code, failed := 0, []string{}
+	limit = summaryLogLimit(j.Spec, limit)
 	for _, r := range jobs {
-		head, detail := commandOutcome(ctx, c, r.job, outcomeBytes/len(jobs))
-		if r.job.State != contract.StateSucceeded {
+		if j.Spec.Logs == "none" {
+			r.job.Spec.Logs = "none"
+		}
+		budget := summaryLogLimit(r.job.Spec, limit/len(jobs))
+		var head, detail string
+		if r.job.State == contract.StateSucceeded {
+			head, detail = commandOutcome(ctx, c, r.job, budget)
+		} else {
+			head, detail = failedCommandOutcome(ctx, c, r.job, budget, true)
 			failed = append(failed, r.key)
 			if code == 0 {
 				code = commandExit(r.job)
-			}
-			if r.job.ExitCode == nil || *r.job.ExitCode <= 0 {
-				reason, _ := jobReason(r.job)
-				detail = clauses("\n", reason, detail)
 			}
 		}
 		if _, err := fmt.Fprintln(s.out, clauses("\n", "== "+r.key+": "+head, detail)); err != nil {
@@ -790,7 +809,8 @@ func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Jo
 		}
 	}
 	if len(failed) > 0 || j.State != contract.StateSucceeded {
-		return fail(max(code, 1), "%s %s: %d of %d trials failed: %s", j.ID, displayState(j.State), len(failed), len(jobs), shortList(failed))
+		code = max(code, 1)
+		return fail(code, "%s %s (exit %d): %d of %d trials failed: %s", j.ID, displayState(j.State), code, len(failed), len(jobs), shortList(failed))
 	}
 	_, err := fmt.Fprintf(s.err, "%s succeeded: %d trials\n", j.ID, len(jobs))
 	return err

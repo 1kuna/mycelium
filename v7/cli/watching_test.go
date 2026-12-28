@@ -67,7 +67,7 @@ func TestCutBeforeFirstWaitReplyStillNamesTheOriginalJobs(t *testing.T) {
 	}))
 	defer server.Close()
 	_, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "100ms", "--summary", "first", "second")
-	if code != 3 || !strings.Contains(diagnostic, "without --timeout: myce wait --summary=true first second") {
+	if code != 3 || !strings.Contains(diagnostic, "without --timeout: myce wait --summary first second") {
 		t.Fatalf("exit %d: %s", code, diagnostic)
 	}
 }

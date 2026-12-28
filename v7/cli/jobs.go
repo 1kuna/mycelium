@@ -369,13 +369,13 @@ func printLocal(w io.Writer, raw []byte, queue, config string) error {
 }
 
 // A single job can get many revisions while waiting for the same resources.
-type waitProgress struct{ waiting, running bool }
+type waitProgress struct{ waiting, running, announced bool }
 
 func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
 	if w.State == contract.StateRunning && w.StartedAt != nil {
 		if !p.running {
 			p.running = true
-			fmt.Fprintln(out, w.ID+" running")
+			p.line(out, w.ID+" running")
 		}
 		return
 	}
@@ -390,12 +390,22 @@ func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
 	if w.Hold != nil && w.Hold.Code != "" {
 		state += " (" + w.Hold.Code + ")"
 	}
-	fmt.Fprintln(out, w.ID+" "+state)
+	p.line(out, w.ID+" "+state)
+}
+
+func (p *waitProgress) line(out io.Writer, state string) error {
+	if !p.announced {
+		p.announced = true
+		state += ". " + waitPromise
+	}
+	_, err := fmt.Fprintln(out, state)
+	return err
 }
 
 var errWaitTimeout = errors.New("wait timed out; jobs continue")
 
-const waitNotice = "Waiting. This command reports the outcome when ready.\n"
+const waitPromise = "This command reports the outcome when ready."
+const waitNotice = "Waiting. " + waitPromise + "\n"
 
 // wait is the one way to wait. Exit codes: 0 succeeded, 1 failed or
 // cancelled, 2 usage or API error, 3 timeout, 4 interrupted, 5 action needed. Jobs keep
@@ -440,7 +450,6 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	var ended []outcome
 	var progress waitProgress
 	open := map[string]contract.WaitState{}
-	announced := false
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		if open[w.ID] = w; w.State.Terminal() {
 			delete(open, w.ID)
@@ -451,27 +460,23 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		case contract.StateFailed, contract.StateCancelled:
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
 		}
-		if !announced && !w.State.Terminal() && (*verbose || w.Stall == nil && len(waitActions(w)) == 0) {
-			announced = true
-			fmt.Fprint(s.err, waitNotice)
-		}
-		if !*verbose && !*summary && f.NArg() == 1 {
-			progress.show(s.err, w)
+		if !*verbose {
+			if !*summary && f.NArg() == 1 {
+				progress.show(s.err, w)
+			} else if !progress.announced && !w.State.Terminal() && w.Stall == nil && len(waitActions(w)) == 0 {
+				progress.announced = true
+				fmt.Fprint(s.err, waitNotice)
+			}
 		}
 		if !*verbose || !changed {
 			return nil
 		}
-		out := s.err
-		if w.State.Terminal() {
-			out = s.out
+		if !w.State.Terminal() {
+			return progress.line(s.err, waitLine(w))
 		}
-		_, err := fmt.Fprintln(out, waitLine(w))
+		_, err := fmt.Fprintln(s.out, waitLine(w))
 		return err
 	})
-	if !*verbose && context.Cause(ctx) == nil {
-		ended = explainAll(ctx, c, ended)
-	}
-	failures := outcomeLines(ended)
 	var action *waitIntervention
 	switch {
 	case err != nil && errors.Is(context.Cause(ctx), errWaitTimeout):
@@ -482,6 +487,8 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
 		}
+		ended = explainAll(ctx, c, ended, *summary)
+		failures := outcomeLines(ended)
 		stalled := ""
 		if action.stalled > 0 {
 			stalled = fmt.Sprintf(", %d stalled", action.stalled)
@@ -497,9 +504,8 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		verdict = succeeded[0] + " succeeded"
 	}
 	outcome := verdict
-	if !*summary && !*verbose && *outDir == "" {
-		outcome = withOutput(ctx, c, outcome, succeeded, f.NArg() == 1)
-	}
+	sources := author.JobSources(f.Args())
+	retrieving := *outDir != "" && len(succeeded) > 0
 	var downloadErrors []string
 	if *outDir != "" {
 		var files int
@@ -523,16 +529,16 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
-	sources := author.JobSources(f.Args())
 	for _, line := range sourceLines(f.Args(), sources) {
 		fmt.Fprintln(s.err, line)
 	}
 	for _, id := range f.Args() {
-		if ctx.Err() != nil {
-			break
-		}
 		if *outDir != "" || !sources[id].Returns {
 			continue
+		}
+		retrieving = true
+		if ctx.Err() != nil {
+			break
 		}
 		var note string
 		j, err := c.Job(ctx, id, "")
@@ -549,10 +555,20 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	switch {
-	case errors.Is(context.Cause(ctx), errWaitTimeout):
+	case retrieving && errors.Is(context.Cause(ctx), errWaitTimeout):
 		return fail(3, "%s\nwait timed out during output retrieval\n%s", verdict, waitAgain(f))
-	case ctx.Err() != nil:
+	case retrieving && ctx.Err() != nil:
 		return fail(4, "%s\nwait interrupted during output retrieval\n%s", verdict, waitAgain(f))
+	}
+	// Once the jobs and file transfers settle, log readback is best effort.
+	if !*verbose && ctx.Err() == nil {
+		ended = explainAll(ctx, c, ended, *summary)
+		if !*summary && *outDir == "" {
+			outcome = withOutput(ctx, c, outcome, succeeded, f.NArg() == 1)
+		}
+	}
+	failures := outcomeLines(ended)
+	switch {
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":
@@ -595,9 +611,12 @@ func waitFailure(w contract.WaitState) string {
 		reason = clauses(". ", reason, "No command start recorded")
 	}
 	if w.Hold != nil {
-		reason = clauses(". ", reason, "Last wait: "+oneLine(w.Hold.Summary()))
+		reason = clauses(". ", reason, "Last wait: "+oneLine(endedHold(*w.Hold)))
 	}
-	return fmt.Sprintf("%s %s; next: %s", w.ID, clauses(". ", displayState(w.State), reason), failureNext(w))
+	for _, piece := range w.PieceHolds {
+		reason = clauses(". ", reason, fmt.Sprintf("%d %s, last wait: %s", piece.Count, plural(piece.Count, "piece"), oneLine(endedHold(piece.Hold))))
+	}
+	return w.ID + " " + clauses("; next: ", clauses(". ", displayState(w.State), reason), oneLine(w.Next))
 }
 
 // waitIntervention ends a compact wait early: jobs need a fix, or only

@@ -181,7 +181,7 @@ func TestCLIGolden(t *testing.T) {
 			f.jobs["job2aaaa"].StartedAt, f.jobs["job2aaaa"].StaysWhy = &started, "it has a sidecar"
 		}, stdout: "job2aaaa running for 1h0m · attempt 2 on m1. It can't move to another machine: it has a sidecar\n"},
 		{name: "wait summary deduplicates successes and reports failures", args: []string{"wait", "job4", done.ID, failed.ID, "--summary"},
-			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed; next: check myce status " + failed.ID + "\n", code: 1},
+			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed\n", code: 1},
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
 		{name: "status job json", args: []string{"status", "job2", "--json"}, stdout: `~"machine":"m1"`},
 		{name: "status job history", args: []string{"status", "job2", "--history"}, stdout: `~"reason":"newest entry"`},
@@ -197,7 +197,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "wait summary skips command output", args: []string{"wait", "job4", "--summary"}, setup: func(f *fakeAPI) {
 			succeed(f, nil)(f.jobs[done.ID])
 		}, stdout: "1 succeeded, 0 failed or cancelled\n"},
-		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed; next: check myce status job5dddd\n1 succeeded, 1 failed or cancelled", code: 1},
+		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed\n1 succeeded, 1 failed or cancelled", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
 		{name: "wait usage", args: []string{"wait"}, stderr: "wait requires at least one job ID", code: 2},
 		{name: "result", args: []string{"result", "job4", "--out", filepath.Join(dir, "res")}, setup: func(f *fakeAPI) {
@@ -711,17 +711,15 @@ func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
-	if !readingOutput.Load() || code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
-		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
-		!strings.Contains(diagnostic, "without --timeout: myce wait "+jobID) || strings.Contains(diagnostic, "jobs continue") {
+	if !readingOutput.Load() || code != 0 || out != jobID+" succeeded\n" || diagnostic != "" {
 		t.Fatalf("wait output read %t, code %d, stdout %q, stderr %q", readingOutput.Load(), code, out, diagnostic)
 	}
-	destination := filepath.Join(t.TempDir(), "private-output")
+	destination := filepath.Join(t.TempDir(), "my job's output")
 	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "--timeout", "500ms", "--out", destination, jobID)
 	if code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
 		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
-		!strings.Contains(diagnostic, "Repeat the same wait in the background without --timeout.") ||
-		strings.Contains(diagnostic, "Outputs verified") || strings.Contains(diagnostic, destination) {
+		!strings.Contains(diagnostic, "without --timeout: myce wait '--out="+strings.ReplaceAll(destination, "'", `'''`)+"' "+jobID) ||
+		strings.Contains(diagnostic, "Outputs verified") {
 		t.Fatalf("download timeout: exit %d, stdout %q, stderr %q", code, out, diagnostic)
 	}
 	available.Store(true)
