@@ -60,6 +60,8 @@ explicit and limited to the kinds you verified.
 
 A CPU entry with a uv or Pixi lock runs wherever the lock resolves. Widen it:
 
+For a direct command such as `myce run -- uv run --locked --project suite --no-dev python -m pytest`, Mycelium can prepare `suite/uv.lock` and run Python in that environment. The command still runs through uv when it needs extra groups, packages named with `--with`, or a custom `UV_PROJECT_ENVIRONMENT`. For a script that calls uv internally, use a declared lock and run the test with the prepared Python when the script permits it.
+
 - **List every platform in the lock.** For Pixi, set `platforms = ["linux-64", "linux-aarch64", "osx-arm64"]` under `[workspace]` in `pixi.toml`, run `pixi lock` (0.81.0 or later) and commit both. For uv, add the platform pairs and run `uv lock`:
 
   ```toml

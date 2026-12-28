@@ -773,6 +773,126 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 	return mode, errors.New("uv run would need to install this project or workspace, use an adapter with an explicit build")
 }
 
+var uvProjectPython = regexp.MustCompile("^[0-9]+[.][0-9]+([.][0-9]+)?$")
+
+// preparedUVProject accepts only direct commands with the same dependencies
+// and interpreter as the prepared environment. Everything else still runs uv.
+func (n *named) preparedUVProject(ctx context.Context, command []string, variables map[string]string) (*environment, []string) {
+	if len(command) < 3 || command[0] != "uv" || command[1] != "run" {
+		return nil, nil
+	}
+	for key := range variables {
+		if strings.HasPrefix(key, "UV_") || key == "VIRTUAL_ENV" || key == "PATH" ||
+			key == "HOME" || key == "XDG_CONFIG_HOME" {
+			return nil, nil
+		}
+	}
+	args := command[2:]
+	var project, python string
+	var locked, frozen, noDev bool
+options:
+	for len(args) > 0 {
+		flag, value, joined := strings.Cut(args[0], "=")
+		switch flag {
+		case "--project", "--python":
+			args = args[1:]
+			if !joined {
+				if len(args) == 0 {
+					return nil, nil
+				}
+				value, args = args[0], args[1:]
+			}
+			if value == "" || strings.HasPrefix(value, "-") {
+				return nil, nil
+			}
+			if flag == "--project" && project == "" {
+				project = value
+			} else if flag == "--python" && python == "" && uvProjectPython.MatchString(value) {
+				python = value
+			} else {
+				return nil, nil
+			}
+			continue
+		case "--locked", "--frozen", "--no-dev":
+			if joined {
+				return nil, nil
+			}
+			locked = locked || flag == "--locked"
+			frozen = frozen || flag == "--frozen"
+			noDev = noDev || flag == "--no-dev"
+		case "--":
+			args = args[1:]
+			break options
+		default:
+			break options
+		}
+		args = args[1:]
+	}
+	if locked == frozen || len(args) == 0 || project == "" || !filepath.IsLocal(project) {
+		return nil, nil
+	}
+	family, version := commandRuntime(args[0])
+	if family != "python" && args[0] != "pytest" {
+		return nil, nil
+	}
+	project = path.Join(n.dir, filepath.ToSlash(project))
+	if project == "." {
+		return nil, nil
+	}
+	lock, manifest := path.Join(project, "uv.lock"), path.Join(project, "pyproject.toml")
+	for _, name := range []string{lock, manifest} {
+		if !n.files[name] || n.inputs[name] != "" || n.link(name) != name {
+			return nil, nil
+		}
+	}
+	for dir := project; ; dir = path.Dir(dir) {
+		config := path.Join(dir, "uv.toml")
+		if _, err := os.Lstat(filepath.Join(n.root, config)); !os.IsNotExist(err) || n.inputs[config] != "" {
+			return nil, nil
+		}
+		metadata := path.Join(dir, "pyproject.toml")
+		if n.inputs[metadata] != "" || n.link(metadata) != metadata {
+			return nil, nil
+		}
+		if dir != project && uvWorkspace(filepath.Join(n.root, metadata)) {
+			return nil, nil
+		}
+		if dir == "." {
+			break
+		}
+	}
+	e, err := detectLock(n.root, lock, python)
+	if err != nil || attachLock(e, n.root) != nil || (version != "" && version != e.Python) {
+		return nil, nil
+	}
+	var lockedProject uvLockDocument
+	if toml.Unmarshal(e.Files["uv.lock"], &lockedProject) != nil || lockedProject.Version != 1 ||
+		len(lockedProject.Manifest.Members) != 0 || !lockedProject.virtual(noDev) {
+		return nil, nil
+	}
+	recipe := contract.EnvironmentRecipe{LockFile: lock, Python: e.Python, Files: e.Files}
+	if len(env.LockFindings(recipe)) != 0 || credentialArg.Match(e.Files["uv.lock"]) || credentialArg.Match(e.Files["pyproject.toml"]) {
+		return nil, nil
+	}
+	if locked && checkUVLock(ctx, n.root, *e, python) != nil {
+		return nil, nil
+	}
+	return e, args
+}
+
+func uvWorkspace(filename string) bool {
+	data, err := readDocument(filename)
+	if os.IsNotExist(err) {
+		return false
+	}
+	var metadata struct {
+		Tool struct {
+			UV struct{ Workspace map[string]any }
+		}
+	}
+	return err != nil || toml.Unmarshal(data, &metadata) != nil || metadata.Tool.UV.Workspace != nil
+}
+
 var pythonExecutable = regexp.MustCompile(`(?i)^(python|pypy|graalpy)[0-9.]*[dt]?(\.exe)?$`)
 
 // uv searches PATH itself. Even a directory containing a trusted uv can
@@ -853,13 +973,13 @@ func uvTools(project, dir string) (string, []string, error) {
 // Only uv knows whether its lock still describes the project. Give it
 // the verified pair in an empty directory, without caller credentials,
 // project code, downloads, builds or a shared package cache.
-func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
+func checkUVLock(ctx context.Context, root string, e environment, python string) error {
 	dir, err := os.MkdirTemp("", "myce-uv-check-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	uv, bins, err := uvTools(pl.root, dir)
+	uv, bins, err := uvTools(root, dir)
 	if err != nil {
 		return err
 	}
@@ -868,7 +988,11 @@ func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
 			return err
 		}
 	}
-	check := exec.CommandContext(ctx, uv, "lock", "--check", "--offline", "--no-build", "--no-cache", "--no-python-downloads", "--no-config")
+	args := []string{"lock", "--check", "--offline", "--no-build", "--no-cache", "--no-python-downloads", "--no-config"}
+	if python != "" {
+		args = append(args, "--python", python)
+	}
+	check := exec.CommandContext(ctx, uv, args...)
 	check.Dir = dir
 	check.Env = []string{"HOME=" + dir, "TMPDIR=" + dir, "GIT_ALLOW_PROTOCOL=", "PATH=" + strings.Join(bins, string(os.PathListSeparator))}
 	if err := check.Run(); err != nil {
@@ -1082,7 +1206,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		return d.lockError(err)
 	}
 	if uv.check {
-		if err := pl.checkUVLock(ctx, s.Environment); err != nil {
+		if err := checkUVLock(ctx, pl.root, s.Environment, ""); err != nil {
 			return err
 		}
 	}

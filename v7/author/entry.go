@@ -241,6 +241,14 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	tool := commandTool(ctx, root, tree, program)
 	_, python := commandRuntime(path.Base(tool))
 	lock, unused := cmd.Lock, []string(nil)
+	var uvProject *environment
+	if lock == "" && len(pieces) == 0 && empty == "" {
+		var prepared []string
+		uvProject, prepared = names.preparedUVProject(ctx, command, variables)
+		if uvProject != nil {
+			command, lock, python = prepared, uvProject.LockFile, uvProject.Python
+		}
+	}
 	if lock != "" && lock != "none" && (!inputName(lock) || filepath.ToSlash(filepath.Clean(lock)) != lock || names.link(lock) != lock) {
 		return contract.Submission{}, nil, refusal(64, "--lock needs a clean path inside the checkout without links")
 	}
@@ -283,6 +291,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	e.Run.Env, e.Pieces = variables, pieces
 	if suite.environment.LockFile != "" {
 		e.Environment = suite.environment
+	}
+	if uvProject != nil {
+		e.Environment = *uvProject
 	}
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())

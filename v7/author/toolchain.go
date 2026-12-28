@@ -608,12 +608,7 @@ func (s *spec) supplyTools(ctx context.Context, root string) error {
 // the prepared one would lack what uv installs by default: development
 // groups, the project itself, or packages named on the command line.
 func uvOwns(command []string, lock []byte) bool {
-	var l struct {
-		Package []struct {
-			Source struct{ Virtual string }
-			Groups struct{ Dev []struct{} } `toml:"dev-dependencies"`
-		}
-	}
+	var l uvLockDocument
 	if toml.Unmarshal(lock, &l) != nil {
 		return false // the lock check names the fault
 	}
@@ -633,12 +628,25 @@ func uvOwns(command []string, lock []byte) bool {
 			return true
 		}
 	}
+	return !l.virtual(noDev)
+}
+
+type uvLockDocument struct {
+	Version  int
+	Manifest struct{ Members []string }
+	Package  []struct {
+		Source struct{ Virtual string }
+		Groups struct{ Dev []struct{} } `toml:"dev-dependencies"`
+	}
+}
+
+func (l uvLockDocument) virtual(noDev bool) bool {
 	for _, p := range l.Package {
 		if p.Source.Virtual == "." {
-			return !noDev && len(p.Groups.Dev) != 0
+			return noDev || len(p.Groups.Dev) == 0
 		}
 	}
-	return true
+	return false
 }
 
 func args0(args []string) string {

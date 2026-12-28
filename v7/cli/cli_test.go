@@ -2716,6 +2716,72 @@ for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
 	}
 }
 
+func TestPortableUVRunSubproject(t *testing.T) {
+	f, url := newFake(t)
+	f.resolveEligible = true
+	dir := t.TempDir()
+	t.Chdir(dir)
+	standInPixi(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	checker := "#!/bin/sh\nset -eu\ntest \"$*\" = 'lock --check --offline --no-build --no-cache --no-python-downloads --no-config --python 3.12.7'\n! /usr/bin/grep -q stale pyproject.toml\n"
+	if err := os.WriteFile(filepath.Join(bin, "uv"), []byte(checker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const lock = "version=1\n[[package]]\nname='fixture'\nversion='1'\nsource={virtual='.'}\n[package.dev-dependencies]\ndev=[{name='pytest'}]\n"
+	const manifest = "[project]\nname='fixture'\nversion='1'\nrequires-python='>=3.12'\n"
+	if err := os.Mkdir("suite", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"suite/uv.lock": lock, "suite/pyproject.toml": manifest,
+		"wrapper": "#!/bin/sh\nexec uv run --locked --project suite --python 3.12.7 pytest \"$@\"\n",
+	} {
+		if err := os.WriteFile(name, []byte(data), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitProject(t, dir)
+
+	check := func(args, want []string, wantLock string) {
+		t.Helper()
+		out, diag, code := runCLI(t, url, "", append([]string{"run", "--resolve", "--"}, args...)...)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var req adviceRequest
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
+			!slices.Equal(program(req.Spec), want) || req.Spec.Environment.LockFile != wantLock {
+			t.Fatalf("resolve %q: %d %s %s, spec %+v", args, code, diag, out, req.Spec)
+		}
+		if wantLock == "suite/uv.lock" && (req.Spec.Environment.Python != "3.12.7" || len(req.Spec.Needs.Tools) != 0) {
+			t.Fatalf("prepared environment: %+v, needs: %+v", req.Spec.Environment, req.Spec.Needs)
+		}
+		if args[0] == "UV_PROJECT_ENVIRONMENT=.cache/custom" && req.Spec.Run.Env["UV_PROJECT_ENVIRONMENT"] != ".cache/custom" {
+			t.Fatal("lost the custom environment directory")
+		}
+	}
+	base := []string{"uv", "run", "--locked", "--project", "suite", "--python", "3.12.7"}
+	prepared := append(slices.Clone(base), "--no-dev", "pytest", "-q")
+	check(prepared, []string{"pytest", "-q"}, "suite/uv.lock")
+	check([]string{"uv", "run", "--project=suite", "--python=3.12.7", "--frozen", "--no-dev", "python", "-m", "pytest", "--with"}, []string{"python", "-m", "pytest", "--with"}, "suite/uv.lock")
+	for _, tail := range [][]string{
+		{"pytest"}, // the ordinary uv command includes the dev group
+		{"--group", "dev", "pytest"},
+		{"--extra", "gpu", "pytest"},
+		{"--with", "coverage", "pytest"},
+	} {
+		cmd := append(slices.Clone(base), tail...)
+		check(cmd, cmd, "pixi.lock")
+	}
+	check(append([]string{"UV_PROJECT_ENVIRONMENT=.cache/custom"}, prepared...), prepared, "pixi.lock")
+	check([]string{"./wrapper", "-q"}, []string{"./wrapper", "-q"}, "pixi.lock")
+	if err := os.WriteFile("suite/pyproject.toml", []byte(manifest+"dependencies=['stale']\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	check(prepared, prepared, "pixi.lock")
+}
+
 func TestLockedEntrySmokeMatchesSubmission(t *testing.T) {
 	smoketest.Require(t)
 	f, url := newFake(t)
