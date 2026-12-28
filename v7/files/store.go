@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"hash"
 	"io"
 	"net/http"
 	"os"
@@ -665,10 +664,6 @@ func (s *Store) clearUpload(sha string) {
 	}
 }
 
-func (s *Store) savePrefix(next uploadState, _ int64, _ hash.Hash) error {
-	return s.writeUpload(next)
-}
-
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
 func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
@@ -751,7 +746,7 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 		next.Offset, next.Sum = offset, sum
 		// A lost final PATCH reply can expose even the complete offset
 		// through HEAD before finishUpload publishes the blob.
-		if err := s.savePrefix(next, st.Offset, h); err != nil {
+		if err := s.writeUpload(next); err != nil {
 			return err
 		}
 		st = next
