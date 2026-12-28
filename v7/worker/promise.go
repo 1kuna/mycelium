@@ -141,7 +141,7 @@ func (a *attempt) endPromise() {
 func attemptBytes(d contract.AttemptDirs) uint64 {
 	var n uint64
 	linked := map[any]bool{}
-	for _, root := range []string{d.Work, d.Tmp, d.Checkpoint, d.Scratch} {
+	for _, root := range []string{d.Work, d.Tmp, d.Checkpoint, d.Scratch, filepath.Join(d.Root, ".myce-volatile")} {
 		volume, err := localfs.Device(root)
 		if err != nil {
 			continue

@@ -361,9 +361,11 @@ const (
 
 // EnvironmentView describes a copy-on-write activation or why it was skipped.
 type EnvironmentView struct {
-	Method   string        `json:"method,omitempty"`
-	Duration time.Duration `json:"duration,omitempty"`
-	Reason   string        `json:"reason,omitempty"`
+	Method          string        `json:"method,omitempty"`
+	Duration        time.Duration `json:"duration,omitempty"`
+	Reason          string        `json:"reason,omitempty"`
+	TemporaryMethod string        `json:"temporary_method,omitempty"`
+	TemporaryReason string        `json:"temporary_reason,omitempty"`
 }
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing

@@ -119,6 +119,7 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		contract.EnvMachine:       machine,
 		contract.EnvCPUs:          cpus,
 		contract.EnvScratch:       d.Scratch,
+		contract.EnvWorkDir:       d.Work,
 		contract.EnvProgressFile:  ProgressFile(d),
 		"TMPDIR":                  d.Tmp,
 		"TMP":                     d.Tmp,

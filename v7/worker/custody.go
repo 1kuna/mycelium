@@ -232,6 +232,9 @@ func (w *worker) prepareReplay(a *attempt) bool {
 	reset := func() error {
 		if a.rec.PrivateData {
 			// Keep the private installer journal until Prepare or end settles it.
+			if err := removeAttemptTree(filepath.Join(a.dirs.Root, ".myce-volatile")); err != nil {
+				return err
+			}
 			return removeAttemptTree(a.dirs.Work)
 		}
 		// The queue has some of the log, and what comes next follows it.

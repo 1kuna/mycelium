@@ -35,6 +35,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
+	"mycelium/v7/localfs"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
@@ -192,7 +193,9 @@ func sessionWithListener(ctx context.Context, args []string, stdin io.Reader, st
 		return 1, err
 	}
 	defer func() {
-		if err := os.RemoveAll(root); err != nil {
+		// A disposable worker can stop with an unconfirmed private result.
+		// Its overlay work directory may have no owner permissions.
+		if err := localfs.RemoveTree(root); err != nil {
 			returned = errors.Join(returned, fmt.Errorf("remove the temporary dev session: %w", err))
 			if code == 0 {
 				code = 1
