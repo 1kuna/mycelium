@@ -316,7 +316,11 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		var prior fs.FileInfo
 		if agree {
 			prior, err = os.Lstat(target)
-			agree, same, err = r.replaces(ctx, name, home, target, ref, last, prior, err)
+			if errors.Is(err, fs.ErrNotExist) {
+				err = nil
+			} else if err == nil {
+				agree, same, err = r.replaces(ctx, name, home, target, ref, last, prior)
+			}
 			if errors.Is(err, fs.ErrPermission) {
 				agree, aside = false, &l.Locked
 			} else if err != nil {
@@ -369,17 +373,10 @@ func (s *Sent) home(name string) string {
 	return filepath.FromSlash(name)
 }
 
-// replaces reports that the copy here may give way: it is missing, already
+// replaces reports that the copy here may give way: it is already
 // the same, what the job started from, or an earlier run's result. same means
 // there is nothing to write.
-func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing, info fs.FileInfo, statErr error) (ok, same bool, err error) {
-	err = statErr
-	if errors.Is(err, fs.ErrNotExist) {
-		return true, false, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
+func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing, info fs.FileInfo) (ok, same bool, err error) {
 	if !info.Mode().IsRegular() {
 		return false, false, nil
 	}
@@ -440,19 +437,29 @@ func put(from, to string, prior fs.FileInfo) (opened bool, err error) {
 		mode = prior.Mode().Perm()
 		publish = func(tmp, to string) error {
 			now, err := os.Lstat(to)
-			if err != nil || !os.SameFile(now, prior) || now.Size() != prior.Size() || !now.ModTime().Equal(prior.ModTime()) || now.Mode() != prior.Mode() || localfs.LinkedInode(now) != nil {
+			if err != nil || !os.SameFile(now, prior) || now.Size() != prior.Size() ||
+				!now.ModTime().Equal(prior.ModTime()) || now.Mode() != prior.Mode() || localfs.LinkedInode(now) != nil {
 				return fs.ErrExist
 			}
 			return os.Rename(tmp, to)
 		}
 	}
-	err = localfs.PublishTemp(to, ".myce-put-", func(out *os.File) error {
+	// Ignore partial copies even if the process dies before cleanup.
+	dir, err := os.MkdirTemp(filepath.Dir(to), ".myce-put-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(dir)
+	if err := ownFolder(dir); err != nil {
+		return false, err
+	}
+	err = localfs.PublishTemp(filepath.Join(dir, "result"), "copy-", func(out *os.File) error {
 		opened = true
 		if _, err := io.Copy(out, in); err != nil {
 			return err
 		}
 		return out.Chmod(mode)
-	}, publish)
+	}, func(tmp, _ string) error { return publish(tmp, to) })
 	if err != nil {
 		return opened, err
 	}
