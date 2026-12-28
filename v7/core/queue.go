@@ -647,7 +647,7 @@ type txn struct {
 	save            bool // accepting an application save
 	replaced        *store.Checkpoint
 	see             []contract.OwnedFile
-	drop            []contract.FileRef    // named by nobody from this write on
+	drop            []contract.FileRef    // requests early reclamation
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
@@ -860,10 +860,10 @@ func (w *txn) persist(tx *store.Tx) error {
 		}
 		w.upload = !found
 	}
-	if err := tx.SeeFiles(w.now, w.see...); err != nil {
+	if err := tx.DropFiles(w.now, w.drop...); err != nil {
 		return err
 	}
-	if err := tx.DropFiles(w.drop...); err != nil {
+	if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
 	}
 	if w.trials != nil {

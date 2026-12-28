@@ -781,24 +781,30 @@ func (q *Queue) requeue(w *txn, j *store.Job, why string) {
 	}
 }
 
+// retainedJobFiles lists what the job keeps after finishing.
+func retainedJobFiles(j *store.Job, inputs contract.FileManifest) []contract.FileRef {
+	files := append(refs(inputs), refs(j.Outputs)...)
+	if j.Dependency != nil {
+		files = append(files, refs(j.Dependency.Files)...)
+	}
+	if !j.Checkpoint.Whole() {
+		files = append(files, j.SavedFiles()...)
+	}
+	return files
+}
+
 // finish moves a job to a terminal state and keeps its files for retention.
 func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reason string) {
 	j.Opening = nil
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
-	if inputsHeld(j, w.view(j.Parent)) {
-		w.name(j.Spec, refs(j.OwnInputs)...)
-	} else {
-		w.name(j.Spec, refs(stored(j.Spec))...)
+	inputs := j.OwnInputs
+	if !inputsHeld(j, w.view(j.Parent)) {
+		inputs = stored(j.Spec)
 	}
-	w.name(j.Spec, refs(j.Outputs)...)
-	if j.Dependency != nil {
-		w.name(j.Spec, refs(j.Dependency.Files)...)
-	}
+	w.name(j.Spec, retainedJobFiles(j, inputs)...)
 	if j.Checkpoint.Whole() { // it holds the job's memory, and nothing will wake it now
 		w.dropSave(j.Checkpoint)
-	} else {
-		w.name(j.Spec, j.SavedFiles()...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]

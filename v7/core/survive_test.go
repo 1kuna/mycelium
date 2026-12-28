@@ -407,8 +407,8 @@ func TestAFileKeepsItsOwners(t *testing.T) {
 		t.Fatalf("seen %s, want %s", row.Seen, want)
 	}
 
-	// A project that names it later joins them, even once nobody held it.
-	_, err = e.q.db.Write(func(tx *store.Tx) error { return tx.DropFiles(f) })
+	// Requesting early removal does not erase its owners.
+	_, err = e.q.db.Write(func(tx *store.Tx) error { return tx.DropFiles(e.clock.Now(), f) })
 	must(t, err)
 	s = spec("true")
 	s.Project, s.Files = "late", contract.FileManifest{"in": f}
