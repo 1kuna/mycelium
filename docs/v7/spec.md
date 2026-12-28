@@ -373,6 +373,12 @@ maintenance:
   work may take what waiting production reads.
   A waiting job's cached inputs prefetch onto the machine the plan expects
   it on, at idle I/O priority, evicting only entries nobody reads (#3378).
+  Pour uses input identities even without a size estimate. Workers reporting
+  prefetch outcomes fetch one job at a time in rank order. Ordinary shared
+  jobs wait without claiming compute until their inputs arrive. Production,
+  interactive jobs and refused prefetches retain ordinary launch admission.
+  Unpublished model files are evictable and resume by byte range when supported.
+  Every file is verified against the pinned listing before publication (#4367).
   From the NAS it takes only spare network: it waits while a job starting there
   copies its inputs, unless that job needs the same one, and slows down while
   the queue's replies take well over what is usual for that machine at rest.

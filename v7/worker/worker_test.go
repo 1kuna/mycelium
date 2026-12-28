@@ -6852,3 +6852,35 @@ func TestFinalShutdownPreservesAdoptedExitWhileLogsDrain(t *testing.T) {
 		t.Fatalf("final shutdown wrote a stop receipt for an exited process: %v", err)
 	}
 }
+
+type stalePrefetch struct {
+	*fakeAPI
+	calls int
+}
+
+func (a *stalePrefetch) FetchPrefetch(context.Context, contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	a.calls++
+	if a.calls == 1 {
+		return contract.PrefetchInputs{}, &contract.APIError{Status: 409, Code: contract.CodeRequestStale}
+	}
+	return contract.PrefetchInputs{}, nil
+}
+
+func TestStalePrefetchRetriesWithoutGrant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		api := &stalePrefetch{fakeAPI: h.api}
+		h.w.cfg.API = api
+		copies := 0
+		h.w.cfg.Stager = prefetchStager{fetch: func(context.Context, context.Context, contract.Launch) error { copies++; return nil }}
+		for i := range 2 {
+			h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+			h.cycle()
+			synctest.Wait()
+			f := h.w.checkin().Sample.InputFetch
+			if f == nil || f.Failed != "" || api.calls != i+1 || copies != i {
+				t.Fatalf("check-in %d, report %+v, calls %d, copies %d", i, f, api.calls, copies)
+			}
+		}
+	})
+}

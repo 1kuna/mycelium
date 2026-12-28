@@ -255,6 +255,9 @@ the loss in its history. A command failure still ends the job.
 - `spec.job_priority` gives the job’s effective scheduling priority
   (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.
 - `attempt`, `machine` and `allocated_devices`: where it runs.
+- While a model downloads ahead of a grant, `hold.detail` shows the bytes
+  received and an estimated time left once the worker measures a rate.
+  A paused job can reuse partial files until disk reclamation evicts them.
 - After a result, use `worker_setup.staging_seconds` and `staged_bytes` for
   checkpoint and input staging, including local waits from grant receipt.
   `worker_setup.preparation_seconds` covers the rest of setup until the worker
