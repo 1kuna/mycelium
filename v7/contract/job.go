@@ -810,4 +810,3 @@ const CodeCompletionTargetUnregistered = "completion_target_unregistered"
 
 // CodeFileStoreUnavailable is a retryable HTTP 503 while the backing volume is unavailable.
 const CodeFileStoreUnavailable = "file_store_unavailable"
-const CodeCheckpointIntegrityFailed = "checkpoint_integrity_failed"
