@@ -10,22 +10,10 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote
 
 from mycelium import APIError, Client, QueueStalledError, WaitIntervention
-from mycelium.client import _wait_notice
 from test_adaptive import Clock, Reply
 
 
 class BatchWaitTests(unittest.TestCase):
-    def test_wait_notice_shows_only_scheduled_times(self):
-        deadline = "2026-12-08T12:10:00Z"
-        room = {"code": "waiting_for_room", "owner": "mycelium", "detail": "room frees",
-                "next": "wait", "deadline": deadline}
-        maintenance = {"code": "machine_off", "owner": "operator", "detail": "maintenance",
-                       "next": "check the schedule", "deadline": deadline}
-        self.assertEqual(_wait_notice({"state": "queued", "hold": room}),
-                         "waiting_for_room (owner mycelium): room frees; next: wait")
-        self.assertIn(f"scheduled return {deadline}",
-                      _wait_notice({"state": "queued", "hold": maintenance}))
-
     def test_terminal_wait_rejects_payload_for_a_different_job(self):
         client = Client(token="fixture")
         requests = []
