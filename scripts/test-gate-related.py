@@ -17,7 +17,7 @@ spec.loader.exec_module(selector)
 class SelectorTests(unittest.TestCase):
     def selection(self, changed=(), untracked=()):
         packages = ["mycelium/skills", "mycelium/v7/api", "mycelium/v7/cli",
-                    "mycelium/v7/contract", "mycelium/v7/core", "mycelium/v7/plan",
+                    "mycelium/v7/contract", "mycelium/v7/core", "mycelium/v7/pour",
                     "mycelium/v7/scenario"]
         with patch.object(selector, "output", side_effect=[["base"], packages]), \
                 patch.object(selector, "git_paths", side_effect=[changed, untracked]):
@@ -25,7 +25,7 @@ class SelectorTests(unittest.TestCase):
 
     def test_canaries_run_without_go_changes(self):
         selected = self.selection(["README.md", "internal/retired/source.go"])
-        self.assertEqual(set(selected), {"skills", "v7/plan", "v7/scenario"})
+        self.assertEqual(set(selected), {"skills", "v7/pour", "v7/scenario"})
         self.assertIn("TestRestart", selected["v7/scenario"])
 
     def test_changed_and_new_go_tests_run_by_package(self):
@@ -94,7 +94,7 @@ class PullRequestSelectorTests(unittest.TestCase):
     def selection(self, *paths):
         packages = [f"mycelium/{name}|||" for name in (
             "docs/schemas", "v7/api", "v7/author", "v7/contract", "v7/env", "v7/files",
-            "v7/plan", "v7/scenario", "v7/store",
+            "v7/pour", "v7/scenario", "v7/store",
         )] + [
             "mycelium/skills|||",
             "mycelium/v7/cli|mycelium/skills||",
@@ -172,7 +172,7 @@ class PullRequestSelectorTests(unittest.TestCase):
 
 class PullRequestJobTests(unittest.TestCase):
     def jobs(self, paths, suites):
-        tested = {"darwin": ["./v7/core", "./v7/env", "./v7/plan", "./v7/scenario", "./v7/worker"],
+        tested = {"darwin": ["./v7/core", "./v7/env", "./v7/pour", "./v7/scenario", "./v7/worker"],
                   "linux": {"./v7/env": ["view_linux_test.go"], "./v7/worker": ["image_copy_linux_test.go"]}}
         with patch.object(selector, "pr_paths", return_value=paths), \
                 patch.object(selector, "pr_packages", return_value=suites), \
@@ -185,8 +185,8 @@ class PullRequestJobTests(unittest.TestCase):
         self.assertEqual(self.jobs(["clients/python/tests/test_tuning.py", "docs/services.md"], ["@python-client"]),
                          (False, True, [], [], True))
         self.assertEqual(self.jobs(["clients/python/src/mycelium/tuning.py"],
-                                   ["@python-client", "v7/plan", "v7/scenario"]),
-                         (False, True, ["integration", "packages"], ["./v7/plan", "./v7/scenario"], True))
+                                   ["@python-client", "v7/pour", "v7/scenario"]),
+                         (False, True, ["integration", "packages"], ["./v7/pour", "./v7/scenario"], True))
 
     def test_go_change_runs_platform_jobs_and_only_affected_shards(self):
         self.assertEqual(self.jobs(["v7/worker/run.go"], ["v7/scenario", "v7/worker"]),
@@ -198,7 +198,7 @@ class PullRequestJobTests(unittest.TestCase):
     def test_unknown_change_runs_everything(self):
         everything = (True, True,
                       ["core-1", "core-2", "core-3", "core-4", "integration", "environment", "packages"],
-                      ["./v7/core", "./v7/env", "./v7/plan", "./v7/scenario", "./v7/worker"], False)
+                      ["./v7/core", "./v7/env", "./v7/pour", "./v7/scenario", "./v7/worker"], False)
         self.assertEqual(self.jobs(["go.mod"], None), everything)
         self.assertEqual(self.jobs(None, None), everything)
 
