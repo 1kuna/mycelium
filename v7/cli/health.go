@@ -132,6 +132,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	}
 	printReliability(&text, report.Reliability)
 	_ = printPipelines(&text, report.Pipelines)
+	if report.HookRetrying {
+		fmt.Fprintln(&text, "Health hook failed. Retrying automatically. Check the queue log.")
+	}
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)

@@ -284,8 +284,11 @@ of diagnostics and logs.
 
 `myce install queue --health-hook EXECUTABLE` sends host
 problems to an operator receiver with the same `--check` and stdin contract. The
-queue refuses to start if the check fails. Each opening has a `delivery_id`;
+queue checks the hook in the background. Failed checks and deliveries retry
+automatically and appear in the queue log and `myce health`. Each opening has a `delivery_id`;
 its closing appends `/closed`; failures retry the same ID, so deduplicate.
+If an alert clears before delivery, its pair expires 72 hours after it began.
+Active alerts and closes for delivered openings keep retrying.
 Status `health_alerts` lists open and recent problems. The hook gets
 no fleet token.
 

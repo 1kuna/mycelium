@@ -47,6 +47,9 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	report := healthOf(v, project, from, through)
 	report.Reliability = reliability
 	report.Webhooks = webhooks
+	if s.o.HookRetrying != nil && project == "" {
+		report.HookRetrying = s.o.HookRetrying()
+	}
 	if s.o.RecordRetention != nil {
 		state := s.o.RecordRetention()
 		report.RecordRetention = &state

@@ -74,7 +74,8 @@ type QueueNode struct {
 	pressure     <-chan struct{}
 	cold         *files.ColdTier
 	secondCopies func(context.Context) // drives cold; nil without a NAS
-	pictures     *api.Watch            // what the web page draws
+	hookStatus   api.HookStatus
+	pictures     *api.Watch // what the web page draws
 	store        *files.Store
 	host         string // this machine, as its worker reports its holdings
 }
@@ -258,6 +259,7 @@ func noMember(dir string) error {
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
 	o.Watch = n.pictures
+	o.HookRetrying = n.hookStatus.Retrying
 	o.QueueBackup = n.backup.health
 	if n.cold != nil {
 		o.FileCopies = n.cold.Health
@@ -313,7 +315,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		}()
 	}
 	loop(&deliverErr, func() error {
-		return wrapLoop("delivery", api.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
+		return wrapLoop("delivery", n.hookStatus.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
 	joined.Add(1)
