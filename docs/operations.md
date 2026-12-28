@@ -61,8 +61,20 @@ address and TLS pin.
 
 ### Shared orchestration hosts
 
-A machine running agents or interactive tools can lend spare capacity.
-Measure the extra memory its owner needs during busy periods, then set a
+Once a worker joins, find its ID with `myce status --sections machines`.
+If your agents run there, use that ID for `HOST` below.
+
+```sh
+myce host profile HOST --agents=true
+myce host status HOST                 # agent_host is true
+myce host profile HOST --agents=false # undo
+```
+
+The queue remembers the [placement preference](scheduling.md#agent-hosts)
+across restarts. You can change it while jobs run. Existing grants stay in
+place. Each worker has its own setting.
+
+To leave extra memory for the owner, measure what they use when busy and set a
 [shared-host profile](#shared-interactive-hosts). Check existing maintenance
 holds before enabling lending.
 

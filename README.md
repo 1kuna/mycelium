@@ -147,6 +147,9 @@ The agent installs the hub, adds each machine, checks that each one shows up,
 and runs a test job. The computers need to share a local network. A shared
 network drive is optional.
 
+If a worker also runs your coding agents, [mark it as an agent host](docs/operations.md#shared-orchestration-hosts)
+to send ordinary jobs elsewhere first.
+
 <a id="how-ready-it-is"></a>
 
 ## Supported systems

@@ -235,6 +235,7 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	HostChoice            string            `json:"host_choice,omitempty"`
 	ReadyEnvironment      bool              `json:"ready_environment,omitempty"`
 	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
 	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`
@@ -433,6 +434,7 @@ type CachedResult struct {
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {
+	AgentHost            bool           `json:"agent_host,omitempty"`
 	CachedResults        []CachedResult `json:"cached_results,omitempty"` // transfer hints until the next inventory
 	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"`
 

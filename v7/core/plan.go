@@ -510,9 +510,10 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || m.away || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		Holds:    q.hostHolds[m.rec.ID].Active(now),
-		LastSeen: m.lastSeen,
-		ID:       m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
+		AgentHost: m.rec.AgentHost,
+		Holds:     q.hostHolds[m.rec.ID].Active(now),
+		LastSeen:  m.lastSeen,
+		ID:        m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Lost: m.lost, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		Unsized:           m.unsized,
@@ -913,7 +914,8 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{
-		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
+		HostChoice: st.HostChoice,
+		Ref:        contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
@@ -962,7 +964,11 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning
-	w.note(wj.ID, "granted: "+st.Why)
+	reason := "granted: " + st.Why
+	if st.HostChoice != "" {
+		reason += " " + st.HostChoice
+	}
+	w.note(wj.ID, reason)
 	return a
 }
 
