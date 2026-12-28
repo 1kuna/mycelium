@@ -101,11 +101,17 @@ func (p *parts) open() error {
 	p.matching = false
 	if p.cache != "" {
 		old := filepath.Join(p.cache, fmt.Sprintf("%06d", len(p.refs)))
-		if info, err := os.Lstat(old); err == nil && info.Mode().IsRegular() && localfs.Clone(old, at) == nil {
-			if info, err := os.Lstat(at); err != nil || !info.Mode().IsRegular() {
-				return errors.New("invalid source clone")
+		if info, err := os.Lstat(old); err == nil && info.Mode().IsRegular() {
+			if err := localfs.Clone(old, at); err == nil {
+				if info, err := os.Lstat(at); err != nil || !info.Mode().IsRegular() {
+					return errors.New("invalid source clone")
+				}
+				p.matching = true
+			} else {
+				// A stale or unwritable clone target must not make the whole
+				// submission fail. Rebuild this part privately.
+				_ = os.Remove(at)
 			}
-			p.matching = true
 		}
 	}
 	flags := os.O_RDWR
