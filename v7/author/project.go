@@ -19,7 +19,7 @@ import (
 // nothing, so without either of the first two, work there belongs to the project
 // it was sent from, and note says so.
 func projectName(root string) (name, note string) {
-	name, note, _, _ = commandProject(root, false, "")
+	name, note, _, _ = commandProject(root, false)
 	return name, note
 }
 
@@ -166,7 +166,7 @@ var senders = func() []string {
 
 // Keep evidence separate from the chosen name. A renamed checkout, an
 // edited adapter or an explicit override must not shed another data rule.
-func commandProject(root string, loose bool, chosen string) (string, string, []string, error) {
+func commandProject(root string, loose bool) (string, string, []string, error) {
 	var name, note string
 	var folders []string
 	var inferred string
@@ -213,10 +213,7 @@ func commandProject(root string, loose bool, chosen string) (string, string, []s
 	if name == "" {
 		name, note = senderName()
 	}
-	if chosen != "" {
-		note = ""
-	}
-	return cmp.Or(chosen, name), note, append(hints, name), nil
+	return name, note, append(hints, name), nil
 }
 
 func adapterAncestor(dir string) string {

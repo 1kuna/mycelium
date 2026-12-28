@@ -348,7 +348,7 @@ func (n *named) rememberProject(real string) error {
 			if err != nil {
 				return err
 			}
-			name, _, hints, err := commandProject(dir, marker != ".git", "")
+			name, _, hints, err := commandProject(dir, marker != ".git")
 			if err != nil {
 				return err
 			}

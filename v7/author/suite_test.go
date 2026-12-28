@@ -252,7 +252,7 @@ func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
 	if got := adapterAncestor(child); got != root {
 		t.Fatalf("owner %q, want %q", got, root)
 	}
-	name, _, _, err := commandProject(child, true, "")
+	name, _, _, err := commandProject(child, true)
 	if err != nil || name != "protected" {
 		t.Fatalf("loose project %q, %v", name, err)
 	}

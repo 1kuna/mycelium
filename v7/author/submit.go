@@ -293,9 +293,6 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 		}
 	}
 	if p.Source, pl.sourceID, err = identifySource(ctx, root, p.Source); err != nil {
-		if errors.Is(err, errMyceConfig) {
-			return "", refusal(64, "entry_source_invalid: "+err.Error())
-		}
 		return "", refusal(64, "entry_source_invalid: "+err.Error())
 	}
 	pl.inputRefs, pl.commonRefs, pl.sharedRefs = manifest{}, manifest{}, manifest{}

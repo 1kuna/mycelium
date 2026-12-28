@@ -182,7 +182,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if empty != "" {
 		local = cwd
 	}
-	project, filed, hints, err := commandProject(local, empty != "", "")
+	project, filed, hints, err := commandProject(local, empty != "")
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
