@@ -95,6 +95,7 @@ func schema() []string {
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
 	out = append(out, `CREATE INDEX IF NOT EXISTS jobs_inputs ON jobs(`+jobInputs+`) WHERE `+jobInputs+` IS NOT NULL`)
+	out = append(out, `CREATE INDEX IF NOT EXISTS files_drop ON files(id) WHERE `+dropRequested)
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
 }

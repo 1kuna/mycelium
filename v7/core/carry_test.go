@@ -1,11 +1,18 @@
 package core
 
 import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/store"
 )
 
@@ -318,6 +325,110 @@ func TestAnUnsuitedJobsWholeSaveGoesAtOnce(t *testing.T) {
 	}
 	if !got[ref(1)] || !got[ref(101)] || !got[ref(2)] || !got[ref(102)] {
 		t.Errorf("after the drop only %v are swept", got)
+	}
+}
+
+func TestUnfinishedSaveKeepsAcceptedResultAcrossRestart(t *testing.T) {
+	t.Parallel()
+	for _, variant := range []string{"failed", "cancelled", "superseded", "legacy_index"} {
+		t.Run(variant, func(t *testing.T) {
+			e := newEnv(t)
+			hotPath, coldPath := t.TempDir(), t.TempDir()
+			reopen := func() *files.Store {
+				t.Helper()
+				blobs, err := files.OpenStore(hotPath, 1)
+				must(t, err)
+				e.cfg.Blobs = blobs
+				e.reopen()
+				blobs.WithColdTier(coldPath, "", 0, e.q, e.clock, nil)
+				return blobs
+			}
+			hot := reopen()
+			cold, err := files.OpenStore(coldPath, 1)
+			must(t, err)
+			put := func(b *files.Store, contents string) contract.FileRef {
+				t.Helper()
+				f := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(contents))), SizeBytes: int64(len(contents))}
+				must(t, b.Put(e.ctx, strings.NewReader(contents), f))
+				must(t, e.q.FileStored(e.ctx, f))
+				return f
+			}
+
+			const result = "accepted result stored only on the cold tier"
+			shared, abandoned := put(cold, result), put(hot, "abandoned upload")
+			e.submit(spec("produce"))
+			producer := e.start("producer", "s1")
+			must(t, e.complete("producer", "s1", producer, true, contract.OutcomeAccepted, contract.FileManifest{"out": shared}))
+			finished := e.clock.Now()
+
+			e.clock.Advance(time.Hour)
+			e.submit(movable())
+			sender := e.start("sender", "s1")
+			p := contract.CheckpointPublication{Ref: sender, Machine: "sender", Session: "s1",
+				Checkpoint: contract.FileCheckpoint{Generation: 1}, Sending: []contract.FileRef{shared, abandoned}}
+			_, err = e.q.PublishCheckpoint(e.ctx, p)
+			must(t, err)
+			reopen() // persist the unfinished upload across a queue restart
+			e.checkin("sender", "s1", running(sender))
+			switch variant {
+			case "cancelled":
+				_, err := e.q.Cancel(e.ctx, sender.Job)
+				must(t, err)
+				must(t, e.complete("sender", "s1", sender, false, contract.OutcomeCancelled, nil))
+			case "superseded":
+				p.Checkpoint.Generation++
+				p.Sending = []contract.FileRef{ref(3)}
+				_, err := e.q.PublishCheckpoint(e.ctx, p)
+				must(t, err)
+			default:
+				must(t, e.complete("sender", "s1", sender, false, contract.OutcomeHostFault, nil))
+			}
+			_, err = e.q.db.Write(func(tx *store.Tx) error {
+				var row store.File
+				ok, err := tx.Get(store.Files, shared.SHA256, &row)
+				if err != nil {
+					return err
+				}
+				if !ok || !row.Seen.Equal(finished) {
+					t.Errorf("cleanup rewrote result age: %v, want %v", row.Seen, finished)
+				}
+				if variant == "legacy_index" {
+					// An older queue wrote the early-removal sentinel over Seen.
+					legacy := store.File{OwnedFile: row.OwnedFile, Seen: store.Dropped}
+					return tx.Put(store.Files, shared.SHA256, legacy, legacy.Seen.UnixNano())
+				}
+				return nil
+			})
+			must(t, err)
+			blobs := reopen() // rebuild from the committed cleanup and result records
+			sweep := func() {
+				t.Helper()
+				must(t, files.Sweep(e.ctx, e.q, blobs, DefaultFileRetention, e.clock.Now()))
+			}
+			absent := func(f contract.FileRef) {
+				t.Helper()
+				r, err := blobs.Open(e.ctx, f)
+				if r != nil {
+					r.Close()
+				}
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected removed blob, got %v", err)
+				}
+			}
+			sweep()
+			absent(abandoned)
+			r, err := blobs.Open(e.ctx, shared)
+			must(t, err)
+			got, err := io.ReadAll(r)
+			r.Close()
+			must(t, err)
+			if string(got) != result {
+				t.Fatal("retained result has different bytes")
+			}
+			e.clock.Advance(DefaultFileRetention)
+			sweep()
+			absent(shared)
+		})
 	}
 }
 

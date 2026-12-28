@@ -10,14 +10,13 @@ import (
 )
 
 // Sweep is one retention pass over the queue's store. The queue
-// condemns, in one transaction, every file no live or retained job,
-// checkpoint or extension holds that was stored before the cutoff; this pass
-// then removes their bytes outside any lock. A submit that names a condemned
-// file is refused as retryable by the queue, and the client uploads again.
+// condemns unheld files past the cutoff or eligible for early removal;
+// this pass then removes their bytes outside any queue lock. The queue asks
+// a submitter that names a condemned file to retry by uploading it again.
 // Upload sessions idle since the cutoff expire too. retention 0 keeps
-// everything but what the queue has dropped (Tx.DropFiles).
+// everything but files eligible for early removal.
 func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, now time.Time) error {
-	cutoff := time.Unix(0, 2) // just after store.Dropped
+	cutoff := time.Unix(0, 2) // just after the legacy drop timestamp
 	if retention > 0 {
 		cutoff = now.Add(-retention)
 		if s, ok := b.(*Store); ok {
