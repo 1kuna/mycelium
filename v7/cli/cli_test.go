@@ -2281,7 +2281,7 @@ await import('https://example.org/private')`,
 func TestPortableLockSelection(t *testing.T) {
 	standInPixi(t)
 	files := map[string]string{
-		"requirements.txt": "docker==7.1.0\nruff==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
+		"requirements.txt": "docker==7.1.0\nruff==0.14.0\nuv==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
 		"pylock.toml":      "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'pytest'\nversion = '9.0.0'\nwheels = [{ url = 'https://files.pythonhosted.org/packages/pytest-9.0.0-py3-none-any.whl', size = 1, hashes = { sha256 = '" + strings.Repeat("a", 64) + "' } }]\n",
 		"uv.lock":          "version = 1\n[[package]]\nname = \"demo\"\nsource = { virtual = \".\" }\n",
 		"pyproject.toml":   "[project]\nname = 'demo'\nversion = '1'\nrequires-python = '>=3.12'\n",
@@ -2338,6 +2338,7 @@ func TestPortableLockSelection(t *testing.T) {
 		{name: "executable shell script", files: py, command: "./run.sh", lock: reqs, tools: "sh"},
 		{name: "shell installs npm", files: npm, command: "sh run.sh", lock: npmLock, tools: "sh"},
 		{name: "pinned pytest", files: py, command: "pytest -q", lock: reqs},
+		{name: "pinned uv executable", files: py, command: "--lock requirements.txt uv --version", lock: reqs},
 		{name: "pinned pylock pytest", files: []string{"pylock.toml", ".python-version"}, command: "pytest", lock: "pylock.toml"},
 		{name: "conditional torch", files: py, command: "torchrun run.py", lock: reqs, tools: "torchrun"},
 		{name: "tsx outside the lock", files: npm, command: "tsx run.ts", lock: npmLock, tools: "tsx"},
