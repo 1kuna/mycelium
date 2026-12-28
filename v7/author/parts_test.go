@@ -252,9 +252,30 @@ func freezeLink(t *testing.T, stage, target string) manifest {
 }
 
 func TestLinkAfterALargeFile(t *testing.T) {
+	stageA, stageB := t.TempDir(), t.TempDir()
+	a, b := freezeLink(t, stageA, "one"), freezeLink(t, stageB, "two")
 	first := contract.FirstSourcePart
-	if a, b := freezeLink(t, t.TempDir(), "one"), freezeLink(t, t.TempDir(), "two"); a[first] != b[first] || len(a) != 3 {
+	if a[first] != b[first] || len(a) != 3 || len(b) != 3 {
 		t.Fatalf("changing a link changed the large file before it: %v, %v", a, b)
+	}
+	for _, tc := range []struct {
+		stage, target string
+		files         manifest
+	}{{stageA, "one", a}, {stageB, "two", b}} {
+		source, closeSource, err := openSource(tc.stage, tc.files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := tar.NewReader(source)
+		if _, err := reader.Next(); err != nil {
+			closeSource()
+			t.Fatalf("missing large file: %v", err)
+		}
+		link, err := reader.Next()
+		closeSource()
+		if err != nil || link.Name != "link" || link.Typeflag != tar.TypeSymlink || link.Linkname != tc.target {
+			t.Fatalf("archived link = %+v, %v, want symlink to %q", link, err, tc.target)
+		}
 	}
 }
 
