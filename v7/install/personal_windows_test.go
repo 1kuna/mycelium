@@ -1,10 +1,12 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -126,5 +128,43 @@ func TestWindowsInterruptedStorageMove(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("old state or journal remains: %v", err)
 		}
+	}
+}
+
+// The marker alone doesn't make a joined PC: the app offers to join, and
+// joining asks for a code instead of reporting success.
+func TestWindowsJoinAgainWithoutSettings(t *testing.T) {
+	config, err := WindowsConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(config)
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Skip("this account has Mycelium worker files")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	run := func(command string) (string, error) {
+		var out bytes.Buffer
+		err := WindowsPersonal(t.Context(), []string{command}, strings.NewReader(""), &out)
+		return strings.TrimSpace(out.String()), err
+	}
+	if err := writeFile(filepath.Join(dir, enrolledMarker), []byte("joined\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := run("status"); err != nil || state != "setup" {
+		t.Fatalf("status without settings: %q %v", state, err)
+	}
+	if _, err := run("join"); !errors.Is(err, errCodeFormat) {
+		t.Fatalf("join without settings or a code: %v", err)
+	}
+	data := filepath.Join(t.TempDir(), "worker", "data")
+	if err := writeJSON(config, contract.NodeConfig{Host: "fixture", PersonalApp: true, Queue: "https://queue.example:7332", StateRoot: data}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("join"); err != nil {
+		t.Fatalf("repeating a finished join: %v", err)
+	}
+	if state, err := run("status"); err != nil || state != filepath.Dir(data) {
+		t.Fatalf("status of a joined PC: %q %v", state, err)
 	}
 }
