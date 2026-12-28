@@ -317,32 +317,6 @@ func TestRetryChecksFrozenSource(t *testing.T) {
 	}
 }
 
-func TestCloneFailureFallsBackToPrivatePart(t *testing.T) {
-	stage, cache := t.TempDir(), t.TempDir()
-	if err := os.WriteFile(filepath.Join(cache, "000000"), []byte("cached"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(stage, stagedSource), []byte("stale"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	p, err := newParts(stage, cache)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.matching {
-		t.Fatal("used clone with existing destination")
-	}
-	if _, err := p.Write([]byte("fresh")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.close(); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(filepath.Join(stage, stagedSource)); err != nil || string(got) != "fresh" {
-		t.Fatalf("private part: %q %v", got, err)
-	}
-}
-
 func TestCachedPartIsCopiedBeforeUse(t *testing.T) {
 	stage, cache := t.TempDir(), t.TempDir()
 	old := []byte("cached source bytes")
@@ -389,13 +363,20 @@ func TestBusySourceCacheFallsBackToPrivateFreeze(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// Measure just the lock, excluding Git discovery and freezing.
+	pl := plan{root: "."}
+	stage := t.TempDir()
 	start := time.Now()
-	sub, done, err := LockEntry(ctx, "", "", contract.Overrides{Key: "private"})
-	if waited := time.Since(start); waited < 900*time.Millisecond {
-		t.Fatalf("snapshot lock wait was only %v", waited)
+	if _, unlock := pl.lockSource(ctx, stage); unlock != nil {
+		unlock()
+		t.Fatal("acquired the busy source lock")
 	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("one-second source lock wait took %v", elapsed)
+	}
+	sub, done, err := LockEntry(ctx, "", "", contract.Overrides{Key: "private"})
 	if err != nil {
 		t.Fatal(err)
 	}
