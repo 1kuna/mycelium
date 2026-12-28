@@ -52,6 +52,9 @@ func scratch(temp string) (func(), error) {
 	}
 	sweepBuilds(temp)
 	os.Setenv("TMPDIR", dir)
+	// Go 1.26's testing.T.TempDir prefers GOTMPDIR. Keep test fixtures
+	// in the suite folder even when the outer Go build used another disk.
+	os.Setenv("GOTMPDIR", dir)
 	os.Setenv(scratchEnv, dir)
 	return func() {
 		if err := remove(dir); err != nil {
