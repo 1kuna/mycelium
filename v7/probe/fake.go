@@ -49,6 +49,7 @@ func Fake(cpus int, ramGB float64, devices []FakeDevice) contract.Prober {
 		})
 	}
 	inv.Kind = kind(inv.Devices)
+	inv.LinuxSandboxUnavailable = inv.Kind.OS == "linux" && len(inv.Sandbox) == 0
 	inv.Fingerprint = fingerprint(inv, "fake")
 	return &FakeProber{inv: inv, signals: make(chan contract.HostSignal, 16), owner: contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true}}
 }

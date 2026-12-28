@@ -20,7 +20,7 @@ func enforcers(*testing.T) map[string]contract.Runner {
 		r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: m.tool} })
 		out["bwrap"] = r
 	}
-	if landlockABI() >= 1 {
+	if landlockABI() >= landlockCacheABI {
 		r := &Runner{cfg: Config{}}
 		r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
 		out["landlock"] = r
