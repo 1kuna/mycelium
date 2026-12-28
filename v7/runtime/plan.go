@@ -49,6 +49,7 @@ type plan struct {
 	// use a detached volatile mount in the launch namespace and are omitted
 	// when the host cannot prepare one.
 	VolatileOverlays []contract.EnvironmentOverlay `json:"volatile_overlays,omitempty"`
+	NPMModules       string                        `json:"npm_modules,omitempty"`
 	Exe              string                        `json:"exe"`
 	PreparedOverlays bool                          `json:"prepared_overlays,omitempty"` // supervisor inherits mount and lease FDs
 	GPUServer        string                        `json:"gpu_server,omitempty"`        // the folder of the GPU server in this tree

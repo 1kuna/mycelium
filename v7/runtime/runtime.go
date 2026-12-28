@@ -215,6 +215,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	} else {
 		temporary.Reason = "volatile temporary storage is unavailable on this worker"
 	}
+	npmReason := r.prepareNPMOverlay(ctx, p, s.NPMModules, s.Isolation)
 	cleanupVolatile := len(p.VolatileOverlays) > 0
 	defer func() {
 		// Leases for shared environments remain with their owner across stages.
@@ -368,6 +369,10 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 		proc.exits = stream
 	}
+	if p.NPMModules != "" && temporary.Reason == temporaryAttachFailure {
+		npmReason = "node_modules stays read-only: the worker could not attach its writable package view"
+	}
+	temporary.NPMReason = npmReason
 	if s.EnvironmentStatus != nil {
 		s.EnvironmentStatus(temporary)
 	}
@@ -470,6 +475,8 @@ func (r *Runner) OverlayViewsIdle(root string) error {
 	return nil
 }
 
+const temporaryAttachFailure = "temporary views could not be attached on this worker"
+
 // The first line for a launch with environment mounts is a readiness marker or the
 // supervisor's exit record. Keep the buffered reader for the final exit.
 func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
@@ -504,7 +511,7 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
 	if string(line) == attachmentOrdinary && temporary != nil {
-		*temporary = contract.EnvironmentView{Method: "filesystem", Reason: "temporary views could not be attached on this worker"}
+		*temporary = contract.EnvironmentView{Method: "filesystem", Reason: temporaryAttachFailure}
 	} else if string(line) != attachmentReady {
 		var rec exitRecord
 		if err := json.Unmarshal(line, &rec); err != nil {

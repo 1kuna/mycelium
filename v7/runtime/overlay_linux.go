@@ -28,6 +28,42 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	return r.prepareOverlay(ctx, view, leaseRoot, isolation, int(contract.OverlayStageCount), "overlay-open")
 }
 
+const npmOverlayHelper = "overlay-open-npm"
+
+func (r *Runner) prepareNPMOverlay(ctx context.Context, p *plan, path, isolation string) string {
+	if path == "" {
+		return ""
+	}
+	const readOnly = "node_modules stays read-only: "
+	h, ok := r.host.(linuxHost)
+	if !ok || h.slice == "" {
+		return readOnly + "the worker has no per-job memory accounting"
+	}
+	image := canonical(path)
+	if !filepath.IsAbs(path) || filepath.Base(image) != "node_modules" ||
+		!containedIn(p.Policy.ReadOnly, image) || slices.ContainsFunc(p.Policy.Hide, func(hide string) bool {
+		return within(hide, image) || within(image, hide)
+	}) {
+		return readOnly + "the package directory cannot be mounted in this job"
+	}
+	base := filepath.Join(p.Dirs.Root, ".myce-volatile")
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return readOnly + "the worker could not create a writable package view"
+	}
+	root, err := os.MkdirTemp(base, "view-")
+	if err != nil {
+		return readOnly + "the worker could not create a writable package view"
+	}
+	view := contract.EnvironmentOverlay{Image: image, Root: root}
+	if err := r.prepareOverlay(ctx, &view, p.Dirs.Root, isolation, 1, npmOverlayHelper); err != nil {
+		cleanupVolatileOverlays(&plan{Dirs: p.Dirs, VolatileOverlays: []contract.EnvironmentOverlay{view}})
+		return readOnly + "OverlayFS is unavailable on this worker"
+	}
+	p.VolatileOverlays = append(p.VolatileOverlays, view)
+	p.NPMModules = image
+	return ""
+}
+
 func (r *Runner) prepareVolatileOverlays(ctx context.Context, dirs contract.AttemptDirs, preserveScratch bool) ([]contract.EnvironmentOverlay, error) {
 	base := filepath.Join(dirs.Root, ".myce-volatile")
 	paths := []string{dirs.Tmp}
@@ -122,11 +158,13 @@ func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err := unix.Flock(int(lease.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("lease environment view: %w", err)
 	}
-	for _, dir := range []string{"upper", "work"} {
-		// A volatile workdir cannot be reused. Recovery must settle the
-		// previous attempt and remove its view, including both directories.
-		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
-			return err
+	if helper != npmOverlayHelper {
+		for _, dir := range []string{"upper", "work"} {
+			// A volatile workdir cannot be reused. Recovery must settle the
+			// previous attempt and remove its view, including both directories.
+			if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -242,11 +280,32 @@ func receiveOverlays(socket, attachments int) ([]int, error) {
 // helper. Moving each detached attachment into a launch namespace consumes
 // that attachment. All attachments share one volatile overlay superblock.
 func openEnvironmentOverlay(args []string, stages int, volatile bool) error {
+	return openOverlay(args, stages, volatile, false)
+}
+
+func openNPMOverlay(args []string) error {
+	return openOverlay(args, 1, false, true)
+}
+
+func openOverlay(args []string, stages int, volatile, npm bool) error {
 	if len(args) != 2 {
 		return errors.New("runtime: overlay open needs an image and an attempt directory")
 	}
 	image, root := args[0], args[1]
 	goruntime.LockOSThread()
+	if npm {
+		// Only the job writes these pages, so the job's cgroup pays for
+		// copy-up. Let the job's memory policy bound the data, with no
+		// second tmpfs size or inode limit.
+		if err := unix.Mount("tmpfs", root, "tmpfs", unix.MS_NODEV|unix.MS_NOSUID, "mode=0700,size=0,nr_inodes=0"); err != nil {
+			return fmt.Errorf("mount npm overlay upper: %w", err)
+		}
+		for _, dir := range []string{"upper", "work"} {
+			if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+				return err
+			}
+		}
+	}
 	if err := mountOverlay(image, root, volatile); err != nil {
 		return err
 	}

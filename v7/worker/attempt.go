@@ -943,6 +943,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			}
 			view.TemporaryMethod = status.Method
 			view.TemporaryReason = status.Reason
+			view.NPMReason = status.NPMReason
 			a.rec.EnvironmentView = view
 			w.mu.Unlock()
 		},
@@ -984,6 +985,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
+		if runtime.GOOS == "linux" && !act.Lent && !inGuest(l, devices) {
+			spec.NPMModules = filepath.Join(act.Dir, "node_modules")
+		}
 	}
 	// Staged inputs can outlive an attempt. Bind opt-in interactive relays
 	// to this specific launch without returning the proof to the queue.
@@ -1797,6 +1801,13 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 				res.Cause.Code = "command_failed"
 				res.Cause.Reason = fmt.Sprintf("the command exited with code %d. The log suggests you %s", exit.Code, hint)
 			}
+		}
+		if view := res.EnvironmentView; view != nil && view.NPMReason != "" {
+			if res.Cause.Reason == "" {
+				res.Cause.Reason = fmt.Sprintf("the command exited with code %d", exit.Code)
+			}
+			res.Cause.Code = "command_failed"
+			res.Cause.Reason += ". " + view.NPMReason
 		}
 	}
 	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
