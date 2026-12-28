@@ -21,7 +21,12 @@ func (p *pass) reserveProduction(m *machine, j *job) {
 	p.out.ProductionReservations[m.v.ID] = append(p.out.ProductionReservations[m.v.ID], j.v.ID)
 }
 
-func (p *pass) production(m *machine) bool {
+// Placement and first delivery use the same rule. A ready GPU start
+// needs no CPU-only build. A build already chosen can serve both jobs.
+func (p *pass) waitForProduction(m *machine, v *contract.JobView, cards int, recipe string) bool {
+	if !p.yieldsToProduction(v) || cards > 0 && recipe == "" || recipe != "" && p.out.Build(m.v.ID, recipe) != nil {
+		return false
+	}
 	if m.v.PendingProduction || len(p.out.ProductionReservations[m.v.ID]) > 0 {
 		return true
 	}

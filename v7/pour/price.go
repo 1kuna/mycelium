@@ -77,13 +77,15 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	}
 	r := *cached
 	// Keep the cached price independent of starts made during this pass.
-	if p.yieldsToProduction(j.v) && r.never == "" && r.block == nil && (r.width == 0 || r.missing != nil) && p.production(m) {
-		if r.missing == nil || p.out.Build(m.v.ID, r.missing.Key) == nil {
-			on := *r
-			why := p.productionReason(j.v, m.v.ID)
-			on.block = &why
-			return &on
-		}
+	var recipe string
+	if r.missing != nil {
+		recipe = r.missing.Key
+	}
+	if r.never == "" && r.block == nil && p.waitForProduction(m, j.v, r.width, recipe) {
+		on := *r
+		why := p.productionReason(j.v, m.v.ID)
+		on.block = &why
+		return &on
 	}
 	return r
 }

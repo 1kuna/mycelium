@@ -879,9 +879,6 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		return l, false
 	}
 	if h.a == nil { // started a moment ago in this pass: it can still go elsewhere
-		if h.production() && p.yieldsToProduction(j.v) {
-			return l, false // moving production could put it beside an earlier ordinary start
-		}
 		if h.j.start != h {
 			return l, false // it holds a place for work on its way
 		}
@@ -1011,6 +1008,15 @@ func (p *pass) elsewhere(h *hold) choice {
 			routes = slices.DeleteFunc(routes, func(r *route) bool { return r.vi != h.a.Variant })
 		}
 		return p.best(routes, p.byID[h.a.Machine])
+	}
+	// Moving production after ordinary starts were placed must not
+	// leave the worker with grants it would refuse at delivery.
+	if h.production() {
+		routes = slices.DeleteFunc(routes, func(r *route) bool {
+			return slices.ContainsFunc(r.m.holds, func(other *hold) bool {
+				return other.a == nil && other.j.start == other && len(other.devs) == 0 && p.yieldsToProduction(other.j.v)
+			})
+		})
 	}
 	c := p.best(routes, h.r.m)
 	if h.r.width > 0 { // another card of the same machine will do too

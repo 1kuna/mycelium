@@ -307,28 +307,9 @@ func TestProductionWithFullAlternative(t *testing.T) {
 	}
 }
 
-// A GPU job can still ask to rearrange starts. Moving production to the
-// other machine would put it beside the CPU job already placed there.
+// Seed 16 put a fresh CPU grant (j27) on m1. An hour-old job could
+// then move production (j26) there, so delivery refused the fresh grant.
+// Each step replays every grant against the unchanged worker sample.
 func TestProductionRearrangement(t *testing.T) {
-	w := newWorld(box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 16)), box("b", 8, 64, "linux"))
-	prod := work("prod", time.Hour, 1, 1, "linux")
-	prod.v.Class = "production"
-	cpu := work("cpu", time.Hour, 1, 1, "linux")
-	cpu.v.PinHost = "b"
-	card := onGPU(work("card", time.Minute, 1, 1, "linux"), "cuda", 1)
-	w.submit(prod, cpu, card)
-	for _, j := range w.jobs {
-		j.v.Variants[0].FirstRunHost = gb
-	}
-	s := w.snapshot()
-	p := newPass(&s)
-	j := p.jobs["prod"]
-	p.begin(j, choice{r: p.route(j, 0, p.byID["a"])})
-	p.place(p.jobs["cpu"])
-	if p.jobs["cpu"].start == nil || p.elsewhere(j.start).r == nil {
-		t.Fatal("expected room on the other machine")
-	}
-	if _, ok := p.canLeave(p.jobs["card"], j.start); ok {
-		t.Fatal("moved production beside an ordinary start")
-	}
+	waitingWorld(t, 16)
 }

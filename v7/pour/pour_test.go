@@ -687,21 +687,27 @@ func TestRepeatedPassesSettle(t *testing.T) {
 	})
 }
 
+func waitingWorld(t *testing.T, seed uint64) *world {
+	t.Helper()
+	r := rand.New(rand.NewPCG(seed, 5))
+	w := randomWorld(r)
+	for i := range 10 + r.IntN(50) {
+		j := randomJob(r, fmt.Sprintf("j%02d", i))
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, j.card}
+		w.submit(j)
+		if r.IntN(4) == 0 {
+			w.step(t, w.next())
+		}
+	}
+	return w
+}
+
 // No machine keeps room a waiting job could use, unless that room is being
 // gathered for a job ahead of it, or the job is done sooner on another.
 func TestNoRoomIsLeftBesideWaitingWork(t *testing.T) {
 	t.Parallel()
 	seeds(t, 400, func(t *testing.T, seed uint64) {
-		r := rand.New(rand.NewPCG(seed, 5))
-		w := randomWorld(r)
-		for i := range 10 + r.IntN(50) {
-			j := randomJob(r, fmt.Sprintf("j%02d", i))
-			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, j.card}
-			w.submit(j)
-			if r.IntN(4) == 0 {
-				w.step(t, w.next())
-			}
-		}
+		w := waitingWorld(t, seed)
 		for range 8 {
 			s := w.snapshot()
 			pl := New().Plan(s)
