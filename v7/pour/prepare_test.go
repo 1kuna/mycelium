@@ -439,6 +439,7 @@ func TestUnsizedModelPrefetch(t *testing.T) {
 		j.v.SetupDisk = &setup
 	}
 	j.v.Inputs = contract.InputKeys(nil, nil, spec.ModelSnapshots)
+	j.v.ModelInputs = j.v.Inputs
 	w.submit(busy, j)
 	p := New().Plan(w.snapshot())
 	if p.Prefetch["a"] != "cold" || !p.PublicModelsOnly["a"] || len(p.Starts) != 0 {
@@ -454,6 +455,54 @@ func TestUnsizedModelPrefetch(t *testing.T) {
 	}
 }
 
+func TestCPUJobsKeepOrdinaryInputStaging(t *testing.T) {
+	m := box("a", 8, 64, "linux")
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	for i := range 100 {
+		j := work(fmt.Sprintf("cpu-%d", i), time.Second, 1, 1, "linux")
+		j.v.Variants[0].FirstRunHost = j.ram
+		j.v.Inputs = []string{fmt.Sprintf("files/source-%d", i)}
+		j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{j.v.Inputs[0]: 4096}}
+		w.submit(j)
+	}
+	start := time.Now()
+	p := New().Plan(w.snapshot())
+	t.Logf("%d of 100 in first pass, %s", len(p.Starts), time.Since(start))
+	if len(p.Starts) != 8 {
+		t.Fatalf("ordinary CPU inputs changed admission: starts=%d fences=%d prefetch=%v", len(p.Starts), len(p.Fences), p.Prefetch)
+	}
+}
+
+func TestGPUStagingOnlyWaitsForLargeModels(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	j := onGPU(work("consumer", time.Hour, 1, 8, "linux"), "cuda", 20)
+	j.v.Inputs = []string{"files/result", "trees/archive", "trees/tiny"}
+	j.v.ModelInputs = []string{"trees/tiny"}
+	j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/result": gb, "trees/archive": gb, "trees/tiny": 1 << 20}}
+	w.submit(j)
+	if p := New().Plan(w.snapshot()); len(p.Starts) != 1 || len(p.Prefetch) != 0 {
+		t.Fatalf("small model delayed a grant: %+v", p)
+	}
+	// While the device is busy the queue already has the producer receipt,
+	// even though this worker has not yet reported its result in Cached.
+	busy := onGPU(work("busy", time.Hour, 1, 8, "linux"), "cuda", 20)
+	busy.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: t0}
+	w.submit(busy)
+	j.v.Variants[0].Exclusive = true
+	w.machines[0].Cached = j.v.Inputs[1:]
+	w.machines[0].RecentInputs = map[string]bool{"files/result": true}
+	if p := New().Plan(w.snapshot()); len(p.Starts) != 0 || len(p.Prefetch) != 0 {
+		t.Fatalf("refetched local output: %+v", p)
+	}
+	w.machines[0].RecentInputs = nil
+	if p := New().Plan(w.snapshot()); p.Prefetch["a"] != "consumer" {
+		t.Fatal("lost ordinary prefetch for a missing file")
+	}
+}
+
 func TestDownloadBeforeGrant(t *testing.T) {
 	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
 	m.Sample.InputFetch = &contract.InputFetch{Job: "cold", Done: 28e9, Total: 50e9, ETA: 8 * time.Minute}
@@ -465,10 +514,12 @@ func TestDownloadBeforeGrant(t *testing.T) {
 	}
 	j := job("cold")
 	j.v.Inputs = []string{"trees/model"}
+	j.v.ModelInputs = j.v.Inputs
 	w.submit(j)
 	w.now = w.now.Add(time.Second)
 	next := job("next")
 	next.v.Inputs = []string{"trees/other"}
+	next.v.ModelInputs = next.v.Inputs
 	w.submit(next)
 	plan := func() contract.Plan { return New().Plan(w.snapshot()) }
 	p := plan()

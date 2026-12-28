@@ -1437,6 +1437,7 @@ type JobView struct {
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	PriceInputs   bool          `json:",omitempty"` // what it would download is worth pricing
+	ModelInputs   []string      `json:",omitempty"` // snapshot keys among Inputs
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
 	GroupLimit    int           // the parent's max_concurrency, 0 = none

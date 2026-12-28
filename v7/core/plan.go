@@ -625,6 +625,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.RAMLimit = s.ColdRAMLimit()
 	setDisk(&v, j)
 	v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
+	v.ModelInputs = contract.InputKeys(nil, nil, s.ModelSnapshots)
 	v.PriceInputs = len(s.ModelSnapshots) != 0 || v.SetupDisk != nil && (len(v.Inputs) > 0 || j.NewestSave() != nil)
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
