@@ -543,24 +543,6 @@ func (d *DB) VisitChanges(ctx context.Context, after, through uint64, visit func
 	}
 }
 
-// Changes returns the commits after seq, oldest first, at most limit.
-func (d *DB) Changes(after uint64, limit int) (out []Commit, err error) {
-	err = d.Read(func(t *Tx) error {
-		out, err = t.Changes(after, limit)
-		return err
-	})
-	return out, err
-}
-
-// Changes reads the retained commits within this exact snapshot.
-func (t *Tx) Changes(after uint64, limit int) ([]Commit, error) {
-	rows, err := t.tx.Query("SELECT seq, at, tbl, id, op, data, "+t.intact("changes", "")+" FROM changes WHERE seq > ? ORDER BY seq, n", after)
-	if err != nil {
-		return nil, err
-	}
-	return readChanges(rows, limit)
-}
-
 // LastAt is when the last recorded decision was, or a time long past without one.
 func (t *Tx) LastAt() (time.Time, error) {
 	var at int64
@@ -569,33 +551,6 @@ func (t *Tx) LastAt() (time.Time, error) {
 		err = nil
 	}
 	return time.Unix(0, at), err
-}
-
-func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
-	defer rows.Close()
-	var out []Commit
-	for rows.Next() {
-		var seq uint64
-		var at int64
-		var ch Change
-		var data []byte
-		var intact bool
-		if err := rows.Scan(&seq, &at, &ch.Table, &ch.ID, &ch.Op, &data, &intact); err != nil {
-			return nil, err
-		}
-		if !intact {
-			return nil, corruptRow("changes", fmt.Sprint(seq))
-		}
-		ch.Data = data
-		if len(out) == 0 || out[len(out)-1].Seq != seq {
-			if len(out) == limit {
-				break
-			}
-			out = append(out, Commit{Seq: seq, At: time.Unix(0, at).UTC()})
-		}
-		out[len(out)-1].Changes = append(out[len(out)-1].Changes, ch)
-	}
-	return out, rows.Err()
 }
 
 // Prune removes the oldest changes before before, at most limit rows. A commit
