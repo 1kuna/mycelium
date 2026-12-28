@@ -2869,7 +2869,7 @@ func TestMixedUnknownWorkBesideProduction(t *testing.T) {
 
 func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 	t.Parallel()
-	w := newWorld(box("a", 16, 114, "linux", gpu("cuda:0", "cuda", 64)))
+	w := newWorld(box("a", 16, 101, "linux", gpu("cuda:0", "cuda", 64)))
 	w.median = 3 * gb / 10
 	for i, size := range []uint64{61, 16, 4} {
 		model := onGPU(work(fmt.Sprint("model", i), time.Hour, 1, size, "linux"), "cuda", 1)
@@ -2895,7 +2895,7 @@ func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 	w.submit(small)
 	pl := New().Plan(w.snapshot())
 	if !slices.ContainsFunc(pl.Starts, func(s contract.Start) bool { return s.Job == small.v.ID }) {
-		t.Fatalf("0.3 GiB CPU test did not start with 33 GiB available: %+v", pl.Reasons[small.v.ID])
+		t.Fatalf("0.3 GiB CPU test did not start with 20 GiB available: %+v", pl.Reasons[small.v.ID])
 	}
 }
 
