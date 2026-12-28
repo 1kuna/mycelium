@@ -363,8 +363,19 @@ func TestBusySourceCacheFallsBackToPrivateFreeze(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// Measure just the lock, excluding Git discovery and freezing.
+	pl := plan{root: "."}
+	stage := t.TempDir()
+	start := time.Now()
+	if _, unlock := pl.lockSource(ctx, stage); unlock != nil {
+		unlock()
+		t.Fatal("acquired the busy source lock")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("one-second source lock wait took %v", elapsed)
+	}
 	sub, done, err := LockEntry(ctx, "", "", contract.Overrides{Key: "private"})
 	if err != nil {
 		t.Fatal(err)
