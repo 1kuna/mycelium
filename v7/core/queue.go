@@ -103,6 +103,7 @@ type Queue struct {
 	fence                      map[string]uint64 // file -> epoch of its last condemnation change
 	epoch                      uint64            // rises with every CondemnFiles call
 	aged                       agedClock
+	privateLogs                privateLogCleanup
 	named                      map[string]bool // files commits named while CondemnFiles scans the index; nil otherwise
 	sweep                      sync.Mutex      // serializes changes to the active file sweep
 	sweepBefore                time.Time       // index cutoff of the active sweep

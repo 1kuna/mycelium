@@ -1008,6 +1008,9 @@ func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Lo
 	if err != nil {
 		return nil, err
 	}
+	if j.Spec.Logs == "none" {
+		return []contract.Log{}, nil
+	}
 	return q.logs(j.ID, after)
 }
 

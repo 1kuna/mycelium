@@ -229,6 +229,9 @@ func (q *Queue) startOver(w *txn, j *store.Job, why string) {
 	w.dropSave(j.Checkpoint)
 	j.Checkpoint = nil
 	w.note(j.ID, why)
+	if j.Spec.Logs == "none" {
+		return
+	}
 	w.extra = append(w.extra, func(tx *store.Tx) error {
 		row, err := lastLog(tx, at)
 		if err != nil {

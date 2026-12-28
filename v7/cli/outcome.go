@@ -138,6 +138,9 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 			head += fmt.Sprintf(" (%s/%s/%s)", t.OS, t.Arch, t.Platform)
 		}
 	}
+	if j.Spec.Logs == "none" {
+		return head, ""
+	}
 	log, err := jobLog(ctx, c, j.ID)
 	if err != nil {
 		return head, "log unavailable: " + err.Error()

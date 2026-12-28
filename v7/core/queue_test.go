@@ -1441,6 +1441,49 @@ func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
 	}
 }
 
+func TestLogsNoneAcknowledgesOldWorkerAndHidesExistingRows(t *testing.T) {
+	e := newEnv(t)
+	s := spec("run")
+	s.Logs = "none"
+	j := e.submit(s)
+	r := e.start("m1", "s1")
+	const marker = "PRIVATE_OUTPUT_MARKER"
+	const old = "PRIVATE_LEGACY_OUTPUT_MARKER"
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		_, err := tx.Append(store.Logs, store.LogRow{Job: j.ID, Attempt: r.Attempt, Text: old, End: int64(len(old))}, j.ID, t0.UnixNano())
+		return err
+	})
+	must(t, err)
+	send := func() {
+		t.Helper()
+		batch := contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{
+			{Ref: r, Text: marker},
+			{Ref: r, Span: &contract.LogSpan{Stream: "combined", Offset: int64(len(old)), Count: int64(len(marker)), Data: []byte(marker)}},
+		}}
+		must(t, e.q.AppendLogs(e.ctx, batch))
+	}
+	send()
+	must(t, e.complete("m1", "s1", r, false, contract.OutcomeJobFault, nil))
+	rows := 0
+	must(t, e.q.read(func(tx *store.Tx) error {
+		return tx.Scan(store.Logs, "job=?", []any{j.ID}, func(_ string, _ []byte) error {
+			rows++
+			return nil
+		})
+	}))
+	if rows != 1 {
+		t.Fatalf("stored %d rows, expected only the legacy row", rows)
+	}
+	e.reopen()
+	req := httptest.NewRequest(http.MethodGet, "/api/jobs/"+j.ID+"/logs", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	reply := httptest.NewRecorder()
+	api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}).ServeHTTP(reply, req)
+	if reply.Code != http.StatusOK || strings.TrimSpace(reply.Body.String()) != "[]" {
+		t.Fatalf("logs: %d %q", reply.Code, reply.Body.String())
+	}
+}
+
 // A chunk continues the log exactly where it ends, whatever the worker lost,
 // and an ended cluster's worker learns which of its sessions the queue holds.
 func TestLogSpansAndQueueMove(t *testing.T) {

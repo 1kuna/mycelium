@@ -493,6 +493,7 @@ type ProcessSpec struct {
 	Background      bool     // shared host: background priority
 	Production      bool     // internal: give this production tree a core-scheduling cookie
 	Share           int      // of the processors and disk, see Share; zero is the least
+	DiscardOutput   bool     `json:"discard_output,omitempty"` // drain payload output without recording or relaying it
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
@@ -736,6 +737,7 @@ type EnvRequest struct {
 	Devices                 []Device // only these cards (#2832)
 	HostFingerprint         string   // a CPU variant's check requalifies when it changes
 	Args                    []string // an extension's job arguments
+	PrivateOutput           bool     // installer diagnostics stay in memory; discard setup and qualification output
 	Logs                    io.Writer
 	// JobEnv is the launching attempt's environment around an activation,
 	// as its command gets it (procenv.Attempt). Only a check job keeps its

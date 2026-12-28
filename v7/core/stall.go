@@ -19,6 +19,9 @@ import (
 // quiet whenever nobody calls them, so neither is ever stalled. Nothing here
 // stops a job: silence is evidence, not proof, and good work may be lost.
 func (q *Queue) stall(j *store.Job) *contract.Stall {
+	if j.Spec.Logs == "none" {
+		return nil // output is unavailable as a sign of work
+	}
 	if len(j.Children) > 0 {
 		return q.pieceStall(j)
 	}
@@ -132,7 +135,7 @@ func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
 		return ""
 	}
 	s := "setting up " + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
-	if silent := q.reading(a).SetupQuiet; silent >= time.Minute {
+	if silent := q.reading(a).SetupQuiet; j.Spec.Logs != "none" && silent >= time.Minute {
 		s += ", its check silent for " + silent.Round(time.Second).String() + ". If that is longer than it should take, run myce cancel " + j.ID + " and resubmit"
 	}
 	return s

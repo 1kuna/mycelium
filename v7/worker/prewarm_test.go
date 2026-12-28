@@ -179,7 +179,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				fixture.cancel = func() { cancel(errPreparationPressure) }
 			}
 			w.cfg.Envs = fixture
-			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{}), started: h.clock.Now().Add(-2500 * time.Millisecond)}
+			p := &preparation{key: "image", id: "request", logs: true, ctx: ctx, cancel: cancel, done: make(chan struct{}), started: h.clock.Now().Add(-2500 * time.Millisecond)}
 			recipe := contract.EnvironmentRecipe{Key: p.key}
 			if tc.isolated {
 				recipe.ImageKey = p.key

@@ -138,7 +138,12 @@ advanced:
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
 | `keep_on_failure` | None | Files a failed attempt publishes |
-| `logs` | `keep` | `none` discards stdout and stderr |
+| `logs` | `keep` | `none` discards stdout and stderr and still reports the exit code and cause |
+
+With `logs: none`, Mycelium skips silence-based stall warnings. The
+setting applies to each piece and to all stages when set on a pipeline.
+Files the command writes, including its declared outputs and logs kept by
+an external container engine, follow their own storage rules.
 
 ### What a job sees
 

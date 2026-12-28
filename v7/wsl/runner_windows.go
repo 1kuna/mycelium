@@ -37,7 +37,11 @@ func (r *Runner) Start(ctx context.Context, local contract.ProcessSpec) (contrac
 	if err != nil {
 		return nil, err
 	}
-	return r.process(c, id, local.Logs, 0), nil
+	logs := local.Logs
+	if local.DiscardOutput {
+		logs = nil
+	}
+	return r.process(c, id, logs, 0), nil
 }
 
 func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
