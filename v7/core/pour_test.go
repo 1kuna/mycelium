@@ -760,3 +760,50 @@ func testReplicaRelease(t *testing.T, order string, plan bool) {
 		t.Fatalf("competing admission: %v", err)
 	}
 }
+
+func TestIdleReleaseRejectsConcurrentGrant(t *testing.T) {
+	r := pourRig(t)
+	w := r.station("worker")
+	w.Inventory.Kind.Platforms = []string{"cpu", "xpu"}
+	w.Inventory.Kind.MemoryLayout = "discrete"
+	w.Inventory.Devices = []contract.Device{{ID: "xpu:0", Platform: "xpu", Fingerprint: "card", MemoryBytes: 24 << 30}}
+	w.Sample.Pools = append(w.Sample.Pools, contract.Pool{Name: "xpu:0", CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
+	w.report(t)
+	s := spec("serve")
+	s.Needs.Platform.Required = []string{"xpu"}
+	s.Needs.MemoryGB, s.Needs.HostMemoryGB = 16, 4
+	s.Class, s.Preemptible, s.ExclusiveDevice, s.ReplicaDrainSeconds = "interactive", true, true, 1800
+	s.SubmissionKey = "serve"
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}}}
+	_, err := r.Submit(t.Context(), contract.SubmitRequest{Spec: s, QueueReplicas: true})
+	must(t, err)
+	r.plan(t)
+	engine := w.start(t)
+	w.report(t, running(engine))
+	job := spec("batch")
+	job.Needs = s.Needs
+	head := r.queue(t, job)
+	r.plan(t)
+	idle := []contract.IdleEngine{{AttemptRef: engine, ReloadMS: 1}}
+	q := r.env.q
+	if a := q.IdleRelease(t.Context(), idle); a.Head != head.ID {
+		t.Fatalf("no initial advice: %+v, job %+v", a, r.read(t, head.ID).Reason)
+	}
+	var grant contract.AttemptRef
+	a := q.idleRelease(t.Context(), idle, func() bool {
+		if grant.Job == "" {
+			peer := r.station("peer")
+			peer.report(t)
+			other := r.queue(t, spec("other"))
+			r.plan(t)
+			grant = peer.start(t)
+			if grant.Job != other.ID {
+				t.Fatalf("unexpected grant: %+v", grant)
+			}
+		}
+		return true
+	})
+	if grant.Job == "" || a.Head != "" || len(a.Engines) != 0 {
+		t.Fatalf("grant %+v, stale answer %+v", grant, a)
+	}
+}
