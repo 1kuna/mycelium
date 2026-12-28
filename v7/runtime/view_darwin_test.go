@@ -54,7 +54,7 @@ func TestDarwinPrivateView(t *testing.T) {
 		check(os.Mkdir(input, 0700))
 		check(os.WriteFile(filepath.Join(input, "data"), []byte("input"), 0600))
 		p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{
-			Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view, control}, InputPaths: []string{input},
+			FreshClone: view, Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view, control}, InputPaths: []string{input},
 		}}
 		check((darwinHost{}).prepJobDirectories(p, pool))
 		for _, rel := range []string{"lib", "lib/package"} {

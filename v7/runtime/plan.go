@@ -80,6 +80,7 @@ type member struct {
 
 // policy is the one confinement description every platform enforces.
 type policy struct {
+	FreshClone        string   `json:"fresh_clone,omitempty"`
 	Sandbox           bool     `json:"sandbox"`
 	IsolatedBuild     bool     `json:"isolated_build,omitempty"`
 	PlainPayload      bool     `json:"plain_payload,omitempty"`
@@ -259,7 +260,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 
 	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
 	readOnly := append(slices.Clone(s.ReadOnly), cfg.PublicImages)
-	pol := policy{Sandbox: sandbox, IsolatedBuild: s.IsolatedBuild, PlainPayload: s.PlainPayload, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
+	pol := policy{FreshClone: s.FreshClone, Sandbox: sandbox, IsolatedBuild: s.IsolatedBuild, PlainPayload: s.PlainPayload, Network: s.Network, Write: canonicalAll(write), ReadOnly: canonicalAll(readOnly), Ports: policyPorts}
 	if s.Eval != nil && sandbox && len(p.Members) == 2 && len(policyPorts) == 1 {
 		p.Eval = s.Eval
 		pol.StateRoot = canonical(cfg.StateRoot)

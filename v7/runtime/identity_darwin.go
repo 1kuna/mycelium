@@ -94,6 +94,59 @@ func darwinChmodACLContext(ctx context.Context, path string, recursive bool, cha
 	return nil
 }
 
+// A fresh clone has no source ACLs. Set the final grants together, before
+// the account runs, without following links to the shared image.
+func darwinCloneACL(ctx context.Context, root, job, workerRead, workerDirectory string) error {
+	type batch struct {
+		acl   string
+		paths []string
+		size  int
+	}
+	files := batch{acl: strings.TrimSuffix(workerRead, ",file_inherit,directory_inherit") + "\n" + job + "\n"}
+	dirs := batch{acl: workerDirectory + "\n" + workerRead + "\n" + job + "\n"}
+	flush := func(b *batch) error {
+		if len(b.paths) == 0 {
+			return nil
+		}
+		cmd := procenv.CommandContext(ctx, "/bin/chmod", append([]string{"-E"}, b.paths...)...)
+		cmd.Stdin = strings.NewReader(b.acl)
+		cmd.Env = []string{}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("set private environment ACL under %s: %w: %s", root, err, strings.TrimSpace(string(out)))
+		}
+		b.paths, b.size = b.paths[:0], 0
+		return nil
+	}
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		b := &files
+		if entry.IsDir() {
+			b = &dirs
+		}
+		// Leave room under macOS ARG_MAX for pointers and the command.
+		if b.size+len(path)+16 > 128<<10 {
+			if err := flush(b); err != nil {
+				return err
+			}
+		}
+		b.paths = append(b.paths, path)
+		b.size += len(path) + 16
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := flush(&files); err != nil {
+		return err
+	}
+	return flush(&dirs)
+}
+
 func darwinDirectoryACL(ctx context.Context, path, entry string) error {
 	// Put the directory-only rights in a separate ACE so chmod does not
 	// combine them with the worker ACE that files inherit.
@@ -281,40 +334,62 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	hasPrivateInputs := slices.ContainsFunc(p.Policy.InputPaths, func(path string) bool {
 		return within(privateInputs, path)
 	})
-	for _, dir := range p.Policy.Write {
-		if dir == scratch && hasPrivateInputs {
-			// The stager puts ephemeral inputs under scratch. A deny on
-			// the inputs directory takes precedence over delete_child on
-			// scratch, which the slot needs to remove its own files there.
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				return err
-			}
+	// Only the worker can mark a new clone. Never replace ACLs on a
+	// retained tree, on staged inputs or on a symlink's target.
+	view := p.Policy.FreshClone
+	if view != "" && (view != filepath.Join(scratch, "environment-views", "main") || canonical(view) != view) {
+		view = ""
+	}
+	var grant func(string) error
+	grant = func(dir string) error {
+		if view != "" && dir == view {
+			return darwinCloneACL(ctx, dir, job+" allow "+write, workerRead, workerDirectory)
+		}
+		protectInputs := dir == scratch && hasPrivateInputs
+		if !protectInputs && (view == "" || !within(dir, view)) {
+			return grantWritableTree(dir)
+		}
+		// Grant only this directory, then handle its children separately.
+		// The job may remove its own files but not the input directory.
+		rights := write
+		if protectInputs {
 			if err := darwinACL(ctx, privateInputs, job+" deny delete", false); err != nil {
 				return err
 			}
-			if err := darwinACL(ctx, dir, job+" allow "+edit+",delete_child", false); err != nil {
+			rights = edit + ",delete_child"
+		}
+		if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", job+" allow "+rights); err != nil {
+			return err
+		}
+		if err := darwinACL(ctx, dir, workerRead, false); err != nil {
+			return err
+		}
+		if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", workerDirectory); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if (protectInputs && entry.Name() == "inputs") || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if err := grant(filepath.Join(dir, entry.Name())); err != nil {
 				return err
 			}
-			if err := darwinACL(ctx, dir, workerRead, false); err != nil {
-				return err
-			}
-			if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", workerDirectory); err != nil {
-				return err
-			}
-			for _, entry := range entries {
-				if entry.Name() == "inputs" || entry.Type()&os.ModeSymlink != 0 {
-					continue
-				}
-				if err := grantWritableTree(filepath.Join(dir, entry.Name())); err != nil {
-					return err
-				}
-			}
-		} else if err := grantWritableTree(dir); err != nil {
+		}
+		return nil
+	}
+	for _, dir := range p.Policy.Write {
+		if err := grant(dir); err != nil {
 			return err
 		}
 	}
 	for _, path := range readPaths {
+		if view != "" && path == view {
+			continue
+		} // already included in the job grant
 		if h.publishedCacheRead(path) {
 			continue // the cache grants reads when it publishes the environment
 		}
