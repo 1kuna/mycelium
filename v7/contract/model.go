@@ -93,8 +93,6 @@ type Inventory struct {
 	ResidentStages bool   `json:"resident_stages,omitempty"`
 	BinarySHA256   string `json:"binary_sha256,omitempty"`
 	WorkerService  string `json:"worker_service,omitempty"`
-	// Older workers leave this false even when Sandbox is empty.
-	LinuxSandboxUnavailable bool `json:"linux_sandbox_unavailable,omitempty"`
 
 	Kind         MachineKind       `json:"kind"`
 	Lanes        []ExecutionLane   `json:"lanes,omitempty"`
@@ -285,8 +283,6 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 
 // SandboxGuest marks a lane that runs each job in a guest of its own.
 const SandboxGuest = "guest"
-
-const LinuxSandboxRequired = "native Linux jobs need a kernel sandbox: install bubblewrap or enable Landlock ABI 3 or later"
 
 // SandboxMoves marks a lane whose guests can put a running job away whole, and
 // wake one that was put away elsewhere (NodeConfig.MovesJobs).

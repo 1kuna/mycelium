@@ -171,7 +171,7 @@ func (h darwinHost) admit(p *plan) error {
 			return err
 		}
 		if pool != nil {
-			for _, path := range slices.Concat(p.Policy.ReadOnly, p.Policy.ManagedReadOnly) {
+			for _, path := range p.Policy.ReadOnly {
 				if within(canonical(p.Dirs.Root), path) {
 					continue // private environment protected while preparing the attempt UID
 				}
@@ -343,7 +343,7 @@ func seatbeltProfile(pol policy) string {
 	if pol.Mark != "" {
 		fmt.Fprintf(&b, "(deny mach-lookup (global-name %s))\n", strconv.Quote(pol.Mark))
 	}
-	for _, path := range slices.Concat(pol.ReadOnly, pol.ManagedReadOnly) {
+	for _, path := range pol.ReadOnly {
 		fmt.Fprintf(&b, "(deny file-write* (subpath %s))\n", strconv.Quote(path))
 	}
 	any := func(op string, paths []string) string {

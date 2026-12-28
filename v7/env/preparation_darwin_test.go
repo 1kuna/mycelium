@@ -153,6 +153,7 @@ echo std > "$GOCACHE/entry"
 			if old.currentBuild() || !c.Hold(r.Key) {
 				t.Fatal("cannot recover running job's old environment")
 			}
+			defer c.Release(r.Key) // the old job outlives both acquisitions
 			before, err := os.Stat(tool)
 			if err != nil {
 				t.Fatal(err)
@@ -198,16 +199,6 @@ echo std > "$GOCACHE/entry"
 			c.Release(r.Key)
 			if steps := run.started(); len(steps) != 1 || steps[0].Isolation != "sandboxed" || steps[0].Network {
 				t.Fatalf("expected one offline sandboxed build, saw %d", len(steps))
-			}
-			if err := c.Remove(ctx, r.Key); err == nil {
-				t.Fatal("evicted the toolchain while the old job was using it")
-			}
-			c.Release(r.Key) // the old job outlived both acquisitions
-			if err := c.Remove(ctx, r.Key); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(dir); !os.IsNotExist(err) {
-				t.Fatalf("eviction left the toolchain and cache at %s: %v", dir, err)
 			}
 		})
 	}

@@ -44,34 +44,3 @@ func TestNever(t *testing.T) {
 		})
 	}
 }
-
-func TestNeverNativeLinuxSandboxUnavailable(t *testing.T) {
-	linux := MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}
-	mac := MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu"}}
-	windows := MachineKind{OS: "windows", Arch: "amd64", Platforms: []string{"cpu"}}
-	guest := MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu"}}
-	for _, tc := range []struct {
-		name string
-		inv  Inventory
-		kind MachineKind
-		why  string
-	}{
-		{"native Linux without isolation", Inventory{Kind: linux, LinuxSandboxUnavailable: true}, linux, LinuxSandboxRequired},
-		{"native Linux with Landlock", Inventory{Kind: linux, Sandbox: []string{"landlock"}}, linux, ""},
-		{"old Linux worker", Inventory{Kind: linux}, linux, ""},
-		{"macOS", Inventory{Kind: mac}, mac, ""},
-		{"Windows", Inventory{Kind: windows}, windows, ""},
-		{"guest on macOS", Inventory{Kind: mac, Lanes: []ExecutionLane{{Kind: guest, From: "donor", Sandbox: []string{SandboxGuest}}}}, guest, ""},
-		{"guest beside native Linux without isolation", Inventory{Kind: linux, LinuxSandboxUnavailable: true,
-			Lanes: []ExecutionLane{{Kind: linux}, {Kind: guest, From: "donor", Sandbox: []string{SandboxGuest}}}}, guest, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			v := Variant{Target: ExecutionTarget{OS: tc.kind.OS, Arch: tc.kind.Arch, Platform: "cpu"}}
-			m := MachineView{Inventory: tc.inv}
-			j := JobView{}
-			if why, pending := j.Never(&v, &m, false); why != tc.why || pending != "" {
-				t.Errorf("got reason %q and pending tool %q, want reason %q", why, pending, tc.why)
-			}
-		})
-	}
-}
