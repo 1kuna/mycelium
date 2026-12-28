@@ -318,7 +318,7 @@ def main():
               "--explain TestName or use the fleet quick gate for package coverage.")
         return 2
 
-    command = ["go", "test", "-json", "-count=1"]
+    command = ["go", "test", "-count=1"]
     if args.tests:
         pattern = "|".join(dict.fromkeys(args.tests))
         command.extend(["-run", f"^({pattern})$" if "|" in pattern else f"^{pattern}$"])
@@ -326,6 +326,7 @@ def main():
     if args.explain:
         print(f"Reproduce: cd {shlex.quote(str(ROOT))} && myce run -- {shlex.join(command)}")
         return 2 if unmapped else 0
+    command.insert(2, "-json")
     result = run(command, packages, args.tests, time.monotonic() - started)
     return result or (2 if unmapped else 0)
 
