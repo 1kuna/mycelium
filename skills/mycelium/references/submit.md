@@ -45,10 +45,10 @@ new `--key`.
   commands that need the project's history can't run this way yet.
 - **Project.** The work is filed under the project its adapter declares, or
   else the repository the checkout was cloned from, or else its folder. A
-  worktree or clone needs no flag. A copy made in a temporary folder, with
-  neither, is filed under the project of the session that sent it, or under
-  `default` when that is unknown, and a note says which. `--project NAME`
-  always wins. Use it when you review another project's code from a copy.
+  worktree or clone needs no flag. Loose files use the nearest adapter.
+  Without a project, loose files and temporary copies use the sender's project
+  or `default` and say which. Run inside the owning checkout to send its files.
+  `--project NAME` cannot bypass another project's data rules.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. With `--output`, name each large result you need.
   Named outputs, paths inferred from the command and edits to submitted
@@ -68,6 +68,9 @@ new `--key`.
   otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
+- **Locks.** Use `myce run --lock ci/requirements.txt -- python3 test.py`
+  for a lock below the checkout root. Keep companion files beside it.
+  A requirements file without a Python version leaves unrelated commands alone.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
   script you run, supplies its tools. If it lacks a `uv` or Node command that
   yours names, Mycelium adds it for this job. Without a lock, Mycelium supplies the tools

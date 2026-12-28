@@ -233,6 +233,14 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 			path.Base(tool), a, b, a, b)
 	}
 	launcher := slices.Contains(launchers, path.Base(tool))
+	// An unversioned requirements file cannot supply a general launcher.
+	// Python and explicitly selected environments still require a version.
+	if launcher && python == "requirements.txt" && !uv && !pixi {
+		if version, err := projectPython(root); err == nil && version == "" {
+			unused = append(unused, python)
+			python = ""
+		}
+	}
 	switch {
 	case npm && family == "node":
 		return "package-lock.json", nil, nil
@@ -707,12 +715,13 @@ type uvRun struct{ script, check bool }
 // only when the command needs the same environment as the builder.
 func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error) {
 	args := s.Run.Command
-	if len(args) < 2 || args[0] != "uv" || args[1] != "run" || s.Environment.LockFile != "uv.lock" {
+	if len(args) < 2 || args[0] != "uv" || args[1] != "run" || path.Base(s.Environment.LockFile) != "uv.lock" {
 		return mode, nil
 	}
 	// uv.toml overrides pyproject.toml, but isn't part of the worker's
 	// locked environment. Even an ignored local file changes uv run.
-	if _, err := os.Lstat(filepath.Join(pl.root, "uv.toml")); !os.IsNotExist(err) || files["uv.toml"] || s.Inputs["uv.toml"] != "" {
+	config := lockDir(s.Environment) + "uv.toml"
+	if _, err := os.Lstat(filepath.Join(pl.root, config)); !os.IsNotExist(err) || files[config] || s.Inputs[config] != "" {
 		return mode, errors.New("uv run uses uv.toml outside the locked pair, move its settings into [tool.uv] in pyproject.toml or use an adapter")
 	}
 	args = args[2:]

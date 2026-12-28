@@ -75,6 +75,14 @@ func (n *named) checkLoose(name, abs string) error {
 	if !in || n.link(rel) != rel {
 		return fmt.Errorf("nothing sent. %q is a link or outside this folder", name)
 	}
+	// A path under a loose folder can belong to a nested project.
+	for dir := filepath.Dir(abs); dir != n.root; dir = filepath.Dir(dir) {
+		for _, marker := range []string{".git", ".mycelium/adapter.yaml"} {
+			if _, err := os.Lstat(filepath.Join(dir, marker)); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("nothing sent. %q belongs to another project. Run from its folder", rel)
+			}
+		}
+	}
 	info, err := os.Lstat(abs)
 	if err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("nothing sent. Use a regular file for %q", name)

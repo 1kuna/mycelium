@@ -134,6 +134,9 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	}
 	if j.Machine != "" {
 		head += " on " + j.Machine
+		if t := j.ExecutionTarget; t != nil {
+			head += fmt.Sprintf(" (%s/%s/%s)", t.OS, t.Arch, t.Platform)
+		}
 	}
 	log, err := jobLog(ctx, c, j.ID)
 	if err != nil {

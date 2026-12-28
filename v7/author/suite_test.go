@@ -199,6 +199,27 @@ func TestWorktreeProject(t *testing.T) {
 	<-asked
 }
 
+func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "scripts", "one-off")
+	if err := os.MkdirAll(filepath.Join(root, ".mycelium"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".mycelium", "adapter.yaml"), []byte("project: protected\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(child, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := adapterAncestor(child); got != root {
+		t.Fatalf("owner %q, want %q", got, root)
+	}
+	name, _, _, err := commandProject(child, true, "")
+	if err != nil || name != "protected" {
+		t.Fatalf("loose project %q, %v", name, err)
+	}
+}
+
 func TestSuiteTools(t *testing.T) {
 	ctx := context.Background()
 	bin := t.TempDir()

@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // Exit codes under --wait, --summary and --out: the command's own code when it failed,
@@ -273,6 +275,17 @@ func run(ctx context.Context, s stdio, args []string) error {
 			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
+		cmd.CheckProject = func(project string, hints []string) error {
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			var doc contract.PolicyDocument
+			if err := c.Call(ctx, http.MethodGet, "/api/policy", nil, &doc); err != nil {
+				return err
+			}
+			return checkProject(project, hints, doc.YAML)
+		}
 		var checked contract.WorkKey
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
@@ -491,7 +504,36 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if err != nil {
 		return err
 	}
-	if !opts.summary {
+	if opts.summary {
+		spec := sub.Spec
+		constraints := slices.Clone(spec.Needs.Tools)
+		if file := spec.Environment.LockFile; file != "" {
+			constraints = append(constraints, file)
+		}
+		// Submission replies may omit coverage. Ask the same resolver as
+		// --resolve, without local paths. Advice cannot undo an accepted job.
+		spec.Inputs = nil
+		var report env.ResolveReport
+		var targets []string
+		if c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &spec, Recipe: sub.Extension}, &report) == nil {
+			for _, t := range report.Targets {
+				if label := targetLabel(t.Target); t.Eligible && !slices.Contains(targets, label) {
+					targets = append(targets, label)
+				}
+			}
+		}
+		var details []string
+		if len(targets) > 0 {
+			slices.Sort(targets)
+			details = append(details, "Eligible on "+strings.Join(targets, ", "))
+		}
+		if len(constraints) > 0 {
+			details = append(details, "Requires "+strings.Join(constraints, ", "))
+		}
+		if len(details) > 0 {
+			fmt.Fprintln(s.err, strings.Join(details, ". ")+".")
+		}
+	} else {
 		_ = printPortability(s.err, job.Portability)
 	}
 	if !opts.waiting {
@@ -590,7 +632,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	var last contract.WaitState
 	began, told := time.Now(), false
 	if summary { // a look at a run in the background finds this, not an empty file
-		fmt.Fprintln(s.err, id+" submitted. This command reports the end, or what needs you")
+		fmt.Fprintf(s.err, "%s submitted for %s. This command reports the end, or what needs you\n", id, project)
 	}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
@@ -807,4 +849,33 @@ func detached(id, project, key string) error {
 		return fail(exitDetached, "detached; job %s continues. Repeat the same command or run myce wait %s to rejoin it. To stop it: myce cancel %s", id, id, id)
 	}
 	return fail(exitDetached, "detached; job %s continues; re-attach: rerun the same command with the same --key %q (project %q); cancel explicitly: myce cancel --project %q --key %q", id, key, project, project, key)
+}
+
+// Compare exact policy keys, including case. A similar name is evidence
+// of ambiguity, never permission to use another project's allowances.
+func checkProject(project string, hints []string, doc string) error {
+	if strings.TrimSpace(doc) == "" {
+		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
+	}
+	var policy struct {
+		Projects map[string]struct {
+			Allowed []string       `yaml:"allowed_machines"`
+			Stored  []string       `yaml:"stored_on"`
+			Classes map[string]any `yaml:"classes"`
+		} `yaml:"projects"`
+	}
+	if yaml.Unmarshal([]byte(doc), &policy) != nil {
+		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
+	}
+	for key, rule := range policy.Projects {
+		if key == project || len(rule.Allowed) == 0 && rule.Stored == nil && len(rule.Classes) == 0 {
+			continue
+		}
+		for _, hint := range hints {
+			if strings.EqualFold(key, hint) {
+				return fail(exitUsage, "nothing sent. %s has data rules that %s would miss. Run from its checkout with --project %s", key, project, key)
+			}
+		}
+	}
+	return nil
 }

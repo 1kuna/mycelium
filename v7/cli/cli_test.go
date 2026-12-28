@@ -2301,11 +2301,14 @@ func TestPortableLockSelection(t *testing.T) {
 		dir := t.TempDir()
 		t.Chdir(dir)
 		for _, name := range names {
-			if err := os.WriteFile(name, []byte(files[name]), 0644); err != nil {
+			if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(name, []byte(files[filepath.Base(name)]), 0644); err != nil {
 				t.Fatal(err)
 			}
 		}
-		for name, data := range map[string]string{"run.sh": "#!/bin/sh\n", "tsx.sh": "#!/usr/bin/env tsx\n", "run.py": "print(42)\n", "system.py": "#!/usr/bin/python3\n"} {
+		for name, data := range map[string]string{"run.sh": "#!/bin/sh\n", "tsx.sh": "#!/usr/bin/env tsx\n", "app.js": "console.log(1)", "run.py": "print(42)\n", "system.py": "#!/usr/bin/python3\n"} {
 			if err := os.WriteFile(name, []byte(data), 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -2322,6 +2325,10 @@ func TestPortableLockSelection(t *testing.T) {
 		unused  string
 		refuse  string
 	}{
+		{name: "nested Python", files: []string{"ci/requirements.txt", "ci/.python-version"}, command: "--lock ci/requirements.txt python3 run.py", lock: "ci/requirements.txt"},
+		{name: "nested Pixi", files: []string{"ci/pixi.toml", "ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", lock: "ci/pixi.lock"},
+		{name: "nested uv", files: []string{"ci/pyproject.toml", "ci/uv.lock", "ci/.python-version"}, command: "--lock ci/uv.lock python3 run.py", lock: "ci/uv.lock"},
+		{name: "escaping lock", files: py, command: "--lock ../requirements.txt python3 run.py", refuse: "inside the checkout"},
 		{name: "shell installs requirements", files: py, command: "bash run.sh", lock: reqs, tools: "bash"},
 		{name: "executable shell script", files: py, command: "./run.sh", lock: reqs, tools: "sh"},
 		{name: "shell installs npm", files: npm, command: "sh run.sh", lock: npmLock, tools: "sh"},
@@ -2358,13 +2365,26 @@ func TestPortableLockSelection(t *testing.T) {
 		{name: "choose a missing lock", files: py, command: "--lock uv.lock python3 run.py", refuse: "restore uv.lock"},
 		{name: "choose an unknown lock", files: py, command: "--lock other.lock python3 run.py", refuse: "or none"},
 
-		{name: "no Python version", files: py[:1], command: "bash run.sh", refuse: "--lock none"},
+		{name: "unversioned Python beside a shell", files: py[:1], command: "bash run.sh", tools: "bash", unused: reqs},
+		{name: "unversioned Python beside Rust", files: py[:1], command: "rustc --version", lock: "pixi.lock", unused: reqs},
+		{name: "unversioned Python beside Node", files: py[:1], command: "node app.js", lock: "pixi.lock"},
+		{name: "no Python version", files: py[:1], command: "python3 run.py", refuse: "--lock none"},
+		{name: "explicit Python needs version", files: py[:1], command: "--lock requirements.txt sh run.sh", refuse: "--lock none"},
 		{name: "versioned command", files: py[:1], command: "python3.11 run.py", lock: reqs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, url := newFake(t)
 			f.resolveEligible = true
 			setup(t, tc.files)
+			if strings.HasPrefix(tc.name, "unversioned Python beside") {
+				bin := t.TempDir()
+				for _, tool := range []string{"rustc", "node"} {
+					if err := os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\necho 24.0.0\n"), 0755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
 			command := strings.Fields(tc.command)
 			var flags []string
 			if command[0] == "--lock" {
@@ -3497,6 +3517,52 @@ func TestLooseCommandAdvice(t *testing.T) {
 	for _, file := range []string{".env", "ignored", "../other", "missing"} {
 		if author.RetryInput(t.Context(), file) {
 			t.Fatal(file)
+		}
+	}
+}
+
+func TestProjectPolicyDoesNotTreatSimilarNamesAsTheSame(t *testing.T) {
+	doc := "version: 1\nprojects:\n  Secret-App:\n    allowed_machines: [private]\n"
+	if err := checkProject("secret-app", []string{"Secret-App"}, doc); err == nil || !strings.Contains(err.Error(), "Secret-App") {
+		t.Fatalf("restricted lookalike was allowed: %v", err)
+	}
+	if err := checkProject("Secret-App", []string{"Secret-App"}, doc); err != nil {
+		t.Fatalf("exact project was refused: %v", err)
+	}
+	if err := checkProject("default", []string{"unknown"}, doc); err != nil {
+		t.Fatalf("unrelated project was refused: %v", err)
+	}
+	if err := checkProject("default", nil, ""); err == nil {
+		t.Fatal("empty policy was accepted")
+	}
+}
+
+func TestProjectRulesCheckedBeforeUpload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(".mycelium", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for file, data := range map[string]string{".mycelium/adapter.yaml": "project: restricted", "run.py": "pass", "nested/.git": "gitdir: other", "nested/run.py": "pass"} {
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/policy" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  restricted:\n    stored_on: []\n"})
+	}))
+	defer srv.Close()
+	for script, msg := range map[string]string{"run.py": "data rules", "nested/run.py": "another project"} {
+		_, diagnostic, code := runCLI(t, srv.URL, "", "run", "--project", "other", "--", "python3", script)
+		if code != 64 || !strings.Contains(diagnostic, msg) {
+			t.Fatalf("%s: %d %s", script, code, diagnostic)
 		}
 	}
 }
