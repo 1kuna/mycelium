@@ -483,14 +483,20 @@ func TestCheckRefusesMisspelledFailureReportFields(t *testing.T) {
 	}
 }
 
-func TestEntryWorkdirRefusalNamesAFormThatWorks(t *testing.T) {
-	const head = "project: p\nentries:\n  demo:\n    "
-	_, err := decodeAdapter([]byte(head + "run: {command: [demo], workdir: web}\n"))
-	const instead = "execution: {main: {command: [...], workdir: web}}"
-	if err == nil || !strings.Contains(err.Error(), "run.workdir") || !strings.Contains(err.Error(), instead) {
-		t.Fatalf("run.workdir: %v", err)
+func TestEntryStartsInItsWorkdir(t *testing.T) {
+	const adapter = "adapter.yaml"
+	dir, _ := checkout(t, map[string]string{"web/page.txt": "hello\n", adapter: "project: p\nentries:\n" +
+		"  run:\n    run: {command: [cmp, page.txt, ../web/page.txt], workdir: web}\n" +
+		"  execution:\n    execution: {main: {command: [cmp, page.txt, ../web/page.txt], workdir: web}}\n"})
+	t.Chdir(dir)
+	sub, _ := freezeEntry(t, adapter, "run", contract.Overrides{})
+	if sub.Spec.Run.Workdir != "web" {
+		t.Fatalf("workdir: %q", sub.Spec.Run.Workdir)
 	}
-	if _, err = decodeAdapter([]byte(head + strings.Replace(instead, "...", "demo", 1) + "\n")); err != nil {
-		t.Fatalf("the suggested form: %v", err)
+	smoketest.Require(t)
+	for _, entry := range []string{"run", "execution"} {
+		if err := Smoke(t.Context(), adapter, entry, "", nil); err != nil {
+			t.Errorf("%s: %v", entry, err)
+		}
 	}
 }

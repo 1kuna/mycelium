@@ -586,7 +586,8 @@ func (s *spec) supplyTools(ctx context.Context, root string) error {
 	if s.Environment.LockFile != "" || s.Environment.Name != "" || s.Extension != "" || len(s.Run.Command) == 0 {
 		return nil
 	}
-	tools, said, err := namedTools(root, s.Run.Command, s.Run.Command, nil)
+	dir := s.Run.Workdir
+	tools, _, err := namedTools(filepath.Join(root, dir), s.Run.Command, s.Run.Command, nil)
 	if err != nil {
 		return err
 	}
@@ -594,7 +595,7 @@ func (s *spec) supplyTools(ctx context.Context, root string) error {
 		tools[tool] = true
 	}
 	var made suite
-	if err := made.generate(ctx, root, onlyLaunched(tools), workDirs(nil, strings.Join(s.Run.Command, " "), said)); err != nil || made.targets != nil {
+	if err := made.generate(ctx, root, onlyLaunched(tools), workDirs([]string{path.Join(dir, "file")}, dir)); err != nil || made.targets != nil {
 		return nil // the worker may still have it
 	}
 	if made.environment.LockFile != "" {

@@ -171,16 +171,16 @@ myce run --entry pixi-task
 After editing `pixi.toml`, run `pixi lock`.
 
 An npm project works the same way. Its packages appear as `node_modules` beside
-the lock. Some jobs can't write there. An entry always starts in the project
-root and refuses `run.workdir`, so for a package in `web/` write both paths from
-the root:
+the lock. Some jobs can't write there. An entry starts in the project
+root unless `run.workdir` names a folder in it. Write `lock_file` and `outputs`
+from the root either way:
 
 ```yaml
 entries:
   label:
-    run: {command: [node, web/src/label.js]}
+    run: {command: [node, src/label.js], workdir: web}
     environment: {backend: npm, lock_file: web/package-lock.json}
-    outputs: {label.json: results}
+    outputs: {web/label.json: results}
 ```
 
 [Every kind of lock](https://github.com/1kuna/mycelium/blob/main/docs/environments.md#project-lock-files)
