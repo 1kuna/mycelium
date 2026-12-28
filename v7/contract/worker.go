@@ -225,7 +225,7 @@ const (
 	PhasePreparing  AttemptPhase = "preparing"  // environment build or qualification check
 	PhaseRecovering AttemptPhase = "recovering" // durable custody survives, but the tree could not be adopted or proven gone
 	PhaseRunning    AttemptPhase = "running"
-	PhaseFrozen     AttemptPhase = "frozen"   // owner returned (MY-65)
+	PhaseFrozen     AttemptPhase = "frozen"   // owner returned
 	PhaseSaving     AttemptPhase = "saving"   // asked to save and exit
 	PhaseExited     AttemptPhase = "exited"   // process tree gone; result not yet acknowledged
 	PhaseReleased   AttemptPhase = "released" // devices, memory and processes released exactly
@@ -1096,7 +1096,7 @@ type ReleaseTarget struct {
 	Version  string `json:"version"`
 	URL      string `json:"url"`
 	SHA256   string `json:"sha256"`
-	Critical bool   `json:"critical,omitempty"` // may stop work to apply (MY-35, MY-39)
+	Critical bool   `json:"critical,omitempty"` // may stop work to apply
 }
 
 // WorkerAPI is what a worker calls. The HTTP client (package client) and an

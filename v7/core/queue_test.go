@@ -2001,7 +2001,7 @@ func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
 // The planner's whole-device decision travels with the attempt: the
 // worker's launch and the next pass's running attempt carry it, across a
 // reopen, so both apply contract.SharesDevice to the same fact. A launch the
-// worker refuses for device state (MY-30) is no host fault: nothing is
+// worker refuses for device state is no host fault: nothing is
 // charged and the route's success is not lowered.
 func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	t.Parallel()

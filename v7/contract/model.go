@@ -62,7 +62,7 @@ type ReplicaQuote struct {
 
 // ---- Machines ----------------------------------------------------------
 
-// MachineKind is what production approval and portability name (MY-51):
+// MachineKind is what production approval and portability name:
 // never a host.
 type MachineKind struct {
 	OS           string   `json:"os"`            // darwin | linux | windows
@@ -108,7 +108,7 @@ type Inventory struct {
 	Sandbox      []string          `json:"sandbox,omitempty"`       // bwrap | landlock | seatbelt
 	Features     []string          `json:"features,omitempty"`      // ExecutionLane.Features of its own lane
 	Containment  string            `json:"containment"`             // cgroup-v2 | none
-	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive (MY-45, MY-62)
+	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive
 	StorageRole  string            `json:"storage_role,omitempty"`
 	SliceGB      float64           `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores   float64           `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
@@ -524,7 +524,7 @@ func (s Sample) DiskFull() bool {
 	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.RoomBytes == 0 })
 }
 
-// OwnerPresence drives lending and freeze (MY-65, MY-72).
+// OwnerPresence drives lending and freeze.
 type OwnerPresence struct {
 	Personal   bool `json:"personal"`
 	LendingOn  bool `json:"lending_on"`  // the owner's switch (menu-bar app), default off for personal
@@ -533,7 +533,7 @@ type OwnerPresence struct {
 	Cool       bool `json:"cool"`
 	Pressure   bool `json:"pressure,omitempty"` // accepted from pre-upgrade workers; use Pool.Short for decisions
 	// Pause is the owner's measured usual pause: a frozen saving job moves
-	// once the owner stays longer (MY-65). 0 = not measured yet.
+	// once the owner stays longer. 0 = not measured yet.
 	Pause time.Duration `json:"usual_pause,omitempty"`
 }
 
@@ -1128,7 +1128,7 @@ type Estimate struct {
 	CardPast           uint64        `json:"-"`         // the same for its GPU
 	DeclaredHost       bool          `json:"-"`         // changing the declared size would change PeakHost
 	PeakCard           uint64        `json:"peak_card"` // total balanced device need on discrete cards
-	Cores              float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
+	Cores              float64       `json:"cores"`     // measured cores; declared with no history
 	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
 	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
@@ -1300,21 +1300,21 @@ type MachineView struct {
 	Refusals     map[WorkKey]Refusals `json:"-"` // engine recipe -> why an earlier engine of it couldn't launch here
 	Inventory    Inventory
 	Sample       Sample
-	Role         string            // node | services | interactive (MY-45, MY-62)
+	Role         string            // node | services | interactive
 	Fresh        bool              // an accepted report from this queue session is still on time
 	Silent       bool              // past the check-in deadline or declared lost
 	Lost         bool              // the queue has declared the machine lost, beyond a late check-in
 	Allowance    time.Duration     // measured check-in allowance: bounds waits on this machine's next report
 	Off          string            // non-empty: operator maintenance reason (whole host)
 	DevicesOff   map[string]string // device ID -> reason
-	Lending      bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
+	Lending      bool              // personal: lending switch on and owner away (or "on lends fully")
 	Ready        []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
 	Cached       []string          // input cache keys present
 	RecentInputs map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running      []RunningAttempt
 	DiskLeaving  uint64               `json:",omitempty"` // what attempts whose processes are gone still have on disk, and will give back
 	FilesStay    int                  `json:",omitempty"` // how many of them have files that their worker can't delete
-	Reserve      uint64               // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	Reserve      uint64               // ruled owner reserve on RAM, already reflected in Pool.ReserveBytes
 	AwaitingRAM  bool                 // an immediate stop needs a newer memory reading
 	Unsized      []UnsizedRun         `json:"-"` // the last jobs of unknown size that ended here
 	SetUp        map[string]time.Time `json:"-"` // environment recipe -> when a command last began in one set up here for it
@@ -2082,9 +2082,9 @@ type Start struct {
 type StopCause string
 
 const (
-	StopPreempt  StopCause = "preempt"      // higher tier needs the room (MY-56)
-	StopRank     StopCause = "rank"         // higher priority in the same class band (MY-78)
-	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
+	StopPreempt  StopCause = "preempt"      // higher tier needs the room
+	StopRank     StopCause = "rank"         // higher priority in the same class band
+	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host
 	StopMemory   StopCause = "memory"       // memory v2 R4
 	StopOwner    StopCause = "owner"        // owner return / pressure (worker freezes first)
 	StopLeave    StopCause = "leave"

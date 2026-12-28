@@ -109,7 +109,7 @@ func TestLeaveForgetsAGoneMachine(t *testing.T) {
 	f.until("the returning worker joins again", func() bool { return slices.Contains(names(), "cpu-b") })
 }
 
-// Production (spec §2.4 rank, §2.5 moves, MY-56): first in rank, uses idle
+// Production (spec §2.4 rank, §2.5 moves): first in rank, uses idle
 // capacity before interrupting anything, and preempts only through exact
 // release.
 func TestProduction(t *testing.T) {

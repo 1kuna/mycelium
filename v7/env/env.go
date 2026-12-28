@@ -558,8 +558,7 @@ func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, e
 
 // command resolves an extension variant's main command and sidecars for
 // one launch: placeholders filled from the environments they name (each
-// built and held with the main one), the job's arguments appended (MY-12:
-// only the exact target's variant, never a fallback).
+// built and held with the main one), the job's arguments appended (only the exact target's variant, never a fallback).
 func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
 	x := r.Extension
 	v, ok := requestVariant(r)

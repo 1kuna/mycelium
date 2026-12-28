@@ -1311,7 +1311,7 @@ func TestProductionMakesRoom(t *testing.T) {
 }
 
 // Rank is a hard order: a lower-ranked job never takes room a higher-ranked
-// one can use (MY-70), and the idle ledger names the code that leaves a slot
+// one can use, and the idle ledger names the code that leaves a slot
 // idle.
 func TestRankOrderAndIdleLedger(t *testing.T) {
 	m := node("a", 4, 32)
@@ -1335,7 +1335,7 @@ func TestRankOrderAndIdleLedger(t *testing.T) {
 	}
 }
 
-// CPU work keeps off card machines when nothing else decides (MY-18), and
+// CPU work keeps off card machines when nothing else decides, and
 // a personal machine lends only while its owner's switch is on.
 func TestTieOrderAndLending(t *testing.T) {
 	j := cpuJob("j", 2, 4)
@@ -1529,7 +1529,7 @@ func metalJob(id string, cores int, ramGiB uint64) contract.JobView {
 	return j
 }
 
-// MY-70 on a unified machine: a production head due to take the Metal
+// On a unified machine: a production head due to take the Metal
 // device whole when its same-tier holder ends keeps that device. Ordinary
 // Metal work of unknown duration with RAM and cores to spare does not start
 // beside the holder on it.
@@ -1585,7 +1585,7 @@ func TestLowerWorkLeavesAPinnedHeadItsCard(t *testing.T) {
 	}
 }
 
-// MY-30: making room on one card stops only work on that card. Production
+// Making room on one card stops only work on that card. Production
 // that can use only cuda:0 stops the lower-tier job there and leaves the
 // newer one on cuda:1, which stop order would otherwise take first.
 func TestMakingRoomStopsOnlyWorkTheBeneficiaryCanUse(t *testing.T) {
@@ -1736,7 +1736,7 @@ func TestProductionReplacesOverdueInteractiveStopOnAnotherHost(t *testing.T) {
 	}
 }
 
-// MY-30: making room picks the fewest stops across every card the
+// Making room picks the fewest stops across every card the
 // beneficiary can use. Two measured 8 GiB holders share cuda:0 and one
 // measured 16 GiB holder is on cuda:1; a 20 GiB production job can use
 // either card. Stop order takes the newer cuda:0 pair first, but stopping
@@ -1762,7 +1762,7 @@ func TestMakingRoomStopsTheFewestAcrossCards(t *testing.T) {
 	}
 }
 
-// MY-30, round-9 NB1: the fewest stops within one card too. On one 24 GiB
+// The fewest stops within one card too. On one 24 GiB
 // card, experiment holders use 4, 4 and 12 GiB, and a 12 GiB production job
 // needs 8 GiB freed. Stop order takes the newer 4 GiB pair first, but
 // stopping the 12 GiB holder alone is enough.
@@ -1787,7 +1787,7 @@ func TestMakingRoomStopsTheFewestOnOneCard(t *testing.T) {
 	}
 }
 
-// MY-30: protect a higher tier even if a cheaper move is available.
+// Protect a higher tier even if a cheaper move is available.
 func TestMakingRoomAcrossMachines(t *testing.T) {
 	for _, tc := range []struct {
 		name, priority, want string
@@ -1892,7 +1892,7 @@ func TestMakingRoomKeepsTierOrderAcrossCards(t *testing.T) {
 	}
 }
 
-// MY-30, MY-70: production shares a card a lower-tier attempt uses with
+// Production shares a card a lower-tier attempt uses with
 // room to spare, and the grant is one the worker launches. Neither attempt
 // asks for exclusive device access, so SharesDevice admits it beside the
 // holder. A holder that explicitly holds the card whole (exclusive: device)
@@ -1930,7 +1930,7 @@ func TestSharedCardGrantIsOneTheWorkerLaunches(t *testing.T) {
 	}
 }
 
-// Round-7 non-blocking 1 (MY-70): backfill tries every card before it waits.
+// Round-7 non-blocking 1: backfill tries every card before it waits.
 // Both cards have 5 GiB free and both are candidates for the production
 // head. On cuda:0 a production holder due to end frees the 8 GiB the head
 // needs; the rest of cuda:1 is used outside Mycelium, so the head can never

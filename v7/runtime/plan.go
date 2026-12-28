@@ -116,7 +116,7 @@ func (p *plan) readsCUDAProcesses() bool {
 
 func (p *plan) main() member { return p.Members[len(p.Members)-1] }
 
-// secretEnv never reaches any process of an attempt (MY-23).
+// secretEnv never reaches any process of an attempt.
 var secretEnv = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin}
 
 // buildPlan turns a ProcessSpec into a plan. renumber is true when the host

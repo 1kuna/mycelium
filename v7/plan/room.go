@@ -12,7 +12,7 @@ import (
 
 // machine is one hypha's room during a pass (memory v2): per pool its slack
 // S (free less every running attempt's hold, never above the ceiling less
-// every commitment), CPU room by measured cores (MY-61), room in its
+// every commitment), CPU room by measured cores, room in its
 // storage reservation (#3372), its cards, the attempts holding it, and the
 // fences heads keep on it.
 type machine struct {
@@ -1008,8 +1008,7 @@ func (p *pass) restore(spent ...placement) {
 // release is the set of hs whose release beside what g already marks makes
 // r fit, over each viable card set: holders on the other cards stay
 // unless r is short of the host room they free. Between sets it takes
-// the one whose most important holder is in the least important tier (MY-30:
-// never a higher tier when lower ones free the room), then the fewest, then
+// the one whose most important holder is in the least important tier (never a higher tier when lower ones free the room), then the fewest, then
 // the one earliest in hs's order.
 func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	if r.width == 0 {

@@ -448,7 +448,7 @@ func restartAfter(off <-chan os.Signal, err error) error {
 // names, through the pinned TLS identity when one is installed. A release
 // the queue names is fetched, verified and swapped in, and the worker
 // re-executes itself in place (same process, same service), adopting the
-// running attempts (MY-55). It returns nil once the machine has left.
+// running attempts. It returns nil once the machine has left.
 func workerRole(args []string) (err error) {
 	off := ownerSwitch() // first, so an early Off is never lost
 	if err := runtime.ReapInheritedChildren(); err != nil {
