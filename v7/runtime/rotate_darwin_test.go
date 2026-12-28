@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -711,18 +712,69 @@ func TestDarwinRetiredAccountCleanup(t *testing.T) {
 	}
 }
 
-func TestDarwinRetiredDirectoryDeadline(t *testing.T) {
+func TestDarwinRetiredCachesBeforeRecount(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	reads := 0
-	err := visitDarwinNames(ctx, func(n int) ([]string, error) {
-		reads++
-		if n <= 0 || n > 64 || reads > 1 {
-			t.Fatalf("unbounded read or read after cancellation: %d", n)
+	account := darwinRetiredAccount{Residue: []darwinResidue{{Name: "0"}, {Name: "C"}, {Name: "T"}}}
+	account.refresh(ctx, func(ctx context.Context, _ uint32, dir darwinResidue) (darwinResidue, bool) {
+		if dir.Name == "0" {
+			cancel()
 		}
-		return []string{"first"}, nil
-	}, func(string) error { cancel(); return nil })
-	if !errors.Is(err, context.Canceled) || reads != 1 {
-		t.Fatalf("deadline: %v after %d reads", err, reads)
+		return dir, ctx.Err() != nil
+	})
+	if len(account.Residue) != 1 || account.Residue[0].Name != "0" {
+		t.Fatalf("recount starved cache cleanup: %+v", account.Residue)
+	}
+}
+
+func TestDarwinRetiredDirectoryDeadline(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "C"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 128 {
+		if err := os.WriteFile(filepath.Join(base, "C", strconv.Itoa(i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := root.Lstat("C")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	left, present := emptyDarwinCache(ctx, root, darwinResidue{Name: "C", Device: info.Sys().(*syscall.Stat_t).Dev}, info.Sys().(*syscall.Stat_t).Ino, func() error {
+		calls++
+		cancel()
+		return nil
+	})
+	if !present || calls != 1 || left.Name != "C" {
+		t.Fatalf("cleanup deadline: present=%v calls=%d residue=%+v", present, calls, left)
+	}
+	if names, err := darwinNames(root, "C"); err != nil || len(names) != 128 {
+		t.Fatalf("deleted after cancellation: %d files, %v", len(names), err)
+	}
+
+	// The UID becomes busy between the first and second unlinks in one folder.
+	calls = 0
+	_, present = emptyDarwinCache(t.Context(), root, left, info.Sys().(*syscall.Stat_t).Ino, func() error {
+		calls++
+		if calls > 1 {
+			return errors.New("process appeared")
+		}
+		return nil
+	})
+	if names, err := darwinNames(root, "C"); err != nil || !present || calls != 2 || len(names) != 127 {
+		t.Fatalf("expected one unlink before process appeared: %d checks, %d files, pending %v, %v", calls, len(names), present, err)
+	}
+	_, present = emptyDarwinCache(t.Context(), root, left, info.Sys().(*syscall.Stat_t).Ino, func() error { return nil })
+	if names, err := darwinNames(root, "C"); err != nil || present != (len(names) > 0) {
+		t.Fatalf("fresh listing disagrees with cleanup: %d files, pending %v, %v", len(names), present, err)
 	}
 }

@@ -418,6 +418,14 @@ func (ledger *darwinRotationLedger) refreshRetiredResidue(ctx context.Context, r
 }
 
 func (account *darwinRetiredAccount) refresh(ctx context.Context, measure func(context.Context, uint32, darwinResidue) (darwinResidue, bool)) {
+	// A large protected sibling can consume every maintenance pass.
+	next := 0
+	for i, dir := range account.Residue {
+		if dir.Name == "C" || dir.Name == "T" {
+			account.Residue[next], account.Residue[i] = dir, account.Residue[next]
+			next++
+		}
+	}
 	left := account.Residue[:0]
 	for _, dir := range account.Residue {
 		if measured, present := measure(ctx, account.UID, dir); present {

@@ -459,5 +459,16 @@ func emptyDarwinFolder(ctx context.Context, parent int, name string, device int3
 		}
 		return nil
 	})
-	return errors.Join(first, err)
+	if first != nil || err != nil {
+		return errors.Join(first, err)
+	}
+	// Removing entries can invalidate the directory offset. Only a fresh
+	// read from the beginning can establish that nothing remains.
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := f.Readdirnames(1); err != io.EOF {
+		return errors.Join(unix.ENOTEMPTY, err)
+	}
+	return nil
 }
