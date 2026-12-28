@@ -28,7 +28,6 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/internal/startup"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
@@ -40,9 +39,6 @@ import (
 // all build from these, so a dev session runs exactly the pieces the fleet
 // runs, with its own clock, inventory, listener and shutdown policy.
 
-// planners are the ways a queue can decide what runs where.
-var planners = map[string]func() contract.Planner{"": pour.New, "pour": pour.New, "plan": plan.New}
-
 // QueueConfig is one queue node.
 type QueueConfig struct {
 	DB          string         // the queue database
@@ -53,8 +49,8 @@ type QueueConfig struct {
 	Retention   time.Duration // file retention, 72 h by default; 0 keeps everything
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
-	Planner     string        // "plan" for the old planner
-	Shadow      string        // a planner that decides too, and acts on nothing
+	Planner     string        // ignored legacy setting
+	Shadow      string        // ignored legacy setting
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options
 }
@@ -99,19 +95,15 @@ func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 
 func (n *QueueNode) open() error {
 	cfg := n.cfg
-	newPlanner := planners[cfg.Planner]
-	if newPlanner == nil {
-		return fmt.Errorf("unknown planner %q: use \"pour\" or \"plan\"", cfg.Planner)
+	if cfg.Planner != "" {
+		log.Printf("queue: planner %q is ignored, using pour", cfg.Planner)
 	}
-	local := filepath.Dir(cfg.DB)
-	var watch func(contract.Snapshot, contract.Plan)
 	if cfg.Shadow != "" {
-		beside := planners[cfg.Shadow]
-		if beside == nil {
-			return fmt.Errorf("unknown shadow planner %q: use \"pour\" or \"plan\"", cfg.Shadow)
-		}
-		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
+		log.Printf("queue: shadow planner %q is ignored", cfg.Shadow)
 	}
+
+	local := filepath.Dir(cfg.DB)
+
 	if err := cfg.FileStore.validate(local); err != nil {
 		return err
 	}
@@ -187,7 +179,7 @@ func (n *QueueNode) open() error {
 			}
 			return findings
 		},
-		Planner: newPlanner(), Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: pour.New(), Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		FileRetention: cfg.Retention,
 		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}

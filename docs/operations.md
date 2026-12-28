@@ -1574,30 +1574,18 @@ Rehearse on an isolated queue fixture before an authorized cutover. Measure disk
 headroom, transfer and verification time, and restore/rejoin time for the actual
 roots; derive downtime and recovery expectations from that rehearsal.
 
-### Compare or switch the planner
+### The planner
 
-`pour` decides what runs where: it prices every job on every machine. The old
-planner, `plan`, stays as the way back until `pour` has had a clean week. Two
-settings in the queue host's `config.json` name a planner:
-
-- `"planner": "plan"` puts the old one in charge. Remove the line, or name
-  `pour`, to go back; running work and history are the same for both.
-- `"shadow": "plan"` lets the other one decide beside it without acting. Where it
-  would have started or stopped something else, it adds a line to `shadow.jsonl`
-  beside the queue database. The file keeps at most two 64 MB parts.
-  It decides after the queue has moved on, and skips a pass while it still
-  works on the last one.
+The queue uses `pour` for placement, delivery and previews. It logs and ignores
+legacy `planner` and `shadow` settings. To roll back, restore the previous
+release with its default planner. Running attempts keep their grants.
 
 The queue accepts the old `rebuild_for` and `rebuild_projects` settings for
 configuration compatibility. It ignores them. Historical GPU translation
 records and proofs remain readable. Keep `"rebuild_for": []` if rolling back to
 a release that could start translated jobs.
 
-Restart the queue role after any of these changes. An unknown name stops it from
-starting. `myce health`, advice on what else a job could run on, and the model
-gateway's preview all come from the planner in charge.
-
-If either planner crashes while in charge, nothing new starts, running work goes
+If the planner crashes, nothing new starts, running work goes
 on, and `myce health` shows `planner_failed` with the cause. The queue tries
 again at every pass. The crash itself is in the queue's log.
 

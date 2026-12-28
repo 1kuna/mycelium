@@ -16,7 +16,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -172,7 +172,7 @@ func (q *Queue) replyJob(j *store.Job, err error, unlock func()) (contract.Job, 
 			if est != nil {
 				fillEstimates(&snap, est)
 			}
-			ports = plan.ComparePorts(snap, q.cfg.Planner, q.cfg.Planner.Plan(snap))
+			ports = pour.ComparePorts(snap, q.cfg.Planner.Plan(snap))
 		}
 	}
 	if ports != nil && !out.State.Terminal() {
@@ -684,14 +684,13 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 	if est != nil {
 		fillEstimates(&s, est)
 	}
-	if p, ok := q.cfg.Planner.(contract.IdleReleaser); ok {
-		// It answers from this snapshot in a few passes. A busy fleet reports
-		// more often than that, so waiting for a quiet moment would answer nobody.
-		return p.IdleRelease(s, engines, func() bool { return ctx.Err() == nil && (current == nil || current()) })
-	}
-	return plan.IdleRelease(s, engines, func() bool {
+	answer := pour.IdleRelease(s, engines, func() bool {
 		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
 	})
+	if q.placementVersion.Load() != version {
+		return contract.IdleRelease{}
+	}
+	return answer
 }
 
 // View is a consistent read of current facts and the latest plan, plus

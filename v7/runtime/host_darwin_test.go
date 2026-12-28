@@ -24,7 +24,7 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
-	scheduler "mycelium/v7/plan"
+	scheduler "mycelium/v7/pour"
 )
 
 func TestDarwinLaunchGroupPermissionError(t *testing.T) {

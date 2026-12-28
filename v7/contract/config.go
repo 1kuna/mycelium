@@ -44,10 +44,10 @@ type NodeConfig struct {
 	Path          string        `json:"path,omitempty"`                  // the service PATH, after tools from completed environment build steps
 	UnitEnv       string        `json:"unit_environment_file,omitempty"` // Linux: non-secret variables the unit loads, such as GPU library paths
 	HealthHook    string        `json:"health_hook,omitempty"`           // queue role: executable that receives health alerts
-	Planner       string        `json:"planner,omitempty"`               // queue role: "plan" for the old planner
+	Planner       string        `json:"planner,omitempty"`               // ignored legacy setting
 	RebuildFor    []string      `json:"rebuild_for,omitzero"`            // legacy GPU translation setting, retained for queue configuration and rollback
 	RebuildOnly   []string      `json:"rebuild_projects,omitzero"`       // legacy GPU translation setting, retained for queue configuration and rollback
-	Shadow        string        `json:"shadow,omitempty"`                // queue role: a planner that also decides, acting on nothing, into shadow.jsonl beside the database
+	Shadow        string        `json:"shadow,omitempty"`                // ignored legacy setting
 	Standbys      bool          `json:"standbys,omitempty"`              // queue role: send every decision through a log that other machines can hold, to take over (#1176)
 	Member        bool          `json:"member,omitempty"`                // queue role: installed by this machine's worker, to hold a copy of a queue that began elsewhere
 	NotifyAllow   []string      `json:"notify_allow,omitempty"`          // queue role: hosts, addresses and CIDRs completion receivers may use besides public HTTPS

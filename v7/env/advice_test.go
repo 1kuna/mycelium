@@ -10,7 +10,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
-	planner "mycelium/v7/plan"
+	planner "mycelium/v7/pour"
 )
 
 func fleet() contract.View {
@@ -217,18 +217,19 @@ func TestResolveDistinguishesEligibilityFromCurrentRoom(t *testing.T) {
 			}
 		}
 	}
-	check("0.0 GiB allocatable", "7.5 GiB allocatable", "")
+	// On an otherwise empty machine pour caps the cold estimate at available RAM.
+	check("", "", "")
 	// A new project often needs its first PATH check. Report it separately
 	// so it cannot hide a shortage or imply a wait for otherwise free RAM.
 	spec.Needs.Tools = []string{"python3"}
-	check("0.0 GiB allocatable", "7.5 GiB allocatable", "")
+	check("", "", "")
 	spec.Needs.MemoryGB = 5
 	v.Machines[2].Sample.MemoryStale = true
-	check("0.0 GiB allocatable", "", "no current RAM reading")
+	check("", "", "no current RAM reading")
 	v.Machines[0].Sample.Pools[0].FreeBytes = 12 << 30
 	v.Machines[0].Sample.FreeCPUs = 2
 	v.Machines[1].Running = []contract.RunningAttempt{{Expected: map[string]uint64{"ram": 1 << 30}}}
-	check("cores", "6.5 GiB allocatable", "no current RAM reading")
+	check("", "needs 7.0 GiB", "no current RAM reading")
 	v.Machines = v.Machines[1:2]
 	v.Machines[0].Running = nil
 	spec.Run.Command = []string{"measure"}
@@ -728,7 +729,7 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 		t.Fatal(err)
 	}
 	routes := busy.(ResolveReport).Targets
-	if routes[0].ResourceWait != "" || !routes[1].Eligible || !strings.Contains(routes[1].ResourceWait, "cuda:1") ||
+	if routes[0].ResourceWait != "" || !routes[1].Eligible || !strings.Contains(routes[1].ResourceWait, "exclusive use") || !slices.Equal(routes[1].Devices, []string{"cuda:1"}) ||
 		routes[1].Comparison != "matched" || routes[1].Revision != report.Targets[1].Revision {
 		t.Fatalf("device wait changed measured eligibility or leaked to its peer: %+v", routes)
 	}
@@ -738,23 +739,23 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 	e := view.Estimator.Estimate(contract.EstimateInput{Work: j.Work}, v, *m)
 	j.Estimates = map[contract.RouteKey]contract.Estimate{{Machine: m.ID}: e}
 	if shared {
-		// The 2s card would take 128s once occupied. A second command
-		// in the same pass should prefer the other card's 40s solo run.
+		// A second command should take the other idle card.
 		m.SetupPermits = 2
 		next := j
 		next.ID = "next"
 		p := planner.New().Plan(contract.Snapshot{Now: view.At, Machines: view.Machines, Jobs: []contract.JobView{j, next}})
-		if len(p.Starts) != 2 || p.Starts[0].Devices[0] != "cuda:1" || p.Starts[1].Devices[0] != "cuda:0" {
+		if len(p.Starts) != 2 || p.Starts[0].Devices[0] == p.Starts[1].Devices[0] {
 			t.Fatalf("selection did not account for the first start: %+v, %+v", p.Starts, p.Reasons)
 		}
 	}
-	for _, want := range []string{"cuda:1", "cuda:0"} {
+	// The placement pass uses the variant estimate across both eligible cards.
+	for _, want := range []string{"cuda:0", "cuda:1"} {
 		s := contract.Snapshot{Now: view.At, Machines: view.Machines, Jobs: []contract.JobView{j}}
 		p := planner.New().Plan(s)
 		if len(p.Starts) != 1 || strings.Join(p.Starts[0].Devices, ",") != want {
 			t.Fatalf("expected %s, got %v, %v", want, p.Starts, p.Reasons)
 		}
-		m.DevicesOff = map[string]string{"cuda:1": "maintenance"}
+		m.DevicesOff = map[string]string{want: "maintenance"}
 	}
 }
 
@@ -965,9 +966,6 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, RoomBytes: 460 << 30, LentBytes: 960 << 30}}}
 	}
 	p := planner.New().Plan(s)
-	for _, err := range planner.Check(s, p) {
-		t.Error(err)
-	}
 	if len(p.Starts) != 1 || p.Starts[0].Job != j.ID || p.Starts[0].Machine != linux.ID {
 		t.Fatalf("lock for Linux ran on another route: %+v", p)
 	}

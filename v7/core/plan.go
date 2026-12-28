@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
@@ -103,7 +103,7 @@ func (q *Queue) rechecks(now time.Time, m contract.MachineView, jobs []contract.
 		if own, ok := q.cfg.Planner.(contract.Deliverer); ok {
 			d.Delivery = own.Delivery(now, q.policy, m, jobs)
 		} else {
-			d.Delivery = plan.NewDelivery(now, q.policy, m, jobs)
+			d.Delivery = pour.New().(contract.Deliverer).Delivery(now, q.policy, m, jobs)
 		}
 	})
 	return d
@@ -203,10 +203,8 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 		if b, ok := q.cfg.Blobs.(interface{ StandBy(map[string]string) }); ok {
 			b.StandBy(at)
 		}
-		q.portAdvice = plan.ComparePorts(snap, q.cfg.Planner, p)
-		if q.cfg.Watch != nil {
-			q.cfg.Watch(snap, p)
-		}
+		q.portAdvice = pour.ComparePorts(snap, p)
+
 		if q.cfg.Show != nil {
 			q.cfg.Show(snap, p, q.obs)
 		}

@@ -305,7 +305,7 @@ not what they say. These stay readable:
 | The number of pages and of changes, there too | SQLite reads them there before it has a page |
 | Which page numbers a commit changed, how many, and their checksums | The members apply and check pages without the key |
 | Terms, positions, times and the members' names and addresses, in `log.db`, `base` and `standby.proof` | The members agree by these |
-| `settings.json`: planner and retention settings, the allowed receiver addresses and the NAS folder | A member needs them to start as the queue, before it reaches the queue |
+| `settings.json`: rebuild and retention settings, the allowed receiver addresses and the NAS folder | A member needs them to start as the queue, before it reaches the queue |
 | Checksums of each page before encryption, in SQLite's write-ahead log on a machine that runs the queue or did last | SQLite computes them. They're no key to unknown text, but can confirm a guess of a whole page. They aren't sent to other members |
 | Uploads, wheels and feedback taken in while a member runs the queue | They're plain files, as at home, until home, the NAS or a member that may keep them has them |
 | The service's own log: IDs of jobs, machine names, hashes of files, sizes | To find out what went wrong |

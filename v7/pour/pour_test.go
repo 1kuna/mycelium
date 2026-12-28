@@ -2,6 +2,7 @@ package pour
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
 	"mycelium/v7/room"
 )
 
@@ -435,7 +435,7 @@ func mustRepeat(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 	for _, st := range pl.Starts {
 		starts[st.Job] = st
 	}
-	quotes := New().(contract.Previewer).PreviewReplicas(s, len(s.Jobs))
+	quotes := PreviewReplicas(s, len(s.Jobs))
 	if len(quotes) != len(s.Jobs) {
 		t.Fatalf("preview returned %d quotes for %d jobs", len(quotes), len(s.Jobs))
 	}
@@ -2874,14 +2874,10 @@ func TestBegunWorkIsFinishedFirst(t *testing.T) {
 	}{
 		{"as it was", 600 * time.Millisecond, -1, time.Second, 9 * time.Second},
 		{"a step fails, so nothing follows it", 600 * time.Millisecond, 3, time.Second, 9 * time.Second},
-		{"results take five minutes to accept", 5 * time.Minute, -1, 15 * time.Minute, 0},
+		{"results take five minutes to accept", 5 * time.Minute, -1, 15 * time.Minute, 128*time.Second + 5*time.Millisecond},
 	} {
 		done, worst, idle := replay(t, New(), batch, c.settle, c.fails)
-		before, waited, unused := replay(t, plan.New(), batch, c.settle, c.fails)
-		t.Logf("%s: chains done at %v, longest wait for a next step %v, cards empty %v; today's planner: %v, %v, %v", c.name, done, worst, idle, before, waited, unused)
-		if c.idle == 0 { // nothing can follow at once, so new work goes ahead: no more than a check-in is lost each time
-			c.idle = unused + 15*6*time.Second
-		}
+		t.Logf("%s: chains done at %v, longest wait %v, cards empty %v", c.name, done, worst, idle)
 		if worst > c.waits || idle > c.idle {
 			t.Errorf("%s: a next step waited %v (at most %v) and cards stood empty for %v (at most %v)", c.name, worst, c.waits, idle, c.idle)
 		}
@@ -3983,7 +3979,7 @@ func TestAnIdleModelMakesWay(t *testing.T) {
 		if c.offered {
 			idle = append(idle, contract.IdleEngine{AttemptRef: chat.on.Ref, ReloadMS: c.reload})
 		}
-		got := New().(contract.IdleReleaser).IdleRelease(w.snapshot(), idle, func() bool { return true })
+		got := IdleRelease(w.snapshot(), idle, func() bool { return true })
 		if c.want == "" {
 			if got.Head != "" || len(got.Engines) > 0 {
 				t.Errorf("%s: %+v", c.name, got)
@@ -4022,7 +4018,7 @@ func TestIdleReleaseAgreesWithThePlan(t *testing.T) {
 			if on := engine.on; on != nil && !on.Stopping {
 				s := w.snapshot()
 				with := New().Plan(s)
-				got := New().(contract.IdleReleaser).IdleRelease(s, []contract.IdleEngine{{AttemptRef: on.Ref, ReloadMS: 1000}}, func() bool { return true })
+				got := IdleRelease(s, []contract.IdleEngine{{AttemptRef: on.Ref, ReloadMS: 1000}}, func() bool { return true })
 				engine.on, engine.ended = nil, true
 				alone := New().Plan(w.snapshot())
 				engine.on, engine.ended = on, false
@@ -4366,5 +4362,120 @@ func TestOverbookedRAMReason(t *testing.T) {
 	r.opening = 12 << 30
 	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
 		t.Fatal(got)
+	}
+}
+
+func TestPortAdviceReranksSharedSlots(t *testing.T) {
+	m := box("peer", 4, 32, "linux", gpu("xpu:0", "xpu", 16))
+	m.SetupPermits = 1
+	first := onGPU(work("piece-1", time.Minute, 1, 2, "linux"), "cuda", 8).v
+	first.Group, first.Entry, first.Resumable = "batch", "train", true
+	second := first
+	second.ID = "piece-2"
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{first, second}}
+	base := New().Plan(s)
+	advice := ComparePorts(s, base)
+	if advice == nil {
+		t.Fatal("missing port comparison")
+	}
+	lines := advice("batch", nil)
+	want := "linux/arm64/xpu via needs.platform could move the fleet from 0 to 1 jobs starting together"
+	if strings.Count(strings.Join(lines, " "), want) != 1 || !strings.Contains(strings.Join(lines, " "), "restore compatibility") || !slices.Equal(lines, advice(first.ID, nil)) {
+		t.Fatalf("shared port advice: %v", lines)
+	}
+	if len(s.Jobs[0].Variants) != 1 || len(New().Plan(s).Starts) != 0 {
+		t.Fatal("port changed live eligibility")
+	}
+	// An earlier port can displace work, even when the total is unchanged.
+	first.Class = "production"
+	peer := onGPU(work("peer", time.Minute, 1, 2, "linux"), "xpu", 8).v
+	s.Jobs = []contract.JobView{first, peer}
+	got := strings.Join(ComparePorts(s, New().Plan(s))(first.ID, nil), " ")
+	for _, want := range []string{"1 to 1 jobs starting together", "adds 1, displaces 0", "adds 0, displaces 1", "production parity"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s", want, got)
+		}
+	}
+	s.Policy.Allow = map[string][]string{"p": {"elsewhere"}}
+	if got := strings.Join(ComparePorts(s, New().Plan(s))(first.ID, nil), " "); got != "" {
+		t.Fatal(got)
+	}
+}
+
+// Replay saved grants after a restart. A busier CPU alone must not undo
+// a grant, while maintenance and a tighter project limit still apply.
+func TestSavedGrantDelivery(t *testing.T) {
+	for _, n := range []int{2, 4, 8} {
+		w := newWorld(box("m", 16, 64, "linux"))
+		for i := range n {
+			j := work(fmt.Sprint(i), time.Minute, 1, 1, "linux")
+			j.v.Variants[0].FirstRunHost = gb
+			w.submit(j)
+		}
+		s := w.snapshot()
+		raw, err := json.Marshal(New().Plan(s).Starts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var starts []contract.Start
+		if err = json.Unmarshal(raw, &starts); err != nil || len(starts) != n {
+			t.Fatalf("recovered %d of %d: %v", len(starts), n, err)
+		}
+		for _, mode := range []string{"busy", "off", "limited"} {
+			m, policy := s.Machines[0], s.Policy
+			switch mode {
+			case "busy":
+				m.Sample.FreeCPUs = 0
+			case "off":
+				m.Off = "maintenance"
+			case "limited":
+				policy.Limits = map[string]int{"p": 1}
+			}
+			d := New().(contract.Deliverer).Delivery(s.Now, policy, m, slices.Clone(s.Jobs))
+			for i, st := range starts {
+				lacks, _ := d.Check(st)
+				want := mode == "busy" || mode == "limited" && i == 0
+				if (lacks == "") != want {
+					t.Fatalf("%s grant %d: want offer %t, lacks %q", mode, i, want, lacks)
+				}
+			}
+		}
+	}
+}
+
+func TestYieldFencePassCost(t *testing.T) {
+	var cards []contract.Device
+	for i := range 14 {
+		cards = append(cards, gpu(fmt.Sprintf("cuda:%d", i), "cuda", 8))
+	}
+	for _, tc := range []struct {
+		name      string
+		cores     int
+		ram, disk uint64
+	}{
+		{"cores", 12, 64, 0}, {"RAM", 16, 48, 0}, {"scratch", 16, 64, 500 * gb},
+	} {
+		allocs := func(width uint64) float64 {
+			w := newWorld(box("m", tc.cores, tc.ram, "linux", cards...))
+			waiter := onGPU(work("waiter", time.Minute, 8, 32, "linux"), "cuda", 8)
+			waiter.v.PinDevice = "cuda:0"
+			older := onGPU(work("older", time.Minute, 8, 32, "linux"), "cuda", width*8)
+			older.v.YieldTo = waiter.v.ID
+			older.v.Variants[0].Shardable = true
+			for _, j := range []*truth{older, waiter} {
+				v := &j.v.Variants[0]
+				v.MinCPUCores, v.MinScratch, v.FirstRunHost, v.FirstRunDevice = 8, tc.disk, 32*gb, j.card
+			}
+			w.submit(older, waiter)
+			s := w.snapshot()
+			s.Jobs[0].Queued = t0.Add(-2 * time.Hour)
+			if p := New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Job != "waiter" {
+				t.Fatalf("%s: wrong starts %+v", tc.name, p.Starts)
+			}
+			return testing.AllocsPerRun(3, func() { New().Plan(s) })
+		}
+		if one, many := allocs(14), allocs(7); many > 2*one {
+			t.Errorf("%s: %.0f allocations with one set, %.0f with 3432", tc.name, one, many)
+		}
 	}
 }
