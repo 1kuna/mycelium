@@ -787,10 +787,10 @@ func (q *Queue) requeue(w *txn, j *store.Job, why string) {
 		j.WaitingSince = w.now
 	}
 	j.State = contract.StateQueued
-	w.note(j.ID, why)
 	if h := store.PieceHold(w.jobOr(j.Parent)); h != nil {
 		q.pause(w, j, *h)
 	}
+	w.note(j.ID, why)
 }
 
 // retainedJobFiles lists what the job keeps after finishing.

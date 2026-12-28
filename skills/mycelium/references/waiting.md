@@ -18,6 +18,7 @@ When a job is still active, `myce wait` says it will report the outcome.
 For one job, `myce wait ID` and ordinary project commands also show a short
 waiting line and a running line if they see those stages. Progress goes to
 stderr. `myce wait --summary` and multi-job waits skip the individual stages.
+An attached `myce run` and `myce logs ID` show the recorded reason for each retry.
 Failed commands include the cause, exit code, available last output and
 next step. With `myce wait --summary`, success reports only outcome counts.
 For production jobs and jobs with `worker_data: ephemeral`, summary reports

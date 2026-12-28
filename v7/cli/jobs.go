@@ -334,27 +334,34 @@ func groupLines(rows []outcome, groups, names int, rest string) []string {
 	return lines
 }
 
-// jobHistory reads through the first page's high-water mark, so a busy job
-// cannot keep moving the end of the history while the CLI is reading it.
 func jobHistory(ctx context.Context, out io.Writer, c *client.Client, path string) error {
+	history, err := readJobHistory(ctx, c, path)
+	if err != nil {
+		return err
+	}
+	return printJSON(out, history)
+}
+
+// readJobHistory reads through the first page's high-water mark.
+func readJobHistory(ctx context.Context, c *client.Client, path string) (contract.LedgerPage, error) {
 	var history contract.LedgerPage
 	if err := c.Call(ctx, http.MethodGet, path, nil, &history); err != nil {
-		return err
+		return history, err
 	}
 	q := url.Values{"high_water": {strconv.Itoa(history.HighWater)}}
 	for history.HasMore {
 		q.Set("after", strconv.Itoa(history.Next))
 		var next contract.LedgerPage
 		if err := c.Call(ctx, http.MethodGet, path+"?"+q.Encode(), nil, &next); err != nil {
-			return err
+			return history, err
 		}
 		if next.Next <= history.Next && next.HasMore {
-			return errors.New("job history pagination did not advance")
+			return history, errors.New("job history pagination did not advance")
 		}
 		history.Entries = append(history.Entries, next.Entries...)
 		history.Next, history.HasMore = next.Next, next.HasMore
 	}
-	return printJSON(out, history)
+	return history, nil
 }
 
 // printLocal adds this machine's view (local.{queue,host}) to the status
@@ -975,7 +982,13 @@ func logs(ctx context.Context, s stdio, args []string) error {
 			fmt.Fprintln(s.err, "next:", action)
 		}
 	}
+	retries := retryNotes{client: c, job: j.ID}
 	if j.Spec.Logs == "none" {
+		if *after == 0 {
+			if err := retries.show(ctx, s.err, retryAttempt(j.Attempt, j.State)); err != nil {
+				return err
+			}
+		}
 		_, err := fmt.Fprintln(s.out, "logs are disabled for this job (logs: none)")
 		showKept(j)
 		return err
@@ -989,12 +1002,16 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		if text == "" {
 			return nil
 		}
-		if l.Attempt != shown && (shown >= 0 || l.Attempt == 0) {
-			label := fmt.Sprintf("[attempt %d]\n", l.Attempt)
-			if l.Attempt == 0 {
+		if l.Attempt != shown {
+			label := ""
+			if reason := retries.take(ctx, l.Attempt); reason != "" {
+				label = attemptReasonLine(l.Attempt, reason)
+			} else if l.Attempt == 0 {
 				label = "[attempt 0: environment failure]\n"
+			} else if shown >= 0 {
+				label = fmt.Sprintf("[attempt %d]\n", l.Attempt)
 			}
-			if midLine {
+			if label != "" && midLine {
 				label = "\n" + label
 			}
 			text = label + text
@@ -1004,13 +1021,22 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	err = drainLogs(ctx, c, j.ID, &cursor, print)
+	if err == nil && *after == 0 {
+		err = retries.show(ctx, s.err, retryAttempt(j.Attempt, j.State))
+	}
 	var failed bool
 	if err == nil && *followFlag {
 		failed, err = waitJobs(ctx, c, []string{j.ID}, false, func(w contract.WaitState, changed bool) error {
 			if err := reportHold(s, w, changed); err != nil {
 				return err
 			}
-			return drainLogs(ctx, c, j.ID, &cursor, print)
+			if err := drainLogs(ctx, c, j.ID, &cursor, print); err != nil {
+				return err
+			}
+			if *after == 0 {
+			return retries.show(ctx, s.err, retryAttempt(w.Attempt, w.State))
+			}
+			return nil
 		})
 	}
 	if err != nil {
