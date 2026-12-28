@@ -36,7 +36,12 @@ func (r *jobUVFixtureRunner) Start(ctx context.Context, s contract.ProcessSpec) 
 }
 
 func TestJobUVCacheNestedProject(t *testing.T) {
-	need(t, "uv")
+	if _, err := exec.LookPath("uv"); err != nil {
+		if os.Getenv("CI") != "" || os.Getenv("MYCE_TEST_REQUIRE_UV") == "1" {
+			t.Fatalf("uv is required for this test: %v", err)
+		}
+		t.Skip("requires uv")
+	}
 	need(t, "python3")
 	root := t.TempDir()
 	source, scratch := filepath.Join(root, "source"), filepath.Join(root, "scratch")

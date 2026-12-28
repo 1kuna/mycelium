@@ -166,6 +166,7 @@ jobs:
           sudo apt-get "${ubuntu[@]}" install -y fuse2fs fuse3 e2fsprogs bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           pipx install uv==0.9.27
+          echo "$(pipx environment --value PIPX_BIN_DIR)" >> "$GITHUB_PATH"
       - name: Keep disposable test databases in memory
         if: startsWith(matrix.name, 'core-')
         run: &memory-disk |
@@ -234,7 +235,9 @@ jobs:
         with:
           go-version-file: go.mod
       - if: endsWith(matrix.name, 'packages')
-        run: pipx install uv==0.9.27
+        run: |
+          pipx install uv==0.9.27
+          echo "$(pipx environment --value PIPX_BIN_DIR)" >> "$GITHUB_PATH"
       - name: Run native macOS tests
         env:
           # Three cores: more packages at once starve the workers they start.
