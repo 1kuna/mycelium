@@ -94,7 +94,7 @@ new `--key`.
 
 A plain command's files come back by themselves. A saved entry's don't: add
 `--out DIR`. For a job file, or later, use `myce result JOB_ID --out DIR`.
-[Wait for several jobs, or be woken](../t3-binding.md)
+[Wait for several jobs](waiting.md#wait), or [be woken](../t3-binding.md)
 
 Put requirements, class, command and files at the top level of an entry or
 spec, and opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#advanced-settings).

@@ -24,6 +24,7 @@ For production jobs and jobs with `worker_data: ephemeral`, summary reports
 give the cause and exit code on failure, with a `myce logs ID` command when
 logs are enabled. Jobs with `logs: none` have no log excerpt.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
+Save each ID as it is printed, even if that submission then reports an error.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
 outputs add the piece key to the path. Use `--verbose` for status, retry
