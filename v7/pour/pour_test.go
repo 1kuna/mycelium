@@ -46,8 +46,8 @@ func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
 		s.Now = t0.Add(age)
 		p := New().Plan(s)
 		r := p.Reasons[head.v.ID]
-		if r.Code != contract.ReasonCustodyUnconfirmed || r.Owner != contract.OwnerOperator || r.By != nil ||
-			r.Machine != m.ID || !strings.Contains(r.Detail, "previous/2") ||
+		if r.Code != contract.ReasonWaitingForRoom || r.Owner != contract.OwnerMycelium || r.By != nil ||
+			r.Machine != m.ID || !strings.Contains(r.Detail, "exclusive use") ||
 			len(p.Fences) != 0 || len(p.Starts) != 0 || len(p.Stops) != 0 {
 			t.Fatalf("after %s: reason %+v, starts %+v, stops %+v, fences %+v", age, r, p.Starts, p.Stops, p.Fences)
 		}
