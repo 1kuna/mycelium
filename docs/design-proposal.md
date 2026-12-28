@@ -162,12 +162,13 @@ owner or Mycelium) and a clearing condition. Every resource withheld from
 waiting work names its holder the same way: a live attempt, a fence for a named
 head, or a paused job and its owner.
 
-- A Mycelium-owned reason also carries `by`, the time it should have cleared,
+- A Mycelium-owned reason also carries `by`, a forecast in the planner and JSON,
   derived from measurements: a release grace, the next check-in, a build's
   expected time, a head's expected start. Waiting for room is the exception: it
   has no `by` when the room is held by work that never ends by itself, because
   any time would be made up. No other reason Mycelium can't bound is allowed. It is either a constraint someone else owns, with their next action,
-  or a defect.
+  or a defect. Wait messages give the reason and next action. A scheduled
+  machine return can include its time.
 - A job says "can't run anywhere" only when every machine rules it out.
   Otherwise its reason is the one on the machine where it is nearest to starting.
 - **Idle while waiting is a defect.** A slot (a card or a CPU pool) that has room

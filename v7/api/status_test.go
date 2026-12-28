@@ -190,7 +190,7 @@ func TestStatusDocument(t *testing.T) {
 			room = j
 		}
 	}
-	if room.Reason != "waiting_for_room (owner mycelium) on m1: room frees (expected to clear by 2026-12-08T12:10:00Z)" || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
+	if room.Reason != "waiting_for_room (owner mycelium) on m1: room frees" || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
 		t.Errorf("waiting job = %+v", room)
 	}
 	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: check m2 and the retained job failures with myce status --history" {
@@ -207,13 +207,13 @@ func TestStatusDocument(t *testing.T) {
 	}
 }
 
-func TestStatusDropsPastHoldForecast(t *testing.T) {
+func TestStatusDoesNotMarkOrdinaryHoldsOverdue(t *testing.T) {
 	v := statusFixture()
 	v.At = t0.Add(11 * time.Minute)
 	s := Status(v, nil)
 	for _, job := range s.Jobs {
 		if job.ID == "wait-room" {
-			if want := "waiting_for_room (owner mycelium) on m1: room frees (later than expected)"; job.Reason != want {
+			if want := "waiting_for_room (owner mycelium) on m1: room frees"; job.Reason != want {
 				t.Fatalf("reason %q, want %q", job.Reason, want)
 			}
 			return

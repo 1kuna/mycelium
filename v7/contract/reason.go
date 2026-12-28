@@ -155,7 +155,7 @@ func (h Hold) Summary() string {
 	return h.SummaryAt(time.Now())
 }
 
-// SummaryAt renders the current wait against the clock of its snapshot.
+// SummaryAt includes a scheduled machine return when it lies after the snapshot.
 func (h Hold) SummaryAt(now time.Time) string {
 	if h.Code == "" {
 		return h.Reason
@@ -165,18 +165,8 @@ func (h Hold) SummaryAt(now time.Time) string {
 		text += " on " + h.Scope
 	}
 	text += ": " + h.Detail
-	if h.Deadline != nil {
-		if !h.Deadline.After(now) {
-			if h.Owner == OwnerMycelium {
-				return text + " (later than expected)"
-			}
-			return text
-		}
-		when := h.Deadline.Format(time.RFC3339Nano)
-		if h.Code == ReasonMachineOff {
-			when = h.Deadline.Local().Format("2006-01-02 15:04:05 MST -07:00")
-		}
-		text += " (expected to clear by " + when + ")"
+	if h.Code == ReasonMachineOff && h.Deadline != nil && h.Deadline.After(now) {
+		text += " (scheduled return " + h.Deadline.Local().Format("2006-01-02 15:04:05 MST -07:00") + ")"
 	}
 	return text
 }
