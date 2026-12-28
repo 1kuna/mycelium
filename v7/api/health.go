@@ -47,6 +47,15 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	report := healthOf(v, project, from, through)
 	report.Reliability = reliability
 	report.Webhooks = webhooks
+	if project == "" {
+		var state struct{ Failure *contract.AlertFailure }
+		if loadSetting(r.Context(), s.q, noticeKey, &state) == nil {
+			report.AlertFailure = state.Failure
+		}
+	}
+	if s.o.HookRetrying != nil && project == "" {
+		report.HookRetrying = s.o.HookRetrying()
+	}
 	if s.o.RecordRetention != nil {
 		state := s.o.RecordRetention()
 		report.RecordRetention = &state
@@ -175,7 +184,8 @@ func healthOf(v contract.View, project string, from, through time.Time) contract
 	if project == "" {
 		for _, m := range v.Machines {
 			row := &machine(m.ID).row
-			row.Down, row.LastSeen, row.Leftover, row.OOMD = m.Silent && m.Off == "", m.Sample.At, m.BuildCleanup, m.Inventory.OOMD
+			row.MachineCare = m.Inventory.MachineCare
+			row.Down, row.LastSeen, row.Leftover, row.OOMD = m.Silent && m.Off == "", m.LastSeen, m.BuildCleanup, m.Inventory.OOMD
 		}
 		for _, d := range v.Plan.DeviceFits {
 			machine(d.Machine).row.Devices = append(machine(d.Machine).row.Devices, d)

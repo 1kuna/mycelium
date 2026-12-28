@@ -220,7 +220,7 @@ func TestFeedbackDoesNotExposeReportsOverHTTP(t *testing.T) {
 func TestFeedbackDiscoveryAndMissingFieldDiagnostic(t *testing.T) {
 	var out, stderr bytes.Buffer
 	if code := cli.Main([]string{"--help"}, strings.NewReader(""), &out, &stderr); code != 0 ||
-		!strings.Contains(out.String(), "wait     Wait for one or more jobs and fetch outputs with --out") ||
+		!strings.Contains(out.String(), "wait     Get job outcomes without polling (optional --out DIR)") ||
 		!strings.Contains(out.String(), "feedback Report private workflow feedback") {
 		t.Fatalf("main help exit %d: %s %s", code, out.String(), stderr.String())
 	}

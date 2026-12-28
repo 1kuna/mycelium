@@ -20,7 +20,7 @@ import (
 )
 
 // Status projects one View into the compact status document: counts,
-// MY-52's numbers, alerts, one row per machine, current and paused jobs, and
+// fleet metrics, alerts, one row per machine, current and paused jobs, and
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
 	return compactStatus(v, local, idleSpells(v), true)
@@ -213,10 +213,13 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 		detail = append(detail, "off: "+m.Off)
 	case m.Silent:
 		c.State = "silent"
-		if m.Sample.At.IsZero() {
+		switch {
+		case !m.LastSeen.IsZero():
+			detail = append(detail, "missed check-ins since "+m.LastSeen.UTC().Format(time.RFC3339))
+		case !v.OpenedAt.IsZero():
+			detail = append(detail, "has not checked in since this queue opened")
+		default:
 			detail = append(detail, "never checked in")
-		} else {
-			detail = append(detail, "missed check-ins since "+m.Sample.At.UTC().Format(time.RFC3339))
 		}
 	case !m.Fresh:
 		c.State = "unknown"
@@ -310,6 +313,8 @@ func alertNext(a contract.Alert) string {
 		return "install the queue's release on " + a.Machine
 	case contract.AlertPlannerFailed:
 		return "read the crash in the queue's log; the queue plans again on its own once the cause is gone"
+	case contract.AlertMemoryUnreadable:
+		return "check that the worker on " + a.Machine + " can read the RAM counters in /proc/meminfo"
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":
@@ -322,11 +327,10 @@ func alertNext(a contract.Alert) string {
 	return "myce status --sections health"
 }
 
-// ---- MY-52's numbers --------------------------------------------------------
+// ---- fleet metrics --------------------------------------------------------
 
 // busyWindow is the span of device time the GPU share covers: the queue
-// keeps finished jobs' records for its file retention (72 h by default,
-// MY-47), so this is the longest span whose attempts the view still holds.
+// keeps finished jobs' records for its file retention (72 h by default), so this is the longest span whose attempts the view still holds.
 const busyWindow = 72 * time.Hour
 
 func numbers(v contract.View, spells []spell) contract.FleetNumbers {
@@ -431,7 +435,7 @@ func idleSpells(v contract.View) []spell {
 	return out
 }
 
-// busyShare is MY-52's third number over busyWindow: device time busy with
+// busyShare is GPU utilization over busyWindow: device time busy with
 // non-production attempts over device time production didn't use.
 func busyShare(v contract.View) float64 {
 	from := v.At.Add(-busyWindow)
@@ -492,8 +496,13 @@ func alerts(v contract.View, spells []spell) []contract.Alert {
 	for _, m := range v.Machines {
 		machines[m.ID] = m
 		if m.Silent && m.Off == "" {
-			add(contract.Alert{Code: "machine_silent", Owner: contract.OwnerOperator, Machine: m.ID, Since: m.Sample.At,
-				Text: m.ID + " missed its check-ins since " + m.Sample.At.UTC().Format(time.RFC3339)})
+			since := m.LastSeen
+			text := m.ID + " missed its check-ins since " + since.UTC().Format(time.RFC3339)
+			if since.IsZero() {
+				since = v.OpenedAt
+				text = m.ID + " has not checked in since this queue opened"
+			}
+			add(contract.Alert{Code: "machine_silent", Owner: contract.OwnerOperator, Machine: m.ID, Since: since, Text: text})
 		}
 		for _, d := range m.Inventory.Devices {
 			if d.Fault != "" {
@@ -861,6 +870,7 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Add("Vary", "Accept-Encoding")
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
 		w.Header().Set("Content-Encoding", "gzip")
 		z := statusGzipWriters.Get().(*gzip.Writer)

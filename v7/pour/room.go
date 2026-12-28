@@ -59,6 +59,7 @@ type hold struct {
 	a      *contract.RunningAttempt // nil for this pass's starts
 	r      *route                   // nil when its variant is unknown
 	need   map[string]int64         // what it is expected to take
+	kept   map[string]uint64        // daemon-owned memory that survives a stop
 	full   map[string]int64         // full charges, nil when identical to need
 	cores  float64
 	devs   []string
@@ -219,6 +220,12 @@ func (p *pass) account(m *machine) {
 			h.full = counts[i].Full
 		}
 		h.read, h.rate, h.grows, h.over = counts[i].Read, counts[i].Rate, counts[i].Grows, counts[i].Over
+		if rd != nil {
+			h.kept = rd.ContainerUse
+		}
+		if h.kept["ram"] > 0 && rd.Releasable("ram") <= a.Expected["ram"] {
+			h.over = 0 // stopping the job leaves the container running
+		}
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance
 		switch {
@@ -255,6 +262,7 @@ func (p *pass) account(m *machine) {
 		for name, n := range readings[ref].Footprint {
 			h.need[name] = clamp(n)
 		}
+		h.kept = readings[ref].ContainerUse
 		m.holds = append(m.holds, h)
 		used += h.cores
 	}
@@ -398,7 +406,7 @@ func (m *machine) freeFor(r *route, name string, g gone) int64 {
 	n, more, full := pl.Free, int64(0), !m.relief || r != nil && !r.build && r.j.v.Class == "production"
 	for _, h := range m.holds {
 		if g != nil && g(h) {
-			n += h.need[name]
+			n += max(0, h.need[name]-clamp(h.kept[name]))
 			continue
 		}
 		full = full || h.production()
@@ -451,12 +459,13 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	return devs, devs != nil
 }
 
-// bears says whether what someone is waiting on keeps its room even if every
-// job of unknown size beside it turns out large, as one like it may have. More
-// such work starts whatever others may take: should memory run short, what it
-// outranks goes back, and stopping that beforehand would cost it for nothing.
+// bears leaves room beside a service for each unknown job to turn out
+// large. Once the worker can report level use and can stop work itself,
+// those jobs share room for the largest late jump. A jump can outrun
+// the next reading. A new or climbing job still needs its own room.
 func (m *machine) bears(r *route, g gone) bool {
 	left, room := m.freeFor(r, "ram", g)-r.ram, m.lends(g)
+	var jump int64
 	serves, guess := false, r.guessed
 	if guess {
 		left -= max(0, m.reach(r.j, room)-r.ram)
@@ -468,10 +477,17 @@ func (m *machine) bears(r *route, g gone) bool {
 			serves = true
 		case h.guesses():
 			guess = true
-			left -= max(0, max(m.reach(h.j, room), m.like(h.j).usual)-h.need["ram"])
+			usual := max(h.need["ram"], m.like(h.j).usual)
+			left -= usual - h.need["ram"]
+			extra := max(0, m.reach(h.j, room)-usual)
+			if m.relief && h.read && !h.climbs() && !m.v.Sample.At.Before(m.news(h)) {
+				jump = max(jump, extra)
+			} else {
+				left -= extra
+			}
 		}
 	}
-	return !serves || !guess || urgent(r.j) || left >= 0
+	return !serves || !guess || urgent(r.j) || left >= jump
 }
 
 // widens says whether one more job of unknown size may start. What others have

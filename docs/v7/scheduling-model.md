@@ -15,7 +15,7 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
 1. Take production first, then interactive, then the remaining policy tiers.
    Within each class band, keep the configured tier order, project weight,
    recent use, pipeline stage, front, deadline and queue age. Production
-   can take room from interactive work. [MY-56 and MY-70](../DECISIONS.md#my-56)
+   can take room from interactive work. [Priority](../DECISIONS.md#priority-and-production)
 2. Charge each attempt's expected peak to every pool it uses. Host and device
    demand add on unified RAM. Discrete cards have individual ledgers, and a
    guest lane can add a RAM pool backed by host RAM. An exclusive request or
@@ -36,7 +36,7 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
    device demand. A busy card keeps that width. A command that opts in can
    split an oversized model evenly across the smallest fitting card set.
    The device width, per-card charge and host charge are known before the
-   grant. [GPU placement ruling](../DECISIONS.md#gpu-placement-2026-12-09)
+   grant. [GPU placement ruling](../DECISIONS.md#jobs-and-placement)
 5. Among routes in rank order, minimize expected completion time using wait,
    setup and duration divided by success rate. A tie prefers an immediate
    start, fewer conflicts with jobs that have one opening, a less scarce
@@ -121,7 +121,7 @@ Only production or higher-ranked work can preempt an interactive job. A
 competing batch job waits or uses another route, and disjoint work can
 share the same machine. The worker gives a preempted job its full stop
 grace after SIGTERM. For a job that does not save, that grace is one
-control window. [Interactive preemption ruling](../DECISIONS.md#interactive-preemption-2026-12-11)
+control window. [Interactive preemption ruling](../DECISIONS.md#priority-and-production)
 
 Every wait names who can clear it. A registered fleet with no statically
 compatible route returns an actionable submission error. Temporary

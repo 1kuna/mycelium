@@ -1,7 +1,7 @@
 // Package store is the queue's SQLite database: one table per fact, WAL with
 // synchronous=FULL, short transactions, and an ordered change log. Every
 // committed write is one change set with one sequence number, stable IDs and
-// explicit deletes, published to subscribers after commit (MY-40 stage 1).
+// explicit deletes, published to subscribers after commit.
 package store
 
 import (
@@ -295,8 +295,12 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 	if checked {
 		d.markChecked()
 	} else if suspect || replaced || unproven != nil || !d.checkedLately() {
+		var after time.Duration
+		if s != nil && !suspect && !replaced {
+			after = provenFor
+		}
 		d.background.Add(1)
-		go d.verify(ctx)
+		go d.verify(ctx, after)
 	}
 	if err := d.identify(); err != nil {
 		d.Close()

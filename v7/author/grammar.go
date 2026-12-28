@@ -86,7 +86,7 @@ type spec struct {
 	Advanced            *advanced                `json:"advanced,omitempty" yaml:"advanced,omitempty"`
 }
 
-// advanced is the MY-54 section. Fold moves it onto the flat fields.
+// advanced is the advanced settings section. Fold moves it onto the flat fields.
 type advanced struct {
 	CheckpointPolicy    string               `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
 	WorkerData          string               `json:"worker_data,omitempty" yaml:"worker_data,omitempty"`
@@ -491,11 +491,12 @@ type piece struct {
 }
 
 type source struct {
-	AdapterFile string   `json:"-" yaml:"-"`
-	Paths       []string `json:"paths,omitempty" yaml:"paths,omitempty"`
-	Git         string   `json:"git,omitempty" yaml:"git,omitempty"`
-	Directory   string   `json:"directory,omitempty" yaml:"directory,omitempty"`
-	Snapshot    string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`
+	emptySnapshot bool
+	AdapterFile   string   `json:"-" yaml:"-"`
+	Paths         []string `json:"paths,omitempty" yaml:"paths,omitempty"`
+	Git           string   `json:"git,omitempty" yaml:"git,omitempty"`
+	Directory     string   `json:"directory,omitempty" yaml:"directory,omitempty"`
+	Snapshot      string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`
 }
 
 func (s source) zero() bool { return reflect.ValueOf(s).IsZero() }

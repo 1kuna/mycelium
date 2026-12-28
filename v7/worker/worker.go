@@ -132,7 +132,7 @@ const localNetworkHint = "worker: macOS is blocking this worker's local network 
 const firstPeriod = time.Second
 
 // Run is the worker role. It returns when ctx ends, normally leaving running
-// attempts alive for the next worker process to adopt (MY-55), and with nil
+// attempts alive for the next worker process to adopt, and with nil
 // once the machine has left the fleet (myce leave) and holds nothing: the
 // service stays down until it is started again, which rejoins.
 func Run(ctx context.Context, cfg Config) error {
@@ -216,6 +216,9 @@ type worker struct {
 	sharedAsked       time.Time         // when kept environments last woke the cleaner
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	productionDisk    map[string]uint64 // the same for waiting production
+	prefetchFailed    string
+	prefetchFailure   string
+	modelProgress     *files.ModelProgress
 	prefetchEvictions uint64
 	prefetchHint      string             // coalesce an uninterrupted series of successful hints
 	prefetchActive    string             // may still be finishing after a hint was withdrawn
@@ -1208,6 +1211,7 @@ func (w *worker) cycle(ctx context.Context) {
 		if w.prefetching != nil {
 			w.prefetchEnd()
 		}
+		w.prefetchFailed, w.prefetchFailure, w.modelProgress = "", "", nil
 		w.prefetchHint, w.prefetchActive, w.prefetchStop, w.prefetching = "", "", nil, nil
 	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
@@ -1322,7 +1326,9 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		w.prefetching, w.prefetchEnd = context.WithCancel(ctx)
 	}
 	all := w.prefetching
-	run, stop := context.WithCancel(all)
+	progress := new(files.ModelProgress)
+	w.modelProgress = progress
+	run, stop := context.WithCancel(progress.Track(all))
 	w.prefetchHint, w.prefetchEvictions = job, evictions
 	w.prefetchActive, w.prefetchStop = job, stop
 	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
@@ -1330,7 +1336,11 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		defer stop()
 		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
-			err = stager.Prefetch(all, run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
+			fetch := run
+			if len(inputs.Models) > 0 && !inputs.AllowGatedModels {
+				fetch = files.PublicModelsOnly(fetch)
+			}
+			err = stager.Prefetch(all, fetch, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
 		}
 		w.mu.Lock()
 		// Replacement cancels run under this lock, even if the queue
@@ -1338,15 +1348,41 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		current := run.Err() == nil
 		if current {
 			w.prefetchActive, w.prefetchStop = "", nil
+			if err == nil && w.prefetchFailed == job {
+				w.prefetchFailed, w.prefetchFailure = "", ""
+			} else if err != nil && !requestStale(err) && !strings.Contains(job, "@") {
+				w.prefetchFailed = job
+				w.prefetchFailure = prefetchFailure(err)
+			}
 			if err != nil {
 				w.prefetchHint = ""
 			}
 		}
 		w.mu.Unlock()
-		if current && err != nil {
+		if current && err == nil {
+			w.requestSample()
+		}
+		if current && err != nil && !requestStale(err) {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
 	})
+}
+
+func prefetchFailure(err error) string {
+	if cause, ok := files.CauseOf(err); ok {
+		switch cause.Code {
+		case "model_requires_launch":
+			return "model access requires launch"
+		case "model_snapshot_access":
+			return "the model hub denied access"
+		case "model_snapshot_revision":
+			return "model revision unavailable"
+		case "model_snapshot_mismatch":
+			return "model verification failed"
+		}
+		return strings.ReplaceAll(cause.Class, "_", " ")
+	}
+	return "transfer failed"
 }
 
 func sameJob(a, b string) bool {
@@ -1582,7 +1618,7 @@ func (w *worker) leavingLocked() bool {
 
 // observe takes one sample, or with full false only the memory reading, and
 // applies the worker's own rules to it: memory v2 R4's immediate stop as soon
-// as memory is read, and on a full sample what gives way to the owner (MY-72)
+// as memory is read, and on a full sample what gives way to the owner
 // once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
 	if full {
@@ -1658,7 +1694,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				continue
 			}
 			if i := slices.IndexFunc(s.Attempts, func(r contract.AttemptReading) bool { return r.Ref == a.ref && !r.Incomplete }); i >= 0 {
-				back = contract.AddBytes(back, s.Attempts[i].Footprint["ram"])
+				back = contract.AddBytes(back, s.Attempts[i].Releasable("ram"))
 			} else {
 				back = math.MaxUint64 // nobody knows how much
 			}
@@ -1758,6 +1794,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	}
 	matched := pairedLocked()
 	if matched {
+		if w.prefetchHint != "" && !slices.Equal(w.diskCached, cached) {
+			w.poke()
+		}
 		w.diskReady, w.diskCached = ready, cached
 		w.diskBuilds = builds
 	}
@@ -1799,6 +1838,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 			incomplete := r.Incomplete
 			if incomplete {
 				r = a.reading
+				r.Containers = s.Attempts[i].Containers
 				r.Ref, r.Clean = a.ref, false
 			} else if a.reading.Ref == a.ref {
 				r.Clean = r.Clean && a.reading.Clean
@@ -2075,6 +2115,10 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:             cached,
 		Attempts:           []contract.AttemptReport{},
 		NeededVersion:      w.neededVersion,
+	}
+	if _, ok := w.cfg.API.(contract.PrefetchSource); ok && retain && w.ledger != "" {
+		c.Sample.InputFetch = &contract.InputFetch{Job: w.prefetchActive, Failed: w.prefetchFailed, Failure: w.prefetchFailure}
+		w.modelProgress.Report(c.Sample.InputFetch)
 	}
 	c.Sample.Relieves = true
 	c.BuildRAM = w.cleanupRAMLocked()
@@ -2469,7 +2513,7 @@ func (w *worker) letAllGo() {
 // goodbye tells the queue this machine is going, with the notice a machine
 // sends before it sleeps, so the queue gives it nothing more and moves its
 // work at once. A plain stop or restart with attempts here says nothing:
-// they keep running for the next worker process (MY-55), and moving them
+// they keep running for the next worker process, and moving them
 // would run them twice.
 func (w *worker) goodbye() {
 	final := w.cfg.Final != nil && w.cfg.Final()

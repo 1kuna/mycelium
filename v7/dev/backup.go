@@ -89,6 +89,10 @@ func (b *queueBackup) run(ctx context.Context) {
 		log.Printf("queue backup: %v", err)
 		return
 	}
+	b.runPasses(ctx, cfg)
+}
+
+func (b *queueBackup) runPasses(ctx context.Context, cfg backupConfig) {
 	interval := time.Duration(cfg.IntervalSeconds) * time.Second
 	var wait time.Duration
 	if dir, _, err := files.OpenMountedRoot(cfg.Directory, cfg.Mount); err == nil {
@@ -101,7 +105,9 @@ func (b *queueBackup) run(ctx context.Context) {
 		case <-b.clock.After(wait):
 		}
 	}
+	retry := min(interval, time.Minute)
 	for ctx.Err() == nil {
+		delay := interval
 		if err := b.pass(ctx, cfg); err != nil && ctx.Err() == nil {
 			state := b.health()
 			state.State = "refused"
@@ -109,10 +115,14 @@ func (b *queueBackup) run(ctx context.Context) {
 			state.BytesWritten = 0
 			b.status.Store(&state)
 			log.Printf("queue backup: %v", err)
+			delay = retry
+			retry += min(retry, interval-retry)
+		} else {
+			retry = min(interval, time.Minute)
 		}
 		select {
 		case <-ctx.Done():
-		case <-b.clock.After(interval):
+		case <-b.clock.After(delay):
 		}
 	}
 }

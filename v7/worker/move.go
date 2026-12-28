@@ -383,7 +383,7 @@ func (w *worker) killTreeLocked(a *attempt) {
 }
 
 // backgroundRule keeps work out of the way of who comes first: the owner of a
-// personal machine while they use it (MY-72), and on a Mac the jobs that
+// personal machine while they use it, and on a Mac the jobs that
 // outrank it. Each goes back to normal once they are done. Caller holds w.mu.
 func (w *worker) backgroundRule() {
 	outranked := w.outrankedLocked()
@@ -612,7 +612,7 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 			continue
 		}
 		grant, ok := a.launch.Expected["ram"]
-		u := use{a: a, foot: r.Footprint["ram"], tier: contract.JobTier(a.launch.Class, a.priority)}
+		u := use{a: a, foot: r.Releasable("ram"), tier: contract.JobTier(a.launch.Class, a.priority)}
 		if a.goingLocked(u.foot, now) {
 			leaving = contract.AddBytes(leaving, u.foot)
 			continue

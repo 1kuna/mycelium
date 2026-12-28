@@ -52,6 +52,7 @@ type Options struct {
 	Replaced        func() bool // the queue's executable changed since it started
 	NotifyAllow     []string    // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
 	RecordRetention func() contract.RecordRetentionHealth
+	HookRetrying    func() bool
 	QueueBackup     func() contract.QueueBackupHealth
 	FileCopies      func() contract.FileCopiesHealth
 	Standbys        http.Handler                  // /api/standbys/*: machines that hold the queue, and could

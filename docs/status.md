@@ -124,7 +124,7 @@ example a blocked Local Network permission) even when the queue is down.
 
 `runtime.elapsed_seconds` is the current attempt's run time and
 `runtime.last_accepted_seconds` how long this kind of work took last time (or
-a `reason` it is unknown). Mycelium doesn't predict completion (MY-49).
+a `reason` it is unknown). Mycelium doesn't predict completion.
 `application_progress` echoes what the job wrote to `MYCE_PROGRESS_FILE`
 (stage, counts, `stale`). Checkpoint `progress` counts saved generations, not
 percent. `stall` means a running job has shown no sign of work for far longer

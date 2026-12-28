@@ -62,7 +62,7 @@ type ReplicaQuote struct {
 
 // ---- Machines ----------------------------------------------------------
 
-// MachineKind is what production approval and portability name (MY-51):
+// MachineKind is what production approval and portability name:
 // never a host.
 type MachineKind struct {
 	OS           string   `json:"os"`            // darwin | linux | windows
@@ -108,7 +108,7 @@ type Inventory struct {
 	Sandbox      []string          `json:"sandbox,omitempty"`       // bwrap | landlock | seatbelt
 	Features     []string          `json:"features,omitempty"`      // ExecutionLane.Features of its own lane
 	Containment  string            `json:"containment"`             // cgroup-v2 | none
-	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive (MY-45, MY-62)
+	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive
 	StorageRole  string            `json:"storage_role,omitempty"`
 	SliceGB      float64           `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
 	SliceCores   float64           `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
@@ -191,6 +191,7 @@ type DarwinRepair struct {
 // DarwinJobRetirement describes permanently retired slot UIDs and what
 // remains in their protected storage. Free disk already includes its use.
 type DarwinJobRetirement struct {
+	PendingCleanup    int                     `json:"pending_cleanup,omitempty"`
 	Retired           int                     `json:"retired"`
 	KnownBytes        uint64                  `json:"known_bytes"`
 	Unmeasured        int                     `json:"unmeasured"`
@@ -422,8 +423,30 @@ func (r AttemptReading) MemoryCharge(pool string, expected uint64) (commit, hold
 	return commit, commit - foot
 }
 
+// InputFetch is present on workers that report refused speculative transfers.
+type InputFetch struct {
+	Job     string            `json:"job,omitempty"`
+	Failed  string            `json:"failed,omitempty"`
+	Done    uint64            `json:"done,omitempty"`
+	Total   uint64            `json:"total,omitempty"`
+	ETA     time.Duration     `json:"eta,omitempty"`
+	Failure string            `json:"failure,omitempty"`
+	Refused map[string]string `json:"-"` // queue-local, immutable between plan passes
+}
+
+func (f *InputFetch) Refusal(id string) string {
+	if f == nil {
+		return ""
+	}
+	if f.Failed == id {
+		return cmp.Or(f.Failure, "transfer failed")
+	}
+	return f.Refused[id]
+}
+
 // Sample is one live reading, taken together.
 type Sample struct {
+	InputFetch     *InputFetch     `json:"input_fetch,omitempty"`
 	DiskAt         time.Time       `json:"disk_at,omitzero"`
 	DiskStale      bool            `json:"disk_stale,omitempty"`
 	Sequence       uint64          `json:"sequence,omitempty"` // monotone within the reporting worker session
@@ -524,7 +547,7 @@ func (s Sample) DiskFull() bool {
 	return slices.ContainsFunc(s.Disk, func(v DiskVolume) bool { return v.RoomBytes == 0 })
 }
 
-// OwnerPresence drives lending and freeze (MY-65, MY-72).
+// OwnerPresence drives lending and freeze.
 type OwnerPresence struct {
 	Personal   bool `json:"personal"`
 	LendingOn  bool `json:"lending_on"`  // the owner's switch (menu-bar app), default off for personal
@@ -533,7 +556,7 @@ type OwnerPresence struct {
 	Cool       bool `json:"cool"`
 	Pressure   bool `json:"pressure,omitempty"` // accepted from pre-upgrade workers; use Pool.Short for decisions
 	// Pause is the owner's measured usual pause: a frozen saving job moves
-	// once the owner stays longer (MY-65). 0 = not measured yet.
+	// once the owner stays longer. 0 = not measured yet.
 	Pause time.Duration `json:"usual_pause,omitempty"`
 }
 
@@ -561,7 +584,9 @@ type Load struct {
 
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
 type AttemptReading struct {
-	DeviceOverlap time.Duration `json:"device_overlap,omitempty"` // shared time through this sample
+	ContainerUse  map[string]uint64 `json:"container_use,omitempty"` // memory that survives a stop
+	Containers    string            `json:"containers,omitempty"`
+	DeviceOverlap time.Duration     `json:"device_overlap,omitempty"` // shared time through this sample
 
 	Ref        AttemptRef        `json:"ref"`
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
@@ -1126,7 +1151,7 @@ type Estimate struct {
 	CardPast           uint64        `json:"-"`         // the same for its GPU
 	DeclaredHost       bool          `json:"-"`         // changing the declared size would change PeakHost
 	PeakCard           uint64        `json:"peak_card"` // total balanced device need on discrete cards
-	Cores              float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
+	Cores              float64       `json:"cores"`     // measured cores; declared with no history
 	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
 	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
@@ -1289,6 +1314,9 @@ type Snapshot struct {
 }
 
 type MachineView struct {
+	AgentHost    bool              `json:"agent_host,omitempty"`
+	Holds        HostHolds         `json:"holds,omitempty"`
+	LastSeen     time.Time         `json:"-"`          // when the queue accepted the last check-in
 	Preparing    map[string]uint64 `json:",omitempty"` // builds offered or under way -> the disk each was admitted with
 	ID           string
 	Session      string               `json:"-"`
@@ -1296,20 +1324,21 @@ type MachineView struct {
 	Refusals     map[WorkKey]Refusals `json:"-"` // engine recipe -> why an earlier engine of it couldn't launch here
 	Inventory    Inventory
 	Sample       Sample
-	Role         string            // node | services | interactive (MY-45, MY-62)
+	Role         string            // node | services | interactive
 	Fresh        bool              // an accepted report from this queue session is still on time
 	Silent       bool              // past the check-in deadline or declared lost
+	Lost         bool              // the queue has declared the machine lost, beyond a late check-in
 	Allowance    time.Duration     // measured check-in allowance: bounds waits on this machine's next report
 	Off          string            // non-empty: operator maintenance reason (whole host)
 	DevicesOff   map[string]string // device ID -> reason
-	Lending      bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
+	Lending      bool              // personal: lending switch on and owner away (or "on lends fully")
 	Ready        []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
 	Cached       []string          // input cache keys present
 	RecentInputs map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running      []RunningAttempt
 	DiskLeaving  uint64               `json:",omitempty"` // what attempts whose processes are gone still have on disk, and will give back
 	FilesStay    int                  `json:",omitempty"` // how many of them have files that their worker can't delete
-	Reserve      uint64               // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	Reserve      uint64               // ruled owner reserve on RAM, already reflected in Pool.ReserveBytes
 	AwaitingRAM  bool                 // an immediate stop needs a newer memory reading
 	Unsized      []UnsizedRun         `json:"-"` // the last jobs of unknown size that ended here
 	SetUp        map[string]time.Time `json:"-"` // environment recipe -> when a command last began in one set up here for it
@@ -1409,6 +1438,7 @@ type JobView struct {
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	PriceInputs   bool          `json:",omitempty"` // what it would download is worth pricing
+	ModelInputs   []string      `json:",omitempty"` // snapshot keys among Inputs
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
 	GroupLimit    int           // the parent's max_concurrency, 0 = none
@@ -1912,10 +1942,11 @@ type Plan struct {
 
 	// ProductionNeed is the same for waiting production, which alone may take
 	// the files that production reads. It leaves out the writes already held there.
-	ProductionNeed map[string]map[string]uint64 `json:",omitempty"`
-	Tools          []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
-	Prefetch       map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
-	Yields         map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
+	ProductionNeed   map[string]map[string]uint64 `json:",omitempty"`
+	Tools            []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
+	PublicModelsOnly map[string]bool              `json:",omitempty"` // newly eligible prefetch, no prior authority for gated downloads
+	Prefetch         map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
+	Yields           map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
 
 	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
 	Builds         map[string][]*Build               `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
@@ -1949,6 +1980,8 @@ type PlanFailure struct {
 // waiting for it need. A check-in reads this instead of the jobs, so its cost
 // does not grow with their number.
 type Build struct {
+	LostBuilders []LostBuilder `json:"-"` // recheck before offering this fallback
+
 	Recipe *EnvironmentRecipe
 	Jobs   []string   `json:",omitempty"` // in rank order
 	Form   *FormBuild `json:",omitempty"` // it is rebuilt for this form, and its failure is charged to no job
@@ -1959,6 +1992,11 @@ type Build struct {
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
 	DiskWeight int      `json:",omitempty"` // the lead job's Share
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
+}
+
+// LostBuilder identifies a build the planner discounted because its machine was lost.
+type LostBuilder struct {
+	Machine, Key string
 }
 
 // StillBuilding says whether m has key under way and is blocked only until its
@@ -1983,14 +2021,14 @@ func (p *Plan) Build(machine, key string) *Build {
 func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Variant) *Build {
 	b := p.Build(m.ID, r.Key)
 	if b == nil {
-		stage := &JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
+		stage := *j
 		if m.Inventory.SupportsTargetedStaging() {
 			stage.Variants = slices.Clone(j.Variants)
 			for i, v := range stage.Variants {
 				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)
 			}
 		}
-		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: stage}
+		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: &stage}
 		if j.Spare {
 			b.DiskWeight = 1
 		}
@@ -2046,6 +2084,7 @@ type Sized struct {
 }
 
 type Start struct {
+	HostChoice    string    `json:"host_choice,omitempty"`
 	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
 	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
 	AfterPrewarm  string    `json:",omitempty"` // recipe selected before this start on the same machine
@@ -2070,9 +2109,9 @@ type Start struct {
 type StopCause string
 
 const (
-	StopPreempt  StopCause = "preempt"      // higher tier needs the room (MY-56)
-	StopRank     StopCause = "rank"         // higher priority in the same class band (MY-78)
-	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
+	StopPreempt  StopCause = "preempt"      // higher tier needs the room
+	StopRank     StopCause = "rank"         // higher priority in the same class band
+	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host
 	StopMemory   StopCause = "memory"       // memory v2 R4
 	StopOwner    StopCause = "owner"        // owner return / pressure (worker freezes first)
 	StopLeave    StopCause = "leave"

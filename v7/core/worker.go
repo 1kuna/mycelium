@@ -379,6 +379,7 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 	err := change(func(w *txn) error {
 		w.reportFence = c.Machine
 		rec := q.checkinMachine(w, m, c)
+		w.noteRAMReading(rec, c)
 		if len(rec.CachedResults) > 0 {
 			rec = w.machine(c.Machine)
 			rec.CachedResults = nil
@@ -596,10 +597,31 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// Heartbeats can change available memory without a durable commit.
 	q.placementVersion.Add(1)
 	// Speculative transfers belong to the policy snapshot that selected them.
-	if q.currentTransferPlan() {
-		reply.Prefetch = q.plan.Prefetch[c.Machine]
-	}
 	m := q.machines[c.Machine]
+	if f := c.Sample.InputFetch; f != nil {
+		// A worker reports just its last refusal. Keep earlier ones locally,
+		// without enlarging check-ins or mutating snapshots already being planned.
+		report := *f
+		if prev := m.sample.InputFetch; prev != nil && f.Failed != "" {
+			report.Refused = prev.Refused
+			if id := prev.Failed; id != "" && id != f.Failed {
+				report.Refused = map[string]string{}
+				for job, why := range prev.Refused {
+					if j := q.jobs[job]; j != nil && j.State == contract.StateQueued {
+						report.Refused[job] = why
+					}
+				}
+				if j := q.jobs[id]; j != nil && j.State == contract.StateQueued {
+					report.Refused[id] = prev.Refusal(id)
+				}
+			}
+		}
+		c.Sample.InputFetch = &report
+	}
+	if hint := q.plan.Prefetch[c.Machine]; hint != "" && q.currentTransferPlan() &&
+		(!q.plan.PublicModelsOnly[c.Machine] || c.Sample.InputFetch != nil) && c.Sample.InputFetch.Refusal(hint) == "" {
+		reply.Prefetch = hint
+	}
 	q.checkinHints.heard(c.Machine, c.Session, now)
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
@@ -609,9 +631,11 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	}
 	building := len(contract.ActiveBuilds(c.Environments)) > 0
 	preparing := offered != "" || c.BuildCleanup || c.BuildRAM > 0 || building
-	if changed || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.offered != offered || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
+	// A lost builder can return with exactly its previous report. Its
+	// availability changed even when the environment and sample did not.
+	if changed || m.lost || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.offered != offered || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
-		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
+		!slices.Equal(m.ready, c.Ready) || (c.Sample.HasVolumeLedger() || c.Sample.InputFetch != nil) && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments, m.sample, c.Sample) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
 		(m.buildStaging == nil) != (c.BuildStaging == nil) {
@@ -630,6 +654,9 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	opened := m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := len(c.Attempts) < m.reported
 	m.noteWritten(c)
+	if reading := completedRAMReading(c); reading.After(m.ramReading) {
+		m.ramReading = reading
+	}
 	m.held = map[contract.AttemptRef]string{}
 	for _, r := range c.Attempts {
 		if r.Held != "" {
@@ -791,6 +818,12 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
+			// Only a confirmed fault can carry over to a worker adopting
+			// this session. Every worker starts its own sample sequence.
+			rec.RAMFault.Reading = store.RAMReading{}
+			if !rec.RAMFault.Confirmed || !m.succeeds(c.PreviousSession) {
+				rec.RAMFault = store.RAMReadingFault{}
+			}
 			// A replacement worker must advertise what it can build and unpack itself.
 			rec.Inventory.TargetedIsolatedStaging, rec.Inventory.UnhashedImages, rec.Inventory.SourceParts = false, false, false
 			rec.Leaving, rec.Previous = false, nil
@@ -815,9 +848,45 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		rec.Session, rec.Ledger, rec.Version = c.Session, c.Ledger, c.Version
 		if c.Inventory != nil {
 			rec.Inventory = *c.Inventory
+			if rec.Inventory.Kind.OS != "linux" {
+				rec.RAMFault = store.RAMReadingFault{}
+			}
 		}
 	}
 	return rec
+}
+
+func (w *txn) noteRAMReading(m *store.Machine, c contract.Checkin) {
+	if m.Inventory.Kind.OS != "linux" || m.Off != "" || m.Leaving {
+		return
+	}
+	fault := m.RAMFault
+	reading := completedRAMReading(c)
+	if !reading.After(fault.Reading) {
+		return
+	}
+	if prev := w.q.machines[m.ID]; prev != nil && prev.rec.Session == m.Session && !reading.After(prev.ramReading) {
+		return
+	}
+	if slices.ContainsFunc(c.Sample.Pools, func(p contract.Pool) bool { return p.Name == "ram" }) {
+		if !fault.Since.IsZero() {
+			w.machine(m.ID).RAMFault = store.RAMReadingFault{Reading: reading}
+		}
+		return
+	}
+	if fault.Since.IsZero() {
+		fault.Since = w.now
+	}
+	fault.Reading = reading
+	fault.Confirmed = fault.Confirmed || w.now.Sub(fault.Since) >= machineLossGrace
+	w.machine(m.ID).RAMFault = fault
+}
+
+func completedRAMReading(c contract.Checkin) store.RAMReading {
+	if c.Retry || c.Sample.MemoryStale {
+		return store.RAMReading{}
+	}
+	return store.RAMReading{At: c.Sample.At, Sequence: c.Sample.Sequence}
 }
 
 // reconcile applies one reported attempt that this session holds. It
@@ -1108,6 +1177,11 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
+	// The last speculative refusal changes admission. Byte progress already
+	// rides the existing disk write samples.
+	if (a.InputFetch == nil) != (b.InputFetch == nil) || a.InputFetch != nil && (a.InputFetch.Failed != b.InputFetch.Failed || a.InputFetch.Failure != b.InputFetch.Failure) {
+		return true
+	}
 	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
@@ -1151,6 +1225,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
 	mv.Session, mv.Version = rec.Session, rec.Version
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
+	mv.Holds = q.hostHolds[rec.ID].Active(w.now)
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
 	var peers, granted []*store.Attempt
@@ -1345,8 +1420,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "worker session changed"
 		case a.Stop != nil:
 			withdrawn = "stop: " + string(a.Stop.Cause)
-		case rec.Off != "" || rec.Leaving:
-			withdrawn = "worker off or leaving"
+		case !q.hostOpen(rec, w.jobOr(a.Ref.Job).Spec, w.now):
+			withdrawn = "worker off, held or leaving"
 		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint(d.Launch.Variant):
 			withdrawn = "worker changed since reference placement"
 		case len(a.RebuiltBy) > 0 && formVersion(a) != formsOf(inv):
@@ -1489,10 +1564,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 		return err
 	}
 	files := resultFiles(r)
-	statErr := q.statAll(ctx, "outputs", true, files)
-	if statErr == nil {
-		statErr = q.protect(ctx, spec, files)
-	}
+	statErr := q.checkHeld(ctx, "outputs", spec, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
@@ -1645,10 +1717,7 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 		return ack, err
 	}
 	files := checkpointFiles(p)
-	statErr := q.statAll(ctx, "checkpoint", true, files)
-	if statErr == nil {
-		statErr = q.protect(ctx, spec, files)
-	}
+	statErr := q.checkHeld(ctx, "checkpoint", spec, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {
@@ -1898,7 +1967,7 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 	q.mu.Lock()
 	id, standing := standbyJob(r.Job)
 	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
+	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
@@ -1908,8 +1977,11 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 		q.mu.Unlock()
 		return inputs, nil
 	}
+	publicOnly := q.plan.PublicModelsOnly[r.Machine]
 	q.mu.Unlock()
-	return launchInputs(spec, dep), nil
+	inputs := launchInputs(spec, dep)
+	inputs.AllowGatedModels = !publicOnly
+	return inputs, nil
 }
 
 func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.PrefetchInputs {

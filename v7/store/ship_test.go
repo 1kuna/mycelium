@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -359,26 +358,26 @@ func save(t *testing.T, d *DB, value string) {
 	}
 }
 
-// Another program that tries the running queue's database must not take away the
-// WAL that the commits are read from.
-func TestAnotherReaderLeavesTheWALAlone(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip(err)
-	}
-	_, d := shipped(t, &Shipping{})
+// The full check leaves the time of a takeover to the queue, and comes later.
+func TestTheFullCheckWaitsAfterATakeover(t *testing.T) {
+	clock := contract.NewFakeClock(time.Unix(2e9, 0))
+	was := diskClock
+	diskClock = clock
+	defer func() { diskClock = was }()
+	c, d := shipped(t, &Shipping{})
 	defer d.Close()
-	save(t, d, "a"+strings.Repeat("x", 5*checkpointPages<<10))
-	save(t, d, "b")
-	if out, err := exec.Command(python, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM meta').fetchall(); c.close()", d.path).CombinedOutput(); err == nil || !strings.Contains(string(out), "file is not a database") {
-		t.Fatalf("%v: %s", err, out)
+	checked := func() bool { _, err := os.Stat(c.notes() + checkedSuffix); return err == nil }
+	for range 50 {
+		clock.Advance(provenFor / 100)
+		time.Sleep(time.Millisecond)
 	}
-	if _, err := os.Stat(d.path + "-wal"); err != nil {
-		t.Error(err)
+	if checked() {
+		t.Error("it came at once")
 	}
-	save(t, d, "c")
-	if err := d.Verify(t.Context()); err != nil {
-		t.Error(err)
+	for start := time.Now(); !checked(); time.Sleep(time.Millisecond) {
+		if clock.Advance(provenFor); time.Since(start) > 30*time.Second {
+			t.Fatal("it never came")
+		}
 	}
 }
 

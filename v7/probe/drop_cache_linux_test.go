@@ -7,8 +7,8 @@ import (
 
 func TestDroppableCacheIsWhatADropGivesBack(t *testing.T) {
 	// 40 GiB of cache: 9 mapped, 1 waiting to be written.
-	m := map[string]uint64{"Cached": 45, "Shmem": 5, "Active(file)": 10, "Inactive(file)": 30, "Mapped": 9, "Dirty": 1}
-	if n := cleanCache(m); n != 30 {
+	m := map[string]uint64{"Cached": 45, "Shmem": 5, "Active(file)": 10, "Inactive(file)": 30, "Mapped": 9, "Dirty": 1, "Writeback": 0}
+	if n, measured := cleanCache(m); !measured || n != 30 {
 		t.Fatalf("%d, want 30", n)
 	}
 	now := time.Now()

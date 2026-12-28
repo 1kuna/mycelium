@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -180,7 +181,18 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	return envFromDB(t, filepath.Join(t.TempDir(), "queue.db"))
+	// These queues have many almost-empty tables. Smaller pages also
+	// shrink every WAL frame. Persist the page size before Open starts WAL.
+	file := filepath.Join(t.TempDir(), "queue.db")
+	db, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("PRAGMA page_size=1024; VACUUM")
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return envFromDB(t, file)
 }
 
 func envFromDB(t *testing.T, path string) *env {

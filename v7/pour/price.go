@@ -147,6 +147,14 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 			r.block = p.givenUp(r)
 		}
 	}
+	// A missing model is a prerequisite for GPU admission. Prefetch runs in the background,
+	// so a cold job keeps the device available to work that is already local.
+	if f := m.v.Sample.InputFetch; v.Cards > 0 && f != nil && f.Refusal(j.v.ID) == "" && r.block == nil && r.missing == nil && !r.trial && j.v.State == contract.StateQueued &&
+		j.v.Running == nil && !urgent(j) && !isPrivate(j.v, v) && missingModel(j.v, m) && p.canPrefetch(j.v, m) {
+		at := p.soon(m).Add(r.ready)
+		x := p.reason(contract.ReasonPreparing, m.v.ID, &at, "waiting for its model to be cached")
+		r.block = &x
+	}
 	if r.block == nil && p.now.Before(est.TryAfter) {
 		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
 		x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"
@@ -302,8 +310,8 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	case r.ram <= most:
 	case r.est.HostSource == contract.MemoryDoubled && !rebuilt(v) && most > clamp(r.est.HostPast):
 		r.ram, r.guessed, r.squeezed = most, true, true
-	case m.used() && r.ram <= could:
-	case m.used():
+	case r.last() && r.ram <= could:
+	case r.last():
 		return fmt.Sprintf("it needs about %s and this machine lends %s", gib(r.ram), gib(could))
 	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
 		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
@@ -540,29 +548,45 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	}
 	if r.width > 0 {
 		off := ""
+		var unavailable *contract.Device
+		var remapped bool
 		live := slices.DeleteFunc(slices.Clone(r.cards), func(c *card) bool {
 			why := c.off
-			if why == "" && p.s.Policy.DeviceHeld(m.v.ID, *c.d, j, v) {
+			held := why == "" && p.s.Policy.DeviceHeld(m.v.ID, *c.d, j, v)
+			if held {
 				why = "extension held on " + c.d.ID
 			}
 			if why == "" && !c.d.Unified && c.pool == nil {
 				why = "no memory reading of " + c.d.ID
 			}
-			off = cmp.Or(off, why)
+			if off == "" && why != "" {
+				off = why
+				remapped = held && j.CheckIdentity != "" && j.CheckIdentity != c.d.Identity
+				if c.off != "" {
+					unavailable = c.d
+				}
+			}
 			return why != ""
 		})
 		if len(live) < r.width {
 			switch {
+			case unavailable != nil:
+				x := m.v.MaintenanceReason(unavailable, off)
+				return &x
 			case strings.HasPrefix(off, "extension held"):
-				return say(contract.ReasonExtensionDeviceHold, nil, off)
+				x := say(contract.ReasonExtensionDeviceHold, nil, off)
+				if remapped {
+					x.Clears = "the reserved card returns to its original selector and policy permits the check"
+					x.Next = "verify the physical card and policy before cancelling and reserving a new check window"
+				}
+				return x
 			case strings.HasPrefix(off, "no memory reading"):
 				return say(contract.ReasonMemoryReading, &soon, off)
 			}
-			return say(contract.ReasonMachineOff, nil, off)
 		}
 		r.cards = live
 	}
-	return nil
+	return m.v.HoldReason(j)
 }
 
 // blockOf is what keeps any new work off a machine now.
@@ -571,7 +595,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	var r contract.Reason
 	switch {
 	case v.Off != "":
-		r = p.reason(contract.ReasonMachineOff, v.ID, nil, v.Off)
+		r = v.MaintenanceReason(nil, v.Off)
 	case v.Silent || !v.Fresh:
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
 	case v.CustodyIncomplete:

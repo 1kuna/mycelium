@@ -20,7 +20,7 @@ import (
 	"mycelium/v7/store"
 )
 
-// policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
+// policyDoc is the r6.77 owner policy document.
 type policyDoc struct {
 	ExtensionDeviceHolds []contract.ExtensionDeviceHold `yaml:"extension_device_holds,omitempty"`
 	Version              int                            `yaml:"version"`
@@ -226,7 +226,7 @@ func (q *Queue) strangers(p contract.Policy) string {
 		strings.Join(slices.Sorted(maps.Keys(q.machines)), ", ")
 }
 
-// Parity lists production parity approvals (MY-19, MY-51).
+// Parity lists production parity approvals.
 func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {
@@ -537,14 +537,42 @@ func (q *Queue) extensions() ([]contract.Extension, error) {
 
 // IndexedFile identifies a blob from the same durable index retention uses.
 func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
-	var row store.File
-	var found bool
-	err := q.read(func(tx *store.Tx) error {
+	row, found, err := q.file(sha)
+	return row.FileRef, found, err
+}
+
+func (q *Queue) file(sha string) (row store.File, found bool, err error) {
+	err = q.read(func(tx *store.Tx) error {
 		var err error
 		found, err = tx.Get(store.Files, sha, &row)
 		return err
 	})
-	return row.FileRef, found, err
+	return row, found, err
+}
+
+// FileOwners names everyone a file was stored for. There are none while nothing
+// has named an upload.
+func (q *Queue) FileOwners(sha string) (map[string]int, error) {
+	row, _, err := q.file(sha)
+	return row.For, err
+}
+
+// ProjectOwners names the owners of all files of the projects that is picks, as
+// far as the jobs here show.
+func (q *Queue) ProjectOwners(is func(project string) bool) map[string]int {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	owners, picked := map[string]int{}, map[string]bool{}
+	for _, j := range q.jobs {
+		p := j.Spec.Project
+		if _, asked := picked[p]; !asked {
+			picked[p] = is(p)
+		}
+		if picked[p] {
+			maps.Copy(owners, j.Spec.FileOwners())
+		}
+	}
+	return owners
 }
 
 // OldestFiles snapshots age order without q.mu or any filesystem I/O in

@@ -530,10 +530,8 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 	testAdoptAfterWorkerRestart(t, t.TempDir(), false)
 }
 
-func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
+func workerCustody(t *testing.T, s contract.ProcessSpec) contract.Custody {
 	t.Helper()
-	s := specIn(t, root, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
-	s.PlainPayload = plainDarwin
 	data, _ := json.Marshal(s)
 	self, _ := os.Executable()
 	cmd := exec.Command(self)
@@ -546,6 +544,14 @@ func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
 	if err := json.Unmarshal(out, &c); err != nil {
 		t.Fatal(err)
 	}
+	return c
+}
+
+func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
+	t.Helper()
+	s := specIn(t, root, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
+	s.PlainPayload = plainDarwin
+	c := workerCustody(t, s)
 	if plainDarwin && !strings.HasPrefix(c.Group, "darwin-uid:") {
 		t.Fatalf("expected distinct macOS UID, got %q", c.Group)
 	}
@@ -700,9 +706,32 @@ func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
 			if late {
 				limit = 200 * time.Millisecond
 			}
-			before := contract.SinceBoot(contract.SystemClock{}) + limit
-			s.StartBefore = func() *time.Duration { return &before }
-			s.Record = func(c contract.Custody) error { return syscall.Kill(c.Leader, syscall.SIGSTOP) }
+			s.StartBefore = func() *time.Duration {
+				before := contract.SinceBoot(contract.SystemClock{}) + limit
+				return &before
+			}
+			s.Record = func(c contract.Custody) error {
+				// kill only queues the stop. An already attached launcher can
+				// receive permission before the supervisor actually stops.
+				if err := syscall.Kill(c.Leader, syscall.SIGSTOP); err != nil {
+					return err
+				}
+				var status syscall.WaitStatus
+				for {
+					_, err := syscall.Wait4(c.Leader, &status, syscall.WUNTRACED, nil)
+					if err == syscall.EINTR {
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					// Go's Stopped is false for SIGSTOP on macOS, so read the bits.
+					if status&0xff != 0x7f || syscall.Signal(status>>8) != syscall.SIGSTOP {
+						return fmt.Errorf("supervisor did not stop: %v", status)
+					}
+					return nil
+				}
+			}
 			proc := start(t, New(Config{}), s)
 			if late {
 				time.Sleep(limit)
@@ -752,6 +781,10 @@ func TestHostPressureWhileRecordingCustody(t *testing.T) {
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			s := spec(t, "touch ran")
+			// This test exercises custody's host-pressure cause. Keep its
+			// disposable paths on the ordinary work tree so the test does not
+			// add overlay attachment teardown to the simulated pressure path.
+			s.Dirs.Tmp, s.Dirs.Scratch = s.Dirs.Work, s.Dirs.Work
 			s.Record = func(c contract.Custody) error {
 				return &os.PathError{Op: "write", Path: "private-record", Err: tc.err}
 			}
@@ -1024,7 +1057,15 @@ func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(exitPath(s.Dirs.Root), "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	e := waitExitOf(t, start(t, New(Config{}), s))
+	proc, err := New(Config{}).Start(context.Background(), s)
+	if err != nil {
+		var cause *contract.CauseError
+		if !errors.As(err, &cause) || cause.Cause.Class != "host" || cause.Cause.Code != faultSuper {
+			t.Fatalf("launch error %v", err)
+		}
+		return
+	}
+	e := waitExitOf(t, proc)
 	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
 		t.Fatalf("exit %+v cause %+v", e, e.Cause)
 	}
@@ -1047,7 +1088,7 @@ func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
 			time.Sleep(overlaySetupTimeout + time.Second)
 			_, _ = io.WriteString(supervisor, "exit record\n")
 		}()
-		stream, err := waitForEnvironmentAttachment(t.Context(), exits)
+		stream, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1064,7 +1105,7 @@ func TestStalledEnvironmentAttachmentRefusesRoute(t *testing.T) {
 		exits, supervisor := net.Pipe()
 		defer exits.Close()
 		defer supervisor.Close()
-		_, err := waitForEnvironmentAttachment(t.Context(), exits)
+		_, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 		var refusal *contract.CauseError
 		if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &refusal) || refusal.Cause.Code != "launch_unavailable" {
 			t.Fatalf("stalled attachment did not refuse the worker route: %v", err)
@@ -1080,7 +1121,7 @@ func TestEnvironmentAttachmentHonorsLaunchCancellation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		result := make(chan error, 1)
 		go func() {
-			_, err := waitForEnvironmentAttachment(ctx, exits)
+			_, err := waitForEnvironmentAttachment(ctx, exits, nil)
 			result <- err
 		}()
 		synctest.Wait()
@@ -1104,7 +1145,7 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
 				t.Fatal(err)
 			}
-			_, err = waitForEnvironmentAttachment(t.Context(), exits)
+			_, err = waitForEnvironmentAttachment(t.Context(), exits, nil)
 			if err == nil || errors.Is(err, syscall.ENOSPC) != diskFull || errors.Is(err, contract.ErrPublicViewUnavailable) {
 				t.Fatalf("overlay setup error %v, want typed ENOSPC %t", err, diskFull)
 			}
@@ -1187,7 +1228,7 @@ func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
 			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
 				t.Fatal(err)
 			}
-			_, err = waitForEnvironmentAttachment(t.Context(), exits)
+			_, err = waitForEnvironmentAttachment(t.Context(), exits, nil)
 			var failure *contract.CauseError
 			if !errors.As(err, &failure) || failure.Cause.Code != tc.code || failure.Cause.Class != "host" ||
 				strings.Contains(failure.Cause.Reason, rec.Cause) || errors.Is(err, contract.ErrPublicViewUnavailable) {
@@ -1212,7 +1253,7 @@ func TestEnvironmentAttachmentPreservesEscapedSetupDiagnostic(t *testing.T) {
 		defer supervisor.Close()
 		wrote <- json.NewEncoder(supervisor).Encode(exitRecord{Fault: faultCopy, Cause: diagnostic})
 	}()
-	_, err := waitForEnvironmentAttachment(t.Context(), exits)
+	_, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 	if !errors.Is(err, contract.ErrImageCopyUnavailable) || !strings.Contains(err.Error(), diagnostic) {
 		t.Fatalf("lost the copy attachment refusal or its diagnostic: %v", err)
 	}

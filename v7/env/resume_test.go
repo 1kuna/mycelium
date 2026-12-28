@@ -577,6 +577,18 @@ type shelf struct {
 	gone  bool
 }
 
+func TestInstallerCustodyWithLiteralCacheRoot(t *testing.T) {
+	c, _, _ := newCache(t)
+	c.root = filepath.Join(c.root, "cache[1]")
+	step := filepath.Join(c.envDir("old"), stepFile)
+	mustWrite(t, step, []byte("{}"), 0600)
+	idle, busy := c.installing()
+	if !busy {
+		idle()
+		t.Fatal("failed to find an outstanding installer in a literal cache path")
+	}
+}
+
 func (s *shelf) Entries() []contract.CacheEntry {
 	if s.gone {
 		return nil
@@ -604,4 +616,22 @@ func TestQualificationReportsFailureReceiptWrite(t *testing.T) {
 	if !strings.Contains(logs.String(), "could not save the failed qualification") || strings.Contains(logs.String(), c.root) {
 		t.Fatal("qualification should report the receipt failure without publishing its path")
 	}
+}
+
+func TestNonDirectorySymlinkDoesNotHoldInstallerCustody(t *testing.T) {
+	c, _, _ := newCache(t)
+	target := filepath.Join(c.root, "regular-file")
+	mustWrite(t, target, []byte("no installer"), 0600)
+	link := c.envDir("old")
+	if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create test symlink: %v", err)
+	}
+	idle, busy := c.installing()
+	if busy {
+		t.Fatal("a symlink to a regular file held installer custody")
+	}
+	idle()
 }

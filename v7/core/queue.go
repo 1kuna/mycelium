@@ -58,7 +58,7 @@ type Config struct {
 	StoreDemand   func() uint64                                        // atomic read of upload admission demand
 }
 
-// DefaultFileRetention is MY-47's 72 hours.
+// DefaultFileRetention is 72 hours.
 const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
@@ -115,6 +115,8 @@ type Queue struct {
 	saveOnly map[string]time.Time // replaced saves awaiting a sweep
 
 	planPolicyRevision uint64
+	hostHolds          map[string]contract.HostHolds
+	holdsChanged       bool
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
 
 	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell
@@ -220,6 +222,8 @@ type machine struct {
 	reported int    // attempts listed by the last check-in
 	lost     bool
 	away     bool // see markAway
+
+	ramReading store.RAMReading // latest completed reading, even between writes of the fault record
 
 	unsized []contract.UnsizedRun // see contract.MachineView
 	setUp   map[string]time.Time  // the same
@@ -366,7 +370,7 @@ func (q *Queue) resolveOpened() error {
 }
 
 // claimStateRoot writes the .myce-format marker into a new state root and
-// refuses a non-empty root without it (MY-03). The marker is synced before it
+// refuses a non-empty root without it. The marker is synced before it
 // gets its name: a power cut that left it empty would keep the queue closed.
 func claimStateRoot(dir, dbName string) error {
 	marker := filepath.Join(dir, ".myce-format")
@@ -516,6 +520,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Settings, learnedSetting, &q.learned); err != nil {
 		return err
 	}
+	if _, err := tx.Get(store.Settings, hostHoldsSetting, &q.hostHolds); err != nil {
+		return err
+	}
 	if _, err := tx.Get(store.Settings, trialsSetting, &q.trials); err != nil {
 		return err
 	}
@@ -621,6 +628,7 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
+	hostHolds       map[string]contract.HostHolds
 	frontier        *[]jobTask
 	q               *Queue
 	now             time.Time
@@ -873,6 +881,10 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
+	if w.hostHolds != nil {
+		q.hostHolds = w.hostHolds
+		q.holdsChanged = true
+	}
 	// Only the save being replaced can pass eligibility to its successor.
 	// Unrelated saves may have exactly the same acceptance time.
 	carried := map[string]bool{}
@@ -956,6 +968,9 @@ func (w *txn) install() {
 	}
 	for id, m := range w.machines {
 		if mm := q.machines[id]; mm != nil {
+			if mm.rec.Session != m.Session {
+				mm.ramReading = store.RAMReading{}
+			}
 			mm.rec = *m
 		} else {
 			q.machines[id] = &machine{rec: *m}

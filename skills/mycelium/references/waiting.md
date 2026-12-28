@@ -1,13 +1,22 @@
 # Waiting
 
-Detail for "Handle a wait or failure" in [the guide](../SKILL.md#handle-a-wait-or-failure).
 A field your queue doesn't return is unknown, not false.
 
 ## Wait
 
+**Timed machine hold.** Keep submitting normally. Status names the hold and its end. Operators can [set or lift a hold](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#hosts-and-devices).
+
+For a known scratch minimum, set `advanced.disk.min_scratch_bytes` in the
+job file. On a worker sharing the queue's volume, a job waiting only for
+disk can automatically free space from files already verified on cold
+storage. The worker still leaves its disk floor free.
+
 A job submitted with or attached to a [completion receiver](../t3-binding.md)
 sends it one wake; a job with pieces sends one after its pieces settle. Without
 a receiver, nothing wakes you, so wait on the job.
+For one job, `myce wait ID` and ordinary project commands show a short
+waiting line and a running line if they see those stages. Progress goes to
+stderr. `myce wait --summary` and multi-job waits skip those lines.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
@@ -26,7 +35,7 @@ It also exits 5 once every job still pending has stalled, with the counts,
 each stall's evidence and the finished jobs' failures in one report. Jobs that
 share a cause share a line. Other running jobs keep the wait open. The
 stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
-wait through.
+wait through. Read `myce logs ID` to see the last output.
 
 ### Stalled or slow
 
@@ -144,8 +153,10 @@ Use `myce status JOB_ID --history` to trace repeated grants. A grant
 withdrawn before delivery spent no execution retry. Read its reason before
 attributing time to setup or the command.
 
-`execution_cause` names the operation, class and `code`, and `reason` says
-what happened in words.
+`execution_cause` names the operation, class and `code`; `reason` says
+what happened. “No command start recorded” means the queue saw no
+command start. An attempt can be granted and fail in setup before its
+command starts. For a failed parent, read its pieces or stages.
 
 - **Memory stop** (`memory_over_expected`): the attempt went over its
   reservation while the machine's RAM was at its reserve. The job moves with
@@ -184,7 +195,7 @@ what happened in words.
 
 | Class | Use |
 | --- | --- |
-| `production` | Work a person or customer waits on. Explicit targets, on machine kinds with accepted output parity (MY-19, MY-51). |
+| `production` | Work a person or customer waits on. Explicit targets, on machine kinds with accepted output parity. |
 | `interactive` | A server used live: a live-hardware service, or a local model server for agents. Never batch work. |
 | `deadline` | A real owner-set date: `--class deadline --deadline RFC3339`. |
 | `experiment` | The default: research, previews, sweeps. |
@@ -253,6 +264,9 @@ the loss in its history. A command failure still ends the job.
 - `spec.job_priority` gives the job’s effective scheduling priority
   (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.
 - `attempt`, `machine` and `allocated_devices`: where it runs.
+- While a model downloads ahead of a grant, `hold.detail` shows the bytes
+  received and an estimated time left once the worker measures a rate.
+  A paused job can reuse partial files until disk reclamation evicts them.
 - After a result, use `worker_setup.staging_seconds` and `staged_bytes` for
   checkpoint and input staging, including local waits from grant receipt.
   `worker_setup.preparation_seconds` covers the rest of setup until the worker

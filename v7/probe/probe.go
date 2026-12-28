@@ -161,7 +161,10 @@ func keptFingerprint(stateRoot string, inv contract.Inventory, osVer string) str
 	path := filepath.Join(stateRoot, fingerprintsFile)
 	kept := map[string]string{}
 	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &kept)
+		if err := json.Unmarshal(b, &kept); err != nil {
+			log.Printf("probe: decode %s: %v", path, err)
+			kept = nil
+		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("probe: read %s: %v", path, err)
 		return now
@@ -193,14 +196,18 @@ func fingerprint(inv contract.Inventory, osVer string) string {
 
 // Sample takes one live reading of the machine and its attempts.
 func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	return p.sample(ctx, attempts, memory, readCPU)
+}
+
+func (p *local) sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample), cpu func() (uint64, uint64, error)) (contract.Sample, error) {
 	s, err := p.Memory(ctx, attempts)
 	if err != nil {
 		return s, err
 	}
 	memory(s)
-	busy, all, err := readCPU()
-	if err != nil {
-		return s, err
+	busy, all, cpuErr := cpu()
+	if cpuErr != nil {
+		log.Printf("probe: CPU reading: %v", cpuErr)
 	}
 	p.mu.Lock()
 	inv := *p.inv // Memory read it
@@ -216,7 +223,11 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 		interval = 0
 	}
 	p.lastAt = s.At
-	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all}, s.At)
+	idle := p.cpu.last
+	if cpuErr == nil {
+		idle = p.cpu.idle(cpuTicks{busy, all}, s.At)
+	}
+	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
@@ -269,6 +280,12 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		// own limit, so it says nothing about room. A macOS warning is a
 		// sustained level.
 		ram.Pressure = ram.OSWarning && goruntime.GOOS != "linux"
+		// Installed memory does not change while the worker runs. When this
+		// reading lost the total, the inventory's still applies, so measured
+		// low memory keeps protecting the machine.
+		if ram.CapacityBytes == 0 {
+			ram.CapacityBytes = inv.RAMBytes
+		}
 		s.Pools = append(s.Pools, ram)
 	}
 	// A missing reading is different from a measured zero. Omit the pool
@@ -285,7 +302,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	return s, nil
 }
 
-// presence is the machine's kind and the owner's switch (MY-65, MY-72). A
+// presence is the machine's kind and the owner's switch. A
 // personal machine's switch is its worker itself: the menu-bar app's On
 // starts the worker's launch agent and Off runs myce leave --now, so a
 // running worker is a machine switched On, which lends fully.
@@ -330,7 +347,7 @@ func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 }
 
 // watch is the probe's own loop for what must not wait for the worker's
-// next sample: the owner's return on a personal machine (MY-65 freezes
+// next sample: the owner's return on a personal machine (work freezes
 // within a second) and the machine waking. Sleep notices arrive from the
 // platform as they happen.
 func (p *local) watch(ctx context.Context) {
@@ -378,7 +395,7 @@ func (p *local) watch(ctx context.Context) {
 }
 
 // watchPeriod is how often the owner's input and the clocks are read: under
-// MY-65's one second to freeze, with input idle time cheap to read.
+// one second to freeze, with input idle time cheap to read.
 const watchPeriod = 250 * time.Millisecond
 
 // ownerHere decides presence from input idle time against the owner's usual
@@ -424,5 +441,8 @@ func (p *pauses) usual() time.Duration {
 // FreeRAM is memory no program holds, and the machine's memory in all.
 func FreeRAM() (free, total uint64, err error) {
 	p, err := hostMemory()
+	if err == nil && p.CapacityBytes == 0 {
+		return 0, 0, errors.New("probe: total RAM unavailable")
+	}
 	return p.FreeBytes, p.CapacityBytes, err
 }

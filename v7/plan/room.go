@@ -12,7 +12,7 @@ import (
 
 // machine is one hypha's room during a pass (memory v2): per pool its slack
 // S (free less every running attempt's hold, never above the ceiling less
-// every commitment), CPU room by measured cores (MY-61), room in its
+// every commitment), CPU room by measured cores, room in its
 // storage reservation (#3372), its cards, the attempts holding it, and the
 // fences heads keep on it.
 type machine struct {
@@ -73,7 +73,7 @@ type holder struct {
 	job       *job          // nil when the attempt's job is not in the snapshot
 	a         *contract.RunningAttempt
 	tier      int
-	commit    map[string]int64 // pool -> max(E, high-water)
+	commit    map[string]int64 // pool charge released on departure
 	cores     float64
 	jobSlot   bool
 	devices   []string
@@ -132,12 +132,13 @@ func accountMemory(mv *contract.MachineView) *machine {
 			// A listed attempt holds max(E, high-water) - footprint and
 			// commits max(E, high-water); one the sample doesn't list yet
 			// holds and commits its whole E (memory v2 R1).
-			hold, commit := int64(e), int64(e)
+			hold, commit, kept := int64(e), int64(e), int64(0)
 			if reading != nil {
+				kept = clampBytes(reading.ContainerUse[name])
 				c, held := reading.MemoryCharge(name, e)
 				commit, hold = clampBytes(c), clampBytes(held)
 				if name == "ram" {
-					h.over = max(0, clampBytes(reading.HighWater[name])-int64(e))
+					h.over = max(0, clampBytes(reading.HighWater[name])-kept-int64(e))
 				}
 			}
 			if name == "ram" {
@@ -146,7 +147,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 			if pl := m.pools[name]; pl != nil {
 				pl.slack -= hold
 			}
-			h.commit[name] = commit
+			h.commit[name] = max(0, commit-kept)
 			commits[name] += commit
 		}
 		charged += a.Cores
@@ -452,7 +453,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	var r contract.Reason
 	switch {
 	case mv.Off != "":
-		r = p.reason(contract.ReasonMachineOff, mv.ID, nil, mv.Off)
+		r = mv.MaintenanceReason(nil, mv.Off)
 	case mv.Silent || !mv.Fresh:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "")
@@ -1007,8 +1008,7 @@ func (p *pass) restore(spent ...placement) {
 // release is the set of hs whose release beside what g already marks makes
 // r fit, over each viable card set: holders on the other cards stay
 // unless r is short of the host room they free. Between sets it takes
-// the one whose most important holder is in the least important tier (MY-30:
-// never a higher tier when lower ones free the room), then the fewest, then
+// the one whose most important holder is in the least important tier (never a higher tier when lower ones free the room), then the fewest, then
 // the one earliest in hs's order.
 func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	if r.width == 0 {

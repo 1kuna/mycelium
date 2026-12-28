@@ -383,11 +383,22 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}
+		if cur.HostChoice != "" && j.State == contract.StateRunning {
+			out.Reason = strings.TrimSpace(out.Reason + " " + cur.HostChoice)
+		}
 		if cur.App != nil && j.State != contract.StateQueued {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
 		}
 		if j.State == contract.StateRunning {
 			r := q.reading(cur)
+			if r.Containers != "" {
+				out.Reason = strings.TrimSpace(out.Reason + " " + r.Containers)
+				for pool, booked := range cur.Expected {
+					if used := r.Footprint[pool]; used > booked {
+						out.Reason += fmt.Sprintf(". Job with containers uses %s more than booked in %s", gibBytes(used-booked), pool)
+					}
+				}
+			}
 			out.QuietSeconds, out.WaitedSeconds = r.Quiet.Seconds(), r.Waited.Seconds()
 		}
 	}
@@ -401,6 +412,7 @@ func (q *Queue) waitState(j *store.Job) contract.WaitState {
 	if j.State.Terminal() {
 		ended := q.record(j)
 		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next
+		s.NoStartRecorded = ended.NoStartRecorded()
 		return s
 	}
 	if len(j.Children) > 0 {
@@ -690,7 +702,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 // liveView projects a stable queue image. The caller holds the lock or
 // owns an immutable reconstruction at the named command base.
 func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]bool) {
-	v := contract.View{At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
+	v := contract.View{OpenedAt: q.openedAt, At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
 	// Look up kinds after unlock without exposing the evidence IDs or
 	// reading a newer policy. Writers replace the whole slice.
 	rows := q.approvals
@@ -710,13 +722,18 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	for _, a := range q.attempts {
 		running[a.Machine] = append(running[a.Machine], q.attemptView(a))
 	}
+	v.Alerts = q.moveAlerts()
 	for _, m := range q.machines {
 		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))
+		if fault := m.rec.RAMFault; fault.Confirmed {
+			v.Alerts = append(v.Alerts, contract.Alert{Code: contract.AlertMemoryUnreadable, Owner: contract.OwnerOperator,
+				Machine: m.rec.ID, Since: fault.Since,
+				Text: m.rec.ID + " cannot read available RAM. New work waits, and the worker cannot act on host memory pressure."})
+		}
 	}
 	for _, e := range q.exts {
 		v.Extensions = append(v.Extensions, e)
 	}
-	v.Alerts = q.moveAlerts()
 	return v, live
 }
 

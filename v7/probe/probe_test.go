@@ -121,6 +121,27 @@ func TestRestartKeepsTheFingerprint(t *testing.T) {
 	}
 }
 
+func TestDamagedFingerprintReceiptDoesNotReusePartialData(t *testing.T) {
+	root := t.TempDir()
+	inv := contract.Inventory{LogicalCPUs: 4, RAMBytes: 8 << 30}
+	want := fingerprint(inv, "test")
+	keyInventory := inv
+	keyInventory.RAMBytes = 0
+	key := fingerprint(keyInventory, "test")
+	path := filepath.Join(root, fingerprintsFile)
+	receipt := `{"` + key + `":"0123456789abcdef","another-key":false}`
+	if err := os.WriteFile(path, []byte(receipt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := keptFingerprint(root, inv, "test"); got != want {
+		t.Fatalf("fingerprint = %q, want %q", got, want)
+	}
+	inv.RAMBytes--
+	if got := keptFingerprint(root, inv, "test"); got != want {
+		t.Fatalf("recovered fingerprint = %q, want %q", got, want)
+	}
+}
+
 // The local prober reads this machine.
 func TestLocalReadsThisMachine(t *testing.T) {
 	root := t.TempDir()

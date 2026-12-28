@@ -503,3 +503,22 @@ class ExtensionClientTests(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("still running", message)
         self.assertNotIn("waiting for a hypha", message)
+
+    def test_upload_ignores_out_of_range_quiet_state(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(quiet, "_path", side_effect=Path(folder).joinpath), \
+             patch.object(quiet, "time") as clock:
+            clock.time.return_value = 1_800_000_000
+            clock.time_ns.return_value = 1_800_000_000_000_000_000
+            clock.monotonic.return_value = 0
+            state = Path(folder)
+            for rate in ("1e309", str(2**63)):
+                with self.subTest(rate=rate), patch.object(quiet, "_seen", (float("-inf"), None)):
+                    (state / "quiet.next").unlink(missing_ok=True)
+                    (state / "quiet.json").write_text(
+                        f'{{"until": 1800000060, "bytes_per_second": {rate}}}'
+                    )
+                    body = _UploadBody(io.BytesIO(b"payload").read, 7, lambda: None)
+                    self.assertEqual(body.read(3), b"pay")
+                    self.assertEqual(body.read(4), b"load")
+                    self.assertFalse((state / "quiet.next").exists())

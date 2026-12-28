@@ -44,3 +44,9 @@ func (s Sample) MemoryAtStop(ref AttemptRef) *MemoryStopReading {
 	}
 	return out
 }
+
+// Releasable excludes daemon-owned containers that outlive a stop.
+func (r AttemptReading) Releasable(pool string) uint64 {
+	n := r.Footprint[pool]
+	return n - min(n, r.ContainerUse[pool])
+}

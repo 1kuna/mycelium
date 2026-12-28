@@ -61,8 +61,20 @@ address and TLS pin.
 
 ### Shared orchestration hosts
 
-A machine running agents or interactive tools can lend spare capacity.
-Measure the extra memory its owner needs during busy periods, then set a
+Once a worker joins, find its ID with `myce status --sections machines`.
+If your agents run there, use that ID for `HOST` below.
+
+```sh
+myce host profile HOST --agents=true
+myce host status HOST                 # agent_host is true
+myce host profile HOST --agents=false # undo
+```
+
+The queue remembers the [placement preference](scheduling.md#agent-hosts)
+across restarts. You can change it while jobs run. Existing grants stay in
+place. Each worker has its own setting.
+
+To leave extra memory for the owner, measure what they use when busy and set a
 [shared-host profile](#shared-interactive-hosts). Check existing maintenance
 holds before enabling lending.
 
@@ -122,7 +134,7 @@ Install takes only what it can't measure:
 | `--listen ADDR` (queue) | Where commands on the hub reach the queue, over plain HTTP. Default `127.0.0.1:7331`, which no other machine can reach. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
-| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
+| `--personal` (worker) | The owner's own machine. On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 
 Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
@@ -183,7 +195,7 @@ downloads `myce`, checks its size, checksum and reported version against the
 approved signed release, and only then hands it a one-time ticket. It installs
 the worker, waits until the hub sees it check in, and prints the machine and
 its devices. `myce status` then shows its state. Paste it as printed. A battery or laptop chassis enables personal-machine
-mode. On an owner-switched personal machine, the owner's activity leaves lending on (MY-72). A worker
+mode. On an owner-switched personal machine, the owner's activity leaves lending on. A worker
 without a NAS can take regular jobs and use the queue's file store. The line has a one-time ticket that expires after 15 minutes
 (`--expires` allows up to 1h), and it never contains the fleet token.
 
@@ -214,7 +226,7 @@ or a restart doesn't need another.
 
 The icon comes back at sign-in, always Off. **Off** works even when the fleet is
 out of reach: jobs save and stop, and **Stop now** skips the save. On keeps
-lending while the owner uses the computer, at lower priority (MY-72). On
+lending while the owner uses the computer, at lower priority. On
 Windows a GPU driver must be installed, and the **Storage drive** list suggests
 the fixed NTFS drive with the most free space.
 
@@ -354,7 +366,17 @@ omits. The v7 hotfix tool updates Go services separately.
    drain that still sends `hold_id` or `hold_until` gets HTTP 400 naming the
    field, so tell those callers before the switch.
 
+## Customer data
+
+Respect each project's processing and storage permissions separately. Permission
+to process data temporarily does not authorize retaining files or queue copies.
+If no second storage location is allowed, report the gap in redundancy and
+keep copies within the approved locations. Production jobs use committed source
+and approved machine kinds with matching output.
+
 ## Deploy a v7 hotfix
+
+Install only approved signed fleet releases.
 
 On the signing Mac, use a clean checkout of the v7 commit to deploy and run:
 
@@ -473,6 +495,48 @@ invited machines get nothing until you deploy the same commit as usual, which
 approves it and brings the workers along. This also replaces a damaged `myce`.
 On a Mac the new build must then carry the published signing identifier.
 
+### Dedicate a Linux GPU worker
+
+On a joined Ubuntu worker run `myce dedicate` over SSH from its worker
+account. Check the services listed before typing its name. Other services
+can stay. A configured desktop login, active local seat, encrypted disk or
+interactive profile blocks setup.
+
+Setup adds sleep masks and a persistent `kernel.panic=10` (the ten-second
+delay tested in a VM). A kernel panic always restarts the machine. The
+worker reports consecutive boots without a shutdown in the login history.
+It does not change watchdogs or crash dumps.
+
+Ubuntu's unattended upgrades keep their configured origins and cadence.
+Setup enables disabled daily checks on standard Ubuntu, excludes kernel,
+firmware and GPU driver packages and forbids automatic update restarts.
+On a vendor-managed image it preserves the existing schedule. Use the
+vendor update procedure when automatic updates are unavailable.
+
+`myce health` flags pending restarts, stale package lists and security
+updates held for maintenance. `myce dedicate --status` also shows the
+last successful unattended run and hardware watchdog state. The five-minute
+check uses the system's APT upgrade timer. A missed scheduled pass makes
+updates overdue. A pending restart becomes overdue when it survives another
+successful pass. Check the previous journal after an unexpected restart.
+
+For maintenance, leave existing holds alone. Run
+`myce host off HOST --wait --reason "system maintenance"` without `--stop`.
+If the wait ends early, keep waiting with `myce host status HOST --wait`.
+Require a fresh empty report, including production and Intel GPU work.
+Move the queue and drain external services separately. Recheck the hold
+and work before restarting. Verify SSH, devices and worker check-in before
+releasing your own unchanged hold with `myce host on HOST`.
+
+The worker checks settings without root and never repairs them. Rerun
+setup after changes or an interruption. Setup replaces and undo removes
+`/etc/sysctl.d/99-zz-myce-dedicate.conf` and
+`/etc/apt/apt.conf.d/99zz-myce-dedicate`, even after edits. Keep local
+changes elsewhere. `myce dedicate --undo` removes only its own sleep links,
+leaves existing masks alone and reloads kernel.panic from the remaining
+system configuration (zero if absent). Check whether automatic updates
+are disabled again.
+
 ### Dedicate a Mac
 
 `myce dedicate` gives a Mac to Mycelium: a machine nobody works on, which can
@@ -585,15 +649,20 @@ owner. The audit follows searchable directories throughout the per-user
 container and checks surviving files, including siblings of the standard
 temp and cache roots. Each file must be private or pass a kernel access
 check under the replacement UID and job group. The slot stays quarantined
-when the helper cannot establish isolation. macOS owns reclamation.
+when the helper cannot establish isolation. After the old account is gone and
+neither its real nor effective UID has processes, the helper empties only
+the private cache and temp folders (`C` and `T`). It leaves the folders
+themselves and their siblings in place.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
-space. Rotation stops only at the 40 GiB free-space floor. After a reboot,
-the helper remeasures recorded residue without changing files in the retired
-per-user directories.
+space. Rotation stops only at the 40 GiB free-space floor. The inventory field
+`pending_cleanup` counts cache and temp folders awaiting cleanup. Startup
+and hourly maintenance retry them and remeasure older records in bounded
+passes outside the rotation lock. A failed deletion leaves the UID reserved
+and does not block its replacement.
 
 Replacement accounts start locked and outside the job group. The helper
 checks login, group and secure-token state before publishing the roster.
@@ -1204,7 +1273,7 @@ flushes. Check those settings before allowing reclamation. On ext4 a rename
 marks the renamed inode dirty in the journal transaction, and a full file
 fsync commits through that transaction. [ext4 rename](https://github.com/torvalds/linux/blob/master/fs/ext4/namei.c) · [ext4 fsync](https://github.com/torvalds/linux/blob/master/fs/ext4/fsync.c)
 
-Routine cleanup aims for 20% free up to 150 GiB (MY-58), so copies can
+Routine cleanup aims for 20% free up to 150 GiB, so copies can
 age before writes reach the disk floor. When the queue also runs a worker,
 a job ready except for disk space can raise that target on their shared
 volume. The planner includes outstanding writes and subtracts what the
@@ -1255,7 +1324,7 @@ space needs headroom, and fetch an affected blob by SHA-256.
 Each worker lends Mycelium one storage reservation, `storage_gb` in its
 config (`myce install worker --storage-gb N`).
 Its caches, environments, inputs, models and attempt writes all count
-against it, and it never takes the volume below the MY-58 floor. Without
+against it, and it never takes the volume below the disk floor. Without
 `storage_gb`, writes may use the room above the floor and the hourly pass
 restores free space to 20% of the volume or 150 GiB, whichever is smaller.
 To change it,
@@ -1395,6 +1464,16 @@ and load it. If the command reports `worker_install_busy`, the unit stays
 pending. Binary convergence continues independently.
 
 ### Verify the installed consumer skill
+
+After the queue and every expected worker reach the release, the deploy
+script runs `myce skill install` with the signed CLI it just built. It uses
+the release account's default agent folders, including `CODEX_HOME`.
+A warning and `skill_refresh: failed` in the receipt mean the release still
+succeeded. An edited or unmanaged copy can stop the installer before later
+copies are reached. Check all copies after a warning.
+
+Worker updates run under service accounts and leave agent folders alone.
+Check other accounts, computers and custom folders separately.
 
 Read the queue's signed release version from `myce status --json`
 (`queue_release`). On each account and machine that supplies the skill
@@ -1613,6 +1692,11 @@ exposing the queue to workers.
 [a queue that survives its own machine](design-queue-failover.md). It's off by
 default. Use it on generated data until the remaining build steps are done.
 
+**Turn it on only when every machine that could hold a copy runs a release that
+has #4178, and turn it off before you install an earlier one.**
+In earlier releases two members can win the same vote, and both then confirm work
+that the other never sees. One such member in a group does no harm. Two do.
+
 After a restart, the queue picks up to two other machines and gives each a full
 copy. Their workers set that up. Members reach each other on the port above the
 one other machines join at. Open both in each member's firewall, which usually
@@ -1627,17 +1711,21 @@ for its age by that clock until the queue's home, or most of the computers that
 report, show the same time. Until then only the time that passes counts, so
 clean-up goes on by itself, later.
 
-**Never put a member's disk back to an earlier image and let it rejoin.** Such a
-copy passes its own check, but the machine has forgotten decisions it helped to
-confirm. Usually that does no harm: a member whose copy nobody has compared since
-it started hands the queue on, and the one that runs it replaces a copy that
-differs. But if a machine that lacks the last decisions is all this one finds, the
-two can run the queue without them.
+**Never put a member's whole disk back to an earlier image and let it rejoin.** The
+machine has then forgotten decisions it helped to confirm and votes it gave, and
+nothing on it shows that. If a machine that lacks the last decisions is all this one
+finds, the two can run the queue without them. If a disk was put back,
+[do this first](#run-the-queue-on-more-than-one-machine).
 
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and
 carries on when the home is back. The copy then serves if the home's disk is
 lost.
+
+**A member that loses its log or its disk counts as off** until the queue has given
+it a new copy. If another of the three is off at that moment, the queue stops, and
+goes on by itself once that one is back. So don't clear a member's folder or replace its disk while
+another one is off.
 
 **If the home is lost with two machines, or two of three members are lost for
 good,** start a new queue from a copy that's left:
@@ -1739,17 +1827,31 @@ decision. The next start is without the change, and works on a new database in
 another folder, which that program doesn't have open.
 
 If a start says that this machine's copy of the queue is damaged, a file in
-`standby/` isn't what the queue left. It won't run on that, and leaves the folder
-as it is. Look for a failing disk. What to do next depends on who else holds the
-queue. Find out on the other machines, because this one's list of them can be out
-of date:
+`standby/` isn't what the queue left, or `standby.proof` beside it doesn't show that
+the log there is whole. A damaged, missing or older file is found, and so is a
+missing folder. So there is nothing to delete by hand. The queue won't run on that, and leaves the folder as it
+is. Look for a failing disk. What to do next depends on who else holds the queue.
+Find out on the other machines, because this one's list of them can be out of date:
 
 - **Another machine does.** Don't restore a backup: it's older than what they
-  confirmed. The queue runs there. Once this machine reaches it, it discards the
-  damaged copy and gets a new one by itself. If it keeps saying that its copy is
-  damaged, check that it can reach the queue.
-- **Nobody does, for certain.** Keep the folder, and
+  confirmed. Once this machine reaches the queue that runs there, it discards its
+  copy and gets a new one by itself, under a new name. If only one other machine is
+  left and it waits for this one's vote,
+  [start a new queue from the copy there](#run-the-queue-on-more-than-one-machine).
+  If this one keeps saying that its copy is damaged, check that it can reach the
+  queue.
+- **Nobody does, for certain.** Keep the folder. `myce queue copy` may still get the
+  queue out of it, and says if the last decisions could be missing. Otherwise
   [restore a backup](#schedule-queue-backups) into an empty directory.
+
+**If the whole disk of a machine was put back** from an image or a snapshot, or the
+queue's whole folder was, `standby.proof` is as old as the log and shows nothing:
+
+1. Keep the queue on this machine off. If it already started, stop it.
+2. If another machine holds the queue, delete `standby.proof` here, and start it. It
+   can't prove its log then, and gets a new copy as above.
+3. If nobody does, what was put back is a backup like any other. What was confirmed
+   after it is gone.
 
 An error about a missing permission, a full disk or a file that is in use isn't
 about damage. Fix what it names and start the queue again.
@@ -2007,6 +2109,34 @@ myce host off HOST DEVICE --reason TEXT
 myce host on HOST DEVICE
 ```
 
+For a **timed hold**, name the exceptions once on the machine.
+
+```sh
+myce host off HOST --until 21:00 --only PROJECT,OTHER/eval,'*/interactive' --reason "release test"
+myce host status HOST
+myce host on HOST --hold ID
+```
+
+Use today's future local HH:MM or an RFC3339 timestamp with offset. The
+queue stores the absolute end in UTC. For a repeated local hour, give an
+explicit offset. Job status shows the end in the reader's local time zone.
+Unlike the informational
+`--expected-return`, this expires automatically. Without `--only`, all new
+non-production work waits or runs elsewhere. Repeat `--only` or separate
+exceptions with commas. A project matches all its classes, `PROJECT/CLASS`
+matches one and `*/CLASS` matches that class for every project. Names are
+exact. Every active hold and the normal policy must allow a job. Plain
+`host on` leaves timed holds alone. Running work continues unless you add
+`--stop`. Production is exempt unless you give both `--block-production`
+and `--yes`, even when this is its only machine.
+
+Holds follow the machine ID across departure and rejoin. Before returning
+to a queue release without timed holds, list them with `myce host status HOST`
+for each affected machine. **The old queue stops enforcing them.** Wait for
+expiry or arrange ordinary maintenance first if the restriction must continue.
+The records survive older machine writes. Returning to a supporting release
+restores enforcement until the original deadline.
+
 Production waits when its eligible hosts are disabled. Explicit start and
 give-up deadlines still apply. Resume only maintenance you created. Host status shows the installed
 role and slice, interactive reserve, attempts and holds. With `--wait`, host
@@ -2070,7 +2200,7 @@ rule back if it is gone.
 
 Each worker's storage reservation governs its admission (see
 [the worker storage reservation](#v7-worker-storage-reservation)). The queue
-file store keeps the disk floor (about 40 GiB free, MY-58) as its limit.
+file store keeps the disk floor (about 40 GiB free) as its limit.
 
 Inspect checkpoint evidence with `myce status JOB_ID --history`.
 

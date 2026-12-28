@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -97,7 +98,9 @@ func (a *attempt) observeCheck(now time.Time, r contract.AttemptReading) time.Du
 // which its wall time leaves out. Without it that limit comes sooner.
 func keepWaited(dirs contract.AttemptDirs, waited time.Duration) {
 	if waited > 0 {
-		_ = writeAtomic(filepath.Join(dirs.Root, "waited"), []byte(waited.String()))
+		if err := writeAtomic(filepath.Join(dirs.Root, "waited"), []byte(waited.String())); err != nil {
+			log.Printf("worker: could not record processor wait: %v", err)
+		}
 	}
 }
 

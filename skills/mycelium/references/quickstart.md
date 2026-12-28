@@ -9,10 +9,12 @@ examples without fleet credentials, start a shell with `myce dev -- sh`.
 myce run --wait -- sh -c 'echo "hello from $(uname -sm)"'
 ```
 
-Outside a Git checkout, the command runs with the worker's installed tools in
-an empty directory. In a checkout, it runs the project as it is on disk. Add
-`--portable=false` for the empty directory there too.
-The CLI streams its logs and returns its exit code, even with `MYCE_NOTIFY`
+In Git, the job gets the project and starts in your current subfolder.
+Outside Git, a command like `myce run -- python3 demo.py data.csv` sends
+the named files and local Python imports. With no local files, the example
+above runs in an empty folder using the worker's tools. Add `--portable=false`
+to get that behavior inside Git too.
+With `--wait`, the CLI streams its logs and returns its exit code, even with `MYCE_NOTIFY`
 set. Use `myce run --id-only -- COMMAND ARGS` to save an ID for a
 [single wait on several jobs](../t3-binding.md#wait-once-for-a-set-of-jobs).
 
@@ -41,7 +43,7 @@ field takes its name from your directory.
 project: example
 entries:
   hello:
-    run: {command: [sh, -c, "printf 'mycelium-ease-audit-ok\n' > result.txt"]}
+    run: {command: [sh, -c, printf 'mycelium-ease-audit-ok\n' > result.txt]}
     outputs: {result.txt: results}
 ```
 
@@ -57,8 +59,8 @@ myce run --out accepted
 ## Run the same entry from Python
 
 With the [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md)
-installed, run this from the same project. It adopts the same job and fetches
-the verified result again.
+installed, run this from the same project with an OpenSSL build of Python.
+It reuses the job when the frozen inputs and key match.
 
 ```python
 from pathlib import Path

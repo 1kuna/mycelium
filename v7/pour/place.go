@@ -86,9 +86,13 @@ func (p *pass) place(j *job) {
 		}
 		at := later(c.at, p.soon(c.r.m))
 		p.out.Reasons[v.ID], j.aim = p.reason(contract.ReasonFasterElsewhere, c.r.m.v.ID, &at, c.r.why()), aim{c.r, c.devs, c.at}
-		if best.r.m.used() && !c.r.m.used() {
+		if best.r.last() && !c.r.last() {
 			x := p.waitsForRoom(c.r, &at)
-			x.Detail += "; someone works on " + best.r.m.v.ID + ", so it is the last choice"
+			if best.r.m.v.AgentHost {
+				x.Detail += "; keeping the agent host " + best.r.m.v.ID + " free because this machine opens soon"
+			} else {
+				x.Detail += "; someone works on " + best.r.m.v.ID + ", so it is the last choice"
+			}
 			p.out.Reasons[v.ID] = x
 		}
 		c.r.queue()
@@ -189,8 +193,15 @@ func (p *pass) sooner(j *job, routes []*route, now choice) *claim {
 	if urgent(j) {
 		return nil
 	}
-	if now.r.m.used() {
-		if c := p.instead(j, routes, now.r.ready+p.bearable(now.r)-p.now.Sub(j.v.Queued)); c != nil {
+	if now.r.last() {
+		budget := p.bearable(now.r)
+		left := budget - p.now.Sub(j.v.Queued)
+		// Honor an opening already promised nearby, even after a long queue.
+		// Its original due time keeps a slipping forecast from renewing the wait.
+		if o := j.v.Opening; now.r.m.v.AgentHost && o != nil && o.Machine != now.r.m.v.ID && o.By.After(p.now) {
+			left = max(left, min(budget, o.By.Sub(p.now)))
+		}
+		if c := p.instead(j, routes, now.r.ready+left); c != nil {
 			return c
 		}
 	}
@@ -200,7 +211,7 @@ func (p *pass) sooner(j *job, routes []*route, now choice) *claim {
 	var best *claim
 	soonest := now.finish - min(now.r.spread, now.finish/2)
 	for _, r := range routes {
-		if !r.open() || !r.known || r.m.used() && !now.r.m.used() {
+		if !r.open() || !r.known || r.last() && !now.r.last() {
 			continue
 		}
 		at, devs, ok := p.opening(r, true)
@@ -255,7 +266,7 @@ func (j *job) shaped() string {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
 		v.Allowed == nil, v.Allowed, v.Excluded, v.Closed, // nil allows any machine, and empty none
 		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk)
 	for i := range v.Variants {
@@ -360,16 +371,24 @@ func (p *pass) best(routes []*route, skip *machine) choice {
 	return pick(p.lastly(now))
 }
 
+// Both kinds of workstation wait for room. Only the installed role or
+// shared profile changes sizing and the CPU slice for urgent work.
+func (r *route) last() bool { return r.m.used() || r.m.v.AgentHost && !urgent(r.j) }
+
 // lastly leaves out the machines that someone works on while another could
 // start the job about as soon. Urgent work goes where it is done first.
 func (p *pass) lastly(now []choice) []choice {
+	// Even a slower unmarked machine wins if it can accept the job now.
+	if p.agents && slices.ContainsFunc(now, func(c choice) bool { return !c.r.m.v.AgentHost && !urgent(c.r.j) }) {
+		now = slices.DeleteFunc(now, func(c choice) bool { return c.r.m.v.AgentHost })
+	}
 	soonest := contract.Unknown
 	for _, c := range now {
-		if !c.r.m.used() && !c.back && !c.r.squeezed && !urgent(c.r.j) {
+		if !c.r.last() && !c.back && !c.r.squeezed && !urgent(c.r.j) {
 			soonest = min(soonest, c.r.ready)
 		}
 	}
-	return slices.DeleteFunc(now, func(c choice) bool { return c.r.m.used() && soonest <= c.r.ready+p.bearable(c.r) })
+	return slices.DeleteFunc(now, func(c choice) bool { return c.r.last() && soonest <= c.r.ready+p.bearable(c.r) })
 }
 
 // instead is the machine j does better to wait for than one that someone
@@ -378,7 +397,7 @@ func (p *pass) lastly(now []choice) []choice {
 func (p *pass) instead(j *job, routes []*route, limit time.Duration) *claim {
 	var best *claim
 	for _, r := range routes {
-		if r.m.used() || !r.open() {
+		if r.last() || !r.open() {
 			continue
 		}
 		at, devs, ok := p.opening(r, true)
@@ -854,7 +873,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 			return l, false
 		}
 		l.to, l.cost = c, max(0, c.finish-h.r.finish(h.devs, func(o *hold) bool { return o == h }))
-		if j.tier > h.tier && (l.cost > p.bearable(h.r) || c.r.m.used() && !h.r.m.used()) {
+		if j.tier > h.tier && (l.cost > p.bearable(h.r) || c.r.last() && !h.r.last()) {
 			return l, false // what ranks higher is not put off for it
 		}
 		return l, true
@@ -1130,7 +1149,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 			}
 		}
 	}
-	if best != nil && best.r.m.used() && !urgent(j) {
+	if best != nil && best.r.last() && !urgent(j) {
 		if c := p.instead(j, routes, best.at.Sub(p.now)+best.r.m.queued[best.r.width > 0]+best.r.ready+p.bearable(best.r)); c != nil {
 			best = c
 		}
@@ -1252,7 +1271,7 @@ func (p *pass) move() {
 				continue
 			}
 			c := p.elsewhere(h)
-			if c.r == nil || !frozen && (!c.r.known || c.r.m.used() && !m.used()) {
+			if c.r == nil || !frozen && (!c.r.known || c.r.last() && !h.r.last()) {
 				continue
 			}
 			if frozen || h.end.Sub(p.now)-p.there(h, c) > h.r.spread+c.r.spread {
@@ -1293,7 +1312,7 @@ func (p *pass) forestall() {
 		for len(able) > 1 && grows > free {
 			h := able[0]
 			able = able[1:]
-			grows, free = grows-h.grows, free+h.need["ram"]-h.grows
+			grows, free = grows-h.grows, free+max(0, h.need["ram"]-h.grows-clamp(h.kept["ram"]))
 			p.stop(h, contract.StopMemory, nil, choice{})
 		}
 	}
@@ -1400,9 +1419,9 @@ func (p *pass) try() {
 		}
 		var now []choice
 		builds := map[string]*route{}
-		building := map[string]bool{}
+		building := map[string]builders{}
 		for _, r := range p.routes(j) {
-			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
+			if r.m.v.Holds.Blocking(j.v.Project, "experiment") != nil || r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
 				continue
 			}
 			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {
@@ -1411,8 +1430,9 @@ func (p *pass) try() {
 			if r = p.price(j, r.vi, r.m); r.never != "" {
 				continue
 			}
-			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
-				building[key(j, r.v, r.m)] = true // one machine rebuilds it, for the first try
+			if r.building() {
+				k := key(j, r.v, r.m)
+				building[k] = building[k].with(r)
 			}
 			if wanted[r.m] || r.m.block != nil || r.block != nil || r.squeezed || p.now.Before(r.est.TryAfter) {
 				continue
@@ -1443,13 +1463,13 @@ func (p *pass) try() {
 		for _, k := range slices.Sorted(maps.Keys(builds)) {
 			r := builds[k]
 			state := r.m.v.Environments[r.missing.Key]
-			if trying[k] || building[k] && state.State != contract.EnvironmentBuilding {
+			if trying[k] || building[k].active && state.State != contract.EnvironmentBuilding {
 				continue
 			}
 			trying[k] = true
 			lowest := *j
 			lowest.tier, lowest.look = contract.TrialTier, ""
-			p.build(&lowest, r, state)
+			p.build(&lowest, r, state, building[k].lost)
 		}
 	}
 }

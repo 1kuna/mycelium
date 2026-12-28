@@ -8,7 +8,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -365,7 +364,7 @@ func draw(s *seen) picture {
 func drawMachine(m *contract.MachineView, now time.Time, names map[string]string, jobs map[string]*contract.JobView, placed map[string][]contract.Start) watchedMachine {
 	out := watchedMachine{ID: m.ID, Name: names[m.ID], OS: m.Inventory.Kind.OS, Cores: m.Inventory.LogicalCPUs, Memory: m.Inventory.RAMBytes, Jobs: []watchedJob{}}
 	out.State = watchState(m)
-	if at := m.Sample.At; !at.IsZero() {
+	if at := m.LastSeen; !at.IsZero() {
 		out.Seen = &at
 	}
 	live := out.State != "quiet" && !m.Sample.At.IsZero()
@@ -382,7 +381,7 @@ func drawMachine(m *contract.MachineView, now time.Time, names map[string]string
 		return &used
 	}
 	if live {
-		used := math.Round(coresUsed(m)*10) / 10
+		used := coresUsed(m)
 		out.Used = &used
 	}
 	out.MemUsed = taken("ram")
@@ -732,7 +731,7 @@ func (s *server) picture(w http.ResponseWriter, r *http.Request) {
 	}
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
-	h.Set("Cache-Control", "no-cache")
+	h.Set("Cache-Control", "no-store")
 	h.Set("Vary", "Accept-Encoding")
 	h.Set("ETag", tag)
 	if r.Header.Get("If-None-Match") == tag {

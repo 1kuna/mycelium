@@ -45,16 +45,18 @@ func digest(v any) string {
 // plan is one entry's submission intent and the identities that freeze it.
 type plan struct {
 	selected
-	intent     string
-	root       string
-	args       []string
-	items      map[string]string // per-submission inputs: destination -> local path
-	itemRefs   manifest
-	inputRefs  manifest
-	commonRefs manifest
-	sharedRefs manifest
-	sourceID   string
-	defaultKey bool // no --key: freeze settles it
+	intent      string
+	root        string
+	args        []string
+	items       map[string]string // per-submission inputs: destination -> local path
+	itemRefs    manifest
+	inputRefs   manifest
+	commonRefs  manifest
+	sharedRefs  manifest
+	sourceID    string
+	cacheSource bool
+	defaultKey  bool    // no --key: freeze settles it
+	retrySource fileRef // accepted receipt's source bundle, if its local stage was reclaimed
 }
 
 func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
@@ -138,11 +140,15 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if p.Supersedes != "" {
 		pl.intent = digest([]string{pl.intent, p.Supersedes})
 	}
+	if p.discovery != nil && p.discovery.dir != "" {
+		pl.intent = digest([]string{pl.intent, inDirectory, p.discovery.dir})
+	}
 	if p.discovery != nil && p.discovery.suite.git {
 		pl.intent = digest([]string{pl.intent, gitCheckoutScript})
 	}
 	if p.discovery != nil && p.discovery.returns {
-		pl.intent = digest(append([]string{pl.intent, returnScript}, append(slices.Clone(p.discovery.keep), p.discovery.makes...)...))
+		d := p.discovery
+		pl.intent = digest([]any{pl.intent, returnScript, returnSizes, ExtraMiB, ShortListLength, d.keep, d.makes, d.outputs})
 	}
 	// Uploaded lock bytes are intent: an edited lock is a new submission.
 	lockErr := attachLock(&p.Environment, root)
@@ -361,28 +367,53 @@ type frozen struct {
 	extension *contract.Extension
 }
 
+// Only the source snapshot uses the shared lock. Input copies, extension
+// builds and uploads remain independent across worktrees.
+func (pl *plan) checkedSource(ctx context.Context, stage string, s *spec) (manifest, error) {
+	p, root := pl.selected, pl.root
+	var cache string
+	if pl.cacheSource && p.Source.Git != "" {
+		if dir, release := pl.lockSource(ctx, stage); release != nil {
+			defer release()
+			cache = dir
+		}
+	}
+	source, names, err := pl.writeSource(ctx, stage, cache)
+	if errors.Is(err, errMyceConfig) {
+		return nil, refusal(64, "entry_source_invalid: "+err.Error())
+	}
+	if errors.Is(err, errInputOverlap) {
+		return nil, refusal(64, "portable command: "+errInputOverlap.Error())
+	}
+	if err != nil {
+		return nil, refusal(64, "entry_source_invalid: cannot snapshot declared source")
+	}
+	if p.Source.emptySnapshot && source[contract.SourceBundle] != pl.retrySource {
+		return nil, refusal(64, "entry_source_invalid: snapshot is empty")
+	}
+	if _, after, err := identifySource(ctx, root, p.Source); err != nil || after != pl.sourceID {
+		return nil, refusal(65, "entry_source_changed: source changed while freezing")
+	}
+
+	if p.discovery != nil {
+		if err := pl.inspect(ctx, s, stage, source, names); err != nil {
+			return nil, refusal(64, "portable command: "+err.Error())
+		}
+	} else if err := pl.checkSource(stage, source); err != nil {
+		return nil, err
+	}
+	if cache != "" {
+		rememberSource(stage, cache, len(source))
+	}
+	return source, nil
+}
+
 // freeze writes the verified upload bytes into stage and lowers the wire spec.
 func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	p, root := pl.selected, pl.root
-	source, names, err := pl.freezeSource(ctx, stage)
-	if errors.Is(err, errMyceConfig) {
-		return frozen{}, refusal(64, "entry_source_invalid: "+err.Error())
-	}
-	if errors.Is(err, errInputOverlap) {
-		return frozen{}, refusal(64, "portable command: "+errInputOverlap.Error())
-	}
-	if err != nil {
-		return frozen{}, refusal(64, "entry_source_invalid: cannot snapshot declared source")
-	}
-	if _, after, err := identifySource(ctx, root, p.Source); err != nil || after != pl.sourceID {
-		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")
-	}
 	s := p.spec
-	if p.discovery != nil {
-		if err := pl.inspect(ctx, &s, stage, source, names); err != nil {
-			return frozen{}, refusal(64, "portable command: "+err.Error())
-		}
-	} else if err := pl.checkSource(stage, source); err != nil {
+	source, err := pl.checkedSource(ctx, stage, &s)
+	if err != nil {
 		return frozen{}, err
 	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
@@ -540,8 +571,12 @@ func freezeExtension(x extension, stage string, source manifest) (*contract.Exte
 // receipt is .mycelium/receipts/DIGEST/receipt.json, the r6.77 form: a
 // repeat finds it by (project, key) and resumes without refreezing.
 type receipt struct {
+	PieceHolds []contract.PieceHold `json:"piece_holds,omitempty"`
+	Hold       *contract.Hold       `json:"hold,omitempty"`
+
 	reusedStage       bool              // read from disk, possibly frozen by an older client
 	dir               string            // where it is kept
+	root              string            // checkout or loose folder to receive this job’s files
 	asked             time.Time         // when this checkout last sent the command
 	PathDiagnostic    json.RawMessage   `json:"path_diagnostic,omitempty"`
 	ImportFailure     json.RawMessage   `json:"input_import_failure,omitempty"`
@@ -605,6 +640,8 @@ func RecordJob(receiptPath string, job contract.Job) error {
 		return nil
 	}
 	r.JobID, r.Status, r.FilesExpired = job.ID, string(job.State), job.FilesExpired
+	r.Hold = job.Hold
+	r.PieceHolds = job.PieceHolds
 	r.SubmitUnconfirmed, r.RefusalCode, r.RefusalReason = "", "", ""
 	if err := writeJSON(receiptPath, r); err != nil {
 		return err

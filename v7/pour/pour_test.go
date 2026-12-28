@@ -20,6 +20,19 @@ import (
 
 const gb = uint64(1) << 30
 
+func TestContainerStopReleasesOnlyProcessRAM(t *testing.T) {
+	w := newWorld(box("a", 4, 11, "linux"))
+	j := work("service", time.Hour, 1, 9, "linux")
+	j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID}, Machine: "a", Expected: map[string]uint64{"ram": 9 * gb}, StartedAt: t0}
+	w.submit(j)
+	s := w.snapshot()
+	s.Machines[0].Sample.Attempts[0].ContainerUse = map[string]uint64{"ram": 8 * gb}
+	m := newPass(&s).machines[0]
+	if got := m.free("ram", func(*hold) bool { return true }); got != int64(3*gb) {
+		t.Fatalf("stopping a job would leave %d GiB free, want 3", got/int64(gb))
+	}
+}
+
 // Worlds are small, so collecting at the usual pace is most of the work.
 func TestMain(m *testing.M) {
 	debug.SetGCPercent(400)
@@ -914,6 +927,10 @@ func TestMovableWorkIsNotShuffled(t *testing.T) {
 // and never production.
 func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 	t.Parallel()
+	t.Run("interactive role", func(t *testing.T) { checkLastChoice(t, false) })
+	t.Run("agent host", func(t *testing.T) { checkLastChoice(t, true) })
+}
+func checkLastChoice(t *testing.T, agents bool) {
 	for name, c := range map[string]struct {
 		class  string
 		ram    uint64
@@ -930,7 +947,12 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 		"and never waits":                 {class: "production", left: time.Second, starts: "mine"},
 	} {
 		w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
-		w.machines[0].Role, w.speed["mine"] = "interactive", 2
+		w.speed["mine"] = 2
+		if agents {
+			w.machines[0].AgentHost = true
+		} else {
+			w.machines[0].Role = "interactive"
+		}
 		add := func(j *truth) {
 			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
 			for _, m := range w.machines {
@@ -954,6 +976,25 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 		mustHold(t, s, pl)
 		for _, st := range pl.Starts {
 			got = st.Machine
+			if agents && c.class == "" && !strings.Contains(st.HostChoice, "agent host") {
+				t.Errorf("%s: missing placement reason: %+v", name, st)
+			}
+		}
+		if agents && c.starts == "" {
+			if !strings.Contains(pl.Reasons["job"].Detail, "agent host") {
+				t.Fatalf("missing wait explanation: %+v", pl.Reasons)
+			}
+			j.v.Opening = pl.Openings["job"]
+			j.v.Queued = w.now.Add(-time.Hour)
+			if next := New().Plan(w.snapshot()); len(next.Starts) != 0 {
+				t.Fatalf("abandoned a near opening: %+v", next.Starts)
+			}
+		}
+		if agents && c.starts == "node" {
+			s.Machines[0].AgentHost = false
+			if normal := New().Plan(s); len(normal.Starts) != 1 || normal.Starts[0].Machine != "mine" || normal.Starts[0].HostChoice != "" {
+				t.Fatalf("after unmark: %+v", normal.Starts)
+			}
 		}
 		if got != c.starts {
 			t.Errorf("%s: started on %q, want %q: %+v", name, got, c.starts, pl.Reasons["job"])
@@ -987,6 +1028,27 @@ func TestLowerWorkDoesNotPutOffAStart(t *testing.T) {
 // Work shares a card unless device faults there cost more than sharing gains.
 // Once a shared run has faulted, production shares only if the record shows
 // sharing as safe as not.
+func TestMaintenanceRecoveryCommands(t *testing.T) {
+	w := newWorld(box("worker", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	j := onGPU(work("render", time.Hour, 2, 4, "linux"), "cuda", 8)
+	w.submit(j)
+	host := &w.machines[0]
+	host.Off = "maintenance"
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; r.Next != "myce host on worker" {
+		t.Errorf("host maintenance recovery: %+v", r)
+	}
+	host.Off = ""
+	host.DevicesOff = map[string]string{"cuda:0": "maintenance"}
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; r.Next != "myce host on worker cuda:0" {
+		t.Errorf("card maintenance recovery: %+v", r)
+	}
+	host.Inventory.Devices[0].Fault = "driver_unavailable"
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; !strings.Contains(r.Next, "repair") ||
+		!strings.Contains(r.Next, "then run myce host on worker cuda:0") {
+		t.Errorf("worker quarantine with card maintenance recovery: %+v", r)
+	}
+}
+
 func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -1270,6 +1332,16 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 	s.Machines[1].Environments = map[string]contract.EnvironmentPreparation{"rebuilt": {State: contract.EnvironmentBuilding}}
 	if pl = New().Plan(s); pl.Build("mac1", "rebuilt") == nil || len(pl.Builds["mac2"]) != 0 || !slices.Contains(pl.Quiet, "mac1") {
 		t.Fatalf("builds %+v, quiet %v", pl.Builds, pl.Quiet)
+	}
+	lost := s
+	lost.Machines = slices.Clone(s.Machines)
+	lost.Machines[1].Fresh, lost.Machines[1].Silent = false, true
+	if pl = New().Plan(lost); pl.Build("mac2", "rebuilt") != nil {
+		t.Fatal("another rebuild while the first machine is briefly silent")
+	}
+	lost.Machines[1].Lost = true
+	if pl = New().Plan(lost); pl.Build("mac2", "rebuilt") == nil {
+		t.Fatal("no rebuild after losing the first machine")
 	}
 	// While its trial runs, it holds the memory it was given.
 	running := w.snapshot()
@@ -2433,6 +2505,34 @@ func TestCutOffJobsDontBuryAMachine(t *testing.T) {
 
 // What a job waits for on a machine that answers is said, not that the one it
 // was on is silent.
+func TestRemappedQualificationNamesRecovery(t *testing.T) {
+	w := newWorld(box("worker", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	w.machines[0].Inventory.Devices[0].Identity = "replacement"
+	j := onGPU(work("check", time.Hour, 2, 4, "linux"), "cuda", 8)
+	j.v.PinDevice, j.v.CheckIdentity, j.v.Recheck = "cuda:0", "original", true
+	j.v.Variants[0].Extension = strings.Repeat("a", 64)
+	j.v.Variants[0].Exclusive = true
+	w.submit(j)
+	p := New().Plan(w.snapshot())
+	r := p.Reasons[j.v.ID]
+	if len(p.Starts) != 0 || r.Code != contract.ReasonExtensionDeviceHold ||
+		!strings.Contains(r.Next, "physical card") || !strings.Contains(r.Next, "new check window") {
+		t.Fatalf("remapped qualification recovery: %+v", r)
+	}
+	w.machines[0].Inventory.Devices[0].Identity = "original"
+	snapshot := w.snapshot()
+	if p := New().Plan(snapshot); len(p.Starts) != 1 {
+		t.Fatalf("original card did not clear the identity hold: %+v", p.Reasons[j.v.ID])
+	}
+	snapshot.Policy.ExtensionDeviceHolds = []contract.ExtensionDeviceHold{{
+		Machine: "worker", Identity: "original", Digest: j.v.Variants[0].Extension,
+	}}
+	r = New().Plan(snapshot).Reasons[j.v.ID]
+	if r.Code != contract.ReasonExtensionDeviceHold || !strings.Contains(r.Next, "policy set") {
+		t.Fatalf("matching card under a policy hold: %+v", r)
+	}
+}
+
 func TestACutOffJobSaysWhatItWaitsFor(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 8, 64, "linux"), box("b", 8, 64, "linux"))
@@ -2623,6 +2723,48 @@ func TestMixedUnknownWorkBesideProduction(t *testing.T) {
 		if most > 62*gb || took > c.within {
 			t.Errorf("%s: %v with %d of 62 GiB at most, want under %v", name, took, most/gb, c.within)
 		}
+	}
+}
+
+func TestLevelJobsBesideServices(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 111, "linux"))
+	w.every, w.median = w.machines[0].Allowance, 3*gb/10
+	// A measured 40 GiB peak fits twice in the 85 GiB left, but not three times.
+	seen := work("seen", time.Hour, 1, 40, "linux")
+	seen.v.State = contract.StatePaused
+	w.submit(seen)
+	w.peaks[fmt.Sprint(seen.v.Work, "/", contract.VariantKey(seen.v.Variants[0]))] = [2]uint64{seen.ram, 0}
+	for i, size := range []uint64{20, 6} {
+		j := work(fmt.Sprint("service", i), time.Hour, 1, size, "linux")
+		j.v.Class, j.v.Variants[0].FirstRunHost = "interactive", j.ram
+		w.submit(j)
+	}
+	for _, id := range []string{"first", "second"} {
+		j := work(id, time.Hour, 1, 1, "linux")
+		j.ram = gb / 50
+		w.submit(j)
+		if pl := w.step(t, 4*time.Minute); j.on == nil {
+			t.Fatalf("%s waits: %+v", id, pl.Reasons)
+		}
+	}
+	third := work("third", time.Hour, 1, 1, "linux")
+	w.submit(third)
+	for name, change := range map[string]func(*contract.MachineView){
+		"no local relief":         func(m *contract.MachineView) { m.Sample.Relieves = false },
+		"one unread":              func(m *contract.MachineView) { m.Sample.Attempts[2].Growth = nil },
+		"one climbing":            func(m *contract.MachineView) { m.Sample.Attempts[2].Growth["ram"] = float64(gb) },
+		"no room for a late jump": func(m *contract.MachineView) { m.Sample.Pools[0].FreeBytes -= 6 * gb },
+	} {
+		s := w.snapshot()
+		change(&s.Machines[0])
+		if pl := New().Plan(s); len(pl.Starts) != 0 {
+			t.Errorf("%s: started %+v", name, pl.Starts)
+		}
+	}
+	// The worker test TestLateGrowthStopsOrdinaryJobsBeforeServices covers relief.
+	if pl := w.step(t, w.every); third.on == nil {
+		t.Fatalf("third waits: %+v", pl.Reasons)
 	}
 }
 
@@ -4392,4 +4534,19 @@ func TestColdTargetOnlyForAnOtherwiseReadyStart(t *testing.T) {
 	v.Idle = &contract.IdleDisk{}
 	m.Sample.Pools[0].FreeBytes = 0
 	check(0)
+}
+
+func TestOverbookedRAMReason(t *testing.T) {
+	m := &machine{v: &contract.MachineView{ID: "a"}, empty: 32 << 30,
+		pools: map[string]*room.Pool{"ram": {Free: -1}}}
+	r := &route{m: m, j: &job{v: &contract.JobView{}}, ram: 8 << 30}
+	p := &pass{now: t0}
+	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "needs 8.0 GiB of RAM,") {
+		t.Fatal(got)
+	}
+	r.j.v.Refusals = contract.Refusals{{Machine: "a", Kind: contract.RefusedRAM, Need: map[string]uint64{"ram": 12 * gb}}}
+	r.opening = 12 << 30
+	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
+		t.Fatal(got)
+	}
 }

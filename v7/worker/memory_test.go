@@ -135,10 +135,12 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			}})
 			h.cycle()
 			h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(inside, contract.PhaseRunning)() }, false)
+			var held uint64
 			set := func(free uint64, pressure bool, incomplete bool) {
 				h.prober.set(func(s *contract.Sample) {
 					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: free, ReserveBytes: reserve, Pressure: pressure}}
 					r := ramReading(ref1, over)
+					r.ContainerUse = map[string]uint64{"ram": held}
 					r.Incomplete = incomplete
 					s.Attempts = []contract.AttemptReading{r, ramReading(inside, memoryGiB)}
 				})
@@ -159,6 +161,14 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 					t.Fatalf("stopped on a roomy or incomplete reading: TERM=%d KILL=%d", term, kill)
 				}
 			}
+			held = memoryGiB
+			set(reserve, false, false)
+			h.clock.Advance(10 * time.Second)
+			h.w.observe(h.ctx, false)
+			if term, kill, _ := a.state(); term+kill != 0 {
+				t.Fatal("stopped for memory the container keeps")
+			}
+			held = 0
 			set(reserve, true, false)
 			h.clock.Advance(contract.MemoryPeriod)
 			h.w.observe(h.ctx, false)
@@ -201,6 +211,43 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 				t.Fatalf("memory stop did not explain its reading: %+v", res.Cause)
 			}
 		})
+	}
+}
+
+// A new job and a single late jump fit. When both level jobs jump
+// together, the next worker reading must spare both services.
+func TestLateGrowthStopsOrdinaryJobsBeforeServices(t *testing.T) {
+	uses := []uint64{20 << 10, 6 << 10, 20, 20, 20} // MiB
+	r := newRoomCase(t, uses, func(i int, l *contract.Launch) {
+		if i < 2 {
+			l.Class, l.Expected["ram"] = "interactive", uses[i]<<20
+		} else {
+			l.Expected["ram"] = 3 * memoryGiB / 10
+		}
+	})
+	available := r.free
+	read := func() {
+		r.free = available
+		for _, mib := range uses {
+			r.free -= mib
+		}
+		r.read(contract.MemoryPeriod)
+	}
+	read()
+	r.h.clock.Advance(4 * time.Minute)
+	read()
+	r.want("level")
+	// Three jobs using 33 GiB together leave 1 GiB free, inside the 2 GiB reserve.
+	// The largest overrun alone is enough to restore it.
+	uses[2], uses[3], uses[4] = 12<<10, 11<<10, 10<<10
+	read()
+	r.want("simultaneous growth", 2)
+	r.h.w.mu.Lock()
+	defer r.h.w.mu.Unlock()
+	for _, i := range []int{0, 1} {
+		if a := r.h.w.attempts[roomRef(i)]; a == nil || a.phase != contract.PhaseRunning || a.stop != nil {
+			t.Errorf("service %d did not keep running", i)
+		}
 	}
 }
 

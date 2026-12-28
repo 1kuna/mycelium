@@ -24,7 +24,6 @@ var says = map[string][2]string{
 	contract.ReasonCantRunAnywhere:     {"a machine that can run it joins, or the job changes", "attach such a machine or change what the job needs"},
 	contract.ReasonExtensionDeviceHold: {"the operator clears the hold", "requalify the extension and remove its device hold with myce policy set"},
 	contract.ReasonParityRequired:      {"the project approves this kind of machine", "compare outputs against the reference, then record the accepted kind with myce parity add"},
-	contract.ReasonMachineOff:          {"the operator turns the machine or device back on", "myce host on"},
 	contract.ReasonCustodyUnconfirmed:  {"the worker verifies its custody ledger", "restore access to the worker's existing custody ledger"},
 	contract.ReasonDarwinRepair:        {"the worker reports a usable plain macOS job account", "wait for automatic account repair"},
 	contract.ReasonDarwinJobCleanup:    {"the worker reports a usable plain macOS job account", "check the worker log for account repair errors"},
@@ -105,7 +104,9 @@ func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
 
 // sameOpening says whether the opening on r's machine is still no larger than the
 // one its job ran out of memory in.
-func (r *route) sameOpening() bool { return r.m.freeFor(r, "ram", nil) < min(r.opening, r.m.empty) }
+func (r *route) sameOpening() bool {
+	return r.opening > 0 && r.m.freeFor(r, "ram", nil) < min(r.opening, r.m.empty)
+}
 
 // lacks names what r is short of now.
 func (p *pass) lacks(r *route) string {
@@ -206,6 +207,13 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, LetInBy: h.beside, Cores: h.cores,
 		ForecastStart: h.start, Expected: map[string]uint64{}, MemorySources: map[string]contract.MemorySource{},
 		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, Why: why}
+	if p.agents && !urgent(r.j) {
+		if r.m.v.AgentHost {
+			s.HostChoice = "Used the agent host because no other suitable machine could start soon enough."
+		} else {
+			s.HostChoice = "Preferred an available worker over the agent host."
+		}
+	}
 	for _, o := range r.m.holds {
 		if o.a != nil && o.known != nil {
 			s.Guesses = append(s.Guesses, contract.Sized{Ref: o.a.Ref, Need: o.known})

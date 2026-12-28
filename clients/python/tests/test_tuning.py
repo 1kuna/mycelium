@@ -19,7 +19,7 @@ if os.name != "posix":
 
 from mycelium import bench, engine_pool
 from mycelium.client import APIError, Client
-from mycelium.tuning import RECENT_DAYS, Tuner, next_change, blank, regular_use, verdict
+from mycelium.tuning import RECENT_DAYS, Tuner, next_change, blank, regular_use, trial_job, verdict
 
 DAY = 86400
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -249,6 +249,15 @@ class LoopTests(unittest.TestCase):
             subprocess.run([cli, "dev", "--workers", "1", "--", "env", "MYCE_TEST_TUNING=1",
                             sys.executable, "-m", "unittest", self.id()], check=True, timeout=600)
             return
+
+        def timed_trial(*args):
+            spec = trial_job(*args)
+            spec["run"]["command"][1:2] = ["fake_llama.py", "--benchmark"]
+            return spec
+
+        timing = patch("mycelium.tuning.trial_job", timed_trial)
+        timing.start()
+        self.addCleanup(timing.stop)
         knobs = patch("mycelium.tuning.KNOBS", ("parallel", "ubatch"))
         knobs.start()
         self.addCleanup(knobs.stop)

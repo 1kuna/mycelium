@@ -883,3 +883,27 @@ func TestTrimStillCountsAnEntryThatChangedBeforeEviction(t *testing.T) {
 		t.Fatalf("freed %d bytes, still counted %d, want 0 freed and %d counted", freed, s.stored, entry.Bytes)
 	}
 }
+
+func TestRecountForgetsEvictionFailuresForAbsentEntries(t *testing.T) {
+	root := t.TempDir()
+	entry := contract.CacheEntry{Key: "model", Volume: root, Bytes: 4 * gib}
+	var freed uint64
+	cache := &stuckShelf{shelf: &shelf{entries: []contract.CacheEntry{entry}, freed: &freed}, stuck: true}
+	s := NewSweeper(8 * gib).(*sweeper)
+	s.Register(cache)
+	s.disk = func(string) (uint64, uint64, error) { return 900*gib + freed, 1000 * gib, nil }
+
+	if err := CheckHeadroom(t.Context(), s, root, 6*gib); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("failed eviction: %v", err)
+	}
+	if !s.stuck[stuckKey(entry)] {
+		t.Fatal("failed eviction was not recorded")
+	}
+	cache.entries = nil // the owner removed the entry independently
+	if err := s.Trim(t.Context(), root, false); err != nil {
+		t.Fatal(err)
+	}
+	if s.stuck[stuckKey(entry)] {
+		t.Fatal("recount retained the eviction failure for an absent entry")
+	}
+}

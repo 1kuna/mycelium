@@ -84,6 +84,7 @@ func identifySource(ctx context.Context, root string, s source) (source, string,
 		return s, "git-paths:" + sourceDigest(entries), err
 	case s.Snapshot != "":
 		ref, err := identifyFile(ctx, under(root, s.Snapshot))
+		s.emptySnapshot = err == nil && ref.SizeBytes == 0
 		return s, "snapshot:" + sourceDigest(ref), err
 	}
 	type file struct {
@@ -306,11 +307,15 @@ func (pl *plan) checkSource(stage string, source manifest) error {
 // freezeSource writes the source bundle to stage and returns its parts and
 // exported names. identifySource has resolved pl.Source.
 func (pl *plan) freezeSource(ctx context.Context, stage string) (manifest, map[string]bool, error) {
+	return pl.writeSource(ctx, stage, "")
+}
+
+func (pl *plan) writeSource(ctx context.Context, stage, cache string) (manifest, map[string]bool, error) {
 	root, s := pl.root, pl.Source
 	if !s.valid() {
 		return nil, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
 	}
-	out, err := newParts(stage)
+	out, err := newParts(stage, cache)
 	if err != nil {
 		return nil, nil, err
 	}

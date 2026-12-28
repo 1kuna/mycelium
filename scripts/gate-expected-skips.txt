@@ -21,6 +21,7 @@ linux TestGPUServerGoneWithItsMachine a delegated cgroup
 linux TestLeftGPUServersEnd a delegated cgroup
 linux TestWorkerServiceLiveDelegation a dedicated systemd user
 linux TestPrepareWithdrawsIsolationWithoutFuseAccess a host without /dev/fuse
+linux TestVolatileAttemptTwentyGBDoesNotStallPeer the opt-in 20 GiB dirty-memory trial
 linux TestDroppedMessagesAreNoAllClear root, to write to the kernel's log
 linux TestOtherFaultsLeaveTheRightResultOrNone minutes, for the kinds of fault it is given
 linux TestNativePublicClone a volume that can clone files
@@ -30,3 +31,8 @@ any TestInterruptedSourceBuildIsNotReused public downloads
 any TestIsolatedUVSourceBuild public downloads
 any TestNativeRegistryWheelSelection public downloads
 any TestPixiBuild pixi and public downloads
+linux TestEngineAdoption disposable Docker and Podman engines
+linux TestEngineSeparation disposable Docker engine
+linux TestEngineCUDA requires an isolated CUDA engine and image
+linux TestProjectWheelUploadAndReuse requires uv
+linux TestCachedPartIsCopiedBeforeUse a volume that can clone files

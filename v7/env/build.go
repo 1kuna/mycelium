@@ -395,7 +395,7 @@ func python(dir string) string {
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 // variantFor is the extension variant for an exact target; no fallback
-// between variants (MY-12).
+// between variants.
 func variantFor(x *contract.Extension, t contract.ExecutionTarget) (contract.ExtensionVariant, bool) {
 	for _, v := range x.Variants {
 		if v.Target == t {

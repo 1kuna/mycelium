@@ -1,11 +1,17 @@
 # Submit
 
-Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
-
 ## Run a project command
 
-Put `myce run --` in front of the command you would run locally, from the root
-of the checkout or worktree:
+Run from the same folder you use locally. In a checkout, Mycelium finds the
+project and locks at the root and runs in your subfolder. A local Python,
+shell, JavaScript or TypeScript file can stand alone. A program on PATH
+wins over a bare filename.
+
+Outside Git, only named regular files and local Python imports go along
+(up to 100 MiB total). Hidden files, symlinks and ignored files stay here.
+Name extra data with `--input FILE`. For a missing Python module, check the
+suggested distribution before retrying. Mycelium never installs a package
+based on an import name alone.
 
 ```sh
 myce run -- ./scripts/test-all.sh
@@ -24,11 +30,14 @@ the command to rejoin the same job. Repeating a finished command with the same
 files returns its saved result. To run it again, for example to time it, add a
 new `--key`.
 
-- **Files.** Every tracked file goes with its edits, and so does every new file
+- **Files in Git.** Every tracked file goes with its edits, and so does every new file
   Git doesn't ignore. A file the command names goes too when Git ignores it or
   it lies outside the project. An outside file lands in the project's root and
   its argument is rewritten to match. For a file or folder that only the script
   names, add `--input PATH`, or `--input DEST=PATH` to choose its place.
+  A link inside an input folder that points outside stays on the submitter and
+  is listed in the receipt. A directly named link may be sent after the usual
+  credential checks.
   Mycelium reads the script first. It stops if an import would be missing and
   notes other files that stay here, with the flags to add. No other ignored
   file goes. A file that looks like a credential stops the submission. If a
@@ -37,12 +46,20 @@ new `--key`.
   commands that need the project's history can't run this way yet.
 - **Project.** The work is filed under the project its adapter declares, or
   else the repository the checkout was cloned from, or else its folder. A
-  worktree or clone needs no flag. A copy made in a temporary folder, with
-  neither, is filed under the project of the session that sent it, or under
-  `default` when that is unknown, and a note says which. `--project NAME`
-  always wins. Use it when you review another project's code from a copy.
+  worktree or clone needs no flag. Loose files use the nearest adapter.
+  Without a project, loose files and temporary copies use the sender's project
+  or `default` and say which. Run inside the owning checkout to send its files.
+  Plain commands check the project of each named input before upload.
+  Saved entries and job files use their declared project for all files.
+  Mycelium does not check each file's project separately for those runs.
 - **Results.** Files the command writes come back to the same places here,
-  after a failure too. That includes ignored folders the command or its script
+  after a failure too. With `--output`, name each large result you need.
+  Named outputs, paths inferred from arguments or scripts and edits to submitted
+  files still return, even when replaced. When other new
+  files exceed 100 MiB combined, the largest stay behind until the rest fit.
+  Sizes are checked once before packing. If the check fails, all the usual
+  files return with a warning. Without `--output`, you get a size warning above 100 MiB and all the usual
+  files come back. The usual files include ignored folders the command or its script
   names, such as `out/`. Others are listed, and `--output PATH` brings them
   back. A path outside the project works too, such as `--out /tmp/r.json`. A
   rerun replaces the result of an earlier run. A replaced file keeps its
@@ -55,6 +72,11 @@ new `--key`.
   otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
+- **Locks.** Use `myce run --lock ci/requirements.txt -- python3 test.py`
+  for a lock below the checkout root. Keep companion files beside it.
+  A requirements file without a Python version leaves unrelated commands alone.
+  A missing explicit lock stops submission. Without `--lock`, tools like
+  `uv run` can create a lockfile and send it back as a new file.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
   script you run, supplies its tools. If it lacks a `uv` or Node command that
   yours names, Mycelium adds it for this job. Without a lock, Mycelium supplies the tools
@@ -65,17 +87,21 @@ new `--key`.
   `Cargo.toml`. A pinned version can come as a later release of the same
   series. Otherwise it's the version this machine uses. If no machine can have
   the version, nothing is sent. Swift is the machine's own. It doesn't search the rest
-  of the source, so a tool that only a test starts must be declared. A failed
-  run names a missing tool and prints the command that declares it. `uv.lock`
+  of the source, so a tool that only a test starts must be declared.
+  If a tool is missing, check the failure and `myce logs ID`.
+  Some errors suggest how to declare it. `uv.lock`
   projects run through `uv run` with their development groups.
 - **System.** Use `--os macos` or `--os linux` if the suite only works there.
 - **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full Xcode. If a script calls `xcodebuild`, add `--needs '{tools: [xcodebuild]}'`. Builds there are unsigned, so pass `CODE_SIGNING_ALLOWED=NO`.
+- **iOS Simulator.** On a plain Mac job account with an installed runtime, use `myce run --os macos -- xcodebuild test -scheme Sample -destination 'platform=iOS Simulator,name=iPhone 17'` with a supported device name. The job creates the device. Direct `xcrun simctl` also requests full Xcode. If a script calls either tool, declare `--needs '{tools: [xcodebuild]}'` and use the names on `PATH`. Keep create, boot and test together. The device set goes away with the job.
 - **Services.** Databases, containers and installed apps aren't supplied. Tests
   that need them behave as they would on a machine without them.
 
 ## Ways to submit
 
-- **Command details** — From a Git root, run
+- **Credentials.** Commands and saved entries refuse likely credentials in source, including test fixtures. For a harmless fixture in a saved entry, exclude it from source first, then use `myce run --entry NAME --input DEST=PATH`. For unattended jobs, declare `inputs: {DEST: PATH}` in the entry or call Python’s `client.run_entry(NAME, inputs={"DEST": "PATH"})` with the same mapping. Whole Git archives respect `export-ignore` in `.gitattributes`. For selected Git paths, directories or tar snapshots, leave the fixture outside the selected files.
+
+- **Command details** — In a checkout, run
   `myce run --output result.txt --out ../accepted -- python3 measure.py`.
   To check first, use `myce run --resolve -- python3 measure.py` with the
   same input, output and GPU requirements. This asks the queue about live
@@ -313,7 +339,12 @@ twice is one job. Pass `--key NAME` for an intentional repeat. When the local
 receipt shows `submission_unconfirmed` or an `input_import_failure`, rerun the original command
 with the same key and intent, including any `--supersedes` value saved as
 `spec.supersedes` in the local receipt. Uploads resume where they stopped.
-After the queue accepts an entry, Mycelium removes the staged files and keeps the local receipt with the source digest. Any later `myce` command in that checkout also removes staged files left by entries the queue already accepted.
+After the queue accepts an entry, Mycelium removes its staged files and keeps
+the local receipt with the source digest. Later commands clean up interrupted
+removals. To avoid rewriting unchanged files, Mycelium also keeps one
+copy-on-write source snapshot in the shared Git directory under `myce-source/`
+when the filesystem supports it. Linked worktrees share the latest snapshot.
+You can remove it between submissions. Pending uploads have independent copies.
 
 The submit reply and `myce run --entry` JSON output include [`portability`](waiting.md#holds)
 when a variant or placement change could widen coverage. `myce run` and
@@ -441,7 +472,7 @@ job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). Leave it out and an
 experiment gets one thread plus a share of the cores its machine has spare when
 it starts, so read `MYCE_CPUS` instead of the machine's core count. Production
 and `--reference` runs get no extra threads, because a thread count can change
-the last digits of a result. GPU and memory declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
+the last digits of a result. GPU and memory declarations are covered in [GPU work](gpu.md).
 
 Set a hard minimum only when the job cannot run below it, with the reason:
 
@@ -460,7 +491,7 @@ stopped at the host's free-space floor and retried where there is room.
 
 ## Isolation
 
-Plain commands default to credential protection (MY-25). Pass any access a job
+Plain commands default to credential protection. Pass any access a job
 needs as a declared input. Use `advanced: {isolation: ci}` for builds and tests
 that need a private `HOME`, with network access off unless
 `needs.network: true`. On configured macOS workers, plain commands run
@@ -523,7 +554,7 @@ transfer savings against waiting for the producer’s machine. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
 After comparing outputs on a new machine kind (OS, architecture, platform),
-[record its production approval](../SKILL.md#make-the-job-portable) (MY-51).
+[record its production approval](portability.md#registered-extensions-and-production).
 
 ## Several jobs, recovery and shared model loads
 

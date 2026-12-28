@@ -209,7 +209,7 @@ func TestMachineClasses(t *testing.T) {
 // it comes back.
 func TestStagingWithdrawal(t *testing.T) {
 	t.Parallel()
-	for by, policy := range map[string]string{"policy": classMachinePolicy, "machine classes": "version: 1\nmachines: {worker: {classes: [experiment]}}", "parity": ""} {
+	for by, policy := range map[string]string{"timed hold": "hold", "policy": classMachinePolicy, "machine classes": "version: 1\nmachines: {worker: {classes: [experiment]}}", "parity": ""} {
 		t.Run(by, func(t *testing.T) {
 			testStagingWithdrawal(t, liveRig(t), policy)
 		})
@@ -301,6 +301,22 @@ func testStagingWithdrawal(t *testing.T, r *rig, policy string) {
 				t.Fatalf("new plan stages on a withdrawn route: %+v", p)
 			}
 		}
+	}
+	if policy == "hold" {
+		req := timedHold(r)
+		req.Yes, req.Hold.BlockProduction = true, true
+		state, err := r.SetHostOff(ctx, req)
+		must(t, err)
+		planner := r.q.cfg.Planner
+		r.q.cfg.Planner = &brittle{Planner: planner, plans: true}
+		replan()
+		r.q.cfg.Planner = planner
+		withdrawn()
+		_, err = r.SetHostOff(ctx, contract.HostOff{Machine: w.Machine, Action: "lift", Lift: state.Holds[0].ID})
+		must(t, err)
+		replan()
+		staged(check())
+		return
 	}
 	if !parity {
 		_, err = r.SetPolicy(ctx, []byte(policy), 0)
@@ -480,18 +496,29 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 	job := e.submit(consumer)
 	report := workerReport()
 	report.Sample.At = e.clock.Now()
+	report.Sample.InputFetch = &contract.InputFetch{}
 	_, err := e.q.Checkin(t.Context(), report)
 	must(t, err)
 	e.q.mu.Lock()
 	e.q.plan.Prefetch = map[string]string{report.Machine: job.ID}
+	e.q.plan.PublicModelsOnly = map[string]bool{report.Machine: true}
 	e.q.mu.Unlock()
 	r := contract.PrefetchRequest{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Job: job.ID}
 	inputs, err := e.q.FetchPrefetch(t.Context(), r)
 	must(t, err)
-	if inputs.Source == nil || *inputs.Source != ref(1) || len(inputs.Inputs) != 2 || inputs.Inputs["data"] != ref(2) || inputs.Inputs["bound"] != ref(3) ||
+	if inputs.AllowGatedModels || inputs.Source == nil || *inputs.Source != ref(1) || len(inputs.Inputs) != 2 || inputs.Inputs["data"] != ref(2) || inputs.Inputs["bound"] != ref(3) ||
 		inputs.SharedInputs["archive"].Manifest["record"] != ref(1) || inputs.Models["model"].Repo != "fixture/tiny" {
 		t.Fatalf("wrong launch inputs: %+v", inputs)
 	}
+	e.q.mu.Lock()
+	delete(e.q.plan.PublicModelsOnly, report.Machine)
+	e.q.mu.Unlock()
+	if got, err := e.q.FetchPrefetch(t.Context(), r); err != nil || !got.AllowGatedModels {
+		t.Fatalf("existing transfer lost its explicit permission: %+v %v", got, err)
+	}
+	e.q.mu.Lock()
+	e.q.plan.PublicModelsOnly[report.Machine] = true
+	e.q.mu.Unlock()
 	for _, change := range []func(*contract.PrefetchRequest){
 		func(r *contract.PrefetchRequest) { r.Job = parent.ID },
 		func(r *contract.PrefetchRequest) { r.Session = "old" },
@@ -505,6 +532,20 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 		}
 	}
 
+	for _, failed := range []string{job.ID, "other", "other"} {
+		report.Sample.InputFetch = &contract.InputFetch{Failed: failed}
+		reply, err := e.q.Checkin(t.Context(), report)
+		must(t, err)
+		if reply.Prefetch != "" {
+			t.Fatal("reissued refused hint", reply.Prefetch)
+		}
+	}
+	report.Sample.InputFetch = nil
+	_, err = e.q.Checkin(t.Context(), report)
+	must(t, err)
+	if _, err = e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("older worker could fetch restricted inputs: %v", err)
+	}
 	report.Inventory.StorageRole = contract.NoRetainedData
 	_, err = e.q.Checkin(t.Context(), report)
 	must(t, err)

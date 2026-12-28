@@ -343,14 +343,6 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
-	if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && runner.ProtectsPublicImages() && c.sweep != nil {
-		private.pixiArchives = c.public
-		private.pixiFallback = sync.OnceFunc(func() {
-			if logs != nil {
-				io.WriteString(logs, "mycelium: shared Pixi download unavailable, downloading privately instead\n")
-			}
-		})
-	}
 	return private
 }
 
@@ -566,8 +558,7 @@ func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, e
 
 // command resolves an extension variant's main command and sidecars for
 // one launch: placeholders filled from the environments they name (each
-// built and held with the main one), the job's arguments appended (MY-12:
-// only the exact target's variant, never a fallback).
+// built and held with the main one), the job's arguments appended (only the exact target's variant, never a fallback).
 func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
 	x := r.Extension
 	v, ok := requestVariant(r)

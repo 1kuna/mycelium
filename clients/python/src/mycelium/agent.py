@@ -85,7 +85,7 @@ def chat_tools(body):
     return list(tools.values()), names
 
 
-def chat_request(body, model, context):
+def chat_request(body, model, context, *, map_effort=True):
     if body["model"] != model:
         raise ValueError(f"This session requires model alias {model!r}.")
     tools, names = chat_tools(body)
@@ -125,7 +125,7 @@ def chat_request(body, model, context):
     if effort is not None:
         if not isinstance(effort, str) or effort not in EFFORTS:
             raise ValueError("Unsupported reasoning effort. Choose " + ", ".join(EFFORTS) + ".")
-        target = EFFORTS[effort] if model == MODEL else effort
+        target = EFFORTS[effort] if map_effort and model == MODEL else effort
         payload["reasoning_effort"] = target
         if effort != target:
             print(f"Mycelium: mapping Codex effort {effort} to {target}.", file=sys.stderr)
@@ -263,8 +263,14 @@ async def _stream_lines(content):
     # aiohttp's line reader rejects a single SSE line above its buffer limit.
     # An engine can emit the whole argument of a tool call in one event.
     pending = bytearray()
+    previous_cr = False
     async for chunk in content.iter_chunked(65536):
-        *lines, tail = chunk.split(b"\n")
+        # SSE accepts CR, LF and CRLF. A CR already ended the line even
+        # if its matching LF arrives in the next chunk.
+        if previous_cr and chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        previous_cr = chunk.endswith(b"\r")
+        *lines, tail = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
         for line in lines:
             pending.extend(line)
             yield bytes(pending)
@@ -276,6 +282,10 @@ async def stream_response(request, reply, names, model):
     response = Response(names, model)
     output = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
     await output.prepare(request)
+    return await forward_stream(output, reply, response)
+
+
+async def forward_stream(output, reply, response):
     try:
         data = []
         async for line in _stream_lines(reply.content):
@@ -354,6 +364,20 @@ def session_window(row, config):
     return window
 
 
+def catalog_entry(model, context, levels):
+    return dict(
+        slug=model, display_name=model, context_window=context, input_modalities=["text"],
+        supported_reasoning_levels=levels,
+        shell_type="unified_exec", visibility="list", supported_in_api=True, priority=0,
+        support_verbosity=False, truncation_policy=dict(mode="tokens", limit=10000),
+        experimental_supported_tools=[], supports_search_tool=True,
+        include_skills_usage_instructions=True,
+        base_instructions="You are Codex running on the shared local model. "
+        "Use the available tools and instructions to complete tasks and verify results. "
+        "Check deferred tools before declaring a capability unavailable.",
+    )
+
+
 def configure(home, source, servers, address, auth_file, model=MODEL, context=CONTEXT, *, max_turn_seconds=0):
     """Snapshot user settings. Codex alone loads project config and resolves trust."""
     config = source / "config.toml"
@@ -382,17 +406,7 @@ def configure(home, source, servers, address, auth_file, model=MODEL, context=CO
         dict(effort=level, description=f"Uses {target}" if model == MODEL and level != target else level.title())
         for level, target in EFFORTS.items()
     ]
-    entry = dict(
-        slug=model, display_name=model, context_window=context, input_modalities=["text"],
-        supported_reasoning_levels=levels,
-        shell_type="unified_exec", visibility="list", supported_in_api=True, priority=0,
-        support_verbosity=False, truncation_policy=dict(mode="tokens", limit=10000),
-        experimental_supported_tools=[], supports_search_tool=True,
-        include_skills_usage_instructions=True,
-        base_instructions="You are Codex running on the shared local model. "
-        "Use the available tools and instructions to complete tasks and verify results. "
-        "Check deferred tools before declaring a capability unavailable.",
-    )
+    entry = catalog_entry(model, context, levels)
     catalog.write_text(json.dumps(dict(models=[entry])))
     auth = dict(command="/bin/cat", args=[str(auth_file)], refresh_interval_ms=0)
     provider = dict(name="Mycelium", base_url=address, wire_api="responses",

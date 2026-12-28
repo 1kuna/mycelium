@@ -75,13 +75,25 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	if err != nil {
 		return "", nil, errors.New("this isn't a Git checkout")
 	}
-	data, err := os.ReadFile(under(root, strings.TrimRight(string(current), "\r\n")))
+	real, err := os.Open(under(root, strings.TrimRight(string(current), "\r\n")))
 	if err == nil {
-		if err = os.WriteFile(index, data, 0600); err == nil {
-			_, err = run("", "add", "-u")
+		// Git rechecks same-size edits when the file is as new as the index.
+		// A freshly timestamped copy would make those entries look clean.
+		info, statErr := real.Stat()
+		data, readErr := io.ReadAll(real)
+		if err := errors.Join(statErr, readErr, real.Close()); err != nil {
+			return "", nil, err
 		}
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) { // nothing was ever added
+		if err := os.WriteFile(index, data, 0600); err != nil {
+			return "", nil, err
+		}
+		if err := os.Chtimes(index, info.ModTime(), info.ModTime()); err != nil {
+			return "", nil, err
+		}
+		if _, err := run("", "add", "-u"); err != nil {
+			return "", nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) { // nothing was ever added
 		return "", nil, err
 	}
 	untracked, err := run("", append([]string{"ls-files", "--others", "--exclude-standard", "-z", "--"}, paths...)...)
@@ -190,7 +202,8 @@ func jobReceipts(ids []string) map[string]*receipt {
 		found[id] = nil
 	}
 	remaining := len(found)
-	names, _ := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "receipt.json"))
+	root := receiptRoot()
+	names, _ := filepath.Glob(filepath.Join(root, ".mycelium", "receipts", "*", "receipt.json"))
 	for _, name := range names {
 		var r receipt
 		if readJSON(name, &r) != nil || r.Source == nil {
@@ -202,7 +215,7 @@ func jobReceipts(ids []string) map[string]*receipt {
 		if info, err := os.Stat(name); err == nil {
 			r.asked = info.ModTime()
 		}
-		r.dir = filepath.Dir(name)
+		r.dir, r.root = filepath.Dir(name), root
 		found[r.JobID] = &r
 		remaining--
 		if remaining == 0 {
@@ -249,4 +262,32 @@ func Unsent(ctx context.Context, root, id string, names []string) []string {
 		}
 	}
 	return found
+}
+
+func receiptRoot() string {
+	root := checkoutRoot(context.Background())
+	if root == "" {
+		return "."
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	cwd, err = filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "."
+	}
+	up, err := filepath.Rel(cwd, root)
+	if err != nil {
+		return "."
+	}
+	return up
+}
+
+// JobCommand reads the local submission. Queue status omits the command.
+func JobCommand(id string) ([]string, string) {
+	if r := jobReceipt(id); r != nil {
+		return r.Spec.Run.Command, r.Spec.Environment.LockFile
+	}
+	return nil, ""
 }

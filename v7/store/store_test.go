@@ -9,7 +9,7 @@ import (
 )
 
 // Every committed write is one ordered change set with stable IDs and
-// explicit deletes, published after commit (MY-40 stage 1).
+// explicit deletes, published after commit.
 func TestChangeLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	clock := contract.NewFakeClock(time.Unix(1000, 0))

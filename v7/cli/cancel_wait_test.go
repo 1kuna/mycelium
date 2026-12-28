@@ -47,3 +47,32 @@ func TestCancelWaitSeesReleaseBeforeItsFirstJobRead(t *testing.T) {
 		})
 	}
 }
+
+func TestCancelPendingGivesRetryForAcknowledgedJob(t *testing.T) {
+	for _, target := range [][]string{{jobID[:8]}, {"--project", "demo", "--key", "once"}} {
+		t.Run(target[0], func(t *testing.T) {
+			f, url := newFake(t)
+			f.cancel = contract.Cancellation{JobID: ptr(jobID), State: "cancelled", WillNotRun: true, Release: ptr("pending")}
+			out, diagnostic, code := runCLI(t, url, "", append([]string{"cancel"}, target...)...)
+			if code != 75 || !strings.Contains(out, `"release":"pending"`) {
+				t.Fatalf("cancel exited %d: %s%s", code, out, diagnostic)
+			}
+			_, command, ok := strings.Cut(strings.TrimSpace(diagnostic), "Run myce ")
+			if !ok {
+				t.Fatalf("missing retry command: %s", diagnostic)
+			}
+			f.mu.Lock()
+			f.cancel.Release = ptr("confirmed")
+			f.mu.Unlock()
+			out, diagnostic, code = runCLI(t, url, "", strings.Fields(command)...)
+			if code != 0 || !strings.Contains(out, `"release":"confirmed"`) {
+				t.Fatalf("retry %q exited %d: %s%s", command, code, out, diagnostic)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if got := f.requests[len(f.requests)-1]; got != "POST /api/jobs/"+jobID+"/cancel" {
+				t.Fatalf("retry targeted %s", got)
+			}
+		})
+	}
+}

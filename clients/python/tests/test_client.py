@@ -1225,6 +1225,24 @@ class StatusPagingTests(unittest.TestCase):
         self.assertEqual(refused.exception.code, "status_reply_invalid")
         self.assertEqual(call.call_count, 3)
 
+    def test_list_rejects_malformed_status_page_fields(self):
+        client = Client("http://queue.example", "fixture")
+        for invalid in (
+            {"jobs": {"id": "not-a-row-list"}},
+            {"paused": "paused-job"},
+            {"jobs": [{"id": "valid"}, None]},
+            {"paused": [{}]},
+            {"jobs_page": ["next"]},
+            {"jobs_page": False},
+        ):
+            with self.subTest(invalid=invalid), patch.object(client, "_call", side_effect=[
+                    {"jobs": [{"id": "first"}], "jobs_page": {"next_before": "first"}},
+                    invalid,
+            ]):
+                with self.assertRaises(APIError) as refused:
+                    client.list()
+                self.assertEqual(refused.exception.code, "status_reply_invalid")
+
     def test_status_default_full_and_paged_list(self):
         client = Client("http://queue.example", "fixture")
         with patch.object(client, "_call", return_value={}) as call:

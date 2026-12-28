@@ -1060,6 +1060,10 @@ func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
 	if got := e.job(prod.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
 		t.Fatalf("start window: %s %s", got.State, got.DiagnosticCode)
 	}
+	reply, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{g.ID}})
+	if err != nil || len(reply.Jobs) != 1 || !reply.Jobs[0].NoStartRecorded {
+		t.Fatalf("expired before start: %+v, %v", reply.Jobs, err)
+	}
 }
 
 // Production with no start_window or start_by has no deadline: it waits for
@@ -1700,6 +1704,30 @@ func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 }
 
 func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
+	t.Run("timed hold during replay", func(t *testing.T) {
+		r := liveRig(t)
+		w := r.station("worker")
+		w.report(t)
+		job := r.queue(t, spec("lost"))
+		r.plan(t)
+		first := w.start(t)
+		_, err := r.SetHostOff(t.Context(), timedHold(r))
+		must(t, err)
+		w.LedgerComplete = false
+		w.idle(t)
+		if !custodyHeld(r.env, first) {
+			t.Fatal("incomplete ledger released an offered start")
+		}
+		w.LedgerComplete = true
+		w.idle(t)
+		if custodyHeld(r.env, first) {
+			t.Fatal("complete ledger did not release the lost offer")
+		}
+		r.plan(t)
+		if got := r.read(t, job.ID); got.Losses != 0 || got.InfrastructureRetries != 0 || got.Hold == nil || got.Hold.Code != contract.ReasonMachineOff {
+			t.Fatalf("withdrawal charged or wrong wait: %+v", got.Hold)
+		}
+	})
 	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))
@@ -1973,7 +2001,7 @@ func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
 // The planner's whole-device decision travels with the attempt: the
 // worker's launch and the next pass's running attempt carry it, across a
 // reopen, so both apply contract.SharesDevice to the same fact. A launch the
-// worker refuses for device state (MY-30) is no host fault: nothing is
+// worker refuses for device state is no host fault: nothing is
 // charged and the route's success is not lowered.
 func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	t.Parallel()
@@ -3901,6 +3929,45 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 	}
 }
 
+func TestAgentHostOnOlderWorker(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	// A worker from before the shared profile never sends SupportsSharedHost.
+	check := func(reports ...contract.AttemptReport) contract.CheckinReply {
+		c := workerReport()
+		c.Machine, c.Session, c.SupportsSharedHost, c.Attempts = "m1", "s1", false, reports
+		c.Sample.At = e.clock.Now()
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	check()
+	set := func(action string, want bool) {
+		st, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: action})
+		if err != nil || st.AgentHost != want || st.InteractiveReserveGB != 0 || st.Off != "" {
+			t.Fatalf("%s: %+v %v", action, st, err)
+		}
+	}
+	set("agents", true)
+	e.cfg.Planner = pour.New()
+	e.reopen()
+	check()
+	j := e.submit(spec("ordinary"))
+	e.tick()
+	d := find(check(), contract.ActStart)
+	if d == nil || d.Launch.InteractiveReserveGB != 0 {
+		t.Fatalf("expected ordinary launch: %+v", d)
+	}
+	check(running(d.Ref))
+	set("clear_agents", false)
+	got, err := e.q.Job(e.ctx, j.ID)
+	if err != nil || got.State != contract.StateRunning || !strings.Contains(got.Reason, "agent host") {
+		t.Fatalf("lost grant explanation: %q %s %v", got.Reason, got.State, err)
+	}
+}
+
 func TestHostProfileMaintenance(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -5812,4 +5879,97 @@ func TestHostHistoryDoesNotAlsoListFinishedAttemptAsRunning(t *testing.T) {
 	if slices.Contains(got.Running, at) && slices.ContainsFunc(got.History, func(a contract.HostAttempt) bool { return a.Ref == at }) {
 		t.Fatal("same attempt reported both running and ended")
 	}
+}
+
+func TestHealthLastSeenUsesQueueReceiptTime(t *testing.T) {
+	e := newEnv(t)
+	received := e.clock.Now()
+	e.checkinAt(received.Add(time.Hour), "m1", "s1")
+	e.clock.Advance(2 * time.Minute)
+	h := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", res.Code, res.Body)
+	}
+	var report contract.HealthReport
+	if err := json.Unmarshal(res.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Machines) != 1 || !report.Machines[0].Down || !report.Machines[0].LastSeen.Equal(received) {
+		t.Fatalf("want machine down and last seen at %s, got %+v", received, report.Machines)
+	}
+}
+
+func TestSilentHealthAlertKeepsItsStartAfterQueueRestart(t *testing.T) {
+	e := newEnv(t)
+	e.checkin("m1", "s1")
+	e.clock.Advance(time.Hour)
+	e.reopen()
+	opened := e.clock.Now()
+	alerts := func() []contract.Alert {
+		t.Helper()
+		view, err := e.q.View(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.DeleteFunc(api.Alerts(view), func(a contract.Alert) bool {
+			return a.Code != "machine_silent"
+		})
+	}
+	if got := alerts(); len(got) != 0 {
+		t.Fatalf("health flagged a silent worker before the restart grace period: %+v", got)
+	}
+	e.clock.Advance(machineLossGrace + time.Second)
+	first := alerts()
+	e.clock.Advance(time.Minute)
+	second := alerts()
+	if len(first) != 1 || len(second) != 1 || !first[0].Since.Equal(opened) ||
+		!second[0].Since.Equal(first[0].Since) || second[0].Text != first[0].Text {
+		t.Fatalf("one continuing outage should have a fixed start at %s: %+v, %+v", opened, first, second)
+	}
+	e.checkin("m1", "s1")
+	if got := alerts(); len(got) != 0 {
+		t.Fatalf("worker check-in did not clear the outage: %+v", got)
+	}
+}
+
+func TestLegacyCheckinAndStatusUseQueueReceiptTime(t *testing.T) {
+	e := newEnv(t)
+	h := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	req := httptest.NewRequest(http.MethodPost, "/api/workers/checkin", strings.NewReader(
+		`{"machine":"legacy","session":"worker","inventory":{"LogicalCPUs":4},"sample":{"FreeCPUs":4}}`))
+	req.Header.Set("Authorization", "Bearer fixture")
+	req.Header.Set(contract.WorkerProtocolHeader, contract.WorkerProtocol)
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("older worker check-in HTTP %d: %s", res.Code, res.Body)
+	}
+
+	read := func(path string, want time.Time) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer fixture")
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		var doc struct {
+			Machines []struct {
+				ID       string    `json:"id"`
+				LastSeen time.Time `json:"last_seen"`
+			} `json:"machines"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &doc); res.Code != http.StatusOK || err != nil ||
+			len(doc.Machines) != 1 || doc.Machines[0].ID != "legacy" || !doc.Machines[0].LastSeen.Equal(want) {
+			t.Fatalf("%s HTTP %d: want last_seen %s, got %s (%v)", path, res.Code, want, res.Body, err)
+		}
+	}
+	read("/api/status?sections=machines", e.clock.Now())
+	read("/api/health", e.clock.Now())
+	e.reopen()
+	h = api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	read("/api/status?sections=machines", time.Time{})
+	read("/api/health", time.Time{})
 }

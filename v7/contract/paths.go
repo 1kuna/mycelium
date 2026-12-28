@@ -35,7 +35,7 @@ const (
 	RouteWait         = "POST /api/wait"             // WaitRequest -> WaitReply
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
-	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteStatusPage   = "GET /{$}"               // web status page
 	RouteWatch        = "GET /api/watch"         // what the page draws, from the newest plan
 	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
@@ -118,6 +118,7 @@ const (
 	EnvMachine          = "MYCE_MACHINE"
 	EnvCPUs             = "MYCE_CPUS"
 	EnvScratch          = "MYCE_SCRATCH_DIR"
+	EnvWorkDir          = "MYCE_WORK_DIR" // real-storage path for tools incompatible with volatile overlays
 	EnvProgressFile     = "MYCE_PROGRESS_FILE"
 	EnvAttemptProof     = "MYCE_ATTEMPT_PROOF" // interactive sidecars can request a fresh launch identity
 	EnvSourceDigest     = "MYCE_SOURCE_DIGEST" // SHA-256 of the staged frozen source archive

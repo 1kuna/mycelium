@@ -196,6 +196,35 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err := r.host.admit(p); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
+	// Temporary and scratch files are disposable by contract. Prepare their
+	// volatile views before custody is recorded, so a mount refusal can fall
+	// back to the existing directories without turning into a job failure.
+	temporary := contract.EnvironmentView{Method: "filesystem"}
+	if s.IsolatedBuild {
+		// Its temporary files must stay within the installer volume's
+		// reservation. An upper beside its control records would escape it.
+		temporary.Reason = "temporary files stay on the reserved build volume"
+	} else if views, err := r.prepareVolatileOverlays(ctx, s.Dirs, s.PreserveScratch); err == nil {
+		p.VolatileOverlays = views
+		if len(views) > 0 {
+			temporary.Method = "overlayfs_volatile"
+			if s.PreserveScratch {
+				temporary.Reason = "scratch stays on ordinary storage for worker messages and reports"
+			}
+		}
+	} else {
+		temporary.Reason = "volatile temporary storage is unavailable on this worker"
+	}
+	cleanupVolatile := len(p.VolatileOverlays) > 0
+	defer func() {
+		// Leases for shared environments remain with their owner across stages.
+		for _, view := range p.VolatileOverlays {
+			view.Close()
+		}
+		if cleanupVolatile {
+			cleanupVolatileOverlays(p)
+		}
+	}()
 	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
 	var mounts, leases []*os.File
 	for _, view := range views {
@@ -203,6 +232,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			return nil, fmt.Errorf("%w: prepared overlay attachment missing", contract.ErrPublicViewUnavailable)
 		}
 		mounts = append(mounts, view.Mounts[s.OverlayStage])
+		leases = append(leases, view.Lease)
+	}
+	for _, view := range p.VolatileOverlays {
+		if view.Mounts[contract.OverlayMain] == nil || view.Lease == nil {
+			return nil, fmt.Errorf("runtime: volatile overlay attachment missing")
+		}
+		mounts = append(mounts, view.Mounts[contract.OverlayMain])
 		leases = append(leases, view.Lease)
 	}
 	p.PreparedOverlays = len(mounts) > 0
@@ -225,6 +261,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	p.KernelGroup = g.contained()
+	engineEnv(p)
 	if p.spoolsLogs() {
 		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
 			p.LogStart = info.Size() // nothing appends to it until this supervisor runs
@@ -272,6 +309,9 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		g.close()
 		return nil, err
+	}
+	if s.Production {
+		preferWholeCores(cmd.Process.Pid)
 	}
 	for _, mount := range mounts {
 		_ = mount.Close()
@@ -322,11 +362,14 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		if _, err := io.WriteString(hold, attachAhead); err != nil {
 			return abort(fmt.Errorf("runtime: begin environment attachment: %w", err))
 		}
-		stream, err := waitForEnvironmentAttachment(ctx, exitR)
+		stream, err := waitForEnvironmentAttachment(ctx, exitR, &temporary)
 		if err != nil {
 			return abort(err)
 		}
 		proc.exits = stream
+	}
+	if s.EnvironmentStatus != nil {
+		s.EnvironmentStatus(temporary)
 	}
 	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
 		// A launch refused before this leaves the server for the next job.
@@ -353,6 +396,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 		return cmd.Wait()
 	})
+	cleanupVolatile = false
 	return proc, nil
 }
 
@@ -431,7 +475,7 @@ func (r *Runner) OverlayViewsIdle(root string) error {
 func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 	io.ReadCloser
 	SetReadDeadline(time.Time) error
-}) (io.ReadCloser, error) {
+}, temporary *contract.EnvironmentView) (io.ReadCloser, error) {
 	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
 		return nil, err
 	}
@@ -459,7 +503,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		}
 		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
-	if string(line) != attachmentReady {
+	if string(line) == attachmentOrdinary && temporary != nil {
+		*temporary = contract.EnvironmentView{Method: "filesystem", Reason: "temporary views could not be attached on this worker"}
+	} else if string(line) != attachmentReady {
 		var rec exitRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, fmt.Errorf("runtime: read environment attachment status: %w", err)

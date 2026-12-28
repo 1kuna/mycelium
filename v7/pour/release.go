@@ -113,10 +113,10 @@ func without(s *contract.Snapshot, out []contract.IdleEngine) *pass {
 			}
 			for k := range m.Sample.Pools {
 				pl := &m.Sample.Pools[k]
-				pl.FreeBytes = min(pl.CapacityBytes, contract.AddBytes(pl.FreeBytes, rd.Footprint[pl.Name]))
+				pl.FreeBytes = min(pl.CapacityBytes, contract.AddBytes(pl.FreeBytes, rd.Releasable(pl.Name)))
 			}
 			for name := range fill.Room {
-				fill.Room[name] = contract.AddBytes(fill.Room[name], rd.Footprint[name])
+				fill.Room[name] = contract.AddBytes(fill.Room[name], rd.Releasable(name))
 			}
 			m.Sample.FreeCPUs += rd.Cores
 		}

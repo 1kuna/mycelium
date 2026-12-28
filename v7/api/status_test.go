@@ -79,7 +79,7 @@ func statusFixture() contract.View {
 	cuda := contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}}
 	hostFault := &contract.Cause{Operation: "launch", Class: string(contract.OutcomeHostFault)}
 	v := contract.View{
-		At: t0,
+		OpenedAt: t0.Add(-time.Hour), At: t0,
 		Machines: []contract.MachineView{
 			{ID: "m1", Fresh: true, Version: "v7.0.1", Inventory: contract.Inventory{Kind: cuda, Devices: []contract.Device{{ID: "cuda:0"}, {ID: "cuda:1"}}},
 				Sample: contract.Sample{At: t0.Add(-time.Second)}, Running: []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "run-prod", Attempt: 1}}}},
