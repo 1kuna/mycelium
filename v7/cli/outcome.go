@@ -147,6 +147,12 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 		return head, detail
 	}
+	if file := missingInput(log); file != "" && author.RetryInput(ctx, file) {
+		command, _ := author.JobCommand(j.ID)
+		if argv := unwrapCommand(command); len(argv) > 0 {
+			return head, retryLine(file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))
+		}
+	}
 	if missingModule.MatchString(log) {
 		command, lock := author.JobCommand(j.ID)
 		if next := moduleRetry(log, command, lock); next != "" {
@@ -292,16 +298,7 @@ func moduleRetry(log string, command []string, lock string) string {
 	if m == nil {
 		return ""
 	}
-	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
-		switch command[3] {
-		case "myce-files", "myce-git":
-			command = command[4:]
-		case "myce-cd":
-			command = command[5:]
-		default:
-			return ""
-		}
-	}
+	command = unwrapCommand(command)
 	if len(command) < 2 || command[0] != "python3" && command[0] != "python" {
 		return ""
 	}
@@ -314,6 +311,24 @@ func moduleRetry(log string, command []string, lock string) string {
 		args = append(args, "--lock", "none")
 	}
 	args = append(args, "--", "uv", "run", "--with", pkg)
+	return retryLine("Missing "+m[1]+".", append(args, command...))
+}
+
+func unwrapCommand(command []string) []string {
+	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
+		switch command[3] {
+		case "myce-files", "myce-git":
+			command = command[4:]
+		case "myce-cd":
+			command = command[5:]
+		default:
+			return nil
+		}
+	}
+	return command
+}
+func retryLine(problem string, command []string) string {
+	var args []string
 	for _, word := range command {
 		if strings.ContainsAny(word, "\n\r") {
 			return ""
@@ -323,5 +338,20 @@ func moduleRetry(log string, command []string, lock string) string {
 		}
 		args = append(args, word)
 	}
-	return "Missing " + m[1] + ". Try " + strings.Join(args, " ")
+	return problem + " Try " + strings.Join(args, " ")
+}
+
+var missingInputPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`FileNotFoundError: \[Errno 2\] No such file or directory: ['"]([^'"\r\n]+)['"]`),
+	regexp.MustCompile(`ENOENT: no such file or directory, open ['"]([^'"\r\n]+)['"]`),
+	regexp.MustCompile(`(?m)^(?:cat|sh|bash): (?:line [0-9]+: )?([^:\r\n]+): No such file or directory`),
+}
+
+func missingInput(log string) string {
+	for _, pattern := range missingInputPatterns {
+		if m := pattern.FindStringSubmatch(log); m != nil {
+			return strings.TrimPrefix(m[1], "./")
+		}
+	}
+	return ""
 }

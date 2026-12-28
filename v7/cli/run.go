@@ -131,6 +131,11 @@ func run(ctx context.Context, s stdio, args []string) error {
 	// In a checkout a command means the project in front of the caller, and
 	// the caller wants its answer. --portable=false is the one-off without it.
 	alone := isSet(f, "portable") && !*portable
+	if !useEntry && !alone {
+		if err := author.CheckScript(command); err != nil {
+			return err
+		}
+	}
 	plain := !useEntry && !isSet(f, "portable") && (author.InCheckout(ctx) || slices.ContainsFunc(command, author.LocalFile))
 	if plain {
 		*portable = true

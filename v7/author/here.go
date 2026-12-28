@@ -14,7 +14,7 @@ import (
 // A bare program still gets PATH precedence. A path names the script itself.
 func scriptCommand(command []string) []string {
 	file := command[0]
-	interpreter := map[string]string{".py": "python3", ".sh": "sh", ".bash": "bash", ".js": "node", ".cjs": "node", ".mjs": "node", ".ts": "node"}[filepath.Ext(file)]
+	interpreter := interpreters[filepath.Ext(file)]
 	if interpreter == "" {
 		return command
 	}
@@ -69,8 +69,11 @@ func broadRoot(root string) bool {
 // staged as inputs. Use Git's own ignore rules against the original directory.
 func (n *named) checkLoose(name, abs string) error {
 	rel, in := n.inside(abs)
-	if !in || n.link(rel) != rel || strings.HasPrefix(rel, ".") || strings.Contains(rel, "/.") {
-		return fmt.Errorf("nothing sent. Copy %q to a regular, visible file in this folder first", name)
+	if strings.HasPrefix(rel, ".") && !strings.HasPrefix(rel, "../") || strings.Contains(rel, "/.") {
+		return errors.New("hidden files stay here because they often hold passwords. Use a project service for credentials")
+	}
+	if !in || n.link(rel) != rel {
+		return fmt.Errorf("nothing sent. %q is a link or outside this folder", name)
 	}
 	info, err := os.Lstat(abs)
 	if err != nil || !info.Mode().IsRegular() {
@@ -86,4 +89,84 @@ func (n *named) checkLoose(name, abs string) error {
 		return fmt.Errorf("nothing sent. Git may ignore %q. Check with git check-ignore -v -- %q in a checkout", rel, rel)
 	}
 	return nil
+}
+
+var interpreters = map[string]string{".py": "python3", ".sh": "sh", ".bash": "bash", ".js": "node", ".cjs": "node", ".mjs": "node", ".ts": "node"}
+
+// Check before choosing between a project run and an empty worker directory.
+func CheckScript(command []string) error {
+	_, args, _ := leadingVariables(command)
+	if len(args) == 0 {
+		return nil
+	}
+	file := args[0]
+	if interpreters[filepath.Ext(file)] == "" || filepath.Base(file) != file {
+		return nil
+	}
+	if _, err := exec.LookPath(file); err == nil {
+		return nil
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	msg := file + " isn't in this folder."
+	// A single substitution, insertion or deletion is usually a typo.
+	entries, _ := os.ReadDir(".")
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || strings.HasPrefix(name, ".") || filepath.Ext(name) != filepath.Ext(file) {
+			continue
+		}
+		a, b := strings.ToLower(file), strings.ToLower(name)
+		for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
+			a, b = a[1:], b[1:]
+		}
+		if a[min(1, len(a)):] == b || a == b[min(1, len(b)):] || a[min(1, len(a)):] == b[min(1, len(b)):] {
+			msg += " Did you mean " + name + "?"
+			break
+		}
+	}
+	return refusal(64, msg)
+}
+
+// RetryInput applies the same loose-file checks to a path reported by a
+// failed command. A log alone never authorizes an upload.
+func RetryInput(ctx context.Context, name string) bool {
+	if !filepath.IsLocal(name) || filepath.Clean(name) != name || strings.ContainsAny(name, "=\r\n") || strings.HasPrefix(name, "-") || InCheckout(ctx) {
+		return false
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	file := filepath.Join(root, name)
+	if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	dir, err := emptyTree(ctx)
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(dir)
+	n := named{ctx: ctx, root: root, empty: dir, inputs: map[string]string{}}
+	return n.add(name, file, false) == nil
+}
+
+func emptyTree(ctx context.Context) (string, error) {
+	if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" || os.Getenv("GIT_INDEX_FILE") != "" {
+		return "", refusal(64, "nothing sent. Run unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE and retry")
+	}
+	dir, err := os.MkdirTemp("", "myce-source-")
+	if err != nil {
+		return "", err
+	}
+	if err = git(ctx, dir, "init", "-q", "--template=").Run(); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
 }

@@ -161,17 +161,11 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if o.Class != nil && *o.Class == "production" || !slices.ContainsFunc(command, LocalFile) {
 			return contract.Submission{}, nil, refusal(64, "a project command needs a Git checkout or a local script. For an empty folder use myce run --portable=false -- COMMAND")
 		}
-		if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" || os.Getenv("GIT_INDEX_FILE") != "" {
-			return contract.Submission{}, nil, refusal(64, "nothing sent. Run unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE and retry")
-		}
-		root, err = os.MkdirTemp("", "myce-source-")
+		root, err = emptyTree(ctx)
 		if err != nil {
 			return contract.Submission{}, nil, err
 		}
 		defer os.RemoveAll(root)
-		if err = git(ctx, root, "init", "-q", "--template=").Run(); err != nil {
-			return contract.Submission{}, nil, err
-		}
 		empty = root
 		cmd.Project = cmp.Or(cmd.Project, "default")
 	} else if cwd != root {
