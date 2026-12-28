@@ -20,29 +20,10 @@ follow the [six-step project journey](../skills/mycelium/setup-project.md#try-a-
 
 ## 2. Run it on two machines
 
-You need two Linux or Apple Silicon Mac computers on the same home or office
-network.
-
-**On the hub**, the computer that stays on, install the queue and a worker
-beside it, from the checkout in step 1:
-
-```sh
-./myce install queue
-./myce install worker
-```
-
-If the hub has a firewall, open TCP port 7332.
-
-**Add the second computer.** Run this on the hub, and paste the line it prints
-into a terminal on the new computer:
-
-```sh
-./myce attach
-```
-
-The hub then shows which computer is asking. Answer yes. See
-[add a computer](../README.md#add-a-computer) for what the line does and what to
-do when the two computers are of different kinds.
+Follow [Install it](../README.md#install-it) and
+[Add a computer](../README.md#add-a-computer) using two Linux or Apple Silicon
+Mac computers on the same network. If the hub has a firewall, open TCP port
+7332.
 
 From either machine, use the installed command to check that both joined:
 
@@ -50,8 +31,8 @@ From either machine, use the installed command to check that both joined:
 "$HOME/.local/bin/myce" status
 ```
 
-Each one is listed as a hypha, the name for a machine that runs jobs. Mycelium
-detects laptops by itself and lends them only when idle, plugged in and cool.
+Check that both machines are listed. Mycelium detects laptops and lends them
+when idle, plugged in and cool.
 
 ## 3. Run a first real job
 

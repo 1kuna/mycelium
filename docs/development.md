@@ -3,6 +3,16 @@
 Everything here runs on a laptop without a GPU unless it says otherwise. Fake
 inventory never qualifies native hardware.
 
+The Go implementation is in [`v7/`](../v7), with the `myce` entry point in
+[`v7/cmd`](../v7/cmd) and its package map in the
+[architecture spec](v7/spec.md#42-packages-and-one-way-imports). The desktop
+apps live in [`apps/`](../apps), and the Python package and its tests in
+[`clients/python/`](../clients/python). Test and build commands live in
+[`scripts/`](../scripts) and use the locked gate environment in [`env/`](../env).
+[`deploy/`](../deploy) holds optional host helpers. The agent skill ships from
+[`skills/`](../skills), and the published API schemas live in
+[`docs/schemas/`](schemas).
+
 ## While editing
 
 Run these from the repository root, even before committing.
