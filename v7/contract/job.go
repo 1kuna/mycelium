@@ -527,6 +527,7 @@ type WaitReply struct {
 }
 
 type WaitState struct {
+	Attempt         int         `json:"attempt,omitempty"`
 	ExitCode        *int        `json:"exit_code,omitempty"`
 	Logs            string      `json:"logs,omitempty"`
 	NoStartRecorded bool        `json:"no_start_recorded,omitempty"`
