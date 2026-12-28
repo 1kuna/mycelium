@@ -550,6 +550,14 @@ status codes and error codes. Specifics a writer can miss:
   refused; `POST /api/jobs/notify` is the same with header
   `X-Myce-Completion-Target`. A new job whose target has no completion
   registration in its project is refused with `completion_target_unregistered`.
+  Each `keep_on_failure` or `advanced.keep_on_failure` item can be a path
+  string or an object with `path` and an optional `format`. Both forms use
+  the same submission fingerprint and are stored as objects.
+  An `environment` string is equivalent to `{"name":"..."}`. Plain commands
+  still need `environment.lock_file` to select a managed environment.
+  Submission refusals log the status, code, field and parsed project and key
+  when available. A repeat for the same project, code and field can log again
+  after a minute, with a count covering the suppressed refusals.
   The Python client safely replays keyed submissions after a lost reply.
 - `POST /api/submissions` looks up a pending submission by `project`,
   `submission_key` and the folded spec's `fingerprint`. It returns the

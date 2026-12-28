@@ -380,6 +380,23 @@ type Environment struct {
 	Files     map[string][]byte `json:"files,omitempty" yaml:"-"`
 }
 
+// UnmarshalJSON treats an authored environment string as its name. The
+// caller still validates whether a named environment is allowed.
+func (e *Environment) UnmarshalJSON(data []byte) error {
+	if data[0] == '"' {
+		var name string
+		if err := json.Unmarshal(data, &name); err != nil {
+			return err
+		}
+		*e = Environment{Name: name}
+		return nil
+	}
+	type object Environment
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode((*object)(e))
+}
+
 // ExecutionTarget is one exact software target: os, arch and backend.
 type ExecutionTarget struct {
 	OS       string `json:"os" yaml:"os"`
@@ -426,12 +443,57 @@ type KeepFile struct {
 	Format string `json:"format,omitempty" yaml:"format,omitempty"`
 }
 
+type keepFileObject KeepFile
+
+// UnmarshalJSON accepts an authored path shorthand. Stored specs and replies
+// still marshal the same object.
+func (k *KeepFile) UnmarshalJSON(data []byte) error {
+	if data[0] == '"' {
+		var path string
+		if err := json.Unmarshal(data, &path); err != nil {
+			return err
+		}
+		*k = KeepFile{Path: path}
+		return nil
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode((*keepFileObject)(k))
+}
+
 // Diagnostics is r6.77's request to keep report files when the command
 // fails (r6.77 also parsed their JUnit failures into a summary, which v7
 // retired with the other reply diagnostics). Each report is a
 // keep_on_failure entry with its format.
 type Diagnostics struct {
 	Reports []KeepFile `json:"reports,omitempty" yaml:"reports,omitempty"`
+}
+
+// UnmarshalJSON keeps the legacy reports field object-only, as in YAML.
+func (d *Diagnostics) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Reports json.RawMessage `json:"reports"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil || wire.Reports == nil {
+		return err
+	}
+	decoder = json.NewDecoder(bytes.NewReader(wire.Reports))
+	decoder.DisallowUnknownFields()
+	var reports []keepFileObject
+	if err := decoder.Decode(&reports); err != nil {
+		return err
+	}
+	if reports == nil {
+		d.Reports = nil
+	} else {
+		d.Reports = make([]KeepFile, len(reports))
+		for i, report := range reports {
+			d.Reports[i] = KeepFile(report)
+		}
+	}
+	return nil
 }
 
 // FoldDiagnostics moves r6.77's diagnostics reports onto KeepOnFailure.
