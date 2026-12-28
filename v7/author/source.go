@@ -311,10 +311,8 @@ func (pl *plan) freezeSource(ctx context.Context, stage string) (manifest, map[s
 	if !s.valid() {
 		return nil, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
 	}
-	out, err := newParts(stage)
-	if err != nil {
-		return nil, nil, err
-	}
+	out := newParts(stage, pl.partCache)
+	var err error
 	b := &bundle{parts: out, tw: tar.NewWriter(out), names: map[string]bool{}, links: map[string]string{}}
 	switch {
 	case s.Git != "" && len(s.Paths) > 0:

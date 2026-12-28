@@ -54,6 +54,7 @@ type plan struct {
 	commonRefs  manifest
 	sharedRefs  manifest
 	sourceID    string
+	partCache   string
 	defaultKey  bool    // no --key: freeze settles it
 	retrySource fileRef // accepted receipt's source bundle, if its local stage was reclaimed
 }
