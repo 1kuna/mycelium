@@ -40,6 +40,7 @@ func engineEnv(p *plan) {
 		})
 	})
 	if custom {
+		p.ExternalEngine = true
 		return
 	}
 	for key, upstream := range map[string]string{"DOCKER_HOST": dockerSocket, "CONTAINER_HOST": podmanSocket()} {
@@ -240,6 +241,9 @@ func engineGroup(id string, podman bool) *cgroupGroup {
 }
 
 func (p *process) addContainers(u *usage, pids *[]int) string {
+	if p.plan.ExternalEngine {
+		return "External container engine is outside job accounting"
+	}
 	if p.plan.EngineDir == "" {
 		return ""
 	}
