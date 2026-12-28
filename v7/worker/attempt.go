@@ -982,9 +982,6 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if act.ExtensionRoot != "" {
 		spec.ReadRoots = withRoot(spec.ReadRoots, act.ExtensionRoot)
 	}
-	if act.View != nil && act.View.Method == "apfs_clonefile" && act.Dir == filepath.Join(environmentViewsRoot(a.dirs), "main") {
-		spec.FreshClone = act.Dir
-	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
 	}

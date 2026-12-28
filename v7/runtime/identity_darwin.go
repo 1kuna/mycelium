@@ -97,7 +97,10 @@ func darwinChmodACLContext(ctx context.Context, path string, recursive bool, cha
 // An interrupted launch can leave grants behind. Keep the additive path
 // whenever replacing an ACL could remove an existing entry.
 func darwinFreshClone(ctx context.Context, scratch, view string) bool {
-	if view == "" || view != filepath.Join(scratch, "environment-views", "main") || canonical(view) != view {
+	if view != filepath.Join(scratch, "environment-views", "main") && view != filepath.Join(scratch, "environment-view") {
+		return false
+	}
+	if info, err := os.Lstat(view); err != nil || !info.IsDir() || canonical(view) != view {
 		return false
 	}
 	cmd := procenv.CommandContext(ctx, "/usr/bin/find", "-P", view, "!", "-type", "l", "-acl", "-print", "-quit")
@@ -349,15 +352,12 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	hasPrivateInputs := slices.ContainsFunc(p.Policy.InputPaths, func(path string) bool {
 		return within(privateInputs, path)
 	})
-	// Only the worker can mark a new clone. Never replace ACLs on a
-	// retained tree, on staged inputs or on a symlink's target.
+	// Only consider the two standard view locations among this launch's
+	// actual read roots. All other trees retain their existing ACLs.
 	view := ""
-	for _, candidate := range []string{
-		filepath.Join(scratch, "environment-views", "main"),
-		filepath.Join(scratch, "environment-view"),
-	} {
-		if darwinFreshClone(ctx, scratch, candidate) {
-			view = candidate
+	for _, path := range readPaths {
+		if darwinFreshClone(ctx, scratch, path) {
+			view = path
 			break
 		}
 	}

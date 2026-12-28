@@ -43,14 +43,14 @@ func TestDarwinPrivateView(t *testing.T) {
 		return entries
 	}
 	sharedACL := acl(file)
-	prepare := func() (*plan, string) {
+	prepare := func(layout string) (*plan, string) {
 		s := darwinTestSpec(t, "")
 		d := s.Dirs
 		for _, path := range []string{d.Work, d.Scratch, d.Tmp} {
 			check(os.Mkdir(path, 0700))
 		}
-		view := filepath.Join(d.Scratch, "environment-views", "main")
-		check(os.Mkdir(filepath.Dir(view), 0700))
+		view := filepath.Join(d.Scratch, layout)
+		check(os.MkdirAll(filepath.Dir(view), 0700))
 		check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))
 		// The control subtree gets the original additive grants.
 		control := filepath.Join(d.Scratch, "control")
@@ -68,16 +68,6 @@ func TestDarwinPrivateView(t *testing.T) {
 		if darwinFreshClone(t.Context(), d.Scratch, view) {
 			t.Fatal("reused view was mistaken for a fresh clone")
 		}
-		// Apply the previous additive four-walk procedure to the control clone.
-		job := "user:" + p.Policy.JobUser
-		worker, err := user.Current()
-		check(err)
-		workerRead := "user:" + worker.Username + " allow read,readattr,readextattr,readsecurity,file_inherit,directory_inherit"
-		workerDirectory := "user:" + worker.Username + " allow search,delete_child,add_subdirectory,directory_inherit"
-		check(darwinChmodACLContext(t.Context(), control, true, "+a#", "0", job+" allow read,write,append,execute,readattr,writeattr,readextattr,writeextattr,readsecurity,delete,delete_child"))
-		check(darwinACL(t.Context(), control, workerRead, true))
-		check(darwinDirectoryACL(t.Context(), control, workerDirectory))
-		check(darwinACL(t.Context(), control, job+" allow read,execute,readattr,readextattr,readsecurity", true))
 		compareACLs := func(left, right string) {
 			t.Helper()
 			check(filepath.WalkDir(left, func(path string, entry os.DirEntry, err error) error {
@@ -100,8 +90,8 @@ func TestDarwinPrivateView(t *testing.T) {
 		compareACLs(control, view)
 		return p, view
 	}
-	a, av := prepare()
-	b, bv := prepare()
+	a, av := prepare("environment-views/main")
+	b, bv := prepare("environment-view")
 	if a.Policy.JobUID == b.Policy.JobUID {
 		t.Fatal("expected distinct job accounts")
 	}
@@ -156,61 +146,86 @@ func TestDarwinViewSetup(t *testing.T) {
 			check(os.WriteFile(filepath.Join(dir, fmt.Sprintf("- module %d", j)), nil, 0600))
 		}
 	}
-	for _, fast := range []bool{false, true} {
-		s := darwinTestSpec(t, "")
-		d := s.Dirs
-		for _, dir := range []string{d.Work, d.Scratch, d.Tmp} {
-			check(os.Mkdir(dir, 0700))
+	for _, layout := range []string{"environment-views/main", "environment-view"} {
+		for _, fast := range []bool{false, true} {
+			s := darwinTestSpec(t, "")
+			d := s.Dirs
+			for _, dir := range []string{d.Work, d.Scratch, d.Tmp} {
+				check(os.Mkdir(dir, 0700))
+			}
+			view := filepath.Join(d.Scratch, layout)
+			if !fast {
+				view = strings.Replace(view, "environment-view", "comparison-view", 1)
+			}
+			check(os.MkdirAll(filepath.Dir(view), 0700))
+			control := filepath.Join(d.Scratch, "control")
+			check(unix.Clonefile(image, control, unix.CLONE_NOFOLLOW))
+			p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view, control}}}
+			pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{1<<30 + 1}}
+			start := time.Now()
+			check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))
+			clone := time.Since(start)
+			check((darwinHost{}).prepJobDirectories(p, pool))
+			compare := func(left, right string) {
+				t.Helper()
+				check(filepath.WalkDir(left, func(path string, e os.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					if e.Type()&os.ModeSymlink != 0 {
+						return nil
+					}
+					rel, _ := filepath.Rel(left, path)
+					l, r := acl(path), acl(filepath.Join(right, rel))
+					if l == "" || l != r {
+						t.Fatalf("%s fresh=%t ACL mismatch %q != %q", rel, fast, l, r)
+					}
+					return nil
+				}))
+			}
+			compare(control, view)
+			t.Logf("%s fresh=%t clone=%s total=%s", layout, fast, clone, time.Since(start))
+			check(os.RemoveAll(d.Root))
 		}
-		view := filepath.Join(d.Scratch, "environment-views", "main")
-		check(os.Mkdir(filepath.Dir(view), 0700))
-		p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view}}}
-		pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{1<<30 + 1}}
-		start := time.Now()
+		// Interrupt a real batch after the first file gets an ACL. The partial
+		// view must stay behind its private gate and be safe to discard.
+		d := darwinTestSpec(t, "").Dirs
+		view := filepath.Join(d.Scratch, layout)
+		check(os.MkdirAll(filepath.Dir(view), 0700))
 		check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))
-		clone := time.Since(start)
-		check((darwinHost{}).prepJobDirectories(p, pool))
-		t.Logf("fresh=%t clone=%s total=%s", fast, clone, time.Since(start))
-	}
-	// Interrupt a real batch after the first file gets an ACL. The partial
-	// view must stay behind its private gate and be safe to discard.
-	d := darwinTestSpec(t, "").Dirs
-	view := filepath.Join(d.Scratch, "environment-views", "main")
-	check(os.MkdirAll(filepath.Dir(view), 0700))
-	check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))
-	worker, err := user.Current()
-	check(err)
-	account, err := darwinJobAccount(1<<30 + 1)
-	check(err)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- darwinCloneACL(ctx, view, "user:"+account.Username+" allow read,write", "user:"+worker.Username+" allow read,file_inherit,directory_inherit", "user:"+worker.Username+" allow search,directory_inherit")
-	}()
-	first := filepath.Join(view, "package-0000", "- module 0")
-	for {
-		select {
-		case err := <-done:
-			t.Fatalf("setup finished before cancellation: %v", err)
-		case <-time.After(time.Millisecond):
-		}
-		out, err := exec.Command("/bin/ls", "-lde", first).Output()
+		worker, err := user.Current()
 		check(err)
-		if strings.Contains(string(out), account.Username) {
-			break
+		account, err := darwinJobAccount(1<<30 + 1)
+		check(err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- darwinCloneACL(ctx, view, "user:"+account.Username+" allow read,write", "user:"+worker.Username+" allow read,file_inherit,directory_inherit", "user:"+worker.Username+" allow search,directory_inherit")
+		}()
+		first := filepath.Join(view, "package-0000", "- module 0")
+		for {
+			select {
+			case err := <-done:
+				t.Fatalf("setup finished before cancellation: %v", err)
+			case <-time.After(time.Millisecond):
+			}
+			out, err := exec.Command("/bin/ls", "-lde", first).Output()
+			check(err)
+			if strings.Contains(string(out), account.Username) {
+				break
+			}
 		}
+		cancel()
+		if err := <-done; err == nil {
+			t.Fatal("cancelled preparation succeeded")
+		}
+		if darwinFreshClone(t.Context(), d.Scratch, view) {
+			t.Fatal("partially granted clone classified as new")
+		}
+		if err := darwinSudo(account.Username, "/bin/cat", first).Run(); err == nil {
+			t.Fatal("account got through closed gate")
+		}
+		check(os.RemoveAll(d.Root))
 	}
-	cancel()
-	if err := <-done; err == nil {
-		t.Fatal("cancelled preparation succeeded")
-	}
-	if darwinFreshClone(t.Context(), d.Scratch, view) {
-		t.Fatal("partially granted clone classified as new")
-	}
-	if err := darwinSudo(account.Username, "/bin/cat", first).Run(); err == nil {
-		t.Fatal("account got through closed gate")
-	}
-	check(os.RemoveAll(d.Root))
-
 }
