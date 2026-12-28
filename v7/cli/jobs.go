@@ -301,7 +301,11 @@ func groupLines(rows []outcome, groups, names int, rest string) []string {
 	ids := map[string][]string{}
 	var order []string
 	for _, r := range rows {
-		text := strings.ReplaceAll(r.text, r.id, "JOB_ID")
+		text := r.text
+		// Multi-line reports contain literal log text and copyable commands.
+		if !strings.Contains(text, "\n") {
+			text = strings.ReplaceAll(text, r.id, "JOB_ID")
+		}
 		if ids[text] == nil {
 			order = append(order, text)
 		}
