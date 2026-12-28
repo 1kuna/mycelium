@@ -84,7 +84,7 @@ func TestDarwinPublicTempSelectsOnlyVerifiedRetiredOwners(t *testing.T) {
 	}
 }
 
-func TestDarwinPublicTempLeavesSharedDirectories(t *testing.T) {
+func TestDarwinPublicTempLeavesSharedEntries(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mode uint16
@@ -92,6 +92,9 @@ func TestDarwinPublicTempLeavesSharedDirectories(t *testing.T) {
 	}{
 		{"world-writable directory", unix.S_IFDIR | 0777, false},
 		{"group-writable directory", unix.S_IFDIR | 0770, false},
+		{"world-writable file", unix.S_IFREG | 0666, false},
+		{"group-writable file", unix.S_IFREG | 0660, false},
+		{"private file", unix.S_IFREG | 0600, true},
 		{"private directory", unix.S_IFDIR | 0700, true},
 		{"read-only directory", unix.S_IFDIR | 0555, true},
 		{"socket", unix.S_IFSOCK | 0777, true},

@@ -88,11 +88,12 @@ func collectDarwinPublicTemp(ctx context.Context, path string, paths map[uint32]
 }
 
 func darwinPublicTempCandidate(entry unix.Stat_t) bool {
-	// A shared directory can still coordinate active jobs after its
-	// original owner retires. Socket and symlink mode bits don't make
-	// them directory trees shared by several users.
+	// Shared directories and lock files can coordinate active jobs after
+	// their original owner retires. Socket and symlink write bits do not
+	// grant write access to a directory tree or regular file.
+	kind := entry.Mode & unix.S_IFMT
 	return entry.Uid >= 1<<30 && entry.Uid < 1<<31 &&
-		(entry.Mode&unix.S_IFMT != unix.S_IFDIR || entry.Mode&0022 == 0)
+		(entry.Mode&0022 == 0 || kind == unix.S_IFSOCK || kind == unix.S_IFLNK)
 }
 
 func darwinTempFind(ctx context.Context, uid uint32, paths []string) *exec.Cmd {
