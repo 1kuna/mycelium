@@ -14,7 +14,7 @@ import (
 // The test binary also plays a test run that is killed partway.
 func TestMain(m *testing.M) {
 	if os.Getenv("TESTHOST_RUN") != "" {
-		if _, err := scratch(); err != nil {
+		if _, err := scratch(os.TempDir()); err != nil {
 			panic(err)
 		}
 		locked := filepath.Join(os.TempDir(), "read-only")

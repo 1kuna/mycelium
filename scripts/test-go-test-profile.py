@@ -296,12 +296,12 @@ esac
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             binary = root / 'fixture.test'
-            binary.write_text('#!/bin/sh\necho "$GOTMPDIR"\n')
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$TMPDIR" "$GOTMPDIR"\n')
             binary.chmod(0o755)
             for work in ('', folder):
-                env = dict(os.environ, GOTMPDIR='scratch', GATE_TEST_WORK=work)
+                env = dict(os.environ, TMPDIR='fixtures', GOTMPDIR='build', GATE_TEST_WORK=work)
                 run = subprocess.run([wrapper, binary], env=env, capture_output=True, text=True, check=True)
-                self.assertEqual(run.stdout.splitlines()[0], work or 'scratch')
+                self.assertEqual(run.stdout.splitlines()[:2], [work or 'fixtures', 'build'])
 
     def test_worker_uses_attempt_scratch(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')

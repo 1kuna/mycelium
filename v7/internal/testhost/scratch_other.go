@@ -2,4 +2,4 @@
 
 package testhost
 
-func scratch() (func(), error) { return func() {}, nil }
+func scratch(string) (func(), error) { return func() {}, nil }

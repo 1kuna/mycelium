@@ -3,7 +3,10 @@ package testhost
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
+
+	"mycelium/v7/contract"
 )
 
 const scratchEnv = "MYCE_TEST_SCRATCH"
@@ -14,7 +17,15 @@ func Run(m *testing.M) int {
 	if os.Getenv(scratchEnv) != "" {
 		return m.Run() // a child of a test uses its parent's folder
 	}
-	cleanup, err := scratch()
+	base := os.TempDir()
+	if runtime.GOOS == "linux" && os.Getenv(contract.EnvJobID) != "" {
+		// A Linux job's TMPDIR may be a volatile overlay. Fixtures for
+		// nested workers need ordinary storage for their overlay uppers.
+		if work := os.Getenv(contract.EnvWorkDir); work != "" {
+			base = work
+		}
+	}
+	cleanup, err := scratch(base)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Mycelium test folder:", err)
 		return 1
