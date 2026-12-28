@@ -486,11 +486,14 @@ func (w *worker) awaitRelease(a *attempt) {
 
 // prepareEnvironment tries an attempt-owned view before ordinary preparation.
 // The same launch request governs the fallback, including cache-only grants.
-func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ contract.Activation, err error) {
+func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (act contract.Activation, err error) {
 	defer func() {
 		var pending *env.BuildCleanupPending
 		if errors.As(err, &pending) {
 			w.waitInstallerExit(a, pending)
+		}
+		if err == nil {
+			w.attachJobUVCache(a, req, &act)
 		}
 	}()
 	shared := w.sharedHost(a)
@@ -629,11 +632,36 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		}
 		w.poke()
 	}
-	act, err := w.cfg.Envs.Prepare(a.launchCtx, req)
+	act, err = w.cfg.Envs.Prepare(a.launchCtx, req)
 	if reason != "" {
 		act.ViewReason = reason
 	}
 	return act, err
+}
+
+func (w *worker) attachJobUVCache(a *attempt, req contract.EnvRequest, act *contract.Activation) {
+	l := &a.launch
+	if filepath.Base(req.Recipe.LockFile) != "uv.lock" || l.Extension != nil || l.Check || req.Lent {
+		return
+	}
+	if _, set := l.Env["UV_CACHE_DIR"]; set {
+		return
+	}
+	cache, ok := w.cfg.Envs.(interface {
+		JobUVCache(context.Context, contract.EnvRequest, string) string
+	})
+	if !ok {
+		return
+	}
+	req.AttemptOnly = l.NoRetainedData || l.WorkerData == contract.WorkerDataEphemeral
+	name := cache.JobUVCache(a.launchCtx, req, a.dirs.Scratch)
+	if name == "" {
+		return
+	}
+	if act.Env == nil {
+		act.Env = map[string]string{}
+	}
+	act.Env["UV_CACHE_DIR"] = name
 }
 
 // Keep the attempt and its reservation through a delayed installer stop.

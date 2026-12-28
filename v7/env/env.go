@@ -2023,6 +2023,9 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 	passes := make(map[string][]string)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
+		if strings.HasPrefix(d.Name(), jobUVSeedPrefix) {
+			continue
+		}
 		dir := c.envDir(d.Name())
 		m, err := readMarker(dir)
 		if err != nil || m.Key != d.Name() || m.needsWheelCheck() || !m.currentBuild() {
