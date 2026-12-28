@@ -110,7 +110,6 @@ for the requested mode. Expired or missing results fail the gate.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
 `native` to restore local checks. Worker jobs always run their gates in place.
 
-`scripts/gate-fleet-quick.sh [BASE]` runs quick on Linux and Darwin workers.
 Run full explicitly with `myce run --entry mycelium-gate-full-linux --out DIR`
 or `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`. On failure,
 `myce result JOB --attempt N --out DIR` returns `kept/gate-failures.txt`.
