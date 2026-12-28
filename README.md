@@ -55,10 +55,7 @@ everything down. The last line is the downloaded result.
 
 ## How it works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg">
-  <img alt="Your machines (a desktop, a mini PC, a laptop and a server) join one Mycelium. Each job you send goes to a free machine with the right hardware." src="docs/assets/how-it-works.svg">
-</picture>
+<img alt="Your machines (a desktop, a mini PC, a laptop and a server) join one Mycelium. Each job you send goes to a free machine with the right hardware." src="docs/assets/how-it-works.svg">
 
 One machine that stays on is the hub. It runs the queue: one Go binary and one SQLite file.
 Each participating machine runs a worker that reports its CPU, memory and GPUs
