@@ -432,7 +432,7 @@ func (ledger *darwinRotationLedger) refreshRetiredResidue(ctx context.Context, r
 			switch {
 			case !slices.ContainsFunc(account.Residue, darwinCacheResidue):
 				account.RetryCleanup = 0
-			case finished:
+			case finished && verify(account.UID) == nil:
 				account.RetryCleanup = now.Add(time.Hour).Unix()
 			}
 		}
