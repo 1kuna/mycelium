@@ -14,3 +14,5 @@ func (r *Runner) prepareVolatileOverlays(context.Context, contract.AttemptDirs, 
 }
 
 func cleanupVolatileOverlays(*plan) {}
+
+func (r *Runner) prepareNPMOverlay(context.Context, *plan, string, string) string { return "" }

@@ -139,8 +139,10 @@ func RunChild() {
 			err = mountEnvironment(args, false)
 		}
 	case "overlay-open":
-		err = openEnvironmentOverlay(os.Args[3:], int(contract.OverlayStageCount), true)
+		err = openEnvironmentOverlay(os.Args[3:], int(contract.OverlayStageCount), false)
 	case "overlay-open-volatile":
+		err = openEnvironmentOverlay(os.Args[3:], 1, false)
+	case "overlay-open-npm":
 		err = openEnvironmentOverlay(os.Args[3:], 1, true)
 	case "overlay-set", "overlay-attach":
 		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-attach")
