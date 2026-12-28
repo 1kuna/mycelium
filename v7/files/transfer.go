@@ -512,12 +512,15 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	part := dest + ".myce-part"
-	if base := filepath.Base(dest); len(base) > 240 { // the longest a name may be is 255
-		part = filepath.Join(filepath.Dir(dest), sha256Hex([]byte(base))+".myce-part")
+	// Only retries within this call share a prefix. A sibling output can
+	// have any ordinary name, including the name of an old partial file.
+	partial, err := os.CreateTemp(filepath.Dir(dest), ".myce-download-*")
+	if err != nil {
+		return fail("input_staging", "io_error", "", err)
 	}
-	// A part left by a crashed process may hide a failed writeback.
-	if err := os.Remove(part); err != nil && !errors.Is(err, os.ErrNotExist) {
+	part := partial.Name()
+	defer os.Remove(part)
+	if err := partial.Close(); err != nil {
 		return fail("input_staging", "io_error", "", err)
 	}
 	p := &pace{}

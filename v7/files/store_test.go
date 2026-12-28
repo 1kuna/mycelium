@@ -377,12 +377,10 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 		}
 	}
 
-	// A download starts over from a crashed process's part, and resumes
-	// its own after a cut.
+	// A download resumes its own temporary file after a cut.
 	cut := &cutTransport{base: q.srv.Client().Transport, after: 400_000}
 	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cut})
 	dest := t.TempDir() + "/out/data.bin"
-	writeFile(t, dest+".myce-part", data[:30_000])
 	if err := tr.Get(context.Background(), ref, dest); err != nil {
 		t.Fatal(err)
 	}
@@ -547,8 +545,8 @@ func TestFullDownloadDiscardsLastFailedPartial(t *testing.T) {
 	if err := q.t.Get(t.Context(), ref, dest); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, err := os.Stat(dest + ".myce-part"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("next download could reuse the failed partial: %v", err)
+	if entries, err := os.ReadDir(filepath.Dir(dest)); err != nil || len(entries) != 0 {
+		t.Fatalf("failed download left files: %v, %v", entries, err)
 	}
 }
 
@@ -677,4 +675,19 @@ func TestProjectWheelReuploadRepairsSameSizeCorruption(t *testing.T) {
 		t.Fatalf("reuploaded wheel is still corrupt: %v", err)
 	}
 	upload()
+}
+
+func TestDownloadPreservesAnExistingFileNamedLikeItsOldPartial(t *testing.T) {
+	q := newQueueSide(t)
+	ref := q.storeBytes(t, []byte("generated download"))
+	dest := filepath.Join(t.TempDir(), "report")
+	neighbor := dest + ".myce-part"
+	want := []byte("another output")
+	writeFile(t, neighbor, want)
+	if err := q.t.Get(t.Context(), ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(neighbor); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("neighbor = %q, %v; want %q", got, err, want)
+	}
 }
