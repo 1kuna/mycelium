@@ -380,10 +380,10 @@ func TestSuiteTools(t *testing.T) {
 		t.Fatalf("entry: %+v %v", e, err)
 	}
 	// An entry's own folder decides, for the script it names and for versions.
-	sub, _ := checkout(t, map[string]string{"go.mod": "module x\n\ngo 1.25.0\n", "web/go.mod": "module x\n\ngo 1.26.7\n", "web/test.sh": "go test ./...\n"})
+	sub, _ := checkout(t, map[string]string{".nvmrc": "24\n", "web/.nvmrc": "26\n", "web/test.sh": "npm test\n"})
 	e = spec{Run: runSpec{Command: []string{"sh", "test.sh"}, Workdir: "web"}}
-	if err := e.supplyTools(ctx, sub); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), "1.26.7") {
-		t.Fatalf("entry in a folder: %+v %v", e, err)
+	if err := e.supplyTools(ctx, sub); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), ">=26") {
+		t.Fatalf("entry in a folder: %s %v", e.Environment.Files["pixi.toml"], err)
 	}
 	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
 		t.Chdir(bare)
