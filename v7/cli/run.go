@@ -274,7 +274,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
-		cmd.CheckProject = func(project string, hints []string) error {
+		cmd.CheckProject = func(project string, owners []author.FileOwner) error {
 			c, err := a.client()
 			if err != nil {
 				return err
@@ -283,7 +283,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			if err := c.Call(ctx, http.MethodGet, "/api/policy", nil, &doc); err != nil {
 				return err
 			}
-			return checkProject(project, hints, doc.YAML)
+			return checkProject(project, owners, doc.YAML, cmpOr(*class, "experiment"), command, inputArgs)
 		}
 		var checked contract.WorkKey
 		if *qualify {
@@ -503,30 +503,8 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if err != nil {
 		return err
 	}
-	if opts.summary {
-		p := job.Portability
-		show := !job.State.Terminal() && job.State != contract.StateRunning
-		if p != nil && p.FleetMachines > 0 && p.EligibleMachines < p.FleetMachines {
-			show = true
-		}
-		if show {
-			constraints := slices.Clone(sub.Spec.Needs.Tools)
-			if file := sub.Spec.Environment.LockFile; file != "" {
-				constraints = append(constraints, file)
-			}
-			var details []string
-			if p != nil && p.FleetMachines > 0 {
-				details = append(details, fmt.Sprintf("%d of %d machines eligible for %s", p.EligibleMachines, p.FleetMachines, sub.Spec.Project))
-			}
-			if len(constraints) > 0 {
-				details = append(details, "Requires "+strings.Join(constraints, ", "))
-			}
-			if len(details) > 0 {
-				fmt.Fprintln(s.err, strings.Join(details, ". ")+".")
-			}
-		}
-	} else {
-		_ = printPortability(s.err, job.Portability)
+	if p := job.Portability; !opts.summary || p != nil && p.EligibleMachines < p.FleetMachines {
+		_ = printPortability(s.err, p)
 	}
 	if !opts.waiting {
 		if err := printJSON(s.out, r); err != nil {
@@ -633,6 +611,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 			if !told && w.State == contract.StateQueued && time.Since(began) > 10*time.Second {
 				told = true
 				fmt.Fprintln(s.err, waitLine(w))
+				if job, e := c.Job(ctx, id, ""); e == nil {
+					_ = printPortability(s.err, job.Portability)
+				}
 			}
 			return nil
 		}
@@ -843,68 +824,124 @@ func detached(id, project, key string) error {
 	return fail(exitDetached, "detached; job %s continues; re-attach: rerun the same command with the same --key %q (project %q); cancel explicitly: myce cancel --project %q --key %q", id, key, project, project, key)
 }
 
-// Compare exact policy keys, including case. A similar name is evidence
-// of ambiguity, never permission to use another project's allowances.
-func checkProject(project string, hints []string, doc string) error {
-	if strings.TrimSpace(doc) == "" {
-		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
-	}
-	var policy struct {
-		Projects map[string]policyProjectRule `yaml:"projects"`
-	}
-	if yaml.Unmarshal([]byte(doc), &policy) != nil {
-		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
-	}
-	selected, selectedOK := policy.Projects[project]
-	for key, rule := range policy.Projects {
-		if !restrictiveProjectRule(rule.Allowed, rule.Stored, rule.Classes) {
-			continue
-		}
-		if key == project || strings.EqualFold(key, project) {
-			continue
-		}
-		for _, hint := range hints {
-			if strings.EqualFold(key, hint) {
-				if !selectedOK || projectRulesStricter(rule, selected) {
-					return fail(exitUsage, "nothing sent. Project %s has weaker data rules than this folder. Run from its checkout with --project %s", project, project)
-				}
-			}
-		}
-	}
-	return nil
-}
-
 type policyProjectRule struct {
-	Allowed []string       `yaml:"allowed_machines"`
-	Stored  []string       `yaml:"stored_on"`
-	Classes map[string]any `yaml:"classes"`
+	Allowed []string `yaml:"allowed_machines"`
+	Stored  []string `yaml:"stored_on"`
+	Classes map[string]struct {
+		Allowed []string `yaml:"allowed_machines"`
+	} `yaml:"classes"`
 }
 
-func projectRulesStricter(owner, selected policyProjectRule) bool {
-	if owner.Stored != nil && (selected.Stored == nil || subset(owner.Stored, selected.Stored) && !subset(selected.Stored, owner.Stored)) {
-		return true
+// The queue intersects class and project allow-lists. A destination must
+// permit no new execution or storage locations, including disjoint sets.
+func (r policyProjectRule) machines(class string) []string {
+	a, b := r.Allowed, r.Classes[class].Allowed
+	if len(a) == 0 {
+		return b
 	}
-	if owner.Allowed != nil && (selected.Allowed == nil || subset(owner.Allowed, selected.Allowed) && !subset(selected.Allowed, owner.Allowed)) {
-		return true
+	if len(b) == 0 {
+		return a
 	}
-	return len(owner.Classes) > 0 && len(selected.Classes) == 0
+	out := []string{}
+	for _, m := range a {
+		if slices.Contains(b, m) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
-func subset(a, b []string) bool {
-	if slices.Contains(b, "*") {
+func covers(selected, owner []string) bool {
+	if owner == nil {
 		return true
 	}
-	for _, item := range a {
-		if !slices.Contains(b, item) {
+	if selected == nil {
+		return false
+	}
+	for _, machine := range selected {
+		if !slices.Contains(owner, machine) {
 			return false
 		}
 	}
 	return true
 }
 
-func restrictiveProjectRule(allowed, stored []string, classes map[string]any) bool {
-	if len(classes) > 0 || stored != nil {
-		return true
+func checkProject(project string, owners []author.FileOwner, doc, class string, command, inputs []string) error {
+	var policy struct {
+		Projects map[string]policyProjectRule `yaml:"projects"`
 	}
-	return len(allowed) > 0 && !slices.Contains(allowed, "*")
+	if strings.TrimSpace(doc) == "" || yaml.Unmarshal([]byte(doc), &policy) != nil {
+		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
+	}
+	selected := policy.Projects[project]
+	for i, owner := range owners {
+		// An exact entry for the source wins over case variants. An exact
+		// entry for an override says nothing about the source.
+		rule, exact := policy.Projects[owner.Project]
+		safe := func(r policyProjectRule) bool {
+			return covers(selected.machines(class), r.machines(class)) && covers(selected.Stored, r.Stored)
+		}
+		if exact && safe(rule) {
+			continue
+		}
+		if !exact {
+			conflict := false
+			for key, r := range policy.Projects {
+				if slices.ContainsFunc(owner.Hints, func(h string) bool { return strings.EqualFold(h, key) }) && !safe(r) {
+					conflict = true
+					break
+				}
+			}
+			if !conflict {
+				continue
+			}
+			return fail(exitUsage, "nothing sent. Check data rules for %s with myce policy get", owner.Project)
+		}
+		// The retry changes folders for a foreign owner. Keep the caller's
+		// file arguments and input mappings pointing to the same files.
+		rebase := func(word string) string {
+			if i == 0 {
+				return word
+			}
+			prefix, local := "", word
+			if _, err := os.Stat(word); err != nil {
+				if dest, path, ok := strings.Cut(word, "="); ok {
+					prefix, local = dest+"=", path
+				}
+			}
+			real, err := filepath.EvalSymlinks(local)
+			if err != nil {
+				return word
+			}
+			abs, err := filepath.Abs(real)
+			if err != nil {
+				return word
+			}
+			if rel, err := filepath.Rel(owner.Root, abs); err == nil && filepath.IsLocal(rel) {
+				return prefix + rel
+			}
+			return prefix + abs
+		}
+		args := []string{"myce", "run", "--project", owner.Project}
+		if class != "experiment" {
+			args = append(args, "--class", class)
+		}
+		for _, input := range inputs {
+			args = append(args, "--input", rebase(input))
+		}
+		args = append(args, "--")
+		for _, word := range command {
+			args = append(args, rebase(word))
+		}
+		retry := retryLine("", args)
+		if i > 0 {
+			cd := retryLine("", []string{"cd", owner.Root})
+			if cd == "" || retry == "" {
+				return fail(exitUsage, "nothing sent. Check data rules with myce policy get")
+			}
+			retry = cd + " && " + strings.TrimPrefix(retry, " Try ")
+		}
+		return fail(exitUsage, "nothing sent. %s would miss %s data rules.%s", project, owner.Project, retry)
+	}
+	return nil
 }

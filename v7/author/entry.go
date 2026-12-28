@@ -121,7 +121,7 @@ type PortableOptions struct {
 	Resumable           bool
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
-	CheckProject        func(string, []string) error
+	CheckProject        func(string, []FileOwner) error
 	Command, Outputs    []string
 	Trials              []string // run Command once for each of these values
 	Files               []string // local files and folders to send, by path
@@ -182,11 +182,14 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if empty != "" {
 		local = cwd
 	}
-	project, filed, hints, err := commandProject(local, empty != "", cmd.Project)
+	project, filed, hints, err := commandProject(local, empty != "", "")
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	cmd.Project = project
+	cmd.Project = cmp.Or(cmd.Project, project)
+	if cmd.Project != project {
+		filed = ""
+	}
 	o.Inputs = maps.Clone(o.Inputs)
 	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
@@ -211,16 +214,18 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 	}
 	names, err := nameFiles(ctx, local, tree, commands, variables, o.Inputs, cmd.Files, production, dir, empty)
+	// Check ownership before giving import advice as well as before staging.
+	if names != nil && cmd.CheckProject != nil {
+		owners := []FileOwner{{Root: local, Project: project, Hints: hints}}
+		for _, dir := range slices.Sorted(maps.Keys(names.projects)) {
+			owners = append(owners, names.projects[dir])
+		}
+		if check := cmd.CheckProject(cmd.Project, owners); check != nil {
+			return contract.Submission{}, nil, check
+		}
+	}
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
-	}
-	if cmd.CheckProject != nil {
-		for project := range names.projects {
-			hints = append(hints, project)
-		}
-		if err := cmd.CheckProject(cmd.Project, hints); err != nil {
-			return contract.Submission{}, nil, err
-		}
 	}
 	command, o.Inputs = commands[0], names.inputs
 	var pieces []piece

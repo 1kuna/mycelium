@@ -33,7 +33,7 @@ func senderName() (name, note string) {
 	case <-time.After(senderWait):
 	}
 	if name != "" {
-		return name, "using sender project " + name + " for this folder"
+		return name, ""
 	}
 	return "default", "no project found. Using default. For project data run from its checkout"
 }

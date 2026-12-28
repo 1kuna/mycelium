@@ -238,7 +238,7 @@ func TestNamedFilesKeepExternalOwnershipAndSkipEscapingLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !n.projects["restricted"] {
+	if !slices.ContainsFunc(slices.Collect(maps.Values(n.projects)), func(owner FileOwner) bool { return owner.Project == "restricted" }) {
 		t.Fatalf("external project evidence missing: %v", n.projects)
 	}
 	if _, ok := n.inputs["data/outside.txt"]; ok {

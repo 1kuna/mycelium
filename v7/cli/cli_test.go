@@ -3522,33 +3522,33 @@ func TestLooseCommandAdvice(t *testing.T) {
 }
 
 func TestProjectPolicyDoesNotTreatSimilarNamesAsTheSame(t *testing.T) {
-	var harmless strings.Builder
-	harmless.WriteString("version: 1\nprojects:\n")
+	var doc strings.Builder
+	doc.WriteString("version: 1\nprojects:\n")
 	for i := 0; i < 300; i++ {
-		fmt.Fprintf(&harmless, "  harmless-%d:\n    allowed_machines: ['*']\n", i)
+		fmt.Fprintf(&doc, "  harmless-%d: {weight: 1}\n", i)
 	}
-	doc := harmless.String() + "  Secret-App:\n    allowed_machines: [private]\n  secret-app:\n    allowed_machines: ['*']\n"
-	if err := checkProject("secret-app", []string{"Secret-App"}, doc); err != nil {
-		t.Fatalf("exact canonical project was refused: %v", err)
-	}
-	if err := checkProject("other", []string{"Secret-App"}, doc); err == nil || !strings.Contains(err.Error(), "other") {
-		t.Fatalf("restricted lookalike was allowed: %v", err)
-	}
-	if err := checkProject("other", []string{"harmless-1"}, doc); err != nil {
-		t.Fatalf("harmless lookalike was refused: %v", err)
-	}
-	if err := checkProject("loose", []string{"Secret-App"}, doc); err == nil {
-		t.Fatal("explicit weaker project was allowed")
-	}
-	equal := doc + "  strict:\n    allowed_machines: [private]\n  loose:\n    allowed_machines: ['*']\n"
-	if err := checkProject("strict", []string{"Secret-App"}, equal); err != nil {
-		t.Fatalf("equal project rules were refused: %v", err)
-	}
-	if err := checkProject("default", []string{"unknown"}, doc); err != nil {
-		t.Fatalf("unrelated project was refused: %v", err)
-	}
-	if err := checkProject("default", nil, ""); err == nil {
-		t.Fatal("empty policy was accepted")
+	doc.WriteString(`  example: {allowed_machines: [a,b], stored_on: [a]}
+  Example: {allowed_machines: [b]}
+  loose: {}
+  same: {allowed_machines: [b,a], stored_on: [a]}
+  strict: {allowed_machines: [a], stored_on: []}
+  different: {allowed_machines: [a,c], stored_on: [a]}
+  storage: {allowed_machines: [a], stored_on: [b]}
+  classed: {classes: {experiment: {allowed_machines: [a]}}}
+`)
+	for _, tc := range []struct {
+		owner, selected string
+		allow           bool
+	}{
+		{"example", "example", true}, {"Example", "Example", true}, {"example", "Example", false},
+		{"example", "loose", false}, {"example", "same", true}, {"example", "strict", true},
+		{"example", "different", false}, {"example", "storage", false}, {"classed", "loose", false},
+		{"classed", "strict", true}, {"EXAMPLE", "loose", false}, {"harmless-1", "loose", true},
+	} {
+		err := checkProject(tc.selected, []author.FileOwner{{Project: tc.owner, Hints: []string{tc.owner}}}, doc.String(), "experiment", []string{"true"}, nil)
+		if (err == nil) != tc.allow {
+			t.Errorf("%s to %s: %v", tc.owner, tc.selected, err)
+		}
 	}
 }
 
@@ -3578,6 +3578,60 @@ func TestProjectRulesCheckedBeforeUpload(t *testing.T) {
 		_, diagnostic, code := runCLI(t, srv.URL, "", "run", "--project", "other", "--", "python3", script)
 		if code != 64 || !strings.Contains(diagnostic, msg) {
 			t.Fatalf("%s: %d %s", script, code, diagnostic)
+		}
+	}
+}
+
+func TestExternalProjectBeforeUpload(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "owner")
+	root := filepath.Join(dir, "caller")
+	for _, folder := range []string{root, other} {
+		if err := os.MkdirAll(filepath.Join(folder, ".mycelium"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		for file, data := range map[string]string{".mycelium/adapter.yaml": "project: " + filepath.Base(folder) + "\n", "task.py": "pass", ".gitignore": "inputs/\n"} {
+			if err := os.WriteFile(filepath.Join(folder, file), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitProject(t, folder)
+	}
+	linked := filepath.Join(dir, "linked")
+	for _, args := range [][]string{{"-C", other, "worktree", "add", "--detach", linked}, {"clone", other, filepath.Join(root, "nested")}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("%s %v", out, err)
+		}
+	}
+	t.Chdir(root)
+	if err := os.Mkdir("inputs", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "task.py"), "inputs/helper.py"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("inputs/run.py", []byte("import helper"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/policy" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  owner: {allowed_machines: [a]}\n  caller: {}\n"})
+	}))
+	defer srv.Close()
+	for _, args := range [][]string{
+		{"--", "python3", filepath.Join(other, "task.py")},
+		{"--input", "copy=" + filepath.Join(linked, "task.py"), "--", "cat", "copy"},
+		{"--input", "inputs/helper.py", "--", "cat", "inputs/helper.py"},
+		{"--", "python3", "nested/task.py"},
+		{"--", "python3", "inputs/run.py"},
+	} {
+		_, msg, code := runCLI(t, srv.URL, "", append([]string{"run"}, args...)...)
+		if code != 64 || !strings.Contains(msg, "&& myce run --project owner") {
+			t.Errorf("%v got %d %s", args, code, msg)
 		}
 	}
 }

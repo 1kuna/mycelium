@@ -57,7 +57,7 @@ storage. The worker still leaves its disk floor free.
 
 ## Make the job portable
 
-The receipt shows eligible targets when available, required tools or locks, and where the job ran. Commands run on any machine that has their tools, so lock dependencies for Linux and macOS. After changing an entry run `myce portability --all --summary`. Pin a machine only for its architecture or where data must stay. Production work needs committed source and approved machine kinds. [Locks, variants, parity and pins](references/portability.md)
+The receipt shows where the job ran and reports placement limits when a job waits or machines are excluded. Commands run on any machine that has their tools, so lock dependencies for Linux and macOS. After changing an entry run `myce portability --all --summary`. Pin a machine only for its architecture or where data must stay. Production work needs committed source and approved machine kinds. [Locks, variants, parity and pins](references/portability.md)
 
 ## More
 

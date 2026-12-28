@@ -38,7 +38,8 @@ type named struct {
 	sent       []string          // added because the command names them
 	keep       []string          // ignored places the command names, whose new files come back
 	notes      []string
-	projects   map[string]bool // projects that own named files outside root
+	projects   map[string]FileOwner // one entry per source checkout
+	checked    map[string]bool
 }
 
 // nameFiles finds the files the commands name that the snapshot lacks, and
@@ -50,7 +51,7 @@ func nameFiles(ctx context.Context, root, tree string, commands [][]string, vari
 		return nil, err
 	}
 	n := &named{ctx: ctx, dir: dir, empty: empty, root: real, spelled: root, outside: map[string]string{}, makes: map[string]bool{}, files: map[string]bool{}, folders: map[string]bool{".": true}, inputs: map[string]string{},
-		dest: map[string]string{}, production: production, scripts: map[string]string{}, projects: map[string]bool{}}
+		dest: map[string]string{}, production: production, scripts: map[string]string{}, projects: map[string]FileOwner{}, checked: map[string]bool{}}
 	out, err := git(ctx, cmp.Or(empty, root), "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
 		return nil, err
@@ -188,20 +189,16 @@ func (n *named) give(dest, local string) error {
 			if skip || !info.IsDir() && !info.Mode().IsRegular() {
 				continue
 			}
-			externalLink := false
 			if entry.Type()&fs.ModeSymlink != 0 {
 				target, err := filepath.EvalSymlinks(file)
 				if err != nil {
 					return err
 				}
 				rel, err := filepath.Rel(top, target)
-				if _, in := n.inside(target); !in && (err != nil || !filepath.IsLocal(rel)) {
+				if err != nil || !filepath.IsLocal(rel) {
 					links = append(links, n.show(file)+" -> "+target)
-					externalLink = true
+					continue
 				}
-			}
-			if externalLink {
-				continue
 			}
 			if n.files[name] {
 				continue
@@ -236,6 +233,9 @@ func (n *named) give(dest, local string) error {
 		return &secretError{secrets, firstSecret}
 	}
 	if count == 0 && !(in && n.folders[name]) {
+		if len(links) != 0 {
+			return fmt.Errorf("nothing sent. Skipped links outside %s: %s", local, strings.Join(links, ", "))
+		}
 		return fmt.Errorf("--input %s: the folder has no files", local)
 	}
 	if count > 0 {
@@ -292,7 +292,9 @@ func (n *named) add(dest, abs string, meant bool) error {
 	if err != nil {
 		return err
 	}
-	n.rememberProject(real)
+	if err := n.rememberProject(real); err != nil {
+		return err
+	}
 	if n.inputs[dest] == real {
 		return nil
 	}
@@ -320,30 +322,45 @@ func (n *named) add(dest, abs string, meant bool) error {
 	return nil
 }
 
-func (n *named) rememberProject(abs string) {
-	dir := abs
-	if info, err := os.Stat(abs); err != nil || !info.IsDir() {
-		dir = filepath.Dir(abs)
-	}
-	if root := checkoutAt(n.ctx, dir); root != "" && filepath.Clean(root) != filepath.Clean(n.root) {
-		if name, _ := projectName(root); name != "" {
-			n.projects[name] = true
-		}
-		return
-	}
-	if owner := adapterAncestor(dir); owner != "" && filepath.Clean(owner) != filepath.Clean(n.root) {
-		if name := adapterProject(owner); name != "" {
-			n.projects[name] = true
-		}
-	}
+// FileOwner keeps the source's canonical name separate from aliases.
+type FileOwner struct {
+	Root, Project string
+	Hints         []string
 }
 
-func checkoutAt(ctx context.Context, dir string) string {
-	out, err := git(ctx, dir, "rev-parse", "--show-toplevel").Output()
-	if err != nil {
-		return ""
+// Check the actual target of directly named links. Cache directories so a
+// folder of inputs only needs one Git lookup per checkout.
+func (n *named) rememberProject(real string) error {
+	if n.empty != "" {
+		return nil
+	} // checkLoose already rejects crossing a boundary
+	dir := filepath.Dir(real)
+	if info, err := os.Stat(real); err == nil && info.IsDir() {
+		dir = real
 	}
-	return filepath.Clean(strings.TrimSpace(string(out)))
+	for dir != n.root && !n.checked[dir] {
+		n.checked[dir] = true
+		for _, marker := range []string{".git", ".mycelium/adapter.yaml"} {
+			_, err := os.Lstat(filepath.Join(dir, marker))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			name, _, hints, err := commandProject(dir, marker != ".git", "")
+			if err != nil {
+				return err
+			}
+			n.projects[dir] = FileOwner{Root: dir, Project: name, Hints: hints}
+			return nil
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+	return nil
 }
 
 var shellWord = regexp.MustCompile("[^\\s'\"`=;|&<>(){}$,]+")
@@ -702,7 +719,6 @@ func (n *named) mentions() error {
 			name, in := n.inside(local)
 			dest := name
 			if !in {
-				n.rememberProject(local)
 				dest, name = path.Join(path.Dir(script), filepath.Base(local)), local
 			}
 			if info.IsDir() {
@@ -745,6 +761,13 @@ func (n *named) mentions() error {
 						found, missing = stays(base)
 					}
 					if missing {
+						real, err := filepath.EvalSymlinks(under(n.root, found))
+						if err != nil {
+							return err
+						}
+						if err := n.rememberProject(real); err != nil {
+							return err
+						}
 						note(&imports, found)
 						break
 					}
@@ -782,6 +805,13 @@ func (n *named) mentions() error {
 				}
 				if info, err := os.Stat(local); err == nil && info.Mode().IsRegular() {
 					if found, missing := stays(local); missing {
+						real, err := filepath.EvalSymlinks(local)
+						if err != nil {
+							return err
+						}
+						if err := n.rememberProject(real); err != nil {
+							return err
+						}
 						note(&reads, found)
 					}
 					break
@@ -790,9 +820,6 @@ func (n *named) mentions() error {
 		}
 		add := func(names []string) string { return "--input " + strings.Join(names[:min(5, len(names))], " --input ") }
 		if len(imports) > 0 {
-			if len(n.projects) > 0 {
-				return fmt.Errorf("%s imports a file from another project. Run from that checkout or add it explicitly with %s", script, add(imports))
-			}
 			return fmt.Errorf("%s imports %s, which Git ignores or lies outside the project. Nothing was sent. Add %s", script, strings.Join(imports, ", "), add(imports))
 		}
 		if len(reads) > 0 {
