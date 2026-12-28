@@ -135,9 +135,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	if failure := report.AlertFailure; failure != nil {
 		action := "Retrying automatically."
 		if failure.Paused {
-			action = "Paused. Fix the destination and run myce queue alerts set again."
+			action = "Paused. Fix the destination, then run myce queue alerts test again."
 		}
-		fmt.Fprintf(&text, "Machine alerts failing for %s (%s). %s\n", report.Now.Sub(failure.Since).Round(time.Second), failure.Reason, action)
+		fmt.Fprintf(&text, "Machine alert delivery has failed with %s for %s. %s\n", failure.Reason, report.Now.Sub(failure.Since).Round(time.Second), action)
 	}
 	if report.HookRetrying {
 		fmt.Fprintln(&text, "Health hook failed. Retrying automatically. Check the queue log.")
