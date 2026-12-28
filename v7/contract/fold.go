@@ -33,7 +33,7 @@ func SubmissionFingerprint(s Spec) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// FoldAdvanced moves the advanced section onto the flat fields (MY-54) and
+// FoldAdvanced moves the advanced section onto the flat fields and
 // lowers advanced.pin, with r6.77's rules: a field set in both places with
 // different values, a second pin kind, a pin beside a legacy selector of the
 // same kind, or a pin reason that is not "architecture: WHY" or

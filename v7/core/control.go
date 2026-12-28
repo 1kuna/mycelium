@@ -586,12 +586,21 @@ func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 		if r.InteractiveReserveGB == 0 || r.InteractiveReserveGB > m.rec.Inventory.RAMBytes>>30 {
 			return contract.HostState{}, apiErr(400, "host_control_invalid", "set a positive reserve within the host's RAM")
 		}
+	case "agents", "clear_agents":
+		if r.InteractiveReserveGB != 0 {
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "change the reserve separately")
+		}
+		// A placement preference changes no worker limits or existing grants.
+		if err := q.tx(func(w *txn) error { w.machine(r.Machine).AgentHost = r.Action == "agents"; w.kick = true; return nil }); err != nil {
+			return contract.HostState{}, err
+		}
+		return q.hostState(r.Machine), nil
 	case "clear_profile":
 		if r.InteractiveReserveGB != 0 {
 			return contract.HostState{}, apiErr(400, "host_control_invalid", "omit the reserve when removing a profile")
 		}
 	default:
-		return contract.HostState{}, apiErr(400, "host_control_invalid", "expected profile or clear_profile")
+		return contract.HostState{}, apiErr(400, "host_control_invalid", "unknown host profile action")
 	}
 	st := q.hostState(r.Machine)
 	if st.Off == "" || !st.Quiescent {
@@ -661,7 +670,7 @@ func (m *machine) buildCleanupHold() *contract.BuildCleanupHold {
 
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
-	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
+	s := contract.HostState{Machine: id, AgentHost: m.rec.AgentHost, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
 	s.Holds = q.hostHolds[id].Active(now)
 	s.BuildCleanup = m.buildCleanupHold()

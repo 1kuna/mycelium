@@ -383,7 +383,7 @@ func (w *worker) killTreeLocked(a *attempt) {
 }
 
 // backgroundRule keeps work out of the way of who comes first: the owner of a
-// personal machine while they use it (MY-72), and on a Mac the jobs that
+// personal machine while they use it, and on a Mac the jobs that
 // outrank it. Each goes back to normal once they are done. Caller holds w.mu.
 func (w *worker) backgroundRule() {
 	outranked := w.outrankedLocked()

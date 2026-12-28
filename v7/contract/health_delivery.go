@@ -7,6 +7,27 @@ import (
 
 const HealthDeliveries = "api.health.deliveries"
 
+type AlertFailure struct {
+	Since  time.Time `json:"since"`
+	Reason string    `json:"reason"`
+	Paused bool      `json:"paused"`
+}
+
+type HealthNotification struct {
+	DeliveryID string          `json:"delivery_id"`
+	OutageID   string          `json:"outage_id"`
+	Kind       string          `json:"kind"`
+	Machines   []HealthMachine `json:"machines"`
+	Title      string          `json:"title"`
+	Text       string          `json:"text"`
+	Since      time.Time       `json:"since"`
+}
+
+type HealthMachine struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
 // HealthDelivery retains the original alert and external delivery ID
 // throughout retries, including a close withdrawn by a reopen.
 type HealthDelivery struct {

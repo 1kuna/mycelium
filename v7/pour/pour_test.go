@@ -927,6 +927,10 @@ func TestMovableWorkIsNotShuffled(t *testing.T) {
 // and never production.
 func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 	t.Parallel()
+	t.Run("interactive role", func(t *testing.T) { checkLastChoice(t, false) })
+	t.Run("agent host", func(t *testing.T) { checkLastChoice(t, true) })
+}
+func checkLastChoice(t *testing.T, agents bool) {
 	for name, c := range map[string]struct {
 		class  string
 		ram    uint64
@@ -943,7 +947,12 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 		"and never waits":                 {class: "production", left: time.Second, starts: "mine"},
 	} {
 		w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
-		w.machines[0].Role, w.speed["mine"] = "interactive", 2
+		w.speed["mine"] = 2
+		if agents {
+			w.machines[0].AgentHost = true
+		} else {
+			w.machines[0].Role = "interactive"
+		}
 		add := func(j *truth) {
 			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
 			for _, m := range w.machines {
@@ -967,6 +976,25 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 		mustHold(t, s, pl)
 		for _, st := range pl.Starts {
 			got = st.Machine
+			if agents && c.class == "" && !strings.Contains(st.HostChoice, "agent host") {
+				t.Errorf("%s: missing placement reason: %+v", name, st)
+			}
+		}
+		if agents && c.starts == "" {
+			if !strings.Contains(pl.Reasons["job"].Detail, "agent host") {
+				t.Fatalf("missing wait explanation: %+v", pl.Reasons)
+			}
+			j.v.Opening = pl.Openings["job"]
+			j.v.Queued = w.now.Add(-time.Hour)
+			if next := New().Plan(w.snapshot()); len(next.Starts) != 0 {
+				t.Fatalf("abandoned a near opening: %+v", next.Starts)
+			}
+		}
+		if agents && c.starts == "node" {
+			s.Machines[0].AgentHost = false
+			if normal := New().Plan(s); len(normal.Starts) != 1 || normal.Starts[0].Machine != "mine" || normal.Starts[0].HostChoice != "" {
+				t.Fatalf("after unmark: %+v", normal.Starts)
+			}
 		}
 		if got != c.starts {
 			t.Errorf("%s: started on %q, want %q: %+v", name, got, c.starts, pl.Reasons["job"])

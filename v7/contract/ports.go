@@ -73,7 +73,7 @@ type Queue interface {
 	HostState(ctx context.Context, machine string) (HostState, error)
 	HostHistory(ctx context.Context, machine string) ([]HostAttempt, error)
 
-	// Owner policy (MY-29) and production parity (MY-19, MY-51).
+	// Owner policy and production parity.
 	Policy(ctx context.Context) (Policy, []byte, error) // parsed and its YAML document
 	SetPolicy(ctx context.Context, yaml []byte, ifRevision uint64) (Policy, error)
 	Parity(ctx context.Context) ([]ParityApproval, error)
@@ -165,7 +165,7 @@ type Receiver struct {
 const (
 	EventSubmitted = "submitted"
 	EventCompleted = "completed"
-	// WebhookRetention uses MY-47's 72-hour retention window.
+	// WebhookRetention uses the 72-hour retention window.
 	WebhookRetention = 72 * time.Hour
 )
 
@@ -299,7 +299,7 @@ type HostOff struct {
 	Hold                 *HostHold `json:"hold,omitempty"`
 	Lift                 string    `json:"lift,omitempty"`
 	Yes                  bool      `json:"yes,omitempty"`
-	Action               string    `json:"action,omitempty"` // hold, lift, profile or clear_profile, empty for off/on
+	Action               string    `json:"action,omitempty"` // hold, lift, profile, clear_profile, agents or clear_agents, empty for off/on
 	InteractiveReserveGB uint64    `json:"interactive_reserve_gb,omitempty"`
 
 	Machine        string     `json:"machine"`
@@ -311,6 +311,7 @@ type HostOff struct {
 }
 
 type HostState struct {
+	AgentHost            bool              `json:"agent_host,omitempty"`
 	Holds                HostHolds         `json:"holds,omitempty"`
 	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
 	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
@@ -373,7 +374,7 @@ type Transfer interface {
 	Get(ctx context.Context, ref FileRef, dest string) error
 }
 
-// Stager copies an attempt's inputs to local disk first (MY-36), from the
+// Stager copies an attempt's inputs to local disk first, from the
 // machine's verified cache when present.
 type Stager interface {
 	Stage(ctx context.Context, l Launch, dir string) (Staged, error)
@@ -445,7 +446,7 @@ func RegisteredImageProtection(recipe string) string { return "registered-image:
 // Runner launches and controls exact process trees.
 type Runner interface {
 	Start(ctx context.Context, s ProcessSpec) (Process, error)
-	// Adopt reattaches to a tree a previous worker process started (MY-55).
+	// Adopt reattaches to a tree a previous worker process started.
 	// logs already holds the first from bytes of the tree's output; Adopt
 	// writes the rest, including what the tree printed while no worker ran.
 	Adopt(ctx context.Context, c Custody, logs io.Writer, from int64) (Process, error)
@@ -489,7 +490,7 @@ type ProcessSpec struct {
 	ImageCopies     []string // grant only these launch copies from the otherwise masked cache
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
-	Background      bool     // shared host: background priority (MY-62)
+	Background      bool     // shared host: background priority
 	Production      bool     // internal: give this production tree a core-scheduling cookie
 	Share           int      // of the processors and disk, see Share; zero is the least
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool

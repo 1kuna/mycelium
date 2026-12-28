@@ -23,8 +23,8 @@ const (
 	maxDocument = 1 << 20
 	piecePrefix = ".myce-pieces/"
 	// ProductionTargets is the refusal for a production plain entry without
-	// explicit targets (MY-19 parity).
-	productionTargets = "production entries declare explicit targets (MY-19 parity); only non-production entries may omit them"
+	// explicit targets (output parity).
+	productionTargets = "production entries declare explicit targets (output parity); only non-production entries may omit them"
 )
 
 var nameRule = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)

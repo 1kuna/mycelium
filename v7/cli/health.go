@@ -132,6 +132,13 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	}
 	printReliability(&text, report.Reliability)
 	_ = printPipelines(&text, report.Pipelines)
+	if failure := report.AlertFailure; failure != nil {
+		action := "Retrying automatically."
+		if failure.Paused {
+			action = "Paused. Fix the destination and run myce queue alerts set again."
+		}
+		fmt.Fprintf(&text, "Machine alerts failing for %s (%s). %s\n", report.Now.Sub(failure.Since).Round(time.Second), failure.Reason, action)
+	}
 	if report.HookRetrying {
 		fmt.Fprintln(&text, "Health hook failed. Retrying automatically. Check the queue log.")
 	}

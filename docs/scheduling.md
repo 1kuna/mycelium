@@ -164,7 +164,7 @@ one host meets can move portable work off that host
 
 Memory is admitted on measured use. A first run starts from its hint or the
 host's measured room; later comparable runs are charged what they used plus
-measured spread and growth (MY-31). Use `needs.host_memory_gb` (or
+measured spread and growth. Use `needs.host_memory_gb` (or
 `needs.memory_gb` for a CPU job) to give the planner a starting estimate.
 For a hard host RAM cap, set `memory_limit_gb`. The worker rechecks physical
 free memory at launch. Under memory pressure, the worker can stop lower-priority
@@ -235,6 +235,25 @@ job can still have its files in its cache until the cache needs the room.
 An earlier release didn't note whose files are whose. The queue finds that in
 its jobs when it starts, and leaves the rest as uploads that nobody named.
 
+### Agent hosts
+
+With `myce host profile HOST --agents=true`, ordinary jobs prefer any
+unmarked worker that can take them now, even a slower one. When the others
+are busy, the planner allows the larger of two scheduling cycles or a tenth
+of the estimated run on the agent host. Time already queued counts against
+that wait. It still honors a nearby opening it promised, up to its original
+due time. If no other worker fits or the wait is too long, the agent host
+can take the job when it has room. Production and live interactive jobs
+keep their usual priority and placement.
+
+Use `myce status JOB` to see why a job waits or where it started.
+Use `myce host profile HOST --agents=false` to remove the preference.
+The installed role, memory reserve, preparation and storage rules stay in
+effect. A [shared profile](operations.md#shared-interactive-hosts) can still
+make this machine a last choice after you remove the mark.
+
+### Machine and queue restrictions
+
 To say which job classes a machine takes, for every project, including one no
 policy names, add a `machines` rule:
 
@@ -281,7 +300,7 @@ exact release. Other work keeps using the rest of the host.
 ### Production approval by kind of machine
 
 A project approves, per work identity, the kinds of machine whose outputs
-matched its reference (MY-19, MY-51). Keep production targets explicit and
+matched its reference. Keep production targets explicit and
 limited to approved kinds. Production
 jobs using a registered extension with several variants require an approval
 for the actual execution kind. A missing approval can leave the job queued

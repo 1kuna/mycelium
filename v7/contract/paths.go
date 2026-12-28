@@ -35,7 +35,7 @@ const (
 	RouteWait         = "POST /api/wait"             // WaitRequest -> WaitReply
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
-	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteStatusPage   = "GET /{$}"               // web status page
 	RouteWatch        = "GET /api/watch"         // what the page draws, from the newest plan
 	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation

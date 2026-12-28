@@ -86,7 +86,7 @@ type spec struct {
 	Advanced            *advanced                `json:"advanced,omitempty" yaml:"advanced,omitempty"`
 }
 
-// advanced is the MY-54 section. Fold moves it onto the flat fields.
+// advanced is the advanced settings section. Fold moves it onto the flat fields.
 type advanced struct {
 	CheckpointPolicy    string               `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
 	WorkerData          string               `json:"worker_data,omitempty" yaml:"worker_data,omitempty"`

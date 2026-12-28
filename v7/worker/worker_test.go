@@ -776,7 +776,7 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 	}
 }
 
-// Round-7 blocking 2 (MY-30, MY-70): the planner admits production onto a
+// Round-7 blocking 2: the planner admits production onto a
 // card a lower-tier attempt uses with room to spare, and the worker
 // launches that exact grant. One 24 GiB card; the holder and production each
 // have a measured 8 GiB card peak.
@@ -1332,7 +1332,7 @@ func TestCancelWinsOverStop(t *testing.T) {
 	}
 }
 
-// MY-72: a lent personal machine keeps working while its owner uses it, at
+// A lent personal machine keeps working while its owner uses it, at
 // background priority, and at normal priority once they step away.
 func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 	h := newHarness(t)
@@ -4100,7 +4100,7 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 }
 
 // A worker told to stop says goodbye unless attempts keep running here for
-// the next worker process to adopt (MY-55).
+// the next worker process to adopt.
 func TestStoppingWorkerSaysGoodbye(t *testing.T) {
 	for _, c := range []struct {
 		name              string

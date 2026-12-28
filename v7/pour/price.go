@@ -310,8 +310,8 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	case r.ram <= most:
 	case r.est.HostSource == contract.MemoryDoubled && !rebuilt(v) && most > clamp(r.est.HostPast):
 		r.ram, r.guessed, r.squeezed = most, true, true
-	case m.used() && r.ram <= could:
-	case m.used():
+	case r.last() && r.ram <= could:
+	case r.last():
 		return fmt.Sprintf("it needs about %s and this machine lends %s", gib(r.ram), gib(could))
 	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
 		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used

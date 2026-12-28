@@ -121,7 +121,7 @@ Fetch outputs with `myce result` (or `--out DIR`).
 
 ### Moving extensions and stages off NAS paths
 
-Two older paths remain until their consumers switch (MY-73): an API spec's
+Two older paths remain until their consumers switch: an API spec's
 `inputs` mapping names to NAS paths without a digest, and extension jobs or
 `after:` stages whose results Mycelium writes to NAS folders because they have
 no uploaded input. Status shows finding `nas_path_files` on such a job. To

@@ -9,7 +9,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Sweep is one retention pass over the queue's store (MY-47). The queue
+// Sweep is one retention pass over the queue's store. The queue
 // condemns, in one transaction, every file no live or retained job,
 // checkpoint or extension holds that was stored before the cutoff; this pass
 // then removes their bytes outside any lock. A submit that names a condemned

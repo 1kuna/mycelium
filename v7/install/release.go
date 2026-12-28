@@ -669,7 +669,7 @@ func Sign(m Manifest, keyFile string) ([]byte, error) {
 // Upgrade makes the myce at exe the release the queue names for this machine.
 // It reads the signed release from the queue, verifies it with the publisher
 // key and fetches the artifact through the queue. A worker then re-executes
-// and adopts its running attempts (MY-55).
+// and adopts its running attempts.
 func Upgrade(ctx context.Context, c *client.Client, target contract.ReleaseTarget, exe string) error {
 	var r Release
 	if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &r); err != nil {

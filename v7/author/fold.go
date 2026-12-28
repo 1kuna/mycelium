@@ -13,7 +13,7 @@ func refuse(code, message string) error {
 	return &contract.APIError{Status: 400, Code: code, Message: message}
 }
 
-// fold moves the authored advanced section onto the flat fields (MY-54) and
+// fold moves the authored advanced section onto the flat fields and
 // lowers advanced.pin. A field set in both places with different values is
 // refused. Folding twice is harmless.
 func (s *spec) fold() error {
@@ -54,7 +54,7 @@ func (s *spec) fold() error {
 	return nil
 }
 
-// lowerPin applies the one reasoned hard placement (MY-27, MY-31, MY-69):
+// lowerPin applies the one reasoned hard placement:
 // exactly one of host, device or target, with an architecture or
 // data-residency reason, and no legacy selector for the same kind.
 func (s *spec) lowerPin(p pin) error {
