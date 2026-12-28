@@ -156,7 +156,7 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 	}
 	var b [6]byte
 	rand.Read(b[:])
-	l := &live{t: t, ctx: t.Context(), root: removableTestRoot(t), workers: map[string]*liveWorker{}, marker: "myce-scenario-" + hex.EncodeToString(b[:])}
+	l := &live{t: t, ctx: t.Context(), root: t.TempDir(), workers: map[string]*liveWorker{}, marker: "myce-scenario-" + hex.EncodeToString(b[:])}
 	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(l.root, "queue", "queue.db"), Clock: contract.SystemClock{}, Retention: core.DefaultFileRetention})
 	if err != nil {
 		t.Fatal(err)
@@ -188,6 +188,11 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 		// No process of any attempt outlives its fleet.
 		if out, _ := exec.Command("pgrep", "-f", l.marker).Output(); len(strings.TrimSpace(string(out))) > 0 {
 			t.Errorf("attempt processes left behind: %s", out)
+		}
+		// A stopped worker can still hold private data pending release.
+		// Only fixture teardown may discard that tree without a receipt.
+		if err := localfs.RemoveTree(l.root); err != nil {
+			t.Error(err)
 		}
 	})
 	for _, name := range []string{"fake-1", "fake-2"} {
@@ -880,11 +885,6 @@ func testPrivateResult(t *testing.T, scenario string) {
 		checkPrivateFiles(t, root, volatile)
 		if got := l.job(j.ID); got.State == contract.StateSucceeded || len(got.WorkerDataDeletions) != 0 {
 			t.Fatal("unaccepted result was accepted or certified deleted")
-		}
-		// The queue never released this fixture. Only test teardown may
-		// remove its restricted cache and kernel work directories.
-		if err := localfs.RemoveTree(root); err != nil {
-			t.Fatal(err)
 		}
 		return
 	}
