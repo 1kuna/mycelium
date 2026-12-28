@@ -215,6 +215,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	if cmd.CheckProject != nil {
+		for project := range names.projects {
+			hints = append(hints, project)
+		}
 		if err := cmd.CheckProject(cmd.Project, hints); err != nil {
 			return contract.Submission{}, nil, err
 		}
