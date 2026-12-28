@@ -375,6 +375,8 @@ func darwinJobProcesses(action, rawUID string, keep []string) error {
 	switch action {
 	case "audit-peer":
 		return auditDarwinResidueAsPeer()
+	case "clean-public-temp":
+		return cleanDarwinPublicTempAsOwner(uid)
 	case "kill":
 		sig = syscall.SIGKILL
 	case "background", "foreground":
