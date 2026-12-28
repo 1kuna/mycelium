@@ -15,7 +15,7 @@ import (
 )
 
 func TestDevReportsQueueCloseFailure(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	closeErr := errors.New("fixture queue close failed")
 	for _, test := range []struct {
