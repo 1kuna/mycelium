@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -343,18 +344,44 @@ func countDarwinResidue(ctx context.Context, root *os.Root, name string) (bytes 
 	if !info.IsDir() {
 		return bytes, 0
 	}
-	names, err := darwinNames(root, name)
+	f, err := root.Open(name)
+	if err != nil {
+		return bytes, 1
+	}
+	defer f.Close()
+	err = visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
+		more, missed := countDarwinResidue(ctx, root, filepath.Join(name, child))
+		bytes, unmeasured = bytes+more, unmeasured+missed
+		return nil
+	})
 	if err != nil {
 		unmeasured++
 	}
-	for _, child := range names {
-		if ctx.Err() != nil {
-			return bytes, unmeasured + 1
-		}
-		more, missed := countDarwinResidue(ctx, root, filepath.Join(name, child))
-		bytes, unmeasured = bytes+more, unmeasured+missed
-	}
 	return bytes, unmeasured
+}
+
+// Bound work between deadline checks even for a single very large folder.
+func visitDarwinNames(ctx context.Context, read func(int) ([]string, error), visit func(string) error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		names, err := read(64)
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := visit(name); err != nil {
+				return err
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // Only empty the two private, system-pinned folders. Never unlink either
@@ -371,16 +398,16 @@ func clearDarwinCache(ctx context.Context, root *os.Root, uid uint32, dir darwin
 	if st.Uid != uid || st.Dev != dir.Device || st.Flags&unix.SF_NOUNLINK == 0 {
 		return dir, true
 	}
-	return emptyDarwinCache(ctx, root, dir, st.Ino)
+	return emptyDarwinCache(ctx, root, dir, st.Ino, func() error { return verifyDarwinRetiredUID(uid) })
 }
 
-func emptyDarwinCache(ctx context.Context, root *os.Root, dir darwinResidue, inode uint64) (darwinResidue, bool) {
+func emptyDarwinCache(ctx context.Context, root *os.Root, dir darwinResidue, inode uint64, verify func() error) (darwinResidue, bool) {
 	parent, err := root.Open(".")
 	if err != nil {
 		return dir, true
 	}
 	defer parent.Close()
-	if emptyDarwinFolder(ctx, int(parent.Fd()), dir.Name, dir.Device, inode) == nil {
+	if emptyDarwinFolder(ctx, int(parent.Fd()), dir.Name, dir.Device, inode, verify) == nil {
 		return dir, false
 	}
 	if ctx.Err() == nil {
@@ -391,7 +418,7 @@ func emptyDarwinCache(ctx context.Context, root *os.Root, dir darwinResidue, ino
 
 // Compare the opened directory with the one inspected by the caller at
 // every level. A link is only ever the operand of unlinkat.
-func emptyDarwinFolder(ctx context.Context, parent int, name string, device int32, inode uint64) error {
+func emptyDarwinFolder(ctx context.Context, parent int, name string, device int32, inode uint64, verify func() error) error {
 	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -405,26 +432,32 @@ func emptyDarwinFolder(ctx context.Context, parent int, name string, device int3
 	if st.Dev != device || st.Ino != inode {
 		return unix.ESTALE
 	}
-	names, first := f.Readdirnames(-1)
-	for _, child := range names {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	var first error
+	err = visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
+		flags := 0
 		err := unix.Fstatat(fd, child, &st, unix.AT_SYMLINK_NOFOLLOW)
-		switch {
-		case err != nil:
-		case st.Dev != device:
+		if err == nil && st.Dev != device {
 			err = unix.EXDEV
-		case st.Mode&unix.S_IFMT == unix.S_IFDIR:
-			if err = emptyDarwinFolder(ctx, fd, child, device, st.Ino); err == nil {
-				err = unix.Unlinkat(fd, child, unix.AT_REMOVEDIR)
+		}
+		if err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			err = emptyDarwinFolder(ctx, fd, child, device, st.Ino, verify)
+			flags = unix.AT_REMOVEDIR
+		}
+		if err == nil {
+			// Measuring a sibling or descending a subtree can make the
+			// initial account census stale. Check again at each unlink.
+			if err := verify(); err != nil {
+				return err
 			}
-		default:
-			err = unix.Unlinkat(fd, child, 0)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			err = unix.Unlinkat(fd, child, flags)
 		}
 		if first == nil && err != nil && !errors.Is(err, os.ErrNotExist) {
 			first = err
 		}
-	}
-	return first
+		return nil
+	})
+	return errors.Join(first, err)
 }

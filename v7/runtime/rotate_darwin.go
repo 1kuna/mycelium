@@ -428,6 +428,9 @@ func (account *darwinRetiredAccount) refresh(ctx context.Context, measure func(c
 }
 
 func verifyDarwinRetiredUID(uid uint32) error {
+	if uid < 1<<30 || uid >= 1<<31 {
+		return errors.New("retired macOS UID is outside the managed range")
+	}
 	id := strconv.FormatUint(uint64(uid), 10)
 	if _, err := user.LookupId(id); !errors.As(err, new(user.UnknownUserIdError)) {
 		return errors.Join(errors.New("retired macOS UID still has an account"), err)
