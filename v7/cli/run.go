@@ -968,10 +968,15 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 		if err != nil {
 			return word
 		}
-		if real, err := filepath.EvalSymlinks(abs); err == nil {
-			abs = real
+		// Either side may be written through a link, like /var on a Mac.
+		real, home := abs, owner.Root
+		if v, err := filepath.EvalSymlinks(abs); err == nil {
+			real = v
 		}
-		if rel, err := filepath.Rel(owner.Root, abs); err == nil && filepath.IsLocal(rel) {
+		if v, err := filepath.EvalSymlinks(owner.Root); err == nil {
+			home = v
+		}
+		if rel, err := filepath.Rel(home, real); err == nil && filepath.IsLocal(rel) {
 			return rel
 		}
 		return abs
