@@ -199,6 +199,7 @@ class AdaptiveTests(unittest.TestCase):
                 class Socket:
                     period = .000001
                     ready = False
+                    transferred = 0
 
                     def setblocking(self, blocking):
                         pass
@@ -207,6 +208,7 @@ class AdaptiveTests(unittest.TestCase):
                         if not self.ready:
                             raise BlockingIOError
                         self.ready = False
+                        self.transferred += len(data)
                         return len(data)
 
                     def ready_after(self, write, timeout):
@@ -230,6 +232,7 @@ class AdaptiveTests(unittest.TestCase):
                     operation(data)
                     sock.period = 2
                     operation(data)
+                    self.assertEqual(sock.transferred, 5 * len(data))
 
 
 class BufferedProgressTests(unittest.TestCase):

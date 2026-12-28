@@ -18,8 +18,10 @@ class ProgressWatchTests(unittest.TestCase):
         pings = []
 
         def wait(event, seconds):
+            if finished.is_set():
+                return event.wait(5)  # The request worker can now return.
             clock.sleep(seconds)
-            return event.wait(0.05)  # real time only for the worker to return
+            return False
         client._await = wait
 
         def respond(request, timeout=None):
