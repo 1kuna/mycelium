@@ -834,7 +834,7 @@ func (r *route) sizeDevices() string {
 }
 
 // Try another fitting card set only if the cards caused the refusal or
-// made movable backfill necessary. Prefer a clean start (MY-70).
+// made movable backfill necessary. Prefer a clean start.
 func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))

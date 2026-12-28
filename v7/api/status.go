@@ -20,7 +20,7 @@ import (
 )
 
 // Status projects one View into the compact status document: counts,
-// MY-52's numbers, alerts, one row per machine, current and paused jobs, and
+// fleet metrics, alerts, one row per machine, current and paused jobs, and
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
 	return compactStatus(v, local, idleSpells(v), true)
@@ -327,11 +327,10 @@ func alertNext(a contract.Alert) string {
 	return "myce status --sections health"
 }
 
-// ---- MY-52's numbers --------------------------------------------------------
+// ---- fleet metrics --------------------------------------------------------
 
 // busyWindow is the span of device time the GPU share covers: the queue
-// keeps finished jobs' records for its file retention (72 h by default,
-// MY-47), so this is the longest span whose attempts the view still holds.
+// keeps finished jobs' records for its file retention (72 h by default), so this is the longest span whose attempts the view still holds.
 const busyWindow = 72 * time.Hour
 
 func numbers(v contract.View, spells []spell) contract.FleetNumbers {
@@ -436,7 +435,7 @@ func idleSpells(v contract.View) []spell {
 	return out
 }
 
-// busyShare is MY-52's third number over busyWindow: device time busy with
+// busyShare is GPU utilization over busyWindow: device time busy with
 // non-production attempts over device time production didn't use.
 func busyShare(v contract.View) float64 {
 	from := v.At.Add(-busyWindow)

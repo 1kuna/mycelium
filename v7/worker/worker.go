@@ -132,7 +132,7 @@ const localNetworkHint = "worker: macOS is blocking this worker's local network 
 const firstPeriod = time.Second
 
 // Run is the worker role. It returns when ctx ends, normally leaving running
-// attempts alive for the next worker process to adopt (MY-55), and with nil
+// attempts alive for the next worker process to adopt, and with nil
 // once the machine has left the fleet (myce leave) and holds nothing: the
 // service stays down until it is started again, which rejoins.
 func Run(ctx context.Context, cfg Config) error {
@@ -1582,7 +1582,7 @@ func (w *worker) leavingLocked() bool {
 
 // observe takes one sample, or with full false only the memory reading, and
 // applies the worker's own rules to it: memory v2 R4's immediate stop as soon
-// as memory is read, and on a full sample what gives way to the owner (MY-72)
+// as memory is read, and on a full sample what gives way to the owner
 // once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
 	if full {
@@ -2470,7 +2470,7 @@ func (w *worker) letAllGo() {
 // goodbye tells the queue this machine is going, with the notice a machine
 // sends before it sleeps, so the queue gives it nothing more and moves its
 // work at once. A plain stop or restart with attempts here says nothing:
-// they keep running for the next worker process (MY-55), and moving them
+// they keep running for the next worker process, and moving them
 // would run them twice.
 func (w *worker) goodbye() {
 	final := w.cfg.Final != nil && w.cfg.Final()

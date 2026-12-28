@@ -57,7 +57,7 @@ func (q *Queue) kickLocked() {
 // one hold of q.mu. The plan reads exactly the state its grants and stops
 // commit on, so no input it ranks, admits or routes by (a submit, a tool, a
 // limit, the policy, a device, a cancel) can change between its decision and
-// its commit (MY-30, MY-70). The pass is CPU only: about 4 ms over 500
+// its commit. The pass is CPU only: about 4 ms over 500
 // queued jobs on 12 machines.
 func (q *Queue) planPass() error {
 	q.planMu.Lock()

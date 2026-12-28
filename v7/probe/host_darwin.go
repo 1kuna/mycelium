@@ -221,7 +221,7 @@ func OOMD(context.Context) string { return "" }
 func allowSleep() { C.myce_allow_sleep() }
 
 // devices are the Apple silicon GPU: one unified Metal device whose memory
-// is the machine's RAM (MY-29: one pool, never counted twice).
+// is the machine's RAM (one pool, never counted twice).
 func devices(ctx context.Context) ([]contract.Device, error) {
 	if goruntime.GOARCH != "arm64" {
 		return nil, nil

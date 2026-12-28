@@ -241,7 +241,7 @@ func (l *live) awaitBound(name string) {
 	}
 }
 
-// stopWorker ends the worker process; its attempts keep running (MY-55).
+// stopWorker ends the worker process; its attempts keep running.
 func (l *live) stopWorker(name string) {
 	if w := l.workers[name]; w != nil && w.stop != nil {
 		w.stop()

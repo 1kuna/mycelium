@@ -665,7 +665,7 @@ func (m *midPass) during(s contract.Snapshot) {
 	go land()
 }
 
-// MY-30/MY-70: a pass commits only decisions made on the state it commits
+// A pass commits only decisions made on the state it commits
 // on. Each case changes an input while a pass plans: a production submit, a
 // tool a waiting production job needs, a project limit opening, a policy
 // priority edit, a device taken off and a beneficiary cancelled. No

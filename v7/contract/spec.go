@@ -289,7 +289,7 @@ type ExecutionMember struct {
 }
 
 // ResourceNeeds: declared sizes are estimates for a first run, never a
-// charge once the work has a measured peak (memory v2, MY-60, MY-61).
+// charge once the work has a measured peak (memory v2).
 type ResourceNeeds struct {
 	Platform          Platform      `json:"platform" yaml:"platform"`
 	CPUCores          int           `json:"cpu_cores,omitempty" yaml:"cpu_cores,omitempty"`
@@ -481,7 +481,7 @@ type ResumeTarget struct {
 	ResultCheck string          `json:"result_check" yaml:"result_check"`
 }
 
-// Advanced is the authoring section (MY-54). Every field folds onto Spec.
+// Advanced is the authoring section. Every field folds onto Spec.
 type Advanced struct {
 	Resumable           bool                 `json:"resumable,omitempty" yaml:"resumable,omitempty"`
 	CheckpointPolicy    string               `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
@@ -511,7 +511,7 @@ type Advanced struct {
 	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
 }
 
-// Pin is the one reasoned hard placement (MY-27, MY-31, MY-69).
+// Pin is the one reasoned hard placement.
 type Pin struct {
 	Host   string `json:"host,omitempty" yaml:"host,omitempty"`
 	Device string `json:"device,omitempty" yaml:"device,omitempty"`

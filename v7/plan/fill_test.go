@@ -235,7 +235,7 @@ func TestMeasuredDeviceContentionPreservesRankedFill(t *testing.T) {
 		return j
 	}
 	// Even a slowdown that reduces aggregate throughput cannot remove a
-	// ranked start when only one unified device is available (MY-70).
+	// ranked start when only one unified device is available.
 	t.Run("unified", func(t *testing.T) {
 		u := node(m.ID, 8, 64)
 		u.Inventory.Kind.MemoryLayout = "unified"

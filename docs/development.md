@@ -143,9 +143,9 @@ For deployment, use the
 
 ### Local merge proof
 
-Under the [merge rules](DECISIONS.md#my-41), merge when the tests that cover
+Under the [merge rules](DECISIONS.md#development-and-releases), merge when the tests that cover
 the change and CI pass. Changes with irreversible effects also need an
-independent review of the final head (MY-77). Just before
+independent review of the final head. Just before
 merging, `scripts/gate-merge-check.sh` checks that the branch doesn't revert
 newer main changes (`--allow-reverts` for an intended revert) and that the
 would-be merge builds and vets.

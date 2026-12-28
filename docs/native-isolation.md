@@ -9,7 +9,7 @@ user are outside it.
 
 | Mode | Files | Network |
 | --- | --- | --- |
-| Default for plain commands (MY-25), or explicit `isolation: unsandboxed` | Everything the worker user can read, except the worker credentials below | Ordinary host network |
+| Default for plain commands, or explicit `isolation: unsandboxed` | Everything the worker user can read, except the worker credentials below | Ordinary host network |
 | `isolation: sandboxed` | Its own attempt folder, declared inputs, prepared environments and caches; other jobs' files denied | Offline unless `needs.network: true` |
 | `isolation: ci` | Sandboxed, plus a private `HOME` (`{work}/.home`), no shared model library, and on macOS no `/Users`, `/Volumes`, network mounts or NAS root | As sandboxed |
 
