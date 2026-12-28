@@ -56,13 +56,30 @@ func TestDarwinPrivateView(t *testing.T) {
 		p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{
 			FreshClone: view, Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view, control}, InputPaths: []string{input},
 		}}
+		check(darwinACL(t.Context(), control, p.Policy.JobUser+" allow "+read, write, append, execute, readattr, writeattr, readextattr, writeextattr, readsecurity, delete, delete_child, true))
+		check(darwinACL(t.Context(), control, "user:"+os.Getenv("USER")+" allow read,readattr,readextattr,readsecurity,file_inherit,directory_inherit", true))
+		check(darwinDirectoryACL(t.Context(), control, "user:"+os.Getenv("USER")+" allow search,delete_child,add_subdirectory,directory_inherit"))
 		check((darwinHost{}).prepJobDirectories(p, pool))
-		for _, rel := range []string{"lib", "lib/package"} {
-			want, got := acl(filepath.Join(control, rel)), acl(filepath.Join(view, rel))
-			if want == "" || got != want {
-				t.Fatalf("%s ACL %q, want %q", rel, got, want)
-			}
+		compareACLs := func(left, right string) {
+			t.Helper()
+			filepath.WalkDir(left, func(path string, entry os.DirEntry, err error) error {
+				if err != nil {
+					t.Fatal(err)
+				}
+				rel, err := filepath.Rel(left, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if entry.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				if got, want := acl(filepath.Join(right, rel)), acl(path); got != want {
+					t.Fatalf("%s ACL %q, want %q", rel, got, want)
+				}
+				return nil
+			})
 		}
+		compareACLs(control, view)
 		return p, view
 	}
 	a, av := prepare()
