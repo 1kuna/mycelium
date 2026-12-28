@@ -413,6 +413,20 @@ func TestHealthHookFailureIsLoggedAndRetried(t *testing.T) {
 	if !strings.Contains(logs.String(), "machine_silent/fixture") || !strings.Contains(logs.String(), "exit status 3") {
 		t.Fatalf("health hook failed without a diagnostic: %q", logs.String())
 	}
+	for range 6 {
+		clock.Advance(next.Sub(clock.Now()))
+		next, err = d.pass(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.errs["SetSetting"] = errors.New("unchanged backoff must not rewrite the map")
+	clock.Advance(next.Sub(clock.Now()))
+	next, err = d.pass(t.Context())
+	if err != nil || next.Sub(clock.Now()) != 320*time.Second {
+		t.Fatalf("steady retry: %v, %v", next, err)
+	}
+
 }
 
 type observedWait struct {

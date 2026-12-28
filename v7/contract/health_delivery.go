@@ -21,7 +21,7 @@ func (r HealthDelivery) Ready(now, due time.Time) bool {
 	return (!r.Opened || r.Closing) && !now.Before(due)
 }
 
-func ReconcileHealth(records map[string]HealthDelivery, alerts []Alert) bool {
+func ReconcileHealth(records map[string]HealthDelivery, alerts []Alert, now time.Time) bool {
 	changed := false
 	current := map[string]bool{}
 	for _, a := range alerts {
@@ -39,21 +39,27 @@ func ReconcileHealth(records map[string]HealthDelivery, alerts []Alert) bool {
 		records[key] = rec
 	}
 	for key, rec := range records {
-		if current[key] || rec.Closing {
+		if current[key] {
 			continue
 		}
-		// A short-lived alert still owes its opening before its close.
-		rec.Closing = true
-		records[key] = rec
-		changed = true
+		// Only expire pairs the receiver has never seen. An accepted
+		// opening always owes a close, however long the outage.
+		if !rec.Opened && !now.Before(rec.Alert.Since.Add(WebhookRetention)) {
+			delete(records, key)
+			changed = true
+		} else if !rec.Closing {
+			rec.Closing = true
+			records[key] = rec
+			changed = true
+		}
 	}
 	return changed
 }
 
 func (r *HealthDelivery) RecordResult(now time.Time, success bool) (due time.Time, keep bool) {
 	if !success {
-		r.Failures++
-		return now.Add(5 * time.Second << min(r.Failures-1, 6)), true
+		r.Failures = min(r.Failures+1, 7) // stop changing durable state at maximum backoff
+		return now.Add(5 * time.Second << (r.Failures - 1)), true
 	}
 	if r.Closing && r.Opened {
 		return time.Time{}, false

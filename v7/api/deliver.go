@@ -431,7 +431,7 @@ type healthEvent struct {
 }
 
 func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
-	changed := contract.ReconcileHealth(d.health, Alerts(v))
+	changed := contract.ReconcileHealth(d.health, Alerts(v), d.clock.Now())
 	for key := range d.due {
 		if _, ok := d.health[key]; !ok {
 			delete(d.due, key)
@@ -458,12 +458,12 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 		} else {
 			d.due[key] = due
 		}
+		changed = changed || !keep || rec != d.health[key]
 		if keep {
 			d.health[key] = rec
 		} else {
 			delete(d.health, key)
 		}
-		changed = true
 	}
 	if changed || d.unsaved {
 		d.unsaved = true
