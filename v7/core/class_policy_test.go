@@ -131,10 +131,14 @@ func TestProjectClassPolicy(t *testing.T) {
 	if j := r.read(t, experimentID); j.Hold == nil || !strings.Contains(j.Hold.Detail, "production") {
 		t.Fatalf("want a production wait, got %+v", j.Hold)
 	}
-	if next := peer.start(t); next.Job != granted.ID || next.Attempt <= granted.Attempt {
+	next := peer.start(t)
+	if next.Job != granted.ID || next.Attempt <= granted.Attempt {
 		t.Fatalf("replacement reused a withdrawn grant: old attempt %d new %v", granted.Attempt, next)
 	}
 	w.finish(t, contract.AttemptResult{Ref: active, Success: true, Released: true})
+	r.clock.Advance(time.Minute)
+	w.report(t)
+	peer.report(t, running(next))
 	r.plan(t)
 	if got := w.start(t); got.Job != experimentID {
 		t.Fatalf("worker started %v, want the experiment", got)
@@ -473,7 +477,6 @@ func TestProductionParityWithdrawnBeforeStart(t *testing.T) {
 	must(t, r.SetParity(ctx, approval, true))
 	w.idle(t)
 	r.restart(t)
-	r.clock.Advance(time.Minute) // past the withdrawn production grant
 	w.idle(t)
 	experiment := submit("experiment")
 	if p := replan(); len(p.Starts) != 1 || p.Starts[0].Job != experiment || p.Reasons[id].Code != contract.ReasonParityRequired {

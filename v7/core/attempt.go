@@ -92,7 +92,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	a.EndedAt, a.Outcome, a.Cause = tptr(ended), outcome, cause
 	// Keep the latest end with the machine so a restart needs no history scan.
-	if a.Class == "production" {
+	if a.Class == "production" && a.StartedAt != nil { // no result handoff after a launch refusal
 		if m := w.machine(a.Machine); m != nil && ended.After(m.LastProductionEnd) {
 			m.LastProductionEnd = ended
 		}

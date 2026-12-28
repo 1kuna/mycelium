@@ -92,6 +92,8 @@ func TestPourRunsTheQueue(t *testing.T) {
 	r.restart(t)
 	w.report(t, reports()...)
 	finish(prod, contract.OutcomeAccepted)
+	r.clock.Advance(time.Minute)
+	w.report(t, reports()...)
 	round()
 	if live[out].Attempt != 2 {
 		t.Fatalf("the stopped job did not run again: %+v", r.read(t, out).Reason)
