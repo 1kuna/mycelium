@@ -277,8 +277,9 @@ func TestAJobsOwnSaveMayHaveAnyName(t *testing.T) {
 			s.Resumable, s.CheckpointPolicy = true, "local_files"
 			id := e.submit(s).ID
 			at := e.start("a", "s1")
+			path, file := "generation-1/"+name, ref(1)
 			p := contract.CheckpointPublication{Ref: at, Machine: "a", Session: "s1", Marker: ref(101),
-				Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/" + name: ref(1)}}}
+				Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{path: file}}}
 			e.blobs.add(refs(checkpointFiles(p))...)
 			if ack, err := e.q.PublishCheckpoint(e.ctx, p); err != nil || !ack.Accepted {
 				t.Fatal(ack, err)
@@ -290,7 +291,14 @@ func TestAJobsOwnSaveMayHaveAnyName(t *testing.T) {
 			e.checkin("a", "s1")
 			e.tick()
 			if got := e.stored(id); got.State != contract.StateRunning {
-				t.Errorf("the job never starts again: %s, %+v", got.State, got.LastHold)
+				t.Fatalf("the job never starts again: %s, %+v", got.State, got.LastHold)
+			}
+			d := find(e.checkin("a", "s1"), contract.ActStart)
+			if d == nil || d.Launch == nil {
+				t.Fatal("no restart directive")
+			}
+			if save := d.Launch.Resume; save == nil || save.Generation != 1 || len(save.Files) != 1 || save.Files[path] != file {
+				t.Fatalf("restart did not receive its named save %s: %+v", path, save)
 			}
 		})
 	}
