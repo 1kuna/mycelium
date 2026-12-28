@@ -1,0 +1,39 @@
+name: macOS environment permissions
+on:
+  push:
+    paths:
+      - .github/workflows/macos-view.yml
+      - v7/runtime/*_darwin.go
+      - v7/runtime/view_darwin_test.go
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  private-view:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Prepare two locked accounts on the disposable runner
+        run: |
+          sudo -n dseditgroup -o create _mycelium_jobs
+          gid=$(dscl . -read /Groups/_mycelium_jobs PrimaryGroupID | awk '{print $2}')
+          for slot in 1 2; do
+            name="_myce_job_test_$slot"
+            uid=$((1073741824 + slot))
+            {
+              echo '0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Users 8 dsAttrTypeStandard:RecordName dsAttrTypeStandard:Password dsAttrTypeStandard:UniqueID dsAttrTypeStandard:PrimaryGroupID dsAttrTypeStandard:RealName dsAttrTypeStandard:NFSHomeDirectory dsAttrTypeStandard:UserShell dsAttrTypeNative:IsHidden'
+              printf '%s:*:%s:%s:%s:/var/empty:/usr/bin/false:1\n' "$name" "$uid" "$gid" "$name"
+            } > "$RUNNER_TEMP/account"
+            sudo -n dsimport "$RUNNER_TEMP/account" /Local/Default I
+            test "$(id -u "$name")" = "$uid"
+          done
+      - name: Check access as the worker and both jobs
+        run: go test -tags disposable_view -count=1 -v -run '^TestDarwinPrivateView$' ./v7/runtime
