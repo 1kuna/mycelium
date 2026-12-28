@@ -1465,6 +1465,16 @@ pending. Binary convergence continues independently.
 
 ### Verify the installed consumer skill
 
+After the queue and every expected worker reach the release, the deploy
+script runs `myce skill install` with the signed CLI it just built. It uses
+the release account's default agent folders, including `CODEX_HOME`.
+A warning and `skill_refresh: failed` in the receipt mean the release still
+succeeded. An edited or unmanaged copy can stop the installer before later
+copies are reached. Check all copies after a warning.
+
+Worker updates run under service accounts and leave agent folders alone.
+Check other accounts, computers and custom folders separately.
+
 Read the queue's signed release version from `myce status --json`
 (`queue_release`). On each account and machine that supplies the skill
 to agents, use the verified binary for that release. Run

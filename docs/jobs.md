@@ -1,9 +1,10 @@
 # Jobs
 
-Run `myce run -- CMD` from the root of a Git checkout to run the project as it is
-on disk, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
-Outside a checkout it runs one installed command in an empty directory. For
-reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
+Run `myce run -- CMD` from your usual folder in a Git checkout. The job gets
+the project from the root, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
+Outside Git, [named files and local Python imports](../skills/mycelium/references/submit.md#run-a-project-command)
+can go along. With no local files, the command runs in an empty directory.
+For reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
 fields, pieces, stages and control.
 
 ## One-line commands

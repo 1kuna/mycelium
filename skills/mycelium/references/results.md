@@ -1,7 +1,5 @@
 # Results
 
-Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
-
 `myce result JOB_ID --out DIR` downloads accepted outputs and verifies each
 file's size and SHA-256; then apply your project's own check. Failed jobs have
 no accepted outputs. `--attempt N` fetches a failed attempt's diagnostics.

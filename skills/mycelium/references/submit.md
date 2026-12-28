@@ -1,7 +1,5 @@
 # Submit
 
-Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
-
 ## Run a project command
 
 Run from the same folder you use locally. In a checkout, Mycelium finds the
@@ -56,10 +54,11 @@ new `--key`.
   Mycelium does not check each file's project separately for those runs.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. With `--output`, name each large result you need.
-  Named outputs, paths inferred from the command and edits to submitted
+  Named outputs, paths inferred from arguments or scripts and edits to submitted
   files still return, even when replaced. When other new
   files exceed 100 MiB combined, the largest stay behind until the rest fit.
-  Without `--output`, you get a size warning above 100 MiB and all the usual
+  Sizes are checked once before packing. If the check fails, all the usual
+  files return with a warning. Without `--output`, you get a size warning above 100 MiB and all the usual
   files come back. The usual files include ignored folders the command or its script
   names, such as `out/`. Others are listed, and `--output PATH` brings them
   back. A path outside the project works too, such as `--out /tmp/r.json`. A
@@ -76,6 +75,8 @@ new `--key`.
 - **Locks.** Use `myce run --lock ci/requirements.txt -- python3 test.py`
   for a lock below the checkout root. Keep companion files beside it.
   A requirements file without a Python version leaves unrelated commands alone.
+  A missing explicit lock stops submission. Without `--lock`, tools like
+  `uv run` can create a lockfile and send it back as a new file.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
   script you run, supplies its tools. If it lacks a `uv` or Node command that
   yours names, Mycelium adds it for this job. Without a lock, Mycelium supplies the tools
@@ -86,8 +87,9 @@ new `--key`.
   `Cargo.toml`. A pinned version can come as a later release of the same
   series. Otherwise it's the version this machine uses. If no machine can have
   the version, nothing is sent. Swift is the machine's own. It doesn't search the rest
-  of the source, so a tool that only a test starts must be declared. A failed
-  run names a missing tool and prints the command that declares it. `uv.lock`
+  of the source, so a tool that only a test starts must be declared.
+  If a tool is missing, check the failure and `myce logs ID`.
+  Some errors suggest how to declare it. `uv.lock`
   projects run through `uv run` with their development groups.
 - **System.** Use `--os macos` or `--os linux` if the suite only works there.
 - **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full Xcode. If a script calls `xcodebuild`, add `--needs '{tools: [xcodebuild]}'`. Builds there are unsigned, so pass `CODE_SIGNING_ALLOWED=NO`.
@@ -96,6 +98,8 @@ new `--key`.
   that need them behave as they would on a machine without them.
 
 ## Ways to submit
+
+- **Credentials.** Commands and saved entries refuse likely credentials in source, including test fixtures. For a harmless fixture in a saved entry, exclude it from source first, then use `myce run --entry NAME --input DEST=PATH`. For unattended jobs, declare `inputs: {DEST: PATH}` in the entry or call Python’s `client.run_entry(NAME, inputs={"DEST": "PATH"})` with the same mapping. Whole Git archives respect `export-ignore` in `.gitattributes`. For selected Git paths, directories or tar snapshots, leave the fixture outside the selected files.
 
 - **Command details** — In a checkout, run
   `myce run --output result.txt --out ../accepted -- python3 measure.py`.
@@ -463,7 +467,7 @@ job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). Leave it out and an
 experiment gets one thread plus a share of the cores its machine has spare when
 it starts, so read `MYCE_CPUS` instead of the machine's core count. Production
 and `--reference` runs get no extra threads, because a thread count can change
-the last digits of a result. GPU and memory declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
+the last digits of a result. GPU and memory declarations are covered in [GPU work](gpu.md).
 
 Set a hard minimum only when the job cannot run below it, with the reason:
 
@@ -545,7 +549,7 @@ transfer savings against waiting for the producer’s machine. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
 
 After comparing outputs on a new machine kind (OS, architecture, platform),
-[record its production approval](../SKILL.md#make-the-job-portable).
+[record its production approval](portability.md#registered-extensions-and-production).
 
 ## Several jobs, recovery and shared model loads
 
