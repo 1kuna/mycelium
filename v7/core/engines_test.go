@@ -116,10 +116,9 @@ func testTransientLaunch(t *testing.T, r *rig, scenario string) {
 		}
 		view, err := r.View(ctx)
 		must(t, err)
-		for _, m := range view.Machines {
-			if m.ID == w.Machine && len(m.Running) == 0 {
-				t.Fatal("lost worker's original reservation was released without proof")
-			}
+		i := slices.IndexFunc(view.Machines, func(m contract.MachineView) bool { return m.ID == w.Machine })
+		if i == -1 || !slices.ContainsFunc(view.Machines[i].Running, func(a contract.RunningAttempt) bool { return a.Ref == first }) {
+			t.Fatalf("lost worker's original reservation %v is missing", first)
 		}
 		return
 	}

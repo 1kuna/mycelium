@@ -3803,13 +3803,28 @@ func (h *harness) saves() []contract.CheckpointPublication {
 	return slices.Clone(h.api.saves)
 }
 
+type observedFinalSave struct {
+	Publisher
+	result chan<- error
+}
+
+func (p observedFinalSave) Final(ctx context.Context) error {
+	err := p.Publisher.Final(ctx)
+	select {
+	case p.result <- err:
+	default:
+	}
+	return err
+}
+
 // A final save the worker can't publish for a local reason costs a result
 // that ends the job nothing: the successful command's outputs are still
 // delivered, at once.
 func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	h := newHarness(t)
+	final := make(chan error, 1)
 	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
-		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+		return observedFinalSave{files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref), final}
 	}
 	h.restart()
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
@@ -3822,9 +3837,19 @@ func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`), func(dir string) error {
 		return os.Chmod(filepath.Join(dir, "generation-3"), 0)
 	})
-	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	select {
+	case err := <-final:
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("final save: %v, want a local permission failure", err)
+		}
+	default:
+		t.Fatal("result arrived without trying the final save")
+	}
 	if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
 		t.Fatalf("result %+v", res)
 	}

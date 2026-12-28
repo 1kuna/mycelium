@@ -329,8 +329,8 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 	if len(heads) != 1 {
 		t.Fatal("missing delivery")
 	}
-	if _, err := m.Job(t.Context(), "expired"); err == nil {
-		t.Fatal("expired job remains")
+	if _, err := m.Job(t.Context(), "expired"); code(err) != contract.CodeJobUnknown {
+		t.Fatalf("lookup of expired job: %v, want job unknown", err)
 	}
 	out := heads[0].Outcome.AfterPost(t0, "", "receiver_http_503", heads[0].Payload.Expires())
 	must(t, m.RecordSubmissionDelivery(t.Context(), fresh.Payload.ID, out))
@@ -383,8 +383,8 @@ func TestRetentionWaitsForRelease(t *testing.T) {
 	_, err = env.q.db.Write(func(tx *store.Tx) error { return tx.PutAttempt(a) })
 	must(t, err)
 	must(t, env.q.PruneRecords(t.Context()))
-	if _, err := env.q.Job(t.Context(), "held"); err == nil {
-		t.Fatal("the released job's records remain")
+	if _, err := env.q.Job(t.Context(), "held"); code(err) != contract.CodeJobUnknown {
+		t.Fatalf("lookup of released job: %v, want job unknown", err)
 	}
 }
 
@@ -449,8 +449,8 @@ func TestAQueueThatWasOffCleansUp(t *testing.T) {
 		env.clock.Advance(24 * time.Hour)
 	}
 	must(t, env.q.PruneRecords(t.Context()))
-	if _, err := env.q.Job(t.Context(), "done"); err == nil {
-		t.Error("the job is still there")
+	if _, err := env.q.Job(t.Context(), "done"); code(err) != contract.CodeJobUnknown {
+		t.Errorf("lookup of finished job: %v, want job unknown", err)
 	}
 }
 

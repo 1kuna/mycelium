@@ -2000,6 +2000,8 @@ func TestFormSavesAreReleased(t *testing.T) {
 			s := j.FormSaves[metalForm]
 			extra := f.blobs.keep("the other form's save")["out.json"]
 			s.Files, s.Marker = contract.FileManifest{"generation-9/checkpoint": extra}, extra
+			s.RebuiltBy = slices.Clone(s.RebuiltBy)
+			s.RebuiltBy[0].Form = cudaForm
 			j.FormSaves = map[string]store.FormSave{metalForm: j.FormSaves[metalForm], cudaForm: s}
 			w.see = append(w.see, contract.OwnedFile{FileRef: extra})
 			return nil
@@ -2036,8 +2038,12 @@ func TestFormSavesAreReleased(t *testing.T) {
 		f.clock.Advance(DefaultFileRetention + time.Hour)
 		late := sweep()
 		t.Logf("%s: of %d save files, %d let go at once, %d after retention", how, len(files), early, late)
-		if early != 0 || (how == "live") != (late == 0) {
-			t.Errorf("%s: %d at once, %d after", how, early, late)
+		want := len(files)
+		if how == "live" {
+			want = 0
+		}
+		if early != 0 || late != want {
+			t.Errorf("%s: %d at once, %d after, want 0 at once and %d after", how, early, late, want)
 		}
 	}
 }
