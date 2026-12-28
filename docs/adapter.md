@@ -27,7 +27,7 @@ another, and arguments after `--` are appended. Defaults:
 | Field | Default |
 | --- | --- |
 | `default` | The only entry |
-| `source` | Committed Git `HEAD` |
+| `source` | The project's files as they are on disk, new ones included. Production needs them committed |
 | `class` | `experiment` |
 | `needs` | `{cpu_cores: 1, memory: auto, platform: cpu}` |
 | `environment` | The worker's installed tools |
