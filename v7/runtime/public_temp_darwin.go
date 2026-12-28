@@ -80,11 +80,19 @@ func collectDarwinPublicTemp(ctx context.Context, path string, paths map[uint32]
 			}
 			return err
 		}
-		if entry.Dev == root.Dev && entry.Uid >= 1<<30 && entry.Uid < 1<<31 {
+		if entry.Dev == root.Dev && darwinPublicTempCandidate(entry) {
 			paths[entry.Uid] = append(paths[entry.Uid], filepath.Join(path, name))
 		}
 		return nil
 	})
+}
+
+func darwinPublicTempCandidate(entry unix.Stat_t) bool {
+	// A shared directory can still coordinate active jobs after its
+	// original owner retires. Socket and symlink mode bits don't make
+	// them directory trees shared by several users.
+	return entry.Uid >= 1<<30 && entry.Uid < 1<<31 &&
+		(entry.Mode&unix.S_IFMT != unix.S_IFDIR || entry.Mode&0022 == 0)
 }
 
 func darwinTempFind(ctx context.Context, uid uint32, paths []string) *exec.Cmd {

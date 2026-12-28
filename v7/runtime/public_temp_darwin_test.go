@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestDarwinPublicTempFind(t *testing.T) {
@@ -79,5 +81,26 @@ func TestDarwinPublicTempSelectsOnlyVerifiedRetiredOwners(t *testing.T) {
 	})
 	if len(cleaned) != 1 || cleaned[0] != retired {
 		t.Fatalf("cleaned UIDs %v, expected only %d", cleaned, retired)
+	}
+}
+
+func TestDarwinPublicTempLeavesSharedDirectories(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode uint16
+		want bool
+	}{
+		{"world-writable directory", unix.S_IFDIR | 0777, false},
+		{"group-writable directory", unix.S_IFDIR | 0770, false},
+		{"private directory", unix.S_IFDIR | 0700, true},
+		{"read-only directory", unix.S_IFDIR | 0555, true},
+		{"socket", unix.S_IFSOCK | 0777, true},
+		{"symlink", unix.S_IFLNK | 0777, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := darwinPublicTempCandidate(unix.Stat_t{Uid: 1 << 30, Mode: tc.mode}); got != tc.want {
+				t.Fatalf("candidate = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
