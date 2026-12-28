@@ -126,7 +126,27 @@ if (echo write > "$3/scratch/inputs/data"); then exit 54; fi
 		t.Fatal("changed permissions through a symlink")
 	}
 	for _, p := range []*plan{a, b} {
+		check(darwinJobIdle(p.Policy.JobUID))
+		check(darwinFenceAttempt(t.Context(), p.Dirs.Root))
+		if err := darwinSudo(p.Policy.JobUser, "/bin/cat", filepath.Join(p.Dirs.Tmp, "file")).Run(); err == nil {
+			t.Fatal("account still has access after fencing")
+		}
 		check(os.RemoveAll(p.Dirs.Root))
+		for _, outside := range []string{image, pool.dir} {
+			out, err := exec.Command("/usr/bin/find", "-P", outside, "-user", p.Policy.JobUser, "-print").Output()
+			check(err)
+			if len(out) != 0 {
+				t.Fatalf("job-owned files outside the attempt: %s", out)
+			}
+			out, err = exec.Command("/bin/ls", "-led", outside).Output()
+			check(err)
+			if strings.Contains(string(out), p.Policy.JobUser) {
+				t.Fatal("account grant left outside the attempt")
+			}
+		}
+		if err := darwinSudo(p.Policy.JobUser, "/bin/sh", "-c", `test ! -w "$1" && test ! -r "$2" && test ! -w "$2"`, "check", file, pool.dir).Run(); err != nil {
+			t.Fatal("unexpected access to worker files after cleanup", err)
+		}
 	}
 }
 
@@ -147,6 +167,7 @@ func TestDarwinViewSetup(t *testing.T) {
 		}
 	}
 	for _, layout := range []string{"environment-views/main", "environment-view"} {
+		var baseline string
 		for _, fast := range []bool{false, true} {
 			s := darwinTestSpec(t, "")
 			d := s.Dirs
@@ -158,33 +179,38 @@ func TestDarwinViewSetup(t *testing.T) {
 				view = strings.Replace(view, "environment-view", "comparison-view", 1)
 			}
 			check(os.MkdirAll(filepath.Dir(view), 0700))
-			control := filepath.Join(d.Scratch, "control")
-			check(unix.Clonefile(image, control, unix.CLONE_NOFOLLOW))
-			p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view, control}}}
+			p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view}}}
 			pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{1<<30 + 1}}
 			start := time.Now()
 			check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))
 			clone := time.Since(start)
 			check((darwinHost{}).prepJobDirectories(p, pool))
-			compare := func(left, right string) {
-				t.Helper()
-				check(filepath.WalkDir(left, func(path string, e os.DirEntry, err error) error {
-					if err != nil {
-						return err
-					}
-					if e.Type()&os.ModeSymlink != 0 {
-						return nil
-					}
-					rel, _ := filepath.Rel(left, path)
-					l, r := acl(path), acl(filepath.Join(right, rel))
-					if l == "" || l != r {
-						t.Fatalf("%s fresh=%t ACL mismatch %q != %q", rel, fast, l, r)
-					}
-					return nil
-				}))
-			}
-			compare(control, view)
 			t.Logf("%s fresh=%t clone=%s total=%s", layout, fast, clone, time.Since(start))
+			// Both runs have identical sorted trees, apart from the control
+			// directory name. Keep one separator per node, including scratch.
+			var entries strings.Builder
+			nodes := 0
+			for _, flags := range []string{"-lde", "-leR"} {
+				out, err := exec.Command("/bin/ls", flags, d.Scratch).Output()
+				check(err)
+				for _, line := range strings.Split(string(out), "\n") {
+					if strings.HasPrefix(line, " ") {
+						entries.WriteString(line + "\n")
+					} else if strings.HasPrefix(line, "d") || strings.HasPrefix(line, "-") {
+						entries.WriteString("---\n")
+						nodes++
+					}
+				}
+			}
+			want := 34366 + 2520 + 2 + strings.Count(layout, "/")
+			if nodes != want || !strings.Contains(entries.String(), "allow") {
+				t.Fatalf("incomplete ACL listing: %d nodes, want %d", nodes, want)
+			}
+			if !fast {
+				baseline = entries.String()
+			} else if entries.String() != baseline {
+				t.Fatalf("%s: batched ACLs differ from additive grants", layout)
+			}
 			check(os.RemoveAll(d.Root))
 		}
 		// Interrupt a real batch after the first file gets an ACL. The partial
