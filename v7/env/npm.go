@@ -45,7 +45,7 @@ func CopyNPMModules(ctx context.Context, sweep contract.Sweeper, source, dest st
 	}
 	defer hold.Release()
 	allocate := func(f *os.File, size int64) (bool, error) {
-		return hold.Allocate(f.Name(), uint64(size), func() (bool, error) {
+		return hold.Allocate(dest, uint64(size), func() (bool, error) {
 			return localfs.Preallocate(f, size)
 		})
 	}
