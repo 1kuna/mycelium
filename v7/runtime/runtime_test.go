@@ -40,7 +40,7 @@ var serviceRole func() // a Linux worker under systemd
 // and exits (the restart test).
 func TestMain(m *testing.M) {
 	Version = "monitor-test"
-	RunChild()
+	RunTestChild()
 	if len(os.Args) >= 5 && os.Args[len(os.Args)-4] == "monitor-probe" {
 		os.Exit(probeMonitor())
 	}

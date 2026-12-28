@@ -37,6 +37,7 @@ type plan struct {
 	Share       int                  `json:"share,omitempty"`
 	PrivateData bool                 `json:"private_data,omitempty"` // worker owns deletion, including temporary layers
 	KernelGroup bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
+	TestScratch string               `json:"test_scratch,omitempty"`
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
@@ -220,6 +221,9 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
 		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+	if testChild {
+		p.TestScratch = os.Getenv(testScratchEnv)
+	}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")

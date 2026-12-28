@@ -36,7 +36,7 @@ import (
 
 // The test binary is also the runtime's attempt supervisor and launcher.
 func TestMain(m *testing.M) {
-	runtime.RunChild()
+	runtime.RunTestChild()
 	if len(os.Args) == 3 && os.Args[1] == "worker" {
 		runWorkerProcess(os.Args[2])
 	}
@@ -75,7 +75,7 @@ fi
 	}
 	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	os.Unsetenv("MYCE_NOTIFY")
-	return m.Run()
+	return testhost.Run(m)
 }
 
 // The worker journeys run real commands on two machines of a dev-style

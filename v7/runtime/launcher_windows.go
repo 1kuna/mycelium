@@ -215,6 +215,10 @@ func confirmWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaun
 	return nil
 }
 
+// RunTestChild runs fixture children on Windows, where suites do not use the
+// Unix scratch directory lock.
+func RunTestChild() { RunChild() }
+
 // RunChild dispatches the trusted bootstrap in the dedicated account. Any
 // process it starts inherits the existing Job Object before it executes.
 func RunChild() {
