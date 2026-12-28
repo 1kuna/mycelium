@@ -2867,6 +2867,38 @@ func TestMixedUnknownWorkBesideProduction(t *testing.T) {
 	}
 }
 
+func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 114, "linux", gpu("cuda:0", "cuda", 64)))
+	w.median = 3 * gb / 10
+	for i, size := range []uint64{61, 16, 4} {
+		model := onGPU(work(fmt.Sprint("model", i), time.Hour, 1, size, "linux"), "cuda", 1)
+		model.v.Class, model.v.Variants[0].FirstRunHost = "interactive", model.ram
+		if i == 2 {
+			model.v.Class = "experiment"
+		}
+		w.submit(model)
+		model.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: model.v.ID, Attempt: 1}, Machine: "a", Class: model.v.Class,
+			StartedAt: w.now.Add(-time.Minute), Cores: 1, Devices: []string{"cuda:0"},
+			Expected: map[string]uint64{"ram": model.ram, "cuda:0": gb},
+		}
+	}
+	for i := range 10 {
+		w.machines[0].Unsized = append(w.machines[0].Unsized, contract.UnsizedRun{
+			Work: contract.WorkKey(fmt.Sprint("past CPU command", i)), RAM: gb, Well: true,
+			Start: w.now.Add(-time.Hour), End: w.now.Add(-time.Minute),
+		})
+	}
+	small := work("new CPU command", 10*time.Second, 1, 1, "linux")
+	small.ram = w.median
+	w.submit(small)
+	pl := New().Plan(w.snapshot())
+	if !slices.ContainsFunc(pl.Starts, func(s contract.Start) bool { return s.Job == small.v.ID }) {
+		t.Fatalf("0.3 GiB CPU test did not start with 33 GiB available: %+v", pl.Reasons[small.v.ID])
+	}
+}
+
 func TestLevelJobsBesideServices(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 16, 111, "linux"))
