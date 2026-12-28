@@ -661,7 +661,13 @@ func (w *worker) attachJobUVCache(a *attempt, req contract.EnvRequest, act *cont
 	if act.Env == nil {
 		act.Env = map[string]string{}
 	}
-	act.Env["UV_CACHE_DIR"] = name
+	act.Env["UV_CACHE_DIR"] = filepath.Join(name, "uv")
+	if _, set := l.Env["UV_PYTHON_INSTALL_DIR"]; !set {
+		python := filepath.Join(name, "python")
+		if info, err := os.Stat(python); err == nil && info.IsDir() {
+			act.Env["UV_PYTHON_INSTALL_DIR"] = python
+		}
+	}
 }
 
 // Keep the attempt and its reservation through a delayed installer stop.

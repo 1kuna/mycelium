@@ -74,7 +74,7 @@ A CPU entry with a uv or Pixi lock runs wherever the lock resolves. Widen it:
   ```
 
 - **Lock the interpreter.** `environment: {lock_file: uv.lock, python: "3.12"}` gives every machine the same Python.
-- **Declare the lock a wrapper uses.** For a script that runs `uv run --locked --project subdir`, use `environment: {lock_file: subdir/uv.lock, python: "3.12"}` in its saved entry. The worker can warm a private uv cache from public locked wheels when its storage supports copy-on-write. The script can still choose its own virtualenv with `UV_PROJECT_ENVIRONMENT`.
+- **Declare the lock a wrapper uses.** For a script that runs `uv run --locked --project subdir`, use `environment: {lock_file: subdir/uv.lock, python: "3.12"}` in its saved entry. The worker can warm a private uv cache from public locked wheels and any managed Python it downloads when its storage supports copy-on-write. The script can still choose its own virtualenv with `UV_PROJECT_ENVIRONMENT`.
 - **Keep package hashes.** Use `uv.lock` or generate SHA-256 hashes with `uv pip compile --generate-hashes`. Without them, an ephemeral job reuses an environment only when every package is an exact PyPI or PyTorch pin, a wheel link there, or a full Git commit over HTTPS. Any other lock installs for every attempt.
 - **Write portable commands.** Replace `brew`, `sed -i ''` and absolute paths; read and write relative to the job's folder. List installed tools you rely on in `needs.tools`.
 

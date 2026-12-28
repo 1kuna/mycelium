@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -47,7 +48,7 @@ func TestJobUVCacheNestedProject(t *testing.T) {
 	}
 	wheel := fixtureWheel(t, "fixture")
 	const wheelName = "fixture-1.0-py3-none-any.whl"
-	var downloads atomic.Int32
+	var downloadedBytes atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		switch r.URL.Path {
@@ -57,9 +58,9 @@ func TestJobUVCacheNestedProject(t *testing.T) {
 		case "/packages/" + wheelName:
 			w.Header().Set("Content-Length", fmt.Sprint(len(wheel)))
 			if r.Method == http.MethodGet {
-				downloads.Add(1)
+				n, _ := w.Write(wheel)
+				downloadedBytes.Add(int64(n))
 			}
-			_, _ = w.Write(wheel)
 		default:
 			http.NotFound(w, r)
 		}
@@ -77,17 +78,24 @@ default = true
 `, server.URL))
 	mustWrite(t, filepath.Join(project, "pyproject.toml"), manifest, 0600)
 	python := run(t, root, "python3", "-c", "import platform; print(platform.python_version())")
-	uv := func(cache string, args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "uv", args...)
+	wrapper := filepath.Join(source, "wrapper.sh")
+	mustWrite(t, wrapper, []byte(`#!/bin/sh
+export UV_PROJECT_ENVIRONMENT="$HOME/cache/venv"
+exec uv run --locked --project subdir --python "$1" -- python -c 'import fixture'
+`), 0700)
+	runUV := func(cache, command string, args ...string) error {
+		cmd := exec.CommandContext(t.Context(), command, args...)
 		cmd.Dir = source
-		cmd.Env = append(os.Environ(), "UV_CACHE_DIR="+cache, "UV_OFFLINE=0", "UV_PYTHON_DOWNLOADS=never",
-			"UV_PROJECT_ENVIRONMENT="+filepath.Join(t.TempDir(), "venv"), "NO_PROXY=127.0.0.1")
+		cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "UV_CACHE_DIR="+cache, "UV_OFFLINE=0", "UV_PYTHON_DOWNLOADS=never",
+			"UV_PYTHON_INSTALL_DIR="+filepath.Join(filepath.Dir(cache), "python"), "NO_PROXY=127.0.0.1")
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("uv %s: %v\n%s", args[0], err, out)
+			return fmt.Errorf("%v: %s", err, out)
 		}
+		return nil
 	}
-	uv(t.TempDir(), "lock", "--project", "subdir", "--python", python)
+	if err := runUV(filepath.Join(t.TempDir(), "uv"), "uv", "lock", "--project", "subdir", "--python", python); err != nil {
+		t.Fatal(err)
+	}
 	lock, err := os.ReadFile(filepath.Join(project, "uv.lock"))
 	if err != nil {
 		t.Fatal(err)
@@ -116,36 +124,52 @@ default = true
 		return ""
 	}
 	req := contract.EnvRequest{Recipe: recipe}
-	args := []string{"run", "--locked", "--project", "subdir", "--python", python, "--", "python", "-c", "import fixture"}
-	downloads.Store(0)
-	uv(t.TempDir(), args...)
-	if cold := downloads.Load(); cold == 0 {
-		t.Fatal("cold wrapper downloaded no wheel")
-	} else {
-		t.Logf("cold wrapper wheel requests: %d", cold)
+	const parts = 4
+	runParts := func(cacheForPart func(int) string) [parts]string {
+		var caches [parts]string
+		var group sync.WaitGroup
+		for i := range parts {
+			group.Go(func() {
+				caches[i] = cacheForPart(i)
+				if caches[i] == "" {
+					t.Errorf("part %d got no cache", i)
+					return
+				}
+				if err := runUV(filepath.Join(caches[i], "uv"), wrapper, python); err != nil {
+					t.Errorf("part %d: %v", i, err)
+				}
+			})
+		}
+		group.Wait()
+		return caches
+	}
+	downloadedBytes.Store(0)
+	runParts(func(int) string { return t.TempDir() })
+	cold := downloadedBytes.Swap(0)
+	if want := int64(parts * len(wheel)); cold != want {
+		t.Fatalf("four cold wrappers downloaded %d bytes, want %d", cold, want)
 	}
 
-	first := cache.JobUVCache(t.Context(), req, scratch)
-	if first == "" {
-		t.Fatal("first job got no cache")
+	views := runParts(func(int) string { return cache.JobUVCache(t.Context(), req, scratch) })
+	seed := downloadedBytes.Swap(0)
+	if want := int64(len(wheel)); seed != want {
+		t.Fatalf("four wrappers sharing a cold seed downloaded %d bytes, want %d", seed, want)
 	}
-	mustWrite(t, filepath.Join(first, "private"), []byte("job write"), 0600)
-	second := cache.JobUVCache(t.Context(), req, scratch)
-	if second == "" || first == second {
-		t.Fatalf("second job did not get its own cache: %q", second)
+	if t.Failed() {
+		return
 	}
-	if _, err := os.Stat(filepath.Join(second, "private")); !os.IsNotExist(err) {
-		t.Fatalf("second job sees first job's write: %v", err)
+	mustWrite(t, filepath.Join(views[0], "private"), []byte("job write"), 0600)
+	for _, view := range views[1:] {
+		if _, err := os.Stat(filepath.Join(view, "private")); !os.IsNotExist(err) {
+			t.Fatalf("a separate job's cache sees the first job's write: %v", err)
+		}
 	}
-	if got := len(runner.started()); got != 1 {
-		t.Fatalf("worker ran %d seed installs, want 1", got)
+	runParts(func(int) string { return cache.JobUVCache(t.Context(), req, scratch) })
+	warm := downloadedBytes.Load()
+	if warm != 0 {
+		t.Fatalf("four warm wrappers downloaded %d bytes, want 0", warm)
 	}
-	downloads.Store(0)
-	uv(first, args...)
-	uv(second, args...)
-	if warm := downloads.Load(); warm != 0 {
-		t.Fatalf("warm wrappers downloaded %d wheels, want 0", warm)
-	}
+	t.Logf("four parts: %d bytes without a seed, %d with a cold seed, %d with a warm seed", cold, seed, warm)
 	cache.public.cloneTree = func(context.Context, string, string) string { return "" }
 	empty := cache.JobUVCache(t.Context(), req, scratch)
 	if empty == "" || filepath.Dir(filepath.Dir(empty)) != scratch {

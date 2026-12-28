@@ -11,7 +11,10 @@ import (
 	"mycelium/v7/contract"
 )
 
-const jobUVSeedPrefix = "uv-seed-v1-"
+const (
+	jobUVSeedPrefix = "uv-seed-v1-"
+	jobUVSeedWait   = 2 * time.Minute
+)
 
 // JobUVCache gives the job a writable copy-on-write view of a worker-built
 // cache. The shared tree is published read-only, like a public wheel image.
@@ -28,11 +31,11 @@ func (c *Cache) JobUVCache(ctx context.Context, req contract.EnvRequest, scratch
 	if err := os.MkdirAll(scratch, 0700); err != nil {
 		return ""
 	}
-	dest, err := os.MkdirTemp(scratch, "uv-cache-")
+	cache, err := os.MkdirTemp(scratch, "uv-cache-")
 	if err != nil {
 		return ""
 	}
-	view := filepath.Join(dest, "uv")
+	view := filepath.Join(cache, "view")
 	if c.public.cloneJobUVCache(ctx, req, view) {
 		return view
 	}
@@ -49,9 +52,9 @@ func (c *Cache) cloneJobUVCache(ctx context.Context, req contract.EnvRequest, de
 	key := jobUVSeedPrefix + digest
 	// Waiting for a seed and warming a cold cache are optional. The ordinary
 	// command can still start and use its own cache if either takes too long.
-	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
-	unlock, err := c.lockKeyContext(wait, key)
-	cancel()
+	ctx, cancel := context.WithTimeout(ctx, jobUVSeedWait)
+	defer cancel()
+	unlock, err := c.lockKeyContext(ctx, key)
 	if err != nil {
 		return false
 	}
@@ -61,14 +64,11 @@ func (c *Cache) cloneJobUVCache(ctx context.Context, req contract.EnvRequest, de
 		if req.AttemptOnly || req.CacheOnly || !c.canCloneJobUVCache(ctx, dest) {
 			return false
 		}
-		build, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		err := c.buildJobUVCache(build, req, key, digest)
-		cancel()
-		if err != nil {
+		if err := c.buildJobUVCache(ctx, req, key, digest); err != nil {
 			return false
 		}
 	}
-	if c.cloneTree(ctx, filepath.Join(source, "uv"), dest) == "" {
+	if c.cloneTree(ctx, source, dest) == "" {
 		return false
 	}
 	c.touch(key)
@@ -114,9 +114,9 @@ func (c *Cache) buildJobUVCache(ctx context.Context, req contract.EnvRequest, ke
 		}
 	}
 	image := filepath.Join(stage, "image")
-	env := buildEnv(filepath.Dir(c.root), stage)
+	env := buildEnv(stage, stage)
 	env["UV_CACHE_DIR"] = filepath.Join(image, "uv")
-	env["UV_PYTHON_DOWNLOADS"] = "never"
+	env["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
 	env["UV_LINK_MODE"] = "hardlink" // both the cache and temporary venv are in the stage
 	uv, err := c.tool(ctx, "uv", env["PATH"])
 	if err != nil {
