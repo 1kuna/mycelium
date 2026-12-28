@@ -254,6 +254,11 @@ func attachLock(e *environment, root string) error {
 				findings = append(findings, err)
 			}
 		}
+		for _, n := range env.NPMMemberManifests(files) {
+			if err := read(n, false); err != nil {
+				findings = append(findings, err)
+			}
+		}
 	}
 	e.Files = files
 	return errors.Join(findings...)

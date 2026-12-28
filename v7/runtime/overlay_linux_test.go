@@ -46,15 +46,6 @@ func TestNPMModulesView(t *testing.T) {
 	if err != nil {
 		requireNPMOverlayCI(t, "Node is required for the module-resolution fixture")
 	}
-	cache := t.TempDir()
-	modules := filepath.Join(cache, "node_modules")
-	pkg := filepath.Join(modules, "fixture")
-	if err := os.MkdirAll(pkg, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = {};"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name  string
 		slice string
@@ -68,23 +59,61 @@ func TestNPMModulesView(t *testing.T) {
 				requireNPMOverlayCI(t, "requires a delegated memory cgroup")
 			}
 			r := New(Config{Slice: tc.slice}).(*Runner)
-			for _, isolation := range []string{"sandboxed", "unsandboxed"} {
-				s := spec(t, "")
-				workspace := filepath.Join(s.Dirs.Work, "packages", "app")
-				if err := os.MkdirAll(workspace, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				for _, dir := range []string{s.Dirs.Work, workspace} {
-					if err := os.Symlink(modules, filepath.Join(dir, "node_modules")); err != nil {
-						t.Fatal(err)
-					}
-				}
-				s.Isolation, s.Workdir = isolation, workspace
-				s.PreserveScratch = true // as used by GPU translation and resident pipelines
-				s.ReadOnly, s.ReadRoots = []string{cache}, []string{cache, node}
-				s.NPMModules = modules
-				s.Env[contract.EnvScratch] = s.Dirs.Scratch
-				s.Command = []string{node, "-e", `
+			t.Run("copied", func(t *testing.T) { testNPMModulesView(t, r, node, private, false) })
+			t.Run("linked", func(t *testing.T) { testNPMModulesView(t, r, node, private, true) })
+		})
+	}
+}
+
+func testNPMModulesView(t *testing.T, r *Runner, node string, private, linked bool) {
+	for _, isolation := range []string{"sandboxed", "unsandboxed"} {
+		s := spec(t, "")
+		cache := filepath.Join(s.Dirs.Root, "npm-workspaces")
+		modules := filepath.Join(cache, "node_modules")
+		pkg := filepath.Join(modules, "fixture")
+		registry := filepath.Join(s.Dirs.Root, "npm-cache")
+		if linked {
+			pkg = filepath.Join(registry, "node_modules", "fixture")
+		}
+		if err := os.MkdirAll(modules, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if linked {
+			if err := os.Symlink(pkg, filepath.Join(modules, "fixture")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(pkg, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = {};"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		workspace := filepath.Join(s.Dirs.Work, "packages", "app")
+		if err := os.MkdirAll(workspace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workspace, "index.js"), []byte("module.exports = 42;"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(workspace, filepath.Join(modules, "app")); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{s.Dirs.Work, workspace} {
+			if err := os.Symlink(modules, filepath.Join(dir, "node_modules")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.Isolation, s.Workdir = isolation, workspace
+		s.PreserveScratch = true // as used by GPU translation and resident pipelines
+		s.ReadOnly, s.ReadRoots = []string{cache}, []string{cache, node}
+		if linked {
+			s.ReadOnly = append(s.ReadOnly, registry)
+			s.ReadRoots = append(s.ReadRoots, registry)
+		}
+		s.NPMModules = modules
+		s.Env[contract.EnvScratch] = s.Dirs.Scratch
+		s.Command = []string{node, "-e", `
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -92,6 +121,8 @@ const { createRequire } = require('node:module');
 const root = createRequire(path.resolve('../../package.json'));
 const modules = fs.realpathSync('node_modules');
 assert.equal(fs.realpathSync('../../node_modules'), modules);
+assert.equal(require.resolve('app'), fs.realpathSync('index.js'));
+assert.equal(require('app'), 42);
 assert.equal(require.resolve('fixture'), root.resolve('fixture'));
 assert.equal(require('fixture'), root('fixture'));
 import('fixture').then(dep => assert.equal(dep.default, root('fixture')));
@@ -102,32 +133,36 @@ if (process.argv[1] === 'false') {
 } else {
   fs.mkdirSync('node_modules/.vite-temp');
   fs.writeFileSync('node_modules/.vite-temp/config.mjs', 'export default {}');
-  fs.writeFileSync('node_modules/fixture/index.js', 'module.exports = "private";');
-  assert.equal(fs.readFileSync(require.resolve('fixture'), 'utf8'), 'module.exports = "private";');
+  fs.mkdirSync('node_modules/.cache');
+  fs.writeFileSync('node_modules/.cache/result', 'writable');
+  if (process.argv[2] === 'true') {
+    assert.throws(() => fs.writeFileSync('node_modules/fixture/index.js', ''), { code: 'EROFS' });
+  } else {
+    fs.writeFileSync('node_modules/fixture/index.js', 'module.exports = "private";');
+    assert.equal(fs.readFileSync(require.resolve('fixture'), 'utf8'), 'module.exports = "private";');
+  }
 }
-`, strconv.FormatBool(private)}
-				logs := &logBuf{}
-				s.Logs = logs
-				var status contract.EnvironmentView
-				s.EnvironmentStatus = func(view contract.EnvironmentView) { status = view }
-				began := time.Now()
-				proc := start(t, r, s)
-				t.Logf("%s launch setup: %v", isolation, time.Since(began))
-				exit := waitExitOf(t, proc)
-				if exit.Code != 0 {
-					t.Fatalf("%s npm command: %+v\n%s\nstatus: %+v", isolation, exit, logs.String(), status)
-				}
-				if private && status.NPMReason != "" || !private && !strings.Contains(status.NPMReason, "node_modules stays read-only") {
-					t.Fatalf("npm view status: %+v", status)
-				}
-				if got, err := os.ReadFile(filepath.Join(s.Dirs.Scratch, "report")); err != nil || string(got) != "visible" {
-					t.Fatalf("scratch report = %q, %v", got, err)
-				}
-				if got, err := os.ReadFile(filepath.Join(pkg, "index.js")); err != nil || string(got) != "module.exports = {};" {
-					t.Fatalf("shared package = %q, %v", got, err)
-				}
-			}
-		})
+`, strconv.FormatBool(private), strconv.FormatBool(linked)}
+		logs := &logBuf{}
+		s.Logs = logs
+		var status contract.EnvironmentView
+		s.EnvironmentStatus = func(view contract.EnvironmentView) { status = view }
+		began := time.Now()
+		proc := start(t, r, s)
+		t.Logf("%s launch setup: %v", isolation, time.Since(began))
+		exit := waitExitOf(t, proc)
+		if exit.Code != 0 {
+			t.Fatalf("%s npm command: %+v\n%s\nstatus: %+v", isolation, exit, logs.String(), status)
+		}
+		if private && status.NPMReason != "" || !private && !strings.Contains(status.NPMReason, "node_modules stays read-only") {
+			t.Fatalf("npm view status: %+v", status)
+		}
+		if got, err := os.ReadFile(filepath.Join(s.Dirs.Scratch, "report")); err != nil || string(got) != "visible" {
+			t.Fatalf("scratch report = %q, %v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(pkg, "index.js")); err != nil || string(got) != "module.exports = {};" {
+			t.Fatalf("shared package = %q, %v", got, err)
+		}
 	}
 }
 

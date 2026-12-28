@@ -163,7 +163,11 @@ func buildOffline(ctx context.Context, dir, cache string, e environment, base ma
 		return nil, err
 	}
 	for name, b := range e.Files {
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(file, b, 0600); err != nil {
 			return nil, err
 		}
 	}
