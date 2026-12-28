@@ -1,16 +1,19 @@
 package runtime
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
-	"mycelium/v7/contract"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"mycelium/v7/contract"
 )
 
 func TestEngineProof(t *testing.T) {
@@ -109,4 +112,93 @@ docker compose -p "test$$" ps -q >id`
 			waitExitOf(t, proc)
 		})
 	}
+}
+
+func TestEngineSeparation(t *testing.T) {
+	image := os.Getenv("MYCE_TEST_ENGINE_IMAGE")
+	if image == "" {
+		t.Skip("requires an isolated Docker engine with a busybox image")
+	}
+	foreign, err := exec.Command("docker", "run", "--rm", "-d", image, "sleep", "90").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := strings.TrimSpace(string(foreign))
+	defer exec.Command("docker", "rm", "-f", outside).Run()
+	type active struct {
+		p  *process
+		id string
+	}
+	launch := func() active {
+		s := spec(t, `set -e
+docker run --rm -d "$IMAGE" sh -c 'trap "exit 0" TERM; while :; do sleep 0.1; done' >id
+touch ready
+exec sleep 90`)
+		s.Env["IMAGE"] = image
+		s.Logs = os.Stderr
+		proc := start(t, New(Config{Slice: testSlice()}), s).(*process)
+		waitFor(t, "container ready", func() bool {
+			_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
+			return err == nil || !proc.LiveTree()
+		})
+		data, _ := os.ReadFile(filepath.Join(s.Dirs.Work, "id"))
+		id := strings.TrimSpace(string(data))
+		if !fullID.MatchString(id) {
+			t.Fatal("container missing")
+		}
+		t.Cleanup(func() { exec.Command("docker", "rm", "-f", id).Run() })
+		return active{proc, id}
+	}
+	a, b := launch(), launch()
+	for _, j := range []active{a, b} {
+		path := filepath.Join(j.p.plan.EngineDir, "docker.sock")
+		l, err := j.p.ledger(path)
+		if err != nil || len(l.IDs) != 1 || l.IDs[0] != j.id {
+			t.Fatal(l, err)
+		}
+		if err := exec.Command("docker", "-H", "unix://"+path, "ps").Run(); err == nil {
+			t.Fatal("accepted outside client")
+		}
+	}
+	if err := a.p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, a.p)
+	for until := time.Now().Add(5 * time.Second); engineGroup(a.id, false) != nil; {
+		if time.Now().After(until) {
+			t.Fatal("cancelled job left a running container")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if engineGroup(outside, false) == nil || engineGroup(b.id, false) == nil {
+		t.Fatal("unrelated container ended")
+	}
+	b.p.Terminate()
+	waitExitOf(t, b.p)
+}
+
+func TestEngineBuild(t *testing.T) {
+	if os.Getenv("MYCE_TEST_ENGINE_IMAGE") == "" {
+		t.Skip("requires isolated Docker")
+	}
+	image := "fixture-" + strings.ToLower(rand.Text())
+	defer exec.Command("docker", "image", "rm", image).Run()
+	s := spec(t, `set -e
+echo payload >payload
+printf 'FROM scratch\nCOPY payload /payload\n' >Dockerfile
+docker build -t "$TAG" .
+touch built; exec sleep 60`)
+	s.Env["TAG"] = image
+	s.Logs = os.Stderr
+	proc := start(t, New(Config{Slice: testSlice()}), s).(*process)
+	waitFor(t, "build", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "built"))
+		return err == nil || !proc.LiveTree()
+	})
+	r, err := proc.Reading()
+	if err != nil || !strings.Contains(r.Containers, "outside") {
+		t.Fatal(r.Containers, err)
+	}
+	proc.Terminate()
+	waitExitOf(t, proc)
 }

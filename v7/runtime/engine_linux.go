@@ -120,6 +120,7 @@ func (e *engineProxy) serve(l net.Listener, upstream string) {
 		r.Out.URL.Scheme = "http"
 		r.Out.URL.Host = "localhost"
 	}, ModifyResponse: e.observe}
+	var first sync.Once
 	type member struct{}
 	server := http.Server{ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 		pid := enginePeer(c)
@@ -137,6 +138,8 @@ func (e *engineProxy) serve(l net.Listener, upstream string) {
 			http.Error(w, "outside attempt", http.StatusForbidden)
 			return
 		}
+		// Publish only a hint to start sampling. It never supplies identity.
+		first.Do(func() { os.Link(l.Addr().String(), l.Addr().String()+".active") })
 		proxy.ServeHTTP(w, r)
 	})}
 	server.Serve(l)
@@ -163,6 +166,7 @@ func superviseEngines(p *plan, log io.Writer) func() {
 	return func() {
 		for _, l := range listeners {
 			l.Close()
+			os.Remove(l.Addr().String() + ".active")
 		}
 		for _, e := range proxies {
 			e.mu.Lock()
@@ -229,7 +233,7 @@ func (p *process) addContainers(u *usage, pids *[]int) string {
 	n := 0
 	for _, name := range []string{"docker.sock", "podman.sock"} {
 		path := filepath.Join(p.plan.EngineDir, name)
-		if _, err := os.Lstat(path); err != nil {
+		if _, err := os.Lstat(path + ".active"); err != nil {
 			continue
 		}
 		ledger, err := p.ledger(path)
