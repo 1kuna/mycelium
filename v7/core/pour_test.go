@@ -767,7 +767,7 @@ func testReplicaRelease(t *testing.T, order string, plan bool) {
 	}
 }
 
-func TestIdleReleaseRejectsConcurrentGrant(t *testing.T) {
+func TestIdleReleaseAnswersDuringCheckin(t *testing.T) {
 	r := pourRig(t)
 	w := r.station("worker")
 	w.Inventory.Kind.Platforms = []string{"cpu", "xpu"}
@@ -795,21 +795,16 @@ func TestIdleReleaseRejectsConcurrentGrant(t *testing.T) {
 	if a := q.IdleRelease(t.Context(), idle); a.Head != head.ID {
 		t.Fatalf("no initial advice: %+v, job %+v", a, r.read(t, head.ID).Reason)
 	}
-	var grant contract.AttemptRef
+	peer := r.station("peer")
+	checkedIn := false
 	a := q.idleRelease(t.Context(), idle, func() bool {
-		if grant.Job == "" {
-			peer := r.station("peer")
+		if !checkedIn {
 			peer.report(t)
-			other := r.queue(t, spec("other"))
-			r.plan(t)
-			grant = peer.start(t)
-			if grant.Job != other.ID {
-				t.Fatalf("unexpected grant: %+v", grant)
-			}
+			checkedIn = true
 		}
 		return true
 	})
-	if grant.Job == "" || a.Head != "" || len(a.Engines) != 0 {
-		t.Fatalf("grant %+v, stale answer %+v", grant, a)
+	if !checkedIn || a.Head != head.ID || len(a.Engines) != 1 || a.Engines[0] != engine {
+		t.Fatalf("check-in %v, advice %+v, want head %s and engine %+v", checkedIn, a, head.ID, engine)
 	}
 }

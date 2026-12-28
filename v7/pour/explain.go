@@ -140,6 +140,8 @@ func (p *pass) lacks(r *route) string {
 			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim), m.holders("ram"))
 	case !m.bears(r, nil):
 		return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram"))
+	case !m.agreed && !m.widens(r, nil):
+		return "waiting for memory readings from other jobs whose size is still unknown"
 	case r.width > 0 && r.cards[0].pool == nil:
 		return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
 	case r.width > 0 && !r.rest && slices.ContainsFunc(r.cards, func(c *card) bool { return m.free(c.d.ID, nil) >= r.card }):

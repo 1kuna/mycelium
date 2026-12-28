@@ -116,10 +116,11 @@ Fair share alone never interrupts running work.
   capability (large accelerator memory, a unique accelerator) is kept free for
   work only it can do. An idle scarce machine still runs work when cheaper ones
   are busy.
-- **Production priority covers only what production needs**.
-  On a GPU host it claims the devices and memory it needs, never the whole
-  machine; the host's other CPU and memory keep serving other work. No machine
-  is hard-reserved, and there is no idle production cooldown.
+- **Production priority**. Placement steers new ordinary CPU work away
+  from a host with active or imminent production work and for one minute
+  after its last production attempt ends. Ordinary work that has waited an
+  hour and jobs that feed production use normal placement. Ready GPU work
+  can still use spare devices.
 - **Making room**. When higher-tier work needs capacity, the queue
   pauses or moves lower-tier work on one chosen host, preferring idle capacity
   anywhere. Saving jobs move from their last save; non-saving lower-tier work
