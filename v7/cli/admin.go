@@ -71,17 +71,9 @@ func host(ctx context.Context, s stdio, args []string) error {
 		if f.NArg() != 1 || waitFlag || isSet(f, "expected-return") {
 			return errors.New("timed holds require one host without --wait or --expected-return")
 		}
-		t, err := time.Parse(time.RFC3339Nano, until)
+		t, err := holdUntil(until, time.Now())
 		if err != nil {
-			at, e := time.Parse("15:04", until)
-			if e != nil {
-				return errors.New("--until requires RFC3339 or HH:MM today")
-			}
-			now := time.Now()
-			t = time.Date(now.Year(), now.Month(), now.Day(), at.Hour(), at.Minute(), 0, 0, now.Location())
-			if t.Hour() != at.Hour() || t.Minute() != at.Minute() {
-				return errors.New("local time does not exist today, use RFC3339")
-			}
+			return err
 		}
 		h.Until, h.Reason = t.UTC(), r.Reason
 		if !h.Valid() {
@@ -533,4 +525,30 @@ func version(ctx context.Context, s stdio, args []string) error {
 		return errors.New("release version or target mismatch")
 	}
 	return printJSON(s.out, map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol})
+}
+
+func holdUntil(until string, now time.Time) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, until); err == nil {
+		return t, nil
+	}
+	at, err := time.Parse("15:04", until)
+	if err != nil {
+		return time.Time{}, errors.New("--until requires RFC3339 or HH:MM today")
+	}
+	t := time.Date(now.Year(), now.Month(), now.Day(), at.Hour(), at.Minute(), 0, 0, now.Location())
+	if t.Hour() != at.Hour() || t.Minute() != at.Minute() {
+		return time.Time{}, errors.New("local time does not exist today, use RFC3339")
+	}
+	// Date may choose either side of a repeated hour. Try both neighboring
+	// offsets, including changes of less than an hour.
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	for _, other := range []time.Time{start.Add(-time.Second), end} {
+		_, adjacent := other.In(t.Location()).Zone()
+		alt := t.Add(time.Duration(offset-adjacent) * time.Second)
+		if adjacent != offset && alt.Format(time.DateTime) == t.Format(time.DateTime) {
+			return time.Time{}, errors.New("local time occurs twice today, use RFC3339 with an explicit offset")
+		}
+	}
+	return t, nil
 }

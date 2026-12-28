@@ -115,6 +115,7 @@ type Queue struct {
 	saveOnly map[string]time.Time // replaced saves awaiting a sweep
 
 	planPolicyRevision uint64
+	hostHolds          map[string]contract.HostHolds
 	holdsChanged       bool
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
 
@@ -519,6 +520,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Settings, learnedSetting, &q.learned); err != nil {
 		return err
 	}
+	if _, err := tx.Get(store.Settings, hostHoldsSetting, &q.hostHolds); err != nil {
+		return err
+	}
 	if _, err := tx.Get(store.Settings, trialsSetting, &q.trials); err != nil {
 		return err
 	}
@@ -624,6 +628,7 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
+	hostHolds       map[string]contract.HostHolds
 	frontier        *[]jobTask
 	q               *Queue
 	now             time.Time
@@ -876,6 +881,10 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
+	if w.hostHolds != nil {
+		q.hostHolds = w.hostHolds
+		q.holdsChanged = true
+	}
 	// Only the save being replaced can pass eligibility to its successor.
 	// Unrelated saves may have exactly the same acceptance time.
 	carried := map[string]bool{}

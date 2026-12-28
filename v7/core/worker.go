@@ -1199,7 +1199,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
 	mv.Session, mv.Version = rec.Session, rec.Version
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
-	mv.Holds = rec.Holds.Active(w.now)
+	mv.Holds = q.hostHolds[rec.ID].Active(w.now)
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
 	var peers, granted []*store.Attempt
@@ -1394,8 +1394,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "worker session changed"
 		case a.Stop != nil:
 			withdrawn = "stop: " + string(a.Stop.Cause)
-		case rec.Off != "" || rec.Leaving:
-			withdrawn = "worker off or leaving"
+		case !q.hostOpen(rec, w.jobOr(a.Ref.Job).Spec, w.now):
+			withdrawn = "worker off, held or leaving"
 		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint(d.Launch.Variant):
 			withdrawn = "worker changed since reference placement"
 		case len(a.RebuiltBy) > 0 && formVersion(a) != formsOf(inv):

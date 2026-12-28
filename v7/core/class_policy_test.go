@@ -307,6 +307,10 @@ func testStagingWithdrawal(t *testing.T, r *rig, policy string) {
 		req.Yes, req.Hold.BlockProduction = true, true
 		state, err := r.SetHostOff(ctx, req)
 		must(t, err)
+		planner := r.q.cfg.Planner
+		r.q.cfg.Planner = &brittle{Planner: planner, plans: true}
+		replan()
+		r.q.cfg.Planner = planner
 		withdrawn()
 		_, err = r.SetHostOff(ctx, contract.HostOff{Machine: w.Machine, Action: "lift", Lift: state.Holds[0].ID})
 		must(t, err)

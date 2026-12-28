@@ -3468,3 +3468,24 @@ func TestHostOffWaitUsesMaintenanceAcknowledgement(t *testing.T) {
 		})
 	}
 }
+
+func TestHostHoldLocalTime(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Local
+	time.Local = loc
+	defer func() { time.Local = old }()
+	end := time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC)
+	if _, err := holdUntil("01:30", end.In(loc)); err == nil || !strings.Contains(err.Error(), "offset") {
+		t.Errorf("ambiguous local time accepted: %v", err)
+	}
+	if got, err := holdUntil("2026-11-01T01:30:00-05:00", end.In(loc)); err != nil || !got.Equal(end) {
+		t.Errorf("explicit offset: %v %v", got, err)
+	}
+	h := contract.Hold{Code: contract.ReasonMachineOff, Deadline: &end}
+	if got := h.Summary(); !strings.Contains(got, "01:30") || !strings.Contains(got, "EST") {
+		t.Errorf("missing local zone: %s", got)
+	}
+}

@@ -1,11 +1,13 @@
 package core
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 )
 
 func timedHold(r *rig, only ...string) contract.HostOff {
@@ -183,7 +185,55 @@ func TestTimedHostOnlyExplainsMatchingRoutes(t *testing.T) {
 	s.Run.Command = []string{"pinned"}
 	s.Needs.CPUCores = 8
 	pinned := r.queue(t, s)
+	if pinned.Hold != nil && pinned.Hold.Code == contract.ReasonMachineOff {
+		t.Fatal("unrelated hold on receipt")
+	}
+	r.plan(t)
+	pinned = r.read(t, pinned.ID)
 	if pinned.Hold == nil || pinned.Hold.Code == contract.ReasonMachineOff {
 		t.Fatalf("wrong cause for the busy peer: %+v", pinned.Hold)
+	}
+}
+
+func TestTimedHostRejoin(t *testing.T) {
+	r := liveRig(t)
+	w := r.station("worker")
+	w.report(t)
+	state, err := r.SetHostOff(t.Context(), timedHold(r))
+	must(t, err)
+	r.clock.Advance(30 * time.Second)
+	if _, err = r.Leave(t.Context(), "worker", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.HostState(t.Context(), "worker"); err == nil {
+		t.Fatal("inventory did not retire")
+	}
+	r.restart(t)
+	r.station("worker").report(t)
+	got, err := r.HostState(t.Context(), "worker")
+	must(t, err)
+	if len(got.Holds) != 1 || got.Holds[0].ID != state.Holds[0].ID {
+		t.Fatal("lost hold across departure", got.Holds)
+	}
+}
+
+func TestTimedHostOlderMachineWriter(t *testing.T) {
+	r := liveRig(t)
+	r.station("worker").report(t)
+	state, err := r.SetHostOff(t.Context(), timedHold(r))
+	must(t, err)
+	// A previous queue rewrites the machine record with only fields it knows.
+	raw, err := json.Marshal(r.q.machines["worker"].rec)
+	must(t, err)
+	var old map[string]json.RawMessage
+	must(t, json.Unmarshal(raw, &old))
+	delete(old, "holds")
+	_, err = r.q.db.Write(func(tx *store.Tx) error { return tx.Put(store.Machines, "worker", old) })
+	must(t, err)
+	r.restart(t)
+	got, err := r.HostState(t.Context(), "worker")
+	must(t, err)
+	if len(got.Holds) != 1 || got.Holds[0].ID != state.Holds[0].ID {
+		t.Fatal("old queue erased hold", got.Holds)
 	}
 }

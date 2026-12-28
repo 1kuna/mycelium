@@ -810,7 +810,7 @@ job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt)
 myce status "$job" > status
 cat status
 grep -q "$id" status
-grep -q 2099-01-01 status
+grep -Eq '2099-01-01|2098-12-31' status
 myce run --portable=false --project kept --class test -- sh -c 'echo kept-ran'
 myce run --portable=false --project guest --class eval -- sh -c 'echo guest-ran'
 myce run --portable=false --project guest --class ci -- sh -c 'echo ci-ran'

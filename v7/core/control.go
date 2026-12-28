@@ -663,7 +663,7 @@ func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
 	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
-	s.Holds = m.rec.Holds.Active(now)
+	s.Holds = q.hostHolds[id].Active(now)
 	s.BuildCleanup = m.buildCleanupHold()
 	for _, key := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[key]
@@ -676,6 +676,30 @@ func (q *Queue) hostState(id string) contract.HostState {
 	return s
 }
 
+// Keep holds independent of worker inventory. Leave and older queue
+// versions can delete or rewrite machine records without losing them.
+const hostHoldsSetting = "core.host_holds"
+
+func (w *txn) setHostHolds(id string, active contract.HostHolds) {
+	if w.hostHolds == nil {
+		w.hostHolds = make(map[string]contract.HostHolds, len(w.q.hostHolds))
+		maps.Copy(w.hostHolds, w.q.hostHolds)
+		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Settings, hostHoldsSetting, w.hostHolds) })
+	}
+	if len(active) == 0 {
+		delete(w.hostHolds, id)
+	} else {
+		w.hostHolds[id] = active
+	}
+	w.kick = true
+}
+
+// A first offer, a replay and a resident taking another batch all start
+// new work. Already reported attempts and issued leases keep custody.
+func (q *Queue) hostOpen(m *store.Machine, s contract.Spec, now time.Time) bool {
+	return !m.Leaving && m.Off == "" && q.hostHolds[m.ID].Active(now).Blocking(s.Project, s.EffectiveClass()) == nil
+}
+
 // changeHold leaves ordinary maintenance and other operators' holds intact.
 func (q *Queue) changeHold(r contract.HostOff) (contract.HostState, error) {
 	invalid := apiErr(400, "host_control_invalid", "use a future --until, a reason and optional project, project/class or */class exceptions, or lift one hold by ID")
@@ -683,15 +707,14 @@ func (q *Queue) changeHold(r contract.HostOff) (contract.HostState, error) {
 		return contract.HostState{}, invalid
 	}
 	err := q.tx(func(w *txn) error {
-		m := w.machine(r.Machine)
-		active := slices.Clone(m.Holds.Active(w.now))
+		active := slices.Clone(q.hostHolds[r.Machine].Active(w.now))
 		switch {
 		case r.Action == "lift" && r.Lift != "" && r.Hold == nil && !r.Stop && !r.Yes:
 			i := slices.IndexFunc(active, func(h contract.HostHold) bool { return h.ID == r.Lift })
 			if i < 0 {
 				return apiErr(404, "hold_unknown", "no active hold with that ID on this machine")
 			}
-			m.Holds = slices.Delete(active, i, i+1)
+			active = slices.Delete(active, i, i+1)
 		case r.Action == "hold" && r.Lift == "" && r.Hold != nil:
 			h := *r.Hold
 			if !h.Valid() || !h.Until.After(w.now) || h.ID != "" {
@@ -701,18 +724,17 @@ func (q *Queue) changeHold(r contract.HostOff) (contract.HostState, error) {
 				return apiErr(409, "production_hold", "this may block a project's only production machine ("+r.Machine+"). Repeat with --yes to block new production work")
 			}
 			h.ID, h.Until, h.Only = newID(), h.Until.UTC(), slices.Clone(h.Only)
-			m.Holds = append(active, h)
-			slices.SortStableFunc(m.Holds, func(a, b contract.HostHold) int { return a.Until.Compare(b.Until) })
+			active = append(active, h)
+			slices.SortStableFunc(active, func(a, b contract.HostHold) int { return a.Until.Compare(b.Until) })
 			q.stopMachine(w, r.Machine, "", contract.StopOff, r.Stop, &h)
 		default:
 			return invalid
 		}
-		w.kick = true
+		w.setHostHolds(r.Machine, active)
 		return nil
 	})
 	if err != nil {
 		return contract.HostState{}, err
 	}
-	q.holdsChanged = true
 	return q.hostState(r.Machine), nil
 }
