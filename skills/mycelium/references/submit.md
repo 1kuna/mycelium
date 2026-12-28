@@ -59,8 +59,9 @@ new `--key`.
   `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`. Node
   commands use `package-lock.json` first. For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
-  uses the worker's own tools. Without `--lock`, tools like `uv run` can create
-  a lockfile and send it back as a new file.
+  uses the worker's own tools, for a command that needs none of the project's
+  packages. Without `--lock`, tools like `uv run` can create a lockfile and send
+  it back as a new file.
 - **Tools.** A `pixi.lock` in the root, or the only one in the script's folder,
   supplies its tools. Otherwise Mycelium supplies the tools the command names,
   itself or in the shell scripts it runs, such as ffmpeg, Node, Go or uv. The
@@ -86,12 +87,13 @@ new `--key`.
 | You have | Use |
 | --- | --- |
 | A command | `myce run -- COMMAND` |
-| A saved entry in `.mycelium/adapter.yaml` | `myce run --summary --entry NAME`. Arguments for it go after `--` |
+| A saved entry in `.mycelium/adapter.yaml` | `myce run --summary --out DIR --entry NAME`. Arguments for it go after `--` |
 | Several commands or entries at once | `--id-only` on each, then one `myce wait ID1 ID2 ...` |
 | A job file | `myce submit FILE`, after `myce spec check --resolve FILE`. Add `--files-from DIR` to both if it has local `inputs` |
 | Python code | `client.run_command([...])`, `run_entry(NAME)` or `submit(spec)`. [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md#run-a-portable-command) |
 
-Add `--out DIR` for the verified outputs in one folder.
+A plain command's files come back by themselves. A saved entry's don't: add
+`--out DIR`. For a job file, or later, use `myce result JOB_ID --out DIR`.
 [Wait for several jobs, or be woken](../t3-binding.md)
 
 Put requirements, class, command and files at the top level of an entry or
@@ -166,9 +168,21 @@ YAML
 myce run --entry pixi-task
 ```
 
-After editing `pixi.toml`, run `pixi lock`. npm projects use
-`environment: {backend: npm, lock_file: package-lock.json}`, and the packages
-appear as `node_modules` in the job. Some jobs can't write there.
+After editing `pixi.toml`, run `pixi lock`.
+
+An npm project works the same way. Its packages appear as `node_modules` beside
+the lock. Some jobs can't write there. An entry always starts in the project
+root and refuses `run.workdir`, so for a package in `web/` write both paths from
+the root:
+
+```yaml
+entries:
+  label:
+    run: {command: [node, web/src/label.js]}
+    environment: {backend: npm, lock_file: web/package-lock.json}
+    outputs: {label.json: results}
+```
+
 [Every kind of lock](https://github.com/1kuna/mycelium/blob/main/docs/environments.md#project-lock-files)
 
 Mycelium doesn't run container images. Lock the software instead, and run a
@@ -188,16 +202,28 @@ myce file put --project example --wheel dist/example_pkg-1.0-py3-none-any.whl
 ```
 
 The command prints `sha256` and `size_bytes`. Use a `pylock.toml` with a
-SHA-256 pin for every wheel, including public dependencies. Start with
-`uv export --frozen --no-dev --no-emit-project --format pylock.toml -o pylock.toml`.
-Keep compatible wheel entries and their markers, and remove source
-alternatives. For each private package, replace its source and index with a wheel
-`archive` like the one below. Use the uploaded wheel's filename and byte count
-in the URL and its digest in `hashes.sha256`.
+SHA-256 pin for every wheel, including public dependencies:
+
+1. List the public packages in a `pyproject.toml` and run `uv lock`, if the
+   project has no `uv.lock` yet.
+2. Run `uv export --frozen --no-dev --no-emit-project --format pylock.toml -o pylock.toml`.
+3. Delete every `sdist` line. Keep the wheels and their markers.
+4. Add an entry like `example-pkg` below for each private package, or replace
+   the one it has. Put the uploaded wheel's byte count and filename in the URL,
+   and its digest in `hashes`.
+
+Leave `created-by = "uv"` as it is, because any other value is refused.
 
 ```toml
 lock-version = "1.0"
 created-by = "uv"
+requires-python = ">=3.12"
+
+[[packages]]
+name = "packaging"
+version = "25.0"
+index = "https://pypi.org/simple"
+wheels = [{url = "https://files.pythonhosted.org/packages/20/12/38679034af332785aac8774540895e234f4d07f7545804097de4b666afd8/packaging-25.0-py3-none-any.whl", hashes = {sha256 = "29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484"}}]
 
 [[packages]]
 name = "example-pkg"
