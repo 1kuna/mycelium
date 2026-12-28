@@ -417,6 +417,11 @@ func TestUnfinishedSaveKeepsAcceptedResultAcrossRestart(t *testing.T) {
 			}
 			sweep()
 			absent(abandoned)
+			row, ok, err := e.q.file(shared.SHA256)
+			must(t, err)
+			if !ok || row.Drop || !row.Seen.Equal(finished) {
+				t.Fatalf("result did not return to ordinary retention: %+v", row)
+			}
 			r, err := blobs.Open(e.ctx, shared)
 			must(t, err)
 			got, err := io.ReadAll(r)
@@ -428,6 +433,91 @@ func TestUnfinishedSaveKeepsAcceptedResultAcrossRestart(t *testing.T) {
 			e.clock.Advance(DefaultFileRetention)
 			sweep()
 			absent(shared)
+		})
+	}
+}
+
+func TestDiscardedSaveKeepsReleasedAttemptsReport(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []struct {
+		name            string
+		reopen, expired bool
+	}{
+		{name: "requeued"},
+		{name: "reopened", reopen: true},
+		{name: "expired before first sweep", expired: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			e := newEnv(t)
+			report := ref(1)
+			e.blobs.add(report)
+			s := spec("keep diagnostic")
+			s.KeepOnFailure = []contract.KeepFile{{Path: "report.log"}}
+			s.Resumable, s.CheckpointPolicy = true, "local_files"
+			job := e.submit(s)
+			at := e.start("keeper", "s1")
+			if scenario.reopen {
+				p := contract.CheckpointPublication{Ref: at, Machine: "keeper", Session: "s1", Marker: ref(2),
+					Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state": ref(3)}}}
+				e.blobs.add(refs(checkpointFiles(p))...)
+				ack, err := e.q.PublishCheckpoint(e.ctx, p)
+				must(t, err)
+				if !ack.Accepted {
+					t.Fatal("checkpoint was not accepted")
+				}
+			}
+			e.submit(movable())
+			sender := e.start("sender", "s1")
+			must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: at, Machine: "keeper", Session: "s1", Released: true,
+				Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Code: contract.CauseMemoryOverExpected},
+				Kept: contract.FileManifest{"report.log": report}}))
+			if scenario.reopen {
+				e.q.mu.Lock()
+				err := e.q.tx(func(w *txn) error {
+					e.q.finish(w, w.job(job.ID), contract.StateFailed, "infrastructure_retries_exhausted", "")
+					return nil
+				})
+				e.q.mu.Unlock()
+				must(t, err)
+				_, err = e.q.Resume(e.ctx, job.ID, contract.ResumeJobRequest{})
+				must(t, err)
+			}
+			got := e.job(job.ID)
+			if got.State != contract.StateQueued || got.KeptFiles[at.Attempt]["report.log"] != report {
+				t.Fatalf("queued job lost the report: %s, %v", got.State, got.KeptFiles)
+			}
+
+			e.clock.Advance(time.Minute)
+			_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: sender, Machine: "sender", Session: "s1",
+				Checkpoint: contract.FileCheckpoint{Generation: 1}, Sending: []contract.FileRef{report}})
+			must(t, err)
+			_, err = e.q.Cancel(e.ctx, sender.Job)
+			must(t, err)
+			must(t, e.complete("sender", "s1", sender, false, contract.OutcomeCancelled, nil))
+			e.reopen()
+			if scenario.expired {
+				e.clock.Advance(DefaultFileRetention)
+			}
+			gone, err := e.q.CondemnFiles(e.ctx, e.clock.Now())
+			must(t, err)
+			if slices.Contains(gone, report) != scenario.expired {
+				t.Fatalf("released attempt's report: expired = %t, condemned %v", scenario.expired, gone)
+			}
+			if scenario.expired {
+				return
+			}
+			row, ok, err := e.q.file(report.SHA256)
+			must(t, err)
+			if !ok || row.Drop || !row.Seen.Equal(t0) {
+				t.Fatalf("report did not return to ordinary retention: %+v", row)
+			}
+			e.reopen()
+			e.clock.Advance(DefaultFileRetention)
+			gone, err = e.q.CondemnFiles(e.ctx, e.clock.Now())
+			must(t, err)
+			if !slices.Contains(gone, report) {
+				t.Fatal("an old report survived its retention while its job was still queued")
+			}
 		})
 	}
 }
