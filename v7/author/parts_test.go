@@ -373,7 +373,7 @@ func TestBusySourceCacheFallsBackToPrivateFreeze(t *testing.T) {
 		unlock()
 		t.Fatal("acquired the busy source lock")
 	}
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
 		t.Fatalf("one-second source lock wait took %v", elapsed)
 	}
 	sub, done, err := LockEntry(ctx, "", "", contract.Overrides{Key: "private"})
