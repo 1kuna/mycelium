@@ -2886,7 +2886,7 @@ func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 			Expected: map[string]uint64{"ram": model.ram, "cuda:0": gb},
 		}
 	}
-	for i := range 10 {
+	for i := range ramProbeSamples {
 		w.machines[0].Unsized = append(w.machines[0].Unsized, contract.UnsizedRun{
 			Work: contract.WorkKey(fmt.Sprint("past CPU command", i)), RAM: 11 * gb, Well: true, CPU: true,
 			Start: w.now.Add(-time.Hour), End: w.now.Add(-time.Minute),
@@ -2902,6 +2902,10 @@ func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 			s.Machines[0].Inventory.Devices = append(s.Machines[0].Inventory.Devices, gpu("xpu:0", "xpu", 32))
 		},
 		"no history": func(s *contract.Snapshot) { s.Machines[0].Unsized = nil },
+		"too few measured CPU runs": func(s *contract.Snapshot) {
+			s.Machines[0].Unsized = slices.Clone(s.Machines[0].Unsized)
+			s.Machines[0].Unsized[0].RAM = 0
+		},
 		"already tried": func(s *contract.Snapshot) {
 			for i := range s.Jobs {
 				s.Jobs[i].RAMProbeTried = true
