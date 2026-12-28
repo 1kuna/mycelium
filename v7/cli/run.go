@@ -22,7 +22,6 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	"mycelium/v7/env"
 )
 
 // Exit codes under --wait, --summary and --out: the command's own code when it failed,
@@ -505,33 +504,26 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 		return err
 	}
 	if opts.summary {
-		spec := sub.Spec
-		constraints := slices.Clone(spec.Needs.Tools)
-		if file := spec.Environment.LockFile; file != "" {
-			constraints = append(constraints, file)
+		p := job.Portability
+		show := !job.State.Terminal() && job.State != contract.StateRunning
+		if p != nil && p.FleetMachines > 0 && p.EligibleMachines < p.FleetMachines {
+			show = true
 		}
-		// Submission replies may omit coverage. Ask the same resolver as
-		// --resolve, without local paths. Advice cannot undo an accepted job.
-		spec.Inputs = nil
-		var report env.ResolveReport
-		var targets []string
-		if len(spec.Reference) == 0 && c.Call(ctx, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &spec, Recipe: sub.Extension}, &report) == nil {
-			for _, t := range report.Targets {
-				if label := targetLabel(t.Target); t.Eligible && !slices.Contains(targets, label) {
-					targets = append(targets, label)
-				}
+		if show {
+			constraints := slices.Clone(sub.Spec.Needs.Tools)
+			if file := sub.Spec.Environment.LockFile; file != "" {
+				constraints = append(constraints, file)
 			}
-		}
-		var details []string
-		if len(targets) > 0 {
-			slices.Sort(targets)
-			details = append(details, "Eligible on "+strings.Join(targets, ", "))
-		}
-		if len(constraints) > 0 {
-			details = append(details, "Requires "+strings.Join(constraints, ", "))
-		}
-		if len(details) > 0 {
-			fmt.Fprintln(s.err, strings.Join(details, ". ")+".")
+			var details []string
+			if p != nil && p.FleetMachines > 0 {
+				details = append(details, fmt.Sprintf("%d of %d machines eligible for %s", p.EligibleMachines, p.FleetMachines, sub.Spec.Project))
+			}
+			if len(constraints) > 0 {
+				details = append(details, "Requires "+strings.Join(constraints, ", "))
+			}
+			if len(details) > 0 {
+				fmt.Fprintln(s.err, strings.Join(details, ". ")+".")
+			}
 		}
 	} else {
 		_ = printPortability(s.err, job.Portability)
@@ -867,15 +859,25 @@ func checkProject(project string, hints []string, doc string) error {
 	if yaml.Unmarshal([]byte(doc), &policy) != nil {
 		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
 	}
+	if _, exact := policy.Projects[project]; exact {
+		return nil
+	}
 	for key, rule := range policy.Projects {
-		if key == project || len(rule.Allowed) == 0 && rule.Stored == nil && len(rule.Classes) == 0 {
+		if !restrictiveProjectRule(rule.Allowed, rule.Stored, rule.Classes) {
 			continue
 		}
 		for _, hint := range hints {
 			if strings.EqualFold(key, hint) {
-				return fail(exitUsage, "nothing sent. %s has data rules that %s would miss. Run from its checkout with --project %s", key, project, key)
+				return fail(exitUsage, "nothing sent. Project %s has no matching data rules for this folder. Run from its checkout with --project %s", project, project)
 			}
 		}
 	}
 	return nil
+}
+
+func restrictiveProjectRule(allowed, stored []string, classes map[string]any) bool {
+	if len(classes) > 0 || stored != nil {
+		return true
+	}
+	return len(allowed) > 0 && !slices.Contains(allowed, "*")
 }

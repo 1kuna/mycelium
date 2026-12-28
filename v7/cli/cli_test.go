@@ -3522,12 +3522,20 @@ func TestLooseCommandAdvice(t *testing.T) {
 }
 
 func TestProjectPolicyDoesNotTreatSimilarNamesAsTheSame(t *testing.T) {
-	doc := "version: 1\nprojects:\n  Secret-App:\n    allowed_machines: [private]\n"
-	if err := checkProject("secret-app", []string{"Secret-App"}, doc); err == nil || !strings.Contains(err.Error(), "Secret-App") {
+	var harmless strings.Builder
+	harmless.WriteString("version: 1\nprojects:\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&harmless, "  harmless-%d:\n    allowed_machines: ['*']\n", i)
+	}
+	doc := harmless.String() + "  Secret-App:\n    allowed_machines: [private]\n  secret-app:\n    allowed_machines: ['*']\n"
+	if err := checkProject("secret-app", []string{"Secret-App"}, doc); err != nil {
+		t.Fatalf("exact canonical project was refused: %v", err)
+	}
+	if err := checkProject("other", []string{"Secret-App"}, doc); err == nil || !strings.Contains(err.Error(), "other") {
 		t.Fatalf("restricted lookalike was allowed: %v", err)
 	}
-	if err := checkProject("Secret-App", []string{"Secret-App"}, doc); err != nil {
-		t.Fatalf("exact project was refused: %v", err)
+	if err := checkProject("other", []string{"harmless-1"}, doc); err != nil {
+		t.Fatalf("harmless lookalike was refused: %v", err)
 	}
 	if err := checkProject("default", []string{"unknown"}, doc); err != nil {
 		t.Fatalf("unrelated project was refused: %v", err)
