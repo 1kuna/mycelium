@@ -203,7 +203,7 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 		if b, ok := q.cfg.Blobs.(interface{ StandBy(map[string]string) }); ok {
 			b.StandBy(at)
 		}
-		q.portAdvice = pour.ComparePorts(snap, q.cfg.Planner, p)
+		q.portAdvice = pour.ComparePorts(snap, p)
 
 		if q.cfg.Show != nil {
 			q.cfg.Show(snap, p, q.obs)

@@ -14,7 +14,7 @@ import (
 // the ones without which this planner would start it now. Nothing stops them
 // if their gateway keeps them. The result has to come sooner by more than
 // loading them again takes, so none leaves for room that opens soon anyway.
-func (planner) IdleRelease(s contract.Snapshot, idle []contract.IdleEngine, current func() bool) contract.IdleRelease {
+func IdleRelease(s contract.Snapshot, idle []contract.IdleEngine, current func() bool) contract.IdleRelease {
 	base := newPass(&s)
 	idle = slices.DeleteFunc(slices.Clone(idle), func(e contract.IdleEngine) bool { return base.engine(e.AttemptRef) == nil || e.ReloadMS <= 0 })
 	slices.SortFunc(idle, func(a, b contract.IdleEngine) int {

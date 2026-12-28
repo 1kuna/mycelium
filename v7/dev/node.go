@@ -97,7 +97,7 @@ func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 
 func (n *QueueNode) open() error {
 	cfg := n.cfg
-	if cfg.Planner != "" && cfg.Planner != "pour" {
+	if cfg.Planner != "" {
 		log.Printf("queue: planner %q is ignored, using pour", cfg.Planner)
 	}
 	if cfg.Shadow != "" {

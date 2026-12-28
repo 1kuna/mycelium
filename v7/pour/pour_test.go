@@ -426,7 +426,7 @@ func mustRepeat(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 	for _, st := range pl.Starts {
 		starts[st.Job] = st
 	}
-	for i, q := range New().(contract.Previewer).PreviewReplicas(s, len(s.Jobs)) { // a preview is what placement does
+	for i, q := range PreviewReplicas(s, len(s.Jobs)) { // a preview is what placement does
 		if st, ok := starts[s.Jobs[i].ID]; ok != q.Ready || ok && (q.Machine != st.Machine || q.Variant != st.Variant || !slices.Equal(q.Devices, st.Devices)) {
 			t.Fatalf("%s: previewed %+v, placed %t %+v", s.Jobs[i].ID, q, ok, st)
 		}
@@ -3004,7 +3004,7 @@ func TestBegunWorkIsFinishedFirst(t *testing.T) {
 	}{
 		{"as it was", 600 * time.Millisecond, -1, time.Second, 9 * time.Second},
 		{"a step fails, so nothing follows it", 600 * time.Millisecond, 3, time.Second, 9 * time.Second},
-		{"results take five minutes to accept", 5 * time.Minute, -1, 15 * time.Minute, 3 * time.Minute},
+		{"results take five minutes to accept", 5 * time.Minute, -1, 15 * time.Minute, 128*time.Second + 5*time.Millisecond},
 	} {
 		done, worst, idle := replay(t, New(), batch, c.settle, c.fails)
 		t.Logf("%s: chains done at %v, longest wait %v, cards empty %v", c.name, done, worst, idle)
@@ -4132,7 +4132,7 @@ func TestAnIdleModelMakesWay(t *testing.T) {
 		if c.offered {
 			idle = append(idle, contract.IdleEngine{AttemptRef: chat.on.Ref, ReloadMS: c.reload})
 		}
-		got := New().(contract.IdleReleaser).IdleRelease(w.snapshot(), idle, func() bool { return true })
+		got := IdleRelease(w.snapshot(), idle, func() bool { return true })
 		if c.want == "" {
 			if got.Head != "" || len(got.Engines) > 0 {
 				t.Errorf("%s: %+v", c.name, got)
@@ -4171,7 +4171,7 @@ func TestIdleReleaseAgreesWithThePlan(t *testing.T) {
 			if on := engine.on; on != nil && !on.Stopping {
 				s := w.snapshot()
 				with := New().Plan(s)
-				got := New().(contract.IdleReleaser).IdleRelease(s, []contract.IdleEngine{{AttemptRef: on.Ref, ReloadMS: 1000}}, func() bool { return true })
+				got := IdleRelease(s, []contract.IdleEngine{{AttemptRef: on.Ref, ReloadMS: 1000}}, func() bool { return true })
 				engine.on, engine.ended = nil, true
 				alone := New().Plan(w.snapshot())
 				engine.on, engine.ended = on, false
@@ -4527,7 +4527,7 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 	second.ID = "piece-2"
 	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{first, second}}
 	base := New().Plan(s)
-	advice := ComparePorts(s, New(), base)
+	advice := ComparePorts(s, base)
 	if advice == nil {
 		t.Fatal("missing port comparison")
 	}
@@ -4543,14 +4543,14 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 	first.Class = "production"
 	peer := onGPU(work("peer", time.Minute, 1, 2, "linux"), "xpu", 8).v
 	s.Jobs = []contract.JobView{first, peer}
-	got := strings.Join(ComparePorts(s, New(), New().Plan(s))(first.ID, nil), " ")
+	got := strings.Join(ComparePorts(s, New().Plan(s))(first.ID, nil), " ")
 	for _, want := range []string{"1 to 1 jobs starting together", "adds 1, displaces 0", "adds 0, displaces 1", "production parity"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %s in %s", want, got)
 		}
 	}
 	s.Policy.Allow = map[string][]string{"p": {"elsewhere"}}
-	if got := strings.Join(ComparePorts(s, New(), New().Plan(s))(first.ID, nil), " "); got != "" {
+	if got := strings.Join(ComparePorts(s, New().Plan(s))(first.ID, nil), " "); got != "" {
 		t.Fatal(got)
 	}
 }

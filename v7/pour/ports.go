@@ -24,7 +24,7 @@ func entry(j contract.JobView) entryKey {
 	return entryKey{j.Project, j.Class, cmp.Or(j.Entry, j.Group, j.ID), j.Work}
 }
 
-func ComparePorts(s contract.Snapshot, planner contract.Planner, base contract.Plan) PortAdvice {
+func ComparePorts(s contract.Snapshot, base contract.Plan) PortAdvice {
 	if len(base.Reasons) == 0 {
 		return nil
 	}
@@ -60,7 +60,7 @@ func ComparePorts(s contract.Snapshot, planner contract.Planner, base contract.P
 			byEntry[key] = sync.OnceValue(func() []string {
 				var lines []string
 				for target := range kinds {
-					lines = append(lines, pricePort(s, planner, base, key, target))
+					lines = append(lines, pricePort(s, base, key, target))
 				}
 				slices.Sort(lines)
 				return lines
@@ -85,7 +85,7 @@ func ComparePorts(s contract.Snapshot, planner contract.Planner, base contract.P
 	}
 }
 
-func pricePort(s contract.Snapshot, planner contract.Planner, base contract.Plan, key entryKey, target contract.ExecutionTarget) string {
+func pricePort(s contract.Snapshot, base contract.Plan, key entryKey, target contract.ExecutionTarget) string {
 	s.Jobs = slices.Clone(s.Jobs)
 	field := "needs.platform"
 	checks := []string{"lock", "smoke test", "output comparison"}
@@ -115,7 +115,7 @@ func pricePort(s contract.Snapshot, planner contract.Planner, base contract.Plan
 	if resume {
 		checks = append(checks, "restore compatibility")
 	}
-	candidate := planner.Plan(s)
+	candidate := New().Plan(s)
 	change := map[string]int{}
 	for _, st := range base.Starts {
 		change[st.Job]--
