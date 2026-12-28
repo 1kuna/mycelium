@@ -3680,3 +3680,70 @@ func TestProjectRetryKeepsRunFlags(t *testing.T) {
 		t.Fatalf("exit %d, got %s", code, msg)
 	}
 }
+
+func TestUnknownProjectRules(t *testing.T) {
+	const doc = `version: 1
+projects:
+  known: {weight: 1, default_call_priority: normal, max_concurrent: 3, max_memory_share: 1, max_concurrent_experiments: 2}
+  future: {new_data_rule: [a]}
+  nested: {classes: {production: {new_rule: true}}}
+`
+	for _, tc := range []struct {
+		from, to string
+		block    bool
+	}{
+		{"future", "future", false},
+		{"known", "other", false},
+		{"future", "known", true},
+		{"known", "future", true},
+		{"nested", "known", true},
+	} {
+		err := checkProject(tc.to, []author.FileOwner{{Project: tc.to}, {Project: tc.from}}, doc, "experiment", nil)
+		if tc.block && (err == nil || !strings.Contains(err.Error(), "older than the queue's rules") || !strings.Contains(err.Error(), "myce upgrade")) || !tc.block && err != nil {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestProjectRetryMovesLocalPaths(t *testing.T) {
+	t.Chdir(t.TempDir())
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := filepath.Join(root, "owner")
+	if err := os.Mkdir(owner, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"make", "none", "--silent", "task.py", "data", "owner/requirements.txt"} {
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retry := func(args ...string) string {
+		t.Helper()
+		f, _ := newFlags(stdio{}, "run")
+		for _, key := range []string{"input", "reference", "lock", "out", "output"} {
+			f.String(key, "", "")
+		}
+		if err := f.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return projectRetry(f, args, root, author.FileOwner{Project: "owner", Root: owner}, true)
+	}
+	line := retry("--out", "new/results", "--lock=owner/requirements.txt", "--output", "data", "--input", "copy=data", "--reference", "answer=data", "--", "make", "--silent", "--file=data", "literal")
+	for _, want := range []string{"cd " + owner, "--out " + root + "/new/results", "--lock=requirements.txt", "--output data", "copy=" + root + "/data", "answer=" + root + "/data", "-- make --silent '--file=" + root + "/data' literal"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("missing %q in %s", want, line)
+		}
+	}
+	if line := retry("--lock", "none", "--", "task.py"); !strings.Contains(line, "--lock none -- "+root+"/task.py") {
+		t.Error(line)
+	}
+	if line := retry("--lock", "original.lock", "--", "make"); strings.Contains(line, "cd ") || !strings.Contains(line, "--project owner --lock original.lock -- make") {
+		t.Error(line)
+	}
+	if line := retry("--", "./make"); !strings.Contains(line, "-- "+root+"/make") {
+		t.Error(line)
+	}
+}

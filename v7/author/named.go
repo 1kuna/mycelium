@@ -365,6 +365,10 @@ func (n *named) rememberProject(real string) error {
 
 var shellWord = regexp.MustCompile("[^\\s'\"`=;|&<>(){}$,]+")
 
+func localTool(first string, in bool) bool {
+	return strings.Contains(first, "venv/bin/") || !in && path.Base(path.Dir(first)) == "bin"
+}
+
 // command rewrites one command for the job.
 func (n *named) command(command []string) ([]string, error) {
 	command = slices.Clone(command)
@@ -373,7 +377,7 @@ func (n *named) command(command []string) ([]string, error) {
 		// This machine's copy of a tool means the tool. The project's lock
 		// supplies it, as it filled the virtual environment.
 		_, in := n.inside(n.abs(first))
-		if strings.Contains(first, "venv/bin/") || !in && path.Base(path.Dir(first)) == "bin" {
+		if localTool(first, in) {
 			command[0] = path.Base(first)
 		} else {
 			name, err := n.path(first, true, false)
@@ -402,14 +406,52 @@ func (n *named) command(command []string) ([]string, error) {
 var outputFlag = regexp.MustCompile(`^(o|out|output)([-_]?[a-z-_]*)?=?$`)
 var assignment = regexp.MustCompile(`^[-+~A-Za-z_][\w./@-]*=`)
 
+// RebaseCommand keeps PATH programs and literal arguments intact when a
+// suggested retry changes directories. Apply the same script and assignment
+// rules used to name files for the original submission.
+func RebaseCommand(root string, args []string, rebase func(string) string) []string {
+	_, command, _ := leadingVariables(args)
+	program := len(args) - len(command)
+	out := slices.Clone(args)
+	for i, word := range args {
+		if i == program {
+			first := filepath.ToSlash(word)
+			abs, _ := filepath.Abs(word)
+			rel, _ := filepath.Rel(root, abs)
+			if len(scriptCommand(command)) == len(command) && (!strings.Contains(first, "/") || localTool(first, filepath.IsLocal(rel))) {
+				continue
+			}
+			if LocalFile(word) {
+				out[i] = rebase(word)
+				if !strings.Contains(filepath.ToSlash(out[i]), "/") {
+					out[i] = "./" + out[i]
+				}
+			}
+			continue
+		}
+		flag, value := argumentValue(word)
+		if value != "" && LocalFile(value) {
+			out[i] = flag + rebase(value)
+		}
+	}
+	return out
+}
+
+func argumentValue(arg string) (string, string) {
+	flag := assignment.FindString(arg)
+	if flag == "" && strings.HasPrefix(arg, "-") {
+		return "", ""
+	}
+	return flag, strings.TrimPrefix(arg, flag)
+}
+
 func (n *named) arguments(args []string) error {
 	previous := ""
 	for i, arg := range args {
-		flag := assignment.FindString(arg) // --data=PATH, or data=PATH
-		value := strings.TrimPrefix(arg, flag)
+		flag, value := argumentValue(arg)
 		output := outputFlag.MatchString(strings.TrimLeft(flag, "-+~")) || flag == "" && strings.HasPrefix(previous, "-") && outputFlag.MatchString(strings.TrimLeft(previous, "-"))
 		previous = arg
-		if value == "" || flag == "" && strings.HasPrefix(value, "-") {
+		if value == "" {
 			continue
 		}
 		if _, err := os.Stat(under(filepath.Join(n.root, n.dir), value)); err != nil && strings.ContainsAny(value, " \t\n;|<>(") {

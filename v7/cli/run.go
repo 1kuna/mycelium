@@ -283,7 +283,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 			if err := c.Call(ctx, http.MethodGet, "/api/policy", nil, &doc); err != nil {
 				return err
 			}
-			return checkProject(project, owners, doc.YAML, cmpOr(*class, "experiment"), func(owner author.FileOwner, move bool) string { return projectRetry(f, args, owner, move) })
+			return checkProject(project, owners, doc.YAML, cmpOr(*class, "experiment"), func(owner author.FileOwner, move bool) string {
+				return projectRetry(f, args, owners[0].Root, owner, move)
+			})
 		}
 		var checked contract.WorkKey
 		if *qualify {
@@ -828,8 +830,27 @@ type policyProjectRule struct {
 	Allowed []string `yaml:"allowed_machines"`
 	Stored  []string `yaml:"stored_on"`
 	Classes map[string]struct {
-		Allowed []string `yaml:"allowed_machines"`
+		Allowed []string             `yaml:"allowed_machines"`
+		Extra   map[string]yaml.Node `yaml:",inline"`
 	} `yaml:"classes"`
+	Extra map[string]yaml.Node `yaml:",inline"`
+}
+
+func (r policyProjectRule) unknown() bool {
+	for key := range r.Extra {
+		switch key {
+		case "default_call_priority", "max_concurrent", "weight", "max_concurrent_experiments", "max_memory_share":
+			// Existing scheduling fields do not change data access.
+		default:
+			return true
+		}
+	}
+	for _, rule := range r.Classes {
+		if len(rule.Extra) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Keep nil (unrestricted) distinct from an empty allow-list. Ask the
@@ -890,7 +911,17 @@ func checkProject(project string, owners []author.FileOwner, doc, class string, 
 	}
 	selected := contract.Spec{Project: project, Class: class}
 	safe := func(key string) bool { return permitsNoMore(p, selected, contract.Spec{Project: key, Class: class}) }
+	crossing := slices.ContainsFunc(owners, func(owner author.FileOwner) bool { return owner.Project != project })
+	newer := func(key string) error {
+		return fail(exitUsage, "nothing sent. This client is older than the queue's rules for %s. Run myce upgrade", key)
+	}
+	if crossing && policy.Projects[project].unknown() {
+		return newer(project)
+	}
 	for i, owner := range owners {
+		if crossing && policy.Projects[owner.Project].unknown() {
+			return newer(owner.Project)
+		}
 		// An exact entry for the source wins over case variants. An exact
 		// entry for an override says nothing about the source.
 		if !safe(owner.Project) {
@@ -900,7 +931,13 @@ func checkProject(project string, owners []author.FileOwner, doc, class string, 
 			continue
 		}
 		for key := range policy.Projects {
-			if slices.ContainsFunc(owner.Hints, func(h string) bool { return strings.EqualFold(h, key) }) && !safe(key) {
+			if slices.ContainsFunc(owner.Hints, func(h string) bool { return strings.EqualFold(h, key) }) {
+				if crossing && policy.Projects[key].unknown() {
+					return newer(key)
+				}
+				if safe(key) {
+					continue
+				}
 				return fail(exitUsage, "nothing sent. Check data rules for %s with myce policy get", owner.Project)
 			}
 		}
@@ -910,29 +947,22 @@ func checkProject(project string, owners []author.FileOwner, doc, class string, 
 
 // Keep every original flag, including repeats and trials. Only rewrite
 // project flags and local paths affected by changing directories.
-func projectRetry(f *flag.FlagSet, args []string, owner author.FileOwner, move bool) string {
+func projectRetry(f *flag.FlagSet, args []string, root string, owner author.FileOwner, move bool) string {
 	rebase := func(word string) string {
-		if !move {
+		if !move || word == "" {
 			return word
 		}
-		prefix, local := "", word
-		if _, err := os.Stat(word); err != nil {
-			if dest, path, ok := strings.Cut(word, "="); ok {
-				prefix, local = dest+"=", path
-			}
-		}
-		real, err := filepath.EvalSymlinks(local)
+		abs, err := filepath.Abs(word)
 		if err != nil {
 			return word
 		}
-		abs, err := filepath.Abs(real)
-		if err != nil {
-			return word
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
 		}
 		if rel, err := filepath.Rel(owner.Root, abs); err == nil && filepath.IsLocal(rel) {
-			return prefix + rel
+			return rel
 		}
-		return prefix + abs
+		return abs
 	}
 	out := []string{"myce", "run", "--project", owner.Project}
 	flags := args[:len(args)-f.NArg()]
@@ -958,7 +988,23 @@ func projectRetry(f *flag.FlagSet, args []string, owner author.FileOwner, move b
 		case "token":
 			withToken = true
 			continue
-		case "input", "reference", "config", "joining-file":
+		case "input", "reference":
+			_, statErr := os.Stat(value)
+			if dest, local, ok := strings.Cut(value, "="); ok && (key == "reference" || statErr != nil) {
+				value = dest + "=" + rebase(local)
+			} else {
+				value = rebase(value)
+			}
+		case "lock":
+			if value != "none" && move {
+				value = rebase(filepath.Join(root, value))
+				// A lock cannot be supplied from outside the new checkout.
+				// Keep the original checkout and change only its project.
+				if filepath.IsAbs(value) {
+					return projectRetry(f, args, root, owner, false)
+				}
+			}
+		case "adapter", "config", "joining-file", "out":
 			value = rebase(value)
 		}
 		if joined {
@@ -968,9 +1014,11 @@ func projectRetry(f *flag.FlagSet, args []string, owner author.FileOwner, move b
 		}
 	}
 	out = append(out, "--")
-	for _, word := range f.Args() {
-		out = append(out, rebase(word))
+	command := f.Args()
+	if move {
+		command = author.RebaseCommand(root, command, rebase)
 	}
+	out = append(out, command...)
 	line := retryLine("", out)
 	if withToken && line != "" {
 		line = strings.Replace(line, "myce run ", `myce run --token "${MYCE_TOKEN:?set MYCE_TOKEN}" `, 1)
