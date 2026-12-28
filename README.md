@@ -169,7 +169,7 @@ lists supported scope and deferred work.
 - [Agent skill](skills/mycelium/SKILL.md): how a project's agents use Mycelium;
   `myce skill install` installs the copy matching your `myce` release
 
-[`examples/`](examples) has callers, scenarios and a starter extension, and
+[`examples/`](examples) has the quick start and a starter extension, and
 [`env/`](env) has environment recipes.
 
 ## License
