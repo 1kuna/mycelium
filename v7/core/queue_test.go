@@ -1704,6 +1704,30 @@ func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 }
 
 func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
+	t.Run("timed hold during replay", func(t *testing.T) {
+		r := liveRig(t)
+		w := r.station("worker")
+		w.report(t)
+		job := r.queue(t, spec("lost"))
+		r.plan(t)
+		first := w.start(t)
+		_, err := r.SetHostOff(t.Context(), timedHold(r))
+		must(t, err)
+		w.LedgerComplete = false
+		w.idle(t)
+		if !custodyHeld(r.env, first) {
+			t.Fatal("incomplete ledger released an offered start")
+		}
+		w.LedgerComplete = true
+		w.idle(t)
+		if custodyHeld(r.env, first) {
+			t.Fatal("complete ledger did not release the lost offer")
+		}
+		r.plan(t)
+		if got := r.read(t, job.ID); got.Losses != 0 || got.InfrastructureRetries != 0 || got.Hold == nil || got.Hold.Code != contract.ReasonMachineOff {
+			t.Fatalf("withdrawal charged or wrong wait: %+v", got.Hold)
+		}
+	})
 	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("x"))

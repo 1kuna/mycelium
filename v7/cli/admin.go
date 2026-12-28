@@ -37,12 +37,17 @@ func host(ctx context.Context, s stdio, args []string) error {
 	r := contract.HostOff{Off: action == "off"}
 	var waitFlag, history bool
 	var expected string
+	var until string
+	var h contract.HostHold
 	timeout := 30 * time.Second
 	if action == "off" || action == "status" {
 		f.BoolVar(&waitFlag, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
 	}
 	var shared bool
+	if action == "on" {
+		f.StringVar(&r.Lift, "hold", "", "lift only this timed hold ID")
+	}
 	if action == "profile" {
 		f.BoolVar(&shared, "shared", false, "enable or remove the queue's shared host profile")
 		f.Uint64Var(&r.InteractiveReserveGB, "interactive-reserve-gb", 0, "minimum available GiB to leave for the owner")
@@ -52,11 +57,35 @@ func host(ctx context.Context, s stdio, args []string) error {
 		f.StringVar(&r.Reason, "reason", "", "maintenance reason shown to affected jobs")
 	}
 	if action == "off" {
+		f.StringVar(&until, "until", "", "hold until RFC3339 or today HH:MM local time (production exempt)")
+		f.Func("only", "allow PROJECT, PROJECT/CLASS or */CLASS (repeat or comma separate)", func(value string) error { h.Only = append(h.Only, strings.Split(value, ",")...); return nil })
+		f.BoolVar(&h.BlockProduction, "block-production", false, "also hold production, even on its only machine")
+		f.BoolVar(&r.Yes, "yes", false, "confirm blocking production")
 		f.StringVar(&expected, "expected-return", "", "recorded return time (RFC3339)")
 		f.BoolVar(&r.Stop, "stop", false, "stop current work through the move path")
 	}
 	if err := parseMixed(f, args[1:]); err != nil {
 		return err
+	}
+	if action == "off" && (isSet(f, "until") || isSet(f, "only") || isSet(f, "block-production") || isSet(f, "yes")) {
+		if f.NArg() != 1 || waitFlag || isSet(f, "expected-return") {
+			return errors.New("timed holds require one host without --wait or --expected-return")
+		}
+		t, err := holdUntil(until, time.Now())
+		if err != nil {
+			return err
+		}
+		h.Until, h.Reason = t.UTC(), r.Reason
+		if !h.Valid() {
+			return errors.New("a hold needs --reason and any --only must name PROJECT, PROJECT/CLASS or */CLASS")
+		}
+		r.Action, r.Hold, r.Off, r.Reason = "hold", &h, false, ""
+	}
+	if action == "on" && isSet(f, "hold") {
+		if r.Lift == "" || f.NArg() != 1 {
+			return errors.New("use host on HOST --hold ID")
+		}
+		r.Action = "lift"
 	}
 	if action == "profile" {
 		if !isSet(f, "shared") || f.NArg() != 1 {
@@ -496,4 +525,30 @@ func version(ctx context.Context, s stdio, args []string) error {
 		return errors.New("release version or target mismatch")
 	}
 	return printJSON(s.out, map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol})
+}
+
+func holdUntil(until string, now time.Time) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, until); err == nil {
+		return t, nil
+	}
+	at, err := time.Parse("15:04", until)
+	if err != nil {
+		return time.Time{}, errors.New("--until requires RFC3339 or HH:MM today")
+	}
+	t := time.Date(now.Year(), now.Month(), now.Day(), at.Hour(), at.Minute(), 0, 0, now.Location())
+	if t.Hour() != at.Hour() || t.Minute() != at.Minute() {
+		return time.Time{}, errors.New("local time does not exist today, use RFC3339")
+	}
+	// Date may choose either side of a repeated hour. Try both neighboring
+	// offsets, including changes of less than an hour.
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	for _, other := range []time.Time{start.Add(-time.Second), end} {
+		_, adjacent := other.In(t.Location()).Zone()
+		alt := t.Add(time.Duration(offset-adjacent) * time.Second)
+		if adjacent != offset && alt.Format(time.DateTime) == t.Format(time.DateTime) {
+			return time.Time{}, errors.New("local time occurs twice today, use RFC3339 with an explicit offset")
+		}
+	}
+	return t, nil
 }

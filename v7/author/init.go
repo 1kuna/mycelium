@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -132,13 +133,17 @@ var errPythonVersion = errors.New("init: cannot tell the Python version from .py
 // else its folder.
 func inferredProject(dir string) string {
 	home, name := repository(dir)
-	return cmp.Or(strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(cmp.Or(name, filepath.Base(mainCheckout(home))), "-"), "-"), "project")
+	return normalizeProject(cmp.Or(name, filepath.Base(mainCheckout(home))))
+}
+
+func normalizeProject(name string) string {
+	return cmp.Or(strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(name, "-"), "-"), "project")
 }
 
 // detectLock finds the project's default lock (or the one named), or nil.
 func detectLock(root, lock, python string) (*environment, error) {
 	has := func(name string) bool {
-		info, err := os.Stat(filepath.Join(root, name))
+		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(name)))
 		return err == nil && info.Mode().IsRegular()
 	}
 	if lock == "" {
@@ -153,26 +158,36 @@ func detectLock(root, lock, python string) (*environment, error) {
 			return nil, nil
 		}
 	}
-	switch lock {
-	case "none":
+	if lock == "none" {
 		return nil, nil
+	}
+	if !inputName(lock) || filepath.ToSlash(filepath.Clean(lock)) != lock {
+		return nil, errors.New("init: --lock needs a clean path inside the checkout")
+	}
+	base, dir := path.Base(lock), path.Dir(lock)
+	near := func(name string) string { return path.Join(dir, name) }
+	switch base {
 	case "package-lock.json":
-		if !has(lock) || !has("package.json") {
-			return nil, errors.New("init: npm needs package-lock.json and package.json in the project root")
+		if !has(lock) || !has(near("package.json")) {
+			return nil, errors.New("init: npm needs package-lock.json and package.json beside the lock")
 		}
 		return &environment{Backend: "npm", LockFile: lock}, nil
 	case "pixi.lock":
-		if !has("pixi.lock") || !has("pixi.toml") {
-			return nil, errors.New("init: a Pixi environment needs pixi.lock and pixi.toml in the project root")
+		if !has(lock) || !has(near("pixi.toml")) {
+			return nil, errors.New("init: a Pixi environment needs pixi.lock and pixi.toml beside the lock")
 		}
-		return &environment{Backend: "pixi", LockFile: "pixi.lock"}, nil
+		return &environment{Backend: "pixi", LockFile: lock}, nil
 	case "uv.lock", "pylock.toml", "requirements.txt":
-		if !has(lock) || lock == "uv.lock" && !has("pyproject.toml") {
+		if !has(lock) || base == "uv.lock" && !has(near("pyproject.toml")) {
 			return nil, fmt.Errorf("init: restore %s and its project metadata", lock)
 		}
 		if python == "" {
 			var err error
-			if python, err = projectPython(root); err != nil {
+			python, err = projectPython(filepath.Join(root, filepath.FromSlash(dir)))
+			if err == nil && python == "" && dir != "." {
+				python, err = projectPython(root)
+			}
+			if err != nil {
 				return nil, err
 			}
 		}

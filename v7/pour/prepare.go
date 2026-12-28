@@ -52,6 +52,9 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		}
 	}
 	for _, r := range routes {
+		if r.m.v.Holds.Blocking(j.v.Project, j.v.Class) != nil {
+			continue
+		}
 		if !r.trial && r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
 			state.Machine = r.m.v.ID
@@ -562,7 +565,7 @@ func (p *pass) prefetch() {
 	for _, j := range p.waiting {
 		m := p.byID[p.out.Reasons[j.v.ID].Machine]
 		if m == nil || j.start != nil || j.v.Ephemeral || j.v.SetupDisk == nil || p.out.Prefetch[m.v.ID] != "" || !m.v.Inventory.RetainsData(0) ||
-			p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" ||
+			m.v.Holds.Blocking(j.v.Project, j.v.Class) != nil || p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" ||
 			!slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool {
 				lane, ok := m.v.Inventory.Lane(v.Target)
 				return ok && !isPrivate(j.v, &v) && (j.v.ParityKinds == nil || v.Target.On(lane.Kind).ApprovedBy(j.v.ParityKinds))

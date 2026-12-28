@@ -4,8 +4,16 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
 
 ## Run a project command
 
-Put `myce run --` in front of the command you would run locally, from the root
-of the checkout or worktree:
+Run from the same folder you use locally. In a checkout, Mycelium finds the
+project and locks at the root and runs in your subfolder. A local Python,
+shell, JavaScript or TypeScript file can stand alone. A program on PATH
+wins over a bare filename.
+
+Outside Git, only named regular files and local Python imports go along
+(up to 100 MiB total). Hidden files, symlinks and ignored files stay here.
+Name extra data with `--input FILE`. For a missing Python module, check the
+suggested distribution before retrying. Mycelium never installs a package
+based on an import name alone.
 
 ```sh
 myce run -- ./scripts/test-all.sh
@@ -24,11 +32,14 @@ the command to rejoin the same job. Repeating a finished command with the same
 files returns its saved result. To run it again, for example to time it, add a
 new `--key`.
 
-- **Files.** Every tracked file goes with its edits, and so does every new file
+- **Files in Git.** Every tracked file goes with its edits, and so does every new file
   Git doesn't ignore. A file the command names goes too when Git ignores it or
   it lies outside the project. An outside file lands in the project's root and
   its argument is rewritten to match. For a file or folder that only the script
   names, add `--input PATH`, or `--input DEST=PATH` to choose its place.
+  A link inside an input folder that points outside stays on the submitter and
+  is listed in the receipt. A directly named link may be sent after the usual
+  credential checks.
   Mycelium reads the script first. It stops if an import would be missing and
   notes other files that stay here, with the flags to add. No other ignored
   file goes. A file that looks like a credential stops the submission. If a
@@ -37,10 +48,12 @@ new `--key`.
   commands that need the project's history can't run this way yet.
 - **Project.** The work is filed under the project its adapter declares, or
   else the repository the checkout was cloned from, or else its folder. A
-  worktree or clone needs no flag. A copy made in a temporary folder, with
-  neither, is filed under the project of the session that sent it, or under
-  `default` when that is unknown, and a note says which. `--project NAME`
-  always wins. Use it when you review another project's code from a copy.
+  worktree or clone needs no flag. Loose files use the nearest adapter.
+  Without a project, loose files and temporary copies use the sender's project
+  or `default` and say which. Run inside the owning checkout to send its files.
+  Plain commands check the project of each named input before upload.
+  Saved entries and job files use their declared project for all files.
+  Mycelium does not check each file's project separately for those runs.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. With `--output`, name each large result you need.
   Named outputs, paths inferred from the command and edits to submitted
@@ -60,6 +73,9 @@ new `--key`.
   otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
+- **Locks.** Use `myce run --lock ci/requirements.txt -- python3 test.py`
+  for a lock below the checkout root. Keep companion files beside it.
+  A requirements file without a Python version leaves unrelated commands alone.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
   script you run, supplies its tools. If it lacks a `uv` or Node command that
   yours names, Mycelium adds it for this job. Without a lock, Mycelium supplies the tools
@@ -81,7 +97,7 @@ new `--key`.
 
 ## Ways to submit
 
-- **Command details** — From a Git root, run
+- **Command details** — In a checkout, run
   `myce run --output result.txt --out ../accepted -- python3 measure.py`.
   To check first, use `myce run --resolve -- python3 measure.py` with the
   same input, output and GPU requirements. This asks the queue about live

@@ -457,7 +457,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		}
 	}
 	dirs := workDirs(files, strings.Join(command, " "), said)
-	if s.lock == "package-lock.json" && !slices.Contains(files, "pixi.lock") && !slices.Contains(files, "pixi.toml") {
+	if path.Base(s.lock) == "package-lock.json" && !slices.Contains(files, path.Join(path.Dir(s.lock), "pixi.lock")) && !slices.Contains(files, path.Join(path.Dir(s.lock), "pixi.toml")) {
 		// The lock holds the packages but not the Node that runs them.
 		err := s.generate(ctx, root, map[string]bool{"node": true}, dirs)
 		var refused *Refusal
