@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,17 +40,18 @@ type darwinResidue struct {
 }
 
 type darwinRetiredAccount struct {
-	UID         uint32
-	Replacement uint32          `json:",omitempty"`
-	Name        string          `json:",omitempty"`
-	Residue     []darwinResidue `json:",omitempty"`
+	UID          uint32
+	Replacement  uint32          `json:",omitempty"`
+	Name         string          `json:",omitempty"`
+	Residue      []darwinResidue `json:",omitempty"`
+	RetryCleanup int64           `json:",omitempty"`
 }
 
 // Record a replacement before importing its account. Keep retired UIDs even
 // after the OS removes their last files so the allocator never releases them.
 type darwinRotationLedger struct {
 	Next    uint32
-	Cursor  int    `json:",omitempty"`
+	Sweep   uint64 `json:",omitempty"`
 	Fault   string `json:",omitempty"`
 	Pending *darwinRetiredAccount
 	Retired []darwinRetiredAccount
@@ -167,11 +169,12 @@ func maintainDarwinRotations(ctx context.Context) error {
 	}
 	sweep, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	start := batch.Cursor
-	batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue)
+	if !batch.refreshRetiredResidue(sweep, roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue) {
+		return nil
+	}
 	return withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
 		// Rotations only append. Ignore a superseded maintenance pass.
-		if ledger.Cursor != start || len(ledger.Retired) < len(batch.Retired) {
+		if ledger.Sweep != batch.Sweep || len(ledger.Retired) < len(batch.Retired) {
 			return nil
 		}
 		for i, account := range batch.Retired {
@@ -180,7 +183,7 @@ func maintainDarwinRotations(ctx context.Context) error {
 			}
 			ledger.Retired[i] = account
 		}
-		ledger.Cursor = batch.Cursor
+		ledger.Sweep++
 		if err := ledger.save(); err != nil {
 			return err
 		}
@@ -199,7 +202,7 @@ func resumeDarwinRotation(ctx context.Context, uid uint32) (bool, error) {
 	var recovered bool
 	err := withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
 		if ledger.Pending != nil && ledger.Pending.UID == uid {
-			if err := ledger.publishReplacement(ctx, nil); err != nil {
+			if err := ledger.publishReplacement(ctx); err != nil {
 				return err
 			}
 		} else if err := ledger.finishPublishedReplacement(ctx); err != nil {
@@ -226,7 +229,7 @@ func (ledger *darwinRotationLedger) finishPublishedReplacement(ctx context.Conte
 	if err := finishDarwinReplacement(ctx, *ledger.Pending); err != nil {
 		return err
 	}
-	return ledger.recordPublishedReplacement(ctx, nil)
+	return ledger.recordPublishedReplacement()
 }
 
 func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
@@ -240,7 +243,7 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 			if ledger.Pending.UID != uid {
 				return errors.New("another macOS job rotation needs recovery")
 			}
-			return ledger.publishReplacement(ctx, nil)
+			return ledger.publishReplacement(ctx)
 		}
 		u, err := darwinJobAccount(uid)
 		if err != nil {
@@ -284,7 +287,7 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 		if err := ledger.save(); err != nil {
 			return err
 		}
-		return ledger.publishReplacement(ctx, root)
+		return ledger.publishReplacement(ctx)
 	})
 }
 
@@ -304,7 +307,7 @@ func (ledger *darwinRotationLedger) allocate(roster []uint32) (uint32, error) {
 	return 0, errors.New("the managed macOS job UID range is exhausted")
 }
 
-func (ledger *darwinRotationLedger) publishReplacement(ctx context.Context, root *os.Root) error {
+func (ledger *darwinRotationLedger) publishReplacement(ctx context.Context) error {
 	old := *ledger.Pending
 	roster, err := readDarwinRoster(darwinRoster)
 	if err != nil {
@@ -318,7 +321,7 @@ func (ledger *darwinRotationLedger) publishReplacement(ctx context.Context, root
 		if err := finishDarwinReplacement(ctx, old); err != nil {
 			return err
 		}
-		return ledger.recordPublishedReplacement(ctx, root)
+		return ledger.recordPublishedReplacement()
 	}
 	if err := darwinJobIdle(old.UID); err != nil {
 		return err
@@ -336,7 +339,7 @@ func (ledger *darwinRotationLedger) publishReplacement(ctx context.Context, root
 	); err != nil {
 		return err
 	}
-	return ledger.recordPublishedReplacement(ctx, root)
+	return ledger.recordPublishedReplacement()
 }
 
 func runDarwinReplacement(stage, retire, publish, activate func() error) error {
@@ -359,24 +362,10 @@ func commitDarwinRoster(roster []uint32) error {
 	return commitDarwinPoolFile(darwinRoster, []byte(lines.String()), 0644)
 }
 
-func (ledger *darwinRotationLedger) recordPublishedReplacement(ctx context.Context, root *os.Root) error {
+func (ledger *darwinRotationLedger) recordPublishedReplacement() error {
+	// Keep account rotation independent of I/O in retired caches. Maintenance
+	// will verify the retired UID and use the durable audit to reopen its folders.
 	old := *ledger.Pending
-	old.Residue = slices.Clone(old.Residue)
-	// The replacement is active. A failed or interrupted cleanup can be
-	// retried from the durable audit without withholding the new slot.
-	if verifyDarwinRetiredUID(old.UID) == nil {
-		cleanup, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		old.refresh(cleanup, func(ctx context.Context, uid uint32, dir darwinResidue) (darwinResidue, bool) {
-			if ctx.Err() != nil || (dir.Name != "C" && dir.Name != "T") {
-				return dir, true
-			}
-			if root == nil { // recovering a previously recorded audit
-				return measureDarwinRetiredResidue(ctx, uid, dir)
-			}
-			return clearDarwinCache(ctx, root, uid, dir)
-		})
-	}
 	old.Name, old.Replacement = "", 0
 	ledger.Retired = append(ledger.Retired, old)
 	ledger.Pending = nil
@@ -398,40 +387,76 @@ func darwinRotationIndex(roster []uint32, pending darwinRetiredAccount) (int, er
 	return old, nil
 }
 
-// Resume at the next UID even if one account repeatedly exhausts the pass.
-func (ledger *darwinRotationLedger) refreshRetiredResidue(ctx context.Context, roster []uint32, verify func(uint32) error, measure func(context.Context, uint32, darwinResidue) (darwinResidue, bool)) {
-	for i := max(0, ledger.Cursor); i < len(ledger.Retired); i++ {
-		if ctx.Err() != nil {
-			return
-		}
-		ledger.Cursor = i + 1
+// Rank only folders we can clean. A protected or busy account gets one turn
+// before other candidates can use the pass, even if it has the most bytes.
+func (ledger *darwinRotationLedger) refreshRetiredResidue(ctx context.Context, roster []uint32, verify func(uint32) error, measure func(context.Context, uint32, darwinResidue) (darwinResidue, bool)) bool {
+	now := time.Now()
+	type candidate struct {
+		index int
+		bytes uint64
+	}
+	var ready []candidate
+	for i := len(ledger.Retired) - 1; i >= 0; i-- {
 		account := &ledger.Retired[i]
 		uid := account.UID
-		if slices.Contains(roster, uid) || ledger.Pending != nil && (ledger.Pending.UID == uid || ledger.Pending.Replacement == uid) {
+		if account.RetryCleanup > now.Unix() || slices.Contains(roster, uid) ||
+			ledger.Pending != nil && (ledger.Pending.UID == uid || ledger.Pending.Replacement == uid) {
 			continue
 		}
-		account.Name, account.Replacement = "", 0
-		if len(account.Residue) != 0 && verify(uid) == nil {
-			account.refresh(ctx, measure)
+		var bytes uint64
+		var pending bool
+		for _, dir := range account.Residue {
+			if darwinCacheResidue(dir) {
+				pending = true
+				bytes += dir.Bytes
+			}
+		}
+		if pending {
+			ready = append(ready, candidate{i, bytes})
 		}
 	}
-	ledger.Cursor = 0
+	slices.SortStableFunc(ready, func(a, b candidate) int { return cmp.Compare(b.bytes, a.bytes) })
+	changed := false
+	for _, item := range ready {
+		if ctx.Err() != nil {
+			break
+		}
+		account := &ledger.Retired[item.index]
+		account.Name, account.Replacement = "", 0
+		account.RetryCleanup = now.Add(2 * time.Minute).Unix()
+		if verify(account.UID) == nil {
+			cleanup, cancel := context.WithTimeout(ctx, 10*time.Second)
+			account.refresh(cleanup, measure)
+			finished := cleanup.Err() == nil
+			cancel()
+			switch {
+			case !slices.ContainsFunc(account.Residue, darwinCacheResidue):
+				account.RetryCleanup = 0
+			case finished && !slices.ContainsFunc(account.Residue, func(dir darwinResidue) bool { return darwinCacheResidue(dir) && dir.Bytes > 0 }):
+				account.RetryCleanup = now.Add(time.Hour).Unix()
+			}
+		}
+		changed = true
+	}
+	return changed
 }
 
+func darwinCacheResidue(dir darwinResidue) bool { return dir.Name == "C" || dir.Name == "T" }
+
 func (account *darwinRetiredAccount) refresh(ctx context.Context, measure func(context.Context, uint32, darwinResidue) (darwinResidue, bool)) {
-	// A large protected sibling can consume every maintenance pass.
-	next := 0
-	for i, dir := range account.Residue {
-		if dir.Name == "C" || dir.Name == "T" {
-			account.Residue[next], account.Residue[i] = dir, account.Residue[next]
-			next++
-		}
-	}
+	slices.SortStableFunc(account.Residue, func(a, b darwinResidue) int {
+		return cmp.Compare(b.Bytes, a.Bytes)
+	})
 	left := account.Residue[:0]
 	for _, dir := range account.Residue {
-		if measured, present := measure(ctx, account.UID, dir); present {
-			left = append(left, measured)
+		if ctx.Err() == nil && darwinCacheResidue(dir) {
+			var present bool
+			dir, present = measure(ctx, account.UID, dir)
+			if !present {
+				continue
+			}
 		}
+		left = append(left, dir)
 	}
 	account.Residue = left
 }
@@ -468,21 +493,23 @@ func measureDarwinRetiredResidue(ctx context.Context, uid uint32, dir darwinResi
 		return dir, true
 	}
 	st := info.Sys().(*syscall.Stat_t)
-	if st.Uid != uid || st.Dev != dir.Device || st.Ino != dir.Inode {
+	base, err := os.Stat(darwinUserFolders)
+	if err != nil || !sameDarwinRetiredContainer(st, uid, dir, base.Sys().(*syscall.Stat_t).Dev) {
 		return dir, true
 	}
-	if dir.Name == "C" || dir.Name == "T" {
-		rel, err := filepath.Rel(darwinUserFolders, dir.Parent)
-		if err != nil || strings.Count(rel, "/") != 1 || st.Flags&unix.SF_NOUNLINK == 0 {
-			return dir, true
-		}
-		return clearDarwinCache(ctx, root, uid, dir)
+	rel, err := filepath.Rel(darwinUserFolders, dir.Parent)
+	if err != nil || strings.Count(rel, "/") != 1 || !darwinCacheResidue(dir) {
+		return dir, true
 	}
-	if _, err := root.Lstat(dir.Name); errors.Is(err, os.ErrNotExist) {
-		return dir, false
-	}
-	dir.Bytes, dir.Unmeasured = countDarwinResidue(ctx, root, dir.Name)
-	return dir, true
+	// Mount device numbers can change on reboot. The pathname, system pin,
+	// owner and recorded inode identify the container. Use the current
+	// system volume for every descent from this reopened handle.
+	dir.Device = st.Dev
+	return clearDarwinCache(ctx, root, uid, dir)
+}
+
+func sameDarwinRetiredContainer(st *syscall.Stat_t, uid uint32, dir darwinResidue, device int32) bool {
+	return st.Uid == uid && st.Ino == dir.Inode && st.Dev == device && st.Flags&unix.SF_NOUNLINK != 0
 }
 
 func (ledger *darwinRotationLedger) block(reason string) error {

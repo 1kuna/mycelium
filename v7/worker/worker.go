@@ -475,6 +475,11 @@ func (w *worker) repairDarwinAccounts() time.Duration {
 	w.darwinRepair = contract.DarwinRepair{Operation: operation, Repeated: repeated}
 	w.repairAccounts = slices.Clone(withheld)
 	if len(withheld) == 0 {
+		if retired, ok := accounts.(interface {
+			DarwinJobRetirement() contract.DarwinJobRetirement
+		}); ok && retired.DarwinJobRetirement().PendingCleanup > 0 {
+			return time.Minute
+		}
 		return 0
 	}
 	// Directory Service offers no recovery notification for a failed
@@ -2077,6 +2082,14 @@ func (w *worker) checkin() contract.Checkin {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
 	}
 	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
+		previous := w.inventory.DarwinJobRetirement
+		if inv.DarwinJobRetirement.PendingCleanup > 0 &&
+			(previous.PendingCleanup == 0 || previous.Retired != inv.DarwinJobRetirement.Retired) {
+			select {
+			case w.repairWake <- struct{}{}:
+			default:
+			}
+		}
 		w.inventory.DarwinJobRetirement, w.sentInv = inv.DarwinJobRetirement, false
 	}
 	viewsReady := w.wheelImagesReadyLocked()

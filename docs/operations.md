@@ -623,8 +623,8 @@ A worker can check in while it retries removal of a released attempt tree.
 If the worker account lacks permission to remove slot-owned descendants, the
 root helper removes the tree using open directory handles without following
 symlinks or descending into another volume. The worker keeps the cleanup
-journal until the tree is gone and the queue acknowledges release. Ephemeral deletion receipts
-are verified only after the tree is gone. The worker preserves unaccepted
+journal until the tree is gone and the queue acknowledges release. Ephemeral
+deletion receipts are verified only after the tree is gone. The worker preserves unaccepted
 ephemeral data and any tree recovered from a legacy release journal that lacks
 deletion authorization. Before using the helper on a held tree, verify the
 exact attempt's release and accepted result files.
@@ -650,20 +650,25 @@ owner. The audit follows searchable directories throughout the per-user
 container and checks surviving files, including siblings of the standard
 temp and cache roots. Each file must be private or pass a kernel access
 check under the replacement UID and job group. The slot stays quarantined
-when the helper cannot establish isolation. After the old account is gone and
-neither its real nor effective UID has processes, the helper empties only
-the private cache and temp folders (`C` and `T`). It leaves the folders
-themselves and their siblings in place.
+when the helper cannot establish isolation. Maintenance empties only the private
+cache and temp folders (`C` and `T`) after the old account is gone and neither
+its real nor effective UID has processes. It leaves the folders themselves
+and their siblings in place. It checks the recorded container's inode and
+ownership and uses the current system volume, since device numbers can
+change on reboot.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
 space. Rotation stops only at the 40 GiB free-space floor. The inventory field
-`pending_cleanup` counts cache and temp folders awaiting cleanup. Startup
-and hourly maintenance retry them and remeasure older records in bounded
-passes outside the rotation lock. A failed deletion leaves the UID reserved
-and does not block its replacement.
+`pending_cleanup` counts cache and temp folders awaiting cleanup. Maintenance
+wakes when work first appears and runs about once a minute while work remains.
+It visits the largest measured folders first in bounded passes outside the
+rotation lock. Busy accounts and protected folders wait before another
+attempt. Folders confirmed empty drop out of cleanup. Measurements of the
+audit-only siblings come from retirement. The UID stays reserved even after
+cleanup finishes.
 
 Replacement accounts start locked and outside the job group. The helper
 checks login, group and secure-token state before publishing the roster.
