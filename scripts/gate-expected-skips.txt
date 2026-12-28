@@ -21,7 +21,6 @@ linux TestGPUServerGoneWithItsMachine a delegated cgroup
 linux TestLeftGPUServersEnd a delegated cgroup
 linux TestWorkerServiceLiveDelegation a dedicated systemd user
 linux TestPrepareWithdrawsIsolationWithoutFuseAccess a host without /dev/fuse
-linux TestContainerRoom requires a container engine for the isolated placement fixture
 linux TestVolatileAttemptTwentyGBDoesNotStallPeer the opt-in 20 GiB dirty-memory trial
 linux TestDroppedMessagesAreNoAllClear root, to write to the kernel's log
 linux TestOtherFaultsLeaveTheRightResultOrNone minutes, for the kinds of fault it is given
@@ -35,5 +34,4 @@ any TestPixiBuild pixi and public downloads
 linux TestEngineAdoption disposable Docker and Podman engines
 linux TestEngineSeparation disposable Docker engine
 linux TestEngineBuild disposable Docker engine
-linux TestEngineCUDA requires an isolated CUDA engine and image
 linux TestProjectWheelUploadAndReuse requires uv
