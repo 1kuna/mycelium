@@ -212,7 +212,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
-		Cores: s.Cores, Background: s.Background, Share: s.Share, PrivateData: s.PrivateData, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+		Cores: s.Cores, Background: s.Background, Share: s.Share, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")
@@ -340,6 +340,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		}
 	}
 	p.Policy = pol
+	p.PrivateData = s.PrivateData
 	return p, nil
 }
 
