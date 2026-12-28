@@ -1,5 +1,5 @@
 // Package worker is the one worker loop per machine and the move path
-// (docs/v7/spec.md P5, design-proposal.md "Moving work").
+// (docs/v7/spec.md §2.5, design-proposal.md "Moving work").
 //
 // The loop checks in every Period and on any change, and carries out each
 // directive exactly once per AttemptRef. A sampler beside it probes the
