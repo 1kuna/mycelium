@@ -756,7 +756,8 @@ func (t *Tx) DropFiles(at time.Time, refs ...contract.FileRef) error {
 	return nil
 }
 
-const dropRequested = `json_extract(CAST(data AS TEXT), '$.drop') = 1`
+const dropField = `json_extract(CAST(data AS TEXT), '$.drop')`
+const dropRequested = dropField + ` = 1`
 
 // FileCandidates reads the ordinary expiry backlog and requests for early removal.
 func (t *Tx) FileCandidates(before time.Time, visit func(File) error) error {
