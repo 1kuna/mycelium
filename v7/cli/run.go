@@ -529,7 +529,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 		}
 		return nil
 	}
-	if !opts.summary {
+	if !opts.summary && !job.State.Terminal() {
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
 	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
@@ -538,8 +538,12 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 // A submission acknowledgement can describe a job that already ended.
 func terminalSubmission(out io.Writer, job contract.Job, freshKey string) {
 	if job.State.Terminal() {
-		fmt.Fprintf(out, "%s is already %s. An identical key and spec reuse this job. Use %s for fresh work.\n",
-			job.ID, displayState(job.State), freshKey)
+		when := ""
+		if job.FinishedAt != nil {
+			when = " from " + job.FinishedAt.Local().Format("Jan 2 3:04 PM MST")
+		}
+		fmt.Fprintf(out, "%s reusing saved outcome%s (%s). Use %s to run again.\n",
+			job.ID, when, displayState(job.State), freshKey)
 	}
 }
 
@@ -614,21 +618,11 @@ func writeJSON(path string, v any) error {
 func follow(ctx context.Context, s stdio, c *client.Client, id, project, key string, strict, summary bool, out string) error {
 	var cursor int64
 	var last contract.WaitState
-	began, told := time.Now(), false
-	if summary { // a look at a run in the background finds this, not an empty file
-		fmt.Fprintf(s.err, "%s submitted for %s. This command reports the end, or what needs you\n", id, project)
-	}
+	var progress waitProgress
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
 		if summary {
-			// A run that starts promptly needs no word about the queue.
-			if !told && w.State == contract.StateQueued && time.Since(began) > 10*time.Second {
-				told = true
-				fmt.Fprintln(s.err, waitLine(w))
-				if job, e := c.Job(ctx, id, ""); e == nil {
-					_ = printPortability(s.err, job.Portability)
-				}
-			}
+			progress.show(s.err, w)
 			return nil
 		}
 		if changed && !w.State.Terminal() {
@@ -668,7 +662,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return err
 	}
 	if note := sourceNote(author.JobSource(id)); note != "" {
-		fmt.Fprintln(s.err, id+" submitted "+note)
+		fmt.Fprintln(s.err, id+" source: "+note)
 	}
 	if author.JobReturns(id) {
 		return returned(ctx, s, c, id, last, summary, out)

@@ -14,6 +14,9 @@ storage. The worker still leaves its disk floor free.
 A job submitted with or attached to a [completion receiver](../t3-binding.md)
 sends it one wake; a job with pieces sends one after its pieces settle. Without
 a receiver, nothing wakes you, so wait on the job.
+For one job, `myce wait ID` and ordinary project commands show a short
+waiting line and a running line if they see those stages. Progress goes to
+stderr. `myce wait --summary` and multi-job waits skip those lines.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out

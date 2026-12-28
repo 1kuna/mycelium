@@ -368,6 +368,31 @@ func printLocal(w io.Writer, raw []byte, queue, config string) error {
 	return printJSON(w, doc)
 }
 
+// A single job can get many revisions while waiting for the same resources.
+type waitProgress struct{ waiting, running bool }
+
+func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
+	if w.State == contract.StateRunning && w.StartedAt != nil {
+		if !p.running {
+			p.running = true
+			fmt.Fprintln(out, w.ID+" running")
+		}
+		return
+	}
+	if p.waiting || w.State.Terminal() || len(waitActions(w)) > 0 {
+		return
+	}
+	p.waiting = true
+	state := displayState(w.State)
+	if w.State == contract.StateRunning {
+		state = "starting"
+	}
+	if w.Hold != nil && w.Hold.Code != "" {
+		state += " (" + w.Hold.Code + ")"
+	}
+	fmt.Fprintln(out, w.ID+" "+state)
+}
+
 var errWaitTimeout = errors.New("wait timed out; jobs continue")
 
 // wait is the one way to wait. Exit codes: 0 succeeded, 1 failed or
@@ -411,6 +436,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	var succeeded []string
 	var ended []outcome
+	var progress waitProgress
 	open := map[string]contract.WaitState{}
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		if open[w.ID] = w; w.State.Terminal() {
@@ -421,6 +447,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			succeeded = append(succeeded, w.ID)
 		case contract.StateFailed, contract.StateCancelled:
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
+		}
+		if !*verbose && !*summary && f.NArg() == 1 {
+			progress.show(s.err, w)
 		}
 		if !*verbose || !changed {
 			return nil
