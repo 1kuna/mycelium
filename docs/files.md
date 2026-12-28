@@ -110,10 +110,6 @@ file is skipped. A failed attempt publishes these as `kept/NAME`; fetch them
 with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
 `format` is optional and recorded with the file.
 
-## Outputs come back through the queue
-
-Fetch outputs with `myce result` (or `--out DIR`).
-
 ### Moving extensions and stages off NAS paths
 
 Two older paths remain until their consumers switch: an API spec's

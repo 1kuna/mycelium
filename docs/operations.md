@@ -2123,6 +2123,11 @@ exact. Every active hold and the normal policy must allow a job. Plain
 `--stop`. Production is exempt unless you give both `--block-production`
 and `--yes`, even when this is its only machine.
 
+`myce extension check` submits jobs under the `extension-check` project.
+If a release needs to check its packages on a machine held for its project, use
+`--only PROJECT,extension-check`. This also allows other projects' package
+checks, which are usually short.
+
 Holds follow the machine ID across departure and rejoin. Before returning
 to a queue release without timed holds, list them with `myce host status HOST`
 for each affected machine. **The old queue stops enforcing them.** Wait for

@@ -28,9 +28,12 @@ learns memory from measured runs. Use `--gpu cuda|xpu|metal` to select a
 backend and `--name`, `--class` and `--deadline RFC3339` to label and
 schedule the work.
 
-Status goes to stderr and logs to stdout. The command's exit code is passed
-through; other failures exit 1. Ctrl-C detaches (exit 126) and prints the job
-ID and key; the job keeps running. Rerun with the same `--key` to reattach.
+In a checkout, `myce run -- CMD` waits and prints a compact outcome. Use
+`--wait` to stream logs to stdout and status to stderr. Mycelium returns
+the command's exit code when available, 1 for other job failures or
+cancellations, and 125 for wait or result retrieval errors. Ctrl-C detaches
+(exit 126) and prints the job ID and key. The job keeps running. Rerun with
+the same `--key` to reattach.
 `--detach` prints only the job ID. Stop work with `myce cancel --wait JOB_ID`.
 
 Installed machines read their own credentials. `--config` picks another

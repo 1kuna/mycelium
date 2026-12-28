@@ -53,7 +53,8 @@ entries:
 
 Plain commands default to credential protection. Use
 `advanced: {isolation: ci}` for builds and tests that need a private home.
-On macOS, every mode uses Seatbelt and macOS rejects a second profile.
+On macOS, configured workers run plain jobs under separate standard accounts.
+Jobs using Seatbelt cannot start a second Seatbelt profile.
 See [native isolation](native-isolation.md).
 
 ### Entries without targets
