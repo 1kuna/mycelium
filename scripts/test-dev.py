@@ -67,7 +67,7 @@ func TestSkipped(t *testing.T) { t.Skip("fixture") }
         self.put("three/three_test.go", "package three\n")
         output = self.dev("--explain")
         self.assertIn("4 changed path(s)", output)
-        self.assertIn("go test -json -count=1 ./one ./three ./two", output)
+        self.assertIn("&& myce run -- go test -json -count=1 ./one ./three ./two", output)
         self.assertNotIn("Timing:", output)
 
     def test_empty_unmapped_and_mixed_selections(self):

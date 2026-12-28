@@ -276,7 +276,7 @@ def run(command, packages, names, selection_seconds):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--explain", action="store_true", help="show the selection and command without running tests")
+    parser.add_argument("--explain", action="store_true", help="show the selection and fleet command without running tests")
     parser.add_argument("--base", default="origin/main", help="base ref for diff selection (default: origin/main)")
     parser.add_argument("package", nargs="?", help="one local Go package directory or a unique test name")
     parser.add_argument("tests", nargs="*", metavar="TestName", help="exact top-level Go test names")
@@ -315,7 +315,7 @@ def main():
         return 2
     if not args.package and not args.tests and "./v7/core" in packages:
         print("The full core suite writes large databases. Pick a test with ./scripts/dev.sh "
-              "TestName or use the fleet quick gate for package coverage.")
+              "--explain TestName or use the fleet quick gate for package coverage.")
         return 2
 
     command = ["go", "test", "-json", "-count=1"]
@@ -324,7 +324,7 @@ def main():
         command.extend(["-run", f"^({pattern})$" if "|" in pattern else f"^{pattern}$"])
     command.extend(packages)
     if args.explain:
-        print(f"Reproduce: cd {shlex.quote(str(ROOT))} && {shlex.join(command)}")
+        print(f"Reproduce: cd {shlex.quote(str(ROOT))} && myce run -- {shlex.join(command)}")
         return 2 if unmapped else 0
     result = run(command, packages, args.tests, time.monotonic() - started)
     return result or (2 if unmapped else 0)
