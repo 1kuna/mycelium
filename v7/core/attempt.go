@@ -302,12 +302,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			j.Checkpoint = nil
 		}
 		q.requeue(w, j, "a guest can't run it: "+j.NoGuest)
-	case ramProbeKilled || a.MemorySources["ram"] == contract.MemoryRAMProbe && cause != nil && cause.Code == contract.CauseRAMProbeUnavailable:
-		if ramProbeKilled {
-			j.RAMProbeFloor = a.Expected["ram"]
-		}
+	case ramProbeKilled:
+		j.RAMProbeFloor = a.Expected["ram"]
 		j.Cause = cause
-		q.requeue(w, j, "the next attempt waits for its normal RAM placement")
+		q.requeue(w, j, fmt.Sprintf("memory stop: it needed more than the %.3g GiB this try was limited to, so it runs again without that limit", memoryGiB(a.Expected["ram"])))
+	case a.MemorySources["ram"] == contract.MemoryRAMProbe && cause != nil && cause.Code == contract.CauseRAMProbeUnavailable:
+		j.Cause = cause
+		q.requeue(w, j, "the memory limit could not be set, so the command never ran and will wait for normal RAM placement")
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
 		// spends no retry, and its next attempt waits for the raised E

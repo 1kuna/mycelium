@@ -3,9 +3,11 @@ package dev
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -118,7 +120,12 @@ time.sleep(0.3)
 		t.Fatalf("small attempt did not finish under the probe limit: %+v", small.MemoryAttempts)
 	}
 
-	large := submit("test", 0, ram(192)+"time.sleep(0.3)")
+	large := submit("test", 0, `import os
+with open("probe-marker", "x") as marker:
+    marker.write("started")
+with open(os.path.join(os.environ["TMPDIR"], "probe-marker"), "x") as marker:
+    marker.write("started")
+`+ram(192)+"time.sleep(0.3)")
 	waiting := waitFor(large.ID, func(j contract.Job) bool {
 		return j.State == contract.StateQueued && j.Hold != nil &&
 			strings.Contains(j.Hold.Detail, "jobs of unknown size") && len(j.MemoryAttempts) == 1
@@ -139,6 +146,16 @@ time.sleep(0.3)
 		second.MemoryEnvelope == nil || second.MemoryEnvelope.Source != contract.MemoryGuess ||
 		second.MemoryEnvelope.HostGB < first.MemoryEnvelope.HostGB {
 		t.Fatalf("want a kernel cap stop and an uncapped retry: %+v, %+v", first, second)
+	}
+	var history contract.LedgerPage
+	if err := c.Call(ctx, http.MethodGet, client.JobPath(large.ID, "/ledger"), nil, &history); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("memory stop: it needed more than the %.3g GiB this try was limited to, so it runs again without that limit", first.MemoryEnvelope.HostGB)
+	if !slices.ContainsFunc(history.Entries, func(e contract.LedgerEntry) bool {
+		return e.Attempt == 1 && e.Reason == want
+	}) {
+		t.Fatalf("first attempt missing ledger note %q: %+v", want, history.Entries)
 	}
 	service = jobWhen(service.ID, contract.StateRunning)
 	if service.Starts != 1 {
