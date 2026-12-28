@@ -95,6 +95,7 @@ type Node struct {
 	file   *pageFile
 	logs   *raftLog
 	stop   context.CancelFunc
+	disk   sync.WaitGroup
 
 	queue chan store.Pages // committed, not yet in the log
 	mu    sync.Mutex
@@ -248,8 +249,8 @@ func Start(c Config) (*Node, error) {
 	if t, ok := trans.(transport); ok {
 		go t.hear(ctx)
 	}
-	go n.follow(ctx)
-	go n.prove(ctx)
+	n.disk.Go(func() { n.follow(ctx) })
+	n.disk.Go(func() { n.prove(ctx) })
 	if n.link != nil {
 		go n.link.giveKey(n.Servers, c.Key)
 	}
@@ -1339,10 +1340,7 @@ func (n *Node) Alone() bool { return n.alone() }
 
 // Leave ends the member. The caller keeps the claim.
 func (n *Node) Leave() error {
-	ended, err := n.end()
-	if err == nil && !ended {
-		err = errors.New("standby: the log did not close")
-	}
+	_, err := n.end()
 	return err
 }
 
@@ -1359,14 +1357,18 @@ func (n *Node) end() (bool, error) {
 	n.stop()
 	n.fail(errors.New("closed"))
 	ended := make(chan error, 1)
-	go func() { ended <- n.Raft.Shutdown().Error() }()
+	go func() {
+		err := n.Raft.Shutdown().Error()
+		n.disk.Wait()
+		ended <- err
+	}()
 	select {
 	case err := <-ended:
 		return true, errors.Join(err, n.logs.Close(), n.file.close())
 	case <-time.After(time.Second):
-		// Raft still waits for a machine it can't reach. The process ends now,
-		// as in a power cut, which the log and the file are made for.
-		return false, nil
+		// Raft or disk work is still stuck. Keep the claim until the
+		// process exits, as in a power cut.
+		return false, errors.New("standby: shutdown did not finish")
 	}
 }
 
