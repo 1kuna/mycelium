@@ -15,7 +15,7 @@ func TestReportsFindFailedPiecesAndGiveOverflowLogs(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/all_fail=%t", mode, allFail), func(t *testing.T) {
 				f, url := newFake(t)
 				fan := &contract.FanOutState{Results: map[string]contract.PieceResult{}}
-				f.add(contract.Job{ID: jobID, State: contract.StateFailed, Reason: "one or more pieces failed", FanOut: fan})
+				f.add(contract.Job{ID: jobID, State: contract.StateFailed, Reason: "one or more pieces failed; command_failed: the command exited with code 7", DiagnosticCode: "pieces_failed", FanOut: fan})
 				f.keys["fanout"] = jobID
 				var failed []string
 				for i := 1; i <= 10; i++ {

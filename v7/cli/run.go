@@ -726,11 +726,12 @@ func attachedFailure(ctx context.Context, c *client.Client, j contract.Job, limi
 		j = afterFileReturn(j)
 	}
 	if j.FanOut != nil {
-		head, detail := failedCommandOutcome(ctx, c, j, 0, true)
 		if !summary {
 			limit = outcomeBytes
 		}
-		pieces := pieceFailures(ctx, c, j, limit, summary, filesReturned)
+		pieces, codes := pieceFailures(ctx, c, j, limit, summary, filesReturned)
+		j.Reason = pieceReason(j, codes)
+		head, detail := failedCommandOutcome(ctx, c, j, 0, true)
 		return fail(commandExit(j), "%s", clauses("\n", pieces, detail, head))
 	}
 	head, detail := failedCommandOutcome(ctx, c, j, limit, true)

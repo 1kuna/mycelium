@@ -365,7 +365,9 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, summary 
 			budget = outcomeBytes / n
 		}
 		if j.FanOut != nil {
-			out[i].text = clauses("\n", out[i].text, pieceFailures(ctx, c, j, budget, summary, false))
+			pieces, codes := pieceFailures(ctx, c, j, budget, summary, false)
+			text := strings.Replace(out[i].text, oneLine(j.Reason), oneLine(pieceReason(j, codes)), 1)
+			out[i].text = clauses("\n", text, pieces)
 			continue
 		}
 		if reportedExit(j) == nil && j.StartedAt == nil && j.Starts == 0 && j.ExecutionCause == nil && j.Attempt == 0 {
@@ -386,7 +388,7 @@ func fullLog(id string) string {
 
 // pieceFailures starts with children that have no accepted result. The
 // limit caps excerpts. Every failed child still gets an outcome of its own.
-func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, limit int, summary, filesReturned bool) string {
+func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, limit int, summary, filesReturned bool) (string, map[int]bool) {
 	succeeded := make(map[string]bool, len(parent.FanOut.Results))
 	for _, result := range parent.FanOut.Results {
 		succeeded[result.Execution.Job] = true
@@ -404,6 +406,7 @@ func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, l
 		}
 	}
 	var lines []string
+	codes := map[int]bool{}
 	n := min(len(candidates), readBack)
 	for i, id := range candidates {
 		j, err := c.Job(ctx, id, "")
@@ -430,6 +433,9 @@ func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, l
 			j = afterFileReturn(j)
 		}
 		head, detail := failedCommandOutcome(ctx, c, j, budget, false)
+		if code := reportedExit(j); code != nil && *code != 0 {
+			codes[*code] = true
+		}
 		key := keys[id]
 		if j.Batch != nil && len(j.Batch.Pieces) == 1 {
 			key = j.Batch.Pieces[0].Key
@@ -439,7 +445,21 @@ func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, l
 		}
 		lines = append(lines, clauses("\n", head, detail))
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), codes
+}
+
+// pieceReason keeps the parent's aggregate findings unless the same exit
+// code is already printed beside a child.
+func pieceReason(j contract.Job, codes map[int]bool) string {
+	if j.DiagnosticCode != "pieces_failed" || len(codes) == 0 {
+		return j.Reason
+	}
+	findings := strings.Split(j.Reason, "; ")
+	return strings.Join(slices.DeleteFunc(findings, func(finding string) bool {
+		code, matched := strings.CutPrefix(finding, "command_failed: the command exited with code ")
+		n, err := strconv.Atoi(code)
+		return matched && err == nil && codes[n]
+	}), "; ")
 }
 
 // afterFileReturn hides a diagnostic download when bringBack already
