@@ -737,11 +737,6 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		return err
 	}
 	s.Authorize(addr, credential, pin)
-	if inv.LinuxSandboxUnavailable {
-		fmt.Fprintf(stderr, "This computer sends native Linux jobs elsewhere. %s. See %s\n", contract.LinuxSandboxRequired, bubblewrapHelp)
-	} else if inv.Kind.OS == "linux" && !slices.Contains(inv.Sandbox, "bwrap") {
-		fmt.Fprintf(stderr, "Until you set up bubblewrap here, jobs that bring their own Python packages go to other computers, and files that jobs leave in /dev/shm keep holding memory: %s\n", bubblewrapHelp)
-	}
 	if !here && !serviceManager(ctx) {
 		here = true
 		fmt.Fprintln(stderr, "This computer has no user service manager, so it is lent while this command runs.")
@@ -788,6 +783,11 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		if d.Fault == "driver_unavailable" {
 			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", gpuMaker(d.Platform))
 			break
+		}
+	}
+	if runtime.GOOS == "linux" {
+		if !slices.Contains(inv.Sandbox, "bwrap") {
+			fmt.Fprintf(stderr, "Until you set up bubblewrap here, jobs that bring their own Python packages go to other computers, and files that jobs leave in /dev/shm keep holding memory: %s\n", bubblewrapHelp)
 		}
 	}
 	if err := s.firstWork(ctx, stdout); err != nil {

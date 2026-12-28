@@ -314,13 +314,8 @@ variants:
     check: [sh, check.sh]
 ```
 
-- Only regular files, small enough for the queue's memory. Use `setup` to
-  download models and packages into `MYCE_EXTENSION_CACHE`. Shared environments
-  reuse those downloads per worker and version. Image environments use a fresh
-  cache for each attempt.
-- The extension cache in a shared environment is read-only to the check and
-  the command after setup. Put files they need to write in `MYCE_WORK` or
-  `TMPDIR`.
+- Only regular files, small enough for the queue's memory; models and packages
+  download in `setup` into `MYCE_EXTENSION_CACHE`, once per worker and version.
 - Scripts get `MYCE_EXTENSION_DIR`, `MYCE_EXTENSION_CACHE`, `MYCE_DEVICE`,
   `MYCE_PLATFORM` and `MYCE_WORK`; argv expands `{extension}`, `{cache}`,
   `{work}`, `{env.NAME.python}` and `{assets.NAME}` without a shell.

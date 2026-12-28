@@ -221,7 +221,7 @@ func TestDRMMemoryCountsClientsPerCard(t *testing.T) {
 
 func TestLaunchRequiresKernelIsolation(t *testing.T) {
 	r := &Runner{}
-	r.once.Do(func() { r.host = linuxHost{probePidfd: func() error { return nil }} })
+	r.once.Do(func() { r.host = linuxHost{} })
 	for _, isolation := range []string{"", "unsandboxed", "sandboxed", "ci"} {
 		s := spec(t, "touch ran")
 		s.Isolation = isolation
@@ -233,9 +233,6 @@ func TestLaunchRequiresKernelIsolation(t *testing.T) {
 		var failure *contract.CauseError
 		if !errors.As(err, &failure) || failure.Cause.Class != "host" || failure.Cause.Code != "launch_unavailable" {
 			t.Fatalf("isolation %q: %v", isolation, err)
-		}
-		if failure.Cause.Reason != contract.LinuxSandboxRequired {
-			t.Fatalf("isolation %q: reason = %q", isolation, failure.Cause.Reason)
 		}
 	}
 }

@@ -36,44 +36,6 @@ func TestMain(m *testing.M) {
 	os.Exit(testhost.Run(m))
 }
 
-func TestImageExtensionSetupUsesAttemptCaches(t *testing.T) {
-	if len(runtime.Sandboxes()) == 0 {
-		t.Skip("requires a native sandbox")
-	}
-	state := t.TempDir()
-	shared := filepath.Join(state, "environments")
-	if err := os.Mkdir(shared, 0700); err != nil {
-		t.Fatal(err)
-	}
-	run := runtime.New(runtime.Config{EnvironmentCache: shared})
-	cache := New(shared, nil, run).(*Cache)
-	view := filepath.Join(state, "scratch", "environment-view")
-	workspace := view + "-extension-cache"
-	target := contract.ExecutionTarget{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platform: "cpu"}
-	extension := &contract.Extension{Name: "fixture", Version: "1", Digest: "fixture", Variants: []contract.ExtensionVariant{{
-		Target: target,
-		Setup: []string{"/bin/sh", "-eu", "-c", `
-for dir in "$UV_CACHE_DIR" "$PIXI_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"; do
-    mkdir -p "$dir"
-    touch "$dir/setup-created"
-done
-`},
-	}}}
-	req := contract.EnvRequest{Target: target, Extension: extension, ViewRoot: view, ExtensionCache: workspace}
-	act := contract.Activation{Key: "fixture", Dir: view}
-	if err := cache.setup(t.Context(), req, act, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"downloads/uv", "downloads/pixi", pythonDir} {
-		if _, err := os.Stat(filepath.Join(workspace, name, "setup-created")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(filepath.Join(shared, name)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("setup used shared %s: %v", name, err)
-		}
-	}
-}
-
 func TestIsolatedUVSourceBuild(t *testing.T) {
 	if os.Getenv("MYCE_TEST_REAL_UV") != "1" {
 		t.Skip("requires uv, build isolation, and public package downloads")

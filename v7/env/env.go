@@ -707,13 +707,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	if err := os.MkdirAll(cache, 0700); err != nil {
 		return err
 	}
-	buildRoot := c.root
-	if r.ExtensionCache != "" {
-		// An image view's setup lives in attempt scratch. Keep its package
-		// downloads and Python installs beside its other setup files.
-		buildRoot = cache
-	}
-	env := buildEnv(buildRoot, cache)
+	env := buildEnv(c.root, cache)
 	maps.Copy(env, act.Env)
 	env[contract.EnvExtensionDir], env[contract.EnvExtensionCache] = extDir, cache
 	env[contract.EnvExtensionName], env[contract.EnvExtensionVersion] = x.Name, x.Version

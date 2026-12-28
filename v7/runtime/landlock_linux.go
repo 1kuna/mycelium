@@ -4,13 +4,10 @@ import (
 	"errors"
 	"fmt"
 	goruntime "runtime"
-	"slices"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
-
-const landlockCacheABI = 3 // first ABI that restricts truncation
 
 func landlockABI() int {
 	abi, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, 0, 0, unix.LANDLOCK_CREATE_RULESET_VERSION)
@@ -80,21 +77,6 @@ func restrictSelf(pol policy) error {
 		}
 		for _, g := range excludeHidden([]string{"/"}, pol.Hide) {
 			rules = append(rules, rule{g, handled})
-		}
-		if len(pol.ManagedReadOnly) > 0 && abi >= landlockCacheABI {
-			// Landlock protects contents and directory entries, including
-			// truncate since ABI 3. It does not mediate chmod, chown,
-			// timestamps or extended attributes.
-			writes := fsRights(abi) &^ (readRights | unix.LANDLOCK_ACCESS_FS_IOCTL_DEV | unix.LANDLOCK_ACCESS_FS_REFER)
-			handled |= writes
-			for _, g := range excludeHidden([]string{"/"}, pol.ManagedReadOnly) {
-				path := canonical(g)
-				if !slices.ContainsFunc(pol.ManagedReadOnly, func(root string) bool {
-					return within(root, path) || within(path, root)
-				}) {
-					rules = append(rules, rule{path, writes})
-				}
-			}
 		}
 	}
 	attr := unix.LandlockRulesetAttr{Access_fs: handled}
