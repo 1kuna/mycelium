@@ -463,8 +463,8 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
 }
 
-// refuseEnvironment keeps a job off a machine that can't install its
-// packages. Repeating the install there can't help, so the job waits for
+// refuseEnvironment keeps a job off a machine whose platform its packages
+// don't support. Repeating the install there can't help, so the job waits for
 // a machine that hasn't refused it, and fails once every machine has.
 // Packages that can't be solved at all are refused for every machine at once.
 func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
@@ -482,11 +482,8 @@ func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants
 		}
 	}
 	if q.unsupportedEverywhere(w, j) {
-		remedy := "; use a version that supports one of them and resubmit"
-		if cause.DetailCode == contract.BuildDiagnosticGitVersion {
-			remedy = ". Use a published release or a source distribution with version metadata, update the lock and resubmit"
-		}
-		q.finish(w, j, contract.StateFailed, cause.DetailCode, finding+", and no other machine can run this job"+remedy)
+		q.finish(w, j, contract.StateFailed, cause.DetailCode, finding+
+			", and no other machine can run this job; use a version that supports one of them and resubmit")
 		return
 	}
 	q.requeue(w, j, "environment can't be installed on "+machine+cause.BuildTiming()+": "+finding)

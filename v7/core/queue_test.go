@@ -3161,13 +3161,6 @@ func TestBackgroundUnsolvablePackagesFailEveryWaitingJob(t *testing.T) {
 	testBackgroundFailureKeepsOutput(t, cause, "No solution found when resolving dependencies")
 }
 
-func TestBackgroundGitVersionFailureStopsRetrying(t *testing.T) {
-	t.Parallel()
-	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
-		DetailCode: contract.BuildDiagnosticGitVersion, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticGitVersion)}
-	testBackgroundFailureKeepsOutput(t, cause, "setuptools-scm was unable to detect version")
-}
-
 func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, output string) {
 	t.Helper()
 	e := newEnv(t)

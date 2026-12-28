@@ -662,7 +662,7 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 // for this platform or for any. Installing them again here can't help.
 func (c *Cause) PackagesRefused() bool {
 	return c != nil && c.Code == CauseEnvironmentBuildFailed &&
-		(c.DetailCode == BuildDiagnosticPlatform || c.DetailCode == BuildDiagnosticUnsolvable || c.DetailCode == BuildDiagnosticGitVersion)
+		(c.DetailCode == BuildDiagnosticPlatform || c.DetailCode == BuildDiagnosticUnsolvable)
 }
 
 // BuildRepairDetail describes a background failure requiring repair. Repeating the
@@ -800,7 +800,6 @@ const (
 	BuildDiagnosticMissingTool  = "build_tool_unavailable"
 	BuildDiagnosticDiskLimit    = "build_disk_limit"
 	BuildDiagnosticGit          = "git_fetch_failed"
-	BuildDiagnosticGitVersion   = "git_package_version_unavailable"
 	BuildDiagnosticSandbox      = "build_sandbox_unavailable"
 	BuildDiagnosticStaging      = "build_staging_unavailable"
 	BuildDiagnosticIntegrity    = "build_image_verification_failed"
@@ -828,8 +827,6 @@ func BuildDiagnosticReason(code string) string {
 		return "the environment build ran out of disk space"
 	case BuildDiagnosticGit:
 		return "the installer could not fetch a locked Git dependency"
-	case BuildDiagnosticGitVersion:
-		return "setuptools-scm could not determine a locked Git dependency's version on this worker"
 	case BuildDiagnosticLockTimeout:
 		return "the installer timed out waiting for a cache lock"
 	case BuildDiagnosticInstaller:

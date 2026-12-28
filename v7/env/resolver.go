@@ -33,10 +33,8 @@ func ResolverReason(err error) string {
 var (
 	// uv exits 1 with this heading once it has read the indexes, and 2 for a
 	// request that failed. A nested heading is about a source package's build.
-	uvNoSolution  = regexp.MustCompile(`(?m)^  × No solution found when resolving dependencies:[ \t]*\r?\n((?:  .*\S.*(?:\n|\z))+)`)
-	uvOtherPython = regexp.MustCompile(`(?m)^error: (The requested interpreter resolved to Python .* is incompatible with the project's Python requirement: .*)$`)
-	uvGitVersion  = regexp.MustCompile("LookupError: (?:Error getting the version from source `vcs`: )?" +
-		"setuptools-scm was unable to detect version for .+?/git-v0/checkouts/")
+	uvNoSolution   = regexp.MustCompile(`(?m)^  × No solution found when resolving dependencies:[ \t]*\r?\n((?:  .*\S.*(?:\n|\z))+)`)
+	uvOtherPython  = regexp.MustCompile(`(?m)^error: (The requested interpreter resolved to Python .* is incompatible with the project's Python requirement: .*)$`)
 	npmCode        = regexp.MustCompile(`(?m)^npm (?:error|ERR!) code (E[A-Z]+)\s*$`)
 	npmOutOfSync   = regexp.MustCompile(`(?m)^npm (?:error|ERR!) ((?:Missing: .* from lock file|Invalid: lock file's .* does not satisfy .*))$`)
 	npmNoVersion   = regexp.MustCompile(`(?m)^npm (?:error|ERR!) notarget (No matching version found for .*)$`)
@@ -105,11 +103,6 @@ func resolverVerdict(code int, output []byte) *unsolvable {
 		return nil
 	}
 	text := unwrapped(raw)
-	// The installer tail can lose uv's heading. The checkout in the
-	// LookupError still identifies the failed Git source build.
-	if code == 1 && uvGitVersion.MatchString(strings.ReplaceAll(text, "\\", "/")) {
-		return say(contract.BuildDiagnosticGitVersion, "")
-	}
 	if why := pixiStaleLock.FindString(text); why != "" {
 		return say(contract.BuildDiagnosticUnsolvable, why)
 	}
