@@ -219,6 +219,9 @@ func (p *pass) account(m *machine) {
 			h.full = counts[i].Full
 		}
 		h.read, h.rate, h.grows, h.over = counts[i].Read, counts[i].Rate, counts[i].Grows, counts[i].Over
+		if rd != nil && rd.ContainerRAM > 0 && rd.ReleasableRAM() <= a.Expected["ram"] {
+			h.over = 0 // stopping the job leaves the container running
+		}
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance
 		switch {

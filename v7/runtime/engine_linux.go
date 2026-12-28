@@ -32,6 +32,8 @@ func podmanSocket() string {
 	return fmt.Sprintf("/run/user/%d/podman/podman.sock", os.Getuid())
 }
 
+var engines = map[string]string{"DOCKER_HOST": dockerSocket, "CONTAINER_HOST": podmanSocket()}
+
 func engineEnv(p *plan) {
 	// A host engine would let a sandboxed command bypass its filesystem policy.
 	if p.Policy.Sandbox {
@@ -46,7 +48,7 @@ func engineEnv(p *plan) {
 		p.ExternalEngine = true
 		return
 	}
-	for _, socket := range []string{dockerSocket, podmanSocket()} {
+	for _, socket := range engines {
 		if isSocket(socket) {
 			p.EngineDir = "/tmp/mc-" + rand.Text()
 			return
@@ -65,7 +67,7 @@ func useEngines(p *plan) {
 	if p.EngineDir == "" || p.Policy.Sandbox {
 		return
 	}
-	for key, socket := range map[string]string{"DOCKER_HOST": dockerSocket, "CONTAINER_HOST": podmanSocket()} {
+	for key, socket := range engines {
 		path := filepath.Join(p.EngineDir, filepath.Base(socket))
 		if !isSocket(path) {
 			continue
@@ -173,8 +175,8 @@ func superviseEngines(p *plan, log io.Writer) func() {
 	}
 	var listeners []net.Listener
 	var proxies []*engineProxy
-	for _, upstream := range []string{dockerSocket, podmanSocket()} {
-		if f, err := os.Stat(upstream); err != nil || f.Mode()&os.ModeSocket == 0 {
+	for _, upstream := range engines {
+		if !isSocket(upstream) {
 			continue
 		}
 		l, err := net.Listen("unix", filepath.Join(p.EngineDir, filepath.Base(upstream)))
@@ -201,6 +203,7 @@ func superviseEngines(p *plan, log io.Writer) func() {
 				reportContainer(e.upstream, id, log)
 			}
 		}
+		os.Remove(filepath.Join(p.EngineDir, "fallback"))
 		os.Remove(p.EngineDir)
 	}
 }
@@ -250,19 +253,19 @@ func engineGroup(id string, podman bool) *cgroupGroup {
 	return nil
 }
 
-func (p *process) addContainers(u *usage, pids *[]int) string {
+func (p *process) addContainers(u *usage, pids *[]int) (string, bool) {
 	if p.plan.ExternalEngine {
-		return "External container engine is outside job accounting"
+		return "External container engine is outside job accounting", true
 	}
 	if p.plan.EngineDir == "" {
-		return ""
+		return "", false
 	}
 	if _, err := os.Stat(filepath.Join(p.plan.EngineDir, "fallback")); err == nil {
-		return "Container accounting fallback to the engine socket"
+		return "Container accounting fallback to the engine socket", true
 	}
 	unknown := false
 	n := 0
-	for _, upstream := range []string{dockerSocket, podmanSocket()} {
+	for _, upstream := range engines {
 		name := filepath.Base(upstream)
 		path := filepath.Join(p.plan.EngineDir, name)
 		if _, err := os.Lstat(path + ".active"); err != nil {
@@ -302,15 +305,15 @@ func (p *process) addContainers(u *usage, pids *[]int) string {
 		}
 	}
 	if unknown {
-		return "Unverified container or build work counts as outside use"
+		return "Unverified container or build work counts as outside use", true
 	}
 	if n > 0 {
 		if n == 1 {
-			return "Counting one job container"
+			return "Counting one job container", false
 		}
-		return fmt.Sprintf("Counting %d job containers", n)
+		return fmt.Sprintf("Counting %d job containers", n), false
 	}
-	return ""
+	return "", false
 }
 
 // Detaching from a CLI is common for job-local services. The supervisor does
@@ -333,6 +336,9 @@ func reportContainer(socket, id string, log io.Writer) {
 		ID    string
 		Name  string
 		State struct{ Running bool }
+	}
+	if r.StatusCode == 404 {
+		return
 	}
 	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&info) != nil || info.ID != id {
 		fmt.Fprintln(log, "mycelium: cannot confirm leftover container", id[:12])

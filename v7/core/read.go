@@ -390,6 +390,11 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			r := q.reading(cur)
 			if r.Containers != "" {
 				out.Reason = strings.TrimSpace(out.Reason + " " + r.Containers)
+				for pool, booked := range cur.Expected {
+					if used := r.Footprint[pool]; used > booked {
+						out.Reason += fmt.Sprintf(". Job with containers uses %s more than booked in %s", gibBytes(used-booked), pool)
+					}
+				}
 			}
 			out.QuietSeconds, out.WaitedSeconds = r.Quiet.Seconds(), r.Waited.Seconds()
 		}

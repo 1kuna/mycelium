@@ -263,7 +263,7 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 		if r.Ref == (contract.AttemptRef{}) {
 			r.Ref = attempt.Ref()
 		}
-		r.Incomplete = err != nil
+		r.Incomplete = r.Incomplete || err != nil
 		r.Clean = r.Clean && !r.Incomplete
 		readings = append(readings, r)
 	}
@@ -282,12 +282,17 @@ type deviceUsage struct {
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
 	pids, perr := p.g.members()
-	containers := p.addContainers(&use, &pids)
+	own, baseRAM := len(pids), use.ram
+	containers, incomplete := p.addContainers(&use, &pids)
+	held := use.ram - baseRAM
 	foot := map[string]uint64{"ram": use.ram}
-	var dev deviceUsage
+	var dev, extra deviceUsage
 	var derr error
 	if perr == nil {
 		dev, derr = p.host.devices(p.plan, pids, cuda)
+		if derr == nil && len(pids) > own {
+			extra, derr = p.host.devices(p.plan, pids[own:], cuda)
+		}
 	}
 	for _, d := range p.plan.Devices {
 		if d.Guest {
@@ -295,6 +300,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		}
 		if d.Unified {
 			foot["ram"] += dev.memory[d.ID]
+			held += extra.memory[d.ID]
 		} else {
 			foot[d.ID] = dev.memory[d.ID]
 		}
@@ -308,7 +314,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		p.wait(use, time.Now())
 	}
 	use.waited = p.waited
-	complete := err == nil && perr == nil && derr == nil
+	complete := err == nil && perr == nil && derr == nil && !incomplete
 	p.clean = p.clean && complete
 	high := map[string]uint64{}
 	if complete {
@@ -317,7 +323,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Containers: containers, Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
+	r := contract.AttemptReading{Containers: containers, ContainerRAM: held, Incomplete: incomplete, Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
 		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr
@@ -447,7 +453,7 @@ var errDrainBlocked = errors.New("runtime: attempt threads remain in uninterrupt
 func (p *process) watch(wait func() error) {
 	// Only a released or adopted supervisor has a watcher to end sampling.
 	// A failed custody write must leave neither a payload nor a cap monitor.
-	if p.plan.MemoryLimit > 0 && (!p.g.contained() || p.plan.EngineDir != "") {
+	if p.plan.MemoryLimit > 0 && !p.g.contained() {
 		go p.enforceCap()
 	}
 	ended := make(chan struct{})
@@ -631,8 +637,6 @@ func (p *process) enforceCap() {
 		case <-time.After(capPeriod):
 		}
 		use, err := p.g.usage()
-		var pids []int
-		p.addContainers(&use, &pids)
 		if err == nil && use.ram > p.plan.MemoryLimit {
 			p.mu.Lock()
 			p.capRAM = use.ram
