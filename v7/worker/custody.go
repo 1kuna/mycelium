@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -548,7 +549,11 @@ func (w *worker) recover(ctx context.Context) error {
 			if sp, err = openAttemptSpool(rec); err == nil {
 				// The spool holds the tree's output up to where the last
 				// worker stopped reading; the rest is in the supervisor's log.
-				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, sp, sp.length()-rec.LogBase); err != nil {
+				var logs io.Writer = sp
+				if rec.Launch.Logs == "none" {
+					logs = nil
+				}
+				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, logs, sp.length()-rec.LogBase); err != nil {
 					sp.close()
 				}
 			}

@@ -60,6 +60,44 @@ func TestWorktreeWithoutCommit(t *testing.T) {
 	}
 }
 
+func TestWorktreeRechecksSameSizeEdits(t *testing.T) {
+	dir, run := checkout(t, map[string]string{"run.py": "print(0)"})
+	// Simulate a filesystem where a second write has indistinguishable
+	// stat data, without depending on the clock or Git's timestamp precision.
+	run("config", "core.trustctime", "false")
+	stamp := time.Unix(1234567890, 0)
+	touch := func(name string) {
+		t.Helper()
+		if err := os.Chtimes(filepath.Join(dir, name), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFiles(t, dir, map[string]string{"run.py": "print(1)"})
+	touch("run.py")
+	run("add", "run.py")
+	touch(".git/index")
+	writeFiles(t, dir, map[string]string{"run.py": "print(2)"})
+	touch("run.py")
+	for _, extra := range []bool{false, true} {
+		if extra {
+			writeFiles(t, dir, map[string]string{"new.py": "pass"})
+		}
+		tree, _, err := worktree(t.Context(), dir, source{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := run("cat-file", "blob", tree+":run.py"); got != "print(2)" {
+			t.Errorf("new file %t: sent %q instead of the edit", extra, got)
+		}
+		if extra && run("cat-file", "blob", tree+":new.py") != "pass" {
+			t.Fatal("missing new file")
+		}
+	}
+	if got := run("cat-file", "blob", ":run.py"); got != "print(1)" {
+		t.Fatalf("changed staged contents to %q", got)
+	}
+}
+
 func TestGitArchiveRejectsInvalidSourceWithoutWaitingForMoreOutput(t *testing.T) {
 	dir, run := checkout(t, map[string]string{
 		".myce-source.tar": "reserved name",
@@ -68,7 +106,7 @@ func TestGitArchiveRejectsInvalidSourceWithoutWaitingForMoreOutput(t *testing.T)
 	pl := plan{root: dir, selected: selected{Source: source{Git: strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))}}}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, _, err := pl.freezeSource(ctx, t.TempDir())
+	_, _, err := pl.writeSource(ctx, t.TempDir(), "")
 	if ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "clean relative file names") {
 		t.Fatalf("rejected archive: %v (context: %v)", err, ctx.Err())
 	}
@@ -340,6 +378,12 @@ func TestSuiteTools(t *testing.T) {
 	e := spec{Run: runSpec{Command: []string{"sh", "-c", "uv run a.py"}}, Needs: needs{Tools: []string{"uv", "ffmpeg"}}}
 	if err := e.supplyTools(ctx, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)
+	}
+	// An entry's own folder decides, for the script it names and for versions.
+	sub, _ := checkout(t, map[string]string{".nvmrc": "24\n", "web/.nvmrc": "26\n", "web/test.sh": "npm test\n"})
+	e = spec{Run: runSpec{Command: []string{"sh", "test.sh"}, Workdir: "web"}}
+	if err := e.supplyTools(ctx, sub); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), ">=26") {
+		t.Fatalf("entry in a folder: %s %v", e.Environment.Files["pixi.toml"], err)
 	}
 	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
 		t.Chdir(bare)
@@ -777,6 +821,16 @@ func TestLandAgain(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
+	alias := filepath.Join(other, "alias")
+	if err := os.Link(filepath.Join(other, "r.json"), alias); err != nil {
+		t.Fatal(err)
+	}
+	if l := run("linked", "new"); len(l.Locked) != 0 || !slices.Equal(l.HardLinked, []string{"outside-x/r.json"}) || read() != "mine better" {
+		t.Fatalf("hard links: %+v %q", l, read())
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
 	// A returned file keeps the mode of the one it replaces, and one that is
 	// write-protected stays as it is.
 	r := filepath.Join(other, "r.json")
@@ -1001,6 +1055,46 @@ func TestPlainCommandHostHold(t *testing.T) {
 		release()
 		if hold.Blocks(sub.Spec.Project, sub.Spec.Class) != tc.blocked {
 			t.Errorf("%v sent as %s/%s, want blocked=%v", tc.command, sub.Spec.Project, sub.Spec.Class, tc.blocked)
+		}
+	}
+}
+
+func TestSuppliedGoFlags(t *testing.T) {
+	ctx := t.Context()
+	dir, gitRun := checkout(t, map[string]string{"go.mod": "module x\n", "main.go": `package x
+// Caller holds the lock.
+var myCaller int
+`})
+	tree := strings.TrimSpace(gitRun("rev-parse", "HEAD^{tree}"))
+	for _, tc := range []struct {
+		name, class, data string
+		env, want         map[string]string
+	}{
+		{"ordinary", "experiment", "", nil, map[string]string{"GOFLAGS": "-trimpath -count=1"}},
+		{"production", "production", "", nil, nil},
+		{"private", "test", contract.WorkerDataEphemeral, nil, nil},
+		{"explicit", "test", "", map[string]string{"GOFLAGS": "-race"}, map[string]string{"GOFLAGS": "-race"}},
+		{"empty", "test", "", map[string]string{"GOFLAGS": ""}, map[string]string{"GOFLAGS": ""}},
+	} {
+		var e entry
+		e.Class, e.WorkerData, e.Run.Env = tc.class, tc.data, tc.env
+		e.defaultGoFlags(ctx, dir, tree, nil)
+		if !maps.Equal(e.Run.Env, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, e.Run.Env, tc.want)
+		}
+	}
+	// A new file in the frozen checkout or an extra input can use an alias.
+	file := "package x\nimport rt \"runtime\"\nvar where = rt.Ca" + "ller\n"
+	writeFiles(t, dir, map[string]string{"where_test.go": file})
+	edited, _, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for snapshot, inputs := range map[string]map[string]string{edited: nil, tree: {"x.go": "where_test.go"}, "missing-tree": nil} {
+		var e entry
+		e.defaultGoFlags(ctx, dir, snapshot, inputs)
+		if e.Run.Env["GOFLAGS"] != "-count=1" {
+			t.Errorf("%s: %v", snapshot, e.Run.Env)
 		}
 	}
 }

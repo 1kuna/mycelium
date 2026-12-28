@@ -589,29 +589,35 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	return m.v.HoldReason(j)
 }
 
-// blockOf is what keeps any new work off a machine now.
-func (p *pass) blockOf(m *machine) *contract.Reason {
+// blockOf is what keeps any new work off a machine now. The second result
+// keeps a saved turn while the machine updates its readings.
+func (p *pass) blockOf(m *machine) (*contract.Reason, bool) {
 	v, soon := m.v, p.soon(m)
 	var r contract.Reason
+	var refreshing bool
 	switch {
 	case v.Off != "":
 		r = v.MaintenanceReason(nil, v.Off)
 	case v.Silent || !v.Fresh:
+		refreshing = true
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
 	case v.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, v.ID, nil, "the worker cannot verify its launch ledger")
 	case v.Sample.DiskStale:
+		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a fresh disk reading")
 	case m.pools["ram"] == nil || v.Sample.MemoryStale:
+		refreshing = true
 		r = p.reason(contract.ReasonMemoryReading, v.ID, &soon, "no current RAM reading")
 	case v.AwaitingRAM:
+		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a RAM reading to confirm available memory")
 	case (v.Sample.Owner.Personal || v.Inventory.Chassis == "laptop") && !v.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, v.ID, nil, "lending is off")
 	default:
-		return nil
+		return nil, false
 	}
-	return &r
+	return &r, refreshing
 }
 
 // finish is when r's job should have a result if it starts now, as a time

@@ -957,6 +957,45 @@ func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 	check(true)
 }
 
+func TestTaskRSSWithoutAddressSpace(t *testing.T) {
+	const header = "Name:\tsleep\nState:\tR (running)\n"
+	const counters = "Threads:\t1\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n"
+	for _, tc := range []struct {
+		name, status string
+		gone         bool
+	}{
+		// exit_mm drops the address space before the task becomes a zombie.
+		{"exiting", header + counters, true},
+		{"missing breakdown", header + "VmRSS:\t64 kB\n" + counters, false},
+		{"truncated", header, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "status")
+			if err := os.WriteFile(path, []byte(tc.status), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if rss, err := taskRSS(path); rss != 0 || err == nil || errors.Is(err, syscall.ESRCH) != tc.gone {
+				t.Fatalf("task RSS = %d, %v, want ESRCH = %t", rss, err, tc.gone)
+			}
+		})
+	}
+	t.Run("zombie", func(t *testing.T) {
+		cmd := exec.Command("/bin/sh", "-c", "exit 0")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Wait() })
+		pid := cmd.Process.Pid
+		waitFor(t, "child becomes a zombie", func() bool {
+			fields, err := statFields(pid)
+			return err == nil && fields[0] == "Z"
+		})
+		if rss, err := taskRSS(fmt.Sprintf("/proc/%d/status", pid)); rss != 0 || !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("zombie task RSS = %d, %v", rss, err)
+		}
+	})
+}
+
 func TestSessionKillsForkingThreadsAfterLeaderExit(t *testing.T) {
 	// Fork after the leader exits, then allocate only in the surviving
 	// thread so the child cannot put the attempt over its cap.

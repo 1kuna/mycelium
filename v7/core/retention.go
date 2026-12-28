@@ -136,11 +136,10 @@ func namedByLive(j *store.Job, named map[string]bool) {
 }
 
 // PruneRecords runs one retention pass. It touches no
-// in-memory queue state except under q.mu, and every statement reads only
-// the rows it deletes through an index, in short transactions: after
-// downtime the backlog is large, and every check-in's commit waits for the
-// writer.
-func (q *Queue) PruneRecords(context.Context) (err error) {
+// in-memory queue records except under q.mu, and expiry writes use indexes
+// in short transactions: after downtime the backlog is large, and every
+// check-in's commit waits for the writer.
+func (q *Queue) PruneRecords(ctx context.Context) (err error) {
 	now, err := q.DeletionTime()
 	if err != nil {
 		return err
@@ -179,6 +178,9 @@ func (q *Queue) PruneRecords(context.Context) (err error) {
 			break
 		}
 	}
+	if err := q.privateLogs.prune(ctx, db); err != nil {
+		return err
+	}
 	if err := q.pruneCapacity(db, now); err != nil {
 		return err
 	}
@@ -186,6 +188,62 @@ func (q *Queue) PruneRecords(context.Context) (err error) {
 		return err
 	}
 	return q.expireJobs(db, &status)
+}
+
+// privateLogCleanup removes output stored by earlier releases, once per queue
+// process. Remove this cleanup on Jan 5, 2027, after the Dec 28 release has had
+// a full record retention window.
+type privateLogCleanup struct {
+	mu   sync.Mutex
+	done bool
+}
+
+func (c *privateLogCleanup) prune(ctx context.Context, db pruningStore) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var jobs []string
+	if err := db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Jobs, `json_extract(data, '$.spec.logs') = 'none'
+			AND EXISTS (SELECT 1 FROM logs WHERE logs.job = jobs.id)`, nil, func(id string, _ []byte) error {
+			jobs = append(jobs, id)
+			return ctx.Err()
+		})
+	}); err != nil {
+		return err
+	}
+	for _, id := range jobs {
+		for {
+			var removed int64
+			if _, err := db.Write(func(tx *store.Tx) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				// Job retention can remove the job after the read snapshot.
+				var err error
+				removed, err = tx.Expire(store.Logs, `n IN (
+					SELECT n FROM logs WHERE job = ?1 AND EXISTS (
+						SELECT 1 FROM jobs WHERE id = ?1 AND json_extract(data, '$.spec.logs') = 'none'
+					) LIMIT ?2)`, id, pruneBatch)
+				return err
+			}); err != nil {
+				return err
+			}
+			if removed < pruneBatch {
+				break
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.done = true
+	return nil
 }
 
 // foldObservations folds observations past cutoff into the learned state

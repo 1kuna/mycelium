@@ -62,6 +62,8 @@ the failing limit.
 
 ## One capacity ledger
 
+A plan, partly built. [#3244](https://github.com/1kuna/mycelium/issues/3244) tracks the rest.
+
 Replace minimum free space across roots in [room.go](../v7/plan/room.go)
 and separate store and [sweeper](../v7/files/sweeper.go) reservations.
 Placement, first delivery, [preparation](../v7/plan/prewarm.go) and

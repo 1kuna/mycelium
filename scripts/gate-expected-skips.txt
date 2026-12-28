@@ -12,6 +12,8 @@ linux TestAMergedTreeInTheCacheIsNotUsed a disk that takes two names for one fil
 linux TestAnOutputHasItsExactName a disk that takes two names for one file
 linux TestACachedTreeNeedsNoNAS a disk that takes two names for one file
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
+linux TestNPMModulesView/cgroup covered by the delegated npm test step
+linux TestNPMModulesViewSurvivesAdoptionAndChargesMemory covered by the delegated npm test step
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
 linux TestLaunchTakesOverAnEmptyGroup a delegated cgroup
 linux TestWorkerRestartLeavesItsJobsAlone a systemd user manager
@@ -35,3 +37,4 @@ linux TestEngineAdoption disposable Docker and Podman engines
 linux TestEngineSeparation disposable Docker engine
 linux TestEngineCUDA requires an isolated CUDA engine and image
 linux TestProjectWheelUploadAndReuse requires uv
+linux TestCachedPartIsCopiedBeforeUse a volume that can clone files

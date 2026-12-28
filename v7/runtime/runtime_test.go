@@ -40,7 +40,7 @@ var serviceRole func() // a Linux worker under systemd
 // and exits (the restart test).
 func TestMain(m *testing.M) {
 	Version = "monitor-test"
-	RunChild()
+	RunTestChild()
 	if len(os.Args) >= 5 && os.Args[len(os.Args)-4] == "monitor-probe" {
 		os.Exit(probeMonitor())
 	}
@@ -372,6 +372,21 @@ func TestTreeExitPrecedesBlockedLogRelay(t *testing.T) {
 	}
 	if exit := waitExitOf(t, proc); !exit.At.Equal(proc.TreeExitAt()) {
 		t.Fatalf("exit time changed during log drain: %v", exit.At)
+	}
+}
+
+func TestDiscardOutputDrainsBothStreams(t *testing.T) {
+	var logs logBuf
+	s := spec(t, "yes PRIVATE_OUTPUT_MARKER | head -c 524288; yes PRIVATE_STDERR_MARKER | head -c 524288 >&2; exit 4")
+	s.Logs, s.DiscardOutput = &logs, true
+	if exit := waitExitOf(t, start(t, New(Config{}), s)); exit.Code != 4 || exit.Cause != nil {
+		t.Fatalf("exit %+v", exit)
+	}
+	if logs.String() != "" {
+		t.Fatal("output reached the worker")
+	}
+	if _, err := os.Stat(logPath(s.Dirs.Root)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no attempt log, got %v", err)
 	}
 }
 

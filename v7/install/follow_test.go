@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/memberfs"
 )
 
 func TestFollowReportsDiscoveryStartupFailure(t *testing.T) {
@@ -39,12 +41,41 @@ func TestFollowReportsDiscoveryStartupFailure(t *testing.T) {
 	}
 }
 
+// diskDir is a temporary folder on a disk that has an ID, which a hub needs to
+// tell its own folder from a copy. A job's temporary folder can be a mount
+// without one. Its work folder is then on a real disk.
+func diskDir(t *testing.T) string {
+	t.Helper()
+	identified := func(dir string) error {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		_, err = memberfs.DirectoryID(root)
+		return err
+	}
+	dir := t.TempDir()
+	if identified(dir) == nil {
+		return dir
+	}
+	dir, err := os.MkdirTemp(os.Getenv("MYCE_WORK_DIR"), ".myce-disk-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := identified(dir); err != nil {
+		t.Fatalf("this test needs a folder on a disk with an ID; set TMPDIR to one: %v", err)
+	}
+	return dir
+}
+
 // The hub comes back on another address while a copy of its folder also runs,
 // as in a rehearsal. Its computers pass over the copy and another queue, find
 // the hub, and remember it.
 func TestFollowQueueToItsNewAddress(t *testing.T) {
 	_, hub, _, pin, identity := hubServer(t, "")
-	copied := t.TempDir()
+	copied := diskDir(t)
 	if out, err := exec.Command("cp", "-Rp", filepath.Dir(identity), copied).CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -55,7 +86,7 @@ func TestFollowQueueToItsNewAddress(t *testing.T) {
 		t.Fatal("the copy isn't told apart from the hub")
 	}
 	// A copy made over another hub's files keeps that hub's file, not its key.
-	over := IdentityPath(t.TempDir())
+	over := IdentityPath(diskDir(t))
 	if _, err := newIdentity(over); err != nil {
 		t.Fatal(err)
 	}

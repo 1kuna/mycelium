@@ -165,12 +165,11 @@ that once, when it reads the pool:
 
 - **macOS:** the kernel's warning or critical level holds new starts.
 - **Linux:** a memory stall is reported and holds nothing. Reclaiming file
-  cache can stall tasks for minutes while most memory stays available.
-- **Linux with a CUDA device that shares host RAM:** a current full stall
-  holds new starts, CPU work included, because both draw on one pool. This
-  exception exists because the cause is unknown: the driver has failed to
-  allocate during stalls while the host showed tens of GiB free. Remove it
-  when [#3812](https://github.com/1kuna/mycelium/issues/3812) explains why.
+  cache can stall tasks for minutes while most memory stays available. That
+  includes machines whose GPU shares host RAM. There the driver can fail to
+  open a GPU context with plenty of RAM available, so each small GPU job gets
+  a private GPU server started ahead instead
+  ([#3812](https://github.com/1kuna/mycelium/issues/3812)).
 
 The warning applies only to new starts. A grant the worker already holds
 launches if its reservation still fits above the reserve, and a running build

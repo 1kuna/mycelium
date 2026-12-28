@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,99 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
+
+type logCleanupStore struct {
+	pruningStore
+	reads      int
+	afterRead  func()
+	afterWrite func()
+}
+
+func (s *logCleanupStore) Read(fn func(*store.Tx) error) error {
+	s.reads++
+	err := s.pruningStore.Read(fn)
+	if err == nil && s.afterRead != nil {
+		s.afterRead()
+	}
+	return err
+}
+
+func (s *logCleanupStore) Write(fn func(*store.Tx) error) (uint64, error) {
+	seq, err := s.pruningStore.Write(fn)
+	if err == nil && s.afterWrite != nil {
+		s.afterWrite()
+	}
+	return seq, err
+}
+
+func TestPruneLogsNoneAcrossBatches(t *testing.T) {
+	e := newEnv(t)
+	logsOff := spec("run")
+	logsOff.Logs = "none"
+	active := e.submit(logsOff)
+	done := &store.Job{ID: "finished-private", Spec: logsOff, State: contract.StateFailed, FinishedAt: tptr(t0)}
+	keep := spec("keep")
+	keep.Logs = "keep"
+	kept := e.submit(keep)
+	unset := e.submit(spec("unset"))
+	gone := &store.Job{ID: "vanishing-private", Spec: logsOff, State: contract.StateFailed, FinishedAt: tptr(t0)}
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(done); err != nil {
+			return err
+		}
+		if err := tx.PutJob(gone); err != nil {
+			return err
+		}
+		for _, id := range []string{active.ID, done.ID, kept.ID, unset.ID, "missing", gone.ID} {
+			for range pruneBatch + 1 {
+				row := store.LogRow{Job: id, Attempt: 1, At: t0, Text: "PRIVATE_LEGACY_OUTPUT_MARKER"}
+				if _, err := tx.Append(store.Logs, row, id, t0.UnixNano()); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	db := &logCleanupStore{pruningStore: e.q.maintenance()}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db.afterWrite = cancel
+	if err := e.q.privateLogs.prune(ctx, db); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted pass returned %v", err)
+	}
+	must(t, e.q.read(func(tx *store.Tx) error {
+		left, err := tx.Count(store.Logs, "job IN (?, ?)", active.ID, done.ID)
+		if err != nil || left != pruneBatch+2 {
+			t.Fatalf("after first batch: %d rows left, want %d: %v", left, pruneBatch+2, err)
+		}
+		return nil
+	}))
+
+	db.afterWrite = nil
+	db.afterRead = func() {
+		_, err := db.Write(func(tx *store.Tx) error {
+			_, err := tx.Expire(store.Jobs, "id = ?", gone.ID)
+			return err
+		})
+		must(t, err)
+	}
+	must(t, e.q.privateLogs.prune(t.Context(), db))
+	must(t, e.q.read(func(tx *store.Tx) error {
+		for id, want := range map[string]int{active.ID: 0, done.ID: 0, kept.ID: pruneBatch + 1, unset.ID: pruneBatch + 1, "missing": pruneBatch + 1, gone.ID: pruneBatch + 1} {
+			n, err := tx.Count(store.Logs, "job=?", id)
+			if err != nil || n != want {
+				t.Fatalf("job %s has %d rows, want %d: %v", id, n, want, err)
+			}
+		}
+		return nil
+	}))
+	db.afterRead = nil
+	must(t, e.q.privateLogs.prune(t.Context(), db))
+	if db.reads != 2 {
+		t.Fatalf("cleanup read %d times, want one read per attempted pass", db.reads)
+	}
+}
 
 func TestLegacyJobReads(t *testing.T) {
 	t.Parallel()

@@ -236,6 +236,9 @@ func (s *spool) recordCursor(offset int64) {
 // flushAttempt sends the attempt's unsent output: one chunk, or everything
 // when all is set (before the result, so logs never trail it).
 func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
+	if a.launch.Logs == "none" {
+		return nil // also skip any backlog written before an upgrade
+	}
 	s := a.spool
 	s.send.Lock()
 	defer s.send.Unlock()

@@ -152,6 +152,11 @@ func (r Reason) Hold() *Hold {
 
 // Summary includes the diagnosis and its owner. Next is rendered separately.
 func (h Hold) Summary() string {
+	return h.SummaryAt(time.Now())
+}
+
+// SummaryAt renders the current wait against the clock of its snapshot.
+func (h Hold) SummaryAt(now time.Time) string {
 	if h.Code == "" {
 		return h.Reason
 	}
@@ -161,6 +166,12 @@ func (h Hold) Summary() string {
 	}
 	text += ": " + h.Detail
 	if h.Deadline != nil {
+		if !h.Deadline.After(now) {
+			if h.Owner == OwnerMycelium {
+				return text + " (later than expected)"
+			}
+			return text
+		}
 		when := h.Deadline.Format(time.RFC3339Nano)
 		if h.Code == ReasonMachineOff {
 			when = h.Deadline.Local().Format("2006-01-02 15:04:05 MST -07:00")

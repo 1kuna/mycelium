@@ -467,22 +467,13 @@ type Sample struct {
 	DarwinJobsUnavailable []AttemptRef `json:"darwin_jobs_unavailable,omitempty"`
 	DarwinJobsTaken       int          `json:"darwin_jobs_taken,omitempty"` // accounts in use by none of this worker's attempts, such as another worker's
 
-	Disk          []DiskVolume     `json:"disk"`
-	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`
-	Owner         OwnerPresence    `json:"owner"`
-	Attempts      []AttemptReading `json:"attempts,omitempty"`
+	Disk     []DiskVolume     `json:"disk"`
+	Owner    OwnerPresence    `json:"owner"`
+	Attempts []AttemptReading `json:"attempts,omitempty"`
 
 	Stall   StallSense    `json:"stall,omitzero"`
 	Devices []DeviceSense `json:"devices,omitempty"`
 	Fill    Fill          `json:"fill,omitzero"`
-}
-
-// RetiredCache accounts for a removed worker cache tree. Shared blocks can
-// remain allocated elsewhere, so this is distinct from the free-space change.
-type RetiredCache struct {
-	Directory      string    `json:"directory"`
-	AllocatedBytes uint64    `json:"allocated_bytes"`
-	At             time.Time `json:"at"`
 }
 
 // PendingWrite is one live reservation on a worker volume. IDs are
@@ -2021,14 +2012,14 @@ func (p *Plan) Build(machine, key string) *Build {
 func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Variant) *Build {
 	b := p.Build(m.ID, r.Key)
 	if b == nil {
-		stage := &JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
+		stage := *j
 		if m.Inventory.SupportsTargetedStaging() {
 			stage.Variants = slices.Clone(j.Variants)
 			for i, v := range stage.Variants {
 				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)
 			}
 		}
-		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: stage}
+		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: &stage}
 		if j.Spare {
 			b.DiskWeight = 1
 		}

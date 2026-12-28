@@ -75,13 +75,25 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	if err != nil {
 		return "", nil, errors.New("this isn't a Git checkout")
 	}
-	data, err := os.ReadFile(under(root, strings.TrimRight(string(current), "\r\n")))
+	real, err := os.Open(under(root, strings.TrimRight(string(current), "\r\n")))
 	if err == nil {
-		if err = os.WriteFile(index, data, 0600); err == nil {
-			_, err = run("", "add", "-u")
+		// Git rechecks same-size edits when the file is as new as the index.
+		// A freshly timestamped copy would make those entries look clean.
+		info, statErr := real.Stat()
+		data, readErr := io.ReadAll(real)
+		if err := errors.Join(statErr, readErr, real.Close()); err != nil {
+			return "", nil, err
 		}
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) { // nothing was ever added
+		if err := os.WriteFile(index, data, 0600); err != nil {
+			return "", nil, err
+		}
+		if err := os.Chtimes(index, info.ModTime(), info.ModTime()); err != nil {
+			return "", nil, err
+		}
+		if _, err := run("", "add", "-u"); err != nil {
+			return "", nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) { // nothing was ever added
 		return "", nil, err
 	}
 	untracked, err := run("", append([]string{"ls-files", "--others", "--exclude-standard", "-z", "--"}, paths...)...)
