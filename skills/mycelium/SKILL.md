@@ -67,6 +67,6 @@ If Mycelium was confusing, slow or wrong, say so with [`myce feedback`](referenc
 | Put many items through one loaded model | [Pipelines](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md) |
 | Uploads are slowing something down here | `myce quiet 20m`, then `myce quiet off`. Keep submitting |
 | Be woken by a webhook instead of waiting | [Wakes](t3-binding.md) |
-| Faster Go builds | [Go cache](references/go-cache.md) |
+| Go build reuse and full paths in stack traces | [Go cache](references/go-cache.md) |
 | Show someone the computers at work | `myce watch` |
 | Set up the command, or run the computers | [Setup](setup-project.md) · [Operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md) |

@@ -1052,3 +1052,40 @@ func TestPlainCommandHostHold(t *testing.T) {
 		}
 	}
 }
+
+func TestSuppliedGoFlags(t *testing.T) {
+	ctx := t.Context()
+	dir, gitRun := checkout(t, map[string]string{"go.mod": "module x\n", "main.go": "package x\n"})
+	tree := strings.TrimSpace(gitRun("rev-parse", "HEAD^{tree}"))
+	for _, tc := range []struct {
+		name, class, data string
+		env, want         map[string]string
+	}{
+		{"ordinary", "experiment", "", nil, map[string]string{"GOFLAGS": "-trimpath -count=1"}},
+		{"production", "production", "", nil, nil},
+		{"private", "test", contract.WorkerDataEphemeral, nil, nil},
+		{"explicit", "test", "", map[string]string{"GOFLAGS": "-race"}, map[string]string{"GOFLAGS": "-race"}},
+		{"empty", "test", "", map[string]string{"GOFLAGS": ""}, map[string]string{"GOFLAGS": ""}},
+	} {
+		var e entry
+		e.Class, e.WorkerData, e.Run.Env = tc.class, tc.data, tc.env
+		e.defaultGoFlags(ctx, dir, tree, nil)
+		if !maps.Equal(e.Run.Env, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, e.Run.Env, tc.want)
+		}
+	}
+	// A new file in the frozen checkout or an extra input can use an alias.
+	file := "package x\nimport rt \"runtime\"\nvar where = rt." + "Caller\n"
+	writeFiles(t, dir, map[string]string{"where_test.go": file})
+	edited, _, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for snapshot, inputs := range map[string]map[string]string{edited: nil, tree: {"x.go": "where_test.go"}, "missing-tree": nil} {
+		var e entry
+		e.defaultGoFlags(ctx, dir, snapshot, inputs)
+		if e.Run.Env["GOFLAGS"] != "-count=1" {
+			t.Errorf("%s: %v", snapshot, e.Run.Env)
+		}
+	}
+}
