@@ -34,13 +34,15 @@ func podmanSocket() string {
 }
 
 func engineEnv(p *plan) {
-	custom := slices.ContainsFunc(p.Members, func(m member) bool {
+	if slices.ContainsFunc(p.Members, func(m member) bool {
 		return slices.ContainsFunc(m.Env, func(s string) bool {
 			return strings.HasPrefix(s, "DOCKER_HOST=") || strings.HasPrefix(s, "DOCKER_CONTEXT=") || strings.HasPrefix(s, "CONTAINER_HOST=")
 		})
-	})
-	if custom {
+	}) {
 		p.ExternalEngine = true
+		return
+	}
+	if p.Policy.Sandbox {
 		return
 	}
 	for key, upstream := range map[string]string{"DOCKER_HOST": dockerSocket, "CONTAINER_HOST": podmanSocket()} {
@@ -53,10 +55,7 @@ func engineEnv(p *plan) {
 				continue
 			}
 			if p.EngineDir == "" {
-				p.EngineDir = "/tmp/mc-" + rand.Text()[:16]
-				if p.Policy.Sandbox {
-					p.Policy.Write = append(p.Policy.Write, p.EngineDir)
-				}
+				p.EngineDir = "/tmp/myce-" + rand.Text()
 			}
 			m.Env = append(m.Env, key+"=unix://"+filepath.Join(p.EngineDir, filepath.Base(upstream)))
 		}
@@ -155,7 +154,7 @@ func (e *engineProxy) serve(l net.Listener, upstream string) {
 }
 
 func superviseEngines(p *plan, log io.Writer) func() {
-	if p.EngineDir == "" || os.Mkdir(p.EngineDir, 0700) != nil {
+	if p.EngineDir == "" || p.Policy.Sandbox || os.Mkdir(p.EngineDir, 0700) != nil {
 		return func() {}
 	}
 	var listeners []net.Listener
@@ -170,18 +169,12 @@ func superviseEngines(p *plan, log io.Writer) func() {
 			e := &engineProxy{upstream: upstream}
 			proxies = append(proxies, e)
 			go e.serve(l, upstream)
-		} else if os.Symlink(upstream, filepath.Join(p.EngineDir, filepath.Base(upstream))) == nil {
-			_ = os.WriteFile(filepath.Join(p.EngineDir, "fallback"), []byte("engine socket unavailable\n"), 0600)
-			fmt.Fprintln(log, "mycelium: container accounting fallback to the engine socket")
 		}
 	}
 	return func() {
 		for _, l := range listeners {
 			l.Close()
 			os.Remove(l.Addr().String() + ".active")
-		}
-		for _, upstream := range []string{dockerSocket, podmanSocket()} {
-			_ = os.Remove(filepath.Join(p.EngineDir, filepath.Base(upstream)))
 		}
 		for _, e := range proxies {
 			e.mu.Lock()
@@ -246,9 +239,6 @@ func (p *process) addContainers(u *usage, pids *[]int) string {
 	}
 	if p.plan.EngineDir == "" {
 		return ""
-	}
-	if _, err := os.Stat(filepath.Join(p.plan.EngineDir, "fallback")); err == nil {
-		return "Container accounting fallback to the engine socket"
 	}
 	unknown := false
 	n := 0
