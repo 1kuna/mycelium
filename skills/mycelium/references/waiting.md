@@ -103,8 +103,8 @@ after an unconfirmed submit.
 
 A waiting job has exactly one reason from the queue's current plan, shown as
 `hold` in `myce status JOB_ID --json`. `hold.owner` says who clears it and
-`hold.next` is their next action. When Mycelium owns the wait, `hold.deadline` is
-when it expects to clear it, and a wait past `deadline` is Mycelium's defect.
+`hold.next` is their next action. When Mycelium owns the wait, let it continue.
+Scheduled machine returns are shown when there is one.
 `hold.detail` can name the measured requirement or the job it waits behind.
 Read `variant_advice` beside the hold for possible changes or a predicted
 opening. For a fan-out, check `piece_holds` for the remaining pieces and

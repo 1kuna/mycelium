@@ -527,6 +527,7 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 		{Code: contract.ReasonDarwinRepair, Owner: contract.OwnerMycelium, By: &deadline},
 		{Code: contract.ReasonDarwinJobCleanup, Owner: contract.OwnerOperator},
 		{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou},
+		{Code: contract.ReasonMachineOff, Owner: contract.OwnerOperator, By: &deadline},
 	} {
 		if reason.Detail == "" {
 			reason.Detail = "fixture detail"
@@ -534,8 +535,8 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 		reason.Next, reason.Machine = "fixture action", "fixture scope"
 		h := reason.Hold()
 		want := h.Code + " (owner " + string(h.Owner) + ") on fixture scope: " + reason.Detail
-		if h.Deadline != nil {
-			want += " (expected to clear by " + deadline.Format(time.RFC3339) + ")"
+		if h.Code == contract.ReasonMachineOff {
+			want += " (scheduled return " + deadline.Local().Format("2006-01-02 15:04:05 MST -07:00") + ")"
 		}
 		want += "; next: fixture action"
 		for _, args := range [][]string{
@@ -557,6 +558,9 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 					j.Hold, shown = h, true
 				}
 				out, diagnostic, code := runCLI(t, url, "", args...)
+				if h.Code != contract.ReasonMachineOff && strings.Contains(out+diagnostic, deadline.Format(time.RFC3339)) {
+					t.Fatalf("ordinary wait showed a forecast: %q %q", out, diagnostic)
+				}
 				if args[0] == "extension" && (diagnostic != jobID+" queued. "+want+"\n" || !strings.Contains(out, "PASS check fixture@1")) {
 					t.Fatalf("extension check: %q %q", out, diagnostic)
 				}

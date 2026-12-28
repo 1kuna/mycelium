@@ -311,8 +311,8 @@ def _wait_notice(job: Mapping[str, Any], *, actionable_only: bool = False) -> st
         if hold.get("scope"):
             text += f" on {hold['scope']}"
         text += f": {hold['detail']}"
-        if hold.get("deadline"):
-            text += f" by {hold['deadline']}"
+        if not terminal and hold["code"] == "machine_off" and hold.get("deadline"):
+            text += f" (scheduled return {hold['deadline']})"
         return text if terminal else f"{text}; next: {hold['next']}"
 
     parts = []
