@@ -213,22 +213,3 @@ sed '/dst.write(file/a\
 		})
 	}
 }
-
-// A killed download can leave the same paths that a simultaneous submission
-// sees. Neither top-level nor nested --out staging belongs to a later job.
-func TestUnverifiedReturnsStayOutOfSource(t *testing.T) {
-	dir, run := checkout(t, map[string]string{"tracked": "ok"})
-	writeFiles(t, dir, map[string]string{".myce-result-123/answer": "partial", "out/.myce-result-456/answer": "partial", "out/verified": "ok"})
-	tree, _, err := worktree(t.Context(), dir, source{}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Fields(run("ls-tree", "-r", "--name-only", tree)); !slices.Equal(got, []string{"out/verified", "tracked"}) {
-		t.Fatalf("git sent %q", got)
-	}
-	var names []string
-	err = walkDirectory(t.Context(), dir, source{Directory: "."}, func(name, _ string, _ os.FileInfo) error { names = append(names, name); return nil })
-	if err != nil || !slices.Equal(names, []string{"out/verified", "tracked"}) {
-		t.Fatalf("directory sent %q: %v", names, err)
-	}
-}

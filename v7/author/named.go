@@ -185,7 +185,7 @@ func (n *named) give(dest, local string) error {
 			if err != nil {
 				return err
 			}
-			skip := entry.Name() == ".git" || entry.Name() == "__pycache__" || info.IsDir() && strings.HasPrefix(entry.Name(), ".myce-result-")
+			skip := entry.Name() == ".git" || entry.Name() == "__pycache__"
 			if skip || !info.IsDir() && !info.Mode().IsRegular() {
 				continue
 			}

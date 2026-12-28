@@ -3,6 +3,7 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 )
 
 func TestSnapshotDistinguishesEmptyFileFromEmptyArchive(t *testing.T) {
@@ -320,9 +323,22 @@ func TestCachedPartIsCopiedBeforeUse(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cache, "000000"), old, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := localfs.Clone(filepath.Join(cache, "000000"), filepath.Join(stage, "probe")); err != nil {
+		t.Skipf("no copy-on-write support: %v", err)
+	}
 	p, err := newParts(stage, cache)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !p.matching {
+		p.out.Close()
+		t.Fatal("did not clone cached part")
+	}
+	if err := os.WriteFile(filepath.Join(cache, "000000"), []byte("during comparison"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stage, stagedSource)); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("clone before writing: %q %v", got, err)
 	}
 	if _, err := p.Write(old); err != nil {
 		t.Fatal(err)
@@ -336,5 +352,28 @@ func TestCachedPartIsCopiedBeforeUse(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(stage, stagedSource))
 	if err != nil || string(got) != string(old) {
 		t.Fatalf("pending source changed with cache: %q, %v", got, err)
+	}
+}
+
+func TestBusySourceCacheFallsBackToPrivateFreeze(t *testing.T) {
+	t.Chdir(project(t, "synth", true))
+	lock := filepath.Join(".git", "myce-source.lock")
+	release, err := lockCheckout(t.Context(), lock, nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sub, done, err := LockEntry(ctx, "", "", contract.Overrides{Key: "private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if _, err := os.Stat(sub.Source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(".git", "myce-source")); !os.IsNotExist(err) {
+		t.Fatalf("published despite lock: %v", err)
 	}
 }

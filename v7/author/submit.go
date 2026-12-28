@@ -54,7 +54,7 @@ type plan struct {
 	commonRefs  manifest
 	sharedRefs  manifest
 	sourceID    string
-	partCache   string
+	cacheSource bool
 	defaultKey  bool    // no --key: freeze settles it
 	retrySource fileRef // accepted receipt's source bundle, if its local stage was reclaimed
 }
@@ -367,31 +367,53 @@ type frozen struct {
 	extension *contract.Extension
 }
 
+// Only the source snapshot uses the shared lock. Input copies, extension
+// builds and uploads remain independent across worktrees.
+func (pl *plan) checkedSource(ctx context.Context, stage string, s *spec) (manifest, error) {
+	p, root := pl.selected, pl.root
+	var cache string
+	if pl.cacheSource && p.Source.Git != "" {
+		if dir, release := pl.lockSource(ctx, stage); release != nil {
+			defer release()
+			cache = dir
+		}
+	}
+	source, names, err := pl.writeSource(ctx, stage, cache)
+	if errors.Is(err, errMyceConfig) {
+		return nil, refusal(64, "entry_source_invalid: "+err.Error())
+	}
+	if errors.Is(err, errInputOverlap) {
+		return nil, refusal(64, "portable command: "+errInputOverlap.Error())
+	}
+	if err != nil {
+		return nil, refusal(64, "entry_source_invalid: cannot snapshot declared source")
+	}
+	if p.Source.emptySnapshot && source[contract.SourceBundle] != pl.retrySource {
+		return nil, refusal(64, "entry_source_invalid: snapshot is empty")
+	}
+	if _, after, err := identifySource(ctx, root, p.Source); err != nil || after != pl.sourceID {
+		return nil, refusal(65, "entry_source_changed: source changed while freezing")
+	}
+
+	if p.discovery != nil {
+		if err := pl.inspect(ctx, s, stage, source, names); err != nil {
+			return nil, refusal(64, "portable command: "+err.Error())
+		}
+	} else if err := pl.checkSource(stage, source); err != nil {
+		return nil, err
+	}
+	if cache != "" {
+		rememberSource(stage, cache, len(source))
+	}
+	return source, nil
+}
+
 // freeze writes the verified upload bytes into stage and lowers the wire spec.
 func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	p, root := pl.selected, pl.root
-	source, names, err := pl.freezeSource(ctx, stage)
-	if errors.Is(err, errMyceConfig) {
-		return frozen{}, refusal(64, "entry_source_invalid: "+err.Error())
-	}
-	if errors.Is(err, errInputOverlap) {
-		return frozen{}, refusal(64, "portable command: "+errInputOverlap.Error())
-	}
-	if err != nil {
-		return frozen{}, refusal(64, "entry_source_invalid: cannot snapshot declared source")
-	}
-	if p.Source.emptySnapshot && source[contract.SourceBundle] != pl.retrySource {
-		return frozen{}, refusal(64, "entry_source_invalid: snapshot is empty")
-	}
-	if _, after, err := identifySource(ctx, root, p.Source); err != nil || after != pl.sourceID {
-		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")
-	}
 	s := p.spec
-	if p.discovery != nil {
-		if err := pl.inspect(ctx, &s, stage, source, names); err != nil {
-			return frozen{}, refusal(64, "portable command: "+err.Error())
-		}
-	} else if err := pl.checkSource(stage, source); err != nil {
+	source, err := pl.checkedSource(ctx, stage, &s)
+	if err != nil {
 		return frozen{}, err
 	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)

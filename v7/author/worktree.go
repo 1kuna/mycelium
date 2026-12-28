@@ -49,7 +49,7 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	if len(paths) == 0 {
 		paths = []string{"."}
 	}
-	paths = append(paths, ":(exclude).mycelium/receipts", ":(exclude,glob)**/.myce-result-*/**")
+	paths = append(paths, ":(exclude).mycelium/receipts")
 	if s.AdapterFile != "" {
 		paths = append(paths, ":(exclude,literal)"+s.AdapterFile)
 	}

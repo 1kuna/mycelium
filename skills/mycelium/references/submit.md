@@ -338,8 +338,9 @@ with the same key and intent, including any `--supersedes` value saved as
 After the queue accepts an entry, Mycelium removes its staged files and keeps
 the local receipt with the source digest. Later commands clean up interrupted
 removals. To avoid rewriting unchanged files, Mycelium also keeps one
-copy-on-write source snapshot beside the checkout's shared Git directory when
-the filesystem supports it. Pending uploads have independent copies.
+copy-on-write source snapshot in the shared Git directory under `myce-source/`
+when the filesystem supports it. Linked worktrees share the latest snapshot.
+You can remove it between submissions. Pending uploads have independent copies.
 
 The submit reply and `myce run --entry` JSON output include [`portability`](waiting.md#holds)
 when a variant or placement change could widen coverage. `myce run` and

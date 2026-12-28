@@ -3,8 +3,6 @@ package cli
 import (
 	"archive/tar"
 	"bytes"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -70,42 +68,5 @@ func TestProjectSizeWarningOnce(t *testing.T) {
 		if code != 0 || strings.Count(note, "100 MiB") != tc.want {
 			t.Errorf("%v: exit %d, %s", tc.args, code, note)
 		}
-	}
-}
-
-func TestReturnVerifiesPaddingBeforePublishing(t *testing.T) {
-	var b bytes.Buffer
-	tw := tar.NewWriter(&b)
-	if err := tw.WriteHeader(&tar.Header{Name: "answer", Size: 3, Mode: 0600}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write([]byte("new")); err != nil {
-		t.Fatal(err)
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	b.Write(make([]byte, 4096))
-	f, url := newFake(t)
-	ref := f.put(b.String())
-	f.blobs[ref.SHA256][b.Len()-1] = 1
-	c, err := client.New(client.Config{Queue: url, Token: token})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	name := filepath.Join(dir, "answer")
-	if err := os.WriteFile(name, []byte("old"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	job := contract.Job{OutputRefs: contract.FileManifest{author.WrittenFiles: ref}}
-	if _, err := bringBack(t.Context(), c, "job", []ran{{job: job}}, dir, false); err == nil || !strings.Contains(err.Error(), "verification failed") {
-		t.Fatalf("got %v", err)
-	}
-	if got, err := os.ReadFile(name); err != nil || string(got) != "old" {
-		t.Fatalf("published before verification: %q %v", got, err)
-	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
-		t.Fatalf("staging left behind: %v %v", entries, err)
 	}
 }

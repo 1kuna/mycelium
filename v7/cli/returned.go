@@ -3,7 +3,10 @@ package cli
 import (
 	"context"
 	"fmt"
-	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"mycelium/v7/author"
@@ -40,7 +43,12 @@ func runs(ctx context.Context, c *client.Client, j contract.Job) ([]ran, error) 
 // the caller, and nothing for a job that doesn't return files. again puts back
 // files that an earlier call already did.
 func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out string, again bool) (string, error) {
-	archives := author.Archives{}
+	tmp, err := os.MkdirTemp("", "myce-files-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	archives := map[string]string{}
 	for _, r := range jobs {
 		ref, ok := r.job.OutputRefs[author.WrittenFiles]
 		if !ok {
@@ -52,14 +60,34 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 				continue
 			}
 		}
-		archives[r.key] = func(dst io.Writer) error { return c.Download(ctx, ref, dst) }
+		file := filepath.Join(tmp, fmt.Sprintf("%d.tar", len(archives)))
+		if err := c.Get(ctx, ref, file); err != nil {
+			return "", err
+		}
+		archives[r.key] = file
 	}
 	if len(archives) == 0 {
 		return "", nil
 	}
-	l, err := author.Receive(ctx, id, archives, out, again)
-	if err != nil {
-		return "", err
+	var l author.Landed
+	if out == "" {
+		if l, err = author.Land(ctx, id, archives, again); err != nil {
+			return "", err
+		}
+	} else {
+		for key, file := range archives {
+			names, left, err := author.Unpack(file, filepath.Join(out, key))
+			if err != nil {
+				return "", err
+			}
+			for _, name := range names {
+				l.Files = append(l.Files, path.Join(filepath.ToSlash(out), key, name))
+			}
+			l.Left = append(l.Left, left...)
+		}
+		slices.Sort(l.Files)
+		slices.Sort(l.Left)
+		l.Left = slices.Compact(l.Left)
 	}
 	var parts []string
 	if len(l.Files) > 0 {

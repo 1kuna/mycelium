@@ -772,40 +772,10 @@ func beginFreeze(receipts string) (string, *os.File, error) {
 }
 
 func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (receipt, error) {
-	// Linked worktrees share one replaceable snapshot. Never hold the
-	// receipt lock during a freeze, or the cache lock during an upload.
-	if cache && pl.Source.Git != "" {
-		if common, err := git(ctx, pl.root, "rev-parse", "--path-format=absolute", "--git-common-dir").Output(); err == nil {
-			parent := strings.TrimSuffix(string(common), "\n")
-			if filepath.IsAbs(parent) {
-				release, err := lockCheckout(ctx, filepath.Join(parent, "myce-source.lock"), pl.Deadline, pl.Name, key)
-				if err == nil {
-					defer release()
-					pl.partCache = filepath.Join(parent, "myce-source")
-				} else if ctx.Err() != nil {
-					return receipt{}, ctx.Err()
-				}
-			}
-		}
-	}
+	pl.cacheSource = cache
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err
-	}
-	if pl.partCache != "" && os.RemoveAll(pl.partCache) == nil && os.Mkdir(pl.partCache, 0700) == nil {
-		for i := 0; ; i++ {
-			slot := fmt.Sprintf("%06d", i)
-			file, ok := f.uploads["files/"+contract.SourceBundle+"."+slot]
-			if !ok {
-				file = stagedSource
-			}
-			if localfs.Clone(filepath.Join(stage, file), filepath.Join(pl.partCache, slot)) != nil {
-				break
-			}
-			if !ok {
-				break
-			}
-		}
 	}
 	if f.extension != nil {
 		if err = writeJSON(filepath.Join(stage, "extension.json"), f.extension); err != nil {

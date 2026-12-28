@@ -3,6 +3,7 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -32,6 +34,45 @@ const (
 
 	stagedSource = "source.tar"
 )
+
+// Probe across the actual volumes before contending for the cache. A busy
+// cache costs at most one second of waiting, then we freeze privately.
+func (pl *plan) lockSource(ctx context.Context, stage string) (string, func()) {
+	common, err := git(ctx, pl.root, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+	parent := strings.TrimSuffix(string(common), "\n")
+	if err != nil || !filepath.IsAbs(parent) {
+		return "", nil
+	}
+	probe := filepath.Join(stage, "clone-probe")
+	if localfs.Clone(filepath.Join(parent, "HEAD"), probe) != nil {
+		return "", nil
+	}
+	os.Remove(probe)
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	release, err := lockCheckout(wait, filepath.Join(parent, "myce-source.lock"), pl.Deadline, pl.Name, "")
+	if err != nil {
+		return "", nil
+	}
+	return filepath.Join(parent, "myce-source"), release
+}
+
+// Keep only the last validated source. A partial cache just yields misses.
+func rememberSource(stage, cache string, count int) {
+	if os.RemoveAll(cache) != nil || os.Mkdir(cache, 0700) != nil {
+		return
+	}
+	for i := range count {
+		slot := fmt.Sprintf("%06d", i)
+		file := stagedSource
+		if i < count-1 {
+			file += "." + slot
+		}
+		if localfs.Clone(filepath.Join(stage, file), filepath.Join(cache, slot)) != nil {
+			return
+		}
+	}
+}
 
 // parts writes the source to stage: source.tar.N, then source.tar. Read in
 // that order they are one tar.
