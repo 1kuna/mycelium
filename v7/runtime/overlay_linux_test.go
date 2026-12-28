@@ -142,6 +142,10 @@ func TestNPMModulesViewSurvivesAdoptionAndChargesMemory(t *testing.T) {
 	if sandboxMode().enforcer != "bwrap" || slice == "" {
 		t.Skip("requires bubblewrap and a delegated memory cgroup")
 	}
+	r := New(Config{Slice: slice}).(*Runner)
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
 	cache := t.TempDir()
 	modules := filepath.Join(cache, "node_modules")
 	if err := os.Mkdir(modules, 0o700); err != nil {
@@ -159,7 +163,7 @@ exec sleep 60
 	s.Env["MODULES"] = modules
 	s.MemoryLimit = 128 << 20
 	custody := startInDepartedWorker(t, s)
-	p, err := New(Config{Slice: slice}).Adopt(t.Context(), custody, nil, 0)
+	p, err := r.Adopt(t.Context(), custody, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,10 +194,21 @@ exec sleep 60
 	if shmem < 24<<20 {
 		t.Fatalf("job has %d bytes of charged shared memory after writing 24 MiB", shmem)
 	}
+	t.Logf("job cgroup charged %d bytes of shared memory after writing 24 MiB", shmem)
 	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "check"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ready("checked")
+	hog := spec(t, `exec dd if=/dev/zero of="$MODULES/private" bs=1M count=64 status=none`)
+	hog.NPMModules, hog.ReadRoots, hog.ReadOnly = modules, s.ReadRoots, s.ReadOnly
+	hog.Env["MODULES"] = modules
+	hog.MemoryLimit = 40 << 20
+	if exit := waitExitOf(t, start(t, r, hog)); !exit.OOM || !exit.MemoryLimitHit {
+		t.Fatalf("writes beyond the job's memory cap: %+v", exit)
+	}
+	if !p.(*process).LiveTree() {
+		t.Fatal("the adopted sibling died when another job met its memory cap")
+	}
 	if err := p.Kill(); err != nil {
 		t.Fatal(err)
 	}
