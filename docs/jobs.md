@@ -238,7 +238,7 @@ producer, map its output names directly. Status shows `dependency.state`
 (`blocked`, then `ready`). A failed producer fails waiting consumers
 (`upstream_failed`). Cancelling the producer cancels waiting consumers
 (`upstream_cancelled`). Expired producer outputs give `result_expired`.
-Production that asks for a result made in a [rebuilt form](scheduling.md#gpu-forms)
+Production that asks for a result made in a [rebuilt form](scheduling.md#historical-gpu-translation)
 or a trial gets `result_rebuilt`: run the producer again with `--platform` and a
 new key, and submit `after` that job. Of a fan-out, only the pieces it takes
 files from matter.

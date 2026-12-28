@@ -1588,29 +1588,10 @@ settings in the queue host's `config.json` name a planner:
   It decides after the queue has moved on, and skips a pass while it still
   works on the last one.
 
-`"rebuild_for"` names the GPU platforms that jobs written for another maker may
-run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
-`["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
-written. `"rebuild_projects": ["name"]` limits it to the jobs of those projects:
-any other project's run as written and are never checked, and `[]` means none.
-While the file has a setting this release doesn't know, such as a misspelled one,
-nothing is rebuilt and the queue's log names it. What already runs in a
-rebuilt form finishes, and proofs are kept. Only `pour` uses rebuilt forms:
-under `plan` jobs have none, proven or not, whatever these say.
-
-A release from before rebuilt forms counts a rebuilt program's crash against
-the job itself, which also fails production waiting for it. Before going back
-to one after `pour` has been in charge:
-
-1. Set `"rebuild_for": []` and restart the queue role. Older releases don't know
-   `rebuild_projects`, so removing projects there is not enough. That also drops every
-   checkpoint a rebuilt run saved, so those jobs go on from their last save as
-   written, or start over.
-2. Wait until nothing runs in a rebuilt form. In `myce status --sections jobs`,
-   such a job's `execution_target` names a GPU platform its spec doesn't ask for.
-3. Install the older release. It also lets production take a result that was
-   made in a rebuilt form earlier, so run such a job again first if production
-   needs it.
+The queue accepts the old `rebuild_for` and `rebuild_projects` settings for
+configuration compatibility. It ignores them. Historical GPU translation
+records and proofs remain readable. Keep `"rebuild_for": []` if rolling back to
+a release that could start translated jobs.
 
 Restart the queue role after any of these changes. An unknown name stops it from
 starting. `myce health`, advice on what else a job could run on, and the model

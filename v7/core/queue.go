@@ -47,8 +47,6 @@ type Config struct {
 	Show          func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn         func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants      contract.VariantCompiler
-	RebuildFor    []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
-	RebuildOnly   []string // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Portability   contract.JobPortabilityFunc
 	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	TimeIsRight   func() bool                                          // whether other machines bear this one's clock out; not under the lock; nil without any
@@ -85,30 +83,26 @@ type Queue struct {
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
 	obs          []contract.Observation // retained observations, oldest first
-	trials       []store.Trial          // form checks without a verdict yet
-	judging      atomic.Bool            // one comparison at a time, outside mu
-	// What private said of jobs others come from, in this pass and the one before.
-	privateJobs, privateBefore map[string]bool
-	learned                    *learn.State // observations folded when their records expired
-	estimator                  contract.Estimator
-	estAt                      int // len(obs) the estimator was built from
-	plan                       contract.Plan
-	standbySaves               map[string]*store.Checkpoint // copies that selected the current standby destinations
-	portAdvice                 plan.PortAdvice
-	fleet                      contract.FleetRelease
-	moved                      *contract.QueueMove // the replicated queue this one continues; set only while opening
-	following                  map[string]follower // machines still sending that queue's numbered rounds
-	openedAt                   time.Time
-	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
-	fence                      map[string]uint64 // file -> epoch of its last condemnation change
-	epoch                      uint64            // rises with every CondemnFiles call
-	aged                       agedClock
-	privateLogs                privateLogCleanup
-	named                      map[string]bool // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep                      sync.Mutex      // serializes changes to the active file sweep
-	sweepBefore                time.Time       // index cutoff of the active sweep
-	dropped                    chan struct{}   // FilesDropped
-	olderNamed                 atomic.Bool     // nameOlderFiles is done
+	learned      *learn.State           // observations folded when their records expired
+	estimator    contract.Estimator
+	estAt        int // len(obs) the estimator was built from
+	plan         contract.Plan
+	standbySaves map[string]*store.Checkpoint // copies that selected the current standby destinations
+	portAdvice   plan.PortAdvice
+	fleet        contract.FleetRelease
+	moved        *contract.QueueMove // the replicated queue this one continues; set only while opening
+	following    map[string]follower // machines still sending that queue's numbered rounds
+	openedAt     time.Time
+	condemned    map[string]bool   // files condemned by the last CondemnFiles call
+	fence        map[string]uint64 // file -> epoch of its last condemnation change
+	epoch        uint64            // rises with every CondemnFiles call
+	aged         agedClock
+	privateLogs  privateLogCleanup
+	named        map[string]bool // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep        sync.Mutex      // serializes changes to the active file sweep
+	sweepBefore  time.Time       // index cutoff of the active sweep
+	dropped      chan struct{}   // FilesDropped
+	olderNamed   atomic.Bool     // nameOlderFiles is done
 
 	// Only a first upload used by one chain of application saves can be
 	// reclaimed early. Any reuse, other owner, restore or restart opts out.
@@ -524,9 +518,6 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Settings, hostHoldsSetting, &q.hostHolds); err != nil {
 		return err
 	}
-	if _, err := tx.Get(store.Settings, trialsSetting, &q.trials); err != nil {
-		return err
-	}
 	if err := q.loadObservations(tx); err != nil {
 		return err
 	}
@@ -568,9 +559,7 @@ func (q *Queue) compile(id string, s contract.Spec) {
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
 	}
-	if len(q.rebuildFor()) == 0 && !q.runsRebuilt(id) {
-		v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
-	}
+	v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
 	q.variants[id] = v
 	delete(q.specRefusals, id)
 	if err != nil {
@@ -637,8 +626,7 @@ type txn struct {
 	before          map[string]contract.JobState
 	attempts        map[string]*store.Attempt
 	machines        map[string]*store.Machine
-	trials          []store.Trial // replaces q.trials when set
-	order           []string      // job IDs in first-touch order
+	order           []string // job IDs in first-touch order
 	extra           []func(*store.Tx) error
 	usage           map[string]store.Use
 	obs             []contract.Observation
@@ -792,7 +780,7 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 && w.trials == nil {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 {
 		return nil, nil
 	}
 	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
@@ -865,11 +853,6 @@ func (w *txn) persist(tx *store.Tx) error {
 	}
 	if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
-	}
-	if w.trials != nil {
-		if err := tx.Put(store.Settings, trialsSetting, w.trials); err != nil {
-			return err
-		}
 	}
 	for _, fn := range w.extra {
 		if err := fn(tx); err != nil {
@@ -983,9 +966,6 @@ func (w *txn) install() {
 	}
 	for project, usage := range w.usage {
 		q.usage[project] = usage
-	}
-	if w.trials != nil {
-		q.trials = w.trials
 	}
 	q.obs = append(q.obs, w.obs...)
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {

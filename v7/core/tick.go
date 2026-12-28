@@ -12,7 +12,7 @@ import (
 )
 
 // Tick applies custody expiry and clocked stops, then replans.
-func (q *Queue) Tick(ctx context.Context) error {
+func (q *Queue) Tick(_ context.Context) error {
 	q.mu.Lock()
 	q.markAway(q.clock.Now())
 	lost, err := q.stageTick()
@@ -24,7 +24,6 @@ func (q *Queue) Tick(ctx context.Context) error {
 		return err
 	}
 	logLosses(lost)
-	q.startJudging(ctx)
 	return q.planPass()
 }
 

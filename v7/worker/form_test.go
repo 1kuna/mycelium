@@ -28,21 +28,12 @@ func TestFormReportDecides(t *testing.T) {
 			if !tc.plain {
 				a.launch.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
 			}
-			install, err := installForm(&a.launch, a.dirs)
-			if err != nil {
-				t.Fatal(err)
-			}
-			env := map[string]string{"PYTHONPATH": "/project"}
-			install(env)
-			if tc.plain {
-				if len(env) != 1 || env["PYTHONPATH"] != "/project" {
-					t.Errorf("env = %v", env)
-				}
-			} else if env["ANYGPU"] != "check" || env["ANYGPU_FROM"] != "xpu" || !strings.HasSuffix(env["PYTHONPATH"], string(filepath.ListSeparator)+"/project") {
-				t.Errorf("env = %v", env)
-			}
 			if tc.report != "" {
-				if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], "1.json"), []byte(tc.report), 0o600); err != nil {
+				reports := filepath.Join(formDir(a.dirs), "reports")
+				if err := os.MkdirAll(reports, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(reports, "1.json"), []byte(tc.report), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

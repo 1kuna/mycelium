@@ -36,7 +36,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
@@ -374,7 +373,10 @@ func (c *Cache) attemptCache(root string) *Cache {
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	if r.Recipe.Retarget {
-		r.ViewRoot = "" // a shared wheel image is keyed by the author's lock
+		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{
+			Operation: "form", Class: "form", Code: contract.CauseFormRefused,
+			Reason: "automatic GPU translation has been retired",
+		}}
 	}
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
 	routes := c
@@ -1204,31 +1206,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if r.PublicPackages {
 		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
 	}
-	if r.Retarget {
-		uv, err := c.tool(ctx, "uv", env["PATH"])
-		if err != nil {
-			return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
-		}
-		if err := retarget(ctx, &r, dir, logs, func(args ...string) error {
-			argv := append([]string{uv}, args...)
-			_, output, err := runInstaller(ctx, req, true, "", env, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
-				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
-			})
-			if err != nil && noResolution(output.tail) {
-				return errNoResolution
-			}
-			if err != nil {
-				return installerFailure(r.Key, err, output, installerLock{}, nil)
-			}
-			return nil
-		}); err != nil {
-			if req.BackgroundRAM == 0 && ctx.Err() == nil {
-				os.RemoveAll(dir)
-			}
-			return marker{}, err
-		}
-		env["UV_INDEX_STRATEGY"], env["UV_PRERELEASE"] = "unsafe-best-match", "allow"
-	}
 	steps, err := plan(r, dir, c.root)
 	if err != nil {
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
@@ -1685,9 +1662,6 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		devices[d.ID] = checkFingerprint(d)
 	}
 	base := check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint}
-	if r.Form != nil {
-		base.Translation = anygpu.Version()
-	}
 	id := base.id()
 	// Activations have separate pass files but share this route's failure.
 	// Serialize decisions for the same fingerprint across those activations.
@@ -2109,10 +2083,9 @@ func (ch check) readyKey(prefix string) string {
 	return key
 }
 
-// current reports a check made on this machine as it is now, by this worker's
-// translation if the variant is rebuilt.
+// current reports a check made on this machine as it is now.
 func (ch check) current(inv contract.Inventory) bool {
-	if !contract.WrittenKey(ch.Variant) && ch.Translation != anygpu.Version() {
+	if !contract.WrittenKey(ch.Variant) {
 		return false
 	}
 	if ch.Host != "" && ch.Host != inv.Fingerprint {

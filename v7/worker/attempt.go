@@ -674,6 +674,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
+	if gpuForm(l) {
+		cause := &contract.Cause{Operation: "launch", Class: "form", Code: contract.CauseFormRefused,
+			Reason: "automatic GPU translation has been retired"}
+		return w.refuse(a, cause, nil)
+	}
 	// A replay can encounter a tighter limit than the original grant.
 	w.mu.Lock()
 	// The adaptive window controls new custody. A smaller window must
@@ -783,18 +788,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
-	form, err := installForm(l, a.dirs)
-	if err != nil {
-		cause := &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}
-		var changed *contract.CauseError
-		if errors.As(err, &changed) {
-			cause = &changed.Cause
-		}
-		return w.refuse(a, cause, err), nil
-	}
 	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
-		form(job)
 		w.tools.Activate(job, l.Variant.Tools)
 		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {

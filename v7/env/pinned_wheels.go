@@ -55,6 +55,15 @@ type pinnedInstall struct {
 // source build, another registry, no room to keep the archives or a wheel
 // the registry refused. The venv is still clean then. With a budget, a machine
 // with no room for the environment itself is errNoUnpackRoom instead.
+var (
+	requirementName   = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*)(\[[^\]]*\])?\s*(==|@)\s*(\S+)\s*(;.*)?$`)
+	requirementHashes = regexp.MustCompile(`(?:[ \t]+--hash(?:=|[ \t]+)[a-zA-Z0-9]+:[a-fA-F0-9]+)+$`)
+)
+
+func withoutHashes(line string) string {
+	return requirementHashes.ReplaceAllString(line, "")
+}
+
 func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, in pinnedInstall) (bool, error) {
 	r := in.recipe
 	raw := string(r.Files["requirements.txt"])

@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -744,7 +743,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		lane, _ := m.Inventory.Lane(v.Target)
 		version := ""
 		if v.Form.Kind == contract.FormGPU { // the machine's own translation is what would run
-			version = cmp.Or(m.Inventory.FormVersion, anygpu.Version())
+			version = m.Inventory.FormVersion
 		}
 		f := e.Forms[formKey(cmp.Or(input.Program, work), vk, lane.From, version)]
 		out.FormLeft, out.Refused, out.TryAfter = f.Left(), f.Refused, f.After

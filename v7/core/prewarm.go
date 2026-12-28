@@ -81,9 +81,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 	updated := *p
 	updated.Fault = fault
 	w.machine(m.ID).SetBuild(&updated)
-	if p.Form != nil {
-		w.rebuildFailed(m.ID, p.Form, failure, w.q.machineForms(m.ID)) // before the next plan, or it asks again
-	}
+
 }
 
 // settleBuilds clears each ended or failed receipt and applies a recorded
@@ -196,25 +194,6 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 	}
 }
 
-// keepRebuilds lets an environment being rebuilt for another GPU finish while
-// the plan asks for it or no waiting job could use the machine, though the
-// job it began for may have ended. Any other claim on the machine ends it.
-func (q *Queue) keepRebuilds(m *machine, c contract.Checkin, reply *contract.CheckinReply) {
-	for _, p := range m.rec.Preparations {
-		if p.Form == nil || c.Environments[p.Key].State != contract.EnvironmentBuilding {
-			continue
-		}
-		if q.plan.Build(m.rec.ID, p.Key) != nil || slices.Contains(q.plan.Quiet, m.rec.ID) {
-			delete(reply.ReleasePreparations, p.Key)
-			continue
-		}
-		if reply.ReleasePreparations == nil {
-			reply.ReleasePreparations = map[string]string{}
-		}
-		reply.ReleasePreparations[p.Key] = c.Environments[p.Key].PrepareID
-	}
-}
-
 // shareBuilds tells a worker which builds under way are now for a job of another
 // share than the one they have. An older worker reports none.
 func (q *Queue) shareBuilds(c contract.Checkin, reply *contract.CheckinReply) {
@@ -297,7 +276,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b
 	}
 	p := m.Build(r.Key)
 	if p == nil {
-		p = &store.Preparation{ID: newID(), Key: r.Key, Form: b.Form}
+		p = &store.Preparation{ID: newID(), Key: r.Key}
 		p.Fingerprint = m.Inventory.Fingerprint
 		if c.Sample.HasVolumeLedger() {
 			p.DiskBytes = r.BuildDisk(c.BuildStaging)

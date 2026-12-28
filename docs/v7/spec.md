@@ -264,8 +264,6 @@ the [older scheduling model](scheduling-model.md).
 12. **Getting ready happens during the wait.** A machine builds the environment
     of a job expected there, and fetches the inputs of the first one, behind
     everything that can start.
-13. **Unproven forms are tried on what is left**, on machines no waiting job can
-    use as it is ([GPU forms](../scheduling.md#gpu-forms)).
 14. **One answer to "is there room?"** Package `room` counts it, for the planner,
     the check that delivers a grant, the worker's check before a launch and its
     builds. Production counts for all it was granted, and so does everything on
@@ -736,9 +734,8 @@ ordinary folders and records that reason in the environment status when it
 cannot mount the view. The working directory stays on ordinary storage for
 source, outputs and restart or adoption state. Use `MYCE_WORK_DIR` for tools
 that require an ordinary filesystem.
-Resident pipelines and translated GPU jobs keep scratch on ordinary storage
-so workers can read live pipeline messages and post-exit translation reports.
-Their temporary directories still use the volatile view.
+Resident pipelines keep scratch on ordinary storage so workers can read live
+pipeline messages. Their temporary directories use the volatile view.
 
 ### 3.7 Deliberate changes consumers can see
 
