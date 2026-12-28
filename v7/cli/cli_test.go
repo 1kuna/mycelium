@@ -3509,7 +3509,7 @@ func TestHostHoldLocalTime(t *testing.T) {
 		t.Errorf("explicit offset: %v %v", got, err)
 	}
 	h := contract.Hold{Code: contract.ReasonMachineOff, Deadline: &end}
-	if got := h.SummaryAt(end.Add(-time.Hour)); !strings.Contains(got, "01:30") || !strings.Contains(got, "EST") {
+	if got := h.SummaryAt(end.Add(-time.Hour)); !strings.Contains(got, end.Local().Format("15:04:05 MST -07:00")) {
 		t.Errorf("missing local zone: %s", got)
 	}
 }

@@ -60,6 +60,44 @@ func TestWorktreeWithoutCommit(t *testing.T) {
 	}
 }
 
+func TestWorktreeRechecksSameSizeEdits(t *testing.T) {
+	dir, run := checkout(t, map[string]string{"run.py": "print(0)"})
+	// Simulate a filesystem where a second write has indistinguishable
+	// stat data, without depending on the clock or Git's timestamp precision.
+	run("config", "core.trustctime", "false")
+	stamp := time.Unix(1234567890, 0)
+	touch := func(name string) {
+		t.Helper()
+		if err := os.Chtimes(filepath.Join(dir, name), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFiles(t, dir, map[string]string{"run.py": "print(1)"})
+	touch("run.py")
+	run("add", "run.py")
+	touch(".git/index")
+	writeFiles(t, dir, map[string]string{"run.py": "print(2)"})
+	touch("run.py")
+	for _, extra := range []bool{false, true} {
+		if extra {
+			writeFiles(t, dir, map[string]string{"new.py": "pass"})
+		}
+		tree, _, err := worktree(t.Context(), dir, source{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := run("cat-file", "blob", tree+":run.py"); got != "print(2)" {
+			t.Errorf("new file %t: sent %q instead of the edit", extra, got)
+		}
+		if extra && run("cat-file", "blob", tree+":new.py") != "pass" {
+			t.Fatal("missing new file")
+		}
+	}
+	if got := run("cat-file", "blob", ":run.py"); got != "print(1)" {
+		t.Fatalf("changed staged contents to %q", got)
+	}
+}
+
 func TestGitArchiveRejectsInvalidSourceWithoutWaitingForMoreOutput(t *testing.T) {
 	dir, run := checkout(t, map[string]string{
 		".myce-source.tar": "reserved name",

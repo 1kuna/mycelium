@@ -3,6 +3,7 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 )
 
 func TestSnapshotDistinguishesEmptyFileFromEmptyArchive(t *testing.T) {
@@ -234,7 +237,7 @@ func TestEveryPartIsRead(t *testing.T) {
 // freezeLink writes a large file and then a link, and returns their parts.
 func freezeLink(t *testing.T, stage, target string) manifest {
 	t.Helper()
-	p, err := newParts(stage)
+	p, err := newParts(stage, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,5 +314,66 @@ func TestRetryChecksFrozenSource(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "id_rsa looks like a credential") {
 		t.Fatalf("retry missed credential in saved source: %v", err)
+	}
+}
+
+func TestCachedPartIsCopiedBeforeUse(t *testing.T) {
+	stage, cache := t.TempDir(), t.TempDir()
+	old := []byte("cached source bytes")
+	if err := os.WriteFile(filepath.Join(cache, "000000"), old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := localfs.Clone(filepath.Join(cache, "000000"), filepath.Join(stage, "probe")); err != nil {
+		t.Skipf("no copy-on-write support: %v", err)
+	}
+	p, err := newParts(stage, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.matching {
+		p.out.Close()
+		t.Fatal("did not clone cached part")
+	}
+	if err := os.WriteFile(filepath.Join(cache, "000000"), []byte("during comparison"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stage, stagedSource)); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("clone before writing: %q %v", got, err)
+	}
+	if _, err := p.Write(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "000000"), []byte("changed cache"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(stage, stagedSource))
+	if err != nil || string(got) != string(old) {
+		t.Fatalf("pending source changed with cache: %q, %v", got, err)
+	}
+}
+
+func TestBusySourceCacheFallsBackToPrivateFreeze(t *testing.T) {
+	t.Chdir(project(t, "synth", true))
+	lock := filepath.Join(".git", "myce-source.lock")
+	release, err := lockCheckout(t.Context(), lock, nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sub, done, err := LockEntry(ctx, "", "", contract.Overrides{Key: "private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if _, err := os.Stat(sub.Source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(".git", "myce-source")); !os.IsNotExist(err) {
+		t.Fatalf("published despite lock: %v", err)
 	}
 }
