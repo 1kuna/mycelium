@@ -1,16 +1,84 @@
 package env
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
+	"path"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
+
+// CopyNPMModules preserves npm's relative symlinks and executable files in
+// an attempt-owned tree. Reserve space before falling back to a disk copy.
+func CopyNPMModules(ctx context.Context, sweep contract.Sweeper, source, dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	if clonePublicTree(ctx, source, dest) != "" {
+		return nil
+	}
+	if err := localfs.RemoveTree(dest); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	block, err := localfs.AllocationBlockSize(filepath.Dir(dest))
+	if err != nil {
+		return err
+	}
+	bytes, err := launchCopyBytes(ctx, source, block)
+	if err != nil {
+		return err
+	}
+	hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: dest, Bytes: bytes, NoEvict: true})
+	if err != nil {
+		return err
+	}
+	defer hold.Release()
+	allocate := func(f *os.File, size int64) (bool, error) {
+		return hold.Allocate(f.Name(), uint64(size), func() (bool, error) {
+			return localfs.Preallocate(f, size)
+		})
+	}
+	return localfs.CopyDiskTree(ctx, dest, os.DirFS(source), nil, allocate)
+}
+
+// NPMMemberManifests takes the membership npm recorded in the lock. npm has
+// already expanded the workspace patterns (including exclusions).
+func NPMMemberManifests(files map[string][]byte) []string {
+	var manifest struct{ Workspaces json.RawMessage }
+	if json.Unmarshal(files["package.json"], &manifest) != nil || len(manifest.Workspaces) == 0 {
+		return nil
+	}
+	var lock struct {
+		Packages map[string]struct {
+			Link     bool
+			Resolved string
+		}
+	}
+	if json.Unmarshal(files["package-lock.json"], &lock) != nil {
+		return nil
+	}
+	members := map[string]bool{}
+	for _, entry := range lock.Packages {
+		dir := entry.Resolved
+		if _, exists := lock.Packages[dir]; entry.Link && exists && dir != "." &&
+			fs.ValidPath(dir) && !strings.ContainsAny(dir, `\:`) &&
+			!slices.Contains(strings.Split(dir, "/"), "node_modules") {
+			members[path.Join(dir, "package.json")] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(members))
+}
 
 // npmLockFindings uses only frozen recipe inputs. Differences here hold on
 // every worker, so they are job faults even before a package manager runs.

@@ -979,8 +979,8 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}
-		dir, file := path.Split(h.Name)
-		if lock, ok := s.Environment.Files[file]; ok && dir == lockDir(s.Environment) && d.suite.generated[file] == nil {
+		file, inside := strings.CutPrefix(h.Name, lockDir(s.Environment))
+		if lock, ok := s.Environment.Files[file]; inside && ok && d.suite.generated[file] == nil {
 			data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)

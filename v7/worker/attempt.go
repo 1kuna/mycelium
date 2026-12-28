@@ -894,9 +894,26 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			return w.checked(a, began, nil), nil
 		}
 	}
+	npmRoot := act.Dir
 	if npm != nil {
-		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
+		if !act.Lent {
+			npmRoot, err = npmWorkspaceView(a.launchCtx, w.cfg.Sweeper, a.dirs, npm, act.Dir)
+			if res, stopped := w.interrupted(a); stopped {
+				return res, nil
+			}
+		}
+		if err == nil {
+			err = linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, npmRoot, act.Lent)
+		}
+		if err != nil {
 			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err, l.Logs != "none"), err), nil
+		}
+		if npmRoot != act.Dir {
+			act.Env = maps.Clone(act.Env)
+			old := filepath.Join(act.Dir, "node_modules")
+			modules := filepath.Join(npmRoot, "node_modules")
+			act.Env["NODE_PATH"] = modules
+			act.Env["PATH"] = strings.Replace(act.Env["PATH"], filepath.Join(old, ".bin"), filepath.Join(modules, ".bin"), 1)
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -990,8 +1007,13 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
+		if npmRoot != act.Dir {
+			spec.ReadOnly = append(spec.ReadOnly, npmRoot)
+			spec.ReadRoots = append(spec.ReadRoots, npmRoot)
+			spec.ExecRoots = append(spec.ExecRoots, npmRoot)
+		}
 		if runtime.GOOS == "linux" && !spec.Production && l.Class != "deadline" && !act.Lent && !inGuest(l, devices) {
-			spec.NPMModules = filepath.Join(act.Dir, "node_modules")
+			spec.NPMModules = filepath.Join(npmRoot, "node_modules")
 		}
 	}
 	// Staged inputs can outlive an attempt. Bind opt-in interactive relays

@@ -39,7 +39,18 @@ Each file is limited to 1 MiB. Optional
   For public wheels, an explicit Python version and a `uv.lock` or hash-pinned
   `requirements.txt` allow reuse of the whole image.
 
-An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the prepared package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree, which a job file can set and a saved entry can't, also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. On Linux workers with per-job memory accounting and OverlayFS, eligible jobs outside the production and deadline classes can write to a private view of this package tree. The writes count toward the job’s memory use and disappear when it ends. Where the private view is unavailable, the package tree is read-only.
+npm freezes the lock and root and workspace manifests. Source edits reuse the
+install, and workspace links find each attempt’s staged files. A Pixi lock
+and manifest beside the npm lock supply Node and restrict eligible targets
+to the default Pixi environment’s platforms. Otherwise the worker needs
+`node` and `npm` on its PATH.
+
+Mycelium links the installed packages beside the staged lock and at any
+separate in-tree `run.workdir`. An external lock uses the in-tree workdir or
+work root. Existing `node_modules` entries take precedence. Eligible Linux
+jobs with OverlayFS and per-job memory accounting can write to a temporary
+view of the root package tree. Writes count against job memory. Production
+and deadline jobs and workers without the private view use read-only packages.
 
 Submission checks the npm manifest, lock structure and optional Pixi file
 pair together. A proven recipe fault ends the job
