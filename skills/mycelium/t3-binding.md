@@ -44,6 +44,7 @@ inferred from that checkout. One-off commands outside a checkout use
 the receiver is registered.
 
 With `MYCE_NOTIFY` set to the receiver name, you can omit the flag.
+To submit one job without it, use `myce submit --notify= FILE` or `myce run --notify=`.
 Use `myce submit --notify ORCHESTRATOR_TARGET FILE` for a job file with both
 `extension` and `extension_digest`.
 In Python, pass `notify="ORCHESTRATOR_TARGET"` to `client.submit(...)` or
