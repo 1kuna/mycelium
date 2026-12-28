@@ -216,7 +216,7 @@ wait $!
 touch ready
 exec sleep 60`)
 	s.Env["IMAGE"] = image
-	s.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Selector: "0", Identity: "0000000F:01:00.0"}}
+	s.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Selector: "0", Identity: "000f:01:00.0"}}
 	proc := start(t, New(Config{Slice: testSlice()}), s).(*process)
 	t.Cleanup(func() {
 	})
