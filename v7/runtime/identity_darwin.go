@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -528,5 +529,47 @@ func prepareDarwinJobLaunch(p *plan) error {
 			return fmt.Errorf("cannot check plain macOS credential access: %w", err)
 		}
 	}
+	seedDarwinGoCache(p)
 	return installDarwinSimulatorTools(p)
+}
+
+// Clone as the job account so it owns its writes. Never update the
+// environment from a job, even when the job exits successfully.
+func seedDarwinGoCache(p *plan) {
+	if p.Production || p.PrivateData || len(p.Members) == 0 {
+		return
+	}
+	main := &p.Members[len(p.Members)-1]
+	var dir string
+	for _, s := range main.Env {
+		if strings.HasPrefix(s, "GOCACHE=") || strings.HasPrefix(s, "GOCACHEPROG=") {
+			return
+		}
+		if v, ok := strings.CutPrefix(s, contract.EnvEnvironmentDir+"="); ok {
+			dir = v
+		}
+	}
+	if !filepath.IsAbs(dir) || p.Dirs.Tmp == "" || !slices.Contains(main.Env, "GOFLAGS=-trimpath -count=1") {
+		return
+	}
+	seed := filepath.Join(dir, localfs.GoCacheSeed)
+	info, err := os.Lstat(seed + ".sum")
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 47 { // h1: and a base64 SHA-256
+		return
+	}
+	sum, err := os.ReadFile(seed + ".sum")
+	if err != nil || len(sum) == 0 {
+		return
+	}
+	root, err := os.MkdirTemp(p.Dirs.Tmp, "go-")
+	if err != nil {
+		return
+	}
+	cache := filepath.Join(root, "build")
+	if localfs.Clone(seed, cache) != nil || localfs.GoCacheSum(cache) != string(sum) {
+		os.RemoveAll(root)
+		return
+	}
+	main.Env = append(main.Env, "GOCACHE="+cache)
+	p.goCacheSeeded = true
 }
