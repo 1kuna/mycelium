@@ -28,9 +28,13 @@ The cache is read-only to the job, including environments installed while it
 runs. Build outputs and the job's own Go build cache are writable.
 
 On Linux without bubblewrap, Landlock ABI 3 or later protects file contents and
-directory entries in the managed cache. Landlock does not restrict changes to
-permissions, owners, timestamps or extended attributes. Writes directly in
-ancestor directories of the managed cache are also restricted by its allow-list.
+directory entries in the managed cache. Earlier Landlock versions cannot
+restrict truncation and workers need bubblewrap to run jobs on those kernels.
+Landlock does not restrict changes to permissions, owners, timestamps or
+extended attributes. Its write allow-list excludes the cache's ancestors.
+When the cache is under the worker's home, a plain job cannot create a first
+`~/.npm` directory or replace `~/.gitconfig` by renaming a new file into place.
+The attempt's own working and scratch directories stay writable.
 
 ### Launch monitor guarantee
 

@@ -81,12 +81,12 @@ func WorkerSlice(configured string) string {
 type mode struct{ enforcer, tool string }
 
 // sandboxMode is decided once per worker process: bubblewrap when it can
-// create namespaces here, else Landlock when the kernel has it, else none.
+// create namespaces here, else Landlock with truncate protection, else none.
 var sandboxMode = sync.OnceValue(func() mode {
 	if bwrap, err := exec.LookPath("bwrap"); err == nil && probeBubblewrap(bwrap) == nil {
 		return mode{"bwrap", bwrap}
 	}
-	if landlockABI() >= 1 {
+	if landlockABI() >= landlockCacheABI {
 		if _, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0); err == nil {
 			return mode{enforcer: "landlock"}
 		}
@@ -160,12 +160,12 @@ func (h linuxHost) admit(p *plan) error {
 	case len(p.Policy.ImageCopies) > 0 && (h.enforcer != "bwrap" || p.Policy.PrivateWheelCache == ""):
 		return fmt.Errorf("%w: runtime requires bubblewrap to protect the copy", contract.ErrImageCopyUnavailable)
 	case h.enforcer == "":
-		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
+		return fmt.Errorf("runtime: this host has no usable kernel sandbox: install bubblewrap or enable Landlock ABI 3")
 	case p.Overlay != nil && h.enforcer != "bwrap":
 		return fmt.Errorf("runtime: environment overlay requires bubblewrap")
 	case h.enforcer != "bwrap" && len(p.Policy.ReadOnly) > 0:
 		return fmt.Errorf("runtime: a read-only worker cache requires bubblewrap")
-	case h.enforcer == "landlock" && len(p.Policy.ManagedReadOnly) > 0 && landlockABI() < 3:
+	case h.enforcer == "landlock" && len(p.Policy.ManagedReadOnly) > 0 && landlockABI() < landlockCacheABI:
 		return fmt.Errorf("runtime: a read-only worker cache requires bubblewrap or Landlock ABI 3")
 	case h.enforcer == "landlock" && p.Policy.Sandbox && !p.Policy.Network && len(p.Policy.Ports) > 0:
 		return fmt.Errorf("runtime: offline sidecars need a network namespace, which this host refuses")
