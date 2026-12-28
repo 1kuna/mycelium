@@ -1291,6 +1291,7 @@ type Snapshot struct {
 }
 
 type MachineView struct {
+	Holds        HostHolds         `json:"holds,omitempty"`
 	LastSeen     time.Time         `json:"-"`          // when the queue accepted the last check-in
 	Preparing    map[string]uint64 `json:",omitempty"` // builds offered or under way -> the disk each was admitted with
 	ID           string

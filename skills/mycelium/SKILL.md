@@ -5,7 +5,7 @@ description: "Run a script, trials with different arguments, a test suite or any
 
 # Mycelium
 
-Put `myce run --` in front of the command you would run here, from the project's root. Mycelium picks the machine. No commit, entry or setup.
+Put `myce run --` in front of the command you would run here. A script alone works too, like `myce run hello.py`. In Git, the command runs in the same subfolder with the project from the root. Outside Git, only named files and local Python modules go along. Mycelium picks the machine. No commit, entry or setup.
 
 ```sh
 myce run -- ./scripts/test.sh                                       # whatever runs your tests here
@@ -50,6 +50,7 @@ storage. The worker still leaves its disk floor free.
 
 - **Exit codes.** `myce run` returns the command's own code, 125 if Mycelium failed, and 126 if it stopped waiting while the job goes on. `myce wait` returns 0 for success, 1 for a failure or cancellation, 3 for its timeout and 5 when a job needs you.
 - **`cant_run_anywhere`.** No attached machine fits, and the reason names what is missing. The job stays queued until one joins. Change the command, or drop the job with `myce cancel ID`. There is no need to check the machines yourself.
+- **Timed machine hold.** Keep submitting normally. Status names the hold and its end. Operators can [set or lift a hold](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#hosts-and-devices).
 - **Queued.** Normal when machines are busy. `owner mycelium` means there is nothing for you to do. Keep the job and its ID.
 - **Stalled.** It has been silent far longer than earlier runs took. Read `myce logs ID`, then cancel it or keep waiting with `myce wait --verbose ID`.
 
@@ -57,7 +58,7 @@ storage. The worker still leaves its disk floor free.
 
 ## Make the job portable
 
-Commands run on any machine that has their tools, so lock dependencies for Linux and macOS. After changing an entry run `myce portability --all --summary`. Pin a machine only for its architecture or where data must stay. Production work needs committed source and approved machine kinds. [Locks, variants, parity and pins](references/portability.md)
+The receipt shows where the job ran and reports placement limits when a job waits or machines are excluded. Commands run on any machine that has their tools, so lock dependencies for Linux and macOS. After changing an entry run `myce portability --all --summary`. Pin a machine only for its architecture or where data must stay. Production work needs committed source and approved machine kinds. [Locks, variants, parity and pins](references/portability.md)
 
 ## More
 

@@ -73,3 +73,16 @@ func TestTrialOutcomes(t *testing.T) {
 		t.Fatalf("%v\n%s", err, &out)
 	}
 }
+
+func TestModuleRetry(t *testing.T) {
+	for module, pkg := range map[string]string{"numpy": "numpy", "yaml": "PyYAML", "cv2": "opencv-python-headless", "PIL": "Pillow", "private_name": ""} {
+		next := moduleRetry("ModuleNotFoundError: No module named '"+module+"'\n", []string{"sh", "-c", "collect", "myce-files", "sh", "-c", "cd", "myce-cd", "./sub", "python3", "my script.py", "a'b"}, "")
+		if pkg == "" {
+			if strings.Contains(next, "--with") || !strings.Contains(next, "packages_distributions") {
+				t.Fatal(next)
+			}
+		} else if !strings.HasSuffix(next, `myce run -- uv run --with `+pkg+` python3 'my script.py' 'a'\''b'`) {
+			t.Fatal(next)
+		}
+	}
+}

@@ -49,10 +49,42 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		}
 		j, err := q.admit(a, rows)
 		if err != errProducerChanged {
+			// A receipt normally precedes the first plan. When a hold might
+			// matter, let the planner test every route before naming a cause.
+			if err == nil && !r.Replicas && j.State == contract.StateQueued && q.holdMayDelay(j, a.variants) {
+				id := j.ID
+				q.mu.Unlock()
+				_ = q.planPass() // acceptance already committed, even if planning fails
+				return q.Job(ctx, id)
+			}
 			return q.readJob(j, err)
 		}
 		q.mu.Unlock()
 	}
+}
+
+// Check the same static restrictions as placement before paying for a
+// synchronous plan. A hold on an unrelated machine cannot explain a wait.
+func (q *Queue) holdMayDelay(job *store.Job, variants []contract.Variant) bool {
+	s := job.Spec
+	if len(q.hostHolds) == 0 || s.After != nil && !dependencyReady(job) {
+		return false
+	}
+	now := q.clock.Now()
+	for id, holds := range q.hostHolds {
+		m := q.machines[id]
+		if m == nil || m.rec.Off != "" || m.rec.Leaving || holds.Active(now).Blocking(s.Project, s.EffectiveClass()) == nil {
+			continue
+		}
+		j, mv := q.staticJob(s), q.staticMachine(m)
+		j.Class, j.Variants = s.EffectiveClass(), variants
+		for i := range variants {
+			if why, _ := j.Never(&variants[i], &mv, true); why == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type admission struct {
