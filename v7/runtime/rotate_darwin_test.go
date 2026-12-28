@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -166,19 +167,19 @@ func TestDarwinRotationCountsReadableSiblingsOfOpaqueResidue(t *testing.T) {
 	}
 }
 
-func TestDarwinRebootAccountingKeepsRosterAndPendingUIDs(t *testing.T) {
+func TestDarwinRetiredCleanupKeepsRosterAndPendingUIDs(t *testing.T) {
 	const active, pending, clean, busy, replacement = uint32(1 << 30), uint32(1<<30 + 1), uint32(1<<30 + 2), uint32(1<<30 + 3), uint32(1<<30 + 4)
 	ledger := darwinRotationLedger{Pending: &darwinRetiredAccount{UID: pending, Replacement: replacement}, Retired: []darwinRetiredAccount{
 		{UID: active, Residue: []darwinResidue{{}}}, {UID: pending, Residue: []darwinResidue{{}}},
 		{UID: clean, Residue: []darwinResidue{{}}}, {UID: busy, Residue: []darwinResidue{{}}}, {UID: replacement, Residue: []darwinResidue{{}}},
 	}}
 	var pruned []uint32
-	ledger.refreshRetiredResidue([]uint32{active}, func(uid uint32) error {
+	ledger.refreshRetiredResidue(t.Context(), []uint32{active}, func(uid uint32) error {
 		if uid == busy {
 			return errors.New("account still has processes")
 		}
 		return nil
-	}, func(uid uint32, dir darwinResidue) (darwinResidue, bool) {
+	}, func(_ context.Context, uid uint32, dir darwinResidue) (darwinResidue, bool) {
 		pruned = append(pruned, uid)
 		return dir, false
 	})
@@ -477,4 +478,303 @@ func (r darwinOpaqueTree) Open(name string) (*os.File, error) {
 		return nil, syscall.EPERM
 	}
 	return r.Root.Open(name)
+}
+
+func TestDarwinRetiredCacheRetry(t *testing.T) {
+	base := t.TempDir()
+	outside := filepath.Join(base, "0")
+	cache := filepath.Join(base, "C")
+	for _, d := range []string{outside, cache, filepath.Join(cache, "nested"), filepath.Join(base, "T")} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	locked := filepath.Join(cache, "locked")
+	for _, p := range []string{locked, filepath.Join(outside, "keep"), filepath.Join(cache, "nested", "remove")} {
+		if err := os.WriteFile(p, make([]byte, 65536), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(cache, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chflags(locked, unix.UF_IMMUTABLE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Chflags(locked, 0) })
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var ledger darwinRotationLedger
+	if err := json.Unmarshal([]byte(`{"Boot":123,"Retired":[{"UID":77,"Replacement":78,"Residue":[{"Name":"C","Bytes":0},{"Name":"T","Bytes":999999}]}]}`), &ledger); err != nil {
+		t.Fatal(err)
+	}
+	run := func() {
+		ledger.refreshRetiredResidue(t.Context(), nil, func(uint32) error { return nil }, func(ctx context.Context, _ uint32, d darwinResidue) (darwinResidue, bool) {
+			info, err := root.Lstat(d.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := info.Sys().(*syscall.Stat_t)
+			d.Device = st.Dev
+			return emptyDarwinCache(ctx, root, d, st.Ino, func() error { return nil })
+		})
+	}
+	run()
+	if got := ledger.status(); got.PendingCleanup != 1 || got.KnownBytes != 65536 {
+		t.Fatalf("stale accounting: %+v", got)
+	}
+	if names, err := darwinNames(root, "C"); err != nil || !slices.Equal(names, []string{"locked"}) {
+		t.Fatalf("unexpected survivors %v %v", names, err)
+	}
+	if err := unix.Chflags(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if got := ledger.status(); got.PendingCleanup != 0 || got.KnownBytes != 0 || got.Retired != 1 {
+		t.Fatalf("retry: %+v", got)
+	}
+	for _, d := range []string{"C", "T"} {
+		if names, err := darwinNames(root, d); err != nil || len(names) != 0 {
+			t.Fatalf("expected empty %s: %v %v", d, names, err)
+		}
+	}
+	if _, err := root.Stat("0/keep"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func auditDarwinAccountContainer(dir string, uid uint32, probe func(darwinResidueProbe) error) ([]darwinResidue, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return auditDarwinRoot(root, dir, uid, probe)
+}
+
+func TestDarwinRetiredCacheRefusesSwappedDirectory(t *testing.T) {
+	base := t.TempDir()
+	parent, err := os.Open(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	cache := filepath.Join(base, "C")
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if err := os.Rename(cache, cache+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(cache, "keep")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := emptyDarwinFolder(t.Context(), int(parent.Fd()), "C", st.Dev, st.Ino, func() error { return nil }); !errors.Is(err, unix.ESTALE) {
+		t.Fatalf("swapped directory: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDarwinRetiredUIDMustBeManaged(t *testing.T) {
+	for _, uid := range []uint32{1<<30 - 1, 1 << 31} {
+		if err := verifyDarwinRetiredUID(uid); err == nil {
+			t.Errorf("accepted unmanaged UID %d", uid)
+		}
+	}
+}
+
+// Run as root with a freshly retired disposable job account. Its otherwise
+// empty C and T must each contain just the marker left by the fixture job.
+func TestDarwinRetiredAccountCleanup(t *testing.T) {
+	base := os.Getenv("MYCE_TEST_RETIRED_CONTAINER")
+	if base == "" || os.Geteuid() != 0 {
+		t.Skip("requires a disposable retired macOS account")
+	}
+	info, err := os.Lstat(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	uid := st.Uid
+	if err := checkDarwinAccountDir(base, uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyDarwinRetiredUID(uid); err != nil {
+		t.Fatal(err)
+	}
+	const marker = "retirement-test"
+	for _, name := range []string{"C", "T"} {
+		files, err := os.ReadDir(filepath.Join(base, name))
+		if err != nil || len(files) != 1 || files[0].Name() != marker || !files[0].Type().IsRegular() {
+			t.Fatalf("unexpected disposable %s fixture: %v", name, err)
+		}
+	}
+	cache := darwinResidue{Parent: base, Name: "C", Device: st.Dev, Inode: st.Ino}
+	temp := cache
+	temp.Name, temp.Bytes = "T", 999999
+	ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{UID: uid, Residue: []darwinResidue{cache, temp}}}}
+	run := func() {
+		ledger.refreshRetiredResidue(t.Context(), nil, verifyDarwinRetiredUID, measureDarwinRetiredResidue)
+	}
+	// A ledger entry naming a different container must not authorize deletion.
+	ledger.Retired[0].Residue[0].Inode++
+	ledger.Retired[0].Residue[1].Inode++
+	run()
+	if len(ledger.Retired[0].Residue) != 2 {
+		t.Fatal("lost records for a different container")
+	}
+	ledger.Retired[0].Residue[0] = cache
+	ledger.Retired[0].Residue[1] = temp
+	assertIntact := func() {
+		t.Helper()
+		for _, name := range []string{"C", "T"} {
+			if _, err := os.Lstat(filepath.Join(base, name, marker)); err != nil {
+				t.Fatalf("premature deletion from %s: %v", name, err)
+			}
+		}
+	}
+	assertIntact()
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	// Even a valid retired UID cannot authorize another owner's cache.
+	const other = 1<<31 - 1
+	if err := verifyDarwinRetiredUID(other); err != nil {
+		t.Fatal(err)
+	}
+	if _, pending := clearDarwinCache(t.Context(), root, other, cache); !pending {
+		t.Fatal("accepted a different owner")
+	}
+	assertIntact()
+	// A private directory owned by the right UID still needs the system pin.
+	scratch := t.TempDir()
+	if err := os.Mkdir(filepath.Join(scratch, "C"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(filepath.Join(scratch, "C"), int(uid), -1); err != nil {
+		t.Fatal(err)
+	}
+	unpinned, err := os.OpenRoot(scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unpinned.Close()
+	info, err = unpinned.Lstat("C")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, pending := clearDarwinCache(t.Context(), unpinned, uid, darwinResidue{Name: "C", Device: info.Sys().(*syscall.Stat_t).Dev}); !pending {
+		t.Fatal("accepted an unpinned directory")
+	}
+	// Simulate the gap between the initial census and the next cache.
+	func() {
+		cmd := exec.CommandContext(t.Context(), "/bin/sleep", "60")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: 20}}
+		ledger.refreshRetiredResidue(t.Context(), nil, func(id uint32) error {
+			if err := verifyDarwinRetiredUID(id); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, measureDarwinRetiredResidue)
+		if cmd.Process == nil {
+			t.Fatal("missing first census")
+		}
+		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+		assertIntact()
+	}()
+	run()
+	if got := ledger.status(); got.PendingCleanup != 0 || got.KnownBytes != 0 || got.Retired != 1 {
+		t.Fatalf("cleanup: %+v", got)
+	}
+	for _, name := range []string{"C", "T"} {
+		if files, err := os.ReadDir(filepath.Join(base, name)); err != nil || len(files) != 0 {
+			t.Fatalf("expected empty %s: %v %v", name, files, err)
+		}
+	}
+}
+
+func TestDarwinRetiredCachesBeforeRecount(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	account := darwinRetiredAccount{Residue: []darwinResidue{{Name: "0"}, {Name: "C"}, {Name: "T"}}}
+	account.refresh(ctx, func(ctx context.Context, _ uint32, dir darwinResidue) (darwinResidue, bool) {
+		if dir.Name == "0" {
+			cancel()
+		}
+		return dir, ctx.Err() != nil
+	})
+	if len(account.Residue) != 1 || account.Residue[0].Name != "0" {
+		t.Fatalf("recount starved cache cleanup: %+v", account.Residue)
+	}
+}
+
+func TestDarwinRetiredDirectoryDeadline(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "C"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 128 {
+		if err := os.WriteFile(filepath.Join(base, "C", strconv.Itoa(i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := root.Lstat("C")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	left, present := emptyDarwinCache(ctx, root, darwinResidue{Name: "C", Device: info.Sys().(*syscall.Stat_t).Dev}, info.Sys().(*syscall.Stat_t).Ino, func() error {
+		calls++
+		cancel()
+		return nil
+	})
+	if !present || calls != 1 || left.Name != "C" {
+		t.Fatalf("cleanup deadline: present=%v calls=%d residue=%+v", present, calls, left)
+	}
+	if names, err := darwinNames(root, "C"); err != nil || len(names) != 128 {
+		t.Fatalf("deleted after cancellation: %d files, %v", len(names), err)
+	}
+
+	// The UID becomes busy between the first and second unlinks in one folder.
+	calls = 0
+	_, present = emptyDarwinCache(t.Context(), root, left, info.Sys().(*syscall.Stat_t).Ino, func() error {
+		calls++
+		if calls > 1 {
+			return errors.New("process appeared")
+		}
+		return nil
+	})
+	if names, err := darwinNames(root, "C"); err != nil || !present || calls != 2 || len(names) != 127 {
+		t.Fatalf("expected one unlink before process appeared: %d checks, %d files, pending %v, %v", calls, len(names), present, err)
+	}
+	_, present = emptyDarwinCache(t.Context(), root, left, info.Sys().(*syscall.Stat_t).Ino, func() error { return nil })
+	if names, err := darwinNames(root, "C"); err != nil || present != (len(names) > 0) {
+		t.Fatalf("fresh listing disagrees with cleanup: %d files, pending %v, %v", len(names), present, err)
+	}
 }
