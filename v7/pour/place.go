@@ -255,7 +255,7 @@ func (j *job) shaped() string {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
 		v.Allowed == nil, v.Allowed, v.Excluded, v.Closed, // nil allows any machine, and empty none
 		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk)
 	for i := range v.Variants {
@@ -1402,7 +1402,7 @@ func (p *pass) try() {
 		builds := map[string]*route{}
 		building := map[string]builders{}
 		for _, r := range p.routes(j) {
-			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
+			if r.m.v.Holds.Blocking(j.v.Project, "experiment") != nil || r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
 				continue
 			}
 			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {

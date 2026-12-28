@@ -2681,6 +2681,14 @@ func TestExtensionDeviceHold(t *testing.T) {
 	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != "" {
 		t.Fatalf("reserved check refused: %s", why)
 	}
+	s.Machines[0].Holds = contract.HostHolds{{ID: "reserved", Until: t0.Add(time.Hour), Reason: "release"}}
+	if p := planChecked(t, s); len(p.Starts) != 0 || p.Reasons[j.ID].Code != contract.ReasonMachineOff {
+		t.Fatalf("extension check crossed host hold: %+v", p)
+	}
+	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonMachineOff {
+		t.Fatal(why)
+	}
+	s.Machines[0].Holds = nil
 	s.Jobs[0].CheckIdentity = "left"
 	s.Machines[0].Inventory.Devices[0].Identity = "replacement"
 	if why, _ := NewDelivery(t0, s.Policy, s.Machines[0], s.Jobs).Check(*st); why != contract.ReasonExtensionDeviceHold {

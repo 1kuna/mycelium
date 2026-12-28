@@ -409,3 +409,31 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 		t.Fatalf("settled fan-out %+v: %v", j, err)
 	}
 }
+
+func TestLoadTimedHostSubmission(t *testing.T) {
+	e := newEnv(t)
+	must(t, e.q.Close())
+	seed(t, e.cfg.DB, 0, 2000)
+	e.open()
+	r := newRig(t, e)
+	r.station("worker").report(t)
+	_, err := r.SetHostOff(t.Context(), timedHold(r))
+	must(t, err)
+	s := spec("elsewhere")
+	s.AllowedMachines = []string{"peer"}
+	before := len(r.q.plan.Ranked)
+	var times []time.Duration
+	for range 10 {
+		start := time.Now()
+		j := r.queue(t, s)
+		times = append(times, time.Since(start))
+		if j.Hold != nil && j.Hold.Code == contract.ReasonMachineOff {
+			t.Fatal("unrelated hold")
+		}
+	}
+	slices.Sort(times)
+	t.Logf("2000 waiting, 10 submissions, median %v, max %v", times[5], times[9])
+	if len(r.q.plan.Ranked) != before {
+		t.Error("submission replanned the backlog")
+	}
+}
