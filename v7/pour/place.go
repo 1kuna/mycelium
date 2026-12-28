@@ -275,13 +275,13 @@ func (p *pass) shape(j *job) string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if v.RAMProbeTried || v.RAMLimit != 0 || len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v|%d|%t|%d", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
 		v.Allowed == nil, v.Allowed, v.Excluded, v.Closed, // nil allows any machine, and empty none
-		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk)
+		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk, v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor)
 	for i := range v.Variants {
 		x := &v.Variants[i]
 		fmt.Fprintf(&b, "|%s,%d,%d,%d,%d,%d,%t,%s", contract.VariantKey(*x), x.CPUCores, x.FirstRunHost, x.FirstRunDevice, x.MinHostBytes, x.MinDeviceBytes, x.Exclusive, x.Isolation)

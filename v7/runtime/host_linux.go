@@ -258,7 +258,7 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 		if !inside(h.slice) && !inside(besideUnit(h.slice)) {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
 		}
-		return &cgroupGroup{path: path}, nil
+		return &cgroupGroup{path: path, probe: p.RAMProbe}, nil
 	}
 	sid, ok := strings.CutPrefix(c.Group, "session:")
 	n, err := strconv.Atoi(sid)
@@ -347,7 +347,12 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	a := slices.Clone(base)
 	bound := []string{"/"}
 	if pol.Sandbox {
-		a = append(a, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--cap-drop", "ALL")
+		a = append(a, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL")
+		if p.RAMProbe {
+			a = append(a, "--unshare-cgroup")
+		} else {
+			a = append(a, "--unshare-cgroup-try")
+		}
 		if !pol.Network {
 			a = append(a, "--unshare-net")
 		}
@@ -384,9 +389,12 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		a = append(a, "--dev-bind", "/", "/")
 		a = append(a, pol.Shm...)
 		if p.RAMProbe {
-			// A plain payload sees the host files, but must not change the
-			// cgroup settings delegated to the worker.
-			a = append(a, "--ro-bind", cgroupRoot, cgroupRoot)
+			// The payload gets its own subtree. Its parent enforces the cap.
+			leaf, err := ownCgroup()
+			if err != nil || filepath.Base(leaf) != limitLeaf || filepath.Base(filepath.Dir(leaf)) != attemptCgroup(p.Ref) {
+				return nil, errors.New("runtime: the trial payload cgroup is unavailable")
+			}
+			a = append(a, "--unshare-cgroup", "--bind", leaf, cgroupRoot)
 		}
 		for _, root := range pol.ReadOnly {
 			a = append(a, "--ro-bind", root, root)

@@ -1445,6 +1445,7 @@ type JobView struct {
 	MemoryWork    WorkKey
 	Program       WorkKey // Spec.ProgramRecipe
 	RAMProbeTried bool    `json:"-"`
+	RAMProbeFloor uint64  `json:"-"` // lower bound from an attempt stopped at its limit
 	RAMLimit      uint64  `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved

@@ -70,17 +70,15 @@ func TestRAMProbeBesideService(t *testing.T) {
 		}
 		return j
 	}
-	jobWhen := func(id string, states ...contract.JobState) contract.Job {
+	waitFor := func(id string, ready func(contract.Job) bool) contract.Job {
 		t.Helper()
 		for {
 			j, err := c.Job(ctx, id, "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, state := range states {
-				if j.State == state {
-					return j
-				}
+			if ready(j) {
+				return j
 			}
 			if j.State.Terminal() {
 				t.Fatalf("job ended early: %s, %+v", j.State, j.ExecutionCause)
@@ -91,6 +89,9 @@ func TestRAMProbeBesideService(t *testing.T) {
 			case <-time.After(250 * time.Millisecond):
 			}
 		}
+	}
+	jobWhen := func(id string, state contract.JobState) contract.Job {
+		return waitFor(id, func(j contract.Job) bool { return j.State == state })
 	}
 	ram := func(mib int) string {
 		return fmt.Sprintf("import time\nb=bytearray(%d * 1024 * 1024)\nb[::4096]=b'x' * (len(b)//4096)\n", mib)
@@ -104,7 +105,13 @@ func TestRAMProbeBesideService(t *testing.T) {
 	holder := submit("test", 0.25, "import time\ntime.sleep(80)")
 	jobWhen(holder.ID, contract.StateRunning)
 
-	small := submit("test", 0, ram(16)+"time.sleep(0.3)")
+	small := submit("test", 0, ram(16)+`import os
+assert "MYCE_MEMORY_LIMIT_BYTES" not in os.environ
+assert open("/proc/self/cgroup").read().strip() == "0::/"
+assert open("/sys/fs/cgroup/memory.max").read().strip() == "max"
+os.mkdir("/sys/fs/cgroup/nested")
+time.sleep(0.3)
+`)
 	small = jobWhen(small.ID, contract.StateSucceeded)
 	if len(small.MemoryAttempts) != 1 || small.MemoryAttempts[0].MemoryEnvelope == nil ||
 		small.MemoryAttempts[0].MemoryEnvelope.Source != contract.MemoryRAMProbe {
@@ -112,6 +119,16 @@ func TestRAMProbeBesideService(t *testing.T) {
 	}
 
 	large := submit("test", 0, ram(192)+"time.sleep(0.3)")
+	waiting := waitFor(large.ID, func(j contract.Job) bool {
+		return j.State == contract.StateQueued && j.Hold != nil &&
+			strings.Contains(j.Hold.Detail, "jobs of unknown size") && len(j.MemoryAttempts) == 1
+	})
+	if waiting.Starts != 1 {
+		t.Fatalf("retry started before the growth guard had room: %d starts", waiting.Starts)
+	}
+	if _, err := c.Cancel(ctx, holder.ID); err != nil {
+		t.Fatal(err)
+	}
 	large = jobWhen(large.ID, contract.StateSucceeded)
 	if len(large.MemoryAttempts) != 2 || large.Starts != 2 || large.Losses != 0 {
 		t.Fatalf("want one capped stop and one success: starts %d, attempts %+v", large.Starts, large.MemoryAttempts)
@@ -119,7 +136,8 @@ func TestRAMProbeBesideService(t *testing.T) {
 	first, second := large.MemoryAttempts[0], large.MemoryAttempts[1]
 	if first.MemoryEnvelope == nil || first.MemoryEnvelope.Source != contract.MemoryRAMProbe ||
 		first.Stop == nil || first.Stop.Cause == nil || first.Stop.Cause.Code != "memory_killed" ||
-		second.MemoryEnvelope == nil || second.MemoryEnvelope.Source == contract.MemoryRAMProbe {
+		second.MemoryEnvelope == nil || second.MemoryEnvelope.Source != contract.MemoryGuess ||
+		second.MemoryEnvelope.HostGB < first.MemoryEnvelope.HostGB {
 		t.Fatalf("want a kernel cap stop and an uncapped retry: %+v, %+v", first, second)
 	}
 	service = jobWhen(service.ID, contract.StateRunning)

@@ -1506,6 +1506,9 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			}
 			offered := w.attempt(id)
 			offered.Unsent, offered.Ledger = false, c.Ledger
+			if offered.MemorySources["ram"] == contract.MemoryRAMProbe {
+				w.job(a.Ref.Job).RAMProbeTried = true
+			}
 		}
 		reply.Directives = append(reply.Directives, d)
 	}

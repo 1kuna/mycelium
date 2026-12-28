@@ -261,8 +261,8 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		if s.RAMProbe {
 			return nil, &contract.CauseError{Cause: contract.Cause{
-				Operation: "launch", Class: "host", Code: contract.CauseRAMProbeUnavailable, Reason: err.Error(),
-			}}
+				Operation: "launch", Class: "host", Code: contract.CauseRAMProbeUnavailable,
+			}, Err: err}
 		}
 		return nil, err
 	}

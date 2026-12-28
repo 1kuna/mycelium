@@ -2920,6 +2920,37 @@ func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 	}
 }
 
+func TestRAMProbeRetryStillNeedsGrowthRoom(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 92, "linux"))
+	w.median = 4 * gb
+	for _, x := range []struct {
+		name, class string
+		ram         uint64
+	}{{"service", "interactive", 61 * gb}, {"ordinary", "test", 4 * gb}} {
+		j := work(x.name, time.Hour, 1, x.ram/gb, "linux")
+		j.v.Class, j.v.Variants[0].FirstRunHost = x.class, x.ram
+		w.submit(j)
+		j.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: x.class,
+			StartedAt: w.now.Add(-time.Minute), Cores: 1, Expected: map[string]uint64{"ram": x.ram},
+		}
+	}
+	j := work("retry", time.Minute, 1, 4, "linux")
+	j.v.RAMProbeTried, j.v.RAMProbeFloor = true, 8*gb
+	w.submit(j)
+	pl := New().Plan(w.snapshot())
+	if len(pl.Starts) != 0 || !strings.Contains(pl.Reasons[j.v.ID].Detail, "jobs of unknown size") {
+		t.Fatalf("27 GiB must still be held by the growth guard: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+
+	w.jobs["ordinary"].on, w.jobs["ordinary"].ended = nil, true
+	pl = New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Expected["ram"] != 8*gb || pl.Starts[0].MemorySources["ram"] != contract.MemoryGuess {
+		t.Fatalf("want an ordinary 8 GiB guess once the holder leaves: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+}
+
 func TestLevelJobsBesideServices(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 16, 111, "linux"))

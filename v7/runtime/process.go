@@ -90,6 +90,8 @@ func (r exitRecord) cause() *contract.Cause {
 		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault, DetailCode: r.Detail, Reason: r.Cause}
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault, Reason: r.Cause}
+	case contract.CauseRAMProbeUnavailable:
+		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	case faultLauncher, faultSuper:
 		c := &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault, DetailCode: r.Detail}
 		if r.Errno != 0 {
