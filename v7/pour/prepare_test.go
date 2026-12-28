@@ -77,8 +77,13 @@ func TestJobWaitsForItsSetup(t *testing.T) {
 		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "e", StagingEstimate: gb}
 		w.submit(j)
 		p := New().Plan(w.snapshot())
-		if waits := p.Environments["j"].Machine == "a" && p.Build("b", "e") == nil; waits != tc.waits {
-			t.Errorf("%s: waits %v, builds on b %v", tc.name, p.Environments["j"], p.Build("b", "e"))
+		preparing, replacement := p.Environments["j"], p.Build("b", "e")
+		if tc.waits {
+			if preparing.Machine != "a" || preparing.State != contract.EnvironmentBuilding || replacement != nil {
+				t.Errorf("%s: did not keep the build on a: %+v, replacement %+v", tc.name, preparing, replacement)
+			}
+		} else if preparing.Machine != "b" || replacement == nil || replacement.Lead != j.v.ID {
+			t.Errorf("%s: did not offer the build for j on b: %+v, replacement %+v", tc.name, preparing, replacement)
 		}
 	}
 }
