@@ -514,14 +514,11 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if err != nil {
 		return err
 	}
-<<<<<<< ours
 	if p := job.Portability; !opts.summary || p != nil && p.EligibleMachines < p.FleetMachines {
 		_ = printPortability(s.err, p)
-=======
+	}
 	if !opts.summary {
-		_ = printPortability(s.err, job.Portability)
 		printHostHold(s.err, job)
->>>>>>> theirs
 	}
 	if !opts.waiting {
 		if err := printJSON(s.out, r); err != nil {
