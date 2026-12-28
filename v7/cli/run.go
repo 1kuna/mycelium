@@ -87,7 +87,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
 	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
-	summary := f.Bool("summary", false, "wait for one outcome without logs, or group placement decisions with --resolve")
+	summary := f.Bool("summary", false, "wait for a compact outcome, or group placement decisions with --resolve")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
 	f.Func("output", "inline command output NAME to keep for myce result or --out (repeatable)", func(v string) error {
@@ -692,7 +692,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 		if err != nil {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
-		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j)))
+		return attachedFailure(ctx, c, j, 0, false, false)
 	}
 	if out == "" {
 		_, err := fmt.Fprintln(s.err, waitLine(last))
@@ -715,8 +715,23 @@ func printSummary(ctx context.Context, s stdio, c *client.Client, j contract.Job
 	}
 	limit = summaryLogLimit(j.Spec, limit)
 	if j.State == contract.StateSucceeded {
-		head, detail := commandOutcome(ctx, c, j, limit)
-		return printOutcome(s, head, detail)
+		head, detail, note := commandOutcome(ctx, c, j, limit)
+		return printOutcome(s, head, detail, note)
+	}
+	return attachedFailure(ctx, c, j, limit, true, false)
+}
+
+func attachedFailure(ctx context.Context, c *client.Client, j contract.Job, limit int, summary, filesReturned bool) error {
+	if filesReturned {
+		j = afterFileReturn(j)
+	}
+	if j.FanOut != nil {
+		head, detail := failedCommandOutcome(ctx, c, j, 0, true)
+		if !summary {
+			limit = outcomeBytes
+		}
+		pieces := pieceFailures(ctx, c, j, limit, summary, filesReturned)
+		return fail(commandExit(j), "%s", clauses("\n", pieces, detail, head))
 	}
 	head, detail := failedCommandOutcome(ctx, c, j, limit, true)
 	return fail(commandExit(j), "%s", clauses("\n", detail, head))
@@ -724,13 +739,13 @@ func printSummary(ctx context.Context, s stdio, c *client.Client, j contract.Job
 
 // printOutcome keeps the command's own output on stdout, ready to pipe. The
 // verdict is last, where a caller that keeps only the tail still sees it.
-func printOutcome(s stdio, head, detail string) error {
+func printOutcome(s stdio, head, detail, note string) error {
 	if detail != "" {
 		if _, err := fmt.Fprintln(s.out, detail); err != nil {
 			return err
 		}
 	}
-	_, err := fmt.Fprintln(s.err, head)
+	_, err := fmt.Fprintln(s.err, clauses("\n", note, head))
 	return err
 }
 
@@ -773,44 +788,60 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		if j.FanOut != nil {
 			return trialOutcomes(ctx, s, c, j, jobs, limit)
 		}
-		return printSummary(ctx, s, c, j, logsOff, limit)
+		return printSummary(ctx, s, c, afterFileReturn(j), logsOff, limit)
 	}
 	if last.State == contract.StateSucceeded {
 		_, err := fmt.Fprintln(s.err, waitLine(last))
 		return err
 	}
-	if last.Next == "" && j.State == contract.StateFailed {
-		last.Next = j.FailureAction()
-	}
-	return fail(commandExit(j), "%s", waitFailure(last))
+	return attachedFailure(ctx, c, j, 0, false, true)
 }
 
 // trialOutcomes prints what each trial said under its name.
 func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Job, jobs []ran, limit int) error {
 	code, failed := 0, []string{}
 	limit = summaryLogLimit(j.Spec, limit)
+	failureReads := 0
+	for _, r := range jobs {
+		if r.job.State != contract.StateSucceeded {
+			failureReads++
+		}
+	}
+	failureReads = min(failureReads, readBack)
+	successReads := min(len(jobs)-failureReads, readBack-failureReads)
+	budgetPerRead := limit / max(failureReads+successReads, 1)
+	var failures []string
 	for _, r := range jobs {
 		if j.Spec.Logs == "none" {
 			r.job.Spec.Logs = "none"
 		}
-		budget := summaryLogLimit(r.job.Spec, limit/len(jobs))
-		var head, detail string
+		budget := 0
 		if r.job.State == contract.StateSucceeded {
-			head, detail = commandOutcome(ctx, c, r.job, budget)
-		} else {
-			head, detail = failedCommandOutcome(ctx, c, r.job, budget, true)
-			failed = append(failed, r.key)
-			if code == 0 {
-				code = commandExit(r.job)
+			if successReads > 0 {
+				budget = summaryLogLimit(r.job.Spec, budgetPerRead)
+				successReads--
 			}
+			head, detail, note := commandOutcome(ctx, c, r.job, budget)
+			if err := printOutcome(s, "== "+r.key+": "+head, detail, note); err != nil {
+				return err
+			}
+			continue
 		}
-		if _, err := fmt.Fprintln(s.out, clauses("\n", "== "+r.key+": "+head, detail)); err != nil {
-			return err
+		if failureReads > 0 {
+			budget = summaryLogLimit(r.job.Spec, budgetPerRead)
+			failureReads--
+		}
+		head, detail := failedCommandOutcome(ctx, c, afterFileReturn(r.job), budget, true)
+		failures = append(failures, clauses("\n", "== "+r.key+": "+head, detail))
+		failed = append(failed, r.key)
+		if code == 0 {
+			code = commandExit(r.job)
 		}
 	}
 	if len(failed) > 0 || j.State != contract.StateSucceeded {
 		code = max(code, 1)
-		return fail(code, "%s %s (exit %d): %d of %d trials failed: %s", j.ID, displayState(j.State), code, len(failed), len(jobs), shortList(failed))
+		head := fmt.Sprintf("%s %s (exit %d): %d of %d trials failed: %s", j.ID, displayState(j.State), code, len(failed), len(jobs), shortList(failed))
+		return fail(code, "%s", clauses("\n", strings.Join(failures, "\n"), head))
 	}
 	_, err := fmt.Fprintf(s.err, "%s succeeded: %d trials\n", j.ID, len(jobs))
 	return err

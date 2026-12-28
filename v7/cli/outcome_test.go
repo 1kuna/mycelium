@@ -69,7 +69,7 @@ func TestTrialOutcomes(t *testing.T) {
 	api.jobs[trial.ID] = &trial
 	var out strings.Builder
 	err = trialOutcomes(t.Context(), stdio{out: &out, err: &out}, c, contract.Job{ID: "job-1", State: contract.StateFailed}, []ran{{"a", trial}}, outcomeBytes)
-	if exitCode(err) != 3 || !strings.Contains(err.Error(), "1 of 1 trials failed: a") || !strings.Contains(out.String(), "with exit code 3 in 4s") {
+	if exitCode(err) != 3 || !strings.Contains(err.Error(), "1 of 1 trials failed: a") || !strings.Contains(err.Error(), "with exit code 3 in 4s") {
 		t.Fatalf("%v\n%s", err, &out)
 	}
 }

@@ -564,7 +564,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if !*verbose && ctx.Err() == nil {
 		ended = explainAll(ctx, c, ended, *summary)
 		if !*summary && *outDir == "" {
-			outcome = withOutput(ctx, c, outcome, succeeded, f.NArg() == 1)
+			outcome = withOutput(ctx, c, s.err, outcome, succeeded, f.NArg() == 1)
 		}
 	}
 	failures := outcomeLines(ended)

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"mycelium/v7/author"
 	"mycelium/v7/client"
@@ -121,7 +123,9 @@ func outcomeText(log string, failed bool, limit int) (counts, detail string, sho
 	omitted := 0
 	flush := func() {
 		if omitted > 0 {
-			out = append(out, fmt.Sprintf("… %d more lines", omitted))
+			if failed {
+				out = append(out, fmt.Sprintf("… %d more lines", omitted))
+			}
 			shortened, omitted = true, 0
 		}
 	}
@@ -132,7 +136,10 @@ func outcomeText(log string, failed bool, limit int) (counts, detail string, sho
 		}
 		flush()
 		if len(line) > lineLimit {
-			line = strings.ToValidUTF8(line[:lineLimit], "") + "…"
+			line = strings.ToValidUTF8(line[:lineLimit], "")
+			if failed {
+				line += "…"
+			}
 			shortened = true
 		}
 		out = append(out, line)
@@ -143,9 +150,28 @@ func outcomeText(log string, failed bool, limit int) (counts, detail string, sho
 
 func reportLog(log string) string {
 	log = strings.ReplaceAll(ansi.ReplaceAllString(log, ""), "\r\n", "\n")
+	if strings.ContainsRune(log, '\r') {
+		lines := strings.Split(log, "\n")
+		for i, line := range lines {
+			// A progress display rewrites the line from its beginning.
+			_, after, ok := strings.Cut(line, "\r")
+			for ok {
+				if after == "" {
+					line = strings.TrimSuffix(line, "\r")
+					break
+				}
+				if r, _ := utf8.DecodeRuneInString(after); unicode.IsPrint(r) {
+					line = after
+				}
+				_, after, ok = strings.Cut(after, "\r")
+			}
+			lines[i] = line
+		}
+		log = strings.Join(lines, "\n")
+	}
 	var text strings.Builder
 	for _, r := range log {
-		if r != '\n' && r != '\t' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+		if r != '\n' && r != '\t' && (unicode.IsControl(r) || (unicode.Is(unicode.Cf, r) && r != '\u200c' && r != '\u200d')) {
 			quoted := strconv.QuoteRuneToASCII(r)
 			text.WriteString(quoted[1 : len(quoted)-1])
 		} else {
@@ -177,9 +203,9 @@ func jobLog(ctx context.Context, c *client.Client, id string) (string, error) {
 // commandOutcome is the whole answer to an attached run: the result, where
 // it ran and how long it took, then the command's own output within limit
 // bytes, or what explains a failure.
-func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int) (string, string) {
+func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int) (head, detail, note string) {
 	ok := j.State == contract.StateSucceeded
-	head := j.ID + " " + map[bool]string{true: "succeeded", false: displayState(j.State)}[ok]
+	head = j.ID + " " + displayState(j.State)
 	if code := reportedExit(j); code != nil && *code != 0 {
 		head += fmt.Sprintf(" with exit code %d", *code)
 	}
@@ -198,34 +224,37 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 	}
 	if j.Spec.Logs == "none" || limit <= 0 {
-		return head, ""
+		return head, "", ""
 	}
 	log, err := jobLog(ctx, c, j.ID)
 	if err != nil {
 		if ctx.Err() != nil {
-			return head, "log read interrupted; full log: myce logs " + j.ID
+			return head, "", "log read interrupted; " + fullLog(j.ID)
 		}
-		return head, "log unavailable: " + oneLine(reportLog(err.Error()))
+		return head, "", "log unavailable: " + oneLine(reportLog(err.Error())) + "; " + fullLog(j.ID)
 	}
 	log = reportLog(log)
 	counts, detail, shortened := outcomeText(log, !ok, limit)
 	if shortened {
-		detail = clauses("\n", detail, "full log: myce logs "+j.ID)
+		note = fullLog(j.ID)
 	}
 	head = clauses(": ", head, counts)
 	if ok {
-		return head, detail
+		if shortened {
+			note = "output shortened; " + note
+		}
+		return head, detail, note
 	}
 	if file := missingInput(log); file != "" && author.RetryInput(ctx, file) {
 		command, _ := author.JobCommand(j.ID)
 		if argv := unwrapCommand(command); len(argv) > 0 {
-			return head, clauses("\n", detail, retryLine(file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...)))
+			return head, clauses("\n", detail, retryLine(file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))), note
 		}
 	}
 	if missingModule.MatchString(log) {
 		command, lock := author.JobCommand(j.ID)
 		if next := moduleRetry(log, command, lock); next != "" {
-			return head, clauses("\n", detail, next)
+			return head, clauses("\n", detail, next), note
 		}
 	}
 	parts := []string{detail}
@@ -257,7 +286,7 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. To declare what the project needs: %s", strings.Join(missing, ", "), how))
 	}
-	return head, clauses("\n", parts...)
+	return head, clauses("\n", parts...), note
 }
 
 func summaryLogLimit(spec contract.Spec, limit int) int {
@@ -310,8 +339,8 @@ func shortList(names []string) string {
 
 // explain is why a job's command failed, in its own words.
 func explain(ctx context.Context, c *client.Client, j contract.Job, limit int) string {
-	_, detail := commandOutcome(ctx, c, j, limit)
-	return detail
+	_, detail, note := commandOutcome(ctx, c, j, limit)
+	return clauses("\n", detail, note)
 }
 
 // explainAll gives each failed command's own explanation, so its reader need
@@ -322,49 +351,112 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, summary 
 	defer cancel()
 	out := slices.Clone(ended)
 	n := min(len(out), readBack)
-	for i := range out[:n] {
+	for i := range out {
 		j, err := c.Job(ctx, out[i].id, "")
-		if err != nil || j.State != contract.StateFailed {
+		if err != nil {
+			out[i].text = clauses("\n", out[i].text, fullLog(out[i].id))
 			continue
 		}
-		limit := outcomeBytes / n
-		if summary {
-			limit = summaryLogLimit(j.Spec, limit)
+		if j.State != contract.StateFailed {
+			continue
+		}
+		budget := 0
+		if i < n {
+			budget = outcomeBytes / n
 		}
 		if j.FanOut != nil {
-			out[i].text = clauses("\n", out[i].text, pieceFailures(ctx, c, j, limit, readBack/n, summary))
+			out[i].text = clauses("\n", out[i].text, pieceFailures(ctx, c, j, budget, summary, false))
 			continue
 		}
-		if reportedExit(j) == nil && j.StartedAt == nil && j.Starts == 0 && j.ExecutionCause == nil {
+		if reportedExit(j) == nil && j.StartedAt == nil && j.Starts == 0 && j.ExecutionCause == nil && j.Attempt == 0 {
 			continue
 		}
-		head, detail := failedCommandOutcome(ctx, c, j, limit, len(out) == 1)
+		if summary {
+			budget = summaryLogLimit(j.Spec, budget)
+		}
+		head, detail := failedCommandOutcome(ctx, c, j, budget, len(out) == 1)
 		out[i].text = clauses("\n", strings.TrimPrefix(head, j.ID+" "), detail)
 	}
 	return out
 }
 
-// pieceFailures puts child failures beside the parent reason. The parent
-// does not own the pieces' command logs.
-func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, limit, maxPieces int, summary bool) string {
-	n := min(len(parent.FanOut.Children), maxPieces)
+func fullLog(id string) string {
+	return "full log: myce logs " + id
+}
+
+// pieceFailures starts with children that have no accepted result. The
+// limit caps excerpts. Every failed child still gets an outcome of its own.
+func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, limit int, summary, filesReturned bool) string {
+	succeeded := make(map[string]bool, len(parent.FanOut.Results))
+	for _, result := range parent.FanOut.Results {
+		succeeded[result.Execution.Job] = true
+	}
+	keys := map[string]string{}
+	if parent.CancellationScope != nil {
+		for _, piece := range parent.CancellationScope.Pieces {
+			keys[piece.WaveID] = piece.Key
+		}
+	}
+	var candidates []string
+	for _, id := range parent.FanOut.Children {
+		if !succeeded[id] {
+			candidates = append(candidates, id)
+		}
+	}
 	var lines []string
-	for _, id := range parent.FanOut.Children[:n] {
+	n := min(len(candidates), readBack)
+	for i, id := range candidates {
 		j, err := c.Job(ctx, id, "")
-		if err != nil || j.State != contract.StateFailed {
+		if err != nil {
+			if parent.Spec.Logs != "none" {
+				lines = append(lines, fullLog(id))
+			}
+			continue
+		}
+		if j.State != contract.StateFailed && j.State != contract.StateCancelled {
 			continue
 		}
 		if parent.Spec.Logs == "none" {
 			j.Spec.Logs = "none"
 		}
-		budget := limit / n
+		budget := 0
+		if i < n {
+			budget = limit / n
+		}
 		if summary {
 			budget = summaryLogLimit(j.Spec, budget)
 		}
+		if filesReturned {
+			j = afterFileReturn(j)
+		}
 		head, detail := failedCommandOutcome(ctx, c, j, budget, false)
+		key := keys[id]
+		if j.Batch != nil && len(j.Batch.Pieces) == 1 {
+			key = j.Batch.Pieces[0].Key
+		}
+		if key != "" {
+			head = key + ": " + head
+		}
 		lines = append(lines, clauses("\n", head, detail))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// afterFileReturn hides a diagnostic download when bringBack already
+// retrieved the only kept file for this attempt.
+func afterFileReturn(j contract.Job) contract.Job {
+	files := j.KeptFiles[j.Attempt]
+	_, returned := files[author.WrittenFiles]
+	_, hasOutput := j.OutputRefs[author.WrittenFiles]
+	if len(files) == 1 && returned && !hasOutput {
+		for attempt := range j.KeptFiles {
+			if attempt > j.Attempt {
+				return j
+			}
+		}
+		j.KeptFiles = nil
+	}
+	return j
 }
 
 func reportedExit(j contract.Job) *int {
@@ -380,9 +472,10 @@ func failedCommandOutcome(ctx context.Context, c *client.Client, j contract.Job,
 	if noStart {
 		limit = 0
 	}
-	head, detail = commandOutcome(ctx, c, j, limit)
+	head, output, note := commandOutcome(ctx, c, j, limit)
+	detail = clauses("\n", output, note)
 	if !single { // leave out times, so one shared cause is said once
-		head = j.ID + " failed"
+		head = j.ID + " " + displayState(j.State)
 		if code != nil && *code != 0 {
 			head += fmt.Sprintf(" with exit code %d", *code)
 		}
@@ -403,19 +496,12 @@ func failedCommandOutcome(ctx context.Context, c *client.Client, j contract.Job,
 			reason = strings.TrimPrefix(strings.TrimPrefix(reason, generic), ". ")
 		}
 	}
-	next := j.FailureAction()
-	switch next {
-	case "fix the reported cause and resubmit":
-		next = ""
-	case "read myce logs " + j.ID + ", fix the reported cause and resubmit":
-		next = ""
-		if detail == "" || strings.HasPrefix(detail, "log unavailable:") {
-			next = "myce logs " + j.ID
-		}
+	next := ""
+	if j.State == contract.StateFailed {
+		next = j.FailureRecovery()
 	}
-	if limit == 0 && j.Spec.Logs != "none" && (j.Attempt > 0 || code != nil || j.ExecutionCause != nil && j.ExecutionCause.Class == "command_exit") &&
-		!strings.Contains(next, "myce logs ") {
-		detail = clauses("\n", detail, "full log: myce logs "+j.ID)
+	if output == "" && note == "" && j.Spec.Logs != "none" && (j.Attempt > 0 || code != nil || j.ExecutionCause != nil && j.ExecutionCause.Class == "command_exit") {
+		detail = fullLog(j.ID)
 	}
 	if next != "" {
 		detail = clauses("\n", detail, "next: "+oneLine(next))
@@ -424,7 +510,7 @@ func failedCommandOutcome(ctx context.Context, c *client.Client, j contract.Job,
 }
 
 // withOutput adds what a few finished commands printed to a wait's outcome.
-func withOutput(ctx context.Context, c *client.Client, outcome string, ids []string, alone bool) string {
+func withOutput(ctx context.Context, c *client.Client, diagnostic io.Writer, outcome string, ids []string, alone bool) string {
 	if len(ids) == 0 || len(ids) > readBack {
 		return outcome
 	}
@@ -436,7 +522,10 @@ func withOutput(ctx context.Context, c *client.Client, outcome string, ids []str
 		if err != nil || j.FanOut != nil || j.State != contract.StateSucceeded {
 			continue
 		}
-		head, detail := commandOutcome(ctx, c, j, outcomeBytes/len(ids))
+		head, detail, note := commandOutcome(ctx, c, j, outcomeBytes/len(ids))
+		if note != "" {
+			fmt.Fprintln(diagnostic, note)
+		}
 		switch {
 		case alone:
 			return clauses("\n", detail, head)
