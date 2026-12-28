@@ -290,6 +290,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := e.fold(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
+	if !production && suite.supplies("go") {
+		e.defaultGoFlags(ctx, root, tree, o.Inputs)
+	}
 	if cmd.Discovery == nil {
 		cmd.Discovery = &Discovery{}
 	}

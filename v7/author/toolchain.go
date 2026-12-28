@@ -717,3 +717,46 @@ func narrowTargets(targets []target, system string) ([]target, error) {
 	}
 	return out, nil
 }
+
+// Go keys compiled packages by their source directory unless paths are
+// trimmed. Keep test results out of that cache. Explicit flags take
+// precedence over GOFLAGS, including -trimpath=false and -count=N.
+func (e *entry) defaultGoFlags(ctx context.Context, root, tree string, inputs map[string]string) {
+	if _, set := e.Run.Env["GOFLAGS"]; set || e.Class == "production" || e.WorkerData == "ephemeral" {
+		return
+	}
+	flags := "-count=1"
+	if canTrimGoPaths(ctx, root, tree, inputs) {
+		flags = "-trimpath " + flags
+	}
+	if e.Run.Env == nil {
+		e.Run.Env = make(map[string]string)
+	}
+	e.Run.Env["GOFLAGS"] = flags
+}
+
+// A test may locate fixtures relative to a caller's file. Check the same
+// Git tree we send, including edits. Keep paths if the search fails.
+func canTrimGoPaths(ctx context.Context, root, tree string, inputs map[string]string) bool {
+	const callers = `[.][[:space:]]*[C]aller(s|sFrames)?\b|\b[C]aller(s|sFrames)?[[:space:]]*\(`
+	err := git(ctx, root, "grep", "-q", "-E", callers, tree, "--", "*.go").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return false
+	}
+	for name, file := range inputs {
+		if !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		path := under(root, file)
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxDocument {
+			return false
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || regexp.MustCompile(callers).Match(data) {
+			return false
+		}
+	}
+	return true
+}
