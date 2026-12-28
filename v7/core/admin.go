@@ -20,7 +20,7 @@ import (
 	"mycelium/v7/store"
 )
 
-// policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
+// policyDoc is the r6.77 owner policy document.
 type policyDoc struct {
 	ExtensionDeviceHolds []contract.ExtensionDeviceHold `yaml:"extension_device_holds,omitempty"`
 	Version              int                            `yaml:"version"`
@@ -226,7 +226,7 @@ func (q *Queue) strangers(p contract.Policy) string {
 		strings.Join(slices.Sorted(maps.Keys(q.machines)), ", ")
 }
 
-// Parity lists production parity approvals (MY-19, MY-51).
+// Parity lists production parity approvals.
 func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {

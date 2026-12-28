@@ -1,7 +1,7 @@
 // Package store is the queue's SQLite database: one table per fact, WAL with
 // synchronous=FULL, short transactions, and an ordered change log. Every
 // committed write is one change set with one sequence number, stable IDs and
-// explicit deletes, published to subscribers after commit (MY-40 stage 1).
+// explicit deletes, published to subscribers after commit.
 package store
 
 import (

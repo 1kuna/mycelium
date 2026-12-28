@@ -237,7 +237,7 @@ func policy(ctx context.Context, s stdio, args []string) error {
 const parityUsage = "usage: myce parity list --project P | add --project P --work WORK [--kind KIND] --evidence JOB | remove --project P --work WORK --kind KIND\nKIND defaults to the evidence job's OS/architecture/platform. A broader kind can name an OS (linux, mac), architecture (x86, arm) or platform (cuda, xpu, metal, cpu)."
 
 // parity edits a project's production approvals, which name kinds of
-// machine (MY-51).
+// machine.
 func parity(ctx context.Context, s stdio, args []string) error {
 	if len(args) == 0 || !slices.Contains([]string{"list", "add", "remove"}, args[0]) {
 		return fail(2, parityUsage)

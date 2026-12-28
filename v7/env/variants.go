@@ -64,7 +64,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	}
 	var recipe *contract.EnvironmentRecipe
 	if s.Environment.Name != "" || s.Execution != nil && s.Execution.Main.Environment != "" {
-		findings = append(findings, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file (MY-44)"))
+		findings = append(findings, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file"))
 	}
 	if e := s.Environment; e.LockFile != "" {
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
@@ -280,7 +280,7 @@ func targetsFor(declared []contract.ExecutionTarget, platforms []string) []contr
 }
 
 // extensionVariants: an extension runs only as its declared variants, with
-// no inheritance or fallback between them (MY-12). A variant rebuilt for
+// no inheritance or fallback between them. A variant rebuilt for
 // another GPU must still pass the extension's own check there.
 func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
 	if e == nil {
@@ -291,7 +291,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	}
 	isolation := e.Isolation
 	if isolation == "" {
-		isolation = "sandboxed" // extensions run sandboxed by default (MY-25)
+		isolation = "sandboxed" // extensions run sandboxed by default
 	}
 	declared := e.Variants
 	if len(declared) == 0 { // a single-recipe extension: one variant per platform

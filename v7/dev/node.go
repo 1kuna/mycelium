@@ -50,7 +50,7 @@ type QueueConfig struct {
 	Leaves      *StandbyConfig // how those machines are reached when Standby is turned off
 	FileStore   FileStoreConfig
 	Clock       contract.Clock
-	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
+	Retention   time.Duration // file retention, 72 h by default; 0 keeps everything
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
 	Planner     string        // "plan" for the old planner
@@ -415,7 +415,7 @@ func (n *QueueNode) pruneRecords(ctx context.Context) {
 
 // Hidden is what attempts never read: what every installed role keeps (its
 // config, credentials, joining file and identity, a co-installed queue's
-// database), the operator's fleet secrets (MY-23), and every credential file
+// database), the operator's fleet secrets, and every credential file
 // an installed role names, wherever it lives: this worker's, a co-installed
 // role's, and those an earlier install of either used (r6.77's fleet
 // environment file, credentials, joining file, secret root and shared

@@ -32,7 +32,7 @@ type sweeper struct {
 	needed    map[string]string // current keys protected by the queue
 	claimed   map[string]int    // keys launches here are about to use (Claim)
 	spaceMu   sync.Mutex        // serialize the free-space sample and reservation
-	lent      uint64            // the reservation; 0: none given, MY-58's headroom rule applies
+	lent      uint64            // the reservation; 0: none given, the default headroom rule applies
 	refused   atomic.Uint64     // the write the reservation last had no room for
 	stored    uint64            // entries' bytes at the last count, plus cache writes released since
 	counted   bool              // stored counts every registered owner
@@ -652,7 +652,7 @@ type sweepMode int
 const (
 	sweepWrite  sweepMode = iota // a write that needs room now: may take what waiting work reads
 	sweepAhead                   // a write ahead of need: takes only entries nobody reads
-	sweepTrim                    // bring the store back inside the reservation, or MY-58's headroom without one
+	sweepTrim                    // bring the store back inside the reservation, or the default headroom without one
 	sweepAll                     // the operator's request: every entry nobody is using
 	sweepShared                  // a shared machine: all but the environments that fit its share of the free space
 )
@@ -739,7 +739,7 @@ func (s *sweeper) dropShared(path string, all []candidate, used uint64) ([]candi
 }
 
 // roomLocked is what may still be written on dev before the pending writes
-// held there: free above the MY-58 floor, and inside the reservation once
+// held there: free above the disk floor, and inside the reservation once
 // every held write elsewhere lands. Over is how far a volume is below its
 // floor or a store past its reservation, which a lowered reservation leaves.
 // Caller holds spaceMu.
@@ -1132,7 +1132,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	return dev, errors.Join(failed...)
 }
 
-// headroom is MY-58's free-space target for a worker that lends no
+// headroom is the default free-space target for a worker that lends no
 // reservation: 20% of the volume or 150 GiB, whichever is smaller, and
 // never below the floor. A reservation replaces it.
 func headroom(total uint64) uint64 {

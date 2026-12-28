@@ -122,7 +122,7 @@ Install takes only what it can't measure:
 | `--listen ADDR` (queue) | Where commands on the hub reach the queue, over plain HTTP. Default `127.0.0.1:7331`, which no other machine can reach. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
-| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
+| `--personal` (worker) | The owner's own machine. On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 
 Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
@@ -183,7 +183,7 @@ downloads `myce`, checks its size, checksum and reported version against the
 approved signed release, and only then hands it a one-time ticket. It installs
 the worker, waits until the hub sees it check in, and prints the machine and
 its devices. `myce status` then shows its state. Paste it as printed. A battery or laptop chassis enables personal-machine
-mode. On an owner-switched personal machine, the owner's activity leaves lending on (MY-72). A worker
+mode. On an owner-switched personal machine, the owner's activity leaves lending on. A worker
 without a NAS can take regular jobs and use the queue's file store. The line has a one-time ticket that expires after 15 minutes
 (`--expires` allows up to 1h), and it never contains the fleet token.
 
@@ -214,7 +214,7 @@ or a restart doesn't need another.
 
 The icon comes back at sign-in, always Off. **Off** works even when the fleet is
 out of reach: jobs save and stop, and **Stop now** skips the save. On keeps
-lending while the owner uses the computer, at lower priority (MY-72). On
+lending while the owner uses the computer, at lower priority. On
 Windows a GPU driver must be installed, and the **Storage drive** list suggests
 the fixed NTFS drive with the most free space.
 
@@ -1246,7 +1246,7 @@ flushes. Check those settings before allowing reclamation. On ext4 a rename
 marks the renamed inode dirty in the journal transaction, and a full file
 fsync commits through that transaction. [ext4 rename](https://github.com/torvalds/linux/blob/master/fs/ext4/namei.c) · [ext4 fsync](https://github.com/torvalds/linux/blob/master/fs/ext4/fsync.c)
 
-Routine cleanup aims for 20% free up to 150 GiB (MY-58), so copies can
+Routine cleanup aims for 20% free up to 150 GiB, so copies can
 age before writes reach the disk floor. When the queue also runs a worker,
 a job ready except for disk space can raise that target on their shared
 volume. The planner includes outstanding writes and subtracts what the
@@ -1297,7 +1297,7 @@ space needs headroom, and fetch an affected blob by SHA-256.
 Each worker lends Mycelium one storage reservation, `storage_gb` in its
 config (`myce install worker --storage-gb N`).
 Its caches, environments, inputs, models and attempt writes all count
-against it, and it never takes the volume below the MY-58 floor. Without
+against it, and it never takes the volume below the disk floor. Without
 `storage_gb`, writes may use the room above the floor and the hourly pass
 restores free space to 20% of the volume or 150 GiB, whichever is smaller.
 To change it,
@@ -2163,7 +2163,7 @@ rule back if it is gone.
 
 Each worker's storage reservation governs its admission (see
 [the worker storage reservation](#v7-worker-storage-reservation)). The queue
-file store keeps the disk floor (about 40 GiB free, MY-58) as its limit.
+file store keeps the disk floor (about 40 GiB free) as its limit.
 
 Inspect checkpoint evidence with `myce status JOB_ID --history`.
 

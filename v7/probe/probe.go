@@ -302,7 +302,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	return s, nil
 }
 
-// presence is the machine's kind and the owner's switch (MY-65, MY-72). A
+// presence is the machine's kind and the owner's switch. A
 // personal machine's switch is its worker itself: the menu-bar app's On
 // starts the worker's launch agent and Off runs myce leave --now, so a
 // running worker is a machine switched On, which lends fully.
@@ -347,7 +347,7 @@ func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 }
 
 // watch is the probe's own loop for what must not wait for the worker's
-// next sample: the owner's return on a personal machine (MY-65 freezes
+// next sample: the owner's return on a personal machine (work freezes
 // within a second) and the machine waking. Sleep notices arrive from the
 // platform as they happen.
 func (p *local) watch(ctx context.Context) {
@@ -395,7 +395,7 @@ func (p *local) watch(ctx context.Context) {
 }
 
 // watchPeriod is how often the owner's input and the clocks are read: under
-// MY-65's one second to freeze, with input idle time cheap to read.
+// one second to freeze, with input idle time cheap to read.
 const watchPeriod = 250 * time.Millisecond
 
 // ownerHere decides presence from input idle time against the owner's usual

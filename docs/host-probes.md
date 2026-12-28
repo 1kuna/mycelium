@@ -1,7 +1,7 @@
 # Host observations
 
 Workers measure their own machine; placement uses what was measured, never a
-fleet-wide constant (MY-34). This page lists what is observed and where it
+fleet-wide constant. This page lists what is observed and where it
 comes from, for operators reading status.
 
 ## Inventory and freshness

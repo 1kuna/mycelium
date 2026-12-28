@@ -51,7 +51,7 @@ entries:
       result: [python3, scripts/analyze.py, --check]
 ```
 
-Plain commands default to credential protection (MY-25). Use
+Plain commands default to credential protection. Use
 `advanced: {isolation: ci}` for builds and tests that need a private home.
 On macOS, every mode uses Seatbelt and macOS rejects a second profile.
 See [native isolation](native-isolation.md).
@@ -66,7 +66,7 @@ and requeues elsewhere, and `entry_coverage.findings` in status names the type
 and fix. Any recipe change clears the skips. Each target names an OS and architecture, for example
 `targets: [{os: linux, arch: arm64, platform: cpu}]`. Use `darwin` for macOS.
 The `myce run --os` flag applies to project commands; entries use their own targets. Production entries keep explicit targets until each machine kind has accepted
-output parity (MY-19, MY-51).
+output parity.
 
 Before submitting, run `myce portability --entry NAME` for coverage and
 `myce run --resolve --entry NAME` for current eligibility. Both read
@@ -294,7 +294,7 @@ no fleet token.
 
 ## Write an extension
 
-New integrations use adapter entries with `variants` ([MY-22](DECISIONS.md#my-22)).
+New integrations use adapter entries with `variants`.
 An existing extension folder names its work by the extension's own name
 (`extension:NAME`), with one native implementation per target, each qualified
 against a recorded baseline before it gets real work. Each variant has its own

@@ -7,7 +7,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Security invariant (MY-23): the job environment never holds the fleet's
+// Security invariant: the job environment never holds the fleet's
 // variables or a credentialed proxy from the worker, whatever run.env or
 // the environment's activation say.
 func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {

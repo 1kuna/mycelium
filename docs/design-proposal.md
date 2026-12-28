@@ -1,7 +1,7 @@
 # Mycelium v3: product spec
 
 This is the approved design. It says what Mycelium does. [Decisions](DECISIONS.md)
-holds the maintainer's rulings by MY number. How each behaviour is carried out
+holds the maintainer's rulings by subject. How each behaviour is carried out
 lives in the guides and the [operations runbook](operations.md) linked from each
 section, and in the code and tests. Laptop tests establish behaviour; native
 qualification and deployment need their own evidence.
@@ -13,16 +13,14 @@ of that.
 
 ## What it is
 
-One open, general-purpose cluster for any project and any kind of compute
-(MY-11, MY-52). Agents submit jobs; Mycelium keeps them running on the machine
+One open, general-purpose cluster for any project and any kind of compute. Agents submit jobs; Mycelium keeps them running on the machine
 that makes the most sense and returns the results to whoever submitted them. It
 creates no work of its own. No machine sits idle because its "own" project is
 quiet. Nothing in it is specific to one deployment: production windows, host
-roles and project holds live in the queue's own policy database, never in code
-(MY-01, MY-29).
+roles and project holds live in the queue's own policy database, never in code.
 
 One mycelium is the cluster; a **hypha** is one machine, with its CPU, RAM and
-accelerators as components (MY-06).
+accelerators as components.
 
 | Part | Where it runs | What it does |
 |---|---|---|
@@ -41,15 +39,15 @@ accelerators as components (MY-06).
    compatible machine from its last accepted save. Results are attempt-specific,
    so stale executions are rejected, and output writes must be safe to repeat.
 4. **One local network, one transactional queue.** One SQLite writer owns
-   decisions. The [failover design](design-queue-failover.md) (MY-40) keeps full
+   decisions. The [failover design](design-queue-failover.md) keeps full
    copies on other machines, so that another can take over. Payload files stay
    outside its log.
 5. **One machine is one hypha.** One worker owns the machine and shares its CPU
    and RAM once ([one machine, one worker](#one-machine-one-worker)).
 6. **Plain native commands.** Native processes, environments and sidecars are
    the one runtime. Docker is not required. Managed Docker input receives the
-   generic unknown-field error (MY-13, MY-49).
-7. **One version of each feature** (MY-64). Duplicate ways of doing the same
+   generic unknown-field error.
+7. **One version of each feature**. Duplicate ways of doing the same
    thing are removed; the web status page and npm environments stay.
 8. **One binary.** The queue survives restart with queued and running batch jobs
    intact; workers wait and reconnect.
@@ -66,24 +64,23 @@ qualified extension. Start with [START-HERE](START-HERE.md); the
 
 - **Needs, not hosts.** A job states the CPU, memory and accelerator it needs and
   which software variants exist, never which machine to use. It names a host or
-  platform only for a hard requirement, as one reasoned `advanced.pin`
-  (MY-27, MY-31, MY-69). Pins are an optional,
+  platform only for a hard requirement, as one reasoned `advanced.pin`. Pins are an optional,
   situational feature.
 - **A few up-front fields, the rest advanced.** Everything else sits under
-  `advanced`, where Mycelium picks defaults that change only when needed (MY-54).
-- **No GPU-to-CPU fallback** unless the job opts in explicitly (MY-54).
+  `advanced`, where Mycelium picks defaults that change only when needed.
+- **No GPU-to-CPU fallback** unless the job opts in explicitly.
   Unsupported hardware is reported, never silently replaced.
 - **Classes.** `production` work is never stopped for a lower class and can stop
   `experiment` work, the default. `interactive` lets serving jobs make room
   ahead of other non-production work. Only production or higher-ranked work
   can preempt an interactive job, which gets its full stop grace to exit.
-  [Interactive preemption ruling](DECISIONS.md#interactive-preemption-2026-12-11)
+  [Interactive preemption ruling](DECISIONS.md#priority-and-production)
 - **Results.** Only outputs from an attempt that passed its checks become the
   result. `myce result` verifies each file's size and SHA-256 as it downloads.
 - **Saving progress.** The queue gives each attempt `MYCE_CHECKPOINT_DIR`. A job
   that saves through the [checkpoint helper](files.md#resumable-jobs) can move and
   loses at most one save interval. Agents are told to save progress and told the
-  restart risk if they don't (MY-56).
+  restart risk if they don't.
 
 ### Submission identity and cancellation
 
@@ -106,7 +103,7 @@ When a worker asks for work, the queue considers only jobs that fit that
 machine's free memory, devices and policy, then picks:
 
 1. production, then interactive, then all other classes;
-2. within each group, urgent, normal, then low across projects (MY-78);
+2. within each group, urgent, normal, then low across projects;
 3. recent project fair share (24-hour half-life);
 4. within a project, ready downstream stages, then deadlines, age and ID.
 
@@ -115,15 +112,15 @@ within the fence, or yields when the head can start. Higher priority reclaims
 low work immediately. Low requires tested saves or restart permission.
 Fair share alone never interrupts running work.
 
-- **Least valuable machine that fits** (MY-18). Among eligible machines, rare
+- **Least valuable machine that fits**. Among eligible machines, rare
   capability (large accelerator memory, a unique accelerator) is kept free for
   work only it can do. An idle scarce machine still runs work when cheaper ones
   are busy.
-- **Production priority covers only what production needs** (MY-50, MY-30).
+- **Production priority covers only what production needs**.
   On a GPU host it claims the devices and memory it needs, never the whole
   machine; the host's other CPU and memory keep serving other work. No machine
   is hard-reserved, and there is no idle production cooldown.
-- **Making room** (MY-56). When higher-tier work needs capacity, the queue
+- **Making room**. When higher-tier work needs capacity, the queue
   pauses or moves lower-tier work on one chosen host, preferring idle capacity
   anywhere. Saving jobs move from their last save; non-saving lower-tier work
   may restart from scratch. Production waits for exact release, never for
@@ -137,7 +134,7 @@ The [scheduling guide](scheduling.md) covers the priority policy and API.
 
 When ready work has a hard requirement that exactly one physical machine can
 meet, portable work already running there moves to another qualified machine
-through the ordinary move path (MY-18, MY-26). Only saving work with verified
+through the ordinary move path. Only saving work with verified
 progress, or experiments explicitly marked disposable, can yield; production
 never yields to non-production. A save is only resumed on platforms its author
 declared and tested in `resume_compatibility`.
@@ -176,7 +173,7 @@ head, or a paused job and its owner.
   while a ready job that could use it doesn't start there counts as
   idle-while-waiting under the blocking rule's code. That time is legitimate only
   under a reason another owner holds, or a Mycelium reason still inside its `by`.
-  Everything else is a defect. Status shows it live as MY-52's first number, with
+  Everything else is a defect. Status shows it live as idle hours, with
   the rule named. A defect that survives a pass after the machine's next fresh
   check-in raises a health alert.
 
@@ -188,7 +185,7 @@ card count, and *machine* is the host.
 | Term | Learned from | With no history |
 |---|---|---|
 | Duration: decayed mean and spread | accepted attempts' run time | unknown |
-| Peak RAM and card memory | memory v2's rule, unchanged and computed where it is today (MY-60) | the first-run floor |
+| Peak RAM and card memory | memory v2's rule, unchanged and computed where it is today | the first-run floor |
 | Success: accepted ÷ finished | attempts that ended for a job or machine cause | 1 |
 | Setup: build, qualification, staging | measured build seconds per recipe and machine; uncached input bytes over the machine's measured staging rate | zero when prepared, else unknown |
 | Confidence | effective sample count per term | zero |
@@ -199,13 +196,13 @@ card count, and *machine* is the host.
   (R6), then to nothing. A job's own attempts outrank its kind's.
 - Decay lets estimates follow new drivers and data. A hardware or driver
   fingerprint change resets that machine's setup term.
-- No benchmark, sweep, probe or forecast feeds it (MY-49). Duration and peaks
+- No benchmark, sweep, probe or forecast feeds it. Duration and peaks
   come only from accepted attempts. Success also has to count failures, so it
   counts every attempt with an attributed job or machine cause. Planned stops
   and cancellations teach it nothing.
 
 **3. One placement objective.** Rank stays a hard order, not a weight: heads are
-taken by class band, job priority, fair share and age (MY-70, MY-78). Within that
+taken by class band, job priority, fair share and age. Within that
 order, each head takes the route with the least expected time to an accepted
 result:
 
@@ -216,7 +213,7 @@ start the fence already computes.
 
 - **Ties keep today's order.** Two routes whose `T` differ by less than their
   combined spread tie. Today's order then decides: fewer jobs whose only
-  opening is there, the least scarce machine (MY-18), CPU work off card
+  opening is there, the least scarce machine, CPU work off card
   machines, a warm cache, an existing environment, the smaller machine, then
   the ID. With no history every spread is unbounded, so the objective is exactly
   today's order.
@@ -238,7 +235,7 @@ start the fence already computes.
 - **A failed route stays a route.** Its lower success makes it costlier, so the
   job tries elsewhere first, and returns when that route is the best or the
   only one. An explicit `give_up_at` still ends the job.
-- **Preemption and moves keep their rules** (MY-26, MY-30, MY-56, MY-70) and are
+- **Preemption and moves keep their rules** and are
   costed with the same estimates: a move costs the measured save plus setup at
   the destination.
 
@@ -263,7 +260,7 @@ critical maintenance.
   both. Elapsed time never proves release: capacity is reused only after exact
   cleanup.
 
-**On a personal machine, owner return freezes instead** (MY-65). The job's
+**On a machine configured to freeze on owner return**. The job's
 process group is frozen at once and the owner gets the machine back. If the owner
 steps away within their usual pause the job simply continues. If they stay, a
 saving job thaws at background priority, saves and moves; a job that can't save
@@ -273,15 +270,14 @@ elsewhere from its last accepted save straight away.
 ## Machines joining, leaving and loss
 
 **Joining.** `myce attach` on any fleet machine prints one line. Pasting it on a
-new machine installs the worker, and someone on the fleet approves that computer
-(MY-08). Scripts and the personal apps use a one-time ticket from `myce invite`.
+new machine installs the worker, and someone on the fleet approves that computer. Scripts and the personal apps use a one-time ticket from `myce invite`.
 A battery or laptop chassis makes it a personal machine automatically, and a
 personal machine joins without a NAS, using the queue's verified file transport. See
 [onboarding](operations.md#4-add-each-other-machine).
 
-**Lending.** A personal machine lends while its owner is away, it is on external
-power and it is cool; a plugged-in lending Mac stays awake (MY-65). While lending
-it offers what is actually free, with no authored budget (MY-63). A dedicated
+**Lending.** Owner-switched machines default to off and keep lending during owner activity while on. Automatic lending requires the owner to be away, external
+power and a cool machine. A plugged-in lending Mac stays awake. While lending
+it offers what is actually free, with no authored budget. A dedicated
 machine lends whenever it is up.
 
 **Leaving.** `myce leave` stops new work at once and moves running work through
@@ -316,7 +312,7 @@ job may set `give_up_at` to fail instead of waiting forever.
 ## One machine, one worker
 
 The physical machine is the hypha: one host ID, one worker session, one CPU and
-RAM ledger (MY-30). A second inventory-bearing worker on the same machine is
+RAM ledger. A second inventory-bearing worker on the same machine is
 refused. A multi-GPU host is one machine: Mycelium runs one job per card, fills
 idle cards with experiments, or gives one job several cards of that host,
 whichever serves the running projects best. A job no single card holds gets
@@ -325,36 +321,34 @@ machines stays deferred (#69).
 
 ## Capacity
 
-Limits are measured or physical, never arbitrary (MY-34). No queue-owner
-approval is needed to run what a host can run (MY-44).
+Limits are measured or physical, never arbitrary. No queue-owner
+approval is needed to run what a host can run.
 
-- **Memory** (MY-60, MY-63). Discrete accelerator memory and host memory are
-  separate needs; a unified-memory machine has one pool, never counted twice
-  (MY-29). Admission uses live available memory minus a small measured margin
+- **Memory**. Discrete accelerator memory and host memory are
+  separate needs; a unified-memory machine has one pool, never counted twice. Admission uses live available memory minus a small measured margin
   and the measured use of programs outside Mycelium. A job's
   size is learned from its own clean runs; declared figures are estimates. A run
   can be stopped at an explicit opt-in limit, a card's capacity or the worker
   slice's ceiling. Where the OS can't fence an attempt's memory, the worker stops
   an attempt that grows past its expected peak while the host is inside its
-  reserve, at once and in any tier (MY-59). Design:
+  reserve, at once and in any tier. Design:
   [memory model](v7/memory-model.md); fields: [memory reference](scheduling.md#unified-host-ram-admission-and-pressure).
-- **CPU** (MY-61). A job is charged the cores it actually uses, learned from
+- **CPU**. A job is charged the cores it actually uses, learned from
   comparable clean runs; with no history it is charged what it declared.
   CPU-only jobs run on GPU-less Linux and macOS workers.
-- **Disk** (MY-58). Admission keeps about 40 GiB free. Every cache and store
+- **Disk**. Admission keeps about 40 GiB free. Every cache and store
   shares the room above the floor. Worker maintenance also frees idle cache
   to target 20% free, up to 150 GiB, with the admission floor as a minimum.
   Running attempts, queued jobs and currently selected production digests keep
   their cache entries. A rollback can rebuild an evicted historical digest
   from its registration. Queue results follow their own retention window.
-- **Ruled exceptions.** The agents' workstation keeps its small slice (MY-45,
-  MY-62) and the CUDA node a 4 GB owner reserve (MY-48). Host roles keep the
-  always-on services host light so its GPUs stay schedulable (MY-45).
+- **Ruled exceptions.** The agents' workstation keeps its small slice and the CUDA node a 4 GB owner reserve. Host roles keep the
+  always-on services host light so its GPUs stay schedulable.
 
 ### Shared interactive host profile
 
 A shared host such as the agents' workstation lends a small measured slice for
-light CPU work, including tests and CI (MY-62), at background priority and only
+light CPU work, including tests and CI, at background priority and only
 when ordinary hosts can't take the work. Its owner outranks every tier: measured
 memory pressure or scheduling latency moves its jobs off through the move path.
 Setup and limits: [personal and shared hosts](operations.md#shared-interactive-hosts).
@@ -362,7 +356,7 @@ Setup and limits: [personal and shared hosts](operations.md#shared-interactive-h
 ## Native job isolation
 <a id="amendment-minimum-native-job-isolation-177-219-248"></a>
 
-Jobs never see the fleet token, and `MYCE_TOKEN` never reaches a payload (MY-23).
+Jobs never see the fleet token, and `MYCE_TOKEN` never reaches a payload.
 Every attempt gets a managed work and temp directory and a filtered environment.
 
 - New extension registrations run inside a kernel sandbox by default: rootless
@@ -371,9 +365,9 @@ Every attempt gets a managed work and temp directory and a filtered environment.
   stages are offline unless the job declares `needs.network: true` and a capable
   host exists; otherwise submission is refused at once.
 - An extension or entry may declare `isolation: unsandboxed` with a nonempty
-  reason (MY-24). Plain native jobs default to credential protection and opt
-  in to broader restrictions with `isolation: sandboxed` (MY-25). Dedicated
-  macOS workers can use separate standard accounts for plain jobs (MY-23).
+  reason. Plain native jobs default to credential protection and opt
+  in to broader restrictions with `isolation: sandboxed`. Dedicated
+  macOS workers can use separate standard accounts for plain jobs.
   Sandboxed stages, extensions, and workers without a separate job account
   facility use Seatbelt. macOS rejects a second Seatbelt profile.
 - Unsandboxed stages keep token and environment filtering, managed directories,
@@ -384,22 +378,21 @@ This is not hostile multitenancy. The guarantee table, limits and options are in
 
 ## Software: one instruction file, environments, extensions
 
-Any software plugs in when an agent writes one file, `.mycelium/adapter.yaml`
-(MY-17, MY-22, MY-20). It is strict YAML with named entries: command, needs,
+Any software plugs in when an agent writes one file, `.mycelium/adapter.yaml`. It is strict YAML with named entries: command, needs,
 targets, environment, source, inputs, outputs, checks and optional pieces.
 Profiles and extensions are the same kind of file. `myce run --entry NAME --wait
 --out DIR` freezes the files on disk, submits, waits and downloads verified
 outputs; a repeat with the same code and arguments returns the same job. See
 the [adapter guide](adapter.md).
 
-- **Extensions wrap existing software** (MY-12). Their author owns packages,
+- **Extensions wrap existing software**. Their author owns packages,
   variants and correctness; Mycelium provides environments, qualification and
   placement, never application rewrites. A variant names an exact OS,
   architecture and backend with its own environments, needs and checks, with no
   inheritance or fallback between variants.
 - **Integration.** Applications keep their own setup and connect through submit
   and wait or the model endpoint. Features are proven on Mycelium's own
-  workloads before a consumer integrates (MY-09).
+  workloads before a consumer integrates.
 - **Qualification.** A variant runs useful work on a machine only after that
   machine's own preparation and native check match the bundled baseline. The
   first demand triggers this automatically; no SSH or manual setup is involved.
@@ -410,7 +403,7 @@ the [adapter guide](adapter.md).
 ### Project-supplied environments
 
 A project's uv, Pixi or npm lock travels with its instruction file, with no
-operator registration or queue restart (MY-44). Each worker builds and verifies
+operator registration or queue restart. Each worker builds and verifies
 its own copy from the exact locked recipe. A build that fails on one worker
 excludes only that worker and target; others still build and run the job. When
 every compatible builder has failed, the job fails with one finding and one
@@ -420,14 +413,14 @@ action. See [environments](environments.md#project-lock-files).
 <a id="portability-advice-and-variant-eligibility"></a>
 
 Agents can run any software on any machine except under hard requirements, and
-Mycelium does as much of the porting work as it can (MY-26, MY-27).
+Mycelium does as much of the porting work as it can.
 
 - `myce portability` reads live inventory and the job's metadata and says which
   targets work, which lack a recipe or qualification, and when adding a variant
   would widen placement or relieve a scarce machine. Advice never runs, qualifies
   or moves work.
 - Status and job GET show each variant's eligibility against current machines.
-- **Production approval** (MY-19, MY-51). A variant joins production, or a split,
+- **Production approval**. A variant joins production, or a split,
   only after its outputs match the reference within the project's accuracy
   criteria on a machine of that kind. The project then approves that kind of
   machine (OS, architecture, accelerator platform), never a named host. Known
@@ -441,16 +434,15 @@ and [status](status.md).
 - **With or without a NAS.** The queue stores SHA-256-identified files and serves
   resumable transfers. Explicit NAS roots stay supported for model snapshots,
   shared files and the queue's second copies. One store is not a backup.
-- **Inputs are processed from local disk** (MY-36). Every input is copied to the
+- **Inputs are processed from local disk**. Every input is copied to the
   executing machine first, whatever its size; shared read-only inputs are cached
   and verified per machine.
 - **Outputs and saves are published only after verified transfer**, from the
   attempt the queue accepted.
 - **Checkpoints.** A save is a monotonic generation written whole, then accepted
   by the queue. Resuming uses the newest accepted generation; clocks and file
-  times never decide progress. Checkpoint status comes from the executing worker
-  (MY-43).
-- **Retention.** Finished jobs' files are kept 3 days, then reclaimed (MY-47).
+  times never decide progress. Checkpoint status comes from the executing worker.
+- **Retention.** Finished jobs' files are kept 3 days, then reclaimed.
   With `advanced: {worker_data: ephemeral}`, the worker deletes its copy
   of the attempt's data once results are accepted and verifies the deletion.
   Verified wheel-only environments can be reused through attempt-owned views.
@@ -462,7 +454,7 @@ See [files](files.md).
 
 ## Pieces and dependencies
 
-Splitting follows measured capability and output parity (MY-07, MY-19).
+Splitting follows measured capability and output parity.
 
 - A job can declare up to 256 independent pieces and a concurrency limit. Each
   piece is an ordinary job with its own attempts and accepted outputs. The caller
@@ -486,7 +478,7 @@ and a production start window begins at readiness.
 
 A job declares the model weights it needs as `model_snapshots` and runs its
 model server as a native sidecar, which lives and dies with the attempt. The
-queue-hosted model catalog and `/v1` endpoint were removed (MY-69). See
+queue-hosted model catalog and `/v1` endpoint were removed. See
 [services](services.md).
 
 ## Host maintenance
@@ -498,25 +490,24 @@ placement. `myce host off --stop` also stops current work through the move
 path. With `--until`, off creates an independent timed hold. Exceptions
 only narrow that hold, and production stays exempt unless explicitly
 confirmed. `host on HOST --hold ID` lifts just that hold.
-Worker binary upgrades preserve running work (MY-55). `status --wait` succeeds only when fresh worker
+Worker binary upgrades preserve running work. `status --wait` succeeds only when fresh worker
 reports show no known work or cleanup left. See the
 [runbook](operations.md#day-to-day-controls) and
 [queue maintenance reference](operations.md#hosts-and-devices).
 
 ## Upgrades and state formats
 
-- **One runtime** (MY-03, MY-42). Only the previous release interoperates, for
+- **One runtime**. Only the previous release interoperates, for
   rolling upgrades. Pre-v3 state is refused, not converted: each state root
   carries a `.myce-format` marker and an unmarked non-empty root stops startup
   with `legacy_state_present`. Fix forward.
-- **Updates keep running work** (MY-55). Replacing Mycelium's binary on a host
+- **Updates keep running work**. Replacing Mycelium's binary on a host
   never stops or waits for its running work; the new release takes it over.
-- **Fleet release convergence** (MY-21, MY-35). The signed release approved
+- **Fleet release convergence**. The signed release approved
   with `myce release approve` is the fleet target. The queue updates first.
   Workers fetch and verify their own artifact when they check in and can
   preserve execution custody. Only Mycelium's own binary is replaced.
-  An urgent update may use explicit host maintenance to checkpoint work
-  (MY-39).
+  An urgent update may use explicit host maintenance to checkpoint work.
 - **Open production work.** Planned drains keep at least one host able to start
   each queued production stage, including stages waiting on `after:`.
 
@@ -527,7 +518,7 @@ Procedure: [rolling fleet upgrades](operations.md#rolling-fleet-upgrades).
 `myce status` shows every machine, job and the reason each waiting job waits.
 The web status page, opened with `myce watch`, shows the same work live as one
 picture. Default output stays small; heavy history is shown on
-request (MY-43). Agents wait on many jobs with one batched call. The queue
+request. Agents wait on many jobs with one batched call. The queue
 derives health alerts from check-ins, maintenance and attempt outcomes and can
 deliver them to a local hook, never with the fleet token. See [status](status.md)
 and the [health contract](status.md).
@@ -550,4 +541,4 @@ placement and verified file transport.
 
 Later: one job across several machines (#69), wider resource vision (#17, #22),
 automatic dependency detection for arbitrary projects, and the
-[queue takeover](design-queue-failover.md) (MY-40).
+[queue takeover](design-queue-failover.md).

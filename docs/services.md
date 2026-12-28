@@ -880,7 +880,7 @@ reply's `release_confirmed`, not r6.77's `execution_release`.
 
 ## A model server in a native job instead of a container image
 
-Mycelium doesn't run container images ([MY-49](DECISIONS.md#my-49)). Run the
+Mycelium doesn't run container images. Run the
 same stack natively:
 
 - **Software:** a pinned `requirements.txt` or `uv.lock` for the target
