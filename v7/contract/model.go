@@ -191,6 +191,7 @@ type DarwinRepair struct {
 // DarwinJobRetirement describes permanently retired slot UIDs and what
 // remains in their protected storage. Free disk already includes its use.
 type DarwinJobRetirement struct {
+	PendingCleanup    int                     `json:"pending_cleanup,omitempty"`
 	Retired           int                     `json:"retired"`
 	KnownBytes        uint64                  `json:"known_bytes"`
 	Unmeasured        int                     `json:"unmeasured"`
