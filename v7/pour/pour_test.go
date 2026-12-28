@@ -2899,8 +2899,15 @@ func TestUnknownWorkWaitsOnlyForNews(t *testing.T) {
 			if serves {
 				want = c.beside
 			}
-			if pl := New().Plan(w.snapshot()); len(pl.Starts) != want {
+			pl := New().Plan(w.snapshot())
+			if len(pl.Starts) != want {
 				t.Errorf("%s, beside production %t: %d start, want %d", name, serves, len(pl.Starts), want)
+			}
+			if name == "it has only begun" {
+				why := pl.Reasons["new"]
+				if why.Code != contract.ReasonWaitingForRoom || why.Detail != "waiting for memory readings from other jobs whose size is still unknown" {
+					t.Errorf("beside production %t: wrong wait reason: %+v", serves, why)
+				}
 			}
 		}
 	}
