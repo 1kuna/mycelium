@@ -160,7 +160,9 @@ func (h linuxHost) admit(p *plan) error {
 	case len(p.Policy.ImageCopies) > 0 && (h.enforcer != "bwrap" || p.Policy.PrivateWheelCache == ""):
 		return fmt.Errorf("%w: runtime requires bubblewrap to protect the copy", contract.ErrImageCopyUnavailable)
 	case h.enforcer == "":
-		return fmt.Errorf("runtime: this host has no usable kernel sandbox: install bubblewrap or enable Landlock ABI 3")
+		return &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: launchUnavailable, Reason: contract.LinuxSandboxRequired,
+		}}
 	case p.Overlay != nil && h.enforcer != "bwrap":
 		return fmt.Errorf("runtime: environment overlay requires bubblewrap")
 	case h.enforcer != "bwrap" && len(p.Policy.ReadOnly) > 0:
