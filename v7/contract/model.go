@@ -1291,6 +1291,7 @@ type Snapshot struct {
 }
 
 type MachineView struct {
+	AgentHost    bool              `json:"agent_host,omitempty"`
 	Holds        HostHolds         `json:"holds,omitempty"`
 	LastSeen     time.Time         `json:"-"`          // when the queue accepted the last check-in
 	Preparing    map[string]uint64 `json:",omitempty"` // builds offered or under way -> the disk each was admitted with
@@ -2058,6 +2059,7 @@ type Sized struct {
 }
 
 type Start struct {
+	HostChoice    string    `json:"host_choice,omitempty"`
 	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
 	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
 	AfterPrewarm  string    `json:",omitempty"` // recipe selected before this start on the same machine

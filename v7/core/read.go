@@ -383,6 +383,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}
+		if cur.HostChoice != "" && j.State == contract.StateRunning {
+			out.Reason = strings.TrimSpace(out.Reason + " " + cur.HostChoice)
+		}
 		if cur.App != nil && j.State != contract.StateQueued {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
 		}

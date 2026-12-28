@@ -299,7 +299,7 @@ type HostOff struct {
 	Hold                 *HostHold `json:"hold,omitempty"`
 	Lift                 string    `json:"lift,omitempty"`
 	Yes                  bool      `json:"yes,omitempty"`
-	Action               string    `json:"action,omitempty"` // hold, lift, profile or clear_profile, empty for off/on
+	Action               string    `json:"action,omitempty"` // hold, lift, profile, clear_profile, agents or clear_agents, empty for off/on
 	InteractiveReserveGB uint64    `json:"interactive_reserve_gb,omitempty"`
 
 	Machine        string     `json:"machine"`
@@ -311,6 +311,7 @@ type HostOff struct {
 }
 
 type HostState struct {
+	AgentHost            bool              `json:"agent_host,omitempty"`
 	Holds                HostHolds         `json:"holds,omitempty"`
 	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
 	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role

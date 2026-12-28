@@ -21,7 +21,7 @@ import (
 	"mycelium/v7/env"
 )
 
-const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST --shared=true|false [flags]"
+const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST (--agents=true|false | --shared=true|false [flags])"
 
 // host turns a machine or one device off or on, or reads its state; --wait
 // reads until fresh reports show no known work or cleanup left.
@@ -44,11 +44,12 @@ func host(ctx context.Context, s stdio, args []string) error {
 		f.BoolVar(&waitFlag, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
 	}
-	var shared bool
+	var shared, agents bool
 	if action == "on" {
 		f.StringVar(&r.Lift, "hold", "", "lift only this timed hold ID")
 	}
 	if action == "profile" {
+		f.BoolVar(&agents, "agents", false, "use this agent host last for ordinary jobs")
 		f.BoolVar(&shared, "shared", false, "enable or remove the queue's shared host profile")
 		f.Uint64Var(&r.InteractiveReserveGB, "interactive-reserve-gb", 0, "minimum available GiB to leave for the owner")
 	} else if action == "status" {
@@ -88,12 +89,18 @@ func host(ctx context.Context, s stdio, args []string) error {
 		r.Action = "lift"
 	}
 	if action == "profile" {
-		if !isSet(f, "shared") || f.NArg() != 1 {
+		if isSet(f, "agents") == isSet(f, "shared") || f.NArg() != 1 || isSet(f, "agents") && isSet(f, "interactive-reserve-gb") {
 			return errors.New(hostUsage)
 		}
-		r.Action = "clear_profile"
-		if shared {
+		if isSet(f, "agents") {
+			r.Action = "clear_agents"
+			if agents {
+				r.Action = "agents"
+			}
+		} else if shared {
 			r.Action = "profile"
+		} else {
+			r.Action = "clear_profile"
 		}
 	}
 	device := f.NArg() == 2 && action != "status"
