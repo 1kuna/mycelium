@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -415,10 +416,11 @@ func supervise(path string, disposable bool) int {
 		return fault(err)
 	}
 	watchSuite := testChild && p.TestScratch != ""
+	var suiteEnded atomic.Bool
 	if watchSuite {
 		done := make(chan struct{})
 		defer close(done)
-		if err := watchTestSuite(p.TestScratch, ctl, done); err != nil {
+		if err := watchTestSuite(p.TestScratch, ctl, done, &suiteEnded); err != nil {
 			return fault(err)
 		}
 	}
@@ -426,8 +428,7 @@ func supervise(path string, disposable bool) int {
 	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	// The worker tears down cgroups. A test suite may take that worker
 	// with it, so its supervisor also collects orphaned children.
-	reap := !p.KernelGroup || watchSuite
-	if reap {
+	if !p.KernelGroup || watchSuite {
 		if err := track(); err != nil {
 			return fault(err)
 		}
@@ -534,7 +535,9 @@ func supervise(path string, disposable bool) int {
 	}
 	waitErr := cmd.Wait()
 	endEngines()
-	if reap {
+	// A live worker owns cgroup teardown. Waiting here would prevent it
+	// from receiving the exit it needs to start that teardown.
+	if !p.KernelGroup || suiteEnded.Load() {
 		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
 			return fault(err)
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -22,7 +23,7 @@ func RunTestChild() {
 	RunChild()
 }
 
-func watchTestSuite(path string, ctl io.Closer, done <-chan struct{}) error {
+func watchTestSuite(path string, ctl io.Closer, done <-chan struct{}, suiteEnded *atomic.Bool) error {
 	folder, err := os.OpenFile(path, unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return fmt.Errorf("open test suite scratch: %w", err)
@@ -36,11 +37,13 @@ func watchTestSuite(path string, ctl io.Closer, done <-chan struct{}) error {
 			}
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: lock test suite scratch:", err)
+				return
 			}
 			break
 		}
 		// EOF asks the confined launcher to end its members. It already
 		// handles XPU jobs cooperatively. Hold the scratch lock until exit.
+		suiteEnded.Store(true)
 		_ = ctl.Close()
 		<-done
 	}()
