@@ -1232,6 +1232,9 @@ func TestInit(t *testing.T) {
 	if code != 0 || stdout != want {
 		t.Fatalf("exit %d stdout %q stderr %q", code, stdout, stderr)
 	}
+	if _, err := os.Stat(".mycelium/adapter.yaml"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // standInPixi writes an empty lock without solving or downloading anything.

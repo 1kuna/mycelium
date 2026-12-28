@@ -435,7 +435,11 @@ func mustRepeat(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 	for _, st := range pl.Starts {
 		starts[st.Job] = st
 	}
-	for i, q := range New().(contract.Previewer).PreviewReplicas(s, len(s.Jobs)) { // a preview is what placement does
+	quotes := New().(contract.Previewer).PreviewReplicas(s, len(s.Jobs))
+	if len(quotes) != len(s.Jobs) {
+		t.Fatalf("preview returned %d quotes for %d jobs", len(quotes), len(s.Jobs))
+	}
+	for i, q := range quotes { // a preview is what placement does
 		if st, ok := starts[s.Jobs[i].ID]; ok != q.Ready || ok && (q.Machine != st.Machine || q.Variant != st.Variant || !slices.Equal(q.Devices, st.Devices)) {
 			t.Fatalf("%s: previewed %+v, placed %t %+v", s.Jobs[i].ID, q, ok, st)
 		}
