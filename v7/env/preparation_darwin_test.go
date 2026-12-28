@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -152,33 +153,29 @@ echo std > "$GOCACHE/entry"
 			if old.currentBuild() || !c.Hold(r.Key) {
 				t.Fatal("cannot recover running job's old environment")
 			}
+			defer c.Release(r.Key) // the old job outlives both acquisitions
+			before, err := os.Stat(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ready := func() bool { return slices.Contains(c.Ready(contract.Inventory{}), r.Key) }
+			req.BuildRunning = func(running bool) {
+				if running && ready() {
+					t.Fatal("advertised the environment during preparation")
+				}
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			done := make(chan error, 1)
-			go func() { _, err := c.acquire(ctx, r, req, io.Discard); done <- err }()
-			for {
-				c.mu.Lock()
-				waiting := c.usersChanged != nil
-				c.mu.Unlock()
-				if waiting {
-					break
-				}
-				select {
-				case err := <-done:
-					t.Fatalf("did not wait for running job: %v", err)
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
-				case <-time.After(time.Millisecond):
-				}
-			}
-			if len(run.started()) != 0 || !exists(tool) {
-				t.Fatal("old installation changed while still held")
-			}
-			c.Release(r.Key)
-			if err := <-done; err != nil {
+			if _, err := c.acquire(ctx, r, req, io.Discard); err != nil {
 				t.Fatal(err)
 			}
 			c.Release(r.Key)
+			if after, err := os.Stat(tool); err != nil || !os.SameFile(before, after) {
+				t.Fatal("replaced the running job's compiler")
+			}
+			if !ready() {
+				t.Fatal("environment still unavailable after preparation")
+			}
 			m, err := readMarker(dir)
 			if err != nil || !m.matches(r) || !exists(tool) || m.PixiBuildVersion != old.PixiBuildVersion {
 				t.Fatalf("lost usable install: %v", err)

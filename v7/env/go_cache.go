@@ -26,12 +26,9 @@ func canSeedGo(req contract.EnvRequest) bool {
 		req.ViewRoot == "" && req.Extension == nil && len(req.Recipe.Build) == 0
 }
 
-// An old worker may still have a job using this installation. Keep the
-// toolchain in place and publish the new marker after those readers leave.
+// The key lock serializes installers and our hold prevents eviction.
+// Existing jobs keep using the same toolchain while we add the seed.
 func (c *Cache) upgradeGoCache(ctx context.Context, dir string, req contract.EnvRequest, m *marker, logs io.Writer) error {
-	if err := c.waitToReplace(ctx, m.Key); err != nil {
-		return err
-	}
 	if err := c.settle(ctx, dir, false, logs); err != nil {
 		return err
 	}
