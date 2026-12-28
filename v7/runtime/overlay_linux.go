@@ -63,7 +63,10 @@ func (r *Runner) prepareVolatileOverlays(ctx context.Context, dirs contract.Atte
 }
 
 func cleanupVolatileOverlays(p *plan) {
-	if len(p.VolatileOverlays) == 0 {
+	// A private command loses its mounts on exit, but the worker must
+	// keep its bytes until the queue confirms acceptance or release.
+	// Its verified attempt-tree deletion covers both upper and work.
+	if p.PrivateData || len(p.VolatileOverlays) == 0 {
 		return
 	}
 	base := filepath.Join(p.Dirs.Root, ".myce-volatile")

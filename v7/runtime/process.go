@@ -215,7 +215,7 @@ func (p *process) Kill() error {
 	err := p.g.kill()
 	if err == nil {
 		// Kill waits for the payload cgroup, but the supervisor can still be
-		// draining its exit record. Remove disposable views before returning
+		// draining its exit record. Remove non-private views before returning
 		// so callers can safely remove the attempt directory immediately.
 		cleanupVolatileOverlays(p.plan)
 	}
@@ -522,8 +522,8 @@ func (p *process) watch(wait func() error) {
 	}
 	p.g.close()
 	// A killed supervisor cannot run its own deferred cleanup. Once the
-	// process group is proven empty, discard its volatile upper layers before
-	// publishing completion so a worker restart never adopts stale scratch.
+	// process group is proven empty, discard non-private views. The worker
+	// settles private data under its deletion journal.
 	cleanupVolatileOverlays(p.plan)
 	if p.plan.GPUServer != "" {
 		os.RemoveAll(p.plan.GPUServer) // the server went with the tree

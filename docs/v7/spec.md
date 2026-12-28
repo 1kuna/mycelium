@@ -183,7 +183,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   the worker deletes and verifies the private attempt tree and custody
   payload after the queue accepts the result. The tree includes staged
   source, shared inputs, private or gated model snapshots, outputs, checkpoints, scratch,
-  logs and any attempt-private environment or downloads.
+  logs and any attempt-private environment or downloads. A private command
+  loses its temporary mounts at exit. The upper and work directories stay
+  in the attempt tree until its verified deletion.
   The worker may reuse a content-addressed environment and package downloads
   when it verifies a pinned uv lock uses public PyPI or PyTorch packages,
   and a model snapshot the hub offers to anyone.

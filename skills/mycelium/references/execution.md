@@ -23,8 +23,9 @@ directory, such as `./.scratch`, writes into `work/` instead.
 On Linux workers with bubblewrap and a kernel that supports it, `tmp/` and
 `scratch/` use a volatile overlay view by default. The view avoids forcing
 short-lived synced files to the device, then is discarded when the attempt
-ends. The worker falls back to ordinary folders when the view cannot be
-mounted and records that reason in the job environment status. `work/` stays
+ends. For private jobs, the underlying files remain part of the attempt tree
+until the queue confirms acceptance or release. If mounting fails, the worker
+uses ordinary folders and records why in the job environment status. `work/` stays
 on ordinary storage because it contains source, outputs and restart state.
 Tools that require an ordinary filesystem can use `MYCE_WORK_DIR`.
 Resident pipelines and translated GPU jobs keep scratch on ordinary storage
