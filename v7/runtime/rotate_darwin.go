@@ -432,7 +432,7 @@ func (ledger *darwinRotationLedger) refreshRetiredResidue(ctx context.Context, r
 			switch {
 			case !slices.ContainsFunc(account.Residue, darwinCacheResidue):
 				account.RetryCleanup = 0
-			case finished && !slices.ContainsFunc(account.Residue, func(dir darwinResidue) bool { return darwinCacheResidue(dir) && dir.Bytes > 0 }):
+			case finished:
 				account.RetryCleanup = now.Add(time.Hour).Unix()
 			}
 		}

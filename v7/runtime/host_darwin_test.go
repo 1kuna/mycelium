@@ -182,10 +182,20 @@ func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
 		}
 	}
 	locked := filepath.Join(nested, "0")
+	if err := os.Link(locked, filepath.Join(nested, "second-link")); err != nil {
+		t.Fatal(err)
+	}
 	if err := unix.Chflags(locked, unix.UF_IMMUTABLE); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = unix.Chflags(locked, 0) })
+	if err := os.Link(retained, filepath.Join(nested, "hard-link-outside")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chflags(retained, unix.UF_IMMUTABLE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Chflags(retained, 0) })
 	alias := filepath.Join(state, "attempts", "job-2")
 	if err := os.Symlink(root, alias); err != nil {
 		t.Fatal(err)
@@ -204,6 +214,10 @@ func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
 	}
 	if b, err := os.ReadFile(retained); err != nil || string(b) != "keep" {
 		t.Fatalf("retained file after removal: %q, %v", b, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(retained, &st); err != nil || st.Nlink != 1 || st.Flags&unix.UF_IMMUTABLE == 0 {
+		t.Fatalf("retained hard link: links=%d flags=%#x err=%v", st.Nlink, st.Flags, err)
 	}
 }
 

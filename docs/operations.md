@@ -665,8 +665,9 @@ space. Rotation stops only at the 40 GiB free-space floor. The inventory field
 `pending_cleanup` counts cache and temp folders awaiting cleanup. Maintenance
 wakes when work first appears and runs about once a minute while work remains.
 It visits the largest measured folders first in bounded passes outside the
-rotation lock. Busy accounts and protected folders wait before another
-attempt. Folders confirmed empty drop out of cleanup. Measurements of the
+rotation lock. Busy accounts and unfinished passes retry after two minutes.
+Protected residue from a completed pass retries hourly. Empty system-pinned
+directories can remain after a folder drops out of cleanup. Measurements of the
 audit-only siblings come from retirement. The UID stays reserved even after
 cleanup finishes.
 

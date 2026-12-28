@@ -87,6 +87,7 @@ func removeDarwinAttempt(path string, uid uint32) error {
 type darwinDeletion struct {
 	verify         func() error
 	clearUserFlags bool
+	keepPinned     bool
 }
 
 // Descend only into the directory that was inspected, on the parent's volume.
@@ -109,10 +110,11 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 		return unix.ESTALE
 	}
 	if d.clearUserFlags {
-		clearDarwinUserFlags(fd, st)
+		_ = clearDarwinUserFlags(fd, st)
 	}
 	for {
 		var first error
+		var pinned map[string]uint64
 		removed := false
 		err := visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
 			flags := 0
@@ -126,9 +128,6 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 				flags = unix.AT_REMOVEDIR
 			}
 			if err == nil {
-				if d.clearUserFlags && flags == 0 && entry.Flags&darwinUserLockFlags != 0 && entry.Nlink == 1 {
-					unlockDarwinFile(fd, child, entry)
-				}
 				// The initial account census can go stale while descending.
 				if d.verify != nil {
 					if err := d.verify(); err != nil {
@@ -138,7 +137,19 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				err = unlinkDarwinEntry(fd, child, entry, flags)
+				switch {
+				case d.keepPinned && flags == unix.AT_REMOVEDIR && entry.Flags&unix.SF_NOUNLINK != 0:
+					// The recursive pass already checked this directory's contents.
+					if pinned == nil {
+						pinned = make(map[string]uint64)
+					}
+					pinned[child] = entry.Ino
+					return nil
+				case d.clearUserFlags && flags == 0 && entry.Flags&darwinUserLockFlags != 0:
+					err = unlinkLockedDarwinFile(fd, child, entry)
+				default:
+					err = unlinkDarwinEntry(fd, child, entry, flags)
+				}
 			}
 			if err == nil {
 				removed = true
@@ -155,10 +166,22 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		if _, err := f.Readdirnames(1); err == io.EOF {
+		err = visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
+			inode, ok := pinned[child]
+			if !ok {
+				return unix.ENOTEMPTY
+			}
+			var entry unix.Stat_t
+			if err := unix.Fstatat(fd, child, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return err
+			}
+			if entry.Dev != expected.Dev || entry.Ino != inode || entry.Flags&unix.SF_NOUNLINK == 0 {
+				return unix.ESTALE
+			}
 			return nil
-		} else if err != nil || !removed {
-			return errors.Join(unix.ENOTEMPTY, err)
+		})
+		if !errors.Is(err, unix.ENOTEMPTY) || !removed {
+			return err
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return err
@@ -179,22 +202,46 @@ func unlinkDarwinEntry(parent int, name string, expected unix.Stat_t, flags int)
 
 const darwinUserLockFlags = unix.UF_IMMUTABLE | unix.UF_APPEND
 
-func unlockDarwinFile(parent int, name string, expected unix.Stat_t) {
+func unlinkLockedDarwinFile(parent int, name string, expected unix.Stat_t) (err error) {
 	// O_SYMLINK opens a link itself. O_EVTONLY avoids opening special files
-	// for data access. Leave files with links outside the attempt untouched.
+	// for data access.
 	fd, err := unix.Openat(parent, name, unix.O_EVTONLY|unix.O_SYMLINK|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return
+		return err
 	}
 	defer unix.Close(fd)
 	var st unix.Stat_t
-	if unix.Fstat(fd, &st) == nil && st.Dev == expected.Dev && st.Ino == expected.Ino && st.Nlink == 1 && st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		clearDarwinUserFlags(fd, st)
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
 	}
+	if st.Dev != expected.Dev || st.Ino != expected.Ino || st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return unix.ESTALE
+	}
+	locks := st.Flags & darwinUserLockFlags
+	if locks == 0 || st.Flags&(unix.SF_IMMUTABLE|unix.SF_APPEND) != 0 {
+		return unlinkDarwinEntry(parent, name, st, 0)
+	}
+	if err := clearDarwinUserFlags(fd, st); err != nil {
+		return err
+	}
+	defer func() {
+		// Restore the flags on the same inode if another name survives or
+		// unlink failed. Never reopen a path to restore them.
+		current := st
+		if statErr := unix.Fstat(fd, &current); statErr != nil {
+			err = errors.Join(err, statErr, unix.Fchflags(fd, int(st.Flags)))
+		} else if current.Nlink != 0 {
+			if restoreErr := unix.Fchflags(fd, int(current.Flags|locks)); restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("restore file flags: %w", restoreErr))
+			}
+		}
+	}()
+	return unlinkDarwinEntry(parent, name, st, 0)
 }
 
-func clearDarwinUserFlags(fd int, st unix.Stat_t) {
+func clearDarwinUserFlags(fd int, st unix.Stat_t) error {
 	if st.Flags&darwinUserLockFlags != 0 && st.Flags&(unix.SF_IMMUTABLE|unix.SF_APPEND) == 0 {
-		_ = unix.Fchflags(fd, int(st.Flags&^darwinUserLockFlags))
+		return unix.Fchflags(fd, int(st.Flags&^darwinUserLockFlags))
 	}
+	return nil
 }

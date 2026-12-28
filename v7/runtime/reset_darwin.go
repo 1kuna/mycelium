@@ -425,7 +425,7 @@ func emptyDarwinCache(ctx context.Context, root *os.Root, dir darwinResidue, ino
 		return dir, true
 	}
 	defer parent.Close()
-	deletion := darwinDeletion{verify: verify}
+	deletion := darwinDeletion{verify: verify, keepPinned: true}
 	if deletion.emptyFolder(ctx, int(parent.Fd()), dir.Name, unix.Stat_t{Dev: dir.Device, Ino: inode}) == nil {
 		return dir, false
 	}

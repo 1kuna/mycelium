@@ -114,6 +114,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
 	}
 	inv.Kind = kind(devices)
+	inv.LinuxSandboxUnavailable = inv.Kind.OS == "linux" && len(inv.Sandbox) == 0
 	if len(devices) > 0 {
 		inv.Forms, inv.FormVersion = []string{contract.FormGPU}, anygpu.Version()
 	}

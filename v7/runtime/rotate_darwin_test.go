@@ -610,6 +610,9 @@ func TestDarwinRetiredCacheRetry(t *testing.T) {
 	if got := ledger.status(); got.PendingCleanup != 1 || got.KnownBytes != 65536 {
 		t.Fatalf("stale accounting: %+v", got)
 	}
+	if retry := time.Unix(ledger.Retired[0].RetryCleanup, 0); time.Until(retry) < 59*time.Minute {
+		t.Fatalf("protected residue will be retried too soon: %v", time.Until(retry))
+	}
 	if names, err := darwinNames(root, "C"); err != nil || !slices.Equal(names, []string{"locked"}) {
 		t.Fatalf("unexpected survivors %v %v", names, err)
 	}
@@ -803,6 +806,45 @@ func TestDarwinRetiredAccountCleanup(t *testing.T) {
 		if files, err := os.ReadDir(filepath.Join(base, name)); err != nil || len(files) != 0 {
 			t.Fatalf("expected empty %s: %v %v", name, files, err)
 		}
+	}
+}
+
+func TestDarwinRetiredCleanupKeepsEmptyPinnedFolders(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getenv("MYCE_TEST_RETIRED_CONTAINER") == "" {
+		t.Skip("requires root on a disposable macOS runner")
+	}
+	base := t.TempDir()
+	temp := filepath.Join(base, "T")
+	pinned := filepath.Join(temp, "pinned")
+	child := filepath.Join(pinned, "pinned-child")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{pinned, child} {
+		if err := unix.Chflags(path, unix.SF_NOUNLINK); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Chflags(path, 0) })
+	}
+	if err := os.WriteFile(filepath.Join(child, "remove"), []byte("residue"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := root.Lstat("T")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	dir := darwinResidue{Name: "T", Device: st.Dev}
+	if left, pending := emptyDarwinCache(t.Context(), root, dir, st.Ino, func() error { return nil }); pending {
+		t.Fatalf("empty pinned folders remained pending: %+v", left)
+	}
+	if files, err := os.ReadDir(child); err != nil || len(files) != 0 {
+		t.Fatalf("expected the pinned directory to remain empty: %v, %v", files, err)
 	}
 }
 

@@ -49,6 +49,9 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return "it cannot protect a read-only npm cache", ""
 	case !lane.Allows(*v):
 		return "this guest runs plain commands only", ""
+	case inv.LinuxSandboxUnavailable && inv.Kind.OS == "linux" && lane.Kind.OS == "linux" && lane.From == "" &&
+		!slices.Contains(lane.Sandbox, SandboxGuest) && !j.Frozen:
+		return LinuxSandboxRequired, ""
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox", ""
 	case j.Closed[m.ID] != "": // also for a form that may leave a pin
