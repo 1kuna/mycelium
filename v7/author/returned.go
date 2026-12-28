@@ -413,12 +413,20 @@ func put(from, to string) (opened bool, err error) {
 	if err != nil {
 		return true, err
 	}
-	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	tmp := filepath.Join(filepath.Dir(to), ".myce-put-"+rand.Text())
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
 	if err != nil {
 		return false, err
 	}
+	defer os.Remove(tmp)
 	_, err = io.Copy(out, in)
 	if err = errors.Join(err, out.Close()); err != nil {
+		return true, err
+	}
+	if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
+		return true, err
+	}
+	if err := os.Rename(tmp, to); err != nil {
 		return true, err
 	}
 	return true, os.Remove(from)
