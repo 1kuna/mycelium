@@ -46,12 +46,8 @@ func TestEngineProof(t *testing.T) {
 // Launch through a worker that exits, then sample through its replacement.
 func engineJob(t *testing.T, binary, script string, devices ...contract.Device) (*process, string) {
 	t.Helper()
-	image := os.Getenv("MYCE_TEST_ENGINE_IMAGE")
-	if image == "" {
-		t.Skip("requires an isolated engine")
-	}
 	s := spec(t, "set -e\n"+script+"\nexec sleep 90")
-	s.Env["IMAGE"] = image
+	s.Env["IMAGE"] = os.Getenv("MYCE_TEST_ENGINE_IMAGE")
 	s.MemoryLimit = 96 << 20
 	s.Devices = devices
 	custody := workerCustody(t, s)
@@ -74,6 +70,9 @@ func engineJob(t *testing.T, binary, script string, devices ...contract.Device) 
 }
 
 func TestEngineAdoption(t *testing.T) {
+	if os.Getenv("MYCE_TEST_ENGINE_IMAGE") == "" {
+		t.Skip("requires isolated engines")
+	}
 	const run = ` run -d --rm --shm-size=160m "$IMAGE" sh -c 'dd if=/dev/zero of=/dev/shm/data bs=1M count=110; sleep 90' >id`
 	for _, binary := range []string{"docker", "podman"} {
 		t.Run(binary, func(t *testing.T) {
@@ -151,7 +150,7 @@ touch built; exec sleep 60`)
 
 func TestEngineCUDA(t *testing.T) {
 	pci := os.Getenv("MYCE_TEST_CUDA_PCI")
-	if pci == "" {
+	if pci == "" || os.Getenv("MYCE_TEST_ENGINE_IMAGE") == "" {
 		t.Skip("requires a unified CUDA device and local PyTorch image")
 	}
 	p, _ := engineJob(t, "docker", `docker run --pull never --rm -d --gpus all --entrypoint python3 "$IMAGE" -c 'import torch,time; x=torch.ones((1024,1024,256),device="cuda"); time.sleep(60)' >id`,
