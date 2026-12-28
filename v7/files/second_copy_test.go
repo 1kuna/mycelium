@@ -20,21 +20,18 @@ import (
 	"mycelium/v7/contract"
 )
 
-// copyIndex is an inventory that follows the store, with live checkpoints
-// and removals still owed.
+// copyIndex is an inventory that follows the store and tracks live checkpoints.
 type copyIndex struct {
 	coldInventory
 	live []contract.FileRef
-	owed map[string]bool
 }
 
 func (i *copyIndex) LiveCheckpoints() ([]contract.FileRef, error) { return i.live, nil }
-func (i *copyIndex) ReclaimPending(sha string) (bool, error)      { return i.owed[sha], nil }
 
 func secondCopies(t *testing.T) (*Store, *ColdTier, *copyIndex, *contract.FakeClock) {
 	t.Helper()
 	s, c, _, clock := coldFixture(t)
-	index := &copyIndex{owed: map[string]bool{}}
+	index := &copyIndex{}
 	c.index = index
 	s.stored = index.store
 	return s, c, index, clock
@@ -608,9 +605,6 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	kept := refOf([]byte("stored after the backup"))
 	writeFile(t, blobPath(c.path, kept.SHA256), []byte("stored after the backup"))
 	writeFile(t, s.gonePath(kept.SHA256), nil) // it had expired once before
-	owed := refOf([]byte("expired, removal owed"))
-	writeFile(t, blobPath(c.path, owed.SHA256), []byte("expired, removal owed"))
-	index.owed[owed.SHA256] = true
 	damaged := refOf([]byte("whole"))
 	writeFile(t, blobPath(c.path, damaged.SHA256), []byte("hole"))
 	// A file too big for the share waits, and a queue without a leader
@@ -649,9 +643,6 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	readBlob(t, s, kept, "stored after the backup")
 	if refs, _ := index.OldestFiles(); len(refs) != 1 || refs[0] != kept {
 		t.Fatalf("indexed %+v, want only %+v", refs, kept)
-	}
-	if _, err := os.Stat(blobPath(c.path, owed.SHA256)); err != nil {
-		t.Fatalf("adoption touched a file whose removal is owed: %v", err)
 	}
 	if _, err := os.Stat(blobPath(c.path, damaged.SHA256)); !missing(err) {
 		t.Fatalf("a damaged file no row names stayed forever: %v", err)

@@ -52,7 +52,6 @@ func (i *coldInventory) OldestFiles() ([]contract.FileRef, error) {
 	return slices.Clone(i.refs), nil
 }
 func (*coldInventory) LiveCheckpoints() ([]contract.FileRef, error) { return nil, nil }
-func (*coldInventory) ReclaimPending(string) (bool, error)          { return false, nil }
 
 func coldFixture(t *testing.T) (*Store, *ColdTier, *coldInventory, *contract.FakeClock) {
 	t.Helper()

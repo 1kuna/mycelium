@@ -618,10 +618,6 @@ func (q *Queue) LiveCheckpoints() ([]contract.FileRef, error) {
 	return out, nil
 }
 
-// ReclaimPending is always false here: a condemned file keeps its index row
-// until its bytes are gone.
-func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
-
 // CondemnFiles fences old files held by no live job, checkpoint, or
 // extension. The index rows stay until FinishFileSweep confirms unlink.
 // New references to condemned files are refused as retryable.
