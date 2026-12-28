@@ -132,6 +132,9 @@ func walkDirectory(ctx context.Context, root string, s source, visit func(name, 
 			}
 			return nil
 		}
+		if d.IsDir() && strings.HasPrefix(filepath.Base(p), ".myce-result-") {
+			return filepath.SkipDir
+		}
 		if d.IsDir() || filepath.Clean(p) == adapter {
 			return nil
 		}
@@ -311,8 +314,10 @@ func (pl *plan) freezeSource(ctx context.Context, stage string) (manifest, map[s
 	if !s.valid() {
 		return nil, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
 	}
-	out := newParts(stage, pl.partCache)
-	var err error
+	out, err := newParts(stage, pl.partCache)
+	if err != nil {
+		return nil, nil, err
+	}
 	b := &bundle{parts: out, tw: tar.NewWriter(out), names: map[string]bool{}, links: map[string]string{}}
 	switch {
 	case s.Git != "" && len(s.Paths) > 0:

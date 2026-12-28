@@ -772,28 +772,36 @@ func beginFreeze(receipts string) (string, *os.File, error) {
 }
 
 func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (receipt, error) {
-	// Share only the last validated freeze. The separate lock leaves receipt
-	// updates and uploads independent. A crash can leave fewer cache hits,
-	// but each pending receipt has its own links to all its parts.
-	parent := filepath.Dir(stage)
-	release, err := lockCheckout(ctx, filepath.Join(parent, "source.lock"), pl.Deadline, pl.Name, key)
-	if err != nil {
-		return receipt{}, err
+	// Linked worktrees share one replaceable snapshot. Never hold the
+	// receipt lock during a freeze, or the cache lock during an upload.
+	if cache && pl.Source.Git != "" {
+		if common, err := git(ctx, pl.root, "rev-parse", "--path-format=absolute", "--git-common-dir").Output(); err == nil {
+			parent := strings.TrimSuffix(string(common), "\n")
+			if filepath.IsAbs(parent) {
+				release, err := lockCheckout(ctx, filepath.Join(parent, "myce-source.lock"), pl.Deadline, pl.Name, key)
+				if err == nil {
+					defer release()
+					pl.partCache = filepath.Join(parent, "myce-source")
+				} else if ctx.Err() != nil {
+					return receipt{}, ctx.Err()
+				}
+			}
+		}
 	}
-	defer release()
-	pl.partCache = filepath.Join(parent, ".source-parts")
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err
 	}
-	if cache && os.RemoveAll(pl.partCache) == nil && os.Mkdir(pl.partCache, 0700) == nil {
+	if pl.partCache != "" && os.RemoveAll(pl.partCache) == nil && os.Mkdir(pl.partCache, 0700) == nil {
 		for i := 0; ; i++ {
 			slot := fmt.Sprintf("%06d", i)
 			file, ok := f.uploads["files/"+contract.SourceBundle+"."+slot]
 			if !ok {
 				file = stagedSource
 			}
-			_ = os.Link(filepath.Join(stage, file), filepath.Join(pl.partCache, slot))
+			if localfs.Clone(filepath.Join(stage, file), filepath.Join(pl.partCache, slot)) != nil {
+				break
+			}
 			if !ok {
 				break
 			}

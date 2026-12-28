@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // A source travels as several tars of about partSize, cut between files. Where
@@ -37,7 +38,7 @@ const (
 type parts struct {
 	stage    string
 	cache    string
-	previous *os.File
+	matching bool
 	scratch  [32768]byte
 	out      *os.File
 	sum      hash.Hash
@@ -46,90 +47,72 @@ type parts struct {
 	refs     manifest // closed parts by their Spec.Files name
 }
 
-func newParts(stage, cache string) *parts {
+func newParts(stage, cache string) (*parts, error) {
 	p := &parts{stage: stage, cache: cache, refs: manifest{}}
-	p.open()
-	return p
+	return p, p.open()
 }
 
-func (p *parts) open() {
+// Clone before comparing. Only the private inode is ever read, checked or
+// uploaded. A cache edit, even during comparison, cannot change those bytes.
+func (p *parts) open() error {
 	p.sum, p.size, p.full = sha256.New(), 0, false
-	p.out = nil
+	at := filepath.Join(p.stage, stagedSource)
+	p.matching = false
 	if p.cache != "" {
 		old := filepath.Join(p.cache, fmt.Sprintf("%06d", len(p.refs)))
-		if info, err := os.Lstat(old); err == nil && info.Mode().IsRegular() {
-			p.previous, _ = os.Open(old)
+		if info, err := os.Lstat(old); err == nil && info.Mode().IsRegular() && localfs.Clone(old, at) == nil {
+			if info, err := os.Lstat(at); err != nil || !info.Mode().IsRegular() {
+				return errors.New("invalid source clone")
+			}
+			p.matching = true
 		}
 	}
+	flags := os.O_RDWR
+	if !p.matching {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	var err error
+	p.out, err = os.OpenFile(at, flags, 0600)
+	return err
 }
 
-// Compare against the previous freeze as the canonical tar arrives. Even a
-// single huge file takes constant memory. On the first difference, copy just
-// the matching prefix into a new inode. Never change a pinned upload in place.
+// Compare the canonical tar in bounded chunks, even for a single huge file.
+// Write only mismatched ranges. A truncated or stale clone is just a miss.
 func (p *parts) Write(b []byte) (int, error) {
-	if len(b) == 0 {
-		return 0, nil
-	}
-	if p.previous != nil && len(b) > len(p.scratch) {
-		n, err := p.Write(b[:len(p.scratch)])
-		if err != nil {
-			return n, err
-		}
-		m, err := p.Write(b[n:])
-		return n + m, err
-	}
-	if p.previous != nil {
-		check := p.scratch[:len(b)]
-		if _, err := io.ReadFull(p.previous, check); err == nil && bytes.Equal(check, b) {
-			p.sum.Write(b)
-			p.size += int64(len(b))
-			return len(b), nil
-		}
-	}
-	if p.out == nil {
-		f, err := os.OpenFile(filepath.Join(p.stage, stagedSource), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return 0, err
-		}
-		p.out = f
-		if p.previous != nil {
-			_, err = io.CopyN(f, io.NewSectionReader(p.previous, 0, p.size), p.size)
-			p.previous.Close()
-			p.previous = nil
-			if err != nil {
-				return 0, err
+	total := 0
+	for len(b) > 0 {
+		chunk := b[:min(len(b), len(p.scratch))]
+		check := p.scratch[:len(chunk)]
+		if !p.matching || !p.matches(check, chunk) {
+			if _, err := p.out.WriteAt(chunk, p.size); err != nil {
+				return total, err
 			}
 		}
+		p.sum.Write(chunk)
+		p.size += int64(len(chunk))
+		total += len(chunk)
+		b = b[len(chunk):]
 	}
-	n, err := p.out.Write(b)
-	p.sum.Write(b[:n])
-	p.size += int64(n)
-	return n, err
+	return total, nil
+}
+
+func (p *parts) matches(check, chunk []byte) bool {
+	_, err := p.out.ReadAt(check, p.size)
+	return err == nil && bytes.Equal(check, chunk)
 }
 
 func (p *parts) close() (fileRef, error) {
 	ref := fileRef{SHA256: hex.EncodeToString(p.sum.Sum(nil)), SizeBytes: p.size}
-	if p.previous != nil {
-		old := p.previous
-		p.previous = nil
-		defer old.Close()
-		dest := filepath.Join(p.stage, stagedSource)
-		if info, err := old.Stat(); err == nil && info.Size() == p.size {
-			if err := os.Link(old.Name(), dest); err == nil {
-				return ref, nil
-			}
-		}
-		f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return ref, err
-		}
-		_, err = io.CopyN(f, io.NewSectionReader(old, 0, p.size), p.size)
-		return ref, errors.Join(err, f.Sync(), f.Close())
-	}
 	if p.out == nil {
-		return ref, errors.New("empty source part")
+		return ref, errors.New("missing source part")
 	}
-	return ref, errors.Join(p.out.Sync(), p.out.Close())
+	var err error
+	if info, e := p.out.Stat(); e != nil {
+		err = e
+	} else if info.Size() != p.size {
+		err = p.out.Truncate(p.size)
+	}
+	return ref, errors.Join(err, p.out.Sync(), p.out.Close())
 }
 
 func (p *parts) cut() error {
@@ -140,9 +123,7 @@ func (p *parts) cut() error {
 	suffix := fmt.Sprintf(".%06d", len(p.refs))
 	p.refs[contract.SourceBundle+suffix] = ref
 	at := filepath.Join(p.stage, stagedSource)
-	err = os.Rename(at, at+suffix)
-	p.open()
-	return err
+	return errors.Join(os.Rename(at, at+suffix), p.open())
 }
 
 // next makes room for a file before its header is written.

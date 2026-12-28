@@ -234,9 +234,12 @@ func TestEveryPartIsRead(t *testing.T) {
 // freezeLink writes a large file and then a link, and returns their parts.
 func freezeLink(t *testing.T, stage, target string) manifest {
 	t.Helper()
-	p := newParts(stage, "")
+	p, err := newParts(stage, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := &bundle{parts: p, tw: tar.NewWriter(p), names: map[string]bool{}, links: map[string]string{}}
-	err := errors.Join(b.file("large", 0o644, partSize, bytes.NewReader(make([]byte, partSize))), b.link("link", target))
+	err = errors.Join(b.file("large", 0o644, partSize, bytes.NewReader(make([]byte, partSize))), b.link("link", target))
 	ref, ferr := p.finish(b.tw)
 	if err = errors.Join(err, ferr); err != nil {
 		t.Fatal(err)
@@ -311,21 +314,27 @@ func TestRetryChecksFrozenSource(t *testing.T) {
 	}
 }
 
-func TestRepeatSharesFrozenBytes(t *testing.T) {
-	t.Chdir(project(t, "synth", true))
-	a, release := freezeEntry(t, "", "", contract.Overrides{Key: "first"})
-	original, err := os.Stat(a.Source)
+func TestCachedPartIsCopiedBeforeUse(t *testing.T) {
+	stage, cache := t.TempDir(), t.TempDir()
+	old := []byte("cached source bytes")
+	if err := os.WriteFile(filepath.Join(cache, "000000"), old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := newParts(stage, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
-	release()
-	if err := RecordJob(a.Receipt, contract.Job{ID: "accepted", State: contract.StateSucceeded}); err != nil {
+	if _, err := p.Write(old); err != nil {
 		t.Fatal(err)
 	}
-	b, done := freezeEntry(t, "", "", contract.Overrides{Key: "second"})
-	defer done()
-	current, err := os.Stat(b.Source)
-	if err != nil || !os.SameFile(original, current) {
-		t.Fatalf("repeat rewrote frozen source: %v", err)
+	if _, err := p.close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "000000"), []byte("changed cache"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(stage, stagedSource))
+	if err != nil || string(got) != string(old) {
+		t.Fatalf("pending source changed with cache: %q, %v", got, err)
 	}
 }
