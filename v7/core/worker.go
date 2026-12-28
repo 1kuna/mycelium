@@ -1980,7 +1980,7 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 	publicOnly := q.plan.PublicModelsOnly[r.Machine]
 	q.mu.Unlock()
 	inputs := launchInputs(spec, dep)
-	inputs.PublicModelsOnly = publicOnly
+	inputs.AllowGatedModels = !publicOnly
 	return inputs, nil
 }
 

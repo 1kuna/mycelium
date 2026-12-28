@@ -379,8 +379,8 @@ maintenance:
   keep their usual launch path. Production,
   interactive jobs and refused prefetches retain ordinary launch admission.
   Projects on a worker share its hub credentials and retained model cache.
-  Prefetch newly enabled by an unsized input requires a revision the hub
-  explicitly marks public and ungated. Unpublished model files are evictable
+  Without explicit queue permission, including on an older queue or a newly
+  eligible transfer, the hub must mark a revision public and ungated. Unpublished model files are evictable
   and resume by byte range when supported.
   Every file is verified against the pinned listing before publication (#4367).
   From the NAS it takes only spare network: it waits while a job starting there

@@ -6889,3 +6889,44 @@ func TestStalePrefetchRetriesWithoutGrant(t *testing.T) {
 		}
 	})
 }
+
+type privateModelHub struct {
+	revision string
+	payloads int
+}
+
+func (h *privateModelHub) RoundTrip(r *http.Request) (*http.Response, error) {
+	body := "private"
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		body = fmt.Sprintf(`{"sha":%q,"private":true,"gated":false,"siblings":[{"rfilename":"weights","lfs":{"size":7,"sha256":"%x"}}]}`, h.revision, sha256.Sum256([]byte(body)))
+	} else {
+		h.payloads++
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestOldQueueCannotPrefetchPrivateModel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		hub := &privateModelHub{revision: strings.Repeat("b", 40)}
+		token := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stager := files.NewStager(t.TempDir(), "", h.xfer, nil, files.WithHub("https://hub.invalid", token, &http.Client{Transport: hub}))
+		h.w.cfg.Stager = stager
+		// The previous queue sends only the launch inputs, with no model policy.
+		var inputs contract.PrefetchInputs
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"model_snapshots":{"m":{"repo":"org/model","revision":%q}}}`, hub.revision)), &inputs); err != nil {
+			t.Fatal(err)
+		}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
+		h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+		h.cycle()
+		synctest.Wait()
+		f := h.w.checkin().Sample.InputFetch
+		if hub.payloads != 0 || len(stager.Entries()) != 0 || f.Refusal("waiting") != "model access requires launch" {
+			t.Fatalf("old queue: %d payloads, entries %v, report %+v", hub.payloads, stager.Entries(), f)
+		}
+	})
+}

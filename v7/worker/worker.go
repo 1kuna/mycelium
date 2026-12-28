@@ -1337,7 +1337,7 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
 			fetch := run
-			if inputs.PublicModelsOnly {
+			if len(inputs.Models) > 0 && !inputs.AllowGatedModels {
 				fetch = files.PublicModelsOnly(fetch)
 			}
 			err = stager.Prefetch(all, fetch, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
