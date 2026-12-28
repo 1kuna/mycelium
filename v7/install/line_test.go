@@ -62,7 +62,7 @@ func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, s
 func hubServer(t *testing.T, identity string) (*attachQueue, *httptest.Server, *client.Client, string, string) {
 	if identity == "" {
 		s := Setup{}
-		s.Role, s.Node.DB = "queue", filepath.Join(t.TempDir(), "queue.db")
+		s.Role, s.Node.DB = "queue", filepath.Join(diskDir(t), "queue.db")
 		identity = IdentityPath(filepath.Dir(s.Node.DB))
 		if err := s.placeIdentity(); err != nil {
 			t.Fatal(err)
