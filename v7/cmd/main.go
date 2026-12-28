@@ -301,7 +301,9 @@ func queueRole(args []string) error {
 				return errors.Join(err, at.Release())
 			}
 			n.Use(settings)
+			blobRate := cfg.FileStore.BlobSendBytesPerSecond
 			allow, cfg.FileStore = n.NotifyAllow, at.SharedStore(n.NASRoot, settings.Store)
+			cfg.FileStore.BlobSendBytesPerSecond = blobRate
 			member.Package.Settings = settings
 		}
 		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.RebuildFor, cfg.RebuildOnly, cfg.Shadow = n.FileRetention, allow, n.Planner, n.RebuildFor, n.RebuildOnly, n.Shadow

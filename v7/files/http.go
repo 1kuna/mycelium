@@ -147,7 +147,7 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
-	serveFile(w, r, f, info.Size(), &s.index.served)
+	serveFile(s.paceBlob(w, r), r, f, info.Size(), &s.index.served)
 }
 
 // serveBlobChunks lists the chunks of a file the store itself holds. A
@@ -242,8 +242,11 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 				}
 			}
 			w.WriteHeader(res.StatusCode)
-			_, _ = io.Copy(w, res.Body)
+			_, err = io.Copy(s.paceBlob(w, r), res.Body)
 			res.Body.Close()
+			if err != nil {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 	}
@@ -254,6 +257,23 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 		return
 	}
 	writeFailure(w, unavailable())
+}
+
+func (s *Store) paceBlob(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
+	if s.blobSend == nil || r.Method != http.MethodGet {
+		return w
+	}
+	return pacedBlob{w, r.Context(), s.blobSend}
+}
+
+type pacedBlob struct {
+	http.ResponseWriter
+	ctx    context.Context
+	budget *NASCopyBudget
+}
+
+func (w pacedBlob) Write(b []byte) (int, error) {
+	return w.budget.PaceWrite(w.ctx, w.ResponseWriter, b)
 }
 
 // counted adds the body bytes written through it to n.

@@ -34,6 +34,7 @@ import (
 type Store struct {
 	root       string
 	cold       *ColdTier
+	blobSend   *NASCopyBudget // one body budget for all queue blob downloads
 	placements [256]sync.Mutex
 	states     [256]sync.Mutex // state-file commits and reads, never upload bodies
 	publishing sync.Map        // per-digest publication and hot expiry
@@ -64,6 +65,11 @@ type Store struct {
 
 // StoreOption configures OpenStore.
 type StoreOption func(*Store)
+
+// WithBlobSendRate shares an optional wire-byte rate across queue blob bodies.
+func WithBlobSendRate(bytesPerSecond int64, clock contract.Clock) StoreOption {
+	return func(s *Store) { s.blobSend = NewNASCopyBudget(bytesPerSecond, clock) }
+}
 
 // WithDiskUsage supplies a volume probe for a simulated disk.
 func WithDiskUsage(usage func(string) (free, total uint64, err error)) StoreOption {

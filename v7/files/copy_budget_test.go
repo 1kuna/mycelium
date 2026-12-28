@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -81,6 +83,57 @@ func TestNASCopyBudgetCancellationDoesNotSpendARead(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("paced read did not wake on cancellation")
+	}
+}
+
+func TestBlobDownloadsShareSendRate(t *testing.T) {
+	clock := advancingCopyClock{contract.NewFakeClock(time.Unix(0, 0))}
+	store, err := OpenStore(t.TempDir(), 1, WithBlobSendRate(1000, clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := strings.Repeat("a", 200)
+	ref := refOf([]byte(data))
+	if err := store.Put(t.Context(), strings.NewReader(data), ref); err != nil {
+		t.Fatal(err)
+	}
+	h := store.Handler()
+	request := func(method, span, encoding string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequestWithContext(t.Context(), method, blobsPath+ref.SHA256, nil)
+		r.Header.Set("Range", span)
+		r.Header.Set(acceptHeader, encoding)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	for _, span := range []string{"bytes=0-99", "bytes=100-199"} {
+		w := request(http.MethodGet, span, "")
+		if w.Code != http.StatusPartialContent || w.Body.String() != data[:100] {
+			t.Fatalf("range response = %d, %q", w.Code, w.Body.String())
+		}
+	}
+	if got := clock.Now(); got != time.Unix(0, int64(190*time.Millisecond)) {
+		t.Fatalf("shared send budget ended at %v, want 190ms", got)
+	}
+	start := clock.Now()
+	w := request(http.MethodHead, "", "")
+	if w.Code != http.StatusOK || w.Header().Get("Content-Length") != "200" || w.Body.Len() != 0 || clock.Now() != start {
+		t.Fatalf("HEAD spent send budget: %d, %v, %d bytes", w.Code, w.Header(), w.Body.Len())
+	}
+	w = request(http.MethodGet, "", encodingZstd)
+	encodedBytes := w.Body.Len()
+	r, close, err := original(w.Body, w.Header())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer close()
+	got, err := io.ReadAll(r)
+	if err != nil || string(got) != data || w.Header().Get(encodingHeader) != encodingZstd {
+		t.Fatalf("encoded response = %d, %q, %v", w.Code, got, err)
+	}
+	if elapsed := clock.Now().Sub(start); elapsed < time.Duration(encodedBytes)*time.Millisecond || elapsed >= 200*time.Millisecond {
+		t.Fatalf("sent %d encoded bytes in %v, want a wait based on encoded bytes", encodedBytes, elapsed)
 	}
 }
 

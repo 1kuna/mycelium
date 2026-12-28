@@ -13,10 +13,11 @@ import (
 // FileStoreConfig is stored beside the queue database in file-store.json.
 // With a mount, Root is the cold volume and the database directory is hot.
 type FileStoreConfig struct {
-	Root                  string `json:"root"`
-	Mount                 string `json:"mount,omitempty"`
-	MinFreeBytes          uint64 `json:"min_free_bytes,omitempty"`
-	NASCopyBytesPerSecond int64  `json:"nas_copy_bytes_per_second,omitempty"`
+	Root                   string `json:"root"`
+	Mount                  string `json:"mount,omitempty"`
+	MinFreeBytes           uint64 `json:"min_free_bytes,omitempty"`
+	NASCopyBytesPerSecond  int64  `json:"nas_copy_bytes_per_second,omitempty"`
+	BlobSendBytesPerSecond int64  `json:"blob_send_bytes_per_second,omitempty"`
 }
 
 func ReadFileStoreConfig(db string) (FileStoreConfig, error) {
@@ -44,6 +45,9 @@ func ReadFileStoreCandidate(db, candidate string) (FileStoreConfig, error) {
 func (c FileStoreConfig) validate(local string) error {
 	if c.NASCopyBytesPerSecond < 0 {
 		return errors.New("nas_copy_bytes_per_second must be nonnegative")
+	}
+	if c.BlobSendBytesPerSecond < 0 {
+		return errors.New("blob_send_bytes_per_second must be nonnegative")
 	}
 	if c.Root == "" {
 		if c.Mount != "" {

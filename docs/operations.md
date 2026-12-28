@@ -1209,6 +1209,15 @@ queue reads it at startup, and an omitted or zero value sets no ceiling. Use
 the [shared disk gates](#share-a-queue-hosts-disk-with-a-worker) to choose it
 before the first backlog is copied.
 
+For a queue whose file downloads share a slow link, set
+`blob_send_bytes_per_second` in `file-store.json` beside its database. The
+queue reads it at startup. Zero or omission leaves downloads unpaced. Every
+blob response body sent by that queue shares the rate, including ranges,
+compressed downloads, and files relayed from a holder. A wired client shares
+the same limit as a wireless client. Set the rate separately on each machine
+that may run the queue. Direct peer transfers, uploads, package downloads and
+other programs use their own bandwidth.
+
 #### Restore after losing the queue's disk
 
 Have these ready before you start. The configuration files come from your
