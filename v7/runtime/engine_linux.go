@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -199,7 +198,7 @@ func superviseEngines(p *plan, log io.Writer) func() {
 			ids := slices.Clone(e.ledger.IDs)
 			e.mu.Unlock()
 			for _, id := range ids {
-				endContainer(e.upstream, id, log)
+				reportContainer(e.upstream, id, log)
 			}
 		}
 		os.Remove(p.EngineDir)
@@ -317,11 +316,7 @@ func (p *process) addContainers(u *usage, pids *[]int) string {
 // Detaching from a CLI is common for job-local services. A restart policy
 // explicitly asks the engine to keep the service alive beyond the command.
 // Never stop via a name (even a full ID can become another container's name).
-func endContainer(socket, id string, log io.Writer) {
-	g := engineGroup(id, socket == podmanSocket())
-	if g == nil {
-		return
-	}
+func reportContainer(socket, id string, log io.Writer) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -335,26 +330,19 @@ func endContainer(socket, id string, log io.Writer) {
 	}
 	defer r.Body.Close()
 	var info struct {
-		ID         string
-		State      struct{ Pid int }
-		HostConfig struct{ RestartPolicy struct{ Name string } }
+		ID    string
+		Name  string
+		State struct{ Running bool }
 	}
-	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&info) != nil || info.ID != id || info.State.Pid <= 0 {
+	if r.StatusCode != 200 || json.NewDecoder(r.Body).Decode(&info) != nil || info.ID != id {
 		fmt.Fprintln(log, "mycelium: cannot confirm leftover container", id[:12])
 		return
 	}
-	if policy := info.HostConfig.RestartPolicy.Name; policy != "" && policy != "no" {
-		fmt.Fprintln(log, "mycelium: leaving container with restart policy", id[:12])
-		return
+	if info.State.Running {
+		name := strings.TrimPrefix(info.Name, "/")
+		if name == "" {
+			name = id[:12]
+		}
+		fmt.Fprintln(log, "mycelium: left container", name, "running")
 	}
-	pid := info.State.Pid
-	birth, err := birthOf(pid)
-	if err == nil {
-		err = signalMember(g, pid, birth, syscall.SIGTERM)
-	}
-	if err != nil {
-		fmt.Fprintln(log, "mycelium: could not stop leftover container", id[:12], err)
-		return
-	}
-	fmt.Fprintln(log, "mycelium: requested shutdown of leftover container", id[:12])
 }
