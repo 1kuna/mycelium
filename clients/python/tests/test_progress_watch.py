@@ -21,6 +21,7 @@ class ProgressWatchTests(unittest.TestCase):
             if finished.is_set():
                 return event.wait(5)  # The request worker can now return.
             clock.sleep(seconds)
+            self.assertLessEqual(clock.now, 100, "progress watch never finished")
             return False
         client._await = wait
 
