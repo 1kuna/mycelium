@@ -213,3 +213,42 @@ sed '/dst.write(file/a\
 		})
 	}
 }
+
+func TestFailedReturnKeepsOriginal(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "answer")
+	if err := os.WriteFile(target, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A directory opens but cannot be copied. This fails after the destination
+	// has been opened, just like running out of space partway through a copy.
+	prior, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := put(t.TempDir(), target, prior); err == nil {
+		t.Fatal("missing copy error")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "original" {
+		t.Fatalf("original after failed copy: %q, %v", got, err)
+	}
+}
+
+func TestReturnProtectsLateSave(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"result": "returned", "answer": "mine"})
+	target, source := filepath.Join(dir, "answer"), filepath.Join(dir, "result")
+	prior, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, map[string]string{"answer": "new save"})
+	for _, old := range []os.FileInfo{nil, prior} {
+		if _, err := put(source, target, old); !os.IsExist(err) {
+			t.Fatalf("late save: %v", err)
+		}
+		if got, err := os.ReadFile(target); err != nil || string(got) != "new save" {
+			t.Fatalf("user file: %q %v", got, err)
+		}
+	}
+}

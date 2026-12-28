@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"mycelium/v7/localfs"
 )
 
 // WrittenFiles holds the files returned by a project command,
@@ -311,8 +313,10 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		aside := &l.Aside
 		same := false
 		last := landed[home]
+		var prior fs.FileInfo
 		if agree {
-			agree, same, err = r.replaces(ctx, name, home, target, ref, last)
+			prior, err = os.Lstat(target)
+			agree, same, err = r.replaces(ctx, name, home, target, ref, last, prior, err)
 			if errors.Is(err, fs.ErrPermission) {
 				agree, aside = false, &l.Locked
 			} else if err != nil {
@@ -322,9 +326,11 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		if agree && !same {
 			opened, err := true, os.MkdirAll(filepath.Dir(target), 0755)
 			if err == nil {
-				opened, err = put(first, target)
+				opened, err = put(first, target, prior)
 			}
-			if !opened || errors.Is(err, fs.ErrPermission) {
+			if errors.Is(err, fs.ErrExist) {
+				agree = false
+			} else if !opened || errors.Is(err, fs.ErrPermission) {
 				agree, aside = false, &l.Locked
 			} else if err != nil {
 				return l, err
@@ -366,8 +372,8 @@ func (s *Sent) home(name string) string {
 // replaces reports that the copy here may give way: it is missing, already
 // the same, what the job started from, or an earlier run's result. same means
 // there is nothing to write.
-func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing) (ok, same bool, err error) {
-	info, err := os.Lstat(target)
+func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing, info fs.FileInfo, statErr error) (ok, same bool, err error) {
+	err = statErr
 	if errors.Is(err, fs.ErrNotExist) {
 		return true, false, nil
 	}
@@ -398,11 +404,26 @@ func (r *receipt) replaces(ctx context.Context, name, home, target string, writt
 	return string(now) == string(blob), false, err
 }
 
-// put leaves from's bytes at to, as writing them there would: a file already
-// there keeps its mode and its links. opened is false when to isn't writable.
-func put(from, to string) (opened bool, err error) {
-	if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) && os.Rename(from, to) == nil {
-		return true, nil
+// put publishes a complete file or leaves it aside. A rename cannot
+// preserve other hard links, so never split them silently.
+func put(from, to string, prior fs.FileInfo) (opened bool, err error) {
+	if prior == nil {
+		if err := os.Link(from, to); err == nil {
+			return true, os.Remove(from)
+		} else if errors.Is(err, fs.ErrExist) {
+			return true, err
+		}
+	} else {
+		if localfs.LinkedInode(prior) != nil {
+			return false, nil
+		}
+		f, err := os.OpenFile(to, os.O_WRONLY, 0)
+		if err != nil {
+			return false, err
+		}
+		if err := f.Close(); err != nil {
+			return true, err
+		}
 	}
 	in, err := os.Open(from)
 	if err != nil {
@@ -413,21 +434,27 @@ func put(from, to string) (opened bool, err error) {
 	if err != nil {
 		return true, err
 	}
-	tmp := filepath.Join(filepath.Dir(to), ".myce-put-"+rand.Text())
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+	mode := info.Mode().Perm()
+	publish := os.Link
+	if prior != nil {
+		mode = prior.Mode().Perm()
+		publish = func(tmp, to string) error {
+			now, err := os.Lstat(to)
+			if err != nil || !os.SameFile(now, prior) || now.Size() != prior.Size() || !now.ModTime().Equal(prior.ModTime()) || now.Mode() != prior.Mode() || localfs.LinkedInode(now) != nil {
+				return fs.ErrExist
+			}
+			return os.Rename(tmp, to)
+		}
+	}
+	err = localfs.PublishTemp(to, ".myce-put-", func(out *os.File) error {
+		opened = true
+		if _, err := io.Copy(out, in); err != nil {
+			return err
+		}
+		return out.Chmod(mode)
+	}, publish)
 	if err != nil {
-		return false, err
-	}
-	defer os.Remove(tmp)
-	_, err = io.Copy(out, in)
-	if err = errors.Join(err, out.Close()); err != nil {
-		return true, err
-	}
-	if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
-		return true, err
-	}
-	if err := os.Rename(tmp, to); err != nil {
-		return true, err
+		return opened, err
 	}
 	return true, os.Remove(from)
 }
