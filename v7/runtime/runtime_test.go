@@ -719,7 +719,8 @@ func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					if !status.Stopped() || status.StopSignal() != syscall.SIGSTOP {
+					// Go's Stopped is false for SIGSTOP on macOS, so read the bits.
+					if status&0xff != 0x7f || syscall.Signal(status>>8) != syscall.SIGSTOP {
 						return fmt.Errorf("supervisor did not stop: %v", status)
 					}
 					return nil
