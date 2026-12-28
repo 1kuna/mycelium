@@ -30,13 +30,21 @@ func TestRootlessVolatileOverlayKernel(t *testing.T) {
 	}
 }
 
+func requireNPMOverlayCI(t *testing.T, reason string) {
+	t.Helper()
+	if os.Getenv("MYCE_TEST_REQUIRE_NPM_OVERLAY") == "1" {
+		t.Fatal(reason)
+	}
+	t.Skip(reason)
+}
+
 func TestNPMModulesView(t *testing.T) {
 	if sandboxMode().enforcer != "bwrap" {
-		t.Skip("bubblewrap is required for npm cache protection")
+		requireNPMOverlayCI(t, "bubblewrap is required for npm cache protection")
 	}
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("Node is required for the module-resolution fixture")
+		requireNPMOverlayCI(t, "Node is required for the module-resolution fixture")
 	}
 	cache := t.TempDir()
 	modules := filepath.Join(cache, "node_modules")
@@ -52,13 +60,12 @@ func TestNPMModulesView(t *testing.T) {
 		slice string
 	}{
 		{name: "read-only"},
-		{name: "tmpfs"},
 		{name: "cgroup", slice: testSlice()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			private := tc.name != "read-only"
 			if tc.name == "cgroup" && tc.slice == "" {
-				t.Skip("requires a delegated memory cgroup")
+				requireNPMOverlayCI(t, "requires a delegated memory cgroup")
 			}
 			r := New(Config{Slice: tc.slice}).(*Runner)
 			for _, isolation := range []string{"sandboxed", "unsandboxed"} {
@@ -75,20 +82,7 @@ func TestNPMModulesView(t *testing.T) {
 				s.Isolation, s.Workdir = isolation, workspace
 				s.PreserveScratch = true // as used by GPU translation and resident pipelines
 				s.ReadOnly, s.ReadRoots = []string{cache}, []string{cache, node}
-				if tc.name == "tmpfs" {
-					s.OverlayRoot = s.Dirs.Root
-					view := &contract.EnvironmentOverlay{Image: modules, Root: filepath.Join(s.Dirs.Root, "npm-view")}
-					if err := r.prepareOverlay(t.Context(), view, s.Dirs.Root, isolation, 1, npmOverlayHelper); err != nil {
-						if os.Getenv("MYCE_TEST_REQUIRE_OVERLAY") == "1" {
-							t.Fatal(err)
-						}
-						t.Skipf("host cannot prepare the npm overlay: %v", err)
-					}
-					defer view.Close()
-					s.EnvOverlay = view
-				} else {
-					s.NPMModules = modules
-				}
+				s.NPMModules = modules
 				s.Env[contract.EnvScratch] = s.Dirs.Scratch
 				s.Command = []string{node, "-e", `
 const assert = require('node:assert/strict');
@@ -140,7 +134,7 @@ if (process.argv[1] === 'false') {
 func TestNPMModulesViewSurvivesAdoptionAndChargesMemory(t *testing.T) {
 	slice := testSlice()
 	if sandboxMode().enforcer != "bwrap" || slice == "" {
-		t.Skip("requires bubblewrap and a delegated memory cgroup")
+		requireNPMOverlayCI(t, "requires bubblewrap and a delegated memory cgroup")
 	}
 	r := New(Config{Slice: slice}).(*Runner)
 	if err := r.init(); err != nil {
@@ -227,7 +221,7 @@ func TestNPMModulesAttachRefusalKeepsLowerReadOnly(t *testing.T) {
 	}
 	h := r.host.(linuxHost)
 	if h.enforcer != "bwrap" {
-		t.Skip("bubblewrap is required for npm cache protection")
+		requireNPMOverlayCI(t, "bubblewrap is required for npm cache protection")
 	}
 	cache := t.TempDir()
 	modules := filepath.Join(cache, "node_modules")
@@ -244,8 +238,8 @@ func TestNPMModulesAttachRefusalKeepsLowerReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer badMount.Close()
-	p := &plan{Exe: r.exe, NPMModules: modules, PreparedOverlays: true,
-		VolatileOverlays: []contract.EnvironmentOverlay{{Image: modules}},
+	p := &plan{Exe: r.exe, PreparedOverlays: true,
+		VolatileOverlays: []contract.EnvironmentOverlay{{Image: modules, MemoryUpper: true}},
 		Policy: policy{Tool: h.tool, Enforcer: h.enforcer, Sandbox: true,
 			Read: canonicalAll(append(systemRoots(false), cache)),
 		},

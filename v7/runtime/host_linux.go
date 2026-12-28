@@ -344,8 +344,12 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			a = append(a, "--ro-bind", root, root)
 		}
 	}
-	if p.NPMModules != "" && pol.Sandbox {
-		a = append(a, "--bind", p.NPMModules, p.NPMModules)
+	if pol.Sandbox {
+		for _, view := range p.VolatileOverlays {
+			if view.MemoryUpper {
+				a = append(a, "--bind", view.Image, view.Image)
+			}
+		}
 	}
 	for _, h := range pol.Hide {
 		info, err := os.Stat(h)
@@ -395,7 +399,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			// The underlying job directories must stay writable on fallback.
 			overlay = append(overlay, "--temporary")
 			for _, view := range p.VolatileOverlays {
-				if view.Image == p.NPMModules {
+				if view.MemoryUpper {
 					// The inner sandbox binds this path as is, including
 					// when optional attachments fail and leave this bind.
 					a = append(a, "--ro-bind", view.Image, view.Image)

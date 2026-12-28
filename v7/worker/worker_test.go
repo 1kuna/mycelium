@@ -69,32 +69,44 @@ func TestNPMWorktreeResolvesESMAndCommonJS(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = 42;"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h := newHarness(t)
-	h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMProject{}, npmEnvs{dir: cache}
-	entry := start(ref1, func(l *contract.Launch) {
-		l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "npm", LockFile: "project/package-lock.json"}
-		l.Workdir = "project/src"
-		l.Command = []string{node, "--import", "fixture", "-e", "if (require('fixture') !== 42) process.exit(1)"}
-	})
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
-	h.cycle()
-	h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
-	if h.runner.count() == 0 {
-		t.Fatal("worker refused a staged npm project")
-	}
-	spec := h.runner.spec(0)
-	cmd := exec.CommandContext(t.Context(), spec.Command[0], spec.Command[1:]...)
-	cmd.Dir, cmd.Env = spec.Workdir, []string{}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Node could not import and require the cached package: %v\n%s", err, out)
-	}
-	for _, dir := range []string{filepath.Join(spec.Dirs.Work, "project"), spec.Workdir} {
-		if target, err := os.Readlink(filepath.Join(dir, "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
-			t.Fatalf("missing cache link in %s: %q %v", dir, target, err)
-		}
-	}
-	if !slices.Contains(spec.ReadOnly, cache) {
-		t.Fatalf("runtime did not receive a read-only cache root: %v", spec.ReadOnly)
+	for _, class := range []string{"test", "production"} {
+		t.Run(class, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMProject{}, npmEnvs{dir: cache}
+			entry := start(ref1, func(l *contract.Launch) {
+				l.Class = class
+				l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "npm", LockFile: "project/package-lock.json"}
+				l.Workdir = "project/src"
+				l.Command = []string{node, "--import", "fixture", "-e", "if (require('fixture') !== 42) process.exit(1)"}
+			})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
+			h.cycle()
+			h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
+			if h.runner.count() == 0 {
+				t.Fatal("worker refused a staged npm project")
+			}
+			spec := h.runner.spec(0)
+			wantView := ""
+			if runtime.GOOS == "linux" && class != "production" {
+				wantView = filepath.Join(cache, "node_modules")
+			}
+			if spec.NPMModules != wantView {
+				t.Fatalf("npm writable view path = %q, want %q", spec.NPMModules, wantView)
+			}
+			cmd := exec.CommandContext(t.Context(), spec.Command[0], spec.Command[1:]...)
+			cmd.Dir, cmd.Env = spec.Workdir, []string{}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("Node could not import and require the cached package: %v\n%s", err, out)
+			}
+			for _, dir := range []string{filepath.Join(spec.Dirs.Work, "project"), spec.Workdir} {
+				if target, err := os.Readlink(filepath.Join(dir, "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
+					t.Fatalf("missing cache link in %s: %q %v", dir, target, err)
+				}
+			}
+			if !slices.Contains(spec.ReadOnly, cache) {
+				t.Fatalf("runtime did not receive a read-only cache root: %v", spec.ReadOnly)
+			}
+		})
 	}
 }
 

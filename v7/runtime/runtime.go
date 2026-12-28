@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -369,7 +370,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 		proc.exits = stream
 	}
-	if p.NPMModules != "" && temporary.Reason == temporaryAttachFailure {
+	if temporary.Reason == temporaryAttachFailure && slices.ContainsFunc(p.VolatileOverlays, func(view contract.EnvironmentOverlay) bool { return view.MemoryUpper }) {
 		npmReason = "node_modules stays read-only: the worker could not attach its writable package view"
 	}
 	temporary.NPMReason = npmReason

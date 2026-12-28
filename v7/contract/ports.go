@@ -573,10 +573,11 @@ const ImageCopiesDir = "launch-copies"
 // leases the attempt directory until preparation hands off custody. Outputs,
 // checkpoints and kept files have separate attempt paths.
 type EnvironmentOverlay struct {
-	Image  string
-	Root   string
-	Mounts [OverlayStageCount]*os.File `json:"-"`
-	Lease  *os.File                    `json:"-"`
+	Image       string
+	Root        string
+	MemoryUpper bool                        `json:"memory_upper,omitempty"`
+	Mounts      [OverlayStageCount]*os.File `json:"-"`
+	Lease       *os.File                    `json:"-"`
 }
 
 func (v EnvironmentOverlay) Close() {

@@ -28,8 +28,6 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	return r.prepareOverlay(ctx, view, leaseRoot, isolation, int(contract.OverlayStageCount), "overlay-open")
 }
 
-const npmOverlayHelper = "overlay-open-npm"
-
 func (r *Runner) prepareNPMOverlay(ctx context.Context, p *plan, path, isolation string) string {
 	if path == "" {
 		return ""
@@ -40,7 +38,7 @@ func (r *Runner) prepareNPMOverlay(ctx context.Context, p *plan, path, isolation
 		return readOnly + "the worker has no per-job memory accounting"
 	}
 	image := canonical(path)
-	if !filepath.IsAbs(path) || filepath.Base(image) != "node_modules" ||
+	if !filepath.IsAbs(path) ||
 		!containedIn(p.Policy.ReadOnly, image) || slices.ContainsFunc(p.Policy.Hide, func(hide string) bool {
 		return within(hide, image) || within(image, hide)
 	}) {
@@ -54,13 +52,12 @@ func (r *Runner) prepareNPMOverlay(ctx context.Context, p *plan, path, isolation
 	if err != nil {
 		return readOnly + "the worker could not create a writable package view"
 	}
-	view := contract.EnvironmentOverlay{Image: image, Root: root}
-	if err := r.prepareOverlay(ctx, &view, p.Dirs.Root, isolation, 1, npmOverlayHelper); err != nil {
+	view := contract.EnvironmentOverlay{Image: image, Root: root, MemoryUpper: true}
+	if err := r.prepareOverlay(ctx, &view, p.Dirs.Root, isolation, 1, "overlay-open-npm"); err != nil {
 		cleanupVolatileOverlays(&plan{Dirs: p.Dirs, VolatileOverlays: []contract.EnvironmentOverlay{view}})
 		return readOnly + "OverlayFS is unavailable on this worker"
 	}
 	p.VolatileOverlays = append(p.VolatileOverlays, view)
-	p.NPMModules = image
 	return ""
 }
 
@@ -149,7 +146,7 @@ func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err != nil {
 		return err
 	}
-	prepared := contract.EnvironmentOverlay{Image: image, Root: root, Lease: lease}
+	prepared := contract.EnvironmentOverlay{Image: image, Root: root, MemoryUpper: view.MemoryUpper, Lease: lease}
 	defer func() {
 		if err != nil {
 			prepared.Close()
@@ -158,7 +155,7 @@ func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err := unix.Flock(int(lease.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("lease environment view: %w", err)
 	}
-	if helper != npmOverlayHelper {
+	if !view.MemoryUpper {
 		for _, dir := range []string{"upper", "work"} {
 			// A volatile workdir cannot be reused. Recovery must settle the
 			// previous attempt and remove its view, including both directories.
@@ -279,25 +276,16 @@ func receiveOverlays(socket, attachments int) ([]int, error) {
 // openEnvironmentOverlay runs only inside the privileged, rootless mount
 // helper. Moving each detached attachment into a launch namespace consumes
 // that attachment. All attachments share one volatile overlay superblock.
-func openEnvironmentOverlay(args []string, stages int, volatile bool) error {
-	return openOverlay(args, stages, volatile, false)
-}
-
-func openNPMOverlay(args []string) error {
-	return openOverlay(args, 1, false, true)
-}
-
-func openOverlay(args []string, stages int, volatile, npm bool) error {
+func openEnvironmentOverlay(args []string, stages int, memoryUpper bool) error {
 	if len(args) != 2 {
 		return errors.New("runtime: overlay open needs an image and an attempt directory")
 	}
 	image, root := args[0], args[1]
 	goruntime.LockOSThread()
-	if npm {
-		// Only the job writes these pages, so the job's cgroup pays for
-		// copy-up. Let the job's memory policy bound the data, with no
-		// second tmpfs size or inode limit.
-		if err := unix.Mount("tmpfs", root, "tmpfs", unix.MS_NODEV|unix.MS_NOSUID, "mode=0700,size=0,nr_inodes=0"); err != nil {
+	if memoryUpper {
+		// The job's cgroup pays for copy-up. The kernel's default tmpfs
+		// size also bounds writes from jobs without a memory limit.
+		if err := unix.Mount("tmpfs", root, "tmpfs", unix.MS_NODEV|unix.MS_NOSUID, "mode=0700"); err != nil {
 			return fmt.Errorf("mount npm overlay upper: %w", err)
 		}
 		for _, dir := range []string{"upper", "work"} {
@@ -306,7 +294,7 @@ func openOverlay(args []string, stages int, volatile, npm bool) error {
 			}
 		}
 	}
-	if err := mountOverlay(image, root, volatile); err != nil {
+	if err := mountOverlay(image, root, !memoryUpper); err != nil {
 		return err
 	}
 	var mounts []int

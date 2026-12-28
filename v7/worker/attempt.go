@@ -985,7 +985,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
-		if runtime.GOOS == "linux" && !act.Lent && !inGuest(l, devices) {
+		if runtime.GOOS == "linux" && !spec.Production && !act.Lent && !inGuest(l, devices) {
 			spec.NPMModules = filepath.Join(act.Dir, "node_modules")
 		}
 	}
@@ -1801,13 +1801,6 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 				res.Cause.Code = "command_failed"
 				res.Cause.Reason = fmt.Sprintf("the command exited with code %d. The log suggests you %s", exit.Code, hint)
 			}
-		}
-		if view := res.EnvironmentView; view != nil && view.NPMReason != "" {
-			if res.Cause.Reason == "" {
-				res.Cause.Reason = fmt.Sprintf("the command exited with code %d", exit.Code)
-			}
-			res.Cause.Code = "command_failed"
-			res.Cause.Reason += ". " + view.NPMReason
 		}
 	}
 	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
