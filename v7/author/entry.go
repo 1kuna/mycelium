@@ -781,7 +781,7 @@ func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error)
 		return receipt{}, err
 	}
 	defer release()
-	pl.partCache = filepath.Join(parent, ".source-parts")
+	pl.partCache = filepath.Join(filepath.Dir(parent), ".source-parts")
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err
