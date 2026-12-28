@@ -1055,7 +1055,10 @@ func TestPlainCommandHostHold(t *testing.T) {
 
 func TestSuppliedGoFlags(t *testing.T) {
 	ctx := t.Context()
-	dir, gitRun := checkout(t, map[string]string{"go.mod": "module x\n", "main.go": "package x\n"})
+	dir, gitRun := checkout(t, map[string]string{"go.mod": "module x\n", "main.go": `package x
+// Caller holds the lock.
+var myCaller int
+`})
 	tree := strings.TrimSpace(gitRun("rev-parse", "HEAD^{tree}"))
 	for _, tc := range []struct {
 		name, class, data string
@@ -1075,7 +1078,7 @@ func TestSuppliedGoFlags(t *testing.T) {
 		}
 	}
 	// A new file in the frozen checkout or an extra input can use an alias.
-	file := "package x\nimport rt \"runtime\"\nvar where = rt." + "Caller\n"
+	file := "package x\nimport rt \"runtime\"\nvar where = rt.Ca" + "ller\n"
 	writeFiles(t, dir, map[string]string{"where_test.go": file})
 	edited, _, err := worktree(ctx, dir, source{}, false)
 	if err != nil {
