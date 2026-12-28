@@ -172,6 +172,7 @@ After editing `pixi.toml`, run `pixi lock`.
 
 npm links workspace members to this run's files. Entries start at the root
 unless `run.workdir` is set. Both `lock_file` and `outputs` are root-relative.
+Some jobs can't write to `node_modules`.
 
 ```yaml
 entries:
