@@ -2021,14 +2021,14 @@ func (p *Plan) Build(machine, key string) *Build {
 func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Variant) *Build {
 	b := p.Build(m.ID, r.Key)
 	if b == nil {
-		stage := &JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
+		stage := *j
 		if m.Inventory.SupportsTargetedStaging() {
 			stage.Variants = slices.Clone(j.Variants)
 			for i, v := range stage.Variants {
 				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)
 			}
 		}
-		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: stage}
+		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: &stage}
 		if j.Spare {
 			b.DiskWeight = 1
 		}
