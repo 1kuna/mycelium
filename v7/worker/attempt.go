@@ -985,7 +985,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
-		if runtime.GOOS == "linux" && !spec.Production && !act.Lent && !inGuest(l, devices) {
+		if runtime.GOOS == "linux" && !spec.Production && l.Class != "deadline" && !act.Lent && !inGuest(l, devices) {
 			spec.NPMModules = filepath.Join(act.Dir, "node_modules")
 		}
 	}

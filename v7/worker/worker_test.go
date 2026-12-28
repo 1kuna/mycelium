@@ -69,7 +69,7 @@ func TestNPMWorktreeResolvesESMAndCommonJS(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = 42;"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, class := range []string{"test", "production"} {
+	for _, class := range []string{"test", "production", "deadline"} {
 		t.Run(class, func(t *testing.T) {
 			h := newHarness(t)
 			h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMProject{}, npmEnvs{dir: cache}
@@ -87,7 +87,7 @@ func TestNPMWorktreeResolvesESMAndCommonJS(t *testing.T) {
 			}
 			spec := h.runner.spec(0)
 			wantView := ""
-			if runtime.GOOS == "linux" && class != "production" {
+			if runtime.GOOS == "linux" && class == "test" {
 				wantView = filepath.Join(cache, "node_modules")
 			}
 			if spec.NPMModules != wantView {
