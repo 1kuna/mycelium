@@ -350,20 +350,12 @@ func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
 	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
 	data := string(pattern(1 << 20))
 	ref := store(t, s, data)
-	half, again, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	half, finish := make(chan struct{}), make(chan struct{})
 	var checks atomic.Int64
 	paused := func() bool { // looked at before a copy and before each of its reads
-		switch checks.Add(1) {
-		case 3:
+		if checks.Add(1) == 3 {
 			close(half)
 			<-finish
-		case 6: // a second copy of the file, unless the first went on
-			select {
-			case <-finish:
-			default:
-				close(again)
-				<-t.Context().Done()
-			}
 		}
 		return false
 	}
@@ -380,9 +372,8 @@ func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
 	if err := scanNow(t, c); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-again:
-	case <-time.After(4 * protectPoll):
+	if file, ok := c.nextMissing(); ok {
+		t.Errorf("background copier selected a file still being copied: %s", file.key())
 	}
 	close(finish)
 	if err := <-done; err != nil {

@@ -104,9 +104,10 @@ func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
 	if len(deliveries) != 0 {
 		t.Error("refusal sent a second completion")
 	}
+	next, _ := event["next"].(string)
 	if event["delivery_id"] != "job-completion/"+j.ID || event["status"] != "failed" ||
 		event["diagnostic_code"] != "input_not_found" || event["reason"] != got.Reason ||
-		!strings.Contains(got.Reason, "missing.bin") || !strings.Contains(got.Reason, "resubmit") || event["next"] == "" {
+		!strings.Contains(got.Reason, "missing.bin") || !strings.Contains(got.Reason, "resubmit") || !strings.Contains(next, "resubmit") {
 		t.Fatalf("notification = %v", event)
 	}
 }
