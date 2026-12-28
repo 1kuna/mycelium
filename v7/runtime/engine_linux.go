@@ -52,7 +52,10 @@ func engineEnv(p *plan) {
 				continue
 			}
 			if p.EngineDir == "" {
-				p.EngineDir = filepath.Join(p.Dirs.Tmp, ".mycelium-engine-"+rand.Text())
+				p.EngineDir = "/tmp/mc-" + rand.Text()[:16]
+				if p.Policy.Sandbox {
+					p.Policy.Write = append(p.Policy.Write, p.EngineDir)
+				}
 			}
 			m.Env = append(m.Env, key+"=unix://"+filepath.Join(p.EngineDir, filepath.Base(upstream)))
 		}
