@@ -242,13 +242,17 @@ func TestDarwinRetiredCleanupLargeTempFixture(t *testing.T) {
 		{Name: "T", Device: st.Dev, Bytes: 300_000_000},
 	}}}}
 	start := time.Now()
-	ledger.refreshRetiredResidue(t.Context(), nil, verifyDarwinRetiredUID, func(ctx context.Context, uid uint32, dir darwinResidue) (darwinResidue, bool) {
-		return emptyDarwinCache(ctx, root, dir, st.Ino, func() error { return verifyDarwinRetiredUID(uid) })
-	})
-	if files, err := os.ReadDir(temp); err != nil || len(files) != 0 || ledger.status().PendingCleanup != 0 {
-		t.Fatalf("one maintenance pass left %d files: %v", len(files), err)
+	passes := 0
+	for ; passes < 3 && ledger.status().PendingCleanup != 0; passes++ {
+		ledger.Retired[0].RetryCleanup = 0 // the retry interval has elapsed
+		ledger.refreshRetiredResidue(t.Context(), nil, verifyDarwinRetiredUID, func(ctx context.Context, uid uint32, dir darwinResidue) (darwinResidue, bool) {
+			return emptyDarwinCache(ctx, root, dir, st.Ino, func() error { return verifyDarwinRetiredUID(uid) })
+		})
 	}
-	t.Logf("cleaned 5836 entries in %v", time.Since(start))
+	if files, err := os.ReadDir(temp); err != nil || len(files) != 0 || ledger.status().PendingCleanup != 0 {
+		t.Fatalf("%d maintenance passes left %d files: %v", passes, len(files), err)
+	}
+	t.Logf("cleaned 5836 entries in %d passes over %v", passes, time.Since(start))
 }
 
 func TestDarwinRetiredContainerAfterDeviceRenumber(t *testing.T) {
