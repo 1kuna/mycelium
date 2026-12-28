@@ -37,3 +37,15 @@ func TestPiecesKeepTheirOwnKinds(t *testing.T) {
 		t.Fatalf("before %q, after a restart %q", before, after)
 	}
 }
+func forProductionAfter(job, piece string) contract.Spec {
+	s := spec("python", "last.py")
+	s.Class = "production"
+	s.After = &contract.PieceDependency{Job: job, Piece: piece, Outputs: map[string]string{"in.json": "out.json"}}
+	return s
+}
+func resumes(d *contract.Directive) int64 {
+	if d.Launch.Resume == nil {
+		return 0
+	}
+	return d.Launch.Resume.Generation
+}
