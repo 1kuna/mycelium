@@ -375,12 +375,19 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	if !*idOnly && !*summary {
 		_ = printPortability(s.err, job.Portability)
+		printHostHold(s.err, job)
 	}
 	if *idOnly || *detach || *target != "" {
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
 	return follow(ctx, s, c, job.ID, spec.Project, spec.SubmissionKey, waiting, *summary, *outDir)
+}
+
+func printHostHold(out io.Writer, job contract.Job) {
+	if h := job.Hold; h != nil && h.Code == contract.ReasonMachineOff && h.By != nil {
+		fmt.Fprintln(out, h.Summary())
+	}
 }
 
 func cleanName(name string) bool {
@@ -390,6 +397,8 @@ func cleanName(name string) bool {
 // receipt is what an entry run prints; author.RecordJob records the job
 // in the checkout's receipt.
 type receipt struct {
+	PieceHolds      []contract.PieceHold     `json:"piece_holds,omitempty"`
+	Hold            *contract.Hold           `json:"hold,omitempty"`
 	Key             string                   `json:"key"`
 	Project         string                   `json:"project"`
 	JobID           string                   `json:"job_id,omitempty"`
@@ -481,7 +490,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
 	terminalSubmission(s.err, job, "a new --key")
-	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
+	r := receipt{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
 		err = author.RecordJob(sub.Receipt, job)
@@ -505,8 +514,14 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if err != nil {
 		return err
 	}
+<<<<<<< ours
 	if p := job.Portability; !opts.summary || p != nil && p.EligibleMachines < p.FleetMachines {
 		_ = printPortability(s.err, p)
+=======
+	if !opts.summary {
+		_ = printPortability(s.err, job.Portability)
+		printHostHold(s.err, job)
+>>>>>>> theirs
 	}
 	if !opts.waiting {
 		if err := printJSON(s.out, r); err != nil {

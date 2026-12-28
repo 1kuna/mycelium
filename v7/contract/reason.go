@@ -161,7 +161,11 @@ func (h Hold) Summary() string {
 	}
 	text += ": " + h.Detail
 	if h.Deadline != nil {
-		text += " (expected to clear by " + h.Deadline.Format(time.RFC3339Nano) + ")"
+		when := h.Deadline.Format(time.RFC3339Nano)
+		if h.Code == ReasonMachineOff {
+			when = h.Deadline.Local().Format("2006-01-02 15:04:05 MST -07:00")
+		}
+		text += " (expected to clear by " + when + ")"
 	}
 	return text
 }

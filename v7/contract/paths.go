@@ -118,6 +118,7 @@ const (
 	EnvMachine          = "MYCE_MACHINE"
 	EnvCPUs             = "MYCE_CPUS"
 	EnvScratch          = "MYCE_SCRATCH_DIR"
+	EnvWorkDir          = "MYCE_WORK_DIR" // real-storage path for tools incompatible with volatile overlays
 	EnvProgressFile     = "MYCE_PROGRESS_FILE"
 	EnvAttemptProof     = "MYCE_ATTEMPT_PROOF" // interactive sidecars can request a fresh launch identity
 	EnvSourceDigest     = "MYCE_SOURCE_DIGEST" // SHA-256 of the staged frozen source archive

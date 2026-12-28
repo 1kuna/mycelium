@@ -921,6 +921,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
+		PreserveScratch: workerUsesScratch(l),
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
 		Production:      l.Class == "production",
@@ -931,6 +932,20 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		PrivateData:  a.rec.PrivateData,
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
+		EnvironmentStatus: func(status contract.EnvironmentView) {
+			w.mu.Lock()
+			view := a.rec.EnvironmentView
+			if view == nil {
+				view = &contract.EnvironmentView{}
+			} else {
+				copy := *view
+				view = &copy
+			}
+			view.TemporaryMethod = status.Method
+			view.TemporaryReason = status.Reason
+			a.rec.EnvironmentView = view
+			w.mu.Unlock()
+		},
 	}
 	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint

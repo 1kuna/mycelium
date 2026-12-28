@@ -647,29 +647,58 @@ func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
 	}
 }
 
+// Standalone worker fixtures own the same teardown as Session once
+// their disposable queue and worker have both stopped.
+func disposableWorkerDir(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	t.Cleanup(func() {
+		if err := localfs.RemoveTree(root); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}
+
+func TestDevRemovesRestrictedWorkDirectory(t *testing.T) {
+	t.Setenv("TMPDIR", disposableWorkerDir(t))
+	var root string
+	startErr := errors.New("generated startup failure")
+	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
+		root = o.Root
+		dir := filepath.Join(root, "work")
+		if err := os.MkdirAll(filepath.Join(dir, "incompat", "volatile"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		return Running{}, startErr
+	})
+	if code != 1 || !errors.Is(err, startErr) || errors.Is(err, os.ErrPermission) {
+		t.Fatalf("startup failure returned code %d and error %v", code, err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("temporary root remains: %v", err)
+	}
+}
+
 func TestDevReportsFailureToRemoveItsTemporaryRoot(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses the generated directory permission failure")
 	}
+	// The session can repair permissions within its own tree only.
+	parent := t.TempDir()
+	t.Setenv("TMPDIR", parent)
+	t.Cleanup(func() {
+		if err := os.Chmod(parent, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
 	startErr := errors.New("generated startup failure")
 	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
-		dir := filepath.Join(o.Root, "blocked")
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			return Running{}, err
-		}
-		if err := os.WriteFile(filepath.Join(dir, "generated"), nil, 0o600); err != nil {
-			return Running{}, err
-		}
-		t.Cleanup(func() {
-			if err := os.Chmod(dir, 0o700); err != nil {
-				t.Error(err)
-			}
-			if err := os.RemoveAll(o.Root); err != nil {
-				t.Error(err)
-			}
-		})
-		if err := os.Chmod(dir, 0o500); err != nil {
-			return Running{}, err
+		if err := os.Chmod(parent, 0o500); err != nil {
+			t.Fatal(err)
 		}
 		return Running{}, startErr
 	})
@@ -769,5 +798,56 @@ func TestDevReportsListenerFailureAfterBind(t *testing.T) {
 		})
 	if code != 1 || !errors.Is(err, listenerErr) || !closed {
 		t.Fatalf("listener failure returned code %d, error %v, queue closed %t", code, err, closed)
+	}
+}
+
+func TestDevTimedHostHold(t *testing.T) {
+	exe, _ := os.Executable()
+	bin := t.TempDir()
+	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	t.Chdir(t.TempDir())
+	var out, stderr bytes.Buffer
+	code := Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
+echo 'version: 1
+projects:
+  known:
+    classes:
+      test: {allowed_machines: [other]}' > rules.yaml
+myce policy set rules.yaml --if-revision 0 >/dev/null
+myce run --portable=false --project clone --class test -- sh -c 'echo before-clone-ran'
+myce host off fake-1 --until 2099-01-01T00:00:00Z --reason guest --only kept --only guest/eval,guest/ci,'*/interactive' > created
+id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' created)
+test -n "$id"
+myce host status fake-1 | grep -q "$id"
+mkdir source
+cat > adapter.yaml <<'YAML'
+project: clone
+entries:
+  check:
+    source: {directory: source}
+    run:
+      command: [sh, -c, "echo after-lift"]
+YAML
+myce run --adapter adapter.yaml --entry check > receipt
+grep -q "$id" receipt
+grep -q 2099-01-01 receipt
+job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt)
+myce status "$job" > status
+cat status
+grep -q "$id" status
+grep -Eq '2099-01-01|2098-12-31' status
+myce run --portable=false --project kept --class test -- sh -c 'echo kept-ran'
+myce run --portable=false --project guest --class eval -- sh -c 'echo guest-ran'
+myce run --portable=false --project guest --class ci -- sh -c 'echo ci-ran'
+myce host on fake-1 --hold "$id" >/dev/null
+myce wait "$job" --timeout 30s
+`}, nil, &out, &stderr)
+	t.Logf("exit %d\n%s%s", code, &out, &stderr)
+	if code != 0 || !strings.Contains(out.String(), "after-lift") {
+		t.Fail()
 	}
 }

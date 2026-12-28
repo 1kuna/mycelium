@@ -43,7 +43,7 @@ func TestDevWaitingJobMakesRoomOnQueueDisk(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	root, share, work := t.TempDir(), t.TempDir(), t.TempDir()
+	root, share, work := t.TempDir(), t.TempDir(), disposableWorkerDir(t)
 	clock := &Clock{}
 	coldClock := &Clock{}
 	host := workerName(0)

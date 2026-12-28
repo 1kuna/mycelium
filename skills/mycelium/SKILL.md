@@ -50,6 +50,7 @@ storage. The worker still leaves its disk floor free.
 
 - **Exit codes.** `myce run` returns the command's own code, 125 if Mycelium failed, and 126 if it stopped waiting while the job goes on. `myce wait` returns 0 for success, 1 for a failure or cancellation, 3 for its timeout and 5 when a job needs you.
 - **`cant_run_anywhere`.** No attached machine fits, and the reason names what is missing. The job stays queued until one joins. Change the command, or drop the job with `myce cancel ID`. There is no need to check the machines yourself.
+- **Timed machine hold.** Keep submitting normally. Status names the hold and its end. Operators can [set or lift a hold](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#hosts-and-devices).
 - **Queued.** Normal when machines are busy. `owner mycelium` means there is nothing for you to do. Keep the job and its ID.
 - **Stalled.** It has been silent far longer than earlier runs took. Read `myce logs ID`, then cancel it or keep waiting with `myce wait --verbose ID`.
 
