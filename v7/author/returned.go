@@ -322,37 +322,35 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		aside := &l.Aside
 		same := false
 		last := landed[home]
-		var prior fs.FileInfo
 		if agree {
-			prior, err = os.Lstat(target)
-			if errors.Is(err, fs.ErrNotExist) {
-				err = nil
-			} else if err == nil {
-				agree, same, err = r.replaces(ctx, name, home, target, ref, last, prior)
+			prior, e := os.Lstat(target)
+			if errors.Is(e, fs.ErrNotExist) {
+				e = nil
+			} else if e == nil {
+				agree, same, e = r.replaces(ctx, name, home, target, ref, last, prior)
 			}
-			if errors.Is(err, fs.ErrPermission) {
-				agree, aside = false, &l.Locked
-			} else if err != nil {
-				return l, err
+			if e == nil && agree && !same {
+				if prior != nil && localfs.LinkedInode(prior) != nil {
+					agree, aside = false, &l.HardLinked
+				} else if e = os.MkdirAll(filepath.Dir(target), 0755); e == nil {
+					e = put(first, target, prior, pending)
+				}
 			}
-		}
-		if agree && !same && prior != nil && localfs.LinkedInode(prior) != nil {
-			agree, aside = false, &l.HardLinked
-		}
-		if agree && !same {
-			err := os.MkdirAll(filepath.Dir(target), 0755)
-			if err == nil {
-				err = put(first, target, prior, pending)
-			}
-			switch {
-			case errors.Is(err, fs.ErrExist):
-				agree = false
-			case errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EROFS):
-				agree, aside = false, &l.Locked
-			case contract.HeadroomCode(err) == contract.CauseDiskHeadroom:
-				return l, fmt.Errorf("not enough disk space to return %s: %w", home, err)
-			case err != nil:
-				return l, err
+			// A busy or otherwise unavailable destination must not prevent
+			// unrelated files from landing. Stop on shared resource failures.
+			if e != nil {
+				switch resource := contract.HeadroomCode(e); {
+				case resource == contract.CauseDiskHeadroom:
+					return l, fmt.Errorf("not enough disk space to return %s: %w", home, e)
+				case ctx.Err() != nil:
+					return l, ctx.Err()
+				case resource != "", errors.Is(e, syscall.EMFILE), errors.Is(e, syscall.ENFILE), errors.Is(e, errPendingReturn):
+					return l, e
+				case errors.Is(e, fs.ErrExist):
+					agree = false
+				default:
+					agree, aside = false, &l.Locked
+				}
 			}
 		}
 		if !agree {
@@ -460,24 +458,11 @@ func put(from, to string, prior fs.FileInfo, pending string) error {
 	if prior != nil {
 		mode = prior.Mode().Perm()
 	}
-	dir, err := os.MkdirTemp(filepath.Dir(to), putPrefix)
+	dir, err := startReturnStaging(to, pending)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if os.RemoveAll(dir) == nil {
-			os.Remove(pending)
-		}
-	}()
-	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(putMarker), 0600); err != nil {
-		return err
-	}
-	if err := localfs.PublishTemp(pending, ".put-", func(f *os.File) error {
-		_, err := f.WriteString(dir)
-		return err
-	}, os.Rename); err != nil {
-		return err
-	}
+	defer cleanReturnStaging(pending)
 	tmp := filepath.Join(dir, "result")
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -506,6 +491,33 @@ func put(from, to string, prior fs.FileInfo, pending string) error {
 	return os.Remove(from)
 }
 
+var errPendingReturn = errors.New("cannot record pending return")
+
+// Record the absolute path before creating anything beside the destination.
+// The next landing may start in another working directory.
+func startReturnStaging(to, pending string) (string, error) {
+	dir, err := filepath.Abs(filepath.Join(filepath.Dir(to), putPrefix+rand.Text()))
+	if err != nil {
+		return "", err
+	}
+	if err := localfs.PublishTemp(pending, ".put-", func(f *os.File) error {
+		_, err := f.WriteString(dir)
+		return err
+	}, os.Rename); err != nil {
+		return "", fmt.Errorf("%w: %w", errPendingReturn, err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		os.Remove(pending)
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(putMarker), 0600); err != nil {
+		os.Remove(filepath.Join(dir, ".gitignore"))
+		cleanReturnStaging(pending)
+		return "", err
+	}
+	return dir, nil
+}
+
 // Never skip or remove a user's folder just because its name looks similar.
 func returnStaging(dir string) bool {
 	if !strings.HasPrefix(filepath.Base(dir), putPrefix) {
@@ -528,13 +540,20 @@ func cleanReturnStaging(pending string) {
 		return
 	}
 	dir := string(raw)
-	if info, err := os.Lstat(dir); err == nil && info.IsDir() && returnStaging(dir) {
+	info, err := os.Lstat(dir)
+	if !filepath.IsAbs(dir) || !strings.HasPrefix(filepath.Base(dir), putPrefix) || err != nil || !info.IsDir() {
+		os.Remove(pending)
+		return
+	}
+	if returnStaging(dir) {
 		if err := os.Remove(filepath.Join(dir, "result")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return
 		}
 		os.Remove(filepath.Join(dir, ".gitignore"))
-		os.Remove(dir)
 	}
+	// A kill before marker creation or after marker removal leaves an
+	// empty directory. Never recursively delete an unmarked tree.
+	os.Remove(dir)
 	os.Remove(pending)
 }
 

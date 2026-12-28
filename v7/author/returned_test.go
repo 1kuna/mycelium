@@ -311,3 +311,25 @@ func TestReturnStagingStaysOutOfInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReturnCleanupFromAnotherDirectory(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(root, "put.pending")
+	t.Chdir(sub)
+	dir, err := startReturnStaging("answer", pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, map[string]string{"result": "unfinished"})
+	t.Chdir(root)
+	cleanReturnStaging(pending)
+	for _, name := range []string{dir, pending} {
+		if _, err := os.Stat(name); !os.IsNotExist(err) {
+			t.Errorf("left behind %s: %v", name, err)
+		}
+	}
+}
