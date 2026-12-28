@@ -1034,7 +1034,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 				return err
 			}
 			if *after == 0 {
-			return retries.show(ctx, s.err, retryAttempt(w.Attempt, w.State))
+				return retries.show(ctx, s.err, retryAttempt(w.Attempt, w.State))
 			}
 			return nil
 		})
