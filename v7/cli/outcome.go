@@ -147,6 +147,18 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 		return head, detail
 	}
+	if file := missingInput(log); file != "" && author.RetryInput(ctx, file) {
+		command, _ := author.JobCommand(j.ID)
+		if argv := unwrapCommand(command); len(argv) > 0 {
+			return head, retryLine(file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))
+		}
+	}
+	if missingModule.MatchString(log) {
+		command, lock := author.JobCommand(j.ID)
+		if next := moduleRetry(log, command, lock); next != "" {
+			return head, next
+		}
+	}
 	parts := []string{detail}
 	if root, err := os.Getwd(); err == nil {
 		id := j.ID
@@ -274,4 +286,72 @@ func withOutput(ctx context.Context, c *client.Client, outcome string, ids []str
 		}
 	}
 	return strings.Join(append(said, outcome), "\n")
+}
+
+var missingModule = regexp.MustCompile(`(?m)^ModuleNotFoundError: No module named '([A-Za-z_][A-Za-z_0-9]*)'\s*$`)
+var simpleWord = regexp.MustCompile(`^[a-zA-Z0-9_./+-]+$`)
+
+// Suggest only known distribution names. An import is never permission to
+// install a package of the same name, especially for private modules.
+func moduleRetry(log string, command []string, lock string) string {
+	m := missingModule.FindStringSubmatch(log)
+	if m == nil {
+		return ""
+	}
+	command = unwrapCommand(command)
+	if len(command) < 2 || command[0] != "python3" && command[0] != "python" {
+		return ""
+	}
+	pkg := map[string]string{"numpy": "numpy", "yaml": "PyYAML", "PIL": "Pillow", "cv2": "opencv-python-headless", "pandas": "pandas", "requests": "requests", "sklearn": "scikit-learn", "scipy": "scipy", "matplotlib": "matplotlib", "torch": "torch", "pytest": "pytest"}[m[1]]
+	if pkg == "" {
+		return fmt.Sprintf("Missing %s. Check its local distribution with python3 -c 'import importlib.metadata as m; print(m.packages_distributions().get(\"%s\"))'", m[1], m[1])
+	}
+	args := []string{"myce", "run"}
+	if lock == "uv.lock" {
+		args = append(args, "--lock", "none")
+	}
+	args = append(args, "--", "uv", "run", "--with", pkg)
+	return retryLine("Missing "+m[1]+".", append(args, command...))
+}
+
+func unwrapCommand(command []string) []string {
+	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
+		switch command[3] {
+		case "myce-files", "myce-git":
+			command = command[4:]
+		case "myce-cd":
+			command = command[5:]
+		default:
+			return nil
+		}
+	}
+	return command
+}
+func retryLine(problem string, command []string) string {
+	var args []string
+	for _, word := range command {
+		if strings.ContainsAny(word, "\n\r") {
+			return ""
+		}
+		if !simpleWord.MatchString(word) {
+			word = "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
+		}
+		args = append(args, word)
+	}
+	return problem + " Try " + strings.Join(args, " ")
+}
+
+var missingInputPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`FileNotFoundError: \[Errno 2\] No such file or directory: ['"]([^'"\r\n]+)['"]`),
+	regexp.MustCompile(`ENOENT: no such file or directory, open ['"]([^'"\r\n]+)['"]`),
+	regexp.MustCompile(`(?m)^(?:cat|sh|bash): (?:line [0-9]+: )?([^:\r\n]+): No such file or directory`),
+}
+
+func missingInput(log string) string {
+	for _, pattern := range missingInputPatterns {
+		if m := pattern.FindStringSubmatch(log); m != nil {
+			return strings.TrimPrefix(m[1], "./")
+		}
+	}
+	return ""
 }

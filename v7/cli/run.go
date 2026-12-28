@@ -131,22 +131,20 @@ func run(ctx context.Context, s stdio, args []string) error {
 	// In a checkout a command means the project in front of the caller, and
 	// the caller wants its answer. --portable=false is the one-off without it.
 	alone := isSet(f, "portable") && !*portable
-	plain := !useEntry && !isSet(f, "portable") && author.InCheckout(ctx)
+	if !useEntry && !alone {
+		if err := author.CheckScript(command); err != nil {
+			return err
+		}
+	}
+	plain := !useEntry && !isSet(f, "portable") && (author.InCheckout(ctx) || slices.ContainsFunc(command, author.LocalFile))
 	if plain {
 		*portable = true
 		if !*resolve && !*qualify && !*detach && !*idOnly && !*waitFlag && !isSet(f, "notify") {
 			*summary = true
 		}
 	}
-	if !useEntry && !*portable && !alone {
-		if len(trials) > 0 {
-			*portable = true // refused below with the reason
-		}
-		for _, arg := range command {
-			if author.LocalFile(arg) {
-				return fail(exitUsage, "%s would stay here, because this folder isn't in a Git checkout. Run git init in the script's folder first, no commit needed. If the command doesn't need the file, add --portable=false", arg)
-			}
-		}
+	if !useEntry && !alone && len(trials) > 0 {
+		*portable = true
 	}
 	waiting := *waitFlag || *outDir != "" || *summary && !*resolve
 	if *qualify {

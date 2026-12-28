@@ -3489,3 +3489,35 @@ func TestHostHoldLocalTime(t *testing.T) {
 		t.Errorf("missing local zone: %s", got)
 	}
 }
+
+func TestLooseCommandAdvice(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for name, body := range map[string]string{"here.py": "pass", "d.txt": "ok", ".gitignore": "ignored\n", "ignored": "private", ".env": "private"} {
+		if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"run", "nofile.py"}, "nofile.py isn't in this folder."},
+		{[]string{"run", "her.py"}, "Did you mean here.py?"},
+		{[]string{"run", "--", "cat", ".env"}, "hidden files stay here because they often hold passwords"},
+	} {
+		_, msg, code := runCLI(t, "", "", tc.argv...)
+		if code != 64 || !strings.Contains(msg, tc.want) {
+			t.Fatalf("%v %d %s", tc.argv, code, msg)
+		}
+	}
+	for _, log := range []string{"FileNotFoundError: [Errno 2] No such file or directory: 'd.txt'", "Error: ENOENT: no such file or directory, open 'd.txt'", "cat: d.txt: No such file or directory"} {
+		if name := missingInput(log); name != "d.txt" || !author.RetryInput(t.Context(), name) {
+			t.Fatal(log)
+		}
+	}
+	for _, file := range []string{".env", "ignored", "../other", "missing"} {
+		if author.RetryInput(t.Context(), file) {
+			t.Fatal(file)
+		}
+	}
+}

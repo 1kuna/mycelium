@@ -68,6 +68,8 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 // Discovery stays on the submitter. Report names from the approved snapshot,
 // never inferred contents, environment values or local input paths.
 type Discovery struct {
+	dir              string
+	loose            bool
 	platformDeclared bool
 	preview          bool
 	localReferences  []string
@@ -480,7 +482,7 @@ options:
 			if arg == "-" || arg == "" {
 				break
 			}
-			file, err := t.nodeEntry(arg)
+			file, err := t.nodeEntry(d.projectPath(arg))
 			if err != nil {
 				return nil, err
 			}
@@ -610,7 +612,7 @@ func (t *scriptTree) nodeEntry(name string) (string, error) {
 // Installed modules can come from the environment. For project modules,
 // check the committed tree so export-ignore cannot hide a missing entry.
 func (pl *plan) moduleFile(ctx context.Context, module string, present func(string) bool) (string, error) {
-	base := strings.ReplaceAll(module, ".", "/")
+	base := pl.discovery.projectPath(strings.ReplaceAll(module, ".", "/"))
 	script, main, init := base+".py", base+"/__main__.py", base+"/__init__.py"
 	files, err := git(ctx, pl.root, "--literal-pathspecs", "ls-tree", "--name-only", "-z", pl.Source.Git,
 		"--", script, main, init).Output()
@@ -649,7 +651,7 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTre
 			if arg == "" || arg == "-" {
 				return "", nil
 			}
-			file := path.Clean(strings.ReplaceAll(arg, "\\", "/"))
+			file := path.Clean(strings.ReplaceAll(pl.discovery.projectPath(arg), "\\", "/"))
 			main := path.Join(file, "__main__.py")
 			if file == "." || strings.HasSuffix(arg, "/") || tree.present(main) {
 				file = main
@@ -687,7 +689,7 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTre
 			if !local {
 				return "", nil
 			}
-			tree.pythonRoot = "."
+			tree.pythonRoot = pl.discovery.projectPath(".")
 			return pl.moduleFile(ctx, module, tree.present)
 		default:
 			return "", nil
@@ -897,7 +899,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	var name string
 	tree := scriptTree{files: files, inputs: s.Inputs, index: map[string]scriptRange{}, imports: map[string]bool{}, remaining: maxDocument}
 	if direct {
-		name = cmd[0]
+		name = d.projectPath(cmd[0])
 		python = python || strings.HasSuffix(name, ".py")
 		tree.pythonRoot = path.Dir(name)
 	} else if python {
@@ -906,7 +908,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 			return err
 		}
 	} else if (cmd[0] == "sh" || cmd[0] == "bash") && len(cmd) > 1 && !strings.HasPrefix(cmd[1], "-") {
-		name = cmd[1]
+		name = d.projectPath(cmd[1])
 	}
 	if name != "" {
 		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
@@ -918,7 +920,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 				return errInlineScript
 			}
 		}
-		if !portable(name) || direct && cmd[0] != name && cmd[0] != "./"+name {
+		if !portable(name) || direct && d.dir == "" && cmd[0] != name && cmd[0] != "./"+name {
 			return errors.New("use a path inside the project or stage the file with --input")
 		}
 	}
@@ -931,7 +933,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		if strings.HasPrefix(arg, "https://") || strings.HasPrefix(arg, "http://") {
 			d.Inferred.Network = true
 		}
-		args[path.Clean(arg)] = true
+		args[path.Clean(d.projectPath(arg))] = true
 	}
 	f, done, err := openSource(stage, source)
 	if err != nil {
@@ -1081,6 +1083,9 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 			return errors.New("trials must share the program they start. Put it before the part that differs")
 		}
 		s.Run.Command = slices.Clone(s.Run.Command[:shared])
+	}
+	if d.dir != "" {
+		s.Run.Command = append([]string{"sh", "-c", inDirectory, "myce-cd", "./" + d.dir}, s.Run.Command...)
 	}
 	if d.returns {
 		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes, d.outputs)
@@ -1296,4 +1301,15 @@ func intersectTargets(declared, discovered []target) []target {
 		}
 	}
 	return compatible
+}
+
+// The checkout and collection scripts operate at the root. Only the user's
+// program changes directory. Pass the path as data, including spaces and quotes.
+const inDirectory = `CDPATH= cd "$1" || exit; shift; exec "$@"`
+
+func (d *Discovery) projectPath(arg string) string {
+	if d == nil || d.dir == "" || path.IsAbs(arg) {
+		return arg
+	}
+	return path.Join(d.dir, arg)
 }

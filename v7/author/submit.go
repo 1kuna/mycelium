@@ -139,6 +139,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if p.Supersedes != "" {
 		pl.intent = digest([]string{pl.intent, p.Supersedes})
 	}
+	if p.discovery != nil && p.discovery.dir != "" {
+		pl.intent = digest([]string{pl.intent, inDirectory, p.discovery.dir})
+	}
 	if p.discovery != nil && p.discovery.suite.git {
 		pl.intent = digest([]string{pl.intent, gitCheckoutScript})
 	}
@@ -550,6 +553,7 @@ type receipt struct {
 
 	reusedStage       bool              // read from disk, possibly frozen by an older client
 	dir               string            // where it is kept
+	root              string            // checkout or loose folder to receive this job’s files
 	asked             time.Time         // when this checkout last sent the command
 	PathDiagnostic    json.RawMessage   `json:"path_diagnostic,omitempty"`
 	ImportFailure     json.RawMessage   `json:"input_import_failure,omitempty"`

@@ -229,12 +229,13 @@ type landing struct {
 // replaces an edit, or the result of a run requested later. A file it put back
 // once stays as it is now, unless again says the caller wants it anew.
 func Land(ctx context.Context, id string, archives map[string]string, again bool) (l Landed, err error) {
-	results := filepath.Join(".mycelium", "results")
-	l.Dir = filepath.Join(results, id)
 	r := jobReceipt(id)
 	if r == nil {
 		return l, errors.New("this checkout didn't submit " + id)
 	}
+	root := r.root
+	results := filepath.Join(root, ".mycelium", "results")
+	l.Dir = filepath.Join(results, id)
 	if err := ownFolder(results); err != nil {
 		return l, err
 	}
@@ -303,8 +304,8 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 			}
 			continue
 		}
-		target := home
-		if real, err := filepath.EvalSymlinks(home); err == nil {
+		target := under(root, home)
+		if real, err := filepath.EvalSymlinks(target); err == nil {
 			target = real // write through a link, as the command would
 		}
 		aside := &l.Aside
@@ -393,7 +394,7 @@ func (r *receipt) replaces(ctx context.Context, name, home, target string, writt
 	if err != nil {
 		return false, false, nil // the job never had it
 	}
-	now, err := git(ctx, ".", "hash-object", "--", home).Output()
+	now, err := git(ctx, ".", "hash-object", "--", target).Output()
 	return string(now) == string(blob), false, err
 }
 
