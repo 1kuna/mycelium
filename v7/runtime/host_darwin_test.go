@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	scheduler "mycelium/v7/plan"
 )
 
@@ -1629,5 +1630,64 @@ func TestPriorityChangeLeavesTheJobsOwnChoices(t *testing.T) {
 		if n := stopped(); n != 1 {
 			t.Fatalf("background %v: %d processes paused, want the job's own one", background, n)
 		}
+	}
+}
+
+func TestDarwinGoCacheIsolation(t *testing.T) {
+	dir := t.TempDir()
+	seed := filepath.Join(dir, localfs.GoCacheSeed)
+	if err := os.Mkdir(seed, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(seed, "entry"), "original")
+	sum := localfs.GoCacheSum(seed)
+	if sum == "" {
+		t.Fatal("no cache digest")
+	}
+	launch := func(production, private bool, extra ...string) string {
+		vars := append([]string{contract.EnvEnvironmentDir + "=" + dir, "GOFLAGS=-trimpath -count=1"}, extra...)
+		p := &plan{Dirs: contract.AttemptDirs{Tmp: t.TempDir()}, Production: production, PrivateData: private, Members: []member{{Env: vars}}}
+		seedDarwinGoCache(p)
+		for _, s := range p.Members[0].Env {
+			if v, ok := strings.CutPrefix(s, "GOCACHE="); ok {
+				if p.goCacheSeeded != (v != "custom") {
+					t.Fatal("wrong seed diagnostic")
+				}
+				return v
+			}
+		}
+		return ""
+	}
+	if launch(false, false) != "" {
+		t.Fatal("used an unpublished cache")
+	}
+	write(seed+".sum", sum)
+	if launch(true, false) != "" || launch(false, true) != "" || launch(false, false, "GOCACHE=custom") != "custom" ||
+		launch(false, false, "GOCACHEPROG=custom") != "" {
+		t.Fatal("overrode launch policy")
+	}
+	first := launch(false, false)
+	if first == "" {
+		t.Fatal("missing private clone")
+	}
+	write(filepath.Join(first, "entry"), "modified")
+	if localfs.GoCacheSum(seed) != sum || localfs.GoCacheSum(launch(false, false)) != sum {
+		t.Fatal("job modified the seed or the next job")
+	}
+	write(filepath.Join(seed, "entry"), "tampered")
+	if launch(false, false) != "" {
+		t.Fatal("used a damaged cache")
+	}
+	if err := os.RemoveAll(seed); err != nil {
+		t.Fatal(err)
+	}
+	if launch(false, false) != "" {
+		t.Fatal("used a missing cache")
 	}
 }

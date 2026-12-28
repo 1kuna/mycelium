@@ -177,6 +177,7 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
+	GoCacheSeeded     bool          `json:"go_cache_seeded,omitempty"`
 	TemporaryFallback bool          `json:"temporary_fallback,omitempty"`
 	Detail            string        `json:"detail,omitempty"`
 	Eval              *evalProof    `json:"eval,omitempty"`
@@ -523,6 +524,9 @@ func supervise(path string, disposable bool) int {
 			// The worker reports this moment as the command's start. The exit
 			// record carries it too, for a worker that couldn't read this file.
 			started = line.Started
+			if line.GoCacheSeeded {
+				fmt.Fprintf(os.Stderr, "worker: %s attempt %d started with a private Go standard library cache\n", p.Ref.Job, p.Ref.Attempt)
+			}
 			if p.Eval != nil && line.Eval != nil {
 				if err := p.recordEval(line.Eval); err != nil {
 					fmt.Fprintln(os.Stderr, "mycelium runtime: record eval sidecar:", err)
@@ -893,7 +897,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		return fail(faultCommand, "", fmt.Errorf("command did not start: %w", err))
 	}
 	now := time.Now()
-	if data, err := json.Marshal(launchStatus{Started: &now, Eval: proof}); err == nil {
+	if data, err := json.Marshal(launchStatus{Started: &now, Eval: proof, GoCacheSeeded: p.goCacheSeeded}); err == nil {
 		status.Write(append(data, '\n'))
 	}
 	cause := ""

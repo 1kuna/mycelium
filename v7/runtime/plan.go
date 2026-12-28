@@ -21,6 +21,7 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
+	goCacheSeeded  bool   // set by the macOS launcher after checking its private clone
 	ExternalEngine bool   `json:"external_engine,omitempty"`
 	EngineDir      string `json:"engine_dir,omitempty"`
 

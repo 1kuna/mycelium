@@ -112,6 +112,7 @@ const pixiBuildVersion = 1
 
 // marker is written last into a built environment: the build is complete.
 type marker struct {
+	GoCacheVersion      int               `json:"go_cache_version,omitempty"` // preparation considered, including a cold fallback
 	NPMBuildVersion     int               `json:"npm_build_version,omitempty"`
 	PixiBuildVersion    int               `json:"pixi_build_version,omitempty"`
 	Key                 string            `json:"key"`
@@ -815,6 +816,10 @@ func (m marker) matches(r contract.EnvironmentRecipe) bool {
 }
 
 func (m marker) currentBuild() bool {
+	return m.installed() && !m.needsGoCache(runtime.GOOS)
+}
+
+func (m marker) installed() bool {
 	// Before pixi_build_version, a Pixi layer showed as CONDA_PREFIX in Activation.
 	pixi := m.Backend == "pixi" || m.Activation["CONDA_PREFIX"] != "" || m.PixiBuildVersion != 0
 	return (!strings.HasPrefix(m.Key, npmCachePrefix) || m.NPMBuildVersion == npmBuildVersion) &&
@@ -885,7 +890,13 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 	}()
 
-	if m.matches(r) {
+	if m.Key == r.Key && m.installed() {
+		// Never take the destructive replacement path for an optional cache.
+		if m.needsGoCache(runtime.GOOS) {
+			if err := c.upgradeGoCache(ctx, dir, req, &m, logs); err != nil {
+				return contract.Activation{}, err
+			}
+		}
 		c.touch(r.Key)
 		if req.BackgroundRAM == 0 {
 			files.Read(c.sweep, r.Key, 0, m.Bytes) // its build time is its cost (marker)
@@ -1288,6 +1299,12 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			m.PixiBuildVersion = pixiBuildVersion
 		}
 		activate(m.Activation, layer)
+	}
+	if m.needsGoCache(runtime.GOOS) {
+		c.prepareGoCache(ctx, dir, req, &m)
+		if err := ctx.Err(); err != nil {
+			return marker{}, err
+		}
 	}
 	if npm {
 		m.NPMBuildVersion = npmBuildVersion

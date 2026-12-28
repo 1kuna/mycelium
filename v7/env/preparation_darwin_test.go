@@ -4,7 +4,9 @@ package env
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
 )
 
@@ -116,5 +119,90 @@ esac
 	}
 	if _, err := os.Stat(filepath.Join(act.Dir, "partial")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("canceled or failed output survived a rebuild: %v", err)
+	}
+}
+
+func TestGoCachePreparation(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{true: "offline-failure", false: "warm"}[fail], func(t *testing.T) {
+			c, run, _ := newCache(t)
+			r := contract.EnvironmentRecipe{Backend: "pixi", Key: "installed", LockFile: "pixi.lock"}
+			req := contract.EnvRequest{Recipe: r}
+			old := marker{Key: r.Key, Backend: r.Backend, PixiBuildVersion: pixiBuildVersion, Variables: map[string]string{"GOROOT": "go", "PIXI_PROJECT_NAME": "tools"}}
+			dir := c.envDir(r.Key)
+			old.Variables["GOROOT"] = filepath.Join(dir, ".pixi", "envs", "default")
+			data, _ := json.Marshal(old)
+			mustWrite(t, filepath.Join(dir, markerFile), data, 0600)
+			tool := filepath.Join(dir, ".pixi", "envs", "default", "bin", "go")
+			body := `#!/bin/sh
+set -eu
+test "$*" = "build -trimpath std"
+test "$GOPROXY" = off
+test "$GO111MODULE" = off
+test "$GOTOOLCHAIN" = local
+test -z "$(ls -A)"
+test "$(command -v go)" = "$GOROOT/bin/go"
+mkdir "$GOCACHE"
+echo std > "$GOCACHE/entry"
+`
+			if fail {
+				body += "exit 23\n"
+			}
+			mustWrite(t, tool, []byte(body), 0755)
+			if old.currentBuild() || !c.Hold(r.Key) {
+				t.Fatal("cannot recover running job's old environment")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := c.acquire(ctx, r, req, io.Discard); done <- err }()
+			for {
+				c.mu.Lock()
+				waiting := c.usersChanged != nil
+				c.mu.Unlock()
+				if waiting {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("did not wait for running job: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if len(run.started()) != 0 || !exists(tool) {
+				t.Fatal("old installation changed while still held")
+			}
+			c.Release(r.Key)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			c.Release(r.Key)
+			m, err := readMarker(dir)
+			if err != nil || !m.matches(r) || !exists(tool) || m.PixiBuildVersion != old.PixiBuildVersion {
+				t.Fatalf("lost usable install: %v", err)
+			}
+			seed := filepath.Join(dir, localfs.GoCacheSeed)
+			if fail {
+				if exists(seed) || exists(seed+".sum") {
+					t.Fatal("published a partial seed")
+				}
+			} else if b, err := os.ReadFile(seed + ".sum"); err != nil || len(b) == 0 || localfs.GoCacheSum(seed) != string(b) || m.Bytes < treeBytes(seed)+uint64(len(body)) {
+				t.Fatalf("incomplete or unaccounted seed: %v", err)
+			}
+			// An older worker ignores the added JSON field and accepts the same
+			// Pixi installation. Returning to this worker must not rebuild it.
+			if !m.installed() {
+				t.Fatal("rollback rejected the Pixi install")
+			}
+			if _, err := c.acquire(ctx, r, req, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			c.Release(r.Key)
+			if steps := run.started(); len(steps) != 1 || steps[0].Isolation != "sandboxed" || steps[0].Network {
+				t.Fatalf("expected one offline sandboxed build, saw %d", len(steps))
+			}
+		})
 	}
 }

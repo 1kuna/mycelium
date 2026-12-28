@@ -16,7 +16,15 @@ jobs can share that home too. Production and ephemeral jobs keep their
 existing flags. An ephemeral job gets a private home. Jobs with separate
 accounts or scratch caches may still start cold.
 
-## Optional seed for a private build cache
+On macOS, a worker can build the standard library once when it prepares
+Mycelium’s Go toolchain. Ordinary jobs using the default trimmed paths and
+a separate job account get a verified, writable APFS clone in their temporary
+folder. An explicit `GOCACHE` or `GOCACHEPROG` takes precedence. Nothing
+flows back from jobs. If the clone is unavailable or damaged, Go builds
+normally. The worker logs `started with a private Go standard library cache`
+when it supplies a clone.
+
+## Optional project seed for a private build cache
 
 A trusted project can opt in to a read-only seed of compiled packages. Each
 attempt gets its own verified copy. Changes to the copy stay in the attempt.
