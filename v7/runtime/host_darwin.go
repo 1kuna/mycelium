@@ -370,6 +370,9 @@ func seatbeltProfile(pol policy) string {
 			b.WriteString("(deny network-outbound (require-all (remote unix-socket) (require-not (literal \"/private/var/run/mDNSResponder\"))))\n")
 			// dyld opens the root directory when loading the launcher.
 			fmt.Fprintf(&b, "(deny file-read-data (require-not (require-any (literal \"/\") %s)))\n", any("subpath", granted))
+			// Build backends can clear GIT_CONFIG_NOSYSTEM before invoking Git.
+			// Report the system config as absent without exposing its contents.
+			b.WriteString("(deny file-read* file-test-existence (with errno ENOENT) (literal \"/etc/gitconfig\") (literal \"/private/etc/gitconfig\"))\n")
 			fmt.Fprintf(&b, "(deny file-write* (require-not %s))\n", any("subpath", append(slices.Clone(pol.Write), "/dev/null")))
 		} else {
 			b.WriteString("(deny network-outbound (remote unix-socket))\n")

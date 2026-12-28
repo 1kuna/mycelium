@@ -814,6 +814,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		return attemptEnv(act, checkInputs)
 	}
 	var act contract.Activation
+	var logs io.Writer = a.spool
+	if l.Logs == "none" {
+		logs = io.Discard
+	}
 	npm := npmRecipe(l)
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
@@ -821,7 +825,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Form: l.Variant.Form, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
+			HostFingerprint: host, Args: l.Args, Logs: logs, PrivateOutput: l.Logs == "none", JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
@@ -890,9 +894,26 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			return w.checked(a, began, nil), nil
 		}
 	}
+	npmRoot := act.Dir
 	if npm != nil {
-		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
+		if !act.Lent {
+			npmRoot, err = npmWorkspaceView(a.launchCtx, w.cfg.Sweeper, a.dirs, npm, act.Dir)
+			if res, stopped := w.interrupted(a); stopped {
+				return res, nil
+			}
+		}
+		if err == nil {
+			err = linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, npmRoot, act.Lent)
+		}
+		if err != nil {
 			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err, l.Logs != "none"), err), nil
+		}
+		if npmRoot != act.Dir {
+			act.Env = maps.Clone(act.Env)
+			old := filepath.Join(act.Dir, "node_modules")
+			modules := filepath.Join(npmRoot, "node_modules")
+			act.Env["NODE_PATH"] = modules
+			act.Env["PATH"] = strings.Replace(act.Env["PATH"], filepath.Join(old, ".bin"), filepath.Join(modules, ".bin"), 1)
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -926,7 +947,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Background:      w.sharedHost(a),
 		Production:      l.Class == "production",
 		Share:           contract.Share(l.Class, l.Priority),
-		Logs:            a.spool,
+		Logs:            logs,
+		DiscardOutput:   l.Logs == "none",
 		LogAt:           a.spool.length() - a.spool.base,
 
 		PrivateData:  a.rec.PrivateData,
@@ -943,6 +965,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			}
 			view.TemporaryMethod = status.Method
 			view.TemporaryReason = status.Reason
+			view.NPMReason = status.NPMReason
 			a.rec.EnvironmentView = view
 			w.mu.Unlock()
 		},
@@ -984,6 +1007,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
+		if npmRoot != act.Dir {
+			spec.ReadOnly = append(spec.ReadOnly, npmRoot)
+			spec.ReadRoots = append(spec.ReadRoots, npmRoot)
+			spec.ExecRoots = append(spec.ExecRoots, npmRoot)
+		}
+		if runtime.GOOS == "linux" && !spec.Production && l.Class != "deadline" && !act.Lent && !inGuest(l, devices) {
+			spec.NPMModules = filepath.Join(npmRoot, "node_modules")
+		}
 	}
 	// Staged inputs can outlive an attempt. Bind opt-in interactive relays
 	// to this specific launch without returning the proof to the queue.
@@ -1166,7 +1197,9 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			return nil, nil, err
 		}
 		if !reported {
-			fmt.Fprintln(ours{a.spool}, failure.Cause.Reason)
+			if a.launch.Logs != "none" {
+				fmt.Fprintln(ours{a.spool}, failure.Cause.Reason)
+			}
 			reported = true
 		}
 		select {
@@ -1203,7 +1236,10 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
 		fmt.Fprintf(ours{a.spool}, "extension check failed: %v\n", err)
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed, Reason: err.Error()}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
+		if a.launch.Logs != "none" {
+			res.Cause.Reason = err.Error()
+		}
 		return &res
 	}
 	fmt.Fprintln(ours{a.spool}, "extension check passed")
@@ -1282,7 +1318,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		w.refreshAfterLaunchFault(cause)
 	}
 	if err != nil {
-		if cause.ReservationSuperseded() {
+		if a.launch.Logs == "none" {
+			log.Printf("worker: %v: launch refused (%s)", a.ref, cmp.Or(cause.DetailCode, cause.Code))
+		} else if cause.ReservationSuperseded() {
 			log.Printf("worker: %v: %s: %s", a.ref, cause.DetailCode, cause.Reason)
 		} else if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))

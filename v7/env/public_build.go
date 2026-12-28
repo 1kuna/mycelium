@@ -49,7 +49,11 @@ func parseWheelPlan(data []byte, authored, partial bool) (wheelPlan, error) {
 		Envs     []string         `toml:"environments"`
 		Packages []map[string]any `toml:"packages"`
 	}
-	if err := toml.Unmarshal(data, &raw); err != nil || raw.Version != "1.0" || raw.Creator != "uv" {
+	err := toml.Unmarshal(data, &raw)
+	if err == nil && authored && raw.Creator != "uv" {
+		return wheelPlan{}, fmt.Errorf("%w: %s has created-by = %q, write created-by = \"uv\"", contract.ErrPublicEnvironmentBuild, wheelPlanFile, raw.Creator)
+	}
+	if err != nil || raw.Version != "1.0" || raw.Creator != "uv" {
 		return wheelPlan{}, badPlan
 	}
 	if partial {

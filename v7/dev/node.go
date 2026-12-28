@@ -533,7 +533,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		hidden, credentials := hiddenPaths(home, n)
 		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
 		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
-			Slice: n.Slice, SetupPermits: n.SetupPermits, Hide: hidden, Credentials: credentials,
+			Slice: n.Slice, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)

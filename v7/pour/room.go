@@ -31,6 +31,7 @@ type machine struct {
 	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
 	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
+	refresh bool                   // waiting for the next check-in or capacity sample
 	broken  *broken
 	build   build
 	empty   int64                 // RAM there would be with none of this work there
@@ -106,6 +107,8 @@ func by(t time.Time) gone {
 
 func leaving(h *hold) bool { return h.leaves }
 
+func (h *hold) isStart() bool { return h.a == nil && h.j != nil && h.j.start == h }
+
 func (h *hold) production() bool { return h.class() == "production" }
 
 func (h *hold) class() string {
@@ -166,7 +169,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.dropCopies()
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
-	m.block = p.blockOf(m)
+	m.block, m.refresh = p.blockOf(m)
 	m.broken = p.brokenSetups(m)
 	m.tally()
 	return m
@@ -756,7 +759,7 @@ func (m *machine) spare(g gone) float64 {
 func (m *machine) launches(g gone) int {
 	n := m.setups
 	for _, h := range m.holds {
-		if g(h) && (h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited) {
+		if g(h) && (h.isStart() || h.a != nil && h.a.Launching && !h.a.Exited) {
 			n++
 		}
 	}

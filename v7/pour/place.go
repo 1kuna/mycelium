@@ -59,9 +59,12 @@ func (p *pass) place(j *job) {
 		p.out.Reasons[v.ID] = p.reason(contract.ReasonProjectLimit, "", nil, limit)
 		return
 	}
-	shape := j.shape()
+	shape := p.shape(j)
 	if s, ok := p.stuck[shape]; ok {
 		p.out.Reasons[v.ID], j.aim = s.why, s.j.aim
+		if s.why.Code == contract.ReasonBehindHigher && s.why.Detail == productionWait {
+			p.out.Reasons[v.ID] = p.productionReason(v, s.why.Machine)
+		}
 		p.prepareToo(j, s.j)
 		if s.r != nil {
 			j.hope = s.opens.Sub(p.now) + s.r.m.queued[s.r.width > 0] + s.r.ready + s.r.run
@@ -103,12 +106,16 @@ func (p *pass) place(j *job) {
 		return
 	}
 	why, c := p.gather(j, routes)
-	p.out.Reasons[v.ID] = why
 	if o := v.Opening; o != nil && p.out.Openings[v.ID] == nil {
-		if m := p.byID[o.Machine]; m != nil && (m.v.Silent || !m.v.Fresh) {
-			p.keep(v.ID, o) // one late check-in must not cost it its place
+		// Keep the turn, never the old capacity.
+		if m := p.byID[o.Machine]; m != nil && !m.v.Lost && m.refresh {
+			p.keep(v.ID, o)
+			if why.Machine == o.Machine && why.Code == m.block.Code && m.v.Fresh && !m.v.Silent {
+				why.Detail = "keeping this job's place while the worker refreshes its readings"
+			}
 		}
 	}
+	p.out.Reasons[v.ID] = why
 	s := stuck{j: j, why: why}
 	if c != nil {
 		s.r, s.opens = c.r, c.at
@@ -156,13 +163,13 @@ func (p *pass) long(j *job) bool {
 func (p *pass) makeDo(tier []*job) {
 	tried := map[string]bool{}
 	for _, j := range tier {
-		if j.start != nil || !j.placed || !j.v.Ready || j.v.Reason != nil || p.limit(j.v) != "" || tried[j.shape()] || p.out.Reasons[j.v.ID].Code == contract.ReasonReleasing {
+		if j.start != nil || !j.placed || !j.v.Ready || j.v.Reason != nil || p.limit(j.v) != "" || tried[p.shape(j)] || p.out.Reasons[j.v.ID].Code == contract.ReasonReleasing {
 			continue
 		}
 		long := p.long(j)
 		c := p.best(slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.worse && !r.squeezed || r.squeezed && !long }), nil)
 		if c.r == nil {
-			tried[j.shape()] = true
+			tried[p.shape(j)] = true
 			continue
 		}
 		if c.finish >= j.hope {
@@ -253,9 +260,12 @@ func (r *route) queue() {
 }
 
 // shape is the same for jobs that would meet the same obstacles.
-func (j *job) shape() string {
+func (p *pass) shape(j *job) string {
 	if j.look == "" {
 		j.look = j.shaped()
+		if p.yieldsToProduction(j.v) {
+			j.look = "yield|" + j.look
+		}
 	}
 	return j.look
 }
@@ -994,6 +1004,15 @@ func (p *pass) elsewhere(h *hold) choice {
 		}
 		return p.best(routes, p.byID[h.a.Machine])
 	}
+	// Moving production after ordinary starts were placed must not
+	// leave the worker with grants it would refuse at delivery.
+	if h.production() {
+		routes = slices.DeleteFunc(routes, func(r *route) bool {
+			return slices.ContainsFunc(r.m.holds, func(other *hold) bool {
+				return other.isStart() && len(other.devs) == 0 && p.yieldsToProduction(other.j.v)
+			})
+		})
+	}
 	c := p.best(routes, h.r.m)
 	if h.r.width > 0 { // another card of the same machine will do too
 		on := *h.r
@@ -1421,7 +1440,7 @@ func (p *pass) try() {
 		builds := map[string]*route{}
 		building := map[string]builders{}
 		for _, r := range p.routes(j) {
-			if r.m.v.Holds.Blocking(j.v.Project, "experiment") != nil || r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
+			if r.block != nil || r.m.v.Holds.Blocking(j.v.Project, "experiment") != nil || r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
 				continue
 			}
 			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {

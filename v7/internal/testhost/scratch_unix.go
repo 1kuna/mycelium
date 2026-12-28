@@ -21,8 +21,7 @@ var owner *os.File
 // scratch points TMPDIR at a new folder under one parent for this user. The
 // folder stays locked while this process lives, and the kernel drops the lock
 // however it dies, so an unlocked folder has no owner.
-func scratch() (func(), error) {
-	temp := os.TempDir()
+func scratch(temp string) (func(), error) {
 	parent := filepath.Join(temp, "myce-test-"+strconv.Itoa(os.Getuid()))
 	if err := os.Mkdir(parent, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, err

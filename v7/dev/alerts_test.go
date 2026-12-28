@@ -141,8 +141,11 @@ func TestMachineAlertProcesses(t *testing.T) {
 	signal(b, syscall.SIGSTOP)
 	refused := next("down", 2, 403)
 	quiet(7 * time.Second)
-	if !bytes.Contains(f.command(ctx, env, f.old, "health"), []byte("Paused")) {
-		t.Fatal("missing refusal")
+	health := f.command(ctx, env, f.old, "health")
+	for _, want := range []string{"Paused", "receiver_http_403", "myce queue alerts test"} {
+		if !bytes.Contains(health, []byte(want)) {
+			t.Fatalf("missing %q in health report: %s", want, health)
+		}
 	}
 	status.Store(204)
 	f.command(ctx, env, f.old, "queue", "alerts", "test")

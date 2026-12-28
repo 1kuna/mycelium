@@ -305,6 +305,16 @@ def save(path, value):
         os.close(directory)
 
 
+def refresh_consumer_skill(cli):
+    """Refresh managed agent skill copies without changing release status."""
+    try:
+        run(cli, 'skill', 'install')
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'warning: release succeeded but skill refresh failed: {exc}', file=sys.stderr)
+        return False
+    return True
+
+
 def deploy(cfg, timeout, *, prepare_only=False, outage=False):
     root = Path(cfg.get('ledger', Path.home() / '.local/state/mycelium/deploys')).expanduser()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -417,6 +427,8 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
             print(f"{m['machine']} {m['version']} binary={m['binary']} service={m['service']}", file=sys.stderr)
         print(f"deployed {version} to {'every machine' if receipt['all_converged'] else 'part of the fleet'} "
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)
+        if receipt['all_converged']:
+            receipt['skill_refresh'] = 'ok' if refresh_consumer_skill(cli) else 'failed'
         save(ledger / 'receipt.json', receipt)
         print(json.dumps(receipt, indent=2))
         return 0 if receipt['all_converged'] else 1
@@ -432,7 +444,9 @@ def main():
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
-    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
+    # Ship 1.26.12's security fixes while conda-forge's newest 1.26 is 1.26.7,
+    # which go.mod and the test environment need. Remove once go.mod moves past it.
+    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='', GOTOOLCHAIN='go1.26.12')
     cfg = json.loads(args.config.read_text())
     return deploy(cfg, args.timeout, prepare_only=args.prepare_only, outage=args.outage)
 

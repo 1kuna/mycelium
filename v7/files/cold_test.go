@@ -21,10 +21,24 @@ import (
 	"mycelium/v7/contract"
 )
 
-type coldInventory []contract.FileRef
+type coldInventory struct {
+	mu   sync.Mutex
+	refs []contract.FileRef
+}
+
+func (i *coldInventory) store(ref contract.FileRef) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !slices.ContainsFunc(i.refs, func(r contract.FileRef) bool { return r.SHA256 == ref.SHA256 }) {
+		i.refs = append(i.refs, ref)
+	}
+	return nil
+}
 
 func (i *coldInventory) IndexedFile(sha string) (contract.FileRef, bool, error) {
-	for _, ref := range *i {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, ref := range i.refs {
 		if ref.SHA256 == sha {
 			return ref, true, nil
 		}
@@ -32,9 +46,12 @@ func (i *coldInventory) IndexedFile(sha string) (contract.FileRef, bool, error) 
 	return contract.FileRef{}, false, nil
 }
 
-func (i *coldInventory) OldestFiles() ([]contract.FileRef, error)   { return slices.Clone(*i), nil }
+func (i *coldInventory) OldestFiles() ([]contract.FileRef, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return slices.Clone(i.refs), nil
+}
 func (*coldInventory) LiveCheckpoints() ([]contract.FileRef, error) { return nil, nil }
-func (*coldInventory) ReclaimPending(string) (bool, error)          { return false, nil }
 
 func coldFixture(t *testing.T) (*Store, *ColdTier, *coldInventory, *contract.FakeClock) {
 	t.Helper()
@@ -56,7 +73,7 @@ func putHot(t *testing.T, s *Store, index *coldInventory, data string) contract.
 	if err := s.Put(t.Context(), strings.NewReader(data), ref); err != nil {
 		t.Fatal(err)
 	}
-	*index = append(*index, ref)
+	index.store(ref)
 	return ref
 }
 
@@ -198,7 +215,7 @@ func TestColdTierUnavailableAndReadOnly(t *testing.T) {
 	s, c, index, clock := coldFixture(t)
 	ref := putHot(t, s, index, "hot")
 	cold := refOf([]byte("already in cold storage"))
-	*index = append(*index, cold)
+	index.store(cold)
 	writeFile(t, blobPath(c.path, cold.SHA256), []byte("already in cold storage"))
 	forceCold(s)
 	runCold(t, c, 0)

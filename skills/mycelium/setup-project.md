@@ -13,6 +13,33 @@ The queue and every worker keep that file on the fleet's release. On a computer 
 
 Ask the owner for custom install paths. Leave credential files private.
 
+## Make the usual test command use Mycelium
+
+Put the choice in the project's existing test script, so agents get it without
+being told. This pytest script runs from the project root and sends the working
+files, including edits. Use the project's own lock path.
+
+```sh
+#!/bin/sh
+if [ "${1-}" = --here ]; then
+    shift
+elif [ -z "${MYCE_JOB_ID-}" ] && command -v myce >/dev/null 2>&1; then
+    exec myce run --wait --lock tools/tests/uv.lock -- python -m pytest "$@"
+fi
+exec uv run --locked --project tools/tests python -m pytest "$@"
+```
+
+`--here` is for tests that need this computer. Return the job's exit code, and
+don't rerun locally on a failure or a lost connection. For four groups with
+`pytest-split` in the lock, append `--splits 4 --group {} ::: 1 2 3 4` to the
+remote pytest arguments.
+
+Check a passing and a failing run with uncommitted edits. In the same change,
+remove reminders and hooks whose only purpose was to send tests to Mycelium.
+Then ask a fresh agent to run the tests, and another to run them in several
+groups, without naming Mycelium. If work stayed local unexpectedly, fix the
+default command.
+
 ## Try a fresh project on a laptop
 
 In a throwaway folder, create `input.txt` containing `fresh project` and this
@@ -38,19 +65,6 @@ cat accepted/output/result.txt accepted/output/nested/receipt.txt
 
 Expect `FRESH PROJECT` and `done`. Repeating the run adopts the same job.
 Exit the shell to remove the dev queue.
-
-## Migrate a retired profile
-
-1. With the old CLI and profile, replay unconfirmed submissions using their
-   original keys. Then move commands, inputs and checks to adapter entries.
-   Conversion changes the default key. Reusing an old key exits 65. Submit
-   generated adapters with `myce run --adapter FILE --entry ENTRY`.
-2. Run `myce run --entry NAME --out DIR` and check its results.
-3. Switch callers to that command or Python `client.run_entry`.
-4. Pick the entry's [class](references/waiting.md#classes-and-preemption).
-
-Keep accepted keys and receipts to avoid duplicate work. List explicit
-production targets with [accepted output parity](SKILL.md#make-the-job-portable).
 
 ## Install the agent skill
 

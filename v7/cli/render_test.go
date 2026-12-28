@@ -244,7 +244,7 @@ func TestAttachedFailureShowsCauseOnceAndKeepsExitCode(t *testing.T) {
 	}
 	out, diagnostic, code := runCLI(t, url, "", "run", "--wait", "--", "false")
 	if code != 3 || out != "" || strings.Count(diagnostic, "input was empty") != 1 ||
-		!strings.Contains(diagnostic, "next: read myce logs "+jobID) {
+		!strings.Contains(diagnostic, "full log: myce logs "+jobID) {
 		t.Fatalf("attached failure exit %d: %q %q", code, out, diagnostic)
 	}
 }

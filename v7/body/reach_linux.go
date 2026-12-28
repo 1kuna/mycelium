@@ -94,16 +94,23 @@ func (v *View) outside(up string, own []string) (string, error) {
 	return at, nil
 }
 
+// recordChange records what a single scan found and reports whether it found anything.
+func (v *View) recordChange(path string, err error) bool {
+	switch {
+	case err != nil:
+		v.Distrust("guest: what it changed: " + err.Error())
+	case path != "":
+		v.Reach("it changes " + path + ", which is not in its own folders")
+	default:
+		return false
+	}
+	return true
+}
+
 // changes watches for one while the job runs. Another program may be waiting for it.
 func (v *View) changes(up string, own []string, over chan struct{}) {
 	for {
-		p, err := v.outside(up, own)
-		switch {
-		case err != nil:
-			v.Distrust("guest: what it changed: " + err.Error())
-			return
-		case p != "":
-			v.Reach("it changes " + p + ", which is not in its own folders")
+		if v.recordChange(v.outside(up, own)) {
 			return
 		}
 		select {

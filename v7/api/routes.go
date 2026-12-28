@@ -51,8 +51,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteExtensions, s.extensions)
 	m.HandleFunc(contract.RouteReceiver, s.receiver)
 
-	// The file store owns every /api/files/ route: its bytes, its floor,
-	// input claims and checkpoint resume reads.
+	// The file store owns every /api/files/ route.
 	m.Handle(filesPrefix, s.blobs)
 
 	m.HandleFunc(contract.RoutePrefetch, s.prefetch)
@@ -113,10 +112,10 @@ func validKey(raw json.RawMessage) (string, bool) {
 		return "", true
 	}
 	var key string
-	if json.Unmarshal(raw, &key) != nil || !contract.ValidSubmissionKey(key) {
+	if json.Unmarshal(raw, &key) != nil {
 		return "", false
 	}
-	return key, true
+	return key, contract.ValidSubmissionKey(key)
 }
 
 func (s *server) submit(w http.ResponseWriter, r *http.Request) {
@@ -124,10 +123,23 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 		contract.Spec
 		Key json.RawMessage `json:"submission_key"`
 	}
-	if !decode(w, r, &body) {
+	f, _ := w.(*failure)
+	parse := func(data []byte, v any) error {
+		err := strictJSON(data, v)
+		if err != nil && f != nil && f.submission != nil {
+			// A strict decode can stop before the identifiers. Read only
+			// those fields from the same JSON value, ignoring job data.
+			_ = json.Unmarshal(data, &f.submission.identity)
+		}
+		return err
+	}
+	if !decodeWith(w, r, &body, parse, messages[contract.CodeRequestInvalid]) {
 		return
 	}
 	key, ok := validKey(body.Key)
+	if f != nil && f.submission != nil {
+		f.submission.identity = submissionIdentity{Project: body.Project, Key: key}
+	}
 	if !ok {
 		fail(w, refusal(http.StatusBadRequest, contract.CodeSubmissionInvalid))
 		return

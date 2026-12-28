@@ -55,10 +55,7 @@ everything down. The last line is the downloaded result.
 
 ## How it works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg">
-  <img alt="Your machines (a desktop, a mini PC, a laptop and a server) join one Mycelium. Each job you send goes to a free machine with the right hardware." src="docs/assets/how-it-works.svg">
-</picture>
+<img alt="Your machines (a desktop, a mini PC, a laptop and a server) join one Mycelium. Each job you send goes to a free machine with the right hardware." src="docs/assets/how-it-works.svg">
 
 One machine that stays on is the hub. It runs the queue: one Go binary and one SQLite file.
 Each participating machine runs a worker that reports its CPU, memory and GPUs
@@ -169,8 +166,8 @@ lists supported scope and deferred work.
 - [Agent skill](skills/mycelium/SKILL.md): how a project's agents use Mycelium;
   `myce skill install` installs the copy matching your `myce` release
 
-[`examples/`](examples) has callers, scenarios and a starter extension, and
-[`env/`](env) has environment recipes.
+[`examples/`](examples) has the quick start, and
+[`docs/examples/run-anywhere/`](docs/examples/run-anywhere) is a complete small project.
 
 ## License
 

@@ -290,6 +290,19 @@ esac
                 self.assertGreater(before, CACHE_CAP)
                 self.assertLessEqual(after, CACHE_CAP)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux test wrapper uses /proc/self/io')
+    def test_disk_fixtures_leave_volatile_scratch(self):
+        wrapper = Path(__file__).resolve().with_name('gate-test-io.py')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            binary = root / 'fixture.test'
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$TMPDIR" "$GOTMPDIR"\n')
+            binary.chmod(0o755)
+            for temp in ('', folder):
+                env = dict(os.environ, TMPDIR='fixtures', GOTMPDIR='build', GATE_TEST_TMPDIR=temp)
+                run = subprocess.run([wrapper, binary], env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout.splitlines()[:2], [temp or 'fixtures', 'build'])
+
     def test_worker_uses_attempt_scratch(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')
         with tempfile.TemporaryDirectory() as folder:

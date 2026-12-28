@@ -2,25 +2,18 @@ package cli
 
 import (
 	"encoding/json"
-	"os"
-	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
 )
 
-func TestNotifyProjectMatchesT3Guide(t *testing.T) {
-	doc, err := os.ReadFile("../../skills/mycelium/t3-binding.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	guide := strings.Join(strings.Fields(string(doc)), " ")
+func TestNotifyInfersProject(t *testing.T) {
 	checkout := project(t)
 	for _, tc := range []struct {
-		name, directory, project, wording string
+		name, directory, project string
 	}{
-		{"inside checkout", checkout, "example", "Commands in a checkout use the project inferred from that checkout"},
-		{"outside checkout", t.TempDir(), "default", "One-off commands outside a checkout use `default`"},
+		{"inside checkout", checkout, "example"},
+		{"outside checkout", t.TempDir(), "default"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(tc.directory)
@@ -35,9 +28,6 @@ func TestNotifyProjectMatchesT3Guide(t *testing.T) {
 			var spec contract.Spec
 			if err := json.Unmarshal([]byte(raw), &spec); err != nil || spec.Project != tc.project {
 				t.Fatalf("notify submission project %q, want %q (decode: %v)", spec.Project, tc.project, err)
-			}
-			if !strings.Contains(guide, tc.wording) {
-				t.Errorf("T3 guide does not explain the project for commands %s", tc.name)
 			}
 		})
 	}

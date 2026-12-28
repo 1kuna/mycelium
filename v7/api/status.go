@@ -37,9 +37,9 @@ func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell
 			out.Counts[countKey(j.State)]++
 			if includeJobs {
 				if j.State == contract.StatePaused {
-					out.Paused = append(out.Paused, compactJob(j))
+					out.Paused = append(out.Paused, compactJob(j, v.At))
 				} else {
-					out.Jobs = append(out.Jobs, compactJob(j))
+					out.Jobs = append(out.Jobs, compactJob(j, v.At))
 				}
 			}
 		}
@@ -157,7 +157,7 @@ func rankState(s contract.JobState) int {
 	return slices.Index([]contract.JobState{contract.StateRunning, contract.StateStopping, contract.StateQueued, contract.StatePaused}, s)
 }
 
-func compactJob(j *contract.Job) contract.CompactJob {
+func compactJob(j *contract.Job, now time.Time) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
 		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine,
@@ -182,7 +182,7 @@ func compactJob(j *contract.Job) contract.CompactJob {
 		c.Since = &since
 	}
 	if j.Hold != nil {
-		c.Reason, c.Next = j.Hold.Summary(), j.Hold.Next
+		c.Reason, c.Next = j.Hold.SummaryAt(now), j.Hold.Next
 	} else if j.Stall != nil {
 		c.Reason, c.Next = j.Stall.String(), j.Stall.Action(j.ID)
 	} else if j.State != contract.StateRunning || j.StartedAt == nil {
@@ -286,7 +286,7 @@ func headline(v contract.View, s contract.CompactStatus) string {
 				return "attention: unused capacity for job " + j.ID + "; next: " + j.VariantAdvice[0]
 			}
 			if h := j.Hold; h != nil && h.Owner != contract.OwnerMycelium {
-				return "attention: job " + j.ID + " " + h.Summary() + "; next: " + h.Next
+				return "attention: job " + j.ID + " " + h.SummaryAt(v.At) + "; next: " + h.Next
 			}
 		}
 	}
@@ -826,9 +826,9 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 	}
 	for _, j := range picked {
 		if j.State == contract.StatePaused {
-			paused = append(paused, compactJob(j))
+			paused = append(paused, compactJob(j, v.At))
 		} else {
-			jobs = append(jobs, compactJob(j))
+			jobs = append(jobs, compactJob(j, v.At))
 		}
 	}
 	return jobs, paused, page

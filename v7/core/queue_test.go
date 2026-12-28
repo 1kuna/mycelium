@@ -1441,6 +1441,49 @@ func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
 	}
 }
 
+func TestLogsNoneAcknowledgesOldWorkerAndHidesExistingRows(t *testing.T) {
+	e := newEnv(t)
+	s := spec("run")
+	s.Logs = "none"
+	j := e.submit(s)
+	r := e.start("m1", "s1")
+	const marker = "PRIVATE_OUTPUT_MARKER"
+	const old = "PRIVATE_LEGACY_OUTPUT_MARKER"
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		_, err := tx.Append(store.Logs, store.LogRow{Job: j.ID, Attempt: r.Attempt, Text: old, End: int64(len(old))}, j.ID, t0.UnixNano())
+		return err
+	})
+	must(t, err)
+	send := func() {
+		t.Helper()
+		batch := contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{
+			{Ref: r, Text: marker},
+			{Ref: r, Span: &contract.LogSpan{Stream: "combined", Offset: int64(len(old)), Count: int64(len(marker)), Data: []byte(marker)}},
+		}}
+		must(t, e.q.AppendLogs(e.ctx, batch))
+	}
+	send()
+	must(t, e.complete("m1", "s1", r, false, contract.OutcomeJobFault, nil))
+	rows := 0
+	must(t, e.q.read(func(tx *store.Tx) error {
+		return tx.Scan(store.Logs, "job=?", []any{j.ID}, func(_ string, _ []byte) error {
+			rows++
+			return nil
+		})
+	}))
+	if rows != 1 {
+		t.Fatalf("stored %d rows, expected only the legacy row", rows)
+	}
+	e.reopen()
+	req := httptest.NewRequest(http.MethodGet, "/api/jobs/"+j.ID+"/logs", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	reply := httptest.NewRecorder()
+	api.Handler(e.q, e.blobs, api.Options{Token: "fixture"}).ServeHTTP(reply, req)
+	if reply.Code != http.StatusOK || strings.TrimSpace(reply.Body.String()) != "[]" {
+		t.Fatalf("logs: %d %q", reply.Code, reply.Body.String())
+	}
+}
+
 // A chunk continues the log exactly where it ends, whatever the worker lost,
 // and an ended cluster's worker learns which of its sessions the queue holds.
 func TestLogSpansAndQueueMove(t *testing.T) {
@@ -1599,11 +1642,16 @@ func TestMachineThatCannotMove(t *testing.T) {
 
 	// A write in progress must not let the round pass as an ordinary check-in.
 	writing, release := make(chan struct{}), make(chan struct{})
-	go func() {
+	defer func() {
+		if release != nil {
+			close(release)
+		}
+	}()
+	go func(release <-chan struct{}) {
 		e.q.mu.Lock()
 		e.q.mu.outside(func() { close(writing); <-release })
 		e.q.mu.Unlock()
-	}()
+	}(release)
 	<-writing
 	replies := make(chan contract.CheckinReply, 1)
 	go func() {
@@ -1613,8 +1661,27 @@ func TestMachineThatCannotMove(t *testing.T) {
 		}
 		replies <- reply
 	}()
-	time.Sleep(20 * time.Millisecond)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for {
+		e.q.mu.state.Lock()
+		waiting := len(e.q.mu.ordinary) == 1
+		e.q.mu.state.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case reply := <-replies:
+			t.Fatalf("answered before the previous write finished: %+v", reply)
+		case <-deadline.C:
+			t.Fatal("the moved check-in did not wait for the previous write")
+		case <-poll.C:
+		}
+	}
 	close(release)
+	release = nil
 	if reply := <-replies; reply.Moved == nil || !e.q.machines["m2"].lastSeen.IsZero() {
 		t.Fatalf("answered as an ordinary check-in: %+v", reply)
 	}
@@ -2130,10 +2197,10 @@ func TestUnsolvablePackagesFailOnTheFirstTry(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		otherLock string
-		state     contract.JobState
+		fails     bool
 	}{
-		"one lock":     {"pins", contract.StateFailed},
-		"another lock": {"others", contract.StateQueued},
+		"one lock":     {"pins", true},
+		"another lock": {"others", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
@@ -2170,11 +2237,11 @@ func TestUnsolvablePackagesFailOnTheFirstTry(t *testing.T) {
 			check("m1", inventory, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "environment",
 				Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticUnsolvable, Reason: "pin-a needs a newer Python"}})
 			got := e.job(j.ID)
-			if got.State != tc.state || got.Attempt != 1 {
+			if got.State.Terminal() != tc.fails {
 				t.Fatalf("after one try the job is %s: %+v", got.State, got)
 			}
-			if tc.state == contract.StateFailed {
-				if got.DiagnosticCode != contract.BuildDiagnosticUnsolvable || !strings.Contains(got.Reason, "pin-a needs a newer Python. Change the pinned packages") {
+			if tc.fails {
+				if got.State != contract.StateFailed || got.Attempt != 1 || got.DiagnosticCode != contract.BuildDiagnosticUnsolvable || !strings.Contains(got.Reason, "pin-a needs a newer Python. Change the pinned packages") {
 					t.Fatalf("the failure doesn't say what to fix: %+v", got)
 				}
 				return
@@ -3655,8 +3722,10 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 		close(block)
 		return <-done
 	}
+	var ack contract.CheckpointAck
 	save := func() error {
-		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+		var err error
+		ack, err = e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
 			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
 		return err
 	}
@@ -3676,8 +3745,8 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 	}
 	e.q.CondemnFiles(e.ctx, time.Time{}) // bytes removed; the worker uploads them again
 	stored(ref(8), ref(9))
-	if err := race(false, save); err != nil {
-		t.Fatalf("checkpoint sent again: %v", err)
+	if err := race(false, save); err != nil || !ack.Accepted || ack.Generation != 1 {
+		t.Fatalf("checkpoint sent again: %+v, %v", ack, err)
 	}
 
 	stored(ref(7))
@@ -3725,18 +3794,17 @@ func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
 			t.Fatalf("reuse after the removal: %v %v", ok, err)
 		}
 	}
-	save := func() error {
-		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+	save := func() (contract.CheckpointAck, error) {
+		return e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
 			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
-		return err
 	}
 	sweep(ref(8), ref(9))
-	if err := save(); code(err) != contract.CodeFileStoreBusy {
+	if _, err := save(); code(err) != contract.CodeFileStoreBusy {
 		t.Fatalf("checkpoint after its files were swept: %v", err)
 	}
 	e.blobs.add(ref(8), ref(9))
-	if err := save(); err != nil {
-		t.Fatalf("checkpoint uploaded again: %v", err)
+	if ack, err := save(); err != nil || !ack.Accepted || ack.Generation != 1 {
+		t.Fatalf("checkpoint uploaded again: %+v, %v", ack, err)
 	}
 	result := func() error {
 		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
@@ -5876,8 +5944,8 @@ func TestHostHistoryDoesNotAlsoListFinishedAttemptAsRunning(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("host response: %d %s (%v)", w.Code, w.Body, err)
 	}
-	if slices.Contains(got.Running, at) && slices.ContainsFunc(got.History, func(a contract.HostAttempt) bool { return a.Ref == at }) {
-		t.Fatal("same attempt reported both running and ended")
+	if !slices.Contains(got.Running, at) || slices.ContainsFunc(got.History, func(a contract.HostAttempt) bool { return a.Ref == at }) {
+		t.Fatalf("expected the attempt in the running snapshot only: %+v", got)
 	}
 }
 

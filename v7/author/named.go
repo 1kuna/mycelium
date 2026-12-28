@@ -168,7 +168,7 @@ func (n *named) give(dest, local string) error {
 	var walk func(dir, to string, above []string) error
 	walk = func(dir, to string, above []string) error {
 		real, err := filepath.EvalSymlinks(dir)
-		if err != nil || slices.Contains(above, real) {
+		if err != nil || slices.Contains(above, real) || returnStaging(real) {
 			return err
 		}
 		above = append(slices.Clip(above), real)
@@ -348,7 +348,7 @@ func (n *named) rememberProject(real string) error {
 			if err != nil {
 				return err
 			}
-			name, _, hints, err := commandProject(dir, marker != ".git", "")
+			name, _, hints, err := commandProject(dir, marker != ".git")
 			if err != nil {
 				return err
 			}

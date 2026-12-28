@@ -284,11 +284,16 @@ func TestWebhookFailuresAreVisibleAndExpireAcrossRestart(t *testing.T) {
 	}
 	stop = runWebhooks(t, reopened.Queue, clock, hook)
 	defer stop()
-	for range 2 {
+	want := map[string]string{
+		"job-completion/" + fresh.ID:            contract.EventCompleted,
+		"job-submission/" + fresh.ID + "/watch": contract.EventSubmitted,
+	}
+	for len(want) > 0 {
 		e := requireWebhook(t, got, "fresh delivery after the restart")
-		if e.ID != "job-completion/"+fresh.ID && e.ID != "job-submission/"+fresh.ID+"/watch" {
-			t.Fatalf("expired webhook was POSTed after restart: %s", e.ID)
+		if event, ok := want[e.ID]; !ok || e.Event != event || e.JobID != fresh.ID {
+			t.Fatalf("unexpected webhook after restart: %+v, still want %v", e, want)
 		}
+		delete(want, e.ID)
 	}
 	stop()
 	if heads, oldest, _, err := reopened.Queue.SubmissionHeads(ctx, clock.Now()); err != nil || len(heads) != 0 || oldest != nil {

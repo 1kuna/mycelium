@@ -314,22 +314,40 @@ func TestKilledBackupKeepsPublishedImage(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		// Read bytes, not lines: the kill lands at a different point of the
-		// next pass each round.
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		})
+		// Kill after a different number of published backups each round.
 		in, lines := bufio.NewReader(out), 0
+		killAfter := 2 + round
 		for {
 			line, err := in.ReadString('\n')
-			if err != nil {
+			if errors.Is(err, io.EOF) {
 				break
+			}
+			if err != nil {
+				t.Fatalf("round %d: reading backup progress: %v", round, err)
 			}
 			if _, err := fmt.Sscanf(line, "published %d", &published); err != nil {
 				t.Fatalf("backup process: %s", line)
 			}
-			if lines++; lines == 2+round {
-				cmd.Process.Kill()
+			if lines++; lines == killAfter {
+				if err := cmd.Process.Kill(); err != nil {
+					t.Fatalf("round %d: killing backup process: %v", round, err)
+				}
 			}
 		}
-		cmd.Wait()
+		waitErr := cmd.Wait()
+		if lines < killAfter {
+			t.Fatalf("round %d: backup process ended after %d publications, want at least %d before the kill: %v", round, lines, killAfter, waitErr)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("round %d: expected abrupt backup process exit, got %v", round, waitErr)
+		}
 		dir := t.TempDir()
 		if err := RestoreQueueBackup(t.Context(), filepath.Join(mount, "queue-backup.db"), dir, io.Discard); err != nil {
 			t.Fatalf("round %d: %v", round, err)

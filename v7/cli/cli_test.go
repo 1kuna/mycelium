@@ -181,7 +181,7 @@ func TestCLIGolden(t *testing.T) {
 			f.jobs["job2aaaa"].StartedAt, f.jobs["job2aaaa"].StaysWhy = &started, "it has a sidecar"
 		}, stdout: "job2aaaa running for 1h0m · attempt 2 on m1. It can't move to another machine: it has a sidecar\n"},
 		{name: "wait summary deduplicates successes and reports failures", args: []string{"wait", "job4", done.ID, failed.ID, "--summary"},
-			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed; next: check myce status " + failed.ID + "\n", code: 1},
+			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed\n", code: 1},
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
 		{name: "status job json", args: []string{"status", "job2", "--json"}, stdout: `~"machine":"m1"`},
 		{name: "status job history", args: []string{"status", "job2", "--history"}, stdout: `~"reason":"newest entry"`},
@@ -190,14 +190,14 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b", "--history"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
-		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "print compact outcome counts without command output"},
+		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "print compact outcomes with details only for failures"},
 		{name: "wait includes command output by default", args: []string{"wait", "job4"}, setup: func(f *fakeAPI) {
 			succeed(f, nil)(f.jobs[done.ID])
 		}, stdout: "hi\njob4cccc succeeded\n"},
 		{name: "wait summary skips command output", args: []string{"wait", "job4", "--summary"}, setup: func(f *fakeAPI) {
 			succeed(f, nil)(f.jobs[done.ID])
 		}, stdout: "1 succeeded, 0 failed or cancelled\n"},
-		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed; next: check myce status job5dddd\n1 succeeded, 1 failed or cancelled", code: 1},
+		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed\n1 succeeded, 1 failed or cancelled", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
 		{name: "wait usage", args: []string{"wait"}, stderr: "wait requires at least one job ID", code: 2},
 		{name: "result", args: []string{"result", "job4", "--out", filepath.Join(dir, "res")}, setup: func(f *fakeAPI) {
@@ -521,7 +521,7 @@ func TestJobPriorityCLI(t *testing.T) {
 
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	t.Chdir(t.TempDir()) // outside a checkout
-	deadline := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	for _, reason := range []contract.Reason{
 		{Code: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium, By: &deadline, Detail: "RAM is short"},
 		{Code: contract.ReasonDarwinRepair, Owner: contract.OwnerMycelium, By: &deadline},
@@ -535,7 +535,7 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 		h := reason.Hold()
 		want := h.Code + " (owner " + string(h.Owner) + ") on fixture scope: " + reason.Detail
 		if h.Deadline != nil {
-			want += " (expected to clear by 2026-01-02T03:04:05Z)"
+			want += " (expected to clear by " + deadline.Format(time.RFC3339) + ")"
 		}
 		want += "; next: fixture action"
 		for _, args := range [][]string{
@@ -711,16 +711,15 @@ func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
-	if !readingOutput.Load() || code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
-		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
-		!strings.Contains(diagnostic, "repeat the wait with the same IDs") || strings.Contains(diagnostic, "jobs continue") {
+	if !readingOutput.Load() || code != 0 || out != jobID+" succeeded\n" || diagnostic != "" {
 		t.Fatalf("wait output read %t, code %d, stdout %q, stderr %q", readingOutput.Load(), code, out, diagnostic)
 	}
-	destination := filepath.Join(t.TempDir(), "private-output")
+	destination := filepath.Join(t.TempDir(), "my job's output")
 	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "--timeout", "500ms", "--out", destination, jobID)
 	if code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
 		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
-		strings.Contains(diagnostic, "Outputs verified") || strings.Contains(diagnostic, destination) {
+		!strings.Contains(diagnostic, "without --timeout: myce wait '--out="+strings.ReplaceAll(destination, "'", `'\''`)+"' "+jobID) ||
+		strings.Contains(diagnostic, "Outputs verified") {
 		t.Fatalf("download timeout: exit %d, stdout %q, stderr %q", code, out, diagnostic)
 	}
 	available.Store(true)
@@ -764,7 +763,7 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", append([]string{"wait"}, ids...)...)
-	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
+	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != waitNotice {
 		t.Fatalf("exit %d, polls %d: %q %q", code, polls, out, diagnostic)
 	}
 	t.Run("documented batch limit", func(t *testing.T) {
@@ -1232,6 +1231,9 @@ func TestInit(t *testing.T) {
 	want := "Created .mycelium/adapter.yaml: entry hello runs sh x.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd .mycelium/receipts/ and accepted/ to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --out accepted\n"
 	if code != 0 || stdout != want {
 		t.Fatalf("exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(".mycelium/adapter.yaml"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -3508,7 +3510,7 @@ func TestHostHoldLocalTime(t *testing.T) {
 		t.Errorf("explicit offset: %v %v", got, err)
 	}
 	h := contract.Hold{Code: contract.ReasonMachineOff, Deadline: &end}
-	if got := h.Summary(); !strings.Contains(got, "01:30") || !strings.Contains(got, "EST") {
+	if got := h.SummaryAt(end.Add(-time.Hour)); !strings.Contains(got, end.Local().Format("15:04:05 MST -07:00")) {
 		t.Errorf("missing local zone: %s", got)
 	}
 }

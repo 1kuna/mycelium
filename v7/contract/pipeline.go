@@ -178,6 +178,9 @@ func (stage *PipelineStage) residentSpec(parent *Spec, field string) (Spec, erro
 	s := stage.Job
 	s.Project, s.Priority, s.Class, s.JobPriority = parent.Project, parent.Priority, parent.Class, parent.JobPriority
 	err := s.FoldAdvanced(nil)
+	if parent.Logs == "none" {
+		s.Logs = "none"
+	}
 	s.Name = parent.Name + "/" + stage.Name
 	s.AuthoringOrigin = "pipeline_replica"
 	s.Preemptible = true

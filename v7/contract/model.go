@@ -191,6 +191,7 @@ type DarwinRepair struct {
 // DarwinJobRetirement describes permanently retired slot UIDs and what
 // remains in their protected storage. Free disk already includes its use.
 type DarwinJobRetirement struct {
+	PendingCleanup    int                     `json:"pending_cleanup,omitempty"`
 	Retired           int                     `json:"retired"`
 	KnownBytes        uint64                  `json:"known_bytes"`
 	Unmeasured        int                     `json:"unmeasured"`
@@ -422,8 +423,30 @@ func (r AttemptReading) MemoryCharge(pool string, expected uint64) (commit, hold
 	return commit, commit - foot
 }
 
+// InputFetch is present on workers that report refused speculative transfers.
+type InputFetch struct {
+	Job     string            `json:"job,omitempty"`
+	Failed  string            `json:"failed,omitempty"`
+	Done    uint64            `json:"done,omitempty"`
+	Total   uint64            `json:"total,omitempty"`
+	ETA     time.Duration     `json:"eta,omitempty"`
+	Failure string            `json:"failure,omitempty"`
+	Refused map[string]string `json:"-"` // queue-local, immutable between plan passes
+}
+
+func (f *InputFetch) Refusal(id string) string {
+	if f == nil {
+		return ""
+	}
+	if f.Failed == id {
+		return cmp.Or(f.Failure, "transfer failed")
+	}
+	return f.Refused[id]
+}
+
 // Sample is one live reading, taken together.
 type Sample struct {
+	InputFetch     *InputFetch     `json:"input_fetch,omitempty"`
 	DiskAt         time.Time       `json:"disk_at,omitzero"`
 	DiskStale      bool            `json:"disk_stale,omitempty"`
 	Sequence       uint64          `json:"sequence,omitempty"` // monotone within the reporting worker session
@@ -444,22 +467,13 @@ type Sample struct {
 	DarwinJobsUnavailable []AttemptRef `json:"darwin_jobs_unavailable,omitempty"`
 	DarwinJobsTaken       int          `json:"darwin_jobs_taken,omitempty"` // accounts in use by none of this worker's attempts, such as another worker's
 
-	Disk          []DiskVolume     `json:"disk"`
-	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`
-	Owner         OwnerPresence    `json:"owner"`
-	Attempts      []AttemptReading `json:"attempts,omitempty"`
+	Disk     []DiskVolume     `json:"disk"`
+	Owner    OwnerPresence    `json:"owner"`
+	Attempts []AttemptReading `json:"attempts,omitempty"`
 
 	Stall   StallSense    `json:"stall,omitzero"`
 	Devices []DeviceSense `json:"devices,omitempty"`
 	Fill    Fill          `json:"fill,omitzero"`
-}
-
-// RetiredCache accounts for a removed worker cache tree. Shared blocks can
-// remain allocated elsewhere, so this is distinct from the free-space change.
-type RetiredCache struct {
-	Directory      string    `json:"directory"`
-	AllocatedBytes uint64    `json:"allocated_bytes"`
-	At             time.Time `json:"at"`
 }
 
 // PendingWrite is one live reservation on a worker volume. IDs are
@@ -1291,6 +1305,9 @@ type Snapshot struct {
 }
 
 type MachineView struct {
+	LastProductionEnd time.Time `json:"-"`
+	PendingProduction bool      `json:"-"` // production reservation or first offer in this check-in
+
 	AgentHost    bool              `json:"agent_host,omitempty"`
 	Holds        HostHolds         `json:"holds,omitempty"`
 	LastSeen     time.Time         `json:"-"`          // when the queue accepted the last check-in
@@ -1388,6 +1405,8 @@ const (
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	ProductionHelper bool `json:"-"` // an upstream job that production needs
+
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
@@ -1403,6 +1422,7 @@ type JobView struct {
 	Ready         bool   // dependencies accepted; false => ReasonUpstream
 	Upstream      string // the producer job while not Ready: of one split into pieces, the last piece still to come
 	Queued        time.Time
+	WaitingSince  time.Time
 	Deadline      *time.Time
 	StartBy       *time.Time
 	GiveUpAt      *time.Time
@@ -1415,6 +1435,7 @@ type JobView struct {
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	PriceInputs   bool          `json:",omitempty"` // what it would download is worth pricing
+	ModelInputs   []string      `json:",omitempty"` // snapshot keys among Inputs
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
 	GroupLimit    int           // the parent's max_concurrency, 0 = none
@@ -1899,6 +1920,8 @@ type ReplicaLocation struct {
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
+	ProductionReservations map[string][]string `json:"-"` // machine -> queued production jobs protecting it at delivery
+
 	ColdJob        string                     `json:"-"`
 	ColdFree       uint64                     `json:"-"` // physical free space needed for ColdJob, including the floor
 	Openings       map[string]*Opening        `json:",omitempty"`
@@ -1918,10 +1941,11 @@ type Plan struct {
 
 	// ProductionNeed is the same for waiting production, which alone may take
 	// the files that production reads. It leaves out the writes already held there.
-	ProductionNeed map[string]map[string]uint64 `json:",omitempty"`
-	Tools          []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
-	Prefetch       map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
-	Yields         map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
+	ProductionNeed   map[string]map[string]uint64 `json:",omitempty"`
+	Tools            []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
+	PublicModelsOnly map[string]bool              `json:",omitempty"` // newly eligible prefetch, no prior authority for gated downloads
+	Prefetch         map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
+	Yields           map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
 
 	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
 	Builds         map[string][]*Build               `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
@@ -1996,14 +2020,14 @@ func (p *Plan) Build(machine, key string) *Build {
 func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Variant) *Build {
 	b := p.Build(m.ID, r.Key)
 	if b == nil {
-		stage := &JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
+		stage := *j
 		if m.Inventory.SupportsTargetedStaging() {
 			stage.Variants = slices.Clone(j.Variants)
 			for i, v := range stage.Variants {
 				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)
 			}
 		}
-		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: stage}
+		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: &stage}
 		if j.Spare {
 			b.DiskWeight = 1
 		}

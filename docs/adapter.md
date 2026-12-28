@@ -27,7 +27,7 @@ another, and arguments after `--` are appended. Defaults:
 | Field | Default |
 | --- | --- |
 | `default` | The only entry |
-| `source` | Committed Git `HEAD` |
+| `source` | The project's files as they are on disk, new ones included. Production needs them committed |
 | `class` | `experiment` |
 | `needs` | `{cpu_cores: 1, memory: auto, platform: cpu}` |
 | `environment` | The worker's installed tools |
@@ -53,7 +53,8 @@ entries:
 
 Plain commands default to credential protection. Use
 `advanced: {isolation: ci}` for builds and tests that need a private home.
-On macOS, every mode uses Seatbelt and macOS rejects a second profile.
+On macOS, configured workers run plain jobs under separate standard accounts.
+Jobs using Seatbelt cannot start a second Seatbelt profile.
 See [native isolation](native-isolation.md).
 
 ### Entries without targets
@@ -260,12 +261,6 @@ after the job finishes, whichever comes first. A shorter configured result
 retention can end retries earlier. A missing registration is a delivery
 failure. `myce status` and `myce health` report deliveries still owed after
 a failed attempt.
-
-Clients from before the queue webhook ran a local notifier executable from
-`--notify PATH`. The queue still accepts their submissions and `/api/wait`
-calls; it no longer offers the claim protocol, so such a client runs its
-notifier itself after it sees the job finish, without queue deduplication or
-placement-blocked alerts. Switch those projects to a registered receiver.
 
 Receiver URLs are credentials. They live in the queue database's
 `receivers` table. Every SQLite file the queue opens for

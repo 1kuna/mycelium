@@ -1501,6 +1501,7 @@
       "type": "object"
     },
     "Environment": {
+      "description": "Canonical environment object. In a job submission, an environment string is equivalent to an object with that name. Plain commands use lock_file for managed environments.",
       "properties": {
         "backend": {
           "type": "string"
@@ -3940,6 +3941,7 @@
       "type": "object"
     },
     "KeepFile": {
+      "description": "Canonical kept-file object in job replies. In a job submission, an item in keep_on_failure or advanced.keep_on_failure may also be a path string, equivalent to an object with that path and no format.",
       "properties": {
         "format": {
           "type": "string"

@@ -182,7 +182,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if empty != "" {
 		local = cwd
 	}
-	project, filed, hints, err := commandProject(local, empty != "", "")
+	project, filed, hints, err := commandProject(local, empty != "")
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
@@ -289,6 +289,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	if err := e.fold(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
+	}
+	if !production && suite.supplies("go") {
+		e.defaultGoFlags(ctx, root, tree, o.Inputs)
 	}
 	if cmd.Discovery == nil {
 		cmd.Discovery = &Discovery{}
@@ -593,7 +596,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	}
 	defer os.RemoveAll(stage)
 	defer guard.Close()
-	r, err = pl.prepare(ctx, stage, key)
+	r, err = pl.prepare(ctx, stage, key, beforePublish == nil)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -771,7 +774,8 @@ func beginFreeze(receipts string) (string, *os.File, error) {
 	return "", nil, err
 }
 
-func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error) {
+func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (receipt, error) {
+	pl.cacheSource = cache
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err

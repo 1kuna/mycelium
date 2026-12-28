@@ -336,6 +336,9 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 				}
 			}
 		}
+		if a.launch.Logs == "none" && settlement.Error != "" {
+			settlement.Error = "the resident reported an item failure"
+		}
 		journal.Settlement = settlement
 		// After exact exit, a missing result always means abandonment.
 		// The initial lease journal already proves that on recovery, so
@@ -365,6 +368,9 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 		}
 	}
 	r := *journal.Settlement
+	if a.launch.Logs == "none" && r.Error != "" {
+		r.Error = "the resident reported an item failure"
+	}
 	r.PipelineWorker = w.pipelineWorker(a)
 	r.DeletedAt = w.clock.Now()
 	err = w.pipelineRetry(ctx, func() error { return api.SettlePipeline(ctx, r) })

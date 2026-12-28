@@ -69,13 +69,25 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	if j.routes == nil {
 		j.routes = make([]*route, len(p.s.Machines)*len(j.v.Variants))
 	}
-	r := &j.routes[m.i*len(j.v.Variants)+vi]
-	if *r == nil {
-		if *r = p.unproven(j, vi, m); *r == nil {
-			*r = p.price(j, vi, m)
+	cached := &j.routes[m.i*len(j.v.Variants)+vi]
+	if *cached == nil {
+		if *cached = p.unproven(j, vi, m); *cached == nil {
+			*cached = p.price(j, vi, m)
 		}
 	}
-	return *r
+	r := *cached
+	// Keep the cached price independent of starts made during this pass.
+	var recipe string
+	if r.missing != nil {
+		recipe = r.missing.Key
+	}
+	if r.never == "" && (r.block == nil || r.block.Code == contract.ReasonWaitingForRoom) && p.waitForProduction(m, j.v, r.width, recipe) {
+		on := *r
+		why := p.productionReason(j.v, m.v.ID)
+		on.block = &why
+		return &on
+	}
+	return r
 }
 
 // unproven is the route of a rebuilt form that no job may take now, or nil
@@ -146,6 +158,17 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		} else if r.block == nil {
 			r.block = p.givenUp(r)
 		}
+	}
+	// A missing model is a prerequisite for GPU admission. Prefetch runs in the background,
+	// so a cold job keeps the device available to work that is already local.
+	if f := m.v.Sample.InputFetch; v.Cards > 0 && f != nil && f.Refusal(j.v.ID) == "" && r.block == nil && r.missing == nil && !r.trial && j.v.State == contract.StateQueued &&
+		j.v.Running == nil && !urgent(j) && !isPrivate(j.v, v) && missingModel(j.v, m) && p.supportsPrefetch(j.v, m) {
+		at := p.soon(m).Add(r.ready)
+		x := p.reason(contract.ReasonPreparing, m.v.ID, &at, "waiting for its model to be cached")
+		if p.waitForProduction(m, j.v, 0, "") {
+			x = p.productionReason(j.v, m.v.ID)
+		}
+		r.block = &x
 	}
 	if r.block == nil && p.now.Before(est.TryAfter) {
 		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
@@ -582,29 +605,35 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	return m.v.HoldReason(j)
 }
 
-// blockOf is what keeps any new work off a machine now.
-func (p *pass) blockOf(m *machine) *contract.Reason {
+// blockOf is what keeps any new work off a machine now. The second result
+// keeps a saved turn while the machine updates its readings.
+func (p *pass) blockOf(m *machine) (*contract.Reason, bool) {
 	v, soon := m.v, p.soon(m)
 	var r contract.Reason
+	var refreshing bool
 	switch {
 	case v.Off != "":
 		r = v.MaintenanceReason(nil, v.Off)
 	case v.Silent || !v.Fresh:
+		refreshing = true
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
 	case v.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, v.ID, nil, "the worker cannot verify its launch ledger")
 	case v.Sample.DiskStale:
+		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a fresh disk reading")
 	case m.pools["ram"] == nil || v.Sample.MemoryStale:
+		refreshing = true
 		r = p.reason(contract.ReasonMemoryReading, v.ID, &soon, "no current RAM reading")
 	case v.AwaitingRAM:
+		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a RAM reading to confirm available memory")
 	case (v.Sample.Owner.Personal || v.Inventory.Chassis == "laptop") && !v.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, v.ID, nil, "lending is off")
 	default:
-		return nil
+		return nil, false
 	}
-	return &r
+	return &r, refreshing
 }
 
 // finish is when r's job should have a result if it starts now, as a time

@@ -27,6 +27,7 @@ var (
 	gpuRuntimePackage = regexp.MustCompile(`^(nvidia-(cu|n)[a-z0-9-]*|cuda-[a-z0-9-]+|intel-(cmplr|opencl|openmp|pti|sycl)[a-z0-9-]*|onemkl[a-z0-9-]*|dpcpp[a-z0-9-]*|impi[a-z0-9-]*|oneccl[a-z0-9-]*|mkl|tbb|tcmlib|umf|(pytorch-)?triton(-xpu)?)$`)
 	torchPackage      = regexp.MustCompile(`^torch(audio|vision|codec|text|data)?$`)
 	requirementName   = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*)(\[[^\]]*\])?\s*(==|@)\s*(\S+)\s*(;.*)?$`)
+	requirementHashes = regexp.MustCompile(`(?:[ \t]+--hash(?:=|[ \t]+)[a-zA-Z0-9]+:[a-fA-F0-9]+)+$`)
 	torchWheelURL     = regexp.MustCompile(`^https://download(-r2)?\.pytorch\.org/whl/.*/[a-zA-Z0-9_]+-([0-9][^-/]*)-[^/]+\.whl`)
 	makerExtensions   = map[string]string{"intel-extension-for-pytorch": "Intel's own PyTorch extension", "oneccl-bind-pt": "Intel's own multi-GPU library",
 		"flash-attn": "compiled NVIDIA kernels", "mamba-ssm": "compiled NVIDIA kernels", "tensorrt": "NVIDIA's own inference engine", "nvidia-dali-cuda": "NVIDIA's own data loader",
@@ -87,8 +88,7 @@ func everySystem(raw string, lock []byte) string {
 }
 
 func withoutHashes(line string) string {
-	line, _, _ = strings.Cut(line, " --hash=")
-	return strings.TrimSpace(line)
+	return requirementHashes.ReplaceAllString(line, "")
 }
 
 // translatedPins rewrites exact requirements without one maker's builds.

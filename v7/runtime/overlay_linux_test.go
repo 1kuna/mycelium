@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,274 @@ func TestRootlessVolatileOverlayKernel(t *testing.T) {
 		if got := supportsRootlessVolatileOverlay(release); got != want {
 			t.Errorf("supports release %s = %t, want %t", release, got, want)
 		}
+	}
+}
+
+func requireNPMOverlayCI(t *testing.T, reason string) {
+	t.Helper()
+	if os.Getenv("MYCE_TEST_REQUIRE_NPM_OVERLAY") == "1" {
+		t.Fatal(reason)
+	}
+	t.Skip(reason)
+}
+
+func TestNPMModulesView(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		requireNPMOverlayCI(t, "bubblewrap is required for npm cache protection")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		requireNPMOverlayCI(t, "Node is required for the module-resolution fixture")
+	}
+	for _, tc := range []struct {
+		name  string
+		slice string
+	}{
+		{name: "read-only"},
+		{name: "cgroup", slice: testSlice()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			private := tc.name != "read-only"
+			if tc.name == "cgroup" && tc.slice == "" {
+				requireNPMOverlayCI(t, "requires a delegated memory cgroup")
+			}
+			r := New(Config{Slice: tc.slice}).(*Runner)
+			t.Run("copied", func(t *testing.T) { testNPMModulesView(t, r, node, private, false) })
+			t.Run("linked", func(t *testing.T) { testNPMModulesView(t, r, node, private, true) })
+		})
+	}
+}
+
+func testNPMModulesView(t *testing.T, r *Runner, node string, private, linked bool) {
+	for _, isolation := range []string{"sandboxed", "unsandboxed"} {
+		s := spec(t, "")
+		cache := filepath.Join(s.Dirs.Root, "npm-workspaces")
+		modules := filepath.Join(cache, "node_modules")
+		pkg := filepath.Join(modules, "fixture")
+		registry := filepath.Join(s.Dirs.Root, "npm-cache")
+		if linked {
+			pkg = filepath.Join(registry, "node_modules", "fixture")
+		}
+		if err := os.MkdirAll(modules, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if linked {
+			if err := os.Symlink(pkg, filepath.Join(modules, "fixture")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(pkg, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = {};"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		workspace := filepath.Join(s.Dirs.Work, "packages", "app")
+		if err := os.MkdirAll(workspace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workspace, "index.js"), []byte("module.exports = 42;"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(workspace, filepath.Join(modules, "app")); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{s.Dirs.Work, workspace} {
+			if err := os.Symlink(modules, filepath.Join(dir, "node_modules")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.Isolation, s.Workdir = isolation, workspace
+		s.PreserveScratch = true // as used by GPU translation and resident pipelines
+		s.ReadOnly, s.ReadRoots = []string{cache}, []string{cache, node}
+		if linked {
+			s.ReadOnly = append(s.ReadOnly, registry)
+			s.ReadRoots = append(s.ReadRoots, registry)
+		}
+		s.NPMModules = modules
+		s.Env[contract.EnvScratch] = s.Dirs.Scratch
+		s.Command = []string{node, "-e", `
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const root = createRequire(path.resolve('../../package.json'));
+const modules = fs.realpathSync('node_modules');
+assert.equal(fs.realpathSync('../../node_modules'), modules);
+assert.equal(require.resolve('app'), fs.realpathSync('index.js'));
+assert.equal(require('app'), 42);
+assert.equal(require.resolve('fixture'), root.resolve('fixture'));
+assert.equal(require('fixture'), root('fixture'));
+import('fixture').then(dep => assert.equal(dep.default, root('fixture')));
+assert.equal(fs.existsSync('node_modules/.vite-temp'), false);
+fs.writeFileSync(path.join(process.env.MYCE_SCRATCH_DIR, 'report'), 'visible');
+if (process.argv[1] === 'false') {
+  assert.throws(() => fs.mkdirSync('node_modules/.vite-temp'), { code: 'EROFS' });
+} else {
+  fs.mkdirSync('node_modules/.vite-temp');
+  fs.writeFileSync('node_modules/.vite-temp/config.mjs', 'export default {}');
+  fs.mkdirSync('node_modules/.cache');
+  fs.writeFileSync('node_modules/.cache/result', 'writable');
+  if (process.argv[2] === 'true') {
+    assert.throws(() => fs.writeFileSync('node_modules/fixture/index.js', ''), { code: 'EROFS' });
+  } else {
+    fs.writeFileSync('node_modules/fixture/index.js', 'module.exports = "private";');
+    assert.equal(fs.readFileSync(require.resolve('fixture'), 'utf8'), 'module.exports = "private";');
+  }
+}
+`, strconv.FormatBool(private), strconv.FormatBool(linked)}
+		logs := &logBuf{}
+		s.Logs = logs
+		var status contract.EnvironmentView
+		s.EnvironmentStatus = func(view contract.EnvironmentView) { status = view }
+		began := time.Now()
+		proc := start(t, r, s)
+		t.Logf("%s launch setup: %v", isolation, time.Since(began))
+		exit := waitExitOf(t, proc)
+		if exit.Code != 0 {
+			t.Fatalf("%s npm command: %+v\n%s\nstatus: %+v", isolation, exit, logs.String(), status)
+		}
+		if private && status.NPMReason != "" || !private && !strings.Contains(status.NPMReason, "node_modules stays read-only") {
+			t.Fatalf("npm view status: %+v", status)
+		}
+		if got, err := os.ReadFile(filepath.Join(s.Dirs.Scratch, "report")); err != nil || string(got) != "visible" {
+			t.Fatalf("scratch report = %q, %v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(pkg, "index.js")); err != nil || string(got) != "module.exports = {};" {
+			t.Fatalf("shared package = %q, %v", got, err)
+		}
+	}
+}
+
+func TestNPMModulesViewSurvivesAdoptionAndChargesMemory(t *testing.T) {
+	slice := testSlice()
+	if sandboxMode().enforcer != "bwrap" || slice == "" {
+		requireNPMOverlayCI(t, "requires bubblewrap and a delegated memory cgroup")
+	}
+	r := New(Config{Slice: slice}).(*Runner)
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	cache := t.TempDir()
+	modules := filepath.Join(cache, "node_modules")
+	if err := os.Mkdir(modules, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := spec(t, `set -eu
+dd if=/dev/zero of="$MODULES/private" bs=1M count=24 status=none
+touch ready
+while [ ! -f check ]; do sleep 0.05; done
+test "$(wc -c < "$MODULES/private")" = 25165824
+touch checked
+exec sleep 60
+`)
+	s.NPMModules, s.ReadRoots, s.ReadOnly = modules, []string{cache}, []string{cache}
+	s.Env["MODULES"] = modules
+	s.MemoryLimit = 128 << 20
+	custody := startInDepartedWorker(t, s)
+	p, err := r.Adopt(t.Context(), custody, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Kill() })
+	ready := func(name string) {
+		t.Helper()
+		waitFor(t, name, func() bool {
+			_, err := os.Stat(filepath.Join(s.Dirs.Work, name))
+			return err == nil
+		})
+	}
+	ready("ready")
+	group := strings.TrimPrefix(custody.Group, "cgroup:")
+	stat, err := os.ReadFile(filepath.Join(group, "memory.stat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shmem := uint64(0)
+	for _, line := range strings.Split(string(stat), "\n") {
+		if value, ok := strings.CutPrefix(line, "shmem "); ok {
+			shmem, err = strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if shmem < 24<<20 {
+		t.Fatalf("job has %d bytes of charged shared memory after writing 24 MiB", shmem)
+	}
+	t.Logf("job cgroup charged %d bytes of shared memory after writing 24 MiB", shmem)
+	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "check"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ready("checked")
+	hog := spec(t, `exec dd if=/dev/zero of="$MODULES/private" bs=1M count=64 status=none`)
+	hog.NPMModules, hog.ReadRoots, hog.ReadOnly = modules, s.ReadRoots, s.ReadOnly
+	hog.Env["MODULES"] = modules
+	hog.MemoryLimit = 40 << 20
+	if exit := waitExitOf(t, start(t, r, hog)); !exit.OOM || !exit.MemoryLimitHit {
+		t.Fatalf("writes beyond the job's memory cap: %+v", exit)
+	}
+	if !p.(*process).LiveTree() {
+		t.Fatal("the adopted sibling died when another job met its memory cap")
+	}
+	if err := p.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, p)
+	for _, path := range []string{filepath.Join(modules, "private"), filepath.Join(s.Dirs.Root, ".myce-volatile")} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("private writes or their upper survived cancellation: %v", err)
+		}
+	}
+}
+
+func TestNPMModulesAttachRefusalKeepsLowerReadOnly(t *testing.T) {
+	r := New(Config{}).(*Runner)
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	h := r.host.(linuxHost)
+	if h.enforcer != "bwrap" {
+		requireNPMOverlayCI(t, "bubblewrap is required for npm cache protection")
+	}
+	cache := t.TempDir()
+	modules := filepath.Join(cache, "node_modules")
+	if err := os.Mkdir(modules, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	status, err := os.CreateTemp(t.TempDir(), "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer status.Close()
+	badMount, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badMount.Close()
+	p := &plan{Exe: r.exe, PreparedOverlays: true,
+		VolatileOverlays: []contract.EnvironmentOverlay{{Image: modules, MemoryUpper: true}},
+		Policy: policy{Tool: h.tool, Enforcer: h.enforcer, Sandbox: true,
+			Read: canonicalAll(append(systemRoots(false), cache)),
+		},
+	}
+	argv, err := confineArgv(p, []string{"/bin/sh", "-ec", `test -d "$1"; if touch "$1/changed"; then exit 1; fi`, "check", modules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...)
+	cmd.Env, cmd.Dir, cmd.ExtraFiles = []string{}, "/", []*os.File{status, badMount}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("read-only fallback: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(status.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result launchStatus
+	if err := json.Unmarshal(data, &result); err != nil || !result.TemporaryFallback {
+		t.Fatalf("missing attachment fallback: %s, %v", data, err)
 	}
 }
 
@@ -157,7 +426,7 @@ func startInDepartedWorker(t *testing.T, s contract.ProcessSpec) contract.Custod
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), self)
-	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data))
+	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data), "RUNTIME_TEST_SLICE="+testSlice())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("worker: %v: %s", err, out)
@@ -293,13 +562,30 @@ func TestVolatileAttemptLaunchFailureCleansUpper(t *testing.T) {
 	s.Env[contract.EnvScratch] = s.Dirs.Scratch
 	s.Env["TMPDIR"] = s.Dirs.Tmp
 	s.EnvOverlay = &contract.EnvironmentOverlay{
-		Image: s.Dirs.Work,
-		Root:  filepath.Join(s.Dirs.Root, "missing-environment-view"),
+		Image: t.TempDir(),
+		Root:  filepath.Join(s.Dirs.Scratch, "missing-environment-view"),
 	}
-	if _, err := r.Start(t.Context(), s); err == nil {
-		t.Fatal("launch with a missing environment attachment unexpectedly succeeded")
+	base := filepath.Join(s.Dirs.Root, ".myce-volatile")
+	if err := os.Mkdir(base, 0700); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(s.Dirs.Root, ".myce-volatile")); !errors.Is(err, os.ErrNotExist) {
+	events, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(events)
+	if _, err := unix.InotifyAddWatch(events, base, unix.IN_CREATE|unix.IN_ONLYDIR); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Start(t.Context(), s); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+		t.Fatalf("expected the missing environment attachment to refuse the launch: %v", err)
+	}
+	var event [4096]byte
+	n, err := unix.Read(events, event[:])
+	if err != nil || n < unix.SizeofInotifyEvent || binary.NativeEndian.Uint32(event[4:8])&unix.IN_CREATE == 0 {
+		t.Fatalf("launch did not create a volatile view before it failed: %v", err)
+	}
+	if _, err := os.Stat(base); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("volatile upper survived failed launch: %v", err)
 	}
 }
@@ -325,12 +611,17 @@ func TestCleanupVolatileTreeRepairsKernelMarker(t *testing.T) {
 func TestLateCleanupKeepsNextLaunch(t *testing.T) {
 	root := t.TempDir()
 	base := filepath.Join(root, ".myce-volatile")
-	next := filepath.Join(base, "next")
-	if err := os.MkdirAll(next, 0700); err != nil {
-		t.Fatal(err)
+	old, next := filepath.Join(base, "old"), filepath.Join(base, "next")
+	for _, dir := range []string{old, next} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cleanupVolatileOverlays(&plan{Dirs: contract.AttemptDirs{Root: root},
-		VolatileOverlays: []contract.EnvironmentOverlay{{Root: filepath.Join(base, "old")}}})
+		VolatileOverlays: []contract.EnvironmentOverlay{{Root: old}}})
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old view survived cleanup: %v", err)
+	}
 	if _, err := os.Stat(next); err != nil {
 		t.Fatalf("old launch removed the new view: %v", err)
 	}

@@ -17,7 +17,11 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // WrittenFiles holds the files returned by a project command,
@@ -25,6 +29,9 @@ import (
 const WrittenFiles = ".mycelium-files.tar"
 
 const leftFile = ".myce-left"
+
+const putPrefix = ".myce-put-"
+const putMarker = "# myce return\n*\n"
 
 // In 5,000 jobs, 44 of 2,639 runs with named outputs (1.7%) returned
 // over 100 MiB extra, accounting for 98% of extra bytes (45.7 of 46.7 GiB).
@@ -211,10 +218,11 @@ type Landed struct {
 	Files []string // where the command wrote them
 	Aside []string // under Dir, because the copy here is someone's edit or trials disagree
 	// Locked are under Dir too, because the place here can't be written.
-	Locked  []string
-	Earlier []string // put back by an earlier call, and left as they are now
-	Dir     string
-	Left    []string // ignored paths and size notices from Unpack
+	Locked     []string
+	HardLinked []string // destinations with other hard links, left unchanged
+	Earlier    []string // put back by an earlier call, and left as they are now
+	Dir        string
+	Left       []string // ignored paths and size notices from Unpack
 }
 
 // landing is the last file put in one place. A later run may replace it, as
@@ -244,6 +252,9 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		return l, err
 	}
 	defer unlock()
+	// Only one landing can have been interrupted under this lock.
+	pending := filepath.Join(results, "put.pending")
+	cleanReturnStaging(pending)
 	record := filepath.Join(results, "landed.json")
 	landed := map[string]landing{}
 	if err := readJSON(record, &landed); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -312,22 +323,34 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		same := false
 		last := landed[home]
 		if agree {
-			agree, same, err = r.replaces(ctx, name, home, target, ref, last)
-			if errors.Is(err, fs.ErrPermission) {
-				agree, aside = false, &l.Locked
-			} else if err != nil {
-				return l, err
+			prior, e := os.Lstat(target)
+			if errors.Is(e, fs.ErrNotExist) {
+				e = nil
+			} else if e == nil {
+				agree, same, e = r.replaces(ctx, name, home, target, ref, last, prior)
 			}
-		}
-		if agree && !same {
-			opened, err := true, os.MkdirAll(filepath.Dir(target), 0755)
-			if err == nil {
-				opened, err = put(first, target)
+			if e == nil && agree && !same {
+				if prior != nil && localfs.LinkedInode(prior) != nil {
+					agree, aside = false, &l.HardLinked
+				} else if e = os.MkdirAll(filepath.Dir(target), 0755); e == nil {
+					e = put(first, target, prior, pending)
+				}
 			}
-			if !opened || errors.Is(err, fs.ErrPermission) {
-				agree, aside = false, &l.Locked
-			} else if err != nil {
-				return l, err
+			// A busy or otherwise unavailable destination must not prevent
+			// unrelated files from landing. Stop on shared resource failures.
+			if e != nil {
+				switch resource := contract.HeadroomCode(e); {
+				case resource == contract.CauseDiskHeadroom:
+					return l, fmt.Errorf("not enough disk space to return %s: %w", home, e)
+				case ctx.Err() != nil:
+					return l, ctx.Err()
+				case resource != "", errors.Is(e, syscall.EMFILE), errors.Is(e, syscall.ENFILE), errors.Is(e, errPendingReturn):
+					return l, e
+				case errors.Is(e, fs.ErrExist):
+					agree = false
+				default:
+					agree, aside = false, &l.Locked
+				}
 			}
 		}
 		if !agree {
@@ -363,17 +386,10 @@ func (s *Sent) home(name string) string {
 	return filepath.FromSlash(name)
 }
 
-// replaces reports that the copy here may give way: it is missing, already
+// replaces reports that the copy here may give way: it is already
 // the same, what the job started from, or an earlier run's result. same means
 // there is nothing to write.
-func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing) (ok, same bool, err error) {
-	info, err := os.Lstat(target)
-	if errors.Is(err, fs.ErrNotExist) {
-		return true, false, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
+func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing, info fs.FileInfo) (ok, same bool, err error) {
 	if !info.Mode().IsRegular() {
 		return false, false, nil
 	}
@@ -398,30 +414,147 @@ func (r *receipt) replaces(ctx context.Context, name, home, target string, writt
 	return string(now) == string(blob), false, err
 }
 
-// put leaves from's bytes at to, as writing them there would: a file already
-// there keeps its mode and its links. opened is false when to isn't writable.
-func put(from, to string) (opened bool, err error) {
-	if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) && os.Rename(from, to) == nil {
-		return true, nil
+// Use an exclusive rename where supported. Older filesystems may reject
+// the flag, even with a permission error. Recheck before a plain rename.
+func moveNew(from, to string, exclusive func(string, string) error) error {
+	if err := exclusive(from, to); err == nil || errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if _, err := os.Lstat(to); err == nil {
+		return fs.ErrExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return os.Rename(from, to)
+}
+
+// put never truncates the destination. On the same volume a new file
+// needs only a rename. Otherwise finish the copy before publishing it.
+func put(from, to string, prior fs.FileInfo, pending string) error {
+	if prior == nil {
+		if err := moveNew(from, to, renameExclusive); err == nil || errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	} else {
+		// A writable parent alone must not let us replace a read-only file.
+		f, err := os.OpenFile(to, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
 	}
 	in, err := os.Open(from)
 	if err != nil {
-		return true, err
+		return err
 	}
 	defer in.Close()
 	info, err := in.Stat()
 	if err != nil {
-		return true, err
+		return err
 	}
-	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	mode := info.Mode().Perm()
+	if prior != nil {
+		mode = prior.Mode().Perm()
+	}
+	dir, err := startReturnStaging(to, pending)
 	if err != nil {
-		return false, err
+		return err
+	}
+	defer cleanReturnStaging(pending)
+	tmp := filepath.Join(dir, "result")
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
 	}
 	_, err = io.Copy(out, in)
-	if err = errors.Join(err, out.Close()); err != nil {
-		return true, err
+	if err == nil {
+		err = out.Chmod(mode)
 	}
-	return true, os.Remove(from)
+	if err = errors.Join(err, out.Close()); err != nil {
+		return err
+	}
+	if prior == nil {
+		err = moveNew(tmp, to, renameExclusive)
+	} else {
+		now, e := os.Lstat(to)
+		if e != nil || !os.SameFile(now, prior) || now.Size() != prior.Size() ||
+			!now.ModTime().Equal(prior.ModTime()) || now.Mode() != prior.Mode() || localfs.LinkedInode(now) != nil {
+			return fs.ErrExist
+		}
+		err = os.Rename(tmp, to)
+	}
+	if err != nil {
+		return err
+	}
+	return os.Remove(from)
+}
+
+var errPendingReturn = errors.New("cannot record pending return")
+
+// Record the absolute path before creating anything beside the destination.
+// The next landing may start in another working directory.
+func startReturnStaging(to, pending string) (string, error) {
+	dir, err := filepath.Abs(filepath.Join(filepath.Dir(to), putPrefix+rand.Text()))
+	if err != nil {
+		return "", err
+	}
+	if err := localfs.PublishTemp(pending, ".put-", func(f *os.File) error {
+		_, err := f.WriteString(dir)
+		return err
+	}, os.Rename); err != nil {
+		return "", fmt.Errorf("%w: %w", errPendingReturn, err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		os.Remove(pending)
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(putMarker), 0600); err != nil {
+		os.Remove(filepath.Join(dir, ".gitignore"))
+		cleanReturnStaging(pending)
+		return "", err
+	}
+	return dir, nil
+}
+
+// Never skip or remove a user's folder just because its name looks similar.
+func returnStaging(dir string) bool {
+	if !strings.HasPrefix(filepath.Base(dir), putPrefix) {
+		return false
+	}
+	path := filepath.Join(dir, ".gitignore")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(putMarker)) {
+		return false
+	}
+	marker, err := os.ReadFile(path)
+	return err == nil && string(marker) == putMarker
+}
+
+// The landing lock protects this checkout's pending path, including a
+// destination on another disk. Remove only files we created.
+func cleanReturnStaging(pending string) {
+	raw, err := os.ReadFile(pending)
+	if err != nil {
+		return
+	}
+	dir := string(raw)
+	info, err := os.Lstat(dir)
+	if !filepath.IsAbs(dir) || !strings.HasPrefix(filepath.Base(dir), putPrefix) || err != nil || !info.IsDir() {
+		os.Remove(pending)
+		return
+	}
+	if returnStaging(dir) {
+		if err := os.Remove(filepath.Join(dir, "result")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		os.Remove(filepath.Join(dir, ".gitignore"))
+	}
+	// A kill before marker creation or after marker removal leaves an
+	// empty directory. Never recursively delete an unmarked tree.
+	os.Remove(dir)
+	os.Remove(pending)
 }
 
 // ownFolder makes a folder in the project that Git ignores without the

@@ -112,6 +112,7 @@ const pixiBuildVersion = 1
 
 // marker is written last into a built environment: the build is complete.
 type marker struct {
+	GoCacheVersion      int               `json:"go_cache_version,omitempty"` // preparation considered, including a cold fallback
 	NPMBuildVersion     int               `json:"npm_build_version,omitempty"`
 	PixiBuildVersion    int               `json:"pixi_build_version,omitempty"`
 	Key                 string            `json:"key"`
@@ -466,7 +467,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 				// until that verdict is known so a refusal can carry it.
 				var output installerOutput
 				checkLogs := logs
-				if !r.Recheck {
+				if !r.Recheck && !r.PrivateOutput {
 					checkLogs = struct{ io.Writer }{&output}
 				}
 				err = c.qualify(ctx, routes, r, act, checkLogs)
@@ -815,6 +816,10 @@ func (m marker) matches(r contract.EnvironmentRecipe) bool {
 }
 
 func (m marker) currentBuild() bool {
+	return m.installed() && !m.needsGoCache(runtime.GOOS)
+}
+
+func (m marker) installed() bool {
 	// Before pixi_build_version, a Pixi layer showed as CONDA_PREFIX in Activation.
 	pixi := m.Backend == "pixi" || m.Activation["CONDA_PREFIX"] != "" || m.PixiBuildVersion != 0
 	return (!strings.HasPrefix(m.Key, npmCachePrefix) || m.NPMBuildVersion == npmBuildVersion) &&
@@ -885,7 +890,13 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 	}()
 
-	if m.matches(r) {
+	if m.Key == r.Key && m.installed() {
+		// Never take the destructive replacement path for an optional cache.
+		if m.needsGoCache(runtime.GOOS) {
+			if err := c.upgradeGoCache(ctx, dir, req, &m, logs); err != nil {
+				return contract.Activation{}, err
+			}
+		}
 		c.touch(r.Key)
 		if req.BackgroundRAM == 0 {
 			files.Read(c.sweep, r.Key, 0, m.Bytes) // its build time is its cost (marker)
@@ -1289,6 +1300,12 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		activate(m.Activation, layer)
 	}
+	if m.needsGoCache(runtime.GOOS) {
+		c.prepareGoCache(ctx, dir, req, &m)
+		if err := ctx.Err(); err != nil {
+			return marker{}, err
+		}
+	}
 	if npm {
 		m.NPMBuildVersion = npmBuildVersion
 		// npm ci can leave no directory for a lock with zero packages.
@@ -1396,7 +1413,10 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	if custody != "" {
 		root = filepath.Dir(custody)
 	}
-	_, installer := logs.(*installerOutput)
+	output, installer := logs.(*installerOutput)
+	if installer {
+		output.private = req.PrivateOutput
+	}
 	if installer {
 		home := dir
 		if runtime.GOOS == "windows" {
@@ -1409,7 +1429,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
-		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, Share: req.Share, Check: stage == contract.OverlayQualification}
+		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, DiscardOutput: req.PrivateOutput && !installer, Share: req.Share, Check: stage == contract.OverlayQualification}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
@@ -1740,7 +1760,9 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 			}
 			// Private diagnostics can include paths or command output.
 			reason := "see the earlier check's log"
-			if c == routes && r.PrivateRoot == "" {
+			if r.PrivateOutput {
+				reason = "the qualification command failed"
+			} else if c == routes && r.PrivateRoot == "" {
 				reason = err.Error()
 			}
 			verdict := base

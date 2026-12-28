@@ -4,12 +4,11 @@ An agent's design, 2026-12-08, not a ruling. The v7 rewrite was built from it.
 [The design](../design-proposal.md) is the product spec, and
 [DECISIONS](../DECISIONS.md) holds the rulings. This page says what v7 must not
 break and how its parts fit. The shared Go contract is
-[`v7/contract`](../../v7/contract). Sections 5 to 9 record how the rewrite was
-divided, tested and switched over.
+[`v7/contract`](../../v7/contract). Release r6.77 is the version before v7.
 
 ## 1. Hard constraints
 
-Carried from AGENTS.md and the rulings. Each is checked at integration.
+Carried from the rulings.
 
 1. **Jobs never see secrets**. `MYCE_TOKEN`, `MYCE_QUEUE` and
    `MYCE_JOINING_FILE` never reach a job process. The job environment starts
@@ -53,9 +52,7 @@ Carried from AGENTS.md and the rulings. Each is checked at integration.
 ## 2. What Mycelium does
 
 This is the functionality v7 delivers, in plain words. It is the r6.77
-product minus what the rulings retired. Sources: the design, DECISIONS, the
-scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
-`cmd/myce`) and the skill.
+product minus what the rulings retired.
 
 ### 2.1 The shape
 
@@ -371,6 +368,16 @@ maintenance:
   work may take what waiting production reads.
   A waiting job's cached inputs prefetch onto the machine the plan expects
   it on, at idle I/O priority, evicting only entries nobody reads (#3378).
+  Workers reporting prefetch outcomes fetch one job at a time in rank order.
+  Ordinary GPU jobs wait for missing shared model snapshots of at least
+  128 MiB or unknown size. CPU jobs, source files and producer outputs
+  keep their usual launch path. Production,
+  interactive jobs and refused prefetches retain ordinary launch admission.
+  Projects on a worker share its hub credentials and retained model cache.
+  Without explicit queue permission, including on an older queue or a newly
+  eligible transfer, the hub must mark a revision public and ungated. Unpublished model files are evictable
+  and resume by byte range when supported.
+  Every file is verified against the pinned listing before publication (#4367).
   From the NAS it takes only spare network: it waits while a job starting there
   copies its inputs, unless that job needs the same one, and slows down while
   the queue's replies take well over what is usual for that machine at rest.
@@ -390,7 +397,7 @@ maintenance:
 - Project environments from uv, Pixi or npm locks travel with the file; each
   worker builds and verifies its own copy from the exact locked recipe. No operator registration.
 
-An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the prepared package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. On Linux workers with per-job memory accounting and OverlayFS, eligible jobs outside the production and deadline classes can write to a private view of this package tree. The writes count toward the job’s memory use and disappear when it ends. Where the private view is unavailable, the package tree is read-only.
 
 - A finding supported by the frozen recipe is a job fault on every worker.
   The queue reports all known findings together and sends one terminal
@@ -412,9 +419,9 @@ An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If bo
   Seatbelt on macOS), offline unless `needs.network`. Plain commands default
   to credential protection and opt in to broader restrictions with
   `isolation: sandboxed`. Explicit `unsandboxed` needs a reason
-  and retains credential protection. On macOS, every mode uses
-  Seatbelt, so commands that apply their own Seatbelt profile must run
-  outside Mycelium. See [native isolation](../native-isolation.md).
+  and retains credential protection. On macOS, configured workers run
+  plain jobs under separate standard accounts. Jobs using Seatbelt cannot
+  start a second Seatbelt profile. See [native isolation](../native-isolation.md).
 
 ### 2.8 Status, health, upgrades
 
@@ -489,8 +496,8 @@ macOS menu-bar app.
 ### 3.1 CLI
 
 The command names, flags, positional forms, stdout/stderr split and exit
-codes below stay exactly as r6.77 (source: `internal/command`). v7 may print
-less on stderr, never different stdout.
+codes below stay exactly as r6.77. v7 may print less on stderr, never
+different stdout.
 
 | Command | Flags and forms | Exit codes |
 |---|---|---|
@@ -541,6 +548,14 @@ status codes and error codes. Specifics a writer can miss:
   refused; `POST /api/jobs/notify` is the same with header
   `X-Myce-Completion-Target`. A new job whose target has no completion
   registration in its project is refused with `completion_target_unregistered`.
+  Each `keep_on_failure` or `advanced.keep_on_failure` item can be a path
+  string or an object with `path` and an optional `format`. Both forms use
+  the same submission fingerprint and are stored as objects.
+  An `environment` string is equivalent to `{"name":"..."}`. Plain commands
+  still need `environment.lock_file` to select a managed environment.
+  Submission refusals log the status, code, field and parsed project and key
+  when available. A repeat for the same project, code and field can log again
+  after a minute, with a count covering the suppressed refusals.
   The Python client safely replays keyed submissions after a lost reply.
 - `POST /api/submissions` looks up a pending submission by `project`,
   `submission_key` and the folded spec's `fingerprint`. It returns the
@@ -622,10 +637,10 @@ status codes and error codes. Specifics a writer can miss:
   fields refused. `needs.platform` takes `cuda|xpu|metal|cpu|fake|any`, a
   `{required: [...]}` or a `{preferred: [...]}`. YAML `pieces:` lowers to wire
   `fan_out`.
-- Adapter file: `docs/adapter.md` is the format reference and
-  `internal/authoring` the r6.77 behaviour. Package `author` must lower every
-  entry r6.77 accepts to the same wire spec, so content-derived submission
-  keys stay stable.
+- Adapter file: `docs/adapter.md` is the format reference. Package `author`
+  must lower every entry r6.77 accepts to the same wire spec, so
+  content-derived submission keys stay stable. `v7/author/testdata/golden`
+  holds r6.77's recorded output.
 - Validation refusals keep their r6.77 codes for the cases the skill and docs
   name: `checkpoint_policy_unsupported`, `job_worker_data_unsupported`,
   `job_platform_invalid`, `job_placement_invalid`, `job_execution_invalid`,
@@ -725,8 +740,7 @@ Their temporary directories still use the volatile view.
 
 ### 3.7 Deliberate changes consumers can see
 
-Each is a field or reason no consumer depends on; the integration pass edits
-the scenario that asserted it and names the change.
+Each is a field or reason no consumer depends on.
 
 - `hold.kind` takes the 16 codes in `contract/reason.go` instead of 63;
   `hold` gains `by` and loses `expires`.
@@ -738,8 +752,7 @@ the scenario that asserted it and names the change.
 
 ### 4.1 Where v7 lives
 
-In the `v7/` directory of the one module (`mycelium/v7/...`). The r6 source tree
-was removed after the cutover (#2985). Merge to `main`.
+In the `v7/` directory of the one module (`mycelium/v7/...`).
 
 ### 4.2 Packages and one-way imports
 
@@ -898,522 +911,3 @@ check-in. It carries no job data, renews no lease and authorizes no action.
 An older peer or a lost hint leaves normal check-ins in force. The measured placement
 allowance and the custody deadline serve different decisions. See the
 [custody model](custody-model.md) for expiry, proofs and accounting.
-
-## 5. Pieces
-
-| # | Piece | Packages | Contract it builds against |
-|---|---|---|---|
-| P0 | Contract | `v7/contract` | — |
-| P1 | Queue core, store | `v7/store`, `v7/core` | Queue, Planner, Estimator, Blobs, VariantCompiler |
-| P2 | Planner and learning | `v7/pour`, `v7/learn` | Snapshot, Plan, Reason, Observation, Estimate |
-| P3 | API, status, health | `v7/api` | Queue, Blobs, AdviceFunc, routes |
-| P4 | Files | `v7/files` | Blobs, Transfer, Stager, Sweeper, Queue.CondemnFiles |
-| P5 | Worker and move path | `v7/worker` | WorkerAPI, Runner, Prober, Environments, Stager, Transfer, Sweeper |
-| P6 | Runtime and probes | `v7/runtime`, `v7/probe` | Runner, Process, Prober |
-| P7 | Environments, extensions, authoring | `v7/env`, `v7/author` | Environments, VariantCompiler, AdviceFunc, Submission |
-| P8 | CLI, client, dev, install, release | `v7/cli`, `v7/client`, `v7/dev`, `v7/install` | WorkerAPI, Submission, NodeConfig, routes |
-| P9 | Wiring | `v7/cmd` | all |
-
-### P1. Queue core and store
-
-**Functionality.** The queue authority: everything in §2.2 and the queue-side
-halves of §2.3, §2.5 and §2.6. Submission (validation, folding `advanced`,
-idempotent keys, 409 conflicts, reserved cancelled keys), cancellation with
-exact release, pause/resume/yield, pieces and dependencies, attempts (grant,
-start, adopt, stale refusal, complete, accept or fail), checkpoint
-acceptance, loss history, `give_up_at`, start windows, retention
-marking (72 h) and the file reference index with `CondemnFiles`, completion
-bookkeeping for `--notify`, host maintenance, leave, policy, parity,
-settings, logs and the job ledger, the post-commit event stream, building
-the snapshot and applying the plan, and the observations `learn` reads
-(every ended attempt with its outcome: planned and cancelled are recorded and
-teach nothing). Explicit pause reasons are set by core; every other
-reason comes from the plan.
-
-**Interface.** `*core.Queue` implements `contract.Queue` (which embeds
-`contract.WorkerAPI`).
-
-```go
-package core
-
-type Config struct {
-	DB            string // SQLite path
-	Clock         contract.Clock
-	Blobs         contract.Blobs // Stat outside the lock only
-	Planner       contract.Planner
-	Learn         func(obs []contract.Observation, now time.Time) contract.Estimator
-	Variants      contract.VariantCompiler
-	FileRetention time.Duration // default 72h; 0 keeps everything
-}
-
-func Open(cfg Config) (*Queue, error)
-func (q *Queue) Close() error
-```
-
-P1 owns `store`. Keep one table per fact (§4.3), WAL, `synchronous=FULL`
-and short transactions.
-
-**Owns.** `v7/store`, `v7/core`, the queue's SQLite schema and the
-`.myce-format` marker of the queue state root.
-
-**Acceptance.**
-- Fake-clock unit tests: a keyed submit returns the same job (including after
-  success); a different spec gives `submission_key_conflict`; cancel by key
-  before submit reserves the key; cancelling a running job stays `pending`
-  until the worker's exact release, then `confirmed`; pause/resume revision
-  checks; deploy-length gaps preserve custody; expiry requeues from the last accepted save with the right counter; production and experiments can succeed after repeated
-  infrastructure losses; planned stops charge nothing; `give_up_at` and `start_by` fail
-  visibly; a dependency becomes ready on its piece's acceptance; stale
-  results, checkpoints and logs are refused.
-- Restart: stop the process mid-flight (fake clock), reopen; running and pre-start grants survive the full reconnect window;
-  keyed replay after restart.
-- Lock: a `Blobs` fake that blocks in `Stat` never blocks another machine's
-  check-in.
-- Replay across a crash at every commit boundary. Compare typed rows,
-  next append IDs, order, receipts, delivery obligations and indexed reads.
-- Clock lint: no `time.Now`, `Sleep`, `After` or `Tick` in `core` or `store`.
-- Load: 15,000 retained jobs and 60 live jobs open in under 2 s on a laptop;
-  check-in p99 under 50 ms with 10 machines and 500 queued jobs.
-
-### P2. Planner and learning
-
-**Functionality.** §2.4 entire. `pour` is a pure function: no I/O, no clock reads (time is
-`Snapshot.Now`), deterministic for a given snapshot. `learn` folds
-observations into estimates: decayed mean and spread of accepted run time,
-success as (decayed acceptances + 1) ÷ (decayed attributed ends + 1), setup
-from measured build and check seconds and staged bytes over the machine's
-measured staging rate, memory v2 E per pool
-(window of the last 20 clean runs per work and platform family; R5 doubling
-after a stop over E or a kernel kill), measured cores and save time. A
-fingerprint change resets that machine's setup term.
-
-**Interface.**
-
-```go
-package pour
-
-func New() contract.Planner // Plan(contract.Snapshot) contract.Plan
-
-package learn
-
-func Build(obs []contract.Observation, now time.Time) contract.Estimator
-```
-
-**Owns.** `v7/pour`, `v7/learn`; the rank order, what each
-reason code means and how its `By` is derived, the idle-slot
-classification.
-
-**Acceptance.**
-- The rules of §2.4 as tests beside the planner, and whole-queue scenarios in
-  `v7/scenario`.
-- Table tests for the 2026-12-07 stuck cases (#2829, #2832, #2843): a job that
-  failed on one machine runs on another, and reruns on the same machine after
-  its retry delay when it is the only one; a 71 GB build with 150 GB free above the
-  floor is not refused; device setup on an idle card beside sibling work
-  starts; "can't run anywhere" is never scoped to one machine.
-- `learn`: convergence on a fake series; planned and cancelled ends ignored;
-  a fingerprint change resets setup; R5 doubling and recovery.
-- Speed: one pass over 500 queued jobs and 12 machines under 20 ms.
-
-### P3. API, status and health
-
-**Functionality.** The HTTP handler for every route in `contract/paths.go`
-over `contract.Queue`, `contract.Blobs.Handler()` and the advice functions:
-auth, body limits, strict decoding, the error envelope, `Retry-After`, gzip
-for status, `/api/ping` without the queue lock. Status: the `CompactStatus`
-document, `--sections` and `jobs=` selections, `detail=full` history, the web
-page (one HTML template, no external assets), and the three fleet metrics from
-`View.Plan.Idle`, unreasoned pins and device busy time. Health: alerts
-derived from events and views (silent machine, a defect idle slot surviving a
-fresh check-in, storage down, repeated host faults), delivered to the hook
-executable with `--check` and JSON on stdin, never with the token.
-Job webhooks wake from `Queue.Events` after commit. Completions are due after
-the job's pieces settle. The queue stores outcomes per job and indexes
-pending completions.
-Submission obligations are committed with the job and recovered on startup.
-Both webhook types use the same sender, retry and receiver allow-list
-(public addresses unless `--notify-allow`). The sender looks up one
-due submission per matching registration and schedules at most one POST
-per receiver at a time. Completed POSTs are a write barrier for new POSTs
-across receivers. Each retry carries the same `delivery_id`.
-
-**Interface.**
-
-```go
-package api
-
-type Options struct {
-	Token       string
-	Fingerprint string // pinned joining identity, echoed by /api/ping
-	Resolve     contract.AdviceFunc
-	Portability contract.AdviceFunc
-	Join        http.Handler // /api/invites, /api/invites/redeem (package install)
-	Fleet       http.Handler // /api/fleet/* (package install)
-	Dev         http.Handler // /api/dev/* in myce dev only
-	Local       *contract.CompactLocal
-}
-
-func Handler(q contract.Queue, b contract.Blobs, o Options) http.Handler
-func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus
-func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string, clock contract.Clock) error
-```
-
-**Owns.** `v7/api`; regenerating `docs/schemas/*.json` from v7 types at
-integration.
-
-**Acceptance.** A route table test: every consumer route answers with
-r6.77's status and error code for its documented cases (use
-`docs/schemas/examples`); unauthenticated requests get 401 except redeem; no
-response body or log line ever contains the token (the test scans them all);
-`/api/ping` answers while a fake queue blocks every other call; a clean
-handler restart resends no recorded webhook, and a crash between the
-receiver's acknowledgement and its record resends it with the same
-`delivery_id`; the status page makes no
-external fetches.
-
-### P4. Files
-
-**Functionality.** §2.3 and §3.4, both sides. Standalone storage uses
-`blobs/AB/SHA256` under the configured root, resumable tus uploads,
-verification on finish, GET/HEAD with Range, ETag and exact length, the
-507 floor check, retention and second copies on a NAS.
-
-Flush bytes before acknowledging progress. Recheck custody and file fences
-after verification. Commit condemnation before removing the exact generation.
-Keep all bulk I/O outside `q.mu` and the writer.
-
-Client and worker responsibilities include `Transfer` (resumable, stall
-detection by progress, no fixed deadline), the per-machine input cache
-and `Stager` (uploaded inputs,
-dependency outputs, shared NAS inputs with archive unpacking and manifests,
-model snapshots from the hub with the worker-local `hf_token` secret, all
-verified by digest and cached by content identity), output collection
-(files, folders, globs; refusing symlinks, empty folders and unmatched
-globs), the worker-side checkpoint publisher (watch `generation.json`, write
-`.myce-sending.json`, upload, publish, write `.myce-accepted.json`, never
-delete anything newer than accepted), and the one disk sweep (`Sweeper`)
-inside the worker's storage reservation. The worker's writes and the queue
-store keep the floor `max(40 GiB, total/100)` on macOS and
-`max(min(40 GiB, total/4), total/100, 256 MiB)` elsewhere.
-
-**Interface.**
-
-```go
-package files
-
-func OpenStore(root string, floor uint64) (contract.Blobs, error)
-func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, clock contract.Clock) error // one pass
-func NewTransfer(base, token string, hc *http.Client) contract.Transfer
-func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper) contract.Stager
-func NewSweeper(lent uint64) contract.Sweeper // 0: no reservation, disk headroom
-func Collect(dir string, outputs map[string]string) (map[string]string, error) // name -> local path, contract checked
-
-// Publisher runs beside one resumable attempt.
-type Publisher interface {
-	Run(ctx context.Context, dir string, ref contract.AttemptRef, api contract.WorkerAPI) error
-	Final(ctx context.Context) error // after exit: publish the newest generation
-}
-
-func NewPublisher(t contract.Transfer, machine, session string) Publisher
-```
-
-**Owns.** `v7/files`; the on-disk store layout; the worker side of the
-checkpoint folder protocol.
-
-**Acceptance.** A tus upload interrupted at 50% resumes from the server
-offset and verifies; a corrupted byte fails verification and leaves no blob;
-HEAD returns the exact length and ETag; Range resume; 507 when the floor would
-be crossed; retention removes a 73-hour-old unreferenced blob and keeps a
-live job's input however old; a submit racing condemnation is refused as
-retryable; the real Python helper's `save_files` loop (run with `python3 -I`
-when available) publishes generations, sees `.myce-accepted.json` and keeps
-at most three; an archive shared input and a manifest tree stage; output
-contract refusals. Check wheel
-isolation and stale cleanup after a digest is reused.
-
-### P5. Worker and move path
-
-**Functionality.** One loop per machine: probe inventory, check in every
-`Period` and on change, carry out directives exactly once per `AttemptRef`.
-A sampler beside the loop reads the machine every `Period` and on each host
-signal; each check-in carries the newest finished sample, so a probe that
-blocks (a driver busy with a large allocation) never silences the machine.
-Memory is applied as soon as it is read, one reading at a time, because a
-reading consumes the kernel's stall event. The slower inventory, disk and
-cache readings follow beside it and never replace newer memory evidence.
-While any attempt runs, it also reads memory alone every 200 ms, or sooner
-while RAM is going so fast that half of what is free would be gone by then, for the
-RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
-Launch path: stage inputs → prepare the environment (and check, when asked)
-→ build the job environment (§3.6 and the secret rules) → `Runner.Start` the
-command and sidecars (readiness, ports) → stream logs in batches → on exit
-collect outputs, upload, `Complete` → on `release`, clean. The move path
-(§2.5): cooperative stop with save, enforce an explicit checkpoint cap
-where safe, publish the final checkpoint after exact exit, owner freeze and thaw, the sleep notice, leave. The worker stops started attempts whose
-complete reading is over their RAM E when RAM is at or below its reserve.
-Environment builds give their RAM back first, within five seconds.
-An OS memory warning holds new starts where the probe says it means no room
-([memory model](memory-model.md#pressure-and-custody)). Wall time. On recovery, reconcile durable
-custody under §4.4 before replaying any pre-start record. Adopt verified
-trees with `Runner.Adopt` and retain unresolved evidence. Clean settled
-attempts and remove unclaimed folders after accounting for custody.
-Offline workers keep running and buffer logs and results. They start
-nothing new. The machine's measured staging rate, interruption rate
-and check-in timing go into its reports.
-
-**Interface.**
-
-```go
-package worker
-
-// Publisher matches files.Publisher, declared here so worker imports no other piece.
-type Publisher interface {
-	Run(ctx context.Context, dir string, ref contract.AttemptRef, api contract.WorkerAPI) error
-	Final(ctx context.Context) error
-}
-
-type Config struct {
-	Node     contract.NodeConfig
-	API      contract.WorkerAPI
-	Runner   contract.Runner
-	Prober   contract.Prober
-	Envs     contract.Environments
-	Stager   contract.Stager
-	Transfer contract.Transfer
-	Sweeper  contract.Sweeper
-	Collect  func(dir string, outputs map[string]string) (map[string]string, error)
-	Publish  func(machine, session string) Publisher
-	Clock    contract.Clock
-	Version  string
-}
-
-func Run(ctx context.Context, cfg Config) error
-```
-
-**Owns.** `v7/worker`; custody record files under the state root; the job
-environment assembly.
-
-**Acceptance.** With fake Runner, Prober, Envs and Stager and an in-process
-WorkerAPI fake: a lost check-in reply re-delivers `start` and the attempt runs
-once; `refused` is reported with a cause; a stop with save publishes the
-final generation after exit and releases; an explicit checkpoint cap can end
-a save with release still awaiting exact exit; owner returns →
-frozen within one sample, owner leaves → thawed; a saving job under owner
-presence thaws at background priority, saves and moves; a restart adopts a
-live attempt and reports `previous_session`; a stale directive kills and
-cleans; offline for N periods, nothing new starts and buffered logs arrive in
-order. Security: the job env never contains `MYCE_TOKEN`, `MYCE_QUEUE`,
-`MYCE_JOINING_FILE`, or a proxy variable containing `@`.
-
-### P6. Runtime and probes
-
-**Functionality.** `runtime`: start a command and its sidecars as one owned
-process tree with the attempt's directories, filtered environment, device
-binding (CUDA ordinals in the job's view, XPU and Metal selectors), CPU
-weight and opt-in memory cap. Linux: a cgroup v2 per attempt under the worker
-slice (memory, CPU, freeze), a `/dev/shm` per attempt, bubblewrap namespaces for
-sandboxed stages with the Landlock-and-seccomp path where namespaces are
-refused, offline by default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
-background priority. Exact kill of the whole tree with PID-reuse guards
-(birth identity); custody records and `Adopt` after a worker restart;
-per-attempt readings by memory v2's counting rule (cgroup
-`anon+shmem+kernel`, NVML or DRM fdinfo device memory, macOS
-`phys_footprint` over the tree). No attempt, sandboxed or plain, reads any
-installed role's credentials, joining file or identity, a co-installed
-queue's state, or r6.77's credentials and state left beside v7's: the
-runner hides each of them behind a kernel boundary and keeps only the
-worker's own state root and the attempt's grants open. `probe`: inventory (OS, arch, CPUs,
-RAM, chassis, devices per platform: NVML or `nvidia-smi` for CUDA, Level Zero
-or sysfs for XPU, Metal through the system profiler; fingerprints), live
-samples (pools with the RAM reserve, free CPUs, disk volumes and
-floors), owner presence and signals (macOS idle time, sleep and wake, power
-and thermal; Linux equivalents where they exist), shared-host pressure, and
-`Fake` inventory for `myce dev`.
-
-**Interface.**
-
-```go
-package runtime
-
-type Config struct {
-	StateRoot string // custody records
-	Slice     string // Linux worker cgroup slice; "" on macOS
-	Hide      []string // credentials and the roots that hold them; attempts never read them
-}
-
-func New(cfg Config) contract.Runner
-
-package probe
-
-type FakeDevice struct {
-	Platform string
-	MemoryGB float64
-	Unified  bool
-}
-
-func Local(cfg contract.NodeConfig) contract.Prober
-func Fake(cpus int, ramGB float64, devices []FakeDevice) contract.Prober // myce dev
-```
-
-**Owns.** `v7/runtime`, `v7/probe`, every build-tagged platform file.
-
-**Acceptance.** Laptop: start and kill a tree that forks grandchildren and
-verify none survive; freeze and thaw; adopt after a simulated worker restart
-(new process, same custody file); PID reuse refused; env filtering and
-`MYCE_TOKEN` removal as a table test; the fleet credentials unreadable from a
-sandboxed child (bubblewrap on Linux, Seatbelt on macOS; skipped with a named
-reason when the tool is absent). Linux: a cgroup memory cap kills inside the
-attempt only.
-
-### P7. Environments, extensions and authoring
-
-**Functionality.** `env`: per-machine environment builds from exact uv, Pixi
-and npm locks (and extension recipes with `build` steps and binaries),
-content-keyed, verified, cached under the cache root and registered with the
-sweep; measured build time; activation (PATH and variables); derived
-qualification (present, fingerprint match, check passed against the bundled
-baselines). A build charges measured cores, memory and disk; device setup
-takes only its card. Extension registration, validation and digests
-(r6.77's `Extension` JSON, so imported extensions keep their digests). The
-`VariantCompiler`: spec and extension → variants, honouring `needs.platform`
-required/preferred/any, `targets`, `allow_cpu_fallback`,
-`advanced.pin.target`, `exclusive`, GPU counts and environment platforms. The
-advice functions for `/api/resolve` and `/api/portability` with r6.77's JSON
-shapes. `author`: the adapter file (strict YAML; entries, pieces, inputs,
-outputs, environments, checks, extensions as entries with variants), batch
-YAML, folding `advanced` into the wire form, frozen source bundles from a Git
-tree of the files on disk (`prepare_source`), receipts under `.mycelium/receipts/`,
-content-derived submission keys identical to r6.77's for identical entries,
-`myce init` templates (including `--resumable`), and `spec check --smoke`
-(stage source and inputs in a temporary directory, run one command offline,
-with `--package-cache`).
-
-**Interface.**
-
-```go
-package env
-
-func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments
-func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) // a contract.VariantCompiler
-func Resolve(ctx context.Context, body []byte, v contract.View) (any, error)      // a contract.AdviceFunc
-func Portability(ctx context.Context, body []byte, v contract.View) (any, error)  // a contract.AdviceFunc
-
-package author
-
-type InitOptions struct {
-	Entry, Lock, Python string
-	Resumable           bool
-	Outputs             []string
-	Command             []string
-}
-
-func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) // release after upload and receipt recording
-func Batch(path string) (contract.Submission, error)
-func Command(o contract.Overrides, cmd []string, gpu string, cpu int, project, class, name string) (contract.Spec, error) // myce run -- CMD
-func Init(dir string, o InitOptions) error
-func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []string) error
-func Check(path, entry string) error
-```
-
-**Owns.** `v7/env`, `v7/author`.
-
-**Acceptance.** Golden tests: every adapter and batch file under
-`docs/examples`, `examples/` and the `internal/authoring` testdata lowers to
-the same wire spec and the same content-derived key as r6.77 (record the
-r6.77 outputs once with a throwaway program against the old tree and commit
-them as testdata); unknown YAML fields refused; uv and npm builds with a local
-package cache on a laptop (Pixi skipped with a named reason when absent);
-qualification turns into preparation when the environment is evicted or the
-fingerprint changes; variants for `platform: any`, preferred lists, CPU
-fallback and pins as a table test.
-
-### P8. CLI, client, dev, install and release
-
-**Functionality.** `client`: the Go HTTP client for every consumer and worker
-route, with bearer auth, keyed-submit replay on lost replies, and the
-`queue_stalled` rule (a call fails only when `/api/ping`'s progress stops,
-never on a fixed timeout); implements `contract.WorkerAPI`. `cli`: every
-command in §3.1 with the same flags, stdout, stderr and exit codes; one
-`myce wait`; status rendering from `CompactStatus` (state, one sentence, next
-action). `dev`: `myce dev -- CMD` starts a disposable queue on a loopback
-port, two workers with fake devices (`--workers`, `--fake-memory-gb`,
-`--fake-unified-memory`), the real runner and the fake clock route, and runs
-the child with `MYCE_QUEUE` and `MYCE_TOKEN` set. `install`: `myce install`
-(detect the machine, ask nothing it can measure, write `NodeConfig`, the
-credential at 0600, a launchd or systemd unit), `myce invite` (one line with
-the queue address, the pinned fingerprint and a one-use ticket stored as a
-setting), `myce join` from that line (pinned TLS redeem over HTTPS only,
-write the config, start the unit, wait until the fleet sees the machine),
-mDNS discovery that grants no trust, `myce uninstall` (leave, wait until the
-queue holds nothing from the machine, then remove what install wrote),
-`myce leave` (the worker exits once it holds nothing, and its service stays
-down until started again). The credential keeps r6.77's files and formats,
-so an install swaps in place and consumers read it unchanged: a pinned
-machine's `joining.json` (`version`, `fingerprint` as the hex SHA-256 of the
-queue's certificate, `token`, `address`), else `credentials.json`
-(`MYCE_TOKEN="..."` lines). The queue keeps r6.77's joining identity
-(certificate and key) at cutover, so existing pins still match. Install
-places the identity (the previous install's, else a new one) before it
-writes anything that marks the role as v7, so a rerun after a failed install
-carries it again; the queue only loads it and refuses to start without one,
-never minting a certificate of its own. v7's state
-root is the role's `v7` folder, beside r6.77's untouched `state`. A Linux
-worker starts a second delegated unit beside its own and keeps attempts there,
-because systemd 258 and later can't restart a unit that holds them without
-taking their limits. Both have `KillMode=process`, so a restart or upgrade
-keeps running attempts. Release: `myce release
-approve` (signed manifest, Ed25519 publisher key), the fleet target as a
-setting; workers fetch and verify their artifact on check-in, replace the
-binary in place (same path, same signature identity) and restart into
-adoption, keeping running work.
-
-**Interface.**
-
-```go
-package client
-
-type Config struct {
-	Queue, Token, JoiningFile string
-	HTTP                      *http.Client
-}
-
-func New(c Config) (*Client, error) // *Client implements contract.WorkerAPI and the consumer calls
-func FromInstalled(configPath string) (*Client, error)
-
-package cli
-
-func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int
-
-package dev
-
-func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int
-
-package install
-
-func Main(args []string, stdout, stderr io.Writer) int // install, uninstall, invite, join, leave, release
-func Handlers(q contract.Queue, pin, token string) (join, fleet http.Handler)
-```
-
-**Owns.** `v7/client`, `v7/cli`, `v7/dev`, `v7/install`. The skill
-(`skills/mycelium/SKILL.md` and its references) changes only if a flag's
-behaviour changes, in the same change.
-
-**Acceptance.** CLI golden tests of stdout, stderr and exit codes against a
-fake API for every row of §3.1; `queue_stalled` only when ping progress
-stops; a keyed submit replayed after a dropped reply returns the same job;
-`myce dev -- sh -c 'myce run --out o --output r.txt -- sh -c "echo hi > r.txt" && cat o/r.txt'`
-prints `hi` on a laptop; install writes a unit and config into a temporary
-root without touching the real system (a root override); release
-verification refuses a bad signature.
-
-### P9. Wiring
-
-`v7/cmd/main.go` wires `myce queue` through store → core (with `pour.New()`,
-`learn.Build`, `env.Variants`, `files.OpenStore`) → api (with `env.Resolve`,
-`env.Portability`, the install handlers) → the HTTP server. The
-queue role alone owns planning, `Queue.Tick`, startup mutations, retention
-decisions, `files.Sweep`, `api.Deliver`, hooks and release decisions. Workers
-retain their own runtime and cleanup responsibilities.
-`myce join` builds probe → runtime → env → files → worker with the client as
-its `WorkerAPI`. Everything else goes to `cli.Main`, `dev.Session` or
-`install.Main`.

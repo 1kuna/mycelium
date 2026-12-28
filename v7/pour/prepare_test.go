@@ -77,8 +77,13 @@ func TestJobWaitsForItsSetup(t *testing.T) {
 		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "e", StagingEstimate: gb}
 		w.submit(j)
 		p := New().Plan(w.snapshot())
-		if waits := p.Environments["j"].Machine == "a" && p.Build("b", "e") == nil; waits != tc.waits {
-			t.Errorf("%s: waits %v, builds on b %v", tc.name, p.Environments["j"], p.Build("b", "e"))
+		preparing, replacement := p.Environments["j"], p.Build("b", "e")
+		if tc.waits {
+			if preparing.Machine != "a" || preparing.State != contract.EnvironmentBuilding || replacement != nil {
+				t.Errorf("%s: did not keep the build on a: %+v, replacement %+v", tc.name, preparing, replacement)
+			}
+		} else if preparing.Machine != "b" || replacement == nil || replacement.Lead != j.v.ID {
+			t.Errorf("%s: did not offer the build for j on b: %+v, replacement %+v", tc.name, preparing, replacement)
 		}
 	}
 }
@@ -164,11 +169,11 @@ func TestStoppedBuildClaimsItsRAM(t *testing.T) {
 		w.submit(urgent)
 		for i := range 4 {
 			low := work(fmt.Sprint("low-", i), time.Hour, 1, 2, "linux")
-			low.v.Priority, low.v.Variants[0].FirstRunHost = "low", 2*gb
+			low.v.Class, low.v.Priority, low.v.Variants[0].FirstRunHost = "interactive", "low", 2*gb
 			w.submit(low)
 		}
 		build := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
-		build.v.Priority, build.v.PinDevice, build.v.Variants[0].FirstRunHost = "low", "cuda:1", gb
+		build.v.Class, build.v.Priority, build.v.PinDevice, build.v.Variants[0].FirstRunHost = "interactive", "low", "cuda:1", gb
 		build.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "small", StagingEstimate: gb}
 		w.submit(build)
 		p := New().Plan(w.snapshot())
@@ -330,6 +335,7 @@ func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
 			next.v.Class = "production"
 			next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: need * gb}
 			another := copies("another")
+			another.v.Class = "interactive"
 			if tc.same {
 				another.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/copy-0": 20 * gb}}
 			}
@@ -421,5 +427,147 @@ func TestBuildForecastCannotPreventClearance(t *testing.T) {
 				t.Fatalf("builds %v, stops %v, reason %+v", pl.Builds, pl.Stops, pl.Reasons["next"])
 			}
 		})
+	}
+}
+
+func TestUnsizedModelPrefetch(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	busy := onGPU(work("busy", time.Hour, 1, 8, "linux"), "cuda", 20)
+	busy.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: t0}
+	j := onGPU(work("cold", time.Hour, 1, 8, "linux"), "cuda", 20)
+	j.v.Variants[0].Exclusive = true
+	spec := contract.Spec{ModelSnapshots: map[string]contract.ModelSnapshot{"weights": {Repo: "org/test", Revision: strings.Repeat("a", 40)}}}
+	var setup contract.SetupDisk
+	j.v.PrivateDisk = spec.StagingDisk(nil, nil, &setup)
+	if j.v.PrivateDisk.InputBytes > 0 {
+		j.v.SetupDisk = &setup
+	}
+	j.v.Inputs = contract.InputKeys(nil, nil, spec.ModelSnapshots)
+	j.v.ModelInputs = j.v.Inputs
+	w.submit(busy, j)
+	p := New().Plan(w.snapshot())
+	if p.Prefetch["a"] != "cold" || !p.PublicModelsOnly["a"] || len(p.Starts) != 0 {
+		t.Fatalf("disk=%+v inputs=%v prefetch=%v reason=%+v starts=%v", j.v.SetupDisk, j.v.Inputs, p.Prefetch, p.Reasons["cold"], p.Starts)
+	}
+	w.machines[0].Sample.InputFetch = nil
+	if p = New().Plan(w.snapshot()); p.Prefetch["a"] != "" {
+		t.Fatal("older worker received a restricted transfer")
+	}
+	j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{j.v.Inputs[0]: gb}}
+	if p = New().Plan(w.snapshot()); p.Prefetch["a"] != "cold" || p.PublicModelsOnly["a"] {
+		t.Fatal("existing transfer lost on an older worker")
+	}
+}
+
+func TestCPUJobsKeepOrdinaryInputStaging(t *testing.T) {
+	m := box("a", 8, 64, "linux")
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	for i := range 100 {
+		j := work(fmt.Sprintf("cpu-%d", i), time.Second, 1, 1, "linux")
+		j.v.Variants[0].FirstRunHost = j.ram
+		j.v.Inputs = []string{fmt.Sprintf("files/source-%d", i)}
+		j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{j.v.Inputs[0]: 4096}}
+		w.submit(j)
+	}
+	start := time.Now()
+	p := New().Plan(w.snapshot())
+	t.Logf("%d of 100 in first pass, %s", len(p.Starts), time.Since(start))
+	if len(p.Starts) != 8 {
+		t.Fatalf("ordinary CPU inputs changed admission: starts=%d fences=%d prefetch=%v", len(p.Starts), len(p.Fences), p.Prefetch)
+	}
+}
+
+func TestGPUStagingOnlyWaitsForLargeModels(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	j := onGPU(work("consumer", time.Hour, 1, 8, "linux"), "cuda", 20)
+	j.v.Inputs = []string{"files/result", "trees/archive", "trees/tiny"}
+	j.v.ModelInputs = []string{"trees/tiny"}
+	j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/result": gb, "trees/archive": gb, "trees/tiny": 1 << 20}}
+	w.submit(j)
+	if p := New().Plan(w.snapshot()); len(p.Starts) != 1 || len(p.Prefetch) != 0 {
+		t.Fatalf("small model delayed a grant: %+v", p)
+	}
+	// While the device is busy the queue already has the producer receipt,
+	// even though this worker has not yet reported its result in Cached.
+	busy := onGPU(work("busy", time.Hour, 1, 8, "linux"), "cuda", 20)
+	busy.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: t0}
+	w.submit(busy)
+	j.v.Variants[0].Exclusive = true
+	w.machines[0].Cached = j.v.Inputs[1:]
+	w.machines[0].RecentInputs = map[string]bool{"files/result": true}
+	if p := New().Plan(w.snapshot()); len(p.Starts) != 0 || len(p.Prefetch) != 0 {
+		t.Fatalf("refetched local output: %+v", p)
+	}
+	w.machines[0].RecentInputs = nil
+	if p := New().Plan(w.snapshot()); p.Prefetch["a"] != "consumer" {
+		t.Fatal("lost ordinary prefetch for a missing file")
+	}
+}
+
+func TestDownloadBeforeGrant(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{Job: "cold", Done: 28e9, Total: 50e9, ETA: 8 * time.Minute}
+	w := newWorld(m)
+	job := func(id string) *truth {
+		j := onGPU(work(id, time.Hour, 1, 8, "linux"), "cuda", 20)
+		j.v.Variants[0].Exclusive = true
+		return j
+	}
+	j := job("cold")
+	j.v.Inputs = []string{"trees/model"}
+	j.v.ModelInputs = j.v.Inputs
+	w.submit(j)
+	w.now = w.now.Add(time.Second)
+	next := job("next")
+	next.v.Inputs = []string{"trees/other"}
+	next.v.ModelInputs = next.v.Inputs
+	w.submit(next)
+	plan := func() contract.Plan { return New().Plan(w.snapshot()) }
+	p := plan()
+	if len(p.Starts)+len(p.Fences) != 0 || p.Prefetch["a"] != "cold" || !strings.Contains(p.Reasons["cold"].Detail, "28.00 of 50.00 GB, about 8m") {
+		t.Fatalf("cold grant or missing progress: %+v", p)
+	}
+	short := job("short")
+	short.v.Class = "interactive"
+	w.submit(short)
+	p = plan()
+	if len(p.Starts) != 1 || p.Starts[0].Job != "short" || p.Prefetch["a"] != "cold" {
+		t.Fatalf("urgent work blocked: %+v", p)
+	}
+	short.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "short"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: w.now}
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{Failed: "cold", Failure: "model access denied"}
+	p = plan()
+	if p.Prefetch["a"] != "next" || !strings.Contains(p.Reasons["cold"].Detail, "model access denied") {
+		t.Fatalf("refusal blocked later work: %+v", p)
+	}
+	if err := p.Reasons["cold"].Validate(); err != nil {
+		t.Fatal(err)
+	}
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{}
+	w.machines[0].Cached = j.v.Inputs
+	p = plan()
+	if len(p.Starts) != 0 || p.Prefetch["a"] != "next" {
+		t.Fatalf("did not advance during other work: %+v", p)
+	}
+	short.on, short.ended = nil, true
+	w.now = w.now.Add(time.Second)
+	p = plan()
+	if len(p.Starts) != 1 || p.Starts[0].Job != "cold" {
+		t.Fatalf("missed first free pass: %+v", p)
+	}
+	w.machines[0].Cached = nil
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{Failed: "cold"}
+	if p = plan(); len(p.Starts) != 1 || p.Starts[0].Job != "cold" {
+		t.Fatal("refused prefetch blocked ordinary staging")
+	}
+	j.v.Ephemeral = true
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{}
+	if p = plan(); p.Prefetch["a"] == "cold" || len(p.Starts) != 1 || p.Starts[0].Job != "cold" {
+		t.Fatal("private job waited for shared staging")
 	}
 }

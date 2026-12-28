@@ -1570,3 +1570,24 @@ func TestBackgroundPreparationWaitsForCacheKeyRelease(t *testing.T) {
 		}
 	})
 }
+
+func TestGoCacheScope(t *testing.T) {
+	m := marker{Backend: "pixi", Variables: map[string]string{"GOROOT": "go", "PIXI_PROJECT_NAME": "tools"}}
+	if !m.needsGoCache("darwin") || m.needsGoCache("linux") || m.needsGoCache("windows") {
+		t.Fatal("unexpected platform for Go seed")
+	}
+	m.Variables["PIXI_PROJECT_NAME"] = "custom"
+	if m.needsGoCache("darwin") {
+		t.Fatal("changed project environment")
+	}
+	m.Variables["PIXI_PROJECT_NAME"] = "tools"
+	delete(m.Variables, "GOROOT")
+	if m.needsGoCache("darwin") {
+		t.Fatal("changed non-Go environment")
+	}
+	for _, req := range []contract.EnvRequest{{AttemptOnly: true}, {Share: contract.Share("production", "low")}, {ViewRoot: "private"}, {PrivateRoot: "private"}} {
+		if canSeedGo(req) {
+			t.Fatal("enabled cache for an excluded job")
+		}
+	}
+}

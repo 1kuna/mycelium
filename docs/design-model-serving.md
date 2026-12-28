@@ -1,6 +1,8 @@
 # Serving a model at the requested context
 
-Proposed for [#3249](https://github.com/1kuna/mycelium/issues/3249).
+A plan, partly built. [#3249](https://github.com/1kuna/mycelium/issues/3249) lists what works and
+what remains. To use model serving today, read [services](services.md).
+
 Give every client one HTTPS origin. The client names a model and a token
 window. **Choose the qualified route expected to finish this turn first.**
 Hold the model identity and window fixed through admission, retries and

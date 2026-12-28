@@ -110,15 +110,6 @@ file is skipped. A failed attempt publishes these as `kept/NAME`; fetch them
 with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
 `format` is optional and recorded with the file.
 
-r6.77's `advanced.diagnostics` fails adapter validation (`adapter_invalid`).
-Move each `diagnostics.reports` entry into `advanced.keep_on_failure`
-unchanged. A wire spec's top-level `diagnostics.reports` is still accepted and
-folded into `keep_on_failure` at submit.
-
-## Outputs come back through the queue
-
-Fetch outputs with `myce result` (or `--out DIR`).
-
 ### Moving extensions and stages off NAS paths
 
 Two older paths remain until their consumers switch: an API spec's
@@ -162,7 +153,7 @@ lists are derived data: cache and queue still hold only whole files, and the
 whole file's SHA-256 decides. If it fails, the download starts again and
 reads every byte.
 
-On v8 workers, staging an individual cached file or retaining it for
+Staging an individual cached file or retaining it for
 the queue checks its full SHA-256 again, including after restart. Jobs
 on one worker share a download on a miss. If a file is damaged, the
 worker tries a verified local copy before downloading it again. A read
@@ -265,7 +256,8 @@ entry shows what it keeps, its room and whether it is marked as storage.
 Finished jobs' files are kept for 72 hours, then return `result_expired`. An upload nothing references,
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
-waits. The queue store has no size of its own; it refuses a new upload with HTTP 507
+waits. A discarded save can free its files early once no live or retained job
+needs those bytes. The queue store has no size of its own; it refuses a new upload with HTTP 507
 `file_store_capacity` when the write and existing reservations cannot fit
 above the disk floor. The floor depends on the size and operating system of
 the queue's disk. The queue can ask its worker on that volume to reclaim
@@ -471,7 +463,7 @@ advanced:
         result_check: restore-orders
 ```
 
-In v8, list each tested target once. Include both the writer and reader.
+List each tested target once. Include both the writer and reader.
 Use `none` for installed tools, the frozen recipe key for a project lock,
 or `qualified` for an extension. A changed key requires a new restore test.
 Use short lowercase identifiers for the format, result contract and checks.

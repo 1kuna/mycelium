@@ -83,7 +83,8 @@ type server struct {
 	dest  destinations
 	prog  progress
 
-	bodies bodies
+	bodies   bodies
+	refusals submissionRefusals
 
 	probes sync.Map // waiting resolve calls: chan struct{} -> machine -> unchecked tools
 }
@@ -101,7 +102,8 @@ const filesPrefix = "/api/files/"
 // which logs it for the operator without the fleet token.
 type failure struct {
 	http.ResponseWriter
-	cause error
+	cause      error
+	submission *submissionRefusal
 }
 
 func (f *failure) Unwrap() http.ResponseWriter { return f.ResponseWriter }
@@ -109,7 +111,17 @@ func (f *failure) Unwrap() http.ResponseWriter { return f.ResponseWriter }
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f := &failure{ResponseWriter: w}
 	w = f
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/api/jobs", "/api/jobs/notify":
+			f.submission = &submissionRefusal{}
+		}
+	}
 	defer func() {
+		if f.submission != nil && f.submission.err != nil {
+			s.logSubmissionRefusal(f.submission)
+			return
+		}
 		if f.cause != nil {
 			cause := f.cause.Error()
 			if s.o.Token != "" {
@@ -394,6 +406,9 @@ func failWith(w http.ResponseWriter, err error, extra map[string]any) {
 			f.cause = err
 		}
 		e = refusal(http.StatusInternalServerError, "request_failed")
+	}
+	if f, ok := w.(*failure); ok && f.submission != nil {
+		f.submission.err = e
 	}
 	// Encode the refusal itself, so a field a caller recovers with can't be
 	// left out here.

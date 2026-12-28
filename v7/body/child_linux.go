@@ -44,8 +44,8 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 	settled := func() bool {
 		if err := heard.heard(); err != nil {
 			v.Distrust("here: " + err.Error())
-		} else if p, err := v.outside(dir+"/u", own); err != nil || p != "" {
-			v.changes(dir+"/u", own, nil)
+		} else {
+			v.recordChange(v.outside(dir+"/u", own))
 		}
 		_, why := v.Seen()
 		return why == ""

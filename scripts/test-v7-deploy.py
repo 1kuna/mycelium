@@ -25,6 +25,13 @@ def fake_publish(cfg, out, version, ledger, target):
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_skill_refresh_failure_is_nonfatal(self):
+        for error in (OSError("cannot start"), subprocess.CalledProcessError(1, ["skill"])):
+            with patch.object(deploy, "run", side_effect=error) as run, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertFalse(deploy.refresh_consumer_skill("release-cli"))
+                run.assert_called_once_with("release-cli", "skill", "install")
+            self.assertIn("skill refresh failed", err.getvalue())
+
     @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
     def test_windows_runtime_check_preserves_first_go_failure(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/main-quick.yml").read_text()
@@ -90,7 +97,7 @@ class ReleaseTests(unittest.TestCase):
                     return approve(*args)
             with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", on_main=lambda _: True, build=build, sign=DEFAULT,
                                 check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish,
-                                status=status, run=run), \
+                                status=status, run=run, refresh_consumer_skill=DEFAULT) as calls, \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
                     deploy.deploy(cfg, 1)
@@ -100,7 +107,12 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(partial["online_converged"])
                 self.assertEqual([m["binary"] for m in partial["machines"]], ["current", "offline"])
                 self.assertTrue(all(m["service"].startswith("pending") for m in partial["machines"]))
+                refresh = calls["refresh_consumer_skill"]
+                refresh.assert_not_called()
+                refresh.return_value = False
                 self.assertEqual(deploy.deploy(cfg, 1), 0)
+                refresh.assert_called_once()
+                self.assertEqual(json.loads(receipt.read_text())["skill_refresh"], "failed")
                 self.assertEqual(len(set(versions)), 1)
                 self.assertTrue(json.loads(receipt.read_text())["all_converged"])
 
@@ -117,7 +129,10 @@ class ReleaseTests(unittest.TestCase):
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
                 with patch.object(deploy, 'convergence', return_value=receipt):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
-                self.assertEqual(calls['run'].call_count, 2)
+                self.assertEqual(calls['run'].call_count, 3)
+                cli = calls['run'].call_args_list[0].args[0]
+                calls['run'].assert_called_with(cli, 'skill', 'install')
+                self.assertEqual(receipt['skill_refresh'], 'ok')
                 self.assertIn('--verify-only', calls['run'].call_args_list[0].args)
                 self.assertNotIn('--verify-only', calls['run'].call_args_list[1].args)
 
@@ -341,7 +356,7 @@ esac
                 def run(*args, **kw):
                     if args[0] == "git":
                         return real(*args, **kw)
-                    approved.extend(["approved"] if "--verify-only" not in args else [])
+                    approved.extend(["approved"] if "approve" in args and "--verify-only" not in args else [])
 
                 with self.subTest(running=running), tempfile.TemporaryDirectory() as ledger, \
                         patch.multiple(deploy, platform=mac, clean_commit=lambda: head, build=DEFAULT, sign=DEFAULT,

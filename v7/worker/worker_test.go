@@ -69,32 +69,44 @@ func TestNPMWorktreeResolvesESMAndCommonJS(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = 42;"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h := newHarness(t)
-	h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMProject{}, npmEnvs{dir: cache}
-	entry := start(ref1, func(l *contract.Launch) {
-		l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "npm", LockFile: "project/package-lock.json"}
-		l.Workdir = "project/src"
-		l.Command = []string{node, "--import", "fixture", "-e", "if (require('fixture') !== 42) process.exit(1)"}
-	})
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
-	h.cycle()
-	h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
-	if h.runner.count() == 0 {
-		t.Fatal("worker refused a staged npm project")
-	}
-	spec := h.runner.spec(0)
-	cmd := exec.CommandContext(t.Context(), spec.Command[0], spec.Command[1:]...)
-	cmd.Dir, cmd.Env = spec.Workdir, []string{}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Node could not import and require the cached package: %v\n%s", err, out)
-	}
-	for _, dir := range []string{filepath.Join(spec.Dirs.Work, "project"), spec.Workdir} {
-		if target, err := os.Readlink(filepath.Join(dir, "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
-			t.Fatalf("missing cache link in %s: %q %v", dir, target, err)
-		}
-	}
-	if !slices.Contains(spec.ReadOnly, cache) {
-		t.Fatalf("runtime did not receive a read-only cache root: %v", spec.ReadOnly)
+	for _, class := range []string{"test", "production", "deadline"} {
+		t.Run(class, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMProject{}, npmEnvs{dir: cache}
+			entry := start(ref1, func(l *contract.Launch) {
+				l.Class = class
+				l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "npm", LockFile: "project/package-lock.json"}
+				l.Workdir = "project/src"
+				l.Command = []string{node, "--import", "fixture", "-e", "if (require('fixture') !== 42) process.exit(1)"}
+			})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
+			h.cycle()
+			h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
+			if h.runner.count() == 0 {
+				t.Fatal("worker refused a staged npm project")
+			}
+			spec := h.runner.spec(0)
+			wantView := ""
+			if runtime.GOOS == "linux" && class == "test" {
+				wantView = filepath.Join(cache, "node_modules")
+			}
+			if spec.NPMModules != wantView {
+				t.Fatalf("npm writable view path = %q, want %q", spec.NPMModules, wantView)
+			}
+			cmd := exec.CommandContext(t.Context(), spec.Command[0], spec.Command[1:]...)
+			cmd.Dir, cmd.Env = spec.Workdir, []string{}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("Node could not import and require the cached package: %v\n%s", err, out)
+			}
+			for _, dir := range []string{filepath.Join(spec.Dirs.Work, "project"), spec.Workdir} {
+				if target, err := os.Readlink(filepath.Join(dir, "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
+					t.Fatalf("missing cache link in %s: %q %v", dir, target, err)
+				}
+			}
+			if !slices.Contains(spec.ReadOnly, cache) {
+				t.Fatalf("runtime did not receive a read-only cache root: %v", spec.ReadOnly)
+			}
+		})
 	}
 }
 
@@ -1736,8 +1748,14 @@ func TestCoresNow(t *testing.T) {
 				l = coreLog{}
 			}
 			use := l.now(start, start.Add(time.Duration(s+1)*time.Second), r)
-			if s < c.from || s >= restart && s < restart+120 || use == nil { // a new worker needs a while
+			// The estimate needs a second on a processor, and a restarted
+			// worker needs time to build a new sample history.
+			if s < c.from || float64(s+1)*c.share < 1 || s >= restart && s < restart+120 {
 				continue
+			}
+			if use == nil {
+				t.Errorf("%s: no estimate after %d s", name, s)
+				break
 			}
 			if got := use.wants; got < c.least-0.01 || got > c.most+0.01 || math.Abs(use.cores-got*c.share) > 0.01 {
 				t.Errorf("%s: after %d s it uses %.2f cores and wants %.2f", name, s, use.cores, got)
@@ -3375,8 +3393,17 @@ func TestCommandExitGuidance(t *testing.T) {
 		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Logs = c.log })}})
 		h.cycle()
 		h.until(h.phase(ref1, contract.PhaseRunning), false)
-		if _, err := io.WriteString(h.runner.spec(0).Logs, c.output); err != nil {
+		spec := h.runner.spec(0)
+		if spec.DiscardOutput != (c.log == "none") {
+			t.Fatal("runtime did not receive the output policy")
+		}
+		if _, err := io.WriteString(spec.Logs, c.output); err != nil {
 			t.Fatal(err)
+		}
+		if c.log == "none" {
+			if info, err := os.Stat(filepath.Join(spec.Dirs.Root, "log")); err != nil || info.Size() != 0 {
+				t.Fatalf("command output was spooled: %v, %v", info, err)
+			}
 		}
 		h.runner.proc(0).exit(contract.Exit{Code: 1})
 		h.until(func() bool { _, ok := h.api.result(); return ok }, false)
@@ -3776,13 +3803,28 @@ func (h *harness) saves() []contract.CheckpointPublication {
 	return slices.Clone(h.api.saves)
 }
 
+type observedFinalSave struct {
+	Publisher
+	result chan<- error
+}
+
+func (p observedFinalSave) Final(ctx context.Context) error {
+	err := p.Publisher.Final(ctx)
+	select {
+	case p.result <- err:
+	default:
+	}
+	return err
+}
+
 // A final save the worker can't publish for a local reason costs a result
 // that ends the job nothing: the successful command's outputs are still
 // delivered, at once.
 func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	h := newHarness(t)
+	final := make(chan error, 1)
 	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
-		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+		return observedFinalSave{files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref), final}
 	}
 	h.restart()
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
@@ -3795,9 +3837,19 @@ func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`), func(dir string) error {
 		return os.Chmod(filepath.Join(dir, "generation-3"), 0)
 	})
-	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	select {
+	case err := <-final:
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("final save: %v, want a local permission failure", err)
+		}
+	default:
+		t.Fatal("result arrived without trying the final save")
+	}
 	if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
 		t.Fatalf("result %+v", res)
 	}
@@ -4740,6 +4792,43 @@ func (r *accountRepairRunner) DarwinJobSlots() (int, []contract.AttemptRef) {
 		return 1, []contract.AttemptRef{ref1}
 	}
 	return 1, nil
+}
+
+type accountCleanupRunner struct {
+	*accountRepairRunner
+	pending int
+	retired int
+}
+
+func (r *accountCleanupRunner) DarwinJobRetirement() contract.DarwinJobRetirement {
+	return contract.DarwinJobRetirement{PendingCleanup: r.pending, Retired: r.retired}
+}
+
+func TestDarwinAccountRepairSchedulesPendingCleanup(t *testing.T) {
+	h := newHarness(t)
+	runner := &accountCleanupRunner{accountRepairRunner: &accountRepairRunner{fakeRunner: h.runner}, pending: 1}
+	h.w.cfg.Runner = runner
+	h.w.checkin()
+	select {
+	case <-h.w.repairWake:
+	default:
+		t.Error("new retirement did not wake maintenance")
+	}
+	if got := h.w.repairDarwinAccounts(); got != time.Minute {
+		t.Errorf("pending cleanup retry = %v, want 1m", got)
+	}
+	runner.pending = 0
+	if got := h.w.repairDarwinAccounts(); got != 0 {
+		t.Errorf("empty cleanup retry = %v, want none", got)
+	}
+	// A new retirement can arrive before check-in observes the empty backlog.
+	runner.pending, runner.retired = 1, 2
+	h.w.checkin()
+	select {
+	case <-h.w.repairWake:
+	default:
+		t.Error("missed a retirement after cleanup finished between check-ins")
+	}
 }
 
 func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
@@ -6411,11 +6500,16 @@ func TestPrefetchRecoversPartialTransfer(t *testing.T) {
 		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"config": config, "model": model}}
 		h.w.cfg.API = prefetchAPI{h.api, inputs}
 		hint := contract.CheckinReply{Prefetch: "waiting"}
-		h.api.push(hint, hint)
+		h.api.push(hint, contract.CheckinReply{Prefetch: "other"}, hint)
 		h.cycle()
 		synctest.Wait()
 		if got := stager.Cached(); !slices.Equal(got, []string{contract.FileKey(config)}) {
 			t.Fatalf("partial transfer cached %v", got)
+		}
+		h.cycle()
+		synctest.Wait()
+		if f := h.w.checkin().Sample.InputFetch; f == nil || f.Refusal("waiting") == "" {
+			t.Fatalf("unrelated success cleared the refusal: %+v", f)
 		}
 		h.xfer.ref(data)
 		h.cycle()
@@ -6851,4 +6945,77 @@ func TestFinalShutdownPreservesAdoptedExitWhileLogsDrain(t *testing.T) {
 	if _, err := os.Stat(stopFile(p.dirs)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("final shutdown wrote a stop receipt for an exited process: %v", err)
 	}
+}
+
+type stalePrefetch struct {
+	*fakeAPI
+	calls int
+}
+
+func (a *stalePrefetch) FetchPrefetch(context.Context, contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	a.calls++
+	if a.calls == 1 {
+		return contract.PrefetchInputs{}, &contract.APIError{Status: 409, Code: contract.CodeRequestStale}
+	}
+	return contract.PrefetchInputs{}, nil
+}
+
+func TestStalePrefetchRetriesWithoutGrant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		api := &stalePrefetch{fakeAPI: h.api}
+		h.w.cfg.API = api
+		copies := 0
+		h.w.cfg.Stager = prefetchStager{fetch: func(context.Context, context.Context, contract.Launch) error { copies++; return nil }}
+		for i := range 2 {
+			h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+			h.cycle()
+			synctest.Wait()
+			f := h.w.checkin().Sample.InputFetch
+			if f == nil || f.Failed != "" || api.calls != i+1 || copies != i {
+				t.Fatalf("check-in %d, report %+v, calls %d, copies %d", i, f, api.calls, copies)
+			}
+		}
+	})
+}
+
+type privateModelHub struct {
+	revision string
+	payloads int
+}
+
+func (h *privateModelHub) RoundTrip(r *http.Request) (*http.Response, error) {
+	body := "private"
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		body = fmt.Sprintf(`{"sha":%q,"private":true,"gated":false,"siblings":[{"rfilename":"weights","lfs":{"size":7,"sha256":"%x"}}]}`, h.revision, sha256.Sum256([]byte(body)))
+	} else {
+		h.payloads++
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestOldQueueCannotPrefetchPrivateModel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		hub := &privateModelHub{revision: strings.Repeat("b", 40)}
+		token := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stager := files.NewStager(t.TempDir(), "", h.xfer, nil, files.WithHub("https://hub.invalid", token, &http.Client{Transport: hub}))
+		h.w.cfg.Stager = stager
+		// The previous queue sends only the launch inputs, with no model policy.
+		var inputs contract.PrefetchInputs
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"model_snapshots":{"m":{"repo":"org/model","revision":%q}}}`, hub.revision)), &inputs); err != nil {
+			t.Fatal(err)
+		}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
+		h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+		h.cycle()
+		synctest.Wait()
+		f := h.w.checkin().Sample.InputFetch
+		if hub.payloads != 0 || len(stager.Entries()) != 0 || f.Refusal("waiting") != "model access requires launch" {
+			t.Fatalf("old queue: %d payloads, entries %v, report %+v", hub.payloads, stager.Entries(), f)
+		}
+	})
 }

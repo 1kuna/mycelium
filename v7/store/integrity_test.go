@@ -235,23 +235,36 @@ func TestALinkedQueueIsTheOneTheSystemOpens(t *testing.T) {
 func TestReopenWhileProcessesStart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	stop := make(chan struct{})
+	ready := make(chan struct{}, 4)
 	var starting sync.WaitGroup
-	for range 4 {
+	for range cap(ready) {
 		starting.Go(func() {
+			first := true
 			for {
 				select {
 				case <-stop:
 					return
 				default:
-					cmd := exec.Command(os.Args[0], "-test.run=^$")
-					testhost.InheritSlot(cmd)
-					cmd.Run()
+				}
+				cmd := exec.Command(os.Args[0], "-test.run=^$")
+				testhost.InheritSlot(cmd)
+				err := cmd.Run()
+				if first {
+					ready <- struct{}{}
+					first = false
+				}
+				if err != nil {
+					t.Errorf("run test subprocess: %v", err)
+					return
 				}
 			}
 		})
 	}
 	defer starting.Wait()
 	defer close(stop)
+	for range cap(ready) {
+		<-ready
+	}
 	for n := range 200 {
 		lock, err := lockDatabase(path)
 		if err != nil {
@@ -313,13 +326,21 @@ func TestDatabaseWithoutChecksumsOpens(t *testing.T) {
 			if n, err := tx.Count(Attempts, "job='j' AND live=1"); err != nil || n != 1 {
 				t.Errorf("attempts: %d %v", n, err)
 			}
-			c, err := tx.Changes(6, 10)
-			if err != nil || len(c) != 1 || c[0].Seq != 7 {
-				t.Errorf("changes: %v %v", c, err)
-			}
-			return err
+			return nil
 		}); err != nil {
 			t.Fatal(err)
+		}
+		var changes []Commit
+		err := d.VisitChanges(context.Background(), 6, d.Seq(), func(row Commit) bool {
+			changes = append(changes, row)
+			return true
+		})
+		if err != nil || len(changes) != 1 || changes[0].Seq != 7 || len(changes[0].Changes) != 1 {
+			t.Fatalf("changes: %+v %v", changes, err)
+		}
+		change := changes[0].Changes[0]
+		if change.Table != Settings || change.ID != "a" || change.Op != "put" || string(change.Data) != `"kept"` {
+			t.Fatalf("stored change did not survive: %+v", change)
 		}
 		if _, err := d.w.Exec("INSERT INTO meta VALUES('fence',1)"); err == nil {
 			t.Fatal("the handoff fence was dropped")

@@ -21,6 +21,7 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
+	goCacheSeeded  bool   // set by the macOS launcher after checking its private clone
 	ExternalEngine bool   `json:"external_engine,omitempty"`
 	EngineDir      string `json:"engine_dir,omitempty"`
 
@@ -37,10 +38,12 @@ type plan struct {
 	Share       int                  `json:"share,omitempty"`
 	PrivateData bool                 `json:"private_data,omitempty"` // worker owns deletion, including temporary layers
 	KernelGroup bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
+	TestScratch string               `json:"test_scratch,omitempty"`
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
 	LogStart        int64                         `json:"log_start,omitempty"`
+	DiscardOutput   bool                          `json:"discard_output,omitempty"`
 	StreamLogsOnly  bool                          `json:"stream_logs_only,omitempty"`
 	Policy          policy                        `json:"policy"`
 	Overlay         *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
@@ -54,7 +57,9 @@ type plan struct {
 	GPUServer        string                        `json:"gpu_server,omitempty"`        // the folder of the GPU server in this tree
 }
 
-func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
+func (p *plan) spoolsLogs() bool {
+	return !p.DiscardOutput && !p.StreamLogsOnly && !p.Policy.IsolatedBuild
+}
 
 func (p *plan) needsAttachment() bool { return p.PreparedOverlays || len(p.Policy.ImageCopies) > 0 }
 
@@ -216,7 +221,10 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
-		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+	if testChild {
+		p.TestScratch = os.Getenv(testScratchEnv)
+	}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")

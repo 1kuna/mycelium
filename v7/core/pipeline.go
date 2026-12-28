@@ -160,6 +160,9 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		for i := len(d.queued); i < want; i++ {
 			idle, _ := time.ParseDuration(stage.IdleTimeout)
 			spec := stage.Job
+			if parent.Spec.Logs == "none" {
+				spec.Logs = "none"
+			}
 			spec.JobPriority = parent.Priority
 			resident := &store.Job{ID: nextID(), Spec: spec, Refusals: d.disk, Pipeline: &store.PipelineMember{
 				PipelineJob: contract.PipelineJob{Pipeline: key.parent, Stage: stage.Name},
@@ -492,6 +495,9 @@ func (q *Queue) settlePipeline(r contract.PipelineSettlement) error {
 		case r.Abandoned:
 			q.requeue(w, j, cmp.Or(r.Error, "resident stopped before accepting the item"))
 		case r.Error != "":
+			if j.Spec.Logs == "none" {
+				r.Error = "the resident reported an item failure"
+			}
 			q.finish(w, j, contract.StateFailed, "pipeline_task_failed", r.Error)
 		default:
 			j.Outputs = r.Outputs

@@ -95,6 +95,18 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 	}
 }
 
+func TestAuthoredWheelLockNamesTheRefusedCreator(t *testing.T) {
+	lock := "lock-version = '1.0'\ncreated-by = 'hand'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n" +
+		"archive = {url = 'https://files.pythonhosted.org/fixture.whl', hashes = {sha256 = '" + strings.Repeat("a", 64) + "'}}\n"
+	_, err := ProjectWheelFiles("pylock.toml", map[string][]byte{"pylock.toml": []byte(lock)})
+	if err == nil || !strings.Contains(err.Error(), `created-by = "hand", write created-by = "uv"`) {
+		t.Fatalf("a lock made by hand: %v", err)
+	}
+	if _, err = ProjectWheelFiles("pylock.toml", map[string][]byte{"pylock.toml": []byte(strings.Replace(lock, "hand", "uv", 1))}); err != nil {
+		t.Fatalf("the suggested fix: %v", err)
+	}
+}
+
 func TestPublicBuildRecoveryAndCancellation(t *testing.T) {
 	req := uvRecipe(t)
 	req.Recipe.Key = publicRecipeKey(req.Recipe)

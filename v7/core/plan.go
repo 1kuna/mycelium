@@ -375,6 +375,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
+		v.ProductionHelper = fed[j.ID] || fed[j.Parent]
 		if q.runsRebuilt(j.ID) {
 			v.AsWritten = takenBack(j, fed)
 		} else if len(s.RebuildFor) > 0 && slices.ContainsFunc(v.Variants, func(v contract.Variant) bool { return v.Form != nil }) {
@@ -514,6 +515,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		ID:        m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Lost: m.lost, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
+		LastProductionEnd: m.rec.LastProductionEnd,
 		Unsized:           m.unsized,
 		SetUp:             m.setUp,
 		CustodyIncomplete: m.custodyIncomplete,
@@ -556,6 +558,7 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	_, inParts := j.Spec.Files[contract.FirstSourcePart]
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
+		Queued: j.Queued, WaitingSince: j.WaitingSince, Deadline: j.Spec.Deadline, GiveUpAt: j.Spec.GiveUpAt,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
@@ -623,6 +626,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.RAMLimit = s.ColdRAMLimit()
 	setDisk(&v, j)
 	v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
+	v.ModelInputs = contract.InputKeys(nil, nil, s.ModelSnapshots)
 	v.PriceInputs = len(s.ModelSnapshots) != 0 || v.SetupDisk != nil && (len(v.Inputs) > 0 || j.NewestSave() != nil)
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
@@ -634,10 +638,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		v.Entry = parent.Spec.Name
 	}
 	v.Opening = j.Opening
-	v.Queued = j.Queued
-	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
-	v.GiveUpAt = s.GiveUpAt
 	v.Work = q.work(j)
 	v.Program = q.program(j)
 	v.Resumable, v.Preemptible = s.Resumable, s.Preemptible

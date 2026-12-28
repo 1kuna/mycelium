@@ -564,8 +564,11 @@ func TestAShortFileOnTheShelfIsNotUsed(t *testing.T) {
 		}
 	}
 	n, err = newShelf(t.Context(), d, Plan{Cache: cache}).place(root+"/a", sig) // the next job
-	if b, _ := os.ReadFile(filepath.Join(cache, n)); err == nil && string(b) != "all of it" {
-		t.Errorf("a job is given %q for %q", b, "all of it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(cache, n)); err != nil || string(b) != "all of it" {
+		t.Errorf("a job is given %q for %q: %v", b, "all of it", err)
 	}
 }
 
@@ -575,18 +578,27 @@ func TestAFailedLookIsNoAnswer(t *testing.T) {
 		t.Skip("root may look at everything")
 	}
 	root := filepath.Clean(t.TempDir())
-	write(t, root+"/in/data", "x")
-	if err := os.Chmod(root+"/in", 0o444); err != nil { // names can be read, the files not looked at
+	dir := filepath.Join(root, "in")
+	write(t, filepath.Join(dir, "data"), "x")
+	if err := os.Chmod(dir, 0o444); err != nil { // names can be read, the files not looked at
 		t.Fatal(err)
 	}
-	defer os.Chmod(root+"/in", 0o755)
+	defer os.Chmod(dir, 0o755)
 	d := serve(t, Lend{State: t.TempDir(), Open: []string{root}})
-	if l, err := newShelf(t.Context(), d, Plan{Cache: t.TempDir()}).list(root + "/in"); err == nil && l.Err == 0 && l.Ents["data"] == nil && len(l.Closed) == 0 {
-		t.Error("donor: a file whose lstat failed looks like one that never was")
-	}
-	p := Plan{Folders: []folder{{Path: root + "/in"}}}
-	if l, err := newShelf(t.Context(), nil, p).list(root + "/in"); err == nil && l.Err == 0 && l.Ents["data"] == nil && len(l.Closed) == 0 {
-		t.Error("this machine: an input whose lstat failed looks like one that never was")
+	for _, tc := range []struct {
+		name  string
+		donor *Donor
+		plan  Plan
+	}{
+		{name: "donor", donor: d, plan: Plan{Cache: t.TempDir()}},
+		{name: "local", plan: Plan{Folders: []folder{{Path: dir, Seen: dir}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := newShelf(t.Context(), tc.donor, tc.plan).list(dir)
+			if err != nil || l.Err != 0 || l.Fault != "" || l.Ents["data"] != nil || !slices.Contains(l.Closed, "data") {
+				t.Fatalf("expected the listing to report data as closed: %+v, %v", l, err)
+			}
+		})
 	}
 }
 

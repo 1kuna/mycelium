@@ -559,27 +559,91 @@ func (p *pass) yieldDisk(j *job, r *route) bool {
 	return ok
 }
 
-// prefetch sends each machine the inputs of the first job expected there, so
-// it starts with nothing left to fetch.
-func (p *pass) prefetch() {
-	for _, j := range p.waiting {
-		m := p.byID[p.out.Reasons[j.v.ID].Machine]
-		if m == nil || j.start != nil || j.v.Ephemeral || j.v.SetupDisk == nil || p.out.Prefetch[m.v.ID] != "" || !m.v.Inventory.RetainsData(0) ||
-			m.v.Holds.Blocking(j.v.Project, j.v.Class) != nil || p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" ||
-			!slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool {
-				lane, ok := m.v.Inventory.Lane(v.Target)
-				return ok && !isPrivate(j.v, &v) && (j.v.ParityKinds == nil || v.Target.On(lane.Kind).ApprovedBy(j.v.ParityKinds))
-			}) {
+// Avoid an extra check-in for small snapshots. Unknown sizes may cover
+// entire repositories, so give them the same treatment as large models.
+func missingModel(v *contract.JobView, m *machine) bool {
+	const small = 128 << 20
+	var bytes uint64
+	for _, key := range v.ModelInputs {
+		if m.disk.have[key] {
 			continue
 		}
-		for key := range j.v.SetupDisk.Cache {
-			if !m.disk.have[key] {
-				if p.out.Prefetch == nil {
-					p.out.Prefetch = map[string]string{}
+		if v.SetupDisk == nil || v.SetupDisk.Cache[key] == 0 {
+			return true
+		}
+		bytes = contract.AddBytes(bytes, v.SetupDisk.Cache[key])
+	}
+	return bytes >= small
+}
+
+// A temporary wait for production delays a download without removing
+// the requirement to finish it before taking a GPU.
+func (p *pass) supportsPrefetch(v *contract.JobView, m *machine) bool {
+	return !v.Ephemeral && m.v.Inventory.RetainsData(0) &&
+		m.v.Holds.Blocking(v.Project, v.Class) == nil && p.s.Policy.MachineRestriction(v.Project, v.Class, m.v.ID) == ""
+}
+
+// One download at a time. Each cache report advances the ranked list.
+func (p *pass) prefetch() {
+	for _, j := range p.waiting {
+		id := j.v.ID
+		m := p.byID[p.out.Reasons[id].Machine]
+		v := j.v
+		if m == nil || j.start != nil || !p.supportsPrefetch(v, m) || p.waitForProduction(m, v, 0, "") {
+			continue
+		}
+		// A producer's accepted cache receipt precedes the next disk report.
+		known := false
+		if d := v.SetupDisk; d != nil {
+			for key := range d.Cache {
+				if !m.disk.have[key] && !m.v.RecentInputs[key] {
+					known = true
+					break
 				}
-				p.out.Prefetch[m.v.ID] = j.v.ID
-				break
 			}
+		}
+		if !known && (m.v.Sample.InputFetch == nil || !missingModel(v, m)) {
+			continue
+		}
+		if !slices.ContainsFunc(v.Variants, func(x contract.Variant) bool {
+			lane, ok := m.v.Inventory.Lane(x.Target)
+			return ok && (known || x.Cards > 0) && !isPrivate(v, &x) && (v.ParityKinds == nil || x.Target.On(lane.Kind).ApprovedBy(v.ParityKinds))
+		}) {
+			continue
+		}
+		if why := m.v.Sample.InputFetch.Refusal(id); why != "" {
+			x := p.out.Reasons[id]
+			x.Detail = "Could not download inputs ahead of launch (" + why + "). Will retry at launch. " + x.Detail
+			p.out.Reasons[id] = x
+			continue
+		}
+		if p.out.Prefetch[m.v.ID] != "" {
+			continue
+		}
+		// Preserve the previous scope of worker-token access. Newly
+		// eligible jobs can fetch only explicitly public snapshots. Older
+		// workers cannot enforce this restriction.
+		if !known {
+			if p.out.PublicModelsOnly == nil {
+				p.out.PublicModelsOnly = map[string]bool{}
+			}
+			p.out.PublicModelsOnly[m.v.ID] = true
+		}
+		if p.out.Prefetch == nil {
+			p.out.Prefetch = map[string]string{}
+		}
+		p.out.Prefetch[m.v.ID] = id
+		if f := m.v.Sample.InputFetch; f != nil && f.Job == id && f.Total > 0 {
+			x := p.out.Reasons[id]
+			x.Detail = fmt.Sprintf("downloading its model, %.2f of %.2f GB", float64(f.Done)/1e9, float64(f.Total)/1e9)
+			if f.ETA > 0 {
+				x.Detail += fmt.Sprintf(", about %s left", f.ETA.Round(time.Second))
+				if x.Code == contract.ReasonPreparing {
+					at := p.now.Add(f.ETA)
+					x.By = &at
+				}
+			}
+			p.out.Reasons[id] = x
 		}
 	}
 }

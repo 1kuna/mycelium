@@ -975,6 +975,11 @@ func TestAStandbyFindsItsOwnDamage(t *testing.T) {
 	}
 	must(t, n.Err()) // it stays, as the leader may need its vote
 	must(t, n.Close())
+	marker, err := os.ReadFile(badPath(c.Queue))
+	must(t, err)
+	if !strings.Contains(string(marker), "page 4") {
+		t.Fatalf("damage marker: %q", marker)
+	}
 }
 
 // People and scripts look into the queue while it runs, after a power cut and

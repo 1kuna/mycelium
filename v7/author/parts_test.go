@@ -3,6 +3,7 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 )
 
 func TestSnapshotDistinguishesEmptyFileFromEmptyArchive(t *testing.T) {
@@ -234,7 +237,7 @@ func TestEveryPartIsRead(t *testing.T) {
 // freezeLink writes a large file and then a link, and returns their parts.
 func freezeLink(t *testing.T, stage, target string) manifest {
 	t.Helper()
-	p, err := newParts(stage)
+	p, err := newParts(stage, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,9 +252,30 @@ func freezeLink(t *testing.T, stage, target string) manifest {
 }
 
 func TestLinkAfterALargeFile(t *testing.T) {
+	stageA, stageB := t.TempDir(), t.TempDir()
+	a, b := freezeLink(t, stageA, "one"), freezeLink(t, stageB, "two")
 	first := contract.FirstSourcePart
-	if a, b := freezeLink(t, t.TempDir(), "one"), freezeLink(t, t.TempDir(), "two"); a[first] != b[first] || len(a) != 3 {
+	if a[first] != b[first] || len(a) != 3 || len(b) != 3 {
 		t.Fatalf("changing a link changed the large file before it: %v, %v", a, b)
+	}
+	for _, tc := range []struct {
+		stage, target string
+		files         manifest
+	}{{stageA, "one", a}, {stageB, "two", b}} {
+		source, closeSource, err := openSource(tc.stage, tc.files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := tar.NewReader(source)
+		if _, err := reader.Next(); err != nil {
+			closeSource()
+			t.Fatalf("missing large file: %v", err)
+		}
+		link, err := reader.Next()
+		closeSource()
+		if err != nil || link.Name != "link" || link.Typeflag != tar.TypeSymlink || link.Linkname != tc.target {
+			t.Fatalf("archived link = %+v, %v, want symlink to %q", link, err, tc.target)
+		}
 	}
 }
 
@@ -294,7 +318,7 @@ func TestRetryChecksFrozenSource(t *testing.T) {
 	if err := os.Remove(sub.Source); err != nil {
 		t.Fatal(err)
 	}
-	parts, _, err := pl.freezeSource(t.Context(), filepath.Dir(sub.Source))
+	parts, _, err := pl.writeSource(t.Context(), filepath.Dir(sub.Source), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,5 +335,77 @@ func TestRetryChecksFrozenSource(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "id_rsa looks like a credential") {
 		t.Fatalf("retry missed credential in saved source: %v", err)
+	}
+}
+
+func TestCachedPartIsCopiedBeforeUse(t *testing.T) {
+	stage, cache := t.TempDir(), t.TempDir()
+	old := []byte("cached source bytes")
+	if err := os.WriteFile(filepath.Join(cache, "000000"), old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := localfs.Clone(filepath.Join(cache, "000000"), filepath.Join(stage, "probe")); err != nil {
+		t.Skipf("no copy-on-write support: %v", err)
+	}
+	p, err := newParts(stage, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.matching {
+		p.out.Close()
+		t.Fatal("did not clone cached part")
+	}
+	if err := os.WriteFile(filepath.Join(cache, "000000"), []byte("during comparison"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stage, stagedSource)); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("clone before writing: %q %v", got, err)
+	}
+	if _, err := p.Write(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "000000"), []byte("changed cache"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(stage, stagedSource))
+	if err != nil || string(got) != string(old) {
+		t.Fatalf("pending source changed with cache: %q, %v", got, err)
+	}
+}
+
+func TestBusySourceCacheFallsBackToPrivateFreeze(t *testing.T) {
+	t.Chdir(project(t, "synth", true))
+	lock := filepath.Join(".git", "myce-source.lock")
+	release, err := lockCheckout(t.Context(), lock, nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// Measure just the lock, excluding Git discovery and freezing.
+	pl := plan{root: "."}
+	stage := t.TempDir()
+	start := time.Now()
+	if _, unlock := pl.lockSource(ctx, stage); unlock != nil {
+		unlock()
+		t.Fatal("acquired the busy source lock")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("one-second source lock wait took %v", elapsed)
+	}
+	sub, done, err := LockEntry(ctx, "", "", contract.Overrides{Key: "private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if _, err := os.Stat(sub.Source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(".git", "myce-source")); !os.IsNotExist(err) {
+		t.Fatalf("published despite lock: %v", err)
 	}
 }

@@ -216,7 +216,7 @@ substituting another model.
 
 ### Qualified image input
 
-In a v8 chat request, send one inline PNG or JPEG as a user content part.
+In a chat request, send one inline PNG or JPEG as a user content part.
 Check that one model `coverage` entry lists `image-png` or `image-jpeg`
 together with the other requested features, and that the width times height
 fits `max_image_pixels`. The whole request must fit the 8 MiB body limit.
@@ -300,8 +300,9 @@ Send an authenticated `POST /v1/chat/completions` with a body like this:
 ```
 
 The interactive pool serves Qwen4-35B-A3B with DFlash 2. To require a
-minimum window, include `context` in tokens. A window above the verified
-limit returns HTTP 422 with `error.max_context`.
+minimum window, include `context` in tokens. With a job-file gateway, a
+window above the verified limit returns HTTP 422 with `error.max_context`.
+For a qualified gateway, see [its context errors](#serve-approved-models-on-demand).
 
 - **Context:** each request has 256K usable context (262,144 tokens). Keep
   the rendered prompt, reasoning and output within 272,000 tokens total.
@@ -397,7 +398,7 @@ Only a local development gateway can use HTTP on loopback.
 
 Keep the coordinator's event loop free to renew the lease while a project
 command runs between turns. With an installed Python `Client` and an
-[already qualified command](../clients/python/README.md#run-a-portable-command-v8-preview), run
+[already qualified command](../clients/python/README.md#run-a-portable-command), run
 `result = await asyncio.to_thread(client.run_command, command, mode="verified", out="../accepted", **fixture)`
 inside the scope. Pass only the result fields needed by the next turn.
 Keep queue and model credentials on the coordinator.
@@ -489,7 +490,8 @@ relay. A change in pool membership or relay connections invalidates the pin.
 ### Errors
 
 - HTTP 400: the template rejects `reasoning_effort` `medium`.
-- HTTP 404 `unknown_model`: the requested chat model is unknown.
+- HTTP 404 `unknown_model` on a job-file gateway or `model_not_found` on a
+  qualified gateway: the requested chat model is unavailable.
 - HTTP 409 `resident_unavailable`: the allocation changed or has no ready
   relay. Repeat the readiness check before trying again, and keep the header
   on resident-only retries.
@@ -871,12 +873,9 @@ the same schema as `execution.main` and `execution.sidecars`.
 
 Helpers share main's working directory and
 [attempt folders](jobs.md#what-a-job-sees). Put server caches in
-`MYCE_SCRATCH_DIR`; r6.77's `./.scratch` now lands in `work/`, beside the
-staged inputs that [folder and glob outputs](files.md#folder-and-glob-outputs) skip. To keep a helper's log from a failed attempt, write it to a
+`MYCE_SCRATCH_DIR`. To keep a helper's log from a failed attempt, write it to a
 file in `work/` and list it in
-[`advanced.keep_on_failure`](files.md#keep-files-from-a-failed-attempt), which
-replaces r6.77's `advanced.diagnostics`. Read a released attempt from the job
-reply's `release_confirmed`, not r6.77's `execution_release`.
+[`advanced.keep_on_failure`](files.md#keep-files-from-a-failed-attempt).
 
 ## A model server in a native job instead of a container image
 

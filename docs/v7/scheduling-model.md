@@ -121,16 +121,7 @@ evidence.
    through ordinary placement. This keeps a free card useful at the cost of
    another model load when the current batch is still busy.
 
-On main, worker-local stops can lack a durable start and `makeRoom` counts
-stopping holders without a cutoff. It dates the fence from each pass and can
-order multiple victims. Replace this with fixed stop forecasts and a claim
-that survives partial release. Cancel currently replaces the order and the
-worker and queue can derive different grace periods. Use the original worker
-deadline for escalation. Store the raw exit cause alongside the stop instead
-of deriving it from the order or taking the stop branch before reading the
-exit. Distinguish cap enforcement from kernel OOM and from a RAM-pressure move.
-Resident task accounting needs the batch coverage rule at both replica
-creation and planner admission. [#3012](https://github.com/1kuna/mycelium/pull/3012)
+These rules aren't all built. [#3034](https://github.com/1kuna/mycelium/issues/3034) lists what is missing.
 
 The same path handles mailbox drain, RAM pressure, preemption, rank reclaim,
 scarce-host yield, explicit yield, cancel, leave, owner

@@ -40,7 +40,7 @@ var serviceRole func() // a Linux worker under systemd
 // and exits (the restart test).
 func TestMain(m *testing.M) {
 	Version = "monitor-test"
-	RunChild()
+	RunTestChild()
 	if len(os.Args) >= 5 && os.Args[len(os.Args)-4] == "monitor-probe" {
 		os.Exit(probeMonitor())
 	}
@@ -375,6 +375,21 @@ func TestTreeExitPrecedesBlockedLogRelay(t *testing.T) {
 	}
 }
 
+func TestDiscardOutputDrainsBothStreams(t *testing.T) {
+	var logs logBuf
+	s := spec(t, "yes PRIVATE_OUTPUT_MARKER | head -c 524288; yes PRIVATE_STDERR_MARKER | head -c 524288 >&2; exit 4")
+	s.Logs, s.DiscardOutput = &logs, true
+	if exit := waitExitOf(t, start(t, New(Config{}), s)); exit.Code != 4 || exit.Cause != nil {
+		t.Fatalf("exit %+v", exit)
+	}
+	if logs.String() != "" {
+		t.Fatal("output reached the worker")
+	}
+	if _, err := os.Stat(logPath(s.Dirs.Root)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no attempt log, got %v", err)
+	}
+}
+
 func TestInstallerLogsAreStreamedWithoutSpool(t *testing.T) {
 	var logs logBuf
 	s := spec(t, "echo private-installer-output >&2; exit 3")
@@ -612,23 +627,23 @@ func TestAdoptedFastExitDeliversTheWholeLog(t *testing.T) {
 // tree's output still reaches the replacement.
 func TestAdoptBeforeTheLogExistsForwardsItsOutput(t *testing.T) {
 	dir := t.TempDir()
-	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: dir}}, gone: make(chan struct{})}
-	var logs bytes.Buffer
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		p.tail(&logs, 0)
-	}()
-	time.Sleep(2 * capPeriod) // the tail found no log yet
-	if err := os.WriteFile(logPath(dir), []byte("printed after adoption\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(2 * capPeriod)
-	close(p.gone)
-	<-done
-	if logs.String() != "printed after adoption\n" {
-		t.Fatalf("forwarded %q", logs.String())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: dir}}, gone: make(chan struct{})}
+		defer close(p.gone)
+		var logs bytes.Buffer
+		go p.tail(&logs, 0)
+
+		synctest.Wait() // the tail found no log yet
+		const output = "printed after adoption\n"
+		if err := os.WriteFile(logPath(dir), []byte(output), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * capPeriod)
+		synctest.Wait()
+		if logs.String() != output {
+			t.Fatalf("forwarded %q before exit, want %q", logs.String(), output)
+		}
+	})
 }
 
 func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
