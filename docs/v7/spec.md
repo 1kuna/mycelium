@@ -466,26 +466,6 @@ An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If bo
   running: the new worker adopts it. A critical release may stop work through
   the move path.
 
-### 2.9 Retired, not rebuilt
-
-Version 7 has no
-code for them; a field or command that r6.77 already refuses keeps the
-generic unknown-field or unknown-command error.
-
-- Managed Docker, the simulator, fleet viewer, Windows host bridge,
-  per-release rollout scripts.
-- Production leases, the `/v1` model endpoint and model catalog, scoped
-  credentials, NAS output delivery, reservations (now `advanced.exclusive`),
-  declared memory sizes as charges and `job resize`, profiles as a second
-  file kind, observers and wake harnesses (one `myce wait`).
-- Host cooldowns and `AvoidUntil`, `host_avoidance`, the device-fault host
-  bar, production back-off and admission hold, `Yield`, completion-placement
-  tail code, the three guards, the transient build retry timer, one build per
-  worker, host-wide device setup, stored qualification records, per-cache
-  size caps, paused jobs pinning cache.
-- Legacy checkpoint formats (`nas`, `local_first`).
-- The start-gate launch-authorization handshake and its protocol headers.
-
 ## 3. Compatibility that must hold
 
 No consumer project changes. "Consumer" means an agent or program using the
@@ -737,16 +717,6 @@ that require an ordinary filesystem.
 Resident pipelines and translated GPU jobs keep scratch on ordinary storage
 so workers can read live pipeline messages and post-exit translation reports.
 Their temporary directories still use the volatile view.
-
-### 3.7 Deliberate changes consumers can see
-
-Each is a field or reason no consumer depends on.
-
-- `hold.kind` takes the 16 codes in `contract/reason.go` instead of 63;
-  `hold` gains `by` and loses `expires`.
-- `host_avoidance` and other r6.77 diagnostics leave the job reply.
-- Status text is shorter; `--history` JSON is v7's ledger.
-- r6.77 workers are refused with HTTP 426.
 
 ## 4. Architecture
 
