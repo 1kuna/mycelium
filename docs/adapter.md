@@ -261,12 +261,6 @@ retention can end retries earlier. A missing registration is a delivery
 failure. `myce status` and `myce health` report deliveries still owed after
 a failed attempt.
 
-Clients from before the queue webhook ran a local notifier executable from
-`--notify PATH`. The queue still accepts their submissions and `/api/wait`
-calls; it no longer offers the claim protocol, so such a client runs its
-notifier itself after it sees the job finish, without queue deduplication or
-placement-blocked alerts. Switch those projects to a registered receiver.
-
 Receiver URLs are credentials. They live in the queue database's
 `receivers` table. Every SQLite file the queue opens for
 queue state (the database, its `-wal`, `-shm` and `-journal` files,
