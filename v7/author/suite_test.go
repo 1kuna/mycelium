@@ -199,6 +199,56 @@ func TestWorktreeProject(t *testing.T) {
 	<-asked
 }
 
+func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "scripts", "one-off")
+	if err := os.MkdirAll(filepath.Join(root, ".mycelium"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".mycelium", "adapter.yaml"), []byte("project: protected\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(child, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := adapterAncestor(child); got != root {
+		t.Fatalf("owner %q, want %q", got, root)
+	}
+	name, _, _, err := commandProject(child, true, "")
+	if err != nil || name != "protected" {
+		t.Fatalf("loose project %q, %v", name, err)
+	}
+}
+
+func TestNamedFilesKeepExternalOwnershipAndSkipEscapingLinks(t *testing.T) {
+	root, _ := checkout(t, map[string]string{"run.py": "pass\n", "data/keep.txt": "keep\n"})
+	other, _ := checkout(t, map[string]string{"run.py": "pass\n", ".mycelium/adapter.yaml": "project: restricted\n"})
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("private\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "data", "outside.txt")); err != nil {
+		t.Fatal(err)
+	}
+	tree, _, err := worktree(t.Context(), root, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := nameFiles(t.Context(), root, tree, [][]string{{"python3", filepath.Join(other, "run.py")}}, nil, nil, []string{"data"}, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(slices.Collect(maps.Values(n.projects)), func(owner FileOwner) bool { return owner.Project == "restricted" }) {
+		t.Fatalf("external project evidence missing: %v", n.projects)
+	}
+	if _, ok := n.inputs["data/outside.txt"]; ok {
+		t.Fatal("external symlink target was sent")
+	}
+	if !strings.Contains(strings.Join(n.notes, "\n"), "which stay here") {
+		t.Fatalf("missing skipped-link note: inputs=%v sent=%v notes=%v", n.inputs, n.sent, n.notes)
+	}
+}
+
 func TestSuiteTools(t *testing.T) {
 	ctx := context.Background()
 	bin := t.TempDir()
@@ -525,7 +575,7 @@ func TestNameFiles(t *testing.T) {
 	if err := errors.Join(os.Symlink(other+"/scene.json", other+"/set/link.json"), os.Symlink(other+"/set/deep", other+"/set/again"), os.Symlink(other+"/set", other+"/set/loop")); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 4 || !slices.Equal(n.sent, []string{other + "/set (4 files, 1 KB)"}) ||
+	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 3 || !slices.Equal(n.sent, []string{other + "/set (3 files, 1 KB)"}) ||
 		len(n.notes) != 1 || !strings.Contains(n.notes[0], "link.json -> "+other+"/scene.json") {
 		t.Fatalf("folder %v %q %q %v", n, n.sent, n.notes, err)
 	}
@@ -924,5 +974,33 @@ func TestRunFromSubfolder(t *testing.T) {
 	cmd := sub.Spec.Run.Command
 	if sub.Spec.Project != "example" || !slices.Contains(d.Observed.Files, "a b/hello.py") || !slices.Equal(cmd[len(cmd)-3:], []string{"./a b", "python3", "hello.py"}) {
 		t.Fatalf("project=%s files=%v command=%v", sub.Spec.Project, d.Observed.Files, cmd)
+	}
+}
+
+func TestPlainCommandHostHold(t *testing.T) {
+	hold := contract.HostHold{Only: []string{"example", "other/eval"}}
+	root, _ := checkout(t, map[string]string{".mycelium/adapter.yaml": "project: example\n", "sub/hello.py": "pass"})
+	loose := t.TempDir()
+	writeFiles(t, loose, map[string]string{".mycelium/adapter.yaml": "project: other\n", "hello.py": "pass"})
+	eval := "eval"
+	for _, tc := range []struct {
+		dir     string
+		command []string
+		class   *string
+		blocked bool
+	}{
+		{filepath.Join(root, "sub"), []string{"hello.py"}, nil, false},
+		{loose, []string{"python3", "hello.py"}, nil, true},
+		{loose, []string{"hello.py"}, &eval, false},
+	} {
+		t.Chdir(tc.dir)
+		sub, release, err := Portable(t.Context(), PortableOptions{Command: tc.command, Return: true}, contract.Overrides{Class: tc.class})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if hold.Blocks(sub.Spec.Project, sub.Spec.Class) != tc.blocked {
+			t.Errorf("%v sent as %s/%s, want blocked=%v", tc.command, sub.Spec.Project, sub.Spec.Class, tc.blocked)
+		}
 	}
 }

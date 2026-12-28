@@ -38,6 +38,8 @@ type named struct {
 	sent       []string          // added because the command names them
 	keep       []string          // ignored places the command names, whose new files come back
 	notes      []string
+	projects   map[string]FileOwner // one entry per source checkout
+	checked    map[string]bool
 }
 
 // nameFiles finds the files the commands name that the snapshot lacks, and
@@ -49,7 +51,7 @@ func nameFiles(ctx context.Context, root, tree string, commands [][]string, vari
 		return nil, err
 	}
 	n := &named{ctx: ctx, dir: dir, empty: empty, root: real, spelled: root, outside: map[string]string{}, makes: map[string]bool{}, files: map[string]bool{}, folders: map[string]bool{".": true}, inputs: map[string]string{},
-		dest: map[string]string{}, production: production, scripts: map[string]string{}}
+		dest: map[string]string{}, production: production, scripts: map[string]string{}, projects: map[string]FileOwner{}, checked: map[string]bool{}}
 	out, err := git(ctx, cmp.Or(empty, root), "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
 		return nil, err
@@ -184,7 +186,7 @@ func (n *named) give(dest, local string) error {
 				return err
 			}
 			skip := entry.Name() == ".git" || entry.Name() == "__pycache__"
-			if skip || !info.IsDir() && !info.Mode().IsRegular() || n.files[name] {
+			if skip || !info.IsDir() && !info.Mode().IsRegular() {
 				continue
 			}
 			if entry.Type()&fs.ModeSymlink != 0 {
@@ -193,9 +195,13 @@ func (n *named) give(dest, local string) error {
 					return err
 				}
 				rel, err := filepath.Rel(top, target)
-				if _, in := n.inside(target); !in && (err != nil || !filepath.IsLocal(rel)) {
+				if err != nil || !filepath.IsLocal(rel) {
 					links = append(links, n.show(file)+" -> "+target)
+					continue
 				}
+			}
+			if n.files[name] {
+				continue
 			}
 			if info.IsDir() {
 				if err := walk(file, name, above); err != nil {
@@ -227,13 +233,16 @@ func (n *named) give(dest, local string) error {
 		return &secretError{secrets, firstSecret}
 	}
 	if count == 0 && !(in && n.folders[name]) {
+		if len(links) != 0 {
+			return fmt.Errorf("nothing sent. Skipped links outside %s: %s", local, strings.Join(links, ", "))
+		}
 		return fmt.Errorf("--input %s: the folder has no files", local)
 	}
 	if count > 0 {
 		n.sent = append(n.sent, fmt.Sprintf("%s (%d files, %s)", n.show(abs), count, size(bytes)))
 	}
 	if len(links) > 0 {
-		n.notes = append(n.notes, fmt.Sprintf("%s holds links to files elsewhere (%d), and what they lead to is sent: %s", n.show(abs), len(links), strings.Join(links[:min(5, len(links))], ", ")))
+		n.notes = append(n.notes, fmt.Sprintf("%s holds links to files elsewhere (%d), which stay here: %s", n.show(abs), len(links), strings.Join(links[:min(5, len(links))], ", ")))
 	}
 	return nil
 }
@@ -283,6 +292,9 @@ func (n *named) add(dest, abs string, meant bool) error {
 	if err != nil {
 		return err
 	}
+	if err := n.rememberProject(real); err != nil {
+		return err
+	}
 	if n.inputs[dest] == real {
 		return nil
 	}
@@ -310,7 +322,52 @@ func (n *named) add(dest, abs string, meant bool) error {
 	return nil
 }
 
+// FileOwner keeps the source's canonical name separate from aliases.
+type FileOwner struct {
+	Root, Project string
+	Hints         []string
+}
+
+// Check the actual target of directly named links. Cache directories so a
+// folder of inputs only needs one Git lookup per checkout.
+func (n *named) rememberProject(real string) error {
+	if n.empty != "" {
+		return nil
+	} // checkLoose already rejects crossing a boundary
+	dir := filepath.Dir(real)
+	if info, err := os.Stat(real); err == nil && info.IsDir() {
+		dir = real
+	}
+	for dir != n.root && !n.checked[dir] {
+		n.checked[dir] = true
+		for _, marker := range []string{".git", ".mycelium/adapter.yaml"} {
+			_, err := os.Lstat(filepath.Join(dir, marker))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			name, _, hints, err := commandProject(dir, marker != ".git", "")
+			if err != nil {
+				return err
+			}
+			n.projects[dir] = FileOwner{Root: dir, Project: name, Hints: hints}
+			return nil
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+	return nil
+}
+
 var shellWord = regexp.MustCompile("[^\\s'\"`=;|&<>(){}$,]+")
+
+func localTool(first string, in bool) bool {
+	return strings.Contains(first, "venv/bin/") || !in && path.Base(path.Dir(first)) == "bin"
+}
 
 // command rewrites one command for the job.
 func (n *named) command(command []string) ([]string, error) {
@@ -320,7 +377,7 @@ func (n *named) command(command []string) ([]string, error) {
 		// This machine's copy of a tool means the tool. The project's lock
 		// supplies it, as it filled the virtual environment.
 		_, in := n.inside(n.abs(first))
-		if strings.Contains(first, "venv/bin/") || !in && path.Base(path.Dir(first)) == "bin" {
+		if localTool(first, in) {
 			command[0] = path.Base(first)
 		} else {
 			name, err := n.path(first, true, false)
@@ -349,14 +406,52 @@ func (n *named) command(command []string) ([]string, error) {
 var outputFlag = regexp.MustCompile(`^(o|out|output)([-_]?[a-z-_]*)?=?$`)
 var assignment = regexp.MustCompile(`^[-+~A-Za-z_][\w./@-]*=`)
 
+// RebaseCommand keeps PATH programs and literal arguments intact when a
+// suggested retry changes directories. Apply the same script and assignment
+// rules used to name files for the original submission.
+func RebaseCommand(root string, args []string, rebase func(string) string) []string {
+	_, command, _ := leadingVariables(args)
+	program := len(args) - len(command)
+	out := slices.Clone(args)
+	for i, word := range args {
+		if i == program {
+			first := filepath.ToSlash(word)
+			abs, _ := filepath.Abs(word)
+			rel, _ := filepath.Rel(root, abs)
+			if len(scriptCommand(command)) == len(command) && (!strings.Contains(first, "/") || localTool(first, filepath.IsLocal(rel))) {
+				continue
+			}
+			if LocalFile(word) {
+				out[i] = rebase(word)
+				if !strings.Contains(filepath.ToSlash(out[i]), "/") {
+					out[i] = "./" + out[i]
+				}
+			}
+			continue
+		}
+		flag, value := argumentValue(word)
+		if value != "" && LocalFile(value) {
+			out[i] = flag + rebase(value)
+		}
+	}
+	return out
+}
+
+func argumentValue(arg string) (string, string) {
+	flag := assignment.FindString(arg)
+	if flag == "" && strings.HasPrefix(arg, "-") {
+		return "", ""
+	}
+	return flag, strings.TrimPrefix(arg, flag)
+}
+
 func (n *named) arguments(args []string) error {
 	previous := ""
 	for i, arg := range args {
-		flag := assignment.FindString(arg) // --data=PATH, or data=PATH
-		value := strings.TrimPrefix(arg, flag)
+		flag, value := argumentValue(arg)
 		output := outputFlag.MatchString(strings.TrimLeft(flag, "-+~")) || flag == "" && strings.HasPrefix(previous, "-") && outputFlag.MatchString(strings.TrimLeft(previous, "-"))
 		previous = arg
-		if value == "" || flag == "" && strings.HasPrefix(value, "-") {
+		if value == "" {
 			continue
 		}
 		if _, err := os.Stat(under(filepath.Join(n.root, n.dir), value)); err != nil && strings.ContainsAny(value, " \t\n;|<>(") {
@@ -708,6 +803,13 @@ func (n *named) mentions() error {
 						found, missing = stays(base)
 					}
 					if missing {
+						real, err := filepath.EvalSymlinks(under(n.root, found))
+						if err != nil {
+							return err
+						}
+						if err := n.rememberProject(real); err != nil {
+							return err
+						}
 						note(&imports, found)
 						break
 					}
@@ -745,6 +847,13 @@ func (n *named) mentions() error {
 				}
 				if info, err := os.Stat(local); err == nil && info.Mode().IsRegular() {
 					if found, missing := stays(local); missing {
+						real, err := filepath.EvalSymlinks(local)
+						if err != nil {
+							return err
+						}
+						if err := n.rememberProject(real); err != nil {
+							return err
+						}
 						note(&reads, found)
 					}
 					break

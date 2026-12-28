@@ -2301,11 +2301,14 @@ func TestPortableLockSelection(t *testing.T) {
 		dir := t.TempDir()
 		t.Chdir(dir)
 		for _, name := range names {
-			if err := os.WriteFile(name, []byte(files[name]), 0644); err != nil {
+			if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(name, []byte(files[filepath.Base(name)]), 0644); err != nil {
 				t.Fatal(err)
 			}
 		}
-		for name, data := range map[string]string{"run.sh": "#!/bin/sh\n", "tsx.sh": "#!/usr/bin/env tsx\n", "run.py": "print(42)\n", "system.py": "#!/usr/bin/python3\n"} {
+		for name, data := range map[string]string{"run.sh": "#!/bin/sh\n", "tsx.sh": "#!/usr/bin/env tsx\n", "app.js": "console.log(1)", "run.py": "print(42)\n", "system.py": "#!/usr/bin/python3\n"} {
 			if err := os.WriteFile(name, []byte(data), 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -2322,6 +2325,10 @@ func TestPortableLockSelection(t *testing.T) {
 		unused  string
 		refuse  string
 	}{
+		{name: "nested Python", files: []string{"ci/requirements.txt", "ci/.python-version"}, command: "--lock ci/requirements.txt python3 run.py", lock: "ci/requirements.txt"},
+		{name: "nested Pixi", files: []string{"ci/pixi.toml", "ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", lock: "ci/pixi.lock"},
+		{name: "nested uv", files: []string{"ci/pyproject.toml", "ci/uv.lock", "ci/.python-version"}, command: "--lock ci/uv.lock python3 run.py", lock: "ci/uv.lock"},
+		{name: "escaping lock", files: py, command: "--lock ../requirements.txt python3 run.py", refuse: "inside the checkout"},
 		{name: "shell installs requirements", files: py, command: "bash run.sh", lock: reqs, tools: "bash"},
 		{name: "executable shell script", files: py, command: "./run.sh", lock: reqs, tools: "sh"},
 		{name: "shell installs npm", files: npm, command: "sh run.sh", lock: npmLock, tools: "sh"},
@@ -2358,13 +2365,26 @@ func TestPortableLockSelection(t *testing.T) {
 		{name: "choose a missing lock", files: py, command: "--lock uv.lock python3 run.py", refuse: "restore uv.lock"},
 		{name: "choose an unknown lock", files: py, command: "--lock other.lock python3 run.py", refuse: "or none"},
 
-		{name: "no Python version", files: py[:1], command: "bash run.sh", refuse: "--lock none"},
+		{name: "unversioned Python beside a shell", files: py[:1], command: "bash run.sh", tools: "bash", unused: reqs},
+		{name: "unversioned Python beside Rust", files: py[:1], command: "rustc --version", lock: "pixi.lock", unused: reqs},
+		{name: "unversioned Python beside Node", files: py[:1], command: "node app.js", lock: "pixi.lock"},
+		{name: "no Python version", files: py[:1], command: "python3 run.py", refuse: "--lock none"},
+		{name: "explicit Python needs version", files: py[:1], command: "--lock requirements.txt sh run.sh", refuse: "--lock none"},
 		{name: "versioned command", files: py[:1], command: "python3.11 run.py", lock: reqs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, url := newFake(t)
 			f.resolveEligible = true
 			setup(t, tc.files)
+			if strings.HasPrefix(tc.name, "unversioned Python beside") {
+				bin := t.TempDir()
+				for _, tool := range []string{"rustc", "node"} {
+					if err := os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\necho 24.0.0\n"), 0755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
 			command := strings.Fields(tc.command)
 			var flags []string
 			if command[0] == "--lock" {
@@ -3519,5 +3539,232 @@ func TestLooseCommandAdvice(t *testing.T) {
 		if author.RetryInput(t.Context(), file) {
 			t.Fatal(file)
 		}
+	}
+}
+
+func TestProjectPolicyDoesNotTreatSimilarNamesAsTheSame(t *testing.T) {
+	var doc strings.Builder
+	doc.WriteString("version: 1\nprojects:\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&doc, "  harmless-%d: {weight: 1}\n", i)
+	}
+	doc.WriteString(`  example: {allowed_machines: [a,b], stored_on: [a]}
+  Example: {allowed_machines: [b]}
+  loose: {}
+  same: {allowed_machines: [b,a], stored_on: [a]}
+  strict: {allowed_machines: [a], stored_on: []}
+  different: {allowed_machines: [a,c], stored_on: [a]}
+  storage: {allowed_machines: [a], stored_on: [b]}
+  classed: {classes: {experiment: {allowed_machines: [a]}}}
+`)
+	for _, tc := range []struct {
+		owner, selected string
+		allow           bool
+	}{
+		{"example", "example", true}, {"Example", "Example", true}, {"example", "Example", false},
+		{"example", "loose", false}, {"example", "same", true}, {"example", "strict", true},
+		{"example", "different", false}, {"example", "storage", false}, {"classed", "loose", false},
+		{"classed", "strict", true}, {"EXAMPLE", "loose", false}, {"harmless-1", "loose", true},
+	} {
+		err := checkProject(tc.selected, []author.FileOwner{{Project: tc.owner, Hints: []string{tc.owner}}}, doc.String(), "experiment", func(author.FileOwner, bool) string { return "" })
+		if (err == nil) != tc.allow {
+			t.Errorf("%s to %s: %v", tc.owner, tc.selected, err)
+		}
+	}
+}
+
+func TestProjectRulesCheckedBeforeUpload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(".mycelium", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for file, data := range map[string]string{".mycelium/adapter.yaml": "project: restricted", "run.py": "pass", "nested/.git": "gitdir: other", "nested/run.py": "pass"} {
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/policy" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  restricted:\n    stored_on: []\n"})
+	}))
+	defer srv.Close()
+	for script, msg := range map[string]string{"run.py": "data rules", "nested/run.py": "another project"} {
+		_, diagnostic, code := runCLI(t, srv.URL, "", "run", "--project", "other", "--", "python3", script)
+		if code != 64 || !strings.Contains(diagnostic, msg) {
+			t.Fatalf("%s: %d %s", script, code, diagnostic)
+		}
+	}
+}
+
+func TestExternalProjectBeforeUpload(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "owner")
+	root := filepath.Join(dir, "caller")
+	for _, folder := range []string{root, other} {
+		if err := os.MkdirAll(filepath.Join(folder, ".mycelium"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		for file, data := range map[string]string{".mycelium/adapter.yaml": "project: " + filepath.Base(folder) + "\n", "task.py": "pass", ".gitignore": "inputs/\n"} {
+			if err := os.WriteFile(filepath.Join(folder, file), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitProject(t, folder)
+	}
+	linked := filepath.Join(dir, "linked")
+	for _, args := range [][]string{{"-C", other, "worktree", "add", "--detach", linked}, {"clone", other, filepath.Join(root, "nested")}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("%s %v", out, err)
+		}
+	}
+	t.Chdir(root)
+	if err := os.Mkdir("inputs", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "task.py"), "inputs/helper.py"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("inputs/run.py", []byte("import helper"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/policy" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  owner: {allowed_machines: [a]}\n  caller: {}\n"})
+	}))
+	defer srv.Close()
+	for _, args := range [][]string{
+		{"--", "python3", filepath.Join(other, "task.py")},
+		{"--input", "copy=" + filepath.Join(linked, "task.py"), "--", "cat", "copy"},
+		{"--input", "inputs/helper.py", "--", "cat", "inputs/helper.py"},
+		{"--", "python3", "nested/task.py"},
+		{"--", "python3", "inputs/run.py"},
+	} {
+		_, msg, code := runCLI(t, srv.URL, "", append([]string{"run"}, args...)...)
+		if code != 64 || !strings.Contains(msg, "&& myce run --project owner") {
+			t.Errorf("%v got %d %s", args, code, msg)
+		}
+	}
+}
+
+func TestProductionProjectStorage(t *testing.T) {
+	const doc = "version: 1\nprojects:\n  owner: {}\n  extra: {stored_on: [a]}\n  queue: {stored_on: []}\n"
+	for _, tc := range []struct {
+		class, from, to string
+		allow           bool
+	}{
+		{"production", "owner", "extra", false},
+		{"production", "undeclared", "extra", false},
+		{"experiment", "owner", "extra", true},
+		{"production", "owner", "queue", true},
+		{"production", "extra", "owner", true},
+		{"experiment", "queue", "owner", false},
+	} {
+		err := checkProject(tc.to, []author.FileOwner{{Project: tc.from}}, doc, tc.class, func(author.FileOwner, bool) string { return "" })
+		if (err == nil) != tc.allow {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestProjectRetryKeepsRunFlags(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll(".mycelium", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte("project: owner\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/policy" || r.Method != "GET" {
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  owner: {stored_on: []}\n  other: {}\n"})
+	}))
+	defer srv.Close()
+	args := []string{"run", "--lock", "none", "--project=other", "--output", "a", "--output=b", "--needs", "{host_memory_gb: 8}", "--preemptible", "--cpu", "2", "--name", "two words", "--", "echo", "--project", "literal", ":::", "first", "second"}
+	_, msg, code := runCLI(t, srv.URL, "", args...)
+	want := "myce run --project owner --lock none --output a '--output=b' --needs '{host_memory_gb: 8}' --preemptible --cpu 2 --name 'two words' -- echo --project literal ':::' first second"
+	if code != 64 || !strings.Contains(msg, want) {
+		t.Fatalf("exit %d, got %s", code, msg)
+	}
+}
+
+func TestUnknownProjectRules(t *testing.T) {
+	const doc = `version: 1
+projects:
+  known: {weight: 1, default_call_priority: normal, max_concurrent: 3, max_memory_share: 1, max_concurrent_experiments: 2}
+  future: {new_data_rule: [a]}
+  nested: {classes: {production: {new_rule: true}}}
+`
+	for _, tc := range []struct {
+		from, to string
+		block    bool
+	}{
+		{"future", "future", false},
+		{"known", "other", false},
+		{"future", "known", true},
+		{"known", "future", true},
+		{"nested", "known", true},
+	} {
+		err := checkProject(tc.to, []author.FileOwner{{Project: tc.to}, {Project: tc.from}}, doc, "experiment", nil)
+		if tc.block && (err == nil || !strings.Contains(err.Error(), "older than the queue's rules") || !strings.Contains(err.Error(), "myce upgrade")) || !tc.block && err != nil {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestProjectRetryMovesLocalPaths(t *testing.T) {
+	t.Chdir(t.TempDir())
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := filepath.Join(root, "owner")
+	if err := os.Mkdir(owner, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"make", "none", "--silent", "task.py", "data", "owner/requirements.txt"} {
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retry := func(args ...string) string {
+		t.Helper()
+		f, _ := newFlags(stdio{}, "run")
+		for _, key := range []string{"input", "reference", "lock", "out", "output"} {
+			f.String(key, "", "")
+		}
+		if err := f.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return projectRetry(f, args, root, author.FileOwner{Project: "owner", Root: owner}, true)
+	}
+	line := retry("--out", "new/results", "--lock=owner/requirements.txt", "--output", "data", "--input", "copy=data", "--reference", "answer=data", "--", "make", "--silent", "--file=data", "literal")
+	for _, want := range []string{"cd " + owner, "--out " + root + "/new/results", "--lock=requirements.txt", "--output data", "copy=" + root + "/data", "answer=" + root + "/data", "-- make --silent '--file=" + root + "/data' literal"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("missing %q in %s", want, line)
+		}
+	}
+	if line := retry("--lock", "none", "--", "task.py"); !strings.Contains(line, "--lock none -- "+root+"/task.py") {
+		t.Error(line)
+	}
+	if line := retry("--lock", "original.lock", "--", "make"); strings.Contains(line, "cd ") || !strings.Contains(line, "--project owner --lock original.lock -- make") {
+		t.Error(line)
+	}
+	if line := retry("--", "./make"); !strings.Contains(line, "-- "+root+"/make") {
+		t.Error(line)
 	}
 }

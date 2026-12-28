@@ -121,12 +121,13 @@ type PortableOptions struct {
 	Resumable           bool
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
+	CheckProject        func(string, []FileOwner) error
 	Command, Outputs    []string
 	Trials              []string // run Command once for each of these values
 	Files               []string // local files and folders to send, by path
 	Return              bool     // bring back the files the command writes
 	Name                string   // job label, or empty for "command"
-	Lock                string   // a root lock file, "none", or empty to detect
+	Lock                string   // a checkout-relative lock file, "none", or empty to detect
 	Project, GPU, Needs string
 	OS                  string // macos or linux, with an optional /ARCH
 	CPU                 int
@@ -167,7 +168,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		defer os.RemoveAll(root)
 		empty = root
-		cmd.Project = cmp.Or(cmd.Project, "default")
 	} else if cwd != root {
 		rel, err := filepath.Rel(root, cwd)
 		if err != nil || !filepath.IsLocal(rel) {
@@ -178,9 +178,17 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	original := command
 	command = scriptCommand(command)
 	inferred := len(original) < len(command)
-	filed := ""
-	if cmd.Project == "" {
-		cmd.Project, filed = projectName(root)
+	local := root
+	if empty != "" {
+		local = cwd
+	}
+	project, filed, hints, err := commandProject(local, empty != "", "")
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	cmd.Project = cmp.Or(cmd.Project, project)
+	if cmd.Project != project {
+		filed = ""
 	}
 	o.Inputs = maps.Clone(o.Inputs)
 	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
@@ -205,11 +213,17 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, fmt.Sprintf("nothing sent. Git ignores %q. Check with git check-ignore -v -- %q", original[0], original[0]))
 		}
 	}
-	local := root
-	if empty != "" {
-		local = cwd
-	}
 	names, err := nameFiles(ctx, local, tree, commands, variables, o.Inputs, cmd.Files, production, dir, empty)
+	// Check ownership before giving import advice as well as before staging.
+	if names != nil && cmd.CheckProject != nil {
+		owners := []FileOwner{{Root: local, Project: project, Hints: hints}}
+		for _, dir := range slices.Sorted(maps.Keys(names.projects)) {
+			owners = append(owners, names.projects[dir])
+		}
+		if check := cmd.CheckProject(cmd.Project, owners); check != nil {
+			return contract.Submission{}, nil, check
+		}
+	}
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -227,6 +241,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	tool := commandTool(ctx, root, tree, program)
 	_, python := commandRuntime(path.Base(tool))
 	lock, unused := cmd.Lock, []string(nil)
+	if lock != "" && lock != "none" && (!inputName(lock) || filepath.ToSlash(filepath.Clean(lock)) != lock || names.link(lock) != lock) {
+		return contract.Submission{}, nil, refusal(64, "--lock needs a clean path inside the checkout without links")
+	}
 	if lock == "" {
 		if lock, unused, err = commandLock(ctx, root, tree, tool); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
@@ -349,6 +366,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		if e.Environment.Backend == "npm" {
 			for _, file := range []string{"pixi.lock", "pixi.toml"} {
+				file = path.Join(path.Dir(lock), file)
 				if _, err := os.Lstat(filepath.Join(root, file)); !errors.Is(err, os.ErrNotExist) {
 					files = append(files, file)
 				}
@@ -360,8 +378,8 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 				return contract.Submission{}, nil, refusal(64, "portable command: expected a regular file for "+name+without)
 			}
 		}
-		out, err := git(ctx, root, append([]string{"ls-tree", "--name-only", tree, "--"}, files...)...).Output()
-		if err != nil || len(strings.Fields(string(out))) != len(files) {
+		out, err := git(ctx, root, append([]string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", tree, "--"}, files...)...).Output()
+		if err != nil || strings.Count(string(out), "\x00") != len(files) {
 			return contract.Submission{}, nil, refusal(64, "portable command: Git ignores "+strings.Join(files, " or ")+", so the job would not get it. Track it"+without)
 		}
 	}
