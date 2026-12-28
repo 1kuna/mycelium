@@ -146,8 +146,7 @@ Each attempt gets four sibling folders: `work/` (the working directory, with
 the source and staged inputs; outputs and kept files are
 read here), `tmp/` (`TMPDIR`, `TMP`, `TEMP`), `checkpoint/`
 (`MYCE_CHECKPOINT_DIR`) and `scratch/` (`MYCE_SCRATCH_DIR`). Read them from the
-environment. r6.77's scratch at `.scratch` inside the work folder under
-`job-files/JOB/ATTEMPT` is gone; `./.scratch` now lands in `work/`.
+environment.
 
 The command also gets `MYCE_JOB_ID`, `MYCE_ATTEMPT`, `MYCE_DEVICE`,
 `MYCE_PLATFORM`, `MYCE_GPU_COUNT`, `MYCE_MACHINE`, `MYCE_CPUS`,
@@ -256,9 +255,7 @@ Cancelling a parent fences all its pieces and registered dependents. `--wait`
 returns once the queue confirms each attempt released its machine (the
 reply's `release` is `confirmed` or `not_applicable`); exit 75 means release
 was still pending at the deadline. Accepted results stay intact. A job reply's
-`release_confirmed: true` proves the current attempt released; it replaces
-r6.77's `execution_release`. r6.77's `storage_attempts` has no successor:
-Mycelium learns disk use, and `advanced.disk` takes hints.
+`release_confirmed: true` proves the current attempt released.
 
 ## Pause queued work
 
@@ -307,8 +304,7 @@ can still run other jobs. The quarantined device needs its own clearance.
 
 Queued production jobs, including stages waiting on `after:`, are protected
 from drains and upgrades: a planned drain keeps at least one host able to start
-each one. Submit later stages up front with `after:`. The removed lease command
-and routes receive generic unknown-command or unknown-route errors.
+each one. Submit later stages up front with `after:`.
 
 ## Logs, ledger and waiting
 
@@ -324,6 +320,5 @@ history as JSON.
 
 ## Containers
 
-Managed Docker was retired; `run.docker*` fields
-receive the generic unknown-field error. Run the software natively with a
+Mycelium doesn't run container images. Run the software natively with a
 locked environment and [native sidecars](services.md).

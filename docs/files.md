@@ -110,11 +110,6 @@ file is skipped. A failed attempt publishes these as `kept/NAME`; fetch them
 with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
 `format` is optional and recorded with the file.
 
-r6.77's `advanced.diagnostics` fails adapter validation (`adapter_invalid`).
-Move each `diagnostics.reports` entry into `advanced.keep_on_failure`
-unchanged. A wire spec's top-level `diagnostics.reports` is still accepted and
-folded into `keep_on_failure` at submit.
-
 ## Outputs come back through the queue
 
 Fetch outputs with `myce result` (or `--out DIR`).
@@ -162,7 +157,7 @@ lists are derived data: cache and queue still hold only whole files, and the
 whole file's SHA-256 decides. If it fails, the download starts again and
 reads every byte.
 
-On v8 workers, staging an individual cached file or retaining it for
+Staging an individual cached file or retaining it for
 the queue checks its full SHA-256 again, including after restart. Jobs
 on one worker share a download on a miss. If a file is damaged, the
 worker tries a verified local copy before downloading it again. A read
