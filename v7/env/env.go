@@ -1329,6 +1329,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		m.WheelRecordsChecked = true
 	}
+	if c.measurements == nil && !req.AttemptOnly {
+		if err := c.preparePythonBytecode(ctx, dir, env, req, &m, logs); err != nil {
+			return marker{}, err
+		}
+	}
 	if req.BackgroundRAM > 0 {
 		if err := ctx.Err(); err != nil {
 			return marker{}, err

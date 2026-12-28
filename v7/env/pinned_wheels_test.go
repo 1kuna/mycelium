@@ -121,6 +121,37 @@ func registryPlan(wheels map[string][]byte) []byte {
 	return []byte(plan)
 }
 
+func TestSharedPythonBuildPublishesBytecode(t *testing.T) {
+	need(t, "uv")
+	need(t, "python3")
+	work := t.TempDir()
+	version := run(t, work, "python3", "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))")
+	registry := &wheelRegistry{files: map[string][]byte{
+		"small-1.0-py3-none-any.whl": fixtureWheel(t, "small"),
+		"large-1.0-py3-none-any.whl": fixtureWheel(t, "large"),
+	}}
+	useRegistry(t, registry)
+	cache := New(t.TempDir(), nil, &registryRunner{plan: registryPlan(registry.files)}).(*Cache)
+	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: contract.EnvironmentRecipe{
+		Backend: "uv", LockFile: "requirements.txt", Python: version,
+		Files: map[string][]byte{"requirements.txt": []byte("small==1.0\nlarge==1.0\n")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Release(act.Key)
+	// -B still reads existing bytecode, and cannot hide a missing file by
+	// writing it on import.
+	const check = `import importlib.util, pathlib
+source = importlib.util.find_spec("small").origin
+cache = pathlib.Path(importlib.util.cache_from_source(source))
+assert cache.is_file(), "the shared install has no bytecode"
+import small
+assert small.__version__ == "1.0"
+`
+	run(t, work, python(act.Dir), "-B", "-c", check)
+}
+
 // Each worker stop used to lose every wheel still downloading. Real uv
 // installs these, and only the registry resolution is a stand-in.
 func TestInterruptedSharedInstallKeepsDownloadedBytes(t *testing.T) {
