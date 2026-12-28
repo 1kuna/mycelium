@@ -18,6 +18,7 @@ on:
       - 'scripts/gate-related.py'
       - 'scripts/gate-expected-skips.txt'
       - 'scripts/gate-test-*'
+      - 'scripts/v7-deploy.py'
       - 'scripts/test-v7-deploy.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
