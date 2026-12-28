@@ -36,4 +36,11 @@ jobs:
             test "$(id -u "$name")" = "$uid"
           done
       - name: Check access as the worker and both jobs
-        run: go test -tags disposable_view -count=1 -v -run '^TestDarwinPrivateView$' ./v7/runtime
+        run: go test -tags disposable_view -count=1 -v -run '^TestDarwin(PrivateView|ViewSetup)$' ./v7/runtime
+      - name: Verify the test detects a missing file grant
+        run: |
+          sed -i '' '/files := batch/s/ + job + .*$/}/' v7/runtime/identity_darwin.go
+          if go test -tags disposable_view -count=1 -v -run '^TestDarwinPrivateView$' ./v7/runtime > "$RUNNER_TEMP/negative" 2>&1; then
+            exit 1
+          fi
+          grep ' ACL .*want ' "$RUNNER_TEMP/negative"

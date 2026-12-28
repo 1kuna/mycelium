@@ -3,11 +3,13 @@
 package runtime
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -27,6 +29,8 @@ func TestDarwinPrivateView(t *testing.T) {
 	file := filepath.Join(image, "lib", "package")
 	check(os.WriteFile(file, []byte("original"), 0600))
 	check(os.Chmod(file, 0666))
+	check(os.WriteFile(filepath.Join(image, "- odd '$* [x]"), nil, 0600))
+	check(os.Symlink(file, filepath.Join(image, "outside")))
 	check(darwinACL(t.Context(), image, darwinCacheDeny, true))
 	check(darwinACL(t.Context(), image, darwinCacheRead, true))
 	acl := func(path string) string {
@@ -46,7 +50,6 @@ func TestDarwinPrivateView(t *testing.T) {
 		view := filepath.Join(d.Scratch, "environment-views", "main")
 		check(os.Mkdir(filepath.Dir(view), 0700))
 		check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))
-		check(os.Symlink(file, filepath.Join(view, "outside")))
 		// The control subtree gets the original additive grants.
 		control := filepath.Join(d.Scratch, "control")
 		check(unix.Clonefile(image, control, unix.CLONE_NOFOLLOW))
@@ -56,13 +59,16 @@ func TestDarwinPrivateView(t *testing.T) {
 		p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{
 			FreshClone: view, Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view, control}, InputPaths: []string{input},
 		}}
-		check(darwinACL(t.Context(), control, p.Policy.JobUser+" allow "+read, write, append, execute, readattr, writeattr, readextattr, writeextattr, readsecurity, delete, delete_child, true))
-		check(darwinACL(t.Context(), control, "user:"+os.Getenv("USER")+" allow read,readattr,readextattr,readsecurity,file_inherit,directory_inherit", true))
-		check(darwinDirectoryACL(t.Context(), control, "user:"+os.Getenv("USER")+" allow search,delete_child,add_subdirectory,directory_inherit"))
+		if !darwinFreshClone(t.Context(), d.Scratch, view) || darwinFreshClone(t.Context(), d.Scratch, control) {
+			t.Fatal("fresh view classification")
+		}
 		check((darwinHost{}).prepJobDirectories(p, pool))
+		if darwinFreshClone(t.Context(), d.Scratch, view) {
+			t.Fatal("reused view was mistaken for a fresh clone")
+		}
 		compareACLs := func(left, right string) {
 			t.Helper()
-			filepath.WalkDir(left, func(path string, entry os.DirEntry, err error) error {
+			check(filepath.WalkDir(left, func(path string, entry os.DirEntry, err error) error {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -73,11 +79,11 @@ func TestDarwinPrivateView(t *testing.T) {
 				if entry.Type()&os.ModeSymlink != 0 {
 					return nil
 				}
-				if got, want := acl(filepath.Join(right, rel)), acl(path); got != want {
+				if got, want := acl(filepath.Join(right, rel)), acl(path); want == "" || got != want {
 					t.Fatalf("%s ACL %q, want %q", rel, got, want)
 				}
 				return nil
-			})
+			}))
 		}
 		compareACLs(control, view)
 		return p, view
@@ -119,5 +125,42 @@ if (echo write > "$3/scratch/inputs/data"); then exit 54; fi
 	}
 	for _, p := range []*plan{a, b} {
 		check(os.RemoveAll(p.Dirs.Root))
+	}
+}
+
+// Exercise multiple chmod batches with a large image on the same APFS volume.
+func TestDarwinViewSetup(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	image := darwinTestRoot(t)
+	for i := range 2520 {
+		dir := filepath.Join(image, fmt.Sprintf("package-%04d", i))
+		check(os.Mkdir(dir, 0700))
+		for j := i; j < 34366; j += 2520 {
+			check(os.WriteFile(filepath.Join(dir, fmt.Sprintf("- module %d", j)), nil, 0600))
+		}
+	}
+	for _, fast := range []bool{false, true} {
+		s := darwinTestSpec(t, "")
+		d := s.Dirs
+		for _, dir := range []string{d.Work, d.Scratch, d.Tmp} {
+			check(os.Mkdir(dir, 0700))
+		}
+		view := filepath.Join(d.Scratch, "environment-views", "main")
+		check(os.Mkdir(filepath.Dir(view), 0700))
+		p := &plan{Dirs: d, Ref: s.Ref, Exe: "/bin/sh", Policy: policy{Write: []string{d.Work, d.Tmp, d.Scratch}, Read: []string{view}}}
+		if fast {
+			p.Policy.FreshClone = view
+		}
+		pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{1<<30 + 1}}
+		start := time.Now()
+		check(unix.Clonefile(image, view, unix.CLONE_NOFOLLOW))
+		clone := time.Since(start)
+		check((darwinHost{}).prepJobDirectories(p, pool))
+		t.Logf("fresh=%t clone=%s total=%s", fast, clone, time.Since(start))
 	}
 }

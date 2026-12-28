@@ -94,6 +94,18 @@ func darwinChmodACLContext(ctx context.Context, path string, recursive bool, cha
 	return nil
 }
 
+// An interrupted launch can leave grants behind. Keep the additive path
+// whenever replacing an ACL could remove an existing entry.
+func darwinFreshClone(ctx context.Context, scratch, view string) bool {
+	if view == "" || view != filepath.Join(scratch, "environment-views", "main") || canonical(view) != view {
+		return false
+	}
+	cmd := procenv.CommandContext(ctx, "/usr/bin/find", "-P", view, "!", "-type", "l", "-acl", "-print")
+	cmd.Env = []string{}
+	out, err := cmd.Output()
+	return err == nil && len(out) == 0
+}
+
 // A fresh clone has no source ACLs. Set the final grants together, before
 // the account runs, without following links to the shared image.
 func darwinCloneACL(ctx context.Context, root, job, workerRead, workerDirectory string) error {
@@ -337,7 +349,7 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	// Only the worker can mark a new clone. Never replace ACLs on a
 	// retained tree, on staged inputs or on a symlink's target.
 	view := p.Policy.FreshClone
-	if view != "" && (view != filepath.Join(scratch, "environment-views", "main") || canonical(view) != view) {
+	if !darwinFreshClone(ctx, scratch, view) {
 		view = ""
 	}
 	var grant func(string) error
@@ -351,14 +363,14 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 		}
 		// Grant only this directory, then handle its children separately.
 		// The job may remove its own files but not the input directory.
-		rights := write
 		if protectInputs {
 			if err := darwinACL(ctx, privateInputs, job+" deny delete", false); err != nil {
 				return err
 			}
-			rights = edit + ",delete_child"
-		}
-		if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", job+" allow "+rights); err != nil {
+			if err := darwinACL(ctx, dir, job+" allow "+edit+",delete_child", false); err != nil {
+				return err
+			}
+		} else if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", job+" allow "+write); err != nil {
 			return err
 		}
 		if err := darwinACL(ctx, dir, workerRead, false); err != nil {
@@ -388,8 +400,8 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	}
 	for _, path := range readPaths {
 		if view != "" && path == view {
-			continue
-		} // already included in the job grant
+			continue // already included in the job grant
+		}
 		if h.publishedCacheRead(path) {
 			continue // the cache grants reads when it publishes the environment
 		}
