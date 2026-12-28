@@ -11,7 +11,6 @@
 package author
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -69,7 +68,6 @@ type spec struct {
 	Execution           *execution               `json:"execution,omitempty" yaml:"execution,omitempty"`
 	Extension           string                   `json:"extension,omitempty" yaml:"extension,omitempty"`
 	ExtensionDigest     string                   `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
-	ExtensionCheck      json.RawMessage          `json:"extension_check,omitempty" yaml:"-"`
 	Environment         environment              `json:"environment,omitempty" yaml:"environment,omitempty"`
 	ExcludedMachines    []string                 `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
 	AllowedMachines     []string                 `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
