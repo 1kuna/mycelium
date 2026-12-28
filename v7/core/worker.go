@@ -249,8 +249,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	now := q.clock.Now()
 	var reply contract.CheckinReply
 	c = q.report(c)
-	buildWaits := make(map[string]string)
-	changed, err := q.reconcileCheckin(q.tx, c, now, &reply, buildWaits)
+	changed, err := q.reconcileCheckin(q.tx, c, now, &reply)
 	if err != nil {
 		return contract.CheckinReply{}, err
 	}
@@ -266,7 +265,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 	}
-	q.publishCheckin(c, now, changed, &reply, buildWaits)
+	q.publishCheckin(c, now, changed, &reply)
 	return reply, nil
 }
 
@@ -292,13 +291,12 @@ func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 		return err
 	}
 	now := q.clock.Now()
-	buildWaits := make(map[string]string)
-	_, err := q.reconcileCheckin(stage, c, now, &reply, buildWaits)
+	_, err := q.reconcileCheckin(stage, c, now, &reply)
 	if err != nil || staged != nil || reply.PrepareKey != "" ||
 		len(reply.Directives)+len(reply.Stale)+len(reply.ReleaseAcks)+len(reply.DeletionAcks) != 0 {
 		return contract.CheckinReply{}, false
 	}
-	q.publishCheckin(c, now, false, &reply, buildWaits)
+	q.publishCheckin(c, now, false, &reply)
 	return reply, true
 }
 
@@ -344,7 +342,7 @@ func (q *Queue) diskReport(c contract.Checkin) contract.Checkin {
 
 // Reconciliation builds directives in private. Retained acknowledgements
 // are filled in by the transaction when it checks the retained attempt.
-func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract.Checkin, now time.Time, reply *contract.CheckinReply, buildWaits map[string]string) (bool, error) {
+func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract.Checkin, now time.Time, reply *contract.CheckinReply) (bool, error) {
 	m := q.machines[c.Machine]
 	if m == nil && c.Inventory == nil {
 		// A machine the queue doesn't know (new, or forgotten after it left
@@ -488,9 +486,9 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 		}
 		q.settlePreparations(w, rec, c)
 		rec = cmp.Or(w.machines[c.Machine], rec)
-		builds := q.selectedBuilds(w, rec, c, custodyIncomplete, buildWaits)
+		builds := q.selectedBuilds(w, rec, c, custodyIncomplete)
 		if m != nil {
-			if err := q.admitStarts(w, rec, envMachine.Inventory, c, builds, reply, buildWaits); err != nil {
+			if err := q.admitStarts(w, rec, envMachine.Inventory, c, builds, reply); err != nil {
 				return err
 			}
 			if key := q.plan.Yields[c.Machine]; key != "" && reply.PrepareKey == "" && q.yields(key, c) {
@@ -504,7 +502,7 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 }
 
 // publishCheckin installs volatile placement inputs after the custody write.
-func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply, buildWaits map[string]string) {
+func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	delete(q.following, c.Machine)
 	q.publishContact(c, now, changed, reply)
 	if m := q.machines[c.Machine]; m != nil && c.DeliveryNumber != 0 {
@@ -515,7 +513,6 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	q.shareBuilds(c, reply)
 	if m := q.machines[c.Machine]; m != nil {
 		q.keepRebuilds(m, c, reply)
-		q.publishBuildWaits(m, buildWaits)
 	}
 	reply.NeededVersion = demand.version
 	if c.NeededVersion != demand.version {
@@ -1298,6 +1295,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 			v.Group, v.GroupLimit = j.Parent, j.Opening.GroupLimit
 		}
 		setDisk(&v, j)
+		v.Ephemeral = j.Spec.WorkerData == contract.WorkerDataEphemeral
 		index[id] = len(jobs)
 		jobs = append(jobs, v)
 	}
@@ -1349,7 +1347,7 @@ func (q *Queue) startBlocker(j *store.Job, l *contract.Launch, m *contract.Machi
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, builds []*contract.Build, reply *contract.CheckinReply, buildWaits map[string]string) error {
+func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, builds []*contract.Build, reply *contract.CheckinReply) error {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -1389,40 +1387,22 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// already shows it.
 	offerBuilds := func(n int) {
 		for _, b := range builds[:n] {
-			key := b.Recipe.Key
 			if reply.PrepareKey != "" {
-				buildWaits[key] = "another build was offered in this check-in"
+				break
+			}
+			if sample.HasVolumeLedger() && (b.Stage == nil || !delivery.CanStage(*b.Stage, b.Recipe.Key)) {
 				continue
 			}
 			disk := b.Recipe.PreparationDisk(b.Scratch, c.BuildStaging)
 			if sample.HasVolumeLedger() {
-				why := "the plan has no staging details"
-				if b.Stage != nil {
-					why = delivery.StageBlocker(*b.Stage, key)
-				}
-				if why != "" {
-					buildWaits[key] = why
-					continue
-				}
 				disk = b.Recipe.BuildDisk(c.BuildStaging)
 			}
-			openings := q.builderOpenings(w, b)
-			why := "waiting for the worker's active build to finish"
-			if c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0 {
-				why = delivery.AdmitPreparation(openings, key, disk, "")
-				if why == "" {
-					q.offerPreparation(w, rec, c, b, reply)
-					continue
-				}
+			if (c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0) &&
+				delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, "") {
+				q.offerPreparation(w, rec, c, b, reply)
+			} else if q.canReplace(b, c) && delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.Replaces) {
+				reply.PrepareKey, reply.PrepareInstead = b.Recipe.Key, b.Replaces
 			}
-			if q.canReplace(b, c) {
-				why = delivery.AdmitPreparation(openings, key, disk, b.Replaces)
-				if why == "" {
-					reply.PrepareKey, reply.PrepareInstead = key, b.Replaces
-					why = "waiting for another installer to give way"
-				}
-			}
-			buildWaits[key] = why
 		}
 		builds = builds[n:]
 	}

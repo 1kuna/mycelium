@@ -77,7 +77,7 @@ func (q *Queue) holdMayDelay(job *store.Job, variants []contract.Variant) bool {
 			continue
 		}
 		j, mv := q.staticJob(s), q.staticMachine(m)
-		j.Variants = variants
+		j.Class, j.Variants = s.EffectiveClass(), variants
 		for i := range variants {
 			if why, _ := j.Never(&variants[i], &mv, true); why == "" {
 				return true
@@ -885,8 +885,22 @@ func undeclaredOutput(source string) error {
 	return fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after output %q is not declared by the producer", source))
 }
 
+func pinsOf(s contract.Spec) (host, device string) {
+	if s.RequirementReasons["host"] != "" && len(s.AllowedMachines) == 1 {
+		host = s.AllowedMachines[0]
+	}
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		device = s.Needs.GPU.Devices[0]
+	}
+	return host, device
+}
+
+// staticJob and staticMachine expose registered capacity to the same
+// compatibility checks used by placement. Caller holds q.mu.
 func (q *Queue) staticJob(s contract.Spec) contract.JobView {
-	v := q.policy.PlacementJob(s)
+	host, device := pinsOf(s)
+	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines,
+		Closed: q.policy.Closed(s.EffectiveClass()), PinHost: host, PinDevice: device}
 	setDisk(&v, &store.Job{Spec: s})
 	return v
 }

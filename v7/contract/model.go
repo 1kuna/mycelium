@@ -2021,9 +2021,6 @@ func (p *Plan) Build(machine, key string) *Build {
 func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Variant) *Build {
 	b := p.Build(m.ID, r.Key)
 	if b == nil {
-		// Delivery must apply the same project and class policy as placement.
-		// Keep the complete view here so a later eligibility check cannot turn
-		// a real job into an anonymous one.
 		stage := *j
 		if m.Inventory.SupportsTargetedStaging() {
 			stage.Variants = slices.Clone(j.Variants)
@@ -2197,10 +2194,8 @@ type Delivery interface {
 	ReservePeer(Start)
 	Check(Start) (lacks string, disk bool)
 	ResendFits(expected map[string]uint64, whole bool, devices []string) bool
-	// Empty means that the job can still stage its recipe.
-	StageBlocker(j JobView, recipe string) string
-	// Charge the preparation if it fits, or explain what prevents it.
-	AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) string
+	CanStage(j JobView, recipe string) bool
+	AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) bool
 }
 
 func itoa(n int) string {

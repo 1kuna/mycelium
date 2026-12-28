@@ -634,17 +634,6 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if r == nil {
 		return q.pipelineWaitReason(j)
 	}
-	if r.Code == contract.ReasonPreparing {
-		state := q.plan.Environments[j.ID]
-		if m := q.machines[state.Machine]; m != nil && state.State != contract.EnvironmentBuilding && len(m.buildWaits) > 0 {
-			for _, b := range q.plan.Builds[state.Machine] {
-				if why := m.buildWaits[b.Recipe.Key]; why != "" && slices.Contains(b.Jobs, j.ID) {
-					r.Detail = "its environment build on " + state.Machine + " is waiting: " + why
-					break
-				}
-			}
-		}
-	}
 	if q.planPolicyRevision != q.policy.Revision {
 		r.VariantAdvice = nil
 	}

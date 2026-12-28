@@ -242,7 +242,6 @@ type machine struct {
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
 	buildStaging       map[string]uint64
-	buildWaits         map[string]string // recipe -> why the last check-in did not offer it
 }
 
 func newQueue(cfg Config) (*Queue, error) {

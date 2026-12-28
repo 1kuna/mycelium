@@ -264,24 +264,11 @@ func TestTimedHostHoldAllowsSharedBuild(t *testing.T) {
 	if len(builds) != 1 || builds[0].Lead != allowed.ID || len(builds[0].Jobs) != 1 {
 		t.Fatalf("want only the allowed job to claim the shared build, got %+v", builds)
 	}
-	if j := r.read(t, blocked.ID); j.Hold == nil || j.Hold.Code != contract.ReasonMachineOff {
-		t.Fatalf("want the other job held, got %+v", j.Hold)
-	}
 	want := builds[0].Recipe.Key
-
-	w.Incomplete = true
-	if reply := w.idle(t); reply.PrepareKey != "" {
-		t.Fatal("offered the build on an incomplete check-in")
-	}
-	if j := r.read(t, allowed.ID); j.Hold == nil || !strings.Contains(j.Hold.Detail, "complete worker check-in") {
-		t.Fatalf("want delivery blocker in status, got %+v", j.Hold)
-	}
-
-	w.Incomplete = false
 	if reply := w.idle(t); reply.PrepareKey != want || reply.PrepareID == "" {
 		t.Fatalf("planned build %q never reached the idle worker: %+v", want, reply)
 	}
-	if j := r.read(t, allowed.ID); j.Hold == nil || strings.Contains(j.Hold.Detail, "complete worker check-in") {
-		t.Fatalf("want the delivery blocker cleared, got %+v", j.Hold)
+	if j := r.read(t, blocked.ID); j.Hold == nil || j.Hold.Code != contract.ReasonMachineOff {
+		t.Fatalf("want the other job held, got %+v", j.Hold)
 	}
 }

@@ -88,7 +88,7 @@ func TestVolumeAdmission(t *testing.T) {
 			p := planChecked(t, s)
 			d := NewDelivery(t0, s.Policy, m, s.Jobs)
 			want := scratch == 0
-			if (buildOn(p, m.ID) != nil) != want || (d.StageBlocker(j, "build") == "") != want {
+			if (buildOn(p, m.ID) != nil) != want || d.CanStage(j, "build") != want {
 				t.Fatalf("scratch %d: preparation selection or delivery disagrees with volume demand", scratch)
 			}
 		}
@@ -243,7 +243,7 @@ func TestVolumeAdmissionTransitions(t *testing.T) {
 		var planned, offered bool
 		if builder {
 			planned = buildOn(next, m.ID) != nil
-			offered = d.StageBlocker(j, "build") == "" && d.AdmitPreparation(nil, "build", 3*gb, "") == ""
+			offered = d.CanStage(j, "build") && d.AdmitPreparation(nil, "build", 3*gb, "")
 		} else {
 			planned = len(next.Starts) == 1
 			why, _ := d.Check(first.Starts[0])

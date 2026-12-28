@@ -476,11 +476,15 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 
 // Build the input map once per preview, outside the machine and variant loops.
 func previewJob(s contract.Spec, x *contract.Extension, view *contract.View) contract.JobView {
-	j := view.Policy.PlacementJob(s)
+	j := adviceJob(s)
+	j.Project, j.Class = s.Project, s.EffectiveClass()
 	if !j.Recheck && x.NeedsProductionParity(j.Class) && view.ApprovedKinds != nil {
 		j.ParityKinds = view.ApprovedKinds(j.Project, "extension:"+x.Name)
 	}
+	j.ResidentStage = s.AuthoringOrigin == "pipeline_replica"
+	j.Extension, j.PlacementCost = s.Extension, s.PlacementCost
 	j.RAMLimit = s.ColdRAMLimit()
+	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 	j.SetupDisk = &contract.SetupDisk{}
 	j.PrivateDisk = s.StagingDisk(nil, nil, j.SetupDisk)
 	return j
@@ -588,7 +592,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 		available := m.Fresh && m.Off == "" && !m.Silent
 		m.Off, m.Silent = "", false
 		if slices.ContainsFunc(variants, func(v contract.Variant) bool {
-			ok, _ := fits(m, v, view.Policy.PlacementJob(s), view.Policy, nil)
+			ok, _ := fits(m, v, adviceJob(s), view.Policy, nil)
 			return ok
 		}) {
 			report.EligibleMachines++
@@ -609,7 +613,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 func fittingTargets(p contract.Policy, m contract.MachineView, variants []contract.Variant, s contract.Spec) []contract.ExecutionTarget {
 	var targets []contract.ExecutionTarget
 	for _, v := range variants {
-		if ok, _ := fits(m, v, p.PlacementJob(s), p, nil); ok {
+		if ok, _ := fits(m, v, adviceJob(s), p, nil); ok {
 			targets = append(targets, concrete(v.Target, m))
 		}
 	}
@@ -973,9 +977,17 @@ func (report *PortabilityReport) ShowParity(project, work string, kinds []string
 	}
 }
 
+func adviceJob(s contract.Spec) contract.JobView {
+	j := contract.JobView{Recheck: len(s.ExtensionCheck) != 0, CheckIdentity: s.CheckIdentity(), Allowed: s.AllowedMachines, Excluded: s.ExcludedMachines}
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		j.PinDevice = s.Needs.GPU.Devices[0]
+	}
+	return j
+}
+
 func deviceChecks(m contract.MachineView, v contract.Variant, s contract.Spec, policy contract.Policy) map[string]string {
 	lane, _ := m.Inventory.Lane(v.Target)
-	j := policy.PlacementJob(s)
+	j := adviceJob(s)
 	checks := make(map[string]string)
 	for _, d := range m.Inventory.Devices {
 		if !lane.DeviceFor(v, d, j.PinDevice) {
@@ -990,7 +1002,7 @@ func deviceChecks(m contract.MachineView, v contract.Variant, s contract.Spec, p
 		}
 		if !m.Fresh || m.Silent || m.Off != "" || m.DevicesOff[d.ID] != "" || d.Fault != "" {
 			state += " (unavailable)"
-		} else if policy.MachineRestriction(j.Project, j.Class, m.ID) != "" || m.HoldReason(&j) != nil || policy.DeviceHeld(m.ID, d, &j, &v) {
+		} else if policy.MachineRestriction(s.Project, s.EffectiveClass(), m.ID) != "" || policy.DeviceHeld(m.ID, d, &j, &v) {
 			state += " (policy hold)"
 		} else {
 			// A recheck can replace a failed receipt, but the selected

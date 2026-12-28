@@ -385,7 +385,7 @@ func (q *Queue) residentRouteAvailable(a *store.Attempt, s contract.Spec, now ti
 	if !q.hostOpen(&m.rec, s, now) {
 		return false
 	}
-	j := q.policy.PlacementJob(s)
+	// Pipeline stages cannot be qualification jobs.
 	v := contract.Variant{Extension: s.ExtensionDigest}
 	for _, id := range a.Devices {
 		identity, fingerprint := a.DeviceIdentities[id], a.PipelineFingerprints[id]
@@ -394,7 +394,7 @@ func (q *Queue) residentRouteAvailable(a *store.Attempt, s contract.Spec, now ti
 		}
 		if !slices.ContainsFunc(m.rec.Inventory.Devices, func(d contract.Device) bool {
 			return d.ID == id && d.Identity == identity && d.Fingerprint == fingerprint && d.Fault == "" &&
-				!q.policy.DeviceHeld(a.Machine, d, &j, &v)
+				!q.policy.DeviceHeld(a.Machine, d, &contract.JobView{}, &v)
 		}) {
 			return false
 		}

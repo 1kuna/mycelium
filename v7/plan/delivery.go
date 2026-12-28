@@ -1,7 +1,6 @@
 package plan
 
 import (
-	"cmp"
 	"maps"
 	"slices"
 	"time"
@@ -55,47 +54,38 @@ func grantRoute(m *machine, j *job, st *contract.Start) *route {
 	return r
 }
 
-// StageBlocker rechecks the selected job against current volume commitments
+// CanStage rechecks the selected job against current volume commitments
 // at the point its builder would be delivered.
-func (d *Delivery) StageBlocker(j contract.JobView, recipe string) string {
+func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	m := d.m.v
-	switch {
-	case m.Sample.DiskStale:
-		return "awaiting a fresh disk reading"
-	case j.Refusals.Disk(m.ID).Lacks(m):
-		return diskDeficit
-	case j.Refusals.RAM(m.ID).Stands(m, d.p.now):
-		return "waiting for RAM"
+	if m.Sample.DiskStale {
+		return false
 	}
-	if hold := m.HoldReason(&j); hold != nil {
-		return hold.Detail
+	if j.Refusals.Disk(m.ID).Lacks(m) {
+		return false
 	}
-	var why string
+	if j.Refusals.RAM(m.ID).Stands(m, d.p.now) {
+		return false
+	}
 	for _, variant := range j.Variants {
 		v := variant.ForInventory(m.Inventory)
-		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing == nil || missing.Key != recipe {
+		if launchFailure(&j, m, v, d.p.now).Kind != "" {
 			continue
 		}
-		switch ruled := ruleOut(&j, &v, d.m); {
-		case ruled != "":
-			why = ruled
-		case launchFailure(&j, m, v, d.p.now).Kind != "":
-			why = "waiting to retry after a launch failure"
-		case !d.m.volumes.fits(d.m.volumes.atLeast(setupDemand(&j, v, m, nil, 0), j.Refusals.Disk(m.ID).Missing(m)), false):
-			why = diskDeficit
-		default:
-			return ""
+		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
+			d.m.volumes.fits(d.m.volumes.atLeast(setupDemand(&j, v, m, nil, 0), j.Refusals.Disk(m.ID).Missing(m)), false) {
+			return true
 		}
 	}
-	return cmp.Or(why, "the selected recipe is no longer needed on this worker")
+	return false
 }
 
 // AdmitPreparation tests the same eligible openings on the worker report
 // used for the builder offer, including starts admitted in this round.
-func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64, replaces string) string {
+func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64, replaces string) bool {
 	d.restoreOpenings(ids)
 	defer func() { d.p.claims = nil }()
-	return d.p.admitPreparation(d.m, key, disk, replaces, true)
+	return d.p.admitPreparation(d.m, key, disk, replaces, true) == ""
 }
 
 // Check charges only feasible first offers. The queue withdraws a refused
