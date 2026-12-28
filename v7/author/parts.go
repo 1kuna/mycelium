@@ -2,6 +2,8 @@ package author
 
 import (
 	"archive/tar"
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -14,8 +16,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // A source travels as several tars of about partSize, cut between files. Where
@@ -31,38 +35,125 @@ const (
 	stagedSource = "source.tar"
 )
 
+// Probe across the actual volumes before contending for the cache. A busy
+// cache costs at most one second of waiting, then we freeze privately.
+func (pl *plan) lockSource(ctx context.Context, stage string) (string, func()) {
+	common, err := git(ctx, pl.root, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+	parent := strings.TrimSuffix(string(common), "\n")
+	if err != nil || !filepath.IsAbs(parent) {
+		return "", nil
+	}
+	probe := filepath.Join(stage, "clone-probe")
+	if localfs.Clone(filepath.Join(parent, "HEAD"), probe) != nil {
+		return "", nil
+	}
+	os.Remove(probe)
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	release, err := lockCheckout(wait, filepath.Join(parent, "myce-source.lock"), pl.Deadline, pl.Name, "")
+	if err != nil {
+		return "", nil
+	}
+	return filepath.Join(parent, "myce-source"), release
+}
+
+// Keep only the last validated source. A partial cache just yields misses.
+func rememberSource(stage, cache string, count int) {
+	if os.RemoveAll(cache) != nil || os.Mkdir(cache, 0700) != nil {
+		return
+	}
+	for i := range count {
+		slot := fmt.Sprintf("%06d", i)
+		file := stagedSource
+		if i < count-1 {
+			file += "." + slot
+		}
+		if localfs.Clone(filepath.Join(stage, file), filepath.Join(cache, slot)) != nil {
+			return
+		}
+	}
+}
+
 // parts writes the source to stage: source.tar.N, then source.tar. Read in
 // that order they are one tar.
 type parts struct {
-	stage string
-	out   *os.File
-	sum   hash.Hash
-	size  int64
-	full  bool     // the next file begins a part
-	refs  manifest // closed parts by their Spec.Files name
+	stage    string
+	cache    string
+	matching bool
+	scratch  [32768]byte
+	out      *os.File
+	sum      hash.Hash
+	size     int64
+	full     bool     // the next file begins a part
+	refs     manifest // closed parts by their Spec.Files name
 }
 
-func newParts(stage string) (*parts, error) {
-	p := &parts{stage: stage, refs: manifest{}}
+func newParts(stage, cache string) (*parts, error) {
+	p := &parts{stage: stage, cache: cache, refs: manifest{}}
 	return p, p.open()
 }
 
-func (p *parts) open() (err error) {
+// Clone before comparing. Only the private inode is ever read, checked or
+// uploaded. A cache edit, even during comparison, cannot change those bytes.
+func (p *parts) open() error {
 	p.sum, p.size, p.full = sha256.New(), 0, false
-	p.out, err = os.OpenFile(filepath.Join(p.stage, stagedSource), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	at := filepath.Join(p.stage, stagedSource)
+	p.matching = false
+	if p.cache != "" {
+		old := filepath.Join(p.cache, fmt.Sprintf("%06d", len(p.refs)))
+		if info, err := os.Lstat(old); err == nil && info.Mode().IsRegular() && localfs.Clone(old, at) == nil {
+			if info, err := os.Lstat(at); err != nil || !info.Mode().IsRegular() {
+				return errors.New("invalid source clone")
+			}
+			p.matching = true
+		}
+	}
+	flags := os.O_RDWR
+	if !p.matching {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	var err error
+	p.out, err = os.OpenFile(at, flags, 0600)
 	return err
 }
 
+// Compare the canonical tar in bounded chunks, even for a single huge file.
+// Write only mismatched ranges. A truncated or stale clone is just a miss.
 func (p *parts) Write(b []byte) (int, error) {
-	n, err := p.out.Write(b)
-	p.sum.Write(b[:n])
-	p.size += int64(n)
-	return n, err
+	total := 0
+	for len(b) > 0 {
+		chunk := b[:min(len(b), len(p.scratch))]
+		check := p.scratch[:len(chunk)]
+		if !p.matching || !p.matches(check, chunk) {
+			if _, err := p.out.WriteAt(chunk, p.size); err != nil {
+				return total, err
+			}
+		}
+		p.sum.Write(chunk)
+		p.size += int64(len(chunk))
+		total += len(chunk)
+		b = b[len(chunk):]
+	}
+	return total, nil
+}
+
+func (p *parts) matches(check, chunk []byte) bool {
+	_, err := p.out.ReadAt(check, p.size)
+	return err == nil && bytes.Equal(check, chunk)
 }
 
 func (p *parts) close() (fileRef, error) {
-	err := errors.Join(p.out.Sync(), p.out.Close())
-	return fileRef{SHA256: hex.EncodeToString(p.sum.Sum(nil)), SizeBytes: p.size}, err
+	ref := fileRef{SHA256: hex.EncodeToString(p.sum.Sum(nil)), SizeBytes: p.size}
+	if p.out == nil {
+		return ref, errors.New("missing source part")
+	}
+	var err error
+	if info, e := p.out.Stat(); e != nil {
+		err = e
+	} else if info.Size() != p.size {
+		err = p.out.Truncate(p.size)
+	}
+	return ref, errors.Join(err, p.out.Sync(), p.out.Close())
 }
 
 func (p *parts) cut() error {
