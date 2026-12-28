@@ -72,8 +72,10 @@ func (v *buildVolume) create(ctx context.Context, capacity uint64) error {
 	}
 	// Disk Arbitration can finish attaching after the client exits. Let
 	// attach settle before cancellation can clean up its backing file.
-	if err := runHdiutil(context.WithoutCancel(ctx), "attach", "-nobrowse", "-owners", "on", "-mountpoint", v.work, v.image); err != nil {
-		return buildVolumeError("mount backing file", err)
+	attach, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	if err := runHdiutil(attach, "attach", "-nobrowse", "-owners", "on", "-mountpoint", v.work, v.image); err != nil {
+		return buildVolumeError("mount backing file", errors.Join(err, attach.Err()))
 	}
 	return nil
 }
