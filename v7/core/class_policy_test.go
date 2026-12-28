@@ -702,3 +702,39 @@ func TestProductionBuildDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestProductionWaitSurvivesWithdrawal(t *testing.T) {
+	r := liveRig(t)
+	w := r.station("worker")
+	w.SetupPermits = 4
+	w.report(t)
+	submit := func(class string) string {
+		s := spec(class)
+		s.Class, s.Needs.CPUCores, s.Needs.MemoryGB = class, 1, 1
+		return r.queue(t, s).ID
+	}
+	submit("production")
+	r.plan(t)
+	prod := running(w.start(t))
+	w.report(t, prod)
+	id := submit("experiment")
+	since := r.read(t, id).WaitingSince
+	r.clock.Advance(time.Hour)
+	w.report(t, prod)
+	r.plan(t)
+	if r.read(t, id).Attempt != 1 {
+		t.Fatal("no grant after an hour")
+	}
+	free := w.Sample.Pools[0].FreeBytes
+	w.Sample.Pools[0].FreeBytes = 0
+	w.idle(t, prod)
+	w.Sample.Pools[0].FreeBytes = free
+	w.report(t, prod)
+	r.plan(t)
+	if got := r.read(t, id); !got.WaitingSince.Equal(since) || got.Attempt != 2 {
+		t.Fatalf("withdrawal restarted wait: since %v, attempt %d, reason %v", got.WaitingSince, got.Attempt, got.Reason)
+	}
+	if ref := w.start(t, prod); ref.Job != id {
+		t.Fatal(ref)
+	}
+}

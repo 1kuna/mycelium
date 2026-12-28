@@ -768,7 +768,13 @@ func (w *txn) dropSave(c *store.Checkpoint, newer ...contract.FileRef) {
 // paused under its parent's pause, so no piece runs until the parent
 // resumes.
 func (q *Queue) requeue(w *txn, j *store.Job, why string) {
-	j.State, j.WaitingSince = contract.StateQueued, w.now
+	// A grant that never started is still part of the same wait. Keep its
+	// age through delivery withdrawals, worker refusals and lost contact.
+	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+	if a == nil || a.StartedAt != nil || j.State.Terminal() {
+		j.WaitingSince = w.now
+	}
+	j.State = contract.StateQueued
 	w.note(j.ID, why)
 	if h := store.PieceHold(w.jobOr(j.Parent)); h != nil {
 		q.pause(w, j, *h)

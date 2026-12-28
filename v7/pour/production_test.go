@@ -124,7 +124,7 @@ func TestProductionLinger(t *testing.T) {
 	v.Queued = s.Now.Add(-2 * time.Hour)
 	v.WaitingSince = s.Now
 	p := newPass(&s)
-	if len(New().Plan(s).Starts) != 0 || p.canPrefetch(v, p.machines[0]) {
+	if len(New().Plan(s).Starts) != 0 {
 		t.Fatal("old submission bypassed priority")
 	}
 	limit := s.Now.Add(time.Minute)
@@ -314,4 +314,28 @@ func TestProductionWithFullAlternative(t *testing.T) {
 // Each step replays every grant against the unchanged worker sample.
 func TestProductionRearrangement(t *testing.T) {
 	waitingWorld(t, 16)
+}
+
+func TestProductionDefersColdGPU(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	j := onGPU(work("cold", time.Hour, 1, 8, "linux"), "cuda", 20)
+	j.v.ModelInputs = []string{"trees/model"}
+	j.v.Inputs = j.v.ModelInputs
+	w.submit(j)
+	s := w.snapshot()
+	s.Machines[0].PendingProduction = true
+	if p := New().Plan(s); len(p.Starts) != 0 || len(p.Prefetch) != 0 || p.Reasons["cold"].Detail != productionWait {
+		t.Fatalf("cold GPU beside production: %+v %+v %+v", p.Starts, p.Prefetch, p.Reasons)
+	}
+	s.Now = s.Now.Add(time.Hour)
+	if p := New().Plan(s); len(p.Starts) != 0 || p.Prefetch["a"] != "cold" {
+		t.Fatalf("did not resume prefetch: %+v %+v", p.Starts, p.Prefetch)
+	}
+	s.Now = w.now
+	s.Machines[0].Cached = j.v.Inputs
+	if p := New().Plan(s); len(p.Starts) != 1 {
+		t.Fatalf("warm GPU held: %+v", p.Reasons)
+	}
 }
