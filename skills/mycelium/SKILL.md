@@ -7,7 +7,7 @@ description: "Use before running a test suite, build, render, training run, batc
 
 Use this project's own command. Put `myce run --` in front of it.
 If the project already names a saved suite in `.mycelium/adapter.yaml`,
-`myce run --summary --entry NAME` runs it and waits.
+`myce run --summary --entry NAME` runs it and waits. For just the ID, replace `--summary` with `--id-only`.
 
 Examples for different projects
 
@@ -26,9 +26,10 @@ Mycelium uses supported lockfiles and can supply common tools like uv, Node, Go 
 
 ## Good to know
 
-- **Same project command and inputs:** you get the saved result, or rejoin the job if it's still running. Use a fresh `--key NAME` to really run it again.
+- **Same project command and inputs:** you get the saved result, or rejoin the job if it's still running. A new `--key NAME` forces another run.
 - **Ignored files in Git** go if the command names them. For one only the script reads, add `--input PATH`.
 - **Outside Git**, named regular files and local Python imports go along. With no local files, you get an empty folder, the worker's tools and a fresh job each time. [Examples](references/quickstart.md)
+- **“No project found”** means the job uses a fallback project name. Check the name if the data needs special handling.
 - **Settings** go first: `myce run -- PYTHONPATH=src pytest`.
 - **Only one system works?** Add `--os macos` or `--os linux`. Leave it out otherwise, because it leaves fewer computers that can start the job.
 - **Large results:** name the files you need with `--output PATH`. Edits and paths inferred from arguments or scripts still return. Other new files then share 100 MiB, largest dropped first. Without `--output`, large returns get a warning.
@@ -54,7 +55,7 @@ If Mycelium was confusing, slow or wrong, say so with [`myce feedback`](referenc
 
 | Task | How |
 | --- | --- |
-| Several different commands at once | Add `--id-only` to each to get its ID, then one `myce wait ID1 ID2 ...` |
+| Several different commands at once | Use `--id-only` in place of `--summary`, `--wait` or `--out DIR`, then `myce wait ID1 ID2 ...` |
 | Get the result of a job you have the ID of | `myce wait ID`. It prints the result or cause without repeated log checks |
 | See this project's jobs | `myce status` in its folder |
 | Run a saved project entry | `myce run --summary --entry NAME`, with `--out DIR` for its files. [Create one](setup-project.md) |
