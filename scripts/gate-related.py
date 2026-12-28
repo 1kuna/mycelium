@@ -139,7 +139,7 @@ def pr_suites(paths):
             # The quick gate already checks the Markdown links.
             if path == "docs/v7/pipelines.md":
                 tests.add("v7/author")
-        elif path in {"docs/assets/how-it-works.svg", "docs/assets/how-it-works-dark.svg"}:
+        elif path == "docs/assets/how-it-works.svg":
             continue
         elif path.endswith(".go"):
             (tests if path.endswith("_test.go") else sources).add(directory)

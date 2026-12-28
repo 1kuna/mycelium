@@ -13,6 +13,13 @@
     .hubs { font-size: 14px; fill: #ffffff; opacity: 0.9; }
     .wire { fill: none; stroke-width: 3; stroke-linecap: round; }
     .foot { font-size: 14px; fill: #59636e; }
+    @media (prefers-color-scheme: dark) {
+      .h, .s, .foot { fill: #9198a1; }
+      .t { fill: #e6edf3; }
+      .card { fill: #161b22; stroke: #3d444d; }
+      .icon { stroke: #e6edf3; }
+      .hub { fill: #238636; }
+    }
   </style>
   <defs>
     <marker id="a-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#12a594"/></marker>
