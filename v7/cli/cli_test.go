@@ -3545,7 +3545,7 @@ func TestProjectPolicyDoesNotTreatSimilarNamesAsTheSame(t *testing.T) {
 		{"example", "different", false}, {"example", "storage", false}, {"classed", "loose", false},
 		{"classed", "strict", true}, {"EXAMPLE", "loose", false}, {"harmless-1", "loose", true},
 	} {
-		err := checkProject(tc.selected, []author.FileOwner{{Project: tc.owner, Hints: []string{tc.owner}}}, doc.String(), "experiment", []string{"true"}, nil)
+		err := checkProject(tc.selected, []author.FileOwner{{Project: tc.owner, Hints: []string{tc.owner}}}, doc.String(), "experiment", func(author.FileOwner, bool) string { return "" })
 		if (err == nil) != tc.allow {
 			t.Errorf("%s to %s: %v", tc.owner, tc.selected, err)
 		}
@@ -3633,5 +3633,50 @@ func TestExternalProjectBeforeUpload(t *testing.T) {
 		if code != 64 || !strings.Contains(msg, "&& myce run --project owner") {
 			t.Errorf("%v got %d %s", args, code, msg)
 		}
+	}
+}
+
+func TestProductionProjectStorage(t *testing.T) {
+	const doc = "version: 1\nprojects:\n  owner: {}\n  extra: {stored_on: [a]}\n  queue: {stored_on: []}\n"
+	for _, tc := range []struct {
+		class, from, to string
+		allow           bool
+	}{
+		{"production", "owner", "extra", false},
+		{"production", "undeclared", "extra", false},
+		{"experiment", "owner", "extra", true},
+		{"production", "owner", "queue", true},
+		{"production", "extra", "owner", true},
+		{"experiment", "queue", "owner", false},
+	} {
+		err := checkProject(tc.to, []author.FileOwner{{Project: tc.from}}, doc, tc.class, func(author.FileOwner, bool) string { return "" })
+		if (err == nil) != tc.allow {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestProjectRetryKeepsRunFlags(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll(".mycelium", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte("project: owner\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/policy" || r.Method != "GET" {
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  owner: {stored_on: []}\n  other: {}\n"})
+	}))
+	defer srv.Close()
+	args := []string{"run", "--lock", "none", "--project=other", "--output", "a", "--output=b", "--needs", "{host_memory_gb: 8}", "--preemptible", "--cpu", "2", "--name", "two words", "--", "echo", "--project", "literal", ":::", "first", "second"}
+	_, msg, code := runCLI(t, srv.URL, "", args...)
+	want := "myce run --project owner --lock none --output a '--output=b' --needs '{host_memory_gb: 8}' --preemptible --cpu 2 --name 'two words' -- echo --project literal ':::' first second"
+	if code != 64 || !strings.Contains(msg, want) {
+		t.Fatalf("exit %d, got %s", code, msg)
 	}
 }

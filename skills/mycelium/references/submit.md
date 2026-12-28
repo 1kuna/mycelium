@@ -51,7 +51,9 @@ new `--key`.
   worktree or clone needs no flag. Loose files use the nearest adapter.
   Without a project, loose files and temporary copies use the sender's project
   or `default` and say which. Run inside the owning checkout to send its files.
-  `--project NAME` cannot bypass another project's data rules.
+  Plain commands check the project of each named input before upload.
+  Saved entries and job files use their declared project for all files.
+  Mycelium does not check each file's project separately for those runs.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. With `--output`, name each large result you need.
   Named outputs, paths inferred from the command and edits to submitted
