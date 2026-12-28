@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """A stand-in for llama-server and llama-fit-params with known best settings.
 
-One device lock makes turns share the accelerator. Decoding several turns at
-once costs more than taking them in order, every slot slows each turn, so the
-best settings win at every width, ubatch 1024 is fastest, and ubatch
+The benchmark checks real replies but charges a fixed cost per turn. One
+slot wins at every width. ubatch 1024 is fastest with correct answers, and
 2048 is faster still but corrupts answers. FAKE_GATE is a local port: each turn
 connects and waits there until the test hangs up.
 """
@@ -14,8 +13,6 @@ from pathlib import Path
 import re
 import socket
 import sys
-import threading
-import time
 
 
 def option(name, default=None):
@@ -30,11 +27,10 @@ def main():
     if "--list-devices" in sys.argv:
         print("Available devices:\n  FAKE0: Fake (8192 MiB, 8000 MiB free)")
         return
-    parallel, ubatch = int(option("--parallel")), int(option("--ubatch-size", 512))
-    batch, model = int(option("--batch-size", 2048)), option("--alias")
+    ubatch = int(option("--ubatch-size", 512))
+    cost = {512: 80, 1024: 40, 2048: 20}.get(ubatch, 150) * (4 + int(option("--parallel")))
+    model = option("--alias")
     key = Path(option("--api-key-file")).read_text().strip()
-    slots, active, lock = threading.Semaphore(parallel), [0], threading.Lock()
-    cost = {512: 0.08, 1024: 0.04, 2048: 0.02}.get(ubatch, 0.15) * (1 if batch == 2048 else 1.5) * (1 + parallel / 4)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -47,6 +43,8 @@ def main():
             self.wfile.write(body if isinstance(body, bytes) else json.dumps(body).encode())
 
         def do_GET(self):
+            if self.path == "/turn-cost":
+                return self.reply(cost)
             self.reply({"data": [{"id": model}]} if self.path == "/v1/models" else {"status": "ok"})
 
         def do_POST(self):
@@ -66,16 +64,6 @@ def main():
             text = "\n".join(lines[int(n) - 1] for n in numbers)
             if ubatch >= 2048:
                 text = text.replace("a", "e")
-            with slots:
-                with lock:
-                    active[0] += 1
-                try:
-                    # Work is done in slices, slower per slice when streams mix.
-                    for _ in range(4):
-                        time.sleep(cost / 4 * active[0] ** 1.6)
-                finally:
-                    with lock:
-                        active[0] -= 1
             events = [{"choices": [{"delta": {"content": text}}]},
                       {"choices": [], "usage": {"completion_tokens": body["max_tokens"]}}]
             data = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
@@ -85,4 +73,29 @@ def main():
     ThreadingHTTPServer(("127.0.0.1", int(option("--port"))), Handler).serve_forever()
 
 
-main()
+def benchmark():
+    import bench
+
+    measure = bench.measure
+
+    def fixed_time(engine, size, turn_tokens, widths, limit=None):
+        # Keep the HTTP turns and correctness checks. Host load must not
+        # decide the winner or cut a candidate off before it answers.
+        phases, _ = measure(engine, size, turn_tokens, widths)
+        cost = json.loads(engine.call("GET", "/turn-cost"))
+        total = 0
+        for phase in phases:
+            phase["elapsed_ms"] = cost * len(phase["first_ms"])
+            total += phase["elapsed_ms"]
+            if limit is not None and total > limit:
+                raise bench.Slower
+        return phases, total
+
+    bench.measure = fixed_time
+    bench.main(json.loads(sys.argv[2]))
+
+
+if sys.argv[1:2] == ["--benchmark"]:
+    benchmark()
+else:
+    main()
