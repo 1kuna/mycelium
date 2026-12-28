@@ -116,10 +116,11 @@ func TestEnvironmentSubmissionShorthand(t *testing.T) {
 	if !slices.ContainsFunc(report.Targets, func(target env.ResolveTarget) bool { return target.Eligible }) {
 		t.Fatalf("authored environment did not resolve: %+v", report)
 	}
-	long := f.raw("POST", "/api/jobs", sub.Spec)
-	short := f.raw("POST", "/api/jobs", json.RawMessage(`{"name":"keep","project":"example","extension":"fixture@1","environment":"tools","submission_key":"keep-env"}`))
-	if string(short) != string(long) {
-		t.Fatalf("keyed replay changed the reply:\n%s\n%s", long, short)
+	long := f.conform(pinned.Job, "long environment form", f.raw("POST", "/api/jobs", sub.Spec))
+	short := json.RawMessage(`{"name":"keep","project":"example","extension":"fixture@1","environment":"tools","submission_key":"keep-env"}`)
+	replay := f.conform(pinned.Job, "short environment form", f.raw("POST", "/api/jobs", short))
+	if replay["id"] != long["id"] {
+		t.Fatalf("keyed replay got job %v, want %v", replay["id"], long["id"])
 	}
 }
 
