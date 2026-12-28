@@ -107,9 +107,9 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 		}
 		maps.Copy(env, activation)
 	}
-	run := f.spec.Run.Command
+	run, dir := f.spec.Run.Command, f.spec.Run.Workdir
 	if f.spec.Execution != nil {
-		run = f.spec.Execution.Main.Command
+		run, dir = f.spec.Execution.Main.Command, f.spec.Execution.Main.Workdir
 		maps.Copy(env, f.spec.Execution.Main.Env)
 	}
 	maps.Copy(env, f.spec.Run.Env)
@@ -117,7 +117,7 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 		run = cmd
 	}
 	delete(env, "MYCE_TOKEN")
-	return runOffline(ctx, run, work, env)
+	return runOffline(ctx, run, filepath.Join(work, dir), env)
 }
 
 func untar(stage string, source manifest, dest string) error {

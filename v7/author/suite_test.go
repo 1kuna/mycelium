@@ -379,6 +379,12 @@ func TestSuiteTools(t *testing.T) {
 	if err := e.supplyTools(ctx, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)
 	}
+	// An entry's own folder decides, for the script it names and for versions.
+	sub, _ := checkout(t, map[string]string{".nvmrc": "24\n", "web/.nvmrc": "26\n", "web/test.sh": "npm test\n"})
+	e = spec{Run: runSpec{Command: []string{"sh", "test.sh"}, Workdir: "web"}}
+	if err := e.supplyTools(ctx, sub); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), ">=26") {
+		t.Fatalf("entry in a folder: %s %v", e.Environment.Files["pixi.toml"], err)
+	}
 	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
 		t.Chdir(bare)
 		const adapter = "adapter.yaml"

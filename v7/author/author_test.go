@@ -482,3 +482,21 @@ func TestCheckRefusesMisspelledFailureReportFields(t *testing.T) {
 		}
 	}
 }
+
+func TestEntryStartsInItsWorkdir(t *testing.T) {
+	const adapter = "adapter.yaml"
+	dir, _ := checkout(t, map[string]string{"web/page.txt": "hello\n", adapter: "project: p\nentries:\n" +
+		"  run:\n    run: {command: [cmp, page.txt, ../web/page.txt], workdir: web}\n" +
+		"  execution:\n    execution: {main: {command: [cmp, page.txt, ../web/page.txt], workdir: web}}\n"})
+	t.Chdir(dir)
+	sub, _ := freezeEntry(t, adapter, "run", contract.Overrides{})
+	if sub.Spec.Run.Workdir != "web" {
+		t.Fatalf("workdir: %q", sub.Spec.Run.Workdir)
+	}
+	smoketest.Require(t)
+	for _, entry := range []string{"run", "execution"} {
+		if err := Smoke(t.Context(), adapter, entry, "", nil); err != nil {
+			t.Errorf("%s: %v", entry, err)
+		}
+	}
+}

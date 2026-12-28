@@ -166,9 +166,6 @@ func (e entry) validate() error {
 	if e.MemoryClass != "" && e.MemoryClass != "per_item" {
 		return errors.New("memory_class must be per_item or omitted")
 	}
-	if s.Run.Workdir != "" {
-		return errors.New("source entries use an isolated attempt directory and native commands")
-	}
 	if len(e.Variants) > 0 {
 		if !s.Run.zero() || s.Execution != nil || !s.Needs.zero() || len(s.Targets) > 0 || !reflect.ValueOf(s.Environment).IsZero() || len(e.Checks.Result) > 0 {
 			return errors.New("variants are complete recipes; flat recipe fields cannot accompany variants")
