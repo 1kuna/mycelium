@@ -291,8 +291,9 @@ disk, slots, exclusive use and limits. Busier processors never withdraw a start.
 
 The threads a command is told are fixed at grant: its declared `cpu_cores`, or
 its charge plus a share of the machine's spare cores. Production and compared
-runs are told their charge. Cores lent this way count as free to new work and are
-not learned as a need.
+runs are told their charge. Admission counts the cores the worker measures,
+including any used beyond the grant. The learning rule still discounts cores
+the command only used because it was lent them.
 
 The planner is a pure function over a `contract.Snapshot`: no clock, no I/O, and
 the same plan for the same snapshot. One pass fills every free slot it can, and a

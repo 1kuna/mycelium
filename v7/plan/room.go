@@ -112,7 +112,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 	}
 	// Release removes the commitment. Only a new pool reading can establish
 	// how many bytes the allocator recovered.
-	charged, unlisted, lent := 0.0, 0.0, 0.0
+	charged, unlisted := 0.0, 0.0
 	commits := map[string]int64{}
 	for i := range mv.Running {
 		a := &mv.Running[i]
@@ -126,6 +126,9 @@ func accountMemory(mv *contract.MachineView) *machine {
 		h := &holder{a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
 		if reading != nil {
 			h.overlap = reading.DeviceOverlap
+			if !a.Launching {
+				h.cores = max(h.cores, reading.Cores)
+			}
 		}
 		delete(readings, a.Ref)
 		for name, e := range a.Expected {
@@ -150,14 +153,9 @@ func accountMemory(mv *contract.MachineView) *machine {
 			h.commit[name] = max(0, commit-kept)
 			commits[name] += commit
 		}
-		charged += a.Cores
+		charged += h.cores
 		if reading == nil {
-			unlisted += a.Cores
-		} else {
-			// Cores a command was lent beyond its charge go to new work.
-			if ran := mv.Sample.At.Sub(a.StartedAt).Seconds(); a.Threads > 0 && !a.Launching && ran > 0 {
-				lent += max(0, min(reading.CPUSeconds/ran, float64(a.Threads))-a.Cores)
-			}
+			unlisted += h.cores
 		}
 		m.holders = append(m.holders, h)
 	}
@@ -175,7 +173,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 		pl.reclaimable = max(0, pl.slack-immediate)
 		pl.reach = max(0, pl.slack+commits[name])
 	}
-	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs+lent-unlisted)
+	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
 	if charged == 0 && mv.Inventory.LogicalCPUs == 1 && mv.Sample.FreeCPUs > 0 {
 		// CPU is shared, not used up, and a one-core machine is never
 		// measured wholly free: without this it would never get any work.

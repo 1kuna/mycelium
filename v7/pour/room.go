@@ -20,8 +20,7 @@ type machine struct {
 	pools   map[string]*room.Pool
 	cards   []*card
 	cores   float64 // most it lends
-	idle    float64 // cores nothing uses, and those lent; negative once more is asked than it has
-	lent    float64 // of idle, what work there uses beyond its charge
+	idle    float64 // cores neither used nor committed; negative when oversubscribed
 	slots   int     // plain macOS job accounts left
 	setups  int     // launches its worker will still prepare at once
 	disk    disk
@@ -180,7 +179,7 @@ func (p *pass) account(m *machine) {
 	for i := range v.Sample.Attempts {
 		readings[v.Sample.Attempts[i].Ref] = &v.Sample.Attempts[i]
 	}
-	used, unread, lent := 0.0, 0.0, 0.0
+	used, unread := 0.0, 0.0
 	counts := make([]room.Count, len(v.Running))
 	for i := range v.Running {
 		a := &v.Running[i]
@@ -233,21 +232,11 @@ func (p *pass) account(m *machine) {
 			h.cores = 0
 		case settled && (rd.Cores > 0 || rd.Wants != nil):
 			h.cores = rd.Cores
+			h.wants = rd.Wants
 		case settled && rd.CPUSeconds > 0:
 			h.cores = rd.CPUSeconds / ran.Seconds()
 		case rd == nil && !a.Exited:
 			unread += a.Cores
-		}
-		if settled && !a.Paused {
-			// Cores a command was lent beyond its charge go to new work.
-			beyond := func(n float64) float64 { return max(0, min(n, float64(a.Threads))-a.Cores) }
-			spare := beyond(h.cores)
-			h.cores -= spare
-			lent += spare
-			if rd.Wants != nil {
-				wants := *rd.Wants - beyond(*rd.Wants)
-				h.wants = &wants
-			}
 		}
 		used += h.cores
 		m.holds = append(m.holds, h)
@@ -270,8 +259,7 @@ func (p *pass) account(m *machine) {
 	for _, c := range m.cards {
 		c.pool = m.pools[c.d.ID]
 	}
-	m.idle = min(m.cores-used, v.Sample.FreeCPUs+lent-unread)
-	m.lent = m.idle - min(m.cores-used, v.Sample.FreeCPUs-unread)
+	m.idle = min(m.cores-used, v.Sample.FreeCPUs-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
 	}
@@ -708,8 +696,7 @@ func (m *machine) below(tier int, g gone) float64 {
 
 // gets is how many of n cores j would get if it started once the work g marks
 // is gone. Work there that ranks as high takes the cores it waits for first,
-// so there are no more than if nothing it outranks were there, and cores that
-// are lent go to work only once. Nothing waits for a core that nobody uses now.
+// so there are no more than if nothing it outranks were there.
 // Work that someone waits on starts all the same.
 func (m *machine) gets(j *job, n float64, g gone) float64 {
 	if urgent(j) {
@@ -721,7 +708,7 @@ func (m *machine) gets(j *job, n float64, g gone) float64 {
 			left -= h.asks()
 		}
 	}
-	return min(n, max(m.idle-m.lent, left))
+	return min(n, max(m.idle, left))
 }
 
 // asks is how many cores h uses, or would if it didn't have to wait for them.
@@ -729,7 +716,7 @@ func (h *hold) asks() float64 {
 	switch {
 	case h.wants != nil:
 		return *h.wants
-	case h.a != nil && !h.a.Paused: // it has hardly had a processor yet, so what it used says nothing
+	case h.a != nil && !h.a.Paused: // without a demand reading, keep the grant as a floor
 		return max(h.cores, h.a.Cores)
 	}
 	return h.cores

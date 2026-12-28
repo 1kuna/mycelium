@@ -10,6 +10,24 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestMeasuredCoresHoldRoom(t *testing.T) {
+	m := node("host", 10, 32)
+	busy := cpuJob("busy", 1, 1)
+	run(&m, &busy, t0.Add(-time.Minute))
+	m.Running[0].Threads = 8
+	m.Sample.Attempts[0].Cores = 10
+	m.Sample.Attempts[0].CPUSeconds = 600
+	next := cpuJob("next", 1, 1)
+	s := snapshot([]contract.MachineView{m}, busy, next)
+	if p := planChecked(t, s); len(p.Starts) != 0 {
+		t.Fatalf("started beside work using all cores: %+v", p.Starts)
+	}
+	m.Sample.Attempts[0].Cores = 2
+	if p := planChecked(t, s); len(p.Starts) != 1 {
+		t.Fatalf("small job did not use available room: %+v", p.Reasons)
+	}
+}
+
 func TestVerifiedShardCost(t *testing.T) {
 	m := node("one", 8, 32, card{"a", "cuda", 16}, card{"b", "cuda", 16}, card{"c", "cuda", 16}, card{"d", "cuda", 16})
 	job := cardJob("compare", "cuda", 1, 1, 2, 24)

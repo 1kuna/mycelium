@@ -2388,9 +2388,45 @@ func TestShortJobsShowThatSetupsWork(t *testing.T) {
 	}
 }
 
-// A command lent the cores nobody wanted gives them back to new work without
-// being stopped for them.
-func TestLentCoresGoToNewWork(t *testing.T) {
+func TestRunningCPUCharge(t *testing.T) {
+	t.Parallel()
+	for _, os := range []string{"darwin", "linux", "windows"} {
+		t.Run(os, func(t *testing.T) {
+			m := box("host", 10, 64, os)
+			ref := contract.AttemptRef{Job: "busy", Attempt: 1}
+			m.Running = []contract.RunningAttempt{{Ref: ref, StartedAt: t0.Add(-time.Minute), Cores: 1, Threads: 8,
+				Expected: map[string]uint64{"ram": gb}}}
+			wants := 10.0
+			m.Sample.Attempts = []contract.AttemptReading{{Ref: ref, Cores: 10, Wants: &wants, CPUSeconds: 60}}
+			w := newWorld(m)
+			w.submit(work("next", time.Minute, 1, 1, os))
+			s := w.snapshot()
+			s.Machines[0] = m // host-wide CPU reading still shows room
+			p := newPass(&s)
+			h := p.machines[0].holds[0]
+			if h.cores != 10 || h.asks() != 10 {
+				t.Fatalf("running charge %.1f, wants %.1f, want 10 for both", h.cores, h.asks())
+			}
+			if pl := New().Plan(s); len(pl.Starts) != 0 {
+				t.Fatalf("started work beside a command using all cores: %+v", pl.Starts)
+			}
+
+			wants = 0
+			m.Sample.Attempts[0].Cores = 0
+			p = newPass(&s)
+			if h := p.machines[0].holds[0]; h.cores != 0 || h.asks() != 0 {
+				t.Fatalf("running charge %.1f, wants %.1f, want measured 0 for both", h.cores, h.asks())
+			}
+			if pl := New().Plan(s); len(pl.Starts) != 1 {
+				t.Fatalf("small job did not fill spare room: %+v", pl)
+			}
+		})
+	}
+}
+
+// Production can start beside ordinary CPU work even when the command is
+// using all the CPU it can get.
+func TestProductionCanShareBusyCPU(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 10, 64, "linux"))
 	lent := work("lent", time.Hour, 9.8, 4, "linux")
@@ -2404,7 +2440,7 @@ func TestLentCoresGoToNewWork(t *testing.T) {
 	w.submit(p)
 	pl := New().Plan(w.snapshot())
 	if len(pl.Stops) != 0 || len(pl.Starts) != 1 || pl.Starts[0].Job != "prod" {
-		t.Fatalf("starts %+v, stops %+v: want production beside the lent command", pl.Starts, pl.Stops)
+		t.Fatalf("starts %+v, stops %+v: want production beside the busy command", pl.Starts, pl.Stops)
 	}
 }
 
