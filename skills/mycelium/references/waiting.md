@@ -1,13 +1,22 @@
 # Waiting
 
-Detail for "Handle a wait or failure" in [the guide](../SKILL.md#handle-a-wait-or-failure).
 A field your queue doesn't return is unknown, not false.
 
 ## Wait
 
+**Timed machine hold.** Keep submitting normally. Status names the hold and its end. Operators can [set or lift a hold](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#hosts-and-devices).
+
+For a known scratch minimum, set `advanced.disk.min_scratch_bytes` in the
+job file. On a worker sharing the queue's volume, a job waiting only for
+disk can automatically free space from files already verified on cold
+storage. The worker still leaves its disk floor free.
+
 A job submitted with or attached to a [completion receiver](../t3-binding.md)
 sends it one wake; a job with pieces sends one after its pieces settle. Without
 a receiver, nothing wakes you, so wait on the job.
+For one job, `myce wait ID` and ordinary project commands show a short
+waiting line and a running line if they see those stages. Progress goes to
+stderr. `myce wait --summary` and multi-job waits skip those lines.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
@@ -26,7 +35,7 @@ It also exits 5 once every job still pending has stalled, with the counts,
 each stall's evidence and the finished jobs' failures in one report. Jobs that
 share a cause share a line. Other running jobs keep the wait open. The
 stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
-wait through.
+wait through. Read `myce logs ID` to see the last output.
 
 ### Stalled or slow
 

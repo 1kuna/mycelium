@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -49,5 +50,39 @@ func TestWaitSummaryDistinguishesFailureBeforeStart(t *testing.T) {
 	if code != 1 || !strings.Contains(diagnostic, "before-start failed. time limit elapsed. No command start recorded") ||
 		!strings.Contains(diagnostic, "worker-exit failed. time limit elapsed;") {
 		t.Fatalf("wait summary: code %d, stderr %q", code, diagnostic)
+	}
+}
+
+func TestSingleWaitProgressAndSavedRun(t *testing.T) {
+	for _, mode := range []string{"run", "wait"} {
+		t.Run(mode, func(t *testing.T) {
+			f, url := newFake(t)
+			args := []string{"run", "--portable=false", "--summary", "--key", "again", "--", "true"}
+			if mode == "wait" {
+				f.add(contract.Job{ID: jobID, State: contract.StateQueued})
+				args = []string{"wait", jobID}
+			}
+			states := []contract.JobState{contract.StateQueued, contract.StateQueued, contract.StateRunning, contract.StateRunning, contract.StateSucceeded}
+			f.finish = func(j *contract.Job) {
+				j.State, states = states[0], states[1:]
+				if j.State == contract.StateRunning && len(states) == 1 {
+					j.StartedAt = ptr(time.Now())
+				}
+				if j.State.Terminal() {
+					j.FinishedAt = ptr(time.Now())
+				}
+			}
+			out, diag, code := runCLI(t, url, "", args...)
+			if code != 0 || !strings.HasPrefix(diag, jobID+" queued\n"+jobID+" running\n") ||
+				strings.Count(diag, " queued") != 1 || strings.Count(diag, " running") != 1 {
+				t.Fatalf("exit %d: %q %q", code, out, diag)
+			}
+			if mode == "run" {
+				again, diag, code := runCLI(t, url, "", args...)
+				if code != 0 || again != out || !strings.Contains(diag, "reusing saved outcome from ") || strings.Contains(diag, "submitted") {
+					t.Fatalf("repeat exit %d: %q %q", code, again, diag)
+				}
+			}
+		})
 	}
 }

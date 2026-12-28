@@ -1,7 +1,5 @@
 # Make a job portable
 
-Detail for "Make the job portable" in [the guide](../SKILL.md#make-the-job-portable).
-
 ```sh
 myce portability --all --summary          # every entry against observed fleet kinds
 myce portability --all --json             # detailed reports keyed by entry
