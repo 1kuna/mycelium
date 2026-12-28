@@ -48,6 +48,22 @@ func TestOutcomeText(t *testing.T) {
 	}
 }
 
+func TestOutcomeDoesNotReadDisabledLogsFromOldQueue(t *testing.T) {
+	api, url := newFake(t)
+	c, err := client.New(client.Config{Queue: url, Token: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "PRIVATE_LEGACY_OUTPUT_MARKER"
+	code := 4
+	j := contract.Job{ID: "job-1", State: contract.StateFailed, ExitCode: &code, Spec: contract.Spec{Logs: "none"}}
+	api.logs[j.ID] = []contract.Log{{Seq: 1, Attempt: 1, Text: marker}}
+	head, detail := commandOutcome(t.Context(), c, j, outcomeBytes)
+	if !strings.Contains(head, "exit code 4") || detail != "" {
+		t.Fatalf("outcome %q, detail %q", head, detail)
+	}
+}
+
 func TestMissingTools(t *testing.T) {
 	log := "sh: git: command not found\nFileNotFoundError: [Errno 2] No such file or directory: 'sh'\nexec: \"no-such-tool\": executable file not found in $PATH\nprobe_tool_missing:git\n"
 	if got := missingTools(log); !slices.Equal(got, []string{"git", "sh"}) {

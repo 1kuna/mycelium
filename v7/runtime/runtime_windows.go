@@ -227,7 +227,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	p.mu.Lock()
 	p.started = time.Now()
 	p.mu.Unlock()
-	go p.watch(proc.Process, output, status, s.Logs)
+	logs := s.Logs
+	if s.DiscardOutput {
+		logs = nil
+	}
+	go p.watch(proc.Process, output, status, logs)
 	return p, nil
 }
 

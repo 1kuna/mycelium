@@ -316,11 +316,15 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	for _, mount := range mounts {
 		_ = mount.Close()
 	}
+	logs := s.Logs
+	if s.DiscardOutput {
+		logs = nil
+	}
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
 		defer out.Close()
-		relay(out, s.Logs)
+		relay(out, logs)
 	}()
 	go relaySupervisorDiagnostics(diagnostics)
 	abort := func(err error) (contract.Process, error) {

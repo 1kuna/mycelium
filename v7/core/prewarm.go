@@ -65,12 +65,17 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 		timed.BuildSeconds = &seconds
 		failure = &timed
 	}
+	build := q.plan.Build(m.ID, p.Key)
+	keep := build != nil && build.Logs
+	if !keep {
+		failure = failure.WithoutBuildOutput()
+	}
 	fault := &store.BuildFault{Cause: failure}
-	if failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil {
+	if keep && (failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil) {
 		fault.Log = fmt.Sprintf("mycelium: environment build failed%s (%s): %s\n", failure.BuildTiming(),
 			cmp.Or(failure.DetailCode, failure.Code), failure.Reason)
 	}
-	if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
+	if output := c.PreparationLog; keep && output != nil && output.PrepareID == p.ID {
 		fault.Log += output.Tail + "\n"
 	}
 	updated := *p
@@ -112,8 +117,6 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 	if p.Fault == nil || p.Form != nil || build == nil {
 		return
 	}
-	failure := p.Fault.Cause
-	fault := failure.LaunchFaultCode()
 	for _, jid := range build.Jobs {
 		j := w.jobOr(jid)
 		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
@@ -130,6 +133,11 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 				continue
 			}
 		}
+		failure := p.Fault.Cause
+		if j.Spec.Logs == "none" {
+			failure = failure.WithoutBuildOutput()
+		}
+		fault := failure.LaunchFaultCode()
 		logFailure := fault != "" || failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil
 		if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
 			w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
