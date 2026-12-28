@@ -39,6 +39,11 @@ func requireNPMOverlayCI(t *testing.T, reason string) {
 }
 
 func TestNPMModulesView(t *testing.T) {
+	t.Run("copied", func(t *testing.T) { testNPMModulesView(t, false) })
+	t.Run("linked", func(t *testing.T) { testNPMModulesView(t, true) })
+}
+
+func testNPMModulesView(t *testing.T, linked bool) {
 	if sandboxMode().enforcer != "bwrap" {
 		requireNPMOverlayCI(t, "bubblewrap is required for npm cache protection")
 	}
@@ -64,6 +69,18 @@ func TestNPMModulesView(t *testing.T) {
 				cache := filepath.Join(s.Dirs.Root, "npm-workspaces")
 				modules := filepath.Join(cache, "node_modules")
 				pkg := filepath.Join(modules, "fixture")
+				registry := filepath.Join(s.Dirs.Root, "npm-cache")
+				if linked {
+					pkg = filepath.Join(registry, "node_modules", "fixture")
+				}
+				if err := os.MkdirAll(modules, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if linked {
+					if err := os.Symlink(pkg, filepath.Join(modules, "fixture")); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := os.MkdirAll(pkg, 0o700); err != nil {
 					t.Fatal(err)
 				}
@@ -88,6 +105,10 @@ func TestNPMModulesView(t *testing.T) {
 				s.Isolation, s.Workdir = isolation, workspace
 				s.PreserveScratch = true // as used by GPU translation and resident pipelines
 				s.ReadOnly, s.ReadRoots = []string{cache}, []string{cache, node}
+				if linked {
+					s.ReadOnly = append(s.ReadOnly, registry)
+					s.ReadRoots = append(s.ReadRoots, registry)
+				}
 				s.NPMModules = modules
 				s.Env[contract.EnvScratch] = s.Dirs.Scratch
 				s.Command = []string{node, "-e", `
@@ -110,10 +131,16 @@ if (process.argv[1] === 'false') {
 } else {
   fs.mkdirSync('node_modules/.vite-temp');
   fs.writeFileSync('node_modules/.vite-temp/config.mjs', 'export default {}');
-  fs.writeFileSync('node_modules/fixture/index.js', 'module.exports = "private";');
-  assert.equal(fs.readFileSync(require.resolve('fixture'), 'utf8'), 'module.exports = "private";');
+  fs.mkdirSync('node_modules/.cache');
+  fs.writeFileSync('node_modules/.cache/result', 'writable');
+  if (process.argv[2] === 'true') {
+    assert.throws(() => fs.writeFileSync('node_modules/fixture/index.js', ''), { code: 'EROFS' });
+  } else {
+    fs.writeFileSync('node_modules/fixture/index.js', 'module.exports = "private";');
+    assert.equal(fs.readFileSync(require.resolve('fixture'), 'utf8'), 'module.exports = "private";');
+  }
 }
-`, strconv.FormatBool(private)}
+`, strconv.FormatBool(private), strconv.FormatBool(linked)}
 				logs := &logBuf{}
 				s.Logs = logs
 				var status contract.EnvironmentView

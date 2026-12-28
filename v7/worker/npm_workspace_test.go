@@ -12,11 +12,21 @@ import (
 	"mycelium/v7/contract"
 )
 
-const npmWorkspaceManifest = `{"name":"@fixture/app","main":"index.js"}`
+const npmWorkspaceManifest = `{"name":"@fixture/app","main":"index.js","bin":"cli.js"}`
 
 type stagedNPMWorkspace struct{ fakeStager }
 
 func (stagedNPMWorkspace) Stage(_ context.Context, _ contract.Launch, work string) (contract.Staged, error) {
+	lib := filepath.Join(work, "project/apps/lib")
+	if err := os.MkdirAll(lib, 0o755); err != nil {
+		return contract.Staged{}, err
+	}
+	if err := os.WriteFile(filepath.Join(lib, "package.json"), []byte(`{"name":"@fixture/lib"}`), 0o644); err != nil {
+		return contract.Staged{}, err
+	}
+	if err := os.WriteFile(filepath.Join(lib, "index.js"), []byte("module.exports = 1"), 0o644); err != nil {
+		return contract.Staged{}, err
+	}
 	member := filepath.Join(work, "project/apps/app")
 	if err := os.MkdirAll(member, 0o755); err != nil {
 		return contract.Staged{}, err
@@ -24,7 +34,10 @@ func (stagedNPMWorkspace) Stage(_ context.Context, _ contract.Launch, work strin
 	if err := os.WriteFile(filepath.Join(member, "package.json"), []byte(npmWorkspaceManifest), 0o644); err != nil {
 		return contract.Staged{}, err
 	}
-	return contract.Staged{}, os.WriteFile(filepath.Join(member, "index.js"), []byte("module.exports = require('value')"), 0o644)
+	if err := os.WriteFile(filepath.Join(member, "cli.js"), []byte("#!/usr/bin/env node\nconsole.log(require('./index.js'))\n"), 0o644); err != nil {
+		return contract.Staged{}, err
+	}
+	return contract.Staged{}, os.WriteFile(filepath.Join(member, "index.js"), []byte("module.exports = require('value') + require('@fixture/lib')"), 0o644)
 }
 
 func TestNPMWorkspaceUsesStagedMembers(t *testing.T) {
@@ -55,24 +68,44 @@ func TestNPMWorkspaceUsesStagedMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, class := range []string{"test", "production", "deadline"} {
-		t.Run(class, func(t *testing.T) {
+	if err := os.Symlink("../../apps/lib", filepath.Join(cache, "node_modules/@fixture/lib")); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		class string
+		copy  bool
+	}{
+		{"test", true}, {"production", true}, {"deadline", true}, {"test", false},
+	} {
+		class, copyModules := test.class, test.copy
+		lock := `{"lockfileVersion":3,"packages":{"":{},"node_modules/@fixture/app":{"resolved":"apps/app","link":true},"apps/app":{},"node_modules/@fixture/lib":{"resolved":"apps/lib","link":true},"apps/lib":{},"node_modules/value":{},"apps/app/node_modules/value":{}`
+		name := class + "/links"
+		if copyModules {
+			lock += `,"node_modules/peer":{"peerDependencies":{"@fixture/app":"*"}}`
+			name = class + "/copy"
+		}
+		lock += "}}"
+		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
 			h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMWorkspace{}, npmEnvs{dir: cache}
 			entry := start(ref1, func(l *contract.Launch) {
 				l.Class = class
 				l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "npm", LockFile: "project/package-lock.json", Files: map[string][]byte{
 					"package.json":          []byte(`{"workspaces":["apps/*"]}`),
-					"package-lock.json":     []byte(`{"lockfileVersion":3,"packages":{"":{},"node_modules/@fixture/app":{"resolved":"apps/app","link":true},"apps/app":{}}}`),
+					"package-lock.json":     []byte(lock),
 					"apps/app/package.json": []byte(npmWorkspaceManifest),
+					"apps/lib/package.json": []byte(`{"name":"@fixture/lib"}`),
 				}}
 				l.Workdir = "project/apps/app"
 				l.Command = []string{node, "-e", `
 					const assert = require('node:assert/strict');
 					const fs = require('node:fs');
-					assert.equal(require('peer'), 42);
+					assert.equal(require('@fixture/app'), 43);
 					assert.equal(require.resolve('@fixture/app'), fs.realpathSync('./index.js'));
 				`}
+				if copyModules {
+					l.Command[2] += "assert.equal(require('peer'), 43);"
+				}
 			})
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
 			h.cycle()
@@ -89,6 +122,23 @@ func TestNPMWorkspaceUsesStagedMembers(t *testing.T) {
 			projectModules, err := os.Readlink(filepath.Join(spec.Dirs.Work, "project/node_modules"))
 			if err != nil {
 				t.Fatal(err)
+			}
+			value, err := os.Lstat(filepath.Join(projectModules, "value"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (value.Mode()&os.ModeSymlink == 0) != copyModules {
+				t.Fatalf("unexpected layout for registry package: %v", value.Mode())
+			}
+			bin := filepath.Join(projectModules, ".bin", "app")
+			out, err := exec.CommandContext(t.Context(), node, bin).CombinedOutput()
+			if err != nil || string(out) != "43\n" {
+				t.Fatalf("workspace bin: %v\n%s", err, out)
+			}
+			if runtime.GOOS != "windows" {
+				if info, err := os.Stat(bin); err != nil || info.Mode().Perm()&0o111 != 0o111 {
+					t.Fatalf("workspace bin is not executable: %v", err)
+				}
 			}
 			if !slices.Contains(spec.ReadOnly, cache) || !slices.Contains(spec.ReadOnly, filepath.Dir(projectModules)) {
 				t.Fatal("worker did not protect both the workspace view and cache")

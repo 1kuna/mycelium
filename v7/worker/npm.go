@@ -2,12 +2,14 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"mycelium/v7/contract"
@@ -16,10 +18,10 @@ import (
 )
 
 // npmWorkspaceView keeps npm's module layout in a protected sibling of Work.
-// Only links to workspace source change. Cached packages still resolve their
-// peers and nested dependencies through npm's ordinary directory lookup.
+// Packages that resolve a dependency to a member need the same workspace
+// links as the staged source. Otherwise link packages to the prepared cache.
 func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract.AttemptDirs, r *contract.EnvironmentRecipe, cache string) (_ string, err error) {
-	members := env.NPMMemberManifests(r.Files)
+	members, copyModules := env.NPMWorkspaceLayout(r.Files)
 	if len(members) == 0 || len(r.Files[members[0]]) == 0 {
 		return cache, nil // older submissions did not freeze workspace manifests
 	}
@@ -75,10 +77,14 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 		if !info.IsDir() {
 			return "", errors.New("cached node_modules is not a directory")
 		}
-		if err := env.CopyNPMModules(ctx, sweep, source, dest); err != nil {
-			return "", err
-		}
-		if err := rebaseNPMWorkspaceLinks(ctx, dest, source, sources); err != nil {
+		if copyModules {
+			if err := env.CopyNPMModules(ctx, sweep, source, dest); err != nil {
+				return "", err
+			}
+			if err := rebaseNPMWorkspaceLinks(ctx, dest, source, sources); err != nil {
+				return "", err
+			}
+		} else if err := linkNPMWorkspacePackages(ctx, prepared, name, dest, sources); err != nil {
 			return "", err
 		}
 		if name != "node_modules" {
@@ -91,7 +97,138 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 			}
 		}
 	}
+	for _, manifest := range members {
+		if err := linkNPMWorkspaceBins(staged, view, filepath.FromSlash(path.Dir(manifest)), r.Files[manifest]); err != nil {
+			return "", err
+		}
+	}
 	return view, nil
+}
+
+// Link packages as units, but keep scopes and .bin as directories in the view.
+func linkNPMWorkspacePackages(ctx context.Context, cache *os.Root, modules, view string, members map[string]string) error {
+	var linkDir func(string, bool) error
+	linkDir = func(dir string, top bool) error {
+		file, err := cache.Open(filepath.Join(modules, dir))
+		if err != nil {
+			return err
+		}
+		entries, err := file.ReadDir(-1)
+		file.Close()
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Join(view, dir), 0o755); err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			name := filepath.Join(dir, entry.Name())
+			if top && entry.IsDir() && (entry.Name() == ".bin" || strings.HasPrefix(entry.Name(), "@")) {
+				if err := linkDir(name, false); err != nil {
+					return err
+				}
+				continue
+			}
+			source := filepath.Join(modules, name)
+			target := filepath.Join(cache.Name(), source)
+			if entry.Type()&fs.ModeSymlink != 0 {
+				raw, err := cache.Readlink(source)
+				if err != nil {
+					return err
+				}
+				resolved := raw
+				if !filepath.IsAbs(raw) {
+					resolved = filepath.Join(filepath.Dir(target), raw)
+				}
+				if staged := npmStagedTarget(resolved, members); staged != "" {
+					target = staged
+				} else if dir == ".bin" {
+					// Keep npm's executable links through the view when
+					// their package also has an entry here.
+					if rel, err := filepath.Rel(filepath.Join(cache.Name(), modules), resolved); err == nil && filepath.IsLocal(rel) {
+						target = filepath.Join(view, rel)
+					}
+				}
+			}
+			if err := os.Symlink(target, filepath.Join(view, name)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return linkDir(".", true)
+}
+
+func npmStagedTarget(target string, members map[string]string) string {
+	for dir := filepath.Clean(target); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if staged, ok := members[dir]; ok {
+			rel, err := filepath.Rel(dir, target)
+			if err == nil {
+				return filepath.Join(staged, rel)
+			}
+		}
+	}
+	return ""
+}
+
+// npm ci only links bins it can find in the prepared source. Workspace
+// executables arrive later with the attempt, so add the missing links here.
+func linkNPMWorkspaceBins(staged *os.Root, view, member string, manifest []byte) error {
+	var pkg struct {
+		Name string
+		Bin  json.RawMessage
+	}
+	if json.Unmarshal(manifest, &pkg) != nil || len(pkg.Bin) == 0 {
+		return nil
+	}
+	var bins map[string]string
+	var script string
+	if json.Unmarshal(pkg.Bin, &script) == nil {
+		bins = map[string]string{path.Base(pkg.Name): script}
+	} else if json.Unmarshal(pkg.Bin, &bins) != nil {
+		return nil
+	}
+	root, err := staged.OpenRoot(member)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for name, script := range bins {
+		script = filepath.Clean(filepath.FromSlash(script))
+		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, `/\:`) || !filepath.IsLocal(script) {
+			continue
+		}
+		binsDir := filepath.Join(view, "node_modules", ".bin")
+		if info, err := os.Lstat(binsDir); err == nil && !info.IsDir() {
+			return errors.New("cached npm .bin is not a directory")
+		}
+		dest := filepath.Join(binsDir, name)
+		if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		info, err := root.Stat(script)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 != 0o111 {
+			if err := root.Chmod(script, info.Mode().Perm()|0o111); err != nil {
+				return err
+			}
+		}
+		if err := os.MkdirAll(binsDir, 0o755); err != nil {
+			return err
+		}
+		if err := os.Symlink(filepath.Join(staged.Name(), member, script), dest); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members map[string]string) error {
@@ -116,17 +253,11 @@ func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members ma
 			}
 			target = filepath.Join(cache, relative, target)
 		}
-		for dir := filepath.Clean(target); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-			if staged, ok := members[dir]; ok {
-				rel, err := filepath.Rel(dir, target)
-				if err != nil {
-					return err
-				}
-				if err := os.Remove(name); err != nil {
-					return err
-				}
-				return os.Symlink(filepath.Join(staged, rel), name)
+		if staged := npmStagedTarget(target, members); staged != "" {
+			if err := os.Remove(name); err != nil {
+				return err
 			}
+			return os.Symlink(staged, name)
 		}
 		return nil
 	})

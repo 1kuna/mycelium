@@ -48,9 +48,9 @@ to the default Pixi environment’s platforms. Otherwise the worker needs
 Mycelium links the installed packages beside the staged lock and at any
 separate in-tree `run.workdir`. An external lock uses the in-tree workdir or
 work root. Existing `node_modules` entries take precedence. Eligible Linux
-jobs with OverlayFS and per-job memory accounting can write to a temporary
-view of the root package tree. Writes count against job memory. Production
-and deadline jobs and workers without the private view use read-only packages.
+jobs can write temporary directories in the root package view, charged to
+job memory. Linked packages stay read-only. Production and deadline jobs
+keep the entire view read-only.
 
 Submission checks the npm manifest, lock structure and optional Pixi file
 pair together. A proven recipe fault ends the job
