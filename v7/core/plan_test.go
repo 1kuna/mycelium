@@ -1,9 +1,12 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -16,6 +19,38 @@ import (
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
+
+type unpersistablePlan struct{ contract.Planner }
+
+func (unpersistablePlan) Plan(s contract.Snapshot) contract.Plan {
+	return contract.Plan{
+		At: s.Now,
+		Openings: map[string]*contract.Opening{
+			s.Jobs[0].ID: {Cores: math.NaN()},
+		},
+	}
+}
+
+func TestBackgroundPlanReportsFailedCommit(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("true"))
+	q := e.q
+	q.wg.Wait()
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+
+	q.mu.Lock()
+	q.cfg.Planner = unpersistablePlan{q.cfg.Planner}
+	q.kickLocked()
+	q.mu.Unlock()
+	q.wg.Wait()
+	if !bytes.Contains(logged.Bytes(), []byte("queue: background planning failed:")) ||
+		!bytes.Contains(logged.Bytes(), []byte("unsupported value: NaN")) {
+		t.Fatalf("failed planning commit was not reported: %q", logged.String())
+	}
+}
 
 func TestPortableReferencePlacement(t *testing.T) {
 	t.Parallel()
@@ -630,7 +665,7 @@ func (m *midPass) during(s contract.Snapshot) {
 	go land()
 }
 
-// MY-30/MY-70: a pass commits only decisions made on the state it commits
+// A pass commits only decisions made on the state it commits
 // on. Each case changes an input while a pass plans: a production submit, a
 // tool a waiting production job needs, a project limit opening, a policy
 // priority edit, a device taken off and a beneficiary cancelled. No
@@ -1060,4 +1095,116 @@ func TestBuildWaitIsSavedForAnOlderRelease(t *testing.T) {
 	if left := saved.StartBy.Sub(*saved.StartWait); saved.State != contract.StateQueued || left < 8*time.Minute || left > 10*time.Minute {
 		t.Fatalf("after 19 minutes of building the %s job has %s of its 10m window saved", saved.State, left)
 	}
+}
+
+func TestLostEnvironmentBuilder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		clear   bool
+		returns string
+	}{
+		{"retry", false, ""},
+		{"clear room", true, ""},
+		{"returns building", false, contract.EnvironmentBuilding},
+		{"returns ready", false, contract.EnvironmentReady},
+		{"returns empty", false, "empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+				vs, err := sizedVariants(s, ext)
+				v := &vs[0]
+				if s.Class == "production" {
+					v.Target.Platform, v.Cards, v.FirstRunDevice = "cuda", 1, 1<<30
+					v.Environment = &contract.EnvironmentRecipe{Key: "env", Backend: "npm", LockFile: "package-lock.json", StagingEstimate: 1 << 30}
+				} else {
+					v.FirstRunHost = 16 << 30
+				}
+				return vs, err
+			}
+			r := newRig(t, e)
+			machine := func(name string) *station {
+				w := gpuStation(r, name, "linux", "amd64", "cuda")
+				w.Prewarm, w.PrewarmReceipts = true, true
+				return w
+			}
+			builder := machine("builder")
+			builder.report(t)
+			must(t, r.SetReceiver(t.Context(), "p", "fixture", contract.Receiver{URL: "https://example.org/completion"}))
+			prod := spec("build")
+			prod.Class = "production"
+			job, err := r.Submit(t.Context(), contract.SubmitRequest{Spec: prod, NotifyTarget: "fixture"})
+			must(t, err)
+			r.plan(t)
+			reply := builder.report(t)
+			if reply.PrepareKey != "env" {
+				t.Fatalf("first build missing: %+v", r.q.plan.Reasons)
+			}
+			builder.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentBuilding, PrepareID: reply.PrepareID, HeldRAM: 1 << 30}}
+			builder.report(t)
+			spare := machine("spare")
+			spare.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: 6 << 30, RetryRAM: &contract.BuildRAMWait{Room: 6 << 30, At: r.clock.Now().Add(-time.Minute)}}}
+			var attempts []contract.AttemptReport
+			if tc.clear {
+				low := spec("background")
+				low.JobPriority, low.Preemptible, low.AllowedMachines = "low", true, []string{"spare"}
+				r.queue(t, low)
+				spare.report(t)
+				r.plan(t)
+				attempts = []contract.AttemptReport{running(spare.start(t))}
+				used := map[string]uint64{"ram": 16 << 30}
+				spare.Sample.Attempts = []contract.AttemptReading{{Ref: attempts[0].Ref, Footprint: used, HighWater: used, Clean: true}}
+				spare.Sample.Pools[0].FreeBytes = 2 << 30
+			}
+			// Past the check-in allowance, but still within the loss grace.
+			r.clock.Advance(r.q.machines["builder"].allowance())
+			spare.report(t, attempts...)
+			r.plan(t)
+			if r.q.machines["builder"].lost || r.q.plan.Build("spare", "env") != nil || len(r.q.plan.Stops) != 0 {
+				t.Fatal("replaced a briefly silent builder")
+			}
+			r.clock.Advance(machineLossGrace)
+			spare.report(t, attempts...)
+			hinted := watchHints(t, r.q, spare.Checkin)
+			r.plan(t)
+			hinted(1)
+			if !r.q.machines["builder"].lost {
+				t.Fatal("builder not lost")
+			}
+			if tc.clear {
+				if d := find(spare.report(t, attempts...), contract.ActStop); d == nil || d.Ref != attempts[0].Ref {
+					t.Fatalf("no stop for build: %+v", r.q.plan.Stops)
+				}
+				return
+			}
+			if r.q.plan.Build("spare", "env") == nil {
+				t.Fatalf("no retry after loss: %+v", r.q.plan.Reasons[job.ID])
+			}
+			if tc.returns != "" {
+				returnBuilder(t, builder, "env", tc.returns)
+			}
+			// The spare can check in before the planner sees the builder's return.
+			want := tc.returns == "" || tc.returns == "empty"
+			if got := spare.report(t).PrepareKey; (got == "env") != want {
+				t.Fatalf("offered %q, want retry %v", got, want)
+			}
+			if tc.returns == contract.EnvironmentBuilding {
+				r.plan(t)
+				if r.q.plan.Build("spare", "env") != nil {
+					t.Fatal("duplicate work after replanning")
+				}
+			}
+		})
+	}
+}
+
+func returnBuilder(t *testing.T, builder *station, key, state string) {
+	t.Helper()
+	if state != contract.EnvironmentBuilding {
+		builder.Environments = nil
+	}
+	if state == contract.EnvironmentReady {
+		builder.Ready = []string{key}
+	}
+	builder.report(t)
 }

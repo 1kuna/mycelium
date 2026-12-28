@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +29,7 @@ type linuxHost struct {
 
 func grantLaunchPlan(*plan) error { return nil }
 
-func checkDarwinJobIdentity(*plan) error { return fmt.Errorf("Darwin job identities require macOS") }
+func prepareDarwinJobLaunch(*plan) error { return fmt.Errorf("Darwin job identities require macOS") }
 
 func armDarwinJobLease(*plan) error { return fmt.Errorf("Darwin job accounts require macOS") }
 
@@ -42,7 +43,7 @@ func darwinRemoveAttempt(string) error {
 
 func newHost(cfg Config) (host, error) {
 	// A same-user job must not read the token from this process's memory
-	// or environment through /proc (MY-23). Exec makes children dumpable again.
+	// or environment through /proc. Exec makes children dumpable again.
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		return nil, err
 	}
@@ -112,7 +113,7 @@ const shm = "/dev/shm"
 // while the worker runs, so each launch tries it, in a few milliseconds.
 func (h linuxHost) ownShm(p *plan) []string {
 	uses := slices.Concat([]string{p.Exe, p.Dirs.Root}, p.Policy.Write, p.Policy.Read, p.Policy.ReadOnly, p.Policy.InputPaths, p.Policy.ImageCopies)
-	for _, view := range p.overlays() {
+	for _, view := range p.launchOverlays() {
 		uses = append(uses, view.Image, view.Root)
 	}
 	if slices.ContainsFunc(canonicalAll(uses), func(path string) bool { return within(canonical(shm), path) }) {
@@ -230,6 +231,24 @@ func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, 
 	return deviceUse(p.Devices, pids, cuda)
 }
 
+var coreWarning sync.Once
+
+// The supervisor is suspended and unreaped. Set one cookie on all its
+// threads before any of them can start the launcher. Sidecars and the
+// command inherit it across fork and exec, even if the worker restarts.
+func preferWholeCores(pid int) {
+	if data, err := os.ReadFile("/sys/devices/system/cpu/smt/active"); err == nil && strings.TrimSpace(string(data)) != "1" {
+		coreWarning.Do(func() { log.Printf("worker: SMT is inactive, keeping ordinary CPU sharing") })
+		return
+	}
+	err := unix.Prctl(unix.PR_SCHED_CORE, unix.PR_SCHED_CORE_CREATE, uintptr(pid), unix.PR_SCHED_CORE_SCOPE_THREAD_GROUP, 0)
+	if err != nil {
+		coreWarning.Do(func() {
+			log.Printf("worker: core scheduling unavailable (%v), keeping CPU weights alone", err)
+		})
+	}
+}
+
 // setOOMScore gives this process and what it starts their place when memory
 // runs out. With 0 they keep the worker's, unless that is below 0: a login over
 // ssh can have -1000, which the kernel never takes. A tree of such processes at
@@ -325,6 +344,13 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			a = append(a, "--ro-bind", root, root)
 		}
 	}
+	if pol.Sandbox {
+		for _, view := range p.VolatileOverlays {
+			if view.MemoryUpper {
+				a = append(a, "--bind", view.Image, view.Image)
+			}
+		}
+	}
 	for _, h := range pol.Hide {
 		info, err := os.Stat(h)
 		if err != nil || !containedIn(bound, h) {
@@ -343,10 +369,10 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	if p.Overlay == nil && pol.PrivateWheelCache != "" {
 		a = append(a, "--tmpfs", pol.PrivateWheelCache)
 	}
-	if p.Overlay == nil || pol.Sandbox {
+	if len(p.launchOverlays()) == 0 || pol.Sandbox {
 		a = append(a, copyBinds...)
 	}
-	if p.Overlay != nil {
+	if len(p.launchOverlays()) > 0 {
 		if pol.Sandbox {
 			// Mount before the PID sandbox enters its descendant user
 			// namespace. Its regular launcher then binds the merged view.
@@ -367,6 +393,18 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			overlay = append(overlay, view.Image)
 			if !p.PreparedOverlays {
 				overlay = append(overlay, view.Root)
+			}
+		}
+		if len(p.VolatileOverlays) > 0 {
+			// The underlying job directories must stay writable on fallback.
+			overlay = append(overlay, "--temporary")
+			for _, view := range p.VolatileOverlays {
+				if view.MemoryUpper {
+					// The inner sandbox binds this path as is, including
+					// when optional attachments fail and leave this bind.
+					a = append(a, "--ro-bind", view.Image, view.Image)
+				}
+				overlay = append(overlay, view.Image)
 			}
 		}
 		a = appendOverlayCaps(a)

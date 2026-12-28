@@ -105,12 +105,12 @@ class UploadStallTests(unittest.TestCase):
                 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
                 tls = pause > 1  # Reconcile a partially accepted PATCH through installed HTTPS.
                 if tls:
-                    fixtures = Path(__file__).with_name("fixtures")
-                    cert = fixtures / "transfer-cert.pem"
+                    from transfer_tls import transfer_tls
+                    cert, key = transfer_tls(self)
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                    context.load_cert_chain(cert, fixtures / "transfer-key.pem")
+                    context.load_cert_chain(cert, key)
                     server.socket = context.wrap_socket(server.socket, server_side=True)
-                threading.Thread(target=server.serve_forever, daemon=True).start()
+                threading.Thread(target=server.serve_forever, args=(.01,), daemon=True).start()
                 connect = http.client.HTTPConnection.connect
                 def small_buffer(connection):
                     connect(connection)
@@ -151,7 +151,6 @@ class UploadStallTests(unittest.TestCase):
         timing.observe(.131)
         self.assertEqual(timing.window(), 1)
         client = Client("http://fixture.invalid", "fixture")
-        import io
         response = io.BytesIO()
         response.headers = {"Retry-After": "13"}
         with patch.object(client, "_urlopen", return_value=response):

@@ -287,15 +287,16 @@ public partial class WorkerWindow : Window
     {
         busy = true;
         checksDue = false;
-        Qualification.Text = "Testing the GPU and drive. This takes up to two minutes.";
+        Qualification.Text = "Testing the GPU and drive. Keep Mycelium open while the checks finish.";
         SetState("Off", "");
         var checks = Steps.IsVisible ? steps.FirstOrDefault(s => s.Id == "checks") : null;
-        checks?.Apply(new StepEvent("checks", "running", "Up to two minutes", 0, 0));
+        checks?.Apply(new StepEvent("checks", "running", null, 0, 0));
         clock.Start();
         try
         {
             Qualification.Text = await Call("qualify", retry: retry);
-            checks?.Apply(new StepEvent("checks", "done", Qualification.Text, 0, 0));
+            var passed = !Qualification.Text.StartsWith("Some checks did not pass.", StringComparison.Ordinal);
+            checks?.Apply(new StepEvent("checks", passed ? "done" : "failed", Qualification.Text, 0, 0));
         }
         catch (Exception err)
         {
@@ -364,7 +365,7 @@ public partial class WorkerWindow : Window
         stoppingNow = stopping;
         stopping = true;
         SetState(stoppingNow ? "Stopping" : "Switching off",
-            stoppingNow ? "Jobs restart elsewhere from their last save."
+            stoppingNow ? "Stopping jobs on this PC."
                 : "Saving this PC's jobs so other machines can carry on.");
         worker.StandardInput.WriteLine("off");
         worker.StandardInput.Flush();

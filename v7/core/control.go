@@ -353,6 +353,8 @@ func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, e
 	switch {
 	case j.PauseRevision != r.IfRevision:
 		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires the current revision")
+	case reopen && q.expired(j):
+		return nil, apiErr(410, contract.CodeResultExpired, "the checkpoint retention window has expired; resubmit the job")
 	case reopen && q.release(j) == "pending":
 		return nil, apiErr(409, "job_pause_conflict", "resume requires the failed attempt to release first")
 	case !reopen && (j.State != contract.StatePaused || j.Pause == nil || j.Pause.Parent != ""):
@@ -453,8 +455,10 @@ func (q *Queue) leave(machine string, now bool) (bool, error) {
 	}
 	var waiting bool
 	err := q.tx(func(w *txn) error {
-		w.machine(machine).Leaving = true
-		waiting = q.stopMachine(w, machine, "", contract.StopLeave, now)
+		m := w.machine(machine)
+		m.Leaving = true
+		m.RAMFault = store.RAMReadingFault{Reading: m.RAMFault.Reading}
+		waiting = q.stopMachine(w, machine, "", contract.StopLeave, now, nil)
 		return nil
 	})
 	return waiting, err
@@ -476,7 +480,7 @@ func (q *Queue) departed(machine string) bool {
 
 // Leave and maintenance both cover expired offers until settlement. A
 // returning worker must see the stop, and a move spends no loss or retry.
-func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopCause, now bool) bool {
+func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopCause, now bool, hold *contract.HostHold) bool {
 	waiting := false
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
@@ -487,7 +491,7 @@ func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopC
 			continue
 		}
 		j := w.jobOr(a.Ref.Job)
-		if j == nil {
+		if j == nil || hold != nil && !hold.Blocks(j.Spec.Project, j.Spec.EffectiveClass()) {
 			continue
 		}
 		// An unsent grant has no worker custody to drain. Maintenance
@@ -530,6 +534,9 @@ func (q *Queue) setHostOff(r contract.HostOff) (contract.HostState, error) {
 	if q.machines[r.Machine] == nil {
 		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
 	}
+	if r.Hold != nil || r.Lift != "" || r.Yes || r.Action == "hold" || r.Action == "lift" {
+		return q.changeHold(r)
+	}
 	if r.Action != "" || r.InteractiveReserveGB != 0 {
 		return q.setHostProfile(r)
 	}
@@ -543,6 +550,7 @@ func (q *Queue) setHostOff(r contract.HostOff) (contract.HostState, error) {
 			m.Off, m.ExpectedReturn = "", nil
 			if r.Off {
 				m.Off, m.ExpectedReturn = reason, r.ExpectedReturn
+				m.RAMFault = store.RAMReadingFault{Reading: m.RAMFault.Reading}
 			}
 		} else {
 			off := map[string]string{}
@@ -557,7 +565,7 @@ func (q *Queue) setHostOff(r contract.HostOff) (contract.HostState, error) {
 		}
 		w.kick = true
 		if r.Off {
-			q.stopMachine(w, r.Machine, r.Device, contract.StopOff, r.Stop)
+			q.stopMachine(w, r.Machine, r.Device, contract.StopOff, r.Stop, nil)
 		}
 		return nil
 	})
@@ -578,12 +586,21 @@ func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 		if r.InteractiveReserveGB == 0 || r.InteractiveReserveGB > m.rec.Inventory.RAMBytes>>30 {
 			return contract.HostState{}, apiErr(400, "host_control_invalid", "set a positive reserve within the host's RAM")
 		}
+	case "agents", "clear_agents":
+		if r.InteractiveReserveGB != 0 {
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "change the reserve separately")
+		}
+		// A placement preference changes no worker limits or existing grants.
+		if err := q.tx(func(w *txn) error { w.machine(r.Machine).AgentHost = r.Action == "agents"; w.kick = true; return nil }); err != nil {
+			return contract.HostState{}, err
+		}
+		return q.hostState(r.Machine), nil
 	case "clear_profile":
 		if r.InteractiveReserveGB != 0 {
 			return contract.HostState{}, apiErr(400, "host_control_invalid", "omit the reserve when removing a profile")
 		}
 	default:
-		return contract.HostState{}, apiErr(400, "host_control_invalid", "expected profile or clear_profile")
+		return contract.HostState{}, apiErr(400, "host_control_invalid", "unknown host profile action")
 	}
 	st := q.hostState(r.Machine)
 	if st.Off == "" || !st.Quiescent {
@@ -653,8 +670,9 @@ func (m *machine) buildCleanupHold() *contract.BuildCleanupHold {
 
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
-	s := contract.HostState{Machine: id, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
+	s := contract.HostState{Machine: id, AgentHost: m.rec.AgentHost, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
+	s.Holds = q.hostHolds[id].Active(now)
 	s.BuildCleanup = m.buildCleanupHold()
 	for _, key := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[key]
@@ -665,4 +683,67 @@ func (q *Queue) hostState(id string) contract.HostState {
 	fresh := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
 	s.Quiescent = fresh && len(s.Running) == 0 && m.reported == 0 && !m.preparing && !m.custodyIncomplete && !m.inFlight
 	return s
+}
+
+// Keep holds independent of worker inventory. Leave and older queue
+// versions can delete or rewrite machine records without losing them.
+const hostHoldsSetting = "core.host_holds"
+
+func (w *txn) setHostHolds(id string, active contract.HostHolds) {
+	if w.hostHolds == nil {
+		w.hostHolds = make(map[string]contract.HostHolds, len(w.q.hostHolds))
+		maps.Copy(w.hostHolds, w.q.hostHolds)
+		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Settings, hostHoldsSetting, w.hostHolds) })
+	}
+	if len(active) == 0 {
+		delete(w.hostHolds, id)
+	} else {
+		w.hostHolds[id] = active
+	}
+	w.kick = true
+}
+
+// A first offer, a replay and a resident taking another batch all start
+// new work. Already reported attempts and issued leases keep custody.
+func (q *Queue) hostOpen(m *store.Machine, s contract.Spec, now time.Time) bool {
+	return !m.Leaving && m.Off == "" && q.hostHolds[m.ID].Active(now).Blocking(s.Project, s.EffectiveClass()) == nil
+}
+
+// changeHold leaves ordinary maintenance and other operators' holds intact.
+func (q *Queue) changeHold(r contract.HostOff) (contract.HostState, error) {
+	invalid := apiErr(400, "host_control_invalid", "use a future --until, a reason and optional project, project/class or */class exceptions, or lift one hold by ID")
+	if r.Device != "" || r.ExpectedReturn != nil || r.InteractiveReserveGB != 0 || r.Off || r.Reason != "" {
+		return contract.HostState{}, invalid
+	}
+	err := q.tx(func(w *txn) error {
+		active := slices.Clone(q.hostHolds[r.Machine].Active(w.now))
+		switch {
+		case r.Action == "lift" && r.Lift != "" && r.Hold == nil && !r.Stop && !r.Yes:
+			i := slices.IndexFunc(active, func(h contract.HostHold) bool { return h.ID == r.Lift })
+			if i < 0 {
+				return apiErr(404, "hold_unknown", "no active hold with that ID on this machine")
+			}
+			active = slices.Delete(active, i, i+1)
+		case r.Action == "hold" && r.Lift == "" && r.Hold != nil:
+			h := *r.Hold
+			if !h.Valid() || !h.Until.After(w.now) || h.ID != "" {
+				return invalid
+			}
+			if h.BlockProduction && !r.Yes {
+				return apiErr(409, "production_hold", "this may block a project's only production machine ("+r.Machine+"). Repeat with --yes to block new production work")
+			}
+			h.ID, h.Until, h.Only = newID(), h.Until.UTC(), slices.Clone(h.Only)
+			active = append(active, h)
+			slices.SortStableFunc(active, func(a, b contract.HostHold) int { return a.Until.Compare(b.Until) })
+			q.stopMachine(w, r.Machine, "", contract.StopOff, r.Stop, &h)
+		default:
+			return invalid
+		}
+		w.setHostHolds(r.Machine, active)
+		return nil
+	})
+	if err != nil {
+		return contract.HostState{}, err
+	}
+	return q.hostState(r.Machine), nil
 }

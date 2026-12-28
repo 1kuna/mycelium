@@ -147,6 +147,9 @@ The agent installs the hub, adds each machine, checks that each one shows up,
 and runs a test job. The computers need to share a local network. A shared
 network drive is optional.
 
+If a worker also runs your coding agents, [mark it as an agent host](docs/operations.md#shared-orchestration-hosts)
+to send ordinary jobs elsewhere first.
+
 <a id="how-ready-it-is"></a>
 
 ## Supported systems
@@ -166,8 +169,8 @@ lists supported scope and deferred work.
 - [Agent skill](skills/mycelium/SKILL.md): how a project's agents use Mycelium;
   `myce skill install` installs the copy matching your `myce` release
 
-[`examples/`](examples) has callers, scenarios and a starter extension, and
-[`env/`](env) has environment recipes.
+[`examples/`](examples) has the quick start, and
+[`docs/examples/run-anywhere/`](docs/examples/run-anywhere) is a complete small project.
 
 ## License
 

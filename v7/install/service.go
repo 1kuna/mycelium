@@ -3,6 +3,7 @@ package install
 import (
 	"cmp"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -70,8 +71,22 @@ func KeepRunning(ctx context.Context, role, config, exe string) error {
 		return nil // nothing installed here starts this process
 	}
 	changed, err := l.writeKeepRunning()
-	if err != nil || !changed {
+	if err != nil {
 		return err
+	}
+	if !changed {
+		// The file can already be on disk after a failed daemon-reload.
+		out, err := exec.CommandContext(ctx, "systemctl", "--user", "show", "--property=NeedDaemonReload", "--value", filepath.Base(l.Unit())).Output()
+		if err != nil {
+			return err
+		}
+		switch strings.TrimSpace(string(out)) {
+		case "no":
+			return nil
+		case "yes":
+		default:
+			return errors.New("systemd did not report whether the service needs a reload")
+		}
 	}
 	return Service(ctx, "systemctl", "--user", "daemon-reload")
 }
@@ -107,7 +122,10 @@ func WorkerService(n contract.NodeConfig, config, exe string) string {
 	jobs := contract.JobsUnit(unit)
 	// No unit has the last name, so systemd answers with its defaults.
 	out, err := exec.Command("systemctl", "--user", "show", "--property="+limitProperties, unit, jobs, "myce-no-such-unit.service").Output()
-	if limits := uncoveredLimits(string(out)); err == nil && len(limits) > 0 {
+	if err != nil {
+		return "unknown: could not read service limits"
+	}
+	if limits := uncoveredLimits(string(out)); len(limits) > 0 {
 		return "current, but its limits (" + strings.Join(limits, ", ") + ") no longer cover its jobs: to limit those, set them in " + filepath.Join(filepath.Dir(l.Unit()), jobs+".d", "limits.conf")
 	}
 	return "current"

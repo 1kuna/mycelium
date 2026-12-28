@@ -118,7 +118,7 @@ func (p *pass) place(j *job) {
 		// First respect isolation, interactive reserves and protected starts.
 		// Only then prefer a route that already passed the result check.
 		if slices.ContainsFunc(now, (*route).matched) {
-			now = preferMatched(now)
+			now = slices.DeleteFunc(now, func(r *route) bool { return !r.matched() })
 			wait = slices.DeleteFunc(wait, func(r *route) bool { return !r.matched() })
 			due = slices.DeleteFunc(due, func(r *route) bool { return !r.matched() })
 		}
@@ -260,7 +260,7 @@ func ruledEverywhere(routes []*route) (string, bool) {
 }
 
 // gateShared keeps a shared interactive host for work no ordinary host can
-// take now (MY-62, MY-45).
+// take now.
 func gateShared(routes []*route) []*route {
 	ordinary := false
 	for _, r := range routes {
@@ -481,7 +481,7 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // production releases lower-tier attempts on one chosen host when releasing
 // them would make it fit (memory v2 R2); higher-ranked work moves resumable
 // lower-ranked work; and portable work leaves the one machine that can run
-// a waiting job (MY-18, MY-26). Honor the same priority boundary across
+// a waiting job. Honor the same priority boundary across
 // hosts as across cards, then minimize move cost. Count attempts still
 // within their release forecast as room on its way.
 func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {

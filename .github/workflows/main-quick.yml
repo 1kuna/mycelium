@@ -18,6 +18,7 @@ on:
       - 'scripts/gate-related.py'
       - 'scripts/gate-expected-skips.txt'
       - 'scripts/gate-test-*'
+      - 'scripts/v7-deploy.py'
       - 'scripts/test-v7-deploy.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
@@ -36,7 +37,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == '1kuna/mycelium' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
-    runs-on: [self-hosted, Linux, X64, mycelium-ci-staging]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -56,7 +57,7 @@ jobs:
           python3 scripts/gate-go-cache.py bash -e <<'CHECKS'
           go build ./...
           go vet ./...
-          # Scenario fleets are disposable; keep their SQLite syncs off the shared runner disk.
+          # Scenario fleets are disposable; keep their SQLite syncs in memory.
           scenario_tmp=$(mktemp -d -p /dev/shm myce-scenario.XXXXXX)
           trap 'rm -rf "$scenario_tmp"' EXIT
           TMPDIR=$scenario_tmp go test -race -p=1 -count=1 ./v7/scenario ./skills
@@ -98,6 +99,19 @@ jobs:
           MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/env -run '^TestIsolatedBuildGitLockExcludesSecondOpen$'
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
           go test -v -race -count=1 ./v7/wsl -run '^TestMissingGuestConfirmRetainsExactExit$'
+      - name: Exercise npm package views with memory accounting
+        if: github.event_name == 'pull_request'
+        run: |
+          binary="$RUNNER_TEMP/myce-npm-overlay.test"
+          go test -c -o "$binary" ./v7/runtime
+          # The test process must start directly in the delegated unit so it
+          # can move itself into a leaf before enabling the memory controller.
+          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" \
+            --property=Delegate=yes --working-directory="$PWD" \
+            --setenv=PATH="$PATH" --setenv=RUNTIME_TEST_SLICE=self \
+            --setenv=MYCE_TEST_REQUIRE_NPM_OVERLAY=1 \
+            "$binary" -test.v -test.timeout=2m \
+            -test.run='^TestNPMModulesView(SurvivesAdoptionAndChargesMemory)?$'
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
 
@@ -142,6 +156,21 @@ jobs:
           python3 scripts/test-gate-related.py
           python3 scripts/gate-related.py --pr-jobs HEAD^1 | tee -a "$GITHUB_OUTPUT"
 
+  apple-git:
+    needs: affected
+    if: github.event_name == 'pull_request' && contains(fromJSON(needs.affected.outputs.linux_covered || '[]'), './v7/author')
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Check Go source paths with Apple Git
+        run: PATH="/usr/bin:$PATH" go test -count=1 -run '^TestSuppliedGoFlags$' ./v7/author
+
   release-package:
     name: release-package-${{ matrix.name }}
     needs: affected
@@ -151,6 +180,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.affected.outputs.shards || '[{}]') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -200,7 +230,7 @@ jobs:
           cd clients/python
           uv sync --locked --all-extras --python 3.11
           MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/src:$PWD/tests" UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \
-            .venv/bin/python -m unittest discover -s tests
+            .venv/bin/python ci.py
 
   # Release evidence. v7-deploy reads the `release` job for the commit it
   # ships, so nothing is tested again on the signing Mac or through the queue.
@@ -313,7 +343,8 @@ jobs:
         shell: pwsh
         run: |
           go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
-          go test -v -count=1 -timeout=2m ./v7/install -run '^TestWindowsDiscovery$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -v -count=1 -timeout=2m ./v7/install -run '^(TestWindowsDiscovery|TestWindowsJoinAgainWithoutSettings)$'
       - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
         if: matrix.check == 'commands' || matrix.check == 'storage'
         env:

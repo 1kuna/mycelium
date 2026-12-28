@@ -30,11 +30,27 @@ Each file is limited to 1 MiB. Optional
   locked dependencies. Use an exact commit for Git dependencies and a SHA-256
   pin for a source archive. Local path dependencies are refused because the
   builder uses the frozen lock and its companion instead of the job's files.
-- **Pixi:** workers run `pixi install --locked` with Pixi 0.81.0 and never
-  solve. A stale lock, or one from an older Pixi, is refused at submission with
-  `job_environment_invalid`; run `pixi lock` with 0.81.0 or later.
+- **Pixi:** workers run `pixi install --frozen` with Pixi 0.81.0 and use
+  the submitted lock. After editing the manifest, run `pixi lock` with a
+  supported Pixi version before submitting.
+  For ephemeral jobs, Pixi installs privately because packages can embed the
+  installation path. It fetches missing packages from the URLs in the submitted
+  lock. A completed private environment can be reused by the same attempt.
+  For public wheels, an explicit Python version and a `uv.lock` or hash-pinned
+  `requirements.txt` allow reuse of the whole image.
 
-An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+npm freezes the lock and root and workspace manifests. Source edits reuse the
+install, and workspace links find each attempt’s staged files. A Pixi lock
+and manifest beside the npm lock supply Node and restrict eligible targets
+to the default Pixi environment’s platforms. Otherwise the worker needs
+`node` and `npm` on its PATH.
+
+Mycelium links the installed packages beside the staged lock and at any
+separate in-tree `run.workdir`. An external lock uses the in-tree workdir or
+work root. Existing `node_modules` entries take precedence. Eligible Linux
+jobs can write temporary directories in the root package view, charged to
+job memory. Linked packages stay read-only. Production and deadline jobs
+keep the entire view read-only.
 
 Submission checks the npm manifest, lock structure and optional Pixi file
 pair together. A proven recipe fault ends the job
@@ -87,9 +103,8 @@ because the build sandbox can't see the worker's SSH key. Public wheel images ar
 source builds use a project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
 an extension's main command or sidecars. Cache trim protects ordinary recipes
-and isolated images for each extension's most recently registered version,
-versions referenced by queued or running work, and versions that ran in a
-production attempt within the last seven days.
+and isolated images for each extension's most recently registered version
+and versions referenced by queued or running work.
 
 When every package has a wheel on a public registry, no package code runs
 during the install, and what it writes is known in advance. The worker

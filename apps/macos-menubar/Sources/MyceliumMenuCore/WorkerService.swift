@@ -31,7 +31,9 @@ public struct WorkerService: Sendable {
     }
 
     public func read() async -> ServiceReading {
-        guard FileManager.default.fileExists(atPath: base.appending(path: "personal-enrolled").path) else {
+        // The marker can outlive the settings; without them this Mac has to join again.
+        guard FileManager.default.fileExists(atPath: base.appending(path: "personal-enrolled").path),
+              FileManager.default.fileExists(atPath: config) else {
             return ServiceReading(installed: false, worker: nil, roots: [])
         }
         let output = await MyceCLI.run(executable: Self.launchctl, arguments: ["list"], timeout: .seconds(10))

@@ -59,3 +59,25 @@ func TestReadsOldRefusals(t *testing.T) {
 		t.Errorf("engine refusal %+v", got)
 	}
 }
+
+func TestOldRAMRefusalKeepsReturnedMemoryHold(t *testing.T) {
+	const gib = 1 << 30
+	tx := &Tx{}
+	job, err := tx.DecodeJob([]byte(`{"id":"job","state":"queued","ram_retries":{"worker":{"at":"2026-01-01T00:00:00Z","usable":2147483648,"held":12884901888,"reason":"tight"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := job.Refusals.RAM("worker")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	m := contract.MachineView{Sample: contract.Sample{
+		At:    at.Add(time.Second),
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: 8 * gib}},
+	}}
+	if !r.Stands(&m, m.Sample.At) {
+		t.Error("refusal cleared when only the job's own RAM came back")
+	}
+	m.Sample.At = at.Add(16 * time.Second)
+	if r.Stands(&m, m.Sample.At) {
+		t.Error("refusal held after the retry delay")
+	}
+}

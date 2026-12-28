@@ -802,13 +802,15 @@ func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
 // something does, and runs every other step for real.
 type compileExit struct {
 	*runtime.Runner
-	exit contract.Exit
+	exit     contract.Exit
+	compiled bool
 }
 
-func (r compileExit) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+func (r *compileExit) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if !slices.Contains(s.Command, compileImage) {
 		return r.Runner.Start(ctx, s)
 	}
+	r.compiled = true
 	p := &scriptedProc{done: make(chan contract.Exit, 1)}
 	p.end(r.exit)
 	return p, nil
@@ -834,13 +836,27 @@ func TestStoppedCompileKeepsTheInstall(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := isolatedWheelCache(t, files.NewSweeper(0))
-			c.project.run = compileExit{c.project.run.(*runtime.Runner), tc.exit}
+			runner := &compileExit{Runner: c.project.run.(*runtime.Runner), exit: tc.exit}
+			c.project.run = runner
 			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
-			if (err != nil) != tc.lost {
-				t.Fatalf("prepare = %v", err)
+			if !runner.compiled {
+				t.Fatalf("prepare did not reach compilation: %v", err)
 			}
-			if err == nil {
-				c.Release(act.Key)
+			if tc.lost {
+				var failure *contract.CauseError
+				if !errors.As(err, &failure) || failure.Cause.Code != contract.CauseContactLost {
+					t.Fatalf("prepare after contact loss: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Release(act.Key)
+			payload, err := os.ReadFile(filepath.Join(c.project.envDir(act.Key), "venv", "payload"))
+			want := append(bytes.Clone(wheels["small-1.0-py3-none-any.whl"]), wheels["large-1.0-py3-none-any.whl"]...)
+			if err != nil || !bytes.Equal(payload, want) {
+				t.Fatalf("published wheel payload: %d bytes, want %d, error %v", len(payload), len(want), err)
 			}
 		})
 	}

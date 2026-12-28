@@ -457,7 +457,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		}
 	}
 	dirs := workDirs(files, strings.Join(command, " "), said)
-	if s.lock == "package-lock.json" && !slices.Contains(files, "pixi.lock") && !slices.Contains(files, "pixi.toml") {
+	if path.Base(s.lock) == "package-lock.json" && !slices.Contains(files, path.Join(path.Dir(s.lock), "pixi.lock")) && !slices.Contains(files, path.Join(path.Dir(s.lock), "pixi.toml")) {
 		// The lock holds the packages but not the Node that runs them.
 		err := s.generate(ctx, root, map[string]bool{"node": true}, dirs)
 		var refused *Refusal
@@ -586,7 +586,8 @@ func (s *spec) supplyTools(ctx context.Context, root string) error {
 	if s.Environment.LockFile != "" || s.Environment.Name != "" || s.Extension != "" || len(s.Run.Command) == 0 {
 		return nil
 	}
-	tools, said, err := namedTools(root, s.Run.Command, s.Run.Command, nil)
+	dir := s.Run.Workdir
+	tools, _, err := namedTools(filepath.Join(root, dir), s.Run.Command, s.Run.Command, nil)
 	if err != nil {
 		return err
 	}
@@ -594,7 +595,7 @@ func (s *spec) supplyTools(ctx context.Context, root string) error {
 		tools[tool] = true
 	}
 	var made suite
-	if err := made.generate(ctx, root, onlyLaunched(tools), workDirs(nil, strings.Join(s.Run.Command, " "), said)); err != nil || made.targets != nil {
+	if err := made.generate(ctx, root, onlyLaunched(tools), workDirs([]string{path.Join(dir, "file")}, dir)); err != nil || made.targets != nil {
 		return nil // the worker may still have it
 	}
 	if made.environment.LockFile != "" {
@@ -716,4 +717,48 @@ func narrowTargets(targets []target, system string) ([]target, error) {
 		return nil, fmt.Errorf("the project's tools aren't locked for %s", system)
 	}
 	return out, nil
+}
+
+// Go keys compiled packages by their source directory unless paths are
+// trimmed. Keep test results out of that cache. Explicit flags take
+// precedence over GOFLAGS, including -trimpath=false and -count=N.
+func (e *entry) defaultGoFlags(ctx context.Context, root, tree string, inputs map[string]string) {
+	if _, set := e.Run.Env["GOFLAGS"]; set || e.Class == "production" || e.WorkerData == "ephemeral" {
+		return
+	}
+	flags := "-count=1"
+	if canTrimGoPaths(ctx, root, tree, inputs) {
+		flags = "-trimpath " + flags
+	}
+	if e.Run.Env == nil {
+		e.Run.Env = make(map[string]string)
+	}
+	e.Run.Env["GOFLAGS"] = flags
+}
+
+// A test may locate fixtures relative to a caller's file. Check the same
+// Git tree we send, including edits. Keep paths if the search fails.
+func canTrimGoPaths(ctx context.Context, root, tree string, inputs map[string]string) bool {
+	// Apple Git uses POSIX ERE. Ignore prose such as "// Caller holds the lock".
+	const callers = `(^|[^[:alnum:]_])[C]aller(s|sFrames)?([^[:alnum:]_]|$)`
+	err := git(ctx, root, "grep", "-q", "-E", "-e", callers, "--and", "--not", "-e", `^[[:space:]]*//`, tree, "--", "*.go").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return false
+	}
+	for name, file := range inputs {
+		if !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		path := under(root, file)
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxDocument {
+			return false
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || regexp.MustCompile(callers).Match(data) {
+			return false
+		}
+	}
+	return true
 }

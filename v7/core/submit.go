@@ -49,10 +49,42 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		}
 		j, err := q.admit(a, rows)
 		if err != errProducerChanged {
+			// A receipt normally precedes the first plan. When a hold might
+			// matter, let the planner test every route before naming a cause.
+			if err == nil && !r.Replicas && j.State == contract.StateQueued && q.holdMayDelay(j, a.variants) {
+				id := j.ID
+				q.mu.Unlock()
+				_ = q.planPass() // acceptance already committed, even if planning fails
+				return q.Job(ctx, id)
+			}
 			return q.readJob(j, err)
 		}
 		q.mu.Unlock()
 	}
+}
+
+// Check the same static restrictions as placement before paying for a
+// synchronous plan. A hold on an unrelated machine cannot explain a wait.
+func (q *Queue) holdMayDelay(job *store.Job, variants []contract.Variant) bool {
+	s := job.Spec
+	if len(q.hostHolds) == 0 || s.After != nil && !dependencyReady(job) {
+		return false
+	}
+	now := q.clock.Now()
+	for id, holds := range q.hostHolds {
+		m := q.machines[id]
+		if m == nil || m.rec.Off != "" || m.rec.Leaving || holds.Active(now).Blocking(s.Project, s.EffectiveClass()) == nil {
+			continue
+		}
+		j, mv := q.staticJob(s), q.staticMachine(m)
+		j.Class, j.Variants = s.EffectiveClass(), variants
+		for i := range variants {
+			if why, _ := j.Never(&variants[i], &mv, true); why == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type admission struct {
@@ -89,7 +121,7 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 			"only replicas and low, preemptible jobs can be limited to spare room"))
 	}
 	keyErr := submitted.ValidateSubmissionKey()
-	fp := submissionFingerprint(r, store.Fingerprint(submitted))
+	fp := submissionFingerprint(r, contract.SubmissionFingerprint(submitted))
 	return &admission{request: r, submitted: submitted, fp: fp, foldErr: foldErr, keyErr: keyErr}
 }
 
@@ -141,6 +173,9 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 		q.mu.RUnlock()
 	}
 	files := stored(spec)
+	if err := q.mayKeep(spec, files); err != nil {
+		return err
+	}
 	filesErr := q.statAll(ctx, "files", false, files)
 	if fileStoreUnavailable(filesErr) {
 		return filesErr
@@ -305,7 +340,9 @@ func (q *Queue) replay(a *admission) (*store.Job, error) {
 		})
 	default:
 		if sub.CancelledAt == nil && sub.Fingerprint != fp {
-			return nil, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
+			return nil, apiErr(409, contract.CodeSubmissionConflict, fmt.Sprintf("submission key is already bound to a different job spec, job %s: "+
+				"its command, settings or files differ, or another version of myce packed the same files. "+
+				"Use a new --key to run this one, or myce wait %s for the result of that one", j.ID, j.ID))
 		}
 		if made := j.MadeRebuilt(); spec.OnlyPlatform && len(made) > 0 {
 			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, made))
@@ -425,6 +462,59 @@ type copyKeeper interface {
 	Named([]contract.OwnedFile)
 	UsePolicy(contract.Policy)
 	Protect(context.Context, []contract.OwnedFile) error
+	Takes(owners map[string]int) error
+}
+
+// mayKeep refuses files that s is about to hold if nothing in reach may keep
+// them, and lets go of those that were already sent. Call without q.mu.
+func (q *Queue) mayKeep(s contract.Spec, files contract.FileManifest) error {
+	b, ok := q.cfg.Blobs.(copyKeeper)
+	if !ok || len(files) == 0 {
+		return nil
+	}
+	err := b.Takes(s.FileOwners())
+	if err != nil {
+		err = errors.Join(err, q.letGo(files))
+	}
+	return err
+}
+
+// letGo has the next sweep remove uploads that nothing else named.
+func (q *Queue) letGo(files contract.FileManifest) error {
+	sent := refs(files)
+	var drop []contract.FileRef
+	err := q.read(func(tx *store.Tx) error {
+		for _, f := range sent {
+			var row store.File
+			ok, err := tx.Get(store.Files, f.SHA256, &row)
+			if err != nil {
+				return err
+			}
+			if ok && len(row.For) == 0 && row.For != nil && !row.Seen.Equal(store.Dropped) {
+				drop = append(drop, f)
+			}
+		}
+		return nil
+	})
+	if err != nil || len(drop) == 0 {
+		return err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tx(func(w *txn) error { w.drop = append(w.drop, drop...); return nil })
+}
+
+// checkHeld checks the files a worker reports for s, and waits until they would
+// survive the queue's machine. Call without q.mu.
+func (q *Queue) checkHeld(ctx context.Context, field string, s contract.Spec, files contract.FileManifest) error {
+	err := q.mayKeep(s, files)
+	if err == nil {
+		err = q.statAll(ctx, field, true, files)
+	}
+	if err == nil {
+		err = q.protect(ctx, s, files)
+	}
+	return err
 }
 
 // specOf is a live job's spec. Caller holds q.mu.
@@ -438,7 +528,12 @@ func (q *Queue) specOf(id string) contract.Spec {
 // protect returns once files, which s is about to hold, would survive the
 // queue's machine. Call without q.mu, before the decision that names them.
 func (q *Queue) protect(ctx context.Context, s contract.Spec, files contract.FileManifest) error {
-	return q.protectFor(ctx, s.FileOwners(), refs(files))
+	err := q.protectFor(ctx, s.FileOwners(), refs(files))
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Code == contract.CodeFileStaysHome {
+		err = errors.Join(err, q.letGo(files))
+	}
+	return err
 }
 
 // checkFiles waits for second copies of owner's files while it checks what the
@@ -496,7 +591,7 @@ func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool,
 				return err
 			}
 			if expired {
-				return reupload(field)
+				return reupload(field, name, ref)
 			}
 			return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
 		}
@@ -511,9 +606,9 @@ func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool,
 // them again and retries. Caller holds q.mu.
 func (q *Queue) fenced(field string, epoch uint64, files ...contract.FileManifest) error {
 	for _, m := range files {
-		for _, ref := range m {
+		for name, ref := range m {
 			if q.fileFenced(ref, epoch) {
-				return reupload(field)
+				return reupload(field, name, ref)
 			}
 		}
 	}
@@ -527,9 +622,9 @@ func (q *Queue) fileFenced(ref contract.FileRef, epoch uint64) bool {
 
 // reupload is the retryable refusal of named bytes retention removed or is
 // removing: the sender uploads them again and retries.
-func reupload(field string) error {
+func reupload(field, name string, ref contract.FileRef) error {
 	return &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy, Field: field, RetryAfter: time.Second,
-		Message: "a named file was removed by retention or is being removed; upload it again and retry"}
+		Message: fmt.Sprintf("file %q (%s) was removed by retention or is being removed; upload it again (myce file put) and retry", name, ref.SHA256)}
 }
 
 // prepareJobs freezes each piece's execution identity before taking q.mu.
@@ -565,6 +660,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 	sib, program := spec.SiblingRecipe(), spec.ProgramRecipe()
 	j := submissionJob(spec, fp, notify, id)
 	j.WorkRecipe, j.Program, j.MemoryRecipe = sib, program, spec.MemoryRecipe()
+	j.NameEnvironment()
 	jobs := []*store.Job{j}
 	files, own := splitFiles(spec.Files)
 	common := store.SharedInputs{Files: &contract.SharedFiles{Files: files}}
@@ -572,6 +668,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 		child := submissionPiece(spec, j.ID, j.Children[i], i)
 		child.TakeInputs(common, own[child.Piece])
 		child.WorkRecipe, child.MemoryRecipe = sib, child.Spec.MemoryRecipe()
+		child.EnvironmentID = j.EnvironmentID
 		child.Program = child.Spec.PieceProgram(program, pieceArgs(child.Spec, spec), child.OwnInputs)
 		jobs = append(jobs, child)
 	}

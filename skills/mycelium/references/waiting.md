@@ -1,13 +1,29 @@
 # Waiting
 
-Detail for "Handle a wait or failure" in [the guide](../SKILL.md#handle-a-wait-or-failure).
 A field your queue doesn't return is unknown, not false.
 
 ## Wait
 
+**Timed machine hold.** Keep submitting normally. Status names the hold and its end. Operators can [set or lift a hold](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#hosts-and-devices).
+
+For a known scratch minimum, set `advanced.disk.min_scratch_bytes` in the
+job file. On a worker sharing the queue's volume, a job waiting only for
+disk can automatically free space from files already verified on cold
+storage. The worker still leaves its disk floor free.
+
 A job submitted with or attached to a [completion receiver](../t3-binding.md)
 sends it one wake; a job with pieces sends one after its pieces settle. Without
 a receiver, nothing wakes you, so wait on the job.
+When a job is still active, `myce wait` says it will report the outcome.
+For one job, `myce wait ID` and ordinary project commands also show a short
+waiting line and a running line if they see those stages. Progress goes to
+stderr. `myce wait --summary` and multi-job waits skip the individual stages.
+Failed commands include the cause, exit code, available last output and
+next step. With `myce wait --summary`, success reports only outcome counts.
+For production jobs and jobs with `worker_data: ephemeral`, summary reports
+give the cause and exit code on failure, with a `myce logs ID` command when
+logs are enabled. Jobs with `logs: none` have no log excerpt.
+Save each ID as it is printed, even if that submission then reports an error.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
@@ -19,14 +35,17 @@ Waits recover through queue stalls and restarts. `myce wait` exits 0 on success,
 `--timeout`, 4 on interruption and 5 when it finds `needs_you`,
 `parity_required` or `cant_run_anywhere`, the holds a submitter fixes. For an
 actionable hold, resolve it and repeat the wait with the same IDs. After
-timeout or interruption, wait again with those IDs. A wait ending early
-leaves the jobs in the queue.
+timeout or interruption, repeat the same wait in the background. Leave off
+an explicit `--timeout` to wait until the outcome. A wait ending early
+leaves the jobs in the queue. Once the jobs settle, a log read cut short
+leaves their verdict intact. An interrupted file download can still end the
+wait early.
 
 It also exits 5 once every job still pending has stalled, with the counts,
 each stall's evidence and the finished jobs' failures in one report. Jobs that
 share a cause share a line. Other running jobs keep the wait open. The
 stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
-wait through.
+wait through. Read `myce logs ID` to see the last output.
 
 ### Stalled or slow
 
@@ -107,7 +126,7 @@ observed by the planner.
 | `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. |
 | `releasing` | mycelium | A stopping attempt still holds resources. The queue is waiting for exact release. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
-| `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
+| `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. A job with a saved place keeps its turn during a memory or disk refresh and can still start elsewhere. |
 | `memory_headroom` | operator | A worker could not allocate RAM. It can retry when a fresh reading shows more usable RAM or that memory pressure cleared. |
 | `disk_headroom` | operator | A worker could not allocate disk space, or the job needs more than it can free now; the detail gives both sizes. The job starts when a fresh reading shows room. |
 | `retrying` | mycelium | Requeued after an attempt ended, or a machine could not start the job, including a failed package build. Mycelium tries that machine again after a minute, then waits twice as long each time in a row it fails, up to 32 minutes. A launch that works or a restarted worker clears the delay. Other eligible machines can take the job sooner. |
@@ -144,8 +163,10 @@ Use `myce status JOB_ID --history` to trace repeated grants. A grant
 withdrawn before delivery spent no execution retry. Read its reason before
 attributing time to setup or the command.
 
-`execution_cause` names the operation, class and `code`, and `reason` says
-what happened in words.
+`execution_cause` names the operation, class and `code`; `reason` says
+what happened. “No command start recorded” means the queue saw no
+command start. An attempt can be granted and fail in setup before its
+command starts. For a failed parent, read its pieces or stages.
 
 - **Memory stop** (`memory_over_expected`): the attempt went over its
   reservation while the machine's RAM was at its reserve. The job moves with
@@ -184,7 +205,7 @@ what happened in words.
 
 | Class | Use |
 | --- | --- |
-| `production` | Work a person or customer waits on. Explicit targets, on machine kinds with accepted output parity (MY-19, MY-51). |
+| `production` | Work a person or customer waits on. Explicit targets, on machine kinds with accepted output parity. |
 | `interactive` | A server used live: a live-hardware service, or a local model server for agents. Never batch work. |
 | `deadline` | A real owner-set date: `--class deadline --deadline RFC3339`. |
 | `experiment` | The default: research, previews, sweeps. |
@@ -253,6 +274,9 @@ the loss in its history. A command failure still ends the job.
 - `spec.job_priority` gives the job’s effective scheduling priority
   (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.
 - `attempt`, `machine` and `allocated_devices`: where it runs.
+- While a model downloads ahead of a grant, `hold.detail` shows the bytes
+  received and an estimated time left once the worker measures a rate.
+  A paused job can reuse partial files until disk reclamation evicts them.
 - After a result, use `worker_setup.staging_seconds` and `staged_bytes` for
   checkpoint and input staging, including local waits from grant receipt.
   `worker_setup.preparation_seconds` covers the rest of setup until the worker

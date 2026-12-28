@@ -177,6 +177,19 @@ esac
             ])
             self.assertFalse((root / 'started').exists())
 
+    def test_release_keeps_restored_cache_without_an_explicit_gocache(self):
+        script = Path(__file__).with_name('gate-test-home.sh')
+        run = subprocess.run(['bash', '-ec', """
+            unset GOCACHE
+            go() { echo "$HOME/$2"; }
+            source "$1"
+            old=$HOME
+            isolate_test_home
+            [[ $HOME != "$old" ]]
+            bash -ec '[[ $GOCACHE == "$1/GOCACHE" && $GOMODCACHE == "$1/GOMODCACHE" ]]' _ "$old"
+        """, '_', script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_timeout_and_exit(self):
         script = Path(__file__).resolve().with_name('go-test-profile.sh')
         with tempfile.TemporaryDirectory() as folder:
@@ -215,6 +228,27 @@ exit 7
                     self.assertIn('fixture output', (root / 'go-test-log.jsonl').read_text())
                     self.assertEqual((root / 'go-test-result.txt').read_text(), 'go test: exit=7\n')
                     self.assertFalse((cache / OBJECT).exists(), 'a failed run left its build cache growth')
+
+    def test_missing_profile_log_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('go-test-profile.sh', 'gate-test-home.sh'):
+                shutil.copy(Path(__file__).with_name(name), scripts)
+            (scripts / 'gate-go-cache.py').write_text(
+                'import os, sys\nos.execvp(sys.argv[1], sys.argv[1:])\n')
+            for name in ('go', 'git', 'uv'):
+                tool = root / name
+                tool.write_text('#!/bin/sh\nprintf "fixture output\\n"\n')
+                tool.chmod(0o755)
+            # tee can still forward Go's output while failing to save it.
+            (root / 'go-test-log.jsonl').mkdir()
+            run = subprocess.run(['bash', 'scripts/go-test-profile.sh', './...'],
+                                 cwd=root, capture_output=True, text=True,
+                                 env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']))
+            self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('go-test-log.jsonl', run.stderr)
 
     def test_gate_bounds_build_cache(self):
         """A failing gate trims stale cache before it builds and after it exits."""
@@ -255,6 +289,19 @@ esac
             for before, after in sizes:
                 self.assertGreater(before, CACHE_CAP)
                 self.assertLessEqual(after, CACHE_CAP)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux test wrapper uses /proc/self/io')
+    def test_disk_fixtures_leave_volatile_scratch(self):
+        wrapper = Path(__file__).resolve().with_name('gate-test-io.py')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            binary = root / 'fixture.test'
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$TMPDIR" "$GOTMPDIR"\n')
+            binary.chmod(0o755)
+            for temp in ('', folder):
+                env = dict(os.environ, TMPDIR='fixtures', GOTMPDIR='build', GATE_TEST_TMPDIR=temp)
+                run = subprocess.run([wrapper, binary], env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout.splitlines()[:2], [temp or 'fixtures', 'build'])
 
     def test_worker_uses_attempt_scratch(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')
@@ -310,7 +357,6 @@ signal.pause()
             env = dict(os.environ, GOCACHE=str(root / 'go-build'), **CACHE_ENV)
             use_selected = r"""
 import os
-import re
 from pathlib import Path
 import subprocess
 import sys
@@ -381,6 +427,24 @@ func TestSlow(t *testing.T) { time.Sleep(300 * time.Millisecond) }
 
 
 class GateTestCostTests(unittest.TestCase):
+    def test_unwritable_step_summary_keeps_test_verdict_and_failure_report(self):
+        parser = Path(__file__).with_name('gate-test-output.py')
+        with tempfile.TemporaryDirectory() as folder:
+            report = Path(folder) / 'failures.txt'
+            env = dict(os.environ, GATE_FAILURE_REPORT=str(report), GITHUB_STEP_SUMMARY=folder)
+            for action in ('pass', 'fail'):
+                with self.subTest(action=action):
+                    events = (
+                        f'{{"Action":"{action}","Package":"mycelium/example","Test":"TestExample","Elapsed":0.1}}\n'
+                        f'{{"Action":"{action}","Package":"mycelium/example","Elapsed":0.1}}\n'
+                    )
+                    proof = subprocess.run([sys.executable, parser, './example'], input=events,
+                                           env=env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proof.returncode, int(action == 'fail'), proof.stderr)
+                    self.assertIn('could not write the step summary', proof.stderr)
+                    self.assertEqual(report.read_text(),
+                                     'mycelium/example: failed (TestExample)\n' if action == 'fail' else '')
+
     def test_real_go_run_reports_slowest_tests_and_package_writes(self):
         scripts = Path(__file__).resolve().parent
         linux = Path('/proc/self/io').exists()

@@ -66,7 +66,7 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 	if err != nil {
 		return err
 	}
-	if err = untar(filepath.Join(stage, "source.tar"), work); err != nil {
+	if err = untar(stage, f.spec.Files, work); err != nil {
 		return err
 	}
 	env := map[string]string{"PATH": os.Getenv("PATH"), "HOME": scratch, "TMPDIR": filepath.Join(scratch, "tmp"),
@@ -90,7 +90,7 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 				path = dir
 			}
 			env["MYCE_INPUT_"+strings.ToUpper(input)] = path
-		case name != "files/.myce-source.tar":
+		case !contract.SourcePart(strings.TrimPrefix(name, "files/")):
 			dest := filepath.Join(work, strings.TrimPrefix(name, "files/"))
 			if err = os.MkdirAll(filepath.Dir(dest), 0700); err == nil {
 				err = os.Link(filepath.Join(stage, file), dest)
@@ -107,9 +107,9 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 		}
 		maps.Copy(env, activation)
 	}
-	run := f.spec.Run.Command
+	run, dir := f.spec.Run.Command, f.spec.Run.Workdir
 	if f.spec.Execution != nil {
-		run = f.spec.Execution.Main.Command
+		run, dir = f.spec.Execution.Main.Command, f.spec.Execution.Main.Workdir
 		maps.Copy(env, f.spec.Execution.Main.Env)
 	}
 	maps.Copy(env, f.spec.Run.Env)
@@ -117,15 +117,15 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 		run = cmd
 	}
 	delete(env, "MYCE_TOKEN")
-	return runOffline(ctx, run, work, env)
+	return runOffline(ctx, run, filepath.Join(work, dir), env)
 }
 
-func untar(archive, dest string) error {
-	f, err := os.Open(archive)
+func untar(stage string, source manifest, dest string) error {
+	f, done, err := openSource(stage, source)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer done()
 	tr := tar.NewReader(f)
 	for {
 		h, err := tr.Next()
@@ -134,6 +134,9 @@ func untar(archive, dest string) error {
 		}
 		if err != nil {
 			return err
+		}
+		if h.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 		p := filepath.Join(dest, filepath.FromSlash(h.Name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
@@ -160,7 +163,11 @@ func buildOffline(ctx context.Context, dir, cache string, e environment, base ma
 		return nil, err
 	}
 	for name, b := range e.Files {
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(file, b, 0600); err != nil {
 			return nil, err
 		}
 	}

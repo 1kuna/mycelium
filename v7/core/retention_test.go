@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,99 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
+
+type logCleanupStore struct {
+	pruningStore
+	reads      int
+	afterRead  func()
+	afterWrite func()
+}
+
+func (s *logCleanupStore) Read(fn func(*store.Tx) error) error {
+	s.reads++
+	err := s.pruningStore.Read(fn)
+	if err == nil && s.afterRead != nil {
+		s.afterRead()
+	}
+	return err
+}
+
+func (s *logCleanupStore) Write(fn func(*store.Tx) error) (uint64, error) {
+	seq, err := s.pruningStore.Write(fn)
+	if err == nil && s.afterWrite != nil {
+		s.afterWrite()
+	}
+	return seq, err
+}
+
+func TestPruneLogsNoneAcrossBatches(t *testing.T) {
+	e := newEnv(t)
+	logsOff := spec("run")
+	logsOff.Logs = "none"
+	active := e.submit(logsOff)
+	done := &store.Job{ID: "finished-private", Spec: logsOff, State: contract.StateFailed, FinishedAt: tptr(t0)}
+	keep := spec("keep")
+	keep.Logs = "keep"
+	kept := e.submit(keep)
+	unset := e.submit(spec("unset"))
+	gone := &store.Job{ID: "vanishing-private", Spec: logsOff, State: contract.StateFailed, FinishedAt: tptr(t0)}
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		if err := tx.PutJob(done); err != nil {
+			return err
+		}
+		if err := tx.PutJob(gone); err != nil {
+			return err
+		}
+		for _, id := range []string{active.ID, done.ID, kept.ID, unset.ID, "missing", gone.ID} {
+			for range pruneBatch + 1 {
+				row := store.LogRow{Job: id, Attempt: 1, At: t0, Text: "PRIVATE_LEGACY_OUTPUT_MARKER"}
+				if _, err := tx.Append(store.Logs, row, id, t0.UnixNano()); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	db := &logCleanupStore{pruningStore: e.q.maintenance()}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db.afterWrite = cancel
+	if err := e.q.privateLogs.prune(ctx, db); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted pass returned %v", err)
+	}
+	must(t, e.q.read(func(tx *store.Tx) error {
+		left, err := tx.Count(store.Logs, "job IN (?, ?)", active.ID, done.ID)
+		if err != nil || left != pruneBatch+2 {
+			t.Fatalf("after first batch: %d rows left, want %d: %v", left, pruneBatch+2, err)
+		}
+		return nil
+	}))
+
+	db.afterWrite = nil
+	db.afterRead = func() {
+		_, err := db.Write(func(tx *store.Tx) error {
+			_, err := tx.Expire(store.Jobs, "id = ?", gone.ID)
+			return err
+		})
+		must(t, err)
+	}
+	must(t, e.q.privateLogs.prune(t.Context(), db))
+	must(t, e.q.read(func(tx *store.Tx) error {
+		for id, want := range map[string]int{active.ID: 0, done.ID: 0, kept.ID: pruneBatch + 1, unset.ID: pruneBatch + 1, "missing": pruneBatch + 1, gone.ID: pruneBatch + 1} {
+			n, err := tx.Count(store.Logs, "job=?", id)
+			if err != nil || n != want {
+				t.Fatalf("job %s has %d rows, want %d: %v", id, n, want, err)
+			}
+		}
+		return nil
+	}))
+	db.afterRead = nil
+	must(t, e.q.privateLogs.prune(t.Context(), db))
+	if db.reads != 2 {
+		t.Fatalf("cleanup read %d times, want one read per attempted pass", db.reads)
+	}
+}
 
 func TestLegacyJobReads(t *testing.T) {
 	t.Parallel()
@@ -172,6 +266,47 @@ func TestWaitPieces(t *testing.T) {
 	}
 }
 
+func TestRetainedFanOutRefusesIncompleteResults(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		parent := &store.Job{ID: "parent", Spec: spec("work"), State: contract.StateSucceeded,
+			Children: []string{"first", "second"}, FinishedAt: tptr(t0)}
+		if err := tx.PutJob(parent); err != nil {
+			return err
+		}
+		for _, id := range parent.Children {
+			if err := tx.PutJob(&store.Job{ID: id, Parent: parent.ID, Piece: id, Spec: parent.Spec,
+				State: contract.StateSucceeded, FinishedAt: tptr(t0), Attempt: 1,
+				Outputs: contract.FileManifest{"out": ref(1)}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e.reopen()
+	job, err := e.q.Job(t.Context(), "parent")
+	must(t, err)
+	if job.FanOut == nil || len(job.FanOut.Results) != 2 || job.CancellationScope == nil || len(job.CancellationScope.Pieces) != 2 {
+		t.Fatalf("retained fan-out did not return both pieces: %+v", job)
+	}
+	_, err = e.q.db.Write(func(tx *store.Tx) error {
+		return tx.Put(store.Jobs, "second", "invalid retained job row", "", 0, 0)
+	})
+	must(t, err)
+	if job, err := e.q.Job(t.Context(), "parent"); err == nil || job.ID != "" {
+		t.Fatalf("retained fan-out returned partial success: %+v, %v", job, err)
+	}
+	_, err = e.q.db.Write(func(tx *store.Tx) error {
+		return tx.Delete(store.Jobs, "second")
+	})
+	must(t, err)
+	if job, err := e.q.Job(t.Context(), "parent"); err == nil || job.ID != "" {
+		t.Fatalf("retained fan-out returned success with a missing child: %+v, %v", job, err)
+	}
+}
+
 func TestPruneSubmissionOwnership(t *testing.T) {
 	t.Parallel()
 	env := newEnv(t)
@@ -194,8 +329,8 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 	if len(heads) != 1 {
 		t.Fatal("missing delivery")
 	}
-	if _, err := m.Job(t.Context(), "expired"); err == nil {
-		t.Fatal("expired job remains")
+	if _, err := m.Job(t.Context(), "expired"); code(err) != contract.CodeJobUnknown {
+		t.Fatalf("lookup of expired job: %v, want job unknown", err)
 	}
 	out := heads[0].Outcome.AfterPost(t0, "", "receiver_http_503", heads[0].Payload.Expires())
 	must(t, m.RecordSubmissionDelivery(t.Context(), fresh.Payload.ID, out))
@@ -248,8 +383,8 @@ func TestRetentionWaitsForRelease(t *testing.T) {
 	_, err = env.q.db.Write(func(tx *store.Tx) error { return tx.PutAttempt(a) })
 	must(t, err)
 	must(t, env.q.PruneRecords(t.Context()))
-	if _, err := env.q.Job(t.Context(), "held"); err == nil {
-		t.Fatal("the released job's records remain")
+	if _, err := env.q.Job(t.Context(), "held"); code(err) != contract.CodeJobUnknown {
+		t.Fatalf("lookup of released job: %v, want job unknown", err)
 	}
 }
 
@@ -314,7 +449,45 @@ func TestAQueueThatWasOffCleansUp(t *testing.T) {
 		env.clock.Advance(24 * time.Hour)
 	}
 	must(t, env.q.PruneRecords(t.Context()))
-	if _, err := env.q.Job(t.Context(), "done"); err == nil {
-		t.Error("the job is still there")
+	if _, err := env.q.Job(t.Context(), "done"); code(err) != contract.CodeJobUnknown {
+		t.Errorf("lookup of finished job: %v, want job unknown", err)
+	}
+}
+
+func TestResumeRefusesExpiredCheckpoint(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	save := ref(9)
+	e.blobs.add(save)
+	must(t, e.q.FileStored(e.ctx, save))
+	// Older queues saved this terminal state on infrastructure failure.
+	// The retained row remains readable after the file retention window.
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "failed-save", Spec: spec("resume"), State: contract.StateFailed,
+			Diagnostic: "infrastructure_retries_exhausted", Queued: t0, FinishedAt: tptr(t0), Revision: 2,
+			Checkpoint: &store.Checkpoint{Generation: 1, Files: contract.FileManifest{"save": save}}})
+	})
+	must(t, err)
+	e.reopen()
+	e.clock.Advance(DefaultFileRetention + time.Second)
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-DefaultFileRetention))
+	must(t, err)
+	if len(condemned) != 1 || condemned[0] != save {
+		t.Fatalf("expected the sweep to condemn the saved file, got %v", condemned)
+	}
+	e.blobs.expire(condemned...)
+	must(t, e.q.FinishFileSweep(e.ctx, condemned))
+	j := e.job("failed-save")
+	if !j.FilesExpired {
+		t.Fatal("fixture should report expired files")
+	}
+	if action := j.FailureAction(); strings.Contains(action, "resume") || !strings.Contains(action, "resubmit") {
+		t.Errorf("failure action still promises a checkpoint: %q", action)
+	}
+	if got, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: j.PauseRevision}); code(err) != contract.CodeResultExpired {
+		t.Errorf("resume with expired files: state %q, error %v", got.State, err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.Revision != j.Revision {
+		t.Fatalf("refused resume changed the retained job: state %q, revision %d", got.State, got.Revision)
 	}
 }

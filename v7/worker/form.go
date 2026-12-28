@@ -8,6 +8,13 @@ import (
 	"mycelium/v7/contract"
 )
 
+// The pipeline exchanges live messages in scratch/pipeline. GPU forms
+// leave reports in scratch/anygpu for formResult, including after adoption.
+// Keep the established paths visible to workers on either side of an upgrade.
+func workerUsesScratch(l *contract.Launch) bool {
+	return l.Pipeline != nil || gpuForm(l)
+}
+
 func gpuForm(l *contract.Launch) bool {
 	return l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU
 }
@@ -60,6 +67,11 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	r, err := anygpu.ReadReport(formDir(a.dirs))
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
+		if res.Success && len(r.Refused) == 0 {
+			res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeHostFault
+			res.Cause = &contract.Cause{Operation: "form", Class: "host", Code: "io_error", Reason: "its GPU translation report could not be read"}
+			return
+		}
 	}
 	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked}
 	if len(r.Mismatch) > 0 {

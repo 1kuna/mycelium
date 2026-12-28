@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -70,8 +71,12 @@ func removeDarwinAttempt(path string, uid uint32) error {
 		return errors.New("attempt root is not a worker-owned directory on the attempts volume")
 	}
 
-	if err := removeDarwinTree(context.Background(), dir, name); err != nil {
-		return fmt.Errorf("remove attempt tree: %w", err)
+	deletion := darwinDeletion{clearUserFlags: true}
+	if err := deletion.emptyFolder(context.Background(), fd, name, tree); err != nil {
+		return fmt.Errorf("empty attempt tree: %w", err)
+	}
+	if err := unlinkDarwinEntry(fd, name, tree, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove attempt root: %w", err)
 	}
 	if err := unix.Fstatat(fd, name, &tree, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("attempt tree still present or unreadable after removal: %v", err)
@@ -79,93 +84,117 @@ func removeDarwinAttempt(path string, uid uint32) error {
 	return nil
 }
 
-// removeDarwinTree deletes name from an opened directory as root. A process of
-// another job can still act as the old account, through a set-user-ID program
-// it left, and change the tree meanwhile. So every step starts from an open
-// folder and never follows a link or enters another volume. It goes on past
-// anything it cannot delete and returns the first such error.
-func removeDarwinTree(ctx context.Context, dir *os.File, name string) error {
-	var st unix.Stat_t
-	if err := unix.Fstat(int(dir.Fd()), &st); err != nil {
-		return err
-	}
-	return removeDarwinEntry(ctx, int(dir.Fd()), name, st.Dev)
+type darwinDeletion struct {
+	verify         func() error
+	clearUserFlags bool
 }
 
-func removeDarwinEntry(ctx context.Context, parent int, name string, device int32) error {
+// Descend only into the directory that was inspected, on the parent's volume.
+// A link is only ever the operand of unlinkat, never a directory to open.
+func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string, expected unix.Stat_t) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var st unix.Stat_t
-	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return &fs.PathError{Op: "stat", Path: name, Err: err}
-	}
-	if st.Dev != device {
-		return &fs.PathError{Op: "remove", Path: name, Err: unix.EXDEV}
-	}
-	var first error
-	flag := 0
-	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-		first = removeDarwinEntries(ctx, parent, name, device)
-		flag = unix.AT_REMOVEDIR
-	} else if st.Flags&(unix.UF_IMMUTABLE|unix.UF_APPEND) != 0 {
-		unlockDarwinFile(parent, name, device)
-	}
-	err := unix.Unlinkat(parent, name, flag)
-	if err == nil || errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if first == nil {
-		first = &fs.PathError{Op: "remove", Path: name, Err: err}
-	}
-	return first
-}
-
-func removeDarwinEntries(ctx context.Context, parent int, name string, device int32) error {
 	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return &fs.PathError{Op: "open", Path: name, Err: err}
+		return err
 	}
-	dir := os.NewFile(uintptr(fd), name)
-	defer dir.Close()
-	// Check what was opened: the name may have changed since it was looked at.
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	if st.Dev != device {
-		return &fs.PathError{Op: "remove", Path: name, Err: unix.EXDEV}
+	if st.Dev != expected.Dev || st.Ino != expected.Ino {
+		return unix.ESTALE
 	}
-	clearDarwinLock(fd, st)
-	names, first := dir.Readdirnames(-1)
-	for _, child := range names {
-		if err := removeDarwinEntry(ctx, fd, child, device); err != nil && first == nil {
-			first = err
+	if d.clearUserFlags {
+		clearDarwinUserFlags(fd, st)
+	}
+	for {
+		var first error
+		removed := false
+		err := visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
+			flags := 0
+			var entry unix.Stat_t
+			err := unix.Fstatat(fd, child, &entry, unix.AT_SYMLINK_NOFOLLOW)
+			if err == nil && entry.Dev != expected.Dev {
+				err = unix.EXDEV
+			}
+			if err == nil && entry.Mode&unix.S_IFMT == unix.S_IFDIR {
+				err = d.emptyFolder(ctx, fd, child, entry)
+				flags = unix.AT_REMOVEDIR
+			}
+			if err == nil {
+				if d.clearUserFlags && flags == 0 && entry.Flags&darwinUserLockFlags != 0 && entry.Nlink == 1 {
+					unlockDarwinFile(fd, child, entry)
+				}
+				// The initial account census can go stale while descending.
+				if d.verify != nil {
+					if err := d.verify(); err != nil {
+						return err
+					}
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				err = unlinkDarwinEntry(fd, child, entry, flags)
+			}
+			if err == nil {
+				removed = true
+			} else if first == nil && !errors.Is(err, fs.ErrNotExist) {
+				first = &fs.PathError{Op: "remove", Path: child, Err: err}
+			}
+			return nil
+		})
+		if first != nil || err != nil {
+			return errors.Join(first, err)
+		}
+		// Unlinks can invalidate the read offset. Check from the beginning and
+		// make another pass if we made progress and there are entries left.
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if _, err := f.Readdirnames(1); err == io.EOF {
+			return nil
+		} else if err != nil || !removed {
+			return errors.Join(unix.ENOTEMPTY, err)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
 		}
 	}
-	return first
 }
 
-// unlockDarwinFile clears the flags that keep a file from being deleted. A
-// file with another name may belong to something outside the tree.
-func unlockDarwinFile(parent int, name string, device int32) {
+func unlinkDarwinEntry(parent int, name string, expected unix.Stat_t, flags int) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if st.Dev != expected.Dev || st.Ino != expected.Ino {
+		return unix.ESTALE
+	}
+	return unix.Unlinkat(parent, name, flags)
+}
+
+const darwinUserLockFlags = unix.UF_IMMUTABLE | unix.UF_APPEND
+
+func unlockDarwinFile(parent int, name string, expected unix.Stat_t) {
+	// O_SYMLINK opens a link itself. O_EVTONLY avoids opening special files
+	// for data access. Leave files with links outside the attempt untouched.
 	fd, err := unix.Openat(parent, name, unix.O_EVTONLY|unix.O_SYMLINK|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return
 	}
 	defer unix.Close(fd)
 	var st unix.Stat_t
-	if unix.Fstat(fd, &st) == nil && st.Dev == device && st.Nlink == 1 && st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		clearDarwinLock(fd, st)
+	if unix.Fstat(fd, &st) == nil && st.Dev == expected.Dev && st.Ino == expected.Ino && st.Nlink == 1 && st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		clearDarwinUserFlags(fd, st)
 	}
 }
 
-func clearDarwinLock(fd int, st unix.Stat_t) {
-	const locked = unix.UF_IMMUTABLE | unix.UF_APPEND
-	if st.Flags&locked != 0 {
-		_ = unix.Fchflags(fd, int(st.Flags&^locked))
+func clearDarwinUserFlags(fd int, st unix.Stat_t) {
+	if st.Flags&darwinUserLockFlags != 0 && st.Flags&(unix.SF_IMMUTABLE|unix.SF_APPEND) == 0 {
+		_ = unix.Fchflags(fd, int(st.Flags&^darwinUserLockFlags))
 	}
 }

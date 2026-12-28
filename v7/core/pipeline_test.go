@@ -13,7 +13,7 @@ import (
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
 	t.Parallel()
-	for _, change := range []string{"host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
+	for _, change := range []string{"timed hold", "host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
 		t.Run(change, func(t *testing.T) {
 			e, inv, _ := wholeDeviceFixture(t)
 			inv.Devices[0].Fingerprint = "model GPU-first driver 1"
@@ -28,6 +28,9 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 					f.inventory.Devices[0].Fingerprint = "model GPU-second driver 1"
 				}
 				f.checkin("m1", "initial", "", running(f.worker.Replica))
+			case "timed hold":
+				_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: "hold", Hold: &contract.HostHold{Reason: "quiet", Until: e.clock.Now().Add(time.Hour)}})
+				must(t, err)
 			case "qualification window":
 				doc := "version: 1\nextension_device_holds:\n- {machine: m1, identity: original, qualification_only: true, digest: " + strings.Repeat("a", 64) + "}\n"
 				_, err := e.q.SetPolicy(e.ctx, []byte(doc), 0)
@@ -347,5 +350,33 @@ func TestItemCancelKeepsSiblingLeases(t *testing.T) {
 	}
 	if got := pass(30); !got.Drain {
 		t.Fatal("kept a resident that ignores the cancel of its only item")
+	}
+}
+
+func TestPipelineSubmitReportsIndependentStageErrors(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	stage := spec("resident")
+	stage.After = &contract.PieceDependency{Job: "upstream"}
+	stage.Isolation = "native"
+	s := contract.Spec{Name: "pipeline", Project: "p", SubmissionKey: "invalid-stage",
+		Pipeline: &contract.PipelineSpec{
+			Stages: []contract.PipelineStage{{Name: "stage", Job: stage, IdleTimeout: "tomorrow"}},
+			Tasks:  []contract.PipelineTask{{Key: "task"}},
+		}}
+	_, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s})
+	var refusal *contract.APIError
+	if !errors.As(err, &refusal) || refusal.Status != 400 {
+		t.Fatalf("submit error: %v", err)
+	}
+	for _, message := range []string{
+		"stage edges and task inputs belong to the pipeline",
+		"resident stages require the sandboxed mailbox runtime",
+		"protocol 1 takes 1 to 256 items",
+		"idle_timeout must be a nonnegative duration",
+	} {
+		if !strings.Contains(refusal.Message, message) {
+			t.Errorf("missing %q from %v", message, refusal)
+		}
 	}
 }

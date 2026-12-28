@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,6 +101,17 @@ func TestCheck(t *testing.T) {
 	}
 	if err := Check("testdata/golden/projects/quickstart/examples/quickstart.yaml", "missing"); err == nil {
 		t.Fatal("missing entry passed")
+	}
+}
+
+func TestCheckRejectsInvalidBatchWallTime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "job.yaml")
+	const job = "project: report\nname: sample\nrun: {command: ['true']}\nneeds: {platform: cpu, memory_gb: 1}\nwall_time: invalid\n"
+	if err := os.WriteFile(path, []byte(job), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(path, ""); err == nil || !strings.Contains(err.Error(), "wall_time") {
+		t.Fatalf("Check returned %v, want an invalid wall_time error", err)
 	}
 }
 
@@ -445,5 +457,46 @@ func TestConcurrentFreezeReconcilesKey(t *testing.T) {
 	stages, err := filepath.Glob(filepath.Join(".mycelium", "receipts", ".freeze-*"))
 	if err != nil || len(stages) != 0 {
 		t.Fatalf("unpublished freezes remain: %v %v", stages, err)
+	}
+}
+
+func TestCheckRefusesMisspelledFailureReportFields(t *testing.T) {
+	documents := []string{
+		"project: fixture\nrun: {command: [true]}\nadvanced:\n  keep_on_failure: [run.log, {path: junit.xml, %s: pytest-junit}]\n",
+		"project: fixture\nentries:\n  test:\n    run: {command: [true]}\n    advanced:\n      keep_on_failure: [run.log, {path: junit.xml, %s: pytest-junit}]\n",
+	}
+	for i, doc := range documents {
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("spec-%d.yaml", i))
+		for _, field := range []string{"formatt", "format"} {
+			if err := os.WriteFile(path, []byte(fmt.Sprintf(doc, field)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := Check(path, "")
+			if field == "formatt" {
+				if err == nil || !strings.Contains(err.Error(), field) {
+					t.Errorf("spec %d accepted %q: %v", i, field, err)
+				}
+			} else if err != nil {
+				t.Errorf("spec %d rejected %q: %v", i, field, err)
+			}
+		}
+	}
+}
+
+func TestEntryStartsInItsWorkdir(t *testing.T) {
+	const adapter = "adapter.yaml"
+	dir, _ := checkout(t, map[string]string{"web/page.txt": "hello\n", adapter: "project: p\nentries:\n" +
+		"  run:\n    run: {command: [cmp, page.txt, ../web/page.txt], workdir: web}\n" +
+		"  execution:\n    execution: {main: {command: [cmp, page.txt, ../web/page.txt], workdir: web}}\n"})
+	t.Chdir(dir)
+	sub, _ := freezeEntry(t, adapter, "run", contract.Overrides{})
+	if sub.Spec.Run.Workdir != "web" {
+		t.Fatalf("workdir: %q", sub.Spec.Run.Workdir)
+	}
+	smoketest.Require(t)
+	for _, entry := range []string{"run", "execution"} {
+		if err := Smoke(t.Context(), adapter, entry, "", nil); err != nil {
+			t.Errorf("%s: %v", entry, err)
+		}
 	}
 }

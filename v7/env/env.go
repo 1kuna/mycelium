@@ -65,6 +65,8 @@ type Cache struct {
 	project         *Cache
 	buildsIsolated  atomic.Bool // the last IsolatedBuildStatus passed
 	sharedWheels    *Cache
+	pixiFallback    func()
+	pixiArchives    *Cache // only for private attempts allowed to retain public downloads
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	images          ImageShare    // publishes and fetches built images; nil keeps them local
 	shareSlot       chan struct{} // one image upload at a time per machine
@@ -110,6 +112,7 @@ const pixiBuildVersion = 1
 
 // marker is written last into a built environment: the build is complete.
 type marker struct {
+	GoCacheVersion      int               `json:"go_cache_version,omitempty"` // preparation considered, including a cold fallback
 	NPMBuildVersion     int               `json:"npm_build_version,omitempty"`
 	PixiBuildVersion    int               `json:"pixi_build_version,omitempty"`
 	Key                 string            `json:"key"`
@@ -338,7 +341,7 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 
 // Attempt-owned installers use the same disk admission without adding
 // their working trees to retention.
-func (c *Cache) privateCache(root string) *Cache {
+func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
 	return private
@@ -428,7 +431,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		}
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
-		c = c.privateCache(r.PrivateRoot)
+		c = c.privateCache(r.PrivateRoot, r.Logs)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
 	}
@@ -464,7 +467,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 				// until that verdict is known so a refusal can carry it.
 				var output installerOutput
 				checkLogs := logs
-				if !r.Recheck {
+				if !r.Recheck && !r.PrivateOutput {
 					checkLogs = struct{ io.Writer }{&output}
 				}
 				err = c.qualify(ctx, routes, r, act, checkLogs)
@@ -533,7 +536,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 			r.ViewRoot = "" // ordinary recipes retry through their regular installer
 		}
 		if r.PrivateRoot != "" {
-			private := c.privateCache(r.PrivateRoot)
+			private := c.privateCache(r.PrivateRoot, r.Logs)
 			r.CacheOnly = false
 			r.ViewRoot = ""
 			recipe.PublicPackages = false
@@ -556,8 +559,7 @@ func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, e
 
 // command resolves an extension variant's main command and sidecars for
 // one launch: placeholders filled from the environments they name (each
-// built and held with the main one), the job's arguments appended (MY-12:
-// only the exact target's variant, never a fallback).
+// built and held with the main one), the job's arguments appended (only the exact target's variant, never a fallback).
 func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
 	x := r.Extension
 	v, ok := requestVariant(r)
@@ -694,7 +696,10 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	argv = expand(argv, extDir, cache, map[string]contract.Activation{v.Execution.Main.Environment: act})
 	sum := sha256.Sum256([]byte(x.Digest + "\x00" + strings.Join(argv, "\x00")))
 	done := filepath.Join(cache, ".myce-setup-"+hex.EncodeToString(sum[:8])+".json")
-	unlock := c.lockKey(act.Key)
+	unlock, err := c.lockKeyContext(ctx, act.Key)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	if _, err := os.Stat(done); err == nil {
 		return nil
@@ -811,6 +816,10 @@ func (m marker) matches(r contract.EnvironmentRecipe) bool {
 }
 
 func (m marker) currentBuild() bool {
+	return m.installed() && !m.needsGoCache(runtime.GOOS)
+}
+
+func (m marker) installed() bool {
 	// Before pixi_build_version, a Pixi layer showed as CONDA_PREFIX in Activation.
 	pixi := m.Backend == "pixi" || m.Activation["CONDA_PREFIX"] != "" || m.PixiBuildVersion != 0
 	return (!strings.HasPrefix(m.Key, npmCachePrefix) || m.NPMBuildVersion == npmBuildVersion) &&
@@ -881,7 +890,13 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 	}()
 
-	if m.matches(r) {
+	if m.Key == r.Key && m.installed() {
+		// Never take the destructive replacement path for an optional cache.
+		if m.needsGoCache(runtime.GOOS) {
+			if err := c.upgradeGoCache(ctx, dir, req, &m, logs); err != nil {
+				return contract.Activation{}, err
+			}
+		}
 		c.touch(r.Key)
 		if req.BackgroundRAM == 0 {
 			files.Read(c.sweep, r.Key, 0, m.Bytes) // its build time is its cost (marker)
@@ -1155,6 +1170,17 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
+	if r.Backend == "pixi" && c.pixiArchives != nil && req.RecordPublicEnvironment != nil && !req.AttemptOnly {
+		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment, c.pixiFallback)
+		if err != nil {
+			return marker{}, err
+		}
+		if server != nil {
+			defer server.release()
+			r.Files = maps.Clone(r.Files)
+			r.Files["pixi.lock"] = lock
+		}
+	}
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
@@ -1274,6 +1300,12 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		activate(m.Activation, layer)
 	}
+	if m.needsGoCache(runtime.GOOS) {
+		c.prepareGoCache(ctx, dir, req, &m)
+		if err := ctx.Err(); err != nil {
+			return marker{}, err
+		}
+	}
 	if npm {
 		m.NPMBuildVersion = npmBuildVersion
 		// npm ci can leave no directory for a lock with zero packages.
@@ -1381,7 +1413,10 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	if custody != "" {
 		root = filepath.Dir(custody)
 	}
-	_, installer := logs.(*installerOutput)
+	output, installer := logs.(*installerOutput)
+	if installer {
+		output.private = req.PrivateOutput
+	}
 	if installer {
 		home := dir
 		if runtime.GOOS == "windows" {
@@ -1394,7 +1429,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
-		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, Share: req.Share, Check: stage == contract.OverlayQualification}
+		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, DiscardOutput: req.PrivateOutput && !installer, Share: req.Share, Check: stage == contract.OverlayQualification}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
@@ -1618,6 +1653,10 @@ func IsInstallerExit(err error) bool {
 // qualificationFailure says whether err is a verdict on the extension. A check
 // that the machine ended is none.
 func qualificationFailure(err error) bool {
+	var refusal *contract.CauseError
+	if errors.As(err, &refusal) && refusal.Cause.Class == "host" {
+		return false
+	}
 	var exit *buildStepExit
 	if errors.As(err, &exit) && exit.exit.Cause != nil && exit.exit.Cause.Class == "host" {
 		return false
@@ -1721,14 +1760,20 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 			}
 			// Private diagnostics can include paths or command output.
 			reason := "see the earlier check's log"
-			if c == routes && r.PrivateRoot == "" {
+			if r.PrivateOutput {
+				reason = "the qualification command failed"
+			} else if c == routes && r.PrivateRoot == "" {
 				reason = err.Error()
 			}
 			verdict := base
 			verdict.At, verdict.Failed = time.Now().UTC(), reason
 			rec, _ := json.Marshal(verdict)
-			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
-				_ = writeFile(failed, rec)
+			saveErr := os.MkdirAll(filepath.Dir(failed), 0700)
+			if saveErr == nil {
+				saveErr = writeFile(failed, rec)
+			}
+			if saveErr != nil {
+				fmt.Fprintln(logs, "could not save the failed qualification")
 			}
 		}
 		return err
@@ -1780,6 +1825,12 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		defer cancel()
 	}
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r, 0, logs, custody, &act, r.ViewRoot, contract.OverlayQualification); err != nil {
+		var refusal *contract.CauseError
+		if errors.As(err, &refusal) && refusal.Cause.Class == "host" && preparationHeadroom(err) == nil {
+			cause := refusal.Cause
+			cause.Operation = "qualification"
+			return &contract.CauseError{Cause: cause, Err: err}
+		}
 		var exit *buildStepExit
 		if !qualificationFailure(err) && errors.As(err, &exit) && exit.exit.Cause != nil && preparationHeadroom(err) == nil {
 			return &contract.CauseError{Cause: contract.Cause{Operation: "qualification", Class: "host", Code: exit.exit.Cause.Code,

@@ -1,11 +1,18 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,11 +28,18 @@ type survivingBlobs struct {
 	*fakeBlobs
 	pending bool
 	damaged bool
+	away    bool // private files can't be kept
 	policy  contract.Policy
 	asked   []contract.OwnedFile
 }
 
-func (b *survivingBlobs) Named([]contract.OwnedFile)  {}
+func (b *survivingBlobs) Named([]contract.OwnedFile) {}
+func (b *survivingBlobs) Takes(owners map[string]int) error {
+	if b.away && owners["private"] != 0 {
+		return apiErr(507, contract.CodeFileStaysHome, "not here")
+	}
+	return nil
+}
 func (b *survivingBlobs) UsePolicy(p contract.Policy) { b.policy = p }
 func (b *survivingBlobs) Protect(_ context.Context, files []contract.OwnedFile) error {
 	b.asked = files
@@ -108,7 +122,7 @@ assets:
 			}
 			present, statErr := blobs.Stat(ctx, ref)
 			must(t, statErr)
-			if code(err) != contract.CodeFileStoreBusy || present {
+			if code(err) != contract.CodeFileStoreBusy || !strings.Contains(err.Error(), `"asset" (`+ref.SHA256) || present {
 				t.Fatalf("registration returned %v, asset present after sweep: %v", err, present)
 			}
 			if _, err := e.q.Extension(ctx, "tool@1"); code(err) != "extension_unknown" {
@@ -126,6 +140,71 @@ assets:
 			if len(refs) != 0 {
 				t.Fatalf("sweep condemned a registered extension's asset: %v", refs)
 			}
+		})
+	}
+}
+
+// The queue's machine lost an asset, and the share lacks it or is down. Another
+// machine's copy is enough to register. Without one, the answer names the asset,
+// and uploading it again is all it takes.
+func TestExtensionRegistrationWithoutTheQueuesOwnCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		down, elsewhere bool
+	}{
+		{"share lacks it, a machine has it", false, true},
+		{"share down, a machine has it", true, true},
+		{"share lacks it, nobody has it", false, false},
+		{"share down, nobody has it", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			root, share := t.TempDir(), filepath.Join(t.TempDir(), "share")
+			must(t, os.Mkdir(share, 0o700))
+			s, err := files.OpenStore(root, 1)
+			must(t, err)
+			e.cfg.Blobs = s
+			e.reopen()
+			s.WithColdTier(share, "", 1, e.q, e.clock, nil)
+
+			ctx, data := t.Context(), "extension asset"
+			ref := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(data))), SizeBytes: int64(len(data))}
+			upload := func() {
+				must(t, s.Put(ctx, strings.NewReader(data), ref))
+				must(t, e.q.FileStored(ctx, ref))
+			}
+			upload()
+			must(t, os.Remove(filepath.Join(root, "blobs", ref.SHA256[:2], ref.SHA256)))
+			if tc.down {
+				must(t, os.Remove(share))
+			}
+			if tc.elsewhere {
+				held, kept := []contract.FileRef{ref}, []string{ref.SHA256}
+				body, err := json.Marshal(contract.Holdings{Machine: "m1", Session: "s1", Version: contract.HoldingsVersion(held, kept), Files: held, Kept: kept,
+					Peer: &contract.PeerEndpoint{Port: 1, Pin: ref.SHA256}})
+				must(t, err)
+				reply := httptest.NewRecorder()
+				s.Handler().ServeHTTP(reply, httptest.NewRequest(http.MethodPost, "/api/files/holdings", bytes.NewReader(body)))
+				if reply.Code != http.StatusOK {
+					t.Fatalf("the machine's report: %d %s", reply.Code, reply.Body)
+				}
+			}
+			x := contract.Extension{Name: "x", Version: "1", Digest: strings.Repeat("a", 64), Assets: contract.FileManifest{"weights.bin": ref}}
+			for range 2 { // time alone doesn't bring it back
+				_, err = e.q.AddExtension(ctx, x)
+				if tc.elsewhere {
+					must(t, err)
+					return
+				}
+				if code(err) != contract.CodeFileStoreUnavailable || !strings.Contains(err.Error(), `"weights.bin" (`+ref.SHA256) || !strings.Contains(err.Error(), "myce file put") {
+					t.Fatalf("registration without the asset: %v", err)
+				}
+				e.clock.Advance(24 * time.Hour)
+			}
+			upload()
+			_, err = e.q.AddExtension(ctx, x)
+			must(t, err)
 		})
 	}
 }
@@ -174,6 +253,87 @@ func TestNothingIsDecidedBeforeItsFilesWouldSurvive(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.State != contract.StateSucceeded {
 		t.Fatalf("state %s", got.State)
+	}
+}
+
+// Away from home and without the NAS, the queue takes no private file. One that
+// was sent goes, unless other work named it. Other jobs go on, and a private
+// result waits with its worker.
+func TestPrivateFilesWaitForTheirPlace(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	b := &survivingBlobs{fakeBlobs: e.blobs}
+	e.cfg.Blobs = b
+	e.reopen()
+	private := spec("true")
+	private.WorkerData, private.Files, private.Outputs = contract.WorkerDataEphemeral, contract.FileManifest{"in": ref(1)}, map[string]string{"out": "out"}
+	e.blobs.add(ref(1), ref(2), ref(3), ref(4))
+	j := e.submit(private)
+	r := e.start("m", "s")
+
+	b.away = true
+	for _, f := range []contract.FileRef{ref(2), ref(3), ref(4)} {
+		must(t, e.q.FileStored(e.ctx, f))
+	}
+	open := spec("true")
+	open.Files = contract.FileManifest{"in": ref(3)}
+	e.submit(open)
+	private.Name, private.Files = "late", contract.FileManifest{"in": ref(2), "shared": ref(3)}
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: private}); code(err) != contract.CodeFileStaysHome {
+		t.Fatalf("a private file is kept away from home: %v", err)
+	}
+	outputs := contract.FileManifest{"out": ref(4)}
+	if err := e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs); code(err) != contract.CodeFileStaysHome {
+		t.Fatalf("a private result is kept away from home: %v", err)
+	}
+	select {
+	case <-e.q.FilesDropped():
+	default:
+		t.Error("no sweep comes")
+	}
+	gone, err := e.q.CondemnFiles(e.ctx, time.Time{})
+	must(t, err)
+	if len(gone) != 2 || slices.Contains(gone, ref(1)) || slices.Contains(gone, ref(3)) {
+		t.Errorf("removed: %v", gone)
+	}
+	e.blobs.expire(gone...)
+	must(t, e.q.FinishFileSweep(e.ctx, gone))
+
+	// Its worker learns that without sending the file again, and does so once.
+	if err := e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs); code(err) != contract.CodeFileStaysHome {
+		t.Fatal(err)
+	}
+	b.away = false
+	if err := e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs); code(err) != contract.CodeFileStoreBusy {
+		t.Fatal(err)
+	}
+	e.blobs.add(ref(4))
+	must(t, e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs))
+	if got := e.job(j.ID); got.State != contract.StateSucceeded {
+		t.Errorf("state %s", got.State)
+	}
+}
+
+// What another machine hands back is judged by whose it is.
+func TestOwnersOfWhatIsHandedBack(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.blobs.add(ref(1), ref(2))
+	must(t, e.q.FileStored(e.ctx, ref(2)))
+	open, private := spec("true"), spec("true")
+	open.Files = contract.FileManifest{"in": ref(1)}
+	private.Name, private.Project, private.WorkerData = "private", "elsewhere", contract.WorkerDataEphemeral
+	e.submit(open)
+	e.submit(private)
+	for sha, want := range map[string]map[string]int{ref(1).SHA256: open.FileOwners(), ref(2).SHA256: nil, ref(3).SHA256: nil} {
+		if got, err := e.q.FileOwners(sha); err != nil || !maps.Equal(got, want) {
+			t.Errorf("%s: %v, want %v: %v", sha[:4], got, want, err)
+		}
+	}
+	for project, want := range map[string]map[string]int{open.Project: open.FileOwners(), "elsewhere": private.FileOwners(), "unknown": nil} {
+		if got := e.q.ProjectOwners(func(p string) bool { return p == project }); !maps.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", project, got, want)
+		}
 	}
 }
 
@@ -247,8 +407,8 @@ func TestAFileKeepsItsOwners(t *testing.T) {
 		t.Fatalf("seen %s, want %s", row.Seen, want)
 	}
 
-	// A project that names it later joins them, even once nobody held it.
-	_, err = e.q.db.Write(func(tx *store.Tx) error { return tx.DropFiles(f) })
+	// Requesting early removal does not erase its owners.
+	_, err = e.q.db.Write(func(tx *store.Tx) error { return tx.DropFiles(e.clock.Now(), f) })
 	must(t, err)
 	s = spec("true")
 	s.Project, s.Files = "late", contract.FileManifest{"in": f}

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,27 +23,49 @@ import (
 	"mycelium/v7/runtime"
 )
 
+var procMeminfo = "/proc/meminfo"
+
 func meminfo() (map[string]uint64, error) {
-	f, err := os.Open("/proc/meminfo")
+	f, err := os.Open(procMeminfo)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return readMeminfo(f)
+}
+
+func readMeminfo(r io.Reader) (map[string]uint64, error) {
 	out := map[string]uint64{}
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		k, v, ok := strings.Cut(sc.Text(), ":")
 		if ok {
-			kb, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
+			value, inKB := strings.CutSuffix(strings.TrimSpace(v), " kB")
+			if !inKB {
+				continue // kernel counts such as HugePages_Total are not byte readings
+			}
+			kb, err := strconv.ParseUint(value, 10, 54)
+			if err != nil {
+				continue // each caller requires only the counters it uses
+			}
 			out[k] = kb << 10
 		}
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func totalRAM() (uint64, error) {
 	m, err := meminfo()
-	return m["MemTotal"], err
+	if err != nil {
+		return 0, err
+	}
+	if total := m["MemTotal"]; total != 0 {
+		return total, nil
+	}
+	return 0, errors.New("probe: /proc/meminfo has no usable MemTotal")
 }
 
 func hostMemory() (contract.Pool, error) {
@@ -59,7 +82,9 @@ func hostMemory() (contract.Pool, error) {
 	pool := contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
 		ReclaimableBytes: avail - min(avail, m["MemFree"])}
 	if mayDrop() {
-		pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(cleanCache(m), time.Now()))
+		if clean, ok := cleanCache(m); ok {
+			pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(clean, time.Now()))
+		}
 	} else {
 		pool.CacheAdvice = contract.CacheNeedsPermission
 	}
@@ -71,6 +96,10 @@ func readCPU() (uint64, uint64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	return readCPUTicks(data)
+}
+
+func readCPUTicks(data []byte) (uint64, uint64, error) {
 	line, _, _ := strings.Cut(string(data), "\n")
 	f := strings.Fields(line)
 	if len(f) < 9 || f[0] != "cpu" {
@@ -78,7 +107,11 @@ func readCPU() (uint64, uint64, error) {
 	}
 	n := make([]uint64, 8)
 	for i := range n {
-		n[i], _ = strconv.ParseUint(f[i+1], 10, 64)
+		value, err := strconv.ParseUint(f[i+1], 10, 64)
+		if err != nil {
+			return 0, 0, errors.New("probe: malformed /proc/stat CPU counter")
+		}
+		n[i] = value
 	}
 	busy := n[0] + n[1] + n[2] + n[5] + n[6] + n[7] // user nice system irq softirq steal
 	return busy, busy + n[3] + n[4], nil            // + idle iowait
@@ -237,8 +270,12 @@ func nvidiaQuery(ctx context.Context, fields string) (map[string][]string, error
 		return nil, fmt.Errorf("probe: nvidia-smi: %w", err)
 	}
 	out := map[string][]string{}
+	columns := strings.Count(fields, ",") + 1
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		f := strings.Split(line, ",")
+		if len(f) < columns {
+			continue
+		}
 		for i := range f {
 			f[i] = strings.TrimSpace(f[i])
 		}
@@ -351,13 +388,20 @@ type owner struct {
 	ac, cool bool
 }
 
-func ownerSignals() owner {
-	return owner{idle: loginIdle(), ac: onMains(), cool: cool()}
+func ownerSignals(ctx context.Context) owner {
+	return owner{idle: loginIdle(ctx), ac: onMains(), cool: cool()}
 }
 
 type pressureReading struct {
 	file  *os.File
 	until time.Time
+}
+
+func (p *pressureReading) close() {
+	if p.file != nil {
+		p.file.Close()
+		p.file = nil
+	}
 }
 
 // The kernel notifies at most once per window, so a stall counts as current
@@ -396,19 +440,22 @@ func (p *pressureReading) read(now time.Time) bool {
 
 // loginIdle is the shortest idle time of an active graphical or terminal
 // session (logind's idle hint), or -1 when logind reports none.
-func loginIdle() time.Duration {
-	out, err := exec.Command("loginctl", "list-sessions", "--no-legend").Output()
+func loginIdle(ctx context.Context) time.Duration {
+	out, err := exec.CommandContext(ctx, "loginctl", "list-sessions", "--no-legend").Output()
 	if err != nil {
 		return -1
 	}
 	awake, _ := clocks()
 	best := time.Duration(-1)
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if ctx.Err() != nil {
+			break
+		}
 		f := strings.Fields(line)
 		if len(f) == 0 {
 			continue
 		}
-		raw, err := exec.Command("loginctl", "show-session", f[0], "-p", "Active", "-p", "Class", "-p", "IdleHint", "-p", "IdleSinceHintMonotonic").Output()
+		raw, err := exec.CommandContext(ctx, "loginctl", "show-session", f[0], "-p", "Active", "-p", "Class", "-p", "IdleHint", "-p", "IdleSinceHintMonotonic").Output()
 		if err != nil {
 			continue
 		}

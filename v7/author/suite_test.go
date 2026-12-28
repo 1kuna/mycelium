@@ -60,6 +60,58 @@ func TestWorktreeWithoutCommit(t *testing.T) {
 	}
 }
 
+func TestWorktreeRechecksSameSizeEdits(t *testing.T) {
+	dir, run := checkout(t, map[string]string{"run.py": "print(0)"})
+	// Simulate a filesystem where a second write has indistinguishable
+	// stat data, without depending on the clock or Git's timestamp precision.
+	run("config", "core.trustctime", "false")
+	stamp := time.Unix(1234567890, 0)
+	touch := func(name string) {
+		t.Helper()
+		if err := os.Chtimes(filepath.Join(dir, name), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFiles(t, dir, map[string]string{"run.py": "print(1)"})
+	touch("run.py")
+	run("add", "run.py")
+	touch(".git/index")
+	writeFiles(t, dir, map[string]string{"run.py": "print(2)"})
+	touch("run.py")
+	for _, extra := range []bool{false, true} {
+		if extra {
+			writeFiles(t, dir, map[string]string{"new.py": "pass"})
+		}
+		tree, _, err := worktree(t.Context(), dir, source{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := run("cat-file", "blob", tree+":run.py"); got != "print(2)" {
+			t.Errorf("new file %t: sent %q instead of the edit", extra, got)
+		}
+		if extra && run("cat-file", "blob", tree+":new.py") != "pass" {
+			t.Fatal("missing new file")
+		}
+	}
+	if got := run("cat-file", "blob", ":run.py"); got != "print(1)" {
+		t.Fatalf("changed staged contents to %q", got)
+	}
+}
+
+func TestGitArchiveRejectsInvalidSourceWithoutWaitingForMoreOutput(t *testing.T) {
+	dir, run := checkout(t, map[string]string{
+		".myce-source.tar": "reserved name",
+		"data.txt":         strings.Repeat("data", 512<<10),
+	})
+	pl := plan{root: dir, selected: selected{Source: source{Git: strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, _, err := pl.writeSource(ctx, t.TempDir(), "")
+	if ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "clean relative file names") {
+		t.Fatalf("rejected archive: %v (context: %v)", err, ctx.Err())
+	}
+}
+
 // A job gets the files on disk, whatever is staged, and never an ignored
 // file, a credential or a nested repository. The checkout stays as it was.
 func TestSnapshotWorktree(t *testing.T) {
@@ -185,6 +237,56 @@ func TestWorktreeProject(t *testing.T) {
 	<-asked
 }
 
+func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "scripts", "one-off")
+	if err := os.MkdirAll(filepath.Join(root, ".mycelium"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".mycelium", "adapter.yaml"), []byte("project: protected\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(child, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := adapterAncestor(child); got != root {
+		t.Fatalf("owner %q, want %q", got, root)
+	}
+	name, _, _, err := commandProject(child, true)
+	if err != nil || name != "protected" {
+		t.Fatalf("loose project %q, %v", name, err)
+	}
+}
+
+func TestNamedFilesKeepExternalOwnershipAndSkipEscapingLinks(t *testing.T) {
+	root, _ := checkout(t, map[string]string{"run.py": "pass\n", "data/keep.txt": "keep\n"})
+	other, _ := checkout(t, map[string]string{"run.py": "pass\n", ".mycelium/adapter.yaml": "project: restricted\n"})
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("private\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "data", "outside.txt")); err != nil {
+		t.Fatal(err)
+	}
+	tree, _, err := worktree(t.Context(), root, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := nameFiles(t.Context(), root, tree, [][]string{{"python3", filepath.Join(other, "run.py")}}, nil, nil, []string{"data"}, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(slices.Collect(maps.Values(n.projects)), func(owner FileOwner) bool { return owner.Project == "restricted" }) {
+		t.Fatalf("external project evidence missing: %v", n.projects)
+	}
+	if _, ok := n.inputs["data/outside.txt"]; ok {
+		t.Fatal("external symlink target was sent")
+	}
+	if !strings.Contains(strings.Join(n.notes, "\n"), "which stay here") {
+		t.Fatalf("missing skipped-link note: inputs=%v sent=%v notes=%v", n.inputs, n.sent, n.notes)
+	}
+}
+
 func TestSuiteTools(t *testing.T) {
 	ctx := context.Background()
 	bin := t.TempDir()
@@ -277,6 +379,28 @@ func TestSuiteTools(t *testing.T) {
 	if err := e.supplyTools(ctx, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)
 	}
+	// An entry's own folder decides, for the script it names and for versions.
+	sub, _ := checkout(t, map[string]string{".nvmrc": "24\n", "web/.nvmrc": "26\n", "web/test.sh": "npm test\n"})
+	e = spec{Run: runSpec{Command: []string{"sh", "test.sh"}, Workdir: "web"}}
+	if err := e.supplyTools(ctx, sub); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), ">=26") {
+		t.Fatalf("entry in a folder: %s %v", e.Environment.Files["pixi.toml"], err)
+	}
+	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
+		t.Chdir(bare)
+		const adapter = "adapter.yaml"
+		writeFiles(t, bare, map[string]string{adapter: "project: fixture\nentries:\n  check:\n    run: {command: [uv, run, a.py]}\n    needs: {tools: [uv, ffmpeg]}\n"})
+		resolved, err := Advice(t.Context(), adapter, "check", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, _ := freezeEntry(t, adapter, "check", contract.Overrides{})
+		if resolved.Spec.Environment.LockFile != sub.Spec.Environment.LockFile ||
+			resolved.Spec.SubmissionKey != sub.Spec.SubmissionKey ||
+			!slices.Equal(resolved.Spec.Needs.Tools, sub.Spec.Needs.Tools) {
+			t.Fatalf("resolve: %q %v; submit: %q %v", resolved.Spec.Environment.LockFile,
+				resolved.Spec.Needs.Tools, sub.Spec.Environment.LockFile, sub.Spec.Needs.Tools)
+		}
+	})
 	// A script without an extension names an exact Python.
 	dir, _ = checkout(t, map[string]string{"tools/run": "#!/bin/sh\nexec uv run --python 3.12.15 pytest\n", "a.py": "'python'"})
 	if s = suiteFor(dir, "tools/run", "pytest"); !slices.Equal(s.supplied, []string{"python 3.12.15", "uv 0.9"}) {
@@ -421,7 +545,7 @@ func TestNameFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		commands := [][]string{command}
-		n, err := nameFiles(ctx, dir, tree, commands, nil, inputs, bare, production)
+		n, err := nameFiles(ctx, dir, tree, commands, nil, inputs, bare, production, "", "")
 		return n, commands[0], err
 	}
 	n, command, err := name(false, nil, []string{other + "/set"}, "python", "local-only/try.py", "--scene="+other+"/scene.json", other+"/set/one.txt",
@@ -495,7 +619,7 @@ func TestNameFiles(t *testing.T) {
 	if err := errors.Join(os.Symlink(other+"/scene.json", other+"/set/link.json"), os.Symlink(other+"/set/deep", other+"/set/again"), os.Symlink(other+"/set", other+"/set/loop")); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 4 || !slices.Equal(n.sent, []string{other + "/set (4 files, 1 KB)"}) ||
+	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 3 || !slices.Equal(n.sent, []string{other + "/set (3 files, 1 KB)"}) ||
 		len(n.notes) != 1 || !strings.Contains(n.notes[0], "link.json -> "+other+"/scene.json") {
 		t.Fatalf("folder %v %q %q %v", n, n.sent, n.notes, err)
 	}
@@ -513,6 +637,26 @@ func TestNameFiles(t *testing.T) {
 	}
 }
 
+func TestReturnReportsUnavailableIgnoredPaths(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{".gitignore": "out/\n"})
+	n := named{ctx: t.Context(), root: dir, keep: []string{"out", "tracked"}}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"out", "declared"}) || len(n.notes) != 0 {
+		t.Fatalf("normal discovery: places=%q notes=%q", got, n.notes)
+	}
+	n.keep = []string{"tracked"}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"declared"}) || len(n.notes) != 0 {
+		t.Fatalf("no ignored paths: places=%q notes=%q", got, n.notes)
+	}
+	n.keep = []string{"out"}
+	if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"declared"}) ||
+		len(n.notes) != 1 || !strings.Contains(n.notes[0], "could not find ignored return paths") {
+		t.Fatalf("failed discovery: places=%q notes=%q", got, n.notes)
+	}
+}
+
 func TestTrials(t *testing.T) {
 	commands := trialCommands(t.TempDir(), []string{"python", "try.py", "--out", "r{}.json", "{}"}, []string{"1", "--seed 2", "1"})
 	pieces, err := trialPieces(commands, []string{"1", "--seed 2", "1"})
@@ -524,6 +668,50 @@ func TestTrials(t *testing.T) {
 	}
 	if _, err := trialPieces([][]string{{"a"}, {"b"}}, []string{"a", "b"}); err == nil {
 		t.Fatal("trials with no shared program")
+	}
+}
+
+func TestReturnFilesFailsWhenItCannotWriteStartMarkers(t *testing.T) {
+	for _, name := range []string{".myce-start", ".myce-tick"} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			if err := os.Mkdir(filepath.Join(work, name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			checkReturnFilesMarkerFailure(t, work, name)
+		})
+	}
+	t.Run("comparison", func(t *testing.T) {
+		bin := t.TempDir()
+		// A search can emit a match before reporting a traversal error.
+		const find = `#!/bin/sh
+if [ "$1" = .myce-tick ]; then
+	printf '%s\n' .myce-tick
+	printf '%s\n' 'fixture: marker comparison failed' >&2
+	exit 1
+fi
+`
+		if err := os.WriteFile(filepath.Join(bin, "find"), []byte(find), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		checkReturnFilesMarkerFailure(t, t.TempDir(), "fixture: marker comparison failed")
+	})
+}
+
+func checkReturnFilesMarkerFailure(t *testing.T, work, diagnostic string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	argv := returnFiles([]string{"sh", "-c", "touch ran"}, nil, nil, nil)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = work
+	out, err := cmd.CombinedOutput()
+	if _, err := os.Stat(filepath.Join(work, "ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("command ran after marker failure: %v", err)
+	}
+	if ctx.Err() != nil || err == nil || !strings.Contains(string(out), diagnostic) {
+		t.Fatalf("marker failure: %v (context: %v), output %q", err, ctx.Err(), out)
 	}
 }
 
@@ -543,7 +731,7 @@ func TestReturnFiles(t *testing.T) {
 		writeFiles(t, work, files)
 		writeFiles(t, work, map[string]string{"out/before.txt": "1", "cache/CACHEDIR.TAG": ""})
 		time.Sleep(20 * time.Millisecond) // a job's files are in place well before it starts
-		argv := returnFiles([]string{"sh", "-c", script}, []string{"it's", "new dir", "out"}, []string{"empty dir"})
+		argv := returnFiles([]string{"sh", "-c", script}, []string{"it's", "new dir", "out"}, []string{"empty dir"}, nil)
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = work
 		if out, err := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != 3 || len(out) > 0 {
@@ -633,6 +821,16 @@ func TestLandAgain(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
+	alias := filepath.Join(other, "alias")
+	if err := os.Link(filepath.Join(other, "r.json"), alias); err != nil {
+		t.Fatal(err)
+	}
+	if l := run("linked", "new"); len(l.Locked) != 0 || !slices.Equal(l.HardLinked, []string{"outside-x/r.json"}) || read() != "mine better" {
+		t.Fatalf("hard links: %+v %q", l, read())
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
 	// A returned file keeps the mode of the one it replaces, and one that is
 	// write-protected stays as it is.
 	r := filepath.Join(other, "r.json")
@@ -656,5 +854,247 @@ func TestLandAgain(t *testing.T) {
 	again = false
 	if l := run("four", "best"); read() != " better" || len(l.Earlier) != 2 || len(l.Files)+len(l.Aside) != 0 {
 		t.Fatalf("second wait: %q %+v", read(), l)
+	}
+}
+
+func TestLandSameBytesKeepsNewerReceipt(t *testing.T) {
+	t.Chdir(t.TempDir())
+	work := t.TempDir()
+	archive := filepath.Join(work, "result.tar")
+	first := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for i, id := range []string{"early", "middle", "late"} {
+		name := filepath.Join(".mycelium", "receipts", id, "receipt.json")
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSON(name, receipt{JobID: id, Source: &Sent{}}); err != nil {
+			t.Fatal(err)
+		}
+		when := first.Add(time.Duration(i) * time.Hour)
+		if err := os.Chtimes(name, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	land := func(id, content string) Landed {
+		t.Helper()
+		writeFiles(t, work, map[string]string{"answer": content})
+		if out, err := exec.Command("tar", "-C", work, "-cf", archive, "answer").CombinedOutput(); err != nil {
+			t.Fatalf("tar: %s: %v", out, err)
+		}
+		got, err := Land(t.Context(), id, map[string]string{"": archive}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	land("late", "newest")
+	land("early", "newest")
+	got := land("middle", "older")
+	if data, err := os.ReadFile("answer"); err != nil || string(data) != "newest" || !slices.Equal(got.Aside, []string{"answer"}) {
+		t.Fatalf("the middle job displaced the newest result: answer=%q, aside=%v, error=%v", data, got.Aside, err)
+	}
+}
+
+func TestPortableSimctlRequiresFullXcode(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{"sample": "fixture"})
+	t.Chdir(dir)
+	for arg, want := range map[string]string{"simctl": "xcrun,xcodebuild", "clang": "xcrun"} {
+		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"xcrun", arg, "list"}, OS: "macos", Project: "p", Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(sub.Spec.Needs.Tools, ","); got != want {
+			t.Fatalf("xcrun %s requires %s, want %s", arg, got, want)
+		}
+	}
+}
+
+func TestCommandNamedResultSurvivesSizeSelection(t *testing.T) {
+	// Only the command line names model.pt. Its size alone exceeds the
+	// scaled-down budget. A replaced source file is an edit by path.
+	files := map[string]string{"train.py": `import sys, os
+open(sys.argv[-1], "w").write("m" * 32)
+open("log.txt", "w").write("ok")
+for name in ["edit", "replace", "temporary"]:
+    path = name + ".dat"
+    if name == "replace":
+        os.unlink(path)
+    open(path, "w").write("x" * 32)
+`, "edit.dat": "original", "replace.dat": "original"}
+	dir, _ := checkout(t, files)
+	t.Chdir(dir)
+	sub, _, err := Portable(t.Context(), PortableOptions{
+		Command: []string{"python", "train.py", "--out", "model.pt"},
+		Outputs: []string{"log.txt"}, Project: "p", Return: true, Resolve: true,
+	}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, required := sub.Spec.Outputs["model.pt"]; required {
+		t.Fatal("inference made model.pt a required output")
+	}
+	work := t.TempDir()
+	writeFiles(t, work, files)
+	argv := sub.Spec.Run.Command
+	argv[2] = strings.Replace(argv[2], "104857600", "18", 1)
+	// Some test hosts have only the versioned interpreter.
+	if _, err := exec.LookPath("python"); err != nil {
+		argv[slices.Index(argv, "python")] = "python3"
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = work
+	if log, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(log), "--output temporary.dat") {
+		t.Fatalf("command: %v, %s", err, log)
+	}
+	names, _, err := Unpack(filepath.Join(work, WrittenFiles), t.TempDir())
+	if err != nil || !slices.Equal(names, []string{"edit.dat", "log.txt", "model.pt", "replace.dat"}) {
+		t.Fatalf("returned %q: %v", names, err)
+	}
+}
+
+func TestScriptCommand(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	for name, want := range map[string]string{"hello.py": "python3", "hello.sh": "sh", "hello.js": "node", "hello.ts": "node"} {
+		writeFiles(t, dir, map[string]string{name: "hello"})
+		for _, mode := range []os.FileMode{0644, 0755} {
+			if err := os.Chmod(name, mode); err != nil {
+				t.Fatal(err)
+			}
+			if got := scriptCommand([]string{name, "arg"}); !slices.Equal(got, []string{want, name, "arg"}) {
+				t.Fatal(got)
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bin, "hello.py"), []byte("ok"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := scriptCommand([]string{"hello.py"}); got[0] != "hello.py" {
+		t.Fatal(got)
+	}
+}
+
+func TestLooseScript(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("HOME", dir)
+	writeFiles(t, dir, map[string]string{"hello.py": "import helper\nprint('omit.py', 'big/data')", "helper.py": "from pkg import other", "pkg/__init__.py": "", "pkg/other.py": "import helper", "pkg/private.py": "pass", ".env": "secret", ".gitignore": "omit.py\n", "omit.py": "pass", "private": "local", "big/data": "data"})
+	if err := os.Truncate("big/data", 2<<30); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range [][]string{{"hello.py"}, {"python3", "hello.py"}} {
+		d := &Discovery{}
+		sub, release, err := Portable(t.Context(), PortableOptions{Command: command, Project: "example", Return: true, Discovery: d}, contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if len(d.Notes) != 0 {
+			t.Fatalf("unexpected advice for excluded inputs: %v", d.Notes)
+		}
+		var sent []string
+		for name := range sub.Spec.Files {
+			if !contract.SourcePart(name) {
+				sent = append(sent, name)
+			}
+		}
+		slices.Sort(sent)
+		if !slices.Equal(sent, []string{"hello.py", "helper.py", "pkg/__init__.py", "pkg/other.py"}) || d.Observed.SourceFiles != 0 || !slices.Contains(sub.Spec.Run.Command, "python3") {
+			t.Fatalf("inputs %v, source %d", sent, d.Observed.SourceFiles)
+		}
+	}
+	for _, name := range []string{"omit.py", ".env", "big/data"} {
+		_, release, err := Portable(t.Context(), PortableOptions{Command: []string{"hello.py", name}, Return: true}, contract.Overrides{})
+		if err == nil {
+			release()
+			t.Fatalf("sent %s", name)
+		}
+	}
+}
+
+func TestRunFromSubfolder(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{"root.txt": "top", "a b/hello.py": "print(1)", ".mycelium/adapter.yaml": "project: example\n"})
+	t.Chdir(filepath.Join(dir, "a b"))
+	d := &Discovery{}
+	sub, release, err := Portable(t.Context(), PortableOptions{Command: []string{"hello.py"}, Return: true, Discovery: d}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	cmd := sub.Spec.Run.Command
+	if sub.Spec.Project != "example" || !slices.Contains(d.Observed.Files, "a b/hello.py") || !slices.Equal(cmd[len(cmd)-3:], []string{"./a b", "python3", "hello.py"}) {
+		t.Fatalf("project=%s files=%v command=%v", sub.Spec.Project, d.Observed.Files, cmd)
+	}
+}
+
+func TestPlainCommandHostHold(t *testing.T) {
+	hold := contract.HostHold{Only: []string{"example", "other/eval"}}
+	root, _ := checkout(t, map[string]string{".mycelium/adapter.yaml": "project: example\n", "sub/hello.py": "pass"})
+	loose := t.TempDir()
+	writeFiles(t, loose, map[string]string{".mycelium/adapter.yaml": "project: other\n", "hello.py": "pass"})
+	eval := "eval"
+	for _, tc := range []struct {
+		dir     string
+		command []string
+		class   *string
+		blocked bool
+	}{
+		{filepath.Join(root, "sub"), []string{"hello.py"}, nil, false},
+		{loose, []string{"python3", "hello.py"}, nil, true},
+		{loose, []string{"hello.py"}, &eval, false},
+	} {
+		t.Chdir(tc.dir)
+		sub, release, err := Portable(t.Context(), PortableOptions{Command: tc.command, Return: true}, contract.Overrides{Class: tc.class})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if hold.Blocks(sub.Spec.Project, sub.Spec.Class) != tc.blocked {
+			t.Errorf("%v sent as %s/%s, want blocked=%v", tc.command, sub.Spec.Project, sub.Spec.Class, tc.blocked)
+		}
+	}
+}
+
+func TestSuppliedGoFlags(t *testing.T) {
+	ctx := t.Context()
+	dir, gitRun := checkout(t, map[string]string{"go.mod": "module x\n", "main.go": `package x
+// Caller holds the lock.
+var myCaller int
+`})
+	tree := strings.TrimSpace(gitRun("rev-parse", "HEAD^{tree}"))
+	for _, tc := range []struct {
+		name, class, data string
+		env, want         map[string]string
+	}{
+		{"ordinary", "experiment", "", nil, map[string]string{"GOFLAGS": "-trimpath -count=1"}},
+		{"production", "production", "", nil, nil},
+		{"private", "test", contract.WorkerDataEphemeral, nil, nil},
+		{"explicit", "test", "", map[string]string{"GOFLAGS": "-race"}, map[string]string{"GOFLAGS": "-race"}},
+		{"empty", "test", "", map[string]string{"GOFLAGS": ""}, map[string]string{"GOFLAGS": ""}},
+	} {
+		var e entry
+		e.Class, e.WorkerData, e.Run.Env = tc.class, tc.data, tc.env
+		e.defaultGoFlags(ctx, dir, tree, nil)
+		if !maps.Equal(e.Run.Env, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, e.Run.Env, tc.want)
+		}
+	}
+	// A new file in the frozen checkout or an extra input can use an alias.
+	file := "package x\nimport rt \"runtime\"\nvar where = rt.Ca" + "ller\n"
+	writeFiles(t, dir, map[string]string{"where_test.go": file})
+	edited, _, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for snapshot, inputs := range map[string]map[string]string{edited: nil, tree: {"x.go": "where_test.go"}, "missing-tree": nil} {
+		var e entry
+		e.defaultGoFlags(ctx, dir, snapshot, inputs)
+		if e.Run.Env["GOFLAGS"] != "-count=1" {
+			t.Errorf("%s: %v", snapshot, e.Run.Env)
+		}
 	}
 }

@@ -1,0 +1,17 @@
+version = 1
+revision = 3
+requires-python = "==3.11.*"
+
+[[package]]
+name = "environment-fixture"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [{ name = "iniconfig" }]
+
+[package.metadata]
+requires-dist = [{ name = "iniconfig", git = "https://github.com/pytest-dev/iniconfig?rev=v2.1.0" }]
+
+[[package]]
+name = "iniconfig"
+version = "2.1.0"
+source = { git = "https://github.com/pytest-dev/iniconfig?rev=v2.1.0#34793a6417e35e511d0c17ffdd8a02ade0f9568e" }

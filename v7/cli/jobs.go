@@ -82,7 +82,7 @@ func status(ctx context.Context, s stdio, args []string) error {
 	home := author.CheckoutProject(ctx)
 	mine := func(j contract.CompactJob) bool { return j.Project == home }
 	jobs, own := append(slices.Clone(view.Jobs), view.Paused...), ""
-	if slices.ContainsFunc(jobs, mine) {
+	if home != "" && len(jobs) > 0 {
 		own = projectLines(home, jobs)
 		other := func(j contract.CompactJob) bool { return !mine(j) }
 		jobs = slices.DeleteFunc(jobs, other)
@@ -141,7 +141,12 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 	for batch := range slices.Chunk(ids, 12) {
 		replies := jobStatusReplies(ctx, c, batch)
 		for i, id := range batch {
-			if err := replies[i].err; err != nil {
+			var j contract.Job
+			err := replies[i].err
+			if err == nil && !asJSON {
+				err = json.Unmarshal(replies[i].raw, &j)
+			}
+			if err != nil {
 				if len(ids) == 1 || ctx.Err() != nil {
 					return err
 				}
@@ -153,10 +158,6 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 					return err
 				}
 				continue
-			}
-			var j contract.Job
-			if err := json.Unmarshal(replies[i].raw, &j); err != nil {
-				return err
 			}
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
@@ -184,20 +185,24 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 		}
 	}
 	if len(open) > 0 {
-		fmt.Fprintf(s.err, "To hear when it ends, run this once in the background: myce wait %s\n", strings.Join(open, " "))
+		fmt.Fprintln(s.err, waitAdvice(open))
 	}
 	return errors.Join(problems...)
 }
 
 type jobStatusReply struct {
-	raw []byte
+	raw json.RawMessage
 	err error
 }
 
 func jobStatusReplies(ctx context.Context, c *client.Client, ids []string) []jobStatusReply {
 	replies := make([]jobStatusReply, len(ids))
 	get := func(i int, id string) {
-		replies[i].err = c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &replies[i].raw)
+		if err := c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &replies[i].raw); err != nil {
+			replies[i].err = err
+		} else if len(replies[i].raw) == 0 || replies[i].raw[0] != '{' {
+			replies[i].err = errors.New("job status reply is not a JSON object")
+		}
 	}
 	if len(ids) == 1 {
 		get(0, ids[0])
@@ -216,9 +221,22 @@ func jobStatusReplies(ctx context.Context, c *client.Client, ids []string) []job
 func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, project string, since time.Duration, asJSON bool) error {
 	q := url.Values{"jobs": {"all"}, "sections": {"jobs"}, "project": {project}}
 	if since > 0 {
-		q.Set("since", time.Now().Add(-since).UTC().Format(time.RFC3339Nano))
+		q.Set("since", since.String())
 	}
 	raw, err := c.Status(ctx, q.Encode())
+	var rejected *contract.APIError
+	if since > 0 && errors.As(err, &rejected) && rejected.Code == "status_query_invalid" {
+		// Older queues only accept an absolute cutoff. Use their own clock.
+		var clock struct{ Now time.Time }
+		if readErr := c.Call(ctx, http.MethodGet, "/api/status?sections=work", nil, &clock); readErr != nil {
+			return readErr
+		}
+		if clock.Now.IsZero() {
+			return err
+		}
+		q.Set("since", clock.Now.Add(-since).UTC().Format(time.RFC3339Nano))
+		raw, err = c.Status(ctx, q.Encode())
+	}
 	if err != nil {
 		return err
 	}
@@ -283,7 +301,11 @@ func groupLines(rows []outcome, groups, names int, rest string) []string {
 	ids := map[string][]string{}
 	var order []string
 	for _, r := range rows {
-		text := strings.ReplaceAll(r.text, r.id, "JOB_ID")
+		text := r.text
+		// Multi-line reports contain literal log text and copyable commands.
+		if !strings.Contains(text, "\n") {
+			text = strings.ReplaceAll(text, r.id, "JOB_ID")
+		}
 		if ids[text] == nil {
 			order = append(order, text)
 		}
@@ -350,19 +372,57 @@ func printLocal(w io.Writer, raw []byte, queue, config string) error {
 	return printJSON(w, doc)
 }
 
+// A single job can get many revisions while waiting for the same resources.
+type waitProgress struct{ waiting, running, announced bool }
+
+func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
+	if w.State == contract.StateRunning && w.StartedAt != nil {
+		if !p.running {
+			p.running = true
+			p.line(out, w.ID+" running")
+		}
+		return
+	}
+	if p.waiting || w.State.Terminal() || len(waitActions(w)) > 0 {
+		return
+	}
+	p.waiting = true
+	state := displayState(w.State)
+	if w.State == contract.StateRunning {
+		state = "starting"
+	}
+	if w.Hold != nil && w.Hold.Code != "" {
+		state += " (" + w.Hold.Code + ")"
+	}
+	p.line(out, w.ID+" "+state)
+}
+
+func (p *waitProgress) line(out io.Writer, state string) error {
+	if !p.announced {
+		p.announced = true
+		state += ". " + waitPromise
+	}
+	_, err := fmt.Fprintln(out, state)
+	return err
+}
+
 var errWaitTimeout = errors.New("wait timed out; jobs continue")
+
+const waitPromise = "This command reports the outcome when ready."
+const waitNotice = "Waiting. " + waitPromise + "\n"
 
 // wait is the one way to wait. Exit codes: 0 succeeded, 1 failed or
 // cancelled, 2 usage or API error, 3 timeout, 4 interrupted, 5 action needed. Jobs keep
 // running whenever wait stops.
 func wait(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "wait")
-	timeout := f.Duration("timeout", 0, "maximum wait (jobs continue)")
-	summary := f.Bool("summary", false, "print one compact outcome (the default)")
-	verbose := f.Bool("verbose", false, "follow status and retry notices, including through holds")
+	timeout := f.Duration("timeout", 0, "maximum wait, including downloads (default: no time limit)")
+	summary := f.Bool("summary", false, "print compact outcomes with details only for failures")
+	verbose := f.Bool("verbose", false, "show state and retry notices; keep waiting through holds")
 	outDir := f.String("out", "", "fetch verified results from succeeded jobs into DIR")
 	f.Usage = func() {
-		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--out DIR] [--verbose] [--timeout DURATION]")
+		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--out DIR] [--summary | --verbose] [--timeout DURATION]")
+		fmt.Fprintln(s.err, "Wait once for results or a hold that needs attention. You can run this in the background.")
 		fmt.Fprintln(s.err, "Exit codes: 0 succeeded, 1 failed or cancelled, 2 usage, API or download error, 3 timeout, 4 interrupted, 5 action needed.")
 		f.PrintDefaults()
 	}
@@ -392,54 +452,67 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	var succeeded []string
 	var ended []outcome
+	var endStates []contract.WaitState
+	var overflow string
+	var progress waitProgress
+	open := map[string]contract.WaitState{}
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
+		if open[w.ID] = w; w.State.Terminal() {
+			delete(open, w.ID)
+		}
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
 		case contract.StateFailed, contract.StateCancelled:
+			endStates = append(endStates, w)
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
+		}
+		if !*verbose {
+			if !*summary && f.NArg() == 1 {
+				progress.show(s.err, w)
+			} else if !progress.announced && !w.State.Terminal() && w.Stall == nil && len(waitActions(w)) == 0 {
+				progress.announced = true
+				fmt.Fprint(s.err, waitNotice)
+			}
 		}
 		if !*verbose || !changed {
 			return nil
 		}
-		out := s.err
-		if w.State.Terminal() {
-			out = s.out
+		if !w.State.Terminal() {
+			return progress.line(s.err, waitLine(w))
 		}
-		_, err := fmt.Fprintln(out, waitLine(w))
+		_, err := fmt.Fprintln(s.out, waitLine(w))
 		return err
 	})
-	if !*verbose && !*summary && context.Cause(ctx) == nil {
-		ended = explainAll(ctx, c, ended)
-	}
-	failures := outcomeLines(ended)
 	var action *waitIntervention
 	switch {
-	case errors.Is(context.Cause(ctx), errWaitTimeout):
-		return &exitError{3, errWaitTimeout}
-	case ctx.Err() != nil:
-		return fail(4, "wait interrupted; jobs continue")
+	case err != nil && errors.Is(context.Cause(ctx), errWaitTimeout):
+		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open), waitAgain(f)))
+	case err != nil && ctx.Err() != nil:
+		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open), waitAgain(f)))
 	case errors.As(err, &action):
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
 		}
+		details, overflow := explainAll(ctx, c, ended, endStates, *summary)
+		failures := append(outcomeLines(details), overflow)
 		stalled := ""
 		if action.stalled > 0 {
 			stalled = fmt.Sprintf(", %d stalled", action.stalled)
 		}
 		return fail(5, "%d succeeded, %d failed or cancelled%s so far. %s",
-			len(succeeded), len(ended), stalled, clauses("\n", action.Error(), strings.Join(failures, "\n")))
+			len(succeeded), len(ended), stalled, clauses("\n", action.Error(), clauses("\n", failures...)))
 	case err != nil:
 		return &exitError{2, fmt.Errorf("wait: %w", err)}
 	}
 
-	outcome := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
+	verdict := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
 	if !*summary && len(succeeded) == 1 && !failed && f.NArg() == 1 {
-		outcome = succeeded[0] + " succeeded"
+		verdict = succeeded[0] + " succeeded"
 	}
-	if !*summary && !*verbose && *outDir == "" {
-		outcome = withOutput(ctx, c, outcome, succeeded, f.NArg() == 1)
-	}
+	outcome := verdict
+	sources := author.JobSources(f.Args())
+	retrieving := *outDir != "" && len(succeeded) > 0
 	var downloadErrors []string
 	if *outDir != "" {
 		var files int
@@ -448,7 +521,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			if f.NArg() > 1 {
 				prefix = id + "/"
 			}
-			n, err := fetchResultFiles(ctx, c, id, *outDir, prefix, 0, true)
+			n, err := fetchResultFiles(ctx, s.err, c, id, *outDir, prefix, 0, true)
 			if err != nil {
 				downloadErrors = append(downloadErrors, resultRecovery(id, err))
 			}
@@ -457,24 +530,22 @@ func wait(ctx context.Context, s stdio, args []string) error {
 				break
 			}
 		}
-		switch {
-		case errors.Is(context.Cause(ctx), errWaitTimeout):
-			return &exitError{3, errWaitTimeout}
-		case ctx.Err() != nil:
-			return fail(4, "wait interrupted during output retrieval; repeat the wait with the same IDs")
-		}
 		if f.NArg() > 1 && !*summary && !*verbose && !failed && len(downloadErrors) == 0 {
 			outcome = fmt.Sprintf("%d succeeded. Verified %d %s.", len(succeeded), files, plural(files, "file"))
 		} else {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
-	for _, line := range sourceLines(f.Args()) {
+	for _, line := range sourceLines(f.Args(), sources) {
 		fmt.Fprintln(s.err, line)
 	}
 	for _, id := range f.Args() {
-		if *outDir != "" || !author.JobReturns(id) {
+		if *outDir != "" || !sources[id].Returns {
 			continue
+		}
+		retrieving = true
+		if ctx.Err() != nil {
+			break
 		}
 		var note string
 		j, err := c.Job(ctx, id, "")
@@ -491,8 +562,25 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	switch {
+	case retrieving && errors.Is(context.Cause(ctx), errWaitTimeout):
+		return fail(3, "%s\nwait timed out during output retrieval\n%s", verdict, waitAgain(f))
+	case retrieving && ctx.Err() != nil:
+		return fail(4, "%s\nwait interrupted during output retrieval\n%s", verdict, waitAgain(f))
+	}
+	// Once the jobs and file transfers settle, log readback is best effort.
+	if !*verbose && ctx.Err() == nil {
+		ended, overflow = explainAll(ctx, c, ended, endStates, *summary)
+		if !*summary && *outDir == "" {
+			outcome = withOutput(ctx, c, s.err, outcome, succeeded, f.NArg() == 1)
+		}
+	}
+	failures := outcomeLines(ended)
+	if overflow != "" {
+		failures = append(failures, overflow)
+	}
+	switch {
 	case len(downloadErrors) > 0:
-		return fail(2, "%s\n%s", outcome, strings.Join(append(failures, downloadErrors...), "\n"))
+		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":
 		if failed {
 			return fail(1, "%s", strings.Join(failures, "\n"))
@@ -504,7 +592,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 		return fail(1, "%s", strings.Join(failures, "\n"))
 	case failed:
-		return fail(1, "%s\n%s", outcome, strings.Join(failures, "\n"))
+		return fail(1, "%s\n%s", strings.Join(failures, "\n"), outcome)
 	}
 	if _, err := fmt.Fprintln(s.out, outcome); err != nil {
 		return &exitError{2, err}
@@ -513,11 +601,11 @@ func wait(ctx context.Context, s stdio, args []string) error {
 }
 
 // sourceLines says which edits the jobs ran with, once for jobs sent together.
-func sourceLines(ids []string) []string {
+func sourceLines(ids []string, sources map[string]author.JobSourceInfo) []string {
 	var rows []outcome
 	for _, id := range ids {
-		if note := sourceNote(author.JobSource(id)); note != "" {
-			rows = append(rows, outcome{id, "ran " + note})
+		if note := sourceNote(sources[id].Source); note != "" {
+			rows = append(rows, outcome{id, "submitted " + note})
 		}
 	}
 	return outcomeLines(rows)
@@ -529,10 +617,16 @@ func failureNext(w contract.WaitState) string {
 
 func waitFailure(w contract.WaitState) string {
 	reason := oneLine(w.Reason)
-	if w.Hold != nil {
-		reason = clauses(". ", reason, "Last wait: "+oneLine(w.Hold.Summary()))
+	if w.NoStartRecorded {
+		reason = clauses(". ", reason, "No command start recorded")
 	}
-	return fmt.Sprintf("%s %s; next: %s", w.ID, clauses(". ", displayState(w.State), reason), failureNext(w))
+	if w.Hold != nil {
+		reason = clauses(". ", reason, "Last wait: "+oneLine(endedHold(*w.Hold)))
+	}
+	for _, piece := range w.PieceHolds {
+		reason = clauses(". ", reason, fmt.Sprintf("%d %s, last wait: %s", piece.Count, plural(piece.Count, "piece"), oneLine(endedHold(piece.Hold))))
+	}
+	return w.ID + " " + clauses("; next: ", clauses(". ", displayState(w.State), reason), oneLine(w.Next))
 }
 
 // waitIntervention ends a compact wait early: jobs need a fix, or only
@@ -595,6 +689,12 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 	shown, ended := map[string]string{}, map[string]bool{}
 	var actions []string
 	stalled := map[string]outcome{}
+	releases := map[string]func(){}
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
 	observeBatch := func(ids []string, reply contract.WaitReply) error {
 		if len(reply.Jobs) != len(ids) {
 			return fmt.Errorf("wait reply names %d jobs for %d IDs", len(reply.Jobs), len(ids))
@@ -617,11 +717,18 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 			if !w.State.Terminal() {
 				delete(pending, ids[i])
 				pending[w.ID] = w.Revision
+				if releases[w.ID] == nil {
+					releases[w.ID] = watching(w.ID)
+				}
 				delete(stalled, w.ID)
 				if w.Stall != nil {
 					stalled[w.ID] = outcome{w.ID, w.Stall.String() + "; next: " + w.Stall.Action(w.ID)}
 				}
 				continue
+			}
+			if release := releases[w.ID]; release != nil {
+				release()
+				delete(releases, w.ID)
 			}
 			delete(stalled, w.ID)
 			delete(pending, ids[i])
@@ -693,7 +800,7 @@ func result(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fetchResult(ctx, c, f.Arg(0), *out, *attempt, false)
+	_, err = fetchResult(ctx, s.err, c, f.Arg(0), *out, *attempt, false)
 	return err
 }
 
@@ -709,11 +816,11 @@ func (e *resultError) Unwrap() error { return e.err }
 // fetchResult downloads a job's accepted outputs (a fan-out parent's as
 // KEY/NAME), or a failed attempt's kept files, verifying each file's size
 // and SHA-256 before it appears in out.
-func fetchResult(ctx context.Context, c *client.Client, id, out string, attempt int, allowEmpty bool) (int, error) {
-	return fetchResultFiles(ctx, c, id, out, "", attempt, allowEmpty)
+func fetchResult(ctx context.Context, notices io.Writer, c *client.Client, id, out string, attempt int, allowEmpty bool) (int, error) {
+	return fetchResultFiles(ctx, notices, c, id, out, "", attempt, allowEmpty)
 }
 
-func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix string, attempt int, allowEmpty bool) (int, error) {
+func fetchResultFiles(ctx context.Context, notices io.Writer, c *client.Client, id, out, prefix string, attempt int, allowEmpty bool) (int, error) {
 	failed := func(code string, err error) error {
 		var api *contract.APIError
 		if errors.As(err, &api) {
@@ -741,9 +848,11 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 		return 0, failed("", err)
 	}
 	var verified int
+	var invalid []error
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		if !cleanName(name) || !cleanName(prefix+name) {
-			return verified, failed("result_invalid", errors.New("result names must be clean relative paths"))
+			invalid = append(invalid, fmt.Errorf("result name %q must be a clean relative path", prefix+name))
+			continue
 		}
 		dest := filepath.Join(root, filepath.FromSlash(prefix+name))
 		for p := filepath.Dir(dest); p != root; p = filepath.Dir(p) {
@@ -752,15 +861,11 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 			}
 		}
 		if path.Base(name) == author.WrittenFiles {
-			archive := dest + ".part"
-			if err := c.Get(ctx, files[name], archive); err != nil {
+			count, err := unpackResult(ctx, notices, c, files[name], filepath.Dir(dest))
+			if err != nil {
 				return verified, failed("", err)
 			}
-			names, _, err := author.Unpack(archive, filepath.Dir(dest))
-			if err = errors.Join(err, os.Remove(archive)); err != nil {
-				return verified, failed("", err)
-			}
-			verified += len(names)
+			verified += count
 			continue
 		}
 		if err := c.Get(ctx, files[name], dest); err != nil {
@@ -768,7 +873,41 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 		}
 		verified++
 	}
+	if err := errors.Join(invalid...); err != nil {
+		return verified, failed("result_invalid", err)
+	}
 	return verified, nil
+}
+
+func unpackResult(ctx context.Context, notices io.Writer, c *client.Client, ref contract.FileRef, out string) (int, error) {
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		return 0, err
+	}
+	// Prefer staging on the destination's volume, as for other results.
+	// A sibling keeps the archive out of its own extraction tree.
+	parent := filepath.Dir(filepath.Clean(out))
+	var tmp string
+	var err error
+	if parent != filepath.Clean(out) {
+		tmp, err = os.MkdirTemp(parent, ".myce-result-")
+	}
+	if tmp == "" {
+		tmp, err = os.MkdirTemp("", "myce-result-")
+		if err != nil {
+			return 0, err
+		}
+	}
+	defer os.RemoveAll(tmp)
+	archive := filepath.Join(tmp, author.WrittenFiles)
+	if err := c.Get(ctx, ref, archive); err != nil {
+		return 0, err
+	}
+	names, left, err := author.Unpack(archive, out)
+	_, notes := returnNotes(left)
+	for _, note := range notes {
+		fmt.Fprintln(notices, note)
+	}
+	return len(names), err
 }
 
 // resultFiles names every file to fetch: the accepted outputs, each piece's
@@ -1043,25 +1182,32 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	}
 	// Release is exact: the queue confirms it once the worker reports it. A
 	// waiting cancel follows the job's revisions instead of polling.
-	settle := func(id string) (contract.Cancellation, error) {
+	settle := func(id string) error {
 		j, err := c.Job(ctx, id, "")
-		if err == nil {
-			_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: j.Revision}, Seconds: client.WaitSeconds})
-		}
 		if err != nil {
-			return contract.Cancellation{}, err
+			return err
 		}
-		return send()
+		// The release may already be reflected in this revision. Check
+		// it before waiting for another change, using the acknowledged ID.
+		next, err := c.Cancel(ctx, id)
+		if err != nil {
+			return err
+		}
+		ack = next
+		if released() || ack.Release == nil {
+			return nil
+		}
+		_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{id}, After: map[string]uint64{id: j.Revision}, Seconds: client.WaitSeconds})
+		return err
 	}
 	for *confirm && ack.Release != nil && !released() && ack.JobID != nil {
-		next, err := settle(*ack.JobID)
+		err := settle(*ack.JobID)
 		if err != nil && ctx.Err() != nil {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		ack = next
 	}
 	if ack.WillNotRun {
 		if err := printJSON(s.out, ack); err != nil {
@@ -1078,7 +1224,11 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		message = "timed out waiting for release"
 	}
-	return fail(exitBusy, "cancel acknowledged but %s (release=%s). Run myce cancel --wait.", message, release)
+	retry := "Repeat the same cancellation with --wait."
+	if ack.JobID != nil && *ack.JobID != "" {
+		retry = "Run myce cancel --wait " + *ack.JobID
+	}
+	return fail(exitBusy, "cancel acknowledged but %s (release=%s). %s", message, release, retry)
 }
 
 func submit(ctx context.Context, s stdio, args []string) error {
@@ -1102,9 +1252,6 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := registerExtension(ctx, c, sub.Extension); err != nil {
-		return err
-	}
 	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source); err != nil {
 		return err
 	}
@@ -1112,8 +1259,15 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
+	if sub.Spec.SubmissionKey != "" {
+		terminalSubmission(s.err, job, "a new submission_key in the YAML")
+	}
 	_ = printPortability(s.err, job.Portability)
+	printHostHold(s.err, job)
 	_, err = fmt.Fprintln(s.out, job.ID)
+	if err == nil && *target == "" && !job.State.Terminal() {
+		fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
+	}
 	return err
 }
 
@@ -1245,7 +1399,10 @@ func file(ctx context.Context, s stdio, args []string) error {
 		return fail(2, "unknown command %q", "file "+args[0])
 	}
 	f, a := newFlags(s, "file "+args[0])
-	size := f.Int64("size-bytes", -1, "expected file byte count for get")
+	var size int64
+	if args[0] == "get" {
+		f.Int64Var(&size, "size-bytes", -1, "expected file byte count")
+	}
 	project := f.String("project", "", "project the wheel belongs to")
 	wheel := f.Bool("wheel", false, "upload a private Python wheel")
 	if err := f.Parse(args[1:]); err != nil {
@@ -1254,7 +1411,7 @@ func file(ctx context.Context, s stdio, args []string) error {
 	if f.NArg() != map[string]int{"put": 1, "get": 2}[args[0]] {
 		return errors.New(usage)
 	}
-	if args[0] == "get" && *size < 0 {
+	if args[0] == "get" && size < 0 {
 		return errors.New("get requires --size-bytes, SHA256 and a new destination")
 	}
 	if !*wheel {
@@ -1275,7 +1432,7 @@ func file(ctx context.Context, s stdio, args []string) error {
 		if _, err := os.Lstat(f.Arg(1)); err == nil {
 			return errors.New("destination exists")
 		}
-		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
+		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: size}, f.Arg(1))
 	}
 	if *wheel {
 		ref, err := c.PutProjectWheel(ctx, *project, f.Arg(0))

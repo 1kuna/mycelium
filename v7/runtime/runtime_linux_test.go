@@ -17,11 +17,78 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
 )
+
+func coreCookie(pid int) (uint64, error) {
+	var cookie uint64
+	err := unix.Prctl(unix.PR_SCHED_CORE, unix.PR_SCHED_CORE_GET, uintptr(pid), unix.PR_SCHED_CORE_SCOPE_THREAD, uintptr(unsafe.Pointer(&cookie)))
+	return cookie, err
+}
+
+func TestProductionCoreSchedulingCookie(t *testing.T) {
+	base, err := coreCookie(0)
+	if err != nil {
+		t.Skipf("core scheduling unavailable: %v", err)
+	}
+	probe := exec.Command("sleep", "30")
+	if err := probe.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { probe.Process.Kill(); probe.Wait() }()
+	if err := unix.Prctl(unix.PR_SCHED_CORE, unix.PR_SCHED_CORE_CREATE, uintptr(probe.Process.Pid), unix.PR_SCHED_CORE_SCOPE_THREAD_GROUP, 0); err != nil {
+		t.Skipf("cannot create cookie: %v", err)
+	}
+	seen := map[uint64]bool{base: true}
+	for _, production := range []bool{true, true, false} {
+		s := spec(t, "echo $$ > main.pid; exec sleep 30")
+		s.Production = production
+		s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", "echo $$ > side.pid; exec sleep 30"}}}
+		data, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exe, _ := os.Executable()
+		cmd := exec.Command(exe)
+		cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data), "RUNTIME_TEST_SLICE="+testSlice())
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c contract.Custody
+		if err := json.Unmarshal(out, &c); err != nil {
+			t.Fatal(err)
+		}
+		before, err := coreCookie(c.Leader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proc, err := New(Config{Slice: testSlice()}).Adopt(t.Context(), c, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { proc.Kill(); waitExitOf(t, proc) })
+		if production && seen[before] || !production && before != base {
+			t.Fatalf("production=%t cookie=%d, used=%v", production, before, seen)
+		}
+		seen[before] = true
+		for _, name := range []string{"main.pid", "side.pid"} {
+			var pid int
+			waitFor(t, name, func() bool {
+				b, _ := os.ReadFile(filepath.Join(s.Dirs.Work, name))
+				pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+				return pid > 0
+			})
+			if got, err := coreCookie(pid); err != nil || got != before {
+				t.Fatalf("%s after adoption: %d, %v, want %d", name, got, err, before)
+			}
+		}
+	}
+}
 
 func TestSupervisorExecutableRecoversAfterWriterCloses(t *testing.T) {
 	body, err := os.ReadFile("/bin/true")
@@ -38,7 +105,7 @@ func TestSupervisorExecutableRecoversAfterWriterCloses(t *testing.T) {
 	}
 	defer writer.Close()
 	cmd := exec.CommandContext(t.Context(), exe)
-	_, _, _, err = startSupervisorCommand(cmd, nil, nil, os.Pipe)
+	_, _, _, _, err = startSupervisorCommand(cmd, nil, nil, os.Pipe)
 	var failure *contract.CauseError
 	if cmd.Process != nil || !errors.Is(err, syscall.ETXTBSY) || !errors.As(err, &failure) ||
 		failure.Cause.Code != contract.CauseSupervisorExecutableBusy {
@@ -888,6 +955,45 @@ func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 	table[3].zombie = true
 	check(false)
 	check(true)
+}
+
+func TestTaskRSSWithoutAddressSpace(t *testing.T) {
+	const header = "Name:\tsleep\nState:\tR (running)\n"
+	const counters = "Threads:\t1\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n"
+	for _, tc := range []struct {
+		name, status string
+		gone         bool
+	}{
+		// exit_mm drops the address space before the task becomes a zombie.
+		{"exiting", header + counters, true},
+		{"missing breakdown", header + "VmRSS:\t64 kB\n" + counters, false},
+		{"truncated", header, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "status")
+			if err := os.WriteFile(path, []byte(tc.status), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if rss, err := taskRSS(path); rss != 0 || err == nil || errors.Is(err, syscall.ESRCH) != tc.gone {
+				t.Fatalf("task RSS = %d, %v, want ESRCH = %t", rss, err, tc.gone)
+			}
+		})
+	}
+	t.Run("zombie", func(t *testing.T) {
+		cmd := exec.Command("/bin/sh", "-c", "exit 0")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Wait() })
+		pid := cmd.Process.Pid
+		waitFor(t, "child becomes a zombie", func() bool {
+			fields, err := statFields(pid)
+			return err == nil && fields[0] == "Z"
+		})
+		if rss, err := taskRSS(fmt.Sprintf("/proc/%d/status", pid)); rss != 0 || !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("zombie task RSS = %d, %v", rss, err)
+		}
+	})
 }
 
 func TestSessionKillsForkingThreadsAfterLeaderExit(t *testing.T) {

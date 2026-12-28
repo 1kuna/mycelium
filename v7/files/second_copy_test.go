@@ -20,28 +20,20 @@ import (
 	"mycelium/v7/contract"
 )
 
-// copyIndex is an inventory that follows the store, with live checkpoints
-// and removals still owed.
+// copyIndex is an inventory that follows the store and tracks live checkpoints.
 type copyIndex struct {
 	coldInventory
 	live []contract.FileRef
-	owed map[string]bool
 }
 
 func (i *copyIndex) LiveCheckpoints() ([]contract.FileRef, error) { return i.live, nil }
-func (i *copyIndex) ReclaimPending(sha string) (bool, error)      { return i.owed[sha], nil }
 
 func secondCopies(t *testing.T) (*Store, *ColdTier, *copyIndex, *contract.FakeClock) {
 	t.Helper()
 	s, c, _, clock := coldFixture(t)
-	index := &copyIndex{owed: map[string]bool{}}
+	index := &copyIndex{}
 	c.index = index
-	s.stored = func(ref contract.FileRef) error {
-		if _, ok, _ := index.IndexedFile(ref.SHA256); !ok {
-			index.coldInventory = append(index.coldInventory, ref)
-		}
-		return nil
-	}
+	s.stored = index.store
 	return s, c, index, clock
 }
 
@@ -274,7 +266,7 @@ func TestBrokenFoldersDoNotStopTheRest(t *testing.T) {
 // and the file is repaired once it can be.
 func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 	const good, damaged = "accepted bytes", "acCepted bytes"
-	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too", "found by a checkpoint check"} {
+	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too"} {
 		t.Run(stop, func(t *testing.T) {
 			s, c, index, clock := secondCopies(t)
 			ref := store(t, s, good)
@@ -322,20 +314,12 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 				}
 				return disk(root)
 			}
-			switch stop {
-			case "local file bad too":
+			if stop == "local file bad too" {
 				writeFile(t, s.blobPath(ref.SHA256), []byte(damaged))
-			case "found by a checkpoint check":
-				if err := os.Remove(s.blobPath(ref.SHA256)); err != nil {
-					t.Fatal(err)
-				}
-				if ok, err := s.VerifyCheckpoint(ctx, ref); ok || err == nil {
-					t.Fatalf("a damaged checkpoint passed: %v, %v", ok, err)
-				}
 			}
 			forceCold(s)
 			_, _ = c.pass(ctx, func() bool { return paused })
-			if !stopped && stop != "found by a checkpoint check" {
+			if !stopped {
 				t.Fatal("no repair began")
 			}
 			if stop != "restart" {
@@ -378,10 +362,6 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 				if n.NoCopy != 1 || n.Unreadable != 1 {
 					t.Fatalf("no good copy is left: %+v", n)
 				}
-			case "found by a checkpoint check":
-				if n.NoCopy != 1 {
-					t.Fatalf("no good copy is left: %+v", n)
-				}
 			default:
 				if string(got) != good || n != (contract.FileCopyCounts{Files: 1}) || c.Health().State != "ready" {
 					t.Fatalf("not repaired: %q %+v %+v", got, c.Health(), n)
@@ -414,7 +394,7 @@ func TestFoundCopiesCountOnceReadBack(t *testing.T) {
 	s, c, index, _ := secondCopies(t)
 	fine, rotten := store(t, s, "fine"), store(t, s, "good bytes")
 	lost := refOf([]byte("only here"))
-	index.coldInventory = append(index.coldInventory, lost)
+	index.store(lost)
 	writeFile(t, blobPath(c.path, fine.SHA256), []byte("fine"))
 	writeFile(t, blobPath(c.path, rotten.SHA256), []byte("GOOD bytes"))
 	writeFile(t, blobPath(c.path, lost.SHA256), []byte("ONLY here"))
@@ -532,7 +512,7 @@ func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
 	ref := refOf([]byte("wheel"))
 	put := func(s *Store) {
 		t.Helper()
-		if err := s.putProjectWheel(t.Context(), strings.NewReader("wheel"), s.projectWheelPath(wheelScope("p"), ref.SHA256), ref); err != nil {
+		if err := s.putProjectWheel(t.Context(), strings.NewReader("wheel"), s.projectWheelPath(WheelScope("p"), ref.SHA256), ref); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -562,7 +542,7 @@ func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
 		t.Fatalf("wheel did not return to the queue's disk: %+v", n)
 	}
 	c.open = func() (*os.Root, error) { return nil, unavailable() }
-	if got, err := os.ReadFile(fresh.projectWheelPath(wheelScope("p"), ref.SHA256)); err != nil || string(got) != "wheel" {
+	if got, err := os.ReadFile(fresh.projectWheelPath(WheelScope("p"), ref.SHA256)); err != nil || string(got) != "wheel" {
 		t.Fatalf("%q, %v", got, err)
 	}
 }
@@ -613,9 +593,6 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	kept := refOf([]byte("stored after the backup"))
 	writeFile(t, blobPath(c.path, kept.SHA256), []byte("stored after the backup"))
 	writeFile(t, s.gonePath(kept.SHA256), nil) // it had expired once before
-	owed := refOf([]byte("expired, removal owed"))
-	writeFile(t, blobPath(c.path, owed.SHA256), []byte("expired, removal owed"))
-	index.owed[owed.SHA256] = true
 	damaged := refOf([]byte("whole"))
 	writeFile(t, blobPath(c.path, damaged.SHA256), []byte("hole"))
 	// A file too big for the share waits, and a queue without a leader
@@ -648,13 +625,12 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	if err := s.Remove(t.Context(), big); err != nil {
 		t.Fatal(err)
 	}
-	index.coldInventory = slices.DeleteFunc(index.coldInventory, func(ref contract.FileRef) bool { return ref == big })
+	index.mu.Lock()
+	index.refs = slices.DeleteFunc(index.refs, func(ref contract.FileRef) bool { return ref == big })
+	index.mu.Unlock()
 	readBlob(t, s, kept, "stored after the backup")
-	if len(index.coldInventory) != 1 || index.coldInventory[0] != kept {
-		t.Fatalf("indexed %+v, want only %+v", index.coldInventory, kept)
-	}
-	if _, err := os.Stat(blobPath(c.path, owed.SHA256)); err != nil {
-		t.Fatalf("adoption touched a file whose removal is owed: %v", err)
+	if refs, _ := index.OldestFiles(); len(refs) != 1 || refs[0] != kept {
+		t.Fatalf("indexed %+v, want only %+v", refs, kept)
 	}
 	if _, err := os.Stat(blobPath(c.path, damaged.SHA256)); !missing(err) {
 		t.Fatalf("a damaged file no row names stayed forever: %v", err)
@@ -764,7 +740,7 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 	if root := os.Getenv("MYCE_TEST_COPY_ROOT"); root != "" {
 		index := &copyIndex{}
 		for i := range files {
-			index.coldInventory = append(index.coldInventory, refOf(killFile(i, size)))
+			index.store(refOf(killFile(i, size)))
 		}
 		s, err := OpenStore(filepath.Join(root, "hot"), 1)
 		if err != nil {
@@ -970,4 +946,193 @@ func TestVisitingFilesLeaveOnceTheShareHasThem(t *testing.T) {
 	assertHot(t, s, mayNot, false)
 	assertHot(t, s, may, true)
 	readBlob(t, s, mayNot, "someone's private work")
+}
+
+func TestMakeRoomDuringLongCopy(t *testing.T) {
+	for _, startShort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("startShort=%t", startShort), func(t *testing.T) {
+			s, c, _, clock := secondCopies(t)
+			s.disk = roomy
+			old := store(t, s, "aged result")
+			copyAll(t, c)
+			clock.Advance(coldMinAge - time.Minute)
+			large := store(t, s, strings.Repeat("x", 4*mib))
+			if startShort {
+				forceCold(s) // making room itself starts the transfer
+			}
+			c.disk = func(*os.Root) (uint64, uint64, error) {
+				forceCold(s) // otherwise the shortage starts during the background copy
+				return 1 << 40, 1 << 41, nil
+			}
+			// Each MiB takes just over a minute on the simulated slow share.
+			start := clock.Now()
+			c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+			verify := c.verify
+			c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+				if ref == old {
+					if elapsed := clock.Now().Sub(start); elapsed < time.Minute || elapsed > 2*time.Minute {
+						t.Errorf("old result checked after %v, want the first minute boundary after aging", elapsed)
+					}
+				}
+				return verify(root, path, ref, ctx, turn)
+			}
+			flush := c.flush
+			c.flush = func(root *os.Root, path string) error {
+				if path == blobFile(large).path() {
+					assertHot(t, s, old, false)
+				}
+				return flush(root, path)
+			}
+			copyAll(t, c)
+			assertHot(t, s, old, false)
+			assertHot(t, s, large, true)
+			readBlob(t, s, old, "aged result")
+			if !c.copies.get(large.SHA256).coldGood() {
+				t.Fatal("long copy did not finish")
+			}
+		})
+	}
+	t.Run("slow and busy candidates", func(t *testing.T) {
+		s, c, _, clock := secondCopies(t)
+		s.disk = roomy
+		busy := store(t, s, "in use")
+		slow := store(t, s, strings.Repeat("s", 1024))
+		small := store(t, s, "x")
+		copyAll(t, c)
+		clock.Advance(coldMinAge - time.Minute)
+		large := store(t, s, strings.Repeat("x", 4*mib))
+		c.mutations.Store(busy.SHA256, struct{}{})
+		c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+		c.disk = func(*os.Root) (uint64, uint64, error) {
+			forceCold(s)
+			return roomy("")
+		}
+		const cost = 2 * time.Minute
+		var finished time.Time
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+			if _, done := c.copies.cold(large.SHA256); !done {
+				switch ref {
+				case busy:
+					t.Error("read a visibly busy copy")
+				case slow:
+					assertHot(t, s, small, true)
+					clock.Advance(cost)
+					finished = clock.Now()
+					// Became busy during read-back. The final check must still win.
+					c.mutations.Store(slow.SHA256, struct{}{})
+				case small:
+					if finished.IsZero() || clock.Now().Sub(finished) < time.Minute {
+						t.Fatal("copy did not get its next minute after the slow read")
+					}
+				}
+			}
+			return verify(root, path, ref, ctx, turn)
+		}
+		copyAll(t, c)
+		assertHot(t, s, busy, true)
+		assertHot(t, s, slow, true)
+		assertHot(t, s, small, false)
+	})
+	t.Run("share time and resume uploads immediately", func(t *testing.T) {
+		s, c, _, clock := secondCopies(t)
+		s.disk = roomy
+		old := store(t, s, strings.Repeat("o", 1024))
+		var last contract.FileRef
+		for i := range 30 {
+			last = store(t, s, fmt.Sprint(i))
+		}
+		copyAll(t, c)
+		clock.Advance(coldMinAge - time.Minute)
+		large := store(t, s, strings.Repeat("x", 4*mib))
+		c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+		c.disk = func(*os.Root) (uint64, uint64, error) {
+			forceCold(s)
+			return roomy("")
+		}
+		start := clock.Now()
+		reads := 0
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+			if _, done := c.copies.cold(large.SHA256); !done {
+				if (reads == 0) != (ref == old) {
+					t.Fatal("the oldest file should be verified first and only once")
+				}
+				reads++
+				if ref == old {
+					clock.Advance(65 * time.Second)
+				} else {
+					clock.Advance(13 * time.Second)
+				}
+			}
+			return verify(root, path, ref, ctx, turn)
+		}
+		flush := c.flush
+		c.flush = func(root *os.Root, path string) error {
+			if path == blobFile(large).path() {
+				// Four 64s turns buy one 65s read, then five 13s reads per turn.
+				if elapsed := clock.Now().Sub(start); reads != 16 || elapsed < 512*time.Second || elapsed > 520*time.Second {
+					t.Fatalf("copy took %v with %d reads", elapsed, reads)
+				}
+				assertHot(t, s, old, false)
+				assertHot(t, s, last, true)
+				s.need.Store(1024) // upload waiting just as the transfer finishes
+			}
+			return flush(root, path)
+		}
+		copyAll(t, c)
+		assertHot(t, s, last, false)
+	})
+	replacement := func(t *testing.T, repeat bool) {
+		s, c, _, clock := secondCopies(t)
+		s.disk = roomy
+		old := store(t, s, "good")
+		copyAll(t, c)
+		clock.Advance(coldMinAge - time.Minute)
+		large := store(t, s, strings.Repeat("x", 2*mib))
+		c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+		c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+		forceCold(s)
+		replacements := 0
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+			err := verify(root, path, ref, ctx, turn)
+			if ref == old && (repeat || replacements == 0) {
+				replacements++
+				if replacements > 2 {
+					t.Fatal("kept retrying a changing file before the next scan")
+				}
+				writeFile(t, filepath.Join(c.path, "replacement"), []byte("bad!"))
+				if err := root.Rename("replacement", path); err != nil {
+					t.Fatal(err)
+				}
+				s.disk = roomy // no later shortage to rediscover the damage
+			}
+			return err
+		}
+		flush := c.flush
+		c.flush = func(root *os.Root, path string) error {
+			if path == blobFile(large).path() && c.copies.get(old.SHA256).coldGood() {
+				t.Fatal("the replaced copy still counts")
+			}
+			return flush(root, path)
+		}
+		copyAll(t, c)
+		assertHot(t, s, old, true)
+		if repeat {
+			clock.Advance(time.Minute)
+			copyAll(t, c)
+			if replacements != 2 || c.copies.get(old.SHA256).coldGood() {
+				t.Fatalf("got %d replacements, want two before the next scan and no proof", replacements)
+			}
+			repeat = false
+			clock.Advance(scanEvery)
+			copyAll(t, c)
+		}
+		if got, err := os.ReadFile(blobPath(c.path, old.SHA256)); replacements == 0 || err != nil || string(got) != "good" || !c.copies.get(old.SHA256).coldGood() {
+			t.Fatalf("replacement not repaired: %q %v", got, err)
+		}
+	}
+	t.Run("replacement during read-back", func(t *testing.T) { replacement(t, false) })
+	t.Run("replacement on every read-back", func(t *testing.T) { replacement(t, true) })
 }

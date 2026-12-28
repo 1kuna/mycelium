@@ -72,6 +72,9 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	if b := p.blocked(r, lane, pending); b != nil {
 		return b.Code, b.Code == contract.ReasonDiskHeadroom
 	}
+	if p.waitForProduction(m, j.v, r.width, "") {
+		return "waiting for production work", false
+	}
 	if limit := p.limit(j.v); limit != "" {
 		return limit, false
 	}
@@ -88,7 +91,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	if !m.holdsBeside(r) {
 		return p.lacks(r), false
 	}
-	m.add(r, st.Devices, p.now)
+	j.start = m.add(r, st.Devices, p.now)
 	m.setups--
 	m.disk = m.disk.spend(r.writes)
 	p.count(j.v, 1)
@@ -123,6 +126,12 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 
 // CanStage says whether the job a build is for could still use it here.
 func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
+	if d.p.waitForProduction(d.m, &v, 0, recipe) {
+		return false
+	}
+	if !d.m.v.Sample.HasVolumeLedger() {
+		return true
+	}
 	j := &job{v: &v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority)}
 	for vi := range v.Variants {
 		r := d.p.price(j, vi, d.m)

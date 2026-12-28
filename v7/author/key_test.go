@@ -3,6 +3,7 @@ package author
 import (
 	"encoding/json"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -153,13 +154,7 @@ func TestEntryKeysMatchR677(t *testing.T) {
 				w, _ := json.MarshalIndent(old, "", " ")
 				t.Fatalf("wire spec differs\nv7:    %s\nr6.77: %s", g, w)
 			}
-			uploads := slices.Sorted(func(yield func(string) bool) {
-				for k := range r.Uploads {
-					if !yield(k) {
-						return
-					}
-				}
-			})
+			uploads := slices.Sorted(maps.Keys(r.Uploads))
 			if !slices.Equal(uploads, want.Uploads) {
 				t.Fatalf("uploads %v, r6.77 %v", uploads, want.Uploads)
 			}
@@ -197,6 +192,34 @@ func TestBatchMatchesR677(t *testing.T) {
 			g, _ := json.Marshal(got)
 			t.Errorf("%s: v7 %s\nr6.77 %s", p, g, want.Spec)
 		}
+	}
+}
+
+func TestCheckReportsOversizedSpecBeforeProbing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "-adapter [ready] é")
+	// A large accidental paste may also make the document malformed.
+	data := []byte("# " + strings.Repeat("x", maxDocument) + "\nentries: [\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	readers := map[string]func() error{
+		"check":      func() error { return Check(path, "test") },
+		"batch":      func() error { _, err := Batch(path); return err },
+		"entry list": func() error { _, err := AdapterEntries(path); return err },
+		"entry":      func() error { _, _, err := readEntry(path, "test", nil); return err },
+	}
+	for name, read := range readers {
+		if err := read(); err == nil || !strings.Contains(err.Error(), "document exceeds 1 MiB") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	spec := "project: fixture\nentries:\n  test:\n    run: {command: [true]}\n# "
+	atLimit := spec + strings.Repeat("x", maxDocument-len(spec))
+	if err := os.WriteFile(path, []byte(atLimit), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(path, "test"); err != nil {
+		t.Fatalf("spec at the size limit: %v", err)
 	}
 }
 

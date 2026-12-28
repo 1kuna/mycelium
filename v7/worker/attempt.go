@@ -593,6 +593,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			a.rec.PublicEnvironment = key
 			return w.writeRecordLocked(a, a.rec)
 		}
+		if req.Recipe.Backend == "pixi" {
+			req.RecordPublicEnvironment = view.RecordPublicEnvironment
+		}
 		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
 		if err == nil {
 			if act.View == nil && req.PrivateRoot == "" {
@@ -602,7 +605,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
 			if act.View == nil || !ownsView {
 				act.CloseViews()
-				w.cfg.Envs.Release(act.Key)
+				w.cfg.Envs.Release(act.ReleaseKey())
 				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
 			}
 			return act, nil
@@ -811,6 +814,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		return attemptEnv(act, checkInputs)
 	}
 	var act contract.Activation
+	var logs io.Writer = a.spool
+	if l.Logs == "none" {
+		logs = io.Discard
+	}
 	npm := npmRecipe(l)
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
@@ -818,7 +825,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Form: l.Variant.Form, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
+			HostFingerprint: host, Args: l.Args, Logs: logs, PrivateOutput: l.Logs == "none", JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
@@ -841,9 +848,11 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
 		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
-		if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
+		if err == nil && act.Loan != "" {
+			a.envKeys = append(a.envKeys, act.Loan)
+		} else if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
 			a.envKeys = append(a.envKeys, act.SidecarKeys...)
-			a.envKeys = append(a.envKeys, act.Key)
+			a.envKeys = append(a.envKeys, act.ReleaseKey())
 		}
 		if res, stopped := w.interrupted(a); stopped {
 			return res, nil
@@ -885,9 +894,26 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			return w.checked(a, began, nil), nil
 		}
 	}
+	npmRoot := act.Dir
 	if npm != nil {
-		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
+		if !act.Lent {
+			npmRoot, err = npmWorkspaceView(a.launchCtx, w.cfg.Sweeper, a.dirs, npm, act.Dir)
+			if res, stopped := w.interrupted(a); stopped {
+				return res, nil
+			}
+		}
+		if err == nil {
+			err = linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, npmRoot, act.Lent)
+		}
+		if err != nil {
 			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err, l.Logs != "none"), err), nil
+		}
+		if npmRoot != act.Dir {
+			act.Env = maps.Clone(act.Env)
+			old := filepath.Join(act.Dir, "node_modules")
+			modules := filepath.Join(npmRoot, "node_modules")
+			act.Env["NODE_PATH"] = modules
+			act.Env["PATH"] = strings.Replace(act.Env["PATH"], filepath.Join(old, ".bin"), filepath.Join(modules, ".bin"), 1)
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -911,18 +937,38 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		MemoryLimit:     l.MemoryLimit,
 		Isolation:       l.Variant.Isolation,
 		Network:         l.Variant.Network,
+		EnvironmentLoan: act.Loan,
 		ReadRoots:       append(withRoot(w.cfg.Node.ReadRoots, act.Dir), act.SidecarRoots...),
 		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
+		PreserveScratch: workerUsesScratch(l),
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
+		Production:      l.Class == "production",
 		Share:           contract.Share(l.Class, l.Priority),
-		Logs:            a.spool,
+		Logs:            logs,
+		DiscardOutput:   l.Logs == "none",
 		LogAt:           a.spool.length() - a.spool.base,
 
+		PrivateData:  a.rec.PrivateData,
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
+		EnvironmentStatus: func(status contract.EnvironmentView) {
+			w.mu.Lock()
+			view := a.rec.EnvironmentView
+			if view == nil {
+				view = &contract.EnvironmentView{}
+			} else {
+				copy := *view
+				view = &copy
+			}
+			view.TemporaryMethod = status.Method
+			view.TemporaryReason = status.Reason
+			view.NPMReason = status.NPMReason
+			a.rec.EnvironmentView = view
+			w.mu.Unlock()
+		},
 	}
 	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
@@ -961,6 +1007,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
+		if npmRoot != act.Dir {
+			spec.ReadOnly = append(spec.ReadOnly, npmRoot)
+			spec.ReadRoots = append(spec.ReadRoots, npmRoot)
+			spec.ExecRoots = append(spec.ExecRoots, npmRoot)
+		}
+		if runtime.GOOS == "linux" && !spec.Production && l.Class != "deadline" && !act.Lent && !inGuest(l, devices) {
+			spec.NPMModules = filepath.Join(npmRoot, "node_modules")
+		}
 	}
 	// Staged inputs can outlive an attempt. Bind opt-in interactive relays
 	// to this specific launch without returning the proof to the queue.
@@ -1143,7 +1197,9 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			return nil, nil, err
 		}
 		if !reported {
-			fmt.Fprintln(ours{a.spool}, failure.Cause.Reason)
+			if a.launch.Logs != "none" {
+				fmt.Fprintln(ours{a.spool}, failure.Cause.Reason)
+			}
 			reported = true
 		}
 		select {
@@ -1180,7 +1236,10 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
 		fmt.Fprintf(ours{a.spool}, "extension check failed: %v\n", err)
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed, Reason: err.Error()}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
+		if a.launch.Logs != "none" {
+			res.Cause.Reason = err.Error()
+		}
 		return &res
 	}
 	fmt.Fprintln(ours{a.spool}, "extension check passed")
@@ -1259,7 +1318,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		w.refreshAfterLaunchFault(cause)
 	}
 	if err != nil {
-		if cause.ReservationSuperseded() {
+		if a.launch.Logs == "none" {
+			log.Printf("worker: %v: launch refused (%s)", a.ref, cmp.Or(cause.DetailCode, cause.Code))
+		} else if cause.ReservationSuperseded() {
 			log.Printf("worker: %v: %s: %s", a.ref, cause.DetailCode, cause.Reason)
 		} else if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
@@ -1370,7 +1431,7 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	planned := a.launch.PlannedOn
 	// A prewarm can enter cleanup without advancing the sample sequence.
-	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
+	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDALocked(a) {
 		return nil
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
@@ -1383,6 +1444,12 @@ func (w *worker) admitStart(a *attempt) error {
 }
 
 func (w *worker) sharedCUDA(a *attempt) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sharedCUDALocked(a)
+}
+
+func (w *worker) sharedCUDALocked(a *attempt) bool {
 	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
 		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
 	})
@@ -1445,15 +1512,12 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 	if !helps() {
 		return
 	}
-	// One drop serves every launch of the plans made before it.
+	// Launches that wait together share one drop: the new reading shows its
+	// room. Cache can fill that again while a launch still stages its files.
 	w.dropping.Lock()
 	defer w.dropping.Unlock()
 	w.readMemory(ctx)
-	planned := a.launch.PlannedOn
-	w.mu.Lock()
-	served := w.droppedAt > 0 && (planned.Session != w.session || planned.Sequence < w.droppedAt)
-	w.mu.Unlock()
-	if served || !helps() || ctx.Err() != nil {
+	if !helps() || ctx.Err() != nil {
 		return
 	}
 	_, promised, before := need()
@@ -1462,7 +1526,6 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 	w.readMemory(ctx)
 	short, _, after := need()
 	w.mu.Lock()
-	w.droppedAt = w.sample.Sequence
 	a.dropped = " after the worker dropped file cache"
 	if err != nil {
 		a.dropped = " and the worker could not drop file cache"
@@ -1944,6 +2007,9 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 		cause, ok := files.CauseOf(err)
 		if ok && cause.Class == "host" {
 			return nil, false, &cause, err
+		}
+		if cause.Operation == "output_contract" && cause.Reason != "" {
+			cause.Reason = "the command exited with code 0, but its " + cause.Reason
 		}
 		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract", Reason: cause.Reason}, err
 	}

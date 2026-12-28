@@ -64,7 +64,7 @@ const mostParts = 16
 // one, that is all it writes, and the parts of the last one stay part of it
 // for as long as they aren't larger than the whole would be. printed goes with
 // it, unless there is nothing.
-func keep(dir string, disk *os.File, about saved, free, only []span, printed func(io.Writer) error, asked time.Time) error {
+func keep(dir string, disk *os.File, about saved, free, only []span, printed func(io.Writer) error, asked time.Time) (err error) {
 	last, err := savedFiles(dir)
 	if err != nil {
 		return err
@@ -72,9 +72,17 @@ func keep(dir string, disk *os.File, about saved, free, only []span, printed fun
 	old, n, parts := last.Files, last.Generation, contract.ProgramParts(last.Generation, last.Files)
 	files := contract.FileManifest{}
 	at := filepath.Join(dir, filepath.Dir(contract.ProgramPart(n+1, 0)))
-	if err := errors.Join(os.RemoveAll(at), os.MkdirAll(at, 0o700)); err != nil {
+	if err := os.RemoveAll(at); err != nil {
 		return err
 	}
+	if err := os.MkdirAll(at, 0o700); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, os.RemoveAll(at))
+		}
+	}()
 	var more int64
 	for i := 1; i < parts; i++ {
 		more += old[contract.ProgramPart(n, i)].SizeBytes
@@ -122,5 +130,9 @@ func keep(dir string, disk *os.File, about saved, free, only []span, printed fun
 		return err
 	}
 	tmp := filepath.Join(dir, contract.CheckpointMarker+".tmp")
-	return errors.Join(os.WriteFile(tmp, b, 0o600), os.Rename(tmp, filepath.Join(dir, contract.CheckpointMarker)))
+	defer os.Remove(tmp)
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, contract.CheckpointMarker))
 }

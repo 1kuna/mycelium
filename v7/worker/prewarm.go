@@ -236,7 +236,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.mu.Lock()
 	first := p.share
 	w.mu.Unlock()
-	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000, Share: first, BuildReceipt: receipt,
+	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000, Share: first, BuildReceipt: receipt, PrivateOutput: !p.logs,
 		PrepareStep: func(spec *contract.ProcessSpec) func() {
 			w.mu.Lock()
 			share := p.share
@@ -276,7 +276,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	})
 	finished := w.clock.Now()
 	if err == nil {
-		w.cfg.Envs.Release(act.Key)
+		w.cfg.Envs.Release(act.ReleaseKey())
 	}
 	var reported *contract.Cause
 	w.mu.Lock()
@@ -402,7 +402,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}()
 	}
 	if reported != nil {
-		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, environmentErrorText(err))
+		detail := ""
+		if p.logs {
+			detail = environmentErrorText(err)
+		}
+		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, detail)
 	}
 	w.poke()
 }

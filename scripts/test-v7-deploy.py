@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import DEFAULT, Mock, patch
 
@@ -23,6 +25,53 @@ def fake_publish(cfg, out, version, ledger, target):
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_skill_refresh_failure_is_nonfatal(self):
+        for error in (OSError("cannot start"), subprocess.CalledProcessError(1, ["skill"])):
+            with patch.object(deploy, "run", side_effect=error) as run, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertFalse(deploy.refresh_consumer_skill("release-cli"))
+                run.assert_called_once_with("release-cli", "skill", "install")
+            self.assertIn("skill refresh failed", err.getvalue())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_windows_runtime_check_preserves_first_go_failure(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/main-quick.yml").read_text()
+        step = workflow.split("- name: Test Windows Job Object custody and default subprocess streams\n", 1)[1]
+        body = dedent(step.split("run: |\n", 1)[1].split("\n      - name:", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "step.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'stop'\n"
+                "function go {\n"
+                "  & $env:FIXTURE_PYTHON -c 'import sys; sys.exit(17 if sys.argv[1] == \"fail\" else 0)' "
+                "$(if ($args -contains './v7/runtime') { $env:RUNTIME_RESULT } else { 'pass' })\n"
+                "}\n" + body + "\nexit $LASTEXITCODE\n"
+            )
+            for result, want in (("pass", 0), ("fail", 17)):
+                run = subprocess.run(["pwsh", "-NoProfile", "-File", script],
+                                     env=dict(os.environ, FIXTURE_PYTHON=sys.executable, RUNTIME_RESULT=result),
+                                     capture_output=True, text=True, timeout=20)
+                self.assertEqual(run.returncode, want, run.stderr)
+
+    def test_failed_archive_build_removes_partial_temporary_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "build"
+            out.mkdir()
+            cfg = dict(publisher_sh="sh -c", publisher_dir=str(root), signing_key="unused",
+                       public_key=str(root / "public.pem"))
+            ledger = root / "ledger"
+            ledger.mkdir()
+
+            def interrupted_tar(args, *, check):
+                self.assertEqual(args[:2], ["tar", "cf"])
+                Path(args[2]).write_bytes(b"partial archive")
+                raise subprocess.CalledProcessError(1, args)
+
+            with patch.object(deploy.subprocess, "run", side_effect=interrupted_tar):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    deploy.publish(cfg, out, "v7.0.1", ledger, {})
+            self.assertEqual(list(ledger.iterdir()), [])
+
     def test_resume_after_lost_approval_and_offline_return(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = dict(ledger=tmp, publisher_url="https://example.test")
@@ -48,7 +97,7 @@ class ReleaseTests(unittest.TestCase):
                     return approve(*args)
             with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", on_main=lambda _: True, build=build, sign=DEFAULT,
                                 check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish,
-                                status=status, run=run), \
+                                status=status, run=run, refresh_consumer_skill=DEFAULT) as calls, \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
                     deploy.deploy(cfg, 1)
@@ -58,7 +107,12 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(partial["online_converged"])
                 self.assertEqual([m["binary"] for m in partial["machines"]], ["current", "offline"])
                 self.assertTrue(all(m["service"].startswith("pending") for m in partial["machines"]))
+                refresh = calls["refresh_consumer_skill"]
+                refresh.assert_not_called()
+                refresh.return_value = False
                 self.assertEqual(deploy.deploy(cfg, 1), 0)
+                refresh.assert_called_once()
+                self.assertEqual(json.loads(receipt.read_text())["skill_refresh"], "failed")
                 self.assertEqual(len(set(versions)), 1)
                 self.assertTrue(json.loads(receipt.read_text())["all_converged"])
 
@@ -75,7 +129,10 @@ class ReleaseTests(unittest.TestCase):
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
                 with patch.object(deploy, 'convergence', return_value=receipt):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
-                self.assertEqual(calls['run'].call_count, 2)
+                self.assertEqual(calls['run'].call_count, 3)
+                cli = calls['run'].call_args_list[0].args[0]
+                calls['run'].assert_called_with(cli, 'skill', 'install')
+                self.assertEqual(receipt['skill_refresh'], 'ok')
                 self.assertIn('--verify-only', calls['run'].call_args_list[0].args)
                 self.assertNotIn('--verify-only', calls['run'].call_args_list[1].args)
 
@@ -299,7 +356,7 @@ esac
                 def run(*args, **kw):
                     if args[0] == "git":
                         return real(*args, **kw)
-                    approved.extend(["approved"] if "--verify-only" not in args else [])
+                    approved.extend(["approved"] if "approve" in args and "--verify-only" not in args else [])
 
                 with self.subTest(running=running), tempfile.TemporaryDirectory() as ledger, \
                         patch.multiple(deploy, platform=mac, clean_commit=lambda: head, build=DEFAULT, sign=DEFAULT,
@@ -312,6 +369,16 @@ esac
                         self.assertEqual(deploy.deploy(dict(cfg, ledger=ledger), 1), 0)
                     self.assertEqual(calls["check_ci"].call_args.args[3], main)
                     self.assertEqual(approved, [] if error else ["approved"])
+
+    def test_failed_ledger_sync_removes_temporary_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "receipt.json"
+            deploy.save(path, {"version": "previous"})
+            with patch.object(deploy.os, "fsync", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    deploy.save(path, {"version": "next"})
+            self.assertEqual(json.loads(path.read_text()), {"version": "previous"})
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_convergence_requires_one_complete_snapshot(self):
         def snapshot(*machines):

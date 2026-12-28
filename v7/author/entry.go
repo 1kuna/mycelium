@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -29,7 +30,10 @@ func readEntry(adapterPath, name string, narrow *string) (selected, string, erro
 	if adapterPath == "" {
 		adapterPath = filepath.Join(".mycelium", "adapter.yaml")
 	}
-	data, err := os.ReadFile(adapterPath)
+	data, err := readDocument(adapterPath)
+	if errors.Is(err, errDocumentTooLarge) {
+		return selected{}, "", refusal(64, "adapter_invalid: "+err.Error())
+	}
 	if err != nil {
 		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
 	}
@@ -68,6 +72,17 @@ func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selecte
 	return p, root, nil
 }
 
+// BlockedRetry carries the identity of a pending submission but no paths
+// to upload. Its original reply may have been lost.
+type BlockedRetry struct {
+	error
+	Spec        contract.Spec
+	Receipt     string
+	Fingerprint string
+}
+
+func (e *BlockedRetry) Unwrap() error { return e.error }
+
 // LockEntry freezes source and inputs privately, then adopts or publishes
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
@@ -97,7 +112,7 @@ func PreviewEntry(ctx context.Context, adapterPath, entry string, o contract.Ove
 
 // InCheckout reports that the working directory is inside a Git checkout.
 func InCheckout(ctx context.Context) bool {
-	return git(ctx, ".", "rev-parse", "--show-toplevel").Run() == nil
+	return checkoutRoot(ctx) != ""
 }
 
 type PortableOptions struct {
@@ -106,12 +121,13 @@ type PortableOptions struct {
 	Resumable           bool
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
+	CheckProject        func(string, []FileOwner) error
 	Command, Outputs    []string
 	Trials              []string // run Command once for each of these values
 	Files               []string // local files and folders to send, by path
 	Return              bool     // bring back the files the command writes
 	Name                string   // job label, or empty for "command"
-	Lock                string   // a root lock file, "none", or empty to detect
+	Lock                string   // a checkout-relative lock file, "none", or empty to detect
 	Project, GPU, Needs string
 	OS                  string // macos or linux, with an optional /ARCH
 	CPU                 int
@@ -133,17 +149,46 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if cmd.Resumable && len(cmd.References) != 0 {
 		return contract.Submission{}, nil, refusal(64, "--reference needs a fresh run on each target. Use a separate non-resumable fixture for comparison")
 	}
-	root, err := os.Getwd()
+	cwd, err := os.Getwd()
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	top, err := git(ctx, root, "rev-parse", "--show-cdup").Output()
-	if up := strings.TrimRight(string(top), "\r\n"); err != nil || up != "" {
-		return contract.Submission{}, nil, refusal(64, "run a project command from the root of its Git checkout"+map[bool]string{true: ": cd " + up}[up != ""])
+	cwd, err = filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return contract.Submission{}, nil, err
 	}
-	filed := ""
-	if cmd.Project == "" {
-		cmd.Project, filed = projectName(root)
+	root, dir, empty := checkoutRoot(ctx), "", ""
+	if root == "" {
+		if o.Class != nil && *o.Class == "production" || !slices.ContainsFunc(command, LocalFile) {
+			return contract.Submission{}, nil, refusal(64, "a project command needs a Git checkout or a local script. For an empty folder use myce run --portable=false -- COMMAND")
+		}
+		root, err = emptyTree(ctx)
+		if err != nil {
+			return contract.Submission{}, nil, err
+		}
+		defer os.RemoveAll(root)
+		empty = root
+	} else if cwd != root {
+		rel, err := filepath.Rel(root, cwd)
+		if err != nil || !filepath.IsLocal(rel) {
+			return contract.Submission{}, nil, refusal(64, "cannot locate this folder inside its checkout")
+		}
+		dir = filepath.ToSlash(rel)
+	}
+	original := command
+	command = scriptCommand(command)
+	inferred := len(original) < len(command)
+	local := root
+	if empty != "" {
+		local = cwd
+	}
+	project, filed, hints, err := commandProject(local, empty != "")
+	if err != nil {
+		return contract.Submission{}, nil, err
+	}
+	cmd.Project = cmp.Or(cmd.Project, project)
+	if cmd.Project != project {
+		filed = ""
 	}
 	o.Inputs = maps.Clone(o.Inputs)
 	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
@@ -162,7 +207,23 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if len(cmd.Trials) > 0 {
 		commands = trialCommands(root, command, cmd.Trials)
 	}
-	names, err := nameFiles(ctx, root, tree, commands, variables, o.Inputs, cmd.Files, production)
+	if empty == "" && inferred {
+		file := under(cwd, original[0])
+		if rel, err := filepath.Rel(root, file); err == nil && filepath.IsLocal(rel) && git(ctx, root, "check-ignore", "-q", "--", rel).Run() == nil {
+			return contract.Submission{}, nil, refusal(64, fmt.Sprintf("nothing sent. Git ignores %q. Check with git check-ignore -v -- %q", original[0], original[0]))
+		}
+	}
+	names, err := nameFiles(ctx, local, tree, commands, variables, o.Inputs, cmd.Files, production, dir, empty)
+	// Check ownership before giving import advice as well as before staging.
+	if names != nil && cmd.CheckProject != nil {
+		owners := []FileOwner{{Root: local, Project: project, Hints: hints}}
+		for _, dir := range slices.Sorted(maps.Keys(names.projects)) {
+			owners = append(owners, names.projects[dir])
+		}
+		if check := cmd.CheckProject(cmd.Project, owners); check != nil {
+			return contract.Submission{}, nil, check
+		}
+	}
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -173,9 +234,16 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
-	tool := commandTool(ctx, root, tree, command[0])
+	program := command[0]
+	if dir != "" && strings.Contains(program, "/") {
+		program = "./" + path.Join(dir, program)
+	}
+	tool := commandTool(ctx, root, tree, program)
 	_, python := commandRuntime(path.Base(tool))
 	lock, unused := cmd.Lock, []string(nil)
+	if lock != "" && lock != "none" && (!inputName(lock) || filepath.ToSlash(filepath.Clean(lock)) != lock || names.link(lock) != lock) {
+		return contract.Submission{}, nil, refusal(64, "--lock needs a clean path inside the checkout without links")
+	}
 	if lock == "" {
 		if lock, unused, err = commandLock(ctx, root, tree, tool); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
@@ -184,6 +252,19 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS)
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
+	// A loose script cannot rely on a launcher installed on the worker.
+	// When there is no local version to copy, ask the existing solver.
+	if (inferred || empty != "") && (tool == "node" || tool == "uv") && suite.lock == "" && suite.environment.LockFile == "" {
+		pkg := packages[tool]
+		version := "*"
+		if tool == "node" && strings.HasSuffix(original[0], ".ts") {
+			version = ">=22.18"
+		}
+		if err := suite.solve(ctx, map[string]string{pkg: version}, []string{"linux-64", "linux-aarch64", "osx-arm64"}, nil); err != nil {
+			return contract.Submission{}, nil, refusal(64, fmt.Sprintf("nothing sent. Could not supply %s. Check with pixi search %s", tool, pkg))
+		}
+		suite.note = ""
 	}
 	command, lock = suite.command, suite.lock
 	const without = ", or add --lock none before -- to use the worker's own tools"
@@ -209,27 +290,39 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := e.fold(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
+	if !production && suite.supplies("go") {
+		e.defaultGoFlags(ctx, root, tree, o.Inputs)
+	}
 	if cmd.Discovery == nil {
 		cmd.Discovery = &Discovery{}
 	}
 	if err := cmd.applyNeeds(&e); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
+	cmd.Discovery.dir, cmd.Discovery.loose = dir, empty != ""
+	if dir != "" && !names.folders[dir] {
+		names.makes[dir] = true
+	}
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
 	sent.Homes = names.homes()
-	cmd.Discovery.Named, cmd.Discovery.Notes = names.sent, names.notes
+	cmd.Discovery.Named = names.sent
 	if len(pieces) > 0 {
 		cmd.Discovery.trial = pieces[0].Args
 	}
 	if cmd.Return {
 		cmd.Discovery.returns, cmd.Discovery.keep = true, names.places(cmd.Outputs)
+		cmd.Discovery.outputs = names.protected(cmd.Outputs)
 		cmd.Discovery.makes = slices.Sorted(maps.Keys(names.makes))
 		if e.Outputs == nil {
 			e.Outputs = map[string]string{}
 		}
 		e.Outputs[WrittenFiles] = "results"
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
+	}
+	cmd.Discovery.Notes = names.notes
+	if empty == "" && (dir != "" || inferred) && !sent.Uncommitted() {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Sending checkout at "+sent.Base[:min(12, len(sent.Base))])
 	}
 	cmd.Discovery.Inferred.Supplied = suite.supplied
 	if filed != "" {
@@ -276,19 +369,20 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		if e.Environment.Backend == "npm" {
 			for _, file := range []string{"pixi.lock", "pixi.toml"} {
-				if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+				file = path.Join(path.Dir(lock), file)
+				if _, err := os.Lstat(filepath.Join(root, file)); !errors.Is(err, os.ErrNotExist) {
 					files = append(files, file)
 				}
 			}
 		}
 		for _, name := range files {
-			info, err := os.Lstat(name)
+			info, err := os.Lstat(filepath.Join(root, name))
 			if err != nil || !info.Mode().IsRegular() {
 				return contract.Submission{}, nil, refusal(64, "portable command: expected a regular file for "+name+without)
 			}
 		}
-		out, err := git(ctx, root, append([]string{"ls-tree", "--name-only", tree, "--"}, files...)...).Output()
-		if err != nil || len(strings.Fields(string(out))) != len(files) {
+		out, err := git(ctx, root, append([]string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", tree, "--"}, files...)...).Output()
+		if err != nil || strings.Count(string(out), "\x00") != len(files) {
 			return contract.Submission{}, nil, refusal(64, "portable command: Git ignores "+strings.Join(files, " or ")+", so the job would not get it. Track it"+without)
 		}
 	}
@@ -305,6 +399,10 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.spec, command[0])
+			// Command Line Tools also ship xcrun, but lack simctl.
+			if command[0] == "xcrun" && len(command) > 1 && command[1] == "simctl" {
+				requireTool(&e.spec, "xcodebuild")
+			}
 		}
 	}
 	if err := e.validate(); err != nil {
@@ -370,13 +468,47 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 	if key != "" && !contract.ValidSubmissionKey(key) {
 		return contract.Submission{}, nil, refusal(64, "entry_invalid: invalid submission key")
 	}
+	if p.discovery != nil && p.discovery.loose {
+		root = "."
+	}
 	receipts := filepath.Join(root, ".mycelium", "receipts")
 	if err = ownFolder(receipts); err != nil {
 		return contract.Submission{}, nil, err
 	}
+	// Unlike priority, --preemptible participates in the queue fingerprint.
+	pl.Preemptible = pl.Preemptible || o.Preemptible
 	dir, r, release, err := pl.stageEntry(ctx, receipts, key, beforePublish)
 	if err != nil {
 		return contract.Submission{}, nil, err
+	}
+	if r.reusedStage {
+		source := manifest{}
+		for name, ref := range r.Spec.Files {
+			if contract.SourcePart(name) {
+				source[name] = fileRef{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
+			}
+		}
+		if err := pl.checkSource(dir, source); err != nil {
+			defer release()
+			path := filepath.Join(dir, "receipt.json")
+			if r.Fingerprint == "" {
+				// An older receipt can only be reconstructed if this client
+				// understands every field that contributed to the fingerprint.
+				f, readErr := os.Open(path)
+				if readErr != nil {
+					return contract.Submission{}, nil, readErr
+				}
+				defer f.Close()
+				decoder := json.NewDecoder(f)
+				decoder.DisallowUnknownFields()
+				if decoder.Decode(&receipt{}) != nil {
+					return contract.Submission{}, nil, refusal(64, "this saved submission needs a newer myce. Retry with the same key after updating")
+				}
+				r.Spec.Preemptible = r.Spec.Preemptible || o.Preemptible
+				r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
+			}
+			return contract.Submission{}, nil, &BlockedRetry{err, r.Spec, path, r.Fingerprint}
+		}
 	}
 	sub, err := stagedSubmission(dir, r)
 	if err != nil {
@@ -407,6 +539,7 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		}
 		return receipt{}, false, refusal(65, msg+"; use a new --key to create another job")
 	}
+	r.reusedStage = true
 	return r, r.JobID == "" || uploading(dir), nil
 }
 
@@ -450,6 +583,12 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		}
 		return pinSubmission(lockPath, dir, r)
 	}
+	// An acknowledged receipt may need its canonical source rebuilt. Keep
+	// accepting a legacy zero-byte snapshot only when it rebuilds the same tar.
+	if r.JobID != "" {
+		saved := r.Spec.Files[contract.SourceBundle]
+		pl.retrySource = fileRef{SHA256: saved.SHA256, SizeBytes: saved.SizeBytes}
+	}
 	stage, guard, err := beginFreeze(receipts)
 	unlock()
 	if err != nil {
@@ -457,7 +596,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	}
 	defer os.RemoveAll(stage)
 	defer guard.Close()
-	r, err = pl.prepare(ctx, stage, key)
+	r, err = pl.prepare(ctx, stage, key, beforePublish == nil)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -478,7 +617,8 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		return "", receipt{}, nil, err
 	}
 	defer unlock()
-	current, ready, err := pl.existingStage(dir, key)
+	dir = dirFor(r.Key)
+	current, ready, err := pl.existingStage(dir, r.Key)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -534,7 +674,7 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 		return contract.Submission{}, err
 	}
 	for name, file := range r.Uploads {
-		if name == "files/.myce-source.tar" {
+		if name == "files/"+contract.SourceBundle {
 			sub.Source = filepath.Join(dir, file)
 		} else {
 			sub.LocalInputs[strings.TrimPrefix(name, "files/")] = filepath.Join(dir, file)
@@ -545,7 +685,7 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 
 // AdapterEntries lists entries in stable order without requiring a default.
 func AdapterEntries(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return nil, err
 	}
@@ -569,6 +709,9 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	p, root, err := decodeEntry(data, path, entry, platform)
 	if err != nil {
 		return sub, err
+	}
+	if err := p.supplyTools(ctx, root); err != nil {
+		return sub, refusal(64, err.Error())
 	}
 	return preview(ctx, root, p, contract.Overrides{Platform: platform})
 }
@@ -631,7 +774,8 @@ func beginFreeze(receipts string) (string, *os.File, error) {
 	return "", nil, err
 }
 
-func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error) {
+func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (receipt, error) {
+	pl.cacheSource = cache
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err
@@ -641,7 +785,8 @@ func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error)
 			return receipt{}, err
 		}
 	}
-	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
+	r := receipt{Key: f.spec.SubmissionKey, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
+	r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
 	}
@@ -739,7 +884,7 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 // Batch reads a `myce submit` job file: one strict YAML job, advanced
 // folded. Its inputs stay local paths for the caller to upload.
 func Batch(path string) (contract.Submission, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return contract.Submission{}, err
 	}
@@ -816,7 +961,7 @@ func Command(o contract.Overrides, cmd []string, gpu string, cpu int, project, c
 // Both static and live checks recognize an adapter by its entries, regardless
 // of filename. Each path still decodes the entire document strictly.
 func readSpec(path, entry string) ([]byte, bool, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return nil, false, err
 	}
@@ -849,6 +994,14 @@ func Check(path, entry string) error {
 		}
 		return nil
 	}
-	_, err = decodeBatch(data, path)
+	sub, err := decodeBatch(data, path)
+	if err != nil {
+		return err
+	}
+	if sub.Spec.Pipeline != nil {
+		_, _, err = sub.Spec.PreparePipeline()
+	} else {
+		_, err = sub.Spec.PrepareJob()
+	}
 	return err
 }

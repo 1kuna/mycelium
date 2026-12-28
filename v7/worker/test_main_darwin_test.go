@@ -9,6 +9,6 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	runtime.RunChild()
+	runtime.RunTestChild()
 	os.Exit(testhost.Main(m))
 }

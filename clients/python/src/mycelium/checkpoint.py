@@ -276,7 +276,7 @@ class Checkpoint:
         fs = os.statvfs(self.directory)
         total = fs.f_blocks * fs.f_frsize
         free = fs.f_bavail * fs.f_frsize
-        # Match the worker cache floor (MY-58), including small volumes.
+        # Match the worker cache floor, including small volumes.
         reserve = 40 << 30
         floor = max(reserve if sys.platform == "darwin" else min(reserve, total // 4), total // 100, 256 << 20)
         needed += 4 * fs.f_frsize

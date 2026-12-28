@@ -1,12 +1,15 @@
 package scenario
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/author"
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -100,9 +104,10 @@ func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
 	if len(deliveries) != 0 {
 		t.Error("refusal sent a second completion")
 	}
+	next, _ := event["next"].(string)
 	if event["delivery_id"] != "job-completion/"+j.ID || event["status"] != "failed" ||
 		event["diagnostic_code"] != "input_not_found" || event["reason"] != got.Reason ||
-		!strings.Contains(got.Reason, "missing.bin") || !strings.Contains(got.Reason, "resubmit") || event["next"] == "" {
+		!strings.Contains(got.Reason, "missing.bin") || !strings.Contains(got.Reason, "resubmit") || !strings.Contains(next, "resubmit") {
 		t.Fatalf("notification = %v", event)
 	}
 }
@@ -330,6 +335,54 @@ func TestWait(t *testing.T) {
 			t.Fatalf("exit code %v", j.ExitCode)
 		}
 	})
+}
+
+func TestResultDoesNotPublishATruncatedArchiveMember(t *testing.T) {
+	// A command can leave a truncated tar in an attempt's returned files.
+	// The queue can verify that exact blob while its last member is incomplete.
+	const name, old = "résultat, notes.txt", "previous verified result"
+	var archive bytes.Buffer
+	tarWriter := tar.NewWriter(&archive)
+	if err := tarWriter.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: 100, Format: tar.FormatPAX}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tarWriter.Write([]byte("incomplete")); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	spec := command("archive")
+	spec.Outputs = map[string]string{author.WrittenFiles: "results"}
+	j := f.submit(spec)
+	f.until("running", m.runsAny(j.ID))
+	if err := m.exit(j.ID, 0, map[string]string{author.WrittenFiles: archive.String()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, existing := range []bool{false, true} {
+		dir := t.TempDir()
+		destination := filepath.Join(dir, name)
+		wantEntries := 0
+		if existing {
+			wantEntries = 1
+			if err := os.WriteFile(destination, []byte(old), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out, diagnostic bytes.Buffer
+		status := cli.Main([]string{"result", j.ID, "--out", dir, "--queue", f.srv.URL, "--token", f.token}, nil, &out, &diagnostic)
+		if status == 0 || !strings.Contains(diagnostic.String(), "unexpected EOF") {
+			t.Fatalf("result exit %d, stdout %s, stderr %s", status, &out, &diagnostic)
+		}
+		data, err := os.ReadFile(destination)
+		if existing && (err != nil || string(data) != old) || !existing && !os.IsNotExist(err) {
+			t.Errorf("existing=%v: destination contains %q, read error %v", existing, data, err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != wantEntries {
+			t.Errorf("existing=%v: result folder contains %v, read error %v", existing, entries, err)
+		}
+	}
 }
 
 // Results (spec §3.4): only the accepted attempt's verified outputs.
@@ -573,16 +626,5 @@ func TestCompletionWebhook(t *testing.T) {
 	stop()
 	if event["delivery_id"] != "job-completion/"+next || event["status"] != "succeeded" || len(deliveries) != 0 {
 		t.Fatalf("expected only the new completion after restart, got %v and %d more", event, len(deliveries))
-	}
-}
-
-// waitFor polls cond in real time, for work the queue does on its own
-// goroutines.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
 	}
 }

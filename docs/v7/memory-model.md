@@ -22,7 +22,7 @@ discrete GPU job separately on each candidate card. It charges the selected
 card's usable reach after managed attempts release, leaving out bytes the
 driver reports as unavailable. Explicit exclusive-device jobs and execution
 lanes that require exclusive access hold their assigned cards whole.
-[GPU placement ruling](../DECISIONS.md#gpu-placement-2026-12-09)
+[GPU placement ruling](../DECISIONS.md#jobs-and-placement)
 
 For each pool, an attempt starts with expected peak `E`, commits
 `c = max(E, footprint, high_water)` and holds `h = c − footprint`. A missing
@@ -165,12 +165,11 @@ that once, when it reads the pool:
 
 - **macOS:** the kernel's warning or critical level holds new starts.
 - **Linux:** a memory stall is reported and holds nothing. Reclaiming file
-  cache can stall tasks for minutes while most memory stays available.
-- **Linux with a CUDA device that shares host RAM:** a current full stall
-  holds new starts, CPU work included, because both draw on one pool. This
-  exception exists because the cause is unknown: the driver has failed to
-  allocate during stalls while the host showed tens of GiB free. Remove it
-  when [#3812](https://github.com/1kuna/mycelium/issues/3812) explains why.
+  cache can stall tasks for minutes while most memory stays available. That
+  includes machines whose GPU shares host RAM. There the driver can fail to
+  open a GPU context with plenty of RAM available, so each small GPU job gets
+  a private GPU server started ahead instead
+  ([#3812](https://github.com/1kuna/mycelium/issues/3812)).
 
 The warning applies only to new starts. A grant the worker already holds
 launches if its reservation still fits above the reserve, and a running build
@@ -191,6 +190,6 @@ another tmpfs count too, but stay until someone deletes them.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
-then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)
+then production attempts, before host programs.
 `systemd-oomd` ignores that preference, so it must
 [leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).

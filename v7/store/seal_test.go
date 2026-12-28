@@ -33,7 +33,7 @@ func TestASealedQueueSaysNothing(t *testing.T) {
 		t.Helper()
 		secret := func(what string) string { return fmt.Sprintf("secret-%s-%d-", what, n) + strings.Repeat("x", 3000) }
 		if _, err := d.Write(func(tx *Tx) error {
-			job := &Job{ID: fmt.Sprint("secret-id-", n), State: contract.StateQueued, Spec: contract.Spec{Project: "secret-project", Name: secret("name"), SubmissionKey: secret("key"),
+			job := &Job{ID: fmt.Sprint("secret-id-", n), State: contract.StateQueued, Spec: contract.Spec{Project: "secret-project", Name: secret("name"), SubmissionKey: secret("key"), Environment: contract.Environment{Files: map[string][]byte{secret("lock"): nil}},
 				Run: contract.RunSpec{Command: []string{secret("command")}, Env: map[string]string{"sealed": secret("env")}}}}
 			_, err := tx.Append(Logs, LogRow{Job: job.ID, Attempt: 1, Text: secret("log")}, job.ID, int64(n))
 			return errors.Join(err, tx.PutJob(job), tx.Put(Receivers, secret("receiver"), contract.Receiver{URL: secret("url")}))
@@ -96,19 +96,22 @@ func TestASealedQueueSaysNothing(t *testing.T) {
 	if _, err := d.r.Exec("SELECT data FROM (SELECT data FROM logs UNION ALL SELECT data FROM jobs) ORDER BY data"); err != nil {
 		t.Error(err)
 	}
+	// Use longer plaintext markers. Short words can appear by chance in
+	// the many megabytes of ciphertext scanned below.
+	markers := []string{"secret-", "CREATE TABLE ", "CREATE INDEX ", `"state":"queued"`, sqliteIs}
 	said := func(what string, data []byte) (n int) {
-		for _, word := range []string{"secret", "CREATE", "jobs", "queued", sqliteIs} {
-			if at := bytes.Index(data, []byte(word)); at >= 0 {
+		for _, marker := range markers {
+			if at := bytes.Index(data, []byte(marker)); at >= 0 {
 				n++
 				if what != "" {
-					t.Errorf("%s says %q at %d", what, word, at)
+					t.Errorf("%s says %q at %d", what, marker, at)
 				}
 			}
 		}
 		return n
 	}
-	if said("", before) != 5 {
-		t.Fatal("the test looks for the wrong words")
+	if n := said("", before); n != len(markers) {
+		t.Fatalf("found %d of %d plaintext markers in the unsealed database", n, len(markers))
 	}
 	if sent.Len() < rows*sealedPage {
 		t.Fatalf("only %d bytes were sent", sent.Len())

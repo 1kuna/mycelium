@@ -11,6 +11,7 @@ This catches a stale working tree committed onto a fresh tip (#1224: the holds
 commit silently reverted #1356 and #1357). Exit 1 lists the files and commits;
 --allow-reverts prints the same report and exits 0 for an intended revert.
 """
+import os
 import subprocess
 import sys
 
@@ -19,20 +20,25 @@ def git(*args):
     return subprocess.check_output(['git', *args], text=True)
 
 
+def raw_fields(*args):
+    data = subprocess.check_output(['git', '--literal-pathspecs', *args])
+    return iter(os.fsdecode(data).split('\0')[:-1])
+
+
 def history(base, path):
     """Newest-first (commit, subject, old blob, new blob) for path on base."""
-    out = git('log', '--no-renames', '--raw', '--no-abbrev', '--format=commit %H %s',
-              base, '--', path)
-    records, commit = [], None
-    for line in out.splitlines():
-        if line.startswith('commit '):
-            commit = line[7:].split(' ', 1) + ['']
-        elif line.startswith(':') and commit:
-            meta, name = line.split('\t', 1)
+    fields = raw_fields('log', '--no-renames', '--raw', '-z', '--no-abbrev',
+                        '--format=commit %H %s', base, '--', path)
+    records = []
+    for field in fields:
+        if field.startswith('commit '):
+            commit, _, subject = field[7:].partition(' ')
+        elif field.lstrip('\n').startswith(':'):
+            name = next(fields)
             if name != path:
                 continue
-            fields = meta.split()
-            records.append((commit[0], commit[1], fields[2], fields[3]))
+            _, _, old, new, _ = field.split()
+            records.append((commit, subject, old, new))
     return records
 
 
@@ -53,10 +59,10 @@ def check(base, head='HEAD'):
     absent = '0' * 40
     findings = {}
     deleted = []
-    for line in git('diff', '--raw', '--no-renames', '--no-abbrev', merge_base, head).splitlines():
-        meta, path = line.split('\t', 1)
-        fields = meta.split()
-        before, after = fields[2], fields[3]
+    fields = raw_fields('diff', '--raw', '-z', '--no-renames', '--no-abbrev', merge_base, head, '--')
+    for meta in fields:
+        path = next(fields)
+        _, _, _, after, _ = meta.split()
         if after == absent:
             deleted.append(path)
             continue

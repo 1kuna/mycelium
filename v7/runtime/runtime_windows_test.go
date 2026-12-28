@@ -131,7 +131,7 @@ func TestWindowsLaunchWaitsForConnection(t *testing.T) {
 		}
 		sent <- err
 	}()
-	conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{Dir: "fixture"}, nil)
+	conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{Dir: "fixture"}, windowsBootstrapTimeout, nil)
 	if err != nil {
 		t.Fatalf("send to delayed launcher: %v", err)
 	}
@@ -145,16 +145,18 @@ func TestWindowsLaunchWaitsForConnection(t *testing.T) {
 }
 
 func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
+	const timeout = time.Second
 	test := func(t *testing.T, want string, run func(context.Context) error) {
 		t.Helper()
 		t.Parallel()
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithTimeout(t.Context(), 5*timeout)
 		defer cancel()
-		watchdog := time.AfterFunc(2*windowsBootstrapTimeout, cancel)
-		defer watchdog.Stop()
 		err := run(ctx)
+		if ctx.Err() != nil {
+			t.Fatalf("the test watchdog ended the stall: %v", err)
+		}
 		var refusal *contract.CauseError
-		if !errors.As(err, &refusal) || refusal.Cause.Code != launchUnavailable || refusal.Cause.Reason != want {
+		if !errors.As(err, &refusal) || refusal.Err != nil || refusal.Cause.Code != launchUnavailable || refusal.Cause.Reason != want {
 			t.Fatalf("expected a route refusal for the stalled launcher: %v", err)
 		}
 	}
@@ -170,7 +172,7 @@ func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer windows.CloseHandle(process)
-			conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{}, func() error {
+			conn, err := sendWindowsLaunch(ctx, process, listener, windowsLaunch{}, timeout, func() error {
 				t.Error("recorded custody before the launcher connected")
 				return nil
 			})
@@ -185,7 +187,7 @@ func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
 			worker, launcher := net.Pipe()
 			defer worker.Close()
 			defer launcher.Close()
-			return confirmWindowsLaunch(ctx, worker, windowsLaunch{Dir: "fixture"})
+			return confirmWindowsLaunch(ctx, worker, windowsLaunch{Dir: "fixture"}, timeout)
 		})
 	})
 	t.Run("buffered write without acknowledgement", func(t *testing.T) {
@@ -216,9 +218,9 @@ func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
 			}
 			defer worker.Close()
 			pipe := &observedLaunchWrite{Conn: worker}
-			err = confirmWindowsLaunch(ctx, pipe, windowsLaunch{Dir: "fixture"})
-			if !pipe.written {
-				t.Fatal("the fixture must complete the buffered write without the launcher reading")
+			err = confirmWindowsLaunch(ctx, pipe, windowsLaunch{Dir: "fixture"}, timeout)
+			if !pipe.written || !pipe.read {
+				t.Fatal("the fixture must complete the buffered write and wait for an acknowledgement")
 			}
 			return err
 		})
@@ -228,12 +230,18 @@ func TestWindowsBootstrapRefusesStalledPipe(t *testing.T) {
 type observedLaunchWrite struct {
 	net.Conn
 	written bool
+	read    bool
 }
 
 func (c *observedLaunchWrite) Write(data []byte) (int, error) {
 	n, err := c.Conn.Write(data)
 	c.written = err == nil && n == len(data)
 	return n, err
+}
+
+func (c *observedLaunchWrite) Read(data []byte) (int, error) {
+	c.read = true
+	return c.Conn.Read(data)
 }
 
 func TestWindowsLaunchReportsEarlyExit(t *testing.T) {
@@ -252,7 +260,7 @@ func TestWindowsLaunchReportsEarlyExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(process)
-	conn, err := sendWindowsLaunch(t.Context(), process, listener, windowsLaunch{}, func() error {
+	conn, err := sendWindowsLaunch(t.Context(), process, listener, windowsLaunch{}, windowsBootstrapTimeout, func() error {
 		t.Error("recorded custody before the launcher connected")
 		return nil
 	})

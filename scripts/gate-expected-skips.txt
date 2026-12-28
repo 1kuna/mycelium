@@ -2,6 +2,8 @@
 any TestOperations a GPU and a Python with PyTorch
 darwin TestCandidate a release binary and a spare Mac
 darwin TestRunningInstallGainsTheRestartRule systemd
+darwin TestRunningInstallRetriesFailedReload systemd
+darwin TestWorkerServiceReportsFailedLimitQuery systemd
 linux TestKeepSigningIdentifier macOS code signing
 linux TestMemoryBox a container of its own that it may fill
 linux TestMemoryBoxAnotherProgram a container of its own that it may fill
@@ -10,6 +12,8 @@ linux TestAMergedTreeInTheCacheIsNotUsed a disk that takes two names for one fil
 linux TestAnOutputHasItsExactName a disk that takes two names for one file
 linux TestACachedTreeNeedsNoNAS a disk that takes two names for one file
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
+linux TestNPMModulesView/cgroup covered by the delegated npm test step
+linux TestNPMModulesViewSurvivesAdoptionAndChargesMemory covered by the delegated npm test step
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
 linux TestLaunchTakesOverAnEmptyGroup a delegated cgroup
 linux TestWorkerRestartLeavesItsJobsAlone a systemd user manager
@@ -19,6 +23,7 @@ linux TestGPUServerGoneWithItsMachine a delegated cgroup
 linux TestLeftGPUServersEnd a delegated cgroup
 linux TestWorkerServiceLiveDelegation a dedicated systemd user
 linux TestPrepareWithdrawsIsolationWithoutFuseAccess a host without /dev/fuse
+linux TestVolatileAttemptTwentyGBDoesNotStallPeer the opt-in 20 GiB dirty-memory trial
 linux TestDroppedMessagesAreNoAllClear root, to write to the kernel's log
 linux TestOtherFaultsLeaveTheRightResultOrNone minutes, for the kinds of fault it is given
 linux TestNativePublicClone a volume that can clone files
@@ -28,3 +33,8 @@ any TestInterruptedSourceBuildIsNotReused public downloads
 any TestIsolatedUVSourceBuild public downloads
 any TestNativeRegistryWheelSelection public downloads
 any TestPixiBuild pixi and public downloads
+linux TestEngineAdoption disposable Docker and Podman engines
+linux TestEngineSeparation disposable Docker engine
+linux TestEngineCUDA requires an isolated CUDA engine and image
+linux TestProjectWheelUploadAndReuse requires uv
+linux TestCachedPartIsCopiedBeforeUse a volume that can clone files

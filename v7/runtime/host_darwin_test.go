@@ -4,12 +4,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,6 +23,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	scheduler "mycelium/v7/plan"
 )
 
@@ -169,6 +172,20 @@ func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
 	if err := os.Symlink(retained, filepath.Join(root, "outside")); err != nil {
 		t.Fatal(err)
 	}
+	nested := filepath.Join(root, "nested")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 130 {
+		if err := os.WriteFile(filepath.Join(nested, strconv.Itoa(i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	locked := filepath.Join(nested, "0")
+	if err := unix.Chflags(locked, unix.UF_IMMUTABLE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Chflags(locked, 0) })
 	alias := filepath.Join(state, "attempts", "job-2")
 	if err := os.Symlink(root, alias); err != nil {
 		t.Fatal(err)
@@ -236,6 +253,20 @@ func requireDisposableDarwinPool(t *testing.T) *darwinJobPool {
 		t.Fatal("build the test executable under /private/tmp (GOTMPDIR=/private/tmp go test ...)")
 	}
 	return pool
+}
+
+func expectBatchedPermissions(t *testing.T, ref contract.AttemptRef, want bool) func() {
+	t.Helper()
+	var setup logBuf
+	previous := log.Writer()
+	log.SetOutput(&setup)
+	return func() {
+		log.SetOutput(previous)
+		line := fmt.Sprintf("%s attempt %d applied batched environment permissions", ref.Job, ref.Attempt)
+		if strings.Contains(setup.String(), line) != want {
+			t.Errorf("expected batched permissions=%t for %v, got %s", want, ref, setup.String())
+		}
+	}
 }
 
 func TestPublicImageReadOnlyInPlainJobs(t *testing.T) {
@@ -319,10 +350,15 @@ fi
 					t.Fatal(err)
 				}
 				s.Env["VIRTUAL_ENV"] = view
+				s.ReadRoots = append(s.ReadRoots, view)
+			}
+			if mode.jobUID && mode.clone {
+				defer expectBatchedPermissions(t, s.Ref, true)()
 			}
 			if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 				t.Fatalf("write to the published image was not refused: %+v\n%s", exit, logs.String())
 			}
+
 		})
 		if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
 			t.Fatal(err)
@@ -1517,8 +1553,9 @@ func TestNoProcessStaysInTheBackground(t *testing.T) {
 // three fast cores had nothing to do. Those that fit stay there, the same ones
 // from one time to the next.
 func TestProcessesThatFitStayOutOfTheBackground(t *testing.T) {
-	s := spec(t, `for i in 1 2 3 4; do (while :; do :; done) & done; wait`)
+	s := spec(t, suiteDeathLoops)
 	p := start(t, New(Config{}), s).(*process)
+	holdSuiteDeathFixture(t, p)
 	outside := func(on bool, keep float64) (busy []int) {
 		t.Helper()
 		if err := p.Background(on, keep); err != nil {
@@ -1614,5 +1651,64 @@ func TestPriorityChangeLeavesTheJobsOwnChoices(t *testing.T) {
 		if n := stopped(); n != 1 {
 			t.Fatalf("background %v: %d processes paused, want the job's own one", background, n)
 		}
+	}
+}
+
+func TestDarwinGoCacheIsolation(t *testing.T) {
+	dir := t.TempDir()
+	seed := filepath.Join(dir, localfs.GoCacheSeed)
+	if err := os.Mkdir(seed, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(seed, "entry"), "original")
+	sum := localfs.GoCacheSum(seed)
+	if sum == "" {
+		t.Fatal("no cache digest")
+	}
+	launch := func(production, private bool, extra ...string) string {
+		vars := append([]string{contract.EnvEnvironmentDir + "=" + dir, "GOFLAGS=-trimpath -count=1"}, extra...)
+		p := &plan{Dirs: contract.AttemptDirs{Tmp: t.TempDir()}, Production: production, PrivateData: private, Members: []member{{Env: vars}}}
+		seedDarwinGoCache(p)
+		for _, s := range p.Members[0].Env {
+			if v, ok := strings.CutPrefix(s, "GOCACHE="); ok {
+				if p.goCacheSeeded != (v != "custom") {
+					t.Fatal("wrong seed diagnostic")
+				}
+				return v
+			}
+		}
+		return ""
+	}
+	if launch(false, false) != "" {
+		t.Fatal("used an unpublished cache")
+	}
+	write(seed+".sum", sum)
+	if launch(true, false) != "" || launch(false, true) != "" || launch(false, false, "GOCACHE=custom") != "custom" ||
+		launch(false, false, "GOCACHEPROG=custom") != "" {
+		t.Fatal("overrode launch policy")
+	}
+	first := launch(false, false)
+	if first == "" {
+		t.Fatal("missing private clone")
+	}
+	write(filepath.Join(first, "entry"), "modified")
+	if localfs.GoCacheSum(seed) != sum || localfs.GoCacheSum(launch(false, false)) != sum {
+		t.Fatal("job modified the seed or the next job")
+	}
+	write(filepath.Join(seed, "entry"), "tampered")
+	if launch(false, false) != "" {
+		t.Fatal("used a damaged cache")
+	}
+	if err := os.RemoveAll(seed); err != nil {
+		t.Fatal(err)
+	}
+	if launch(false, false) != "" {
+		t.Fatal("used a missing cache")
 	}
 }

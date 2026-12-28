@@ -105,8 +105,11 @@ def publish(cfg, out, version, ledger, target):
     if not archive.exists() and not target.get('published'):
         names = [f'myce-{o}-{a}' for o, a, _ in TARGETS]
         tmp = archive.with_suffix('.tmp')
-        subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names], check=True)
-        tmp.replace(archive)
+        try:
+            subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names], check=True)
+            tmp.replace(archive)
+        finally:
+            tmp.unlink(missing_ok=True)
     with (archive if archive.exists() else Path(os.devnull)).open('rb') as stream:
         reply = subprocess.run(shlex.split(cfg['publisher_sh']) + [script], stdin=stream, check=True,
                                stdout=subprocess.PIPE).stdout.decode().split()
@@ -287,16 +290,29 @@ def convergence(cli, auth, version, expected, start, deadline, *, roster, artifa
 
 def save(path, value):
     tmp = path.with_suffix('.tmp')
-    with tmp.open('w') as out:
-        out.write(json.dumps(value, indent=2) + '\n')
-        out.flush()
-        os.fsync(out.fileno())
-    tmp.replace(path)
+    try:
+        with tmp.open('w') as out:
+            out.write(json.dumps(value, indent=2) + '\n')
+            out.flush()
+            os.fsync(out.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+def refresh_consumer_skill(cli):
+    """Refresh managed agent skill copies without changing release status."""
+    try:
+        run(cli, 'skill', 'install')
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'warning: release succeeded but skill refresh failed: {exc}', file=sys.stderr)
+        return False
+    return True
 
 
 def deploy(cfg, timeout, *, prepare_only=False, outage=False):
@@ -411,6 +427,8 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
             print(f"{m['machine']} {m['version']} binary={m['binary']} service={m['service']}", file=sys.stderr)
         print(f"deployed {version} to {'every machine' if receipt['all_converged'] else 'part of the fleet'} "
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)
+        if receipt['all_converged']:
+            receipt['skill_refresh'] = 'ok' if refresh_consumer_skill(cli) else 'failed'
         save(ledger / 'receipt.json', receipt)
         print(json.dumps(receipt, indent=2))
         return 0 if receipt['all_converged'] else 1
@@ -426,7 +444,9 @@ def main():
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
-    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
+    # Ship 1.26.12's security fixes while conda-forge's newest 1.26 is 1.26.7,
+    # which go.mod and the test environment need. Remove once go.mod moves past it.
+    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='', GOTOOLCHAIN='go1.26.12')
     cfg = json.loads(args.config.read_text())
     return deploy(cfg, args.timeout, prepare_only=args.prepare_only, outage=args.outage)
 

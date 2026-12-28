@@ -103,6 +103,12 @@ func (q *Queue) lossDeadlinesLocked(now time.Time) map[string]machineLoss {
 // tickMachines expires execution grants and bounds pending publication.
 // A physical reservation stays held until exact release.
 func (q *Queue) tickMachines(w *txn) []machineLoss {
+	// Persist expiry so a later backwards clock adjustment cannot revive it.
+	for id, holds := range q.hostHolds {
+		if active := holds.Active(w.now); len(active) != len(holds) {
+			w.setHostHolds(id, active)
+		}
+	}
 	deadlines := q.lossDeadlines(w.now)
 	var lost []machineLoss
 	for id, l := range deadlines {
@@ -223,6 +229,9 @@ func (q *Queue) startOver(w *txn, j *store.Job, why string) {
 	w.dropSave(j.Checkpoint)
 	j.Checkpoint = nil
 	w.note(j.ID, why)
+	if j.Spec.Logs == "none" {
+		return
+	}
 	w.extra = append(w.extra, func(tx *store.Tx) error {
 		row, err := lastLog(tx, at)
 		if err != nil {

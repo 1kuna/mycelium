@@ -469,6 +469,21 @@ func TestPublicFrozenRequirementsShareAnImage(t *testing.T) {
 	}
 }
 
+func TestPublicUVLockRecognizesNormalizedRoot(t *testing.T) {
+	r := pythonRequirements("")
+	r.LockFile = "uv.lock"
+	r.Files = map[string][]byte{
+		"pyproject.toml": []byte("[project]\nname = \"Fixture__Package\"\nversion = \"1.0\"\nrequires-python = \">=3.12\"\n"),
+		"uv.lock":        []byte("version = 1\nrevision = 3\nrequires-python = \">=3.12\"\n\n[[package]]\nname = \"fixture-package\"\nversion = \"1.0\"\nsource = { virtual = \".\" }\n"),
+	}
+	if !publicPythonRecipe(r) {
+		t.Fatal("the root package skipped by uv made the lock ineligible for public reuse")
+	}
+	if a, b := isolatedImageKey(r, "project-a"), isolatedImageKey(r, "project-b"); a == "" || a != b {
+		t.Fatalf("the same lock has separate or missing image keys: %q, %q", a, b)
+	}
+}
+
 func TestPipCompileRequirements(t *testing.T) {
 	data, err := os.ReadFile("testdata/pip-compile/requirements.txt")
 	if err != nil {

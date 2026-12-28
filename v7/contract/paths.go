@@ -22,6 +22,7 @@ const (
 	RouteSubmit       = "POST /api/jobs"            // Spec + submission_key -> Job
 	RouteSubmitNotify = "POST /api/jobs/notify"     // same, with X-Myce-Completion-Target
 	RouteReplicas     = "POST /api/jobs/replicas"   // all initial interactive grants or 409
+	RouteSubmission   = "POST /api/submissions"     // lookup only, never creates a job
 	RouteJob          = "GET /api/jobs/{id}"        // ?view=wait|status -> Job (spec.run emptied)
 	RouteJobLedger    = "GET /api/jobs/{id}/ledger" // ?after=&high_water=&limit=
 	RouteJobLogs      = "GET /api/jobs/{id}/logs"   // ?after=SEQ -> []Log
@@ -34,7 +35,7 @@ const (
 	RouteWait         = "POST /api/wait"             // WaitRequest -> WaitReply
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
-	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteStatusPage   = "GET /{$}"               // web status page
 	RouteWatch        = "GET /api/watch"         // what the page draws, from the newest plan
 	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
@@ -49,7 +50,6 @@ const (
 	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks after ?from=OFFSET, a stretch at a time: 32-byte SHA-256, 4-byte big-endian length
 	RouteInputClaim   = "POST /api/files/input-claims"       // {project,class,file} -> {id,...}; any claim is good
 	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
-	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
 	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
 	RouteLeaving      = "POST /api/files/leaving"        // Leaving -> LeavingReply
 	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers
@@ -117,6 +117,7 @@ const (
 	EnvMachine          = "MYCE_MACHINE"
 	EnvCPUs             = "MYCE_CPUS"
 	EnvScratch          = "MYCE_SCRATCH_DIR"
+	EnvWorkDir          = "MYCE_WORK_DIR" // real-storage path for tools incompatible with volatile overlays
 	EnvProgressFile     = "MYCE_PROGRESS_FILE"
 	EnvAttemptProof     = "MYCE_ATTEMPT_PROOF" // interactive sidecars can request a fresh launch identity
 	EnvSourceDigest     = "MYCE_SOURCE_DIGEST" // SHA-256 of the staged frozen source archive
@@ -184,6 +185,9 @@ const SourceBundle = ".myce-source.tar"
 func SourcePart(name string) bool {
 	return name == SourceBundle || strings.HasPrefix(name, SourceBundle+".")
 }
+
+// FirstSourcePart is in Spec.Files only if the source travels in several parts.
+const FirstSourcePart = SourceBundle + ".000000"
 
 // JobBaseEnv is the allow-list of the worker's own environment a job keeps
 // (plus LC_*, GPU runtime variables, and proxy/CA variables without "@").

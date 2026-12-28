@@ -44,11 +44,10 @@ The hub then shows which computer is asking. Answer yes. See
 [add a computer](../README.md#add-a-computer) for what the line does and what to
 do when the two computers are of different kinds.
 
-From either machine, check that both joined (`~/.local/bin/myce` on the new
-one):
+From either machine, use the installed command to check that both joined:
 
 ```sh
-./myce status
+"$HOME/.local/bin/myce" status
 ```
 
 Each one is listed as a hypha, the name for a machine that runs jobs. Mycelium
@@ -56,10 +55,10 @@ detects laptops by itself and lends them only when idle, plugged in and cool.
 
 ## 3. Run a first real job
 
-From either machine:
+From either machine, in the folder where you want the result:
 
 ```sh
-./myce run --out accepted --output report.txt -- sh -c 'uname -sm > report.txt'
+"$HOME/.local/bin/myce" run --portable=false --out accepted --output report.txt -- sh -c 'uname -sm > report.txt'
 cat accepted/report.txt
 ```
 
@@ -81,12 +80,12 @@ submissions, keep the [job key](jobs.md#keyed-submission-and-cancellation).
 | Commands, job YAML, waiting, cancelling, fan-out and dependencies | [Jobs](jobs.md) |
 | One reusable instruction file per project | [Adapter](adapter.md) |
 | Software environments prepared on each machine | [Environments](environments.md) |
-| Input and output files, checkpoints | [Files](files.md) |
+| Input and output files, [checkpoints](files.md#resumable-jobs) and how long they stay | [Files](files.md) |
 | Reuse compiled Go packages across jobs | [Warm Go build cache](../skills/mycelium/references/go-cache.md) |
 | Model servers and helper processes | [Services](services.md) |
 | Priority, fairness and placement | [Scheduling](scheduling.md) |
 | Install as services, add machines, upgrade, recover | [Operations](operations.md) |
-| Checkpoint retention | [Resumable jobs](files.md#resumable-jobs) |
+| Get a message when a machine goes down | [Machine alerts](machine-alerts.md) |
 | What status fields mean | [Status](status.md) |
 | What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
 | Building and testing Mycelium itself | [Development](development.md) |

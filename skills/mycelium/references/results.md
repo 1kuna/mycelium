@@ -1,7 +1,5 @@
 # Results
 
-Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
-
 `myce result JOB_ID --out DIR` downloads accepted outputs and verifies each
 file's size and SHA-256; then apply your project's own check. Failed jobs have
 no accepted outputs. `--attempt N` fetches a failed attempt's diagnostics.
@@ -13,6 +11,21 @@ worker staged there and reserved top-level `.myce-*` names.
 To return a staged input, name it as a single-file output. An empty folder or
 unmatched glob, counted after those skips, fails the output contract even
 after exit 0; `execution_cause` explains it.
+
+For a project command with named outputs, the log and result list the
+five largest omissions, then summarize up to five folders and total the
+rest. `myce wait JOB_ID` shows omissions only on a computer with the submission
+receipt. For failed jobs use `myce result JOB_ID --attempt N --out DIR`.
+Paths inferred from the command and edits to submitted files stay
+outside the 100 MiB allowance for new unnamed files. Sizes are measured once
+when the command ends, so growing files can push the result over that amount.
+Rerun with `--output PATH` for each file you need. The queue never got
+those bytes. After a failed command, the worker may still have them under
+`attempts/JOB_ID-N/work/` in its state directory until retention ends or
+disk pressure clears them. Private workers can clear them immediately.
+
+When returning edits, Mycelium keeps a result aside if replacing the local
+file would break hard links. The command prints where to find that copy.
 
 ## Keep files on failure
 

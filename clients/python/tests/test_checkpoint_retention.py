@@ -27,9 +27,9 @@ class CheckpointRetentionTests(unittest.TestCase):
 
     def sending(self, generation):
         # The worker keeps the exact marker it is publishing.
-        marker = json.loads((self.folder / "generation.json").read_bytes())
-        self.assertEqual(marker["myce_checkpoint"]["generation"], generation)
-        (self.folder / ".myce-sending.json").write_bytes((self.folder / "generation.json").read_bytes())
+        marker = (self.folder / "generation.json").read_bytes()
+        self.assertEqual(json.loads(marker)["myce_checkpoint"]["generation"], generation)
+        (self.folder / ".myce-sending.json").write_bytes(marker)
 
     def accepted(self, generation):
         (self.folder / ".myce-accepted.json").write_text(json.dumps({"protocol": PROTOCOL, "generation": generation}))

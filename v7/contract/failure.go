@@ -15,9 +15,27 @@ func (ref AttemptRef) KeptFileAction() string {
 	return fmt.Sprintf("fetch retained diagnostics with myce result %s --attempt %d --out DIR", ref.Job, ref.Attempt)
 }
 
+// NoStartRecorded applies to a failed command job. Ending a parent tells
+// us nothing about which pieces or stages actually started.
+func (j Job) NoStartRecorded() bool {
+	return j.State == StateFailed && j.Starts == 0 && j.StartedAt == nil && j.ExitCode == nil &&
+		j.FanOut == nil && j.Pipeline == nil && len(j.PipelineTasks) == 0
+}
+
 // FailureAction is the recovery step shown in the CLI and delivered to the
 // submitting agent. A failure before the first attempt has no launch log.
 func (j Job) FailureAction() string {
+	if next := j.FailureRecovery(); next != "" {
+		return next
+	}
+	if j.Attempt > 0 && j.Spec.Logs != "none" {
+		return "read myce logs " + j.ID + ", fix the reported cause and resubmit"
+	}
+	return "fix the reported cause and resubmit"
+}
+
+// FailureRecovery names a specific recovery action, when one is known.
+func (j Job) FailureRecovery() string {
 	if j.Next != "" {
 		return j.Next
 	}
@@ -40,7 +58,7 @@ func (j Job) FailureAction() string {
 	case "task_deadline":
 		return "review the task deadline and resubmit with a new key"
 	case "infrastructure_retries_exhausted":
-		if j.ResumeFiles != nil {
+		if j.ResumeFiles != nil && !j.FilesExpired {
 			return "check fleet health and resume from the retained checkpoint once the infrastructure is repaired"
 		}
 		return "check fleet health, then resubmit once the infrastructure is repaired"
@@ -54,8 +72,5 @@ func (j Job) FailureAction() string {
 	if action := j.KeptFileAction(); action != "" {
 		return action
 	}
-	if j.Attempt > 0 && j.Spec.Logs != "none" {
-		return "read myce logs " + j.ID + ", fix the reported cause and resubmit"
-	}
-	return "fix the reported cause and resubmit"
+	return ""
 }

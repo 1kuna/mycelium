@@ -27,14 +27,16 @@ type ColdIndex interface {
 	OldestFiles() ([]contract.FileRef, error)
 	// LiveCheckpoints are the files unfinished jobs would resume from.
 	LiveCheckpoints() ([]contract.FileRef, error)
-	// ReclaimPending reports an expired file whose removal is still owed.
-	ReclaimPending(sha string) (bool, error)
 }
 
 // ColdTier keeps a second copy of every indexed file on the share, and
 // drops the local one only when the local volume needs headroom. A pass
 // only unlinks local bytes whose copy it verified after an earlier pass.
 type ColdTier struct {
+	// WorkerTarget returns the free bytes a waiting job needs on this volume.
+	// Set before Run. This never changes the pace of copying to the share.
+	WorkerTarget func() uint64
+
 	expiryMu     sync.Mutex
 	expiredCount int
 	expiredBytes int64
@@ -225,16 +227,39 @@ func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	}
 }
 
-func (c *ColdTier) shortfall() (uint64, error) {
-	free, total, err := c.hot.disk(c.hot.root)
-	floor := c.hot.floor
-	if floor == 0 {
-		floor = Floor(total)
+// Only count already verified, aged copies towards a job. Ordinary replication
+// continues independently, including when there are not yet enough copies.
+func (c *ColdTier) workerTarget() uint64 {
+	if c.WorkerTarget == nil {
+		return 0
 	}
-	// Start at the worker cache's established headroom target so copies
-	// can age before admission reaches the hard floor.
-	target := max(min(total/5, 150*gib), floor+min(c.hot.Demand(), ^uint64(0)-floor))
-	return target - min(target, free), err
+	target := c.WorkerTarget()
+	if target == 0 {
+		return 0
+	}
+	free, _, err := c.hot.disk(c.hot.root)
+	if err != nil || free >= target {
+		return 0
+	}
+	now := c.clock.Now()
+	for copy := range c.copies.doubled() {
+		if copy.checked && !now.Before(copy.ready) {
+			free = contract.AddBytes(free, uint64(copy.info.Size()))
+			if free >= target {
+				return target
+			}
+		}
+	}
+	return 0
+}
+
+func (c *ColdTier) shortfall(worker uint64) (uint64, error) {
+	// A later plan can withdraw or reduce this request. A larger one
+	// must first show that enough verified copies have aged.
+	if worker != 0 {
+		worker = min(worker, c.WorkerTarget())
+	}
+	return c.hot.shortfall(worker)
 }
 
 // Visited says which files may not stay on this machine, which only helps the
@@ -253,8 +278,10 @@ func (c *ColdTier) visiting() (map[string]bool, error) {
 
 // demote removes local files whose copies have aged, and copies more to age.
 // A file that fails is set aside. An error means none can make room now.
-func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, error) {
-	need, err := c.shortfall()
+func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time) (int, int64, error) {
+	readyOnly := !until.IsZero()
+	worker := c.workerTarget()
+	need, err := c.shortfall(worker)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -297,18 +324,29 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 	var count int
 	var reclaimed int64
 	var pending uint64
+	tried := false
 	for _, ref := range refs {
-		if ctx.Err() != nil || paused() {
+		if ctx.Err() != nil || paused() || readyOnly && tried && !c.clock.Now().Before(until) {
 			break
 		}
 		if pending >= need && !leave[ref.SHA256] {
 			continue
 		}
-		if f := c.copies.get(ref.SHA256); c.hot.bad(ref.SHA256) || f.tries > 0 && (f.cold == nil || f.cold.checked) {
+		f := c.copies.get(ref.SHA256)
+		if c.hot.bad(ref.SHA256) || f.tries > 0 && (f.cold == nil || f.cold.checked) {
 			continue // it failed: copying it again comes first, and removing it waits for the next scan
 		}
+		if readyOnly {
+			if !f.hot || f.cold == nil || c.clock.Now().Before(f.cold.ready) {
+				continue
+			}
+			if _, busy := c.mutations.Load(ref.SHA256); busy {
+				continue // checked again after reading, before unlinking
+			}
+		}
 		previous, _ := c.copies.cold(ref.SHA256)
-		prepared, removed, err := c.demoteOne(ctx, root, ref, paused)
+		tried = true
+		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, worker, leave[ref.SHA256], readyOnly)
 		if errors.Is(err, errColdPaused) {
 			break
 		}
@@ -326,7 +364,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		// A large transfer can outlast the shortage that triggered it.
 		copied, _ := c.copies.cold(ref.SHA256)
 		if removed || prepared && previous.ready != copied.ready {
-			need, err = c.shortfall()
+			need, err = c.shortfall(worker)
 			if err != nil {
 				return count, reclaimed, err
 			}
@@ -341,7 +379,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 	return count, reclaimed, ctx.Err()
 }
 
-func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool) (prepared, removed bool, err error) {
+func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, worker uint64, visiting, readyOnly bool) (prepared, removed bool, err error) {
 	if !validRef(ref) {
 		return false, false, sourceError{ErrIntegrity}
 	}
@@ -382,11 +420,20 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			// Recheck the namespace after reading through the fresh handle.
 			after, err := root.Lstat(path)
 			if err != nil || !sameCopy(current, after) {
-				c.copies.coldGone(ref.SHA256)
+				c.recheck(file, after, err)
 				return false, false, err
 			}
 			if err := c.checkVolume(root); err != nil {
 				return false, false, err
+			}
+			if worker != 0 && !visiting {
+				remaining, err := c.shortfall(worker)
+				if err != nil {
+					return false, false, err
+				}
+				if remaining == 0 {
+					return false, false, errColdPaused
+				}
 			}
 			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused)
 			return false, removed, err
@@ -394,11 +441,19 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		if c.ends(ctx, root, err) {
 			return false, false, err
 		}
+		if readyOnly {
+			return false, false, nil // the failed check queued a repair or recheck
+		}
 		current = nil // the share works and this copy doesn't: make it again
 	}
 
+	if readyOnly {
+		// Leave repairs to the outer loop. Never start a nested copy.
+		c.recheck(file, current, nil)
+		return false, false, nil
+	}
 	c.copies.coldGone(ref.SHA256)
-	prepared, err = c.save(ctx, root, src, info, file, current, paused, speed{rests: func() bool { return c.hot.Demand() == 0 }})
+	prepared, err = c.save(ctx, root, src, info, file, current, paused, c.background(ctx, root, paused, func() bool { return c.hot.Demand() == 0 }))
 	return prepared, false, err
 }
 

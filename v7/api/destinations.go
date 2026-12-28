@@ -156,6 +156,8 @@ func (d destinations) post(ctx context.Context, receiver string, payload any) st
 
 func validWebhook(payload any) bool {
 	switch e := payload.(type) {
+	case contract.HealthNotification:
+		return e.DeliveryID != "" && len(e.Machines) > 0
 	case contract.CompletionWebhook:
 		return e.ID != "" && e.JobID != "" && e.Event == contract.EventCompleted && contract.JobState(e.State).Terminal()
 	case contract.SubmissionWebhook:

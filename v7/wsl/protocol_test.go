@@ -1,8 +1,12 @@
 package wsl
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
+	"net/rpc"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,5 +80,33 @@ func TestGuestConfirmUsesLaunchContextOutsideAuthorization(t *testing.T) {
 	}
 	if _, err := startGuest(ctx, call, Begin{ID: "attempt"}, spec); err != nil || !confirmed {
 		t.Fatalf("guest was not confirmed: %v", err)
+	}
+}
+
+func TestGuestUnconfirmedCommitReportsFailure(t *testing.T) {
+	var output bytes.Buffer
+	original := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(original) })
+
+	var confirmations int
+	call := func(_ context.Context, method string, _, reply any) error {
+		switch method {
+		case "Begin":
+			reply.(*Prepared).Custody.Group = "test-group"
+			return nil
+		case "Confirm":
+			confirmations++
+			return rpc.ServerError("made-up commit refusal")
+		}
+		t.Fatalf("unexpected RPC %s", method)
+		return nil
+	}
+	got, err := startGuest(t.Context(), call, Begin{ID: "guest-attempt"}, contract.ProcessSpec{})
+	if err != nil || got.Group != groupPrefix+"test-group" || confirmations != 1 {
+		t.Fatalf("custody=%+v, err=%v, confirmations=%d", got, err, confirmations)
+	}
+	if got := output.String(); !strings.Contains(got, "could not confirm WSL launch") {
+		t.Errorf("missing launch diagnostic: %q", got)
 	}
 }

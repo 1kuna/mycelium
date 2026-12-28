@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -42,6 +43,7 @@ type transfer struct {
 	hc        *http.Client
 	writePart func(*os.File, []byte) (int, error)
 	syncPart  func(*os.File) error
+	handsBack bool
 	say       func(string) // tells a waiting person; nil for a worker
 	slowed    func(string) // the same, when myce quiet slows the upload
 	gentle    bool         // a submission, which myce quiet slows
@@ -174,6 +176,9 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 		key = cmp.Or(src.peer.Key, t.token)
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
+	if t.handsBack {
+		req.Header.Set(handsBack, "1")
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -322,26 +327,30 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 }
 
 func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (contract.FileRef, error) {
-	ref, err := hashReader(f)
-	if err != nil {
-		return ref, err
+	ref, err := hashContent(contextReader{ctx, io.NewSectionReader(f, 0, math.MaxInt64)})
+	if err == nil {
+		err = t.putRef(ctx, f, ref, waitForCapacity)
 	}
+	return ref, err
+}
+
+func (t *transfer) putRef(ctx context.Context, f *os.File, ref contract.FileRef, waitForCapacity bool) error {
 	p := &pace{}
 	var accepted int64
 	for {
 		offset, err := t.send(ctx, p, f, ref)
 		if err == nil {
-			return ref, nil
+			return nil
 		}
 		if ctx.Err() != nil {
-			return ref, ctx.Err()
+			return ctx.Err()
 		}
 		if !retryable(err) {
-			return ref, err
+			return err
 		}
 		var api *contract.APIError
 		if !waitForCapacity && errors.As(err, &api) && api.Status == http.StatusInsufficientStorage {
-			return ref, err
+			return err
 		}
 		if offset > accepted {
 			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
@@ -355,7 +364,7 @@ func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (c
 			}
 		}
 		if err := p.wait(ctx, err); err != nil {
-			return ref, err
+			return err
 		}
 	}
 }
@@ -388,22 +397,26 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return ref.SizeBytes, nil
 	}
 	tus := map[string]string{"Tus-Resumable": tusVersion}
-	res, done, err = t.do(ctx, p, http.MethodHead, uploadsPath+ref.SHA256, nil, 0, tus)
-	if err != nil {
-		return -1, err
-	}
-	if res.StatusCode == http.StatusNotFound {
+	// Older queues omit progress on creation. PATCH still checks the offset
+	// under the session lock if another sender advances it in the meantime.
+	if res.Header.Get("Upload-Offset") == "" || res.Header.Get("Upload-Length") == "" {
+		res, done, err = t.do(ctx, p, http.MethodHead, uploadsPath+ref.SHA256, nil, 0, tus)
+		if err != nil {
+			return -1, err
+		}
+		if res.StatusCode == http.StatusNotFound {
+			done()
+			return t.sessionGone(ctx, p, ref, -1)
+		}
+		if res.StatusCode != http.StatusOK {
+			err := apiError(res)
+			done()
+			return -1, err
+		}
 		done()
-		return t.sessionGone(ctx, p, ref, -1)
-	}
-	if res.StatusCode != http.StatusOK {
-		err := apiError(res)
-		done()
-		return -1, err
 	}
 	offset, err1 := strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
 	length, err2 := strconv.ParseInt(res.Header.Get("Upload-Length"), 10, 64)
-	done()
 	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
 		return -1, fmt.Errorf("invalid upload offset or length: %w", ErrIntegrity)
 	}

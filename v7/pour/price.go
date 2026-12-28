@@ -69,13 +69,25 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	if j.routes == nil {
 		j.routes = make([]*route, len(p.s.Machines)*len(j.v.Variants))
 	}
-	r := &j.routes[m.i*len(j.v.Variants)+vi]
-	if *r == nil {
-		if *r = p.unproven(j, vi, m); *r == nil {
-			*r = p.price(j, vi, m)
+	cached := &j.routes[m.i*len(j.v.Variants)+vi]
+	if *cached == nil {
+		if *cached = p.unproven(j, vi, m); *cached == nil {
+			*cached = p.price(j, vi, m)
 		}
 	}
-	return *r
+	r := *cached
+	// Keep the cached price independent of starts made during this pass.
+	var recipe string
+	if r.missing != nil {
+		recipe = r.missing.Key
+	}
+	if r.never == "" && (r.block == nil || r.block.Code == contract.ReasonWaitingForRoom) && p.waitForProduction(m, j.v, r.width, recipe) {
+		on := *r
+		why := p.productionReason(j.v, m.v.ID)
+		on.block = &why
+		return &on
+	}
+	return r
 }
 
 // unproven is the route of a rebuilt form that no job may take now, or nil
@@ -146,6 +158,17 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		} else if r.block == nil {
 			r.block = p.givenUp(r)
 		}
+	}
+	// A missing model is a prerequisite for GPU admission. Prefetch runs in the background,
+	// so a cold job keeps the device available to work that is already local.
+	if f := m.v.Sample.InputFetch; v.Cards > 0 && f != nil && f.Refusal(j.v.ID) == "" && r.block == nil && r.missing == nil && !r.trial && j.v.State == contract.StateQueued &&
+		j.v.Running == nil && !urgent(j) && !isPrivate(j.v, v) && missingModel(j.v, m) && p.supportsPrefetch(j.v, m) {
+		at := p.soon(m).Add(r.ready)
+		x := p.reason(contract.ReasonPreparing, m.v.ID, &at, "waiting for its model to be cached")
+		if p.waitForProduction(m, j.v, 0, "") {
+			x = p.productionReason(j.v, m.v.ID)
+		}
+		r.block = &x
 	}
 	if r.block == nil && p.now.Before(est.TryAfter) {
 		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
@@ -302,8 +325,8 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	case r.ram <= most:
 	case r.est.HostSource == contract.MemoryDoubled && !rebuilt(v) && most > clamp(r.est.HostPast):
 		r.ram, r.guessed, r.squeezed = most, true, true
-	case m.used() && r.ram <= could:
-	case m.used():
+	case r.last() && r.ram <= could:
+	case r.last():
 		return fmt.Sprintf("it needs about %s and this machine lends %s", gib(r.ram), gib(could))
 	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
 		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
@@ -473,15 +496,7 @@ func (r *route) allows(ids []string) bool {
 	if r.est.Comparisons.For(ids).Blocker(j.VerifiedOnly) != "" {
 		return false
 	}
-	if r.v.Extension == "" || j.Recheck || len(ids) == 0 {
-		return true
-	}
-	if len(ids) == 1 {
-		return !j.FailedDevice(*r.v, r.m.v.Ready, ids[0])
-	}
-	on := *r.v
-	on.Cards = len(ids)
-	return !slices.Contains(r.m.v.Ready, contract.FailedKey(on)+"/"+contract.CheckDeviceSet(ids))
+	return j.QualifiedDevices(*r.v, r.m.v.Ready, ids)
 }
 
 // blocked is what keeps a route from starting now although it could later.
@@ -548,54 +563,76 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	}
 	if r.width > 0 {
 		off := ""
+		var unavailable *contract.Device
+		var remapped bool
 		live := slices.DeleteFunc(slices.Clone(r.cards), func(c *card) bool {
 			why := c.off
-			if why == "" && p.s.Policy.DeviceHeld(m.v.ID, *c.d, j, v) {
+			held := why == "" && p.s.Policy.DeviceHeld(m.v.ID, *c.d, j, v)
+			if held {
 				why = "extension held on " + c.d.ID
 			}
 			if why == "" && !c.d.Unified && c.pool == nil {
 				why = "no memory reading of " + c.d.ID
 			}
-			off = cmp.Or(off, why)
+			if off == "" && why != "" {
+				off = why
+				remapped = held && j.CheckIdentity != "" && j.CheckIdentity != c.d.Identity
+				if c.off != "" {
+					unavailable = c.d
+				}
+			}
 			return why != ""
 		})
 		if len(live) < r.width {
 			switch {
+			case unavailable != nil:
+				x := m.v.MaintenanceReason(unavailable, off)
+				return &x
 			case strings.HasPrefix(off, "extension held"):
-				return say(contract.ReasonExtensionDeviceHold, nil, off)
+				x := say(contract.ReasonExtensionDeviceHold, nil, off)
+				if remapped {
+					x.Clears = "the reserved card returns to its original selector and policy permits the check"
+					x.Next = "verify the physical card and policy before cancelling and reserving a new check window"
+				}
+				return x
 			case strings.HasPrefix(off, "no memory reading"):
 				return say(contract.ReasonMemoryReading, &soon, off)
 			}
-			return say(contract.ReasonMachineOff, nil, off)
 		}
 		r.cards = live
 	}
-	return nil
+	return m.v.HoldReason(j)
 }
 
-// blockOf is what keeps any new work off a machine now.
-func (p *pass) blockOf(m *machine) *contract.Reason {
+// blockOf is what keeps any new work off a machine now. The second result
+// keeps a saved turn while the machine updates its readings.
+func (p *pass) blockOf(m *machine) (*contract.Reason, bool) {
 	v, soon := m.v, p.soon(m)
 	var r contract.Reason
+	var refreshing bool
 	switch {
 	case v.Off != "":
-		r = p.reason(contract.ReasonMachineOff, v.ID, nil, v.Off)
+		r = v.MaintenanceReason(nil, v.Off)
 	case v.Silent || !v.Fresh:
+		refreshing = true
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
 	case v.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, v.ID, nil, "the worker cannot verify its launch ledger")
 	case v.Sample.DiskStale:
+		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a fresh disk reading")
 	case m.pools["ram"] == nil || v.Sample.MemoryStale:
+		refreshing = true
 		r = p.reason(contract.ReasonMemoryReading, v.ID, &soon, "no current RAM reading")
 	case v.AwaitingRAM:
+		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a RAM reading to confirm available memory")
 	case (v.Sample.Owner.Personal || v.Inventory.Chassis == "laptop") && !v.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, v.ID, nil, "lending is off")
 	default:
-		return nil
+		return nil, false
 	}
-	return &r
+	return &r, refreshing
 }
 
 // finish is when r's job should have a result if it starts now, as a time

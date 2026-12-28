@@ -216,7 +216,7 @@ substituting another model.
 
 ### Qualified image input
 
-In a v8 chat request, send one inline PNG or JPEG as a user content part.
+In a chat request, send one inline PNG or JPEG as a user content part.
 Check that one model `coverage` entry lists `image-png` or `image-jpeg`
 together with the other requested features, and that the width times height
 fits `max_image_pixels`. The whole request must fit the 8 MiB body limit.
@@ -300,8 +300,9 @@ Send an authenticated `POST /v1/chat/completions` with a body like this:
 ```
 
 The interactive pool serves Qwen4-35B-A3B with DFlash 2. To require a
-minimum window, include `context` in tokens. A window above the verified
-limit returns HTTP 422 with `error.max_context`.
+minimum window, include `context` in tokens. With a job-file gateway, a
+window above the verified limit returns HTTP 422 with `error.max_context`.
+For a qualified gateway, see [its context errors](#serve-approved-models-on-demand).
 
 - **Context:** each request has 256K usable context (262,144 tokens). Keep
   the rendered prompt, reasoning and output within 272,000 tokens total.
@@ -397,7 +398,7 @@ Only a local development gateway can use HTTP on loopback.
 
 Keep the coordinator's event loop free to renew the lease while a project
 command runs between turns. With an installed Python `Client` and an
-[already qualified command](../clients/python/README.md#run-a-portable-command-v8-preview), run
+[already qualified command](../clients/python/README.md#run-a-portable-command), run
 `result = await asyncio.to_thread(client.run_command, command, mode="verified", out="../accepted", **fixture)`
 inside the scope. Pass only the result fields needed by the next turn.
 Keep queue and model credentials on the coordinator.
@@ -489,12 +490,58 @@ relay. A change in pool membership or relay connections invalidates the pin.
 ### Errors
 
 - HTTP 400: the template rejects `reasoning_effort` `medium`.
-- HTTP 404 `unknown_model`: the requested chat model is unknown.
+- HTTP 404 `unknown_model` on a job-file gateway or `model_not_found` on a
+  qualified gateway: the requested chat model is unavailable.
 - HTTP 409 `resident_unavailable`: the allocation changed or has no ready
   relay. Repeat the readiness check before trying again, and keep the header
   on resident-only retries.
 - HTTP 503: no ready engine could complete the turn. Back off and check
   readiness again. Production can temporarily reduce ready capacity.
+
+### Pick a fleet model in T3 Code
+
+Install the Python client with the `agent` extra and configure
+[caller access](#configure-a-caller-once). Choose an unused loopback
+port and a new dedicated Codex home outside projects. Set `PICKER_HOME`
+and `PORT` accordingly. Run the first command once and supervise the
+second with your service manager.
+
+```sh
+python -m mycelium.picker --home "$PICKER_HOME" --port "$PORT" --setup
+python -m mycelium.picker --home "$PICKER_HOME" --port "$PORT"
+```
+
+Alternatively supply `--origin`, `--cert` and `--key` together to both
+commands, as for [one session](#run-codex-on-the-shared-model).
+Only the service needs the gateway credentials. Codex uses a separate
+private loopback token. Protect the dedicated home like your Codex home.
+
+Merge the printed `mycelium` entry into T3 Code's `providerInstances`.
+Keep the other entries and defaults. Choose Mycelium in a new thread
+and select an alias. Agents can use `--provider mycelium --model ALIAS`
+with `t3 thread start`, or run
+`CODEX_HOME="$PICKER_HOME" codex --no-daemon -m ALIAS`.
+To undo, remove only that entry and stop the picker.
+
+`--setup` snapshots the gateway's streaming tool profiles for Codex's
+`model/list`. Repeat it after a catalog change and refresh the provider.
+Authenticated `GET /v1/models` reads the current list without loading.
+Legacy deployments supply one context and use engine defaults for
+reasoning. The picker checks the selected alias on every turn.
+
+During loading Codex shows a waiting message. Every five seconds, the
+gateway's default retry interval, `response.in_progress` keeps the
+stream active. SSE comments alone do not reset Codex's five-minute
+idle timer. The provider also sets that timer to the existing 30-minute
+admission budget. Progress never extends the gateway's deadlines.
+
+Only [confirmed admission waits](#waiting-for-admission) can retry a
+prompt. A legacy gateway can return the same 503 before and after
+dispatch, so the picker requests a load with a separate one-token
+probe and checks readiness before sending user input. Discovery can
+recover from a gateway restart. Losing a dispatched stream ends the
+turn with an error. Both Codex retry counts are zero. Check any tool
+effects before starting another turn.
 
 ### Run Codex on the shared model
 
@@ -826,16 +873,13 @@ the same schema as `execution.main` and `execution.sidecars`.
 
 Helpers share main's working directory and
 [attempt folders](jobs.md#what-a-job-sees). Put server caches in
-`MYCE_SCRATCH_DIR`; r6.77's `./.scratch` now lands in `work/`, beside the
-staged inputs that [folder and glob outputs](files.md#folder-and-glob-outputs) skip. To keep a helper's log from a failed attempt, write it to a
+`MYCE_SCRATCH_DIR`. To keep a helper's log from a failed attempt, write it to a
 file in `work/` and list it in
-[`advanced.keep_on_failure`](files.md#keep-files-from-a-failed-attempt), which
-replaces r6.77's `advanced.diagnostics`. Read a released attempt from the job
-reply's `release_confirmed`, not r6.77's `execution_release`.
+[`advanced.keep_on_failure`](files.md#keep-files-from-a-failed-attempt).
 
 ## A model server in a native job instead of a container image
 
-Mycelium doesn't run container images ([MY-49](DECISIONS.md#my-49)). Run the
+Mycelium doesn't run container images. Run the
 same stack natively:
 
 - **Software:** a pinned `requirements.txt` or `uv.lock` for the target

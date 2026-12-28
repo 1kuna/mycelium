@@ -87,6 +87,26 @@ type Reason struct {
 	VariantAdvice []string   `json:"variant_advice,omitempty"`
 }
 
+// MaintenanceReason tells the operator which switch clears maintenance, or
+// which device needs repair before the worker can report it as usable.
+func (m *MachineView) MaintenanceReason(device *Device, detail string) Reason {
+	r := Reason{Code: ReasonMachineOff, Owner: OwnerOperator, Machine: m.ID, Detail: detail,
+		Clears: "the operator turns the machine or device back on", Next: "myce host on " + m.ID}
+	if device == nil {
+		return r
+	}
+	r.Next += " " + device.ID
+	if device.Fault != "" {
+		r.Clears = "the worker reports the device healthy and the device is enabled"
+		repair := "repair the device fault on " + m.ID + " " + device.ID + " and wait for a healthy worker inventory report"
+		if m.DevicesOff[device.ID] != "" {
+			repair += ", then run " + r.Next
+		}
+		r.Next = repair
+	}
+	return r
+}
+
 // PlacementReason returns the plan's reason for waiting. Pauses come
 // from the live job because a resume can precede the next plan.
 func (p *Plan) PlacementReason(id string) *Reason {
@@ -132,6 +152,11 @@ func (r Reason) Hold() *Hold {
 
 // Summary includes the diagnosis and its owner. Next is rendered separately.
 func (h Hold) Summary() string {
+	return h.SummaryAt(time.Now())
+}
+
+// SummaryAt renders the current wait against the clock of its snapshot.
+func (h Hold) SummaryAt(now time.Time) string {
 	if h.Code == "" {
 		return h.Reason
 	}
@@ -141,7 +166,17 @@ func (h Hold) Summary() string {
 	}
 	text += ": " + h.Detail
 	if h.Deadline != nil {
-		text += " (expected to clear by " + h.Deadline.Format(time.RFC3339Nano) + ")"
+		if !h.Deadline.After(now) {
+			if h.Owner == OwnerMycelium {
+				return text + " (later than expected)"
+			}
+			return text
+		}
+		when := h.Deadline.Format(time.RFC3339Nano)
+		if h.Code == ReasonMachineOff {
+			when = h.Deadline.Local().Format("2006-01-02 15:04:05 MST -07:00")
+		}
+		text += " (expected to clear by " + when + ")"
 	}
 	return text
 }

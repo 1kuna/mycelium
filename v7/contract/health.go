@@ -249,6 +249,8 @@ type AttemptTally struct {
 }
 
 type HealthReport struct {
+	AlertFailure    *AlertFailure          `json:"machine_alert_failure,omitempty"`
+	HookRetrying    bool                   `json:"health_hook_retrying,omitempty"`
 	Pipelines       []PipelineStageStatus  `json:"pipelines,omitempty"`
 	OldestReady     *ReadyWait             `json:"oldest_ready,omitempty"`
 	Openings        []OpeningProgress      `json:"openings,omitempty"`
@@ -389,6 +391,7 @@ type WebhookFailures struct {
 }
 
 type MachineHealth struct {
+	MachineCare    string              `json:"machine_care,omitempty"`
 	ID             string              `json:"id"`
 	Opportunity    float64             `json:"project_opportunity_hours,omitempty"` // project health only
 	IdleBy         []IdleReason        `json:"idle_hours_by_reason,omitempty"`

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -58,7 +59,7 @@ func (q *quiet) observe(n signs) time.Duration {
 // observeQuiet updates the attempt from a reading taken at now. An owner's
 // freeze, a stop or an unmetered signal is never silence. Caller holds w.mu.
 func (a *attempt) observeQuiet(now time.Time, r contract.AttemptReading) time.Duration {
-	if a.phase != contract.PhaseRunning || a.mainStarted() == nil || a.stop != nil || !r.Metered {
+	if a.launch.Logs == "none" || a.phase != contract.PhaseRunning || a.mainStarted() == nil || a.stop != nil || !r.Metered {
 		a.quiet = quiet{longest: a.quiet.longest}
 		return 0
 	}
@@ -80,7 +81,7 @@ func (a *attempt) observeQuiet(now time.Time, r contract.AttemptReading) time.Du
 // check can load every core and then go on slowly, so its earlier pace asks
 // for no more than a twentieth of one core. Caller holds w.mu.
 func (a *attempt) observeCheck(now time.Time, r contract.AttemptReading) time.Duration {
-	if a.stop != nil || !r.Metered {
+	if a.launch.Logs == "none" || a.stop != nil || !r.Metered {
 		a.check = quiet{}
 		return 0
 	}
@@ -97,12 +98,26 @@ func (a *attempt) observeCheck(now time.Time, r contract.AttemptReading) time.Du
 // which its wall time leaves out. Without it that limit comes sooner.
 func keepWaited(dirs contract.AttemptDirs, waited time.Duration) {
 	if waited > 0 {
-		_ = writeAtomic(filepath.Join(dirs.Root, "waited"), []byte(waited.String()))
+		if err := writeAtomic(filepath.Join(dirs.Root, "waited"), []byte(waited.String())); err != nil {
+			log.Printf("worker: could not record processor wait: %v", err)
+		}
 	}
 }
 
-func waitedBefore(dirs contract.AttemptDirs) time.Duration {
-	data, _ := os.ReadFile(filepath.Join(dirs.Root, "waited"))
-	d, _ := time.ParseDuration(string(data))
-	return d
+func waitedBefore(dirs contract.AttemptDirs) (time.Duration, error) {
+	data, err := os.ReadFile(filepath.Join(dirs.Root, "waited"))
+	switch {
+	case os.IsNotExist(err):
+		return 0, nil
+	case err != nil:
+		return 0, err
+	}
+	d, err := time.ParseDuration(string(data))
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, os.ErrInvalid
+	}
+	return d, nil
 }

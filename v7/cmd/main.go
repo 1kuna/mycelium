@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -85,6 +86,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, files.CheckStorage(context.Background(), stdin, stdout, inventory))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-file-store":
 			return roleExit(stderr, checkFileStore(args[2:], stdout, stderr))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "alerts":
+			return roleExit(stderr, queueAlerts(args[2:], stdin, stdout))
 		case args[0] == "queue":
 			err := queueRole(args[1:])
 			if errors.Is(err, errUpgraded) {
@@ -102,6 +105,33 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 	return cli.Main(args, stdin, stdout, stderr)
+}
+
+func queueAlerts(args []string, in io.Reader, out io.Writer) error {
+	if len(args) != 1 || (args[0] != "set" && args[0] != "test" && args[0] != "off") {
+		return errors.New("usage: myce queue alerts set < DESTINATION_FILE | test | off")
+	}
+	n, err := client.ReadInstalled(client.DefaultConfigs()[1])
+	if err != nil || n.DB == "" {
+		return errors.New("run this on the machine with the installed queue")
+	}
+	switch args[0] {
+	case "off":
+		return api.SetAlerts(n.DB, "")
+	case "set":
+		raw, err := io.ReadAll(io.LimitReader(in, 8193))
+		address := strings.TrimSpace(string(raw))
+		if err != nil || len(raw) > 8192 || address == "" || strings.ContainsAny(address, "\r\n") {
+			return errors.New("supply one webhook URL or executable path on stdin")
+		}
+		return api.SetAlerts(n.DB, address)
+	default:
+		if err := api.TestAlerts(context.Background(), n.DB); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "Destination accepted the test alert.")
+		return nil
+	}
 }
 
 func checkFileStore(args []string, stdout, stderr io.Writer) error {
@@ -222,7 +252,7 @@ func queueRole(args []string) error {
 			return err
 		} else {
 			defer srv.Close()
-			go srv.Serve(l)
+			go serveQueueDebug(srv, l, os.Stderr)
 		}
 	}
 	if n.Unknown != "" {
@@ -285,7 +315,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer q.Close()
+	defer closeQueueRole(q.Close, os.Stderr)
 	var upgraded atomic.Bool
 	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
 	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
@@ -337,6 +367,9 @@ func queueRole(args []string) error {
 		go serve(tls.NewListener(joining, joiningTLS))
 	}
 	q.Serving()
+	if _, port, _ := net.SplitHostPort(n.Listen); port == "0" {
+		fmt.Fprintln(os.Stderr, "myce queue: listening on", plain.Addr())
+	}
 	if joining != nil {
 		identity := install.IdentityPath(root)
 		if notice := install.HomeNotice(identity); notice != "" {
@@ -353,18 +386,21 @@ func queueRole(args []string) error {
 		stop()
 		<-stopped
 	}()
+	var runErr error
 	select {
 	case <-ctx.Done():
 		q.HandOver()
-		if upgraded.Load() {
-			return errUpgraded
-		}
-		return nil
-	case err := <-errs:
-		if upgraded.Load() {
-			return errUpgraded
-		}
-		return err
+	case runErr = <-errs:
+	}
+	if upgraded.Load() {
+		return errUpgraded
+	}
+	return runErr
+}
+
+func closeQueueRole(close func() error, stderr io.Writer) {
+	if err := close(); err != nil {
+		fmt.Fprintln(stderr, "myce queue: close:", err)
 	}
 }
 
@@ -412,7 +448,7 @@ func restartAfter(off <-chan os.Signal, err error) error {
 // names, through the pinned TLS identity when one is installed. A release
 // the queue names is fetched, verified and swapped in, and the worker
 // re-executes itself in place (same process, same service), adopting the
-// running attempts (MY-55). It returns nil once the machine has left.
+// running attempts. It returns nil once the machine has left.
 func workerRole(args []string) (err error) {
 	off := ownerSwitch() // first, so an early Off is never lost
 	if err := runtime.ReapInheritedChildren(); err != nil {
@@ -481,10 +517,12 @@ func workerRole(args []string) (err error) {
 		}
 	}()
 	go install.HoldQueue(ctx, n, c, configPath)
+	p := probe.Local(n)
+	defer p.Close()
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Replaced: replaced, Ends: install.SwitchingOff, Final: func() bool { return n.Here || install.Ending(configPath) }, OnDisk: func(ctx context.Context) (string, error) { return install.ReportedVersion(ctx, exe) }, Restart: reexec,
+		Prober: p, Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Replaced: replaced, Ends: install.SwitchingOff, Final: func() bool { return n.Here || install.Ending(configPath) }, OnDisk: func(ctx context.Context) (string, error) { return install.ReportedVersion(ctx, exe) }, Restart: reexec,
 		Storage: func() (float64, error) {
 			n, err := client.ReadInstalled(configPath)
 			return n.StorageGB, err

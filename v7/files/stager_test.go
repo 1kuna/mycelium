@@ -69,6 +69,24 @@ func (s observingSweep) Need(ctx context.Context, root string, bytes uint64) (co
 	return hold, err
 }
 
+func TestStageStopsAfterCancellationAtCopyAdmission(t *testing.T) {
+	cache, work := t.TempDir(), t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sweep := NewSweeper(0).(*sweeper)
+	sweep.disk = roomy
+	stage := NewStager(cache, "", nil, observingSweep{sweep, cancel})
+	data := []byte("cached input")
+	ref := refOf(data)
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
+
+	_, err := stage.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"input.txt": ref}}, work)
+	_, statErr := os.Stat(filepath.Join(work, "input.txt"))
+	if !errors.Is(err, context.Canceled) || !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled stage returned %v, destination stat %v", err, statErr)
+	}
+}
+
 func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	cache, nas := t.TempDir(), t.TempDir()
 	payload := make([]byte, 7*mib)
@@ -246,7 +264,8 @@ func (q *queueSide) uploadedLaunch(t *testing.T, csv []byte) contract.Launch {
 }
 
 // Inputs overlay a source sent in parts, even one whose name sorts before the
-// parts' names.
+// parts' names. The source's files share one time however long its parts take,
+// or make rebuilds what was committed as up to date.
 func TestStageSourceInParts(t *testing.T) {
 	q := newQueueSide(t)
 	part := func(last bool, names ...string) contract.FileRef {
@@ -296,20 +315,36 @@ func TestStageSourceInParts(t *testing.T) {
 	for name, l := range map[string]contract.Launch{"launch": {Source: &source, Inputs: inputs}, "pinned": pin} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			if _, err := NewStager(t.TempDir(), "", q.t, nil).Stage(context.Background(), l, dir); err != nil {
+			sw := NewSweeper(0).(*sweeper)
+			sw.disk = roomy
+			admitted := 0
+			slow := observingSweep{sw, func() {
+				if admitted++; admitted == 6 { // three parts fetched and unpacked: before the last unpack
+					time.Sleep(1100 * time.Millisecond)
+				}
+			}}
+			if _, err := NewStager(t.TempDir(), "", q.t, slow).Stage(context.Background(), l, dir); err != nil {
 				t.Fatal(err)
 			}
-			got := map[string]string{}
+			got, times := map[string]string{}, map[time.Time]bool{}
 			err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
 				if err != nil || d.IsDir() {
 					return err
 				}
 				data, err := os.ReadFile(filepath.Join(dir, p))
 				got[p] = string(data)
+				if info, ierr := d.Info(); ierr != nil {
+					err = errors.Join(err, ierr)
+				} else if got[p] == "source" {
+					times[info.ModTime()] = true
+				}
 				return err
 			})
 			if err != nil || !maps.Equal(got, want) {
 				t.Fatalf("work folder %v, want %v (%v)", got, want, err)
+			}
+			if len(times) != 1 {
+				t.Fatalf("files of one source have %d times, want one: %v", len(times), times)
 			}
 		})
 	}
@@ -380,6 +415,31 @@ func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
 	}
 }
 
+func TestStagingOwesIncludesUnpackingAKeptSource(t *testing.T) {
+	q := newQueueSide(t)
+	launch := contract.Launch{Source: q.uploadedLaunch(t, nil).Source}
+	s := NewStager(t.TempDir(), "", q.t, NewSweeper(0))
+	keeper := s.Keep(lent)
+	work := t.TempDir()
+	if _, err := s.Stage(t.Context(), launch, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	written, held, err := s.Owes(t.Context(), launch, work)
+	if err != nil || written == 0 || held == 0 {
+		t.Fatalf("cached source owes %d written and %d held: %v", written, held, err)
+	}
+	if err := keeper.fetch(t.Context(), *launch.Source); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(s.root, contract.FileKey(*launch.Source))); err != nil {
+		t.Fatal(err)
+	}
+	gotWritten, gotHeld, err := s.Owes(t.Context(), launch, work)
+	if err != nil || gotWritten != written || gotHeld != held {
+		t.Fatalf("kept source owes %d written and %d held, want %d and %d: %v", gotWritten, gotHeld, written, held, err)
+	}
+}
+
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)
@@ -390,16 +450,24 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		t.Fatalf("reserved manifest needs an actionable name: %v", err)
 	}
 	work := t.TempDir()
+	started := time.Now()
 	if staged, err := s.Stage(ctx, launch, work); err != nil || staged.Eval != nil {
 		t.Fatalf("ordinary stage: eval %v, err %v", staged.Eval, err)
 	}
+	finished := time.Now()
 	if b, _ := os.ReadFile(work + "/data/in.csv"); string(b) != "a,b\n" {
 		t.Fatalf("input %q", b)
 	}
 	if info, err := os.Stat(work + "/train.py"); err != nil || info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("source not unpacked with its mode: %v", err)
-	} else if age := time.Since(info.ModTime()); age < time.Second || age > time.Hour {
-		t.Fatalf("a file packed without a time was dated %s ago, want just before the command", age)
+	} else {
+		// Extraction dates an undated source two seconds before the unpack,
+		// rounded down to the second and shared across the source tree.
+		earliest := started.Add(-2 * time.Second).Truncate(time.Second)
+		latest := finished.Add(-2 * time.Second).Truncate(time.Second)
+		if modified := info.ModTime(); modified.Before(earliest) || modified.After(latest) {
+			t.Fatalf("undated source mtime = %v, want %v through %v", modified, earliest, latest)
+		}
 	}
 	tool := q.storeBytes(t, []byte("#!/bin/sh"))
 	tool.Executable = true
@@ -577,62 +645,73 @@ func TestSnapshotProgress(t *testing.T) {
 func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 	for _, stage := range []string{"headers", "body"} {
 		t.Run(stage, func(t *testing.T) {
-			rev := strings.Repeat("ab", 20)
-			downloading := make(chan struct{})
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasPrefix(r.URL.Path, "/api/") {
-					fmt.Fprintf(w, `{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
-					return
+			synctest.Test(t, func(t *testing.T) {
+				rev := strings.Repeat("ab", 20)
+				downloading := make(chan struct{})
+				hc := &http.Client{Transport: rivalTransport(func(req *http.Request) (*http.Response, error) {
+					if strings.HasPrefix(req.URL.Path, "/api/") {
+						listing := fmt.Sprintf(`{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(listing))}, nil
+					}
+					if stage == "headers" {
+						close(downloading)
+						<-req.Context().Done()
+						return nil, context.Cause(req.Context())
+					}
+					reader, writer := io.Pipe()
+					go func() {
+						if _, err := io.WriteString(writer, "a"); err != nil {
+							writer.CloseWithError(err)
+							return
+						}
+						close(downloading)
+						<-req.Context().Done()
+						writer.CloseWithError(context.Cause(req.Context()))
+					}()
+					return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+				})}
+				root := t.TempDir()
+				dev, err := device(root)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if stage == "body" {
-					w.Write([]byte("a"))
-					w.(http.Flusher).Flush()
+				sweep := NewSweeper(0).(*sweeper)
+				sweep.disk = func(string) (uint64, uint64, error) {
+					return 40*gib + 3*mib, 1000 * gib, nil
 				}
-				close(downloading)
-				<-r.Context().Done()
-			}))
-			defer server.Close()
-			root := t.TempDir()
-			dev, err := device(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sweep := NewSweeper(0).(*sweeper)
-			sweep.disk = func(string) (uint64, uint64, error) {
-				return 40*gib + 3*mib, 1000 * gib, nil
-			}
-			stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
-			stager.hub.idle = 250 * time.Millisecond
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			result := make(chan error, 1)
-			work := t.TempDir()
-			go func() {
-				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
-				result <- err
-			}()
-			select {
-			case <-ctx.Done():
-				t.Fatal("download did not start")
-			case <-downloading:
-			case err := <-result:
-				t.Fatalf("download did not reach body: %v", err)
-			}
-			sweep.spaceMu.Lock()
-			pending := sweep.pendingLocked(dev)
-			sweep.spaceMu.Unlock()
-			want := 3*mib - pending
-			if _, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib}); !errors.Is(err, ErrNoRoom) || ReservationRoom(err, 2*mib) != want {
-				t.Fatalf("expected %d bytes left during the snapshot, got %d: %v", want, ReservationRoom(err, 2*mib), err)
-			}
-			if err := <-result; err == nil || ctx.Err() != nil {
-				t.Fatalf("stalled transfer did not cancel independently: %v", err)
-			}
-			hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib})
-			if err != nil {
-				t.Fatalf("build could not retry after cancellation: %v", err)
-			}
-			hold.Release()
+				stager := NewStager(root, "", nil, sweep, WithHub(defaultHub, "", hc))
+				stager.hub.idle = 250 * time.Millisecond
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				result := make(chan error, 1)
+				work := t.TempDir()
+				go func() {
+					_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
+					result <- err
+				}()
+				select {
+				case <-ctx.Done():
+					t.Fatal("download did not start")
+				case <-downloading:
+				case err := <-result:
+					t.Fatalf("download did not reach body: %v", err)
+				}
+				sweep.spaceMu.Lock()
+				pending := sweep.pendingLocked(dev)
+				sweep.spaceMu.Unlock()
+				want := 3*mib - pending
+				if _, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib}); !errors.Is(err, ErrNoRoom) || ReservationRoom(err, 2*mib) != want {
+					t.Fatalf("expected %d bytes left during the snapshot, got %d: %v", want, ReservationRoom(err, 2*mib), err)
+				}
+				if err := <-result; !errors.Is(err, errStalled) || ctx.Err() != nil {
+					t.Fatalf("stalled transfer did not cancel independently: %v", err)
+				}
+				hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib})
+				if err != nil {
+					t.Fatalf("build could not retry after cancellation: %v", err)
+				}
+				hold.Release()
+			})
 		})
 	}
 }
@@ -710,8 +789,18 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	if out, err := s.Stage(ctx, keepsNothing, filepath.Join(t.TempDir(), "work")); err != nil || out.Bytes == 0 || len(out.SharedModels) != 0 {
 		t.Fatalf("a machine that keeps nothing used the shared cache: %+v, %v", out, err)
 	}
+	retained := contract.Launch{Models: launch.Models}
+	public := NewStager(t.TempDir(), "", nil, nil, WithHub(hubSrv.URL, tokenFile, hubSrv.Client()))
+	if err := public.Prefetch(ctx, PublicModelsOnly(ctx), retained); err != nil || len(public.Cached()) != 1 {
+		t.Fatalf("public prefetch: %v, %v", public.Cached(), err)
+	}
 	gated = "manual"
 	s2 := NewStager(t.TempDir(), "", nil, nil, WithHub(hubSrv.URL, tokenFile, hubSrv.Client()))
+	calls = len(auth)
+	cause := causeCode(t, s2.Prefetch(ctx, PublicModelsOnly(ctx), retained))
+	if cause.Code != "model_requires_launch" || len(auth) != calls+1 || len(s2.Entries()) != 0 {
+		t.Fatalf("restricted prefetch: %+v, requests %d, entries %v", cause, len(auth)-calls, s2.Entries())
+	}
 	private, err := s2.Stage(ctx, launch, filepath.Join(attempt, "work"))
 	if err != nil {
 		t.Fatal(err)
@@ -985,9 +1074,7 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 	nas := t.TempDir()
 	launch := func(name string) contract.Launch {
 		data := bytes.Repeat([]byte(name[:1]), size)
-		if _, err := os.Stat(nas + "/" + name); err != nil {
-			writeFile(t, nas+"/"+name, data)
-		}
+		writeFile(t, nas+"/"+name, data)
 		ref := refOf(data)
 		return contract.Launch{SharedInputs: map[string]contract.SharedInput{"video": {NAS: name, SHA256: ref.SHA256, SizeBytes: size}}}
 	}
@@ -1181,5 +1268,173 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) { synctest.Test(t, run) })
+	}
+}
+
+func TestModelResume(t *testing.T) {
+	for _, mode := range []string{"stop", "restart", "corrupt", "ignore range", "evict", "rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			weights := pattern(4 << 20)
+			const prefix = 2 << 20
+			rev := strings.Repeat("a", 40)
+			model := contract.ModelSnapshot{Repo: "org/model", Revision: rev}
+			launch := contract.Launch{Models: map[string]contract.ModelSnapshot{"test": model}}
+			var mu sync.Mutex
+			var ranges []string
+			configs := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					fmt.Fprintf(w, `{"sha":%q,"siblings":[{"rfilename":"config","size":3,"blobId":%q},{"rfilename":"weights","lfs":{"size":%d,"sha256":%q}}]}`, rev, gitBlob("cfg"), len(weights), refOf(weights).SHA256)
+					return
+				}
+				mu.Lock()
+				if strings.HasSuffix(r.URL.Path, "config") {
+					configs++
+					mu.Unlock()
+					io.WriteString(w, "cfg")
+					return
+				}
+				ranges = append(ranges, r.Header.Get("Range"))
+				first := len(ranges) == 1
+				mu.Unlock()
+				if first {
+					w.Write(weights[:prefix])
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				if mode == "ignore range" {
+					w.Write(weights)
+					return
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", prefix, len(weights)-1, len(weights)))
+				w.WriteHeader(http.StatusPartialContent)
+				data := bytes.Clone(weights[prefix:])
+				if mode == "corrupt" {
+					data[0] ^= 1
+				}
+				w.Write(data)
+			}))
+			defer srv.Close()
+			defer cancel()
+			root := t.TempDir()
+			open := func() *Stager { return NewStager(root, "", nil, NewSweeper(0), WithHub(srv.URL, "", srv.Client())) }
+			s := open()
+			var progress ModelProgress
+			done := make(chan error, 2)
+			go func() { done <- s.Prefetch(ctx, progress.Track(ctx), launch) }()
+			deadline := time.Now().Add(10 * time.Second)
+			var report contract.InputFetch
+			for report.Done != prefix+3 {
+				progress.Report(&report)
+				if time.Now().After(deadline) {
+					t.Fatalf("download stalled: %+v", report)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if report.Total != uint64(len(weights))+3 || report.ETA <= 0 {
+				t.Fatalf("progress %+v", report)
+			}
+			if entries := s.Entries(); len(entries) != 1 || !entries[0].InUse || len(s.Cached()) != 0 {
+				t.Fatalf("live partial: %+v", entries)
+			}
+			cancel()
+			if err := <-done; err == nil {
+				t.Fatal("interrupted download succeeded")
+			}
+			if mode == "restart" {
+				s = open()
+				if err := s.PruneStaging(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entries := s.Entries()
+			if len(entries) != 1 || entries[0].InUse || entries[0].ProtectionKey != contract.ModelKey(model) {
+				t.Fatalf("idle partial: %+v", entries)
+			}
+			if mode == "rollback" {
+				// The previous release removes every entry under tmp.
+				if err := os.RemoveAll(filepath.Join(root, "tmp")); err != nil || len(s.Entries()) != 0 || treeBytes(root) >= prefix {
+					t.Fatalf("orphan after rollback: %v", err)
+				}
+				return
+			}
+			if mode == "evict" {
+				if ok, err := s.RemoveIfUnchanged(t.Context(), entries[0]); err != nil || !ok || len(s.Entries()) != 0 {
+					t.Fatalf("eviction %v %v", ok, err)
+				}
+				return
+			}
+			go func() { done <- s.Prefetch(t.Context(), t.Context(), launch) }()
+			if mode == "corrupt" {
+				if err := <-done; !errors.Is(err, ErrIntegrity) || len(s.Cached()) != 0 {
+					t.Fatalf("wrong digest: %v %v", err, s.Cached())
+				}
+				return
+			}
+			go func() { done <- s.Prefetch(t.Context(), t.Context(), launch) }()
+			for range 2 {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := time.Now()
+			got, err := s.Stage(t.Context(), launch, t.TempDir())
+			elapsed := time.Since(start)
+			if err != nil || got.Bytes != 0 || elapsed > 2*time.Second || len(s.Entries()) != 1 {
+				t.Fatalf("warm launch: %v %d %v %+v", err, got.Bytes, elapsed, s.Entries())
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if configs != 1 || !slices.Equal(ranges, []string{"", fmt.Sprintf("bytes=%d-", prefix)}) {
+				t.Fatalf("configs %d, ranges %v", configs, ranges)
+			}
+			t.Logf("resume %v, warm staging %s, %d bytes fetched at launch", ranges, elapsed, got.Bytes)
+		})
+	}
+}
+
+// Recreate the crash window between making the tree read-only and rename.
+// Both names refer to the same empty inode until startup prunes the dead tree.
+func TestEmptyModelPartAfterCrash(t *testing.T) {
+	root := t.TempDir()
+	model := contract.ModelSnapshot{Repo: "org/empty", Revision: strings.Repeat("a", 40)}
+	digest := gitBlob("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			t.Error("refetched empty part")
+		}
+		fmt.Fprintf(w, `{"sha":%q,"siblings":[{"rfilename":"empty","size":0,"blobId":%q}]}`, model.Revision, digest)
+	}))
+	defer srv.Close()
+	part := filepath.Join(root, "tmp", "partial", filepath.Base(contract.ModelKey(model)), sha256Hex([]byte("empty\x00"+digest)))
+	writeFile(t, part, nil)
+	link := filepath.Join(root, "tmp", "tree-interrupted", "data", "empty")
+	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(part, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(link, 0444); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStager(root, "", nil, nil, WithHub(srv.URL, "", srv.Client()))
+	if err := s.PruneStaging(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(link); !os.IsNotExist(err) {
+		t.Fatal("dead tree survived")
+	}
+	if _, err := os.Stat(part); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.model(t.Context(), model, t.TempDir(), false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.Cached(), []string{contract.ModelKey(model)}) {
+		t.Fatal("did not publish empty file")
 	}
 }

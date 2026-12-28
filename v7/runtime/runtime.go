@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -52,8 +53,7 @@ type Config struct {
 	Disposable bool
 	// Slice is the Linux worker's delegated cgroup: a cgroup v2 path, or a
 	// systemd user unit (name.service) whose cgroup it is. "" on macOS.
-	Slice        string
-	SetupPermits int // simultaneous foreground and background preparations
+	Slice string
 	// Hide is what attempts never read: credentials and the roots that hold
 	// them. A hidden root keeps open what attempts use inside it: the state
 	// root, their own folders and grants, and this executable.
@@ -196,6 +196,36 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err := r.host.admit(p); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
+	// Temporary and scratch files are disposable by contract. Prepare their
+	// volatile views before custody is recorded, so a mount refusal can fall
+	// back to the existing directories without turning into a job failure.
+	temporary := contract.EnvironmentView{Method: "filesystem"}
+	if s.IsolatedBuild {
+		// Its temporary files must stay within the installer volume's
+		// reservation. An upper beside its control records would escape it.
+		temporary.Reason = "temporary files stay on the reserved build volume"
+	} else if views, err := r.prepareVolatileOverlays(ctx, s.Dirs, s.PreserveScratch); err == nil {
+		p.VolatileOverlays = views
+		if len(views) > 0 {
+			temporary.Method = "overlayfs_volatile"
+			if s.PreserveScratch {
+				temporary.Reason = "scratch stays on ordinary storage for worker messages and reports"
+			}
+		}
+	} else {
+		temporary.Reason = "volatile temporary storage is unavailable on this worker"
+	}
+	npmReason := r.prepareNPMOverlay(ctx, p, s.NPMModules, s.Isolation)
+	cleanupVolatile := len(p.VolatileOverlays) > 0
+	defer func() {
+		// Leases for shared environments remain with their owner across stages.
+		for _, view := range p.VolatileOverlays {
+			view.Close()
+		}
+		if cleanupVolatile {
+			cleanupVolatileOverlays(p)
+		}
+	}()
 	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
 	var mounts, leases []*os.File
 	for _, view := range views {
@@ -203,6 +233,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			return nil, fmt.Errorf("%w: prepared overlay attachment missing", contract.ErrPublicViewUnavailable)
 		}
 		mounts = append(mounts, view.Mounts[s.OverlayStage])
+		leases = append(leases, view.Lease)
+	}
+	for _, view := range p.VolatileOverlays {
+		if view.Mounts[contract.OverlayMain] == nil || view.Lease == nil {
+			return nil, fmt.Errorf("runtime: volatile overlay attachment missing")
+		}
+		mounts = append(mounts, view.Mounts[contract.OverlayMain])
 		leases = append(leases, view.Lease)
 	}
 	p.PreparedOverlays = len(mounts) > 0
@@ -225,6 +262,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	p.KernelGroup = g.contained()
+	engineEnv(p)
 	if p.spoolsLogs() {
 		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
 			p.LogStart = info.Size() // nothing appends to it until this supervisor runs
@@ -268,25 +306,28 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	cmd.SysProcAttr = attr
-	if s.IsolatedBuild {
-		// Supervisor diagnostics use the worker's local log, separate from
-		// installer output and the public exit cause.
-		cmd.Stderr = os.Stderr
-	}
-	out, hold, exitR, err := startSupervisorCommand(cmd, mounts, leases, os.Pipe)
+	out, hold, exitR, diagnostics, err := startSupervisorCommand(cmd, mounts, leases, os.Pipe)
 	if err != nil {
 		g.close()
 		return nil, err
 	}
+	if s.Production {
+		preferWholeCores(cmd.Process.Pid)
+	}
 	for _, mount := range mounts {
 		_ = mount.Close()
+	}
+	logs := s.Logs
+	if s.DiscardOutput {
+		logs = nil
 	}
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
 		defer out.Close()
-		relay(out, s.Logs)
+		relay(out, logs)
 	}()
+	go relaySupervisorDiagnostics(diagnostics)
 	abort := func(err error) (contract.Process, error) {
 		hold.Close()
 		cmd.Process.Kill()
@@ -326,11 +367,18 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		if _, err := io.WriteString(hold, attachAhead); err != nil {
 			return abort(fmt.Errorf("runtime: begin environment attachment: %w", err))
 		}
-		stream, err := waitForEnvironmentAttachment(ctx, exitR)
+		stream, err := waitForEnvironmentAttachment(ctx, exitR, &temporary)
 		if err != nil {
 			return abort(err)
 		}
 		proc.exits = stream
+	}
+	if temporary.Reason == temporaryAttachFailure && slices.ContainsFunc(p.VolatileOverlays, func(view contract.EnvironmentOverlay) bool { return view.MemoryUpper }) {
+		npmReason = "node_modules stays read-only: the worker could not attach its writable package view"
+	}
+	temporary.NPMReason = npmReason
+	if s.EnvironmentStatus != nil {
+		s.EnvironmentStatus(temporary)
 	}
 	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
 		// A launch refused before this leaves the server for the next job.
@@ -357,14 +405,29 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 		return cmd.Wait()
 	})
+	cleanupVolatile = false
 	return proc, nil
+}
+
+func relaySupervisorDiagnostics(diagnostics io.ReadCloser) {
+	defer diagnostics.Close()
+	// Go treats EPIPE on fd 2 as a fatal SIGPIPE. Use a close-on-exec
+	// duplicate so a disconnected log reader cannot end the worker.
+	fd, err := unix.FcntlInt(os.Stderr.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		relay(diagnostics, nil)
+		return
+	}
+	sink := os.NewFile(uintptr(fd), "supervisor diagnostics")
+	defer sink.Close()
+	relay(diagnostics, sink)
 }
 
 // The supervisor receives the authorization on stdin and sends the exit on
 // a separate pipe. Own all ends until Start so a partial allocation can be
 // unwound immediately, without waiting for the file finalizers to free capacity.
-func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe func() (*os.File, *os.File, error)) (out, hold, exit *os.File, err error) {
-	var pipes [3][2]*os.File
+func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe func() (*os.File, *os.File, error)) (out, hold, exit, diagnostics *os.File, err error) {
+	var pipes [4][2]*os.File
 	for i := range pipes {
 		r, w, err := openPipe()
 		if err != nil {
@@ -372,26 +435,31 @@ func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe f
 				earlier[0].Close()
 				earlier[1].Close()
 			}
-			return nil, nil, nil, supervisorDescriptorError(err)
+			return nil, nil, nil, nil, supervisorDescriptorError(err)
 		}
 		pipes[i] = [2]*os.File{r, w}
 	}
 	out, stdout := pipes[0][0], pipes[0][1]
 	stdin, hold := pipes[1][0], pipes[1][1]
 	exit, exitChild := pipes[2][0], pipes[2][1]
-	cmd.Stdout, cmd.Stdin = stdout, stdin
+	diagnostics, stderr := pipes[3][0], pipes[3][1]
+	// A supervisor can outlive the worker. Relay its diagnostics without
+	// passing down the worker's stderr, which its own parent may be draining.
+	cmd.Stdout, cmd.Stdin, cmd.Stderr = stdout, stdin, stderr
 	cmd.ExtraFiles = append(append([]*os.File{exitChild}, mounts...), leases...)
 	err = cmd.Start()
 	stdout.Close()
 	stdin.Close()
 	exitChild.Close()
+	stderr.Close()
 	if err != nil {
 		out.Close()
 		hold.Close()
 		exit.Close()
-		return nil, nil, nil, processStartError(fmt.Errorf("runtime: start supervisor: %w", err))
+		diagnostics.Close()
+		return nil, nil, nil, nil, processStartError(fmt.Errorf("runtime: start supervisor: %w", err))
 	}
-	return out, hold, exit, nil
+	return out, hold, exit, diagnostics, nil
 }
 
 // OverlayViewsIdle checks for mount creators or supervisors in the handoff
@@ -411,12 +479,14 @@ func (r *Runner) OverlayViewsIdle(root string) error {
 	return nil
 }
 
+const temporaryAttachFailure = "temporary views could not be attached on this worker"
+
 // The first line for a launch with environment mounts is a readiness marker or the
 // supervisor's exit record. Keep the buffered reader for the final exit.
 func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 	io.ReadCloser
 	SetReadDeadline(time.Time) error
-}) (io.ReadCloser, error) {
+}, temporary *contract.EnvironmentView) (io.ReadCloser, error) {
 	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
 		return nil, err
 	}
@@ -425,7 +495,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		_ = pipe.SetReadDeadline(time.Now())
 		close(cancelled)
 	})
-	reader := bufio.NewReader(pipe)
+	// Match the launcher's status scanner. Even 1 KiB of captured setup
+	// stderr can exceed the default 4 KiB buffer after JSON escaping.
+	reader := bufio.NewReaderSize(pipe, bufio.MaxScanTokenSize)
 	line, err := reader.ReadSlice('\n')
 	if !stop() {
 		<-cancelled
@@ -442,7 +514,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		}
 		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
-	if string(line) != attachmentReady {
+	if string(line) == attachmentOrdinary && temporary != nil {
+		*temporary = contract.EnvironmentView{Method: "filesystem", Reason: temporaryAttachFailure}
+	} else if string(line) != attachmentReady {
 		var rec exitRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, fmt.Errorf("runtime: read environment attachment status: %w", err)

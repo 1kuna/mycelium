@@ -652,7 +652,7 @@ func TestFiles(t *testing.T) {
 	})
 }
 
-// Rank (spec §2.4 item 1, MY-68, MY-70): rank is a hard order.
+// Rank (spec §2.4 item 1): rank is a hard order.
 func TestRankOrder(t *testing.T) {
 	t.Parallel()
 	t.Run("urgent test overtakes low work across projects", func(t *testing.T) {
@@ -747,7 +747,7 @@ func TestExclusive(t *testing.T) {
 	f.until("the other starts after it", m.runsAny(other.ID))
 }
 
-// Idle (MY-52): status shows idle-while-waiting slot-hours live.
+// Idle: status shows idle-while-waiting slot-hours live.
 func TestIdle(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, cpuBox)

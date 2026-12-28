@@ -20,7 +20,7 @@ import (
 
 // The read-only advice behind `myce spec check --resolve` and
 // `myce portability`, in r6.77's JSON shapes, answered from live inventory.
-// Production approval names a machine kind, never a host (MY-19, MY-51).
+// Production approval names a machine kind, never a host.
 
 type resolveRequest struct {
 	SourceUnverified   bool                `json:"source_unverified,omitempty"`
@@ -803,6 +803,9 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 		return nil, &contract.APIError{Status: 400, Code: "job_placement_invalid", Message: err.Error()}
 	}
 	reasons := maps.Clone(s.RequirementReasons)
+	if reasons == nil {
+		reasons = map[string]string{}
+	}
 	maps.Copy(reasons, req.RequirementReasons)
 	for _, k := range slices.Sorted(maps.Keys(reasons)) {
 		category, _, _ := strings.Cut(reasons[k], ":")

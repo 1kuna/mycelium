@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -19,7 +20,7 @@ import (
 	"mycelium/v7/store"
 )
 
-// policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
+// policyDoc is the r6.77 owner policy document.
 type policyDoc struct {
 	ExtensionDeviceHolds []contract.ExtensionDeviceHold `yaml:"extension_device_holds,omitempty"`
 	Version              int                            `yaml:"version"`
@@ -225,7 +226,7 @@ func (q *Queue) strangers(p contract.Policy) string {
 		strings.Join(slices.Sorted(maps.Keys(q.machines)), ", ")
 }
 
-// Parity lists production parity approvals (MY-19, MY-51).
+// Parity lists production parity approvals.
 func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {
@@ -397,12 +398,8 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 		// A sweep that finished before this epoch is only visible in the store.
 		if q.cfg.Blobs != nil {
 			for _, ref := range files {
-				expired, err := q.cfg.Blobs.Expired(ctx, ref)
-				if err != nil {
+				if err := q.checkAsset(ctx, assetName(e, ref), ref); err != nil {
 					return contract.ExtensionRegistration{}, err
-				}
-				if expired {
-					return contract.ExtensionRegistration{}, reupload("extension.files")
 				}
 			}
 		}
@@ -423,7 +420,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	for _, ref := range files {
 		if q.fileFenced(ref, epoch) {
-			return contract.ExtensionRegistration{}, reupload("extension.files")
+			return contract.ExtensionRegistration{}, reupload("extension.files", assetName(e, ref), ref)
 		}
 	}
 	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
@@ -439,6 +436,46 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	q.latestExt[e.Name] = e.Digest
 	q.demand.stale = true
 	return contract.ExtensionRegistration{OK: true}, nil
+}
+
+// checkAsset refuses an extension's file that retention removed or that nothing
+// can read now. One that was never stored may still come.
+func (q *Queue) checkAsset(ctx context.Context, name string, ref contract.FileRef) error {
+	ok, err := q.cfg.Blobs.Stat(ctx, ref)
+	var api *contract.APIError
+	if fileStoreUnavailable(err) && errors.As(err, &api) {
+		named := *api
+		named.Field = "extension.files"
+		named.Message = fmt.Sprintf("file %q (%s) can't be read now: %s. If this goes on, upload it with myce file put and register again", name, ref.SHA256, api.Message)
+		return &named
+	}
+	if ok || err != nil {
+		return err
+	}
+	// Stat first: it also asks the machines that keep copies, which Expired doesn't.
+	expired, err := q.cfg.Blobs.Expired(ctx, ref)
+	if expired {
+		return reupload("extension.files", name, ref)
+	}
+	return err
+}
+
+// assetName is what e calls ref.
+func assetName(e contract.Extension, ref contract.FileRef) string {
+	named := []contract.FileManifest{e.Assets}
+	for _, v := range e.Variants {
+		for _, r := range v.Environments {
+			named = append(named, r.Assets)
+		}
+	}
+	for _, assets := range named {
+		for name, asset := range assets {
+			if asset == ref {
+				return name
+			}
+		}
+	}
+	return e.Name // one of its bundles
 }
 
 func extensionFiles(e contract.Extension) []contract.FileRef {
@@ -500,14 +537,42 @@ func (q *Queue) extensions() ([]contract.Extension, error) {
 
 // IndexedFile identifies a blob from the same durable index retention uses.
 func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
-	var row store.File
-	var found bool
-	err := q.read(func(tx *store.Tx) error {
+	row, found, err := q.file(sha)
+	return row.FileRef, found, err
+}
+
+func (q *Queue) file(sha string) (row store.File, found bool, err error) {
+	err = q.read(func(tx *store.Tx) error {
 		var err error
 		found, err = tx.Get(store.Files, sha, &row)
 		return err
 	})
-	return row.FileRef, found, err
+	return row, found, err
+}
+
+// FileOwners names everyone a file was stored for. There are none while nothing
+// has named an upload.
+func (q *Queue) FileOwners(sha string) (map[string]int, error) {
+	row, _, err := q.file(sha)
+	return row.For, err
+}
+
+// ProjectOwners names the owners of all files of the projects that is picks, as
+// far as the jobs here show.
+func (q *Queue) ProjectOwners(is func(project string) bool) map[string]int {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	owners, picked := map[string]int{}, map[string]bool{}
+	for _, j := range q.jobs {
+		p := j.Spec.Project
+		if _, asked := picked[p]; !asked {
+			picked[p] = is(p)
+		}
+		if picked[p] {
+			maps.Copy(owners, j.Spec.FileOwners())
+		}
+	}
+	return owners
 }
 
 // OldestFiles snapshots age order without q.mu or any filesystem I/O in
@@ -553,46 +618,84 @@ func (q *Queue) LiveCheckpoints() ([]contract.FileRef, error) {
 	return out, nil
 }
 
-// ReclaimPending is always false here: a condemned file keeps its index row
-// until its bytes are gone.
-func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
-
-// CondemnFiles fences old files held by no live job, checkpoint, or
-// extension. The index rows stay until FinishFileSweep confirms unlink.
-// New references to condemned files are refused as retryable.
+// CondemnFiles fences files past retention or requested for early removal.
+// A live or retained holder prevents removal in either case. The index rows
+// stay until FinishFileSweep confirms unlink.
 //
-// The index scan runs outside q.mu. Candidates are rechecked under the lock
-// against live holders and files named while the scan ran.
+// The scan runs outside q.mu. New references during the scan are rechecked
+// under the lock; after condemnation, they are refused as retryable.
 func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.FileRef, error) {
 	q.sweep.Lock() // one pass owns the epoch and the named set
 	defer q.sweep.Unlock()
 	q.releaseCondemned()
 	q.mu.Lock()
-	// A finished job holds its files for the retention after it finished;
-	// finishing names them again, so their seen time is that recent.
+	// Ordinary age already accounts for finished holders: finishing names
+	// their files again. Early removal needs to check those holders directly.
+	retainAfter := store.Dropped.Add(1)
 	if q.cfg.FileRetention == 0 {
-		before = time.Time{} // keep everything that wasn't dropped
-	} else if kept := q.agedNow().Add(-q.cfg.FileRetention); kept.Before(before) {
-		before = kept
+		before = retainAfter
+	} else {
+		retainAfter = q.agedNow().Add(-q.cfg.FileRetention)
+		if retainAfter.Before(before) {
+			before = retainAfter
+		}
+		if legacy := store.Dropped.Add(1); before.Before(legacy) {
+			before = legacy
+		}
 	}
-	if dropped := store.Dropped.Add(1); before.Before(dropped) {
-		before = dropped
-	}
+	early := maps.Clone(q.saveOnly)
 	q.sweepBefore = before
 	q.named = map[string]bool{}
 	q.mu.Unlock()
 
 	var found []contract.FileRef
+	drops := map[string]store.File{}
+	var live map[string]bool
+	var retained map[string]time.Time
 	err := q.db.Read(func(tx *store.Tx) error {
-		return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
-			var f store.File
-			if err := json.Unmarshal(data, &f); err != nil {
+		for sha, at := range early {
+			if at.Before(before) {
+				continue // already in the ordinary scan
+			}
+			var row store.File
+			ok, err := tx.Get(store.Files, sha, &row)
+			if err != nil {
 				return err
 			}
+			if ok && !row.Drop && row.Seen.Equal(at) {
+				found = append(found, row.FileRef)
+			}
+		}
+		if err := tx.FileCandidates(before, func(f store.File) error {
 			found = append(found, f.FileRef)
+			if f.Seen.Equal(store.Dropped) || f.Drop && !f.Seen.Before(before) {
+				drops[f.SHA256] = f
+			}
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
+		if len(drops) == 0 {
+			return nil
+		}
+		q.mu.RLock()
+		live = q.held()
+		q.mu.RUnlock()
+		for sha := range drops {
+			if live[sha] {
+				delete(drops, sha)
+			}
+		}
+		if len(drops) == 0 {
+			return nil
+		}
+		var err error
+		retained, err = retainedFiles(tx, retainAfter, drops)
+		return err
 	})
+	if err == nil {
+		err = q.clearRetainedDrops(drops, retained)
+	}
 	if err != nil {
 		q.mu.Lock()
 		q.named = nil
@@ -606,8 +709,9 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	q.mu.Unlock()
 	condemned := make(map[string]bool, len(found))
 	for _, f := range found {
-		if !held[f.SHA256] && !named[f.SHA256] {
-			condemned[f.SHA256] = true
+		sha := f.SHA256
+		if !held[sha] && !live[sha] && retained[sha].IsZero() && !named[sha] {
+			condemned[sha] = true
 		}
 	}
 	q.mu.Lock()
@@ -646,8 +750,7 @@ func (q *Queue) releaseCondemned() {
 	q.mu.Unlock()
 }
 
-// FilesDropped tells of files that nobody will want again, such as a finished
-// job's saves, which hold its memory: a sweep of any cutoff removes them.
+// FilesDropped signals that a sweep can consider files for early removal.
 func (q *Queue) FilesDropped() <-chan struct{} { return q.dropped }
 
 // FinishFileSweep removes index rows only for files whose bytes were removed.
@@ -671,7 +774,7 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 				if err != nil {
 					return err
 				}
-				if ok && sweepExpired(row, q.sweepBefore) {
+				if ok && (row.Drop || row.Seen.Before(q.sweepBefore) || row.Seen.Equal(q.saveOnly[f.SHA256])) {
 					if err := tx.Delete(store.Files, f.SHA256); err != nil {
 						return err
 					}
@@ -682,11 +785,82 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 		if err != nil {
 			return err
 		}
+		q.mu.Lock()
+		for _, f := range rows {
+			delete(q.saveOnly, f.SHA256)
+			delete(q.fresh, f.SHA256)
+		}
+		q.mu.Unlock()
 	}
 	return nil
 }
 
-func sweepExpired(file store.File, before time.Time) bool { return file.Seen.Before(before) }
+// retainedFiles finds when durable holders last kept a candidate. Finished
+// jobs hold their files from completion. A live job's released attempt keeps
+// its diagnostics from the attempt's end, even if the job has been reopened.
+func retainedFiles(tx *store.Tx, after time.Time, candidates map[string]store.File) (map[string]time.Time, error) {
+	held := map[string]time.Time{}
+	hold := func(files []contract.FileRef, at time.Time) {
+		for _, f := range files {
+			if _, checking := candidates[f.SHA256]; checking && at.After(held[f.SHA256]) {
+				held[f.SHA256] = at
+			}
+		}
+	}
+	finished := map[string]time.Time{}
+	args := []any{after.UnixNano()}
+	if err := tx.Jobs("finished >= ?", args, func(j *store.Job) error {
+		finished[j.ID] = *j.FinishedAt
+		hold(retainedJobFiles(j, stored(j.Spec)), *j.FinishedAt)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	err := tx.Attempts("job IN (SELECT id FROM jobs WHERE finished >= ? OR live = 1) AND json_type(CAST(data AS TEXT), '$.kept') IS NOT NULL", args, func(a *store.Attempt) error {
+		at := finished[a.Ref.Job]
+		if a.EndedAt != nil && a.EndedAt.After(at) {
+			at = *a.EndedAt
+		}
+		if !at.Before(after) {
+			hold(refs(a.Kept), at)
+		}
+		return nil
+	})
+	return held, err
+}
+
+// clearRetainedDrops puts confirmed holders back on ordinary retention. This
+// also repairs legacy drop timestamps. Newer names and owners survive the
+// scan, and another sweep need not read the job history for these requests.
+func (q *Queue) clearRetainedDrops(candidates map[string]store.File, retained map[string]time.Time) error {
+	for batch := range slices.Chunk(slices.Sorted(maps.Keys(retained)), pruneBatch) {
+		_, err := q.maintenance().Write(func(tx *store.Tx) error {
+			for _, sha := range batch {
+				var row store.File
+				ok, err := tx.Get(store.Files, sha, &row)
+				if err != nil {
+					return err
+				}
+				was := candidates[sha]
+				if !ok || row.Drop != was.Drop || !row.Seen.Equal(was.Seen) {
+					continue
+				}
+				row.Drop = false
+				if row.Seen.Equal(store.Dropped) {
+					row.Seen = retained[sha]
+				}
+				if err := tx.Put(store.Files, sha, row, row.Seen.UnixNano()); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // held is every file a live job, attempt or extension holds, and the outputs
 // of every live fan-out parent's finished pieces. Caller holds q.mu.
@@ -810,8 +984,9 @@ func atoi64(s string) int64 {
 
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
-func (q *Queue) seeFile(ref contract.FileRef) error {
+func (q *Queue) seeFile(ref contract.FileRef, upload bool) error {
 	return q.tx(func(w *txn) error {
+		w.upload = upload
 		w.nameFor(nil, ref)
 		return nil
 	})
@@ -845,7 +1020,7 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
 		return false, err
 	}
-	return true, q.seeFile(ref)
+	return true, q.seeFile(ref, false)
 }
 
 // FileStored indexes bytes the store just placed, so an upload no job ever
@@ -857,5 +1032,5 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 func (q *Queue) FileStored(ctx context.Context, ref contract.FileRef) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.seeFile(ref)
+	return q.seeFile(ref, true)
 }

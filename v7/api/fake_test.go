@@ -107,6 +107,20 @@ func (f *fakeQueue) Submit(ctx context.Context, r contract.SubmitRequest) (contr
 	return contract.Job{ID: "job-1", State: contract.StateQueued, Spec: r.Spec, Revision: 1}, nil
 }
 
+func (f *fakeQueue) SubmissionJob(ctx context.Context, lookup contract.SubmissionLookup) (contract.Job, error) {
+	if err := f.enter("SubmissionJob"); err != nil {
+		return contract.Job{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, j := range f.jobs {
+		if j.Spec.Project == lookup.Project && j.Spec.SubmissionKey == lookup.Key && contract.SubmissionFingerprint(j.Spec) == lookup.Fingerprint {
+			return j, nil
+		}
+	}
+	return contract.Job{}, &contract.APIError{Status: 404, Code: contract.CodeJobUnknown, Message: "unknown"}
+}
+
 func (f *fakeQueue) Job(ctx context.Context, id string) (contract.Job, error) {
 	if err := f.enter("Job"); err != nil {
 		return contract.Job{}, err
@@ -242,6 +256,10 @@ func (f *fakeQueue) SetHostOff(ctx context.Context, r contract.HostOff) (contrac
 
 func (f *fakeQueue) HostState(ctx context.Context, machine string) (contract.HostState, error) {
 	return contract.HostState{Machine: machine, Quiescent: true}, f.enter("HostState")
+}
+
+func (f *fakeQueue) HostHistory(ctx context.Context, machine string) ([]contract.HostAttempt, error) {
+	return []contract.HostAttempt{}, f.enter("HostHistory")
 }
 
 func (f *fakeQueue) Policy(ctx context.Context) (contract.Policy, []byte, error) {
@@ -425,9 +443,6 @@ func (f *fakeQueue) RecordSubmissionDelivery(context.Context, string, contract.W
 type fakeBlobs struct{}
 
 func (fakeBlobs) Stat(context.Context, contract.FileRef) (bool, error) { return true, nil }
-func (fakeBlobs) VerifyCheckpoint(context.Context, contract.FileRef) (bool, error) {
-	return true, nil
-}
 func (fakeBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
 	return io.NopCloser(strings.NewReader("")), nil
 }

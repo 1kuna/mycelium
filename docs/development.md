@@ -110,7 +110,6 @@ for the requested mode. Expired or missing results fail the gate.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
 `native` to restore local checks. Worker jobs always run their gates in place.
 
-`scripts/gate-fleet-quick.sh [BASE]` runs quick on Linux and Darwin workers.
 Run full explicitly with `myce run --entry mycelium-gate-full-linux --out DIR`
 or `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`. On failure,
 `myce result JOB --attempt N --out DIR` returns `kept/gate-failures.txt`.
@@ -143,9 +142,9 @@ For deployment, use the
 
 ### Local merge proof
 
-Under the [merge rules](DECISIONS.md#my-41), merge when the tests that cover
+Under the [merge rules](DECISIONS.md#development-and-releases), merge when the tests that cover
 the change and CI pass. Changes with irreversible effects also need an
-independent review of the final head (MY-77). Just before
+independent review of the final head. Just before
 merging, `scripts/gate-merge-check.sh` checks that the branch doesn't revert
 newer main changes (`--allow-reverts` for an intended revert) and that the
 would-be merge builds and vets.

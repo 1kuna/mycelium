@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,17 +18,111 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
 // PrepareOverlay creates one mount and keeps detached attachments for setup,
 // qualification and execution. A failed mount still carries its diagnostic.
-func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot, isolation string) (err error) {
+func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot, isolation string) error {
+	return r.prepareOverlay(ctx, view, leaseRoot, isolation, int(contract.OverlayStageCount), "overlay-open")
+}
+
+func (r *Runner) prepareNPMOverlay(ctx context.Context, p *plan, path, isolation string) string {
+	if path == "" {
+		return ""
+	}
+	const readOnly = "node_modules stays read-only: "
+	h, ok := r.host.(linuxHost)
+	if !ok || h.slice == "" {
+		return readOnly + "the worker has no per-job memory accounting"
+	}
+	image := canonical(path)
+	if !filepath.IsAbs(path) ||
+		!containedIn(p.Policy.ReadOnly, image) || slices.ContainsFunc(p.Policy.Hide, func(hide string) bool {
+		return within(hide, image) || within(image, hide)
+	}) {
+		return readOnly + "the package directory cannot be mounted in this job"
+	}
+	base := filepath.Join(p.Dirs.Root, ".myce-volatile")
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return readOnly + "the worker could not create a writable package view"
+	}
+	root, err := os.MkdirTemp(base, "view-")
+	if err != nil {
+		return readOnly + "the worker could not create a writable package view"
+	}
+	view := contract.EnvironmentOverlay{Image: image, Root: root, MemoryUpper: true}
+	if err := r.prepareOverlay(ctx, &view, p.Dirs.Root, isolation, 1, "overlay-open-npm"); err != nil {
+		cleanupVolatileOverlays(&plan{Dirs: p.Dirs, VolatileOverlays: []contract.EnvironmentOverlay{view}})
+		return readOnly + "OverlayFS is unavailable on this worker"
+	}
+	p.VolatileOverlays = append(p.VolatileOverlays, view)
+	return ""
+}
+
+func (r *Runner) prepareVolatileOverlays(ctx context.Context, dirs contract.AttemptDirs, preserveScratch bool) ([]contract.EnvironmentOverlay, error) {
+	base := filepath.Join(dirs.Root, ".myce-volatile")
+	paths := []string{dirs.Tmp}
+	if !preserveScratch && dirs.Scratch != dirs.Tmp {
+		paths = append(paths, dirs.Scratch)
+	}
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return nil, err
+	}
+	var views []contract.EnvironmentOverlay
+	for _, path := range paths {
+		image := canonical(path)
+		if image == canonical(dirs.Work) {
+			continue
+		}
+		// A previous launch's watcher may still be draining in this attempt.
+		// Never reuse its upper, or let its cleanup delete the next one.
+		root, err := os.MkdirTemp(base, "view-")
+		if err == nil {
+			view := contract.EnvironmentOverlay{Image: image, Root: root}
+			err = r.prepareOverlay(ctx, &view, dirs.Root, "unsandboxed", 1, "overlay-open-volatile")
+			views = append(views, view)
+		}
+		if err != nil {
+			for _, view := range views {
+				view.Close()
+			}
+			cleanupVolatileOverlays(&plan{Dirs: dirs, VolatileOverlays: views})
+			return nil, err
+		}
+	}
+	return views, nil
+}
+
+func cleanupVolatileOverlays(p *plan) {
+	// A private command loses its mounts on exit, but the worker must
+	// keep its bytes until the queue confirms acceptance or release.
+	// Its verified attempt-tree deletion covers both upper and work.
+	if p.PrivateData || len(p.VolatileOverlays) == 0 {
+		return
+	}
+	base := filepath.Join(p.Dirs.Root, ".myce-volatile")
+	for _, view := range p.VolatileOverlays {
+		if filepath.Dir(view.Root) != base {
+			continue
+		}
+		if err := localfs.RemoveTree(view.Root); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("runtime: discard temporary view: %v", err)
+		}
+	}
+	// Other launches in this attempt own their own subdirectories.
+	if err := os.Remove(base); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOTEMPTY) {
+		log.Printf("runtime: discard temporary view directory: %v", err)
+	}
+}
+
+func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot, isolation string, stages int, helper string) (err error) {
 	if err := r.init(); err != nil {
 		return err
 	}
-	h := r.host.(linuxHost)
-	if h.enforcer != "bwrap" {
+	h, ok := r.host.(linuxHost)
+	if !ok || h.enforcer != "bwrap" {
 		return errors.New("runtime: environment overlay requires bubblewrap")
 	}
 	var kernel unix.Utsname
@@ -50,7 +146,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err != nil {
 		return err
 	}
-	prepared := contract.EnvironmentOverlay{Image: image, Root: root, Lease: lease}
+	prepared := contract.EnvironmentOverlay{Image: image, Root: root, MemoryUpper: view.MemoryUpper, Lease: lease}
 	defer func() {
 		if err != nil {
 			prepared.Close()
@@ -59,11 +155,13 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err := unix.Flock(int(lease.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("lease environment view: %w", err)
 	}
-	for _, dir := range []string{"upper", "work"} {
-		// A volatile workdir cannot be reused. Recovery must settle the
-		// previous attempt and remove its view, including both directories.
-		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
-			return err
+	if !view.MemoryUpper {
+		for _, dir := range []string{"upper", "work"} {
+			// A volatile workdir cannot be reused. Recovery must settle the
+			// previous attempt and remove its view, including both directories.
+			if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -75,7 +173,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	sender := os.NewFile(uintptr(fds[1]), "environment overlay sender")
 	argv := []string{h.tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", image, image}
 	argv = appendOverlayCaps(argv)
-	cmd := procenv.CommandContext(ctx, argv[0], append(argv[1:], "--", r.exe, childArg, "overlay-open", image, root)...)
+	cmd := procenv.CommandContext(ctx, argv[0], append(argv[1:], "--", r.exe, childArg, helper, image, root)...)
 	cmd.Env, cmd.Dir = []string{}, "/"
 	// The helper's copy of the lease survives a worker crash until the
 	// helper closes its mounts and socket. A replay can then remove the view.
@@ -87,15 +185,15 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	}
 
 	// The extra attachment tests the actual sandbox and attach path with
-	// no job code. The other three still refer to this same superblock.
-	fdsReceived, err := receiveOverlays(fds[0])
+	// no job code. Every attachment refers to the same superblock.
+	fdsReceived, err := receiveOverlays(fds[0], stages+1)
 	if err != nil {
 		return err
 	}
-	for i := range prepared.Mounts {
+	for i := 0; i < stages; i++ {
 		prepared.Mounts[i] = os.NewFile(uintptr(fdsReceived[i]), "environment mount")
 	}
-	proof := os.NewFile(uintptr(fdsReceived[len(fdsReceived)-1]), "environment mount proof")
+	proof := os.NewFile(uintptr(fdsReceived[stages]), "environment mount proof")
 	defer proof.Close()
 	probeView := contract.EnvironmentOverlay{Image: image, Root: root}
 	p := &plan{Exe: r.exe, Overlay: &probeView, PreparedOverlays: true, Policy: policy{
@@ -151,11 +249,9 @@ func supportsRootlessVolatileOverlay(release string) bool {
 	return err == nil && (major > 5 || major == 5 && minor >= 11)
 }
 
-const overlayAttachments = int(contract.OverlayStageCount) + 1 // includes the mount proof
-
-func receiveOverlays(socket int) ([]int, error) {
+func receiveOverlays(socket, attachments int) ([]int, error) {
 	var payload [1]byte
-	control := make([]byte, unix.CmsgSpace(4*overlayAttachments))
+	control := make([]byte, unix.CmsgSpace(4*attachments))
 	n, size, flags, _, err := unix.Recvmsg(socket, payload[:], control, unix.MSG_CMSG_CLOEXEC)
 	if err != nil {
 		return nil, err
@@ -168,7 +264,7 @@ func receiveOverlays(socket int) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n != 1 || payload[0] != 1 || flags&unix.MSG_CTRUNC != 0 || len(mounts) != overlayAttachments {
+	if n != 1 || payload[0] != 1 || flags&unix.MSG_CTRUNC != 0 || len(mounts) != attachments {
 		for _, fd := range mounts {
 			unix.Close(fd)
 		}
@@ -180,13 +276,25 @@ func receiveOverlays(socket int) ([]int, error) {
 // openEnvironmentOverlay runs only inside the privileged, rootless mount
 // helper. Moving each detached attachment into a launch namespace consumes
 // that attachment. All attachments share one volatile overlay superblock.
-func openEnvironmentOverlay(args []string) error {
+func openEnvironmentOverlay(args []string, stages int, memoryUpper bool) error {
 	if len(args) != 2 {
 		return errors.New("runtime: overlay open needs an image and an attempt directory")
 	}
 	image, root := args[0], args[1]
 	goruntime.LockOSThread()
-	if err := mountOverlay(image, root, true); err != nil {
+	if memoryUpper {
+		// The job's cgroup pays for copy-up. The kernel's default tmpfs
+		// size also bounds writes from jobs without a memory limit.
+		if err := unix.Mount("tmpfs", root, "tmpfs", unix.MS_NODEV|unix.MS_NOSUID, "mode=0700"); err != nil {
+			return fmt.Errorf("mount npm overlay upper: %w", err)
+		}
+		for _, dir := range []string{"upper", "work"} {
+			if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+				return err
+			}
+		}
+	}
+	if err := mountOverlay(image, root, !memoryUpper); err != nil {
 		return err
 	}
 	var mounts []int
@@ -195,7 +303,7 @@ func openEnvironmentOverlay(args []string) error {
 			unix.Close(fd)
 		}
 	}()
-	for range overlayAttachments {
+	for range stages + 1 {
 		fd, err := unix.OpenTree(unix.AT_FDCWD, image, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
 		if err != nil {
 			return fmt.Errorf("open environment mount: %w", err)
@@ -222,6 +330,32 @@ func mountOverlay(image, root string, volatile bool) error {
 	return nil
 }
 
+// The environment attachments are one-use. Retain them on a temporary
+// mount failure and undo only this helper's optional mounts. The same
+// launcher can then proceed on its ordinary directories before custody.
+func attachTemporary(first int, paths []string) error {
+	for i, path := range paths {
+		fd := first + i
+		err := unix.MoveMount(fd, "", unix.AT_FDCWD, path, unix.MOVE_MOUNT_F_EMPTY_PATH)
+		unix.Close(fd)
+		if err == nil {
+			continue
+		}
+		for j := i + 1; j < len(paths); j++ {
+			unix.Close(first + j)
+		}
+		for j := i - 1; j >= 0; j-- {
+			if err := unix.Unmount(paths[j], unix.MNT_DETACH); err != nil {
+				return fmt.Errorf("detach temporary view: %w", err)
+			}
+		}
+		status, _ := json.Marshal(launchStatus{TemporaryFallback: true})
+		_, err = unix.Write(3, append(status, '\n'))
+		return err
+	}
+	return nil
+}
+
 // Executed only inside bubblewrap. Preserve the published path so absolute
 // venv launchers and package paths reach the same overlay for every member.
 func mountEnvironment(args []string, attach bool) error {
@@ -231,6 +365,17 @@ func mountEnvironment(args []string, attach bool) error {
 	// Capabilities are per thread. Exec from the same thread that drops them.
 	goruntime.LockOSThread()
 	for fd := 4; len(args) > 1 && args[0] != "--"; fd++ {
+		if attach && args[0] == "--temporary" {
+			end := slices.Index(args, "--")
+			if end < 2 {
+				return errors.New("runtime: missing temporary overlay paths or command")
+			}
+			if err := attachTemporary(fd, args[1:end]); err != nil {
+				return err
+			}
+			args = args[end:]
+			break
+		}
 		image := args[0]
 		if attach {
 			if err := unix.MoveMount(fd, "", unix.AT_FDCWD, image, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {

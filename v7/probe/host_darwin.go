@@ -221,7 +221,7 @@ func OOMD(context.Context) string { return "" }
 func allowSleep() { C.myce_allow_sleep() }
 
 // devices are the Apple silicon GPU: one unified Metal device whose memory
-// is the machine's RAM (MY-29: one pool, never counted twice).
+// is the machine's RAM (one pool, never counted twice).
 func devices(ctx context.Context) ([]contract.Device, error) {
 	if goruntime.GOARCH != "arm64" {
 		return nil, nil
@@ -230,27 +230,47 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 	if err != nil {
 		return nil, fmt.Errorf("probe: system_profiler: %w", err)
 	}
+	ram, err := totalRAM()
+	if err != nil {
+		return nil, err
+	}
+	return readMetalDevices(out, ram, osVersion())
+}
+
+func readMetalDevices(out []byte, ram uint64, version string) ([]contract.Device, error) {
 	var doc struct {
 		Displays []map[string]any `json:"SPDisplaysDataType"`
 	}
 	if err := json.Unmarshal(out, &doc); err != nil {
 		return nil, fmt.Errorf("probe: system_profiler output: %w", err)
 	}
-	ram, err := totalRAM()
-	if err != nil {
-		return nil, err
+	if doc.Displays == nil {
+		return nil, errors.New("probe: system_profiler output is missing display data")
 	}
 	var devs []contract.Device
 	for _, d := range doc.Displays {
-		family, _ := d["spdisplays_mtlgpufamilysupport"].(string)
-		if family == "" || d["sppci_bus"] != "spdisplays_builtin" {
+		if len(d) == 0 {
+			return nil, errors.New("probe: system_profiler output has an empty display entry")
+		}
+		family, hasFamily := d["spdisplays_mtlgpufamilysupport"].(string)
+		if _, present := d["spdisplays_mtlgpufamilysupport"]; present && !hasFamily {
+			return nil, errors.New("probe: system_profiler output has invalid Metal support data")
+		}
+		bus, hasBus := d["sppci_bus"].(string)
+		if family != "" && (!hasBus || bus == "") {
+			return nil, errors.New("probe: system_profiler output has no valid bus for a Metal device")
+		}
+		if bus != "spdisplays_builtin" {
 			continue
+		}
+		if family == "" {
+			return nil, errors.New("probe: system_profiler output has no Metal family for the built-in GPU")
 		}
 		model, _ := d["sppci_model"].(string)
 		cores, _ := d["sppci_cores"].(string)
 		devs = append(devs, contract.Device{
 			ID: fmt.Sprintf("metal:%d", len(devs)), Platform: "metal", Selector: "mps", Identity: model,
-			Fingerprint: fmt.Sprintf("%s %s cores %s macOS %s", model, cores, family, osVersion()), MemoryBytes: ram, Unified: true,
+			Fingerprint: fmt.Sprintf("%s %s cores %s macOS %s", model, cores, family, version), MemoryBytes: ram, Unified: true,
 		})
 	}
 	return devs, nil
@@ -265,7 +285,7 @@ type owner struct {
 	ac, cool bool
 }
 
-func ownerSignals() owner {
+func ownerSignals(context.Context) owner {
 	var ac, battery C.int
 	C.myce_power(&ac, &battery)
 	o := owner{idle: -1, ac: ac != 0}
@@ -278,6 +298,8 @@ func ownerSignals() owner {
 }
 
 type pressureReading struct{}
+
+func (pressureReading) close() {}
 
 func openPressure() pressureReading { return pressureReading{} }
 
@@ -300,22 +322,40 @@ var sleepCh = make(chan struct{}, 1)
 // sleepNotices delivers macOS's announcement that the system will sleep.
 func sleepNotices() <-chan struct{} {
 	sleepOnce.Do(func() {
-		r, w, err := os.Pipe()
-		if err != nil || C.myce_sleep_notices(C.int(w.Fd())) != 0 {
-			return
-		}
-		go func() {
-			buf := make([]byte, 1)
-			for {
-				if _, err := r.Read(buf); err != nil {
-					return
-				}
-				select {
-				case sleepCh <- struct{}{}:
-				default:
-				}
-			}
-		}()
+		listenForSleep(sleepCh, func(fd uintptr) bool {
+			return C.myce_sleep_notices(C.int(fd)) == 0
+		})
 	})
 	return sleepCh
+}
+
+// listenForSleep starts reading notifications after the platform registers
+// the write descriptor. It returns the read end for callers that can stop.
+func listenForSleep(notices chan<- struct{}, register func(uintptr) bool) *os.File {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil
+	}
+	if !register(w.Fd()) {
+		r.Close()
+		w.Close()
+		return nil
+	}
+	go func() {
+		defer r.Close()
+		// The platform owns only the integer descriptor. Keep the Go file
+		// alive for as long as the watcher is reading from the pipe.
+		defer w.Close()
+		buf := make([]byte, 1)
+		for {
+			if _, err := r.Read(buf); err != nil {
+				return
+			}
+			select {
+			case notices <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	return r
 }

@@ -15,6 +15,7 @@ import (
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 )
 
 const pipelineDir = "scratch/pipeline"
@@ -335,6 +336,9 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 				}
 			}
 		}
+		if a.launch.Logs == "none" && settlement.Error != "" {
+			settlement.Error = "the resident reported an item failure"
+		}
 		journal.Settlement = settlement
 		// After exact exit, a missing result always means abandonment.
 		// The initial lease journal already proves that on recovery, so
@@ -346,7 +350,7 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 		}
 	}
 	for _, path := range []string{dir, pipelineStage + name} {
-		if err := makeDirsRemovable(root, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := localfs.MakeDirsRemovable(root, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return false, false, err
 		}
 		if err := root.RemoveAll(path); err != nil {
@@ -364,6 +368,9 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 		}
 	}
 	r := *journal.Settlement
+	if a.launch.Logs == "none" && r.Error != "" {
+		r.Error = "the resident reported an item failure"
+	}
 	r.PipelineWorker = w.pipelineWorker(a)
 	r.DeletedAt = w.clock.Now()
 	err = w.pipelineRetry(ctx, func() error { return api.SettlePipeline(ctx, r) })
@@ -377,6 +384,9 @@ func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (c
 	out := contract.FileManifest{}
 	names, err := files.Collect(filepath.Join(a.dirs.Root, rel), contract.Launch{Outputs: a.launch.Pipeline.Outputs})
 	if err != nil {
+		if cause, ok := files.CauseOf(err); ok && cause.Reason != "" {
+			return nil, errors.New(cause.Reason)
+		}
 		return nil, errors.New("write the declared outputs under the item output directory")
 	}
 	for _, name := range names {
@@ -386,6 +396,9 @@ func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (c
 		}
 		var ref contract.FileRef
 		err = w.pipelineRetry(ctx, func() error { var err error; ref, err = w.cfg.Transfer.Put(ctx, f); return err })
+		if info, statErr := f.Stat(); statErr == nil {
+			ref.Executable = info.Mode()&0o100 != 0
+		}
 		f.Close()
 		if err != nil {
 			return nil, fmt.Errorf("transfer item output %s: %w", name, err)
@@ -491,10 +504,10 @@ func pipelineWrite(root *os.Root, name string, value any) error {
 		err = f.Sync()
 	}
 	if err := errors.Join(err, f.Close()); err != nil {
-		return err
+		return errors.Join(err, root.Remove(tmp))
 	}
 	if err := root.Rename(tmp, name); err != nil {
-		return err
+		return errors.Join(err, root.Remove(tmp))
 	}
 	return syncPipelineDir(root, filepath.Dir(name))
 }

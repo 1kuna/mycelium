@@ -58,6 +58,9 @@ func TestRouteTable(t *testing.T) {
 	}{
 		{call: call{method: "GET", path: "/api/ping"}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs", body: spec}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":"cpu"}}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":["fake","cpu"]}}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":{"unknown":true}}}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","bogus":1}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","run":{"command":["true"],"bogus":1}}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: strings.TrimSuffix(spec, "}") + `,"diagnostics":{"reports":[{"path":"junit.xml","format":"pytest-junit"}]}}`}, status: 200}, // r6.77's field
@@ -83,6 +86,7 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":""}`}, status: 400, code: "submission_key_invalid"},
 		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"]}`}, status: 200},
 		{call: call{method: "POST", path: "/api/wait", body: `{"ids":[]}`}, status: 413, code: "wait_capacity_exceeded"},
+		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"],"seconds":9223372037}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "GET", path: "/api/status"}, status: 200},
 		{call: call{method: "GET", path: "/api/status?sections=nonsense"}, status: 400, code: "status_query_invalid"},
 		{call: call{method: "GET", path: "/"}, status: 200},
@@ -94,7 +98,7 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "HEAD", path: "/api/files/blobs/" + sha}, status: 200},
 		{call: call{method: "POST", path: "/api/files/preflight", body: `{}`}, status: 200},
 		{call: call{method: "POST", path: "/api/files/input-claims", body: `{"project":"p","file":{"sha256":"` + sha + `","size_bytes":3}}`}, status: 200},
-		{call: call{method: "GET", path: "/api/files/checkpoint/resume/" + sha}, status: 200},
+		{call: call{method: "GET", path: "/api/files/blobs/" + sha}, status: 200},
 		{call: call{method: "PUT", path: "/api/policy", body: `{"expected_revision":3,"yaml":"tiers: []"}`}, status: 409, code: "policy_revision_conflict", example: "error-policy-revision.json"},
 		{call: call{method: "PUT", path: "/api/policy", body: `{"yaml":"tiers: []"}`}, status: 400, code: "policy_invalid"},
 		{call: call{method: "GET", path: "/api/policy"}, status: 200},
@@ -339,11 +343,11 @@ func allRoutes() []string {
 	sha := strings.Repeat("b", 64)
 	out := []string{}
 	for _, r := range []string{
-		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
+		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmission, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
 		contract.RouteJobLogs, contract.RouteAttachNotify, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteWithdrawReplica, contract.RouteCancelKey,
 		contract.RouteWait, contract.RouteStatus, contract.RouteStatusPage, contract.RouteWatch, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
-		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteCheckinHint, contract.RouteComplete,
+		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteCheckin, contract.RouteCheckinHint, contract.RouteComplete,
 		contract.RoutePipelinePull, contract.RoutePipelineSettle,
 		contract.RouteEvidence, contract.RoutePrefetch, contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
@@ -354,6 +358,86 @@ func allRoutes() []string {
 		out = append(out, r)
 	}
 	return append(out, "GET /", "POST "+contract.RouteUploads, "POST /api/dev/clock/advance")
+}
+
+func TestSubmissionRefusalsLogged(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	f := fixtureQueue()
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+
+	send := func(path, body string, status int) {
+		t.Helper()
+		w := serve(h, call{method: "POST", path: path, body: body})
+		if w.Code != status {
+			t.Fatalf("%s: %d, want %d: %s", path, w.Code, status, w.Body)
+		}
+	}
+	rejected := `{"run":{"command":["private-command"]},"advanced":{"keep_on_failure":123},"project":"example\nproject","submission_key":"first-key"}`
+	send("/api/jobs", rejected, 400)
+	send("/api/jobs/notify", strings.Replace(rejected, "first-key", "second-key", 1), 400)
+	send("/api/jobs/notify", `{"project":"example","submission_key":"notify-key"}`, 400)
+	f.errs["Submit"] = errors.New("private failure: private-file.txt")
+	send("/api/jobs", `{"project":"example","submission_key":"error-key"}`, 500)
+	send("/api/jobs", `{"project":"partial","submission_key":"partial-key",`, 400)
+
+	got := logs.String()
+	for _, want := range []string{
+		`status=400 code=request_invalid field="Spec.advanced.keep_on_failure" project="example\nproject" submission_key="first-key" count=1`,
+		`status=400 code=completion_target_invalid field="" project="example" submission_key="notify-key" count=1`,
+		`status=500 code=request_failed field="" project="example" submission_key="error-key" count=1`,
+		`status=400 code=request_invalid field="" project="" submission_key="" count=1`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("log missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Count(got, "\n") != 4 {
+		t.Errorf("want four refusal lines, got:\n%s", got)
+	}
+	for _, private := range []string{"private-command", "private-file.txt", "partial", "second-key"} {
+		if strings.Contains(got, private) {
+			t.Errorf("log contains %q", private)
+		}
+	}
+}
+
+func TestSubmissionRefusalCounts(t *testing.T) {
+	var refusals submissionRefusals
+	group := refusalGroup{project: "example", code: "request_invalid", field: "field"}
+	now := time.Unix(100, 0)
+	for _, step := range []struct {
+		elapsed time.Duration
+		want    uint64
+	}{
+		{0, 1},
+		{time.Second, 0},
+		{59 * time.Second, 0},
+		{time.Minute, 3},
+		{time.Minute + time.Second, 0},
+		{2 * time.Minute, 2},
+	} {
+		if got := refusals.count(group, now.Add(step.elapsed)); got != step.want {
+			t.Errorf("at %v: count = %d, want %d", step.elapsed, got, step.want)
+		}
+	}
+}
+
+func TestSubmissionShorthandsKeepStrictObjects(t *testing.T) {
+	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token})
+	for _, body := range []string{
+		`{"keep_on_failure":[{"path":"failure.json","unknown":true}]}`,
+		`{"advanced":{"keep_on_failure":[{"path":"failure.json","unknown":true}]}}`,
+		`{"diagnostics":{"reports":["failure.json"]}}`,
+		`{"environment":{"name":"tools","unknown":true}}`,
+	} {
+		w := serve(h, call{method: "POST", path: "/api/jobs", body: body})
+		if w.Code != 400 || w.Header().Get("X-Myce-Error-Code") != contract.CodeRequestInvalid {
+			t.Errorf("body %s: %d %s", body, w.Code, w.Body)
+		}
+	}
 }
 
 // No response body, header or log line ever contains the token, whatever
@@ -556,6 +640,9 @@ func TestBodyLimitsAndStrictDecoding(t *testing.T) {
 	}
 	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"} {}`}); w.Code != 400 {
 		t.Errorf("two JSON values accepted: %d", w.Code)
+	}
+	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"}]`}); w.Code != 400 {
+		t.Errorf("trailing delimiter accepted: %d", w.Code)
 	}
 }
 

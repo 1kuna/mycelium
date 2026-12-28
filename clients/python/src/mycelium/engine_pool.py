@@ -169,9 +169,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.server[:1] == ["--"]:
         args.server = args.server[1:]
-    server, flags = args.server[0], args.server[1:]
-    if args.window <= 0 or not flags or (args.parallel is not None and args.parallel < 1):
+    if args.window <= 0 or len(args.server) < 2 or (args.parallel is not None and args.parallel < 1):
         parser.error("supply a positive window, any positive parallelism and the server command")
+    server, flags = args.server[0], args.server[1:]
     if any(flag in SIZED for flag in flags):
         parser.error("the launcher sizes parallelism, context and the KV pool")
     steps = tuned_steps()

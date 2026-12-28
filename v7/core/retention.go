@@ -136,11 +136,10 @@ func namedByLive(j *store.Job, named map[string]bool) {
 }
 
 // PruneRecords runs one retention pass. It touches no
-// in-memory queue state except under q.mu, and every statement reads only
-// the rows it deletes through an index, in short transactions: after
-// downtime the backlog is large, and every check-in's commit waits for the
-// writer.
-func (q *Queue) PruneRecords(context.Context) (err error) {
+// in-memory queue records except under q.mu, and expiry writes use indexes
+// in short transactions: after downtime the backlog is large, and every
+// check-in's commit waits for the writer.
+func (q *Queue) PruneRecords(ctx context.Context) (err error) {
 	now, err := q.DeletionTime()
 	if err != nil {
 		return err
@@ -155,10 +154,20 @@ func (q *Queue) PruneRecords(context.Context) (err error) {
 		}
 		q.publishRetentionStatus(status)
 	}()
-	if _, err := db.Write(func(tx *store.Tx) error {
-		return tx.ExpireCompletions(now.Add(-contract.WebhookRetention), pruneBatch)
-	}); err != nil {
-		return err
+	// Drain the receipt backlog in bounded writes, just like the journal below.
+	completionCutoff := now.Add(-contract.WebhookRetention)
+	for {
+		var removed int
+		if _, err := db.Write(func(tx *store.Tx) error {
+			var err error
+			removed, err = tx.ExpireCompletions(completionCutoff, pruneBatch)
+			return err
+		}); err != nil {
+			return err
+		}
+		if removed < pruneBatch {
+			break
+		}
 	}
 	for {
 		n, err := db.Prune(now.Add(-HistoryRetention), pruneBatch)
@@ -169,6 +178,9 @@ func (q *Queue) PruneRecords(context.Context) (err error) {
 			break
 		}
 	}
+	if err := q.privateLogs.prune(ctx, db); err != nil {
+		return err
+	}
 	if err := q.pruneCapacity(db, now); err != nil {
 		return err
 	}
@@ -176,6 +188,62 @@ func (q *Queue) PruneRecords(context.Context) (err error) {
 		return err
 	}
 	return q.expireJobs(db, &status)
+}
+
+// privateLogCleanup removes output stored by earlier releases, once per queue
+// process. Remove this cleanup on Jan 5, 2027, after the Dec 28 release has had
+// a full record retention window.
+type privateLogCleanup struct {
+	mu   sync.Mutex
+	done bool
+}
+
+func (c *privateLogCleanup) prune(ctx context.Context, db pruningStore) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var jobs []string
+	if err := db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Jobs, `json_extract(data, '$.spec.logs') = 'none'
+			AND EXISTS (SELECT 1 FROM logs WHERE logs.job = jobs.id)`, nil, func(id string, _ []byte) error {
+			jobs = append(jobs, id)
+			return ctx.Err()
+		})
+	}); err != nil {
+		return err
+	}
+	for _, id := range jobs {
+		for {
+			var removed int64
+			if _, err := db.Write(func(tx *store.Tx) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				// Job retention can remove the job after the read snapshot.
+				var err error
+				removed, err = tx.Expire(store.Logs, `n IN (
+					SELECT n FROM logs WHERE job = ?1 AND EXISTS (
+						SELECT 1 FROM jobs WHERE id = ?1 AND json_extract(data, '$.spec.logs') = 'none'
+					) LIMIT ?2)`, id, pruneBatch)
+				return err
+			}); err != nil {
+				return err
+			}
+			if removed < pruneBatch {
+				break
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.done = true
+	return nil
 }
 
 // foldObservations folds observations past cutoff into the learned state
@@ -194,6 +262,10 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 				picked = append(picked, i)
 			}
 		}
+		if len(picked) == 0 {
+			q.mu.Unlock()
+			return nil
+		}
 		batch := make([]contract.Observation, len(picked))
 		for k, i := range picked {
 			batch[k] = q.obs[i]
@@ -204,14 +276,14 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 			live[id] = true
 		}
 		q.mu.Unlock()
-		if len(picked) == 0 {
-			return nil
-		}
 		next.Fold(batch, func(job string) bool { return live[job] })
 		if _, err := db.Write(func(tx *store.Tx) error {
 			var rows []any
 			i, k := 0, 0
-			if err := tx.Scan(store.Observations, "n > 0 ORDER BY n", nil, func(n string, data []byte) error {
+			// Positions refer to the entire row order, including newer rows
+			// interleaved with older ones. Stop at the last selected position.
+			through := picked[len(picked)-1] + 1
+			if err := tx.Scan(store.Observations, "n > 0 ORDER BY n LIMIT ?", []any{through}, func(n string, data []byte) error {
 				if k < len(picked) && i == picked[k] {
 					var o contract.Observation
 					if err := json.Unmarshal(data, &o); err != nil {
@@ -244,7 +316,7 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 			return err
 		}
 		q.mu.Lock()
-		kept := q.obs[:0:0]
+		kept := make([]contract.Observation, 0, len(q.obs)-len(picked))
 		for i, o := range q.obs {
 			if len(picked) > 0 && picked[0] == i {
 				picked = picked[1:]
@@ -304,9 +376,25 @@ func (q *Queue) expireJobs(db pruningStore, status *contract.RecordRetentionHeal
 		}
 		q.publishRetentionStatus(*status)
 		if seen < pruneBatch {
-			return nil
+			return expireContent(db)
 		}
 	}
+}
+
+// expireContent removes the inputs and environment files that no job names.
+func expireContent(db pruningStore) error {
+	var parts [][]string
+	err := db.Read(func(tx *store.Tx) (err error) {
+		parts, err = tx.UnnamedContent(pruneBatch)
+		return err
+	})
+	for _, part := range parts {
+		if err != nil {
+			break
+		}
+		_, err = db.Write(func(tx *store.Tx) error { return tx.ExpireContent(part) })
+	}
+	return err
 }
 
 // expireFamily deletes a job and its pieces in one transaction. It checks
@@ -368,11 +456,6 @@ func expireFamily(db pruningStore, id string, cutoff time.Time) (removed int, er
 			}
 		}
 		removed = len(family)
-		if root.Inputs != "" {
-			if err := tx.ExpireInputs(root.Inputs); err != nil {
-				return err
-			}
-		}
 		if root.Spec.SubmissionKey == "" {
 			return nil
 		}

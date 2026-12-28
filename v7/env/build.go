@@ -204,7 +204,9 @@ func (c *Cache) pixiActivation(ctx context.Context, pixi, name, dir string, envi
 	}
 	lines := strings.Split(string(output.tail), "\n")
 	for i := len(lines) - 1; i >= 0 && hook.Variables == nil; i-- {
-		_ = json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &hook)
+		if err := json.Unmarshal([]byte(lines[i]), &hook); err != nil {
+			hook.Variables = nil
+		}
 	}
 	if hook.Variables == nil {
 		return nil, nil, fmt.Errorf("pixi shell-hook printed no activation: %.1024s", output.tail)
@@ -393,7 +395,7 @@ func python(dir string) string {
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 // variantFor is the extension variant for an exact target; no fallback
-// between variants (MY-12).
+// between variants.
 func variantFor(x *contract.Extension, t contract.ExecutionTarget) (contract.ExtensionVariant, bool) {
 	for _, v := range x.Variants {
 		if v.Target == t {

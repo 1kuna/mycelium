@@ -21,6 +21,10 @@ import (
 // plan is everything the supervisor and launcher need, written to the
 // attempt root before the supervisor starts. Adopt reads it back.
 type plan struct {
+	goCacheSeeded  bool   // set by the macOS launcher after checking its private clone
+	ExternalEngine bool   `json:"external_engine,omitempty"`
+	EngineDir      string `json:"engine_dir,omitempty"`
+
 	Ref         contract.AttemptRef  `json:"ref"`
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
@@ -30,22 +34,32 @@ type plan struct {
 	MemoryLimit uint64               `json:"memory_limit,omitempty"`
 	Cores       float64              `json:"cores"`
 	Background  bool                 `json:"background,omitempty"`
+	Production  bool                 `json:"production,omitempty"`
 	Share       int                  `json:"share,omitempty"`
+	PrivateData bool                 `json:"private_data,omitempty"` // worker owns deletion, including temporary layers
 	KernelGroup bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
+	TestScratch string               `json:"test_scratch,omitempty"`
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
-	LogStart         int64                         `json:"log_start,omitempty"`
-	StreamLogsOnly   bool                          `json:"stream_logs_only,omitempty"`
-	Policy           policy                        `json:"policy"`
-	Overlay          *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
-	SidecarOverlays  []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
+	LogStart        int64                         `json:"log_start,omitempty"`
+	DiscardOutput   bool                          `json:"discard_output,omitempty"`
+	StreamLogsOnly  bool                          `json:"stream_logs_only,omitempty"`
+	Policy          policy                        `json:"policy"`
+	Overlay         *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
+	SidecarOverlays []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
+	// VolatileOverlays are the attempt's TMPDIR and MYCE_SCRATCH_DIR. They
+	// use a detached volatile mount in the launch namespace and are omitted
+	// when the host cannot prepare one.
+	VolatileOverlays []contract.EnvironmentOverlay `json:"volatile_overlays,omitempty"`
 	Exe              string                        `json:"exe"`
 	PreparedOverlays bool                          `json:"prepared_overlays,omitempty"` // supervisor inherits mount and lease FDs
 	GPUServer        string                        `json:"gpu_server,omitempty"`        // the folder of the GPU server in this tree
 }
 
-func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
+func (p *plan) spoolsLogs() bool {
+	return !p.DiscardOutput && !p.StreamLogsOnly && !p.Policy.IsolatedBuild
+}
 
 func (p *plan) needsAttachment() bool { return p.PreparedOverlays || len(p.Policy.ImageCopies) > 0 }
 
@@ -54,6 +68,10 @@ func (p *plan) overlays() []contract.EnvironmentOverlay {
 		return p.SidecarOverlays
 	}
 	return append([]contract.EnvironmentOverlay{*p.Overlay}, p.SidecarOverlays...)
+}
+
+func (p *plan) launchOverlays() []contract.EnvironmentOverlay {
+	return append(p.overlays(), p.VolatileOverlays...)
 }
 
 type member struct {
@@ -103,7 +121,7 @@ func (p *plan) readsCUDAProcesses() bool {
 
 func (p *plan) main() member { return p.Members[len(p.Members)-1] }
 
-// secretEnv never reaches any process of an attempt (MY-23).
+// secretEnv never reaches any process of an attempt.
 var secretEnv = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin}
 
 // buildPlan turns a ProcessSpec into a plan. renumber is true when the host
@@ -203,7 +221,10 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
-		Cores: s.Cores, Background: s.Background, Share: s.Share, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+	if testChild {
+		p.TestScratch = os.Getenv(testScratchEnv)
+	}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")
@@ -331,6 +352,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		}
 	}
 	p.Policy = pol
+	p.PrivateData = s.PrivateData
 	return p, nil
 }
 

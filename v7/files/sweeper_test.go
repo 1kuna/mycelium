@@ -825,7 +825,11 @@ func TestFilesThatStayAreNoRoom(t *testing.T) {
 		if err := s.Trim(t.Context(), root, false); err != nil {
 			t.Fatal(err)
 		}
-		return SampleWrites(s, []contract.DiskVolume{{ID: id, Roots: []string{root}}})[0].Idle.ForProduction
+		v := SampleWrites(s, []contract.DiskVolume{{ID: id, Roots: []string{root}}})[0]
+		if v.QuotaRoom == nil || v.QuotaRoom.ForProduction != v.Reach(true) {
+			t.Fatalf("quota on a volume with ample physical space: %+v", v)
+		}
+		return v.Idle.ForProduction
 	}
 	if got := reach(); got != 4*gib {
 		t.Fatalf("%d idle bytes before trying", got)
@@ -856,4 +860,50 @@ func (s *stuckShelf) Remove(ctx context.Context, key string) error {
 		return errors.New("still open")
 	}
 	return s.shelf.Remove(ctx, key)
+}
+
+func TestTrimStillCountsAnEntryThatChangedBeforeEviction(t *testing.T) {
+	root := t.TempDir()
+	var freed uint64
+	entry := contract.CacheEntry{Key: "idle", Volume: root, Bytes: 4 * gib}
+	cache := &shelf{entries: []contract.CacheEntry{entry}, freed: &freed}
+	s := NewSweeper(2 * gib).(*sweeper)
+	s.Register(cache)
+	s.disk = func(string) (uint64, uint64, error) { return 500 * gib, 1000 * gib, nil }
+	s.SetEvictionGuard(func(context.Context, []contract.DemandPair) contract.EvictionPermit {
+		return func(_ int, evict func() error) error {
+			cache.entries[0].LastUsed = time.Unix(1, 0)
+			return evict()
+		}
+	})
+	if err := s.Trim(t.Context(), root, false); err != nil {
+		t.Fatal(err)
+	}
+	if freed != 0 || s.stored != entry.Bytes {
+		t.Fatalf("freed %d bytes, still counted %d, want 0 freed and %d counted", freed, s.stored, entry.Bytes)
+	}
+}
+
+func TestRecountForgetsEvictionFailuresForAbsentEntries(t *testing.T) {
+	root := t.TempDir()
+	entry := contract.CacheEntry{Key: "model", Volume: root, Bytes: 4 * gib}
+	var freed uint64
+	cache := &stuckShelf{shelf: &shelf{entries: []contract.CacheEntry{entry}, freed: &freed}, stuck: true}
+	s := NewSweeper(8 * gib).(*sweeper)
+	s.Register(cache)
+	s.disk = func(string) (uint64, uint64, error) { return 900*gib + freed, 1000 * gib, nil }
+
+	if err := CheckHeadroom(t.Context(), s, root, 6*gib); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("failed eviction: %v", err)
+	}
+	if !s.stuck[stuckKey(entry)] {
+		t.Fatal("failed eviction was not recorded")
+	}
+	cache.entries = nil // the owner removed the entry independently
+	if err := s.Trim(t.Context(), root, false); err != nil {
+		t.Fatal(err)
+	}
+	if s.stuck[stuckKey(entry)] {
+		t.Fatal("recount retained the eviction failure for an absent entry")
+	}
 }

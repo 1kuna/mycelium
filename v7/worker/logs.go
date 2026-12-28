@@ -189,8 +189,11 @@ func (s *spool) next(last bool) ([]byte, error) {
 	}
 	defer f.Close()
 	buf := make([]byte, min(size-s.sent, contract.LogSpanLimit))
-	if _, err := f.ReadAt(buf, s.sent); err != nil && err != io.EOF {
-		return nil, err
+	if _, err := f.ReadAt(buf, s.sent); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("%w: read at offset %d: %w", errSpool, s.sent, err)
 	}
 	if len(buf) == contract.LogSpanLimit {
 		if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
@@ -233,6 +236,9 @@ func (s *spool) recordCursor(offset int64) {
 // flushAttempt sends the attempt's unsent output: one chunk, or everything
 // when all is set (before the result, so logs never trail it).
 func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
+	if a.launch.Logs == "none" {
+		return nil // also skip any backlog written before an upgrade
+	}
 	s := a.spool
 	s.send.Lock()
 	defer s.send.Unlock()

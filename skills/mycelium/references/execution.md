@@ -20,6 +20,25 @@ the job's memory, and it is gone when they end. Pass files to another job as out
 Read these paths from the environment. A path built from the working
 directory, such as `./.scratch`, writes into `work/` instead.
 
+On Linux workers with bubblewrap and a kernel that supports it, `tmp/` and
+`scratch/` use a volatile overlay view by default. The view avoids forcing
+short-lived synced files to the device, then is discarded when the attempt
+ends. For private jobs, the underlying files remain part of the attempt tree
+until the queue confirms acceptance or release. If mounting fails, the worker
+uses ordinary folders and records why in the job environment status. `work/` stays
+on ordinary storage because it contains source, outputs and restart state.
+Tools that require an ordinary filesystem can use `MYCE_WORK_DIR`.
+Resident pipelines and translated GPU jobs keep scratch on ordinary storage
+so workers can read live pipeline messages and post-exit translation reports.
+Their temporary directories still use the volatile view.
+
+## Discard command output
+
+`advanced: {logs: none}` discards stdout and stderr. Wait still reports the
+exit code and cause. Silence does not count toward stall warnings. The
+setting reaches pieces and resident stages of a logs-off pipeline. Use the
+job's file settings for any files it writes.
+
 ## Checkpoints
 
 `advanced: {resumable: true, checkpoint: local_files}` makes an individual
@@ -92,6 +111,11 @@ pauses a relative start window. While it runs,
 `environment_view.reason` starts with
 `installing the environment for this attempt only:` and names what the lock
 lacks. Plain `myce status` shows it on its `Environment:` line.
+
+Pixi installs into each attempt because packages can embed the install path,
+though workers can reuse verified public downloads from conda-forge and PyPI.
+For public wheels, specify a Python version and use `uv.lock` or hash-pinned
+`requirements.txt` to reuse the verified environment even for ephemeral jobs.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.

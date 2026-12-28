@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -232,6 +233,9 @@ func (w *worker) prepareReplay(a *attempt) bool {
 	reset := func() error {
 		if a.rec.PrivateData {
 			// Keep the private installer journal until Prepare or end settles it.
+			if err := removeAttemptTree(filepath.Join(a.dirs.Root, ".myce-volatile")); err != nil {
+				return err
+			}
 			return removeAttemptTree(a.dirs.Work)
 		}
 		// The queue has some of the log, and what comes next follows it.
@@ -545,7 +549,11 @@ func (w *worker) recover(ctx context.Context) error {
 			if sp, err = openAttemptSpool(rec); err == nil {
 				// The spool holds the tree's output up to where the last
 				// worker stopped reading; the rest is in the supervisor's log.
-				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, sp, sp.length()-rec.LogBase); err != nil {
+				var logs io.Writer = sp
+				if rec.Launch.Logs == "none" {
+					logs = nil
+				}
+				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, logs, sp.length()-rec.LogBase); err != nil {
 					sp.close()
 				}
 			}
@@ -596,7 +604,10 @@ func (w *worker) recover(ctx context.Context) error {
 			w.resumePromise(a, false)
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			a.unsure = true       // backgroundRule sets its priority again, without this lock
-			a.waitedBefore = waitedBefore(rec.Dirs)
+			a.waitedBefore, err = waitedBefore(rec.Dirs)
+			if err != nil {
+				log.Printf("worker: %v: could not recover processor wait: %v", rec.Ref, err)
+			}
 			a.reading.Waited, a.waitedKept = a.waitedBefore, a.waitedBefore
 			if rec.Launch.WallTime > 0 {
 				a.wall = w.clock.After(rec.Launch.WallTime + a.waitedBefore - w.clock.Now().Sub(rec.StartedAt))
@@ -613,7 +624,7 @@ func (w *worker) recover(ctx context.Context) error {
 		w.attempts[rec.Ref] = a
 		if a.proc != nil {
 			w.beginDeviceUse(a, false)
-			if r, ok := stopBefore(a.dirs); ok {
+			if r, ok := a.previousStop(); ok {
 				w.haltLocked(a, r)
 			}
 		}

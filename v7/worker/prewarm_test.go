@@ -87,9 +87,9 @@ func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 	h.api.mu.Lock()
 	defer h.api.mu.Unlock()
 	if !slices.ContainsFunc(h.api.checkins, func(c contract.Checkin) bool {
-		return c.Session == w.session && c.Inventory != nil && c.Inventory.SupportsTargetedStaging()
+		return c.Session == w.session && c.Inventory != nil && c.Inventory.SupportsTargetedStaging() && c.Inventory.SourceParts
 	}) {
-		t.Fatal("worker never advertised support for target staging after refreshing its ready inventory")
+		t.Fatal("worker never advertised support for target staging and source parts after refreshing its ready inventory")
 	}
 }
 
@@ -179,7 +179,7 @@ func TestPreparationFailureCheckin(t *testing.T) {
 				fixture.cancel = func() { cancel(errPreparationPressure) }
 			}
 			w.cfg.Envs = fixture
-			p := &preparation{key: "image", id: "request", ctx: ctx, cancel: cancel, done: make(chan struct{}), started: h.clock.Now().Add(-2500 * time.Millisecond)}
+			p := &preparation{key: "image", id: "request", logs: true, ctx: ctx, cancel: cancel, done: make(chan struct{}), started: h.clock.Now().Add(-2500 * time.Millisecond)}
 			recipe := contract.EnvironmentRecipe{Key: p.key}
 			if tc.isolated {
 				recipe.ImageKey = p.key

@@ -173,6 +173,40 @@ func TestPublisherStopsOnAStaleAttempt(t *testing.T) {
 	}
 }
 
+func TestPublisherRejectsAGenerationWithOnlyTemporaryFiles(t *testing.T) {
+	q := newQueueSide(t)
+	dir := t.TempDir()
+	ref := contract.AttemptRef{Job: "j", Attempt: 1}
+	api := &fakeWorkerAPI{b: q.store, current: ref}
+	pub := NewPublisher(q.t, api, "m", "s", dir, ref)
+	save := func(gen int, name string) {
+		path := fmt.Sprintf("generation-%d/%s", gen, name)
+		data := []byte("checkpoint")
+		writeFile(t, filepath.Join(dir, path), data)
+		var m marker
+		m.Protocol = contract.CheckpointProtocolFiles
+		m.Body.Generation = int64(gen)
+		m.Body.Files = map[string]contract.FileRef{path: refOf(data)}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, contract.CheckpointMarker), raw)
+	}
+	save(1, "state")
+	if err := pub.Final(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	save(2, "state.tmp")
+	err := pub.Final(t.Context())
+	if gen := api.generation(); !errors.Is(err, contract.ErrCheckpointInvalid) || gen != 1 {
+		t.Fatalf("temporary-only checkpoint: final error = %v, accepted generation = %d, want invalid and generation 1", err, gen)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "generation-1", "state")); err != nil {
+		t.Fatalf("last usable checkpoint was removed: %v", err)
+	}
+}
+
 // A poll whose save the queue accepted, on a disk too full for the record,
 // never sends that save again: not on the next poll, not after exit. Older
 // generations stay until a later poll has room to write the record.

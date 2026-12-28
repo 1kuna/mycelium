@@ -65,12 +65,17 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 		timed.BuildSeconds = &seconds
 		failure = &timed
 	}
+	build := q.plan.Build(m.ID, p.Key)
+	keep := build != nil && build.Logs
+	if !keep {
+		failure = failure.WithoutBuildOutput()
+	}
 	fault := &store.BuildFault{Cause: failure}
-	if failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil {
+	if keep && (failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil) {
 		fault.Log = fmt.Sprintf("mycelium: environment build failed%s (%s): %s\n", failure.BuildTiming(),
 			cmp.Or(failure.DetailCode, failure.Code), failure.Reason)
 	}
-	if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
+	if output := c.PreparationLog; keep && output != nil && output.PrepareID == p.ID {
 		fault.Log += output.Tail + "\n"
 	}
 	updated := *p
@@ -112,8 +117,6 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 	if p.Fault == nil || p.Form != nil || build == nil {
 		return
 	}
-	failure := p.Fault.Cause
-	fault := failure.LaunchFaultCode()
 	for _, jid := range build.Jobs {
 		j := w.jobOr(jid)
 		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
@@ -130,6 +133,11 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 				continue
 			}
 		}
+		failure := p.Fault.Cause
+		if j.Spec.Logs == "none" {
+			failure = failure.WithoutBuildOutput()
+		}
+		fault := failure.LaunchFaultCode()
 		logFailure := fault != "" || failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil
 		if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
 			w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
@@ -220,6 +228,20 @@ func (q *Queue) shareBuilds(c contract.Checkin, reply *contract.CheckinReply) {
 	}
 }
 
+// A fallback is unnecessary if any builder discounted by this plan has
+// returned with the recipe ready or still under way.
+func (q *Queue) builderReturned(lost []contract.LostBuilder) bool {
+	for _, b := range lost {
+		if m := q.machines[b.Machine]; m != nil && !m.lost {
+			state := m.environments[b.Key].State
+			if state == contract.EnvironmentBuilding || state == contract.EnvironmentReady || slices.Contains(m.ready, b.Key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // selectedBuilds lists the plan's builds this worker could begin now, in
 // rank order. Resource admission follows in grant order.
 func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
@@ -231,6 +253,7 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 	for _, b := range q.plan.Builds[m.ID] {
 		r, state, receipt := b.Recipe, c.Environments[b.Recipe.Key], m.Build(b.Recipe.Key)
 		switch {
+		case q.builderReturned(b.LostBuilders):
 		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
 		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for

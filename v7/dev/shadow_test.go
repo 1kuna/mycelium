@@ -59,3 +59,41 @@ func TestShadowOnlyWatches(t *testing.T) {
 		t.Fatalf("wrote %s", got)
 	}
 }
+
+func TestShadowRetriesAfterWriteFailure(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	s := &shadow{planner: &fixedPlanner{}, path: filepath.Join(dir, "shadow.jsonl")}
+	snap := contract.Snapshot{Now: time.Unix(0, 0).UTC()}
+	s.decide(snap, contract.Plan{}) // The parent directory is temporarily missing.
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.decide(snap, contract.Plan{})
+	body, err := os.ReadFile(s.path)
+	if err != nil || !strings.Contains(string(body), `"passes":2`) {
+		t.Fatalf("shadow did not record both passes after write recovered: %s (%v)", body, err)
+	}
+}
+
+func TestShadowStopsAppendingWhenRotationFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shadow.jsonl")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const size = 64<<20 + 1
+	if err := os.Truncate(path, size); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".1", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := &shadow{path: path}
+	s.write([]byte("{}\n"))
+	got, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Size() != size {
+		t.Fatalf("shadow log grew to %d bytes after failed rotation, want %d", got.Size(), size)
+	}
+}

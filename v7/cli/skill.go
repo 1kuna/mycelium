@@ -42,6 +42,10 @@ func skill(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	if args[0] == "show" {
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			_, err := fmt.Fprintln(s.out, "usage: myce skill show [FILE]")
+			return err
+		}
 		if len(args) > 2 {
 			return fail(2, skillUsage)
 		}
@@ -61,9 +65,13 @@ func skill(ctx context.Context, s stdio, args []string) error {
 	}
 	f := flag.NewFlagSet("skill "+args[0], flag.ContinueOnError)
 	f.SetOutput(s.err)
-	replace := f.Bool("replace", false, "replace an edited or unmanaged copy (the old one is moved aside)")
-	dry := f.Bool("dry-run", false, "print what would change")
-	asJSON := f.Bool("json", false, "status as JSON")
+	var replace, dry, asJSON bool
+	if args[0] == "status" {
+		f.BoolVar(&asJSON, "json", false, "status as JSON")
+	} else {
+		f.BoolVar(&replace, "replace", false, "replace an edited or unmanaged copy (the old one is moved aside)")
+		f.BoolVar(&dry, "dry-run", false, "print what would change")
+	}
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -77,10 +85,13 @@ func skill(ctx context.Context, s stdio, args []string) error {
 	want := bundled()
 	report := map[string]string{}
 	for _, dir := range dirs {
-		state := skillState(dir, want)
+		state, err := skillState(dir, want)
+		if err != nil {
+			return err
+		}
 		report[dir] = state
 		if args[0] == "status" {
-			if !*asJSON {
+			if !asJSON {
 				fmt.Fprintf(s.out, "%s: %s (binary %s)\n", dir, state, Version)
 			}
 			continue
@@ -88,11 +99,11 @@ func skill(ctx context.Context, s stdio, args []string) error {
 		if state == "current" {
 			continue
 		}
-		if (state == "edited" || state == "unmanaged") && !*replace {
+		if (state == "edited" || state == "unmanaged") && !replace {
 			return fmt.Errorf("%s is %s; rerun with --replace to move it aside and install %s", dir, state, Version)
 		}
 		fmt.Fprintf(s.out, "%s: install %s (was %s)\n", dir, Version, state)
-		if *dry {
+		if dry {
 			continue
 		}
 		if state == "edited" || state == "unmanaged" {
@@ -104,7 +115,7 @@ func skill(ctx context.Context, s stdio, args []string) error {
 			return err
 		}
 	}
-	if args[0] == "status" && *asJSON {
+	if args[0] == "status" && asJSON {
 		return printJSON(s.out, report)
 	}
 	return nil
@@ -137,27 +148,30 @@ func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToStrin
 
 // skillState is missing, current, outdated (an untouched older copy),
 // edited or unmanaged.
-func skillState(dir string, want map[string][]byte) string {
+func skillState(dir string, want map[string][]byte) (string, error) {
 	info, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "missing", nil
+	}
 	if err != nil {
-		return "missing"
+		return "", err
 	}
 	var rec skillRecord
 	data, err := os.ReadFile(filepath.Join(dir, skillMarker))
 	if info.Mode()&fs.ModeSymlink != 0 || err != nil || json.Unmarshal(data, &rec) != nil {
-		return "unmanaged"
+		return "unmanaged", nil
 	}
 	for name, sum := range rec.Files {
 		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || digest(b) != sum {
-			return "edited"
+			return "edited", nil
 		}
 	}
 	for name, b := range want {
 		if rec.Files[name] != digest(b) {
-			return "outdated"
+			return "outdated", nil
 		}
 	}
-	return "current"
+	return "current", nil
 }
 
 func writeSkill(dir string, want map[string][]byte) error {

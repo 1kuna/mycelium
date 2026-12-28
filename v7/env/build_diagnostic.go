@@ -15,8 +15,9 @@ import (
 const installerOutputLimit = contract.PreparationLogTailLimit
 
 type installerOutput struct {
-	tail  []byte
-	limit int // bytes kept; installerOutputLimit when zero
+	tail    []byte
+	private bool // classify the failure without copying its output to worker diagnostics
+	limit   int  // bytes kept; installerOutputLimit when zero
 }
 
 func (o *installerOutput) Write(p []byte) (int, error) {
@@ -73,6 +74,9 @@ func isolatedInstallerFailure(key string, err error, output installerOutput, loc
 }
 
 func logInstallerFailure(key string, err error, output installerOutput) {
+	if output.private {
+		return
+	}
 	log.Printf("worker: environment %q: installer failed: %.1024q; output tail: %q", short(key), err.Error(), output.tail)
 }
 

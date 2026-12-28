@@ -1,7 +1,7 @@
 # Host observations
 
 Workers measure their own machine; placement uses what was measured, never a
-fleet-wide constant (MY-34). This page lists what is observed and where it
+fleet-wide constant. This page lists what is observed and where it
 comes from, for operators reading status.
 
 ## Inventory and freshness
@@ -14,8 +14,10 @@ again.
 
 ## Memory sources
 
-- **Host RAM:** physical free memory and each attempt's cgroup (Linux) or
-  process-tree RSS (macOS).
+- **Host RAM:** Linux reports `MemAvailable` and measures each attempt through
+  its cgroup. macOS reports free pages plus the file cache and measures each
+  attempt using process-tree RSS. The native Windows probe uses the smaller
+  of available physical memory and remaining commit capacity.
 - **NVIDIA:** live dedicated memory from `nvidia-smi`.
 - **Intel XPU:** live per-card VRAM regions queried through the Xe render node.
 - **Apple and other unified memory:** device memory counts in the host RAM

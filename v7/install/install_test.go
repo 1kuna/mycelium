@@ -54,6 +54,29 @@ func (s *settings) SetSetting(_ context.Context, k string, v []byte) error {
 	return nil
 }
 
+func TestWorkerServiceReportsFailedLimitQuery(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd only")
+	}
+	t.Setenv("HOME", t.TempDir())
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := localLayout("", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := contract.NodeConfig{}
+	if err := writeFile(l.Unit(), []byte((Setup{Layout: l, Node: n}).UnitText()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := WorkerService(n, l.Config(), l.Binary()); !strings.HasPrefix(got, "unknown:") {
+		t.Fatalf("failed limits query reported %q", got)
+	}
+}
+
 func noService(t *testing.T) {
 	t.Helper()
 	old := Service
@@ -71,6 +94,11 @@ func TestRunningInstallGainsTheRestartRule(t *testing.T) {
 		t.Skip("launchd never gives up on a job")
 	}
 	t.Setenv("HOME", t.TempDir())
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nprintf 'no\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	var calls []string
 	old := Service
 	Service = func(_ context.Context, name string, args ...string) error {
@@ -96,6 +124,41 @@ func TestRunningInstallGainsTheRestartRule(t *testing.T) {
 	rule, err := os.ReadFile(l.keepRunningFile())
 	if err != nil || !strings.Contains(string(rule), "StartLimitIntervalSec=0\n") || !slices.Equal(calls, []string{"systemctl --user daemon-reload"}) {
 		t.Fatalf("rule %q, calls %v, %v", rule, calls, err)
+	}
+}
+
+func TestRunningInstallRetriesFailedReload(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd only")
+	}
+	t.Setenv("HOME", t.TempDir())
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nprintf 'yes\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := Service
+	t.Cleanup(func() { Service = old })
+	calls := 0
+	Service = func(context.Context, string, ...string) error {
+		calls++
+		if calls == 1 {
+			return errors.New("generated daemon-reload failure")
+		}
+		return nil
+	}
+	l, err := localLayout("", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(l.Unit(), []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := KeepRunning(t.Context(), "worker", l.Config(), l.Binary()); err == nil {
+		t.Fatal("first reload should fail")
+	}
+	if err := KeepRunning(t.Context(), "worker", l.Config(), l.Binary()); err != nil || calls != 2 {
+		t.Fatalf("next startup did not retry the reload: %d calls, error %v", calls, err)
 	}
 }
 
@@ -169,6 +232,26 @@ func TestInstallIntoRoot(t *testing.T) {
 	}
 	if next, err := client.ReadInstalled(l.Config()); err != nil || next.Host == "" || next.Host == cfg.Host {
 		t.Fatal("a reinstall without custody reused the machine ID")
+	}
+}
+
+func TestInstallDryRunLeavesStorageDiskUntouched(t *testing.T) {
+	noService(t)
+	t.Setenv(contract.EnvToken, fleetToken)
+	root, disk := t.TempDir(), t.TempDir()
+	args := []string{"install", "worker", "--root", root, "--queue", "http://queue.example:7331", "--storage-disk", disk, "--storage-disk-gb", "1"}
+	var stderr bytes.Buffer
+	if code := Main(append(slices.Clone(args), "--dry-run"), io.Discard, &stderr); code != 0 {
+		t.Fatalf("dry run exit %d: %s", code, &stderr)
+	}
+	if entries, err := os.ReadDir(disk); err != nil || len(entries) != 0 {
+		t.Fatalf("dry run left %v in the storage disk: %v", entries, err)
+	}
+	if code := Main(args, io.Discard, &stderr); code != 0 {
+		t.Fatalf("install exit %d: %s", code, &stderr)
+	}
+	if marker, err := os.ReadFile(filepath.Join(disk, ".myce-storage")); err != nil || len(bytes.TrimSpace(marker)) == 0 {
+		t.Fatalf("install did not mark the storage disk: %v", err)
 	}
 }
 

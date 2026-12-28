@@ -25,7 +25,7 @@ import (
 	"mycelium/v7/localfs"
 )
 
-// Stager copies an attempt's inputs to this machine's disk first (MY-36),
+// Stager copies an attempt's inputs to this machine's disk first,
 // through a cache shared by every attempt on the machine. Layout under the
 // cache root:
 //
@@ -34,6 +34,7 @@ import (
 //	trees/ID       a verified tree: an unpacked archive, a manifest tree, a
 //	               model snapshot (ID is its content identity, see the keys)
 //	uses/KEY/...   one record per attempt folder reading the entry
+//	tmp/partial/ID     unpublished snapshot bytes, evictable under the tree lock
 //	tmp/           entries being built; they appear whole or not at all
 //
 // Every entry is keyed by content identity, so the same bytes are fetched
@@ -160,12 +161,10 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		}
 		return part
 	})
-	for _, ref := range source {
-		n, err := s.stageSource(ctx, ref, dir, names)
-		out.Bytes += n
-		if err != nil {
-			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err))
-		}
+	n, err := s.stageSource(ctx, source, dir, names)
+	out.Bytes += n
+	if err != nil {
+		findings = append(findings, err)
 	}
 	for _, dest := range inputs {
 		ref := l.Inputs[dest]
@@ -173,7 +172,6 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		out.Bytes += n
 		if err != nil {
 			findings = append(findings, nameInput(fmt.Sprintf("input %q (%s)", dest, ref.SHA256), err))
-			continue
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.SharedInputs)) {
@@ -225,20 +223,20 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 	clones := s.clones(dir)
 	var fetched, largest uint64
 	seen := map[string]bool{}
-	// fetch counts an entry that is not cached, and reports one that is.
-	fetch := func(key string, bytes uint64) bool {
+	// fetch counts an entry that is not cached, and returns the path of one that is.
+	fetch := func(key string, bytes uint64) string {
 		if seen[key] {
-			return false
+			return ""
 		}
 		seen[key] = true
 		lock := s.keyLock(key)
 		if !lock.TryAcquire(1) {
-			return false
+			return ""
 		}
 		defer lock.Release(1)
 		for _, path := range []string{filepath.Join(root, key), keptPath(root, path.Base(key))} {
 			if _, err := os.Stat(path); err == nil {
-				return true
+				return path
 			}
 		}
 		if private {
@@ -249,7 +247,7 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 		if private || cache == here {
 			written = contract.AddBytes(written, bytes)
 		}
-		return false
+		return ""
 	}
 	file := func(dest string, ref contract.FileRef) error {
 		size := uint64(max(ref.SizeBytes, 0))
@@ -261,10 +259,10 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 			}
 			return err
 		}
-		if !cached {
+		if cached == "" {
 			return nil
 		}
-		bytes, content, err := archiveDiskBytes(ctx, filepath.Join(root, contract.FileKey(ref)), dir, false, ref.SizeBytes)
+		bytes, content, err := archiveDiskBytes(ctx, cached, dir, false, ref.SizeBytes)
 		if err != nil {
 			return ctx.Err() // staging says what is wrong with it
 		}
@@ -331,13 +329,9 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, na
 	if err != nil {
 		return 0, err
 	}
-	var total uint64
-	for _, ref := range parts {
-		n, err := s.stageSource(ctx, ref, dir, names)
-		total += n
-		if err != nil {
-			return total, nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err)
-		}
+	total, err := s.stageSource(ctx, parts, dir, names)
+	if err != nil {
+		return total, err
 	}
 	if source != nil && len(inputs) != 0 {
 		out.Eval = &contract.EvalInputs{LaunchSHA256: l.Pin.Digest, Source: *source, Files: inputs}
@@ -356,31 +350,56 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, na
 	return total, err
 }
 
-func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir string, names *apart) (uint64, error) {
-	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ref))
-	if err != nil {
-		return n, err
+// stageSource unpacks one source, sent as one or more archives. It fetches them
+// all before choosing the time their files share: another job's build output,
+// written meanwhile, must still count as older.
+func (s *Stager) stageSource(ctx context.Context, parts []contract.FileRef, dir string, names *apart) (total uint64, err error) {
+	var ref contract.FileRef
+	defer func() {
+		if err != nil {
+			err = nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err)
+		}
+	}()
+	paths := make([]string, len(parts))
+	for i := range parts {
+		var n uint64
+		ref = parts[i]
+		paths[i], n, err = s.file(ctx, ref, dir, s.fromQueue(ref))
+		if total += n; err != nil {
+			return total, err
+		}
 	}
+	unpacked := unpackTime()
+	for i := range parts {
+		ref = parts[i]
+		if err := s.unpackSource(ctx, paths[i], ref, dir, names, unpacked); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func (s *Stager) unpackSource(ctx context.Context, path string, ref contract.FileRef, dir string, names *apart, unpacked time.Time) error {
 	bytes, _, err := archiveDiskBytes(ctx, path, dir, false, ref.SizeBytes)
 	if err != nil {
-		return n, fail("input_staging", "invalid", "", err)
+		return fail("input_staging", "invalid", "", err)
 	}
 	if err := names.archive(ctx, path, false); err != nil {
-		return n, err
+		return err
 	}
 	release, err := s.reserve(ctx, dir, bytes)
 	if err != nil {
-		return n, err
+		return err
 	}
 	defer release()
-	if err := UntarFile(ctx, path, dir, false, ref.SizeBytes); err != nil {
+	if err := untarFile(ctx, path, dir, false, ref.SizeBytes, unpacked); err != nil {
 		var disk *os.PathError
 		if errors.As(err, &disk) {
-			return n, err
+			return err
 		}
-		return n, fail("input_staging", "invalid", "", err)
+		return fail("input_staging", "invalid", "", err)
 	}
-	return n, nil
+	return nil
 }
 
 func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest string, names *apart) (uint64, error) {
@@ -407,7 +426,7 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	if ref.Executable {
 		mode = 0o755
 	}
-	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)), mode)
+	return n, placeCopy(ctx, path, filepath.Join(dir, filepath.FromSlash(dest)), mode)
 }
 
 // nameInput attaches only submitted identifiers. The underlying error can
@@ -1056,7 +1075,7 @@ func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest stri
 	if s.use(key, reader) != nil {
 		return false
 	}
-	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(path, dest, 0o600) != nil {
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(ctx, path, dest, 0o600) != nil {
 		return false
 	}
 	touch(path)
@@ -1134,6 +1153,9 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if err := os.Rename(tmp, path); err != nil {
 		return "", 0, err
 	}
+	if !s.private {
+		os.RemoveAll(filepath.Join(s.root, "tmp", "partial", filepath.Base(key)))
+	}
 	s.read(ctx, key, time.Since(start), n)
 	return path, n, nil
 }
@@ -1151,6 +1173,10 @@ func (s *Stager) PruneStaging() error {
 		return err
 	}
 	for _, entry := range entries {
+		// Older workers clean all of tmp on rollback.
+		if entry.IsDir() && entry.Name() == "partial" {
+			continue
+		}
 		err = errors.Join(err, os.RemoveAll(filepath.Join(root, entry.Name())))
 	}
 	return err
@@ -1208,7 +1234,7 @@ func (s *Stager) inUse(key string) bool {
 // Entries lists the cache for the sweep.
 func (s *Stager) Entries() []contract.CacheEntry {
 	var out []contract.CacheEntry
-	for _, kind := range []string{"files", "trees"} {
+	for _, kind := range []string{"files", "trees", "tmp/partial"} {
 		items, _ := os.ReadDir(filepath.Join(s.root, kind))
 		for _, item := range items {
 			key := kind + "/" + item.Name()
@@ -1223,13 +1249,18 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			if item.IsDir() {
 				bytes = treeBytes(filepath.Join(s.root, key))
 			}
-			lock := s.keyLock(key)
+			lockKey, protection := key, ""
+			if kind == "tmp/partial" {
+				lockKey = "trees/" + item.Name()
+				protection = lockKey
+			}
+			lock := s.keyLock(lockKey)
 			inUse := true
 			if lock.TryAcquire(1) {
-				inUse = s.inUse(key)
+				inUse = kind != "tmp/partial" && s.inUse(key)
 				lock.Release(1)
 			}
-			out = append(out, contract.CacheEntry{Key: key, Volume: s.root, Bytes: bytes, InUse: inUse, LastUsed: info.ModTime()})
+			out = append(out, contract.CacheEntry{Key: key, ProtectionKey: protection, Volume: s.root, Bytes: bytes, InUse: inUse, LastUsed: info.ModTime()})
 		}
 	}
 	return out
@@ -1237,46 +1268,53 @@ func (s *Stager) Entries() []contract.CacheEntry {
 
 // Remove evicts one entry nobody is using.
 func (s *Stager) Remove(ctx context.Context, key string) error {
-	return s.removeIdle(ctx, key, nil)
+	_, err := s.removeIdle(ctx, key, nil)
+	return err
 }
 
-func (s *Stager) RemoveIfUnchanged(ctx context.Context, entry contract.CacheEntry) error {
+func (s *Stager) RemoveIfUnchanged(ctx context.Context, entry contract.CacheEntry) (bool, error) {
 	return s.removeIdle(ctx, entry.Key, &entry)
 }
 
-func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.CacheEntry) error {
-	kind, name, _ := strings.Cut(key, "/")
-	if kind != "files" && kind != "trees" || !validSHA(name) {
-		return errors.New("not a cache entry")
+func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.CacheEntry) (bool, error) {
+	kind, name := path.Split(key)
+	kind = strings.TrimSuffix(kind, "/")
+	if kind != "files" && kind != "trees" && kind != "tmp/partial" || !validSHA(name) {
+		return false, errors.New("not a cache entry")
 	}
-	lock := s.keyLock(key)
+	lockKey, protection := key, ""
+	if kind == "tmp/partial" {
+		lockKey = "trees/" + name
+		protection = lockKey
+	}
+	lock := s.keyLock(lockKey)
 	if !lock.TryAcquire(1) {
-		return errors.New("cache entry is in use")
+		return false, errors.New("cache entry is in use")
 	}
 	defer lock.Release(1)
-	if s.inUse(key) {
-		return errors.New("cache entry is in use")
+	if kind != "tmp/partial" && s.inUse(key) {
+		return false, errors.New("cache entry is in use")
 	}
 	if entry != nil {
 		info, err := os.Stat(filepath.Join(s.root, key))
 		if err != nil {
-			return err
+			return false, err
 		}
-		if entry.Volume != s.root || entry.ProtectionKey != "" || entry.InUse || !entry.LastUsed.Equal(info.ModTime()) || !info.IsDir() && entry.Bytes != uint64(info.Size()) {
-			return nil
+		if entry.Volume != s.root || entry.ProtectionKey != protection || entry.InUse || !entry.LastUsed.Equal(info.ModTime()) || !info.IsDir() && entry.Bytes != uint64(info.Size()) {
+			return false, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
-		return err
+		return false, err
 	}
 	if kind == "files" && !s.private {
 		s.chunks.remove(name)
 	}
 	s.evictions.Add(1)
-	return os.RemoveAll(s.usesDir(key))
+	return true, os.RemoveAll(s.usesDir(key))
 }
 
 // Evictions invalidates completed prefetch hints even if the queue never

@@ -2,8 +2,6 @@ package store
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -105,6 +103,10 @@ type Job struct {
 	Inputs    string                `json:"inputs,omitempty"`
 	Common    *contract.SharedFiles `json:"-"`
 	OwnInputs contract.FileManifest `json:"-"`
+
+	// EnvironmentID names Spec.Environment.Files where they are stored, once
+	// for every job that has the same. It is empty until something asked.
+	EnvironmentID string `json:"-"`
 }
 
 // PipelineMember links a stage's ordinary resident jobs and logical item jobs.
@@ -233,6 +235,7 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	HostChoice            string            `json:"host_choice,omitempty"`
 	ReadyEnvironment      bool              `json:"ready_environment,omitempty"`
 	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
 	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`
@@ -370,17 +373,6 @@ type Submission struct {
 // made only by programs run as written. Production takes no other.
 func (j *Job) MadeRebuilt() []contract.RebuiltBy { return j.RebuiltIn(nil, j.RebuiltBy) }
 
-// Fingerprint identifies a submission's content: the folded, normalized spec
-// without its key and authoring origin. An identical repeat under the same
-// key returns the bound job; a different fingerprint is a conflict.
-func Fingerprint(s contract.Spec) string {
-	s.SubmissionKey, s.AuthoringOrigin, s.JobPriority = "", "", ""
-	s.OnlyPlatform = false // its needs already name the platform, and older tools don't send it
-	data, _ := json.Marshal(s)
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
 // SubmissionID is the row ID of a (project, key) pair.
 func SubmissionID(project, key string) string { return project + "\x00" + key }
 
@@ -442,6 +434,8 @@ type CachedResult struct {
 // Machine is a machine's durable identity and operator state. Live readings
 // stay in memory.
 type Machine struct {
+	LastProductionEnd    time.Time      `json:"last_production_end,omitzero"`
+	AgentHost            bool           `json:"agent_host,omitempty"`
 	CachedResults        []CachedResult `json:"cached_results,omitempty"` // transfer hints until the next inventory
 	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"`
 
@@ -460,8 +454,35 @@ type Machine struct {
 	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
+
+	RAMFault RAMReadingFault `json:"ram_fault,omitzero"`
+
 	// Refusals outlive each engine that failed to load, so its recipe isn't tried here again.
 	Refusals map[contract.WorkKey]contract.Refusals `json:"refusals,omitempty"`
+}
+
+// RAMReading identifies a completed sample within the machine's bound session.
+type RAMReading struct {
+	At       time.Time `json:"at"`
+	Sequence uint64    `json:"sequence,omitempty"`
+}
+
+func (r RAMReading) After(last RAMReading) bool {
+	if r.At.IsZero() {
+		return false
+	}
+	// Prefer sequence even if the worker's clock moved. Older workers only
+	// provide a timestamp, which orders samples but does not measure grace.
+	if r.Sequence != 0 || last.Sequence != 0 {
+		return r.Sequence > last.Sequence
+	}
+	return r.At.After(last.At)
+}
+
+type RAMReadingFault struct {
+	Reading   RAMReading `json:"reading,omitzero"`
+	Since     time.Time  `json:"since,omitzero"` // queue receipt of the first sample without RAM
+	Confirmed bool       `json:"confirmed,omitempty"`
 }
 
 func (m *Machine) Worker() contract.WorkerID {
@@ -527,6 +548,7 @@ func (m *Machine) SetBuild(p *Preparation) {
 type File struct {
 	contract.OwnedFile
 	Seen time.Time `json:"seen"`
+	Drop bool      `json:"drop,omitempty"`
 }
 
 // PolicyDoc is the owner policy document and its revision.
@@ -583,6 +605,9 @@ func live(b bool) int {
 }
 
 func (t *Tx) PutJob(j *Job) error {
+	if err := t.putEnvironment(j); err != nil {
+		return err
+	}
 	if err := t.Put(Jobs, j.ID, storedRow(j), j.Spec.Project, live(!j.State.Terminal()), nanos(j.FinishedAt)); err != nil {
 		return err
 	}
@@ -664,7 +689,7 @@ func (t *Tx) Submission(project, key string) (*Submission, error) {
 func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
 
 // SeeFiles records that holders named refs at time at. A file keeps every
-// owner it was ever named for.
+// owner it was ever named for. A new name clears a pending drop.
 func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	if !t.write {
 		return errReadOnly
@@ -701,15 +726,14 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	const sent = `CASE json_extract(CAST(excluded.data AS TEXT), '$.for') WHEN '{}' THEN json_remove(CAST(excluded.data AS TEXT), '$.for') ELSE CAST(excluded.data AS TEXT) END`
 	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
-		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(CASE WHEN files.seen <= excluded.seen
+		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(json_remove(CASE WHEN files.seen <= excluded.seen
 			THEN json_patch(`+had+`, `+sent+`)
-			ELSE json_patch(`+sent+`, `+had+`) END AS BLOB)`, at.UnixNano(), string(data))
+			ELSE json_patch(`+sent+`, `+had+`) END, '$.drop') AS BLOB)`, at.UnixNano(), string(data))
 	return err
 }
 
-// DropFiles lets the next retention pass remove refs that nothing holds,
-// however recently they were named.
-func (t *Tx) DropFiles(refs ...contract.FileRef) error {
+// DropFiles requests early reclamation without changing when a file was seen.
+func (t *Tx) DropFiles(at time.Time, refs ...contract.FileRef) error {
 	for _, r := range refs {
 		var row File
 		ok, err := t.Get(Files, r.SHA256, &row)
@@ -717,22 +741,40 @@ func (t *Tx) DropFiles(refs ...contract.FileRef) error {
 			return err
 		}
 		if !ok {
-			row.For = nobody
-		} else if row.For == nil {
+			row = File{OwnedFile: contract.OwnedFile{FileRef: r, For: nobody}, Seen: at}
+		}
+		if row.Drop {
+			continue
+		}
+		if row.For == nil {
 			row.For = map[string]int{contract.OwnersEarlier: 1}
 		}
-		row.FileRef, row.Seen = r, Dropped // whose it was still counts if something names it again
-		if err := t.Put(Files, r.SHA256, row, Dropped.UnixNano()); err != nil {
+		row.Drop = true
+		if err := t.Put(Files, r.SHA256, row, row.Seen.UnixNano()); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+const dropField = `json_extract(CAST(data AS TEXT), '$.drop')`
+const dropRequested = dropField + ` = 1`
+
+// FileCandidates reads the ordinary expiry backlog and requests for early removal.
+func (t *Tx) FileCandidates(before time.Time, visit func(File) error) error {
+	return t.Scan(Files, "seen < ? OR "+dropRequested, []any{before.UnixNano()}, func(_ string, data []byte) error {
+		var f File
+		if err := json.Unmarshal(data, &f); err != nil {
+			return err
+		}
+		return visit(f)
+	})
+}
+
 // nobody owns an upload until something names it.
 var nobody = map[string]int{}
 
-// Dropped is when a file nobody will want again was last seen.
+// Dropped is the legacy timestamp for a request to remove a file early.
 var Dropped = time.Unix(0, 1).UTC()
 
 // Ledger appends job's entry e. A row keeps only what the queue records;

@@ -33,6 +33,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p.move()
 	p.pause()
 	p.try()
+	p.standby()
 	return p.finish()
 }
 
@@ -62,6 +63,7 @@ type pass struct {
 	s        *contract.Snapshot
 	now      time.Time
 	machines []*machine
+	agents   bool
 	byID     map[string]*machine
 	jobs     map[string]*job
 	waiting  []*job // in rank order
@@ -138,6 +140,7 @@ func newPass(s *contract.Snapshot) *pass {
 	for i := range s.Machines {
 		m := p.newMachine(&s.Machines[i], i)
 		p.machines = append(p.machines, m)
+		p.agents = p.agents || m.v.AgentHost
 		p.byID[m.v.ID] = m
 	}
 	return p

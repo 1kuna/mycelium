@@ -35,6 +35,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
+	"mycelium/v7/localfs"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
@@ -63,6 +64,10 @@ type Running struct {
 // start builds the queue, API and workers from the shared assemblies
 // (NewQueue, RunWorker) with fake inventory and the dev clock.
 func start(o Options) (Running, error) {
+	return startWithWorker(o, RunWorker)
+}
+
+func startWithWorker(o Options, runWorker func(context.Context, WorkerConfig) error) (Running, error) {
 	// A test can lose a machine: its worker and commands end unreported.
 	lose := make([]context.CancelFunc, o.Workers)
 	dev := http.NewServeMux()
@@ -99,6 +104,7 @@ func start(o Options) (Running, error) {
 		contexts[i], lose[i] = context.WithCancel(workCtx)
 	}
 	workers := func(ctx context.Context, queue string) error {
+		defer stopWorkers()
 		defer context.AfterFunc(ctx, stopWorkers)()
 		c, err := client.New(client.Config{Queue: queue, Token: o.Token})
 		if err != nil {
@@ -115,8 +121,18 @@ func start(o Options) (Running, error) {
 			prober := probe.Fake(goruntime.NumCPU(), o.MemoryGB, devices)
 			go func() {
 				// Each worker has its own transfer, as each machine's process does.
-				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: files.NewTransfer(queue, o.Token, nil), Prober: prober,
+				err := runWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: files.NewTransfer(queue, o.Token, nil), Prober: prober,
 					Clock: o.Clock, Version: Version, disposable: true})
+				if err != nil {
+					if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+						// Explicitly losing one fake machine must leave its siblings running.
+						err = nil
+					} else {
+						err = fmt.Errorf("%s: %w", name, err)
+						stopWorkers()
+					}
+				}
+				errs <- err
 			}()
 		}
 		var all []error
@@ -148,6 +164,14 @@ func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 }
 
 func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return sessionWithStart(ctx, args, stdin, stdout, stderr, start)
+}
+
+func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error)) (code int, returned error) {
+	return sessionWithListener(ctx, args, stdin, stdout, stderr, start, net.Listen)
+}
+
+func sessionWithListener(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error), listen func(string, string) (net.Listener, error)) (code int, returned error) {
 	const usage = "usage: myce dev [--workers N] [--fake-cards N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
 	f := flag.NewFlagSet("dev", flag.ContinueOnError)
 	f.SetOutput(stderr)
@@ -168,7 +192,16 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if err != nil {
 		return 1, err
 	}
-	defer os.RemoveAll(root)
+	defer func() {
+		// A disposable worker can stop with an unconfirmed private result.
+		// Its overlay work directory may have no owner permissions.
+		if err := localfs.RemoveTree(root); err != nil {
+			returned = errors.Join(returned, fmt.Errorf("remove the temporary dev session: %w", err))
+			if code == 0 {
+				code = 1
+			}
+		}
+	}()
 	o.Root, o.Token, o.Dev = root, rand.Text(), o.Clock.Handler()
 	var cert tls.Certificate
 	if *withJoining {
@@ -183,39 +216,64 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if err != nil {
 		return 1, fmt.Errorf("dev queue: %w", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 1, errors.Join(err, running.Close())
 	}
 	queue := "http://" + ln.Addr().String()
 	server := &http.Server{Handler: running.Handler}
-	go server.Serve(ln)
+	commandCtx, stopCommand := context.WithCancelCause(ctx)
+	defer stopCommand(nil)
+	serve := func(ln net.Listener) {
+		go func() {
+			if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				stopCommand(fmt.Errorf("dev listener: %w", err))
+			}
+		}()
+	}
+	serve(ln)
 	joining := ""
 	if *withJoining {
-		tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+		tlsLn, err := listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return 1, errors.Join(err, server.Close(), running.Close())
 		}
 		joining = "https://" + tlsLn.Addr().String()
-		go server.Serve(tls.NewListener(tlsLn, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+		serve(tls.NewListener(tlsLn, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
 	}
 	workCtx, stopWork := context.WithCancel(context.Background())
 	workDone := make(chan error, 1)
-	go func() { workDone <- running.Workers(workCtx, queue) }()
+	go func() {
+		defer close(workDone)
+		err := running.Workers(workCtx, queue)
+		if err != nil {
+			stopCommand(fmt.Errorf("dev workers stopped: %w", err))
+		}
+		workDone <- err
+	}()
 	defer func() {
 		stopWork()
 		<-workDone
-		server.Close()
-		running.Close()
+		returned = errors.Join(returned, server.Close(), running.Close())
+		if returned != nil && code == 0 {
+			code = 1
+		}
 	}()
-	if err := ready(ctx, queue, o.Token, o.Workers, workDone); err != nil {
+	if err := ready(commandCtx, queue, o.Token, o.Workers, workDone); err != nil {
 		if ctx.Err() != nil {
 			return 130, nil
+		}
+		if cause := context.Cause(commandCtx); cause != nil {
+			return 1, cause
 		}
 		return 1, fmt.Errorf("dev workers did not become ready: %w", err)
 	}
 	fmt.Fprintf(stdout, "Mycelium dev: temporary local queue · %d fake workers · stops when the command exits\n", o.Workers)
-	return runChild(ctx, cmdArgs, queue, joining, o, stdin, stdout, stderr)
+	childCode, err := runChild(commandCtx, cmdArgs, queue, joining, o, stdin, stdout, stderr)
+	if cause := context.Cause(commandCtx); cause != nil && ctx.Err() == nil {
+		return 1, cause
+	}
+	return childCode, err
 }
 
 // ready waits until every fake worker has checked in.
@@ -236,6 +294,9 @@ func ready(ctx context.Context, queue, token string, workers int, done <-chan er
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-done:
+			if err == nil {
+				return errors.New("workers stopped before checking in")
+			}
 			return fmt.Errorf("workers stopped: %w", err)
 		case <-time.After(50 * time.Millisecond):
 		}
@@ -294,16 +355,14 @@ func runChild(ctx context.Context, args []string, queue, joining string, o Optio
 type Clock struct {
 	mu     sync.Mutex
 	offset time.Duration
-	timers []*timer
+	timers map[*timer]struct{}
 }
 
 type timer struct {
 	at   time.Time
 	ch   chan time.Time
-	once sync.Once
+	real *time.Timer
 }
-
-func (t *timer) fire(now time.Time) { t.once.Do(func() { t.ch <- now }) }
 
 var _ contract.Clock = (*Clock)(nil)
 
@@ -317,31 +376,35 @@ func (c *Clock) Now() time.Time {
 func (c *Clock) After(d time.Duration) <-chan time.Time {
 	t := &timer{ch: make(chan time.Time, 1)}
 	c.mu.Lock()
-	t.at = time.Now().Add(c.offset + d)
-	c.timers = append(c.timers, t)
-	c.mu.Unlock()
-	time.AfterFunc(max(d, 0), func() { t.fire(c.Now()) })
+	defer c.mu.Unlock()
+	t.at = time.Now().Add(c.offset).Add(d)
+	if c.timers == nil {
+		c.timers = make(map[*timer]struct{})
+	}
+	c.timers[t] = struct{}{}
+	t.real = time.AfterFunc(max(d, 0), func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if _, pending := c.timers[t]; pending {
+			delete(c.timers, t)
+			t.ch <- time.Now().Add(c.offset)
+		}
+	})
 	return t.ch
 }
 
 // Advance moves the clock forward and fires every timer it passes.
 func (c *Clock) Advance(d time.Duration) time.Time {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.offset += d
 	now := time.Now().Add(c.offset)
-	kept := c.timers[:0]
-	var due []*timer
-	for _, t := range c.timers {
-		if t.at.After(now) {
-			kept = append(kept, t)
-		} else {
-			due = append(due, t)
+	for t := range c.timers {
+		if !t.at.After(now) {
+			delete(c.timers, t)
+			t.real.Stop()
+			t.ch <- now
 		}
-	}
-	c.timers = kept
-	c.mu.Unlock()
-	for _, t := range due {
-		t.fire(now)
 	}
 	return now
 }

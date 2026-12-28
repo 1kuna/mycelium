@@ -91,6 +91,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		ended = *a.ExpiredAt
 	}
 	a.EndedAt, a.Outcome, a.Cause = tptr(ended), outcome, cause
+	// Keep the latest end with the machine so a restart needs no history scan.
+	if a.Class == "production" && a.StartedAt != nil { // no result handoff after a launch refusal
+		if m := w.machine(a.Machine); m != nil && ended.After(m.LastProductionEnd) {
+			m.LastProductionEnd = ended
+		}
+	}
 	var j *store.Job
 	if !expired || w.view(a.Ref.Job) != nil {
 		j = w.job(a.Ref.Job)
@@ -296,7 +302,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		// spends no retry, and its next attempt waits for the raised E
 		// (memory v2 R5). When what ended it already meets or exceeds every
 		// compatible machine's static RAM ceiling, fail cleanly instead of
-		// stranding the job in the queue (MY-75).
+		// stranding the job in the queue.
 		j.Cause = cause
 		if msg := q.memoryExceedsFleet(j, a); msg != "" {
 			q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
@@ -465,7 +471,7 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 
 // refuseEnvironment keeps a job off a machine whose platform its packages
 // don't support. Repeating the install there can't help, so the job waits for
-// a machine that hasn't refused it, and fails once every machine has (MY-75).
+// a machine that hasn't refused it, and fails once every machine has.
 // Packages that can't be solved at all are refused for every machine at once.
 func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
 	finding := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
@@ -762,11 +768,29 @@ func (w *txn) dropSave(c *store.Checkpoint, newer ...contract.FileRef) {
 // paused under its parent's pause, so no piece runs until the parent
 // resumes.
 func (q *Queue) requeue(w *txn, j *store.Job, why string) {
-	j.State, j.WaitingSince = contract.StateQueued, w.now
+	// A grant that never started is still part of the same wait. Keep its
+	// age through delivery withdrawals, worker refusals and lost contact.
+	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+	if a == nil || a.StartedAt != nil || j.State.Terminal() {
+		j.WaitingSince = w.now
+	}
+	j.State = contract.StateQueued
 	w.note(j.ID, why)
 	if h := store.PieceHold(w.jobOr(j.Parent)); h != nil {
 		q.pause(w, j, *h)
 	}
+}
+
+// retainedJobFiles lists what the job keeps after finishing.
+func retainedJobFiles(j *store.Job, inputs contract.FileManifest) []contract.FileRef {
+	files := append(refs(inputs), refs(j.Outputs)...)
+	if j.Dependency != nil {
+		files = append(files, refs(j.Dependency.Files)...)
+	}
+	if !j.Checkpoint.Whole() {
+		files = append(files, j.SavedFiles()...)
+	}
+	return files
 }
 
 // finish moves a job to a terminal state and keeps its files for retention.
@@ -774,19 +798,13 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	j.Opening = nil
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
-	if inputsHeld(j, w.view(j.Parent)) {
-		w.name(j.Spec, refs(j.OwnInputs)...)
-	} else {
-		w.name(j.Spec, refs(stored(j.Spec))...)
+	inputs := j.OwnInputs
+	if !inputsHeld(j, w.view(j.Parent)) {
+		inputs = stored(j.Spec)
 	}
-	w.name(j.Spec, refs(j.Outputs)...)
-	if j.Dependency != nil {
-		w.name(j.Spec, refs(j.Dependency.Files)...)
-	}
+	w.name(j.Spec, retainedJobFiles(j, inputs)...)
 	if j.Checkpoint.Whole() { // it holds the job's memory, and nothing will wake it now
 		w.dropSave(j.Checkpoint)
-	} else {
-		w.name(j.Spec, j.SavedFiles()...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
@@ -1212,7 +1230,7 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 	return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled}
 }
 
-// expired reports a terminal job whose files passed retention (MY-47).
+// expired reports a terminal job whose files passed retention.
 func (q *Queue) expired(j *store.Job) bool {
 	return q.cfg.FileRetention > 0 && j.FinishedAt != nil && q.agedNow().After(j.FinishedAt.Add(q.cfg.FileRetention))
 }

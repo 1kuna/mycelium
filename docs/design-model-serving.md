@@ -1,6 +1,8 @@
 # Serving a model at the requested context
 
-Proposed for [#3249](https://github.com/1kuna/mycelium/issues/3249).
+A plan, partly built. [#3249](https://github.com/1kuna/mycelium/issues/3249) lists what works and
+what remains. To use model serving today, read [services](services.md).
+
 Give every client one HTTPS origin. The client names a model and a token
 window. **Choose the qualified route expected to finish this turn first.**
 Hold the model identity and window fixed through admission, retries and
@@ -36,8 +38,8 @@ They already implement HTTPS, keyed growth, restart recovery, ready-set
 cutover and drain. Bring the private gateway's resident preflight,
 connection fencing and tests upstream. Keep credentials, service setup,
 model manifests, measurements and pool journals private. Run the lightweight
-controller on the services role under [MY-45](DECISIONS.md#my-45).
-Keep the queue free of model APIs and catalogs under [MY-69](DECISIONS.md#my-69).
+controller on the services role.
+Keep the queue free of model APIs and catalogs.
 
 ## One request
 
@@ -307,13 +309,13 @@ Consider CUDA, XPU, Metal and CPU together. CPU is an explicitly qualified
 CPU job. Disable engine auto-fit and silent device changes. Batch on one
 card when the model fits. Allow a measured, shardable shape only when
 physical capacity requires multiple cards on the same host.
-[Placement rulings](DECISIONS.md#my-31) · [Device width](../v7/contract/device_memory.go)
+[Placement rulings](DECISIONS.md#jobs-and-placement) · [Device width](../v7/contract/device_memory.go)
 
 Honor owner Off immediately, including for already warm routes. Never
 wake a lender. Ordinary workers take precedence over the shared role,
 which lends only within its approved slice, interactive reserve and
 background limits. Exclude hosts lacking the required network, isolation,
-local staging or deletion capability. [MY-72](DECISIONS.md#my-72) ·
+local staging or deletion capability. [Personal machines](DECISIONS.md#machines) ·
 [Shared hosts](operations.md#shared-interactive-hosts)
 
 ### Compare completion times
@@ -393,7 +395,7 @@ holdout. These are proposed release thresholds.
   Propagate the same remaining deadline through the relay. A short
   fixed timeout would drop the measured long prefill. On overload or
   expiry release the waiter, cancel unused growth and return 503.
-- [Zach’s residency ruling, 2026-12-13](DECISIONS.md#model-idle)
+- [Model residency, 2026-12-13](DECISIONS.md#local-models)
   makes replica and slot counts ceilings. Zero resident engines is normal.
   A queued operator setting changes the ceiling. An explicit immediate
   allocation requests one load, subject to the same expiry. A cold chat
@@ -422,7 +424,7 @@ holdout. These are proposed release thresholds.
   manually move a victim. Retry an unpinned buffered
   turn only before client-visible output, on another eligible replica
   within the original deadline. Propagate disconnect cancellation.
-  [Interactive preemption](DECISIONS.md#interactive-preemption-2026-12-11)
+  [Interactive preemption](DECISIONS.md#priority-and-production)
 
 ## Custody and storage
 

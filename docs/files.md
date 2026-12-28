@@ -7,9 +7,11 @@ attempt folders; no shared mount is required. The store is **not a backup**.
 
 ## Inputs
 
-- `inputs: {DEST: local/path}` (or `--input DEST=PATH`) uploads files from the
-  project root. They are frozen with the job and copied into its private
-  folder. Only mapped files are uploaded, never a whole folder.
+- `inputs: {DEST: local/path}` maps individual files. A portable command
+  submitted with `myce run -- COMMAND` can also use `--input DEST=FOLDER`
+  to send the folder's files under DEST. Adapter entries accept individual
+  file inputs. Uploaded inputs are frozen with the job and copied into its
+  private folder.
 - From the API or Python, upload first and declare `files`:
 
   ```yaml
@@ -54,6 +56,36 @@ downloads and verifies them, recreating subfolders. An empty folder, an
 unmatched glob or a symlink inside a folder fails the output contract, as does
 a folder too large for the store (`limit_exceeded`).
 
+### Files written by project commands
+
+From a project folder, `myce run -- COMMAND` also returns edits and new files,
+including after failure. Without `--output`, it returns the usual files and
+reports their total size before packing if they exceed 100 MiB.
+Sizes are measured once when the command ends. Files still growing during
+packing can take the result over that amount.
+
+With `--output`, declared results, paths inferred from the command and
+edits to submitted files still come back, even above 100 MiB. For example,
+`myce run --output log.txt -- python train.py --out model.pt` returns both
+the log and the model. A file deleted and recreated at a submitted path
+counts as an edit.
+If other new files exceed 100 MiB combined, the largest stay behind until the
+rest fit. For example, `myce run --output summary.txt -- sh analyze.sh`
+can return a small log alongside the summary and leave out a large temporary
+file. Name every large result you need before starting an expensive run.
+
+The job log and `myce result JOB_ID --out DIR` list the five largest omissions
+with sizes and rerun instructions. For a failed job, add `--attempt N`.
+`myce wait JOB_ID` lists omissions only when this computer has the submission
+receipt. The rest of the omissions are grouped by
+top-level folder with a count, size and `--output DIR/`. After five folders,
+remaining files and files at the project root share a total. Omitted files aren't
+stored in the queue. A successful attempt can disappear immediately.
+For a failed command, the worker may still have
+`attempts/JOB_ID-N/work/` under its state directory. See
+[retention](#how-long-files-stay). An omission never fails a job or excuses
+a missing declared output.
+
 ### Folder and glob outputs
 
 The worker tracks inputs in the launch record. If your program needs a list
@@ -78,18 +110,9 @@ file is skipped. A failed attempt publishes these as `kept/NAME`; fetch them
 with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
 `format` is optional and recorded with the file.
 
-r6.77's `advanced.diagnostics` fails adapter validation (`adapter_invalid`).
-Move each `diagnostics.reports` entry into `advanced.keep_on_failure`
-unchanged. A wire spec's top-level `diagnostics.reports` is still accepted and
-folded into `keep_on_failure` at submit.
-
-## Outputs come back through the queue
-
-Fetch outputs with `myce result` (or `--out DIR`).
-
 ### Moving extensions and stages off NAS paths
 
-Two older paths remain until their consumers switch (MY-73): an API spec's
+Two older paths remain until their consumers switch: an API spec's
 `inputs` mapping names to NAS paths without a digest, and extension jobs or
 `after:` stages whose results Mycelium writes to NAS folders because they have
 no uploaded input. Status shows finding `nas_path_files` on such a job. To
@@ -130,7 +153,7 @@ lists are derived data: cache and queue still hold only whole files, and the
 whole file's SHA-256 decides. If it fails, the download starts again and
 reads every byte.
 
-On v8 workers, staging an individual cached file or retaining it for
+Staging an individual cached file or retaining it for
 the queue checks its full SHA-256 again, including after restart. Jobs
 on one worker share a download on a miss. If a file is damaged, the
 worker tries a verified local copy before downloading it again. A read
@@ -233,10 +256,14 @@ entry shows what it keeps, its room and whether it is marked as storage.
 Finished jobs' files are kept for 72 hours, then return `result_expired`. An upload nothing references,
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
-waits. The queue store has no size of its own; it refuses a new upload with HTTP 507
-`file_store_capacity` only when it would leave the queue's disk below its
-floor (about 40 GiB free). A worker on the same volume then frees that room
-for every class of work alike, and the writer's retry fits.
+waits. A discarded save can free its files early once no live or retained job
+needs those bytes. The queue store has no size of its own; it refuses a new upload with HTTP 507
+`file_store_capacity` when the write and existing reservations cannot fit
+above the disk floor. The floor depends on the size and operating system of
+the queue's disk. The queue can ask its worker on that volume to reclaim
+space. Try again once enough space is available. If active uploads have
+reserved the space, wait for them to finish. If the file cannot fit above
+the floor even on an empty volume, reduce its size.
 
 Each machine runs one disk sweep. It collects worker scratch for a released,
 superseded or succeeded attempt promptly once it has no local custody or
@@ -436,7 +463,7 @@ advanced:
         result_check: restore-orders
 ```
 
-In v8, list each tested target once. Include both the writer and reader.
+List each tested target once. Include both the writer and reader.
 Use `none` for installed tools, the frozen recipe key for a project lock,
 or `qualified` for an extension. A changed key requires a new restore test.
 Use short lowercase identifiers for the format, result contract and checks.
