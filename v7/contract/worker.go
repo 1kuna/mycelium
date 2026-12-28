@@ -514,10 +514,11 @@ type PrefetchRequest struct {
 
 // PrefetchInputs contains only the cacheable part of a launch.
 type PrefetchInputs struct {
-	Inputs       FileManifest             `json:"inputs,omitempty"`
-	Source       *FileRef                 `json:"source,omitempty"`
-	SharedInputs map[string]SharedInput   `json:"shared_inputs,omitempty"`
-	Models       map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	PublicModelsOnly bool                     `json:"public_models_only,omitempty"`
+	Inputs           FileManifest             `json:"inputs,omitempty"`
+	Source           *FileRef                 `json:"source,omitempty"`
+	SharedInputs     map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models           map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
 }
 
 type PrefetchSource interface {

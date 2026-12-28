@@ -789,8 +789,18 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	if out, err := s.Stage(ctx, keepsNothing, filepath.Join(t.TempDir(), "work")); err != nil || out.Bytes == 0 || len(out.SharedModels) != 0 {
 		t.Fatalf("a machine that keeps nothing used the shared cache: %+v, %v", out, err)
 	}
+	retained := contract.Launch{Models: launch.Models}
+	public := NewStager(t.TempDir(), "", nil, nil, WithHub(hubSrv.URL, tokenFile, hubSrv.Client()))
+	if err := public.Prefetch(ctx, PublicModelsOnly(ctx), retained); err != nil || len(public.Cached()) != 1 {
+		t.Fatalf("public prefetch: %v, %v", public.Cached(), err)
+	}
 	gated = "manual"
 	s2 := NewStager(t.TempDir(), "", nil, nil, WithHub(hubSrv.URL, tokenFile, hubSrv.Client()))
+	calls = len(auth)
+	cause := causeCode(t, s2.Prefetch(ctx, PublicModelsOnly(ctx), retained))
+	if cause.Code != "model_requires_launch" || len(auth) != calls+1 || len(s2.Entries()) != 0 {
+		t.Fatalf("restricted prefetch: %+v, requests %d, entries %v", cause, len(auth)-calls, s2.Entries())
+	}
 	private, err := s2.Stage(ctx, launch, filepath.Join(attempt, "work"))
 	if err != nil {
 		t.Fatal(err)
@@ -1262,7 +1272,7 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 }
 
 func TestModelResume(t *testing.T) {
-	for _, mode := range []string{"stop", "restart", "corrupt", "ignore range", "evict"} {
+	for _, mode := range []string{"stop", "restart", "corrupt", "ignore range", "evict", "rollback"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -1344,6 +1354,13 @@ func TestModelResume(t *testing.T) {
 			if len(entries) != 1 || entries[0].InUse || entries[0].ProtectionKey != contract.ModelKey(model) {
 				t.Fatalf("idle partial: %+v", entries)
 			}
+			if mode == "rollback" {
+				// The previous release removes every entry under tmp.
+				if err := os.RemoveAll(filepath.Join(root, "tmp")); err != nil || len(s.Entries()) != 0 || treeBytes(root) >= prefix {
+					t.Fatalf("orphan after rollback: %v", err)
+				}
+				return
+			}
 			if mode == "evict" {
 				if ok, err := s.RemoveIfUnchanged(t.Context(), entries[0]); err != nil || !ok || len(s.Entries()) != 0 {
 					t.Fatalf("eviction %v %v", ok, err)
@@ -1376,5 +1393,48 @@ func TestModelResume(t *testing.T) {
 			}
 			t.Logf("resume %v, warm staging %s, %d bytes fetched at launch", ranges, elapsed, got.Bytes)
 		})
+	}
+}
+
+// Recreate the crash window between making the tree read-only and rename.
+// Both names refer to the same empty inode until startup prunes the dead tree.
+func TestEmptyModelPartAfterCrash(t *testing.T) {
+	root := t.TempDir()
+	model := contract.ModelSnapshot{Repo: "org/empty", Revision: strings.Repeat("a", 40)}
+	digest := gitBlob("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			t.Error("refetched empty part")
+		}
+		fmt.Fprintf(w, `{"sha":%q,"siblings":[{"rfilename":"empty","size":0,"blobId":%q}]}`, model.Revision, digest)
+	}))
+	defer srv.Close()
+	part := filepath.Join(root, "tmp", "partial", filepath.Base(contract.ModelKey(model)), sha256Hex([]byte("empty\x00"+digest)))
+	writeFile(t, part, nil)
+	link := filepath.Join(root, "tmp", "tree-interrupted", "data", "empty")
+	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(part, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(link, 0444); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStager(root, "", nil, nil, WithHub(srv.URL, "", srv.Client()))
+	if err := s.PruneStaging(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(link); !os.IsNotExist(err) {
+		t.Fatal("dead tree survived")
+	}
+	if _, err := os.Stat(part); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.model(t.Context(), model, t.TempDir(), false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.Cached(), []string{contract.ModelKey(model)}) {
+		t.Fatal("did not publish empty file")
 	}
 }

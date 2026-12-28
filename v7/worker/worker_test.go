@@ -6411,11 +6411,16 @@ func TestPrefetchRecoversPartialTransfer(t *testing.T) {
 		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"config": config, "model": model}}
 		h.w.cfg.API = prefetchAPI{h.api, inputs}
 		hint := contract.CheckinReply{Prefetch: "waiting"}
-		h.api.push(hint, hint)
+		h.api.push(hint, contract.CheckinReply{Prefetch: "other"}, hint)
 		h.cycle()
 		synctest.Wait()
 		if got := stager.Cached(); !slices.Equal(got, []string{contract.FileKey(config)}) {
 			t.Fatalf("partial transfer cached %v", got)
+		}
+		h.cycle()
+		synctest.Wait()
+		if f := h.w.checkin().Sample.InputFetch; f == nil || f.Refusal("waiting") == "" {
+			t.Fatalf("unrelated success cleared the refusal: %+v", f)
 		}
 		h.xfer.ref(data)
 		h.cycle()

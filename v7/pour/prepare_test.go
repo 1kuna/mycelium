@@ -426,6 +426,7 @@ func TestBuildForecastCannotPreventClearance(t *testing.T) {
 
 func TestUnsizedModelPrefetch(t *testing.T) {
 	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{}
 	w := newWorld(m)
 	busy := onGPU(work("busy", time.Hour, 1, 8, "linux"), "cuda", 20)
 	busy.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: t0}
@@ -440,8 +441,16 @@ func TestUnsizedModelPrefetch(t *testing.T) {
 	j.v.Inputs = contract.InputKeys(nil, nil, spec.ModelSnapshots)
 	w.submit(busy, j)
 	p := New().Plan(w.snapshot())
-	if p.Prefetch["a"] != "cold" || len(p.Starts) != 0 {
+	if p.Prefetch["a"] != "cold" || !p.PublicModelsOnly["a"] || len(p.Starts) != 0 {
 		t.Fatalf("disk=%+v inputs=%v prefetch=%v reason=%+v starts=%v", j.v.SetupDisk, j.v.Inputs, p.Prefetch, p.Reasons["cold"], p.Starts)
+	}
+	w.machines[0].Sample.InputFetch = nil
+	if p = New().Plan(w.snapshot()); p.Prefetch["a"] != "" {
+		t.Fatal("older worker received a restricted transfer")
+	}
+	j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{j.v.Inputs[0]: gb}}
+	if p = New().Plan(w.snapshot()); p.Prefetch["a"] != "cold" || p.PublicModelsOnly["a"] {
+		t.Fatal("existing transfer lost on an older worker")
 	}
 }
 
@@ -474,6 +483,15 @@ func TestDownloadBeforeGrant(t *testing.T) {
 		t.Fatalf("urgent work blocked: %+v", p)
 	}
 	short.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "short"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: w.now}
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{Failed: "cold", Failure: "model access denied"}
+	p = plan()
+	if p.Prefetch["a"] != "next" || !strings.Contains(p.Reasons["cold"].Detail, "model access denied") {
+		t.Fatalf("refusal blocked later work: %+v", p)
+	}
+	if err := p.Reasons["cold"].Validate(); err != nil {
+		t.Fatal(err)
+	}
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{}
 	w.machines[0].Cached = j.v.Inputs
 	p = plan()
 	if len(p.Starts) != 0 || p.Prefetch["a"] != "next" {

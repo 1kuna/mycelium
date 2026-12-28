@@ -377,7 +377,9 @@ maintenance:
   prefetch outcomes fetch one job at a time in rank order. Ordinary shared
   jobs wait without claiming compute until their inputs arrive. Production,
   interactive jobs and refused prefetches retain ordinary launch admission.
-  Unpublished model files are evictable and resume by byte range when supported.
+  Projects on a worker share its hub credentials and retained model cache.
+  Prefetch newly enabled by an unsized input requires a revision the hub
+  explicitly marks public and ungated. Unpublished model files are evictable and resume by byte range when supported.
   Every file is verified against the pinned listing before publication (#4367).
   From the NAS it takes only spare network: it waits while a job starting there
   copies its inputs, unless that job needs the same one, and slows down while

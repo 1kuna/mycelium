@@ -577,8 +577,38 @@ func (p *pass) prefetch() {
 	for _, j := range p.waiting {
 		id := j.v.ID
 		m := p.byID[p.out.Reasons[id].Machine]
-		if m == nil || j.start != nil || p.out.Prefetch[m.v.ID] != "" || !p.needsInputs(j, m) {
+		if m == nil || j.start != nil {
 			continue
+		}
+		if why := m.v.Sample.InputFetch.Refusal(id); why != "" && p.needsInputs(j, m) {
+			x := p.out.Reasons[id]
+			x.Detail = "Could not download inputs ahead of launch (" + why + "). Will retry at launch. " + x.Detail
+			p.out.Reasons[id] = x
+			continue
+		}
+		if p.out.Prefetch[m.v.ID] != "" || !p.needsInputs(j, m) {
+			continue
+		}
+		// Preserve the previous scope of worker-token access. Newly
+		// eligible jobs can fetch only explicitly public snapshots. Older
+		// workers cannot enforce this restriction.
+		known := false
+		if d := j.v.SetupDisk; d != nil {
+			for key := range d.Cache {
+				if !m.disk.have[key] {
+					known = true
+					break
+				}
+			}
+		}
+		if !known {
+			if m.v.Sample.InputFetch == nil {
+				continue
+			}
+			if p.out.PublicModelsOnly == nil {
+				p.out.PublicModelsOnly = map[string]bool{}
+			}
+			p.out.PublicModelsOnly[m.v.ID] = true
 		}
 		if p.out.Prefetch == nil {
 			p.out.Prefetch = map[string]string{}

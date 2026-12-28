@@ -149,7 +149,7 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	}
 	// Inputs are a prerequisite for admission. Prefetch runs in the background,
 	// so a cold job keeps the device available to work that is already local.
-	if f := m.v.Sample.InputFetch; f != nil && f.Failed != j.v.ID && r.block == nil && r.missing == nil && !r.trial && j.v.State == contract.StateQueued &&
+	if f := m.v.Sample.InputFetch; f != nil && f.Refusal(j.v.ID) == "" && r.block == nil && r.missing == nil && !r.trial && j.v.State == contract.StateQueued &&
 		j.v.Running == nil && !urgent(j) && !isPrivate(j.v, v) && p.needsInputs(j, m) {
 		at := p.soon(m).Add(r.ready)
 		x := p.reason(contract.ReasonPreparing, m.v.ID, &at, "waiting for its inputs to be cached")

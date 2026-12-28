@@ -597,10 +597,31 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// Heartbeats can change available memory without a durable commit.
 	q.placementVersion.Add(1)
 	// Speculative transfers belong to the policy snapshot that selected them.
-	if q.currentTransferPlan() {
-		reply.Prefetch = q.plan.Prefetch[c.Machine]
-	}
 	m := q.machines[c.Machine]
+	if f := c.Sample.InputFetch; f != nil {
+		// A worker reports just its last refusal. Keep earlier ones locally,
+		// without enlarging check-ins or mutating snapshots already being planned.
+		report := *f
+		if prev := m.sample.InputFetch; prev != nil && f.Failed != "" {
+			report.Refused = prev.Refused
+			if id := prev.Failed; id != "" && id != f.Failed {
+				report.Refused = map[string]string{}
+				for job, why := range prev.Refused {
+					if j := q.jobs[job]; j != nil && j.State == contract.StateQueued {
+						report.Refused[job] = why
+					}
+				}
+				if j := q.jobs[id]; j != nil && j.State == contract.StateQueued {
+					report.Refused[id] = prev.Refusal(id)
+				}
+			}
+		}
+		c.Sample.InputFetch = &report
+	}
+	if hint := q.plan.Prefetch[c.Machine]; hint != "" && q.currentTransferPlan() &&
+		(!q.plan.PublicModelsOnly[c.Machine] || c.Sample.InputFetch != nil) && c.Sample.InputFetch.Refusal(hint) == "" {
+		reply.Prefetch = hint
+	}
 	q.checkinHints.heard(c.Machine, c.Session, now)
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
@@ -1158,7 +1179,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	// The last speculative refusal changes admission. Byte progress already
 	// rides the existing disk write samples.
-	if (a.InputFetch == nil) != (b.InputFetch == nil) || a.InputFetch != nil && a.InputFetch.Failed != b.InputFetch.Failed {
+	if (a.InputFetch == nil) != (b.InputFetch == nil) || a.InputFetch != nil && (a.InputFetch.Failed != b.InputFetch.Failed || a.InputFetch.Failure != b.InputFetch.Failure) {
 		return true
 	}
 	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
@@ -1946,7 +1967,7 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 	q.mu.Lock()
 	id, standing := standbyJob(r.Job)
 	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
+	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
@@ -1956,8 +1977,11 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 		q.mu.Unlock()
 		return inputs, nil
 	}
+	publicOnly := q.plan.PublicModelsOnly[r.Machine]
 	q.mu.Unlock()
-	return launchInputs(spec, dep), nil
+	inputs := launchInputs(spec, dep)
+	inputs.PublicModelsOnly = publicOnly
+	return inputs, nil
 }
 
 func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.PrefetchInputs {

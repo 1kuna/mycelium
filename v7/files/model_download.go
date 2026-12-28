@@ -68,8 +68,8 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 		return err
 	}
 	flags := os.O_RDWR | os.O_CREATE
-	if f.offset == size && size > 0 {
-		flags = os.O_RDONLY
+	if f.offset == size {
+		flags = os.O_RDONLY | os.O_CREATE
 	}
 	file, err := os.OpenFile(path, flags, 0644)
 	if err != nil {

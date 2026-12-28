@@ -20,6 +20,14 @@ import (
 	"mycelium/v7/localfs"
 )
 
+type publicModelsKey struct{}
+
+// PublicModelsOnly restricts a speculative transfer to revisions the hub
+// explicitly offers to everyone, even when the worker has a hub token.
+func PublicModelsOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, publicModelsKey{}, true)
+}
+
 const defaultHub = "https://huggingface.co"
 
 // hub is the model hub this worker fetches snapshots from.
@@ -80,7 +88,7 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 	return s.tree(ctx, key, dir, 0, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
 		partial := ""
 		if !s.private {
-			partial = filepath.Join(s.root, "partial", filepath.Base(key))
+			partial = filepath.Join(s.root, "tmp", "partial", filepath.Base(key))
 		}
 		return s.hub.snapshot(ctx, m, tmp, partial, func(files []sibling) error {
 			return s.apart(guest, tmp, func(a *apart) error {
@@ -156,6 +164,8 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, parti
 		return 0, err
 	}
 	var info struct {
+		Private  *bool     `json:"private"`
+		Gated    any       `json:"gated"`
 		SHA      string    `json:"sha"`
 		Siblings []sibling `json:"siblings"`
 	}
@@ -166,6 +176,9 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, parti
 	}
 	if info.SHA != m.Revision {
 		return 0, fail("input_staging", "not_found", "model_snapshot_revision", errors.New("the hub has no such revision"))
+	}
+	if ctx.Value(publicModelsKey{}) != nil && (info.Private == nil || *info.Private || info.Gated != false) {
+		return 0, fail("input_staging", "permission_denied", "model_requires_launch", nil)
 	}
 	want := map[string]bool{}
 	for _, f := range m.Files {
