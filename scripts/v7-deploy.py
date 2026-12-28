@@ -444,7 +444,9 @@ def main():
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
-    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
+    # Ship 1.26.12's security fixes while conda-forge's newest 1.26 is 1.26.7,
+    # which go.mod and the test environment need. Remove once go.mod moves past it.
+    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='', GOTOOLCHAIN='go1.26.12')
     cfg = json.loads(args.config.read_text())
     return deploy(cfg, args.timeout, prepare_only=args.prepare_only, outage=args.outage)
 
