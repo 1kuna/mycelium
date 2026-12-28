@@ -567,6 +567,9 @@ func supervise(path string, disposable bool) int {
 		if rec.Code == 0 {
 			rec.Code = 125
 		}
+		if p.RAMProbe && started == nil && rec.Fault == faultLauncher {
+			rec.Fault = contract.CauseRAMProbeUnavailable
+		}
 	}
 	if p.Policy.IsolatedBuild && rec.Fault != "" {
 		if !ready && len(setupStderr) > 0 {

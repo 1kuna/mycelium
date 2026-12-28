@@ -2867,6 +2867,90 @@ func TestMixedUnknownWorkBesideProduction(t *testing.T) {
 	}
 }
 
+func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 101, "linux", gpu("cuda:0", "cuda", 64)))
+	w.median = 3 * gb / 10
+	w.machines[0].Inventory.Containment = "cgroup-v2"
+	w.machines[0].Inventory.RAMProbes = true
+	for i, size := range []uint64{61, 16, 4} {
+		model := onGPU(work(fmt.Sprint("model", i), time.Hour, 1, size, "linux"), "cuda", 1)
+		model.v.Class, model.v.Variants[0].FirstRunHost = "interactive", model.ram
+		if i == 2 {
+			model.v.Class = "experiment"
+		}
+		w.submit(model)
+		model.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: model.v.ID, Attempt: 1}, Machine: "a", Class: model.v.Class,
+			StartedAt: w.now.Add(-time.Minute), Cores: 1, Devices: []string{"cuda:0"},
+			Expected: map[string]uint64{"ram": model.ram, "cuda:0": gb},
+		}
+	}
+	for i := range 10 {
+		w.machines[0].Unsized = append(w.machines[0].Unsized, contract.UnsizedRun{
+			Work: contract.WorkKey(fmt.Sprint("past CPU command", i)), RAM: 11 * gb, Well: true, CPU: true,
+			Start: w.now.Add(-time.Hour), End: w.now.Add(-time.Minute),
+		})
+	}
+	small := work("new CPU command", 10*time.Second, 1, 1, "linux")
+	small.ram = w.median
+	w.submit(small)
+	w.submit(work("second CPU command", 10*time.Second, 1, 1, "linux"))
+	for name, change := range map[string]func(*contract.Snapshot){
+		"unsupported kernel limit": func(s *contract.Snapshot) { s.Machines[0].Inventory.RAMProbes = false },
+		"Intel card": func(s *contract.Snapshot) {
+			s.Machines[0].Inventory.Devices = append(s.Machines[0].Inventory.Devices, gpu("xpu:0", "xpu", 32))
+		},
+		"no history": func(s *contract.Snapshot) { s.Machines[0].Unsized = nil },
+		"already tried": func(s *contract.Snapshot) {
+			for i := range s.Jobs {
+				s.Jobs[i].RAMProbeTried = true
+			}
+		},
+	} {
+		s := w.snapshot()
+		change(&s)
+		if pl := New().Plan(s); len(pl.Starts) != 0 {
+			t.Errorf("%s: started %+v", name, pl.Starts)
+		}
+	}
+	pl := New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Expected["ram"] != 11*gb || pl.Starts[0].MemorySources["ram"] != contract.MemoryRAMProbe {
+		t.Fatalf("want one 11 GiB capped start with 20 GiB available: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+}
+
+func TestRAMProbeRetryStillNeedsGrowthRoom(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 92, "linux"))
+	w.median = 4 * gb
+	for _, x := range []struct {
+		name, class string
+		ram         uint64
+	}{{"service", "interactive", 61 * gb}, {"ordinary", "test", 4 * gb}} {
+		j := work(x.name, time.Hour, 1, x.ram/gb, "linux")
+		j.v.Class, j.v.Variants[0].FirstRunHost = x.class, x.ram
+		w.submit(j)
+		j.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: x.class,
+			StartedAt: w.now.Add(-time.Minute), Cores: 1, Expected: map[string]uint64{"ram": x.ram},
+		}
+	}
+	j := work("retry", time.Minute, 1, 4, "linux")
+	j.v.RAMProbeTried, j.v.RAMProbeFloor = true, 8*gb
+	w.submit(j)
+	pl := New().Plan(w.snapshot())
+	if len(pl.Starts) != 0 || !strings.Contains(pl.Reasons[j.v.ID].Detail, "jobs of unknown size") {
+		t.Fatalf("27 GiB must still be held by the growth guard: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+
+	w.jobs["ordinary"].on, w.jobs["ordinary"].ended = nil, true
+	pl = New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Expected["ram"] != 8*gb || pl.Starts[0].MemorySources["ram"] != contract.MemoryGuess {
+		t.Fatalf("want an ordinary 8 GiB guess once the holder leaves: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+}
+
 func TestLevelJobsBesideServices(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 16, 111, "linux"))

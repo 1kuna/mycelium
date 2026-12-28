@@ -999,7 +999,8 @@ const unsizedKept = 256
 
 // noteUnsized remembers how a job of unknown size that ended here did.
 func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKey) {
-	if !guessed(a) || was == nil || was.EndedAt != nil || a.EndedAt == nil || a.StartedAt == nil {
+	probeSucceeded := a.MemorySources["ram"] == contract.MemoryRAMProbe && a.Outcome == contract.OutcomeAccepted
+	if !guessed(a) && !probeSucceeded || was == nil || was.EndedAt != nil || a.EndedAt == nil || a.StartedAt == nil {
 		return
 	}
 	code := ""
@@ -1007,6 +1008,7 @@ func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKe
 		code = a.Cause.Code
 	}
 	run := contract.UnsizedRun{Work: work(), Start: *a.StartedAt, End: *a.EndedAt, RAM: max(a.PeakSamples["ram"], a.Peaks["ram"].Bytes),
+		CPU: a.Target.Platform == "cpu" && len(a.Devices) == 0,
 		Over: a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory ||
 			code == "memory_killed" || code == contract.CauseMemoryOverExpected || code == contract.CauseMemoryHeadroom}
 	run.Well = !run.Over && (a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault)

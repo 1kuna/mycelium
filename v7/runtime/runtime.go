@@ -259,7 +259,18 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 
 	g, attr, err := r.host.newGroup(p)
 	if err != nil {
+		if s.RAMProbe {
+			return nil, &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: contract.CauseRAMProbeUnavailable,
+			}, Err: err}
+		}
 		return nil, err
+	}
+	if s.RAMProbe && !g.contained() {
+		g.close()
+		return nil, &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: contract.CauseRAMProbeUnavailable,
+		}}
 	}
 	p.KernelGroup = g.contained()
 	engineEnv(p)

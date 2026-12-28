@@ -15,6 +15,7 @@ linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
 linux TestNPMModulesView/cgroup covered by the delegated npm test step
 linux TestNPMModulesViewSurvivesAdoptionAndChargesMemory covered by the delegated npm test step
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
+linux TestRAMProbeBesideService a disposable delegated Linux scope without Intel GPUs
 linux TestLaunchTakesOverAnEmptyGroup a delegated cgroup
 linux TestWorkerRestartLeavesItsJobsAlone a systemd user manager
 linux TestEachGPUJobHasItsOwnServer a delegated cgroup

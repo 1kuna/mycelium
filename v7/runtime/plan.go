@@ -31,6 +31,7 @@ type plan struct {
 	Devices     []contract.Device    `json:"devices,omitempty"`
 	Eval        *contract.EvalInputs `json:"eval,omitempty"`
 	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
+	RAMProbe    bool                 `json:"ram_probe,omitempty"`
 	MemoryLimit uint64               `json:"memory_limit,omitempty"`
 	Cores       float64              `json:"cores"`
 	Background  bool                 `json:"background,omitempty"`
@@ -220,7 +221,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		return out
 	}
 
-	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
+	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, RAMProbe: s.RAMProbe,
 		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	if testChild {
 		p.TestScratch = os.Getenv(testScratchEnv)

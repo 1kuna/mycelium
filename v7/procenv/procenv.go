@@ -143,7 +143,7 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 	if l.Interruption > 0 {
 		job[contract.EnvInterruption] = strconv.FormatFloat(l.Interruption.Seconds(), 'f', -1, 64)
 	}
-	if l.MemoryLimit > 0 {
+	if l.MemoryLimit > 0 && !l.RAMProbe {
 		job[contract.EnvMemoryLimit] = strconv.FormatUint(l.MemoryLimit, 10)
 	}
 	if act.Dir != "" {

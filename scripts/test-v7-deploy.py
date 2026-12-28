@@ -225,7 +225,7 @@ esac
 
     def test_release_requires_each_package_to_pass(self):
         events = []
-        for name, expected in (("plan", 1), ("wsl", 0)):
+        for name, expected in (("pour", 1), ("wsl", 0)):
             event = {"Action": "pass", "Package": "mycelium/v7/" + name}
             events.extend([dict(event, Test="TestFixture"), event])
             proof = self.parse_gate_events(events, "./v7/pour", "./v7/wsl")
