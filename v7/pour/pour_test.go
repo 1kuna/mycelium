@@ -2209,7 +2209,7 @@ func TestALoanIsOwedToItsLender(t *testing.T) {
 	}
 }
 
-func TestOpeningSurvivesRAMRefresh(t *testing.T) {
+func TestOpeningSurvivesSampleRefresh(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 16, 32, "linux"))
 	first := work("first", time.Hour, 10, 20, "linux")
@@ -2241,15 +2241,32 @@ func TestOpeningSurvivesRAMRefresh(t *testing.T) {
 	// Even an apparently empty machine must confirm its capacity first.
 	s := w.snapshot()
 	m := box("a", 16, 32, "linux")
-	m.Sample.MemoryStale = true
-	s.Machines[0] = m
 	s.Jobs = s.Jobs[1:]
-	if p := New().Plan(s); len(p.Starts) != 0 || p.Openings["big"] == nil {
-		t.Fatalf("stale capacity: starts %v, openings %v", p.Starts, p.Openings)
+	for _, stale := range []string{"ram", "disk", "confirmation", "missing"} {
+		s.Machines[0] = m
+		switch stale {
+		case "ram":
+			s.Machines[0].Sample.MemoryStale = true
+		case "disk":
+			s.Machines[0].Sample.DiskStale = true
+		case "confirmation":
+			s.Machines[0].AwaitingRAM = true
+		case "missing":
+			s.Machines[0].Sample.Pools = nil
+		}
+		if p := New().Plan(s); len(p.Starts) != 0 || !reflect.DeepEqual(p.Openings["big"], &want) {
+			t.Fatalf("%s: starts %v, openings %v", stale, p.Starts, p.Openings)
+		}
 	}
+	s.Machines[0] = m
 	s.Machines[0].Lost, s.Machines[0].Silent = true, true
 	if New().Plan(s).Openings["big"] != nil {
 		t.Fatal("kept a place on a lost machine")
+	}
+	s.Machines[0] = m
+	s.Machines[0].Sample.Pools[0].FreeBytes = 0
+	if New().Plan(s).Openings["big"] != nil {
+		t.Fatal("kept a place when a fresh reading ruled out the opening")
 	}
 	w.machines[0].Sample.MemoryStale = true
 	w.machines = append(w.machines, box("b", 16, 32, "linux"))
