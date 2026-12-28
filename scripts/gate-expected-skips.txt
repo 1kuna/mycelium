@@ -31,3 +31,7 @@ any TestInterruptedSourceBuildIsNotReused public downloads
 any TestIsolatedUVSourceBuild public downloads
 any TestNativeRegistryWheelSelection public downloads
 any TestPixiBuild pixi and public downloads
+linux TestEngineAdoption disposable Docker and Podman engines
+linux TestEngineSeparation disposable Docker engine
+linux TestEngineCUDA requires an isolated CUDA engine and image
+linux TestProjectWheelUploadAndReuse requires uv
