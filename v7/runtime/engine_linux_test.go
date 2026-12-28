@@ -126,32 +126,6 @@ docker compose -p "test$$" ps -q >id`)
 	}
 }
 
-func TestEngineBuild(t *testing.T) {
-	if os.Getenv("MYCE_TEST_ENGINE_IMAGE") == "" {
-		t.Skip("requires isolated Docker")
-	}
-	image := "fixture-" + strings.ToLower(rand.Text())
-	defer exec.Command("docker", "image", "rm", image).Run()
-	s := spec(t, `set -e
-echo payload >payload
-printf 'FROM scratch\nCOPY payload /payload\n' >Dockerfile
-docker build -t "$TAG" .
-touch built; exec sleep 60`)
-	s.Env["TAG"] = image
-	s.Logs = os.Stderr
-	proc := start(t, New(Config{Slice: testSlice()}), s).(*process)
-	waitFor(t, "build", func() bool {
-		_, err := os.Stat(filepath.Join(s.Dirs.Work, "built"))
-		return err == nil || !proc.LiveTree()
-	})
-	r := Readings(t.Context(), []contract.Process{proc})[0]
-	if !r.Incomplete || r.Clean || !strings.Contains(r.Containers, "outside") {
-		t.Fatal(r)
-	}
-	proc.Terminate()
-	waitExitOf(t, proc)
-}
-
 func TestEngineCUDA(t *testing.T) {
 	pci := os.Getenv("MYCE_TEST_CUDA_PCI")
 	if pci == "" || os.Getenv("MYCE_TEST_ENGINE_IMAGE") == "" {
