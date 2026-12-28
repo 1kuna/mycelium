@@ -125,7 +125,7 @@ Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
 message says to run that job again with `--platform` and a new `--key`. Each
 piece of a fan-out is judged alone. Services and other work without an end
-get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
+get no trials. The queue uses `pour` for these decisions.
 The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
 when added. `rebuild_projects` limits it to the projects it names. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, in trials and in real
 runs alike, so both run the same code.

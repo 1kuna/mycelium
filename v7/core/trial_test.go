@@ -18,7 +18,6 @@ import (
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
@@ -877,8 +876,7 @@ func (brokenBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error
 	return nil, errors.New("the file is gone")
 }
 
-// Intel waits for its own proof that rebuilt programs work there, and a
-// planner that can't use rebuilt forms is given none.
+// Intel waits for its own proof that rebuilt programs work there.
 func TestRebuiltForIntelOnlyWhenAsked(t *testing.T) {
 	t.Parallel()
 	f := newFormRig(t, 1)
@@ -886,7 +884,7 @@ func TestRebuiltForIntelOnlyWhenAsked(t *testing.T) {
 		planner contract.Planner
 		on      []string
 		want    []string
-	}{{pour.New(), nil, []string{"cuda", "metal"}}, {pour.New(), []string{"xpu"}, []string{"xpu"}}, {pour.New(), []string{}, []string{}}, {plan.New(), []string{"metal"}, nil}} {
+	}{{pour.New(), nil, []string{"cuda", "metal"}}, {pour.New(), []string{"xpu"}, []string{"xpu"}}, {pour.New(), []string{}, []string{}}} {
 		f.q.cfg.Planner, f.q.cfg.RebuildFor = tc.planner, tc.on
 		if got := f.q.rebuildFor(); !slices.Equal(got, tc.want) {
 			t.Errorf("rebuild_for %v: %v, want %v", tc.on, got, tc.want)
@@ -1179,28 +1177,27 @@ func TestPiecesKeepTheirOwnKinds(t *testing.T) {
 // way to run it until it has been proven, and gives no reason to wait.
 func TestAFormIsNoReasonToWait(t *testing.T) {
 	t.Parallel()
-	for _, planner := range []contract.Planner{plan.New(), pour.New()} {
-		f := newFormRig(t, 1)
-		f.cfg.Planner = planner
-		f.restart(t)
-		f.home, f.macs[0] = gpuStation(f.rig, "home", "linux", "amd64", "xpu"), gpuStation(f.rig, "mac0", "darwin", "arm64", "metal")
-		mac := f.macs[0]
-		mac.Inventory.RAMBytes *= 4
-		mac.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: mac.Inventory.RAMBytes, FreeBytes: mac.Inventory.RAMBytes}}
-		all := f.home.Inventory.RAMBytes
-		f.home.report(t)
-		mac.report(t)
-		id := f.job(t)
-		f.round(t)
-		if f.live[f.home] == nil {
-			t.Fatal("setup: it didn't start")
-		}
-		f.end(t, f.home, contract.AttemptResult{Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "run", Class: "job", Code: contract.CauseMemoryOverExpected, RAMAtReserve: true},
-			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: all, Expected: all, Clean: true, OverE: true}}})
-		f.round(t)
-		if j := f.read(t, id); j.State != contract.StateFailed {
-			t.Errorf("%T: it needs more than its machine has and is %s", planner, j.State)
-		}
+
+	f := newFormRig(t, 1)
+	f.cfg.Planner = pour.New()
+	f.restart(t)
+	f.home, f.macs[0] = gpuStation(f.rig, "home", "linux", "amd64", "xpu"), gpuStation(f.rig, "mac0", "darwin", "arm64", "metal")
+	mac := f.macs[0]
+	mac.Inventory.RAMBytes *= 4
+	mac.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: mac.Inventory.RAMBytes, FreeBytes: mac.Inventory.RAMBytes}}
+	all := f.home.Inventory.RAMBytes
+	f.home.report(t)
+	mac.report(t)
+	id := f.job(t)
+	f.round(t)
+	if f.live[f.home] == nil {
+		t.Fatal("setup: it didn't start")
+	}
+	f.end(t, f.home, contract.AttemptResult{Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "run", Class: "job", Code: contract.CauseMemoryOverExpected, RAMAtReserve: true},
+		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: all, Expected: all, Clean: true, OverE: true}}})
+	f.round(t)
+	if j := f.read(t, id); j.State != contract.StateFailed {
+		t.Errorf("it needs more than its machine has and is %s", j.State)
 	}
 }
 

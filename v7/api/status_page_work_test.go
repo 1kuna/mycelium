@@ -10,7 +10,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -72,7 +72,7 @@ func BenchmarkStatusPageWithQueue(b *testing.B) {
 		b.Fatalf("seed disposable queue: %v, close: %v", err, closeErr)
 	}
 	q, err := core.Open(core.Config{
-		DB: path, Clock: clock, Planner: plan.New(),
+		DB: path, Clock: clock, Planner: pour.New(),
 		Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) { return nil, nil },
 		Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
 	})

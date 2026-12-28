@@ -2158,7 +2158,7 @@ type IdleSlot struct {
 	Opportunity bool // the author could add a route by adapting the job
 }
 
-// Planner is the pure placement function (package plan).
+// Planner is the pure placement function (package pour).
 type Planner interface {
 	Plan(s Snapshot) Plan
 }
@@ -2172,18 +2172,6 @@ type Rebuilder interface {
 // Deliverer is a planner that also rechecks its own grants.
 type Deliverer interface {
 	Delivery(now time.Time, policy Policy, m MachineView, jobs []JobView) Delivery
-}
-
-// Previewer is a planner that can say what the last count jobs of a snapshot
-// would meet, without placing them.
-type Previewer interface {
-	PreviewReplicas(s Snapshot, count int) []ReplicaQuote
-}
-
-// IdleReleaser is a planner that can say which idle engines should make way
-// for a waiting job, and names none once current is false.
-type IdleReleaser interface {
-	IdleRelease(s Snapshot, idle []IdleEngine, current func() bool) IdleRelease
 }
 
 // Delivery tests planned starts and builds, in grant order, against the
