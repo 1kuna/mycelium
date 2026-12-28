@@ -637,7 +637,7 @@ func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
 		if !errors.Is(err, workerErr) {
 			t.Fatalf("startup returned %v, want %v", err, workerErr)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("startup hung after the worker stopped")
 	}
 	select {

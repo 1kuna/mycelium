@@ -42,6 +42,22 @@ mine==1.0+local
 	}
 }
 
+func TestTranslatedPinsAcceptUVHashOptionSpacing(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, option := range []string{"\t--hash=sha256:", " --hash sha256:"} {
+		t.Run(option, func(t *testing.T) {
+			lock := "torch==2.11.0+xpu" + option + digest + "\n"
+			recipe := &contract.EnvironmentRecipe{Files: map[string][]byte{"requirements.txt": []byte(lock)}}
+			if !usesTorch(recipe) {
+				t.Error("the recipe's exact PyTorch pin was not found")
+			}
+			if got, err := translatedPins(lock); err != nil || got != "torch==2.11.0\n" {
+				t.Errorf("translated pins = %q, %v", got, err)
+			}
+		})
+	}
+}
+
 // A lock made for some systems limits every package to them. Another system
 // needs those packages too, but not the ones its program wants only elsewhere.
 func TestLimitedLockKeepsItsPackages(t *testing.T) {

@@ -32,6 +32,13 @@ Resident pipelines and translated GPU jobs keep scratch on ordinary storage
 so workers can read live pipeline messages and post-exit translation reports.
 Their temporary directories still use the volatile view.
 
+## Discard command output
+
+`advanced: {logs: none}` discards stdout and stderr. Wait still reports the
+exit code and cause. Silence does not count toward stall warnings. The
+setting reaches pieces and resident stages of a logs-off pipeline. Use the
+job's file settings for any files it writes.
+
 ## Checkpoints
 
 `advanced: {resumable: true, checkpoint: local_files}` makes an individual

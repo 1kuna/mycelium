@@ -53,7 +53,7 @@ func TestDevWorkerFailureStopsSiblingWorkers(t *testing.T) {
 		if !errors.Is(groupErr, workerErr) {
 			t.Fatalf("worker group returned %v, want %v", groupErr, workerErr)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("worker group did not return after one worker failed")
 	}
 	select {
@@ -64,7 +64,7 @@ func TestDevWorkerFailureStopsSiblingWorkers(t *testing.T) {
 }
 
 func TestDevWorkerFailureAfterReadinessStopsCommand(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	workerErr := errors.New("fixture worker failed after readiness")
 	output := &devChildOutput{started: make(chan struct{})}

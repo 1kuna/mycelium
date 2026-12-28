@@ -3375,8 +3375,17 @@ func TestCommandExitGuidance(t *testing.T) {
 		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Logs = c.log })}})
 		h.cycle()
 		h.until(h.phase(ref1, contract.PhaseRunning), false)
-		if _, err := io.WriteString(h.runner.spec(0).Logs, c.output); err != nil {
+		spec := h.runner.spec(0)
+		if spec.DiscardOutput != (c.log == "none") {
+			t.Fatal("runtime did not receive the output policy")
+		}
+		if _, err := io.WriteString(spec.Logs, c.output); err != nil {
 			t.Fatal(err)
+		}
+		if c.log == "none" {
+			if info, err := os.Stat(filepath.Join(spec.Dirs.Root, "log")); err != nil || info.Size() != 0 {
+				t.Fatalf("command output was spooled: %v, %v", info, err)
+			}
 		}
 		h.runner.proc(0).exit(contract.Exit{Code: 1})
 		h.until(func() bool { _, ok := h.api.result(); return ok }, false)

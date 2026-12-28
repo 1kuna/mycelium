@@ -339,7 +339,12 @@ twice is one job. Pass `--key NAME` for an intentional repeat. When the local
 receipt shows `submission_unconfirmed` or an `input_import_failure`, rerun the original command
 with the same key and intent, including any `--supersedes` value saved as
 `spec.supersedes` in the local receipt. Uploads resume where they stopped.
-After the queue accepts an entry, Mycelium removes the staged files and keeps the local receipt with the source digest. Any later `myce` command in that checkout also removes staged files left by entries the queue already accepted.
+After the queue accepts an entry, Mycelium removes its staged files and keeps
+the local receipt with the source digest. Later commands clean up interrupted
+removals. To avoid rewriting unchanged files, Mycelium also keeps one
+copy-on-write source snapshot in the shared Git directory under `myce-source/`
+when the filesystem supports it. Linked worktrees share the latest snapshot.
+You can remove it between submissions. Pending uploads have independent copies.
 
 The submit reply and `myce run --entry` JSON output include [`portability`](waiting.md#holds)
 when a variant or placement change could widen coverage. `myce run` and

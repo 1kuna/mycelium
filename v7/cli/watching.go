@@ -2,6 +2,7 @@ package cli
 
 import (
 	"crypto/sha256"
+	"flag"
 	"fmt"
 	"maps"
 	"os"
@@ -102,8 +103,7 @@ func stillWaiting(open map[string]contract.WaitState) string {
 	return "Waiting for " + strings.Join(parts, ", ")
 }
 
-// cutShort is what a wait knew when its time ran out, so its caller needs no
-// status to go on, and the command that needs no second one.
+// cutShort is what a wait knew when its time ran out.
 func cutShort(succeeded []string, ended []outcome, open map[string]contract.WaitState) string {
 	if len(open) == 0 {
 		return ""
@@ -112,6 +112,38 @@ func cutShort(succeeded []string, ended []outcome, open map[string]contract.Wait
 	if len(succeeded)+len(ended) > 0 {
 		done = clauses("\n", fmt.Sprintf("%d succeeded, %d failed or cancelled so far", len(succeeded), len(ended)), strings.Join(outcomeLines(ended), "\n"))
 	}
-	return clauses("\n", done, stillWaiting(open),
-		"To wait once, however long it takes, run this in the background without --timeout: myce wait "+strings.Join(slices.Sorted(maps.Keys(open)), " "))
+	return clauses("\n", done, stillWaiting(open))
+}
+
+// waitAgain repeats the original IDs and mode even if the first snapshot or
+// result download was interrupted. Keep private values in the original call.
+func waitAgain(f *flag.FlagSet) string {
+	again := "Repeat the same wait in the background"
+	if isSet(f, "timeout") {
+		again += " without --timeout"
+	}
+	args := []string{"myce", "wait"}
+	private := false
+	f.Visit(func(o *flag.Flag) {
+		switch o.Name {
+		case "summary", "verbose":
+			if o.Value.String() == "true" {
+				args = append(args, "--"+o.Name)
+			}
+		case "out":
+			args = append(args, "--out="+o.Value.String())
+		case "timeout":
+		default:
+			private = true
+		}
+	})
+	for _, id := range f.Args() {
+		if !simpleWord.MatchString(id) || strings.HasPrefix(id, "-") {
+			private = true
+		}
+	}
+	if command := shellWords(append(args, f.Args()...)); !private && command != "" {
+		return again + ": " + command
+	}
+	return again + "."
 }

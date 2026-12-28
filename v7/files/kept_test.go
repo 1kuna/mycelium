@@ -638,7 +638,7 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 		t.Fatalf("read %d bytes from the holders themselves", direct)
 	}
 	// A cold tier that never had the file does not stand in the way.
-	index := coldInventory{ref}
+	index := coldInventory{refs: []contract.FileRef{ref}}
 	f.q.store.WithColdTier(t.TempDir(), "", 100, &index, contract.NewFakeClock(time.Now()), nil)
 	through()
 }

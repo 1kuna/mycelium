@@ -41,6 +41,7 @@ type plan struct {
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
 	LogStart        int64                         `json:"log_start,omitempty"`
+	DiscardOutput   bool                          `json:"discard_output,omitempty"`
 	StreamLogsOnly  bool                          `json:"stream_logs_only,omitempty"`
 	Policy          policy                        `json:"policy"`
 	Overlay         *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
@@ -54,7 +55,9 @@ type plan struct {
 	GPUServer        string                        `json:"gpu_server,omitempty"`        // the folder of the GPU server in this tree
 }
 
-func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
+func (p *plan) spoolsLogs() bool {
+	return !p.DiscardOutput && !p.StreamLogsOnly && !p.Policy.IsolatedBuild
+}
 
 func (p *plan) needsAttachment() bool { return p.PreparedOverlays || len(p.Policy.ImageCopies) > 0 }
 
@@ -216,7 +219,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
-		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")

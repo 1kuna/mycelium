@@ -26,7 +26,7 @@ func TestOutcomeText(t *testing.T) {
 		{name: "missing tool", failed: true, log: noise + "run.sh: line 3: deno: command not found\n", want: []string{"deno: command not found"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			counts, failures := outcomeText(tc.log, tc.failed, outcomeBytes)
+			counts, failures, _ := outcomeText(reportLog(tc.log), tc.failed, outcomeBytes)
 			if counts != tc.counts || !tc.failed && failures != "" || len(failures) > outcomeBytes+100 {
 				t.Fatalf("counts %q, %d bytes: %q", counts, len(failures), failures)
 			}
@@ -43,8 +43,24 @@ func TestOutcomeText(t *testing.T) {
 		})
 	}
 	many := "=== short test summary info ===\n" + strings.Repeat("FAILED a::b - "+strings.Repeat("x", 100)+"\n", 900)
-	if _, failures := outcomeText(many, true, outcomeBytes); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
+	if _, failures, _ := outcomeText(many, true, outcomeBytes); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
 		t.Fatalf("unbounded failure: %d bytes", len(failures))
+	}
+}
+
+func TestOutcomeDoesNotReadDisabledLogsFromOldQueue(t *testing.T) {
+	api, url := newFake(t)
+	c, err := client.New(client.Config{Queue: url, Token: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "PRIVATE_LEGACY_OUTPUT_MARKER"
+	code := 4
+	j := contract.Job{ID: "job-1", State: contract.StateFailed, ExitCode: &code, Spec: contract.Spec{Logs: "none"}}
+	api.logs[j.ID] = []contract.Log{{Seq: 1, Attempt: 1, Text: marker}}
+	head, detail, note := commandOutcome(t.Context(), c, j, outcomeBytes)
+	if !strings.Contains(head, "exit code 4") || detail != "" || note != "" {
+		t.Fatalf("outcome %q, detail %q", head, detail)
 	}
 }
 
@@ -68,8 +84,8 @@ func TestTrialOutcomes(t *testing.T) {
 	trial := contract.Job{ID: "trial-1", State: contract.StateFailed, ExitCode: &code, AssignedAt: at(0), WorkerStartedAt: at(1), StartedAt: at(5), FinishedAt: at(5)}
 	api.jobs[trial.ID] = &trial
 	var out strings.Builder
-	err = trialOutcomes(t.Context(), stdio{out: &out, err: &out}, c, contract.Job{ID: "job-1", State: contract.StateFailed}, []ran{{"a", trial}})
-	if exitCode(err) != 3 || !strings.Contains(err.Error(), "1 of 1 trials failed: a") || !strings.Contains(out.String(), "with exit code 3 in 4s") {
+	err = trialOutcomes(t.Context(), stdio{out: &out, err: &out}, c, contract.Job{ID: "job-1", State: contract.StateFailed}, []ran{{"a", trial}}, outcomeBytes)
+	if exitCode(err) != 3 || !strings.Contains(err.Error(), "1 of 1 trials failed: a") || !strings.Contains(err.Error(), "with exit code 3 in 4s") {
 		t.Fatalf("%v\n%s", err, &out)
 	}
 }

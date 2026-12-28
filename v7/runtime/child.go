@@ -253,7 +253,7 @@ func supervise(path string, disposable bool) int {
 	finish := func(rec exitRecord) int {
 		// Publish only the typed cause, to both the live stream and the
 		// spool an adopting worker reads. Installer output is private.
-		if c := rec.cause(); c != nil && (p == nil || !p.Policy.IsolatedBuild) {
+		if c := rec.cause(); c != nil && (p == nil || !p.Policy.IsolatedBuild && !p.DiscardOutput) {
 			line := "mycelium: " + c.Code
 			if c.Reason != "" {
 				line += ": " + c.Reason
@@ -341,7 +341,11 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
-	endEngines := superviseEngines(p, io.MultiWriter(log, os.Stdout))
+	var live io.Writer = os.Stdout
+	if p.DiscardOutput {
+		live = io.Discard
+	}
+	endEngines := superviseEngines(p, io.MultiWriter(log, live))
 	defer endEngines()
 	launchCommand := "launch"
 	if p.Policy.IsolatedBuild {
@@ -401,6 +405,9 @@ func supervise(path string, disposable bool) int {
 	} else {
 		cmd.ExtraFiles = append([]*os.File{statusW}, mounts...)
 		cmd.Stderr = &setupStderr
+		if p.DiscardOutput {
+			cmd.Stderr = io.Discard
+		}
 		cmd.WaitDelay = time.Second
 	}
 	ctl, err := cmd.StdinPipe()
@@ -434,7 +441,8 @@ func supervise(path string, disposable bool) int {
 	copied := make(chan struct{})
 	go func() {
 		defer close(copied)
-		relaySupervisorOutput(outR, log, os.Stdout, os.Stderr)
+		defer outR.Close()
+		relaySupervisorOutput(outR, log, live, os.Stderr)
 	}()
 	go func() {
 		for sig := range terms {

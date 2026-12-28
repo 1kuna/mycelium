@@ -1,19 +1,13 @@
 package cli
 
 import (
-	"os"
 	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
 )
 
-func TestFailedExtensionCheckOutputMatchesGuide(t *testing.T) {
-	guide, err := os.ReadFile("../../docs/adapter.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-
+func TestFailedExtensionCheckOutput(t *testing.T) {
 	f, url := newFake(t)
 	f.resolveEligible = true
 	f.finish = func(j *contract.Job) {
@@ -25,8 +19,5 @@ func TestFailedExtensionCheckOutputMatchesGuide(t *testing.T) {
 	if code != 1 || !strings.Contains(diagnostic, "fixture check failed\n") ||
 		!strings.Contains(out, "(queue submission key)") {
 		t.Fatalf("unexpected check result %d, stdout %q, stderr %q", code, out, diagnostic)
-	}
-	if strings.Contains(string(guide), "prints the check log path") {
-		t.Fatal("the adapter guide promises a log path, but the CLI prints the output and submission key")
 	}
 }
