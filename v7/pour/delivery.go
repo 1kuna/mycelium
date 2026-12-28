@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -121,36 +122,50 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 	return true
 }
 
-// CanStage says whether the job a build is for could still use it here.
-func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
+// StageBlocker rechecks whether the job could still use this recipe here.
+func (d *delivery) StageBlocker(v contract.JobView, recipe string) string {
 	j := &job{v: &v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority)}
+	var why string
 	for vi := range v.Variants {
 		r := d.p.price(j, vi, d.m)
-		if r.never == "" && r.block == nil && r.missing != nil && r.missing.Key == recipe && d.m.disk.fits(r.writes, false) {
-			return true
+		switch {
+		case r.never != "":
+			why = cmp.Or(why, r.never)
+		case r.missing == nil || r.missing.Key != recipe:
+			continue
+		case r.block != nil:
+			why = cmp.Or(r.block.Detail, r.block.Code)
+		case !d.m.disk.fits(r.writes, false):
+			why = d.m.disk.short(r.writes)
+		default:
+			return ""
 		}
 	}
-	return false
+	return cmp.Or(why, "the selected recipe is no longer needed on this worker")
 }
 
 // AdmitPreparation charges a build of recipe if there is room for it now. One
 // that replaces another takes over its permit.
-func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, replaces string) bool {
+func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, replaces string) string {
 	m := d.m
 	need := writes{shared: map[string]uint64{"env/" + recipe: bytes}}
 	building := m.v.Environments[recipe].State == contract.EnvironmentBuilding
 	switch room := m.free("ram", nil); {
-	case m.block != nil || replaces == "" && !slices.Contains(m.build.active, recipe) && m.setups <= len(m.build.active):
-		return false
+	case m.block != nil:
+		return cmp.Or(m.block.Detail, m.block.Code)
+	case replaces == "" && !slices.Contains(m.build.active, recipe) && m.setups <= len(m.build.active):
+		return "waiting for a setup permit"
 	case len(m.disk.vols) > 0 && !m.disk.fits(need, false):
-		return false
+		return m.disk.short(need)
 	case building || replaces != "":
-	case m.v.BuildRAM > 0 || m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
-		return false
+	case m.v.BuildRAM > 0:
+		return "waiting for a canceled installer to exit"
+	case m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
+		return waitsForRAM
 	}
 	if replaces == "" && !slices.Contains(m.build.active, recipe) {
 		m.build.active = append(m.build.active, recipe)
 	}
 	m.disk = m.disk.spend(need)
-	return true
+	return ""
 }

@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"fmt"
+	"log"
 	"maps"
 
 	"slices"
@@ -236,27 +237,78 @@ func (q *Queue) builderReturned(lost []contract.LostBuilder) bool {
 
 // selectedBuilds lists the plan's builds this worker could begin now, in
 // rank order. Resource admission follows in grant order.
-func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
-	if !q.currentTransferPlan() || !m.Inventory.RetainsData(m.InteractiveReserveGB) || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
-		c.Sample.DiskStale || c.BuildRAM > 0 {
-		return nil
+func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool, waits map[string]string) []*contract.Build {
+	var common string
+	switch {
+	case q.plan.Failed != nil:
+		common = "waiting for the planner to recover"
+	case !q.currentTransferPlan():
+		common = "waiting for the plan to reflect current policy"
+	case !m.Inventory.RetainsData(m.InteractiveReserveGB):
+		common = "the worker cannot retain environments"
+	case !c.Prewarm:
+		common = "the worker cannot prepare environments"
+	case custodyIncomplete:
+		common = "the worker cannot verify its launch ledger"
+	case m.Leaving:
+		common = "the worker is leaving"
+	case m.Off != "":
+		common = "the worker is off: " + m.Off
+	case c.Sample.DiskStale:
+		common = "awaiting a fresh disk reading"
+	case c.BuildRAM > 0:
+		common = "waiting for a canceled installer to exit"
+	case c.Incomplete:
+		common = "waiting for a complete worker check-in"
 	}
 	var builds []*contract.Build
 	for _, b := range q.plan.Builds[m.ID] {
 		r, state, receipt := b.Recipe, c.Environments[b.Recipe.Key], m.Build(b.Recipe.Key)
+		var why string
 		switch {
+		case state.State == contract.EnvironmentBuilding:
+			continue
+		case slices.Contains(c.Ready, r.Key):
+			why = "the worker reports the environment ready"
+		case common != "":
+			why = common
 		case q.builderReturned(b.LostBuilders):
-		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
-		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
-		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for
-		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
-		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):
-		case receipt != nil && (receipt.Fault != nil || receipt.Ended): // the next plan settles it first
+			why = "the original builder returned with this environment"
+		case r.Key == q.plan.Yields[m.ID]:
+			why = "a job is waiting for this build to release disk"
+		case b.Lead == "":
+			why = "the build has no lead job"
+		case r.PublicPackages && !c.PublicEnvironments:
+			why = "the worker cannot share public environments"
+		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages:
+			why = "the worker cannot build isolated images for unhashed locks"
+		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging():
+			why = "the worker cannot stage the selected target"
+		case state.WaitingToRetry(w.now, c.Sample):
+			why = "waiting to retry the environment build"
+			if state.RetryRAM != nil {
+				why = "waiting for more RAM or a fresh RAM reading before retrying"
+			}
+		case receipt != nil && (receipt.Fault != nil || receipt.Ended):
+			why = "waiting for the last build receipt to settle"
 		default:
 			builds = append(builds, b)
+			continue
 		}
+		waits[r.Key] = why
 	}
 	return builds
+}
+
+// Log transitions only after an accepted check-in. A failed or speculative
+// transaction cannot change the displayed blocker or produce a duplicate log.
+func (q *Queue) publishBuildWaits(m *machine, waits map[string]string) {
+	for key, why := range waits {
+		if m.buildWaits[key] != why {
+			log.Printf("queue: environment %q on %s was not offered: %q", key, m.rec.ID, why)
+		}
+	}
+	m.buildWaits = waits
 }
 
 // canReplace says whether the build b was planned to take over from is still

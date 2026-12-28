@@ -423,7 +423,7 @@ func TestOpeningAdmissionDifferential(t *testing.T) {
 		if early {
 			before = nil
 		}
-		built := d.AdmitPreparation(before, "image", 2*gb, "")
+		built := d.AdmitPreparation(before, "image", 2*gb, "") == ""
 		if built != (buildOn(pl, local.ID) != nil) {
 			t.Fatalf("case %d early=%v: builder delivery %v, plan %+v", i, early, built, pl)
 		}

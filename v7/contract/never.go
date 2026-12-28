@@ -7,6 +7,24 @@ import (
 	"strings"
 )
 
+// PlacementJob carries the submitted identity and policy into compatibility
+// checks. The queue adds live state and the caller supplies the variant.
+func (p Policy) PlacementJob(s Spec) JobView {
+	_, inParts := s.Files[FirstSourcePart]
+	j := JobView{Project: s.Project, Class: s.EffectiveClass(),
+		Allowed: p.AllowedMachines(s), Excluded: s.ExcludedMachines, Closed: p.Closed(s.EffectiveClass()),
+		ResidentStage: s.AuthoringOrigin == "pipeline_replica", SourceInParts: inParts,
+		Ephemeral: s.WorkerData == WorkerDataEphemeral, Extension: s.Extension,
+		Recheck: len(s.ExtensionCheck) != 0, CheckIdentity: s.CheckIdentity(), PlacementCost: s.PlacementCost}
+	if s.RequirementReasons["host"] != "" && len(s.AllowedMachines) == 1 {
+		j.PinHost = s.AllowedMachines[0]
+	}
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		j.PinDevice = s.Needs.GPU.Devices[0]
+	}
+	return j
+}
+
 // Never says why m can never run j as v, whatever else runs there and however
 // long j waits: "" means it can. How much memory, disk or how many cards j
 // needs is not its concern. pending names a tool the worker has not looked for

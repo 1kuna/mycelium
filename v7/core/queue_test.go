@@ -2817,11 +2817,11 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 		}},
 	}
 	w := &txn{now: c.Sample.At}
-	if builds := q.selectedBuilds(w, m, c, false); len(builds) != 0 {
+	if builds := q.selectedBuilds(w, m, c, false, make(map[string]string)); len(builds) != 0 {
 		t.Fatalf("replayed a stale plan without enough RAM to retry %+v", builds)
 	}
 	c.Sample.Pools[0].FreeBytes++
-	if builds := q.selectedBuilds(w, m, c, false); len(builds) != 1 {
+	if builds := q.selectedBuilds(w, m, c, false, make(map[string]string)); len(builds) != 1 {
 		t.Fatalf("fresh evidence of improved RAM did not reopen preparation: %+v", builds)
 	}
 }

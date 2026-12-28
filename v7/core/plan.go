@@ -144,14 +144,16 @@ func (d *rechecks) ResendFits(expected map[string]uint64, whole bool, devices []
 	return ok
 }
 
-func (d *rechecks) CanStage(j contract.JobView, recipe string) (ok bool) {
-	d.ask(func(to contract.Delivery) { ok = to.CanStage(j, recipe) })
-	return ok
+func (d *rechecks) StageBlocker(j contract.JobView, recipe string) (why string) {
+	why = "the planner crashed checking preparation"
+	d.ask(func(to contract.Delivery) { why = to.StageBlocker(j, recipe) })
+	return why
 }
 
-func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) (ok bool) {
-	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk, replaces) })
-	return ok
+func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) (why string) {
+	why = "the planner crashed checking preparation"
+	d.ask(func(to contract.Delivery) { why = to.AdmitPreparation(openings, recipe, disk, replaces) })
+	return why
 }
 
 func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
@@ -556,17 +558,12 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
-	_, inParts := j.Spec.Files[contract.FirstSourcePart]
-	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
-		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
-		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
-	v.Allowed, v.Excluded, v.Closed = q.policy.AllowedMachines(s), s.ExcludedMachines, q.policy.Closed(s.EffectiveClass())
-	v.PinHost, v.PinDevice = pinsOf(s)
-	v.PlacementCost = s.PlacementCost
-	v.Recheck = len(s.ExtensionCheck) > 0
+	v := q.policy.PlacementJob(s)
+	v.ID, v.Priority, v.State = j.ID, j.Priority, j.State
+	v.Variants, v.Refusals = q.variants[j.ID], j.Refusals
+	v.NoGPUServer = j.GPUServerLosses >= maxGPUServerLosses
 	v.VerifiedOnly = s.VerifiedOnly
-	v.CheckIdentity = s.CheckIdentity()
 	if !v.Recheck {
 		v.ParityKinds = productionKinds(q.approvals, s.Project, s.EffectiveClass(), q.extensionFor(s))
 	}

@@ -237,3 +237,51 @@ func TestTimedHostOlderMachineWriter(t *testing.T) {
 		t.Fatal("old queue erased hold", got.Holds)
 	}
 }
+
+func TestTimedHostHoldAllowsSharedBuild(t *testing.T) {
+	t.Parallel()
+	r := liveRig(t)
+	w := r.station("worker")
+	w.Inventory.WheelImages, w.Inventory.IsolatedEnvironmentBuilds = true, "ready"
+	w.Prewarm, w.PrewarmReceipts = true, true
+	w.Sample.DiskAt = t0
+	w.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+		TotalBytes: 48 << 30, FreeBytes: 48 << 30, RoomBytes: 16 << 30, LentBytes: 16 << 30}}
+	w.report(t)
+	_, err := r.SetHostOff(t.Context(), timedHold(r, "allowed/eval"))
+	must(t, err)
+
+	s := isolatedStagingSpec(t)
+	s.Project, s.Class = "blocked", "eval"
+	blocked := r.queue(t, s)
+	s.Project = "allowed"
+	allowed := r.queue(t, s)
+	r.plan(t)
+
+	view, err := r.View(t.Context())
+	must(t, err)
+	builds := view.Plan.Builds[w.Machine]
+	if len(builds) != 1 || builds[0].Lead != allowed.ID || len(builds[0].Jobs) != 1 {
+		t.Fatalf("want only the allowed job to claim the shared build, got %+v", builds)
+	}
+	if j := r.read(t, blocked.ID); j.Hold == nil || j.Hold.Code != contract.ReasonMachineOff {
+		t.Fatalf("want the other job held, got %+v", j.Hold)
+	}
+	want := builds[0].Recipe.Key
+
+	w.Incomplete = true
+	if reply := w.idle(t); reply.PrepareKey != "" {
+		t.Fatal("offered the build on an incomplete check-in")
+	}
+	if j := r.read(t, allowed.ID); j.Hold == nil || !strings.Contains(j.Hold.Detail, "complete worker check-in") {
+		t.Fatalf("want delivery blocker in status, got %+v", j.Hold)
+	}
+
+	w.Incomplete = false
+	if reply := w.idle(t); reply.PrepareKey != want || reply.PrepareID == "" {
+		t.Fatalf("planned build %q never reached the idle worker: %+v", want, reply)
+	}
+	if j := r.read(t, allowed.ID); j.Hold == nil || strings.Contains(j.Hold.Detail, "complete worker check-in") {
+		t.Fatalf("want the delivery blocker cleared, got %+v", j.Hold)
+	}
+}
