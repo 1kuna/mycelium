@@ -51,8 +51,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteExtensions, s.extensions)
 	m.HandleFunc(contract.RouteReceiver, s.receiver)
 
-	// The file store owns every /api/files/ route: its bytes, its floor,
-	// input claims and checkpoint resume reads.
+	// The file store owns every /api/files/ route.
 	m.Handle(filesPrefix, s.blobs)
 
 	m.HandleFunc(contract.RoutePrefetch, s.prefetch)
