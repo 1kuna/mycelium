@@ -145,7 +145,8 @@ func TestMachineAlertProcesses(t *testing.T) {
 		t.Fatal("missing refusal")
 	}
 	status.Store(204)
-	set()
+	f.command(ctx, env, f.old, "queue", "alerts", "test")
+	next("test", 1, 204)
 	if next("down", 2, 204).DeliveryID != refused.DeliveryID {
 		t.Fatal("lost refusal")
 	}

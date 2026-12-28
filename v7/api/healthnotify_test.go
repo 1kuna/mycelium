@@ -83,24 +83,76 @@ func TestMachineAlertWindows(t *testing.T) {
 	if n := s.Pending[0]; len(n.Machines) != 2 || n.Machines[0].Name != "first" || n.Kind != "down" {
 		t.Fatal(n)
 	}
+	down := s.Pending[0]
+	s.Pending = nil // acknowledged
 	for i := range 2 {
 		v.Machines[i].LastSeen = time.Time{}
 		v.Machines[i].Silent = false
 	}
 	v.OpenedAt = t0.Add(6 * time.Minute)
-	check(6*time.Minute, 1)
+	check(6*time.Minute, 0)
 	for i := range 2 {
 		v.Machines[i].Fresh = true
 	}
-	check(7*time.Minute, 1)
+	check(7*time.Minute, 0)
 	v.Machines[0].Fresh = false
-	check(8*time.Minute, 1)
+	check(8*time.Minute, 0)
 	v.Machines[0].Fresh = true
-	check(9*time.Minute, 1)
-	check(10*time.Minute, 1)
-	check(11*time.Minute, 2)
-	check(12*time.Minute, 2)
-	if n := s.Pending[1]; n.Kind != "back" || n.OutageID != s.Pending[0].OutageID || n.DeliveryID == s.Pending[0].DeliveryID {
+	check(9*time.Minute, 0)
+	check(10*time.Minute, 0)
+	check(11*time.Minute, 1)
+	check(12*time.Minute, 1)
+	if n := s.Pending[0]; n.Kind != "back" || n.OutageID != down.OutageID || n.DeliveryID == down.DeliveryID {
 		t.Fatal(n)
+	}
+}
+
+func TestMachineAlertLongRestart(t *testing.T) {
+	var s notices
+	steady := map[string]time.Time{}
+	v := contract.View{At: t0, OpenedAt: t0, Machines: []contract.MachineView{{ID: "quick", LastSeen: t0}, {ID: "slow", LastSeen: t0}, {ID: "lost", LastSeen: t0}}}
+	s.observe(v, steady)
+	v.OpenedAt = t0.Add(15 * time.Minute)
+	for i := range v.Machines {
+		v.Machines[i].Silent = true
+	}
+	v.Machines[2].LastSeen = time.Time{}
+	for second := 0; second <= 300; second += 5 {
+		v.At = v.OpenedAt.Add(time.Duration(second) * time.Second)
+		for i, after := range []int{5, 60} {
+			if second >= after {
+				v.Machines[i].Silent = false
+				v.Machines[i].LastSeen = v.At
+				v.Machines[i].Fresh = true
+			}
+		}
+		s.observe(v, steady)
+		if second < 300 && len(s.Pending) > 0 {
+			t.Fatal(s.Pending)
+		}
+	}
+	if len(s.Pending) != 1 || len(s.Pending[0].Machines) != 1 || s.Pending[0].Machines[0].ID != "lost" {
+		t.Fatal(s.Pending)
+	}
+}
+
+func TestMachineAlertNoStalePairs(t *testing.T) {
+	var s notices
+	steady := map[string]time.Time{}
+	for day := range 10 {
+		last := t0.Add(time.Duration(day) * 24 * time.Hour)
+		v := contract.View{At: last.Add(downWait), Machines: []contract.MachineView{{ID: "worker", Silent: true, LastSeen: last}}}
+		s.observe(v, steady)
+		if len(s.Pending) != 1 {
+			t.Fatal(s.Pending)
+		}
+		v.Machines[0].Silent = false
+		v.Machines[0].Fresh = true
+		s.observe(v, steady)
+		v.At = v.At.Add(backWait)
+		s.observe(v, steady)
+		if len(s.Pending) != 0 || len(s.Open) != 0 {
+			t.Fatal(s)
+		}
 	}
 }

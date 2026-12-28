@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -32,7 +33,7 @@ type destination struct {
 	Revision int64
 }
 
-func noticePath(db string) string { return filepath.Join(filepath.Dir(db), "machine-alerts.json") }
+func noticePath(db string) string { return filepath.Join(filepath.Dir(db), "machine-alerts") }
 
 // Only a local operator can install an executable. Never accept commands
 // through the fleet API, replicate the URL or include it in diagnostics.
@@ -44,16 +45,12 @@ func SetAlerts(db, address string) error {
 	if !filepath.IsAbs(address) && noticeHosts(address).check(address) != nil {
 		return errors.New("use an absolute executable path or a webhook URL")
 	}
-	b, err := json.Marshal(destination{address, time.Now().UnixNano()})
-	if err != nil {
-		return err
-	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".alerts-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(b)
+	_, err = f.WriteString(address)
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
@@ -70,11 +67,17 @@ func noticeHosts(address string) destinations {
 }
 
 func readDestination(db string) (d destination, err error) {
-	b, err := os.ReadFile(noticePath(db))
-	if err == nil {
-		err = json.Unmarshal(b, &d)
+	f, err := os.Open(noticePath(db))
+	if err != nil {
+		return d, err
 	}
-	return
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return d, err
+	}
+	b, err := io.ReadAll(f)
+	return destination{string(b), info.ModTime().UnixNano()}, err
 }
 
 func TestAlerts(ctx context.Context, db string) error {
@@ -86,6 +89,10 @@ func TestAlerts(ctx context.Context, db string) error {
 	n.Kind, n.DeliveryID, n.Title, n.Text = "test", n.OutageID+"/test", "Mycelium test", "This is a test of machine alerts."
 	if reason, _ := d.send(ctx, n); reason != "" {
 		return fmt.Errorf("test was not accepted (%s)", reason)
+	}
+	now := time.Now()
+	if err := os.Chtimes(noticePath(db), now, now); err != nil {
+		return errors.New("test accepted but could not resume alerts")
 	}
 	return nil
 }
@@ -154,19 +161,28 @@ func (s *notices) observe(v contract.View, steady map[string]time.Time) {
 			watch = true
 			fresh = fresh && current[host.ID].Fresh
 		}
-		if !fresh || !watch {
+		if !fresh {
 			delete(steady, n.OutageID)
-			return !watch
-		}
-		start, ok := steady[n.OutageID]
-		if !ok {
-			steady[n.OutageID] = v.At
 			return false
 		}
-		if v.At.Sub(start) < backWait {
-			return false
+		if watch {
+			start, ok := steady[n.OutageID]
+			if !ok {
+				steady[n.OutageID] = v.At
+				return false
+			}
+			if v.At.Sub(start) < backWait {
+				return false
+			}
 		}
 		delete(steady, n.OutageID)
+		// A pending opening was never acknowledged. Do not replay a
+		// resolved incident when a destination returns days later.
+		before := len(s.Pending)
+		s.Pending = slices.DeleteFunc(s.Pending, func(p contract.HealthNotification) bool { return p.DeliveryID == n.DeliveryID })
+		if len(s.Pending) != before || !watch {
+			return true
+		}
 		n.Kind, n.DeliveryID = "back", n.OutageID+"/back"
 		n.Title = n.Machines[0].Name + " is back"
 		if len(n.Machines) > 1 {
@@ -184,7 +200,8 @@ func (s *notices) observe(v contract.View, steady map[string]time.Time) {
 			continue
 		}
 		last := m.LastSeen
-		if last.IsZero() {
+		// Queue downtime is never evidence of worker downtime.
+		if last.Before(v.OpenedAt) {
 			last = v.OpenedAt
 		}
 		// Check-ins are staggered. Wait for the last member of a shared
@@ -256,7 +273,8 @@ func RunAlerts(ctx context.Context, q contract.Queue, db string, clock contract.
 			if err := contract.Confirm(q); err != nil {
 				return err
 			}
-			reason, paused := d.send(ctx, s.Pending[0])
+			n := s.Pending[0]
+			reason, paused := d.send(ctx, n)
 			if reason != "" {
 				if ctx.Err() != nil {
 					return nil

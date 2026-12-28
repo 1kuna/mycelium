@@ -1,29 +1,45 @@
 # Machine alerts
 
-Mycelium can notify one destination when a machine has stopped checking in
-for five minutes, and when it has checked in steadily for two minutes.
-Short interruptions, machines placed off for maintenance, and machines that
-have never checked in are ignored.
+On the computer running the queue, choose **one** destination. The queue
+picks up changes within a few seconds without a restart.
 
-Set a destination on the queue machine. Give it an HTTPS URL, or an absolute
-executable path. The executable receives the same JSON that a URL receives on
-standard input.
+- **Webhook** — save the HTTPS URL in a private file, then run
+  `myce queue alerts set < webhook-url`. The receiver gets a JSON POST.
+  Private HTTP receivers also work. Redirects are refused.
+- **Executable** — run
+  `printf '%s\n' "$HOME/bin/notify" | myce queue alerts set`.
+  The queue runs this exact path without arguments and passes JSON on stdin.
+- **Apprise** — with Apprise configured for the queue account and
+  `jq` installed, save the following as `~/bin/notify`, run
+  `chmod +x ~/bin/notify` and use the executable option above.
+  Use absolute tool paths if the service has a different PATH.
 
-    printf '%s\n' https://example.test/mycelium-alerts | myce queue alerts set
-    myce queue alerts test
-    myce health
+  ```sh
+  #!/bin/sh
+  message=$(jq -er .text) || exit 78
+  exec apprise -b "$message"
+  ```
 
-The test is marked with `"kind":"test"`. A URL is accepted for any HTTP 2xx
-response. A command is accepted for exit status 0. Exit status 78 and HTTP
-400, 401, 403, 404, or 422 mean that the destination needs fixing. Other
-failures retry with the same `delivery_id`. The queue keeps running if a
-destination is unavailable.
+Run `myce queue alerts test`. Look for “Destination accepted the test alert”
+and check the destination for a marked test. Acceptance confirms the receiver
+acknowledged it. Use `myce health` to see how long delivery has been failing.
+Use `myce queue alerts off` to disable delivery.
 
-Example command destinations include a small script that calls a provider
-CLI, `apprise` installed separately, or an internal notifier. Keep credentials
-in that program's own configuration. Do not put them in the queue database or
-the command line.
+After five minutes without check-ins you get one down message. After two
+minutes of steady check-ins you get one back message. Machines lost together
+share a message. Queue downtime does not count. For longer planned restarts
+and upgrades use `myce host off HOST --reason maintenance` beforehand and
+`myce host on HOST` afterwards. Active host holds also suppress alerts.
 
-The old `--health-hook` remains available for existing installations. It
-continues to receive every health alert and is separate from these
-person-facing machine alerts.
+## Receiver contract
+
+Every message has `kind` (test, down or back), `title`, `text`, `since`
+(RFC 3339), `machines` (each with `id` and `name`), `outage_id` shared
+by the pair and a unique `delivery_id`. Deduplicate by delivery ID in case
+the queue restarts before saving an acknowledgement.
+
+HTTP 2xx or exit 0 accepts. HTTP 400, 401, 403, 404, 422 or exit 78 pauses
+delivery until you fix the receiver and successfully test it or set the
+destination again. Other failures retry. If the outage ends before the down
+message is accepted, the queue drops the pair. An accepted down still gets
+its recovery. The separate `--health-hook` keeps receiving all health alerts.
