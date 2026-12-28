@@ -2,6 +2,7 @@ package pour
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -4585,3 +4586,78 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 
 // Replay saved grants after a restart. A busier CPU alone must not undo
 // a grant, while maintenance and a tighter project limit still apply.
+func TestSavedGrantDelivery(t *testing.T) {
+	for _, n := range []int{2, 4, 8} {
+		w := newWorld(box("m", 16, 64, "linux"))
+		for i := range n {
+			j := work(fmt.Sprint(i), time.Minute, 1, 1, "linux")
+			j.v.Variants[0].FirstRunHost = gb
+			w.submit(j)
+		}
+		s := w.snapshot()
+		raw, err := json.Marshal(New().Plan(s).Starts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var starts []contract.Start
+		if err = json.Unmarshal(raw, &starts); err != nil || len(starts) != n {
+			t.Fatalf("recovered %d of %d: %v", len(starts), n, err)
+		}
+		for _, mode := range []string{"busy", "off", "limited"} {
+			m, policy := s.Machines[0], s.Policy
+			switch mode {
+			case "busy":
+				m.Sample.FreeCPUs = 0
+			case "off":
+				m.Off = "maintenance"
+			case "limited":
+				policy.Limits = map[string]int{"p": 1}
+			}
+			d := New().(contract.Deliverer).Delivery(s.Now, policy, m, slices.Clone(s.Jobs))
+			for i, st := range starts {
+				lacks, _ := d.Check(st)
+				want := mode == "busy" || mode == "limited" && i == 0
+				if (lacks == "") != want {
+					t.Fatalf("%s grant %d: want offer %t, lacks %q", mode, i, want, lacks)
+				}
+			}
+		}
+	}
+}
+
+func TestYieldFencePassCost(t *testing.T) {
+	var cards []contract.Device
+	for i := range 14 {
+		cards = append(cards, gpu(fmt.Sprintf("cuda:%d", i), "cuda", 8))
+	}
+	for _, tc := range []struct {
+		name      string
+		cores     int
+		ram, disk uint64
+	}{
+		{"cores", 12, 64, 0}, {"RAM", 16, 48, 0}, {"scratch", 16, 64, 500 * gb},
+	} {
+		allocs := func(width uint64) float64 {
+			w := newWorld(box("m", tc.cores, tc.ram, "linux", cards...))
+			waiter := onGPU(work("waiter", time.Minute, 8, 32, "linux"), "cuda", 8)
+			waiter.v.PinDevice = "cuda:0"
+			older := onGPU(work("older", time.Minute, 8, 32, "linux"), "cuda", width*8)
+			older.v.YieldTo = waiter.v.ID
+			older.v.Variants[0].Shardable = true
+			for _, j := range []*truth{older, waiter} {
+				v := &j.v.Variants[0]
+				v.MinCPUCores, v.MinScratch, v.FirstRunHost, v.FirstRunDevice = 8, tc.disk, 32*gb, j.card
+			}
+			w.submit(older, waiter)
+			s := w.snapshot()
+			s.Jobs[0].Queued = t0.Add(-2 * time.Hour)
+			if p := New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Job != "waiter" {
+				t.Fatalf("%s: wrong starts %+v", tc.name, p.Starts)
+			}
+			return testing.AllocsPerRun(3, func() { New().Plan(s) })
+		}
+		if one, many := allocs(14), allocs(7); many > 2*one {
+			t.Errorf("%s: %.0f allocations with one set, %.0f with 3432", tc.name, one, many)
+		}
+	}
+}
