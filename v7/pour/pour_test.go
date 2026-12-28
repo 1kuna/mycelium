@@ -20,6 +20,53 @@ import (
 
 const gb = uint64(1) << 30
 
+func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
+	m := box("a", 32, 128, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32))
+	m.Allowance = 15 * time.Second
+	other := onGPU(work("other", 2*time.Hour, 2, 8, "linux"), "xpu", 20)
+	head := onGPU(work("head", time.Hour, 2, 8, "linux"), "xpu", 20)
+	for _, j := range []*truth{other, head} {
+		j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = j.ram, j.card
+	}
+	head.v.Class, head.v.PinDevice = "production", "xpu:0"
+	other.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: other.v.ID, Attempt: 1}, Machine: m.ID, Devices: []string{"xpu:1"},
+		Cores: 2, Expected: map[string]uint64{"ram": other.ram, "xpu:1": other.card},
+		StartedAt: t0.Add(-time.Hour), Class: other.v.Class,
+	}
+	w := newWorld(m)
+	w.submit(other, head)
+	s := w.snapshot()
+	s.Machines[0].Running = append(s.Machines[0].Running, contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: "previous", Attempt: 2}, Machine: m.ID,
+		Devices: []string{"xpu:0"}, Whole: true, Expected: map[string]uint64{"ram": 4 * gb},
+		Stopping: true, Inactive: true, UnconfirmedCustody: true,
+	})
+	for _, age := range []time.Duration{0, 30 * time.Minute} {
+		s.Now = t0.Add(age)
+		p := New().Plan(s)
+		r := p.Reasons[head.v.ID]
+		if r.Code != contract.ReasonCustodyUnconfirmed || r.Owner != contract.OwnerOperator || r.By != nil ||
+			r.Machine != m.ID || !strings.Contains(r.Detail, "previous/2") ||
+			len(p.Fences) != 0 || len(p.Starts) != 0 || len(p.Stops) != 0 {
+			t.Fatalf("after %s: reason %+v, starts %+v, stops %+v, fences %+v", age, r, p.Starts, p.Stops, p.Fences)
+		}
+	}
+	s.Now = t0
+	s.Jobs[1].PinDevice = ""
+	p := New().Plan(s)
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != other.v.ID || p.Stops[0].For != head.v.ID ||
+		p.Reasons[head.v.ID].Code != contract.ReasonReleasing || len(p.Starts) != 0 {
+		t.Fatalf("production should reclaim the other card: stops %+v, reasons %+v, starts %+v", p.Stops, p.Reasons, p.Starts)
+	}
+	s.Machines[0].Running = s.Machines[0].Running[:1]
+	s.Jobs[1].PinDevice = "xpu:0"
+	p = New().Plan(s)
+	if len(p.Starts) != 1 || p.Starts[0].Job != head.v.ID || !slices.Equal(p.Starts[0].Devices, []string{"xpu:0"}) || len(p.Stops) != 0 {
+		t.Fatalf("starts after exact release: %+v, stops %+v", p.Starts, p.Stops)
+	}
+}
+
 func TestContainerStopReleasesOnlyProcessRAM(t *testing.T) {
 	w := newWorld(box("a", 4, 11, "linux"))
 	j := work("service", time.Hour, 1, 9, "linux")

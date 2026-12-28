@@ -967,7 +967,7 @@ func (s *storeEntries) Remove(_ context.Context, key string) error {
 func TestRefusedLaunchAsksForRoom(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	e, sweep, root, start := ledgerQueue(t, pour.New())
+	e, sweep, root, start := ledgerQueue(t)
 	store := &storeEntries{}
 	sweep.Register(store)
 	reserve := func() error { return files.CheckHeadroom(e.ctx, sweep, root, 3*gib) }
@@ -1012,7 +1012,7 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 // ledgerQueue is a queue whose one worker, m1, lends 8 GiB from a real
 // ledger of a disk with ample room, however full the machine's own is. checkin
 // reports a minute later and does what the reply asks of it.
-func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract.Sweeper, root string, checkin func(...contract.AttemptReport) *contract.Directive) {
+func ledgerQueue(t *testing.T) (e *env, sweep contract.Sweeper, root string, checkin func(...contract.AttemptReport) *contract.Directive) {
 	const gib = 1 << 30
 	e = newEnv(t)
 	e.cfg.Planner = pour.New()
@@ -1045,7 +1045,7 @@ func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract
 func TestDiskThatCantBeFreed(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	e, sweep, root, checkin := ledgerQueue(t, pour.New())
+	e, sweep, root, checkin := ledgerQueue(t)
 	store := &storeEntries{entries: []contract.CacheEntry{
 		{Key: "running", Volume: root, Bytes: 4 * gib, InUse: true},
 		{Key: "model", Volume: root, Bytes: 3 * gib},
@@ -1083,7 +1083,7 @@ func TestDiskThatCantBeFreed(t *testing.T) {
 func TestHeldDiskCountsOnce(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	e, sweep, root, checkin := ledgerQueue(t, pour.New())
+	e, sweep, root, checkin := ledgerQueue(t)
 	checkin()
 	submit := func(size uint64) {
 		s := spec("x")
@@ -1116,7 +1116,7 @@ func TestHeldDiskCountsOnce(t *testing.T) {
 func TestFreedDiskGoesToWaitingProduction(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	e, sweep, root, checkin := ledgerQueue(t, pour.New())
+	e, sweep, root, checkin := ledgerQueue(t)
 	running, err := sweep.Need(e.ctx, root, 5*gib)
 	must(t, err)
 	path := filepath.Join(root, "build")
@@ -1162,7 +1162,7 @@ func TestRepeatedRefusalsSlowDown(t *testing.T) {
 	{
 		for need, most := range map[string]int{"both": 1, "unknown": 8} {
 			t.Run(need, func(t *testing.T) {
-				e, sweep, root, checkin := ledgerQueue(t, pour.New())
+				e, sweep, root, checkin := ledgerQueue(t)
 				checkin()
 				s := spec("x")
 				s.Disk = &contract.DiskNeeds{MinScratchBytes: 5 * gib}
@@ -1211,7 +1211,7 @@ func refusedDisk(ref contract.AttemptRef, retry contract.Refusal) contract.Attem
 func TestDelayedProductionKeepsItsRoom(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	e, sweep, root, checkin := ledgerQueue(t, pour.New())
+	e, sweep, root, checkin := ledgerQueue(t)
 	checkin()
 	path := filepath.Join(root, "build")
 	build, err := sweep.Reserve(files.WithSpare(e.ctx), contract.DiskWrite{Path: path, Bytes: 2 * gib})
@@ -1255,7 +1255,7 @@ func TestDelayedProductionKeepsItsRoom(t *testing.T) {
 func TestOtherWorkStartsBesideKeptRoom(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	e, sweep, root, checkin := ledgerQueue(t, pour.New())
+	e, sweep, root, checkin := ledgerQueue(t)
 	checkin()
 	submit := func(class string, size uint64) string {
 		s := spec(class)
@@ -1325,7 +1325,7 @@ func TestRefusalsCostOtherWorkLittle(t *testing.T) {
 			{"disk short", 1, 5 * gib, 4 * gib, 5 * time.Minute, 90, 0},
 		} {
 			t.Run(c.name, func(t *testing.T) {
-				e, sweep, root, _ := ledgerQueue(t, pour.New())
+				e, sweep, root, _ := ledgerQueue(t)
 				id, err := localfs.Volume(root)
 				must(t, err)
 				submit := func(class string, disk uint64) string {
@@ -1414,7 +1414,7 @@ func TestRefusedInputArrives(t *testing.T) {
 	{
 		for _, inUse := range []bool{true, false} {
 			t.Run(fmt.Sprint("in use ", inUse), func(t *testing.T) {
-				e, sweep, root, checkin := ledgerQueue(t, pour.New())
+				e, sweep, root, checkin := ledgerQueue(t)
 				store := &storeEntries{}
 				sweep.Register(store)
 				checkin()
