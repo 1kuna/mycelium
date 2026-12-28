@@ -411,23 +411,36 @@ func taskRSS(path string) (uint64, error) {
 	defer file.Close()
 	var bytes uint64
 	seen := 0
+	var hasRSS, complete bool
 	sc := bufio.NewScanner(file)
 	for sc.Scan() {
 		k, v, ok := strings.Cut(sc.Text(), ":")
-		if ok && k == "State" {
+		if !ok {
+			continue
+		}
+		switch k {
+		case "State":
 			state := strings.TrimSpace(v)
 			if strings.HasPrefix(state, "Z") || strings.HasPrefix(state, "X") {
 				return 0, syscall.ESRCH
 			}
-		}
-		if ok && (k == "RssAnon" || k == "RssShmem") {
+		case "VmRSS":
+			hasRSS = true
+		case "RssAnon", "RssShmem":
 			kb, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
 			bytes += kb << 10
 			seen++
+		case "nonvoluntary_ctxt_switches":
+			complete = true
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return 0, err
+	}
+	// Linux drops the address space before reporting an exiting task as a
+	// zombie. Without an address space, status omits both RSS fields.
+	if seen == 0 && !hasRSS && complete {
+		return 0, syscall.ESRCH
 	}
 	if seen != 2 {
 		return 0, fmt.Errorf("%s lacks RssAnon or RssShmem", path)
