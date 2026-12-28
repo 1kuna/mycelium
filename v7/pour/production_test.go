@@ -339,3 +339,25 @@ func TestProductionDefersColdGPU(t *testing.T) {
 		t.Fatalf("warm GPU held: %+v", p.Reasons)
 	}
 }
+
+func TestSharedJobWaitsForAnExclusiveHolder(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "linux"))
+	holder := work("holder", time.Hour, 1, 1, "linux")
+	holder.v.Variants[0].Exclusive = true
+	holder.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: holder.v.ID, Attempt: 1}, Machine: "a",
+		Expected: map[string]uint64{"ram": gb}, Cores: 1, StartedAt: t0,
+	}
+	next := work("next", time.Minute, 1, 1, "linux")
+	for _, j := range []*truth{holder, next} {
+		j.v.Variants[0].FirstRunHost = gb
+		w.submit(j)
+	}
+	s := w.snapshot()
+	const want = "a running attempt has exclusive use of the machine"
+	p := New().Plan(s)
+	if reason := p.Reasons[next.v.ID]; reason.Code != contract.ReasonWaitingForRoom || !strings.HasPrefix(reason.Detail, want) ||
+		len(p.Starts) != 0 || len(p.Stops) != 0 {
+		t.Fatalf("waiting job got reason %+v, starts %+v, stops %+v", reason, p.Starts, p.Stops)
+	}
+}

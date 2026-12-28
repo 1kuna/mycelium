@@ -5364,7 +5364,7 @@ func TestResolveSeesActiveHostReservation(t *testing.T) {
 		must(t, err)
 		target := reply.(buildenv.ResolveReport).Targets[0]
 		wait := target.ResourceWait
-		if !target.Eligible || (view.Seq == v.Seq && wait != "needs the machine to itself") || (view.Seq == next.Seq && wait != "") {
+		if !target.Eligible || (view.Seq == v.Seq && wait != "a running attempt has exclusive use of the machine") || (view.Seq == next.Seq && wait != "") {
 			t.Fatalf("at %d got %+v", view.Seq, target)
 		}
 	}

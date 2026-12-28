@@ -476,7 +476,7 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 // Build the input map once per preview, outside the machine and variant loops.
 func previewJob(s contract.Spec, x *contract.Extension, view *contract.View) contract.JobView {
 	j := adviceJob(s)
-	j.Project, j.Class = s.Project, s.EffectiveClass()
+	j.Project, j.Class, j.Priority = s.Project, s.EffectiveClass(), s.JobPriority
 	if !j.Recheck && x.NeedsProductionParity(j.Class) && view.ApprovedKinds != nil {
 		j.ParityKinds = view.ApprovedKinds(j.Project, "extension:"+x.Name)
 	}

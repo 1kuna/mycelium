@@ -181,6 +181,56 @@ func TestResolveIncludesFrozenInputsAndScratch(t *testing.T) {
 	}
 }
 
+func TestResolveUsesTheSubmittedPriorityForCPUWaits(t *testing.T) {
+	view := fleet()
+	view.Machines = view.Machines[:1]
+	m := &view.Machines[0]
+	m.Inventory.LogicalCPUs = 8
+	m.Sample.At = view.At
+	m.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: m.Inventory.RAMBytes, FreeBytes: 64 << 30}}
+	m.SetupPermits = 1
+	ref := contract.AttemptRef{Job: "working", Attempt: 1}
+	m.Running = []contract.RunningAttempt{{Ref: ref, Machine: m.ID, Class: "experiment", StartedAt: view.At.Add(-time.Minute)}}
+	m.Sample.Attempts = []contract.AttemptReading{{Ref: ref, Clean: true}}
+
+	for _, tc := range []struct {
+		name, class, priority string
+		free                  float64
+		wait                  bool
+	}{
+		{name: "omitted", free: 2},
+		{name: "normal", priority: "normal", free: 2},
+		{name: "low", priority: "low", free: 2, wait: true},
+		{name: "ordinary with no free cores", wait: true},
+		{name: "urgent with no free cores", priority: "urgent"},
+		{name: "production with no free cores", class: "production"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.Sample.FreeCPUs = tc.free
+			m.Running[0].Cores = 8 - tc.free
+			m.Sample.Attempts[0].Cores = m.Running[0].Cores
+			spec := contract.Spec{Class: tc.class, JobPriority: tc.priority, Preemptible: tc.priority == "low",
+				Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, CPUCores: 4, HostMemoryGB: 1}}
+			body, err := json.Marshal(resolveRequest{Spec: spec})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := Resolve(t.Context(), body, view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := out.(ResolveReport)
+			if len(report.Targets) != 1 || !report.Targets[0].Eligible {
+				t.Fatalf("expected one eligible target: %+v", report)
+			}
+			got := report.Targets[0].ResourceWait
+			if tc.wait && !strings.Contains(got, "processors are busy") || !tc.wait && got != "" {
+				t.Fatalf("resource wait = %q, want CPU wait = %t", got, tc.wait)
+			}
+		})
+	}
+}
+
 func TestResolveDistinguishesEligibilityFromCurrentRoom(t *testing.T) {
 	v := fleet()
 	m := v.Machines[1]
