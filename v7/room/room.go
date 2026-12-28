@@ -185,7 +185,7 @@ func Refuses(m *contract.MachineView, guestRAM string, devices []string, now tim
 		return "available RAM is at or below the launch reserve"
 	case ram.Free < 0:
 		return "host RAM reservations no longer fit above the launch reserve"
-	case Short(m, devices, now) > 0:
+	case ram.Reclaim > ram.Free && Crowds(m, devices):
 		return "shared CUDA reservations exceed immediately available RAM"
 	}
 	if guest := pools[guestRAM]; guestRAM != "" && (guest == nil || guest.Free < 0) {
