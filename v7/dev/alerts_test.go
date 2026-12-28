@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build alertrehearsal && (darwin || linux)
 
 package dev
 
@@ -23,9 +23,6 @@ import (
 // Run explicitly with the real queue and worker processes. Only shorten the
 // notification timers in this build, leaving worker liveness unchanged.
 func TestMachineAlertProcesses(t *testing.T) {
-	if os.Getenv("MYCE_TEST_ALERTS") == "" {
-		t.Skip("set MYCE_TEST_ALERTS=1 for the process rehearsal")
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -38,7 +35,7 @@ func TestMachineAlertProcesses(t *testing.T) {
 	raw, err := os.ReadFile(src)
 	f.check(err)
 	fast := filepath.Join(root, "fast.go")
-	f.write(fast, []byte(strings.NewReplacer("5 * time.Minute", "12 * time.Second", "2 * time.Minute", "4 * time.Second", "5 * time.Second", "time.Second").Replace(string(raw))), 0600)
+	f.write(fast, []byte(strings.NewReplacer("5 * time.Minute", "30 * time.Second", "2 * time.Minute", "4 * time.Second", "5 * time.Second", "time.Second").Replace(string(raw))), 0600)
 	overlay := filepath.Join(root, "overlay.json")
 	f.jsonFile(overlay, map[string]any{"Replace": map[string]string{src: fast}})
 	f.command(ctx, nil, "go", "build", "-overlay", overlay, "-ldflags", "-X main.version="+oldTestRelease, "-o", f.old, "../cmd")
