@@ -100,6 +100,9 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 		}
 		parts = append(parts, fmt.Sprintf("Kept %s under %s, because %s", shortList(l.Aside), l.Dir, why))
 	}
+	if len(l.HardLinked) > 0 {
+		parts = append(parts, fmt.Sprintf("Kept %s under %s because replacing the local files would break their hard links", shortList(l.HardLinked), l.Dir))
+	}
 	if len(l.Locked) > 0 {
 		parts = append(parts, fmt.Sprintf("Kept %s under %s, because the file or folder here isn't writable", shortList(l.Locked), l.Dir))
 	}

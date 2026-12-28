@@ -777,6 +777,16 @@ func TestLandAgain(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
+	alias := filepath.Join(other, "alias")
+	if err := os.Link(filepath.Join(other, "r.json"), alias); err != nil {
+		t.Fatal(err)
+	}
+	if l := run("linked", "new"); len(l.Locked) != 0 || !slices.Equal(l.HardLinked, []string{"outside-x/r.json"}) || read() != "mine better" {
+		t.Fatalf("hard links: %+v %q", l, read())
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
 	// A returned file keeps the mode of the one it replaces, and one that is
 	// write-protected stays as it is.
 	r := filepath.Join(other, "r.json")

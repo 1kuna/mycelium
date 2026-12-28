@@ -24,6 +24,9 @@ those bytes. After a failed command, the worker may still have them under
 `attempts/JOB_ID-N/work/` in its state directory until retention ends or
 disk pressure clears them. Private workers can clear them immediately.
 
+When returning edits, Mycelium keeps a result aside if replacing the local
+file would break hard links. The command prints where to find that copy.
+
 ## Keep files on failure
 
 Don't exit 0 just to return logs. Declare
