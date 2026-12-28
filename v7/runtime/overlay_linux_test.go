@@ -46,15 +46,6 @@ func TestNPMModulesView(t *testing.T) {
 	if err != nil {
 		requireNPMOverlayCI(t, "Node is required for the module-resolution fixture")
 	}
-	cache := t.TempDir()
-	modules := filepath.Join(cache, "node_modules")
-	pkg := filepath.Join(modules, "fixture")
-	if err := os.MkdirAll(pkg, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = {};"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name  string
 		slice string
@@ -70,8 +61,23 @@ func TestNPMModulesView(t *testing.T) {
 			r := New(Config{Slice: tc.slice}).(*Runner)
 			for _, isolation := range []string{"sandboxed", "unsandboxed"} {
 				s := spec(t, "")
+				cache := filepath.Join(s.Dirs.Root, "npm-workspaces")
+				modules := filepath.Join(cache, "node_modules")
+				pkg := filepath.Join(modules, "fixture")
+				if err := os.MkdirAll(pkg, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = {};"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 				workspace := filepath.Join(s.Dirs.Work, "packages", "app")
 				if err := os.MkdirAll(workspace, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(workspace, "index.js"), []byte("module.exports = 42;"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(workspace, filepath.Join(modules, "app")); err != nil {
 					t.Fatal(err)
 				}
 				for _, dir := range []string{s.Dirs.Work, workspace} {
@@ -92,6 +98,8 @@ const { createRequire } = require('node:module');
 const root = createRequire(path.resolve('../../package.json'));
 const modules = fs.realpathSync('node_modules');
 assert.equal(fs.realpathSync('../../node_modules'), modules);
+assert.equal(require.resolve('app'), fs.realpathSync('index.js'));
+assert.equal(require('app'), 42);
 assert.equal(require.resolve('fixture'), root.resolve('fixture'));
 assert.equal(require('fixture'), root('fixture'));
 import('fixture').then(dep => assert.equal(dep.default, root('fixture')));
