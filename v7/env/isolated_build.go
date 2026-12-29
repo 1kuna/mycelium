@@ -73,7 +73,7 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 		project = ""
 	}
 	r.PublicPackages = false
-	return requirementsKey(r, hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + baseRecipeKey(r)}))
+	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + RecipeKey(r)})
 }
 
 // The queue compiles every live job's recipes on each plan; parsing the same

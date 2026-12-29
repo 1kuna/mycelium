@@ -73,6 +73,12 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
 		selectImage(&r, s)
+		if unhashedRequirements(r) {
+			r.Key += requirementsCacheSuffix
+			if r.ImageKey != "" {
+				r.ImageKey += requirementsCacheSuffix
+			}
+		}
 		if r.LockedWheels() {
 			refs, err := ProjectWheelFiles(r.LockFile, r.Files)
 			findings = append(findings, err, wheelRecipeFindings(r))
@@ -395,8 +401,7 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	// Registration hashes the entire build bundle. A read-only advice
 	// request carries that key and only the locks. Rehash old keys when
 	// the recipe has the bundle or needs the current npm cache format.
-	if r.Key == "" || ambiguousBundledBinary(r) || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) ||
-		resolveRequirements(r) && !strings.HasSuffix(r.Key, requirementsCacheSuffix) {
+	if r.Key == "" || ambiguousBundledBinary(r) || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
 		r.Key = RecipeKey(r)
 	}
 	if r.LockedWheels() {

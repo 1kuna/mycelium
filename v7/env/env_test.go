@@ -131,9 +131,26 @@ func run(t *testing.T, dir string, argv ...string) string {
 
 func TestRequirementsCacheUpgrade(t *testing.T) {
 	r := pythonRequirements("pytest==8.4.2\n")
-	r.Key = baseRecipeKey(r)
-	if RecipeKey(r) == r.Key {
-		t.Fatal("the dependency-aware installer needs a separate cache key")
+	r.Key = RecipeKey(r)
+	spec := contract.Spec{Environment: contract.Environment{LockFile: r.LockFile, Python: r.Python, Files: r.Files}}
+	variants, err := Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := *variants[0].Environment
+	if current.Key == r.Key || !resolveRequirements(current) {
+		t.Fatal("plain jobs need a separate cache key for dependency resolution")
+	}
+	x := &contract.Extension{Digest: "fixture", Variants: []contract.ExtensionVariant{{
+		Target: contract.ExecutionTarget{Platform: "cpu"}, Environments: map[string]contract.EnvironmentRecipe{"test": r},
+		Execution: contract.ExecutionSpec{Main: contract.ExecutionMember{Environment: "test"}},
+	}}}
+	extension, err := Variants(spec, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := extension[0].Environment; got.Key != r.Key || resolveRequirements(*got) {
+		t.Fatal("extension recipes must keep the old key and installer")
 	}
 	cache := New(t.TempDir(), nil, &stepRunner{}).(*Cache)
 	dir := cache.envDir(r.Key)
@@ -143,14 +160,23 @@ func TestRequirementsCacheUpgrade(t *testing.T) {
 	if err := writeFile(filepath.Join(dir, markerFile), []byte(`{"key":"`+r.Key+`","backend":"uv"}`)); err != nil {
 		t.Fatal(err)
 	}
-	_, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
+	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
+	if err != nil || act.Key != r.Key {
+		t.Fatalf("an older launch must still find its installed environment: %v", err)
+	}
+	cache.Release(act.Key)
+	_, err = cache.Prepare(t.Context(), contract.EnvRequest{Recipe: current, CacheOnly: true})
 	var miss *CacheMiss
-	if !errors.As(err, &miss) || miss.Key != RecipeKey(r) {
+	if !errors.As(err, &miss) || miss.Key != current.Key {
 		t.Fatalf("cache-only setup must miss the old installed environment: %v", err)
 	}
 	r.Files["requirements.txt"] = []byte("pytest==8.4.2 --hash=sha256:" + strings.Repeat("a", 64))
-	if RecipeKey(r) != baseRecipeKey(r) {
-		t.Fatal("an authored hash must preserve the old cache key")
+	hashed, err := Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hashed[0].Environment; resolveRequirements(*got) {
+		t.Fatal("an authored hash must preserve the old installer")
 	}
 }
 

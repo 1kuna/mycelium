@@ -34,17 +34,6 @@ const requirementsCacheSuffix = "-requirements-v1"
 // environments on one machine. Where the lock was read from is not
 // identity; its bytes are.
 func RecipeKey(r contract.EnvironmentRecipe) string {
-	return requirementsKey(r, baseRecipeKey(r))
-}
-
-func requirementsKey(r contract.EnvironmentRecipe, key string) string {
-	if resolveRequirements(r) && !strings.HasSuffix(key, requirementsCacheSuffix) {
-		return key + requirementsCacheSuffix
-	}
-	return key
-}
-
-func baseRecipeKey(r contract.EnvironmentRecipe) string {
 	var bundledPath string
 	if ambiguousBundledBinary(r) {
 		bundledPath = r.Binary
@@ -52,7 +41,7 @@ func baseRecipeKey(r contract.EnvironmentRecipe) string {
 	return recipeKey(r, bundledPath)
 }
 
-func resolveRequirements(r contract.EnvironmentRecipe) bool {
+func unhashedRequirements(r contract.EnvironmentRecipe) bool {
 	if r.Retarget || path.Base(r.LockFile) != "requirements.txt" || (r.Backend != "" && r.Backend != "uv") {
 		return false
 	}
@@ -62,6 +51,12 @@ func resolveRequirements(r contract.EnvironmentRecipe) bool {
 		}
 	}
 	return true
+}
+
+// Only plain jobs get this key from the planner. Older launches and
+// registered extensions continue to install the listed pins as written.
+func resolveRequirements(r contract.EnvironmentRecipe) bool {
+	return strings.HasSuffix(r.Key, requirementsCacheSuffix)
 }
 
 func installRequirements(ctx context.Context, run func(...string) error, flags ...string) error {

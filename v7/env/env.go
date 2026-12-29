@@ -522,12 +522,10 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		}
 		recipe.Key = hash([]string{"native", r.Extension.Digest, contract.VariantKey(contract.Variant{Target: r.Target})})
 		r.CacheOnly, r.ViewRoot = false, "" // image requirements still apply to the sidecars
-	} else if recipe.IsolatedImage() {
-		recipe.Key = requirementsKey(recipe, recipe.Key)
-		recipe.ImageKey = recipe.Key
-	} else if recipe.Key == "" || recipe.LockedNPM() || resolveRequirements(recipe) || ambiguousBundledBinary(recipe) {
-		// A saved recipe may carry an older installer or bundled binary key.
-		// Running attempts keep their original cache holds.
+	} else if recipe.Key == "" || recipe.LockedNPM() || ambiguousBundledBinary(recipe) {
+		// A saved recipe may carry an old npm key or a key that only
+		// identified the bundled binary by its basename. Running attempts
+		// keep their original cache holds.
 		recipe.Key = RecipeKey(recipe)
 	}
 	r.Recipe = recipe

@@ -118,6 +118,7 @@ Pixi installs into each attempt because packages can embed the install path,
 though workers can reuse verified public downloads from conda-forge and PyPI.
 For public wheels, specify a Python version and use `uv.lock` or hash-pinned
 `requirements.txt` to reuse the verified environment even for ephemeral jobs.
+Ephemeral jobs that use verified public registry wheels install the listed pins as written.
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.

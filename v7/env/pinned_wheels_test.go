@@ -422,6 +422,7 @@ func TestUnwritableWheelCacheInstallsDirectly(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(archives, 0700) })
 	recipe := contract.EnvironmentRecipe{Backend: "uv", LockFile: "requirements.txt", Python: python,
 		Files: map[string][]byte{"requirements.txt": []byte("small==1.0\nlarge==1.0\n")}}
+	recipe.Key = RecipeKey(recipe) + requirementsCacheSuffix
 	recipe.PublicPackages = publicPythonRecipe(recipe)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
