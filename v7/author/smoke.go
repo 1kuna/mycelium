@@ -120,7 +120,7 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 	return runOffline(ctx, run, filepath.Join(work, dir), env)
 }
 
-func untar(stage string, source manifest, dest string) error {
+func untar(stage string, source contract.FileManifest, dest string) error {
 	f, done, err := openSource(stage, source)
 	if err != nil {
 		return err
@@ -158,7 +158,7 @@ func untar(stage string, source manifest, dest string) error {
 }
 
 // buildOffline installs a locked environment from the package cache alone.
-func buildOffline(ctx context.Context, dir, cache string, e environment, base map[string]string) (map[string]string, error) {
+func buildOffline(ctx context.Context, dir, cache string, e contract.Environment, base map[string]string) (map[string]string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}

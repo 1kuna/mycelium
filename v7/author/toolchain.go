@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"mycelium/v7/contract"
 	"os"
 	"os/exec"
 	"path"
@@ -308,7 +309,7 @@ func (s *suite) solve(ctx context.Context, want map[string]string, platforms []s
 	}
 	s.generated = map[string][]byte{"pixi.toml": manifest, "pixi.lock": lock}
 	if s.lock == "" {
-		s.environment = environment{Backend: "pixi", LockFile: "pixi.lock", Files: s.generated}
+		s.environment = contract.Environment{Backend: "pixi", LockFile: "pixi.lock", Files: s.generated}
 	}
 	if s.targets = nil; len(platforms) < 3 {
 		s.targets = lockTargets(manifest)
@@ -394,18 +395,18 @@ func lockTools(ctx context.Context, manifest, base []byte) ([]byte, error) {
 	}, os.Rename)
 }
 
-var pixiPlatforms = map[string]target{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
+var pixiPlatforms = map[string]contract.ExecutionTarget{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
 	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}
 
 // lockTargets are the machine kinds a Pixi manifest was solved for.
-func lockTargets(manifest []byte) []target {
+func lockTargets(manifest []byte) []contract.ExecutionTarget {
 	var m struct {
 		Workspace, Project struct{ Platforms []string }
 	}
 	if toml.Unmarshal(manifest, &m) != nil {
 		return nil
 	}
-	var out []target
+	var out []contract.ExecutionTarget
 	for _, p := range append(m.Workspace.Platforms, m.Project.Platforms...) {
 		if t, ok := pixiPlatforms[p]; ok {
 			out = append(out, t)
@@ -419,8 +420,8 @@ func lockTargets(manifest []byte) []target {
 type suite struct {
 	command     []string
 	lock        string
-	environment environment
-	targets     []target
+	environment contract.Environment
+	targets     []contract.ExecutionTarget
 	supplied    []string // generated tools, nil when the project declares its own
 	generated   map[string][]byte
 	base        map[string][]byte // the project's own Pixi files that tools are added to
@@ -488,7 +489,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 			}
 			return s, nil
 		}
-		s.environment = environment{Backend: "pixi", LockFile: s.lock}
+		s.environment = contract.Environment{Backend: "pixi", LockFile: s.lock}
 		if path.Dir(s.lock) != "." {
 			s.lock = "" // init only detects a lock in the root
 		}
@@ -500,7 +501,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		}
 		s.targets = lockTargets(manifest)
 		if on, err := narrowTargets(s.targets, system); err == nil { // else the caller refuses it
-			s.addLaunchers(ctx, root, environment{Backend: "pixi", LockFile: cmp.Or(file, s.lock)}, tools, dirs, on)
+			s.addLaunchers(ctx, root, contract.Environment{Backend: "pixi", LockFile: cmp.Or(file, s.lock)}, tools, dirs, on)
 		}
 	}
 	return s, nil
@@ -509,7 +510,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 // addLaunchers adds the launchers the command names to the project's Pixi lock
 // if that doesn't install them on the kinds of machine the job can use. Workers
 // don't carry them either.
-func (s *suite) addLaunchers(ctx context.Context, root string, locked environment, tools map[string]bool, dirs []string, on []target) {
+func (s *suite) addLaunchers(ctx context.Context, root string, locked contract.Environment, tools map[string]bool, dirs []string, on []contract.ExecutionTarget) {
 	if attachLock(&locked, root) != nil {
 		return // refused with its remedy when the lock is read
 	}
@@ -595,7 +596,7 @@ func onlyLaunched(tools map[string]bool) map[string]bool {
 
 // supplyTools gives a saved entry without an environment the launchers it
 // names. Placement would otherwise look for a worker that happens to have one.
-func (s *spec) supplyTools(ctx context.Context, root string) error {
+func supplyTools(ctx context.Context, s *contract.Spec, root string) error {
 	if s.Environment.LockFile != "" || s.Environment.Name != "" || s.Extension != "" || len(s.Run.Command) == 0 {
 		return nil
 	}
@@ -710,7 +711,7 @@ func leadingVariables(command []string) (map[string]string, []string, error) {
 var errTargetSystem = errors.New("the project's tools aren't locked for")
 
 // narrowTargets keeps the machine kinds that match a requested system.
-func narrowTargets(targets []target, system string) ([]target, error) {
+func narrowTargets(targets []contract.ExecutionTarget, system string) ([]contract.ExecutionTarget, error) {
 	if system == "" {
 		return targets, nil
 	}
@@ -720,9 +721,9 @@ func narrowTargets(targets []target, system string) ([]target, error) {
 		return nil, errors.New("--os must be macos or linux, optionally with /arm64 or /amd64")
 	}
 	if len(targets) == 0 {
-		return []target{{OS: goos, Arch: arch}}, nil
+		return []contract.ExecutionTarget{{OS: goos, Arch: arch}}, nil
 	}
-	var out []target
+	var out []contract.ExecutionTarget
 	for _, t := range targets {
 		if t.OS == goos && (arch == "" || t.Arch == arch) {
 			out = append(out, t)

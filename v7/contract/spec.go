@@ -56,10 +56,10 @@ type TrialIdentity struct {
 	Revision string `json:"revision"` // changes on requalification after rollback
 }
 
-// Spec is the job submission body of POST /api/jobs, field for field the
-// r6.77 wire form. The queue decodes it with unknown fields refused
-// (generic code request_invalid, field named). Authoring YAML (adapter
-// entries, `myce submit job.yaml`) lowers to this form in package author.
+// Spec is the one job type: the body of POST /api/jobs, and what authoring
+// YAML (adapter entries, `myce submit job.yaml`) decodes into. Unknown fields
+// are refused. Its field order is content: the queue hashes its JSON for
+// keyed retries and learned work.
 //
 // Fields marked "folded" are written by FoldAdvanced from Advanced; a stored
 // spec never carries Advanced. Fields marked "client" are set by the CLI or
@@ -83,7 +83,7 @@ type Spec struct {
 
 	Extension       string          `json:"extension,omitempty" yaml:"extension,omitempty"`
 	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
-	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"extension_check,omitempty"` // owned by package env
+	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"-"` // owned by package env
 
 	Files   FileManifest      `json:"files,omitempty" yaml:"files,omitempty"`
 	Inputs  map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
@@ -137,7 +137,7 @@ type Spec struct {
 	ReplicaSpare        bool           `json:"replica_spare,omitempty" yaml:"-"` // take only room that waiting jobs leave; a low job then also gives it back as soon as more urgent work wants it
 	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
 	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
-	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`
+	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"` // included in the keyed submission fingerprint
 
 	// Advanced is the authoring section. FoldAdvanced moves it onto the
 	// flat fields above before validation; stored specs never carry it.

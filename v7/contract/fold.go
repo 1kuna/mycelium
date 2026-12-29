@@ -82,13 +82,15 @@ func (s *Spec) FoldAdvanced(beside map[string]string) error {
 	listed := key == "host" && len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 ||
 		key == "device" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 ||
 		key == "target" && len(s.Targets) > 0
+	_, reasoned := s.RequirementReasons[key]
 	switch {
 	case key == "" || key == "several":
 		return foldErr("job_placement_invalid", "pin", "advanced.pin names exactly one of host, device or target")
 	case strings.TrimSpace(p.Reason) == "":
 		return foldErr("job_placement_invalid", "pin", "advanced.pin.reason is required")
-	case s.RequirementReasons[key] != "" || beside[key] != "" || listed:
-		return foldErr("job_placement_invalid", "pin", "advanced.pin."+key+" cannot be combined with a legacy selector or requirement_reasons."+key+"; keep only the pin")
+	case reasoned || beside[key] != "" || listed:
+		selectors := map[string]string{"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}[key]
+		return foldErr("job_placement_invalid", "pin", "advanced.pin."+key+" cannot be combined with "+selectors+" or requirement_reasons."+key+"; keep only the pin")
 	}
 	switch key {
 	case "host":
