@@ -506,6 +506,10 @@ Every queue command takes `--config`, `--queue` (env `MYCE_QUEUE`), `--token`
 progress. While the queue works but a call goes unanswered, they say so on
 stderr and keep waiting.
 
+The Python client retries safe reads and keyed submissions through queue
+throttling and restarts until the caller's deadline, with a reason on stderr.
+Permanent refusals return immediately.
+
 `myce status --json` keeps `jobs[].{id,name,project,state,machine,since}` and
 `local.{queue,host}` (the menu-bar app decodes them), and the app runs
 `myce leave --now`.
