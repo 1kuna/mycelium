@@ -34,11 +34,27 @@ type named struct {
 	makes      map[string]bool   // empty folders to make in the job, as they are here
 	production bool
 	scripts    map[string]string // name in the job -> local source the command names
-	sent       []string          // added because the command names them
+	sent       []namedNotice     // added because the command names them
 	keep       []string          // ignored places the command names, whose new files come back
 	notes      []string
 	projects   map[string]FileOwner // one entry per source checkout
 	checked    map[string]bool
+}
+
+type namedNotice struct {
+	text  string
+	bytes int64
+}
+
+func (n *named) reportNamed() ([]string, string) {
+	slices.SortStableFunc(n.sent, func(a, b namedNotice) int { return cmp.Compare(b.bytes, a.bytes) })
+	names := make([]string, 0, len(n.sent))
+	var total int64
+	for _, input := range n.sent {
+		names = append(names, input.text)
+		total += input.bytes
+	}
+	return names, size(total)
 }
 
 // nameFiles finds the files the commands name that the snapshot lacks, and
@@ -150,7 +166,7 @@ func (n *named) give(dest, local string) error {
 	n.dest[abs] = dest
 	if !info.IsDir() {
 		if _, had := n.inputs[dest]; !had && !(in && name == dest && n.files[name]) {
-			n.sent = append(n.sent, n.show(abs)+" ("+size(info.Size())+")")
+			n.sent = append(n.sent, namedNotice{n.show(abs) + " (" + size(info.Size()) + ")", info.Size()})
 		}
 		return n.add(dest, abs, explicit)
 	}
@@ -238,7 +254,7 @@ func (n *named) give(dest, local string) error {
 		return fmt.Errorf("--input %s: the folder has no files", local)
 	}
 	if count > 0 {
-		n.sent = append(n.sent, fmt.Sprintf("%s (%d files, %s)", n.show(abs), count, size(bytes)))
+		n.sent = append(n.sent, namedNotice{fmt.Sprintf("%s (%d files, %s)", n.show(abs), count, size(bytes)), bytes})
 	}
 	if len(links) > 0 {
 		n.notes = append(n.notes, fmt.Sprintf("%s holds links to files elsewhere (%d), which stay here: %s", n.show(abs), len(links), strings.Join(links[:min(5, len(links))], ", ")))
@@ -523,7 +539,7 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 			if err := n.add(name, abs, false); err != nil {
 				return "", err
 			}
-			n.sent = append(n.sent, name+" ("+size(info.Size())+")")
+			n.sent = append(n.sent, namedNotice{name + " (" + size(info.Size()) + ")", info.Size()})
 			n.wrote(name, path.Dir(name))
 			n.script(name, abs)
 		default:
@@ -567,7 +583,7 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 		}
 		if !info.IsDir() { // the command may add to it
 			n.dest[abs] = dest
-			n.sent = append(n.sent, abs+" ("+size(info.Size())+")")
+			n.sent = append(n.sent, namedNotice{abs + " (" + size(info.Size()) + ")", info.Size()})
 			return n.relative(dest), n.add(dest, abs, false)
 		}
 		if entries, _ := os.ReadDir(abs); len(entries) > 0 {
@@ -590,7 +606,7 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 		return "", err
 	}
 	n.dest[abs] = dest
-	n.sent = append(n.sent, fmt.Sprintf("%s (%s) as %s", abs, size(info.Size()), dest))
+	n.sent = append(n.sent, namedNotice{fmt.Sprintf("%s (%s) as %s", abs, size(info.Size()), dest), info.Size()})
 	n.script(dest, abs)
 	return n.relative(dest), nil
 }
@@ -786,7 +802,12 @@ func (n *named) mentions() error {
 				if err = n.add(name, local, false); err != nil {
 					return
 				}
-				n.sent = append(n.sent, name)
+				info, statErr := os.Stat(n.inputs[name])
+				if statErr != nil {
+					err = statErr
+					return
+				}
+				n.sent = append(n.sent, namedNotice{name + " (" + size(info.Size()) + ")", info.Size()})
 				n.scripts[name], roots[name] = local, tree.pythonRoot
 				scripts = append(scripts, name)
 			})

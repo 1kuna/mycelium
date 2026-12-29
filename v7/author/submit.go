@@ -135,6 +135,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	}
 	outputCount := len(p.Outputs)
 	if len(o.Outputs) > 0 {
+		if p.WorkerData == contract.WorkerDataEphemeral {
+			return nil, refusal(64, "--output is unavailable for ephemeral entries; the entry owner can declare the file in the adapter")
+		}
 		p.Outputs = maps.Clone(p.Outputs)
 		if p.Outputs == nil {
 			p.Outputs = map[string]string{}

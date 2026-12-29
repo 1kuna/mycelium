@@ -112,9 +112,6 @@ func run(ctx context.Context, s stdio, args []string) error {
 	inputs := map[string]string{}
 	var files []string
 	useEntry := *adapter != "" || *entry != "" || f.NArg() == 0
-	if useEntry && *detach {
-		*idOnly, *detach = true, false
-	}
 	for _, v := range inputArgs {
 		dest, local, ok := strings.Cut(v, "=")
 		if _, err := os.Stat(v); !useEntry && v != "" && (err == nil || !ok) {
@@ -277,6 +274,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
+		cmd.ReportNamed = func(total string, names []string) {
+			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
+		}
 		cmd.CheckProject = func(project string, owners []author.FileOwner) error {
 			c, err := a.client()
 			if err != nil {
@@ -312,9 +312,6 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if !*resolve {
 			if plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
 				fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
-			}
-			if named := cmd.Discovery.Named; len(named) > 0 {
-				fmt.Fprintln(s.err, "Also sending "+shortList(named))
 			}
 			for _, note := range cmd.Discovery.Notes {
 				fmt.Fprintln(s.err, "note: "+note)

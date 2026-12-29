@@ -21,21 +21,58 @@ import (
 const gb = uint64(1) << 30
 
 func TestWaitNamesTheHostSharingLimit(t *testing.T) {
-	w := newWorld(box("a", 8, 32, "linux"))
-	running := work("resident", time.Hour, 1, 2, "linux")
-	running.v.Variants[0].FirstRunHost = running.ram
-	running.v.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{}}}
-	running.on = &contract.RunningAttempt{
-		Ref: contract.AttemptRef{Job: running.v.ID}, Machine: "a", Cores: 1,
-		Expected: map[string]uint64{"ram": running.ram}, StartedAt: t0,
+	for _, tc := range []struct {
+		name      string
+		exclusive bool
+		width     int
+	}{
+		{"shared", false, 1},
+		{"exclusive", true, 1},
+		{"multiple cards", false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(box("a", 8, 32, "linux", gpu("cuda:0", "cuda", 16), gpu("cuda:1", "cuda", 16)))
+			running := onGPU(work("resident", time.Hour, 1, 2, "linux"), "cuda", 8)
+			running.v.Variants[0].FirstRunHost, running.v.Variants[0].FirstRunDevice = running.ram, running.card
+			running.v.Variants[0].Exclusive = true
+			running.v.PinDevice = "cuda:0"
+			running.v.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{
+				Machine: "a", Inventory: "fp", Device: running.v.PinDevice, LowUS: 10, HighUS: 20,
+			}}}
+			running.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: running.v.ID}, Machine: "a", Cores: 1,
+				Devices: []string{"cuda:0"}, Whole: true,
+				Expected: map[string]uint64{"ram": running.ram, "cuda:0": running.card}, StartedAt: t0,
+			}
+			waiting := onGPU(work("waiting", time.Minute, 1, 2, "linux"), "cuda", 8)
+			waiting.v.Variants[0].FirstRunHost, waiting.v.Variants[0].FirstRunDevice = waiting.ram, waiting.card
+			waiting.v.Variants[0].Exclusive, waiting.v.Variants[0].Cards = tc.exclusive, tc.width
+			w.submit(running, waiting)
+			pl := w.step(t, 0)
+			if got := pl.Reasons[waiting.v.ID]; got.Code != contract.ReasonWaitingForRoom ||
+				got.Detail != "job resident limits concurrency on this machine to 1" {
+				t.Fatalf("reason: %+v, starts: %+v", got, pl.Starts)
+			}
+		})
 	}
-	waiting := work("waiting", time.Minute, 1, 2, "linux")
-	waiting.v.Variants[0].FirstRunHost = waiting.ram
-	w.submit(running, waiting)
+}
+
+func TestSpareReplicaReportsCardMemory(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	live := onGPU(work("live", time.Hour, 1, 2, "linux"), "cuda", 12)
+	live.v.Variants[0].FirstRunHost, live.v.Variants[0].FirstRunDevice = live.ram, live.card
+	live.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: live.v.ID}, Machine: "a", Cores: 1, Devices: []string{"cuda:0"},
+		Expected: map[string]uint64{"ram": live.ram, "cuda:0": live.card}, StartedAt: t0,
+	}
+	spare := onGPU(work("spare", time.Minute, 1, 2, "linux"), "cuda", 8)
+	spare.v.Variants[0].FirstRunHost, spare.v.Variants[0].FirstRunDevice = spare.ram, spare.card
+	spare.v.Spare, spare.v.Replica, spare.v.ReplicaDrain, spare.v.Group = true, true, time.Minute, "replicas"
+	w.submit(live, spare)
 	pl := w.step(t, 0)
-	if got := pl.Reasons[waiting.v.ID]; got.Code != contract.ReasonWaitingForRoom ||
-		got.Detail != "job resident limits concurrency on this machine to 1" {
-		t.Fatalf("reason: %+v, starts: %+v", got, pl.Starts)
+	where := contract.ReplicaLocation{Parent: spare.v.Group, Machine: "a", Device: "cuda:0"}
+	if got := pl.ReplicaReasons[where]; got != "needs 8.0 GiB of cuda memory: usable device memory remains too low, held by live" {
+		t.Fatalf("replica reason: %q, waits: %+v", got, pl.Reasons)
 	}
 }
 

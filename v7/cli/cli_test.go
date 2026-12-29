@@ -1365,17 +1365,25 @@ entries:
   report:
     run: {command: [echo, report]}
     outputs: {original.txt: reports}
+  private:
+    advanced: {worker_data: ephemeral}
+    run: {command: [echo, private]}
 `), 0600); err != nil {
 		t.Fatal(err)
 	}
 	f, url := newFake(t)
-	t.Setenv("MYCE_NOTIFY", "inherited")
 	for _, mode := range []string{"--resolve", "--detach"} {
 		for _, project := range []string{"other", "Example", " example", "example ", ""} {
 			_, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "report", "--project="+project)
 			if code != 64 || !strings.Contains(diagnostic, "must match the adapter project") || len(f.requests) != 0 {
 				t.Fatalf("%s project %q: exit %d, diagnostic %q, requests %v", mode, project, code, diagnostic, f.requests)
 			}
+		}
+	}
+	for _, mode := range []string{"--resolve", "--detach"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "private", "--output", "extra.txt")
+		if code != 64 || !strings.Contains(diagnostic, "the entry owner can declare the file") || len(f.requests) != 0 {
+			t.Fatalf("%s ephemeral output: exit %d, diagnostic %q, requests %v", mode, code, diagnostic, f.requests)
 		}
 	}
 	for _, mode := range []string{"--detach", "--id-only"} {
@@ -1387,6 +1395,94 @@ entries:
 			!maps.Equal(spec.Outputs, map[string]string{"original.txt": "reports", "extra.txt": "results"}) {
 			t.Fatalf("%s: exit %d, stdout %q, diagnostic %q, spec %+v", mode, code, out, diagnostic, spec)
 		}
+	}
+}
+
+func TestRunSavedEntryDetachNotifies(t *testing.T) {
+	for _, tc := range []struct {
+		label, env string
+		flags      []string
+	}{
+		{"inherited receiver", "agent", nil},
+		{"explicit receiver", "inherited", []string{"--notify", "agent"}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			t.Chdir(project(t))
+			f, _ := newFake(t)
+			var target string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/jobs/notify" {
+					f.mu.Lock()
+					target = r.Header.Get(contract.HeaderCompletionTarget)
+					f.mu.Unlock()
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			t.Setenv(contract.EnvQueue, srv.URL)
+			t.Setenv(contract.EnvToken, token)
+			t.Setenv("MYCE_NOTIFY", tc.env)
+			var out, diag bytes.Buffer
+			args := append([]string{"run", "--detach", "--entry", "report"}, tc.flags...)
+			code := Main(args, strings.NewReader(""), &out, &diag)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if code != 0 || out.String() != jobID+"\n" || target != "agent" || slices.Contains(f.requests, "POST /api/jobs") {
+				t.Fatalf("exit %d, output %q, diagnostic %q, receiver %q, requests %v", code, &out, &diag, target, f.requests)
+			}
+		})
+	}
+}
+
+type diagnosticWriter func([]byte) (int, error)
+
+func (w diagnosticWriter) Write(p []byte) (int, error) { return w(p) }
+
+func TestRunAnnouncesLargestNamedInputsBeforeUpload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	write := func(name, contents string, size int64) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(name, size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("main.py", "import helper\n", int64(len("import helper\n")))
+	write("helper.py", "# keep this comment\n", 2_000_000)
+	args := []string{"run", "--id-only"}
+	for i := range 6 {
+		name := fmt.Sprintf("f%d.txt", i)
+		write(name, "", 1)
+		args = append(args, "--input", name)
+	}
+	write("large.bin", "", 3_000_000)
+	args = append(args, "--input", "large.bin", "--", "python3", "main.py")
+	const notice = "Also sending 5.0 MB total: large.bin (3.0 MB), helper.py (2.0 MB)"
+	f, _ := newFake(t)
+	var diag bytes.Buffer
+	var announced, sawUpload atomic.Bool
+	w := diagnosticWriter(func(p []byte) (int, error) {
+		if strings.Contains(string(p), notice) {
+			announced.Store(true)
+		}
+		return diag.Write(p)
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/" && !sawUpload.Swap(true) {
+			if !announced.Load() {
+				t.Error("largest inputs and total were not announced before the first upload")
+			}
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv(contract.EnvQueue, srv.URL)
+	t.Setenv(contract.EnvToken, token)
+	t.Setenv("MYCE_NOTIFY", "")
+	if code := Main(args, strings.NewReader(""), io.Discard, w); code != 0 || !sawUpload.Load() {
+		t.Fatalf("exit %d, upload %t, diagnostic %q", code, sawUpload.Load(), &diag)
 	}
 }
 
