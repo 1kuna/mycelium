@@ -23,7 +23,8 @@ Failed commands include the cause, exit code, available last output and
 next step. `myce wait --summary` prints outcome counts on stdout.
 For production jobs and jobs with `worker_data: ephemeral`, summary reports
 give the cause and exit code on failure, with a `myce logs ID` command when
-logs are enabled. Jobs with `logs: none` have no log excerpt.
+logs are enabled. The excerpt reads the end of the last attempt. Use `myce logs ID`
+to see earlier output. Jobs with `logs: none` have no log excerpt.
 Save each ID as it is printed, even if that submission then reports an error.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
 The wait tells you how to fetch retained outputs on stderr.

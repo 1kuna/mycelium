@@ -258,15 +258,69 @@ func (s *server) logs(w http.ResponseWriter, r *http.Request) {
 		after = n
 	}
 	id := r.PathValue("id")
-	logs, err := s.q.Logs(r.Context(), id, after)
+	if v := r.URL.Query().Get("tail"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 || n > contract.LogTailBytes {
+			fail(w, refusal(http.StatusBadRequest, contract.CodeRequestInvalid))
+			return
+		}
+		page, err := s.q.LogTail(r.Context(), id, n)
+		if err != nil {
+			s.failJob(w, err, id)
+			return
+		}
+		reply(w, page)
+		return
+	}
+	page, err := s.q.LogPage(r.Context(), id, after, contract.LogPageRows)
 	if err != nil {
 		s.failJob(w, err, id)
 		return
 	}
-	if logs == nil {
-		logs = []contract.Log{}
+	if r.URL.Query().Get("page") == "1" {
+		reply(w, page)
+		return
 	}
-	reply(w, logs)
+	s.legacyLogs(w, r, id, page)
+}
+
+// Older clients stop after any array shorter than 256 rows. Keep that
+// framing by streaming bounded pages to the writer, with no read transaction
+// open during network I/O.
+func (s *server) legacyLogs(w http.ResponseWriter, r *http.Request, id string, page contract.LogPage) {
+	w.Header().Set("Content-Type", "application/json")
+	if _, err := w.Write([]byte("[")); err != nil {
+		return
+	}
+	enc := json.NewEncoder(w)
+	count := 0
+	for {
+		for _, chunk := range page.Chunks {
+			if count > 0 {
+				if _, err := w.Write([]byte(",")); err != nil {
+					return
+				}
+			}
+			if err := enc.Encode(chunk); err != nil {
+				return
+			}
+			count++
+		}
+		if page.Next == 0 || count == contract.LogPageRows {
+			break
+		}
+		var err error
+		page, err = s.q.LogPage(r.Context(), id, page.Next, contract.LogPageRows-count)
+		if err != nil {
+			// The response has started. Leave the JSON incomplete so clients
+			// report a read error instead of treating it as the end of the log.
+			if f, ok := w.(*failure); ok {
+				f.cause = err
+			}
+			return
+		}
+	}
+	_, _ = w.Write([]byte("]\n"))
 }
 
 func (s *server) attachNotify(w http.ResponseWriter, r *http.Request) {

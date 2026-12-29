@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -45,6 +47,47 @@ func TestOutcomeText(t *testing.T) {
 	many := "=== short test summary info ===\n" + strings.Repeat("FAILED a::b - "+strings.Repeat("x", 100)+"\n", 900)
 	if _, failures, _ := outcomeText(many, true, outcomeBytes); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
 		t.Fatalf("unbounded failure: %d bytes", len(failures))
+	}
+}
+
+func TestJobLogUsesTailAndFallsBackToPreviousQueue(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		var afters []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			query := r.URL.Query()
+			if query.Get("tail") == "12" {
+				if !legacy {
+					send(w, contract.LogPage{Chunks: []contract.Log{{Seq: 302, Attempt: 2, Text: "second last\n"}}, Shortened: true})
+					return
+				}
+				chunks := make([]contract.Log, 300)
+				for i := range chunks {
+					chunks[i] = contract.Log{Seq: int64(i + 1), Attempt: 1, Text: "previous attempt\n"}
+				}
+				send(w, chunks)
+				return
+			}
+			afters = append(afters, query.Get("after"))
+			if !legacy || query.Get("after") != "300" {
+				t.Errorf("unexpected log request %s", r.URL)
+				http.NotFound(w, r)
+				return
+			}
+			send(w, []contract.Log{
+				{Seq: 301, Attempt: 2, Text: "first line\n"},
+				{Seq: 302, Attempt: 2, Text: "second last\n"},
+			})
+		}))
+		c, err := client.New(client.Config{Queue: server.URL, Token: token})
+		if err != nil {
+			server.Close()
+			t.Fatal(err)
+		}
+		tail, shortened, err := jobLog(t.Context(), c, jobID, 12)
+		server.Close()
+		if tail != "second last\n" || !shortened || err != nil || legacy != slices.Equal(afters, []string{"300"}) {
+			t.Fatalf("legacy %t: %q, shortened %t, afters %v, err %v", legacy, tail, shortened, afters, err)
+		}
 	}
 }
 

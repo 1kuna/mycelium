@@ -1115,18 +1115,18 @@ func reportHold(s stdio, w contract.WaitState, changed bool) error {
 // redacted from job output.
 func drainLogs(ctx context.Context, c *client.Client, id string, cursor *int64, visit func(contract.Log) error) error {
 	for {
-		chunks, err := c.Logs(ctx, id, *cursor)
+		page, err := c.LogPage(ctx, id, *cursor)
 		if err != nil {
 			return err
 		}
-		for _, l := range chunks {
+		for _, l := range page.Chunks {
 			l.Text = c.Redact(l.Text)
 			if err := visit(l); err != nil {
 				return err
 			}
 			*cursor = l.Seq
 		}
-		if len(chunks) < 256 {
+		if page.Next == 0 {
 			return nil
 		}
 	}
