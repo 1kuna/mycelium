@@ -32,6 +32,13 @@ import (
 type ToolCheck struct {
 	Names  []string
 	Verify bool
+
+	activation *ToolActivation // local to the worker, never sent to a guest
+}
+
+func (r ToolCheck) WithActivation(activation *ToolActivation) ToolCheck {
+	r.activation = activation
+	return r
 }
 
 type ToolProbe struct {
@@ -39,10 +46,24 @@ type ToolProbe struct {
 	files     map[string]toolFile
 	sdks      map[string][]compilerSDK
 	developer func() string // a Mac's full Xcode developer folder, "" without one
+	metal     func(developer string) metalToolchain
 }
 
 type compilerSDK struct {
 	bin, libraries string
+}
+
+type ToolActivation struct {
+	metalPath    string
+	requireMetal bool
+}
+
+func (a ToolActivation) MetalUnavailable() bool {
+	if !a.requireMetal {
+		return false
+	}
+	_, err := exec.LookPath(a.metalPath)
+	return a.metalPath == "" || err != nil
 }
 
 // Native workers can use installed GPU SDKs even when the service starts
@@ -55,9 +76,14 @@ func NativeToolProbe() ToolProbe {
 		)
 	}
 	if runtime.GOOS == "darwin" {
-		return ToolProbe{developer: func() string {
-			return xcodeDeveloper("/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer")
-		}}
+		return ToolProbe{
+			developer: func() string {
+				return xcodeDeveloper("/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer")
+			},
+			metal: func(developer string) metalToolchain {
+				return findMetalToolchain(developer, metalMounts)
+			},
+		}
 	}
 	return ToolProbe{}
 }
@@ -96,6 +122,9 @@ func linuxToolProbe(cuda, intel []string) ToolProbe {
 }
 
 func (p *ToolProbe) lookup(name string) (string, compilerSDK) {
+	if name == "metal" && p.metal != nil {
+		return p.metal(p.developer()).compiler, compilerSDK{}
+	}
 	path, err := exec.LookPath(name)
 	if err == nil {
 		if p.xcodeLauncher(name, path) && p.developer() == "" {
@@ -120,19 +149,58 @@ func (p *ToolProbe) xcodeLauncher(name, path string) bool {
 	return p.developer != nil && slices.Contains(xcodeTools, name) && filepath.Dir(path) == "/usr/bin"
 }
 
-// Activate adds only the fallback used for a requested compiler. Keep
-// the worker's explicit paths first and other attempts independent.
-func (p *ToolProbe) Activate(job map[string]string, tools []string) {
+// Activate selects the installed tools for this job. Keep explicit paths
+// first and other attempts independent.
+func (p *ToolProbe) Activate(job map[string]string, tools []string) ToolActivation {
+	var defaultDeveloper string
 	for _, name := range tools {
+		if name == "metal" && p.metal != nil {
+			if job["DEVELOPER_DIR"] == "" {
+				defaultDeveloper = p.developer()
+				job["DEVELOPER_DIR"] = defaultDeveloper
+			}
+			continue
+		}
 		path, sdk := p.lookup(name)
 		if p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
-			job["DEVELOPER_DIR"] = p.developer()
+			defaultDeveloper = p.developer()
+			job["DEVELOPER_DIR"] = defaultDeveloper
 		}
 		if sdk.bin != "" {
 			job["PATH"] = joinPath(job["PATH"], sdk.bin)
 			job["LD_LIBRARY_PATH"] = joinPath(job["LD_LIBRARY_PATH"], sdk.libraries)
 		}
 	}
+	if p.metal == nil {
+		return ToolActivation{}
+	}
+	developer := job["DEVELOPER_DIR"]
+	if developer != "" && defaultDeveloper == "" {
+		if filepath.Ext(developer) == ".app" {
+			developer = filepath.Join(developer, "Contents/Developer")
+		}
+		real, err := filepath.EvalSymlinks(developer)
+		if err != nil || real != p.developer() {
+			return ToolActivation{} // The job manages its own Xcode and Metal.
+		}
+	}
+	metal := p.metal(developer)
+	activation := ToolActivation{metalPath: metal.compiler, requireMetal: slices.Contains(tools, "metal")}
+	if metal.compiler == "" {
+		return activation
+	}
+	if activation.requireMetal {
+		job["PATH"] = joinPath(job["PATH"], filepath.Dir(metal.compiler))
+	}
+	if metal.id != "" {
+		if job["TOOLCHAINS"] == "" {
+			job["TOOLCHAINS"] = metal.id
+		}
+		job["EXTERNAL_TOOLCHAINS_DIR"] = joinPath(job["EXTERNAL_TOOLCHAINS_DIR"], metal.search)
+		job["MYCE_METAL_COMPILER"] = metal.compiler
+		job["MYCE_METAL_TOOLCHAIN"] = metal.id
+	}
+	return activation
 }
 
 // HideOtherSYCL keeps an installed SYCL compiler from a job whose locked
@@ -188,13 +256,13 @@ var hostTools = map[string]string{"nvcc": "g++", "icpx": "ld"}
 
 // A job or locked environment can put a different executable before the
 // one in inventory. Never publish that job's PATH as a worker capability.
-func (p *ToolProbe) PathConflict(path string, tools []string) string {
+func (p *ToolProbe) PathConflict(path string, tools []string, activation *ToolActivation) string {
 	if runtime.GOOS == "windows" {
 		return "" // Windows and WSL resolve each lane separately.
 	}
 	dirs := filepath.SplitList(path)
 	matches := func(name string, optional bool) bool {
-		expected, _ := p.lookup(name)
+		expected := p.verifiedPath(name, activation)
 		for _, dir := range dirs {
 			if !filepath.IsAbs(dir) {
 				return false
@@ -214,6 +282,14 @@ func (p *ToolProbe) PathConflict(path string, tools []string) string {
 		}
 	}
 	return ""
+}
+
+func (p *ToolProbe) verifiedPath(name string, activation *ToolActivation) string {
+	if name == "metal" && activation != nil && activation.requireMetal {
+		return activation.metalPath
+	}
+	path, _ := p.lookup(name)
+	return path
 }
 
 type toolFile struct {
@@ -237,7 +313,7 @@ func (p *ToolProbe) Versions(ctx context.Context, req ToolCheck) map[string]stri
 		if name == "" || name != filepath.Base(name) || filepath.VolumeName(name) != "" {
 			continue
 		}
-		path, _ := p.lookup(name)
+		path := p.verifiedPath(name, req.activation)
 		if path == "" {
 			continue
 		}

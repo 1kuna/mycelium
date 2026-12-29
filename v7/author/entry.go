@@ -442,9 +442,16 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		if bareCommand && !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.Spec, command[0])
-			// Command Line Tools also ship xcrun, but lack simctl.
-			if command[0] == "xcrun" && len(command) > 1 && command[1] == "simctl" {
-				requireTool(&e.Spec, "xcodebuild")
+			if command[0] == "xcrun" {
+				switch xcrunTool(command[1:]) {
+				case "simctl":
+					// Command Line Tools also ship xcrun, but lack simctl.
+					requireTool(&e.Spec, "xcodebuild")
+				case "metal", "metallib":
+					if e.Run.Env["DEVELOPER_DIR"] == "" {
+						requireTool(&e.Spec, "metal")
+					}
+				}
 			}
 		}
 	}
@@ -470,6 +477,31 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return trialInputs(ctx, root, p, o)
 	}
 	return lockSelected(ctx, root, p, o, cmd.BeforePublish)
+}
+
+// Match the options before the tool in runtime/simulator.sh. Property and
+// help commands take no tool, and anything after a tool belongs to it.
+func xcrunTool(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--sdk", "-sdk", "--toolchain", "-toolchain":
+			i++
+		case "--":
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		case "--find", "-find", "-f", "--run", "-run", "-r", "--no-cache", "-no-cache", "-n",
+			"--kill-cache", "-kill-cache", "-k", "--verbose", "-verbose", "-v", "--log", "-log", "-l":
+		default:
+			if !strings.HasPrefix(arg, "-") {
+				return arg
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 // Trials share one frozen snapshot and have independent queue keys. They

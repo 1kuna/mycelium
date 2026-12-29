@@ -800,15 +800,15 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		return w.refuse(a, cause, err), nil
 	}
-	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
+	attemptEnv := func(act contract.Activation, inputs map[string]string) (map[string]string, env.ToolActivation) {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
 		form(job)
-		w.tools.Activate(job, l.Variant.Tools)
+		toolActivation := w.tools.Activate(job, l.Variant.Tools)
 		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
 			job["TMPDIR"], job["TMP"], job["TEMP"] = tmp, tmp, tmp
 		}
-		return job
+		return job, toolActivation
 	}
 	// A check that runs before an ordinary job's command keeps that job's
 	// models but never sees its inputs: the verdict is reused for later jobs
@@ -819,7 +819,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		maps.DeleteFunc(checkInputs, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
 	}
 	checkEnv := func(act contract.Activation) map[string]string {
-		return attemptEnv(act, checkInputs)
+		job, _ := attemptEnv(act, checkInputs)
+		return job
 	}
 	var act contract.Activation
 	var logs io.Writer = a.spool
@@ -922,6 +923,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if act.Command != nil {
 		command, sidecars = act.Command, act.Sidecars
 	}
+	jobEnv, toolActivation := attemptEnv(act, st.Env)
 	spec := contract.ProcessSpec{
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
@@ -929,7 +931,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Collects:        collects(l),
 		Command:         command,
 		Workdir:         wd,
-		Env:             attemptEnv(act, st.Env),
+		Env:             jobEnv,
 		Sidecars:        sidecars,
 		Devices:         devices,
 		GPUServer:       !l.NoGPUServer && w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
@@ -1093,7 +1095,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		a.rec.DiskBase = a.promise.base
 		w.mu.Unlock()
 	}
-	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
+	proc, untrack, err := w.startSupervisor(startCtx, a, spec, toolActivation)
 	if err != nil {
 		if errors.Is(err, errLaunchReexec) {
 			return nil, nil // the next process can replay the pre-start record
@@ -1148,7 +1150,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 // Try the real process allocation again when the OS reports exhaustion
 // before creating a supervisor. Keep the grant and let its context govern
 // cancellation, including an explicit owner start deadline.
-func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.ProcessSpec) (contract.Process, func(), error) {
+func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.ProcessSpec, activation env.ToolActivation) (contract.Process, func(), error) {
+	l := &a.launch
 	reported := false
 	for {
 		if err := context.Cause(ctx); err != nil {
@@ -1162,12 +1165,20 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 		}
 		// A compiler or interpreter can change during staging or a long
 		// process-capacity wait. Publish the new inventory before refusing.
-		if l := &a.launch; l.ComparisonFingerprint != "" {
+		if activation.MetalUnavailable() {
+			w.probeTools(ctx, env.ToolCheck{Names: []string{"metal"}})
+			return nil, nil, &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
+				Reason: "Metal Toolchain became unavailable after placement",
+			}}
+		}
+		if l.ComparisonFingerprint != "" {
 			w.mu.Lock()
 			inv := w.inventory
 			w.mu.Unlock()
 			if len(l.Variant.Tools) != 0 {
-				inv = w.probeTools(ctx, env.ToolCheck{Names: l.Variant.Tools, Verify: true})
+				req := env.ToolCheck{Names: l.Variant.Tools, Verify: true}
+				inv = w.probeTools(ctx, req.WithActivation(&activation))
 			}
 			if inv.ComparisonFingerprint(l.Variant) != l.ComparisonFingerprint {
 				return nil, nil, &contract.CauseError{Cause: contract.Cause{
@@ -1175,7 +1186,7 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 					Reason: "the execution target or its tools changed after placement, resolve the command again",
 				}}
 			}
-			if name := w.tools.PathConflict(spec.Env["PATH"], l.Variant.Tools); name != "" {
+			if name := w.tools.PathConflict(spec.Env["PATH"], l.Variant.Tools, &activation); name != "" {
 				return nil, nil, &contract.CauseError{Cause: contract.Cause{
 					Operation: "launch", Class: "job", Code: "tool_path_conflict",
 					Reason: "the job PATH hides the verified " + name + " executable, check run.env and the project lock",

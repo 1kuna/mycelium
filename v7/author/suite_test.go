@@ -2,6 +2,7 @@ package author
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -1128,17 +1129,40 @@ func TestLandSameBytesKeepsNewerReceipt(t *testing.T) {
 	}
 }
 
-func TestPortableSimctlRequiresFullXcode(t *testing.T) {
+func TestPortableXcrunDeclaresToolRequirements(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/xcrun.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Args  []string
+		Needs string
+	}
+	if err := json.Unmarshal(fixture, &cases); err != nil {
+		t.Fatal(err)
+	}
 	dir, _ := checkout(t, map[string]string{"sample": "fixture"})
 	t.Chdir(dir)
-	for arg, want := range map[string]string{"simctl": "xcrun,xcodebuild", "clang": "xcrun"} {
-		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"xcrun", arg, "list"}, OS: "macos", Project: "p", Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
+	for _, c := range cases {
+		sub, _, err := Portable(t.Context(), PortableOptions{Command: append([]string{"xcrun"}, c.Args...), OS: "macos", Project: "p", Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := strings.Join(sub.Spec.Needs.Tools, ","); got != want {
-			t.Fatalf("xcrun %s requires %s, want %s", arg, got, want)
+		want := []string{"xcrun"}
+		if c.Needs != "" {
+			want = append(want, c.Needs)
 		}
+		if got := sub.Spec.Needs.Tools; !slices.Equal(got, want) {
+			t.Fatalf("xcrun %v requires %v, want %v", c.Args, got, want)
+		}
+	}
+	alternate := []string{"DEVELOPER_DIR=/Applications/Alternate.app", "xcrun", "--find", "metal"}
+	sub, _, err := Portable(t.Context(), PortableOptions{Command: alternate, OS: "macos", Project: "p", Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sub.Spec.Needs.Tools, []string{"xcrun"}) {
+		t.Fatalf("explicit Xcode incorrectly requires the host's Metal compiler: %v", sub.Spec.Needs.Tools)
 	}
 }
 

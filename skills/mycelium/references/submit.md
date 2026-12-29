@@ -92,6 +92,13 @@ new `--key`.
   same job. Keep creating, booting and testing a simulator in one job,
   because its devices go away with it.
   [Simulator tests](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#ios-simulator-tests)
+- **Metal shaders.** For a project that compiles shaders, use
+  `--needs '{tools: [xcodebuild, metal]}'` so Mycelium can check for the
+  compiler before starting the build. `myce run --os macos -- xcrun metal ...`
+  checks for it automatically. On Xcode 26 and later the Mac needs Apple's
+  separate component, installed with `xcodebuild -downloadComponent MetalToolchain`.
+  Jobs that select another Xcode with `DEVELOPER_DIR` manage their own Metal toolchain.
+  The `metal` requirement checks the worker's default Xcode.
 - **Services.** Databases, containers and installed apps aren't supplied.
 
 ## Ways to submit

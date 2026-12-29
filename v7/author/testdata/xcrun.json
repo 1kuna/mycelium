@@ -1,0 +1,23 @@
+[
+  {"args":["simctl","list"],"needs":"xcodebuild","replace":-1},
+  {"args":["-sdk","iphonesimulator","simctl","list"],"needs":"xcodebuild","replace":-1},
+  {"args":["clang","metal"],"replace":-1},
+  {"args":["metal","--version"],"needs":"metal","replace":0},
+  {"args":["--run","metallib"],"needs":"metal","replace":1},
+  {"args":["--sdk","macosx","metal","source with spaces.metal"],"needs":"metal","replace":2},
+  {"args":["-sdk","macosx","--find","metal"],"needs":"metal","replace":3},
+  {"args":["--toolchain","com.apple.dt.toolchain.Metal.test","--find","metal"],"needs":"metal","replace":3},
+  {"args":["-toolchain","com.apple.dt.toolchain.Metal.test","-find","metallib"],"needs":"metal","replace":3},
+  {"args":["--toolchain","XcodeDefault","--find","metal"],"needs":"metal","replace":-1},
+  {"args":["-v","--no-cache","-k","--log","-f","metal"],"needs":"metal","replace":5},
+  {"args":["-verbose","-no-cache","-kill-cache","-log","-run","metal"],"needs":"metal","replace":5},
+  {"args":["--find","--","metal"],"needs":"metal","replace":2},
+  {"args":["--","-f","metal"],"replace":-1},
+  {"args":["--"],"replace":-1},
+  {"args":["-nf","metal"],"replace":-1},
+  {"args":["--sdk=macosx","metal"],"replace":-1},
+  {"args":["--sdk","macosx","--show-sdk-path"],"replace":-1},
+  {"args":["--show-toolchain-path","metal"],"replace":-1},
+  {"args":["--version"],"replace":-1},
+  {"args":["--toolchain"],"replace":-1}
+]
