@@ -39,6 +39,19 @@ func SubmissionFingerprint(s Spec) string {
 // same kind, or a missing pin reason is refused. beside holds requirement reasons a
 // read-only request sends next to the spec. Folding twice is harmless.
 func (s *Spec) FoldAdvanced(beside map[string]string) error {
+	return s.foldAdvanced(beside, false)
+}
+
+// FoldAuthoredAdvanced preserves the authored pin rules and checks worker
+// data before preview or submission can read inputs.
+func (s *Spec) FoldAuthoredAdvanced() error {
+	if err := s.foldAdvanced(nil, true); err != nil {
+		return err
+	}
+	return ValidateWorkerData(s.WorkerData)
+}
+
+func (s *Spec) foldAdvanced(beside map[string]string, authored bool) error {
 	a := s.Advanced
 	s.Advanced = nil
 	if a == nil {
@@ -82,11 +95,15 @@ func (s *Spec) FoldAdvanced(beside map[string]string) error {
 	listed := key == "host" && len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 ||
 		key == "device" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 ||
 		key == "target" && len(s.Targets) > 0
+	_, reasoned := s.RequirementReasons[key]
 	switch {
 	case key == "" || key == "several":
 		return foldErr("job_placement_invalid", "pin", "advanced.pin names exactly one of host, device or target")
 	case strings.TrimSpace(p.Reason) == "":
 		return foldErr("job_placement_invalid", "pin", "advanced.pin.reason is required")
+	case authored && (reasoned || listed):
+		selectors := map[string]string{"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}[key]
+		return foldErr("job_placement_invalid", "pin", "advanced.pin."+key+" cannot be combined with "+selectors+" or requirement_reasons."+key+"; keep only the pin")
 	case s.RequirementReasons[key] != "" || beside[key] != "" || listed:
 		return foldErr("job_placement_invalid", "pin", "advanced.pin."+key+" cannot be combined with a legacy selector or requirement_reasons."+key+"; keep only the pin")
 	}

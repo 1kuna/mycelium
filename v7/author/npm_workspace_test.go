@@ -30,7 +30,7 @@ func TestNPMWorkspaceRecipeIdentity(t *testing.T) {
 
 	freeze := func() (string, map[string][]byte) {
 		t.Helper()
-		e := environment{Backend: "npm", LockFile: "web/package-lock.json"}
+		e := contract.Environment{Backend: "npm", LockFile: "web/package-lock.json"}
 		if err := attachLock(&e, root); err != nil {
 			t.Fatal(err)
 		}
