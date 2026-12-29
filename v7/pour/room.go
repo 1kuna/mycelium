@@ -795,7 +795,7 @@ func (h *hold) cutOff() bool {
 // while the worker checks the room again after an exit.
 func (m *machine) spareFor(r *route, g gone) float64 {
 	spare := m.spare(g)
-	if r.width == 0 && ordinary(r.j.v) && !r.j.v.ProductionHelper && !r.j.v.Replica && !r.j.v.ResidentStage {
+	if r.width == 0 && ordinary(r.j.v) && !r.j.v.ProductionHelper && !r.j.v.Replica {
 		return spare + m.measuredDelta
 	}
 	return spare
