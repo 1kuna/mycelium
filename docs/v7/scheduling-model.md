@@ -6,14 +6,12 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
 
 ## CPU room after an exit
 
-An exit can free cores before the next host reading. When the last CPU
-interval showed less than one idle core and demand above the core count with
-an allowance for the sampler, other runnable work may already be using those
-cores. The planner ignores that exit credit for ordinary CPU starts until
-another reading establishes room. A full host without excess demand keeps
-the immediate refill. The grant records the CPU interval's end, measured
-idle cores, CPU demand and exit credit. Linux reports runnable tasks and
-macOS reports one-minute load.
+An exit can free cores before the next host reading, or other runnable
+work can take them. Ordinary CPU starts use measured idle cores. The worker
+takes one CPU-only reading over 200 ms for a group of exits and reports it
+promptly. Protected placements retain the existing exit credit. The grant
+records the CPU interval's end, measured idle cores, exit credit and any
+post-exit reading used to judge room.
 
 ## Stopping holders
 

@@ -246,6 +246,7 @@ type worker struct {
 	hostProbes        int           // full samples in progress, past or before their memory reading
 	awaitingHost      bool          // no full sample has published since this process started
 	reportFreshMemory bool          // the last check-in needs a newer memory reading
+	checkingExitCPU   bool          // an exit-triggered CPU-only interval is in progress
 	reportFreshHost   bool          // the last check-in went out during a full sample
 	probeGeneration   uint64        // changes invalidate a probe in flight
 	unpaired          int           // launches awaiting a measurable supervisor
@@ -1927,9 +1928,17 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if publish {
 		last := w.sample
 		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
+		if last.CPU != nil && last.CPU.AfterExit != nil && s.CPU != nil && last.CPU.AfterExit.At.After(s.CPU.At) {
+			reading := *s.CPU
+			reading.AfterExit = last.CPU.AfterExit
+			s.CPU = &reading
+		}
 		w.sample = s
 		w.diskFailed = false
-		if w.awaitingHost || w.reportFreshHost {
+		cores := w.inventory.LogicalCPUs
+		exitRoomChanged := (s.CPU != nil && s.CPU.ExitCredit > 0 || last.CPU != nil && last.CPU.ExitCredit > 0) &&
+			s.MeasuredCPUs(cores) != last.MeasuredCPUs(cores)
+		if w.awaitingHost || w.reportFreshHost || exitRoomChanged {
 			w.awaitingHost, w.reportFreshHost = false, false
 			w.poke()
 		}

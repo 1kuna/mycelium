@@ -46,8 +46,6 @@ func readCPU() (uint64, uint64, error) {
 	return total - min(total, ticks(idle)), total, nil
 }
 
-func cpuDemand() float64 { return 0 }
-
 func diskBytes() uint64 { return 0 } // not counted
 
 func osVersion() string {

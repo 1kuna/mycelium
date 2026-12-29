@@ -127,6 +127,36 @@ func (w *worker) freeCoresLocked(a *attempt, end time.Time) {
 	creditExit(&w.sample, min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.sample.CPUFrom, w.sample.CPUTo)))
 }
 
+// checkExitCPULocked starts one short CPU-only reading for a burst of exits.
+// Ordinary placement uses its measured idle time. Protected placements keep
+// the worker's existing immediately credited reading.
+func (w *worker) checkExitCPULocked() {
+	probe, ok := w.cfg.Prober.(contract.ExitCPUProber)
+	if !ok || w.checkingExitCPU || w.ctx == nil || w.asleep || w.unpaired != 0 {
+		return
+	}
+	w.checkingExitCPU = true
+	ctx, generation := w.ctx, w.probeGeneration
+	go func() {
+		interval, err := probe.CPUAfterExit(ctx)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.checkingExitCPU = false
+		last := w.sample.CPU
+		if err != nil || w.asleep || generation != w.probeGeneration || last == nil || !interval.At.After(last.At) {
+			return
+		}
+		cores := w.inventory.LogicalCPUs
+		before := w.sample.MeasuredCPUs(cores)
+		reading := *last
+		reading.AfterExit = &interval
+		w.sample.CPU = &reading
+		if w.sample.MeasuredCPUs(cores) != before {
+			w.poke()
+		}
+	}()
+}
+
 // freeGoneLocked does the same in a new reading, for the commands that ended
 // since it began. What they used in their last moments was never read, and they
 // may have gone quiet first. The last reading has them freed already, so they

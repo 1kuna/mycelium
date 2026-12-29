@@ -48,7 +48,7 @@ type machine struct {
 	cpuPeak int64 // largest recent measured CPU peak for an enforced trial
 
 	brokenMachine *broken
-	exitIdle      float64 // apparent idle cores credited to an exit while the host was busy
+	measuredDelta float64 // measured room minus room with speculative credit
 }
 
 type card struct {
@@ -283,9 +283,12 @@ func (p *pass) account(m *machine) {
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
 	}
-	if credit := v.Sample.CPU.UnverifiedExit(v.Inventory.LogicalCPUs); credit > 0 {
-		verified := min(m.cores-used, v.Sample.FreeCPUs-credit+lent-unread)
-		m.exitIdle = max(0, m.idle-verified)
+	if measured := v.Sample.MeasuredCPUs(v.Inventory.LogicalCPUs); measured != v.Sample.FreeCPUs {
+		idle := min(m.cores-used, measured+lent-unread)
+		if len(m.holds) == 0 && m.cores == 1 && measured > 0 {
+			idle = 1
+		}
+		m.measuredDelta = idle - m.idle
 	}
 	// Work on its way here holds its place until it lands.
 	for _, o := range p.s.Machines {
@@ -789,11 +792,11 @@ func (h *hold) cutOff() bool {
 
 // spareFor leaves production, interactive and accelerator placement on
 // their existing policy. Ordinary CPU starts wait for real idle cores
-// when the last CPU reading showed a backlog.
+// while the worker checks the room again after an exit.
 func (m *machine) spareFor(r *route, g gone) float64 {
 	spare := m.spare(g)
 	if r.width == 0 && ordinary(r.j.v) && !r.j.v.ProductionHelper && !r.j.v.Replica && !r.j.v.ResidentStage {
-		return spare - m.exitIdle
+		return spare + m.measuredDelta
 	}
 	return spare
 }

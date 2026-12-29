@@ -305,7 +305,7 @@ func (w *worker) changeDevicePeers(a *attempt, delta int, now time.Time) {
 // subtracts the tree's own use from the host's counters, so staging, builds
 // and services count as well as other attempts.
 type besideUse struct {
-	at             time.Time
+	at, cpuTo      time.Time
 	cpu            float64
 	own, host      uint64
 	used           float64 // cores the tree itself used between the last two readings
@@ -314,11 +314,11 @@ type besideUse struct {
 }
 
 func (b *besideUse) observe(s contract.Sample, r contract.AttemptReading, cpus int) {
-	if !s.CPUTo.IsZero() && !s.CPUTo.After(b.at) {
+	if !s.CPUTo.IsZero() && !s.CPUTo.After(b.cpuTo) {
 		return // the processors have not been measured again since
 	}
 	next := *b
-	next.at, next.cpu, next.own, next.host = s.At, r.CPUSeconds, r.Disk.Bytes(), s.DiskBytes
+	next.at, next.cpuTo, next.cpu, next.own, next.host = s.At, s.CPUTo, r.CPUSeconds, r.Disk.Bytes(), s.DiskBytes
 	if dt := s.At.Sub(b.at).Seconds(); !b.at.IsZero() && dt > 0 && next.host >= b.host {
 		next.used = max(0, next.cpu-b.cpu) / dt
 		next.seconds += dt
@@ -1767,6 +1767,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
 	w.freeCoresLocked(a, end)
+	w.checkExitCPULocked()
 	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()

@@ -38,7 +38,8 @@ func movable() contract.Spec {
 func TestAGrantNamesItsReading(t *testing.T) {
 	e := newEnv(t)
 	e.submit(movable())
-	cpu := contract.CPUReading{At: e.clock.Now().Add(-time.Second), Idle: 3, Demand: 12, ExitCredit: 2}
+	cpu := contract.CPUReading{At: e.clock.Now().Add(-time.Second), Idle: 3, ExitCredit: 2,
+		AfterExit: &contract.CPUInterval{At: e.clock.Now(), IdleFraction: .5}}
 	in := contract.Checkin{Machine: "a", Session: "s1", Inventory: &inventory, SupportsSharedHost: true,
 		Sample: contract.Sample{Sequence: 7, At: e.clock.Now(), CPU: &cpu, FreeCPUs: 5, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30}}}}
 	if _, err := e.q.Checkin(e.ctx, in); err != nil {
@@ -59,7 +60,8 @@ func TestAGrantNamesItsReading(t *testing.T) {
 		t.Helper()
 		if reading.Session != "s1" || reading.Sequence != 7 || reading.CPU == nil ||
 			!reading.CPU.At.Equal(cpu.At) || reading.CPU.Idle != cpu.Idle ||
-			reading.CPU.Demand != cpu.Demand || reading.CPU.ExitCredit != cpu.ExitCredit {
+			reading.CPU.ExitCredit != cpu.ExitCredit || reading.CPU.AfterExit == nil ||
+			!reading.CPU.AfterExit.At.Equal(cpu.AfterExit.At) || reading.CPU.AfterExit.IdleFraction != cpu.AfterExit.IdleFraction {
 			t.Fatalf("grant lost the CPU measurement: %+v, CPU %+v", reading, reading.CPU)
 		}
 	}
@@ -71,11 +73,13 @@ func TestAGrantNamesItsReading(t *testing.T) {
 	check(reading)
 }
 
-func TestCPUBacklogClearedRequestsAPlan(t *testing.T) {
-	before := contract.Sample{FreeCPUs: .8, CPU: &contract.CPUReading{Idle: .1, Demand: 20, ExitCredit: .7}}
-	after := contract.Sample{FreeCPUs: .8, CPU: &contract.CPUReading{Idle: .8, Demand: 8}}
+func TestMeasuredExitRoomRequestsAPlan(t *testing.T) {
+	before := contract.Sample{FreeCPUs: .8, CPU: &contract.CPUReading{Idle: .1, ExitCredit: .7}}
+	after := before
+	after.CPU = &contract.CPUReading{Idle: .1, ExitCredit: .7,
+		AfterExit: &contract.CPUInterval{At: time.Unix(100, 0), IdleFraction: .1}}
 	if !roomChanged(before, after, 0, 8) {
-		t.Fatal("a sub-core opening after backlog cleared must request a new plan")
+		t.Fatal("a sub-core opening after a CPU reading must request a new plan")
 	}
 }
 

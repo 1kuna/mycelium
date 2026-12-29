@@ -459,20 +459,16 @@ func (f *InputFetch) Refusal(id string) string {
 // CPUReading separates measured idle cores from the credit for a process
 // that exited after the measured interval began.
 type CPUReading struct {
-	At         time.Time `json:"at"`
-	Idle       float64   `json:"idle"`
-	Demand     float64   `json:"demand,omitempty"` // runnable tasks on Linux, one-minute load on macOS
-	ExitCredit float64   `json:"exit_credit,omitempty"`
+	At         time.Time    `json:"at"`
+	Idle       float64      `json:"idle"`
+	ExitCredit float64      `json:"exit_credit,omitempty"`
+	AfterExit  *CPUInterval `json:"after_exit,omitempty"`
 }
 
-// UnverifiedExit is credit that cannot stand in for a new reading. A full
-// machine can refill promptly. When demand exceeds its cores even after
-// allowing for the sampler, queued threads can take an exiting job's cores.
-func (c *CPUReading) UnverifiedExit(cores int) float64 {
-	if c != nil && cores > 0 && c.Idle < 1 && c.Demand > float64(cores)+1 {
-		return c.ExitCredit
-	}
-	return 0
+// CPUInterval is a short reading of host idle time taken after an exit.
+type CPUInterval struct {
+	At           time.Time `json:"at"`
+	IdleFraction float64   `json:"idle_fraction"`
 }
 
 // Sample is one live reading, taken together.
@@ -506,6 +502,21 @@ type Sample struct {
 	Stall   StallSense    `json:"stall,omitzero"`
 	Devices []DeviceSense `json:"devices,omitempty"`
 	Fill    Fill          `json:"fill,omitzero"`
+}
+
+// MeasuredCPUs supplies ordinary placement with observed room. Older workers
+// report only FreeCPUs, which already includes their exit estimates.
+func (s Sample) MeasuredCPUs(cores int) float64 {
+	if s.CPU == nil {
+		return s.FreeCPUs
+	}
+	if after := s.CPU.AfterExit; after != nil && after.At.After(s.CPU.At) {
+		// The regular path lends CPU used by environment setup. Retain that
+		// allowance without lending CPU that came from speculative exit credit.
+		build := max(0, s.FreeCPUs-s.CPU.ExitCredit-s.CPU.Idle)
+		return min(float64(cores), after.IdleFraction*float64(cores)+build)
+	}
+	return s.FreeCPUs - s.CPU.ExitCredit
 }
 
 // PendingWrite is one live reservation on a worker volume. IDs are

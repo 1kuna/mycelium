@@ -207,11 +207,8 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	memory(s)
 	busy, all, cpuErr := cpu()
 	cpuAt := time.Now()
-	var demand float64
 	if cpuErr != nil {
 		log.Printf("probe: CPU reading: %v", cpuErr)
-	} else {
-		demand = cpuDemand()
 	}
 	p.mu.Lock()
 	inv := *p.inv // Memory read it
@@ -229,16 +226,12 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	p.lastAt = s.At
 	idle := p.cpu.last
 	if cpuErr == nil {
-		last := p.cpu.to
 		idle = p.cpu.idle(cpuTicks{busy, all}, cpuAt)
-		if !p.cpu.to.Equal(last) {
-			p.cpu.demand = demand
-		}
 	}
 	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	if !s.CPUTo.IsZero() {
-		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs, Demand: p.cpu.demand}
+		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs}
 	}
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
@@ -257,6 +250,35 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 		s.Owner.Pause = p.owner.usual()
 	}
 	return s, nil
+}
+
+const exitCPUInterval = 200 * time.Millisecond
+
+// CPUAfterExit reads only host ticks. Its baseline is taken after the
+// exit, so disk, memory and older busy intervals cannot delay this reading.
+
+func (p *local) CPUAfterExit(ctx context.Context) (contract.CPUInterval, error) {
+	return cpuAfterExit(ctx, readCPU, contract.SystemClock{})
+}
+
+func cpuAfterExit(ctx context.Context, read func() (uint64, uint64, error), clock contract.Clock) (contract.CPUInterval, error) {
+	busy, total, err := read()
+	if err != nil {
+		return contract.CPUInterval{}, err
+	}
+	select {
+	case <-ctx.Done():
+		return contract.CPUInterval{}, ctx.Err()
+	case <-clock.After(exitCPUInterval):
+	}
+	nextBusy, nextTotal, err := read()
+	if err != nil {
+		return contract.CPUInterval{}, err
+	}
+	if nextTotal <= total || nextBusy < busy || nextBusy-busy > nextTotal-total {
+		return contract.CPUInterval{}, nil
+	}
+	return contract.CPUInterval{At: clock.Now(), IdleFraction: 1 - float64(nextBusy-busy)/float64(nextTotal-total)}, nil
 }
 
 // Memory reads the attempts' paired footprints and the raw pool readings.
@@ -340,7 +362,6 @@ type cpuMeter struct {
 	last float64   // idle fraction of the last measured interval
 
 	from, to time.Time // that interval
-	demand   float64   // runnable tasks or load at the end of that interval
 }
 
 // idle folds in a reading. Until an interval is long enough to measure, the

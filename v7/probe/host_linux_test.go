@@ -85,15 +85,6 @@ func TestMalformedProcCPUIsNotZeroTicks(t *testing.T) {
 	}
 }
 
-func TestRunnableTasksUsesCurrentCount(t *testing.T) {
-	if got := runnableTasks([]byte("2.11 1.69 2.33 14/123 4321\n")); got != 14 {
-		t.Fatalf("want 14 runnable tasks, got %v", got)
-	}
-	if got := runnableTasks([]byte("2.11 1.69 2.33 invalid/123 4321\n")); got != 0 {
-		t.Fatalf("invalid runnable count reported demand %v", got)
-	}
-}
-
 func TestBadCPUTicksDoNotDiscardDiskReading(t *testing.T) {
 	root := t.TempDir()
 	p := &local{
