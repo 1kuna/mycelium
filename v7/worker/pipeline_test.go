@@ -482,7 +482,16 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 	a := makeHarness(t)
 	q := openContactQueue(t, a.clock)
 	boot := func(h *harness, host string) {
-		h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 8 })
+		inv, err := h.prober.Inventory(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv.Sandbox = []string{"bwrap"}
+		h.prober.inv = &inv
+		h.prober.set(func(s *contract.Sample) {
+			s.FreeCPUs = 8
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}
+		})
 		cfg := h.config()
 		cfg.API, cfg.Node.Host = q, host
 		h.bootWith(cfg)
@@ -502,6 +511,7 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 			h.cycle()
 		}
 	}
+	step()
 	job, err := q.Submit(t.Context(), contract.SubmitRequest{Spec: contract.Spec{
 		Name: "replacement", Project: "example", SubmissionKey: "replacement", Pipeline: &contract.PipelineSpec{
 			Stages: []contract.PipelineStage{{Name: "stage", Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}, Job: contract.Spec{
@@ -513,19 +523,32 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitProcess := func(h *harness) *fakeProc {
-		var proc *fakeProc
-		h.wait(func() bool {
+	waitProcess := func(h *harness, host string) *fakeProc {
+		t.Helper()
+		for range 300 {
+			var proc *fakeProc
 			h.runner.mu.Lock()
 			if len(h.runner.procs) > 0 {
 				proc = h.runner.procs[0]
 			}
 			h.runner.mu.Unlock()
-			return proc != nil && h.phase(proc.ref, contract.PhaseRunning)()
-		}, false, step)
-		return proc
+			if proc != nil && h.phase(proc.ref, contract.PhaseRunning)() {
+				return proc
+			}
+			step()
+			time.Sleep(time.Millisecond)
+		}
+		view, err := q.View(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range view.Jobs {
+			t.Logf("job %s: %s (%s) on %s", row.ID, row.State, row.Reason, row.Machine)
+		}
+		t.Fatalf("resident never ran on %s", host)
+		return nil
 	}
-	original := waitProcess(a)
+	original := waitProcess(a, "original")
 	hold := make(chan struct{})
 	unhold := sync.OnceFunc(func() { close(hold) })
 	t.Cleanup(unhold)
@@ -546,7 +569,7 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 	b.clock, b.prober.clock = a.clock, a.clock
 	boot(b, "replacement")
 	workers = append(workers, b)
-	replacement := waitProcess(b)
+	replacement := waitProcess(b, "replacement")
 	replacement.exit(contract.Exit{Code: 37})
 	read := func(id string) contract.Job {
 		row, err := q.Job(t.Context(), id)
