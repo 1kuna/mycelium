@@ -897,6 +897,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	if r.PrivateData && (a.WorkerData != contract.WorkerDataEphemeral || !a.Reported) {
 		a = w.attempt(id)
 		a.WorkerData, a.Reported = contract.WorkerDataEphemeral, true
+	} else if a.WorkerData == "" {
+		a = w.attempt(id)
+		a.WorkerData = retainedWorkerData
 	}
 	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
 	if a.ExpiredAt != nil && a.EndedAt == nil {
@@ -1510,7 +1513,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			}
 			offered := w.attempt(id)
 			offered.Unsent, offered.Ledger = false, c.Ledger
-			offered.WorkerData = "retained"
+			offered.WorkerData = retainedWorkerData
 			if offered.MemorySources["ram"] == contract.MemoryRAMProbe {
 				w.job(a.Ref.Job).RAMProbeTried = true
 			}

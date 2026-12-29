@@ -302,7 +302,8 @@ type Attempt struct {
 	Cause             *contract.Cause              `json:"cause,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
 	ReleaseSource     string                       `json:"release_source,omitempty"`
-	WorkerData        string                       `json:"worker_data,omitempty"` // effective mode at offer; empty on older records
+	WorkerData        string                       `json:"worker_data,omitempty"`     // effective mode at offer; empty on older records
+	DeletionWaived    bool                         `json:"deletion_waived,omitempty"` // the machine was explicitly removed
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	Sending           []contract.FileRef           `json:"sending,omitempty"`            // contract.CheckpointPublication.Sending, until that save is accepted
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
@@ -691,9 +692,25 @@ func (t *Tx) Submission(project, key string) (*Submission, error) {
 
 func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
 
-// DeleteMachine forgets both the inventory and expired deletion obligations
-// in the same transaction. Leaving or going silent alone keeps them.
+// DeleteMachine forgets the inventory and the machine's deletion obligations.
+// The caller marks live attempts in its transaction so future writes of
+// those in-memory records preserve the waiver.
 func (t *Tx) DeleteMachine(id string) error {
+	var waived []*Attempt
+	if err := t.Attempts(`live = 0 AND json_extract(data, '$.machine') = ?
+		AND COALESCE(json_extract(data, '$.deletion_waived'), 0) = 0
+		AND COALESCE(json_extract(data, '$.deletion.verified'), 0) = 0`, []any{id}, func(a *Attempt) error {
+		a.DeletionWaived = true
+		waived = append(waived, a)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, a := range waived {
+		if err := t.PutAttempt(a); err != nil {
+			return err
+		}
+	}
 	if err := t.Delete(Machines, id); err != nil {
 		return err
 	}

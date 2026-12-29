@@ -441,6 +441,11 @@ func (q *Queue) leave(machine string, now bool) (bool, error) {
 		// exact release if it ever returns.
 		err := q.tx(func(w *txn) error {
 			w.reportFence = machine
+			for id, a := range q.attempts {
+				if a.Machine == machine && !a.DeletionWaived {
+					w.attempt(id).DeletionWaived = true
+				}
+			}
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.DeleteMachine(machine) })
 			w.kick = true
 			return nil

@@ -520,7 +520,7 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 		return out, nil
 	}
 	live := out.Machine != ""
-	err := q.jobAttempts(out.ID, func(a *store.Attempt) error {
+	visit := func(tx *store.Tx, a *store.Attempt) error {
 		if !live && a.Ref.Attempt == out.Attempt {
 			current(&out, ck, a)
 		}
@@ -534,7 +534,10 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 			out.ReleasedAttempts[a.Ref.Attempt] = a.Machine
 		}
 		deletion := a.Deletion
-		private := privateDeletionExpected(out.Spec, a)
+		private, err := privateDeletionExpected(tx, out.Spec, a)
+		if err != nil {
+			return err
+		}
 		if deletion == nil && private && nothingStaged(a) {
 			deletion = &contract.DeletionReceipt{Machine: a.Machine, At: *a.EndedAt, NothingHeld: true, Verified: true, Removed: []string{}}
 		}
@@ -557,6 +560,9 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 			out.KeptFiles[a.Ref.Attempt] = a.Kept
 		}
 		return nil
+	}
+	err := q.read(func(tx *store.Tx) error {
+		return tx.Attempts("job = ?", []any{out.ID}, func(a *store.Attempt) error { return visit(tx, a) })
 	})
 	slices.SortFunc(out.MemoryAttempts, func(a, b contract.AttemptMemory) int {
 		return a.Attempt - b.Attempt
@@ -564,12 +570,22 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 	return out, err
 }
 
-// Old offers lack the effective mode. A worker could have staged privately
-// under its host policy, regardless of the job's requested mode.
-func privateDeletionExpected(spec contract.Spec, a *store.Attempt) bool {
-	return a.Machine != "" && a.EndedAt != nil &&
-		(spec.WorkerData == contract.WorkerDataEphemeral || a.WorkerData == contract.WorkerDataEphemeral ||
-			a.WorkerData == "" && !a.Unsent && !nothingStaged(a))
+const retainedWorkerData = "retained"
+
+func privateDeletionExpected(tx *store.Tx, spec contract.Spec, a *store.Attempt) (bool, error) {
+	switch {
+	case a.Machine == "" || a.EndedAt == nil || a.DeletionWaived:
+		return false, nil
+	case spec.WorkerData == contract.WorkerDataEphemeral || a.WorkerData == contract.WorkerDataEphemeral:
+		return true, nil
+	case a.WorkerData != "" || a.Unsent || nothingStaged(a):
+		return false, nil
+	}
+	// Older offers omitted the effective mode. The recorded machine policy
+	// can still provide positive evidence that the worker staged privately.
+	var m store.Machine
+	found, err := tx.Get(store.Machines, a.Machine, &m)
+	return found && !m.Inventory.RetainsData(m.InteractiveReserveGB), err
 }
 
 func nothingStaged(a *store.Attempt) bool {
