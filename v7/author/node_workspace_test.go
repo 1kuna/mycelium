@@ -45,6 +45,14 @@ func TestPlainCommandNodeLockFallbacks(t *testing.T) {
 	}
 }
 
+func TestNodeInstallersCanBeSuppliedWithoutPreparingTheirLocks(t *testing.T) {
+	for _, manager := range []string{"pnpm", "yarn"} {
+		if !onlyLaunched(map[string]bool{manager: true})[manager] {
+			t.Fatalf("--lock none dropped the requested installer %s", manager)
+		}
+	}
+}
+
 func TestYarnClassicTokenIsDetected(t *testing.T) {
 	if !secretSetting([]byte(`"//registry.example.invalid/:_authToken" "fixture-token"`)) {
 		t.Fatal("a literal token in a classic Yarn setting was accepted")

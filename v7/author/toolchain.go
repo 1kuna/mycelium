@@ -561,7 +561,7 @@ func adapterProject(root string) string {
 
 // launched are tools that fetch a project's own packages. Workers don't carry
 // them, so a command that names one gets it even without a lock.
-var launched = []string{"uv", "uvx", "node", "npm", "npx"}
+var launched = []string{"uv", "uvx", "node", "npm", "npx", "pnpm", "yarn"}
 
 // onlyLaunched keeps those of tools, and the Python they were asked for.
 func onlyLaunched(tools map[string]bool) map[string]bool {
