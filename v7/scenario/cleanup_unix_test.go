@@ -77,7 +77,8 @@ func checkMountedCleanup(t *testing.T, mountVolume func(*testing.T, string) func
 	state := l.workers["fake-1"].node.StateRoot
 	attempts := filepath.Join(state, "attempts")
 	root := filepath.Join(attempts, j.ID+"-1")
-	unowned := filepath.Join(attempts, "unowned-1", "sentinel")
+	// Not an attempt name: the worker reclaims an attempt whose job the queue does not know.
+	unowned := filepath.Join(attempts, "unowned-folder", "sentinel")
 	if err := os.Mkdir(filepath.Dir(unowned), 0700); err != nil {
 		t.Fatal(err)
 	}
