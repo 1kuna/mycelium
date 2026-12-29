@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // Exit codes under --wait, --summary and --out: the command's own code when it failed,
@@ -425,6 +426,9 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client, error), sub contract.Submission, unlock func(), o contract.Overrides, opts entryOptions) error {
 	defer unlock()
 	applyPriority(&sub.Spec, o)
+	if err := sub.Spec.ValidateTranslation(); err != nil {
+		return err
+	}
 	c, err := getClient()
 	if err != nil {
 		return err
@@ -438,6 +442,20 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		}
 	}
 	uploads := opts.uploads
+	if uploads == nil && sub.Spec.Needs.Translate != "" {
+		preview := sub.Spec
+		preview.Inputs = nil
+		var report env.ResolveReport
+		if err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &preview}, &report); err != nil {
+			return err
+		}
+		if !report.TranslationChecked {
+			return errors.New("update the queue before submitting opt-in CUDA translation")
+		}
+		if len(report.Findings) != 0 {
+			return errors.New(report.Findings[0].Problem)
+		}
+	}
 	if uploads == nil {
 		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
 		if err != nil {

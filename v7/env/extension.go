@@ -118,6 +118,9 @@ func validate(x contract.Extension) error {
 		}
 		targets[t] = true
 		n := v.Needs
+		if n.Translate != "" {
+			return errors.New("needs.translate belongs on a plain entry or command")
+		}
 		if n.CPUCores < 0 || !finite(n.MemoryGB) || !finite(n.HostMemoryGB) || n.Platform.Any || len(n.Platform.Required)+len(n.Platform.Preferred) > 0 {
 			return errors.New("variant needs require finite nonnegative CPU/GPU/RAM figures; target owns platform")
 		}

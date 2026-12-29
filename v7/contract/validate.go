@@ -85,11 +85,44 @@ func normalizeClass(s *Spec) error {
 	return s.NormalizeClass()
 }
 
+// ValidateTranslation is shared by the submitting client and the queue.
+func (s Spec) ValidateTranslation() error {
+	if s.Needs.Translate == "" {
+		return nil
+	}
+	invalid := func(why string) error { return foldErr("job_translation_invalid", "needs.translate", why) }
+	switch {
+	case s.EffectiveClass() == "production":
+		return invalid("CUDA translation is unavailable for production jobs")
+	case s.WorkerData != "" || s.Advanced != nil && s.Advanced.WorkerData != "":
+		return invalid("CUDA translation is unavailable for private or customer data")
+	case s.Needs.Translate != "cuda":
+		return invalid("use cuda to translate a CUDA PyTorch command to Metal")
+	case s.Extension != "" || s.ExtensionDigest != "" || s.Pipeline != nil || s.AuthoringOrigin == "pipeline_replica" ||
+		s.After != nil || s.FanOut != nil || s.Resumable || s.Execution != nil || len(s.Run.Sidecars) != 0:
+		return invalid("CUDA translation requires a single plain command")
+	case !slices.Equal(s.Needs.Platform.Required, []string{"metal"}) || s.AllowCPUFallback ||
+		s.Needs.Platform.Any || len(s.Needs.Platform.Preferred) != 0:
+		return invalid("CUDA translation requires needs.platform: metal")
+	}
+	return nil
+}
+
+// ValidateTranslation applies project data residency rules to an opt-in.
+func (p Policy) ValidateTranslation(s Spec) error {
+	if s.Needs.Translate != "" {
+		if _, restricted := p.StoredOn[s.Project]; restricted {
+			return foldErr("job_translation_invalid", "needs.translate", "CUDA translation is unavailable for projects with data residency rules")
+		}
+	}
+	return nil
+}
+
 // ValidateJob checks the command and its bindings after folding.
 func (s *Spec) ValidateJob() error {
 	var findings []error
 	extension := s.Extension != "" || s.ExtensionDigest != ""
-	findings = append(findings, s.ValidateReferences())
+	findings = append(findings, s.ValidateReferences(), s.ValidateTranslation())
 	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
 	if hasRun && hasExec || !hasRun && !hasExec && !extension {
 		findings = append(findings, foldErr("job_execution_invalid", "run", "run or execution must describe one command"))

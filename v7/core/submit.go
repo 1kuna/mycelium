@@ -22,6 +22,14 @@ const piecePrefix = contract.PiecePrefix
 // (project, submission_key). The binding is committed before the reply.
 func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
 	a := foldSubmission(r)
+	if a.submitted.Needs.Translate != "" {
+		if err := a.submitted.ValidateTranslation(); err != nil {
+			return contract.Job{}, err
+		}
+		if r.Replicas || r.QueueReplicas {
+			return contract.Job{}, fieldErr("job_translation_invalid", "needs.translate", "CUDA translation is unavailable for resident replicas")
+		}
+	}
 	if a.submitted.Pipeline != nil {
 		return q.submitPipeline(ctx, a)
 	}
@@ -213,6 +221,26 @@ func (q *Queue) admit(a *admission, rows map[string]*store.Job) (*store.Job, err
 		return nil, errProducerChanged
 	}
 	spec, r, fp := a.spec, a.request, a.fp
+	if spec.Needs.Translate != "" {
+		if err := contract.ValidationErrors(a.preflight, q.policy.ValidateTranslation(spec)); err != nil {
+			return nil, err
+		}
+		job := q.staticJob(spec)
+		canTranslate := false
+		for _, m := range q.machines {
+			mv := q.staticMachine(m)
+			if slices.ContainsFunc(a.variants, func(v contract.Variant) bool {
+				why, _ := job.Never(&v, &mv, true)
+				return why == ""
+			}) {
+				canTranslate = true
+				break
+			}
+		}
+		if !canTranslate {
+			return nil, apiErr(400, contract.CodeNoQualifiedTarget, "no eligible Apple silicon worker supports opt-in CUDA translation; update the Mac worker and check placement restrictions")
+		}
+	}
 	var j *store.Job
 	err := q.tx(func(w *txn) error {
 		w.rows = rows

@@ -153,7 +153,7 @@ func withoutNewerRules(doc []byte) (string, error) {
 }
 
 func (q *Queue) policyAllows(s contract.Spec, machine string) bool {
-	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == ""
+	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == "" && q.policy.ValidateTranslation(s) == nil
 }
 
 // Policy returns the owner policy and its YAML document.

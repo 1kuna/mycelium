@@ -1045,3 +1045,32 @@ func TestWaitRetriesSpreadAfterQueueRestart(t *testing.T) {
 		}
 	})
 }
+
+func TestSubmitOptInTranslationRefusals(t *testing.T) {
+	var calls atomic.Int64
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"code":"request_invalid","error":"invalid request"}`)
+	}))
+	s := contract.Spec{Project: "p", SubmissionKey: "translate", Needs: contract.ResourceNeeds{
+		Translate: "cuda", Platform: contract.Platform{Required: []string{"metal"}},
+	}}
+	for _, tc := range []struct {
+		change func(*contract.Spec)
+		want   string
+	}{
+		{func(s *contract.Spec) { s.Class = "production" }, "production jobs"},
+		{func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral} }, "private or customer data"},
+		{func(s *contract.Spec) {}, "update the queue"},
+	} {
+		next := s
+		tc.change(&next)
+		if _, err := c.Submit(t.Context(), next, ""); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("wanted %q, got %v", tc.want, err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("sent %d requests, want only the allowed submission", calls.Load())
+	}
+}

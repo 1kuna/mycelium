@@ -86,3 +86,22 @@ func TestIncompleteFormReportDoesNotAcceptResult(t *testing.T) {
 		t.Fatalf("incomplete translation report accepted or treated as a verdict: %+v", res)
 	}
 }
+
+func TestOptInTranslationUsesRunMode(t *testing.T) {
+	a := &attempt{dirs: contract.AttemptDirs{Scratch: t.TempDir()}}
+	a.launch.Variant.Form = &contract.Form{Kind: contract.FormCUDAOnMetal, From: "cuda"}
+	install, err := installForm(&a.launch, a.dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	install(env)
+	if env["ANYGPU"] != "run" || env["ANYGPU_FROM"] != "cuda" {
+		t.Fatalf("shim mode = %v", env)
+	}
+	res := contract.AttemptResult{Success: true}
+	(&worker{}).formResult(a, &res)
+	if res.Success || res.Outcome != contract.OutcomeJobFault {
+		t.Fatalf("an untranslated result was not refused: %+v", res)
+	}
+}

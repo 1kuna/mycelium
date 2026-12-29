@@ -18,6 +18,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	switch {
 	case j.SourceInParts && !inv.SourceParts:
 		return "its Mycelium is too old to unpack this project; update it there", ""
+	case !inv.CanRunForm(*v) && v.Form.Kind == FormCUDAOnMetal:
+		return "update the Mac worker to run opt-in CUDA translation", ""
 	case !inv.CanRunForm(*v):
 		return "its worker cannot run this form (" + v.Form.Kind + ")", ""
 	case !ok:

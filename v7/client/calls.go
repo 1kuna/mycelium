@@ -31,6 +31,9 @@ const submitUncertain = "submission may have been accepted; check myce status be
 // goes to /api/jobs/notify in X-Myce-Completion-Target.
 func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) (contract.Job, error) {
 	var job contract.Job
+	if err := spec.ValidateTranslation(); err != nil {
+		return job, err
+	}
 	body, err := json.Marshal(spec)
 	if err != nil {
 		return job, err
@@ -53,6 +56,10 @@ func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) 
 			err = fmt.Errorf("%s: %w", submitUncertain, err)
 		}
 		return job, err
+	}
+	var api *contract.APIError
+	if spec.Needs.Translate != "" && errors.As(err, &api) && api.Code == contract.CodeRequestInvalid {
+		return job, fmt.Errorf("queue rejected opt-in CUDA translation; update the queue: %w", err)
 	}
 	if !r.replay && submitReplyUncertain(err, sent.Load()) {
 		err = fmt.Errorf("%s: %w", submitUncertain, err)

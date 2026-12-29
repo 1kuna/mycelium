@@ -16,7 +16,7 @@ func workerUsesScratch(l *contract.Launch) bool {
 }
 
 func gpuForm(l *contract.Launch) bool {
-	return l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU
+	return l.Variant.Form != nil && (l.Variant.Form.Kind == contract.FormGPU || l.Variant.Form.Kind == contract.FormCUDAOnMetal)
 }
 
 // formDir is inside the attempt's own scratch, which every sandbox lets the
@@ -37,6 +37,7 @@ func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[strin
 	}
 	mode := anygpu.Run
 	switch {
+	case l.Variant.Form.Kind == contract.FormCUDAOnMetal:
 	case l.Extension != nil: // its own check decides, and must see what its jobs will
 	case l.Trial == contract.TrialCheck:
 		mode = anygpu.Check
@@ -89,4 +90,7 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	// written, where it would fail the job for a fault of its own.
 	res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeHostFault
 	res.Cause = &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: res.Form.Refused}
+	if a.launch.Variant.Form.Kind == contract.FormCUDAOnMetal {
+		res.Outcome, res.Cause.Class = contract.OutcomeJobFault, "job"
+	}
 }

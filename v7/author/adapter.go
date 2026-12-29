@@ -274,6 +274,9 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 		p.Source.Git = "HEAD"
 	}
 	if len(e.Variants) > 0 {
+		if p.Needs.Translate != "" {
+			return p, errors.New("needs.translate belongs on a plain entry or command")
+		}
 		if err := p.native(name, e); err != nil {
 			return p, err
 		}

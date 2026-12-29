@@ -6417,3 +6417,56 @@ func TestLegacyCheckinAndStatusUseQueueReceiptTime(t *testing.T) {
 	read("/api/status?sections=machines", time.Time{})
 	read("/api/health", time.Time{})
 }
+
+func TestSubmitOptInTranslation(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Planner, e.cfg.RebuildFor = buildenv.Variants, pour.New(), []string{}
+	e.reopen()
+	s := spec("python", "evaluate.py")
+	s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"metal"}}, Translate: "cuda"}
+	s.Environment = contract.Environment{Python: "3.12", LockFile: "requirements.txt", Files: map[string][]byte{
+		"requirements.txt": []byte("torch==2.9.1\n"),
+	}}
+	refuse := func(s contract.Spec, what string) {
+		t.Helper()
+		if j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); j.ID != "" || err == nil || !strings.Contains(err.Error(), what) {
+			t.Fatalf("wanted %q, got job %q and %v", what, j.ID, err)
+		}
+	}
+	production := s
+	production.Priority = "production" // the legacy class alias
+	refuse(production, "production jobs")
+	private := s
+	private.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral}
+	refuse(private, "private or customer data")
+	_, err := e.q.SetPolicy(e.ctx, []byte("version: 1\nprojects:\n  restricted: {stored_on: [mac]}\n"), 0)
+	must(t, err)
+	restricted := s
+	restricted.Project = "restricted"
+	refuse(restricted, "data residency rules")
+
+	mac := inventory
+	mac.Kind = contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}}
+	mac.Forms = []string{contract.FormGPU}
+	e.checkinInventory(e.clock.Now(), "mac", "session", mac)
+	refuse(s, "update the Mac worker")
+	mac.Forms = append(mac.Forms, contract.FormCUDAOnMetal)
+	mac.FormVersion = "test-shim"
+	e.checkinInventory(e.clock.Now(), "mac", "session", mac)
+	variants := func(id string) []contract.Variant {
+		e.q.mu.RLock()
+		defer e.q.mu.RUnlock()
+		return e.q.variants[id]
+	}
+	j := e.submit(s)
+	v := variants(j.ID)
+	if len(v) != 1 || v[0].Form == nil || v[0].Form.Kind != contract.FormCUDAOnMetal || v[0].Form.Check || v[0].Environment.Retarget {
+		t.Fatalf("expected a single explicitly translated route with the authored lock, got %+v", v)
+	}
+	s.Needs.Translate = ""
+	written := e.submit(s)
+	if v := variants(written.ID); len(v) != 1 || v[0].Form != nil {
+		t.Fatalf("ordinary Metal job acquired a translation: %+v", v)
+	}
+}

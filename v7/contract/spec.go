@@ -189,8 +189,9 @@ func (s Spec) ComparisonWork() WorkKey {
 		Tools                          []string
 		Cores                          int
 		Network                        bool
+		Translate                      string `json:",omitempty"`
 	}{s.Project, s.Isolation, s.WorkerData, s.PrepareSource, s.Run, s.Environment,
-		s.Files, s.Reference, s.Outputs, s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network})
+		s.Files, s.Reference, s.Outputs, s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network, s.Needs.Translate})
 	sum := sha256.Sum256(data)
 	return WorkKey("sibling:" + hex.EncodeToString(sum[:]))
 }
@@ -291,6 +292,7 @@ type ExecutionMember struct {
 // ResourceNeeds: declared sizes are estimates for a first run, never a
 // charge once the work has a measured peak (memory v2).
 type ResourceNeeds struct {
+	Translate         string        `json:"translate,omitempty" yaml:"translate,omitempty"`
 	Platform          Platform      `json:"platform" yaml:"platform"`
 	CPUCores          int           `json:"cpu_cores,omitempty" yaml:"cpu_cores,omitempty"`
 	MinCPUCores       int           `json:"min_cpu_cores,omitempty" yaml:"min_cpu_cores,omitempty"`

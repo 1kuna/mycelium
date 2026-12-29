@@ -32,14 +32,15 @@ type resolveRequest struct {
 
 // ResolveReport is the /api/resolve body.
 type ResolveReport struct {
-	ReferenceChecked bool             `json:"reference_checked,omitempty"`
-	TrialKeys        bool             `json:"trial_keys,omitempty"` // includes selected tools and preparation
-	Hold             *contract.Hold   `json:"hold,omitempty"`
-	ObservedAt       time.Time        `json:"observed_at"`
-	Resolved         []string         `json:"resolved"`
-	Targets          []ResolveTarget  `json:"targets"`
-	Findings         []ResolveFinding `json:"findings"`
-	Notes            []string         `json:"notes"`
+	TranslationChecked bool             `json:"translation_checked,omitempty"`
+	ReferenceChecked   bool             `json:"reference_checked,omitempty"`
+	TrialKeys          bool             `json:"trial_keys,omitempty"` // includes selected tools and preparation
+	Hold               *contract.Hold   `json:"hold,omitempty"`
+	ObservedAt         time.Time        `json:"observed_at"`
+	Resolved           []string         `json:"resolved"`
+	Targets            []ResolveTarget  `json:"targets"`
+	Findings           []ResolveFinding `json:"findings"`
+	Notes              []string         `json:"notes"`
 }
 
 type ResolveTarget struct {
@@ -81,6 +82,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	}
 	report := ResolveReport{ObservedAt: v.At, Resolved: []string{}, Targets: []ResolveTarget{}, Findings: []ResolveFinding{}, Notes: []string{}}
 	s := req.Spec
+	report.TranslationChecked = s.Needs.Translate != ""
 	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
 		report.Findings = append(report.Findings, ResolveFinding{Field: "advanced", Side: "submitter", Problem: err.Error(), Fix: "correct the advanced section"})
 		return report, nil
@@ -97,7 +99,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	}
 	// Never offer a target or issue trial keys for choices admission refuses.
 	start := len(report.Findings)
-	checks := []error{s.ValidateSubmissionKey(), s.NormalizeClass(), s.ValidateSubmissionPriority()}
+	checks := []error{s.ValidateSubmissionKey(), s.NormalizeClass(), s.ValidateSubmissionPriority(), v.Policy.ValidateTranslation(s)}
 	// Coverage probes may ask about resources alone. An actual command
 	// can also be checked against admission's execution and file rules.
 	if s.Pipeline == nil && (s.Run.Command != nil || s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "") {
