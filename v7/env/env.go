@@ -1257,6 +1257,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		activation := m.env(dir)
 		maps.Copy(stepEnv, activation)
 		stepEnv["PATH"] = joinPath(activation["PATH"], env["PATH"])
+		maps.Copy(stepEnv, step.variables)
 		if !filepath.IsAbs(argv[0]) && !strings.ContainsAny(argv[0], "/\\") {
 			if argv[0], err = c.tool(ctx, argv[0], stepEnv["PATH"]); err != nil {
 				return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
@@ -1305,11 +1306,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				}})
 		}
 		if err == nil && !installed {
-			// Berry's hardlinks-global mode would share writable inodes
-			// between a running installer and another project's cache.
-			if r.Backend == "yarn" && filepath.Base(tool) == "yarn" {
-				stepEnv["YARN_NM_MODE"] = "classic"
-			}
 			err = run(argv, stepEnv, lockRoot)
 		}
 		if err != nil {

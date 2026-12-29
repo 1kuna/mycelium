@@ -120,6 +120,7 @@ func LockFiles(backend, lock string) ([]string, error) {
 type buildStep struct {
 	argv        []string
 	activate    map[string]string // paths this step makes available to later steps and jobs
+	variables   map[string]string // environment overrides for this step
 	prependPath bool              // this step selects the package manager even when Node ships a shim
 	python      string            // the interpreter this step installs requirements.txt for
 	pixi        string            // the Pixi environment this step installs; Pixi reports its activation
@@ -164,6 +165,11 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 		steps[len(steps)-1].prependPath = true
 		add(nil, filepath.Join(dir, bin, "corepack"), "install", "--global", manager)
 		add(modules, append([]string{filepath.Join(dir, bin, r.Backend)}, args...)...)
+		// Yarn 3 and later can share writable inodes across projects in
+		// hardlinks-global mode. Yarn 1 and 2 do not support nmMode.
+		if r.Backend == "yarn" && !strings.HasPrefix(manager, "yarn@1.") && !strings.HasPrefix(manager, "yarn@2.") {
+			steps[len(steps)-1].variables = map[string]string{"YARN_NM_MODE": "classic"}
+		}
 	case r.Backend == "" || r.Backend == "uv":
 		if r.Python == "" {
 			return nil, errors.New("a Python lock file requires a python version")

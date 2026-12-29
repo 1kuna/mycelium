@@ -425,6 +425,34 @@ func TestPNPMBuildRunsPinnedCorepack(t *testing.T) {
 	}
 }
 
+func TestYarnCopyModeMatchesManagerVersion(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		manager string
+		mode    string
+	}{
+		{"", ""},
+		{"yarn@2.4.3", ""},
+		{"yarn@3.8.7", "classic"},
+		{"yarn@4.19.0", "classic"},
+	} {
+		steps, err := plan(contract.EnvironmentRecipe{
+			Backend: "yarn", LockFile: "yarn.lock",
+			Files: map[string][]byte{
+				"package.json": []byte(fmt.Sprintf(`{"packageManager":%q}`, tc.manager)),
+				"yarn.lock":    []byte("__metadata:\n  version: 4\n"),
+				".yarnrc.yml":  []byte("nodeLinker: node-modules\n"),
+			},
+		}, dir, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := steps[len(steps)-1].variables["YARN_NM_MODE"]; got != tc.mode {
+			t.Errorf("packageManager %q: YARN_NM_MODE = %q, want %q", tc.manager, got, tc.mode)
+		}
+	}
+}
+
 func TestLocklessNPMBuildRemainsReady(t *testing.T) {
 	c, _, _ := newCache(t)
 	recipe := contract.EnvironmentRecipe{Backend: "npm", Build: []string{"echo", "fixture"}}
