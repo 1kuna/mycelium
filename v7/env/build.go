@@ -28,7 +28,6 @@ func hash(v any) string {
 }
 
 const npmCachePrefix = "npm-v1-"
-const requirementsCacheSuffix = "-requirements-v1"
 
 // RecipeKey is an environment's content identity: equal keys build equal
 // environments on one machine. Where the lock was read from is not
@@ -39,33 +38,6 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		bundledPath = r.Binary
 	}
 	return recipeKey(r, bundledPath)
-}
-
-func unhashedRequirements(r contract.EnvironmentRecipe) bool {
-	if r.Retarget || path.Base(r.LockFile) != "requirements.txt" || (r.Backend != "" && r.Backend != "uv") {
-		return false
-	}
-	for line := range requirementLines(string(r.Files["requirements.txt"])) {
-		if strings.Contains(line, "--hash") || strings.Contains(line, "--require-hashes") || strings.Contains(line, "#sha256=") {
-			return false
-		}
-	}
-	return true
-}
-
-// Only plain jobs get this key from the planner. Older launches and
-// registered extensions continue to install the listed pins as written.
-func resolveRequirements(r contract.EnvironmentRecipe) bool {
-	return strings.HasSuffix(r.Key, requirementsCacheSuffix)
-}
-
-func installRequirements(ctx context.Context, run func(...string) error, flags ...string) error {
-	err := run(append([]string{"pip", "install", "-r", "requirements.txt"}, flags...)...)
-	if err == nil || ctx.Err() != nil || ResolverReason(err) == "" {
-		return err
-	}
-	// A list that conflicts with package metadata can still be synced as written.
-	return run(append([]string{"pip", "sync", "requirements.txt"}, flags...)...)
 }
 
 func recipeKey(r contract.EnvironmentRecipe, bundledPath string) string {

@@ -61,8 +61,6 @@ new `--key`.
   `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`.
   Use `--lock` for a named requirements file such as `requirements-dev.txt`.
   A Python lock without a project version uses 3.12.
-  The worker adds any packages an unhashed `requirements.txt` leaves out,
-  and versions you don't pin can change between builds.
   Node commands use `package-lock.json` first. For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
   uses the worker's own tools, for a command that needs none of the project's

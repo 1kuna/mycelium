@@ -1253,7 +1253,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err != nil {
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
-	resolve := resolveRequirements(r)
 	for _, step := range steps {
 		argv := step.argv
 		tool := argv[0]
@@ -1299,13 +1298,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				}})
 		}
 		if err == nil && !installed {
-			if step.python != "" && resolve {
-				err = installRequirements(ctx, func(args ...string) error {
-					return run(append([]string{argv[0]}, args...), stepEnv, lockRoot)
-				}, "--python", step.python)
-			} else {
-				err = run(argv, stepEnv, lockRoot)
-			}
+			err = run(argv, stepEnv, lockRoot)
 		}
 		if err != nil {
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean

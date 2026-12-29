@@ -72,12 +72,8 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if err != nil {
 		return false, err
 	}
-	resolve := resolveRequirements(r)
-	compile := []string{"pip", "compile", "--no-build", "--python", in.python,
+	compile := []string{"pip", "compile", "--no-build", "--no-deps", "--python", in.python,
 		"--format", wheelPlanFile, "-o", wheelPlanFile, toPlan}
-	if !resolve {
-		compile = append(compile, "--no-deps")
-	}
 	if locked {
 		compile = []string{"export", "--offline", "--frozen", "--no-dev", "--no-emit-project", "--format", wheelPlanFile, "-o", wheelPlanFile}
 	} else if r.PublicPackages {
@@ -99,19 +95,6 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	plan, err := readPinnedPlan(in.dir, rest, in.partial || in.built != nil)
 	if err != nil {
 		return direct("the worker cannot verify every planned wheel")
-	}
-	if resolve {
-		pins := make(map[string]bool)
-		for line := range requirementLines(raw) {
-			if name := leadingPackage.FindString(line); name != "" {
-				pins[normalizedPackage(name)] = true
-			}
-		}
-		for _, pkg := range plan.packages {
-			if !pins[pkg["name"].(string)] {
-				return direct("the pins do not list every dependency")
-			}
-		}
 	}
 	plan.add(links)
 	if in.built != nil {

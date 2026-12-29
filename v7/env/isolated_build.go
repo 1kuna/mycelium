@@ -750,7 +750,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	var installed bool
 	var unpacked uint64 // the most that the archives so far take
-	resolve := resolveRequirements(r)
 	linked := c.keepsWheels(req) && linkedRequirements(string(r.Files["requirements.txt"]))
 	// Nothing in this install writes more than its archives unpack to, and
 	// uv gets no archive before the machine has reserved that. The worker's
@@ -778,7 +777,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if c.keepsWheels(req) && publicPythonRecipe(r) || linked && !gitRequirement.Match(r.Files["requirements.txt"]) {
 		err = installWheels(nil)
 	}
-	if err == nil && !installed && linked && !resolve {
+	if err == nil && !installed && linked {
 		// Only the packages without a wheel need the volume, which costs far
 		// more for each file. The rest is most of the image.
 		if err = mount(); err != nil {
@@ -814,15 +813,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		case "requirements.txt":
 			err = run(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
 			if err == nil {
-				flags := []string{"--python", python}
+				args := []string{"pip", "sync", "--python", python}
 				if public {
-					flags = append(flags, "--only-binary", ":all:")
+					args = append(args, "--only-binary", ":all:")
 				}
-				if resolve {
-					err = installRequirements(ctx, func(args ...string) error { return run(environ, args...) }, flags...)
-				} else {
-					err = run(environ, append(append([]string{"pip", "sync"}, flags...), "requirements.txt")...)
-				}
+				err = run(environ, append(args, "requirements.txt")...)
 			}
 		}
 	}

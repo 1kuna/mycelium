@@ -73,12 +73,6 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
 		selectImage(&r, s)
-		if unhashedRequirements(r) {
-			r.Key += requirementsCacheSuffix
-			if r.ImageKey != "" {
-				r.ImageKey += requirementsCacheSuffix
-			}
-		}
 		if r.LockedWheels() {
 			refs, err := ProjectWheelFiles(r.LockFile, r.Files)
 			findings = append(findings, err, wheelRecipeFindings(r))

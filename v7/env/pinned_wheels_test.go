@@ -387,7 +387,7 @@ type directInstallRunner struct {
 }
 
 func (r *directInstallRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
-	if slices.Contains(spec.Command, "install") && slices.Contains(spec.Command, "requirements.txt") {
+	if slices.Contains(spec.Command, "sync") && slices.Contains(spec.Command, "requirements.txt") {
 		r.direct++
 		spec.Command = append(slices.Clone(spec.Command), "--no-index", "--find-links", r.wheels)
 	}
@@ -422,7 +422,6 @@ func TestUnwritableWheelCacheInstallsDirectly(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(archives, 0700) })
 	recipe := contract.EnvironmentRecipe{Backend: "uv", LockFile: "requirements.txt", Python: python,
 		Files: map[string][]byte{"requirements.txt": []byte("small==1.0\nlarge==1.0\n")}}
-	recipe.Key = RecipeKey(recipe) + requirementsCacheSuffix
 	recipe.PublicPackages = publicPythonRecipe(recipe)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
