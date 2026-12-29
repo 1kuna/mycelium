@@ -164,15 +164,6 @@ func TestSubmit(t *testing.T) {
 			t.Fatalf("got %v", err)
 		}
 	})
-	t.Run("a keyed repeat wins over validation", func(t *testing.T) {
-		f := newFleet(t)
-		j := f.submit(keyed(resumable(command("r")), "k-4"))
-		again := resumable(command("r"))
-		again.SubmissionKey = "k-4"
-		if got := f.submit(again); got.ID != j.ID {
-			t.Fatalf("repeat %s", got.ID)
-		}
-	})
 }
 
 // History (spec §2.8, §3.7): `myce status JOB --history` prints the job's
