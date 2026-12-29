@@ -49,14 +49,15 @@ func meterOf(t contract.Transfer) *meter {
 // TLS with a certificate and a key made for this process, which fetchers get
 // from the queue, and reports what the cache holds.
 type Peers struct {
-	models   *Stager
-	modelKey string
-	cache    string // the stager's cache root; files/SHA256 are served
-	key      string
-	moved    *meter
-	ln       net.Listener
-	pin      string
-	server   *http.Server
+	models      *Stager
+	publicModel atomic.Pointer[modelVisibility]
+	modelKey    string
+	cache       string // the stager's cache root; files/SHA256 are served
+	key         string
+	moved       *meter
+	ln          net.Listener
+	pin         string
+	server      *http.Server
 }
 
 // ServePeers listens on every interface, on a port the system picks, and

@@ -23,9 +23,9 @@ import (
 type ModelProgress struct{ current atomic.Pointer[download] }
 type progressKey struct{}
 type download struct {
-	start        time.Time
-	saved, total uint64
-	received     atomic.Uint64
+	start               time.Time
+	saved, total        uint64
+	received, discarded atomic.Uint64
 }
 
 func (p *ModelProgress) Track(ctx context.Context) context.Context {
@@ -37,8 +37,9 @@ func (p *ModelProgress) Report(f *contract.InputFetch) {
 		return
 	}
 	if d := p.current.Load(); d != nil {
+		discarded := d.discarded.Load()
 		n := d.received.Load()
-		f.Total, f.Done = d.total, min(d.total, d.saved+n)
+		f.Total, f.Done = d.total, min(d.total, d.saved+n-discarded)
 		if n > 0 {
 			f.ETA = time.Duration(float64(time.Since(d.start)) * float64(f.Total-f.Done) / float64(n))
 		}
@@ -65,15 +66,16 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return contract.FileRef{}, err
 	}
+	wrote := f.offset < size
 	flags := os.O_RDWR | os.O_CREATE
-	if f.offset == size {
+	if !wrote {
 		flags = os.O_RDONLY | os.O_CREATE
 	}
 	file, err := os.OpenFile(path, flags, 0644)
 	if err != nil {
 		return contract.FileRef{}, err
 	}
-	defer file.Close()
+	defer func() { file.Close() }()
 	discard := func(err error) (contract.FileRef, error) {
 		file.Close()
 		return contract.FileRef{}, errors.Join(err, removeModelPart(path))
@@ -92,22 +94,24 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 	raw := h.url(m.Repo, "resolve", m.Revision, f.Name)
 	before := landingOf(ctx).at()
 	reset := func() error {
-		if err := file.Truncate(0); err != nil {
+		file.Close()
+		if err := removeModelPart(path); err != nil {
 			return err
 		}
-		if _, err := file.Seek(0, io.SeekStart); err != nil {
+		replacement, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
+		if err != nil {
 			return err
 		}
+		file = replacement
 		landingOf(ctx).to(before)
 		if progress != nil {
-			progress.received.Add(-uint64(f.offset))
+			progress.discarded.Add(uint64(f.offset))
 		}
-		f.offset, sums = 0, newModelHashes(f)
+		f.offset, sums, wrote = 0, newModelHashes(f), true
 		return nil
 	}
-	peerPrefix := false
 	if peer.peer != nil && f.offset == 0 && size > 0 {
-		n, ref, err := h.copyPeer(ctx, raw, size, sharing, *peer, f, file, sums, progress)
+		n, ref, err := h.copyPeer(ctx, sharing, *peer, f, file, sums, progress, size)
 		f.offset = n
 		if isModelWriteError(err) {
 			return discard(err)
@@ -125,7 +129,6 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 				if err := file.Sync(); err != nil {
 					return discard(err)
 				}
-				peerPrefix = true
 			}
 		}
 	}
@@ -141,10 +144,10 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 		}
 		return nil
 	}
+	resuming := f.offset > 0
 	err = finish()
-	if errors.Is(err, ErrIntegrity) && peerPrefix {
-		// An interrupted peer might have sent a bad prefix. Try a clean
-		// origin download once if the resulting whole file proves wrong.
+	if errors.Is(err, ErrIntegrity) && resuming {
+		// The part may predate this attempt. Retry once without its bytes.
 		if err := reset(); err != nil {
 			return discard(err)
 		}
@@ -157,7 +160,7 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 		return contract.FileRef{}, err
 	}
 	ref := contract.FileRef{SHA256: sums.sha256(), SizeBytes: size}
-	if flags&os.O_RDWR != 0 {
+	if wrote {
 		if err := file.Sync(); err != nil {
 			return discard(err)
 		}
@@ -178,7 +181,8 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 
 func (h hub) copyHub(ctx context.Context, raw string, file *os.File, sums modelHashes, progress *download, offset *int64, size int64) error {
 	var retry pace
-	for tries := 0; *offset < size; tries++ {
+	for *offset < size {
+		before := *offset
 		res, err := h.getRange(ctx, raw, *offset, size)
 		if err == nil {
 			n, copyErr := copyModel(ctx, res, file, sums, progress, *offset, size)
@@ -202,7 +206,14 @@ func (h hub) copyHub(ctx context.Context, raw string, file *os.File, sums modelH
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if tries == 2 || !modelRetryable(err) {
+		if !modelRetryable(err) {
+			return err
+		}
+		if *offset > before {
+			retry.failures = 0
+			continue
+		}
+		if retry.failures == 2 {
 			return err
 		}
 		if err := retry.wait(ctx, err); err != nil {

@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -21,6 +20,7 @@ const peerModelsPath = "/api/files/public-models/"
 type modelSharing struct {
 	*transfer
 	receipt, id string
+	waitLeft    time.Duration
 }
 
 func modelReceipt(root, id string) string {
@@ -57,155 +57,104 @@ func (m *modelSharing) find(ctx context.Context) source {
 	ctx, cancel := context.WithTimeout(ctx, 2*recoveryPeriod)
 	defer cancel()
 	holders := m.lookupHolders(ctx, holdersPath+m.id+"?public_model=1")
-	answers := make(chan source, len(holders))
+	type answer struct {
+		source
+		wait time.Duration
+	}
+	answers := make(chan answer, len(holders))
 	for _, h := range holders {
 		go func() {
 			if h.Key == "" {
-				answers <- source{}
+				answers <- answer{}
 				return
 			}
+			started := time.Now()
 			src := source{base: h.URL, hc: m.pinned(h.Pin), peer: &h}
 			res, done, err := m.doAt(ctx, src, &pace{}, http.MethodHead, peerModelsPath+m.id, nil, 0, nil)
 			if err == nil {
 				done()
 				if res.StatusCode == http.StatusOK && res.Header.Get(quietHeader) == "" {
-					answers <- src
+					answers <- answer{src, time.Since(started)}
 					return
 				}
 			}
-			answers <- source{}
+			answers <- answer{}
 		}()
 	}
 	for range holders {
-		if src := <-answers; src.peer != nil {
-			return src
+		if a := <-answers; a.peer != nil {
+			m.waitLeft = modelPeerWindow - a.wait
+			return a.source
 		}
 	}
 	return source{}
 }
 
-func (m *modelSharing) get(ctx context.Context, src source, f sibling) (*http.Response, contract.FileRef, func(), error) {
-	res, done, err := m.doAt(ctx, src, &pace{service: recoveryPeriod}, http.MethodGet, peerModelsPath+m.id+"?name="+url.QueryEscape(f.Name), nil, 0, nil)
+func (m *modelSharing) get(ctx context.Context, src source, f sibling) (*http.Response, contract.FileRef, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.base+peerModelsPath+m.id+"?name="+url.QueryEscape(f.Name), nil)
 	if err != nil {
-		return nil, contract.FileRef{}, nil, err
+		return nil, contract.FileRef{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+src.peer.Key)
+	res, err := src.hc.Do(req)
+	if err != nil {
+		return nil, contract.FileRef{}, err
 	}
 	size, digest := f.identity()
 	ref := contract.FileRef{SHA256: strings.Trim(res.Header.Get("ETag"), `"`), SizeBytes: res.ContentLength}
 	if res.Header.Get(quietHeader) != "" || res.StatusCode != http.StatusOK || !validRef(ref) || ref.SizeBytes != size || f.LFS != nil && ref.SHA256 != digest {
-		done()
-		return nil, contract.FileRef{}, nil, ErrIntegrity
+		res.Body.Close()
+		return nil, contract.FileRef{}, ErrIntegrity
 	}
-	return res, ref, done, nil
+	return res, ref, nil
 }
+
+// A sustained 8 MB/s is near the high end of observed hub speeds. Allow
+// five seconds of network wait for setup and bursts, across the snapshot.
+const modelPeerRate = 8_000_000
+const modelPeerWindow = 5 * recoveryPeriod
 
 type modelPeerBody struct {
 	io.ReadCloser
-	bytes *atomic.Int64
+	timer    *time.Timer
+	waitLeft *time.Duration
+}
+
+func (b modelPeerBody) account(started time.Time, n int) {
+	b.timer.Stop()
+	*b.waitLeft = min(modelPeerWindow, *b.waitLeft-time.Since(started)+time.Duration(n)*time.Second/modelPeerRate)
 }
 
 func (b modelPeerBody) Read(p []byte) (int, error) {
+	started := time.Now()
+	b.timer.Reset(*b.waitLeft)
 	n, err := b.ReadCloser.Read(p)
-	b.bytes.Add(int64(n))
+	b.account(started, n)
 	return n, err
 }
 
-func (h hub) copyPeer(ctx context.Context, raw string, size int64, sharing *modelSharing, peer source, f sibling, file *os.File, sums modelHashes, progress *download) (int64, contract.FileRef, error) {
+func (h hub) copyPeer(ctx context.Context, sharing *modelSharing, peer source, f sibling, file *os.File, sums modelHashes, progress *download, size int64) (int64, contract.FileRef, error) {
 	ctx, stop := context.WithCancel(ctx)
-	var read atomic.Int64
-	checked := make(chan struct{})
-	go func() {
-		defer close(checked)
-		h.compareModelSources(ctx, stop, raw, size, &read)
-	}()
-	defer func() {
-		stop()
-		<-checked
-	}()
-	res, ref, done, err := sharing.get(ctx, peer, f)
+	defer stop()
+	started := time.Now()
+	timer := time.AfterFunc(sharing.waitLeft, stop)
+	res, ref, err := sharing.get(ctx, peer, f)
+	body := modelPeerBody{timer: timer, waitLeft: &sharing.waitLeft}
+	body.account(started, 0)
 	if err != nil {
 		return 0, ref, err
 	}
-	defer done()
-	res.Body = modelPeerBody{res.Body, &read}
+	defer res.Body.Close()
+	body.ReadCloser = res.Body
+	res.Body = body
 	n, err := copyModel(ctx, res, file, sums, progress, 0, size)
 	h.moved.peer.Add(n)
 	return n, ref, err
 }
 
-// Give the peer a head start. If the transfer is still running, compare how
-// much the two sources deliver over the same time using a small hub range.
-// A healthy short copy never asks the hub for data. Later samples catch a
-// peer that slows down mid-file without requiring a fixed bandwidth floor.
-func (h hub) compareModelSources(ctx context.Context, stopPeer context.CancelFunc, raw string, size int64, peer *atomic.Int64) {
-	const sample = 64 << 10
-	timer := time.NewTimer(recoveryPeriod)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		start := peer.Load()
-		if start >= size {
-			return
-		}
-		end := start + min(sample, size-start)
-		started := time.Now()
-		res, err := h.getSpan(ctx, raw, start, end, size, true)
-		if err == nil {
-			faster := h.modelSampleFaster(res, started, start, end, size, peer)
-			res.Body.Close()
-			if faster {
-				stopPeer()
-				return
-			}
-		}
-		timer.Reset(5 * recoveryPeriod)
-	}
-}
-
-func (h hub) modelSampleFaster(res *http.Response, started time.Time, start, end, size int64, peer *atomic.Int64) bool {
-	// Check during the sample so a slow origin on a small file does not
-	// have to send the entire sample once it has already overtaken the peer.
-	var buf [4 << 10]byte
-	headers := time.Now()
-	var sampled int64
-	for sampled < end-start {
-		n, err := io.ReadFull(res.Body, buf[:min(int64(len(buf)), end-start-sampled)])
-		sampled += int64(n)
-		h.moved.hub.Add(int64(n))
-		// If Range was ignored, switching means reading the prefix
-		// again. Discount the sample by that extra work.
-		equivalent := float64(sampled)
-		if res.StatusCode == http.StatusOK {
-			equivalent *= float64(size-start) / float64(size)
-		}
-		after := peer.Load()
-		if after >= size {
-			return false
-		}
-		if equivalent > float64(after-start) {
-			return true
-		}
-		if err != nil {
-			return false
-		}
-	}
-
-	// The hub's connection setup can outweigh a small sample even when
-	// the hub would finish a large file much sooner. Include that cost
-	// once in the estimate for the bytes still to come.
-	after := peer.Load()
-	remaining := size - after
-	originBytes := remaining
-	if res.StatusCode == http.StatusOK {
-		originBytes = size
-	}
-	now := time.Now()
-	originTime := headers.Sub(started).Seconds() + now.Sub(headers).Seconds()*float64(originBytes)/float64(sampled)
-	peerTime := now.Sub(started).Seconds() * float64(remaining) / float64(after-start)
-	return remaining > 0 && originTime < peerTime
+type modelVisibility struct {
+	id    string
+	until time.Time
 }
 
 func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {
@@ -239,19 +188,29 @@ func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {
 	if currentQuiet() != (Quiet{}) {
 		w.Header().Set(quietHeader, "1")
 	}
+	if file != nil {
+		defer file.Close()
+	}
+	// Each new snapshot probes with HEAD and gets a fresh anonymous check.
+	// Reuse that answer briefly for GETs in the same snapshot.
+	cached := p.publicModel.Load()
+	if r.Method == http.MethodHead || cached == nil || cached.id != id || !time.Now().Before(cached.until) {
+		started := time.Now()
+		anonymous := p.models.hub
+		anonymous.tokenFile = ""
+		ctx, cancel := context.WithTimeout(r.Context(), 2*recoveryPeriod)
+		defer cancel()
+		if public, err := anonymous.public(ctx, model); err != nil || !public {
+			if cached != nil && cached.id == id {
+				p.publicModel.CompareAndSwap(cached, nil)
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		p.publicModel.Store(&modelVisibility{id, started.Add(time.Minute)})
+	}
 	if file == nil {
 		w.WriteHeader(http.StatusOK)
-		return
-	}
-	defer file.Close()
-	// A formerly public repository may now require access. Recheck at the
-	// sender too: a peer credential grants no access to restricted models.
-	anonymous := p.models.hub
-	anonymous.tokenFile = ""
-	ctx, cancel := context.WithTimeout(r.Context(), 2*recoveryPeriod)
-	defer cancel()
-	if public, err := anonymous.public(ctx, model); err != nil || !public {
-		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	w.Header().Set("ETag", `"`+ref.SHA256+`"`)
@@ -270,14 +229,17 @@ func (s *Stager) openPublicModel(id, name string) (*os.File, contract.FileRef, c
 		return nil, ref, contract.ModelSnapshot{}, err
 	}
 	defer receipt.Close()
-	if name == "" {
-		return nil, ref, contract.ModelSnapshot{}, nil
-	}
 	if err := json.NewDecoder(io.LimitReader(receipt, jsonLimit)).Decode(&receiptInfo); err != nil {
 		return nil, ref, contract.ModelSnapshot{}, err
 	}
+	if validateModel(receiptInfo.Model) != nil || contract.ModelKey(receiptInfo.Model) != "trees/"+id {
+		return nil, ref, contract.ModelSnapshot{}, ErrIntegrity
+	}
+	if name == "" {
+		return nil, ref, receiptInfo.Model, nil
+	}
 	ref = receiptInfo.Files[name]
-	if !validRef(ref) || validateModel(receiptInfo.Model) != nil || contract.ModelKey(receiptInfo.Model) != "trees/"+id {
+	if !validRef(ref) {
 		return nil, ref, contract.ModelSnapshot{}, ErrIntegrity
 	}
 	root, err := os.OpenRoot(tree)

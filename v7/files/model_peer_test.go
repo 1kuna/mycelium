@@ -29,10 +29,12 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		h2, changed bool
+		drops       int
 	}{
-		{"HTTP1", false, false},
-		{"HTTP2", true, false},
-		{"changed suffix", false, true},
+		{"HTTP1", false, false, 1},
+		{"HTTP2", true, false, 1},
+		{"changed suffix", false, true, 1},
+		{"repeated drops", true, false, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -47,17 +49,20 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 				}
 				mu.Lock()
 				ranges = append(ranges, r.Header.Get("Range"))
-				first := len(ranges) == 1
+				request := len(ranges)
+				start := offset * (request - 1) / tc.drops
 				mu.Unlock()
-				if first {
-					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-					w.Write(data[:offset])
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)-start))
+				if start > 0 {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(data)-1, len(data)))
+					w.WriteHeader(http.StatusPartialContent)
+				}
+				if request <= tc.drops {
+					w.Write(data[start : offset*request/tc.drops])
 					w.(http.Flusher).Flush()
 					panic(http.ErrAbortHandler)
 				}
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, len(data)-1, len(data)))
-				w.WriteHeader(http.StatusPartialContent)
-				suffix := bytes.Clone(data[offset:])
+				suffix := bytes.Clone(data[start:])
 				if tc.changed {
 					suffix[0] ^= 1
 				}
@@ -86,7 +91,11 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if !slices.Equal(ranges, []string{"", fmt.Sprintf("bytes=%d-", offset)}) {
+			want := []string{""}
+			for i := 1; i <= tc.drops; i++ {
+				want = append(want, fmt.Sprintf("bytes=%d-", offset*i/tc.drops))
+			}
+			if !slices.Equal(ranges, want) {
 				t.Fatalf("requested ranges: %v", ranges)
 			}
 			t.Logf("cut at %d of %d bytes, requests %q", offset, len(data), ranges)
@@ -100,9 +109,10 @@ func TestPublicModelPeer(t *testing.T) {
 	want := map[string]contract.FileRef{"config.json": refOf([]byte(config)), "weights": refOf(weights)}
 	model := contract.ModelSnapshot{Repo: "org/model", Revision: strings.Repeat("a", 40)}
 	var mode atomic.Int32
-	var hubBytes atomic.Int64
+	var hubBytes, hubListings atomic.Int64
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
+			hubListings.Add(1)
 			// Simulate a hub that allows metadata only with a token.
 			if mode.Load() == 3 && r.Header.Get("Authorization") == "" {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -177,10 +187,14 @@ func TestPublicModelPeer(t *testing.T) {
 				t.Fatal(err)
 			}
 			hubBytes.Store(0)
+			hubListings.Store(0)
 			receiver := open()
 			stage(receiver)
 			if got := receiver.moved.peer.Load(); got != tc.peer || hubBytes.Load() != tc.hub {
 				t.Fatalf("peer bytes %d (want %d), hub bytes %d (want %d)", got, tc.peer, hubBytes.Load(), tc.hub)
+			}
+			if tc.mode == 1 && hubListings.Load() != 2 {
+				t.Fatalf("wanted one anonymous listing from each worker, got %d", hubListings.Load())
 			}
 			if tc.mode == 2 || tc.mode == 3 {
 				id := filepath.Base(contract.ModelKey(model))
@@ -193,13 +207,16 @@ func TestPublicModelPeer(t *testing.T) {
 	t.Run("sender denies a formerly public model", func(t *testing.T) {
 		mode.Store(2)
 		endpoint := peer.Endpoint()
-		req := httptest.NewRequest(http.MethodGet, peerModelsPath+filepath.Base(contract.ModelKey(model))+"?name=weights", nil)
-		req.Header.Set("Authorization", "Bearer "+endpoint.PublicModelKey)
-		req.SetPathValue("id", filepath.Base(contract.ModelKey(model)))
-		w := httptest.NewRecorder()
-		peer.serveModel(w, req)
-		if w.Code != http.StatusNotFound || w.Body.Len() != 0 {
-			t.Fatalf("formerly public model response: HTTP %d, %d bytes", w.Code, w.Body.Len())
+		id := filepath.Base(contract.ModelKey(model))
+		for _, method := range []string{http.MethodHead, http.MethodGet} {
+			req := httptest.NewRequest(method, peerModelsPath+id+"?name=weights", nil)
+			req.Header.Set("Authorization", "Bearer "+endpoint.PublicModelKey)
+			req.SetPathValue("id", id)
+			w := httptest.NewRecorder()
+			peer.serveModel(w, req)
+			if w.Code != http.StatusNotFound || w.Body.Len() != 0 {
+				t.Fatalf("formerly public model response: HTTP %d, %d bytes", w.Code, w.Body.Len())
+			}
 		}
 	})
 
@@ -208,11 +225,11 @@ func TestPublicModelPeer(t *testing.T) {
 func TestModelSlowOrInterruptedPeer(t *testing.T) {
 	const cut = 90_000
 	model := contract.ModelSnapshot{Repo: "org/model", Revision: strings.Repeat("a", 40)}
-	for _, tc := range []string{"slow", "slow despite hub setup time", "drop", "cancel", "bad prefix"} {
+	for _, tc := range []string{"slow", "hub burst", "drop", "cancel", "bad prefix", "cancel bad prefix"} {
 		t.Run(tc, func(t *testing.T) {
 			data := pattern(100_000)
-			if tc == "slow despite hub setup time" {
-				data = pattern(2_000_000)
+			if tc == "hub burst" {
+				data = pattern(24_000_000)
 			}
 			ref := refOf(data)
 			var mu sync.Mutex
@@ -225,13 +242,7 @@ func TestModelSlowOrInterruptedPeer(t *testing.T) {
 				mu.Lock()
 				ranges = append(ranges, r.Header.Get("Range"))
 				mu.Unlock()
-				if tc == "slow despite hub setup time" {
-					select {
-					case <-r.Context().Done():
-						return
-					case <-time.After(250 * time.Millisecond):
-					}
-				}
+
 				http.ServeContent(w, r, "weights", time.Time{}, bytes.NewReader(data))
 			}))
 			defer hub.Close()
@@ -246,10 +257,10 @@ func TestModelSlowOrInterruptedPeer(t *testing.T) {
 				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 				w.Header().Set("ETag", `"`+ref.SHA256+`"`)
 				flush := w.(http.Flusher)
-				if strings.HasPrefix(tc, "slow") {
+				if tc == "slow" || tc == "hub burst" {
 					period, chunk := 100*time.Millisecond, 1
-					if tc == "slow despite hub setup time" {
-						period, chunk = 20*time.Millisecond, 16<<10
+					if tc == "hub burst" {
+						period, chunk = 2*time.Millisecond, 32<<10
 					}
 					tick := time.NewTicker(period)
 					defer tick.Stop()
@@ -286,7 +297,7 @@ func TestModelSlowOrInterruptedPeer(t *testing.T) {
 			q.store.index.report(contract.Holdings{Machine: "peer", Session: "fixture", Version: emptyHoldings,
 				Peer: &contract.PeerEndpoint{Port: portOf(t, peer.URL), Pin: pin, PublicModelKey: "fixture"}}, "127.0.0.1")
 			s := NewStager(t.TempDir(), "", q.t, nil, WithHub(hub.URL, "", hub.Client()))
-			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			work := t.TempDir()
 			if strings.HasPrefix(tc, "cancel") {
@@ -328,16 +339,16 @@ func TestModelSlowOrInterruptedPeer(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch tc {
-			case "slow", "slow despite hub setup time":
+			case "slow":
 				got := s.moved.peer.Load()
-				sample := s.moved.hub.Load() - (ref.SizeBytes - got)
-				if got <= 0 || sample <= 0 || len(ranges) != 2 || ranges[1] != fmt.Sprintf("bytes=%d-", got) {
-					t.Fatalf("peer landed %d bytes, origin sampled %d bytes, ranges %q", got, sample, ranges)
+				if got <= 0 || !slices.Equal(ranges, []string{fmt.Sprintf("bytes=%d-", got)}) {
+					t.Fatalf("peer landed %d bytes, origin ranges %q", got, ranges)
 				}
-				if tc == "slow" && sample > 16<<10 {
-					t.Fatalf("peer landed %d bytes, origin sampled %d bytes, ranges %q", got, sample, ranges)
+			case "hub burst":
+				if len(ranges) != 0 || s.moved.peer.Load() != ref.SizeBytes {
+					t.Fatalf("healthy peer fetched %d bytes, origin ranges %q", s.moved.peer.Load(), ranges)
 				}
-			case "bad prefix":
+			case "bad prefix", "cancel bad prefix":
 				if !slices.Equal(ranges, []string{"bytes=90000-", ""}) {
 					t.Fatalf("wrong recovery ranges %q", ranges)
 				}
