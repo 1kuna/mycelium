@@ -622,7 +622,7 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 	if resolved.document != nil {
 		m.Key = "" // uv has not selected the image's wheels yet
 	}
-	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, nil, plan, nil)
+	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, nil, plan, nil, !req.PrivateOutput)
 	if err != nil {
 		return marker{}, err
 	}
@@ -724,7 +724,9 @@ func verifyRequirementPins(stage string, raw []byte, server *wheelServer, run fu
 		return cmp.Compare(len(wheels[b].wheel.source), len(wheels[a].wheel.source))
 	})
 	pins := string(raw)
-	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes"}
+	// The target and uv's unpacked cache are both disposable. Link them
+	// so checking the pins doesn't write another copy of the payload.
+	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes", "--link-mode", "hardlink"}
 	resolved := make(map[string]string)
 	for _, path := range paths {
 		entry := wheels[path]

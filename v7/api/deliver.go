@@ -403,7 +403,21 @@ func (d *healthDelivery) pass(ctx context.Context) (time.Time, error) {
 }
 
 func (d *healthDelivery) run(ctx context.Context, changed <-chan struct{}) {
+	var nextPass time.Time
 	for ctx.Err() == nil {
+		if remaining := nextPass.Sub(d.clock.Now()); remaining > 0 {
+			select {
+			case <-d.clock.After(remaining):
+			case <-ctx.Done():
+				return
+			}
+		}
+		// This snapshot covers any change queued during the interval.
+		select {
+		case <-changed:
+		default:
+		}
+		nextPass = d.clock.Now().Add(time.Second)
 		next, err := d.pass(ctx)
 		d.status.deliveryFailed.Store(len(d.due) > 0)
 		if err != nil && ctx.Err() == nil {

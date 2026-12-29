@@ -61,6 +61,8 @@ new `--key`.
   `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`.
   Use `--lock` for a named requirements file such as `requirements-dev.txt`.
   A Python lock without a project version uses 3.12.
+  Mycelium installs only the packages a lock lists, so a `requirements.txt`
+  needs its indirect dependencies too.
   Node commands use `package-lock.json` first. For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
   uses the worker's own tools, for a command that needs none of the project's
@@ -82,8 +84,9 @@ new `--key`.
 - **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full
   Xcode. If a script calls `xcodebuild` or `xcrun simctl`, add
   `--needs '{tools: [xcodebuild]}'`. Builds are unsigned, so pass
-  `CODE_SIGNING_ALLOWED=NO`. Keep creating, booting and testing a simulator in
-  one job, because its devices go away with it.
+  `CODE_SIGNING_ALLOWED=NO`. A build and its simulator tests can run in the
+  same job. Keep creating, booting and testing a simulator in one job,
+  because its devices go away with it.
   [Simulator tests](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#ios-simulator-tests)
 - **Services.** Databases, containers and installed apps aren't supplied.
 

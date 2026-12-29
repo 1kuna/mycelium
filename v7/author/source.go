@@ -88,7 +88,7 @@ func identifySource(ctx context.Context, root string, s source) (source, string,
 		return s, "snapshot:" + sourceDigest(ref), err
 	}
 	type file struct {
-		Ref  fileRef
+		Ref  contract.FileRef
 		Mode uint32
 	}
 	files := map[string]file{}
@@ -286,7 +286,7 @@ func (pl *plan) nextSourceFile(tr *tar.Reader) (*tar.Header, error) {
 
 // Portable commands check files during discovery. Saved entries and
 // pending uploads from older clients need the same check without discovery.
-func (pl *plan) checkSource(stage string, source manifest) error {
+func (pl *plan) checkSource(stage string, source contract.FileManifest) error {
 	f, done, err := openSource(stage, source)
 	if err != nil {
 		return err
@@ -304,7 +304,7 @@ func (pl *plan) checkSource(stage string, source manifest) error {
 	}
 }
 
-func (pl *plan) writeSource(ctx context.Context, stage, cache string) (manifest, map[string]bool, error) {
+func (pl *plan) writeSource(ctx context.Context, stage, cache string) (contract.FileManifest, map[string]bool, error) {
 	root, s := pl.root, pl.Source
 	if !s.valid() {
 		return nil, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
@@ -528,10 +528,10 @@ func myceConfig(name string) bool {
 }
 
 // identifyFile hashes a regular file; its parent may be reached by symlink.
-func identifyFile(ctx context.Context, p string) (fileRef, error) {
+func identifyFile(ctx context.Context, p string) (contract.FileRef, error) {
 	f, err := openRegular(p)
 	if err != nil {
-		return fileRef{}, err
+		return contract.FileRef{}, err
 	}
 	defer f.Close()
 	return hashReader(ctx, f)
@@ -556,10 +556,10 @@ func openRegular(p string) (*os.File, error) {
 	return os.Open(full)
 }
 
-func hashReader(ctx context.Context, r io.Reader) (fileRef, error) {
+func hashReader(ctx context.Context, r io.Reader) (contract.FileRef, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, readerCtx{ctx, r})
-	return fileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, err
+	return contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, err
 }
 
 type readerCtx struct {
@@ -576,7 +576,7 @@ func (r readerCtx) Read(p []byte) (int, error) {
 
 // copyVerified copies an identified file to a new private path, verifying
 // the bytes as they are written.
-func copyVerified(ctx context.Context, p, dest string, want fileRef) error {
+func copyVerified(ctx context.Context, p, dest string, want contract.FileRef) error {
 	in, err := openRegular(p)
 	if err != nil {
 		return err

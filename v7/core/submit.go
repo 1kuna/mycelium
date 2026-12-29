@@ -29,6 +29,8 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if j, err := q.replay(a); j != nil || err != nil {
 		return q.readJob(j, err)
 	}
+	a.epoch = q.beginFileCheck()
+	defer q.endFileCheck(a.epoch)
 	q.mu.Unlock()
 	if err := q.prepareSubmission(ctx, a); err != nil {
 		return contract.Job{}, err
@@ -149,7 +151,6 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	spec, specErr := submitted.PrepareJob()
 	q.mu.RLock()
 	ext, extErr := q.resolveExtension(&spec)
-	epoch := q.epoch
 	q.mu.RUnlock()
 
 	// The independent checks all run, and filesystem work stays outside q.mu.
@@ -198,7 +199,7 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	} else if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
 		return preflight
 	}
-	a.spec, a.variants, a.files, a.epoch, a.preflight = spec, variants, files, epoch, preflight
+	a.spec, a.variants, a.files, a.preflight = spec, variants, files, preflight
 	return nil
 }
 

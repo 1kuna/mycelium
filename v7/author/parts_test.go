@@ -75,8 +75,8 @@ func TestSnapshotRecoversLegacyEmptySnapshotReceipt(t *testing.T) {
 	// canonical empty tar. Seed the same receipt using that canonical tar.
 	key := "profile-" + digest(struct {
 		Intent, Source string
-		Inputs         manifest
-	}{pl.intent, "snapshot:" + sourceDigest(ref), manifest{}})
+		Inputs         contract.FileManifest
+	}{pl.intent, "snapshot:" + sourceDigest(ref), contract.FileManifest{}})
 	var archive bytes.Buffer
 	if err := tar.NewWriter(&archive).Close(); err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestSourceInParts(t *testing.T) {
 			if name == contract.SourceBundle {
 				at = sub.Source
 			}
-			if got, err := identifyFile(t.Context(), at); err != nil || got != (fileRef{ref.SHA256, ref.SizeBytes}) {
+			if got, err := identifyFile(t.Context(), at); err != nil || got != (contract.FileRef{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}) {
 				t.Fatalf("%s is %v, want %v (%v)", name, got, ref, err)
 			}
 			if err := files.UntarFile(t.Context(), at, work, false, ref.SizeBytes); err != nil {
@@ -235,7 +235,7 @@ func TestEveryPartIsRead(t *testing.T) {
 }
 
 // freezeLink writes a large file and then a link, and returns their parts.
-func freezeLink(t *testing.T, stage, target string) manifest {
+func freezeLink(t *testing.T, stage, target string) contract.FileManifest {
 	t.Helper()
 	p, err := newParts(stage, "")
 	if err != nil {
@@ -260,7 +260,7 @@ func TestLinkAfterALargeFile(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		stage, target string
-		files         manifest
+		files         contract.FileManifest
 	}{{stageA, "one", a}, {stageB, "two", b}} {
 		source, closeSource, err := openSource(tc.stage, tc.files)
 		if err != nil {
@@ -322,7 +322,7 @@ func TestRetryChecksFrozenSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Spec.Files[contract.SourceBundle] = parts.contract()[contract.SourceBundle]
+	r.Spec.Files[contract.SourceBundle] = parts[contract.SourceBundle]
 	if err := writeJSON(sub.Receipt, r); err != nil {
 		t.Fatal(err)
 	}

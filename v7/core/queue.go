@@ -101,6 +101,9 @@ type Queue struct {
 	openedAt                   time.Time
 	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
 	fence                      map[string]uint64 // file -> epoch of its last condemnation change
+	fileCheckMu                sync.Mutex        // guards fileChecks, acquired after mu when both are needed
+	fileChecks                 map[uint64]int    // epoch -> in-flight checks
+	fileFenceHistory           []fileFenceBatch  // retained condemnation changes, guarded by sweep
 	epoch                      uint64            // rises with every CondemnFiles call
 	aged                       agedClock
 	privateLogs                privateLogCleanup
@@ -268,7 +271,7 @@ func queueImage(cfg Config) *Queue {
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
 		fresh: map[string]time.Time{}, saveOnly: map[string]time.Time{},
-		condemned: map[string]bool{}, fence: map[string]uint64{}, dropped: make(chan struct{}, 1),
+		condemned: map[string]bool{}, fence: map[string]uint64{}, fileChecks: map[uint64]int{}, dropped: make(chan struct{}, 1),
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
 }

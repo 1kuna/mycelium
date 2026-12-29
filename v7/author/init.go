@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/contract"
 )
 
 // InitOptions is `myce init`.
@@ -46,13 +48,20 @@ func Init(dir string, o InitOptions) error {
 	type initRun struct {
 		Command []string `yaml:"command"`
 	}
-	type initEntry struct {
-		Run         initRun           `yaml:"run,flow"`
-		Environment *environment      `yaml:"environment,omitempty,flow"`
-		Outputs     map[string]string `yaml:"outputs,omitempty"`
-		Advanced    *advanced         `yaml:"advanced,omitempty,flow"`
+	type initCheckpoint struct {
+		Policy    string `yaml:"checkpoint"`
+		Resumable bool   `yaml:"resumable"`
 	}
-	value := initEntry{Run: initRun{e.Run.Command}, Outputs: e.Outputs, Advanced: e.Advanced}
+	type initEntry struct {
+		Run         initRun               `yaml:"run,flow"`
+		Environment *contract.Environment `yaml:"environment,omitempty,flow"`
+		Outputs     map[string]string     `yaml:"outputs,omitempty"`
+		Advanced    *initCheckpoint       `yaml:"advanced,omitempty,flow"`
+	}
+	value := initEntry{Run: initRun{e.Run.Command}, Outputs: e.Outputs}
+	if e.Advanced != nil {
+		value.Advanced = &initCheckpoint{Policy: e.Advanced.CheckpointPolicy, Resumable: e.Advanced.Resumable}
+	}
 	if e.Environment.LockFile != "" {
 		value.Environment = &e.Environment
 	}
@@ -81,7 +90,7 @@ func Init(dir string, o InitOptions) error {
 		return fmt.Errorf("init: cannot create .mycelium/adapter.yaml (an existing adapter is preserved): %w", err)
 	}
 	_, err = f.Write(buf.Bytes())
-	if err = errors.Join(err, f.Close()); err == nil && e.Environment.pythonDefault && o.Note != nil {
+	if err = errors.Join(err, f.Close()); err == nil && e.pythonDefault && o.Note != nil {
 		o.Note(defaultPythonNote)
 	}
 	return err
@@ -123,10 +132,10 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 	e.Run.Command = command
 	e.Outputs = outputs
 	if o.Resumable {
-		e.Advanced = &advanced{Resumable: true, CheckpointPolicy: "local_files"}
+		e.Advanced = &contract.Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	}
 	if env != nil {
-		e.Environment = *env
+		e.Environment, e.pythonDefault = env.Environment, env.pythonDefault
 	}
 	return e, project, nil
 }
@@ -145,8 +154,13 @@ func normalizeProject(name string) string {
 	return cmp.Or(strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(name, "-"), "-"), "project")
 }
 
+type detectedEnvironment struct {
+	contract.Environment
+	pythonDefault bool
+}
+
 // detectLock finds the project's default lock (or the one named), or nil.
-func detectLock(root, lock, python string) (*environment, error) {
+func detectLock(root, lock, python string) (*detectedEnvironment, error) {
 	has := func(name string) bool {
 		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(name)))
 		return err == nil && info.Mode().IsRegular()
@@ -179,12 +193,12 @@ func detectLock(root, lock, python string) (*environment, error) {
 		if !has(lock) || !has(near("package.json")) {
 			return nil, errors.New("init: npm needs package-lock.json and package.json beside the lock")
 		}
-		return &environment{Backend: "npm", LockFile: lock}, nil
+		return &detectedEnvironment{Environment: contract.Environment{Backend: "npm", LockFile: lock}}, nil
 	case "pixi.lock":
 		if !has(lock) || !has(near("pixi.toml")) {
 			return nil, errors.New("init: a Pixi environment needs pixi.lock and pixi.toml beside the lock")
 		}
-		return &environment{Backend: "pixi", LockFile: lock}, nil
+		return &detectedEnvironment{Environment: contract.Environment{Backend: "pixi", LockFile: lock}}, nil
 	case "uv.lock", "pylock.toml", "requirements.txt":
 		if !has(lock) || base == "uv.lock" && !has(near("pyproject.toml")) {
 			return nil, fmt.Errorf("init: restore %s and its project metadata", lock)
@@ -211,7 +225,10 @@ func detectLock(root, lock, python string) (*environment, error) {
 			}
 			python = pythonLowerBound(data)
 		}
-		return &environment{LockFile: lock, Python: cmp.Or(python, defaultPython), pythonDefault: python == ""}, nil
+		return &detectedEnvironment{
+			Environment:   contract.Environment{LockFile: lock, Python: cmp.Or(python, defaultPython)},
+			pythonDefault: python == "",
+		}, nil
 	}
 	return nil, errors.New("init: --lock must be pixi.lock, uv.lock, pylock.toml, a Python requirements file, package-lock.json or none")
 }

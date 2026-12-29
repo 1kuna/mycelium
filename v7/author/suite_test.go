@@ -402,14 +402,14 @@ func TestSuiteTools(t *testing.T) {
 			t.Fatalf("--lock none %s: %+v %v", tc.command, s, err)
 		}
 	}
-	e := spec{Run: runSpec{Command: []string{"sh", "-c", "uv run a.py"}}, Needs: needs{Tools: []string{"uv", "ffmpeg"}}}
-	if err := e.supplyTools(ctx, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
+	e := contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "-c", "uv run a.py"}}, Needs: contract.ResourceNeeds{Tools: []string{"uv", "ffmpeg"}}}
+	if err := supplyTools(ctx, &e, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)
 	}
 	// An entry's own folder decides, for the script it names and for versions.
 	sub, _ := checkout(t, map[string]string{".nvmrc": "24\n", "web/.nvmrc": "26\n", "web/test.sh": "npm test\n"})
-	e = spec{Run: runSpec{Command: []string{"sh", "test.sh"}, Workdir: "web"}}
-	if err := e.supplyTools(ctx, sub); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), ">=26") {
+	e = contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "test.sh"}, Workdir: "web"}}
+	if err := supplyTools(ctx, &e, sub); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), ">=26") {
 		t.Fatalf("entry in a folder: %s %v", e.Environment.Files["pixi.toml"], err)
 	}
 	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
@@ -440,10 +440,10 @@ func TestSuiteTools(t *testing.T) {
 	pixi := "[workspace]\nplatforms = ['linux-64', 'osx-arm64']\n"
 	dir, _ = checkout(t, map[string]string{"ci/pixi.lock": "a", "ci/pixi.toml": pixi, "qa/env/pixi.lock": "b", "qa/env/pixi.toml": pixi, "qa/run.sh": "git status\nffmpeg -version\n"})
 	s = suiteFor(dir, "bash", "qa/run.sh")
-	if s.environment.LockFile != "qa/env/pixi.lock" || !slices.Equal(s.targets, []target{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}) || !s.git {
+	if s.environment.LockFile != "qa/env/pixi.lock" || !slices.Equal(s.targets, []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}) || !s.git {
 		t.Fatalf("declared: %+v", s)
 	}
-	if mac, err := narrowTargets(s.targets, "macos"); err != nil || !slices.Equal(mac, []target{{OS: "darwin", Arch: "arm64"}}) {
+	if mac, err := narrowTargets(s.targets, "macos"); err != nil || !slices.Equal(mac, []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}) {
 		t.Fatalf("macos: %v %v", mac, err)
 	}
 	if _, err := narrowTargets(s.targets, "linux/arm64"); err == nil {

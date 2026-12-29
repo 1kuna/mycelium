@@ -149,24 +149,18 @@ class PullRequestSelectorTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIsNone(self.selection("docs/operations.md", path))
 
-    def test_missing_base_and_import_graph_fail_open(self):
-        with patch.object(selector.subprocess, "check_output", side_effect=subprocess.CalledProcessError(128, "git")):
-            self.assertIsNone(selector.pr_packages("missing"))
-        with patch.object(selector, "pr_paths", return_value=["v7/cli/skill.go"]), \
-                patch.object(selector, "output", return_value=[]):
-            self.assertIsNone(selector.pr_packages("base"))
-
     def test_diff_status_controls_fallback(self):
         for raw, expected in (
                 (b"", None),
-                (b":100644 100644 a b M\0docs/operations.md\0", []),
-                (b":000000 100644 a b A\0docs/path with spaces\nand newline.md\0", []),
+                (b":100644 100644 a b M\0docs/operations.md\0", ["docs/operations.md"]),
+                (b":000000 100644 a b A\0docs/path with spaces\nand newline.md\0",
+                 ["docs/path with spaces\nand newline.md"]),
                 (b":100644 000000 a b D\0docs/operations.md\0", None),
                 (b":100644 100755 a b M\0docs/operations.md\0", None),
                 (b":000000 120000 a b A\0docs/operations.md\0", None),
         ):
             with self.subTest(raw=raw), patch.object(selector.subprocess, "check_output", return_value=raw) as git:
-                self.assertEqual(selector.pr_packages("base"), expected)
+                self.assertEqual(selector.pr_paths("base"), expected)
                 self.assertIn("--no-renames", git.call_args.args[0])
 
 
@@ -174,10 +168,11 @@ class PullRequestJobTests(unittest.TestCase):
     def jobs(self, paths, suites):
         tested = {"darwin": ["./v7/core", "./v7/env", "./v7/pour", "./v7/scenario", "./v7/worker"],
                   "linux": {"./v7/env": ["view_linux_test.go"], "./v7/worker": ["image_copy_linux_test.go"]}}
-        with patch.object(selector, "pr_paths", return_value=paths), \
-                patch.object(selector, "pr_packages", return_value=suites), \
+        with patch.object(selector, "pr_paths", return_value=paths) as diff, \
+                patch.object(selector, "pr_suites", return_value=suites), \
                 patch.object(selector, "release_packages", return_value=tested):
             found = selector.pr_jobs("base")
+            diff.assert_called_once_with("base")
             return (found["go"], found["python"], [shard["name"] for shard in found["shards"]],
                     found["linux_covered"], found["linux_needed"])
 
@@ -194,6 +189,20 @@ class PullRequestJobTests(unittest.TestCase):
         core = ["core-1", "core-2", "core-3", "core-4"]
         self.assertEqual(self.jobs(["v7/core/plan_test.go"], ["v7/core"]),
                          (True, False, core, ["./v7/core"], True))
+
+    def test_missing_base_fails_selection(self):
+        with patch.object(selector.subprocess, "check_output", side_effect=subprocess.CalledProcessError(128, "git")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                selector.pr_jobs("missing")
+
+    def test_failed_import_graph_runs_everything(self):
+        packages = {"darwin": ["./v7/worker"], "linux": {}}
+        with patch.object(selector, "pr_paths", return_value=["v7/worker/run.go"]), \
+                patch.object(selector, "pr_imports", side_effect=subprocess.CalledProcessError(1, "go")), \
+                patch.object(selector, "release_packages", return_value=packages):
+            result = selector.pr_jobs("base")
+        self.assertTrue(result["python"])
+        self.assertEqual(result["linux_covered"], ["./v7/worker"])
 
     def test_unknown_change_runs_everything(self):
         everything = (True, True,
