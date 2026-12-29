@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/localfs"
@@ -19,7 +20,25 @@ import (
 // Decisions continue during the copy. The path should be on a local disk: the
 // WAL cannot be reused until the copy ends. Close ends a backup and waits for
 // it. The copy is not synced. It is sealed as the database is (see OpenPlain).
-func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
+func (d *DB) Backup(ctx context.Context, path string) (uint64, error) {
+	return d.backup(ctx, path, false, Yield)
+}
+
+// RefreshBackup overwrites the private, verified stage from an earlier pass
+// and removes it if the refresh fails. Published copies never use this path.
+func (d *DB) RefreshBackup(ctx context.Context, path string) (uint64, error) {
+	if d.seal != nil {
+		// Sealed copies use their own SQLite VFS. Keep the ordinary
+		// copy path for them.
+		if err := RemoveCopy(path); err != nil {
+			return 0, err
+		}
+		return d.Backup(ctx, path)
+	}
+	return d.backup(ctx, path, true, Yield)
+}
+
+func (d *DB) backup(ctx context.Context, path string, refresh bool, pace func(context.Context, time.Time, int64) error) (seq uint64, err error) {
 	d.copying.RLock()
 	defer d.copying.RUnlock()
 	ctx, stop := context.WithCancel(ctx)
@@ -48,25 +67,47 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 		FROM pragma_page_count, pragma_page_size`).Scan(&seq, &pages, &pageSize); err != nil {
 		return 0, d.check(err)
 	}
-	if err := RoomFor(pages*pageSize, path); err != nil {
-		return 0, err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return 0, err
+	size := pages * pageSize
+	query := "mode=rw&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)"
+	var destination string
+	if refresh {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return 0, err
+		}
+		if !info.Mode().IsRegular() {
+			return 0, errors.New("store: backup stage must be a regular file")
+		}
+		if err := RoomFor(size-min(size, uint64(info.Size())), path); err != nil {
+			return 0, err
+		}
+		vfs, err := backupVFSName()
+		if err != nil {
+			return 0, err
+		}
+		destination = sqliteDSN(nil, path, query+"&vfs="+vfs)
+	} else {
+		if err := RoomFor(size, path); err != nil {
+			return 0, err
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		if err := f.Close(); err != nil {
+			return 0, errors.Join(err, RemoveCopy(path))
+		}
+		destination = sqliteDSN(d.seal, path, query)
 	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, RemoveCopy(path))
 		}
 	}()
-	if err := f.Close(); err != nil {
-		return 0, err
-	}
 	err = conn.Raw(func(raw any) error {
 		copier, err := quietsql.Raw(raw).(interface {
 			NewBackup(string) (*sqlite.Backup, error)
-		}).NewBackup(sqliteDSN(d.seal, path, "mode=rwc&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)"))
+		}).NewBackup(destination)
 		if err != nil {
 			return err
 		}
@@ -74,13 +115,19 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 			const step = 256
 			start := diskClock.Now()
 			if more, err = copier.Step(step); err == nil {
-				err = Yield(ctx, start, step*int64(pageSize))
+				err = pace(ctx, start, step*int64(pageSize))
 			}
 		}
 		return errors.Join(err, copier.Finish())
 	})
 	if err := errors.Join(err, tx.Rollback()); err != nil {
-		return 0, d.check(err)
+		err = Corrupt(err)
+		if errors.Is(err, ErrCorrupt) {
+			// A backup step uses two databases. A damaged stage must
+			// never stop a live queue that passes its own check.
+			err = errors.Join(err, d.Verify(ctx))
+		}
+		return 0, err
 	}
 	// Another program's change ends the run (see hold), and may be in the copy.
 	d.wmu.Lock()

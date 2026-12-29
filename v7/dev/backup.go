@@ -54,14 +54,15 @@ func readBackupConfig(dir string) (backupConfig, error) {
 }
 
 type queueBackup struct {
-	queue    *core.Queue
-	stage    string // the local copy of the running pass
-	clock    contract.Clock
-	budget   *files.NASCopyBudget
-	dir      string
-	status   atomic.Pointer[contract.QueueBackupHealth]
-	written  atomic.Int64
-	verifyBy atomic.Pointer[time.Time]
+	queue      *core.Queue
+	stage      string // this run's private local stage, reused between passes
+	clock      contract.Clock
+	budget     *files.NASCopyBudget
+	dir        string
+	stageProof *backupHeader // known contents of this run's verified local stage
+	status     atomic.Pointer[contract.QueueBackupHealth]
+	written    atomic.Int64
+	verifyBy   atomic.Pointer[time.Time]
 }
 
 func (b *queueBackup) health() contract.QueueBackupHealth {
@@ -89,7 +90,14 @@ func (b *queueBackup) health() contract.QueueBackupHealth {
 func (b *queueBackup) run(ctx context.Context) {
 	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
 		log.Printf("queue backup: %v", err)
+		b.status.Store(&contract.QueueBackupHealth{State: "refused", Reason: "old backup staging could not be removed"})
+		return
 	}
+	defer func() {
+		if err := store.RemoveCopy(b.stage); err != nil {
+			log.Printf("queue backup: %v", err)
+		}
+	}()
 	cfg, err := readBackupConfig(b.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		b.status.Store(&contract.QueueBackupHealth{State: "disabled"})
@@ -387,12 +395,30 @@ func (h backupHeader) verify(in io.Reader) error {
 // the database on the local disk first, so a slow mount never holds the
 // queue's WAL open.
 func (b *queueBackup) write(ctx context.Context, open func(context.Context) *bufio.Writer) (at time.Time, seq uint64, err error) {
-	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
+	reuse := b.stageProof != nil && b.checkStage(ctx) == nil
+	b.stageProof = nil
+	if err := ctx.Err(); err != nil {
 		return at, 0, err
 	}
-	defer store.RemoveCopy(b.stage)
+	if !reuse {
+		if err := store.RemoveCopy(b.stage); err != nil {
+			return at, 0, err
+		}
+	}
 	at = b.clock.Now().UTC()
-	if seq, err = b.queue.Backup(ctx, b.stage); err != nil {
+	if reuse {
+		seq, err = b.queue.RefreshBackup(ctx, b.stage)
+		if err != nil && ctx.Err() == nil {
+			if removeErr := store.RemoveCopy(b.stage); removeErr != nil {
+				return at, 0, errors.Join(err, removeErr)
+			}
+			reuse = false
+		}
+	}
+	if !reuse {
+		seq, err = b.queue.Backup(ctx, b.stage)
+	}
+	if err != nil {
 		return at, 0, err
 	}
 	if err := b.queue.Confirm(); err != nil { // a backup never holds what didn't happen
@@ -407,6 +433,7 @@ func (b *queueBackup) write(ctx context.Context, open func(context.Context) *buf
 	if err = errors.Join(err, in.Close()); err != nil {
 		return at, 0, err
 	}
+	b.stageProof = &h
 	if in, err = store.OpenPlain(b.stage); err != nil {
 		return at, 0, err
 	}
@@ -417,6 +444,14 @@ func (b *queueBackup) write(ctx context.Context, open func(context.Context) *buf
 	}
 	_, err = io.Copy(out, in)
 	return at, seq, errors.Join(err, out.Flush())
+}
+
+func (b *queueBackup) checkStage(ctx context.Context) error {
+	in, err := store.OpenPlain(b.stage)
+	if err != nil {
+		return err
+	}
+	return errors.Join(b.stageProof.verify(bufio.NewReaderSize(pacedReader{ctx, in}, 1<<20)), in.Close())
 }
 
 // pacedReader leaves the disk to others between reads.

@@ -334,6 +334,11 @@ func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
 	return q.db.Backup(ctx, path)
 }
 
+// RefreshBackup updates the private staging file from this run's previous pass.
+func (q *Queue) RefreshBackup(ctx context.Context, path string) (uint64, error) {
+	return q.db.RefreshBackup(ctx, path)
+}
+
 // resolveOpened decides every waiting consumer as the queue opens. A stage
 // imported, or written by an earlier build, whose producer has already
 // finished settles now instead of waiting on it for good.

@@ -210,6 +210,111 @@ func TestPlainBackupRestores(t *testing.T) {
 	require(errors.Join(n.Close(), r.Close(), stale.Close(), other.Close()))
 }
 
+func TestRefreshedBackupRestores(t *testing.T) {
+	ctx := t.Context()
+	n, mount := plainNode(t, t.TempDir()), t.TempDir()
+	defer n.Close()
+	if err := publishPlain(ctx, n, mount); err != nil {
+		t.Fatal(err)
+	}
+	firstStage, err := os.Stat(n.backup.stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 16 {
+		if err := n.Queue.SetSetting(ctx, fmt.Sprintf("marker-%d", i), []byte(strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+		if err := publishPlain(ctx, n, mount); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(n.backup.stage)
+		if err != nil || !os.SameFile(firstStage, info) {
+			t.Fatalf("pass %d did not reuse the verified stage: %v", i, err)
+		}
+	}
+	dir := t.TempDir()
+	if err := RestoreQueueBackup(ctx, filepath.Join(mount, backupName), dir, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	restored := plainNode(t, dir)
+	defer restored.Close()
+	for i := range 16 {
+		key := fmt.Sprintf("marker-%d", i)
+		live, err := n.Queue.Setting(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := restored.Queue.Setting(ctx, key)
+		if err != nil || !bytes.Equal(value, live) {
+			t.Fatalf("restored %s = %s, want %s: %v", key, value, live, err)
+		}
+	}
+	if got, want := restored.Queue.EventSequence(), n.Queue.EventSequence(); got != want {
+		t.Fatalf("restored sequence %d, want %d", got, want)
+	}
+}
+
+func TestInvalidBackupStageIsRebuilt(t *testing.T) {
+	for _, fault := range []string{"damaged", "interrupted", "older database", "previous process"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx := t.Context()
+			n, mount := plainNode(t, t.TempDir()), t.TempDir()
+			defer n.Close()
+			require := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			require(publishPlain(ctx, n, mount))
+			path := n.backup.stage
+			switch fault {
+			case "damaged":
+				f, err := os.OpenFile(path, os.O_WRONLY, 0)
+				require(err)
+				_, err = f.WriteAt([]byte("broken header"), 0)
+				require(errors.Join(err, f.Close()))
+			case "interrupted":
+				require(os.Truncate(path, 8192))
+			case "older database":
+				older := plainNode(t, t.TempDir())
+				defer older.Close()
+				require(store.RemoveCopy(path))
+				_, err := older.Queue.Backup(ctx, path)
+				require(err)
+			case "previous process":
+				n.backup.stageProof = nil
+			}
+			var before os.FileInfo
+			if runtime.GOOS != "windows" {
+				// Keep its inode allocated to detect a full rebuild.
+				stale, err := os.Open(path)
+				require(err)
+				defer stale.Close()
+				before, err = stale.Stat()
+				require(err)
+			}
+			require(n.Queue.SetSetting(ctx, "marker", []byte(`true`)))
+			require(publishPlain(ctx, n, mount))
+			after, err := os.Stat(path)
+			require(err)
+			if before != nil && os.SameFile(before, after) {
+				t.Fatal("untrusted stage was reused")
+			}
+			dir := t.TempDir()
+			require(RestoreQueueBackup(ctx, filepath.Join(mount, backupName), dir, io.Discard))
+			restored := plainNode(t, dir)
+			defer restored.Close()
+			value, err := restored.Queue.Setting(ctx, "marker")
+			require(err)
+			if string(value) != "true" {
+				t.Fatalf("rebuilt backup restored marker %s", value)
+			}
+		})
+	}
+}
+
 // pausedClock holds a paced copy after its first write.
 type pausedClock struct {
 	contract.SystemClock
