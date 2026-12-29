@@ -17,27 +17,43 @@ import (
 
 var sessionUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
-// Use a provider's conversation ID when a launcher and provider are both
-// present. In particular, a Codex child can inherit its Claude parent's ID.
+// A child can inherit any of these IDs. Keep all of them in the identity
+// while showing just one session label.
 func maintenanceOwner() string {
+	var identity strings.Builder
+	var display string
+	count := 0
 	for _, candidate := range []struct{ env, label string }{
+		{"T3CODE_THREAD_ID", "T3"},
 		{"CODEX_THREAD_ID", "Codex"},
 		{"CLAUDE_CODE_SESSION_ID", "Claude"},
 		{"CODEX_SESSION_ID", "Codex"},
-		{"T3CODE_THREAD_ID", "T3"},
 	} {
 		id := os.Getenv(candidate.env)
 		if id == "" {
 			continue
 		}
-		if sessionUUID.MatchString(id) {
-			return candidate.label + " " + strings.ToLower(id)
+		uuid := sessionUUID.MatchString(id)
+		if uuid {
+			id = strings.ToLower(id)
 		}
-		// Launcher IDs can include task names or paths.
-		digest := sha256.Sum256([]byte(id))
-		return fmt.Sprintf("%s session %x", candidate.label, digest[:8])
+		fmt.Fprintf(&identity, "%s=%q\n", candidate.env, id)
+		count++
+		if display == "" {
+			if uuid {
+				display = candidate.label + " " + id
+			} else {
+				// Launcher IDs can include task names or paths.
+				digest := sha256.Sum256([]byte(id))
+				display = fmt.Sprintf("%s session %x", candidate.label, digest[:8])
+			}
+		}
 	}
-	return ""
+	if count > 1 {
+		digest := sha256.Sum256([]byte(identity.String()))
+		return fmt.Sprintf("%s (%x)", display, digest[:8])
+	}
+	return display
 }
 
 // An agent that has a command waiting for a job hears how it ends, so another

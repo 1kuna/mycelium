@@ -135,13 +135,17 @@ func host(ctx context.Context, s stdio, args []string) error {
 		read += "?detail=full"
 	}
 	var raw []byte
-	var released bool
-	if action == "on" {
+	var release string
+	if action != "status" {
 		var reply client.RawResponse
 		err = c.Call(ctx, http.MethodPost, path, r, &reply)
-		raw, released = reply.Body, reply.Header.Get(contract.HeaderMaintenanceReleased) == "true"
-	} else if action != "status" {
-		err = c.Call(ctx, http.MethodPost, path, r, &raw)
+		var api *contract.APIError
+		if r.Owner != "" && errors.As(err, &api) && api.Code == contract.CodeRequestInvalid && api.Field == "owner" {
+			// The old decoder rejected the request before changing maintenance.
+			r.Owner = ""
+			err = c.Call(ctx, http.MethodPost, path, r, &reply)
+		}
+		raw, release = reply.Body, reply.Header.Get(contract.HeaderMaintenanceReleased)
 	}
 	if err == nil {
 		if waitFlag {
@@ -163,12 +167,12 @@ func host(ctx context.Context, s stdio, args []string) error {
 		err = errors.Join(printRaw(s.out, raw), err)
 	}
 	if err == nil && action == "on" {
-		err = remainingMaintenance(s.err, r, raw, released)
+		err = remainingMaintenance(s.err, r, raw, release == "false")
 	}
 	return err
 }
 
-func remainingMaintenance(out io.Writer, request contract.HostOff, raw []byte, released bool) error {
+func remainingMaintenance(out io.Writer, request contract.HostOff, raw []byte, noneReleased bool) error {
 	var st contract.HostState
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return err
@@ -185,7 +189,7 @@ func remainingMaintenance(out io.Writer, request contract.HostOff, raw []byte, r
 		if !since.IsZero() {
 			when = "since " + since.Local().Format(time.RFC3339)
 		}
-		fmt.Fprintln(out, redact(fmt.Sprintf("%q is still held by %q (%s): %q. To lift: myce host on %s --hold %s",
+		fmt.Fprintln(out, redact(fmt.Sprintf("%q is still held by %q (%s): %q. If this is yours from an earlier session, run `myce host on %s --hold %s`. Otherwise leave it.",
 			scope, owner, when, reason, maintenanceArg(request.Machine), maintenanceArg(id))))
 	}
 	blocked := false
@@ -199,7 +203,7 @@ func remainingMaintenance(out io.Writer, request contract.HostOff, raw []byte, r
 		blocked = true
 		printHold(h.ID, "", "timed hold", h.Reason, time.Time{})
 	}
-	if blocked && request.Lift == "" && !released {
+	if blocked && request.Lift == "" && noneReleased {
 		return errors.New("no maintenance hold was released")
 	}
 	return nil

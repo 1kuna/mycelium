@@ -826,6 +826,24 @@ grep -q 'shell or older client' advice
 id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' shared)
 test -n "$id"
 myce host on fake-1 --hold "$id" >/dev/null
+(unset CLAUDE_CODE_SESSION_ID
+ export CODEX_THREAD_ID=22222222-2222-4222-8222-222222222222
+ myce host off fake-1 --reason "Codex parent" >/dev/null
+ (export CLAUDE_CODE_SESSION_ID=11111111-1111-4111-8111-111111111111
+  myce host off fake-1 --reason "Claude child" > nested
+  grep -q '2 maintenance holds' nested
+  myce host on fake-1 > parent
+  grep -q '"off":"Codex parent"' parent)
+ myce host on fake-1 >/dev/null)
+(myce host off fake-1 --reason "Claude parent" >/dev/null
+ (export T3CODE_THREAD_ID='delegated-task:fixture/private-name'
+  myce host off fake-1 --reason "T3 child" > nested
+  grep -q '2 maintenance holds' nested
+  grep -q 'T3 session' nested
+  if grep -q 'private-name' nested; then exit 1; fi
+  myce host on fake-1 > parent
+  grep -q '"off":"Claude parent"' parent)
+ myce host on fake-1 >/dev/null)
 myce host off fake-1 --reason "maintenance A" --wait > first
 myce host off fake-1 --reason "maintenance A" > retry
 id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' first)
@@ -843,7 +861,8 @@ grep -q '"off":"2 maintenance holds"' unchanged
 grep -q 'Claude 11111111-1111-4111-8111-111111111111' advice
 grep -q 'Codex 22222222-2222-4222-8222-222222222222' advice
 grep -q 'since ' advice
-grep -q 'myce host on fake-1 --hold ' advice
+grep -q 'If this is yours from an earlier session, run .*myce host on fake-1 --hold ' advice
+grep -q 'Otherwise leave it.' advice
 unset CODEX_THREAD_ID
 myce host on fake-1 > partial
 grep -q '"off":"maintenance B"' partial

@@ -670,8 +670,8 @@ func (s *server) hostOff(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if st.MaintenanceReleased {
-		w.Header().Set(contract.HeaderMaintenanceReleased, "true")
+	if !body.Off && body.Action == "" {
+		w.Header().Set(contract.HeaderMaintenanceReleased, strconv.FormatBool(st.MaintenanceReleased))
 	}
 	reply(w, st)
 }
