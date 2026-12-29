@@ -57,10 +57,8 @@ new `--key`.
   once and don't stop each other.
 - **Locks.** Mycelium finds the lock in the project root. Python commands use
   `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`.
-  Name other Python requirements files in the command or with `--lock`.
-  Use a self-contained file for locked preparation. For a Python lock
-  without a version, Mycelium uses Python 3.12. Set `.python-version`
-  or `requires-python` to choose another version.
+  Use `--lock` for a named requirements file such as `requirements-dev.txt`.
+  A Python lock without a project version uses 3.12.
   Node commands use `package-lock.json` first. For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
   uses the worker's own tools, for a command that needs none of the project's

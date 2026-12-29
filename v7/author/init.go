@@ -172,13 +172,6 @@ func detectLock(root, lock, python string) (*environment, error) {
 	base, dir := path.Base(lock), path.Dir(lock)
 	near := func(name string) string { return path.Join(dir, name) }
 	if requirementsAlias(base) {
-		data, err := projectLockBytes(root, lock)
-		if err != nil {
-			return nil, fmt.Errorf("init: read %s: %w", lock, err)
-		}
-		if err := checkRequirements(lock, data); err != nil {
-			return nil, err
-		}
 		base = "requirements.txt"
 	}
 	switch base {
@@ -196,63 +189,37 @@ func detectLock(root, lock, python string) (*environment, error) {
 		if !has(lock) || base == "uv.lock" && !has(near("pyproject.toml")) {
 			return nil, fmt.Errorf("init: restore %s and its project metadata", lock)
 		}
-		var projectRule string
 		if python == "" {
 			var err error
-			python, projectRule, err = projectPythonMetadata(filepath.Join(root, filepath.FromSlash(dir)))
-			if err == nil && python == "" && projectRule == "" && dir != "." {
-				python, projectRule, err = projectPythonMetadata(root)
+			python, err = projectPython(filepath.Join(root, filepath.FromSlash(dir)))
+			if err == nil && python == "" && dir != "." {
+				python, err = projectPython(root)
 			}
 			if err != nil {
 				return nil, err
 			}
 		}
-		rule := projectRule
-		if base == "uv.lock" {
-			data, err := projectLockBytes(root, lock)
+		if python == "" && base == "uv.lock" {
+			project, err := os.OpenRoot(root)
 			if err != nil {
 				return nil, err
 			}
-			if locked := pythonRequirement(data); locked != "" {
-				rule = strings.Trim(projectRule+","+locked, ",")
+			defer project.Close()
+			data, err := readLockFile(project, filepath.FromSlash(lock))
+			if err != nil {
+				return nil, err
 			}
-		}
-		if rule != "" {
-			if python == "" {
-				python = pythonForRequirement(rule, projectRule != "")
-			} else if v, parts := parseVersion(python); parts != 0 {
-				requested := span{v, after(v, parts)}
-				if !slices.ContainsFunc(pythonRequirements(rule), func(s span) bool {
-					overlap := s.and(requested)
-					return overlap.has(overlap.lo)
-				}) {
-					return nil, fmt.Errorf("init: Python %s does not satisfy requires-python %s", python, rule)
-				}
-			}
-			if python == "" {
-				return nil, fmt.Errorf("init: no Python version satisfies requires-python %s", rule)
-			}
+			python = pythonLowerBound(data)
 		}
 		return &environment{LockFile: lock, Python: cmp.Or(python, defaultPython), pythonDefault: python == ""}, nil
 	}
 	return nil, errors.New("init: --lock must be pixi.lock, uv.lock, pylock.toml, a Python requirements file, package-lock.json or none")
 }
 
-var pythonMinor = regexp.MustCompile(`^v?(\d+\.\d+(?:\.\d+)?)`)
+var pythonMinor = regexp.MustCompile(`(\d+\.\d+)`)
 
 // projectPython reads .python-version, then requires-python's lower bound.
 func projectPython(root string) (string, error) {
-	python, rule, err := projectPythonMetadata(root)
-	if err == nil && python == "" && rule != "" {
-		python = pythonForRequirement(rule, true)
-		if python == "" {
-			return "", errors.New("init: no Python version satisfies requires-python in pyproject.toml")
-		}
-	}
-	return python, err
-}
-
-func projectPythonMetadata(root string) (pin, rule string, err error) {
 	read := func(name string) ([]byte, error) {
 		f, err := openRegular(filepath.Join(root, name))
 		if errors.Is(err, os.ErrNotExist) {
@@ -273,11 +240,23 @@ func projectPythonMetadata(root string) (pin, rule string, err error) {
 	}
 	b, err := read(".python-version")
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	if m := pythonMinor.FindStringSubmatch(strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])); m != nil {
-		pin = m[1]
+	if m := pythonMinor.FindString(strings.TrimSpace(strings.SplitN(string(b), "\n", 2)[0])); m != "" {
+		return m, nil
 	}
 	b, err = read("pyproject.toml")
-	return pin, pythonRequirement(b), err
+	if err != nil {
+		return "", err
+	}
+	return pythonLowerBound(b), nil
+}
+
+var requiresPythonLower = regexp.MustCompile(`(?m)^\s*requires-python\s*=\s*["'][^"']*>=\s*(\d+\.\d+)`)
+
+func pythonLowerBound(data []byte) string {
+	if m := requiresPythonLower.FindSubmatch(data); m != nil {
+		return string(m[1])
+	}
+	return ""
 }

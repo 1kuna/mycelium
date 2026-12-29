@@ -15,12 +15,10 @@ func TestPythonLockVersion(t *testing.T) {
 		name, lock, rule, locked, pin, want string
 	}{
 		{name: "default", lock: "requirements.txt", want: "3.12"},
-		{name: "pin", lock: "requirements.txt", pin: "3.11.9", want: "3.11.9"},
+		{name: "pin", lock: "requirements.txt", pin: "3.11.9", rule: ">=3.12", want: "3.11"},
 		{name: "project", lock: "requirements.txt", rule: ">=3.10,<3.12", want: "3.10"},
 		{name: "lock above default", lock: "uv.lock", locked: ">=3.13", want: "3.13"},
 		{name: "lock below default", lock: "uv.lock", locked: ">=3.10,<3.12", want: "3.10"},
-		{name: "lock excludes default", lock: "uv.lock", locked: "!=3.12.*", want: "3.11"},
-		{name: "project and lock", lock: "uv.lock", rule: ">=3.10", locked: ">=3.13", want: "3.13"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{"run.py": "print(1)\n", tc.lock: ""}
@@ -73,15 +71,12 @@ func TestNamedPythonRequirements(t *testing.T) {
 	})
 	t.Chdir(dir)
 	for _, tc := range []struct {
-		lock, arg, want string
+		lock, want string
 	}{
 		{lock: "ci/requirements-dev.txt", want: "ci/requirements.txt"},
-		{arg: "requirements.lock", want: "requirements.txt"},
+		{lock: "requirements.lock", want: "requirements.txt"},
 	} {
 		command := []string{"python", "run.py"}
-		if tc.arg != "" {
-			command = append(command, tc.arg)
-		}
 		sub, release, err := Portable(t.Context(), PortableOptions{
 			Command: command, Lock: tc.lock, Discovery: &Discovery{},
 		}, contract.Overrides{})
@@ -134,6 +129,26 @@ func TestPythonRequirementsRejectUnrelatedAndIncludedFiles(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "self-contained requirements") {
 			t.Errorf("include %q: %v", include, err)
 		}
+	}
+}
+
+func TestNamedRequirementsArgumentDoesNotOverrideUVLock(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{
+		"check.py":               "print(1)\n",
+		"requirements-test.lock": "packaging==24.2\n",
+		"pyproject.toml":         "[project]\nname = 'sample'\nversion = '0.0.0'\nrequires-python = '>=3.12'\n",
+		"uv.lock":                "version = 1\nrequires-python = '>=3.12'\n",
+		"pixi.toml":              "[workspace]\nchannels = ['conda-forge']\nplatforms = ['linux-64']\n[dependencies]\nuv = '*'\n",
+		"pixi.lock":              "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64:\n      - conda: https://conda.anaconda.org/conda-forge/linux-64/uv-0.9.30-h6dd6661_0.conda\npackages: []\n",
+	})
+	t.Chdir(dir)
+	command := strings.Fields("uv run --locked --project . --with-requirements requirements-test.lock python check.py")
+	sub, _, err := Portable(t.Context(), PortableOptions{Command: command, Resolve: true, OS: "linux"}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Spec.Environment.LockFile != "pixi.lock" || !slices.Equal(sub.Spec.Run.Command, command) {
+		t.Fatalf("uv should run its own locked project with the extra requirements: %+v %v", sub.Spec.Environment, sub.Spec.Run.Command)
 	}
 }
 

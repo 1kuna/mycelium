@@ -245,10 +245,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "--lock needs a clean path inside the checkout without links")
 	}
 	if lock == "" {
-		if lock = commandRequirements(root, dir, path.Base(tool), command); lock == "" {
-			lock, unused, err = commandLock(ctx, root, tree, tool)
-		}
-		if err != nil {
+		if lock, unused, err = commandLock(ctx, root, tree, tool); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
