@@ -1548,8 +1548,14 @@ this machine holds without waiting for copies. Then uninstall stops the service 
 deletes the binary, configuration, credential copy, log and worker state. The
 [file cache helper](#let-the-worker-drop-file-cache) goes too, or uninstall
 prints the command that removes it where that needs a password.
-External data directories and NAS data stay in place. Keep the queue reachable
-until it finishes. If it stops partway through, run it again.
+On a Mac joined through the app, uninstall removes Mycelium's private data
+subfolder and leaves the chosen folder and any other files in it. You can
+choose the same folder when joining again. If the disk is disconnected or
+uninstall cannot verify that the data belongs to this installation, it reports
+the path it left behind. Older app installations used the chosen folder
+directly, so uninstall leaves its contents and reports their size when
+available. NAS data and other external storage stay in place. Keep the queue
+reachable until uninstall finishes. If it stops partway through, run it again.
 
 `myce uninstall --role queue` stops the local queue and deletes its state,
 including its jobs and database. Follow the queue backup procedures first.

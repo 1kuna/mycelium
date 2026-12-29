@@ -492,6 +492,11 @@ func (s Setup) Apply(ctx context.Context) error {
 			return err
 		}
 	}
+	return s.apply(ctx)
+}
+
+// apply assumes the caller holds the install lock for a real worker.
+func (s Setup) apply(ctx context.Context) error {
 	if err := ensureSelf(ctx, s.Binary()); err != nil {
 		return err
 	}
@@ -712,6 +717,13 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
+	if l.OS == "darwin" && l.Role == "worker" {
+		unlock, err := (Setup{Layout: l}).lockWorkerInstall()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	cfg, err := client.ReadInstalled(l.Config())
 	if err != nil {
 		return fmt.Errorf("nothing installed at %s: %w", l.Config(), err)
@@ -746,6 +758,9 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			fmt.Fprintln(stderr, detachHint(cfg.Host, err))
 		}
 	}
+	if err := l.uninstallPersonalData(ctx, cfg, stderr); err != nil {
+		return err
+	}
 	if err := l.remove(cfg, true); err != nil {
 		return err
 	}
@@ -770,8 +785,11 @@ func (l Layout) end(ctx context.Context) error {
 	}
 	defer os.Remove(ending(l.Config()))
 	if err := l.stop(ctx); err != nil {
-		return err
+		if l.OS != "darwin" || !l.macWorkerUnloaded(ctx) {
+			return err
+		}
 	}
+
 	s := Setup{Layout: l}
 	for started := time.Now(); ; {
 		err := s.checkWorkerIdle(ctx)
@@ -789,6 +807,21 @@ func (l Layout) end(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// A previous uninstall can have already booted out the launch agent.
+func (l Layout) macWorkerUnloaded(ctx context.Context) bool {
+	out, err := installProbe.output(ctx, "/bin/launchctl", "list")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[2] == "local.mycelium.worker" {
+			return false
+		}
+	}
+	return true
 }
 
 func ending(config string) string { return config + ".ending" }
@@ -812,6 +845,17 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	if l.Role == "worker" {
 		installed = append(installed, filepath.Join(l.base(), enrolledMarker))
 	}
+	personalMac := l.OS == "darwin" && l.Role == "worker" && cfg.PersonalApp
+	if personalMac {
+		if info, err := os.Lstat(l.State()); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(l.State()); err != nil {
+				return err
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		installed = append(installed, l.personalDataRecord())
+	}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
 	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
@@ -825,7 +869,9 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 			errs = append(errs, err)
 		}
 	}
-	errs = append(errs, os.RemoveAll(cfg.StateRoot))
+	if !personalMac {
+		errs = append(errs, os.RemoveAll(cfg.StateRoot))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
