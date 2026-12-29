@@ -153,22 +153,43 @@ func (h hub) compareModelSources(ctx context.Context, stopPeer context.CancelFun
 		end := min(start+sample, size)
 		res, err := h.getSpan(ctx, raw, start, end, size, true)
 		if err == nil {
-			n, _ := io.CopyN(io.Discard, res.Body, end-start)
+			faster := h.modelSampleFaster(res, start, end, size, peer)
 			res.Body.Close()
-			h.moved.hub.Add(n)
-			// If Range was ignored, switching means reading the prefix
-			// again. Discount the sample by that extra work.
-			equivalent := float64(n)
-			if res.StatusCode == http.StatusOK {
-				equivalent *= float64(size-start) / float64(size)
-			}
-			if after := peer.Load(); after < size && equivalent > float64(after-start) {
+			if faster {
 				stopPeer()
 				return
 			}
 		}
 		timer.Reset(5 * recoveryPeriod)
 	}
+}
+
+func (h hub) modelSampleFaster(res *http.Response, start, end, size int64, peer *atomic.Int64) bool {
+	// Check during the sample so a slow origin on a small file does not
+	// have to send the entire sample once it has already overtaken the peer.
+	var buf [4 << 10]byte
+	for sampled := int64(0); sampled < end-start; {
+		n, err := io.ReadFull(res.Body, buf[:min(int64(len(buf)), end-start-sampled)])
+		sampled += int64(n)
+		h.moved.hub.Add(int64(n))
+		// If Range was ignored, switching means reading the prefix
+		// again. Discount the sample by that extra work.
+		equivalent := float64(sampled)
+		if res.StatusCode == http.StatusOK {
+			equivalent *= float64(size-start) / float64(size)
+		}
+		after := peer.Load()
+		if after >= size {
+			return false
+		}
+		if equivalent > float64(after-start) {
+			return true
+		}
+		if err != nil {
+			break
+		}
+	}
+	return false
 }
 
 func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {

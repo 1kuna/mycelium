@@ -315,8 +315,9 @@ func TestModelSlowOrInterruptedPeer(t *testing.T) {
 			switch tc {
 			case "slow":
 				got := s.moved.peer.Load()
-				if got <= 0 || len(ranges) != 2 || ranges[1] != fmt.Sprintf("bytes=%d-", got) {
-					t.Fatalf("peer landed %d bytes, origin ranges %q", got, ranges)
+				sample := s.moved.hub.Load() - (ref.SizeBytes - got)
+				if got <= 0 || sample <= 0 || sample > 16<<10 || len(ranges) != 2 || ranges[1] != fmt.Sprintf("bytes=%d-", got) {
+					t.Fatalf("peer landed %d bytes, origin sampled %d bytes, ranges %q", got, sample, ranges)
 				}
 			case "bad prefix":
 				if !slices.Equal(ranges, []string{"bytes=90000-", ""}) {
