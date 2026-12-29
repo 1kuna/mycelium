@@ -672,8 +672,8 @@ func writeReserved(f *os.File, data []byte) error {
 	return err
 }
 
-// sidecarGrace bounds how long a sidecar may flush after TERM once main has
-// exited. Sidecars have no save path, so the grace buys only log output.
+// sidecarGrace bounds how long main may stop after a sidecar fails and how
+// long sidecars may flush after main exits.
 const sidecarGrace = 5 * time.Second
 
 // A direct child left waitable reserves its PID and hence its PGID. Observe
@@ -917,6 +917,15 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			}
 		}(r)
 	}
+	var forceMain <-chan time.Time
+	discardMeter := func() {
+		// A forced shutdown is never a clean measurement, even when the
+		// kill races the final wait observation.
+		if meter != nil {
+			meter.Close()
+			meter = nil
+		}
+	}
 	for waiting := true; waiting; {
 		select {
 		case <-main.done:
@@ -928,8 +937,20 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 				send(main, syscall.SIGTERM)
 			}
 		case c := <-sidecarExit:
+			if cause != "" {
+				continue
+			}
 			cause = c
 			send(main, syscall.SIGTERM)
+			if !cooperative {
+				deadline := time.NewTimer(sidecarGrace)
+				defer deadline.Stop()
+				forceMain = deadline.C
+			}
+		case <-forceMain:
+			forceMain = nil
+			discardMeter()
+			send(main, syscall.SIGKILL)
 		case <-eof:
 			endAll()
 			if cooperative {
@@ -951,12 +972,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			select {
 			case <-r.done:
 			case <-deadline.C:
-				// A forced shutdown is never a clean measurement, even
-				// when the kill races the final wait observation.
-				if meter != nil {
-					meter.Close()
-					meter = nil
-				}
+				discardMeter()
 				break drain
 			}
 		}
