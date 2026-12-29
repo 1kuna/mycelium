@@ -262,9 +262,6 @@ func (w *worker) finishPipelineBatch(ctx context.Context, a *attempt, api contra
 				continue
 			}
 			finished, retire, err := w.finishPipelineItem(ctx, a, api, root, task.Ref, false, false)
-			if _, refused := errors.AsType[*pipelinePreparationRefusal](err); refused {
-				continue
-			}
 			if err != nil || retire {
 				return retire, err
 			}
@@ -384,10 +381,8 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 			case err == nil, requestStale(err), legacyPipelineQueue(err):
 				// An older queue needs the original receipt. A stale item
 				// still needs local deletion, and its resident may be current.
-			case ctx.Err() != nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-				return false, false, err
 			default:
-				return false, false, &pipelinePreparationRefusal{cause: err}
+				return false, false, err
 			}
 			if r.Abandoned {
 				journal.Settlement.Outputs, journal.Settlement.Abandoned = nil, true
@@ -429,12 +424,6 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 	}
 	return true, false, root.Remove(journalPath)
 }
-
-// A refusal to take custody says nothing about whether the result is good.
-type pipelinePreparationRefusal struct{ cause error }
-
-func (e *pipelinePreparationRefusal) Error() string { return e.cause.Error() }
-func (e *pipelinePreparationRefusal) Unwrap() error { return e.cause }
 
 func legacyPipelineQueue(err error) bool {
 	var api *contract.APIError
@@ -510,18 +499,8 @@ func (w *worker) cleanExitedPipeline(a *attempt) {
 		}
 	}
 	for _, ref := range pending {
-		for a.ctx.Err() == nil {
-			_, _, err := w.finishPipelineItem(a.ctx, a, api, root, ref, true, resetFailed)
-			if err != nil && a.ctx.Err() == nil {
-				log.Printf("worker: %v: resident cleanup: %v", a.ref, err)
-			}
-			if _, refused := errors.AsType[*pipelinePreparationRefusal](err); !refused {
-				break
-			}
-			select {
-			case <-a.ctx.Done():
-			case <-w.clock.After(w.currentPeriod()):
-			}
+		if _, _, err := w.finishPipelineItem(a.ctx, a, api, root, ref, true, resetFailed); err != nil && a.ctx.Err() == nil {
+			log.Printf("worker: %v: resident cleanup: %v", a.ref, err)
 		}
 	}
 }
