@@ -108,6 +108,8 @@ func TestSnapshotCatchup(t *testing.T) {
 	}
 	// Abort a second stream before installation. Its partial file must go,
 	// and the leader must compact the tail with the ordinary trailing window.
+	submit(trailing + 32)
+	waitCaughtUp(t, lead, next)
 	meta, interrupted, err := lead.logs.base.Open("")
 	must(t, err)
 	defer interrupted.Close()
@@ -123,8 +125,7 @@ func TestSnapshotCatchup(t *testing.T) {
 		aborted <- errors.Join(err, interrupted.Close())
 	}()
 	resume = gatedSnapshot(t, transfers)
-	submit(trailing + 32)
-	waitCaughtUp(t, lead, next)
+	submit(32)
 	waitForCopies(t, next, 2)
 	before, freeBefore := catchupLogSpace(t, lead)
 	if before > 512<<20 {
