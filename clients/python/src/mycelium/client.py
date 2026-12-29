@@ -337,6 +337,18 @@ def _report_wait(job, previous):
     return notice
 
 
+def _require_result(job, *, extension=False):
+    if job.get("files_expired"):
+        raise APIError(410, json.dumps({
+            "code": "result_expired", "error": "stored job files expired after the retention window"}))
+    if job["state"] == "succeeded":
+        return
+    if extension:
+        raise APIError(409, json.dumps({
+            "code": "job_" + job["state"], "job_id": job["id"], "error": _failure_message(job)}))
+    raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+
+
 def _job_reply(reply: Any) -> dict[str, Any]:
     if not isinstance(reply, dict) or any(
             not isinstance(reply.get(field), str) or not reply[field]
@@ -1008,11 +1020,7 @@ class Client:
                                     "extension": extension, "submission_key": key, "authoring_origin": "extension",
                                     "files": files, **({"after": copy.deepcopy(dict(after))} if after is not None else {})},
                                    timeout=timeout, notify=notify)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "job_" + job["state"], "job_id": job["id"],
-                "error": _failure_message(job)}))
+        _require_result(job, extension=True)
         self.download_results(job, outputs)
         return job
 
@@ -1420,10 +1428,7 @@ class Client:
         Queue/worker paths are never interpreted as local paths.
         """
         job = self.get(job_id)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+        _require_result(job)
         ref = (job.get("output_refs") or {}).get(artifact)
         if ref is None:
             raise APIError(404, json.dumps({"code": "artifact_unknown", "error": "accepted artifact not found"}))
@@ -1440,10 +1445,7 @@ class Client:
         """
         if isinstance(job, str):
             job = self.get(job)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+        _require_result(job)
         refs = dict(job.get("output_refs") or {})
         fan_out = job.get("fan_out") or {}
         pieces = fan_out.get("results") or {}
@@ -1461,10 +1463,7 @@ class Client:
                         "code": "job_reply_invalid", "error": "queue returned an invalid fan-out piece",
                     }))
                 if child["state"] == "succeeded":
-                    if child.get("files_expired"):
-                        raise APIError(410, json.dumps({
-                            "code": "result_expired", "error": "stored job files expired after the retention window",
-                        }))
+                    _require_result(child)
                     pieces[key] = child
         for key, piece in pieces.items():
             for name, ref in (piece.get("output_refs") or {}).items():
