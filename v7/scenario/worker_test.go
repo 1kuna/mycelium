@@ -359,6 +359,44 @@ func processState(pid string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestWorkerRunsOnceAfterLostSubmitReply(t *testing.T) {
+	t.Parallel()
+	var committed atomic.Pointer[contract.Job]
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/api/jobs" || committed.Load() != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			rec := httptest.NewRecorder()
+			next.ServeHTTP(rec, r)
+			var j contract.Job
+			if err := json.Unmarshal(rec.Body.Bytes(), &j); rec.Code != http.StatusOK || err != nil || j.ID == "" {
+				t.Errorf("first submission did not commit: HTTP %d, job %q, decode error %v", rec.Code, j.ID, err)
+				http.Error(w, "fixture could not submit", http.StatusBadRequest)
+				return
+			}
+			committed.Store(&j)
+			http.Error(w, "gateway lost the queue reply", http.StatusBadGateway)
+		})
+	})
+	starts := filepath.Join(t.TempDir(), "starts")
+	s := keyed(command("lost-submit"), "lost-submit")
+	s.AllowedMachines = []string{"fake-1"}
+	s.Run = contract.RunSpec{Command: []string{"sh", "-ec", `echo "$MYCE_JOB_ID" >> "$1"`, l.marker, starts}}
+	j := l.submit(s)
+	first := committed.Load()
+	if first == nil || j.ID != first.ID {
+		t.Fatalf("replay acknowledged job %q, first committed job %+v", j.ID, first)
+	}
+	l.finishes(j.ID)
+	got := l.job(j.ID)
+	data, err := os.ReadFile(starts)
+	if got.State != contract.StateSucceeded || got.Attempt != 1 || got.Starts != 1 || string(data) != j.ID+"\n" || err != nil {
+		t.Fatalf("state %s, attempt %d, starts %d, command record %q: %v", got.State, got.Attempt, got.Starts, data, err)
+	}
+}
+
 func TestGPURefillsWhileResultIsPending(t *testing.T) {
 	t.Parallel()
 	completing, deliver := make(chan time.Time, 1), make(chan struct{})
@@ -499,7 +537,8 @@ func TestScenarioWorker(t *testing.T) {
 		s, _ := l.counter("moved", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", l.saved(j.ID, 3))
-		from := l.job(j.ID).Machine
+		original := l.job(j.ID)
+		from := original.Machine
 		var st contract.HostState
 		if err := l.c.Call(l.ctx, http.MethodPost, "/api/hosts/"+from+"/maintenance", contract.HostOff{Machine: from, Off: true, Stop: true, Reason: "service"}, &st); err != nil {
 			t.Fatal(err)
@@ -509,6 +548,25 @@ func TestScenarioWorker(t *testing.T) {
 		done := l.job(j.ID)
 		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "6" {
 			t.Fatalf("after the move: %s attempt %d retries %d", done.State, done.Attempt, done.InfrastructureRetries)
+		}
+		late := filepath.Join(t.TempDir(), "late.txt")
+		if err := os.WriteFile(late, []byte("late result"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := l.c.PutPath(l.ctx, late)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := 0
+		err = l.c.Complete(l.ctx, contract.AttemptResult{
+			Ref: contract.AttemptRef{Job: j.ID, Attempt: original.Attempt}, Machine: from, Session: original.Session,
+			Success: true, ExitCode: &zero, Released: true, Outputs: contract.FileManifest{"result.txt": ref},
+		})
+		if code(err) != contract.CodeRequestStale {
+			t.Fatalf("late completion from attempt %d: %v", original.Attempt, err)
+		}
+		if got := l.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != done.Attempt || l.result(got) != "6" {
+			t.Fatalf("late completion changed the winner: %s attempt %d", got.State, got.Attempt)
 		}
 	})
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {

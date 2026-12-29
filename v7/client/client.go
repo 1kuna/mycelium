@@ -6,6 +6,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -96,7 +97,7 @@ func joining(c *Config) (pin string, err error) {
 		return "", nil
 	}
 	j, err := ReadJoining(c.JoiningFile)
-	c.Queue, c.Token = cmpOr(c.Queue, j.Address), cmpOr(c.Token, j.Token)
+	c.Queue, c.Token = cmp.Or(c.Queue, j.Address), cmp.Or(c.Token, j.Token)
 	return j.Fingerprint, err
 }
 
@@ -156,7 +157,7 @@ func Resolve(configPath string, c Config) (*Client, error) {
 				c.Token = token
 			}
 			if c.Queue == "" {
-				c.Queue, pin = cfg.Queue, cmpOr(pin, installedPin)
+				c.Queue, pin = cfg.Queue, cmp.Or(pin, installedPin)
 			}
 		}
 	}
@@ -591,11 +592,4 @@ func (c *Client) watch(ctx context.Context, r request) error {
 		}
 		wait = max(c.period, min(window/4, window-quiet))
 	}
-}
-
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }

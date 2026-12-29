@@ -72,6 +72,42 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
+	t.Run("restart and release within a minute", func(t *testing.T) {
+		e := newEnv(t)
+		e.submit(spec("restart and release"))
+		ref := e.start("m1", "s1")
+		check := func() {
+			t.Helper()
+			v, err := e.q.View(e.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range v.Machines {
+				for _, a := range m.Running {
+					if a.Ref == ref && (a.UnconfirmedCustody || !a.CustodyInactiveAt.IsZero()) {
+						t.Fatalf("ordinary restart exposed unconfirmed custody after %s: %+v", e.clock.Now().Sub(t0), a)
+					}
+				}
+			}
+		}
+		check()
+		e.clock.Advance(30 * time.Second)
+		custodyCheckin(e, "m1", "s2", "s1", running(ref))
+		check()
+		e.clock.Advance(25 * time.Second)
+		if err := e.complete("m1", "s2", ref, true, "", nil); err != nil {
+			t.Fatal(err)
+		}
+		check()
+		e.clock.Advance(5 * time.Second)
+		released := contract.AttemptReport{Ref: ref, Phase: contract.PhaseReleased}
+		reply := custodyCheckin(e, "m1", "s2", "", released)
+		if !slices.Equal(reply.ReleaseAcks, []contract.AttemptRef{ref}) || custodyHeld(e, ref) {
+			t.Fatalf("release not acknowledged at one minute: %+v", reply)
+		}
+		check()
+	})
+
 	t.Run("return order", func(t *testing.T) {
 		for _, replacement := range []string{"none", "allocated", "offered", "offered then requeued"} {
 			for _, proof := range []contract.AttemptPhase{contract.PhaseRecovering, contract.PhaseRunning, contract.PhaseExited} {

@@ -687,8 +687,12 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
+	return q.consistentView(ctx, q.view)
+}
+
+func (q *Queue) consistentView(ctx context.Context, project func(time.Time, uint64, func()) (contract.View, error)) (contract.View, error) {
 	for {
-		v, reopenVersion, err := q.readView(ctx)
+		v, reopenVersion, err := q.readView(ctx, project)
 		// A resume between the live snapshot and the retained read can
 		// remove a job from history before that snapshot includes it.
 		// Finishing a job cannot lose it: its live copy takes precedence.
@@ -701,7 +705,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	}
 }
 
-func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
+func (q *Queue) readView(ctx context.Context, project func(time.Time, uint64, func()) (contract.View, error)) (contract.View, uint64, error) {
 	if q.cfg.Shipping != nil {
 		// A shipped commit is visible in SQLite before it reaches the log.
 		// Keep the writer barrier before sampling the retained projection.
@@ -709,7 +713,7 @@ func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
 		now := q.clock.Now()
 		seq := q.writerSeq()
 		version := q.reopenVersion.Load()
-		v, err := q.view(now, seq, q.mu.Unlock)
+		v, err := project(now, seq, q.mu.Unlock)
 		return v, version, err
 	}
 	q.mu.RLock()
@@ -731,7 +735,7 @@ func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
 		q.mu.RLock()
 	}
 	version := q.reopenVersion.Load()
-	v, err := q.view(q.clock.Now(), seq, q.mu.RUnlock)
+	v, err := project(q.clock.Now(), seq, q.mu.RUnlock)
 	return v, version, err
 }
 
@@ -778,7 +782,6 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 
 func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, error) {
 	v, live := q.liveView(now, seq)
-	ports := q.portAdvice
 	if len(q.attempts) > 0 {
 		// Snapshot the same immutable rows as the readings. Only resolve
 		// needs the staging manifests, and only after releasing q.mu.
@@ -800,13 +803,6 @@ func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, e
 		})
 	}
 	unlock()
-	if ports != nil {
-		for i := range v.Jobs {
-			j := &v.Jobs[i]
-			j.VariantAdvice = ports(j.ID, j.VariantAdvice)
-		}
-	}
-
 	v.ResultRetention = q.resultRetention()
 	err := q.appendRetainedJobs(&v, live)
 	for i := range v.Jobs {
@@ -967,7 +963,6 @@ type waitSnapshot struct {
 }
 
 func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, error) {
-	ports := q.portAdvice
 	q.mu.Unlock()
 	for i, files := range reply.outputs {
 		row := &reply.Jobs[i]
@@ -985,14 +980,6 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 			}
 			return nil
 		})
-	}
-	if ports != nil {
-		for i := range reply.Jobs {
-			j := &reply.Jobs[i]
-			if !j.State.Terminal() {
-				j.VariantAdvice = ports(j.ID, j.VariantAdvice)
-			}
-		}
 	}
 	return reply.WaitReply, err
 }

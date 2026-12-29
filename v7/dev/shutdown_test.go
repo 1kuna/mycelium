@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/core"
 	"mycelium/v7/store"
 )
 
@@ -128,5 +129,65 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 			n.Close()
 		}
 		t.Fatalf("restart on the damaged database: %v", err)
+	}
+}
+
+// pruneGate holds record retention after a pass, giving the test control of
+// when that loop can stop independently of the queue's delivery loop.
+type pruneGate struct {
+	contract.SystemClock
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c pruneGate) After(d time.Duration) <-chan time.Time {
+	if d == core.PruneEvery {
+		close(c.entered)
+		<-c.release
+	}
+	return c.SystemClock.After(d)
+}
+
+func TestQueueDeliveryStartupErrorJoinsRecordRetention(t *testing.T) {
+	dir := t.TempDir()
+	clock := pruneGate{entered: make(chan struct{}), release: make(chan struct{})}
+	n, err := NewQueue(QueueConfig{
+		DB: filepath.Join(dir, "queue.db"), Clock: clock,
+		Hook: filepath.Join(dir, "health-hook"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if err := n.Queue.SetSetting(t.Context(), contract.HealthDeliveries, []byte(`[]`)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		select {
+		case <-clock.release:
+		default:
+			close(clock.release)
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { done <- n.Run(t.Context()) }()
+	select {
+	case <-clock.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("record retention did not reach its wait")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("queue returned before record retention stopped: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	close(clock.release)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "delivery: api: setting "+contract.HealthDeliveries) {
+			t.Fatalf("queue returned %v, want the hook startup failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queue did not return after record retention stopped")
 	}
 }

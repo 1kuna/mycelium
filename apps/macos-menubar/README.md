@@ -28,5 +28,5 @@ python3 scripts/build-personal-mac.py --output /tmp/Mycelium-macOS-arm64.zip \
 The builder uses the fleet Developer ID certificate. The app has its own
 identifier, and the worker uses the fleet signing identifier at the existing
 canonical launchd path. Dev builds must use a distinct worker identifier and
-launchd label. `myce dev --joining` provides a loopback joining endpoint and
-fake-device workers for local testing.
+launchd label. `myce dev --joining -- sh` opens a shell with a loopback
+joining endpoint and fake-device workers for local testing.

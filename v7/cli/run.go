@@ -374,7 +374,6 @@ func run(ctx context.Context, s stdio, args []string) error {
 		terminalSubmission(s.err, job, "a new --key")
 	}
 	if !*idOnly && !*summary {
-		_ = printPortability(s.err, job.Portability)
 		printHostHold(s.err, job)
 	}
 	if *idOnly || *detach || *target != "" {
@@ -394,9 +393,8 @@ func cleanName(name string) bool {
 	return name != "" && name != "." && fs.ValidPath(strings.TrimSuffix(name, "/")) && !strings.ContainsAny(name, `\:`)
 }
 
-// receipt is what an entry run prints; author.RecordJob records the job
-// in the checkout's receipt.
-type receipt struct {
+// entryRunReply is the JSON an unattached entry run prints to stdout.
+type entryRunReply struct {
 	PieceHolds      []contract.PieceHold     `json:"piece_holds,omitempty"`
 	Hold            *contract.Hold           `json:"hold,omitempty"`
 	Key             string                   `json:"key"`
@@ -490,7 +488,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
 	terminalSubmission(s.err, job, "a new --key")
-	r := receipt{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
+	r := entryRunReply{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
 		err = author.RecordJob(sub.Receipt, job)
@@ -514,13 +512,11 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if err != nil {
 		return err
 	}
-	if p := job.Portability; !opts.summary || p != nil && p.EligibleMachines < p.FleetMachines {
-		_ = printPortability(s.err, p)
-	}
 	if !opts.summary {
 		printHostHold(s.err, job)
 	}
 	if !opts.waiting {
+		_ = printPortability(s.err, job.Portability)
 		if err := printJSON(s.out, r); err != nil {
 			return err
 		}
