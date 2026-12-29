@@ -954,6 +954,32 @@ func TestReadInstalledRebuildSettings(t *testing.T) {
 	}
 }
 
+func TestReadInstalledReportsDamagedDefaultConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	paths := DefaultConfigs()
+	if err := os.MkdirAll(filepath.Dir(paths[0]), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths[0], []byte(`{"host":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var malformed *json.SyntaxError
+	if _, err := ReadInstalled(""); !errors.As(err, &malformed) {
+		t.Fatalf("error = %v, want worker config syntax error", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths[1]), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths[1], []byte(`{"host":"queue"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := ReadInstalled(""); err != nil || cfg.Host != "queue" {
+		t.Fatalf("fallback config host = %q, error = %v", cfg.Host, err)
+	}
+}
+
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(b []byte) (int, error) { return f(b) }

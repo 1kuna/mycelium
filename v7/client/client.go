@@ -182,6 +182,9 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 		data, err := os.ReadFile(p)
 		if err == nil {
 			err = json.Unmarshal(data, &cfg)
+			if err != nil {
+				err = fmt.Errorf("read config %s: %w", p, err)
+			}
 		}
 		if err == nil {
 			// A setting this release doesn't know may be a misspelled limit
@@ -193,7 +196,9 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 			}
 			return cfg, nil
 		}
-		last = err
+		if last == nil || errors.Is(last, os.ErrNotExist) {
+			last = err
+		}
 	}
 	if path == "" && errors.Is(last, os.ErrNotExist) {
 		return contract.NodeConfig{}, errors.New("no queue configured: set --queue or MYCE_QUEUE, or install this machine")
