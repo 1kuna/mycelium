@@ -93,6 +93,13 @@ func TestPersonalJoinAgain(t *testing.T) {
 		t.Fatalf("repeating a join changed the computer's name from %s to %s", first.Host, again.Host)
 	}
 	if l.OS == "darwin" {
+		if err := os.WriteFile(ending(l.Config()), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := enroll("a", ""); err == nil || !strings.Contains(err.Error(), "unfinished uninstall") {
+			t.Fatalf("joined with the uninstall marker still present: %v", err)
+		}
+		Started(l.Config())
 		// The service file goes before worker data. Simulate interruption
 		// at that point, with settings and the joined marker still present.
 		if err := os.Remove(l.Unit()); err != nil {

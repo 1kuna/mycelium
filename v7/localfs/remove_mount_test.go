@@ -4,6 +4,7 @@ package localfs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,15 @@ func TestRemoveTreeMountBoundary(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	for i := range 40 {
+		sibling := filepath.Join(root, fmt.Sprintf("sibling-%02d", i))
+		if err := os.Mkdir(sibling, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sibling, "discard"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	err := RemoveTree(root)
 	var boundary *MountBoundaryError
 	if !errors.As(err, &boundary) || boundary.Path != mount || !strings.Contains(err.Error(), mount) {
@@ -40,6 +50,9 @@ func TestRemoveTreeMountBoundary(t *testing.T) {
 	}
 	if info, err := os.Stat(locked); err != nil || info.Mode().Perm() != 0o555 {
 		t.Errorf("cleanup changed a mounted directory: %v, %v", info, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 || entries[0].Name() != "volume" {
+		t.Errorf("cleanup left ordinary siblings: %v, %v", entries, err)
 	}
 }
 
@@ -57,8 +70,8 @@ func TestRemoveTreeMountAfterInspection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer parent.Close()
-	var before unix.Stat_t
-	if err := unix.Fstatat(int(parent.Fd()), "late", &before, removalStatFlags); err != nil {
+	before, err := inspectRemovalEntry(parent, "late")
+	if err != nil {
 		t.Fatal(err)
 	}
 	// Attach after reading the directory's identity, while the parent is
@@ -68,7 +81,7 @@ func TestRemoveTreeMountAfterInspection(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if dir, err := openRemovalDir(parent, "late", target, before); !errors.Is(err, unix.EXDEV) {
+	if dir, err := openRemovalDir(parent, "late", before); !errors.Is(err, unix.EXDEV) {
 		if dir != nil {
 			dir.Close()
 		}

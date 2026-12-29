@@ -9,14 +9,26 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const removalStatFlags = unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT
+const removalResolve = unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS
+
+// CheckRemoveTree verifies that the worker can safely clean up job files.
+func CheckRemoveTree() error {
+	fd, err := unix.Openat2(unix.AT_FDCWD, ".", &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: removalResolve,
+	})
+	if err != nil {
+		return fmt.Errorf("safe job cleanup requires Linux openat2 (kernel 5.6 or newer, allowed by the worker sandbox): %w", err)
+	}
+	return unix.Close(fd)
+}
 
 func inspectRemovalEntry(parent *os.File, name string) (st unix.Stat_t, err error) {
 	// Even metadata lookups should avoid a mounted directory. Besides
 	// catching file bind mounts, this avoids querying a stale network mount.
 	fd, err := unix.Openat2(int(parent.Fd()), name, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS,
+		Resolve: removalResolve,
 	})
 	if err != nil {
 		return st, err
@@ -26,12 +38,12 @@ func inspectRemovalEntry(parent *os.File, name string) (st unix.Stat_t, err erro
 	return st, err
 }
 
-func openRemovalDir(parent *os.File, name, path string, expected unix.Stat_t) (*os.File, error) {
+func openRemovalDir(parent *os.File, name string, expected unix.Stat_t) (*os.File, error) {
 	// Bind mounts may have the same device and inode as the covered
 	// directory. Make the kernel refuse every mount crossing in the lookup.
 	fd, err := unix.Openat2(int(parent.Fd()), name, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS,
+		Resolve: removalResolve,
 	})
 	if err != nil {
 		return nil, err
@@ -54,10 +66,10 @@ func openRemovalDir(parent *os.File, name, path string, expected unix.Stat_t) (*
 	}
 	readFD, err := unix.Openat2(fd, ".", &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS,
+		Resolve: removalResolve,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(readFD), path), nil
+	return os.NewFile(uintptr(readFD), name), nil
 }

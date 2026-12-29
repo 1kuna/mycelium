@@ -141,15 +141,12 @@ func TestPersonalCleanupResumesAfterInterruption(t *testing.T) {
 	}
 	cfg := contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}
 	var stderr bytes.Buffer
-	ctx := &interruptedCleanup{Context: t.Context(), stopAfter: 1}
+	ctx := &interruptedCleanup{Context: t.Context(), stopAfter: 2}
 	if err := l.uninstallPersonalData(ctx, cfg, &stderr); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cleanup did not stop after the first file: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(path, "first")); !os.IsNotExist(err) {
-		t.Fatalf("cleanup did not remove the first file: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(path, "second")); err != nil {
-		t.Fatalf("cleanup did not leave the second file: %v", err)
+	if entries, err := os.ReadDir(path); err != nil || len(entries) != 1 {
+		t.Fatalf("cleanup did not leave exactly one file: %v, %v", entries, err)
 	}
 	if err := l.uninstallPersonalData(t.Context(), cfg, &stderr); err != nil {
 		t.Fatal(err)
@@ -252,9 +249,9 @@ func testPersonalCleanupRestrictedDirectories(t *testing.T, modes [3]os.FileMode
 	})
 	cfg := contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}
 	if interrupted {
-		// Stop after visiting all three directories and deleting the
-		// first file. The retry must find repaired or renamed folders.
-		ctx := &interruptedCleanup{Context: t.Context(), stopAfter: 4}
+		// Stop near the bottom of the tree. The retry must find the
+		// remaining files even if the first pass repaired directory modes.
+		ctx := &interruptedCleanup{Context: t.Context(), stopAfter: 5}
 		if err := l.uninstallPersonalData(ctx, cfg, io.Discard); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cleanup did not reach the interruption: %v", err)
 		}
@@ -460,9 +457,10 @@ func TestMacUninstallResumesWithRetiredCustody(t *testing.T) {
 	installProbe.output = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
 
 	for _, personal := range []bool{false, true} {
-		// In the tree below there are five entries at which cleanup checks
-		// cancellation, including the retired directory and the job plan.
-		for stopAfter := 0; stopAfter <= 5; stopAfter++ {
+		// Cancellation is checked at the root and five entries, including
+		// the retired directory and the job plan.
+		const checks = 6
+		for stopAfter := 0; stopAfter <= checks; stopAfter++ {
 			t.Run(fmt.Sprintf("personal=%t/step=%d", personal, stopAfter), func(t *testing.T) {
 				l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
 				if personal {
@@ -485,10 +483,10 @@ func TestMacUninstallResumesWithRetiredCustody(t *testing.T) {
 				ctx := &interruptedCleanup{Context: t.Context(), stopAfter: stopAfter}
 				err = folder.remove(ctx)
 				folder.Close()
-				if stopAfter < 5 && !errors.Is(err, context.Canceled) {
+				if stopAfter < checks && !errors.Is(err, context.Canceled) {
 					t.Fatalf("expected interruption at step %d, got %v", stopAfter, err)
 				}
-				if stopAfter == 5 && err != nil {
+				if stopAfter == checks && err != nil {
 					t.Fatal(err)
 				}
 				retry, cancel := context.WithTimeout(t.Context(), time.Second)

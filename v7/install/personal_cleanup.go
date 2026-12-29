@@ -17,8 +17,6 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/sys/unix"
-
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/localfs"
@@ -222,149 +220,12 @@ func (f *personalFolder) remove(ctx context.Context) error {
 	if err := retireMacCustody(f.root); err != nil {
 		return err
 	}
-	if err := emptyPersonalFolder(ctx, f.root, uint64(dev)); err != nil {
-		return err
-	}
 	dir, err := f.parent.Open(".")
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	return removePersonalChild(f.parent, dir, f.name, f.info)
-}
-
-func removePersonalChild(parent *os.Root, dir *os.File, name string, expected os.FileInfo) error {
-	current, err := parent.Lstat(name)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(current, expected) {
-		return errors.New("the worker data directory changed during cleanup")
-	}
-	return unix.Unlinkat(int(dir.Fd()), name, unix.AT_REMOVEDIR)
-}
-
-// Try the installed permissions first: a worker may have access through an
-// ACL even when it lacks the owner bits and cannot chmod the directory.
-func withPrivateDirWrite(dir *os.File, change func() error) error {
-	err := change()
-	if !errors.Is(err, os.ErrPermission) {
-		return err
-	}
-	info, statErr := dir.Stat()
-	if statErr != nil {
-		return errors.Join(err, statErr)
-	}
-	mode := info.Mode().Perm()
-	if mode&0o700 == 0o700 {
-		return err
-	}
-	if chmodErr := dir.Chmod(mode | 0o700); chmodErr != nil {
-		return errors.Join(err, chmodErr)
-	}
-	return change()
-}
-
-// A directory with no read access cannot be opened for descriptor-based
-// chmod on macOS. Move it to a new name in the verified worker folder
-// and check its identity again before trying to restore owner access.
-func preparePrivateChild(root *os.Root, dir *os.File, name string, info os.FileInfo) (string, error) {
-	mode := info.Mode().Perm()
-	if mode&0o500 == 0o500 {
-		return name, nil
-	}
-	parentFD := int(dir.Fd())
-	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err == nil {
-		child := os.NewFile(uintptr(fd), name)
-		defer child.Close()
-		opened, err := child.Stat()
-		if err != nil || !os.SameFile(info, opened) {
-			return "", errors.New("the worker data directory changed while opening it")
-		}
-		// An inherited ACL may already grant search and deletion without
-		// permission to chmod. Let traversal and deletion test that access.
-		_ = child.Chmod(mode | 0o700)
-		return name, nil
-	}
-	if !errors.Is(err, os.ErrPermission) {
-		return "", err
-	}
-	moved := ".uninstall-dir-" + rand.Text()
-	if err := withPrivateDirWrite(dir, func() error {
-		return root.Rename(name, moved)
-	}); err != nil {
-		return "", err
-	}
-	current, err := root.Lstat(moved)
-	if err == nil && current.Sys().(*syscall.Stat_t).Dev != info.Sys().(*syscall.Stat_t).Dev {
-		return "", &localfs.MountBoundaryError{Path: filepath.Join(root.Name(), moved)}
-	}
-	if err != nil || !os.SameFile(info, current) {
-		return "", errors.New("the worker data directory changed during cleanup")
-	}
-	return moved, unix.Fchmodat(parentFD, moved, uint32(mode|0o700), unix.AT_SYMLINK_NOFOLLOW)
-}
-
-// Keep personal cleanup's permission recovery for owner-owned directories
-// that cannot be opened even for descriptor-based chmod on macOS.
-func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
-	dir, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	entries, err := fs.ReadDir(root.FS(), ".")
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		name := entry.Name()
-		if !entry.IsDir() {
-			if err := withPrivateDirWrite(dir, func() error {
-				return unix.Unlinkat(int(dir.Fd()), name, 0)
-			}); err != nil {
-				return err
-			}
-			continue
-		}
-		info, err := root.Lstat(name)
-		if err != nil {
-			return err
-		}
-		if uint64(info.Sys().(*syscall.Stat_t).Dev) != dev {
-			return &localfs.MountBoundaryError{Path: filepath.Join(root.Name(), name)}
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("worker data directory %q changed during cleanup", filepath.Join(root.Name(), name))
-		}
-		name, err = preparePrivateChild(root, dir, name, info)
-		if err != nil {
-			return err
-		}
-		child, opened, err := openPersonalChild(root, name)
-		if err != nil {
-			return err
-		}
-		if !os.SameFile(info, opened) {
-			child.Close()
-			return errors.New("the worker data directory changed while opening it")
-		}
-		err = emptyPersonalFolder(ctx, child, dev)
-		child.Close()
-		if err != nil {
-			return err
-		}
-		if err := withPrivateDirWrite(dir, func() error {
-			return removePersonalChild(root, dir, name, info)
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return localfs.RemoveTreeAt(ctx, dir, f.name, f.root.Name(), f.info)
 }
 
 func cleanPersonalData(ctx context.Context, path, id string, stderr io.Writer) (removed bool, err error) {

@@ -79,6 +79,10 @@ holds before enabling lending.
 ### 1. Check prerequisites on every machine
 
 - **OS:** Linux on x86-64 or ARM64, or macOS on Apple Silicon.
+  Linux workers require `openat2` for safe job cleanup, available in Linux 5.6
+  and newer, including Ubuntu 22.04 and 24.04 and Debian 12 and 13. A container
+  or seccomp profile running the worker service must allow the call. The worker
+  checks this when it starts. Job sandbox policies apply to job processes.
 - **Network:** the same local network, with the hub reachable from the others.
 - **Shared drive (optional):** mount the NAS on the hub and pass `--nas PATH`
   below. Workers automatically use a matching mount when available. A worker
