@@ -186,6 +186,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 
 // LockFiles names the files an inline lock freezes, beside the lock.
 func LockFiles(backend, lockFile string) ([]string, error) {
+	if (backend == "" || backend == "uv") && requirementsAlias(lockFile) {
+		return []string{filepath.Base(lockFile)}, nil
+	}
 	names, err := env.LockFiles(backend, filepath.ToSlash(lockFile))
 	if err == nil {
 		return names, nil
@@ -196,7 +199,7 @@ func LockFiles(backend, lockFile string) ([]string, error) {
 	case "npm":
 		return nil, errors.New("npm requires package-lock.json")
 	case "", "uv":
-		return nil, errors.New("lock_file must be uv.lock, pyproject.toml, requirements.txt, or pylock.toml")
+		return nil, errors.New("lock_file must be uv.lock, pyproject.toml, pylock.toml, or a Python requirements file")
 	}
 	return nil, err
 }
@@ -238,6 +241,11 @@ func attachLock(e *environment, root string) error {
 		}
 		if err != nil {
 			return fmt.Errorf("environment.lock_file %s: %s: %w", e.LockFile, n, err)
+		}
+		if (e.Backend == "" || e.Backend == "uv") && (n == "requirements.txt" || requirementsAlias(n)) {
+			if err := checkRequirements(e.LockFile, b); err != nil {
+				return err
+			}
 		}
 		files[n] = b
 		return nil

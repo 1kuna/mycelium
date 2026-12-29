@@ -833,6 +833,9 @@ func (n *named) mentions() error {
 			if strings.ContainsAny(word, " \t{}%*?<>|:$") || strings.Trim(word, "./") == "" {
 				continue
 			}
+			if slices.Contains(strings.Split(filepath.ToSlash(word), "/"), ".git") {
+				continue
+			}
 			if filepath.IsAbs(word) {
 				if _, missing := stays(word); missing {
 					note(&fixed, word)
