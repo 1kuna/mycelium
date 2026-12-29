@@ -31,12 +31,13 @@ type policyDoc struct {
 		Classes             map[string]struct {
 			AllowedMachines []string `yaml:"allowed_machines"`
 		} `yaml:"classes,omitempty"`
-		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
-		StoredOn                 []string `yaml:"stored_on,omitempty"`
-		MaxConcurrent            int      `yaml:"max_concurrent,omitempty"`
-		Weight                   float64  `yaml:"weight"`
-		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
-		MaxMemoryShare           float64  `yaml:"max_memory_share"`
+		AllowedMachines []string `yaml:"allowed_machines,omitempty"`
+		StoredOn        []string `yaml:"stored_on,omitempty"`
+		Weight          float64  `yaml:"weight"`
+		// Read old policy files, including those retained for rollback.
+		LegacyConcurrent            int     `yaml:"max_concurrent,omitempty"`
+		LegacyConcurrentExperiments int     `yaml:"max_concurrent_experiments,omitempty"`
+		LegacyMemoryShare           float64 `yaml:"max_memory_share,omitempty"`
 	} `yaml:"projects"`
 	Queue struct {
 		Never []string `yaml:"never,omitempty"` // machines that hold no copy of the queue
@@ -49,9 +50,7 @@ type policyDoc struct {
 }
 
 // DefaultPolicy is the policy before an owner sets one.
-const DefaultPolicy = `version: 1
-projects: {}
-`
+const DefaultPolicy = contract.DefaultPolicy
 
 // parsePolicy reads one strict YAML policy document.
 func parsePolicy(doc []byte) (contract.Policy, error) {
@@ -71,7 +70,7 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 	if d.Version != 1 {
 		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1")
 	}
-	p := contract.Policy{Allow: map[string][]string{}, Limits: map[string]int{}}
+	p := contract.Policy{Allow: map[string][]string{}}
 	for _, h := range d.ExtensionDeviceHolds {
 		if !contract.ValidSHA(h.Digest) || h.Machine == "" || h.Identity == "" || strings.TrimSpace(h.Machine) != h.Machine || strings.TrimSpace(h.Identity) != h.Identity {
 			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
@@ -105,9 +104,6 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 				p.ClassAllow[name] = map[string][]string{}
 			}
 			p.ClassAllow[name][class] = machines
-		}
-		if pp.MaxConcurrent > 0 {
-			p.Limits[name] = pp.MaxConcurrent
 		}
 	}
 	for machine, rule := range d.Machines {
@@ -157,7 +153,7 @@ func withoutNewerRules(doc []byte) (string, error) {
 }
 
 func (q *Queue) policyAllows(s contract.Spec, machine string) bool {
-	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == ""
+	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == "" && q.policy.ValidateTranslation(s) == nil
 }
 
 // Policy returns the owner policy and its YAML document.
@@ -391,9 +387,10 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
 	q.mu.RLock()
-	epoch := q.epoch
+	epoch := q.beginFileCheck()
 	_, known := q.exts[e.Digest]
 	q.mu.RUnlock()
+	defer q.endFileCheck(epoch)
 	if !known {
 		// A sweep that finished before this epoch is only visible in the store.
 		if q.cfg.Blobs != nil {
@@ -729,6 +726,29 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	return out, nil
 }
 
+type fileFenceBatch struct {
+	epoch uint64
+	files map[string]bool
+}
+
+// beginFileCheck protects the epoch until the caller rechecks its files or
+// abandons the operation. The caller holds at least a read lock on q.mu.
+func (q *Queue) beginFileCheck() uint64 {
+	q.fileCheckMu.Lock()
+	defer q.fileCheckMu.Unlock()
+	q.fileChecks[q.epoch]++
+	return q.epoch
+}
+
+func (q *Queue) endFileCheck(epoch uint64) {
+	q.fileCheckMu.Lock()
+	defer q.fileCheckMu.Unlock()
+	q.fileChecks[epoch]--
+	if q.fileChecks[epoch] == 0 {
+		delete(q.fileChecks, epoch)
+	}
+}
+
 // releaseCondemned ends the current condemnation. Each released file is
 // fenced at the next epoch, so a caller that read its bytes before the
 // release retries. Fences are written in short holds while the files are
@@ -737,7 +757,21 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 func (q *Queue) releaseCondemned() {
 	q.mu.Lock()
 	old, next := q.condemned, q.epoch+1
+	q.fileCheckMu.Lock()
+	first := next
+	for epoch := range q.fileChecks {
+		first = min(first, epoch)
+	}
+	q.fileCheckMu.Unlock()
+	if first == next {
+		q.fence, q.condemned = map[string]uint64{}, map[string]bool{}
+		q.epoch = next
+		q.fileFenceHistory = nil
+		q.mu.Unlock()
+		return
+	}
 	q.mu.Unlock()
+	q.pruneFileFences(first)
 	for chunk := range slices.Chunk(slices.Collect(maps.Keys(old)), pruneBatch) {
 		q.mu.Lock()
 		for _, sha := range chunk {
@@ -748,6 +782,31 @@ func (q *Queue) releaseCondemned() {
 	q.mu.Lock()
 	q.epoch, q.condemned = next, map[string]bool{}
 	q.mu.Unlock()
+	if len(old) > 0 {
+		q.fileFenceHistory = append(q.fileFenceHistory, fileFenceBatch{next, old})
+	}
+}
+
+// New checks cannot start before first, so no check can use these fence
+// entries. As in releaseCondemned, keep large batches out of a single lock hold.
+func (q *Queue) pruneFileFences(first uint64) {
+	keep := 0
+	for _, batch := range q.fileFenceHistory {
+		if batch.epoch > first {
+			break
+		}
+		for chunk := range slices.Chunk(slices.Collect(maps.Keys(batch.files)), pruneBatch) {
+			q.mu.Lock()
+			for _, sha := range chunk {
+				if q.fence[sha] == batch.epoch {
+					delete(q.fence, sha)
+				}
+			}
+			q.mu.Unlock()
+		}
+		keep++
+	}
+	q.fileFenceHistory = slices.Delete(q.fileFenceHistory, 0, keep)
 }
 
 // FilesDropped signals that a sweep can consider files for early removal.
@@ -878,6 +937,9 @@ func (q *Queue) held() map[string]bool {
 			hold(refs(stored(j.Spec)))
 		}
 		hold(refs(j.Outputs))
+		if j.Pipeline != nil && j.Pipeline.Prepared != nil {
+			hold(refs(j.Pipeline.Prepared.Outputs))
+		}
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))
 		}
@@ -1004,8 +1066,9 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 		return false, nil
 	}
 	q.mu.RLock()
-	epoch := q.epoch
+	epoch := q.beginFileCheck()
 	q.mu.RUnlock()
+	defer q.endFileCheck(epoch)
 	ok, err := q.cfg.Blobs.Stat(ctx, ref)
 	if err != nil || !ok {
 		return false, err

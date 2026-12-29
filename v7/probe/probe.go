@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
@@ -113,6 +114,9 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
 	}
 	inv.Kind = kind(devices)
+	if inv.Kind.OS == "darwin" && inv.Kind.Arch == "arm64" && slices.Contains(inv.Kind.Platforms, "metal") {
+		inv.Forms, inv.FormVersion = []string{contract.FormCUDAOnMetal}, anygpu.Version()
+	}
 	inv.Fingerprint = keptFingerprint(p.cfg.StateRoot, inv, osVersion())
 	p.mu.Lock()
 	changed := p.inv != nil && p.inv.Fingerprint != inv.Fingerprint
@@ -225,6 +229,9 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	}
 	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
+	if !s.CPUTo.IsZero() {
+		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs}
+	}
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false
@@ -242,6 +249,35 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 		s.Owner.Pause = p.owner.usual()
 	}
 	return s, nil
+}
+
+const exitCPUInterval = 200 * time.Millisecond
+
+// CPUAfterExit reads only host ticks. Its baseline is taken after the
+// exit, so disk, memory and older busy intervals cannot delay this reading.
+
+func (p *local) CPUAfterExit(ctx context.Context) (contract.CPUInterval, error) {
+	return cpuAfterExit(ctx, readCPU, contract.SystemClock{})
+}
+
+func cpuAfterExit(ctx context.Context, read func() (uint64, uint64, error), clock contract.Clock) (contract.CPUInterval, error) {
+	busy, total, err := read()
+	if err != nil {
+		return contract.CPUInterval{}, err
+	}
+	select {
+	case <-ctx.Done():
+		return contract.CPUInterval{}, ctx.Err()
+	case <-clock.After(exitCPUInterval):
+	}
+	nextBusy, nextTotal, err := read()
+	if err != nil {
+		return contract.CPUInterval{}, err
+	}
+	if nextTotal <= total || nextBusy < busy || nextBusy-busy > nextTotal-total {
+		return contract.CPUInterval{}, nil
+	}
+	return contract.CPUInterval{At: clock.Now(), IdleFraction: 1 - float64(nextBusy-busy)/float64(nextTotal-total)}, nil
 }
 
 // Memory reads the attempts' paired footprints and the raw pool readings.

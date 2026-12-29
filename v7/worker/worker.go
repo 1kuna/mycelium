@@ -54,7 +54,6 @@ type Config struct {
 	PublishEvidence func(context.Context, []byte) (contract.WorkerVersion, error)
 	FetchDemand     func(context.Context, contract.DemandVersion, int64) (contract.DemandReply, error)
 	ConfirmDemand   func(context.Context, contract.DemandRequest) (contract.DemandAnswer, error)
-	FetchDetails    func(context.Context, contract.WorkerVersion, io.Writer) error
 	SealKey         ed25519.PublicKey // pinned cluster key for a terminal export
 	Cluster         string            // expected replicated queue identity, empty for standalone
 	Node            contract.NodeConfig
@@ -136,6 +135,9 @@ const firstPeriod = time.Second
 // once the machine has left the fleet (myce leave) and holds nothing: the
 // service stays down until it is started again, which rejoins.
 func Run(ctx context.Context, cfg Config) error {
+	if err := localfs.CheckRemoveTree(); err != nil {
+		return err
+	}
 	w, err := newWorker(cfg)
 	if err != nil {
 		return err
@@ -191,6 +193,7 @@ type worker struct {
 	mu                sync.Mutex
 	attempts          map[contract.AttemptRef]*attempt
 	reclaiming        map[contract.AttemptRef]bool // prevents a delayed offer from opening a tree being removed
+	preservedCleanup  sync.WaitGroup
 	inventory         contract.Inventory
 	tools             env.ToolProbe
 	toolMu            sync.Mutex
@@ -246,6 +249,7 @@ type worker struct {
 	hostProbes        int           // full samples in progress, past or before their memory reading
 	awaitingHost      bool          // no full sample has published since this process started
 	reportFreshMemory bool          // the last check-in needs a newer memory reading
+	exitCPUChecks     uint8         // zero, one in progress, or one more queued
 	reportFreshHost   bool          // the last check-in went out during a full sample
 	probeGeneration   uint64        // changes invalidate a probe in flight
 	unpaired          int           // launches awaiting a measurable supervisor
@@ -494,6 +498,7 @@ func (w *worker) repairDarwinAccounts() time.Duration {
 // The startup and hourly passes prune abandoned data and bring the store
 // back inside its reservation. A local operator can request an immediate trim of all idle cache.
 func (w *worker) maintainDisk(ctx context.Context) {
+	defer w.preservedCleanup.Wait()
 	if !w.awaitBound(ctx) {
 		return
 	}
@@ -540,6 +545,9 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			w.reclaimPreserved(ctx)
 			all, asked = true, true
 		case <-w.diskWake:
+			if w.keptReportsForbidden() {
+				w.reclaimKeptReports(ctx)
+			}
 		}
 		w.lend()
 		w.mu.Lock()
@@ -1226,12 +1234,9 @@ func (w *worker) cycle(ctx context.Context) {
 		w.acceptDemand(c, reply, private)
 		fresh = true
 	}
-	detailsReady := w.cfg.Cluster == "" || w.resolveDetails(&reply)
 	if private {
-		// Build size history is useful even on hosts that must release
-		// all cache protection while the next detail transfer is pending.
 		w.setNeeded(nil, "")
-	} else if detailsReady && (reply.NeededVersion == "" || reply.NeededVersion != c.NeededVersion) {
+	} else if reply.NeededVersion == "" || reply.NeededVersion != c.NeededVersion {
 		w.setNeeded(reply.Needed, reply.NeededVersion)
 	}
 	if trim {
@@ -1240,17 +1245,15 @@ func (w *worker) cycle(ctx context.Context) {
 		default:
 		}
 	}
-	if detailsReady {
-		keep := map[string]uint64{}
-		for _, vol := range c.Sample.Disk {
-			if bytes := reply.ProductionDisk[vol.ID]; bytes > 0 && len(vol.Roots) > 0 {
-				keep[vol.Roots[0]] = bytes
-			}
+	keep := map[string]uint64{}
+	for _, vol := range c.Sample.Disk {
+		if bytes := reply.ProductionDisk[vol.ID]; bytes > 0 && len(vol.Roots) > 0 {
+			keep[vol.Roots[0]] = bytes
 		}
-		files.Keep(w.cfg.Sweeper, keep)
-		w.requestDisk(c.Sample.Disk, reply.DiskNeed, reply.ProductionDisk)
-		w.answerTools(reply.Tools)
 	}
+	files.Keep(w.cfg.Sweeper, keep)
+	w.requestDisk(c.Sample.Disk, reply.DiskNeed, reply.ProductionDisk)
+	w.answerTools(reply.Tools)
 	if canPrefetch {
 		w.prefetch(ctx, reply.Prefetch)
 	}
@@ -1268,9 +1271,7 @@ func (w *worker) cycle(ctx context.Context) {
 		w.resolveLaunches(c, &reply)
 	}
 	w.apply(reply)
-	if detailsReady {
-		w.applyPreparation(reply)
-	}
+	w.applyPreparation(reply)
 	w.setLaunchReady(ready)
 	if w.cfg.Cluster == "" || !c.Retry { // the queue may have counted a retried round when it first arrived
 		w.mu.Lock()
@@ -1924,9 +1925,17 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if publish {
 		last := w.sample
 		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
+		if last.CPU != nil && last.CPU.AfterExit != nil && s.CPU != nil && last.CPU.AfterExit.At.After(s.CPU.At) {
+			reading := *s.CPU
+			reading.AfterExit = last.CPU.AfterExit
+			s.CPU = &reading
+		}
 		w.sample = s
 		w.diskFailed = false
-		if w.awaitingHost || w.reportFreshHost {
+		cores := w.inventory.LogicalCPUs
+		exitRoomChanged := (s.CPU != nil && s.CPU.ExitCredit > 0 || last.CPU != nil && last.CPU.ExitCredit > 0) &&
+			s.MeasuredCPUs(cores) != last.MeasuredCPUs(cores)
+		if w.awaitingHost || w.reportFreshHost || exitRoomChanged {
 			w.awaitingHost, w.reportFreshHost = false, false
 			w.poke()
 		}

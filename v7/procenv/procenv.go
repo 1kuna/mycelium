@@ -98,7 +98,7 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 	if l.Variant.Cards == 0 {
 		platform = "cpu"
 	}
-	if f := l.Variant.Form; f != nil && f.Kind == contract.FormGPU {
+	if f := l.Variant.Form; f != nil && (f.Kind == contract.FormGPU || f.Kind == contract.FormCUDAOnMetal) {
 		platform = f.From // the program sees the GPU it was written for
 	}
 	charged := max(1, int(math.Ceil(l.Cores)))

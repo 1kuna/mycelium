@@ -201,6 +201,11 @@ directly when a pin needs a source build or another index, or when the
 worker cannot keep the archives, for example with no room or an unwritable
 cache directory. Other `uv.lock` installs, and attempts that own their whole cache, also use uv directly.
 
+An authored `pylock.toml` can name its generator in `created-by`. Every
+distribution still needs a wheel pinned by SHA-256. Workers that still require
+`created-by = "uv"` can reject a lock from another generator during
+environment preparation. Use a lock from uv until those workers are updated.
+
 If a Linux worker cannot create a launch view for an authored wheel lock
 or isolated image, the attempt uses a writable copy inside the masked
 wheel cache. The worker withdraws view support and reports the failure in

@@ -954,6 +954,32 @@ func TestReadInstalledRebuildSettings(t *testing.T) {
 	}
 }
 
+func TestReadInstalledReportsDamagedDefaultConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	paths := DefaultConfigs()
+	if err := os.MkdirAll(filepath.Dir(paths[0]), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths[0], []byte(`{"host":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var malformed *json.SyntaxError
+	if _, err := ReadInstalled(""); !errors.As(err, &malformed) {
+		t.Fatalf("error = %v, want worker config syntax error", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths[1]), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths[1], []byte(`{"host":"queue"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := ReadInstalled(""); err != nil || cfg.Host != "queue" {
+		t.Fatalf("fallback config host = %q, error = %v", cfg.Host, err)
+	}
+}
+
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
@@ -1018,4 +1044,33 @@ func TestWaitRetriesSpreadAfterQueueRestart(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSubmitOptInTranslationRefusals(t *testing.T) {
+	var calls atomic.Int64
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"code":"request_invalid","error":"invalid request"}`)
+	}))
+	s := contract.Spec{Project: "p", SubmissionKey: "translate", Needs: contract.ResourceNeeds{
+		Translate: "cuda", Platform: contract.Platform{Required: []string{"metal"}},
+	}}
+	for _, tc := range []struct {
+		change func(*contract.Spec)
+		want   string
+	}{
+		{func(s *contract.Spec) { s.Class = "production" }, "production jobs"},
+		{func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral} }, "private or customer data"},
+		{func(s *contract.Spec) {}, "update the queue"},
+	} {
+		next := s
+		tc.change(&next)
+		if _, err := c.Submit(t.Context(), next, ""); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("wanted %q, got %v", tc.want, err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("sent %d requests, want only the allowed submission", calls.Load())
+	}
 }

@@ -42,13 +42,10 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
 - The first two lines summarize the fleet. The first is the state (`ok` or `attention`),
   the counts of running, waiting and paused jobs and available hyphae, and
   the first thing that needs someone; the second is `next:` and its action.
-- Waiting reasons come from one published fleet plan, the plan that makes
-  offers, solved for the last committed state. Default, filtered and detailed
-  status, `myce wait`, run and history print the same reason and next action.
-  `freshness.plan_age_seconds` is the plan's age. A job committed after the plan reads `not yet planned`. If the plan's
-  refresh misses the read deadline, the reason is `refresh in progress` and
-  `freshness.plan_refreshing` is true. Host fences appear in the machine's
-  availability and in `myce host status HOST`.
+- Status and wait show the current holds and the last published plan.
+  In full fleet status, `plan.at` gives the plan time and `now` gives the
+  read time. Host fences appear in machine availability and in
+  `myce host status HOST`.
 - In a project's folder, plain `myce status` shows that project's jobs and only
   counts the others.
 - Jobs that wait for the same reason share one line, and workers on the same
@@ -60,24 +57,17 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   attempt can be refused before that. A failed command adds its own error, so
   `myce logs` is only for the whole log. With `--json` it prints one document
   per line.
-  For a `needs_you` pause, fix what the hold names and read `myce logs JOB_ID` before resuming.
+  For a `needs_you` pause, fix what the hold names, then resume. If its reason isn't enough, read `myce logs JOB_ID`.
   For failures, stderr gives the same next step as the completion webhook.
-- Every view is a rendering of one projection: the committed state and the
-  plan solved for it, read once per request. `--history` streams that
-  projection's rows one at a time.
-- Everything else is the queue's JSON, printed as it arrives. `--json` is the
-  compact view (`CompactStatus`); `--sections jobs,machines` prints only those
-  sections, with current machine state only; `--history` returns retained
-  state (`Snapshot`) including health baselines and fault evidence, or the
-  job's whole record with a job ID.
-- Active startup windows show the time left to start alongside the placement
-  reason. Compact JSON carries `start_by`, `start_window`,
-  `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.
-- `myce status JOB_ID --json`: the job's `hold` (`code`, `owner`, `detail`,
-  `next`, `deadline`), grouped `piece_holds` for fan-outs, its resource charges and their basis
-  (`resources`, `memory_envelope`, `cpu_cores` with declared, learned and
-  charged cores), `runtime`, `application_progress`, findings and attempt
-  history. A field the queue doesn't return is unknown, not false.
+- Fleet `--json` returns compact job and machine rows.
+  `--sections jobs,machines` selects those sections and includes detailed
+  current machine rows. Fleet `--history` includes retained compact job rows,
+  the plan, idle slots and detailed machine rows.
+- `myce status JOB_ID --history` prints the job's retained event ledger as
+  one JSON document.
+- `myce status JOB_ID --json` includes the submitted start constraints in
+  `spec`, the job's `hold`, grouped `piece_holds` for fan-outs, and
+  `application_progress` and `memory_attempts` when available.
 
 For physical attempts, `started_at` records when the queue first learned the
 command had started. `worker_started_at` records command start on the worker

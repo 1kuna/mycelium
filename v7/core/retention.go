@@ -140,12 +140,10 @@ func namedByLive(j *store.Job, named map[string]bool) {
 // in short transactions: after downtime the backlog is large, and every
 // check-in's commit waits for the writer.
 func (q *Queue) PruneRecords(ctx context.Context) (err error) {
-	now, err := q.DeletionTime()
-	if err != nil {
-		return err
+	status := contract.RecordRetentionHealth{State: "pruning_history"}
+	if previous := q.retentionHealth.status.Load(); previous != nil {
+		status.LastPass = previous.LastPass
 	}
-	db := q.maintenance()
-	status := contract.RecordRetentionHealth{State: "pruning_history", Cutoff: now.Add(-RecordRetention)}
 	q.publishRetentionStatus(status)
 	defer func() {
 		status.State, status.LastPass = "idle", q.clock.Now()
@@ -154,6 +152,12 @@ func (q *Queue) PruneRecords(ctx context.Context) (err error) {
 		}
 		q.publishRetentionStatus(status)
 	}()
+	now, err := q.DeletionTime()
+	if err != nil {
+		return err
+	}
+	status.Cutoff = now.Add(-RecordRetention)
+	db := q.maintenance()
 	// Drain the receipt backlog in bounded writes, just like the journal below.
 	completionCutoff := now.Add(-contract.WebhookRetention)
 	for {
@@ -186,6 +190,18 @@ func (q *Queue) PruneRecords(ctx context.Context) (err error) {
 	}
 	if err := q.foldObservations(db, status.Cutoff); err != nil {
 		return err
+	}
+	for {
+		var removed int64
+		if _, err := db.Write(func(tx *store.Tx) (err error) {
+			removed, err = tx.PruneSettledDeletions(status.Cutoff, pruneBatch)
+			return err
+		}); err != nil {
+			return err
+		}
+		if removed < pruneBatch {
+			break
+		}
 	}
 	return q.expireJobs(db, &status)
 }
@@ -421,6 +437,7 @@ func expireFamily(db pruningStore, id string, cutoff time.Time) (removed int, er
 		}); err != nil {
 			return err
 		}
+		var pending []*store.Attempt
 		for _, j := range family {
 			if !pastJobRetention(j, cutoff) || named[j.ID] {
 				return nil
@@ -433,12 +450,32 @@ func expireFamily(db pruningStore, id string, cutoff time.Time) (removed int, er
 				if !expiredAttempt(a, cutoff) {
 					return errFirst
 				}
+				if a.OwesDeletion(j.Spec.WorkerData) {
+					pending = append(pending, a)
+				}
 				return nil
 			})
 			if errors.Is(err, errFirst) {
 				return nil
 			}
 			if err != nil {
+				return err
+			}
+		}
+		// Transfer the remaining obligations in the same write that
+		// deletes the attempt rows. Check-in sees one record or the other.
+		for _, a := range pending {
+			member, err := tx.Count(store.Machines, "id=?", a.Machine)
+			if err != nil {
+				return err
+			}
+			if member == 0 {
+				continue
+			}
+			release := releaseDirective(a)
+			if err := tx.PutExpiredDeletion(a.Ref, store.ExpiredDeletion{
+				Machine: a.Machine, ResultAccepted: release.ResultAccepted, ResultAbandoned: release.ResultAbandoned,
+			}); err != nil {
 				return err
 			}
 		}

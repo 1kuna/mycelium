@@ -387,6 +387,19 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(call.call_args.args, ("POST", "/api/jobs/job%2Fone/cancel", {}))
         self.assertEqual(APIError(404, '{"code":"job_unknown","will_not_run":null}').code, "job_unknown")
 
+    def test_scoped_cancel_checks_project_and_sends_exact_id(self):
+        client = Client(token="test-only")
+        job = {"id": "job/one", "spec": {"project": "test"}}
+        ack = {"job_id": "job/one", "project": "test", "state": "cancelled",
+               "will_not_run": True, "release": "confirmed"}
+        with patch.object(client, "get", return_value=job) as get, patch.object(client, "_call", return_value=ack) as call:
+            with self.assertRaisesRegex(ValueError, "belongs to project 'test'"):
+                client.cancel("job", project="other")
+            call.assert_not_called()
+            self.assertEqual(client.cancel("job", project="test"), ack)
+            get.assert_called_with("job")
+            self.assertEqual(call.call_args.args, ("POST", "/api/jobs/job%2Fone/cancel?project=test", {}))
+
     def test_pause_yield_and_resume(self):
         client = Client(token="test-only")
         with patch.object(client, "get", return_value={"attempt": 3, "pause_revision": 4}), patch.object(client, "_call", return_value={"state": "stopping"}) as call:
@@ -439,7 +452,7 @@ class LocalFirstCheckpointTests(unittest.TestCase):
         from mycelium import CheckpointError
         unit = 4096
         total = (200 << 30) // unit
-        available = ((40 << 30) + (1 << 20)) // unit
+        available = (50 * 10**9 + (1 << 20)) // unit
         volume = os.statvfs_result((unit, unit, total, available, available, 0, 0, 0, 0, 255))
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"MYCE_CHECKPOINT_PROTOCOL": "checkpoint-local-files-v1"}):
             checkpoint = Checkpoint(folder)

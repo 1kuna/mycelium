@@ -7,7 +7,8 @@ what users can rely on.
 ## Declare requirements, let Mycelium place
 
 State the work, the platforms it supports, its environment and any hard
-minimum, never a host. The queue ranks jobs by class band, job priority and recent
+minimum. Use a reasoned pin when work needs a specific host, device or target.
+The queue ranks jobs by class band, job priority and recent
 fair share. Within a project, ready downstream stages precede new roots,
 then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
@@ -19,6 +20,7 @@ Declare and test a variant for each GPU platform the job supports. Mycelium
 chooses among those variants based on available machines, their environments,
 and placement estimates. Use [exact-reference outputs](jobs.md)
 or [extension qualification and parity](services.md) to check a platform.
+An unchanged CUDA PyTorch script can [opt in to translation on Metal](../skills/mycelium/references/portability.md#run-a-cuda-pytorch-script-on-a-mac).
 
 #### Historical GPU translation
 
@@ -79,14 +81,14 @@ The API accepts `job_priority` on submission and
 Use the parent ID. A retry with the submission key returns the existing
 job at its current level. The next plan considers the change.
 
-Project policy controls eligibility and concurrency. Older documents can
-still contain tiers and weights. Move intended preferences to individual jobs.
+Project policy controls eligibility. Older documents can still contain tiers,
+weights and project concurrency or memory limits. Set priority on individual
+jobs and use a fan-out concurrency limit to cap its active pieces.
 
 ```yaml
 version: 1
 projects:
   example:
-    max_concurrent: 2
     classes:
       production:
         allowed_machines: [approved-worker]

@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // Exit codes under --wait, --summary and --out: the command's own code when it failed,
@@ -62,7 +63,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
-	system := f.String("os", "", "restrict a project command to macos or linux[/arm64|/amd64]; omitted allows any compatible target")
+	system := f.String("os", "", "restrict a project command or saved entry to macos or linux[/arm64|/amd64]")
 	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
@@ -78,7 +79,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
-	project := f.String("project", "default", "project for a plain command. Saved entries and job files use their declared project without per-file project checks")
+	project := f.String("project", "default", "project for a command, or the saved entry's declared project")
 	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
 	preemptible := f.Bool("preemptible", false, "allow restart from scratch when higher-priority work needs room")
 	class := f.String("class", "", "job class (default: experiment)")
@@ -90,7 +91,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	summary := f.Bool("summary", false, "wait for a compact outcome, or group placement decisions with --resolve")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
-	f.Func("output", "inline command output NAME to keep for myce result or --out (repeatable)", func(v string) error {
+	f.Func("output", "output NAME to keep for myce result or --out (repeatable)", func(v string) error {
 		outputs = append(outputs, v)
 		return nil
 	})
@@ -199,10 +200,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if *system == "" {
 			return fail(exitUsage, "--os needs a target, such as macos or linux/arm64")
 		}
-		if useEntry {
-			return fail(exitUsage, "--os is for project commands; set targets or variants in the adapter entry")
+		if !useEntry {
+			*portable = true
 		}
-		*portable = true
 	}
 	if len(references) != 0 || *verified {
 		*portable = true
@@ -228,7 +228,8 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
 	if useEntry {
-		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
+		o.OS, o.Project, o.Name, o.Outputs = *system, explicit(f, "project", project), explicit(f, "name", name), outputs
+		for _, opt := range []string{"gpu", "cpu"} {
 			if isSet(f, opt) {
 				return fmt.Errorf("--%s is not supported with an adapter entry", opt)
 			}
@@ -274,6 +275,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
+		cmd.ReportNamed = func(total string, names []string) {
+			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
+		}
 		cmd.CheckProject = func(project string, owners []author.FileOwner) error {
 			c, err := a.client()
 			if err != nil {
@@ -309,9 +313,6 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if !*resolve {
 			if plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
 				fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
-			}
-			if named := cmd.Discovery.Named; len(named) > 0 {
-				fmt.Fprintln(s.err, "Also sending "+shortList(named))
 			}
 			for _, note := range cmd.Discovery.Notes {
 				fmt.Fprintln(s.err, "note: "+note)
@@ -374,7 +375,6 @@ func run(ctx context.Context, s stdio, args []string) error {
 		terminalSubmission(s.err, job, "a new --key")
 	}
 	if !*idOnly && !*summary {
-		_ = printPortability(s.err, job.Portability)
 		printHostHold(s.err, job)
 	}
 	if *idOnly || *detach || *target != "" {
@@ -394,9 +394,8 @@ func cleanName(name string) bool {
 	return name != "" && name != "." && fs.ValidPath(strings.TrimSuffix(name, "/")) && !strings.ContainsAny(name, `\:`)
 }
 
-// receipt is what an entry run prints; author.RecordJob records the job
-// in the checkout's receipt.
-type receipt struct {
+// entryRunReply is the JSON an unattached entry run prints to stdout.
+type entryRunReply struct {
 	PieceHolds      []contract.PieceHold     `json:"piece_holds,omitempty"`
 	Hold            *contract.Hold           `json:"hold,omitempty"`
 	Key             string                   `json:"key"`
@@ -427,6 +426,9 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client, error), sub contract.Submission, unlock func(), o contract.Overrides, opts entryOptions) error {
 	defer unlock()
 	applyPriority(&sub.Spec, o)
+	if err := sub.Spec.ValidateTranslation(); err != nil {
+		return err
+	}
 	c, err := getClient()
 	if err != nil {
 		return err
@@ -440,6 +442,20 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		}
 	}
 	uploads := opts.uploads
+	if uploads == nil && sub.Spec.Needs.Translate != "" {
+		preview := sub.Spec
+		preview.Inputs = nil
+		var report env.ResolveReport
+		if err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &preview}, &report); err != nil {
+			return err
+		}
+		if !report.TranslationChecked {
+			return errors.New("update the queue before submitting opt-in CUDA translation")
+		}
+		if len(report.Findings) != 0 {
+			return errors.New(report.Findings[0].Problem)
+		}
+	}
 	if uploads == nil {
 		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
 		if err != nil {
@@ -490,7 +506,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
 	terminalSubmission(s.err, job, "a new --key")
-	r := receipt{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
+	r := entryRunReply{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
 		err = author.RecordJob(sub.Receipt, job)
@@ -514,13 +530,11 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if err != nil {
 		return err
 	}
-	if p := job.Portability; !opts.summary || p != nil && p.EligibleMachines < p.FleetMachines {
-		_ = printPortability(s.err, p)
-	}
 	if !opts.summary {
 		printHostHold(s.err, job)
 	}
 	if !opts.waiting {
+		_ = printPortability(s.err, job.Portability)
 		if err := printJSON(s.out, r); err != nil {
 			return err
 		}
@@ -679,6 +693,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	}
 	if author.JobReturns(id) {
 		return returned(ctx, s, c, id, last, summary, out, logsOff, limit)
+	}
+	if out == "" && last.State == contract.StateSucceeded {
+		showResultFiles(s.err, id, last.ResultFiles)
 	}
 	if summary && (out == "" || last.State != contract.StateSucceeded) {
 		j, err := c.Job(ctx, last.ID, "")
@@ -891,7 +908,8 @@ func detached(id, project, key string) error {
 		id = "ID unknown (submission reply interrupted)"
 	}
 	if author.JobReturns(id) {
-		return fail(exitDetached, "detached; job %s continues. Repeat the same command or run myce wait %s to rejoin it. To stop it: myce cancel %s", id, id, id)
+		return fail(exitDetached, "detached; job %s continues. Repeat the same command or run myce wait %s to rejoin it. To stop it, run %s", id, id,
+			shellWords([]string{"myce", "cancel", id, "--project", project}))
 	}
 	return fail(exitDetached, "detached; job %s continues; re-attach: rerun the same command with the same --key %q (project %q); cancel explicitly: myce cancel --project %q --key %q", id, key, project, project, key)
 }

@@ -228,6 +228,9 @@ func TestAdapterRefusalsMatchR677(t *testing.T) {
 	golden := readGolden(t)
 	paths, _ := filepath.Glob("testdata/golden/refuse/*.yaml")
 	for _, p := range paths {
+		if filepath.Base(p) == "pin-reason.yaml" {
+			continue // a reason no longer needs a category prefix
+		}
 		want := golden["refuse/"+filepath.Base(p)]
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -235,6 +238,27 @@ func TestAdapterRefusalsMatchR677(t *testing.T) {
 		}
 		if _, err := decodeAdapter(b); (err != nil) != (want.Error != "") {
 			t.Errorf("%s: v7 %v, r6.77 %q", p, err, want.Error)
+		}
+	}
+}
+
+func TestAdapterPinNeedsOnlyAReason(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/golden/refuse/pin-reason.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := decodeAdapter(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := adapter.Entries["e"]
+	if !slices.Equal(entry.AllowedMachines, []string{"h"}) || entry.RequirementReasons["host"] != "because" {
+		t.Fatalf("pin was not preserved: %+v", entry.Spec)
+	}
+	for _, empty := range []string{"", "   "} {
+		doc := strings.Replace(string(fixture), "reason: because", "reason: '"+empty+"'", 1)
+		if _, err := decodeAdapter([]byte(doc)); err == nil || !strings.Contains(err.Error(), "advanced.pin.reason is required") {
+			t.Errorf("blank reason %q: %v", empty, err)
 		}
 	}
 }

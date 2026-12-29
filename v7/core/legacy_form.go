@@ -1,12 +1,16 @@
 package core
 
 import (
+	"cmp"
 	"maps"
 	"strings"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
+
+func formsOf(i contract.Inventory) string { return cmp.Or(i.FormVersion, anygpu.Version()) }
 
 // formVersion is the translation a rebuilt attempt was granted under, "" for
 // one run as written. The worker that reports its end may have another.
@@ -80,6 +84,6 @@ func (q *Queue) forProduction() map[string]bool {
 // formWithdrawn reports a rebuilt run whose result may not be used: its form
 // was refused, or production came to wait for it.
 func (q *Queue) formWithdrawn(j *store.Job, a *store.Attempt) bool {
-	return j.Trial == nil && !contract.WrittenKey(a.VariantKey) &&
+	return j.Trial == nil && j.Spec.Needs.Translate == "" && !contract.WrittenKey(a.VariantKey) &&
 		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || takenBack(j, q.forProduction()) != "")
 }

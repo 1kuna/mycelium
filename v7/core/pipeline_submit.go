@@ -24,8 +24,9 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 	if j, err := q.replay(a); j != nil || err != nil {
 		return q.readJob(j, err)
 	}
-	epoch := q.epoch
+	epoch := q.beginFileCheck()
 	q.mu.Unlock()
+	defer q.endFileCheck(epoch)
 
 	jobs, files, findings := q.preparePipeline(ctx, a, func(int) string { return newID() })
 	holder := spec

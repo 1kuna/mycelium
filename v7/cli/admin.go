@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -46,7 +47,7 @@ func host(ctx context.Context, s stdio, args []string) error {
 	}
 	var shared, agents bool
 	if action == "on" {
-		f.StringVar(&r.Lift, "hold", "", "lift only this timed hold ID")
+		f.StringVar(&r.Lift, "hold", "", "lift only this hold ID")
 	}
 	if action == "profile" {
 		f.BoolVar(&agents, "agents", false, "use this agent host last for ordinary jobs")
@@ -121,6 +122,9 @@ func host(ctx context.Context, s stdio, args []string) error {
 		r.ExpectedReturn = &t
 	}
 	r.Machine, r.Device = f.Arg(0), f.Arg(1)
+	if action == "on" || action == "off" && r.Hold == nil {
+		r.Owner = maintenanceOwner()
+	}
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -131,8 +135,17 @@ func host(ctx context.Context, s stdio, args []string) error {
 		read += "?detail=full"
 	}
 	var raw []byte
+	var release string
 	if action != "status" {
-		err = c.Call(ctx, http.MethodPost, path, r, &raw)
+		var reply client.RawResponse
+		err = c.Call(ctx, http.MethodPost, path, r, &reply)
+		var api *contract.APIError
+		if r.Owner != "" && errors.As(err, &api) && api.Code == contract.CodeRequestInvalid && api.Field == "owner" {
+			// The old decoder rejected the request before changing maintenance.
+			r.Owner = ""
+			err = c.Call(ctx, http.MethodPost, path, r, &reply)
+		}
+		raw, release = reply.Body, reply.Header.Get(contract.HeaderMaintenanceReleased)
 	}
 	if err == nil {
 		if waitFlag {
@@ -153,7 +166,54 @@ func host(ctx context.Context, s stdio, args []string) error {
 	if raw != nil {
 		err = errors.Join(printRaw(s.out, raw), err)
 	}
+	if err == nil && action == "on" {
+		err = remainingMaintenance(s.err, r, raw, release == "false")
+	}
 	return err
+}
+
+func remainingMaintenance(out io.Writer, request contract.HostOff, raw []byte, noneReleased bool) error {
+	var st contract.HostState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return err
+	}
+	printHold := func(id, device, owner, reason string, since time.Time) {
+		scope := request.Machine
+		if device != "" {
+			scope += "/" + device
+		}
+		if owner == "" {
+			owner = "shell or older client"
+		}
+		when := "creation time unknown"
+		if !since.IsZero() {
+			when = "since " + since.Local().Format(time.RFC3339)
+		}
+		fmt.Fprintln(out, redact(fmt.Sprintf("%q is still held by %q (%s): %q. If this is yours from an earlier session, run `myce host on %s --hold %s`. Otherwise leave it.",
+			scope, owner, when, reason, maintenanceArg(request.Machine), maintenanceArg(id))))
+	}
+	blocked := false
+	for _, h := range st.Maintenance {
+		if request.Device == "" || h.Device == "" || h.Device == request.Device {
+			blocked = true
+			printHold(h.ID, h.Device, h.Owner, h.Reason, h.Since)
+		}
+	}
+	for _, h := range st.Holds {
+		blocked = true
+		printHold(h.ID, "", "timed hold", h.Reason, time.Time{})
+	}
+	if blocked && request.Lift == "" && noneReleased {
+		return errors.New("no maintenance hold was released")
+	}
+	return nil
+}
+
+func maintenanceArg(value string) string {
+	if value != "" && strings.Trim(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-") == "" {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody unchanged")
@@ -162,6 +222,7 @@ var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody un
 // cleanup. Waiting only observes: a timeout releases nothing.
 func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byte, request contract.HostOff) ([]byte, error) {
 	observedOff := false
+	var holdID string
 	for {
 		var st contract.HostState
 		if err := json.Unmarshal(raw, &st); err != nil {
@@ -169,6 +230,16 @@ func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byt
 		}
 		if request.Off && observedOff && st.Off == "" {
 			return raw, fmt.Errorf("host %s was turned back on while waiting for maintenance; run myce host off %s --wait again to drain it", request.Machine, request.Machine)
+		}
+		if holdID != "" && !slices.ContainsFunc(st.Maintenance, func(h contract.MaintenanceHold) bool { return h.ID == holdID }) {
+			return raw, fmt.Errorf("maintenance hold %s on %s was lifted while waiting; run myce host off %s --wait again to restore it", holdID, request.Machine, request.Machine)
+		}
+		if request.Off && holdID == "" {
+			if i := slices.IndexFunc(st.Maintenance, func(h contract.MaintenanceHold) bool {
+				return h.Owner == request.Owner && h.Device == request.Device
+			}); i >= 0 {
+				holdID = st.Maintenance[i].ID
+			}
 		}
 		// Older replies may omit the off reason even after a successful drain.
 		observedOff = st.Off != ""
@@ -415,6 +486,9 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body advice
 		if err := json.Unmarshal(raw, &report); err != nil || report == nil {
 			return errors.New("invalid resolve response")
 		}
+		if body.Spec != nil && body.Spec.Needs.Translate != "" && !report.TranslationChecked {
+			return errors.New("update the queue before checking opt-in CUDA translation")
+		}
 		if body.summary {
 			return printResolveSummary(s, report, body.Discovery)
 		}
@@ -477,11 +551,11 @@ func portability(ctx context.Context, s stdio, args []string) error {
 func initCmd(ctx context.Context, s stdio, args []string) error {
 	f := flag.NewFlagSet("init", flag.ContinueOnError)
 	f.SetOutput(s.err)
-	o := author.InitOptions{}
+	o := author.InitOptions{Note: func(note string) { fmt.Fprintln(s.err, note) }}
 	f.StringVar(&o.Entry, "entry", "test", "entry name")
 	f.BoolVar(&o.Resumable, "resumable", false, "use the local checkpoint template for a command that saves and resumes")
 	f.StringVar(&o.Lock, "lock", "", "lock file to use, such as requirements.txt or package-lock.json, or none (default: pixi.lock or uv.lock)")
-	f.StringVar(&o.Python, "python", "", "Python version for a uv lock (default: .python-version, then requires-python)")
+	f.StringVar(&o.Python, "python", "", "Python version for locked dependencies (default: project settings, then 3.12)")
 	f.Func("output", "file, folder/ or glob to return (repeatable; quote globs)", func(v string) error {
 		if !cleanName(strings.ReplaceAll(v, "*", "x")) {
 			return errors.New("init: --output must be a clean relative file, folder/ or glob")

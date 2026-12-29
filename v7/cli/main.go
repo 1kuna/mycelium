@@ -1,7 +1,5 @@
-// Package cli is the myce command line for consumers and operators. Each
-// queue command parses its flags, makes its calls through package client
-// and prints the result. Stdout, flags and exit codes are r6.77's; stderr
-// may say less. The fleet token is never printed.
+// Package cli dispatches myce commands. Package author prepares job
+// submissions and package client communicates with the queue.
 package cli
 
 import (

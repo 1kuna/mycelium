@@ -51,10 +51,9 @@ const (
 	routeAttachApprove = "/api/attach/approve" // fleet token
 	routeAttachRemove  = "/api/attach/remove"  // fleet token
 
-	maxKnocks     = 32
-	maxKnocksFrom = 4
-	knockLife     = 40 * time.Second // since its last poll
-	pairWait      = 20 * time.Second
+	maxKnocks = 32
+	knockLife = 40 * time.Second // since its last poll
+	pairWait  = 20 * time.Second
 )
 
 // Knock is what a new computer says about itself. The owner sees it, so it
@@ -133,12 +132,12 @@ func shortName(id string) string {
 
 type waiting struct {
 	Knock
-	session, from string
-	seen          time.Time
-	code          chan struct{} // closed once the owner typed the code
-	pair          *approver
-	done          chan error // buffered: the outcome, for the approver
-	no            bool       // the owner said no
+	session string
+	seen    time.Time
+	code    chan struct{} // closed once the owner typed the code
+	pair    *approver
+	done    chan error // buffered: the outcome, for the approver
+	no      bool       // the owner said no
 }
 
 type attachDesk struct {
@@ -378,22 +377,15 @@ func (d *attachDesk) knock(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 400, contract.CodeRequestInvalid, "invalid computer description")
 		return
 	}
-	from, _, _ := net.SplitHostPort(r.RemoteAddr)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pruneLocked()
-	same := 0
-	for _, o := range d.open {
-		if o.from == from {
-			same++
-		}
-	}
-	if len(d.open) >= maxKnocks || same >= maxKnocksFrom {
+	if len(d.open) >= maxKnocks {
 		apiError(w, 429, "attach_busy", "too many computers are waiting for approval")
 		return
 	}
 	id := rand.Text()
-	d.open[id] = &waiting{Knock: k, session: id, from: from, seen: time.Now(), code: make(chan struct{}), done: make(chan error, 1)}
+	d.open[id] = &waiting{Knock: k, session: id, seen: time.Now(), code: make(chan struct{}), done: make(chan error, 1)}
 	reply(w, map[string]string{"session": id})
 }
 
@@ -491,6 +483,10 @@ func (d *attachDesk) self(w http.ResponseWriter, r *http.Request) {
 	d.mu.Unlock()
 	for _, id := range ended {
 		j, err := d.q.Job(r.Context(), id)
+		var api *contract.APIError
+		if err != nil && (!errors.As(err, &api) || api.Code != contract.CodeJobUnknown) {
+			continue
+		}
 		if err == nil && !j.State.Terminal() {
 			continue
 		}
@@ -745,7 +741,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		_, err := os.Stat(s.Binary())
 		mine := errors.Is(err, os.ErrNotExist) // a myce that was here before stays
 		s.Node.Slice, s.Node.Here = "", true
-		if err := s.place(ctx); err != nil {
+		if err := s.apply(ctx, true); err != nil {
 			return err
 		}
 		c := exec.CommandContext(ctx, s.Binary(), "join", "--config", s.Config())
@@ -804,14 +800,6 @@ func serviceManager(ctx context.Context) bool {
 		return true
 	}
 	return exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Run() == nil
-}
-
-// place writes everything Apply does, without a service.
-func (s Setup) place(ctx context.Context) error {
-	if err := os.MkdirAll(s.State(), 0o700); err != nil {
-		return err
-	}
-	return errors.Join(s.writeAuthority(), ensureSelf(ctx, s.Binary()), writeJSON(s.Config(), s.Node))
 }
 
 // takeBack ends this computer's access, so nothing is left at the queue of a

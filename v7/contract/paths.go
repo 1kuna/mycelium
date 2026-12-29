@@ -50,10 +50,10 @@ const (
 	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks after ?from=OFFSET, a stretch at a time: 32-byte SHA-256, 4-byte big-endian length
 	RouteInputClaim   = "POST /api/files/input-claims"       // {project,class,file} -> {id,...}; any claim is good
 	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
-	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
-	RouteLeaving      = "POST /api/files/leaving"        // Leaving -> LeavingReply
-	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers
-	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
+	RouteHoldings     = "POST /api/files/holdings"           // Holdings -> HoldingsReply; GET -> HoldingsSummary
+	RouteLeaving      = "POST /api/files/leaving"            // Leaving -> LeavingReply
+	RouteHolders      = "GET /api/files/holders/{hash}"      // -> FileHolders: machines serving the file to peers
+	RouteSuspects     = "POST /api/files/holders/{hash}"     // FileSuspects: holders whose bytes failed the digest
 
 	RouteEnvironmentImage    = "GET /api/files/environment-images/{id}" // -> EnvironmentImage: a published image or a want
 	RouteEnvironmentImagePut = "PUT /api/files/environment-images/{id}" // EnvironmentImage; without an archive, WantedBy asks for one
@@ -65,7 +65,6 @@ const (
 	RouteEvidence       = "POST /api/workers/evidence"
 	RoutePrefetch       = "POST /api/workers/prefetch"
 	RouteLaunch         = "POST /api/workers/launch"
-	RouteDetails        = "POST /api/workers/details"
 	RouteDemand         = "POST /api/workers/demand"
 	RouteConfirmDemand  = "POST /api/workers/demand/confirm"
 	RouteCheckin        = "POST /api/workers/checkin"
@@ -97,8 +96,9 @@ const (
 
 // Headers.
 const (
-	HeaderCompletionTarget = "X-Myce-Completion-Target"
-	HeaderInputClaim       = "X-Myce-Input-Claim"
+	HeaderCompletionTarget    = "X-Myce-Completion-Target"
+	HeaderInputClaim          = "X-Myce-Input-Claim"
+	HeaderMaintenanceReleased = "X-Myce-Maintenance-Released"
 )
 
 // Environment variables a job sees (docs/jobs.md "What a job sees",
@@ -161,6 +161,13 @@ const (
 // LogSentFile, beside an attempt's folders, says how many bytes of its output
 // the queue has.
 const LogSentFile = "log.sent"
+
+// LogReclaimedFile fences the prefix of a worker spool whose durable
+// queue copy allows its disk blocks to be deallocated.
+const LogReclaimedFile = "log.reclaimed"
+
+// LogGapsFile records sparse ranges where the worker could not write output.
+const LogGapsFile = "log.gaps"
 
 // LogAheadFile, beside it, is there once the log has lost output that the queue
 // has. It says how many bytes.

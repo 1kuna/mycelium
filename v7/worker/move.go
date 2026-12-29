@@ -74,6 +74,8 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	case r.cause == contract.StopMemory && (over || r.reason != ""):
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
+	case r.cause == contract.StopSidecar:
+		return contract.OutcomeJobFault, &contract.Cause{Operation: "sidecar", Class: "job", Code: string(r.cause), Reason: r.reason}
 	case r.wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded", Reason: r.reason}
 	}
@@ -162,7 +164,7 @@ func (a *attempt) previousStop() (stopReq, bool) {
 		return r, ok
 	}
 	switch r.cause {
-	case contract.StopCancel, contract.StopMemory, contract.StopSplit:
+	case contract.StopCancel, contract.StopMemory, contract.StopSplit, contract.StopSidecar:
 		return r, true
 	}
 	stop, err := os.Stat(stopFile(a.dirs))
@@ -304,7 +306,7 @@ func (w *worker) watchSaving(a *attempt) {
 		if why, refused := saveRefused(a.dirs.Checkpoint); refused && a.launch.SavesWhole { // otherwise the file is the job's own
 			a.stays = why
 			switch a.stop.cause {
-			case contract.StopCancel, contract.StopMemory, contract.StopSplit:
+			case contract.StopCancel, contract.StopMemory, contract.StopSplit, contract.StopSidecar:
 				w.killTreeLocked(a)
 			default:
 				if a.stop.wall {

@@ -289,6 +289,9 @@ func (p *pass) claimToBuild(c *claim) {
 func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation, lost []contract.LostBuilder) {
 	m, v := best.m, best.m.v
 	replaces := p.replaces(j, best)
+	if b := m.breaks(best); b != nil {
+		b.trying = true
+	}
 	if p.out.Build(v.ID, best.missing.Key) == nil {
 		m.build.key = best.missing.Key
 		if state.State != contract.EnvironmentBuilding {
@@ -339,6 +342,7 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	}
 	state := v.Environments[r.missing.Key]
 	_, yields := p.out.Yields[v.ID]
+	hold := m.breaks(r)
 	again := state.ShortRAM > 0 && state.RetryRAM != nil
 	room := p.unclaimed(m) > 0 && !state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil)))
 	if again {
@@ -351,6 +355,8 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 		return cmp.Or(m.block.Detail, "the machine takes no work now")
 	case state.Cause.BuildRepairDetail() != "":
 		return state.Cause.BuildRepairDetail()
+	case hold != nil && hold.trying:
+		return "another setup is trying the machine"
 	case !again && state.WaitingToRetry(p.now, v.Sample):
 		return cmp.Or(state.Detail, "waiting to try the build again")
 	case state.State == contract.EnvironmentBuilding:
@@ -425,16 +431,20 @@ func (p *pass) givenUp(r *route) *contract.Reason {
 	return &x
 }
 
-// unclaimed is the RAM there now beside what builds that ran short of it claim.
-// Until that RAM is there, other builds may use its RAM: they stop for it.
-func (p *pass) unclaimed(m *machine) int64 {
-	n := m.free("ram", nil)
+// buildRoom is free RAM already claimed by builds whose room has opened.
+func (m *machine) buildRoom() (n int64) {
 	for _, c := range m.claims {
-		if c.here {
-			n -= c.r.ram
+		if c.r.build && c.here {
+			n += c.r.ram
 		}
 	}
 	return n
+}
+
+// unclaimed is the RAM there now beside what builds that ran short of it claim.
+// Until that RAM is there, other builds may use its RAM: they stop for it.
+func (p *pass) unclaimed(m *machine) int64 {
+	return m.free("ram", nil) - m.buildRoom()
 }
 
 // preparing says how far along r's environment is.

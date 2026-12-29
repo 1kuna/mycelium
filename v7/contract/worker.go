@@ -296,6 +296,9 @@ type AttemptReport struct {
 // FirstSaveGrace is the existing allowance for a save with no measured duration.
 const FirstSaveGrace = 15 * time.Minute
 
+// SidecarStopGrace lets a non-saving command exit after a sidecar fails.
+const SidecarStopGrace = 5 * time.Second
+
 // FreezeTime is how long a program that holds so much RAM stands still to be
 // put away and brought back: freezing and thawing it, and packing its memory.
 // Both were measured between a Mac and a Linux machine and hardly depend on
@@ -530,7 +533,6 @@ type PrefetchSource interface {
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Demand         *DemandVersion  `json:"demand,omitempty"`
-	Details        *WorkerVersion  `json:"details,omitempty"`
 	Offers         []LaunchVersion `json:"offers,omitempty"`
 	Seal           *TerminalSeal   `json:"seal,omitempty"`
 	Moved          *QueueMoved     `json:"moved,omitempty"`            // the only field set when present
@@ -569,21 +571,6 @@ type CheckinReply struct {
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
 	BuildShares         map[string]int     `json:"build_shares,omitempty"`        // builds under way whose lead job now has another Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
-}
-
-// WorkerDetails can be fetched ahead of the next check-in. A start,
-// stop, release or preparation order always comes from a bound reply.
-type WorkerDetails struct {
-	ParityGeneration    uint64             `json:"parity_generation,omitempty"`
-	PolicyRevision      uint64             `json:"policy_revision,omitempty"` // plan that authorized the deferred recipe
-	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
-	Machine             string             `json:"machine"`
-	Session             string             `json:"session"`
-	Ledger              string             `json:"ledger"`
-	DiskNeed            map[string]uint64  `json:"disk_need,omitempty"`
-	ProductionDisk      map[string]uint64  `json:"production_disk,omitempty"`
-	Tools               []string           `json:"tools,omitempty"`
-	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`
 }
 
 func (r CheckinReply) FitsControl() bool {
@@ -1047,6 +1034,8 @@ type LogSpan struct {
 	Offset int64  `json:"offset"`
 	Count  int64  `json:"count"`
 	Data   []byte `json:"data"`
+	// SkipFrom declares a gap from the last confirmed cursor to Offset.
+	SkipFrom *int64 `json:"skip_from,omitempty"`
 	// Apart is how much of the stream up to the end of this Mycelium wrote, or
 	// the job once it had started over: nothing a job that goes on from its
 	// save would print. Only told for jobs that are saved whole.
@@ -1058,14 +1047,19 @@ type LogSpan struct {
 }
 
 func (s LogSpan) Valid() bool {
-	return s.Stream == "combined" && s.Count > 0 && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
-		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count
+	return s.Stream == "combined" && (s.Count > 0 || s.Count == 0 && s.SkipFrom != nil) && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
+		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count &&
+		(s.SkipFrom == nil || *s.SkipFrom >= 0 && *s.SkipFrom < s.Offset)
 }
 
 const LogCursorConflict = "log_cursor_conflict"
 
 // Allow for worst-case JSON escaping in the retained log row.
 const LogSpanLimit = 256 << 10
+
+// RunningLogBytes is the output retained per running attempt and the
+// backlog a worker tries to send on reconnect.
+const RunningLogBytes = 256 << 20
 
 // SleepNotice is POST /api/workers/sleep: macOS announced sleep. The queue
 // treats the machine's attempts as lost now and resumes them elsewhere from

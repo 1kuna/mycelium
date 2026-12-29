@@ -26,7 +26,7 @@ import (
 
 // WrittenFiles holds the files returned by a project command,
 // whether it passed or failed.
-const WrittenFiles = ".mycelium-files.tar"
+const WrittenFiles = contract.WrittenFiles
 
 const leftFile = ".myce-left"
 
@@ -81,8 +81,9 @@ const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exe
 // File times move in steps of a few milliseconds, so the command starts only
 // once a new file would look newer than the mark.
 //
-// A stop signals the whole process group, so the command gets it too and this
-// shell only has to outlive it.
+// A stop signals the whole process group. Record signals delivered to this
+// shell so it can collect files before reporting them. A child's numeric
+// status alone cannot distinguish an explicit exit from a signal.
 const returnScript = findGit + `mkdir -p .%s || exit
 myce_list() { GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o "$@" -x '.myce-*' -x ` + WrittenFiles + ` -x __pycache__ -x node_modules -x .DS_Store; }
 myce_repo=$(mktemp -d "${TMPDIR:-/tmp}/myce-files.XXXXXX") && "$myce_git" init -q "$myce_repo" || exit
@@ -94,7 +95,10 @@ while :; do
 	newer=$(find .myce-tick -cnewer .myce-start) || exit
 	[ -z "$newer" ] || break
 done
-trap : TERM INT HUP
+myce_signal=
+trap 'myce_signal=TERM' TERM
+trap 'myce_signal=INT' INT
+trap 'myce_signal=HUP' HUP
 "$@"
 code=$?
 myce_collect() {
@@ -138,7 +142,7 @@ MYCE_NOTES
 }
 myce_collect || { echo 'myce: could not collect the files the command wrote' >&2; [ "$code" != 0 ] || code=1; }
 trap - TERM INT HUP
-[ "$code" -le 128 ] || kill -"$((code - 128))" $$ 2>/dev/null
+[ -z "$myce_signal" ] || kill -"$myce_signal" "$$" 2>/dev/null
 exit "$code"`
 
 // Unpack writes the files a command left into dir. left contains ignored
@@ -389,7 +393,7 @@ func (s *Sent) home(name string) string {
 // replaces reports that the copy here may give way: it is already
 // the same, what the job started from, or an earlier run's result. same means
 // there is nothing to write.
-func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing, info fs.FileInfo) (ok, same bool, err error) {
+func (r *receipt) replaces(ctx context.Context, name, home, target string, written contract.FileRef, last landing, info fs.FileInfo) (ok, same bool, err error) {
 	if !info.Mode().IsRegular() {
 		return false, false, nil
 	}

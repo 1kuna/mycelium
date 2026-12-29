@@ -338,7 +338,7 @@ func TestWheelBrokerRetriesInterruptedTransfer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, server, err = c.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", c.wheelRoom(unsized), plan, nil)
+		_, server, err = c.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", c.wheelRoom(unsized), plan, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -173,15 +173,26 @@ func TestMain(m *testing.M) {
 	os.Exit(testhost.Run(m))
 }
 
+// useDevCLI puts the test binary on PATH as myce for the dev session.
+func useDevCLI(t *testing.T) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("V7DEV_AS_MYCE", "1")
+}
+
 // The acceptance command, on the real queue, API, workers and runner with
 // fake inventory: inside myce dev, myce run returns a verified output file
 // the shell then reads.
 func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
-	exe, _ := os.Executable()
-	bin := t.TempDir()
-	os.Symlink(exe, filepath.Join(bin, "myce"))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	t.Setenv(contract.EnvJoin, "/nonexistent/ambient-joining-file") // must not reach the child
 	t.Setenv("MYCE_DEV_SESSION_ROOT", "/nonexistent/outer-session")
 	t.Chdir(t.TempDir())
@@ -462,16 +473,7 @@ func mustGlob(t *testing.T, pattern string) []string {
 }
 
 func TestDevResolvesAndPlacesJobThatNeedsTar(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	t.Chdir(t.TempDir())
 	if err := os.WriteFile("adapter.yaml", []byte(`project: example
 entries:
@@ -504,16 +506,7 @@ grep '"reason": "eligible"' verified.json
 }
 
 func TestDevRetriesUsingVerifiedSourceDigest(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	t.Chdir(t.TempDir())
 	git := func(args ...string) string {
 		t.Helper()
@@ -609,6 +602,10 @@ func TestDevExitCodeAndUsage(t *testing.T) {
 	if code := Session(context.Background(), []string{"sh"}, strings.NewReader(""), io.Discard, &out); code != 2 {
 		t.Fatalf("missing -- gave exit %d", code)
 	}
+}
+
+func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error)) (int, error) {
+	return sessionWithListener(ctx, args, stdin, stdout, stderr, start, net.Listen)
 }
 
 func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
@@ -801,14 +798,96 @@ func TestDevReportsListenerFailureAfterBind(t *testing.T) {
 	}
 }
 
-func TestDevTimedHostHold(t *testing.T) {
-	exe, _ := os.Executable()
-	bin := t.TempDir()
-	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
-		t.Fatal(err)
+func TestDevMaintenanceAndPauseControls(t *testing.T) {
+	useDevCLI(t)
+	t.Chdir(t.TempDir())
+	var out, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	code := Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", `
+unset CLAUDE_CODE_SESSION_ID CODEX_SESSION_ID CODEX_THREAD_ID T3CODE_THREAD_ID
+myce host off fake-1 --reason "shared hold fixture" >/dev/null
+export CLAUDE_CODE_SESSION_ID=11111111-1111-4111-8111-111111111111
+if myce host on fake-1 > shared 2> advice; then exit 1; fi
+grep -q '"off":"shared hold fixture"' shared
+grep -q 'shell or older client' advice
+id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' shared)
+test -n "$id"
+myce host on fake-1 --hold "$id" >/dev/null
+(unset CLAUDE_CODE_SESSION_ID
+ export CODEX_THREAD_ID=22222222-2222-4222-8222-222222222222
+ myce host off fake-1 --reason "Codex parent" >/dev/null
+ (export CLAUDE_CODE_SESSION_ID=11111111-1111-4111-8111-111111111111
+  myce host off fake-1 --reason "Claude child" > nested
+  grep -q '2 maintenance holds' nested
+  myce host on fake-1 > parent
+  grep -q '"off":"Codex parent"' parent)
+ myce host on fake-1 >/dev/null)
+(myce host off fake-1 --reason "Claude parent" >/dev/null
+ (export T3CODE_THREAD_ID='delegated-task:fixture/private-name'
+  myce host off fake-1 --reason "T3 child" > nested
+  grep -q '2 maintenance holds' nested
+  grep -q 'T3 session' nested
+  if grep -q 'private-name' nested; then exit 1; fi
+  myce host on fake-1 > parent
+  grep -q '"off":"Claude parent"' parent)
+ myce host on fake-1 >/dev/null)
+myce host off fake-1 --reason "maintenance A" --wait > first
+myce host off fake-1 --reason "maintenance A" > retry
+id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' first)
+test -n "$id"
+grep -q "$id" retry
+export CODEX_THREAD_ID=22222222-2222-4222-8222-222222222222
+myce host off fake-1 --reason "maintenance B" > second
+grep -q '"off":"2 maintenance holds"' second
+grep -q 'maintenance A' second
+grep -q 'maintenance B' second
+myce status | grep -q '2 maintenance holds'
+(export CODEX_THREAD_ID=33333333-3333-4333-8333-333333333333
+ if myce host on fake-1 > unchanged 2> advice; then exit 1; fi)
+grep -q '"off":"2 maintenance holds"' unchanged
+grep -q 'Claude 11111111-1111-4111-8111-111111111111' advice
+grep -q 'Codex 22222222-2222-4222-8222-222222222222' advice
+grep -q 'since ' advice
+grep -q 'If this is yours from an earlier session, run .*myce host on fake-1 --hold ' advice
+grep -q 'Otherwise leave it.' advice
+unset CODEX_THREAD_ID
+myce host on fake-1 > partial
+grep -q '"off":"maintenance B"' partial
+if grep -q 'maintenance A' partial; then exit 1; fi
+cat > split.yaml <<'YAML'
+name: split
+project: example
+run:
+  command: [echo]
+fan_out:
+  pieces:
+    - {key: one, args: [one]}
+    - {key: two, args: [two]}
+YAML
+job=$(myce submit split.yaml)
+piece=$(myce status "$job" --json | sed -n 's/.*"children":\["\([^"]*\)".*/\1/p')
+test -n "$piece"
+myce pause "$piece" --project example --reason "piece check" >/dev/null
+myce pause "$job" --project example --reason "first deadline" --until 2098-01-01T00:00:00Z >/dev/null
+myce pause "$job" --project example --reason "extended deadline" --until 2099-01-01T00:00:00Z > extended
+grep -q '2099-01-01' extended
+myce resume "$piece" > inherited
+grep -q '"state":"paused"' inherited
+grep -q 'extended deadline' inherited
+export CODEX_THREAD_ID=22222222-2222-4222-8222-222222222222
+myce host on fake-1 > open
+if grep -q '"off":' open; then exit 1; fi
+myce resume "$job" >/dev/null
+myce wait "$job" --timeout 20s
+`}, nil, &out, &stderr)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, &out, &stderr)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+}
+
+func TestDevTimedHostHold(t *testing.T) {
+	useDevCLI(t)
 	t.Chdir(t.TempDir())
 	var out, stderr bytes.Buffer
 	code := Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `

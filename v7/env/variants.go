@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -13,6 +14,24 @@ import (
 // Accelerator platforms in tie order; "any" means any of these. fake is CPU
 // code on simulated device inventory (laptop tests).
 var accelerators = []string{"cuda", "xpu", "metal", "fake"}
+
+var uvTorch = regexp.MustCompile(`(?m)^name = "torch"\r?$`)
+
+// usesTorch reports whether a recipe pins PyTorch in a Python lock.
+func usesTorch(r *contract.EnvironmentRecipe) bool {
+	if r == nil || r.Backend != "" && r.Backend != "uv" || len(r.Build) > 0 {
+		return false
+	}
+	if lock := r.Files["uv.lock"]; lock != nil {
+		return uvTorch.Match(lock)
+	}
+	for line := range requirementLines(string(r.Files["requirements.txt"])) {
+		if m := requirementName.FindStringSubmatch(withoutHashes(line)); m != nil && normalizedPackage(m[1]) == "torch" {
+			return true
+		}
+	}
+	return false
+}
 
 func invalid(code, msg string) error {
 	return &contract.APIError{Status: 400, Code: code, Message: msg}
@@ -25,6 +44,9 @@ func gb(v float64) uint64 { return uint64(v * (1 << 30)) }
 // needs and checks that go with it. Hard facts only; which variant runs
 // where is the planner's cost. A contract.VariantCompiler.
 func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
+	if err := s.ValidateTranslation(); err != nil {
+		return nil, err
+	}
 	gpuErr := validateGPU(s.Needs.GPU)
 	if s.Extension != "" || s.ExtensionDigest != "" || e != nil {
 		vars, err := extensionVariants(s, e)
@@ -83,12 +105,29 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		}
 		recipe = &r
 	}
+	targets := targetsFor(s.Targets, platforms)
+	if s.Needs.Translate != "" {
+		if !usesTorch(recipe) {
+			return nil, invalid("job_translation_invalid", "CUDA translation requires a Mac-compatible PyTorch lock")
+		}
+		for _, t := range targets {
+			if t.OS != "" && t.OS != "darwin" || t.Arch != "" && t.Arch != "arm64" {
+				return nil, invalid("job_translation_invalid", "CUDA translation requires Apple silicon and Metal")
+			}
+		}
+		if len(targets) != 0 {
+			targets = []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "metal"}}
+		}
+	}
 	var out []contract.Variant
 	var nodeTargetOK bool
-	for _, t := range targetsFor(s.Targets, platforms) {
+	for _, t := range targets {
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
 			Isolation: s.Isolation, Tools: n.Tools, Sidecars: len(s.Run.Sidecars) != 0 || s.Execution != nil && len(s.Execution.Sidecars) != 0}
+		if s.Needs.Translate != "" {
+			v.Form = &contract.Form{Kind: contract.FormCUDAOnMetal, From: "cuda"}
+		}
 		if tools := s.Run.PlatformTools[t.Platform]; len(tools) > 0 {
 			v.Tools = slices.Clone(v.Tools)
 			for _, tool := range tools {
@@ -336,9 +375,9 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	r.Platform = platform
 	r.NodeLayerTargets = npmNodeLayerTargets(r)
 	// Registration hashes the entire build bundle. A read-only advice
-	// request carries that key and only the locks. Rehash legacy npm keys
-	// for the current cache format, as preparation does.
-	if r.Key == "" || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
+	// request carries that key and only the locks. Rehash old keys when
+	// the recipe has the bundle or needs the current npm cache format.
+	if r.Key == "" || ambiguousBundledBinary(r) || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
 		r.Key = RecipeKey(r)
 	}
 	if r.LockedWheels() {

@@ -247,7 +247,7 @@ func TestSessionMissingLeaderRetainsCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := spec(t, "true")
-	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

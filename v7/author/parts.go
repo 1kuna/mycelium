@@ -84,12 +84,12 @@ type parts struct {
 	out      *os.File
 	sum      hash.Hash
 	size     int64
-	full     bool     // the next file begins a part
-	refs     manifest // closed parts by their Spec.Files name
+	full     bool                  // the next file begins a part
+	refs     contract.FileManifest // closed parts by their Spec.Files name
 }
 
 func newParts(stage, cache string) (*parts, error) {
-	p := &parts{stage: stage, cache: cache, refs: manifest{}}
+	p := &parts{stage: stage, cache: cache, refs: contract.FileManifest{}}
 	return p, p.open()
 }
 
@@ -146,8 +146,8 @@ func (p *parts) matches(check, chunk []byte) bool {
 	return err == nil && bytes.Equal(check, chunk)
 }
 
-func (p *parts) close() (fileRef, error) {
-	ref := fileRef{SHA256: hex.EncodeToString(p.sum.Sum(nil)), SizeBytes: p.size}
+func (p *parts) close() (contract.FileRef, error) {
+	ref := contract.FileRef{SHA256: hex.EncodeToString(p.sum.Sum(nil)), SizeBytes: p.size}
 	if p.out == nil {
 		return ref, errors.New("missing source part")
 	}
@@ -191,7 +191,7 @@ func (p *parts) next(tw *tar.Writer, name string, size int64) error {
 
 // finish ends the tar. After parts comes an archive that only names them, so
 // its digest changes with any file while no file is sent again with it.
-func (p *parts) finish(tw *tar.Writer) (fileRef, error) {
+func (p *parts) finish(tw *tar.Writer) (contract.FileRef, error) {
 	var err error
 	if len(p.refs) > 0 {
 		if err = tw.Flush(); err == nil {
@@ -207,7 +207,7 @@ func (p *parts) finish(tw *tar.Writer) (fileRef, error) {
 
 // openSource reads the staged source as the one tar its parts make up. files
 // names every part, so a missing one is an error and never goes unread.
-func openSource(stage string, files manifest) (*io.SectionReader, func(), error) {
+func openSource(stage string, files contract.FileManifest) (*io.SectionReader, func(), error) {
 	var names []string
 	for name := range files {
 		if contract.SourcePart(name) && name != contract.SourceBundle {

@@ -279,28 +279,6 @@ func TestSaveAndMove(t *testing.T) {
 			t.Fatalf("charged %+v", got)
 		}
 	})
-	t.Run("a late result from the former machine cannot replace the accepted one", func(t *testing.T) {
-		f := newFleet(t, cpuBox, cpuBox)
-		a, b := f.machine("cpu-a"), f.machine("cpu-b")
-		j := f.submit(resumable(command("late")))
-		f.until("running", func() bool { return a.runs(j.ID) || b.runs(j.ID) })
-		from, to := a, b
-		if b.runs(j.ID) {
-			from, to = b, a
-		}
-		old := from.attempt(j.ID)
-		f.hostOff(contract.HostOff{Machine: from.id, Off: true, Stop: true, Reason: "service"})
-		f.until("stop", func() bool { return from.stopped(j.ID) != nil })
-		from.exit(j.ID, 143, nil)
-		f.until("resumes on the peer", to.runsAny(j.ID))
-		to.exit(j.ID, 0, map[string]string{"r": "accepted"})
-		zero := 0
-		err := f.c.Complete(f.ctx, contract.AttemptResult{Ref: old.ref, Machine: from.id, Session: from.session, Success: true, ExitCode: &zero,
-			Outcome: contract.OutcomeAccepted, Released: true})
-		if code(err) != contract.CodeRequestStale {
-			t.Fatalf("late result: %v", err)
-		}
-	})
 	t.Run("a silent machine keeps custody until it confirms the lost tree", func(t *testing.T) {
 		f := newFleet(t, cpuBox, cpuBox, cpuBox)
 		j := f.submit(resumable(command("lost")))

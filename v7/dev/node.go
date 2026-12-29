@@ -286,15 +286,21 @@ const droppedEvery = time.Minute
 
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
 // and the second copies beside it, and completion and health delivery.
-func (n *QueueNode) Run(ctx context.Context) error {
+func (n *QueueNode) Run(ctx context.Context) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	// Shutdown joins delivery and logical retention. Physical cleanup,
 	// legacy repair and the cold tier can block in the kernel on a hung mount.
 	// Joined results have separate slots so cancellation cannot mix them up.
 	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
 	var joined sync.WaitGroup
 	var deliverErr, sweepErr error
+	defer func() {
+		cancel()
+		joined.Wait()
+		if err == nil {
+			err = errors.Join(deliverErr, sweepErr)
+		}
+	}()
 	loop := func(dst *error, run func() error) {
 		joined.Add(1)
 		go func() {
@@ -337,8 +343,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		case <-lost:
 			return n.standby.Err()
 		case <-ctx.Done():
-			joined.Wait()
-			return errors.Join(deliverErr, sweepErr)
+			return nil
 		case err := <-failed:
 			if ctx.Err() == nil {
 				return err
@@ -627,7 +632,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return errors.New("missing replicated worker transport")
 		}
 		wc.Cluster, wc.SealKey = cfg.Cluster, cfg.SealKey
-		wc.FetchLaunch, wc.FetchDetails, wc.PublishEvidence = t.FetchLaunch, t.FetchDetails, t.PublishEvidence
+		wc.FetchLaunch, wc.PublishEvidence = t.FetchLaunch, t.PublishEvidence
 		wc.FetchDemand, wc.ConfirmDemand = t.FetchDemand, t.ConfirmDemand
 	}
 	return worker.Run(ctx, wc)

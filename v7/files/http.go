@@ -235,14 +235,16 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			if err != nil {
 				continue
 			}
+			defer res.Body.Close()
 			for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control", encodingHeader} {
 				if v := res.Header.Get(name); v != "" {
 					w.Header().Set(name, v)
 				}
 			}
 			w.WriteHeader(res.StatusCode)
-			_, _ = io.Copy(w, res.Body)
-			res.Body.Close()
+			if _, err := io.Copy(w, res.Body); err != nil {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 	}

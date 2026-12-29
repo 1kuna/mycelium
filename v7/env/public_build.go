@@ -37,11 +37,11 @@ type plannedWheel struct {
 	wheel    directWheel
 }
 
-// parseWheelPlan reads uv's plan. Partial leaves out each package that has no
+// parseWheelPlan reads a wheel lock. Partial leaves out each package that has no
 // wheel instead of refusing the plan.
 func parseWheelPlan(data []byte, authored, partial bool) (wheelPlan, error) {
 	noWheel := fmt.Errorf("%w: every distribution must have a verified wheel", contract.ErrPublicEnvironment)
-	badPlan := fmt.Errorf("%w: uv did not produce a valid wheel plan", contract.ErrPublicEnvironmentBuild)
+	badPlan := fmt.Errorf("%w: invalid wheel plan", contract.ErrPublicEnvironmentBuild)
 	var raw struct {
 		Version  string           `toml:"lock-version"`
 		Creator  string           `toml:"created-by"`
@@ -50,10 +50,7 @@ func parseWheelPlan(data []byte, authored, partial bool) (wheelPlan, error) {
 		Packages []map[string]any `toml:"packages"`
 	}
 	err := toml.Unmarshal(data, &raw)
-	if err == nil && authored && raw.Creator != "uv" {
-		return wheelPlan{}, fmt.Errorf("%w: %s has created-by = %q, write created-by = \"uv\"", contract.ErrPublicEnvironmentBuild, wheelPlanFile, raw.Creator)
-	}
-	if err != nil || raw.Version != "1.0" || raw.Creator != "uv" {
+	if err != nil || raw.Version != "1.0" || raw.Creator == "" {
 		return wheelPlan{}, badPlan
 	}
 	if partial {
@@ -207,7 +204,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	// A private image already lives at its final, attempt-owned path, and a
 	// guest that borrows a shared one can't write to it.
 	if req.AttemptOnly || req.Lent {
-		return activation(dir, m), nil
+		return c.withSharedHold(activation(dir, m)), nil
 	}
 	// A published image does not expose the shared activation path.
 	act := contract.Activation{Key: key, Build: m.Build}
@@ -248,7 +245,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 			fmt.Fprintf(logs, "environment %s: copied verified image for the attempt\n", short(key))
 		}
 	}
-	return act, nil
+	return c.withSharedHold(act), nil
 }
 
 // The recipe lock serializes refresh and installation. For an unhashed
@@ -625,7 +622,7 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 	if resolved.document != nil {
 		m.Key = "" // uv has not selected the image's wheels yet
 	}
-	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, nil, plan, nil)
+	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, nil, plan, nil, !req.PrivateOutput)
 	if err != nil {
 		return marker{}, err
 	}
@@ -727,7 +724,9 @@ func verifyRequirementPins(stage string, raw []byte, server *wheelServer, run fu
 		return cmp.Compare(len(wheels[b].wheel.source), len(wheels[a].wheel.source))
 	})
 	pins := string(raw)
-	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes"}
+	// The target and uv's unpacked cache are both disposable. Link them
+	// so checking the pins doesn't write another copy of the payload.
+	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes", "--link-mode", "hardlink"}
 	resolved := make(map[string]string)
 	for _, path := range paths {
 		entry := wheels[path]

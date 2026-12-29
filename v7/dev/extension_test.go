@@ -145,11 +145,7 @@ myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1
 // fixture extension, whose check runs check after logging $MYCE_JOB_ID to
 // checks.log. It returns the test's working folder.
 func extensionFixture(t *testing.T, check string) string {
-	exe, _ := os.Executable()
-	bin := t.TempDir()
-	os.Symlink(exe, filepath.Join(bin, "myce"))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	dir := t.TempDir()
 	t.Chdir(dir)
 	os.Mkdir("fixture", 0o700)

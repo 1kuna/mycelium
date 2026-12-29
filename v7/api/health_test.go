@@ -151,6 +151,31 @@ func TestHealthOpeningProgress(t *testing.T) {
 	}
 }
 
+func TestHealthReportsUnconfirmedCardReleaseWithoutWaitingJobs(t *testing.T) {
+	aged := contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: "original", Attempt: 2}, Devices: []string{"xpu:0"},
+		Inactive: true, UnconfirmedCustody: true, CustodyInactiveAt: t0.Add(-contract.MachineLossGrace),
+	}
+	recent, cpu, related := aged, aged, aged
+	recent.CustodyInactiveAt = recent.CustodyInactiveAt.Add(time.Second)
+	cpu.Devices = nil
+	related.UnconfirmedCustody = false
+	v := contract.View{At: t0, Machines: []contract.MachineView{{
+		ID: "m1", Running: []contract.RunningAttempt{aged, recent, cpu, related},
+	}}}
+	health := healthOf(v, "", v.At.Add(-contract.HealthWindow), v.At)
+	want := []contract.UnconfirmedRelease{{Ref: aged.Ref, Devices: aged.Devices, Since: aged.CustodyInactiveAt}}
+	if len(health.Machines) != 1 || !reflect.DeepEqual(health.Machines[0].UnconfirmedReleases, want) || len(health.Waiting) != 0 {
+		t.Fatalf("wrong release report: %+v", health)
+	}
+	if scoped := healthOf(v, "p", v.At.Add(-contract.HealthWindow), v.At); len(scoped.Machines) != 0 {
+		t.Fatalf("project health exposed a fleet release: %+v", scoped.Machines)
+	}
+	if alerts := Alerts(v); len(alerts) != 0 {
+		t.Fatalf("a release line produced a machine alert: %+v", alerts)
+	}
+}
+
 func TestHealthAndIdleStatusUsePublishedDeviceFit(t *testing.T) {
 	d := contract.DeviceFit{
 		Machine: "m1", Slot: "xpu:0",

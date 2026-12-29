@@ -162,15 +162,6 @@ def pr_suites(paths):
     return sorted(sources | tests)
 
 
-def pr_packages(base):
-    try:
-        paths = pr_paths(base)
-        return pr_suites(paths) if paths else None
-    except (OSError, ValueError, subprocess.CalledProcessError):
-        # An unavailable base or import graph must never omit a suite.
-        return None
-
-
 CORE_SHARDS = 4
 # Packages with slow or subprocess-heavy tests get their own runner.
 INTEGRATION = {"v7/dev", "v7/scenario", "v7/store"}
@@ -181,9 +172,13 @@ WITHOUT_GO = ("clients/python/", "examples/", "docs/")
 
 def pr_jobs(base):
     """Choose a pull request's CI jobs. An unknown change selects all of them."""
-    suites = pr_packages(base)
-    paths = pr_paths(base) or []
-    everything = suites is None or not paths
+    paths = pr_paths(base)
+    try:
+        suites = pr_suites(paths) if paths else None
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        # An unavailable import graph must never omit a suite.
+        suites = None
+    everything = suites is None
     go = everything or any(path.startswith("docs/schemas/") or not path.startswith(WITHOUT_GO) for path in paths)
     release = release_packages()
     tested = [path.removeprefix("./") for path in release["darwin"]]

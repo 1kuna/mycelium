@@ -146,7 +146,7 @@ func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 func TestLaunchFailureDecision(t *testing.T) {
 	t.Parallel()
 	for _, via := range []string{"refusal", "exit"} {
-		for _, code := range []string{"launch_unavailable", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
+		for _, code := range []string{"launch_unavailable", "launch_failed", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
 			t.Run(via+"/"+code, func(t *testing.T) {
 				e := newEnv(t)
 				e.cfg.Planner = pour.New()
@@ -997,11 +997,28 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 		}
 		reports = nil
 	}
+	if h := e.job(first.Ref.Job).Hold; h == nil || h.Code != contract.ReasonDiskHeadroom {
+		t.Fatalf("the refused launch is not waiting for disk room: %+v", h)
+	}
+	s.Disk = &contract.DiskNeeds{MinScratchBytes: gib}
+	smaller := e.submit(s)
+	e.tick()
+	var other *contract.Directive
+	for range 5 {
+		if other = start(); other != nil {
+			break
+		}
+	}
+	if other == nil || other.Ref.Job != smaller.ID {
+		t.Fatalf("a launch that fits could not pass the disk refusal: %+v", other)
+	}
+	start(running(other.Ref))
+	must(t, e.complete("m1", "s1", other.Ref, true, contract.OutcomeAccepted, nil))
 	for i := range store.entries {
 		store.entries[i].InUse = false
 	}
 	for range 5 {
-		if start() != nil {
+		if next := start(); next != nil && next.Ref.Job == first.Ref.Job {
 			must(t, reserve())
 			return
 		}

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -381,7 +382,10 @@ func (w *worker) startLocked(l contract.Launch) {
 		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
-	go w.awaitAndEnd(a)
+	go func() {
+		defer w.wg.Done()
+		w.finishAttempt(a, nil)
+	}()
 }
 
 // life is the attempt's whole path: launch, run, settle, deliver, release,
@@ -462,25 +466,12 @@ func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 	if w.ctx.Err() != nil {
 		return
 	}
-	w.awaitRelease(a)
-	if w.ctx.Err() != nil {
-		return
-	}
-	w.end(a)
-}
-
-func (w *worker) awaitAndEnd(a *attempt) {
-	defer w.wg.Done()
-	w.awaitRelease(a)
-	if w.ctx.Err() == nil {
-		w.end(a)
-	}
-}
-
-func (w *worker) awaitRelease(a *attempt) {
 	select {
 	case <-a.released:
 	case <-a.ctx.Done():
+	}
+	if w.ctx.Err() == nil {
+		w.end(a)
 	}
 }
 
@@ -607,11 +598,12 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
 			if act.View == nil || !ownsView {
 				act.CloseViews()
-				w.cfg.Envs.Release(act.ReleaseKey())
+				w.cfg.Envs.Release(act.HeldKeys...)
 				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
 			}
 			return act, nil
 		}
+		w.cfg.Envs.Release(act.HeldKeys...)
 		if a.launchCtx.Err() != nil {
 			return contract.Activation{}, a.launchCtx.Err()
 		}
@@ -676,7 +668,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
-	if gpuForm(l) {
+	if l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU {
 		cause := &contract.Cause{Operation: "launch", Class: "form", Code: contract.CauseFormRefused,
 			Reason: "automatic GPU translation has been retired"}
 		return w.refuse(a, cause, nil)
@@ -799,8 +791,18 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	l := &a.launch
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
+	form, err := installForm(l, a.dirs)
+	if err != nil {
+		cause := &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}
+		var changed *contract.CauseError
+		if errors.As(err, &changed) {
+			cause = &changed.Cause
+		}
+		return w.refuse(a, cause, err), nil
+	}
 	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
+		form(job)
 		w.tools.Activate(job, l.Variant.Tools)
 		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
@@ -820,7 +822,6 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		return attemptEnv(act, checkInputs)
 	}
 	var act contract.Activation
-	var err error
 	var logs io.Writer = a.spool
 	if l.Logs == "none" {
 		logs = io.Discard
@@ -854,13 +855,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
-		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
-		if err == nil && act.Loan != "" {
-			a.envKeys = append(a.envKeys, act.Loan)
-		} else if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
-			a.envKeys = append(a.envKeys, act.SidecarKeys...)
-			a.envKeys = append(a.envKeys, act.ReleaseKey())
-		}
+		a.envKeys = append(a.envKeys, act.HeldKeys...)
 		if res, stopped := w.interrupted(a); stopped {
 			return res, nil
 		}
@@ -977,6 +972,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			a.rec.EnvironmentView = view
 			w.mu.Unlock()
 		},
+
+		ManageSidecarStop: len(sidecars) > 0,
 	}
 	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
@@ -1124,6 +1121,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	logBase := a.rec.LogBase
 	w.beginDeviceUse(a, true)
 	w.backgroundRule()
 	defer untrack()
@@ -1142,6 +1140,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		w.haltLocked(a, pending)
 	}
 	w.mu.Unlock()
+	a.spool.setLogProcess(proc, logBase)
 	w.poke()
 	return nil, nil
 }
@@ -1666,10 +1665,34 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		}()
 	}
 	done := a.proc.Done()
+	sidecars, _ := a.proc.(interface{ SidecarFailure() (string, bool) })
+	var sidecarPoll <-chan time.Time
+	if sidecars != nil {
+		if _, managed := sidecars.SidecarFailure(); managed {
+			sidecarPoll = w.clock.After(firstPeriod)
+		}
+	}
 	for {
 		select {
 		case exit := <-done:
 			return exit, true
+		case <-sidecarPoll:
+			sidecarPoll = nil
+			reason, _ := sidecars.SidecarFailure()
+			if reason != "" {
+				w.mu.Lock()
+				if a.live() && a.stop == nil {
+					stop := stopReq{cause: contract.StopSidecar, reason: reason, save: a.launch.Resumable}
+					if !stop.save {
+						stop.grace = contract.SidecarStopGrace
+					}
+					w.haltLocked(a, stop)
+					w.mu.Unlock()
+					continue
+				}
+				w.mu.Unlock()
+			}
+			sidecarPoll = w.clock.After(firstPeriod)
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
@@ -1734,10 +1757,17 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
 	w.freeCoresLocked(a, end)
+	w.checkExitCPULocked()
 	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()
 	stop := a.rec.Stopped
+	if stop != nil && stop.Kind == contract.StopSidecar &&
+		(exit.OOM || exit.MemoryLimitHit || exit.DiskFull || exit.Cause != nil && exit.Cause.Code == contract.CauseGPUServerLost) {
+		// A kernel resource failure or loss of the GPU server can also
+		// explain the sidecar's death. Preserve that independent evidence.
+		stop = nil
+	}
 	reading, pipelineFault, beside := a.reading, a.pipelineFault, a.beside.load()
 	var ramAtExit *contract.Refusal
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
@@ -1855,7 +1885,13 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		return nil
 	}
 	if res.Outcome == contract.OutcomeJobFault {
-		res.Kept = w.uploadKept(a)
+		var paths []string
+		for _, file := range a.launch.KeepOnFailure {
+			paths = append(paths, file.Path)
+		}
+		if !w.uploadKept(a, &res, paths) {
+			return nil
+		}
 	}
 	if a.ctx.Err() != nil {
 		return nil
@@ -2046,26 +2082,69 @@ func collects(l *contract.Launch) []string {
 	return names
 }
 
-// uploadKept publishes the keep_on_failure files that exist, opened beneath
-// the work folder (confine). A file the failed command never wrote, or left
-// as anything but a regular file reached without symlinks, is simply
-// absent.
-func (w *worker) uploadKept(a *attempt) contract.FileManifest {
+// uploadKept adds diagnostics to the existing failure cause, leaving the
+// command's exit code and retry policy intact.
+func (w *worker) uploadKept(a *attempt, res *contract.AttemptResult, paths []string) bool {
 	kept := contract.FileManifest{}
-	for _, k := range a.launch.KeepOnFailure {
-		ref, _, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path), false)
-		if err != nil {
-			if !jobsFile(err) {
-				log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
-			}
-			continue
+	var warnings []string
+	for _, path := range paths {
+		f, err := confine.Open(a.dirs.Work, filepath.ToSlash(path))
+		if err != nil && errors.Is(err, fs.ErrNotExist) && res.Kept[path].SHA256 == "" {
+			continue // the command never produced this optional file
 		}
-		kept[k.Path] = ref
+		var local string
+		if err == nil {
+			var ref contract.FileRef
+			ref, _, err = w.putFile(a, f, false)
+			if err == nil {
+				w.clearKeptReport(a.ref, path)
+			} else if a.ctx.Err() == nil && !requestStale(err) {
+				local = w.saveKeptReport(a, path, f)
+			}
+			f.Close()
+			if err == nil {
+				kept[path] = ref
+				continue
+			}
+		}
+		if a.ctx.Err() != nil || requestStale(err) {
+			return false
+		}
+		log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, path, err)
+		reason := "could not read the file"
+		var api *contract.APIError
+		switch {
+		case errors.As(err, &api):
+			reason = fmt.Sprintf("file storage refused the upload (HTTP %d)", api.Status)
+			if status := http.StatusText(api.Status); status != "" {
+				reason += ": " + status
+			}
+		case errors.Is(err, fs.ErrPermission):
+			reason = "permission denied"
+		case errors.Is(err, confine.ErrNotRegular), errors.Is(err, fs.ErrInvalid):
+			reason = "expected a regular file beneath the work directory without symlinks"
+		case errors.Is(err, fs.ErrNotExist):
+			reason = "the file disappeared before it could be kept"
+		}
+		warnings = append(warnings, fmt.Sprintf("could not keep %q: %s%s", path, reason, local))
 	}
-	if len(kept) == 0 {
-		return nil
+	if len(warnings) > 0 && res.Cause != nil {
+		cause := *res.Cause
+		if cause.Class == "command_exit" && cause.Code == "" && cause.ExitCode != nil {
+			cause.Code = "command_failed"
+			cause.Reason = fmt.Sprintf("the command exited with code %d", *cause.ExitCode)
+		}
+		if cause.Reason != "" {
+			warnings = append([]string{cause.Reason}, warnings...)
+		}
+		cause.Reason = strings.Join(warnings, ". ")
+		res.Cause = &cause
 	}
-	return kept
+	res.Kept = nil
+	if len(kept) > 0 {
+		res.Kept = kept
+	}
+	return true
 }
 
 // putIn uploads the job's file rel beneath dir from one confined handle,
@@ -2076,6 +2155,10 @@ func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileR
 		return contract.FileRef{}, false, err
 	}
 	defer f.Close()
+	return w.putFile(a, f, wanted)
+}
+
+func (w *worker) putFile(a *attempt, f *os.File, wanted bool) (contract.FileRef, bool, error) {
 	var ref, adopted contract.FileRef
 	if cache, ok := w.cfg.Stager.(interface {
 		Adopt(context.Context, *os.File, bool) contract.FileRef
@@ -2083,7 +2166,7 @@ func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileR
 		// The producer's cache is the cheapest place for a second copy.
 		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
-	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
+	err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
 	cached := adopted.SHA256 != "" && adopted == ref
 	if info, statErr := f.Stat(); statErr == nil {
 		ref.Executable = info.Mode()&0o100 != 0
@@ -2140,7 +2223,8 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		}
 		err := w.cfg.API.Complete(a.ctx, res)
 		var api *contract.APIError
-		if errors.As(err, &api) && api.Code == contract.CodeFileStoreBusy {
+		if errors.As(err, &api) && (api.Code == contract.CodeFileStoreBusy ||
+			api.Code == contract.CodeArtifactUnknown && len(res.Kept) > 0) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
 			if res.Success {
@@ -2149,9 +2233,25 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 				}
 			}
 			if len(res.Kept) > 0 {
-				w.uploadKept(a)
+				previous := res.Kept
+				if !w.uploadKept(a, &res, slices.Sorted(maps.Keys(previous))) {
+					return context.Canceled
+				}
+				if !maps.Equal(previous, res.Kept) {
+					w.lockRecord(a)
+					rec, updated := a.rec, res
+					rec.Result = &updated
+					if err := w.writeRecordLocked(a, rec); err != nil {
+						log.Printf("worker: %v: record updated failure report: %v; sending the result", a.ref, err)
+					} else {
+						a.rec = rec
+					}
+					w.mu.Unlock()
+				}
 			}
-			return api
+			again := *api
+			again.Status = http.StatusServiceUnavailable
+			return &again
 		}
 		return err
 	})

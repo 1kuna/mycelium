@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -19,13 +20,38 @@ func workerUsesScratch(l *contract.Launch) bool {
 }
 
 func gpuForm(l *contract.Launch) bool {
-	return l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU
+	return l.Variant.Form != nil && (l.Variant.Form.Kind == contract.FormGPU || l.Variant.Form.Kind == contract.FormCUDAOnMetal)
 }
 
 // formDir is inside the attempt's own scratch, which every sandbox lets the
 // job read and write. macOS deletes a job's temporary folder with its account,
 // before the worker reads what the job reported.
 func formDir(d contract.AttemptDirs) string { return filepath.Join(d.Scratch, "anygpu") }
+
+// installForm prepares what a derived form adds to the job's environment.
+func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[string]string), error) {
+	if l.Variant.Form == nil || l.Variant.Form.Kind != contract.FormCUDAOnMetal {
+		return func(map[string]string) {}, nil
+	}
+	// A worker updated while the job was staging starts it over. What proves
+	// a form, and what its result is marked with, is what it was granted under.
+	if l.FormVersion != "" && l.FormVersion != anygpu.Version() {
+		return nil, &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
+			Reason: "the worker's GPU translation changed after placement"}}
+	}
+	layer, err := anygpu.Install(formDir(d))
+	if err != nil {
+		return nil, err
+	}
+	return func(env map[string]string) {
+		for k, v := range layer {
+			if k == "PYTHONPATH" && env[k] != "" {
+				v += string(filepath.ListSeparator) + env[k]
+			}
+			env[k] = v
+		}
+	}, nil
+}
 
 // formResult adds what the translation saw to an exited attempt's result. A
 // program can catch a refusal, skip the work and still exit 0, so the report
@@ -34,7 +60,7 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	if !gpuForm(&a.launch) {
 		return
 	}
-	r, err := readLegacyFormReport(formDir(a.dirs))
+	r, err := readFormReport(formDir(a.dirs))
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
 		if res.Success && len(r.Refused) == 0 {
@@ -59,10 +85,13 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	// written, where it would fail the job for a fault of its own.
 	res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeHostFault
 	res.Cause = &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: res.Form.Refused}
+	if a.launch.Variant.Form.Kind == contract.FormCUDAOnMetal {
+		res.Outcome, res.Cause.Class = contract.OutcomeJobFault, "job"
+	}
 }
 
-// legacyFormReport is what the layer saw across a job's processes.
-type legacyFormReport struct {
+// formReport is what the layer saw across a job's processes.
+type formReport struct {
 	Loaded   bool     `json:"loaded"`             // the layer ran in at least one process that used PyTorch
 	Refused  []string `json:"refused,omitempty"`  // what has no equivalent on this GPU
 	Mismatch []string `json:"mismatch,omitempty"` // operations that disagreed with the CPU
@@ -70,9 +99,9 @@ type legacyFormReport struct {
 	Random   int      `json:"random,omitempty"` // random draws, which differ between makers
 }
 
-// readLegacyFormReport reads reports left by an already-running older worker.
-func readLegacyFormReport(dir string) (legacyFormReport, error) {
-	var out legacyFormReport
+// readFormReport reads reports left by an already-running older worker.
+func readFormReport(dir string) (formReport, error) {
+	var out formReport
 	names, err := filepath.Glob(filepath.Join(dir, "reports", "*.json"))
 	if err != nil {
 		return out, err

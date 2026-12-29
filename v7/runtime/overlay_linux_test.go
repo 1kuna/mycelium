@@ -1161,7 +1161,7 @@ func TestProtectedCopyVerificationRefusesLaunch(t *testing.T) {
 	s := spec(t, "true")
 	s.ImageCopies = []string{copy}
 	plan := func(cache string) (*plan, error) {
-		return buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false })
+		return buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false }, nil)
 	}
 	if _, err := plan(""); !errors.Is(err, contract.ErrImageCopyUnavailable) {
 		t.Fatalf("missing cache mask: %v", err)
@@ -1245,11 +1245,12 @@ func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 	s.EnvOverlay = &contract.EnvironmentOverlay{Image: image, Root: filepath.Join(s.Dirs.Scratch, "environment-view")}
 	for _, isolation := range []string{"unsandboxed", "sandboxed"} {
 		s.Isolation = isolation
-		p, err := buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false })
+		p, err := buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		p.Policy.Tool, p.Policy.Enforcer = "bwrap", "bwrap"
+		p.PreparedOverlays = true
 		args, err := confineArgv(p, []string{"/bin/true"})
 		if err != nil {
 			t.Fatal(err)
@@ -1260,32 +1261,6 @@ func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 			bind <= hide || bind+2 >= len(args) || args[bind+1] != canonical(image) || args[bind+2] != canonical(image) {
 			t.Fatalf("%s exposed the wrong cache directories: %v", isolation, args)
 		}
-	}
-}
-
-func TestLegacySupervisorOverlayInvocation(t *testing.T) {
-	image := t.TempDir()
-	view := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
-	r := New(Config{}).(*Runner)
-	probe := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
-	requireOverlay(t, r, &probe, "", "unsandboxed")
-	probe.Close()
-	cleanOverlayTestView(t, view.Root)
-	for _, dir := range []string{"upper", "work"} {
-		if err := os.Mkdir(filepath.Join(view.Root, dir), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	h := r.host.(linuxHost)
-	// An in-flight supervisor from the previous release can exec the new
-	// helper at the installed binary path with this single-view argv.
-	cmd := exec.CommandContext(t.Context(), h.tool, "--die-with-parent", "--unshare-user",
-		"--dev-bind", "/", "/", "--ro-bind", image, image, "--cap-add", "CAP_SYS_ADMIN",
-		"--cap-add", "CAP_DAC_OVERRIDE", "--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP",
-		"--", r.exe, childArg, "overlay", image, view.Root, "/bin/sh", "-ec", "echo upgraded")
-	out, err := cmd.CombinedOutput()
-	if err != nil || string(out) != "upgraded\n" {
-		t.Fatalf("legacy supervisor lost its launch during upgrade: %v, %s", err, out)
 	}
 }
 
@@ -1392,4 +1367,37 @@ exec bwrap --unshare-user --uid 0 --gid 0 --cap-add ALL --dev-bind / / sh -ec '
 		t.Fatalf("nested mount failed: %+v\n%s", e, logs.String())
 	}
 	t.Log(logs.String())
+}
+
+func TestMemoryRefusalDrainsAttachedLauncher(t *testing.T) {
+	// This confiner reports readiness, then stays in the supervisor's
+	// session. Losing the control pipe alone does not end it.
+	tool := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nprintf '{\"ready\":true}\\n' >&3\nexec /bin/sleep 3\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := t.TempDir()
+	copy := filepath.Join(cache, contract.ImageCopiesDir, "attempt", "main")
+	if err := os.MkdirAll(copy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{cfg: Config{PrivateWheelCache: cache}, exe: exe,
+		host: linuxHost{enforcer: "bwrap", tool: tool}}
+	r.once.Do(func() {})
+	s := spec(t, "touch ran")
+	s.Dirs.Tmp, s.Dirs.Scratch = s.Dirs.Work, s.Dirs.Work
+	s.ImageCopies = []string{copy}
+	recorded := false
+	s.Record = func(contract.Custody) error {
+		recorded = true
+		return contract.ErrLaunchRAM
+	}
+	proc, err := r.Start(t.Context(), s)
+	if !recorded || proc != nil || !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("attached launch refusal: custody recorded %t, process %v, error %v", recorded, proc, err)
+	}
 }

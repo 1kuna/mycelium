@@ -320,7 +320,7 @@ func extensionCheck(ctx context.Context, s stdio, a *authority, r checkRequest) 
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		if _, cerr := c.CancelKey(cleanup, contract.ExtensionCheckProject, spec.SubmissionKey); cerr != nil {
-			return fmt.Errorf("interrupted; cancelling check job %s failed: %w; cancel explicitly: myce cancel %s", job.ID, cerr, job.ID)
+			return fmt.Errorf("interrupted; cancelling check job %s failed: %w. Cancel explicitly with myce cancel %s --project %s", job.ID, cerr, job.ID, contract.ExtensionCheckProject)
 		}
 		return fmt.Errorf("interrupted; cancelled check job %s", job.ID)
 	}

@@ -280,15 +280,7 @@ func (c *Cache) copyLaunchImage(ctx context.Context, source string, req contract
 	}
 	dest := filepath.Join(req.ImageCopyRoot, filepath.Base(req.ViewRoot))
 	if c.sweep != nil {
-		block, err := localfs.AllocationBlockSize(parent)
-		if err != nil {
-			return contract.Activation{}, err
-		}
-		bytes, err := launchCopyBytes(ctx, source, block)
-		if err != nil {
-			return contract.Activation{}, err
-		}
-		hold, err := c.sweep.Reserve(ctx, contract.DiskWrite{Path: dest, Bytes: bytes})
+		hold, err := reserveLaunchCopy(ctx, c.sweep, source, parent, contract.DiskWrite{Path: dest})
 		if err != nil {
 			return contract.Activation{}, err
 		}
@@ -325,6 +317,18 @@ func ensureCopyDirectory(dir string) error {
 		return fmt.Errorf("protected environment copy directory is not a real directory: %s", dir)
 	}
 	return nil
+}
+
+func reserveLaunchCopy(ctx context.Context, sweep contract.Sweeper, source, destinationVolume string, write contract.DiskWrite) (contract.DiskReservation, error) {
+	block, err := localfs.AllocationBlockSize(destinationVolume)
+	if err != nil {
+		return nil, err
+	}
+	write.Bytes, err = launchCopyBytes(ctx, source, block)
+	if err != nil {
+		return nil, err
+	}
+	return sweep.Reserve(ctx, write)
 }
 
 func launchCopyBytes(ctx context.Context, source string, block uint64) (uint64, error) {

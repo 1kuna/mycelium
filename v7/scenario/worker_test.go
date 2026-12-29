@@ -121,19 +121,23 @@ open("result.txt", "w").write(str(step))
 `
 
 type live struct {
-	t       *testing.T
-	ctx     context.Context
-	root    string
-	node    *dev.QueueNode
-	srv     *httptest.Server
-	c       *client.Client
-	workers map[string]*liveWorker
-	marker  string
+	t          *testing.T
+	ctx        context.Context
+	root       string
+	node       *dev.QueueNode
+	queue      dev.QueueConfig
+	handler    atomic.Pointer[http.Handler]
+	closeQueue func()
+	srv        *httptest.Server
+	c          *client.Client
+	workers    map[string]*liveWorker
+	marker     string
 }
 
 type liveWorker struct {
 	node   contract.NodeConfig
 	prober *probe.FakeProber
+	native bool
 	stop   context.CancelFunc
 	done   chan error
 	bound  chan struct{}
@@ -150,6 +154,10 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 }
 
 func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...func(http.Handler) http.Handler) *live {
+	return newLiveConfigured(t, devices, dev.QueueConfig{}, middleware...)
+}
+
+func newLiveConfigured(t *testing.T, devices []probe.FakeDevice, cfg dev.QueueConfig, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
@@ -157,34 +165,37 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 	var b [6]byte
 	rand.Read(b[:])
 	l := &live{t: t, ctx: t.Context(), root: t.TempDir(), workers: map[string]*liveWorker{}, marker: "myce-scenario-" + hex.EncodeToString(b[:])}
-	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(l.root, "queue", "queue.db"), Clock: contract.SystemClock{}, Retention: core.DefaultFileRetention})
-	if err != nil {
-		t.Fatal(err)
+	cfg.DB = filepath.Join(l.root, "queue", "queue.db")
+	if cfg.Clock == nil {
+		cfg.Clock = contract.SystemClock{}
 	}
-	l.node = n
-	handler := n.HandlerWith(api.Options{Token: "live-token"})
+	if cfg.Retention == 0 {
+		cfg.Retention = core.DefaultFileRetention
+	}
+	l.queue = cfg
+	l.openQueue()
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := l.handler.Load()
+		if current == nil {
+			http.Error(w, "test queue is restarting", http.StatusBadGateway)
+			return
+		}
+		(*current).ServeHTTP(w, r)
+	})
 	for _, wrap := range middleware {
 		handler = wrap(handler)
 	}
 	l.srv = httptest.NewServer(handler)
+	var err error
 	if l.c, err = client.New(client.Config{Queue: l.srv.URL, Token: "live-token"}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, stop := context.WithCancel(context.Background())
-	ran := make(chan error, 1)
-	go func() { ran <- n.Run(ctx) }()
 	t.Cleanup(func() {
 		for name := range l.workers {
 			l.stopWorker(name)
 		}
-		stop()
-		if err := <-ran; err != nil {
-			t.Errorf("queue: %v", err)
-		}
 		l.srv.Close()
-		if err := n.Close(); err != nil {
-			t.Errorf("close queue: %v", err)
-		}
+		l.closeQueue()
 		// No process of any attempt outlives its fleet.
 		if out, _ := exec.Command("pgrep", "-f", l.marker).Output(); len(strings.TrimSpace(string(out))) > 0 {
 			t.Errorf("attempt processes left behind: %s", out)
@@ -209,6 +220,30 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 	return l
 }
 
+func (l *live) openQueue() {
+	l.t.Helper()
+	n, err := dev.NewQueue(l.queue)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.node = n
+	handler := n.HandlerWith(api.Options{Token: "live-token"})
+	l.handler.Store(&handler)
+	ctx, stop := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- n.Run(ctx) }()
+	l.closeQueue = sync.OnceFunc(func() {
+		l.handler.Store(nil)
+		stop()
+		if err := <-ran; err != nil {
+			l.t.Errorf("queue: %v", err)
+		}
+		if err := n.Close(); err != nil {
+			l.t.Errorf("close queue: %v", err)
+		}
+	})
+}
+
 // roomyDisk keeps what these machines may store independent of the disk the
 // tests run on.
 func roomyDisk(string) (free, total uint64, err error) { return 500 << 30, 1000 << 30, nil }
@@ -218,11 +253,15 @@ func (l *live) startWorker(name string) {
 	w := l.workers[name]
 	ctx, stop := context.WithCancel(context.Background())
 	w.stop, w.done, w.bound = stop, make(chan error, 1), make(chan struct{})
-	cache := filepath.Join(w.node.CacheRoot, "environments")
-	run := runtime.New(runtime.Config{StateRoot: w.node.StateRoot, PublicImages: env.PublicImageRoot(cache)})
+	var run contract.Runner
+	if !w.native {
+		cache := filepath.Join(w.node.CacheRoot, "environments")
+		r := runtime.New(runtime.Config{StateRoot: w.node.StateRoot, PublicImages: env.PublicImageRoot(cache)})
+		run = commandRunner{r.(*runtime.Runner)}
+	}
 	go func() {
 		w.done <- dev.RunWorker(ctx, dev.WorkerConfig{Node: w.node, API: l.c, Transfer: files.NewTransfer(l.srv.URL, "live-token", nil),
-			Runner: commandRunner{run.(*runtime.Runner)}, Bound: func() { close(w.bound) },
+			Runner: run, Bound: func() { close(w.bound) },
 			Prober: w.prober, Clock: contract.SystemClock{}, Version: "v7-scenario", Disk: roomyDisk})
 	}()
 }
@@ -329,6 +368,44 @@ func (l *live) saved(id string, gen int64) func() bool {
 func processState(pid string) string {
 	out, _ := exec.Command("ps", "-o", "stat=", "-p", pid).Output()
 	return strings.TrimSpace(string(out))
+}
+
+func TestWorkerRunsOnceAfterLostSubmitReply(t *testing.T) {
+	t.Parallel()
+	var committed atomic.Pointer[contract.Job]
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/api/jobs" || committed.Load() != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			rec := httptest.NewRecorder()
+			next.ServeHTTP(rec, r)
+			var j contract.Job
+			if err := json.Unmarshal(rec.Body.Bytes(), &j); rec.Code != http.StatusOK || err != nil || j.ID == "" {
+				t.Errorf("first submission did not commit: HTTP %d, job %q, decode error %v", rec.Code, j.ID, err)
+				http.Error(w, "fixture could not submit", http.StatusBadRequest)
+				return
+			}
+			committed.Store(&j)
+			http.Error(w, "gateway lost the queue reply", http.StatusBadGateway)
+		})
+	})
+	starts := filepath.Join(t.TempDir(), "starts")
+	s := keyed(command("lost-submit"), "lost-submit")
+	s.AllowedMachines = []string{"fake-1"}
+	s.Run = contract.RunSpec{Command: []string{"sh", "-ec", `echo "$MYCE_JOB_ID" >> "$1"`, l.marker, starts}}
+	j := l.submit(s)
+	first := committed.Load()
+	if first == nil || j.ID != first.ID {
+		t.Fatalf("replay acknowledged job %q, first committed job %+v", j.ID, first)
+	}
+	l.finishes(j.ID)
+	got := l.job(j.ID)
+	data, err := os.ReadFile(starts)
+	if got.State != contract.StateSucceeded || got.Attempt != 1 || got.Starts != 1 || string(data) != j.ID+"\n" || err != nil {
+		t.Fatalf("state %s, attempt %d, starts %d, command record %q: %v", got.State, got.Attempt, got.Starts, data, err)
+	}
 }
 
 func TestGPURefillsWhileResultIsPending(t *testing.T) {
@@ -471,7 +548,8 @@ func TestScenarioWorker(t *testing.T) {
 		s, _ := l.counter("moved", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", l.saved(j.ID, 3))
-		from := l.job(j.ID).Machine
+		original := l.job(j.ID)
+		from := original.Machine
 		var st contract.HostState
 		if err := l.c.Call(l.ctx, http.MethodPost, "/api/hosts/"+from+"/maintenance", contract.HostOff{Machine: from, Off: true, Stop: true, Reason: "service"}, &st); err != nil {
 			t.Fatal(err)
@@ -481,6 +559,25 @@ func TestScenarioWorker(t *testing.T) {
 		done := l.job(j.ID)
 		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "6" {
 			t.Fatalf("after the move: %s attempt %d retries %d", done.State, done.Attempt, done.InfrastructureRetries)
+		}
+		late := filepath.Join(t.TempDir(), "late.txt")
+		if err := os.WriteFile(late, []byte("late result"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := l.c.PutPath(l.ctx, late)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := 0
+		err = l.c.Complete(l.ctx, contract.AttemptResult{
+			Ref: contract.AttemptRef{Job: j.ID, Attempt: original.Attempt}, Machine: from, Session: original.Session,
+			Success: true, ExitCode: &zero, Released: true, Outputs: contract.FileManifest{"result.txt": ref},
+		})
+		if code(err) != contract.CodeRequestStale {
+			t.Fatalf("late completion from attempt %d: %v", original.Attempt, err)
+		}
+		if got := l.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != done.Attempt || l.result(got) != "6" {
+			t.Fatalf("late completion changed the winner: %s attempt %d", got.State, got.Attempt)
 		}
 	})
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {
@@ -508,19 +605,53 @@ func TestScenarioWorker(t *testing.T) {
 			return j.State == contract.StateFailed && j.DiagnosticCode == "workdir_invalid"
 		})
 	})
-	t.Run("a restarted worker keeps custody of its running job", func(t *testing.T) {
+	t.Run("a restarted worker keeps custody through slow check-ins", func(t *testing.T) {
 		t.Parallel()
-		l := newLive(t)
+		var slow atomic.Bool
+		l := newLive(t, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if slow.Load() && r.URL.Path == "/api/workers/checkin" {
+					// The worker starts with a one-second contact period.
+					select {
+					case <-time.After(1500 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
 		s, pidfile := l.counter("kept", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", l.saved(j.ID, 3))
 		on := l.job(j.ID).Machine
-		l.stopWorker(on)
-		l.startWorker(on)
-		l.awaitBound(on)
-		if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
+		l.eventually("the original job records its PID", func() bool {
+			_, err := os.Stat(pidfile)
+			return err == nil
+		})
+		pid, err := os.ReadFile(pidfile)
+		if err != nil {
 			t.Fatal(err)
 		}
+		finish := sync.OnceFunc(func() {
+			if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(func() {
+			slow.Store(false)
+			finish()
+			l.eventually("original payload exits", func() bool { return processState(string(pid)) == "" })
+		})
+		l.stopWorker(on)
+		slow.Store(true)
+		l.startWorker(on)
+		l.awaitBound(on)
+		slow.Store(false)
+		if got, err := os.ReadFile(pidfile); err != nil || !bytes.Equal(got, pid) || processState(string(pid)) == "" {
+			t.Fatalf("original process %q did not survive the worker restart: %q, %v", pid, got, err)
+		}
+		finish()
 		l.finishes(j.ID)
 		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "6" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)

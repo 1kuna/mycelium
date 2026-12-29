@@ -29,8 +29,8 @@ new `--key`.
   choose its place. Mycelium stops if an import would be missing and notes
   other files that stay here. Production jobs take code only from commits.
 - **Git history doesn't go.** The job sees a fresh repository with one commit.
-- **Outside Git**, only named regular files and local Python imports go, up to
-  100 MiB total. Hidden files and symlinks stay here.
+- **Outside Git**, only named regular files and local Python imports go.
+  Hidden files and symlinks stay here.
 - **Credentials** stop the submission, even in a test fixture. For a harmless
   match such as `token.txt`, use `--input DEST=PATH`. A saved entry must also
   leave the file out of its source: add it to `.gitattributes` with
@@ -41,6 +41,8 @@ new `--key`.
   copies use the sender's project or `default` and say which. Plain commands
   check which project each named file belongs to. Saved entries and job files
   don't.
+- **Tests picked from Git history.** The job has no `origin/main` either. Run the
+  selector here, then send the tests it names.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. That covers ignored folders the command or its script
   names, such as `out/`. Others are listed, and `--output PATH` brings them
@@ -56,8 +58,12 @@ new `--key`.
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
 - **Locks.** Mycelium finds the lock in the project root. Python commands use
-  `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`. Node
-  commands use `package-lock.json` first. For another file, or when Mycelium
+  `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`.
+  Use `--lock` for a named requirements file such as `requirements-dev.txt`.
+  A Python lock without a project version uses 3.12.
+  Mycelium installs only the packages a lock lists, so a `requirements.txt`
+  needs its indirect dependencies too.
+  Node commands use `package-lock.json` first. For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
   uses the worker's own tools, for a command that needs none of the project's
   packages. Without `--lock`, tools like `uv run` can create a lockfile and send
@@ -73,12 +79,14 @@ new `--key`.
   included. When a project only installs dependencies, Mycelium prepares them
   from `uv.lock` and first checks it with the `uv` on your `PATH`.
   `uv run --frozen` skips that check.
+- **Settings** go first: `myce run -- PYTHONPATH=src pytest`.
 - **System.** Use `--os macos` or `--os linux` only if the command needs it.
 - **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full
   Xcode. If a script calls `xcodebuild` or `xcrun simctl`, add
   `--needs '{tools: [xcodebuild]}'`. Builds are unsigned, so pass
-  `CODE_SIGNING_ALLOWED=NO`. Keep creating, booting and testing a simulator in
-  one job, because its devices go away with it.
+  `CODE_SIGNING_ALLOWED=NO`. A build and its simulator tests can run in the
+  same job. Keep creating, booting and testing a simulator in one job,
+  because its devices go away with it.
   [Simulator tests](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#ios-simulator-tests)
 - **Services.** Databases, containers and installed apps aren't supplied.
 
@@ -92,8 +100,8 @@ new `--key`.
 | A job file | `myce submit FILE`, after `myce spec check --resolve FILE`. Add `--files-from DIR` to both if it has local `inputs` |
 | Python code | `client.run_command([...])`, `run_entry(NAME)` or `submit(spec)`. [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md#run-a-portable-command) |
 
-A plain command's files come back by themselves. A saved entry's don't: add
-`--out DIR`. For a job file, or later, use `myce result JOB_ID --out DIR`.
+A plain command's files come back by themselves. For declared files still on
+the queue, the wait prints how to fetch them.
 [Wait for several jobs](waiting.md#wait), or [be woken](../t3-binding.md)
 
 Put requirements, class, command and files at the top level of an entry or
@@ -101,7 +109,7 @@ spec, and opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main
 
 ### Requirements and checks
 
-- **Check first.** `myce run --resolve -- COMMAND` shows which machines could
+- **To see why a job is waiting:** `myce run --resolve -- COMMAND` shows which machines could
   run it and why others can't, without uploading or starting anything. Repeat
   the same `--input`, `--needs`, `--gpu` and `--lock`. `--summary` groups
   machines with the same answer. `resource_wait` means the machine fits but is
@@ -211,8 +219,6 @@ SHA-256 pin for every wheel, including public dependencies:
    the one it has. Put the uploaded wheel's byte count and filename in the URL,
    and its digest in `hashes`.
 
-Leave `created-by = "uv"` as it is, because any other value is refused.
-
 ```toml
 lock-version = "1.0"
 created-by = "uv"
@@ -295,3 +301,11 @@ the stages waiting on it.
 
 To put many items through one loaded model, use a
 [pipeline](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md).
+
+## Less common
+
+- [Runnable examples](quickstart.md), including commands outside Git
+- [Go build reuse and full paths in stack traces](go-cache.md)
+- `myce quiet 20m` slows uploads that get in the way here, and `myce quiet off`
+  ends it. Keep submitting.
+- `myce watch` shows the computers at work.

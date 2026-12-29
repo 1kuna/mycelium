@@ -166,7 +166,13 @@ func (p *pass) makeDo(tier []*job) {
 			continue
 		}
 		long := p.long(j)
-		c := p.best(slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.squeezed || !long }), nil)
+		routes := p.routes(j)
+		if long {
+			for i, r := range routes {
+				routes[i] = r.checkoutInRoom()
+			}
+		}
+		c := p.best(slices.DeleteFunc(routes, func(r *route) bool { return !r.squeezed || !long }), nil)
 		if c.r == nil {
 			tried[p.shape(j)] = true
 			continue
@@ -271,16 +277,19 @@ func (p *pass) shape(j *job) string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" ||
+		v.Running != nil || v.Replica || v.ResidentStage || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" || v.TranslationBlocker != "" {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v|%d|%t|%d", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%t|%v|%v|%d|%t|%d|%t|%t|%q", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
 		v.Allowed == nil, v.Allowed, v.Excluded, v.Closed, // nil allows any machine, and empty none
-		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk, v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor)
+		v.Ephemeral, v.Resumable, v.Preemptible, v.WallTime, v.PrivateDisk, v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor,
+		v.SourceInParts, v.ParityKinds == nil, v.ParityKinds)
 	for i := range v.Variants {
 		x := &v.Variants[i]
-		fmt.Fprintf(&b, "|%s,%d,%d,%d,%d,%d,%t,%s", contract.VariantKey(*x), x.CPUCores, x.FirstRunHost, x.FirstRunDevice, x.MinHostBytes, x.MinDeviceBytes, x.Exclusive, x.Isolation)
+		fmt.Fprintf(&b, "|%s,%d,%d,%d,%d,%d,%d,%t,%t,%t,%t,%q,%s", contract.VariantKey(*x), x.CPUCores, x.MinCPUCores,
+			x.FirstRunHost, x.FirstRunDevice, x.MinHostBytes, x.MinDeviceBytes, x.Exclusive, x.Shardable, x.PlatformConflict, x.Network, x.Tools, x.Isolation)
 	}
 	return b.String()
 }
@@ -321,9 +330,6 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 }
 
 func (p *pass) limit(v *contract.JobView) string {
-	if n, ok := p.s.Policy.Limits[v.Project]; ok && p.running[v.Project] >= n {
-		return fmt.Sprintf("%d running", n)
-	}
 	if n := v.GroupLimit; n > 0 && p.group[v.Group] >= n {
 		return fmt.Sprintf("fan-out max_concurrency %d", n)
 	}
@@ -357,11 +363,12 @@ func (p *pass) routes(j *job) []*route {
 
 // choice is a route with the cards it would get and when it would finish.
 type choice struct {
-	r      *route
-	devs   []string
-	finish time.Duration
-	back   bool // may be put back when the job gathering room there is ready
-	brief  bool // done before the room gathered there is ready
+	r         *route
+	devs      []string
+	finish    time.Duration
+	back      bool   // may be put back when the job gathering room there is ready
+	brief     bool   // done before the room gathered there is ready
+	blockedBy *claim // a reservation this choice would take
 }
 
 // best picks among the routes that can start now: the soonest result, and
@@ -391,7 +398,7 @@ func (p *pass) probeRAM(routes []*route) choice {
 			!m.v.Inventory.EnforcesRAMProbe(*r.v) ||
 			slices.ContainsFunc(v.Variants, func(x contract.Variant) bool {
 				return x.Target.Platform != "cpu" || x.Cards != 0 || x.FirstRunHost != 0
-			}) || m.bears(r, nil) || !m.widens(r, nil) {
+			}) || m.bears(r, nil) && m.widens(r, nil) {
 			continue
 		}
 		capped := *r
@@ -503,7 +510,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 
 func (p *pass) besidesDisk(r *route) (choice, bool) {
 	m := r.m
-	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
+	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] != "" {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
 	if b := m.breaks(r); b != nil && b.trying {
@@ -519,6 +526,13 @@ func (p *pass) besidesDisk(r *route) (choice, bool) {
 // everything claimed.
 func (p *pass) fits(r *route, g gone) (choice, bool) {
 	m := r.m
+	if r.checkoutTrial && slices.ContainsFunc(m.claims, func(c *claim) bool { return c.j == r.j }) {
+		// The trial replaces this job's full opening if it starts. Keep other
+		// openings in force, and restore its opening if the trial does not fit.
+		claims := m.claims
+		m.claims = slices.DeleteFunc(slices.Clone(claims), func(c *claim) bool { return c.j == r.j })
+		defer func() { m.claims = claims }()
+	}
 	devs, ok := m.fit(r, g)
 	if !ok {
 		return choice{}, false
@@ -527,8 +541,11 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	if len(m.claims) == 0 {
 		return c, true
 	}
-	if g == nil && !r.known && slices.ContainsFunc(m.claims, func(c *claim) bool { return c.soon }) {
-		return c, false // it may use more than anyone thinks, and that room is about to be needed
+	if g == nil && !r.known {
+		if i := slices.IndexFunc(m.claims, func(c *claim) bool { return c.soon }); i >= 0 {
+			c.blockedBy = m.claims[i]
+			return c, false // it may use more than anyone thinks, and that room is about to be needed
+		}
 	}
 	grown := *r
 	if r.guessed { // it may turn out large, and use all of a card
@@ -537,12 +554,13 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	h := m.add(&grown, devs, p.now.Add(r.ready))
 	defer m.drop(h)
 	h.sure = p.hardEnd(h)
-	if m.honors(h, g) {
+	if c.blockedBy = m.conflict(h, g); c.blockedBy == nil {
 		return c, true // there is room for all of them, or it is out by then
 	}
 	if p.brief(r, c.finish) {
-		if h.likely = p.now.Add(c.finish + r.spread); m.honors(h, g) {
+		if h.likely = p.now.Add(c.finish + r.spread); m.conflict(h, g) == nil {
 			c.brief = true
+			c.blockedBy = nil
 			return c, true
 		}
 		h.likely = time.Time{}
@@ -550,7 +568,10 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	// It would be in the way, so it only borrows that room, and has to be
 	// quick to put back.
 	h.end, h.back, c.back = p.now, true, p.worthBack(r, c.finish)
-	return c, c.back && m.honors(h, g)
+	if c.back {
+		c.blockedBy = m.conflict(h, g)
+	}
+	return c, c.back && c.blockedBy == nil
 }
 
 // hardEnd is when h is gone whatever it does; zero when nothing says.
@@ -609,11 +630,11 @@ func (p *pass) bearable(r *route) time.Duration {
 	return max(2*p.typical.beat, r.run/10)
 }
 
-// honors checks that every claim still fits beside n when its time comes, in
+// conflict finds the first claim that no longer fits beside n when its time comes, in
 // order, if the work g marks is gone. Unless n is out by then it must also
 // leave each claim all the cores it uses, less what work under the claim
 // shares with it.
-func (m *machine) honors(n *hold, g gone) bool {
+func (m *machine) conflict(n *hold, g gone) *claim {
 	var kept []*hold
 	defer func() {
 		m.asOf = time.Time{}
@@ -638,11 +659,11 @@ func (m *machine) honors(n *hold, g gone) bool {
 			d = d.spend(h.r.writes)
 		}
 		if !ok || !d.later(c.r, false) || !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
-			return false
+			return c
 		}
 		kept = append(kept, m.add(c.r, devs, c.at))
 	}
-	return true
+	return nil
 }
 
 // out says whether h will have left when c needs its room.
@@ -669,6 +690,7 @@ func (p *pass) begin(j *job, c choice) *hold {
 		b.trying = true
 	}
 	h.back, h.brief = c.back, c.brief
+	h.buildRoom = m.buildRoom()
 	h.end, h.sure = p.endOf(h), p.hardEnd(h)
 	if !h.back && !c.brief && len(m.claims) > 0 {
 		h.beside = m.claims[0].j.v.ID
@@ -1225,7 +1247,10 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	p.prepare(j, routes, best)
 	if best == nil {
 		if near != nil {
-			there.m.wanted[there.width > 0], j.aim = true, aim{r: there}
+			if _, wanted := there.m.wanted[there.width > 0]; !wanted {
+				there.m.wanted[there.width > 0] = j.v.ID
+			}
+			j.aim = aim{r: there}
 			if len(short) > 0 && near.Code == contract.ReasonMemoryHeadroom {
 				near.Detail = "no machine can start it now: " + strings.Join(short, "; ")
 			} else if len(short) > 0 {

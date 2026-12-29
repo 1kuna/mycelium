@@ -258,15 +258,61 @@ func (s *server) logs(w http.ResponseWriter, r *http.Request) {
 		after = n
 	}
 	id := r.PathValue("id")
-	logs, err := s.q.Logs(r.Context(), id, after)
+	page, err := s.q.LogPage(r.Context(), id, after, contract.LogPageRows)
 	if err != nil {
 		s.failJob(w, err, id)
 		return
 	}
-	if logs == nil {
-		logs = []contract.Log{}
+	if r.URL.Query().Get("page") == "1" {
+		reply(w, page)
+		return
 	}
-	reply(w, logs)
+	s.legacyLogs(w, r, id, page)
+}
+
+// Older clients stop after any array shorter than 256 rows. Keep that
+// framing by streaming bounded pages to the writer, with no read transaction
+// open during network I/O.
+func (s *server) legacyLogs(w http.ResponseWriter, r *http.Request, id string, page contract.LogPage) {
+	w.Header().Set("Content-Type", "application/json")
+	count := 0
+	for {
+		data, err := json.Marshal(page.Chunks)
+		if err != nil {
+			logReplyFailed(w, err)
+			return
+		}
+		if count > 0 {
+			if len(page.Chunks) == 0 {
+				data = data[1:] // just close the array
+			} else {
+				data[0] = ','
+			}
+		}
+		count += len(page.Chunks)
+		done := page.Next == 0 || count == contract.LogPageRows
+		if done {
+			data = append(data, '\n')
+		} else {
+			data = data[:len(data)-1] // the next write continues the array
+		}
+		if _, err := w.Write(data); err != nil || done {
+			return
+		}
+		page, err = s.q.LogPage(r.Context(), id, page.Next, contract.LogPageRows-count)
+		if err != nil {
+			logReplyFailed(w, err)
+			return
+		}
+	}
+}
+
+// A streaming reply may already have started. Leave the JSON incomplete so
+// clients report a read error instead of treating it as the end of the log.
+func logReplyFailed(w http.ResponseWriter, err error) {
+	if f, ok := w.(*failure); ok {
+		f.cause = err
+	}
 }
 
 func (s *server) attachNotify(w http.ResponseWriter, r *http.Request) {
@@ -327,11 +373,21 @@ func (s *server) answerJob(w http.ResponseWriter, j contract.Job, err error, id 
 
 func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cancel := s.q.Cancel
-	if r.Pattern == contract.RouteWithdrawReplica {
-		cancel = s.q.WithdrawReplica
+	query := r.URL.Query()
+	var c contract.Cancellation
+	var err error
+	switch {
+	case r.Pattern == contract.RouteWithdrawReplica:
+		c, err = s.q.WithdrawReplica(r.Context(), id)
+	case query.Has("project"):
+		if query.Get("project") == "" {
+			fail(w, refusal(http.StatusBadRequest, contract.CodeRequestInvalid))
+			return
+		}
+		c, err = s.q.CancelInProject(r.Context(), id, query.Get("project"))
+	default:
+		c, err = s.q.Cancel(r.Context(), id)
 	}
-	c, err := cancel(r.Context(), id)
 	if err != nil {
 		s.failJob(w, err, id)
 		return
@@ -670,6 +726,9 @@ func (s *server) hostOff(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if !body.Off && body.Action == "" {
+		w.Header().Set(contract.HeaderMaintenanceReleased, strconv.FormatBool(st.MaintenanceReleased))
+	}
 	reply(w, st)
 }
 
@@ -732,12 +791,13 @@ func (s *server) setPolicy(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	_, doc, err := s.q.Policy(r.Context())
-	if err != nil {
-		fail(w, err)
-		return
+	// Use this write's document so the revision and YAML stay together
+	// even if another writer has already committed a newer revision.
+	doc := body.YAML
+	if doc == "" {
+		doc = contract.DefaultPolicy
 	}
-	reply(w, contract.PolicyDocument{Revision: p.Revision, YAML: string(doc), Warning: p.Warning})
+	reply(w, contract.PolicyDocument{Revision: p.Revision, YAML: doc, Warning: p.Warning})
 }
 
 func (s *server) parity(w http.ResponseWriter, r *http.Request) {

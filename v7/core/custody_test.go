@@ -72,6 +72,42 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
+	t.Run("restart and release within a minute", func(t *testing.T) {
+		e := newEnv(t)
+		e.submit(spec("restart and release"))
+		ref := e.start("m1", "s1")
+		check := func() {
+			t.Helper()
+			v, err := e.q.View(e.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range v.Machines {
+				for _, a := range m.Running {
+					if a.Ref == ref && (a.UnconfirmedCustody || !a.CustodyInactiveAt.IsZero()) {
+						t.Fatalf("ordinary restart exposed unconfirmed custody after %s: %+v", e.clock.Now().Sub(t0), a)
+					}
+				}
+			}
+		}
+		check()
+		e.clock.Advance(30 * time.Second)
+		custodyCheckin(e, "m1", "s2", "s1", running(ref))
+		check()
+		e.clock.Advance(25 * time.Second)
+		if err := e.complete("m1", "s2", ref, true, "", nil); err != nil {
+			t.Fatal(err)
+		}
+		check()
+		e.clock.Advance(5 * time.Second)
+		released := contract.AttemptReport{Ref: ref, Phase: contract.PhaseReleased}
+		reply := custodyCheckin(e, "m1", "s2", "", released)
+		if !slices.Equal(reply.ReleaseAcks, []contract.AttemptRef{ref}) || custodyHeld(e, ref) {
+			t.Fatalf("release not acknowledged at one minute: %+v", reply)
+		}
+		check()
+	})
+
 	t.Run("return order", func(t *testing.T) {
 		for _, replacement := range []string{"none", "allocated", "offered", "offered then requeued"} {
 			for _, proof := range []contract.AttemptPhase{contract.PhaseRecovering, contract.PhaseRunning, contract.PhaseExited} {
@@ -808,11 +844,34 @@ func TestEphemeralGrantLostBeforeStaging(t *testing.T) {
 				if got.WorkerDataPending[1] != c.Machine || got.WorkerDataDeletions[1].Verified {
 					t.Fatalf("staged attempt lost its deletion obligation: %+v", got.WorkerDataDeletions)
 				}
-				return
+			} else {
+				receipt := got.WorkerDataDeletions[1]
+				if !receipt.Verified || !receipt.NothingHeld || receipt.Machine != c.Machine || len(receipt.Removed) != 0 || len(got.WorkerDataPending) != 0 {
+					t.Fatalf("receipt %+v, pending %v", receipt, got.WorkerDataPending)
+				}
 			}
-			receipt := got.WorkerDataDeletions[1]
-			if !receipt.Verified || !receipt.NothingHeld || receipt.Machine != c.Machine || len(receipt.Removed) != 0 || len(got.WorkerDataPending) != 0 {
-				t.Fatalf("receipt %+v, pending %v", receipt, got.WorkerDataPending)
+			_, err := e.q.Cancel(e.ctx, j.ID)
+			must(t, err)
+			e.clock.Advance(RecordRetention + time.Second)
+			must(t, e.q.PruneRecords(e.ctx))
+			e.reopen()
+			if _, err := e.q.Job(e.ctx, j.ID); code(err) != contract.CodeJobUnknown {
+				t.Fatalf("expired withdrawn job lookup: %v", err)
+			}
+			must(t, e.q.db.Read(func(tx *store.Tx) error {
+				d, ok, err := tx.ExpiredDeletion(ref)
+				if ok != (delivery == "reported staging") || ok && d.Machine != c.Machine {
+					t.Fatalf("expired staging obligation: %+v present=%v", d, ok)
+				}
+				return err
+			}))
+			if delivery == "reported staging" {
+				c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseReleased, PrivateData: true,
+					Deletion: &contract.DeletionReceipt{Machine: c.Machine, At: e.clock.Now(), Verified: true,
+						Removed: []string{"attempt_tree", "custody_payload"}}}}
+				if reply := send(); !slices.Contains(reply.DeletionAcks, ref) {
+					t.Fatalf("withdrawn staged attempt's receipt: %+v", reply)
+				}
 			}
 		})
 	}

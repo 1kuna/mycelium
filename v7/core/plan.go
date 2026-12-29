@@ -401,6 +401,14 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
 		Resumable:          a.Resumable && a.StaysWhy == "", Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy, CutOff: a.CutOff,
 	}
+	if v.UnconfirmedCustody {
+		if a.EndedAt != nil {
+			v.CustodyInactiveAt = *a.EndedAt
+		}
+		if a.ExpiredAt != nil && a.ExpiredAt.After(v.CustodyInactiveAt) {
+			v.CustodyInactiveAt = *a.ExpiredAt
+		}
+	}
 	if j := q.jobs[a.Ref.Job]; j != nil {
 		v.Trial = j.Trial != nil
 	}
@@ -605,9 +613,13 @@ func (q *Queue) resumeTargets(j *store.Job, c *store.Checkpoint, variants []cont
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
+	if err := q.policy.ValidateTranslation(s); err != nil {
+		v.TranslationBlocker = err.Error()
+	}
 	v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor = s.ColdRAMLimit(), j.RAMProbeTried, j.RAMProbeFloor
 	setDisk(&v, j)
 	v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
+	v.CheckoutMemory = j.CheckoutMemoryRecipe
 	v.ModelInputs = contract.InputKeys(nil, nil, s.ModelSnapshots)
 	v.PriceInputs = len(s.ModelSnapshots) != 0 || v.SetupDisk != nil && (len(v.Inputs) > 0 || j.NewestSave() != nil)
 	v.Entry, v.PortField = s.Name, "needs.platform"
@@ -831,9 +843,12 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Ref:        contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
-		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
+		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, BuildRoom: st.BuildRoom, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, CutOff: wj.CutOff, GrantedAt: w.now,
 		RAMRoom: w.refusalSample(st.Machine).UsableRAM(),
+	}
+	if v.Form != nil && v.Form.Kind == contract.FormCUDAOnMetal {
+		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: formsOf(m.rec.Inventory)}}
 	}
 	if wj.Refusals.Disk(st.Machine).Kind != "" {
 		a.DiskRoom = m.sample.FreeRoom()
@@ -951,7 +966,7 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 		var granted []*store.Attempt
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
-			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && j.Trial == nil {
+			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && j.Trial == nil && store.PieceHold(w.jobOr(j.Parent)) == nil {
 				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
 					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])

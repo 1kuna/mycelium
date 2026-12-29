@@ -31,15 +31,7 @@ func CopyNPMModules(ctx context.Context, sweep contract.Sweeper, source, dest st
 	if err := localfs.RemoveTree(dest); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	block, err := localfs.AllocationBlockSize(filepath.Dir(dest))
-	if err != nil {
-		return err
-	}
-	bytes, err := launchCopyBytes(ctx, source, block)
-	if err != nil {
-		return err
-	}
-	hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: dest, Bytes: bytes, NoEvict: true})
+	hold, err := reserveLaunchCopy(ctx, sweep, source, filepath.Dir(dest), contract.DiskWrite{Path: dest, NoEvict: true})
 	if err != nil {
 		return err
 	}

@@ -14,6 +14,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/localfs"
 )
 
 func (r *Runner) RemoveReleasedAttempt(ctx context.Context, root string) error {
@@ -67,11 +69,14 @@ func removeDarwinAttempt(path string, uid uint32) error {
 	if err != nil {
 		return err
 	}
-	if tree.Mode&unix.S_IFMT != unix.S_IFDIR || tree.Uid != uid || tree.Dev != gate.Dev {
+	if tree.Dev != gate.Dev {
+		return &localfs.MountBoundaryError{Path: path}
+	}
+	if tree.Mode&unix.S_IFMT != unix.S_IFDIR || tree.Uid != uid {
 		return errors.New("attempt root is not a worker-owned directory on the attempts volume")
 	}
 
-	deletion := darwinDeletion{clearUserFlags: true}
+	deletion := darwinDeletion{clearUserFlags: true, path: path}
 	if err := deletion.emptyFolder(context.Background(), fd, name, tree); err != nil {
 		return fmt.Errorf("empty attempt tree: %w", err)
 	}
@@ -85,6 +90,7 @@ func removeDarwinAttempt(path string, uid uint32) error {
 }
 
 type darwinDeletion struct {
+	path           string
 	verify         func() error
 	clearUserFlags bool
 	keepPinned     bool
@@ -106,7 +112,10 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	if st.Dev != expected.Dev || st.Ino != expected.Ino {
+	if st.Dev != expected.Dev {
+		return &localfs.MountBoundaryError{Path: d.path}
+	}
+	if st.Ino != expected.Ino {
 		return unix.ESTALE
 	}
 	if d.clearUserFlags {
@@ -117,14 +126,17 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 		var pinned map[string]uint64
 		removed := false
 		err := visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
+			path := filepath.Join(d.path, child)
 			flags := 0
 			var entry unix.Stat_t
 			err := unix.Fstatat(fd, child, &entry, unix.AT_SYMLINK_NOFOLLOW)
 			if err == nil && entry.Dev != expected.Dev {
-				err = unix.EXDEV
+				err = &localfs.MountBoundaryError{Path: path}
 			}
 			if err == nil && entry.Mode&unix.S_IFMT == unix.S_IFDIR {
-				err = d.emptyFolder(ctx, fd, child, entry)
+				next := d
+				next.path = path
+				err = next.emptyFolder(ctx, fd, child, entry)
 				flags = unix.AT_REMOVEDIR
 			}
 			if err == nil {
@@ -154,7 +166,11 @@ func (d darwinDeletion) emptyFolder(ctx context.Context, parent int, name string
 			if err == nil {
 				removed = true
 			} else if first == nil && !errors.Is(err, fs.ErrNotExist) {
-				first = &fs.PathError{Op: "remove", Path: child, Err: err}
+				first = err
+				var mount *localfs.MountBoundaryError
+				if !errors.As(err, &mount) {
+					first = &fs.PathError{Op: "remove", Path: path, Err: err}
+				}
 			}
 			return nil
 		})

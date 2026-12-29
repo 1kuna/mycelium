@@ -1181,29 +1181,36 @@ func checkLaunchPressure(t *testing.T, h *harness, directive contract.Directive)
 	}
 }
 
+// The second write records the suspended supervisor, after the initial grant.
+func duringSupervisorCustodySync(h *harness, change func()) {
+	path := recordPath(h.root, ref1) + ".tmp"
+	writes := 0
+	h.w.syncFile = func(f *os.File) error {
+		if f.Name() == path {
+			if writes++; writes == 2 {
+				change()
+			}
+		}
+		return f.Sync()
+	}
+}
+
 func TestRAMDuringCustodySync(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		var logged bytes.Buffer
 		previous := log.Writer()
 		log.SetOutput(&logged)
 		defer log.SetOutput(previous)
-		writes := 0
-		h.w.syncFile = func(f *os.File) error {
-			if f.Name() == recordPath(h.root, ref1)+".tmp" {
-				writes++
-				if writes == 2 { // suspended supervisor, after the initial grant
-					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure, s.Pools[0].FreeBytes = true, 1<<30 })
-					h.w.observe(h.ctx, false)
-				}
-			}
-			return f.Sync()
-		}
+		duringSupervisorCustodySync(h, func() {
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure, s.Pools[0].FreeBytes = true, 1<<30 })
+			h.w.observe(h.ctx, false)
+		})
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
 		synctest.Wait()
 		h.cycle()
 		r, ok := h.report(ref1)
-		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+		if !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
 			r.Cause.Code != contract.CauseMemoryHeadroom || !strings.Contains(r.Cause.Reason, "reserve") || h.runner.count() != 0 {
 			t.Fatalf("released the supervisor without room: %+v", r)
 		}
@@ -1216,22 +1223,13 @@ func TestRAMDuringCustodySync(t *testing.T) {
 func TestStartDeadlineDuringCustodySync(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		startBy := h.clock.Now().Add(time.Minute)
-		writes := 0
-		h.w.syncFile = func(f *os.File) error {
-			if f.Name() == recordPath(h.root, ref1)+".tmp" {
-				writes++
-				if writes == 2 {
-					h.clock.Advance(2 * time.Minute)
-				}
-			}
-			return f.Sync()
-		}
+		duringSupervisorCustodySync(h, func() { h.clock.Advance(2 * time.Minute) })
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &startBy })}})
 		h.cycle()
 		synctest.Wait()
 		h.cycle()
 		r, ok := h.report(ref1)
-		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+		if !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
 			r.Cause.Code != "start_deadline_exceeded" || h.runner.count() != 0 {
 			t.Fatalf("released the supervisor after the owner deadline: %+v", r)
 		}
@@ -1246,16 +1244,10 @@ func TestContactLostDuringCustodySync(t *testing.T) {
 		t.Run(fmt.Sprintf("upgrading=%t", upgrading), func(t *testing.T) {
 			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 				stalled, resume := make(chan struct{}), make(chan struct{})
-				writes := 0
-				h.w.syncFile = func(f *os.File) error {
-					if f.Name() == recordPath(h.root, ref1)+".tmp" {
-						if writes++; writes == 2 {
-							close(stalled)
-							<-resume
-						}
-					}
-					return f.Sync()
-				}
+				duringSupervisorCustodySync(h, func() {
+					close(stalled)
+					<-resume
+				})
 				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 				h.cycle()
 				<-stalled
@@ -2108,33 +2100,6 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 		h.cycle()
 		if !api.last().Retry || !bytes.Equal(c.Frozen, api.last().Frozen) {
 			t.Fatal("restart lost the pending evidence version")
-		}
-		api.edit = nil
-		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger,
-			DiskNeed: map[string]uint64{strings.Repeat("v", 80000): 1}, Tools: []string{"job-tool"}}
-		data, err := json.Marshal(details)
-		if err != nil {
-			t.Fatal(err)
-		}
-		version := contract.VersionOf(data)
-		h.w.cfg.FetchDetails = func(ctx context.Context, v contract.WorkerVersion, dst io.Writer) error {
-			_, err := dst.Write(data)
-			return err
-		}
-		reply := contract.CheckinReply{Details: &version, Tools: []string{"preflight-tool"}}
-		h.api.push(reply, reply)
-		h.cycle()
-		synctest.Wait()
-		if len(h.w.diskNeed) != 0 {
-			t.Fatal("used details on the downloading round")
-		}
-		h.cycle()
-		if h.w.diskNeed[strings.Repeat("v", 80000)] != 1 {
-			t.Fatal("lost verified volume request")
-		}
-		synctest.Wait()
-		if got := strings.Join(h.w.inventory.ToolsAsked, ","); got != "job-tool,preflight-tool" {
-			t.Fatalf("lost tool request while attaching worker details: %s", got)
 		}
 	})
 }

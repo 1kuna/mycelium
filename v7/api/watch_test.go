@@ -23,6 +23,61 @@ func attempt(job string) contract.RunningAttempt {
 	return contract.RunningAttempt{Ref: contract.AttemptRef{Job: job, Attempt: 1}, StartedAt: t0}
 }
 
+func TestWatchDoesNotShowAStaleMemoryReadingAsCurrent(t *testing.T) {
+	m := watchedMachineView("worker", 4, 2)
+	m.Sample.MemoryStale = true
+	w := &Watch{}
+	check := func(stale bool) {
+		t.Helper()
+		view := contract.View{At: t0, Machines: []contract.MachineView{m}}
+		f := newFake()
+		f.view = view
+		h := Handler(f, fakeBlobs{}, Options{Token: token})
+		var status struct {
+			Machines []machineRow `json:"machines"`
+		}
+		body := serve(h, call{method: "GET", path: "/api/status?sections=machines"}).Body
+		if err := json.Unmarshal(body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		report := status.Machines[0]
+		p := seePicture(t, w, contract.Snapshot{Now: t0, Machines: view.Machines}, contract.Plan{}, nil)
+		got := p.Machines[0]
+		if report.Sample.MemoryStale != stale || report.FreeMemoryGB != 12 {
+			t.Fatalf("machine report lost sample provenance: %+v", report)
+		}
+		if stale {
+			if got.MemUsed != nil || got.Used == nil {
+				t.Fatalf("stale RAM should hide only the memory reading: %+v", got)
+			}
+		} else if got.MemUsed == nil || float64(got.Memory-*got.MemUsed)/gib != report.FreeMemoryGB {
+			t.Fatalf("fresh Watch memory %+v disagrees with machine report %+v", got, report)
+		}
+	}
+	check(true)
+	m.Sample.MemoryStale = false
+	check(false)
+}
+
+func TestWatchAndMachineStatusUseOneMemoryTotal(t *testing.T) {
+	m := watchedMachineView("worker", 4, 2)
+	m.Inventory.Devices = []contract.Device{{ID: "card:0", Platform: "cuda", MemoryBytes: 8 * gib}}
+	m.Sample.Pools[0].CapacityBytes = 14 * gib
+	m.Sample.Pools = append(m.Sample.Pools, contract.Pool{Name: "card:0", CapacityBytes: 7 * gib, FreeBytes: 4 * gib})
+	v := contract.View{At: t0, Machines: []contract.MachineView{m}}
+	row := machineRows(v)[0]
+	p := seePicture(t, &Watch{}, contract.Snapshot{Now: t0, Machines: v.Machines}, contract.Plan{}, nil)
+	worker, card := p.Machines[0], p.Machines[0].Graphics[0]
+	if worker.MemUsed == nil || float64(worker.Memory)/gib != row.TotalMemoryGB ||
+		float64(worker.Memory-*worker.MemUsed)/gib != row.FreeMemoryGB {
+		t.Fatalf("host memory does not reconcile: Watch %+v, status %+v", worker, row)
+	}
+	if card.MemUsed == nil || float64(card.Memory)/gib != row.Devices[0].TotalMemoryGB ||
+		float64(card.Memory-*card.MemUsed)/gib != row.Devices[0].FreeMemoryGB {
+		t.Fatalf("device memory does not reconcile: Watch %+v, status %+v", card, row.Devices[0])
+	}
+}
+
 func seePicture(t *testing.T, w *Watch, s contract.Snapshot, p contract.Plan, runs []contract.Observation) picture {
 	t.Helper()
 	w.last.Store(&seen{s, p, runs})

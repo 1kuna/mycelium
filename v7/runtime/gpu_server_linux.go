@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -339,26 +338,6 @@ func endLeftGPUServers(slice, root string) {
 func (s *gpuServer) alive() bool {
 	pids, err := s.group.members()
 	return err == nil && len(pids) >= 2 // the daemon and its server
-}
-
-// serve points a job at the server.
-func (s *gpuServer) serve(spec *contract.ProcessSpec) {
-	if s == nil {
-		return
-	}
-	spec.Env = maps.Clone(spec.Env)
-	if spec.Env == nil {
-		spec.Env = map[string]string{}
-	}
-	spec.Env["CUDA_MPS_PIPE_DIRECTORY"], spec.Env["CUDA_MPS_LOG_DIRECTORY"] = s.dir, s.dir
-}
-
-// grant lets the job reach the server from its sandbox, and has the end of
-// the job's tree remove the folder.
-func (s *gpuServer) grant(p *plan) {
-	if s != nil {
-		p.GPUServer, p.Policy.Write = s.dir, append(p.Policy.Write, s.dir)
-	}
 }
 
 // join moves the server into the job's cgroup. From then on it is part of the

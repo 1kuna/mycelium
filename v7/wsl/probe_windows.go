@@ -46,6 +46,15 @@ func (p *Probe) Sample(ctx context.Context, attempts []contract.Process, memory 
 	return p.Prober.Sample(ctx, attempts, func(s contract.Sample) { memory(p.merge(ctx, s, true)) })
 }
 
+// CPUAfterExit retains the host's CPU-only reading when WSL contributes
+// memory and accelerator readings through this wrapper.
+func (p *Probe) CPUAfterExit(ctx context.Context) (contract.CPUInterval, error) {
+	if host, ok := p.Prober.(contract.ExitCPUProber); ok {
+		return host.CPUAfterExit(ctx)
+	}
+	return contract.CPUInterval{}, nil
+}
+
 func (p *Probe) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	s, err := p.Prober.Memory(ctx, attempts)
 	if err != nil {

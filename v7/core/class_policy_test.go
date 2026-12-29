@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -560,6 +561,51 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 	must(t, err)
 	if _, err = e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
 		t.Fatalf("nonretaining worker fetched inputs: %v", err)
+	}
+}
+
+type interleavedPolicyQueue struct {
+	*Queue
+}
+
+const replacementPolicy = "version: 1\nprojects: {second: {weight: 2}}\n"
+
+func (q interleavedPolicyQueue) SetPolicy(ctx context.Context, yaml []byte, expected uint64) (contract.Policy, error) {
+	p, err := q.Queue.SetPolicy(ctx, yaml, expected)
+	if err == nil {
+		// Commit a second writer before the first handler sends its response.
+		_, err = q.Queue.SetPolicy(ctx, []byte(replacementPolicy), p.Revision)
+	}
+	return p, err
+}
+
+func TestPolicyWriteReplyKeepsItsCommittedDocument(t *testing.T) {
+	e := newEnv(t)
+	handler := api.Handler(interleavedPolicyQueue{e.q}, e.blobs, api.Options{Token: "fixture"})
+	for i, yaml := range []string{classMachinePolicy, ""} {
+		expected := uint64(i * 2)
+		body, err := json.Marshal(contract.PolicyUpdate{ExpectedRevision: &expected, YAML: yaml})
+		must(t, err)
+		req := httptest.NewRequest("PUT", "/api/policy", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("policy update status %d: %s", w.Code, w.Body.String())
+		}
+		var got contract.PolicyDocument
+		must(t, json.Unmarshal(w.Body.Bytes(), &got))
+		if yaml == "" {
+			yaml = DefaultPolicy
+		}
+		if got.Revision != expected+1 || got.YAML != yaml {
+			t.Errorf("first writer got revision %d with YAML %q, want revision %d with %q", got.Revision, got.YAML, expected+1, yaml)
+		}
+		current, doc, err := e.q.Policy(t.Context())
+		must(t, err)
+		if current.Revision != expected+2 || string(doc) != replacementPolicy {
+			t.Fatalf("second writer did not commit: revision %d with YAML %q", current.Revision, doc)
+		}
 	}
 }
 

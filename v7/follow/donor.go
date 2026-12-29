@@ -324,16 +324,19 @@ func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
 	p := prepared{Key: act.Key, Dir: act.Dir, Env: act.Env, Log: out.String()}
 	if err == nil && (act.Overlay != nil || len(act.SidecarOverlays) != 0) {
 		act.CloseViews()
-		d.Envs.Release(act.Key)
 		err = unsuited("its environment is a layered image")
+	}
+	if err == nil && (len(act.HeldKeys) != 1 || act.HeldKeys[0] != act.Key) {
+		err = unsuited("its environment cannot be held by a loan")
 	}
 	if err == nil {
 		p.Loan = rand.Text()
 		d.mu.Lock()
-		d.lend(p.Loan, act.Key)
+		d.lend(p.Loan, act.HeldKeys[0])
 		d.mu.Unlock()
 	}
 	if err != nil {
+		d.Envs.Release(act.HeldKeys...)
 		p.Err = err.Error()
 		var c *contract.CauseError
 		if errors.As(err, &c) {

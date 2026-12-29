@@ -24,8 +24,7 @@ cases before choosing a disposition. Check for a missing capability,
 discoverability problem, confusing default, poor diagnostics, incorrect
 behavior, or unresolved evidence. Check existing issues separately before
 proposing new work. Repeat the original workflow from its consumer command
-to verify a fix. Queue operations and public publication require their own
-authorization.
+to verify a fix. Ask before publishing anything.
 
 Record a short finding and its verification for the reports you reviewed.
 The IDs under `reports` identify the exact evidence to remove.
@@ -80,6 +79,10 @@ holds before enabling lending.
 ### 1. Check prerequisites on every machine
 
 - **OS:** Linux on x86-64 or ARM64, or macOS on Apple Silicon.
+  Linux workers require `openat2` for safe job cleanup, available in Linux 5.6
+  and newer, including Ubuntu 22.04 and 24.04 and Debian 12 and 13. A container
+  or seccomp profile running the worker service must allow the call. The worker
+  checks this when it starts. Job sandbox policies apply to job processes.
 - **Network:** the same local network, with the hub reachable from the others.
 - **Shared drive (optional):** mount the NAS on the hub and pass `--nas PATH`
   below. Workers automatically use a matching mount when available. A worker
@@ -95,6 +98,7 @@ holds before enabling lending.
   distro's default `python3`). Mycelium's uv and requirements environments
   supply their own Python headers.
 - **Hub only:** Git and Go 1.26.7 or newer (`go version`) to build `myce`.
+  On macOS, also install the Xcode Command Line Tools (`xcode-select --install`).
 
 ### 2. Install the hub
 
@@ -136,9 +140,9 @@ Install takes only what it can't measure:
 | `--personal` (worker) | The owner's own machine. On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 
-Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
-binaries while jobs run. If an initial install fails partway, fix the cause
-and rerun it. Existing installations keep their saved settings.
+Use [the source upgrade steps](#update-a-single-hub-built-from-source) for a
+single computer built from source or [rolling fleet upgrades](#rolling-fleet-upgrades)
+for signed releases.
 
 ### 3. Make the hub a worker too
 
@@ -258,20 +262,20 @@ On the hub:
 ```
 
 The first line counts the machines that joined and how many are available. A
-personal machine becomes available when its user steps away. If someone turned
-a machine off, `myce host on HOST` turns it back on. See [status fields](status.md).
+personal machine becomes available when its user steps away. `myce host on HOST`
+releases your maintenance hold. See [status fields](status.md).
 
 ### 6. Run a first job
 
 ```sh
-./myce run --portable=false -- echo hello
-./myce run --gpu cuda -- nvidia-smi
+./myce run --portable=false --wait -- echo hello
+./myce run --portable=false --wait --gpu cuda -- nvidia-smi
 ```
 
 The first command runs on any free machine and prints `hello`. The second needs
 an Nvidia GPU. Use `--gpu xpu` for Intel or `--gpu metal` for Apple, with a
-command that exists there. `run` waits and streams the output. Add `--detach` to
-get a job ID instead, then use `myce wait ID` and `myce logs ID`.
+command that exists there. `--wait` streams the output. Replace `--wait` with
+`--detach` to get a job ID, then use `myce wait ID` and `myce logs ID`.
 Use `myce logs ID --after SEQ` to resume from a recorded sequence. For
 verified inline outputs, put `--out DIR --output NAME` before the command's
 `--` separator.
@@ -400,17 +404,21 @@ Running attempts keep running. The command performs these steps in order.
    stops the deploy, and `prove.log` in the deploy ledger has the output. A Mac
    that is away is passed over if another one passes. `--outage` skips this
    step to restore service.
-4. Requires the `main-quick` results for the main push of this exact commit.
+4. Requires the `main-quick` release jobs for the main push of this exact
+   commit. If there is no main push run for the commit, a manual run of the
+   same workflow and commit in this repository can satisfy those checks.
+   If main skipped the commit, its cancelled push run still takes precedence
+   over a passing manual run.
    It doesn't contact the queue, so a fix can ship while the queue is down.
    The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
    macOS runners lack Metal and System Integrity Protection, which their tests
    check. The `release` job passes only after every other package's
    native macOS tests, every Linux-only test and the largest supported jobs
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
-   to 30 minutes for the run to appear, then until it ends. A failed or missing
-   job, or a change of checkout, stops publication. Rerun a failed job on
-   GitHub, then rerun the deploy. If a newer commit replaced the run, deploy
-   that commit.
+   to 30 minutes for a run to appear and proceeds once both jobs pass. A
+   failed or missing job, or a change of checkout, stops publication. Rerun a
+   failed job on GitHub, then rerun the deploy. If a newer commit replaced the
+   run, deploy that commit.
 
    A commit that is not on main, such as a few fixes on top of the live
    version, needs a full run of its own with the same jobs passed. Start it
@@ -676,10 +684,12 @@ checks login, group and secure-token state before publishing the roster.
 Membership in the job group activates the new slot. Recovery discards a
 partially created staging account and repeats validation.
 
-Refresh the verified root helper before upgrading the worker. Its `reset`,
-`bootout`, and `maintain` operations use the existing root helper rule in
-sudoers. The worker runs the ordinary lease repair at startup and in disk
-maintenance. Drain before manually changing the roster.
+On a Mac without `myce dedicate`, refresh the verified root helper before
+upgrading the worker. The machine daemon on a dedicated Mac updates its helper
+after the worker binary changes. The helper's `reset`, `bootout`, and
+`maintain` operations use the existing root helper rule in sudoers. The worker
+runs the ordinary lease repair at startup and in disk maintenance. Drain
+before manually changing the roster.
 
 `darwin_job_repair` gives the next hourly repair time. If the same repair
 step fails again for the same withheld accounts, `darwin_job_cleanup`
@@ -1303,10 +1313,9 @@ private inventory:
 A `queue-backup.bin` belongs to the retired replicated queue, and this release
 can't read it.
 
-[Restore the database](#schedule-queue-backups) onto an empty local store,
-install the configuration, and mount the share. Before making the recovered
-queue reachable by workers or producers, follow the
-[checks for a restored backup](#schedule-queue-backups).
+[Restore and verify the database](#restore-an-independent-queue-backup) in an
+empty local store. Install the configuration and mount the share before making
+the recovered queue reachable by workers or producers.
 Files are served from the share at once. Every copy is read back once, because
 the record of earlier checks was on the lost disk, so `unchecked` starts high
 and falls. Jobs resume from the checkpoint the backup knows, which can be up
@@ -1406,6 +1415,10 @@ cannot adopt the process tree, or receives no result acknowledgement, it
 keeps the attempt files for operator recovery. Its worker state root holds
 the path, time and reason in `preserved/ATTEMPT.json`. Check custody and
 retrieve any unique files before releasing one of these directories.
+If file storage refuses a failed job's report, the job's failure names the
+file. A worker whose policy allows retained data saves just the refused
+report in `preserved/ATTEMPT.reports/` when it can. A successful re-upload,
+a switch to no retained data, or expiry of the job record removes the copy.
 
 ### Publisher trust
 
@@ -1429,6 +1442,33 @@ start (`systemctl --user show myce-queue.service -p MainPID,InvocationID`,
 or a new PID in `launchctl list`), then run
 `myce status --sections machines --json`. Confirm `queue_release` is the
 expected release and every online worker is `fresh`.
+
+## Update a single hub built from source
+
+If the queue and its only worker were installed from a checkout, update the
+source in that checkout and build it:
+
+```sh
+go build -o myce ./v7/cmd
+```
+
+Find the worker's ID with `myce status --sections machines`. Run
+`myce host off HOST --wait --timeout 30m` with that ID. Wait for
+`"quiescent": true` before stopping the worker. If the wait times out, check
+`myce host status HOST`.
+
+Stop the drained worker with `systemctl --user stop myce-worker.service` on
+Linux or `launchctl bootout "gui/$(id -u)/local.mycelium.worker"` on macOS.
+Then reinstall both roles:
+
+```sh
+./myce install queue
+./myce install worker
+```
+
+The queue restarts briefly and keeps its jobs and saved settings. Check
+`myce status --sections machines` for a fresh worker check-in after the
+restart, then run `myce host on HOST` to accept work again.
 
 ## Rolling fleet upgrades
 
@@ -1501,8 +1541,13 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 
 ## Recover
 
+- **Initial install stopped partway.** Fix the cause and rerun the installer.
+  Existing installations keep their saved settings.
 - [Worker restart and queue reconnect](#foreground-and-service-control)
-- [Queue backup, restore and relocation](#queue-backup-restore-and-relocation)
+- [Restore the queue from an independent backup](#restore-an-independent-queue-backup)
+- [Recover a damaged standby copy](#recover-a-damaged-standby-copy)
+- [Recover an empty installer journal after a Linux reboot](#recover-an-empty-private-installer-journal-after-a-linux-reboot)
+- [Other recovery procedures](#other-recovery-procedures)
 
 ## Foreground and service control
 
@@ -1538,8 +1583,9 @@ checking in as `DOWN`.
 
 ## Remove a worker for good
 
-Run `myce uninstall` on the worker. For a temporary departure, use `myce leave`
-and rejoin later.
+Run `myce uninstall` on the worker. On macOS, run it from the account that
+installed the worker. For a temporary departure, use `myce leave` and rejoin
+later.
 
 Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or
@@ -1548,8 +1594,18 @@ this machine holds without waiting for copies. Then uninstall stops the service 
 deletes the binary, configuration, credential copy, log and worker state. The
 [file cache helper](#let-the-worker-drop-file-cache) goes too, or uninstall
 prints the command that removes it where that needs a password.
-External data directories and NAS data stay in place. Keep the queue reachable
-until it finishes. If it stops partway through, run it again.
+On a Mac joined through the app, uninstall removes Mycelium's private data
+subfolder and leaves the chosen folder and any other files in it. You can
+choose the same folder when joining again. If the disk is disconnected or
+uninstall cannot verify that the data belongs to this installation, it reports
+the path it left behind. Older app installations used the chosen folder
+directly, so uninstall leaves its contents and reports their size when
+available. NAS data and other external storage stay in place. Keep the queue
+reachable until uninstall finishes. On macOS, uninstall stops the worker and
+removes its LaunchAgent before deleting worker data. If cleanup stops partway
+through, run uninstall again from the same account before rejoining. If
+uninstall reports a mounted disk inside worker data, eject that disk or
+restart the Mac, then run uninstall again.
 
 `myce uninstall --role queue` stops the local queue and deletes its state,
 including its jobs and database. Follow the queue backup procedures first.
@@ -1650,14 +1706,18 @@ background allowance set by `nas_copy_bytes_per_second` in `file-store.json`.
 refusals. The queue's log gives the cause of a refusal.
 
 The queue publishes `queue-backup.db`. Each pass copies
-one committed state to a file beside `queue.db`, checks every page and row
-there, then copies it to the mount and checks that copy before replacing the
-previous backup. After a restart the next pass waits until the published backup
-is as old as the interval. Allow local space for one copy of the database, and space on
-the mount for the previous backup and the new one. A pass refuses to replace a
+one committed state to a private staging file beside `queue.db`, checks every
+page and row there, then copies it to the mount and checks that copy before
+replacing the previous backup. Later passes update only changed pages in a
+plain database's local staging file. The stage occupies local space for one
+complete copy between passes. A restart discards that stage and waits until
+the published backup is as old as the interval. Allow space on the mount for
+the previous backup and the new one. A pass refuses to replace a
 backup of another queue or a newer one. Start a new queue once before adding
 `queue-backup.json`: a new queue refuses a directory that already holds other
 files.
+
+#### Restore an independent queue backup
 
 To restore, stop the queue, move the damaged `queue.db`, `queue.db-wal` and
 `queue.db-shm` aside and run `myce queue restore-backup BACKUP_FILE QUEUE_DIR`
@@ -1710,7 +1770,7 @@ clean-up goes on by itself, later.
 machine has then forgotten decisions it helped to confirm and votes it gave, and
 nothing on it shows that. If a machine that lacks the last decisions is all this one
 finds, the two can run the queue without them. If a disk was put back,
-[do this first](#run-the-queue-on-more-than-one-machine).
+[follow the disk-image recovery steps](#recover-a-damaged-standby-copy).
 
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and
@@ -1781,6 +1841,11 @@ second copy of project wheels. A decision goes ahead with one copy of a file if
 [no other place can take it or its time is up](design-queue-failover.md#how-it-works),
 and `myce health` counts those decisions.
 
+#### Send the queue's commits through a log
+
+For the startup error about damage, see
+[recover a damaged standby copy](#recover-a-damaged-standby-copy).
+
 The queue then moves into `standby/`, beside where it was. Each commit is synced
 to a log there before any reply leaves. The log writes a copy of the queue,
 `copy-*.db`, with a checksum for every page. At each start the queue proves every
@@ -1821,6 +1886,8 @@ ends, which is likely on a Mac. The queue then ends before it confirms that
 decision. The next start is without the change, and works on a new database in
 another folder, which that program doesn't have open.
 
+#### Recover a damaged standby copy
+
 If a start says that this machine's copy of the queue is damaged, a file in
 `standby/` isn't what the queue left, or `standby.proof` beside it doesn't show that
 the log there is whole. A damaged, missing or older file is found, and so is a
@@ -1837,7 +1904,7 @@ Find out on the other machines, because this one's list of them can be out of da
   queue.
 - **Nobody does, for certain.** Keep the folder. `myce queue copy` may still get the
   queue out of it, and says if the last decisions could be missing. Otherwise
-  [restore a backup](#schedule-queue-backups) into an empty directory.
+  [restore a backup](#restore-an-independent-queue-backup) into an empty directory.
 
 **If the whole disk of a machine was put back** from an image or a snapshot, or the
 queue's whole folder was, `standby.proof` is as old as the log and shows nothing:
@@ -1879,15 +1946,21 @@ tag and follow its
 After the move the old records stay in `member-ended`, with the cluster's
 private keys. The queue doesn't use that folder.
 
-### No release rollback
+### Roll back one v7 release
 
-v7 has no rollback to an earlier release. Recover with a
-[v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
-state. r6.77 can't read v7 state, and the cutover's
-[finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
-state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). The installer
-refuses an existing pre-v7 configuration before writing any files. Restore a
-backup only as one complete generation, below.
+The supported rollback is to the immediately preceding v7 release on the
+plain queue database, when the release instructions confirm compatibility.
+Stop the current queue before opening that same database with the previous
+binary. Keep its configuration, file stores and worker caches in place.
+Workers from either of the two releases can report to the queue during the
+change. A saved prefix for a pinned model can be resumed and verified by
+the previous worker.
+
+For other release pairs or an incompatible state change, follow the
+[v7 hotfix](#deploy-a-v7-hotfix) or restore a complete generation as described
+below. The pre-v7 queue format is outside this rollback path. r6.77 cannot
+read v7 state, and [finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover)
+retired its rollback state ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
 
 ### Preserve one complete generation
 
@@ -1932,7 +2005,7 @@ and permissions; generate native service metadata rather than copying units.
    never apply a destructive sync to the backup. Compare SHA-256 manifests,
    including non-default roots, and verify permissions/modes separately.
 5. Run SQLite `PRAGMA integrity_check` on the local restored DB before activation.
-   Do not vacuum as part of relocation. Restore all state before starting a fresh
+   Keep the verified backup. Restore all state before starting a fresh
    installation; never expose an empty DB or newly generated identity. Run
    `myce queue claim` only on the queue that replaces the source, never on a
    rehearsal copy. Use the
@@ -2074,12 +2147,20 @@ queue host. Status shows the result of each.
 myce host status HOST [--wait] [--history]
 myce host off HOST [--wait] [--timeout 30s]       # finish running work, take no more
 myce host off HOST --stop [--wait]                # take no more; requeue running work
-myce host on HOST                                 # undo off
+myce host on HOST                                 # release your hold
 myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
 myce host profile HOST --shared=false
 myce host off HOST DEVICE --reason TEXT
 myce host on HOST DEVICE
 ```
+
+Plain `host off` keeps one hold per agent session on the host or device.
+`host on` releases that session's hold and shows any remaining owners,
+reasons, creation times where known, and commands to lift them. If holds
+remain and yours could not be released, the command exits nonzero. Older
+clients and shells without an agent session share a separate hold. To lift
+one specific hold, use
+`myce host on HOST --hold ID`. The queue logs explicit maintenance lifts.
 
 For a **timed hold**, name the exceptions once on the machine.
 
@@ -2107,15 +2188,20 @@ If a release needs to check its packages on a machine held for its project, use
 `--only PROJECT,extension-check`. This also allows other projects' package
 checks, which are usually short.
 
-Holds follow the machine ID across departure and rejoin. Before returning
+Timed holds follow the machine ID across departure and rejoin. Before returning
 to a queue release without timed holds, list them with `myce host status HOST`
 for each affected machine. **The old queue stops enforcing them.** Wait for
 expiry or arrange ordinary maintenance first if the restriction must continue.
 The records survive older machine writes. Returning to a supporting release
 restores enforcement until the original deadline.
 
+Before rolling back to a queue without per-session maintenance, record
+the plain holds and coordinate with their owners. The older queue uses one
+reason per host or device. Its next machine write drops the individual records,
+and one `host on` can reopen the host for everyone.
+
 Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Host status shows the installed
+give-up deadlines still apply. Host status shows the installed
 role and slice, interactive reserve, attempts and holds. With `--wait`, host
 maintenance waits for a fresh report proving quiescence. A timeout leaves
 custody as recorded by the queue. See [shared interactive hosts](#shared-interactive-hosts)
@@ -2204,9 +2290,9 @@ a timer.
 
 ### Shared interactive hosts
 
-Use the normal queue-first release to install shared-host support. Subsequent
-profile edits take effect live. Choose a positive whole number of GiB for
-`BURST_GIB` based on the extra memory the owner needs during a busy period.
+Use the normal queue-first release to install shared-host support. Choose a
+positive whole number of GiB for `BURST_GIB` based on the extra memory the owner
+needs during a busy period. To enable the shared profile, drain the host first.
 
 ```sh
 myce host off HOST --wait --timeout 30m
@@ -2221,6 +2307,11 @@ requires a fresh, quiescent worker, including cleanup and any outstanding
 environment build offer. Check `interactive_reserve_gb` before resuming
 lending. To remove the override, use `myce host profile HOST --shared=false`
 in the same sequence. The installed role and slice still apply.
+
+To change an existing shared reserve, run the same `myce host profile HOST
+--shared=true --interactive-reserve-gb BURST_GIB` command while the worker is
+reporting fresh RAM readings. Running attempts keep their grants. A higher
+reserve can hold new offers until enough memory is available.
 
 A shared host is the last choice, because jobs there slow down whoever works on
 it. A job goes there only when no other host can start it about as soon: within
@@ -2252,7 +2343,7 @@ and deadline, even after the requesting job leaves. After five minutes
 the owner changes to `operator`. Follow `next` by draining the host with
 `myce host off HOST` and inspecting the worker logs for the stalled installer.
 The worker keeps the RAM reserved until both the stop call and the installer
-tree finish. Confirm quiescence before changing the profile or resuming.
+tree finish. Confirm quiescence before switching shared mode or resuming.
 
 ### Keep a computer's network quiet for a while
 

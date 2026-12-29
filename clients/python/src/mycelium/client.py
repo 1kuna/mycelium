@@ -20,6 +20,7 @@ import signal
 import sys
 from contextlib import contextmanager
 import socket
+import shlex
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -47,52 +48,38 @@ _READER_ORIGINS = {"job_spec", "extension"}
 _NOTIFY_SUBMIT_PATH = "/api/jobs/notify"
 _REPLICA_SUBMIT_PATH = "/api/jobs/replicas"
 _REPLICA_QUEUE_PATH = "/api/jobs/replicas/queue"
-QUEUE_RETRY_WINDOW = 120.0
 
 
 class _QueueRecovery:
-    """Back off across consecutive failures, bounded by the caller for waits."""
+    """Back off across consecutive failures within the caller's deadline."""
 
     def __init__(self, clock, jitter):
         self.clock = clock
         self.jitter = jitter or random.random
-        self.deadline = None
         self.delay = RECOVERY_PERIOD
         self.last_error = None
         self.pressure = Pace(jitter=jitter)
 
-    def expired(self, owner_end):
-        return (self.deadline is not None
-                and (owner_end is None or self.deadline < owner_end)
-                and self.clock.monotonic() >= self.deadline)
-
-    def error(self):
-        return TimeoutError(f"queue still unavailable after {QUEUE_RETRY_WINDOW:g}s of retries")
-
-    def end(self, owner_end):
-        if self.deadline is None:
-            return owner_end
-        return self.deadline if owner_end is None else min(self.deadline, owner_end)
-
     def pause(self, error, owner_end, started, *, waiting=False, verbose=True):
         now = self.clock.monotonic()
-        if isinstance(error, APIError) and error.status == 429:
+        busy = isinstance(error, APIError) and error.status == 429
+        if self.last_error is None and verbose:
+            if busy:
+                notice = "queue is rate limiting requests; retrying"
+            elif waiting:
+                notice = "queue stalled or unreachable, still waiting for job status"
+            else:
+                notice = "queue appears to be restarting; retrying"
+            print(f"myce: {notice}", file=sys.stderr)
+        self.last_error = error
+        if busy:
             self.pressure.observe(now - started)
             delay = self.pressure.next(now, error=error)
         else:
-            if self.last_error is None:
-                if waiting:
-                    if verbose:
-                        print("myce: queue stalled or unreachable, still waiting for job status", file=sys.stderr)
-                else:
-                    self.deadline = now + QUEUE_RETRY_WINDOW
-                    print("myce: queue appears to be restarting; retrying", file=sys.stderr)
-            self.last_error = error
             factor = 1 + self.jitter()
             delay = max(min(10.0, self.delay * factor), getattr(error, "retry_after", 0) * factor)
             self.delay = min(10.0, 2 * self.delay)
-        end = self.end(owner_end)
-        self.clock.sleep(delay if end is None else min(delay, max(0, end - now)))
+        self.clock.sleep(delay if owner_end is None else min(delay, max(0, owner_end - now)))
 
 
 class UnsupportedTLSRuntimeError(RuntimeError):
@@ -238,7 +225,8 @@ class EntryInterrupted(KeyboardInterrupt):
 
     def __init__(self, job_id: str, project: str, key: str):
         super().__init__(f"detached; job {job_id} continues; re-attach: repeat the call with "
-                         f"the same key={key!r} (project {project!r}); cancel explicitly: myce cancel {job_id}")
+                         f"the same key={key!r} (project {project!r}); cancel explicitly: "
+                         f"myce cancel {shlex.quote(job_id)} --project {shlex.quote(project)}")
         self.job_id, self.project, self.key = job_id, project, key
         self.cancelled = False
 
@@ -347,6 +335,18 @@ def _report_wait(job, previous):
     if notice and notice != previous:
         print(f"{job['id']} {job['state']}. {notice}", file=sys.stderr)
     return notice
+
+
+def _require_result(job, *, extension=False):
+    if job.get("files_expired"):
+        raise APIError(410, json.dumps({
+            "code": "result_expired", "error": "stored job files expired after the retention window"}))
+    if job["state"] == "succeeded":
+        return
+    if extension:
+        raise APIError(409, json.dumps({
+            "code": "job_" + job["state"], "job_id": job["id"], "error": _failure_message(job)}))
+    raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
 
 
 def _job_reply(reply: Any) -> dict[str, Any]:
@@ -498,8 +498,7 @@ def _lower_pin(spec: dict[str, Any]) -> None:
 
     The pin becomes the host list, device selector or target it names plus its
     reason, which is exactly the hard pin a previous-release queue enforces.
-    The checks and messages mirror the queue's pinRule; a refused pin raises
-    ValueError("job_placement_invalid: ...") before anything is sent.
+    A refused pin raises ValueError("job_placement_invalid: ...") locally.
     """
     advanced = spec.get("advanced")
     pin = advanced.get("pin") if isinstance(advanced, dict) else None
@@ -513,9 +512,8 @@ def _lower_pin(spec: dict[str, Any]) -> None:
     if len(named) != 1:
         refuse("advanced.pin names exactly one of host, device or target")
     reason = str(pin.get("reason") or "")
-    category, colon, detail = reason.strip().partition(":")
-    if not colon or not detail.strip() or category not in ("architecture", "data_residency"):
-        refuse('advanced.pin.reason starts with "architecture:" or "data_residency:" and says why')
+    if not reason.strip():
+        refuse("advanced.pin.reason is required")
     key, value = named[0], str(pin[named[0]])
     gpu = (spec.get("needs") or {}).get("gpu") or {}
     holders = [place for place in (advanced, spec) if isinstance(place.get("requirement_reasons"), Mapping)]
@@ -626,6 +624,9 @@ class Client:
                 return False
             return Client._retryable(cause, policy)
         cause = error.reason if isinstance(error, URLError) else error
+        if (policy in {"read", "keyed"} and isinstance(error, URLError)
+                and not isinstance(cause, OSError)):
+            return False
         if isinstance(cause, ssl.SSLError):
             # Only known broken-record/connection failures are recoverable.
             # Unknown TLS failures (including installed pin mismatches) fail closed.
@@ -675,17 +676,12 @@ class Client:
         backoff = Backoff(jitter=self._jitter)
         while True:
             started = self._clock.monotonic()
-            if recovery is not None and recovery.expired(end):
-                raise recovery.error() from recovery.last_error
-            attempt_end = recovery.end(end) if recovery is not None else end
-            remaining = None if attempt_end is None else attempt_end - started
+            remaining = None if end is None else end - started
             if remaining is not None and remaining <= 0:
                 raise expired()
             try:
                 return operation(remaining)
             except REQUEST_ERRORS as error:
-                if recovery is not None and recovery.expired(end):
-                    raise recovery.error() from error
                 if not self._retryable(error, policy):
                     raise
                 if recovery is not None:
@@ -781,7 +777,7 @@ class Client:
                 with self._open_request(request, timeout=remaining, replay_safe=replay_safe) as response:
                     reply = _read_reply(response)
                     return reply if raw else json.loads(reply)
-            attempt_end = None if remaining is None else self._clock.monotonic() + remaining
+            attempt_end = end
             if deadline is not None:
                 attempt_end = deadline if attempt_end is None else min(attempt_end, deadline)
             return self._watched(method, path, run, deadline=attempt_end)
@@ -1024,11 +1020,7 @@ class Client:
                                     "extension": extension, "submission_key": key, "authoring_origin": "extension",
                                     "files": files, **({"after": copy.deepcopy(dict(after))} if after is not None else {})},
                                    timeout=timeout, notify=notify)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "job_" + job["state"], "job_id": job["id"],
-                "error": _failure_message(job)}))
+        _require_result(job, extension=True)
         self.download_results(job, outputs)
         return job
 
@@ -1436,10 +1428,7 @@ class Client:
         Queue/worker paths are never interpreted as local paths.
         """
         job = self.get(job_id)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+        _require_result(job)
         ref = (job.get("output_refs") or {}).get(artifact)
         if ref is None:
             raise APIError(404, json.dumps({"code": "artifact_unknown", "error": "accepted artifact not found"}))
@@ -1456,10 +1445,7 @@ class Client:
         """
         if isinstance(job, str):
             job = self.get(job)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+        _require_result(job)
         refs = dict(job.get("output_refs") or {})
         fan_out = job.get("fan_out") or {}
         pieces = fan_out.get("results") or {}
@@ -1477,10 +1463,7 @@ class Client:
                         "code": "job_reply_invalid", "error": "queue returned an invalid fan-out piece",
                     }))
                 if child["state"] == "succeeded":
-                    if child.get("files_expired"):
-                        raise APIError(410, json.dumps({
-                            "code": "result_expired", "error": "stored job files expired after the retention window",
-                        }))
+                    _require_result(child)
                     pieces[key] = child
         for key, piece in pieces.items():
             for name, ref in (piece.get("output_refs") or {}).items():
@@ -1569,22 +1552,20 @@ class Client:
                project: str | None = None, since: str | None = None,
                limit: int | None = None, before: str | None = None,
                sections: str | None = None, snapshot: bool = False) -> dict[str, Any]:
-        """Return the compact status view: counts, alert_groups, hyphas, jobs, paused.
+        """Return fleet status with compact job and machine rows.
 
-        The default is a few KB: running/waiting jobs with full IDs and reasons,
-        paused jobs grouped by project and reason with their ids, one row per
-        hypha. snapshot=True returns the summary snapshot shape (full current
-        job and machine objects) for callers that need it; any of full, jobs,
-        limit, before or sections also returns a snapshot. Job reasons are
-        last committed facts; sections="jobs" opts into fresh diagnostic planning.
-        sections accepts a comma-separated selection of jobs,machines,storage,
-        work,health,usage,diagnostics,idle, with current machine state only.
-        full=True restores every existing field and all retained jobs. The queue streams one consistent document;
-        this method materializes the returned dict in client memory.
-        jobs="recent" adds a capacity-sized terminal
-        page; jobs="all" pages history; jobs="active" keeps current/cleanup work.
-        For completion, wait() or wait_many() blocks until a job ends.
-        project/since (queued-at RFC3339) filter jobs only.
+        By default, job rows cover current work. full=True adds plan details,
+        idle slots and detailed machine rows, and defaults to all retained
+        jobs. snapshot=True is accepted for compatibility and uses the same
+        response shape.
+        sections selects comma-separated sections: jobs, machines, health,
+        alerts, work, idle, storage, usage, diagnostics. Selecting machines
+        includes detailed current machine rows.
+        jobs="recent" adds a page of finished jobs. jobs="all" includes
+        retained jobs, and jobs="active" selects current and cleanup work.
+        Use limit and before to page job rows. project and since filter jobs;
+        since accepts a queued-at RFC3339 timestamp or a duration like "2h".
+        Use wait() or wait_many() to wait for completion.
         """
         query = {key: value for key, value in {
             "detail": "full" if full else None, "jobs": jobs, "project": project,
@@ -1716,9 +1697,19 @@ class Client:
             "if_revision": current.get("pause_revision", 0),
         })
 
-    def cancel(self, job_id: str) -> dict[str, Any]:
-        """Acknowledge no future execution with an idempotent cancellation."""
-        reply = self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
+    def cancel(self, job_id: str, *, project: str | None = None) -> dict[str, Any]:
+        """Cancel by ID. Pass project to verify ownership before sending the request."""
+        scope = ""
+        if project is not None:
+            if not project:
+                raise ValueError("project must be nonempty")
+            job = self.get(job_id)
+            owner = job["spec"]["project"]
+            if owner != project:
+                raise ValueError(f"job {job['id']} belongs to project {owner!r}")
+            job_id = job["id"]
+            scope = "?" + urlencode({"project": project})
+        reply = self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel{scope}", {}, replay_safe=True)
         return _cancellation_reply(reply)
 
     def withdraw_replica(self, job_id: str) -> dict[str, Any]:

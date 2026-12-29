@@ -950,7 +950,7 @@ func (s *Stager) installFile(ctx context.Context, ref contract.FileRef, path str
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
+	defer os.RemoveAll(work)
 	tmp := filepath.Join(work, "data")
 	if err := fetch(withLanding(ctx, hold, bytes), tmp); err != nil {
 		return err
@@ -1173,7 +1173,7 @@ func (s *Stager) PruneStaging() error {
 		return err
 	}
 	for _, entry := range entries {
-		// Older workers clean all of tmp on rollback.
+		// The partial directory is shared with adjacent releases.
 		if entry.IsDir() && entry.Name() == "partial" {
 			continue
 		}

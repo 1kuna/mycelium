@@ -186,13 +186,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 				r.giveBackGPUServer(gpu)
 			}
 		}()
-		gpu.serve(&s)
 	}
-	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers)
+	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers, gpu)
 	if err != nil {
 		return nil, err
 	}
-	gpu.grant(p)
 	if err := r.host.admit(p); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
@@ -340,6 +338,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}()
 	go relaySupervisorDiagnostics(diagnostics)
 	abort := func(err error) (contract.Process, error) {
+		var attachmentErr error
+		if p.needsAttachment() {
+			// Keep the supervisor available to prove session membership
+			// while draining the launcher. It has no authority to start
+			// the command until the worker writes the final go-ahead.
+			attachmentErr = g.kill()
+		}
 		hold.Close()
 		cmd.Process.Kill()
 		out.Close()
@@ -347,15 +352,15 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		cmd.Wait()
 		exitR.Close()
 		if p.needsAttachment() {
-			if cleanupErr := g.kill(); cleanupErr != nil {
+			if attachmentErr != nil {
 				if errors.Is(err, contract.ErrImageCopyUnavailable) {
 					// A failed copy attachment is a host wait and never
 					// triggers another launch on this attempt.
-					err = errors.Join(err, fmt.Errorf("confirm environment attachment teardown: %w", cleanupErr))
+					err = errors.Join(err, fmt.Errorf("confirm environment attachment teardown: %w", attachmentErr))
 				} else {
 					// Keep overlay errors out of the fallback while
 					// attachments may still be in use.
-					err = fmt.Errorf("settle failed environment attachment (%v): %w", err, cleanupErr)
+					err = fmt.Errorf("settle failed environment attachment (%v): %w", err, attachmentErr)
 				}
 			}
 		} else if p.Policy.JobUser != "" || s.GPUServer {

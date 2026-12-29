@@ -11,7 +11,7 @@ command -v myce
 
 The queue and every worker keep that file on the fleet's release. On a computer that only submits jobs, run `myce upgrade` to bring it to the same release.
 
-Ask the owner for custom install paths. Leave credential files private.
+Leave credential files private.
 
 ## Make the usual test command use Mycelium
 
@@ -36,9 +36,8 @@ remote pytest arguments.
 
 Check a passing and a failing run with uncommitted edits. In the same change,
 remove reminders and hooks whose only purpose was to send tests to Mycelium.
-Then ask a fresh agent to run the tests, and another to run them in several
-groups, without naming Mycelium. If work stayed local unexpectedly, fix the
-default command.
+Then ask a fresh agent to run the tests without naming Mycelium. If work stayed
+local unexpectedly, fix the default command.
 
 ## Try a fresh project on a laptop
 

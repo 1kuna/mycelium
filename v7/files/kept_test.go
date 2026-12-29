@@ -450,9 +450,21 @@ func TestKeptFilesMakeWayForWork(t *testing.T) {
 	f.settle(nil)
 	f.want(ref.SHA256, "a", "queue-host")
 	f.join("b", lent, false)
-	a.stager.sweep.(*sweeper).refused.Store(1)
+	sweep := a.stager.sweep
+	SetDisk(sweep, func(string) (uint64, uint64, error) { return 500 * lent, 1000 * lent, nil })
+	ctx := WithWriteOwner(f.t.Context(), contract.AttemptRef{Job: "launch", Attempt: 1})
+	if err := sweep.Trim(ctx, a.cache, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckHeadroom(ctx, sweep, a.cache, lent); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("launch write with a kept file in the way: %v", err)
+	}
+	f.want(ref.SHA256, "a", "queue-host")
 	f.settle(map[string]int{ref.SHA256: 2})
 	f.want(ref.SHA256, "b", "queue-host")
+	if err := CheckHeadroom(ctx, sweep, a.cache, lent); err != nil {
+		t.Fatalf("launch write after moving the kept copy: %v", err)
+	}
 }
 
 // A machine that announced a changed file list the queue has not received

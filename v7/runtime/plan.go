@@ -25,6 +25,8 @@ type plan struct {
 	ExternalEngine bool   `json:"external_engine,omitempty"`
 	EngineDir      string `json:"engine_dir,omitempty"`
 
+	ManageSidecarStop bool `json:"manage_sidecar_stop,omitempty"`
+
 	Ref         contract.AttemptRef  `json:"ref"`
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
@@ -128,7 +130,7 @@ var secretEnv = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin}
 // buildPlan turns a ProcessSpec into a plan. renumber is true when the host
 // binds only the attempt's device nodes, so the job's view of its cards
 // starts at ordinal 0.
-func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(sandbox bool) bool) (*plan, error) {
+func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(sandbox bool) bool, gpu *gpuServer) (*plan, error) {
 	if len(s.Command) == 0 || s.Command[0] == "" {
 		return nil, fmt.Errorf("runtime: empty command")
 	}
@@ -154,6 +156,10 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	base := map[string]string{}
 	for k, v := range s.Env {
 		base[k] = v
+	}
+	if gpu != nil {
+		base["CUDA_MPS_PIPE_DIRECTORY"] = gpu.dir
+		base["CUDA_MPS_LOG_DIRECTORY"] = gpu.dir
 	}
 	if base["TMPDIR"] == "" {
 		base["TMPDIR"] = s.Dirs.Tmp
@@ -221,7 +227,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		return out
 	}
 
-	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, RAMProbe: s.RAMProbe,
+	p := &plan{ManageSidecarStop: s.ManageSidecarStop, Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, RAMProbe: s.RAMProbe,
 		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	if testChild {
 		p.TestScratch = os.Getenv(testScratchEnv)
@@ -351,6 +357,10 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 				pol.Hide = append(pol.Hide, cache)
 			}
 		}
+	}
+	if gpu != nil {
+		p.GPUServer = gpu.dir
+		pol.Write = append(pol.Write, gpu.dir)
 	}
 	p.Policy = pol
 	p.PrivateData = s.PrivateData

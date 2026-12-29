@@ -70,9 +70,9 @@ product minus what the rulings retired.
 - A job is a plain command (`myce run -- CMD`), an adapter entry in the
   project's `.mycelium/adapter.yaml`, a batch YAML (`myce submit`), or a
   registered extension. All lower to one wire `Spec`.
-- A job states needs, not hosts: platforms it supports, hard minimums with
-  reasons, tools, network, environment lock, targets. A host, device or target
-  is named only through one reasoned `advanced.pin`.
+- A job states the platforms it supports, hard minimums with reasons, tools,
+  network, environment lock and targets. Use one reasoned `advanced.pin` if a
+  particular host, device or target is needed, including for tests.
 - No GPU-to-CPU fallback unless `advanced.allow_cpu_fallback`.
 - Classes are `production`, `interactive`, `deadline`, `experiment` (default),
   `ci`, `test`, `batch`, `rollout` and `eval`. Production comes first,
@@ -480,7 +480,7 @@ different stdout.
 | Command | Flags and forms | Exit codes |
 |---|---|---|
 | `myce run [flags] -- CMD...` runs the checkout as it is on disk, or an empty directory outside one or with `--portable=false` | `--gpu cuda\|xpu\|metal`, `--cpu N`, `--project` (default: the checkout's project, `default` outside one), `--class`, `--deadline RFC3339`, `--name`, `--os macos\|linux`, `--detach`, `--wait`, `--out DIR` (requires `--output` outside a checkout), `--output NAME` (repeat; keep for `result` or `--out`), `--input PATH\|DEST=PATH` (repeat; also send a local file or folder), `::: VALUE...` after `CMD` (one run per value), `--key`, `--supersedes ID`, `--notify TARGET` (env `MYCE_NOTIFY`, overridden by `--wait` or `--out`) | the command's own code with `--wait`; 125 Mycelium/run failure; 126 detached (Ctrl-C), job continues; 64 usage |
-| `myce run --entry NAME [--adapter PATH] [--platform P] [--input DEST=PATH]... [--wait\|--out DIR] [-- ARGS]` | adapter entry; `--gpu --cpu --project --name --detach --output` refused with an entry | as above; 75 `submission_busy` after 30 minutes behind a concurrent run from the same checkout |
+| `myce run --entry NAME [--adapter PATH] [--platform P] [--input DEST=PATH]... [--wait\|--out DIR] [-- ARGS]` | adapter entry; accepts `--os`, `--name`, `--detach`, the adapter project via `--project`, and `--output` for entries with retained worker data; refuses `--gpu` and `--cpu` | as above; 75 `submission_busy` after 30 minutes behind a concurrent run from the same checkout |
 | `myce submit [--files-from DIR] job.yaml` | prints the job ID | 0/1 |
 | `myce init [--entry NAME] [--resumable] [--lock FILE] [--python VER] [-- CMD]` | writes an adapter entry | 0/1 |
 | `myce spec check [--resolve] [--smoke] [--package-cache DIR] [--inspect-nas] [--files-from DIR] [--entry NAME] [--platform P] [--json] FILE [-- CMD]` | offline check; `--resolve` asks the queue (read-only); `--smoke` stages and runs locally, offline | 0/1 |
@@ -489,8 +489,8 @@ different stdout.
 | `myce wait JOB... [--timeout D]` | follows every named job in batches, then prints what they printed and why any failed | 0 when all succeeded, 1 failure, 5 a hold to fix or only stalled jobs left |
 | `myce result JOB --out DIR [--attempt N]` | verifies size and SHA-256 | 0; nonzero with the code on stderr (`result_expired`, ...) |
 | `myce logs JOB [--follow]` | | |
-| `myce pause JOB --reason TEXT [--until RFC3339] [--yield --project P [--confirm-restart]]`, `myce resume JOB` | | |
-| `myce cancel [--wait] [--timeout D] JOB`, `myce cancel [--wait] --project P --key K` | | 75 release still pending at the deadline |
+| `myce pause JOB --reason TEXT [--project P] [--until RFC3339] [--yield [--confirm-restart]]`, `myce resume JOB` | Pause checks the job against the checkout's project or `--project`. | |
+| `myce cancel [--wait] [--timeout D] JOB... [--project P]`, `myce cancel [--wait] --project P --key K` | ID cancellation checks every job against the checkout's project or `--project` before sending cancellations. | 75 release still pending at the deadline |
 | `myce notify set TARGET --project PROJECT`, `myce notify attach JOB_ID TARGET`, `myce file put [--project P] FILE`, `myce file get --size-bytes N SHA256 DEST` | | |
 | `myce extension init [--name N] [--gpu P] FOLDER`, `myce extension add [--local] FOLDER`, `myce extension list [--gpu P --device N]`, `myce extension check --static [--digest SHA256] FOLDER`, `myce extension check --gpu P [--device N] [--digest SHA256] [--host H] [--timeout D] [--reserve] NAME@VERSION` | `check` runs the registered variant's check as a queue job (project `extension-check`, keyed by the printed check ID) pinned to the host and device, and prints the r6.77 report line, `check ID ...` and `PASS check NAME@VERSION` | 0 passed; 1 failed or refused |
 | `myce dev -- CMD` | disposable queue, 2 fake workers by default; sets `MYCE_QUEUE`/`MYCE_TOKEN` in the child env | the child's code |
@@ -503,6 +503,10 @@ Every queue command takes `--config`, `--queue` (env `MYCE_QUEUE`), `--token`
 `queue_stalled` only when `GET /api/ping` shows the queue stopped making
 progress. While the queue works but a call goes unanswered, they say so on
 stderr and keep waiting.
+
+The Python client retries safe reads and keyed submissions through queue
+throttling and restarts until the caller's deadline, with a reason on stderr.
+Permanent refusals return immediately.
 
 `myce status --json` keeps `jobs[].{id,name,project,state,machine,since}` and
 `local.{queue,host}` (the menu-bar app decodes them), and the app runs
@@ -721,31 +725,19 @@ pipeline messages. Their temporary directories use the volatile view.
 
 In the `v7/` directory of the one module (`mycelium/v7/...`).
 
-### 4.2 Packages and one-way imports
+### 4.2 Packages
 
-```
-v7/contract   shared types; imports nothing from v7
-v7/store      <- contract                  SQLite facts, replay batches and durable apply
-v7/core       <- contract, store           queue authority; implements contract.Queue
-v7/learn      <- contract                  estimates (pure)
-v7/pour       <- contract                  planner (pure)
-v7/files      <- contract                  blob store, NAS copies, tus, transfer, stager, sweep
-v7/api        <- contract                  HTTP handler, status, page, health, delivery
-v7/env        <- contract                  environments, extensions, variants, resolve, portability
-v7/author     <- contract                  adapter and batch YAML, source freeze, receipts, init, smoke
-v7/runtime    <- contract                  process launch, isolation, custody, freeze (build tags)
-v7/probe      <- contract                  inventory, samplers, owner signals, fake inventory
-v7/worker     <- contract                  worker loop and move path
-v7/client     <- contract                  Go HTTP client (consumer + WorkerAPI)
-v7/cli        <- contract, client, author  myce commands
-v7/install    <- contract, client          install, join, invite, service units, release
-v7/dev        <- every package             myce dev
-v7/cmd        <- every package             main wiring
-```
-
-Only `cli` imports `client` and `author`; only `dev` and `cmd` import across
-pieces. Every other cross-piece call goes through a contract interface or
-function type, wired in `v7/cmd`.
+| Packages | Responsibility |
+| --- | --- |
+| `contract` | Shared types and interfaces. It imports no other v7 package. |
+| `core`, `store`, `standby` | Queue authority, SQLite persistence and replicated queue copies. |
+| `pour`, `room`, `learn` | Placement, resource budgets and learned estimates. |
+| `api`, `client`, `cli`, `author` | HTTP routes and delivery, Go client, commands, and job and adapter authoring. |
+| `files`, `localfs`, `env` | Blob transfer and storage, local filesystem operations, and environment preparation. |
+| `worker`, `runtime`, `probe` | Worker loop and attempt custody, process execution, and machine measurements. |
+| `body`, `follow`, `wsl` | Linux guest execution, checkpoint and relocation coordination, and the WSL bridge. |
+| `install`, `machine`, `winaccount` | Fleet setup and upgrades, host care, and the Windows job account. |
+| `dev`, `scenario`, `cmd` | Disposable fleet for development, whole-system tests, and executable wiring. |
 
 ### 4.3 Data flow
 

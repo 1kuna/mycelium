@@ -20,12 +20,13 @@ waiting line and a running line if they see those stages. Progress goes to
 stderr. `myce wait --summary` and multi-job waits skip the individual stages.
 An attached `myce run` and `myce logs ID` show the recorded reason for each retry.
 Failed commands include the cause, exit code, available last output and
-next step. With `myce wait --summary`, success reports only outcome counts.
+next step. `myce wait --summary` prints outcome counts on stdout.
 For production jobs and jobs with `worker_data: ephemeral`, summary reports
 give the cause and exit code on failure, with a `myce logs ID` command when
 logs are enabled. Jobs with `logs: none` have no log excerpt.
 Save each ID as it is printed, even if that submission then reports an error.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
+The wait tells you how to fetch retained outputs on stderr.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
 outputs add the piece key to the path. Use `--verbose` for status, retry
@@ -48,6 +49,11 @@ share a cause share a line. Other running jobs keep the wait open. The
 stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
 wait through. Read `myce logs ID` to see the last output.
 
+`myce run` returns the command's own exit code, or 1 for another failed or
+cancelled job. 125 means starting, waiting or downloading failed, which can
+happen after the command succeeded. 126 means it stopped waiting and the job is
+still there. Both print how to continue.
+
 ### Stalled or slow
 
 `stall` in `myce status ID --json` and wait replies means a running command
@@ -61,7 +67,8 @@ pieces have.
 
 A job is never called stalled without a finished run to compare with, in the
 `interactive` class, or on a GPU whose activity the worker can't
-read (Metal, and CUDA through WSL). `quiet_seconds` in job status still says
+read (Metal, and CUDA through WSL). Give different commands different
+`--name` values so each is judged against its own history. `quiet_seconds` in job status still says
 how long a measured command has been silent. A hung job that keeps printing or
 computing isn't detected; put a time limit in the command if you know one.
 
@@ -102,14 +109,18 @@ after an unconfirmed submit.
 
 ## Holds
 
-A waiting job has exactly one reason from the queue's current plan, shown as
-`hold` in `myce status JOB_ID --json`. `hold.owner` says who clears it and
+For why a job hasn't started, use `myce status JOB_ID`. Add `--json` for
+placement details. `hold.owner` says who clears the hold and
 `hold.next` is their next action. When Mycelium owns the wait, let it continue.
 Scheduled machine returns are shown when there is one.
 `hold.detail` can name the measured requirement or the job it waits behind.
 Read `variant_advice` beside the hold for possible changes or a predicted
 opening. For a fan-out, check `piece_holds` for the remaining pieces and
 their next actions. Check recorded pause reasons before resuming any work.
+
+For an `after:` job, `dependency.ready_at` marks when the queue bound the
+upstream outputs. Compare it with `queued` and `assigned_at` to separate
+dependency wait from time awaiting a grant.
 
 `portability` reports `eligible_machines` out of `fleet_machines` under the
 project's placement policy. Each `blocked` entry names a `machine`, `cause`
@@ -143,8 +154,12 @@ observed by the planner.
 | `extension_device_hold` | operator | The operator excluded this extension digest from the fitting card. It clears when another eligible device opens or the operator removes the hold. |
 | `custody_unconfirmed` | operator | An earlier attempt's reservation lacks exact release evidence. Send the operator the machine and attempt IDs from the hold. |
 | `owner_busy` | operator | The owner's machine is switched Off, or the owner's use leaves no room. |
-| `project_limit` | operator | The project's limit or the fan-out's `max_concurrency` is reached. |
+| `project_limit` | operator | The fan-out has reached its `max_concurrency`. A slot opens when a running piece finishes. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
+
+**Worker launch busy.** The job stays queued. Mycelium prefers another eligible
+worker and can retry a sole eligible route on a normal placement pass.
+Operators can see worker launch refusals in `myce health`.
 
 Holds clear themselves or by their owner's action, and send no completion.
 Keep the same job and key through every hold. Send holds owned by someone
@@ -278,6 +293,8 @@ the loss in its history. A command failure still ends the job.
 - While a model downloads ahead of a grant, `hold.detail` shows the bytes
   received and an estimated time left once the worker measures a rate.
   A paused job can reuse partial files until disk reclamation evicts them.
+- In `myce status ID --json` a physical attempt’s `started_at` is queue receipt
+  and `worker_started_at` uses the worker clock. Clocks can differ.
 - After a result, use `worker_setup.staging_seconds` and `staged_bytes` for
   checkpoint and input staging, including local waits from grant receipt.
   `worker_setup.preparation_seconds` covers the rest of setup until the worker
@@ -300,7 +317,9 @@ the loss in its history. A command failure still ends the job.
   can receive a grant. If a worker loses build isolation, the job can use
   ordinary preparation without spending a retry. If the installer fails,
   `execution_cause.detail_code` and `execution_cause.reason` give the
-  classified failure and installer exit code. With logging enabled, `myce logs JOB`
+  classified failure and installer exit code. If a background build fails
+  before attempt 1, check `build_seconds` in `myce status JOB_ID --json`.
+  With logging enabled, `myce logs JOB`
   shows the last 4 KiB of installer output. Fleet-token holders can read job logs.
   `package_platform_unsupported` means a package has no build for that machine's
   platform. The job goes to another machine, or fails if none can run it. Use a
@@ -319,6 +338,9 @@ the loss in its history. A command failure still ends the job.
     `pools` (`gib` and `source` per pool).
   - `stop`: `kind` (such as `memory`, `preempt`, `owner`), `outcome`,
     `cause`, and `readings` (the pool sample behind the stop).
+
+For a command with new checkout contents, a RAM `guess` can use retained
+runs of the same command. The room wait explains when it does.
 
 Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
 in `advanced.disk`. The machine keeps the declared disk for the job until its
@@ -369,13 +391,3 @@ opportunities on the same slot.
 Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. A long suite loses its progress each time, so leave it at `normal`. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services.
 
 In Python, pass the same scheduling options to `run_command` or `run_entry` for preview and submission. Use `priority="low", preemptible=True` for safe restarts on spare capacity. Use `class_="deadline", deadline=...` with an owner-set RFC3339 time. A wait timeout only detaches the caller.
-
-## Read what happened
-
-- **Failed.** Follow `next` in the completion event or `myce status JOB_ID`, then use `myce logs JOB_ID` for details. If a background build fails before attempt 1, check `execution_cause.code`, `detail_code` and `build_seconds` in `myce status JOB_ID --json`. An owner-fixable launch refusal fails the job, and the log ends with `mycelium: launch refused (CODE): ERROR` when logging is enabled. Fix all reported causes before resubmitting. Attached runs return the command's failure code when available. `myce wait` exits 1 for failure or cancellation and 5 when the wait stops for a fix or a stall. After fixing a hold, wait again with the same IDs.
-- **Stalled.** The job has shown no CPU, disk, GPU, output or saved progress for far longer than finished runs of the same project and name took. It keeps running. Read `myce logs JOB_ID`. If it hangs, cancel it, fix the cause and resubmit. If it is working, continue with `myce wait --verbose IDS`. Give different commands different `--name` values so each is judged against its own history. Queueing, staging and waiting for room never count.
-- **Timing.** In `myce status ID --json` a physical attempt’s `started_at` is queue receipt and `worker_started_at` uses the worker clock. Use `worker_setup` for elapsed staging and preparation. Clocks can differ.
-- **Queued.** Keep the ID and key. Refresh `myce status JOB_ID` before reporting a delay. Read `hold.next` and `hold.owner` in `--json`. For an `after:` job, `dependency.ready_at` marks when the queue bound the upstream outputs. Compare it with `queued` and `assigned_at` to separate dependency wait from time awaiting a grant. Act on consumer holds, send operator holds to the operator and let Mycelium clear its own holds.
-- **Idle hardware with waiting work.** Run `myce health --summary` for grouped queue waits, individual repairs and device obstacles. Use `myce status --sections idle` for each slot's owner and next action. Only a verified capacity change shows what could start now. Respect project and class restrictions.
-- **Worker launch busy.** The job stays queued. Mycelium prefers another eligible worker and can retry a sole eligible route on a normal placement pass. Operators can see worker launch refusals in `myce health`.
-- **Paused.** Follow the status reason before using `myce resume JOB_ID`. An interrupted wait leaves the job running.

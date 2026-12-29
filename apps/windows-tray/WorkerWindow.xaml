@@ -32,12 +32,14 @@
             <TextBlock Text="{Binding Glyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16"
                        Margin="0,2,0,0" AutomationProperties.Name="{Binding State}" />
             <StackPanel Grid.Column="1">
-              <TextBlock Text="{Binding Title}" />
+              <TextBlock x:Name="StepTitle" Text="{Binding Title}" />
               <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" FontSize="12" Opacity="0.75"
                          Visibility="{Binding HasDetail, Converter={StaticResource Visible}}" />
-              <ProgressBar Height="4" Margin="0,6,0,0" Maximum="100" Value="{Binding Percent, Mode=OneWay}"
+              <ProgressBar Height="4" Margin="0,6,0,0"
+                           AutomationProperties.LabeledBy="{Binding ElementName=StepTitle}" Maximum="100" Value="{Binding Percent, Mode=OneWay}"
                            Visibility="{Binding Measured, Converter={StaticResource Visible}}" />
-              <ProgressBar Height="4" Margin="0,6,0,0" IsIndeterminate="True"
+              <ProgressBar Height="4" Margin="0,6,0,0"
+                           AutomationProperties.LabeledBy="{Binding ElementName=StepTitle}" IsIndeterminate="True"
                            Visibility="{Binding Unmeasured, Converter={StaticResource Visible}}" />
             </StackPanel>
             <TextBlock Grid.Column="2" Text="{Binding Elapsed}" Margin="12,0,0,0" FontSize="12" Opacity="0.75" />

@@ -91,7 +91,7 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	if err := p.supplyTools(ctx, root); err != nil {
+	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
 	return lockSelected(ctx, root, p, o, nil)
@@ -104,7 +104,7 @@ func PreviewEntry(ctx context.Context, adapterPath, entry string, o contract.Ove
 	if err != nil {
 		return contract.Submission{}, err
 	}
-	if err := p.supplyTools(ctx, root); err != nil {
+	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return contract.Submission{}, refusal(64, err.Error())
 	}
 	return preview(ctx, root, p, o)
@@ -121,6 +121,7 @@ type PortableOptions struct {
 	Resumable           bool
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
+	ReportNamed         func(total string, names []string)
 	CheckProject        func(string, []FileOwner) error
 	Command, Outputs    []string
 	Trials              []string // run Command once for each of these values
@@ -270,9 +271,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	const without = ", or add --lock none before -- to use the worker's own tools"
 	e, _, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
 		Lock: cmp.Or(lock, "none"), Python: python, Resumable: cmd.Resumable})
-	if errors.Is(err, errPythonVersion) {
-		return contract.Submission{}, nil, refusal(64, fmt.Sprintf("portable command: cannot tell the Python version for %s, commit a .python-version file such as 3.12, set requires-python in pyproject.toml, start the command with python3.X", lock)+without)
-	}
 	if err != nil {
 		reason := strings.TrimPrefix(err.Error(), "init: ")
 		if cmd.Lock == "" && lock != "" {
@@ -287,7 +285,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	if err := e.fold(); err != nil {
+	if err := e.FoldAuthoredAdvanced(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
 	if !production && suite.supplies("go") {
@@ -306,7 +304,10 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
 	sent.Homes = names.homes()
-	cmd.Discovery.Named = names.sent
+	var namedTotal string
+	if len(names.sent) > 0 {
+		cmd.Discovery.Named, namedTotal = names.reportNamed()
+	}
 	if len(pieces) > 0 {
 		cmd.Discovery.trial = pieces[0].Args
 	}
@@ -318,9 +319,12 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			e.Outputs = map[string]string{}
 		}
 		e.Outputs[WrittenFiles] = "results"
-		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
+		e.KeepOnFailure = append(e.KeepOnFailure, contract.KeepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
+	if e.pythonDefault {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
+	}
 	if empty == "" && (dir != "" || inferred) && !sent.Uncommitted() {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Sending checkout at "+sent.Base[:min(12, len(sent.Base))])
 	}
@@ -340,7 +344,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "--verified requires --reference OUTPUT=FILE")
 	}
 	if len(cmd.References) > 0 {
-		e.Reference, e.VerifiedOnly = manifest{}, cmd.VerifiedOnly
+		e.Reference, e.VerifiedOnly = contract.FileManifest{}, cmd.VerifiedOnly
 		if e.Outputs == nil {
 			e.Outputs = map[string]string{}
 		}
@@ -398,10 +402,10 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
 		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
-			requireTool(&e.spec, command[0])
+			requireTool(&e.Spec, command[0])
 			// Command Line Tools also ship xcrun, but lack simctl.
 			if command[0] == "xcrun" && len(command) > 1 && command[1] == "simctl" {
-				requireTool(&e.spec, "xcodebuild")
+				requireTool(&e.Spec, "xcodebuild")
 			}
 		}
 	}
@@ -419,6 +423,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if cmd.Resolve {
 		sub, err := preview(ctx, root, p, o)
 		return sub, nil, err
+	}
+	if cmd.ReportNamed != nil && len(cmd.Discovery.Named) > 0 {
+		cmd.ReportNamed(namedTotal, cmd.Discovery.Named)
 	}
 	if cmd.Qualify {
 		return trialInputs(ctx, root, p, o)
@@ -450,7 +457,7 @@ func trialInputs(ctx context.Context, root string, p selected, o contract.Overri
 		release()
 		return contract.Submission{}, nil, err
 	}
-	sub, err := stagedSubmission(dir, receipt{Spec: f.spec.contract(), Uploads: f.uploads})
+	sub, err := stagedSubmission(dir, receipt{Spec: f.spec, Uploads: f.uploads})
 	if err != nil {
 		release()
 		return contract.Submission{}, nil, err
@@ -482,10 +489,10 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		return contract.Submission{}, nil, err
 	}
 	if r.reusedStage {
-		source := manifest{}
+		source := contract.FileManifest{}
 		for name, ref := range r.Spec.Files {
 			if contract.SourcePart(name) {
-				source[name] = fileRef{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
+				source[name] = contract.FileRef{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
 			}
 		}
 		if err := pl.checkSource(dir, source); err != nil {
@@ -587,7 +594,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	// accepting a legacy zero-byte snapshot only when it rebuilds the same tar.
 	if r.JobID != "" {
 		saved := r.Spec.Files[contract.SourceBundle]
-		pl.retrySource = fileRef{SHA256: saved.SHA256, SizeBytes: saved.SizeBytes}
+		pl.retrySource = contract.FileRef{SHA256: saved.SHA256, SizeBytes: saved.SizeBytes}
 	}
 	stage, guard, err := beginFreeze(receipts)
 	unlock()
@@ -710,7 +717,7 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	if err != nil {
 		return sub, err
 	}
-	if err := p.supplyTools(ctx, root); err != nil {
+	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return sub, refusal(64, err.Error())
 	}
 	return preview(ctx, root, p, contract.Overrides{Platform: platform})
@@ -734,7 +741,7 @@ func preview(ctx context.Context, root string, p selected, o contract.Overrides)
 	if err != nil {
 		return sub, err
 	}
-	sub.Spec = f.spec.contract()
+	sub.Spec = f.spec
 	if f.extension == nil {
 		return sub, nil
 	}
@@ -785,7 +792,7 @@ func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (rec
 			return receipt{}, err
 		}
 	}
-	r := receipt{Key: f.spec.SubmissionKey, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
+	r := receipt{Key: f.spec.SubmissionKey, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec, Uploads: f.uploads}
 	r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
@@ -892,11 +899,14 @@ func Batch(path string) (contract.Submission, error) {
 }
 
 func decodeBatch(data []byte, path string) (contract.Submission, error) {
-	var s spec
+	var s contract.Spec
 	if err := strict(data, &s); err != nil {
 		return contract.Submission{}, err
 	}
-	if err := s.fold(); err != nil {
+	if err := yaml.Unmarshal(data, &authoredFields{}); err != nil {
+		return contract.Submission{}, err
+	}
+	if err := s.FoldAuthoredAdvanced(); err != nil {
 		return contract.Submission{}, err
 	}
 	if s.Pipeline == nil {
@@ -906,14 +916,14 @@ func decodeBatch(data []byte, path string) (contract.Submission, error) {
 	} else if len(s.Inputs) != 0 {
 		return contract.Submission{}, refusal(64, pipelineInputs)
 	}
+	normalizeRequirements(&s.Environment)
 	s.AuthoringOrigin = "job_spec"
-	out := contract.Submission{Spec: s.contract(), LocalInputs: s.Inputs}
-	if s.Pipeline != nil {
-		var err error
-		out.Spec.Pipeline, err = s.Pipeline.lower(path)
-		return out, err
+	submittedJob(&s)
+	err := lowerStages(s.Pipeline, path)
+	if err != nil {
+		s.Pipeline = nil
 	}
-	return out, nil
+	return contract.Submission{Spec: s, LocalInputs: s.Inputs}, err
 }
 
 // Command lowers `myce run -- CMD`: a CPU command unless gpu names an

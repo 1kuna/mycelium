@@ -13,11 +13,16 @@ import (
 // yet. lasting leaves out what the machine's next report may change: its tools
 // and its checks of extensions.
 func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending string) {
+	if j.TranslationBlocker != "" {
+		return j.TranslationBlocker, ""
+	}
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {
 	case j.SourceInParts && !inv.SourceParts:
 		return "its Mycelium is too old to unpack this project; update it there", ""
+	case !inv.CanRunForm(*v) && v.Form.Kind == FormCUDAOnMetal:
+		return "update the Mac worker to run opt-in CUDA translation", ""
 	case !inv.CanRunForm(*v):
 		return "its worker cannot run this form (" + v.Form.Kind + ")", ""
 	case !ok:

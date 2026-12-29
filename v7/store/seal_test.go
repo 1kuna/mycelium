@@ -78,7 +78,7 @@ func TestASealedQueueSaysNothing(t *testing.T) {
 		write(d, n)
 		if n%3 == 0 { // freed pages, and rows that move
 			if _, err := d.Write(func(tx *Tx) error {
-				_, err := tx.Exec(Logs, "job=?", fmt.Sprint("secret-id-", n-1))
+				_, err := tx.Expire(Logs, "job=?", fmt.Sprint("secret-id-", n-1))
 				return err
 			}); err != nil {
 				t.Fatal(err)
@@ -88,6 +88,14 @@ func TestASealedQueueSaysNothing(t *testing.T) {
 	backup := filepath.Join(dir, "backup.db")
 	if _, err := d.Backup(t.Context(), backup); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := d.Write(func(tx *Tx) error {
+		return tx.Put(Settings, "after-backup", "secret-after-backup")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seq, err := d.RefreshBackup(t.Context(), backup); err != nil || seq != d.Seq() {
+		t.Fatalf("refresh sealed backup at sequence %d, want %d: %v", seq, d.Seq(), err)
 	}
 	if err := d.Verify(t.Context()); err != nil {
 		t.Fatal(err)
