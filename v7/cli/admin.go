@@ -171,11 +171,11 @@ func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byt
 		if err := json.Unmarshal(raw, &st); err != nil {
 			return raw, err
 		}
-		if holdID != "" && !slices.ContainsFunc(st.Maintenance, func(h contract.MaintenanceHold) bool { return h.ID == holdID }) {
-			return raw, fmt.Errorf("maintenance hold %s on %s was lifted while waiting; run myce host off %s --wait again to restore it", holdID, request.Machine, request.Machine)
-		}
 		if request.Off && observedOff && st.Off == "" {
 			return raw, fmt.Errorf("host %s was turned back on while waiting for maintenance; run myce host off %s --wait again to drain it", request.Machine, request.Machine)
+		}
+		if holdID != "" && !slices.ContainsFunc(st.Maintenance, func(h contract.MaintenanceHold) bool { return h.ID == holdID }) {
+			return raw, fmt.Errorf("maintenance hold %s on %s was lifted while waiting; run myce host off %s --wait again to restore it", holdID, request.Machine, request.Machine)
 		}
 		if request.Off && holdID == "" {
 			if i := slices.IndexFunc(st.Maintenance, func(h contract.MaintenanceHold) bool {
