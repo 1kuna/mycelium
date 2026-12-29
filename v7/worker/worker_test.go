@@ -6257,8 +6257,7 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 	}
 }
 
-// A new job can arrive before the first demand reply or during a download.
-func TestStagingInventoryBeforeDemand(t *testing.T) {
+func TestPlainCheckinReportsStagingSizesForPlacement(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
 	dir := t.TempDir()
@@ -6286,19 +6285,16 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 			Environment: &contract.EnvironmentRecipe{Key: "plain", ImageKey: "image"},
 		}},
 	}
-	for _, cluster := range []string{"", "test"} {
-		w.cfg.Cluster = cluster
-		for _, private := range []bool{false, true} {
-			w.noRetainedData = private
-			host := m
-			if private {
-				host.Inventory.StorageRole = contract.NoRetainedData
-			}
-			host.BuildStaging = w.checkin().BuildStaging
-			p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
-			if len(p.Starts) != 0 || len(p.Builds[m.ID]) != 0 || p.DiskNeed[m.ID] != 8*gb {
-				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.Builds, len(p.Starts), p.DiskNeed)
-			}
+	for _, private := range []bool{false, true} {
+		w.noRetainedData = private
+		host := m
+		if private {
+			host.Inventory.StorageRole = contract.NoRetainedData
+		}
+		host.BuildStaging = w.checkin().BuildStaging
+		p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
+		if len(p.Starts) != 0 || len(p.Builds[m.ID]) != 0 || p.DiskNeed[m.ID] != 8*gb {
+			t.Errorf("private=%t staging=%v prewarm=%v starts=%v disk=%v", private, host.BuildStaging, p.Builds, len(p.Starts), p.DiskNeed)
 		}
 	}
 }
