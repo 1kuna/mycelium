@@ -32,6 +32,8 @@ results, including results derived from them, with `result_rebuilt`. For a
 fan-out it checks each piece separately. Rerun the source on an authored platform
 with `--platform` and a fresh `--key`.
 
+### Placement estimates
+
 Placement learns duration and peak memory from comparable jobs per target.
 The `pour` planner sizes a job nobody has measured by what others of its kind
 have needed, and after one is stopped for memory, by twice what that one had,
