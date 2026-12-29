@@ -2,8 +2,11 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"mycelium/v7/client"
@@ -12,10 +15,7 @@ import (
 
 var setupLine = regexp.MustCompile(`^environment [0-9a-f]{12}: .*$`)
 
-const (
-	summaryTailLines  = 40 // ordinary test totals are recognized in this suffix
-	summaryErrorLines = 24
-)
+const summaryTailLines = 40 // ordinary test totals are recognized in this suffix
 
 type summaryLine struct {
 	n    int
@@ -50,26 +50,49 @@ type logSummary struct {
 	limit        int
 	failed       bool
 	line         strings.Builder
+	redraw       bool
 	clipped      bool
 	short        strings.Builder
 	excerpted    bool
 	n, following int
 	tail         [summaryTailLines]summaryLine
-	errors       [summaryErrorLines]summaryLine
-	errorCount   int
+	failures     summaryLines
+	context      summaryLines
 	swift        swiftLogCounts
 }
 
+// A carriage return replaces the current line when more text arrives.
+// An immediately following newline, including in the next chunk, ends it.
 func (s *logSummary) add(chunk string) {
 	for chunk != "" {
-		part, rest, ended := strings.Cut(chunk, "\n")
-		keep := min(len(part), outcomeBytes-s.line.Len())
-		s.line.WriteString(part[:keep])
-		s.clipped = s.clipped || keep < len(part)
-		if ended {
-			s.endLine()
+		i := strings.IndexAny(chunk, "\r\n")
+		if i < 0 {
+			i = len(chunk)
 		}
-		chunk = rest
+		if i > 0 {
+			if s.redraw {
+				r, _ := utf8.DecodeRuneInString(ansi.ReplaceAllString(chunk[:i], ""))
+				if unicode.IsPrint(r) {
+					s.line.Reset()
+					s.clipped = false
+				} else if s.line.Len() < outcomeBytes {
+					s.line.WriteByte('\r')
+				}
+				s.redraw = false
+			}
+			keep := min(i, outcomeBytes-s.line.Len())
+			s.line.WriteString(chunk[:keep])
+			s.clipped = s.clipped || keep < i
+		}
+		if i == len(chunk) {
+			return
+		}
+		if chunk[i] == '\n' {
+			s.endLine()
+		} else {
+			s.redraw = true
+		}
+		chunk = chunk[i+1:]
 	}
 }
 
@@ -77,12 +100,12 @@ func (s *logSummary) endLine() {
 	line := reportLog(s.line.String())
 	s.line.Reset()
 	clipped := s.clipped
-	s.clipped = false
+	s.clipped, s.redraw = false, false
 	if setupLine.MatchString(line) {
 		return
 	}
 	if !s.excerpted {
-		if clipped || s.short.Len()+len(line) > s.limit {
+		if clipped || s.short.Len()+len(line)+1 > s.limit {
 			s.excerpted = true
 			s.short.Reset()
 		} else {
@@ -104,13 +127,11 @@ func (s *logSummary) endLine() {
 	switch {
 	case failLine.MatchString(line), missingInput(line) != "", missingModule.MatchString(line):
 		s.following = 3
+		s.failures.keep(saved, s.limit)
 	case s.following > 0:
 		s.following--
-	default:
-		return
+		s.context.keep(saved, s.limit)
 	}
-	s.errors[s.errorCount%len(s.errors)] = saved
-	s.errorCount++
 }
 
 func (s *logSummary) finish() (text, counts string, excerpted bool) {
@@ -124,14 +145,57 @@ func (s *logSummary) finish() (text, counts string, excerpted bool) {
 	if !s.excerpted {
 		return s.short.String(), counts, false
 	}
-	var excerpt strings.Builder
-	for i := max(0, s.errorCount-len(s.errors)); i < s.errorCount; i++ {
-		line := s.errors[i%len(s.errors)]
-		if line.n < tailStart {
-			excerpt.WriteString(line.text)
-			excerpt.WriteByte('\n')
+	chosen := s.failures
+	used := make(map[int]bool)
+	for _, line := range chosen.lines {
+		used[line.n] = true
+	}
+	keep := func(line summaryLine) {
+		if !used[line.n] && chosen.keep(line, s.limit) {
+			used[line.n] = true
 		}
 	}
-	excerpt.WriteString(strings.Join(lines, "\n"))
-	return excerpt.String(), counts, true
+	for _, line := range s.context.lines {
+		keep(line)
+	}
+	for i := s.n - 1; i >= max(tailStart, s.n-12); i-- {
+		keep(s.tail[i%len(s.tail)])
+	}
+	sort.Slice(chosen.lines, func(i, j int) bool { return chosen.lines[i].n < chosen.lines[j].n })
+	var out []string
+	next := 0
+	for _, line := range chosen.lines {
+		if s.failed && line.n > next {
+			out = append(out, fmt.Sprintf("… %d more lines", line.n-next))
+		}
+		out = append(out, line.text)
+		next = line.n + 1
+	}
+	if s.failed && s.n > next {
+		out = append(out, fmt.Sprintf("… %d more lines", s.n-next))
+	}
+	return strings.Join(out, "\n"), counts, true
+}
+
+type summaryLines struct {
+	lines []summaryLine
+	bytes int
+}
+
+func (s *summaryLines) keep(line summaryLine, limit int) bool {
+	// Reserve a gap before each displayed line and one at the end.
+	const gap = len("… 9999999999999999999 more lines\n")
+	room := limit - s.bytes - 2*gap - 1
+	if room <= 0 {
+		return false
+	}
+	if n := min(400, room); n < len(line.text) {
+		if len(s.lines) > 0 && room < 400 {
+			return false
+		}
+		line.text = strings.ToValidUTF8(line.text[:n], "")
+	}
+	s.lines = append(s.lines, line)
+	s.bytes += len(line.text) + gap + 1
+	return true
 }

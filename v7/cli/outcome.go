@@ -208,7 +208,10 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 		return head, "", "log unavailable: " + oneLine(reportLog(err.Error())) + "; " + fullLog(j.ID)
 	}
-	_, detail, shortened := outcomeText(log, !ok, limit)
+	detail, shortened := log, excerpted
+	if !excerpted {
+		_, detail, shortened = outcomeText(log, !ok, limit)
+	}
 	if ok && counts != "" {
 		detail, shortened, excerpted = "", false, false
 	}

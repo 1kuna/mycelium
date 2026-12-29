@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -143,6 +144,55 @@ func TestModuleRetry(t *testing.T) {
 			}
 		} else if !strings.HasSuffix(next, `myce run -- uv run --with `+pkg+` python3 'my script.py' 'a'\''b'`) {
 			t.Fatal(next)
+		}
+	}
+}
+
+func TestSummaryKeepsLastProgressRedraw(t *testing.T) {
+	for _, final := range []string{"1000/1000 complete", "ERROR: shard 7 is corrupt"} {
+		api, url := newFake(t)
+		api.add(contract.Job{ID: jobID})
+		api.logs[jobID] = []contract.Log{
+			{Seq: 1, Text: strings.Repeat("updating progress 156/1000\r", 1000)},
+			{Seq: 2, Text: final + "\r\n"},
+		}
+		c, err := client.New(client.Config{Queue: url, Token: token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, detail, _ := commandOutcome(t.Context(), c, contract.Job{ID: jobID, State: contract.StateFailed}, outcomeBytes)
+		if !strings.Contains(detail, final) || strings.Contains(detail, "156/1000") {
+			t.Fatalf("summary lost final redraw %q: %.500q", final, detail)
+		}
+	}
+}
+
+func TestSummaryKeepsFirstFailureAndCountsAllOmittedLines(t *testing.T) {
+	api, url := newFake(t)
+	api.add(contract.Job{ID: jobID})
+	var log strings.Builder
+	for i := 1; i <= 8; i++ {
+		fmt.Fprintf(&log, "--- FAIL: TestFailure%d\n", i)
+		log.WriteString(strings.Repeat("ok  "+strings.Repeat("passing/", 12)+"\n", 10))
+	}
+	api.logs[jobID] = []contract.Log{{Seq: 1, Text: log.String()}}
+	c, err := client.New(client.Config{Queue: url, Token: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{outcomeBytes, 750} {
+		_, detail, _ := commandOutcome(t.Context(), c, contract.Job{ID: jobID, State: contract.StateFailed}, limit)
+		kept, omitted := 0, 0
+		for line := range strings.SplitSeq(detail, "\n") {
+			var n int
+			if _, err := fmt.Sscanf(line, "… %d more lines", &n); err == nil {
+				omitted += n
+			} else {
+				kept++
+			}
+		}
+		if !strings.Contains(detail, "--- FAIL: TestFailure1") || kept+omitted != 88 || len(detail) > limit {
+			t.Fatalf("limit %d: kept %d, omitted %d: %.700q", limit, kept, omitted, detail)
 		}
 	}
 }
