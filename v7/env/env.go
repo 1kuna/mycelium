@@ -508,7 +508,6 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 }
 
 func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRecipe, r contract.EnvRequest, logs io.Writer) (contract.Activation, error) {
-	originalKey := recipe.Key
 	if recipe.LockFile == "" && recipe.Binary == "" && len(recipe.Build) == 0 {
 		// A native main command can use the host's tools directly. Keep
 		// setup, checks and eviction in a cache scoped to this exact bundle
@@ -554,31 +553,8 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 			recipe.PublicPackages = false
 			return private.acquire(ctx, recipe, r, logs)
 		}
-		act, err := c.acquire(ctx, recipe, r, logs)
-		if err != nil && r.CacheOnly && originalKey != "" && originalKey != recipe.Key && ambiguousBundledBinary(recipe) {
-			return c.acquireLegacyBinary(ctx, recipe, originalKey, r, logs)
-		}
-		return act, err
+		return c.acquire(ctx, recipe, r, logs)
 	}
-}
-
-// An older queue can grant a launch using an advertised basename key. Hold
-// that cache while checking the installed bytes against the selected bundle.
-func (c *Cache) acquireLegacyBinary(ctx context.Context, recipe contract.EnvironmentRecipe, key string, r contract.EnvRequest, logs io.Writer) (contract.Activation, error) {
-	if len(recipe.Build) != 0 || recipe.LockFile != "" || key != recipeKey(recipe, "") {
-		return contract.Activation{}, cacheMiss(key)
-	}
-	recipe.Key = key
-	act, err := c.acquire(ctx, recipe, r, logs)
-	if err != nil {
-		return act, err
-	}
-	binary, err := os.ReadFile(filepath.Join(act.Dir, "bin", filepath.Base(recipe.Binary)))
-	if err == nil && bytes.Equal(binary, recipe.Files["extension/"+recipe.Binary]) {
-		return act, nil
-	}
-	c.Release(act.Key)
-	return contract.Activation{}, cacheMiss(key)
 }
 
 func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, error) {

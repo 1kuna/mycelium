@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -38,7 +39,7 @@ func TestBundledBinaryPathSelectsCachedExecutable(t *testing.T) {
 	}
 }
 
-func TestOlderQueueCacheOnlyChecksAmbiguousBundledBinary(t *testing.T) {
+func TestOlderQueueCacheOnlyMissesAmbiguousBundledBinary(t *testing.T) {
 	c, _, _ := newCache(t)
 	bundle := map[string][]byte{
 		"extension/a/tool": []byte("first binary"),
@@ -56,15 +57,31 @@ func TestOlderQueueCacheOnlyChecksAmbiguousBundledBinary(t *testing.T) {
 	if err := writeFile(filepath.Join(c.envDir(r.Key), markerFile), []byte(`{"key":"`+r.Key+`"}`)); err != nil {
 		t.Fatal(err)
 	}
+	r.Binary = "b/tool"
+	key := RecipeKey(r)
+	for range 2 {
+		_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
+		var miss *CacheMiss
+		if !errors.As(err, &miss) || miss.Key != key {
+			t.Fatalf("acquiring the legacy cache returned %v, want cache miss for %s", err, key)
+		}
+		if ready := c.Ready(contract.Inventory{}); !slices.Contains(ready, r.Key) {
+			t.Fatalf("ready inventory %v omitted the intact legacy cache %s", ready, r.Key)
+		}
+	}
+
+	built, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r})
+	if err != nil || built.Key != key {
+		t.Fatalf("prepare corrected cache: got key %s, want %s (error: %v)", built.Key, key, err)
+	}
+	c.Release(built.Key)
 	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
 	if err != nil {
-		t.Fatalf("acquire matching legacy cache: %v", err)
+		t.Fatal(err)
 	}
-	c.Release(act.Key)
-	r.Binary = "b/tool"
-	_, err = c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
-	var miss *CacheMiss
-	if !errors.As(err, &miss) || miss.Key != r.Key {
-		t.Fatalf("acquiring the wrong cached binary returned %v, want cache miss for %s", err, r.Key)
+	defer c.Release(act.Key)
+	data, err := os.ReadFile(filepath.Join(act.Dir, "bin", "tool"))
+	if err != nil || string(data) != string(bundle["extension/b/tool"]) {
+		t.Fatalf("prepared executable: got %q, want %q (read error: %v)", data, bundle["extension/b/tool"], err)
 	}
 }
