@@ -124,7 +124,7 @@ func TestPythonRequirementsRejectUnrelatedAndIncludedFiles(t *testing.T) {
 			t.Errorf("%s accepted as %+v", name, e)
 		}
 	}
-	for _, include := range []string{"-r base.txt", "-cbase.txt", "--requirement=base.txt", "--constraint base.txt", "-\\\nr base.txt"} {
+	for _, include := range []string{"-r base.txt", "-cbase.txt", "--requirement=base.txt", "--constraint base.txt", "-r\\\n base.txt"} {
 		writeFiles(t, dir, map[string]string{"requirements.txt": include + "\n"})
 		legacy := contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: "3.12",
 			Files: map[string][]byte{"requirements.txt": []byte(include + "\n")}}
