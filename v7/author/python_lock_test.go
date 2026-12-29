@@ -178,7 +178,7 @@ func TestPythonRequirementsRejectUnrelatedAndIncludedFiles(t *testing.T) {
 			t.Errorf("the existing worker validator accepted include %q", include)
 		}
 		err := attachLock(&environment{LockFile: "requirements.txt"}, dir)
-		if err == nil || !strings.Contains(err.Error(), "self-contained requirements") {
+		if err == nil || !strings.Contains(err.Error(), `uv pip compile "requirements.txt" -o requirements.lock`) {
 			t.Errorf("include %q: %v", include, err)
 		}
 	}
