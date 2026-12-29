@@ -121,14 +121,17 @@ open("result.txt", "w").write(str(step))
 `
 
 type live struct {
-	t       *testing.T
-	ctx     context.Context
-	root    string
-	node    *dev.QueueNode
-	srv     *httptest.Server
-	c       *client.Client
-	workers map[string]*liveWorker
-	marker  string
+	t          *testing.T
+	ctx        context.Context
+	root       string
+	node       *dev.QueueNode
+	queue      dev.QueueConfig
+	handler    atomic.Pointer[http.Handler]
+	closeQueue func()
+	srv        *httptest.Server
+	c          *client.Client
+	workers    map[string]*liveWorker
+	marker     string
 }
 
 type liveWorker struct {
@@ -151,6 +154,10 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 }
 
 func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...func(http.Handler) http.Handler) *live {
+	return newLiveConfigured(t, devices, dev.QueueConfig{}, middleware...)
+}
+
+func newLiveConfigured(t *testing.T, devices []probe.FakeDevice, cfg dev.QueueConfig, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
@@ -158,34 +165,31 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 	var b [6]byte
 	rand.Read(b[:])
 	l := &live{t: t, ctx: t.Context(), root: t.TempDir(), workers: map[string]*liveWorker{}, marker: "myce-scenario-" + hex.EncodeToString(b[:])}
-	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(l.root, "queue", "queue.db"), Clock: contract.SystemClock{}, Retention: core.DefaultFileRetention})
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.node = n
-	handler := n.HandlerWith(api.Options{Token: "live-token"})
+	cfg.DB, cfg.Clock, cfg.Retention = filepath.Join(l.root, "queue", "queue.db"), contract.SystemClock{}, core.DefaultFileRetention
+	l.queue = cfg
+	l.openQueue()
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := l.handler.Load()
+		if current == nil {
+			http.Error(w, "test queue is restarting", http.StatusBadGateway)
+			return
+		}
+		(*current).ServeHTTP(w, r)
+	})
 	for _, wrap := range middleware {
 		handler = wrap(handler)
 	}
 	l.srv = httptest.NewServer(handler)
+	var err error
 	if l.c, err = client.New(client.Config{Queue: l.srv.URL, Token: "live-token"}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, stop := context.WithCancel(context.Background())
-	ran := make(chan error, 1)
-	go func() { ran <- n.Run(ctx) }()
 	t.Cleanup(func() {
 		for name := range l.workers {
 			l.stopWorker(name)
 		}
-		stop()
-		if err := <-ran; err != nil {
-			t.Errorf("queue: %v", err)
-		}
 		l.srv.Close()
-		if err := n.Close(); err != nil {
-			t.Errorf("close queue: %v", err)
-		}
+		l.closeQueue()
 		// No process of any attempt outlives its fleet.
 		if out, _ := exec.Command("pgrep", "-f", l.marker).Output(); len(strings.TrimSpace(string(out))) > 0 {
 			t.Errorf("attempt processes left behind: %s", out)
@@ -208,6 +212,30 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 		l.awaitBound(name)
 	}
 	return l
+}
+
+func (l *live) openQueue() {
+	l.t.Helper()
+	n, err := dev.NewQueue(l.queue)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.node = n
+	handler := n.HandlerWith(api.Options{Token: "live-token"})
+	l.handler.Store(&handler)
+	ctx, stop := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- n.Run(ctx) }()
+	l.closeQueue = sync.OnceFunc(func() {
+		l.handler.Store(nil)
+		stop()
+		if err := <-ran; err != nil {
+			l.t.Errorf("queue: %v", err)
+		}
+		if err := n.Close(); err != nil {
+			l.t.Errorf("close queue: %v", err)
+		}
+	})
 }
 
 // roomyDisk keeps what these machines may store independent of the disk the
