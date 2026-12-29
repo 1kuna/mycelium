@@ -1,6 +1,7 @@
 package author
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,10 +21,38 @@ import (
 )
 
 func lockFileLimit(name string) int64 {
-	if strings.HasPrefix(name, ".yarn/releases/") || strings.Contains(name, "/.yarn/releases/") {
+	if yarnReleaseFile(name) {
 		return 8 << 20
 	}
 	return maxDocument
+}
+
+func yarnReleaseFile(name string) bool {
+	return strings.HasPrefix(name, ".yarn/releases/") || strings.Contains(name, "/.yarn/releases/")
+}
+
+func environmentFileCredentials(name string, data []byte) bool {
+	if !yarnReleaseFile(name) {
+		return credentialArg.Match(data)
+	}
+	for _, match := range credentialArg.FindAllIndex(data, -1) {
+		found := data[match[0]:match[1]]
+		if bytes.HasPrefix(found, []byte("://")) {
+			// JavaScript builds URLs with string concatenation and templates.
+			if bytes.Contains(found, []byte(`"+`)) || bytes.Contains(found, []byte(`'+`)) ||
+				bytes.Contains(found, []byte("${")) && bytes.Contains(found, []byte("`")) {
+				continue
+			}
+			// The bundled dotenv library includes this literal example in a
+			// diagnostic. Permit only the complete example, at its own host.
+			if bytes.HasSuffix(data[:match[0]], []byte("valid uri format like dotenv")) &&
+				bytes.HasPrefix(data[match[0]:], []byte("://:key_1234@dotenv.org/vault/.env.vault?")) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 var nodeLocks = []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock"}

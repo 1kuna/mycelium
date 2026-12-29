@@ -55,7 +55,8 @@ func TestYarnClassicTokenIsDetected(t *testing.T) {
 }
 
 func TestYarnReleaseFitsFrozenSource(t *testing.T) {
-	data := strings.Repeat("/", 3<<20)
+	const examples = `"valid uri format like dotenv://:key_1234@dotenv.org/vault/.env.vault?"; "ssh://"+user+"@"+host;`
+	data := examples + strings.Repeat("/", 3<<20)
 	dir, _ := checkout(t, map[string]string{
 		"package.json":            `{"private":true}`,
 		"yarn.lock":               "__metadata: {version: 8}\n",
@@ -76,6 +77,9 @@ func TestYarnReleaseFitsFrozenSource(t *testing.T) {
 	}
 	if got := sub.Spec.Environment.Files[".yarn/releases/test.cjs"]; string(got) != data {
 		t.Fatalf("froze %d bytes of a %d-byte release", len(got), len(data))
+	}
+	if !environmentFileCredentials(".yarn/releases/test.cjs", []byte(`const registry = "https://fixture-user:fixture-token@registry.example.invalid";`)) {
+		t.Fatal("a literal credential in a Yarn release file was accepted")
 	}
 }
 

@@ -1010,7 +1010,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
 			}
-			if credentialArg.Match(data) {
+			if environmentFileCredentials(file, data) {
 				return errors.New("remove embedded credentials from environment files")
 			}
 			d.Observed.Locks = append(d.Observed.Locks, h.Name)
