@@ -22,6 +22,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Only explicit source bytes travel with a job: a Git tree (whole, or the
@@ -304,14 +305,14 @@ func (pl *plan) checkSource(stage string, source contract.FileManifest) error {
 	}
 }
 
-func (pl *plan) writeSource(ctx context.Context, stage, cache string) (contract.FileManifest, map[string]bool, error) {
+func (pl *plan) writeSource(ctx context.Context, stage, cache string) (contract.FileManifest, map[string]bool, []int, error) {
 	root, s := pl.root, pl.Source
 	if !s.valid() {
-		return nil, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
+		return nil, nil, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
 	}
 	out, err := newParts(stage, cache)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	b := &bundle{parts: out, tw: tar.NewWriter(out), names: map[string]bool{}, links: map[string]string{}}
 	switch {
@@ -358,10 +359,10 @@ func (pl *plan) writeSource(ctx context.Context, stage, cache string) (contract.
 	}
 	ref, ferr := out.finish(b.tw)
 	if err = errors.Join(err, ferr); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	out.refs[contract.SourceBundle] = ref
-	return out.refs, b.names, nil
+	return out.refs, b.names, out.changed, nil
 }
 
 func copyTar(in io.Reader, s source, b *bundle) error {
@@ -553,7 +554,15 @@ func openRegular(p string) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("file must be regular")
 	}
-	return os.Open(full)
+	f, err := os.Open(full)
+	if err != nil {
+		return nil, err
+	}
+	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
+		f.Close()
+		return nil, errors.Join(err, errChanged)
+	}
+	return f, nil
 }
 
 func hashReader(ctx context.Context, r io.Reader) (contract.FileRef, error) {
@@ -574,26 +583,51 @@ func (r readerCtx) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// copyVerified copies an identified file to a new private path, verifying
-// the bytes as they are written.
+// copyVerified freezes an identified file at a new private path and verifies
+// the staged bytes. Clone the opened inode to avoid resolving its name again.
 func copyVerified(ctx context.Context, p, dest string, want contract.FileRef) error {
 	in, err := openRegular(p)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	if localfs.CloneFile(in, dest) == nil {
+		err = verifyClone(ctx, dest, want)
+		if err == nil {
+			return nil
+		}
+		if rm := os.Remove(dest); rm != nil || errors.Is(err, errChanged) || ctx.Err() != nil {
+			return errors.Join(err, rm)
+		}
+	}
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	got, err := hashReader(ctx, io.TeeReader(in, out))
-	if err == nil && got != want {
-		err = errChanged
-	}
+	err = verifyInput(ctx, io.TeeReader(in, out), want)
 	if err = errors.Join(err, out.Sync(), out.Close()); err != nil {
 		return errors.Join(err, os.Remove(dest))
 	}
 	return nil
+}
+
+func verifyClone(ctx context.Context, dest string, want contract.FileRef) error {
+	if err := os.Chmod(dest, 0600); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(dest, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(verifyInput(ctx, f, want), f.Sync(), f.Close())
+}
+
+func verifyInput(ctx context.Context, r io.Reader, want contract.FileRef) error {
+	got, err := hashReader(ctx, r)
+	if err == nil && got != want {
+		return errChanged
+	}
+	return err
 }
 
 var errChanged = errors.New("file changed while freezing")
