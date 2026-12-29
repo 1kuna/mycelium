@@ -247,6 +247,35 @@ func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
 	}
 }
 
+func TestBuildVolumeDetachWaitsForTransientBusyDevice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		var calls int
+		err := retryBuildVolumeDetach(darwinDetachGrace, func() error {
+			calls++
+			if time.Since(started) < 10*time.Second {
+				return buildVolumeError("detach backing file", syscall.EBUSY)
+			}
+			return nil
+		}, func() (bool, error) { return true, nil })
+		if err != nil {
+			t.Fatalf("detach stopped after %d calls in %s: %v", calls, time.Since(started), err)
+		}
+	})
+}
+
+func TestBuildVolumeDetachGivesUpWhenDeviceStaysBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		err := retryBuildVolumeDetach(darwinDetachGrace, func() error {
+			return buildVolumeError("detach backing file", syscall.EBUSY)
+		}, func() (bool, error) { return true, nil })
+		if !errors.Is(err, syscall.EBUSY) || time.Since(started) != darwinDetachGrace {
+			t.Fatalf("persistent busy detach returned %v after %s", err, time.Since(started))
+		}
+	})
+}
+
 func TestIsolatedPublishChargesSparseFilesAtLogicalSize(t *testing.T) {
 	image := t.TempDir()
 	name := filepath.Join(image, "sparse")
