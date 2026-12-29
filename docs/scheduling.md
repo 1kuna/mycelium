@@ -197,14 +197,14 @@ The API accepts `job_priority` on submission and
 Use the parent ID. A retry with the submission key returns the existing
 job at its current level. The next plan considers the change.
 
-Project policy controls eligibility and concurrency. Older documents can
-still contain tiers and weights. Move intended preferences to individual jobs.
+Project policy controls eligibility. Older documents can still contain tiers,
+weights and project concurrency or memory limits. Set priority on individual
+jobs and use a fan-out concurrency limit to cap its active pieces.
 
 ```yaml
 version: 1
 projects:
   example:
-    max_concurrent: 2
     classes:
       production:
         allowed_machines: [approved-worker]

@@ -30,7 +30,7 @@ var says = map[string][2]string{
 	contract.ReasonOwnerBusy:           {"the owner lends the machine", "switch lending on, or wait for the owner"},
 	contract.ReasonLaunchFailure:       {"the worker reports a new session, release, or inventory fingerprint", "inspect the worker logs and restart the worker after repairing the launch fault"},
 	contract.ReasonRetrying:            {"the retry delay passes, or the worker restarts", "Mycelium tries again; if it keeps failing, check the worker log and the storage its inputs come from"},
-	contract.ReasonProjectLimit:        {"a running job of the project finishes", "raise the project's limit in the policy, or wait"},
+	contract.ReasonProjectLimit:        {"a running piece of the fan-out finishes", "adjust the fan-out limit on a future submission, or wait"},
 	contract.ReasonDiskHeadroom:        {"a fresh worker sample shows more disk room", "free room on the worker volume or wait for the sweep"},
 	contract.ReasonMemoryHeadroom:      {"a fresh worker sample shows more usable RAM", "free RAM on the worker or wait for its memory pressure to clear"},
 }
@@ -184,7 +184,11 @@ func (p *pass) lacks(r *route) string {
 	}
 	if len(m.claims) != 0 {
 		if c, _ := p.fits(r, nil); c.blockedBy != nil {
-			return "the room is promised to job " + c.blockedBy.j.v.ID
+			waiting, holder := r.j.v, c.blockedBy.j.v
+			if waiting.Replica && holder.Replica && waiting.Group != "" && waiting.Group == holder.Group {
+				return "the room is reserved for this set's own replica"
+			}
+			return "the room is promised to job " + holder.ID
 		}
 	}
 	return "the planner did not identify what this job is waiting for"

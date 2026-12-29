@@ -328,9 +328,6 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 }
 
 func (p *pass) limit(v *contract.JobView) string {
-	if n, ok := p.s.Policy.Limits[v.Project]; ok && p.running[v.Project] >= n {
-		return fmt.Sprintf("%d running", n)
-	}
 	if n := v.GroupLimit; n > 0 && p.group[v.Group] >= n {
 		return fmt.Sprintf("fan-out max_concurrency %d", n)
 	}

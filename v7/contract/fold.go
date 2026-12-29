@@ -188,6 +188,14 @@ func (s *Spec) ValidateReferences() error {
 	return ValidationErrors(findings...)
 }
 
+// ValidateWorkerData checks the mode shared by authoring and admission.
+func ValidateWorkerData(mode string) error {
+	if mode != "" && mode != WorkerDataEphemeral {
+		return foldErr("job_worker_data_unsupported", "worker_data", "worker_data must be empty (the default) or ephemeral")
+	}
+	return nil
+}
+
 // ValidateRecovery checks whether the job can keep checkpoints under its data policy.
 func (s *Spec) ValidateRecovery() error {
 	var findings []error
@@ -196,14 +204,10 @@ func (s *Spec) ValidateRecovery() error {
 	if !(individual && s.CheckpointPolicy == "local_files" || !individual && s.CheckpointPolicy == "") {
 		findings = append(findings, foldErr(CodeCheckpointPolicy, "checkpoint", "a resumable individual plain command declares advanced.checkpoint: local_files; other jobs declare no checkpoint"))
 	}
-	switch s.WorkerData {
-	case "":
-	case WorkerDataEphemeral:
-		if s.Resumable {
-			findings = append(findings, foldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work"))
-		}
-	default:
-		findings = append(findings, foldErr("job_worker_data_unsupported", "worker_data", "worker_data must be ephemeral"))
+	if err := ValidateWorkerData(s.WorkerData); err != nil {
+		findings = append(findings, err)
+	} else if s.WorkerData == WorkerDataEphemeral && s.Resumable {
+		findings = append(findings, foldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work"))
 	}
 	return ValidationErrors(findings...)
 }
