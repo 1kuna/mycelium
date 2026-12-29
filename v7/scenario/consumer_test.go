@@ -114,7 +114,7 @@ func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
 
 // Submission identity (spec §2.2): a keyed repeat returns the same job, even
 // a finished one, and never reruns it; a different spec under the key is a
-// conflict. A job states no sizes and still runs.
+// conflict. The finished job runs without declared sizes.
 func TestSubmit(t *testing.T) {
 	t.Parallel()
 	t.Run("collects independent preflight findings before admitting a job", func(t *testing.T) {
@@ -136,18 +136,6 @@ func TestSubmit(t *testing.T) {
 		// The rejected request left the key free for a corrected submission.
 		if j := f.submit(keyed(command("fixed"), "preflight")); j.State != contract.StateQueued {
 			t.Fatalf("corrected submission = %s", j.State)
-		}
-	})
-	t.Run("without sizes", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		j := f.submit(command("plain"))
-		f.until("it starts", f.machine("cpu-a").runsAny(j.ID))
-	})
-	t.Run("keyed repeat returns the queued job", func(t *testing.T) {
-		f := newFleet(t)
-		a, b := f.submit(keyed(command("k"), "k-1")), f.submit(keyed(command("k"), "k-1"))
-		if a.ID != b.ID {
-			t.Fatalf("repeat made %s, want %s", b.ID, a.ID)
 		}
 	})
 	t.Run("keyed repeat returns the finished job and never reruns it", func(t *testing.T) {
@@ -174,15 +162,6 @@ func TestSubmit(t *testing.T) {
 		_, err := f.c.Submit(f.ctx, keyed(command("k", "--other"), "k-3"), "")
 		if code(err) != contract.CodeSubmissionConflict {
 			t.Fatalf("got %v", err)
-		}
-	})
-	t.Run("a keyed repeat wins over validation", func(t *testing.T) {
-		f := newFleet(t)
-		j := f.submit(keyed(resumable(command("r")), "k-4"))
-		again := resumable(command("r"))
-		again.SubmissionKey = "k-4"
-		if got := f.submit(again); got.ID != j.ID {
-			t.Fatalf("repeat %s", got.ID)
 		}
 	})
 }

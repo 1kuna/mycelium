@@ -20,11 +20,7 @@ import (
 // reply as r6.77's application_progress, on the real queue, API, worker and
 // runner, and the reply still satisfies the published job reply schema.
 func TestDevJobReplyCarriesApplicationProgress(t *testing.T) {
-	exe, _ := os.Executable()
-	bin := t.TempDir()
-	os.Symlink(exe, filepath.Join(bin, "myce"))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	dir := t.TempDir()
 	t.Chdir(dir)
 	job := `printf '{"completed": 3, "total": 4, "unit": "records", "stage_index": 1, "stage_count": 2}' > "$MYCE_PROGRESS_FILE.tmp"
