@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -525,6 +526,12 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 		return proc
 	}
 	original := waitProcess(a)
+	hold := make(chan struct{})
+	unhold := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(unhold)
+	original.mu.Lock()
+	original.killHold = hold
+	original.mu.Unlock()
 	lease, err := q.PullPipeline(t.Context(), contract.PipelinePull{PipelineWorker: contract.PipelineWorker{
 		Replica: original.ref, Machine: "original", Session: a.w.session,
 	}, Ready: contract.PipelineReady{Protocol: 1, MaxItems: 1}})
@@ -572,6 +579,7 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	original.exit(contract.Exit{Code: 15})
+	unhold()
 	a.wait(func() bool {
 		return read(original.ref.Job).ReleasedAttempts[original.ref.Attempt] == "original"
 	}, false, step)
