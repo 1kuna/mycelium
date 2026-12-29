@@ -2989,12 +2989,12 @@ func TestRAMProbeStartsTogetherWithinAvailableMemory(t *testing.T) {
 		}
 	}
 	extra := pl.Starts[0]
-	extra.Job = "fourth"
+	extra.Job = "third" // the remaining job behind the two starts
 	if why, _ := delivery.Check(extra); why == "" {
 		t.Fatal("capped grants exceeded available memory at delivery")
 	}
 	s.Machines[0].Inventory.RAMProbes = false
-	if pl := New().Plan(s); len(pl.Starts) != 0 || pl.Reasons["second"].Code != contract.ReasonWaitingForRoom {
+	if pl := New().Plan(s); len(pl.Starts) != 0 || !strings.Contains(pl.Reasons["fourth"].Detail, "waiting for memory readings") {
 		t.Fatalf("uncapped work should wait for a reading: %+v, %+v", pl.Starts, pl.Reasons)
 	}
 	s.Machines[0].Inventory.RAMProbes = true

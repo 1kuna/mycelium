@@ -402,6 +402,7 @@ func (m *machine) free(name string, g gone) int64 { return m.freeFor(nil, name, 
 
 // freeFor is the same for r. Beside production everything counts for all it was
 // granted, as package room has it, whether production is there or is r.
+// A capped probe also leaves the unused part of any live service's grant.
 func (m *machine) freeFor(r *route, name string, g gone) int64 {
 	pl := m.pools[name]
 	if pl == nil {
