@@ -344,6 +344,39 @@ func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
 	}
 }
 
+func TestRefusedNodeBuildReportsInstallerTail(t *testing.T) {
+	const output = "ERR_PNPM_OUTDATED_LOCKFILE: fixture\n"
+	for _, mode := range []string{"", "none"} {
+		t.Run("logs="+mode, func(t *testing.T) {
+			h := newHarness(t)
+			p := newProc(ref1, contract.AttemptDirs{}, h.ev)
+			p.exit(contract.Exit{Code: 1})
+			h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{proc: p, output: output})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Logs = mode
+				l.Variant.Environment = &contract.EnvironmentRecipe{
+					Backend: "pnpm", LockFile: "pnpm-lock.yaml",
+					Files: map[string][]byte{
+						"package.json":   []byte(`{"name":"fixture","packageManager":"pnpm@10.33.0"}`),
+						"pnpm-lock.yaml": []byte("lockfileVersion: '9.0'\n"),
+					},
+				}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRefused), false)
+			h.cycle()
+			report, _ := h.report(ref1)
+			want := output
+			if mode == "none" {
+				want = ""
+			}
+			if got := string(report.RefusalLog); got != want {
+				t.Fatalf("installer tail = %q, want %q (cause %+v)", got, want, report.Cause)
+			}
+		})
+	}
+}
+
 func TestPrivateBuildWithdrawsBrokenIsolation(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
