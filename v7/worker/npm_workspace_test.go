@@ -159,6 +159,7 @@ func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 	work := filepath.Join(root, "work")
 	for _, dir := range []string{
 		filepath.Join(cache, "node_modules", ".pnpm", "dep@1", "node_modules", "dep"),
+		filepath.Join(cache, "node_modules", ".pnpm", "node_modules"),
 		filepath.Join(cache, "packages", "value"),
 		filepath.Join(work, "packages", "value"),
 	} {
@@ -174,6 +175,10 @@ func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 	}
 	modules := filepath.Join(cache, "node_modules")
 	if err := os.Symlink(filepath.Join("..", "packages", "value"), filepath.Join(modules, "value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "..", "..", "packages", "value"),
+		filepath.Join(modules, ".pnpm", "node_modules", "value")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(".pnpm", "dep@1", "node_modules", "dep"), filepath.Join(modules, "dep")); err != nil {
@@ -207,5 +212,21 @@ func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 	link = filepath.Join(view, "node_modules", ".pnpm", "dep@1", "node_modules", "value")
 	if dest, err := os.Readlink(link); err != nil || dest != filepath.Join(work, "packages", "value") {
 		t.Fatalf("virtual store workspace link resolves to %q: %v", dest, err)
+	}
+
+	if err := os.Remove(internal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(internal), "dep", "package.json"),
+		[]byte(`{"name":"dep","peerDependencies":{"value":"*"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	view, err = npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link = filepath.Join(view, "node_modules", ".pnpm", "node_modules", "value")
+	if dest, err := os.Readlink(link); err != nil || dest != filepath.Join(work, "packages", "value") {
+		t.Fatalf("hoisted workspace peer resolves to %q: %v", dest, err)
 	}
 }

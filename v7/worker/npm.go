@@ -142,6 +142,7 @@ func nestedNodeWorkspaceLinks(ctx context.Context, cache string, layout []string
 	needsCopy := errors.New("package needs a staged workspace")
 	for _, modules := range layout {
 		root := filepath.Join(cache, modules)
+		hoisted := filepath.Join(root, ".pnpm", "node_modules")
 		err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
 			if name == root && errors.Is(err, fs.ErrNotExist) {
 				return nil // a member may use its parent's modules
@@ -157,6 +158,12 @@ func nestedNodeWorkspaceLinks(ctx context.Context, cache string, layout []string
 				if parent == root || filepath.Dir(parent) == root &&
 					(filepath.Base(parent) == ".bin" || strings.HasPrefix(filepath.Base(parent), "@")) {
 					return nil // the linked view rebases these itself
+				}
+				if parent == hoisted || filepath.Dir(parent) == hoisted && strings.HasPrefix(filepath.Base(parent), "@") {
+					// pnpm puts workspace aliases in its shared hoist
+					// directory even when no registry package needs them.
+					// Look in installed manifests for actual dependencies.
+					return nil
 				}
 				target, err := os.Readlink(name)
 				if err != nil {
