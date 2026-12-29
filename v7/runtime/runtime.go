@@ -186,13 +186,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 				r.giveBackGPUServer(gpu)
 			}
 		}()
-		gpu.serve(&s)
 	}
-	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers)
+	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers, gpu)
 	if err != nil {
 		return nil, err
 	}
-	gpu.grant(p)
 	if err := r.host.admit(p); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}

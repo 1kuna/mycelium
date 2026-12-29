@@ -1036,7 +1036,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 			continue // this volume distinguishes the differently spelled name
 		}
 		s.ReadRoots = []string{read}
-		p, err := buildPlan(s, Config{StateRoot: s.Dirs.Root, Credentials: []string{secret}}, "/bin/true", func(bool) bool { return false })
+		p, err := buildPlan(s, Config{StateRoot: s.Dirs.Root, Credentials: []string{secret}}, "/bin/true", func(bool) bool { return false }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
