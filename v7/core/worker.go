@@ -1604,8 +1604,9 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
-	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch, q.specOf(r.Ref.Job)
+	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.beginFileCheck(), q.specOf(r.Ref.Job)
 	q.mu.Unlock()
+	defer q.endFileCheck(epoch)
 	if err != nil {
 		return err
 	}
@@ -1789,9 +1790,10 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	}
 	q.mu.Lock()
 	ack, ok, err := check()
-	epoch = q.epoch
+	epoch = q.beginFileCheck()
 	spec := q.specOf(p.Ref.Job)
 	q.mu.Unlock()
+	defer q.endFileCheck(epoch)
 	if !ok {
 		return ack, err
 	}

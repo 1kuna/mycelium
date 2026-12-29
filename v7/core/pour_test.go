@@ -731,7 +731,12 @@ func testReplicaRelease(t *testing.T, order string, plan bool) {
 		// Use the same admission transaction with deterministic child IDs.
 		q := r.env.q
 		a := foldSubmission(req)
-		must(t, q.preflightSubmission(t.Context(), a))
+		q.mu.RLock()
+		a.epoch = q.beginFileCheck()
+		q.mu.RUnlock()
+		defer q.endFileCheck(a.epoch)
+		err := q.preflightSubmission(t.Context(), a)
+		must(t, err)
 		must(t, a.preflight)
 		ids := []string{newID()}
 		for i := range order {
@@ -742,7 +747,7 @@ func testReplicaRelease(t *testing.T, order string, plan bool) {
 		a.jobs = prepareJobsWithIDs(a.spec, a.fp, "", func(i int) string { return ids[i] })
 		q.lockForPlan()
 		defer q.mu.Unlock()
-		_, err := q.admit(a, nil)
+		_, err = q.admit(a, nil)
 		return err
 	}
 	must(t, submit('A'))
