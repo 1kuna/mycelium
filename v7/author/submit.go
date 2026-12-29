@@ -227,9 +227,10 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	}
 	if len(p.Environment.Files) > 0 {
 		pl.intent = digest(struct {
-			Intent      string
-			Environment map[string][]byte
-		}{pl.intent, p.Environment.Files})
+			Intent       string
+			Environment  map[string][]byte
+			OptionalNode *contract.NodeFallback `json:",omitempty"`
+		}{pl.intent, p.Environment.Files, p.OptionalNode})
 	}
 	if len(pl.itemRefs) > 0 {
 		// Local filenames aren't identity: equal bytes elsewhere adopt.
