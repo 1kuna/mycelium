@@ -892,7 +892,7 @@ func (d *Discovery) lockError(err error) error {
 }
 
 // Inspect the exact archive. Git export rules can omit a tracked file.
-// Discover requirements from the archive before resolving Python packages.
+// Discover requirements from the archive without executing the command.
 func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manifest, files map[string]bool) error {
 	d := pl.discovery
 	uv, err := pl.prepareUV(s, files)
@@ -1083,15 +1083,6 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	// Reject local dependency paths before invoking the lock checker.
 	if _, err := env.Variants(s.contract(), nil); err != nil {
 		return d.lockError(err)
-	}
-	if name, raw := unresolvedRequirements(s.Environment); raw != nil {
-		if len(pl.retryRequirements) != 0 && source[contract.SourceBundle] == pl.retrySource {
-			s.Environment.Files = map[string][]byte{name: pl.retryRequirements}
-		} else if pins := compileRequirements(ctx, stage, s.Environment.Python, raw); pins != nil {
-			s.Environment.Files = map[string][]byte{name: pins}
-		} else {
-			d.Notes = append(d.Notes, "Could not resolve "+s.Environment.LockFile+" on this computer. Sending the original requirements.")
-		}
 	}
 	if uv.check {
 		if err := pl.checkUVLock(ctx, s.Environment); err != nil {

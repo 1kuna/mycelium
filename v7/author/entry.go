@@ -1,6 +1,7 @@
 package author
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -557,6 +558,7 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 }
 
 func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePublish func(contract.Submission) error) (string, receipt, func(), error) {
+	pl.receipts = receipts
 	lockPath := filepath.Join(receipts, "submit.lock")
 	lock := func() (func(), error) { return lockCheckout(ctx, lockPath, pl.Deadline, pl.Name, key) }
 	dirFor := func(key string) string { return filepath.Join(receipts, digest([]string{pl.Project, key})) }
@@ -601,7 +603,6 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if r.JobID != "" {
 		saved := r.Spec.Files[contract.SourceBundle]
 		pl.retrySource = fileRef{SHA256: saved.SHA256, SizeBytes: saved.SizeBytes}
-		pl.retryRequirements = r.Spec.Environment.Files["requirements.txt"]
 	}
 	stage, guard, err := beginFreeze(receipts)
 	unlock()
@@ -638,6 +639,14 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	}
 	if ready {
 		return pinSubmission(lockPath, dir, current)
+	}
+	if current.JobID != "" && pl.discovery != nil && sameRequirementsSource(r.Spec, current.Spec) &&
+		!bytes.Equal(r.Spec.Environment.Files["requirements.txt"], current.Spec.Environment.Files["requirements.txt"]) {
+		r.Spec.Environment.Files = current.Spec.Environment.Files
+		r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
+		if err := writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
+			return "", receipt{}, nil, err
+		}
 	}
 	if err := guard.Close(); err != nil {
 		return "", receipt{}, nil, err

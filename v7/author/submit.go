@@ -58,7 +58,7 @@ type plan struct {
 	defaultKey  bool    // no --key: freeze settles it
 	retrySource fileRef // accepted receipt's source bundle, if its local stage was reclaimed
 
-	retryRequirements []byte
+	receipts string
 }
 
 func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
@@ -571,6 +571,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		key = "profile-" + digest([]string{key, source[contract.SourceBundle].SHA256})
 	}
 	s.SubmissionKey = key
+	pl.resolveRequirements(ctx, stage, &s)
 	out.spec = s
 	return out, nil
 }
