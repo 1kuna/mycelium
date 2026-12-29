@@ -50,8 +50,6 @@ type QueueConfig struct {
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
 	Planner     string        // ignored legacy setting
-	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
-	RebuildOnly []string      // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Shadow      string        // ignored legacy setting
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options
@@ -181,7 +179,7 @@ func (n *QueueNode) open() error {
 			}
 			return findings
 		},
-		Planner: pour.New(), RebuildFor: cfg.RebuildFor, RebuildOnly: cfg.RebuildOnly, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: pour.New(), Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		FileRetention: cfg.Retention,
 		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}

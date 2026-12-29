@@ -37,7 +37,7 @@ func (p *pass) standby() {
 			j.v, j.routes, j.on = &v, nil, nil
 			for _, r := range p.roomy(&j) {
 				lacks, wakes := h.j.v.Copy.Missing[r.m.v.ID]
-				if !wakes || r.m == lost || r.vi != h.a.Variant || !r.open() || r.worse || !r.m.v.Inventory.RetainsData(0) || r.m.tight || r.m.noServer(r) {
+				if !wakes || r.m == lost || r.vi != h.a.Variant || !r.open() || !r.m.v.Inventory.RetainsData(0) || r.m.tight || r.m.noServer(r) {
 					continue
 				}
 				c, out, ok := p.takesOver(&j, r, removed)

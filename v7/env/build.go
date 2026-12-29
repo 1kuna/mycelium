@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 
-	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
@@ -58,7 +57,8 @@ func recipeKey(r contract.EnvironmentRecipe, bundledPath string) string {
 		return hash("public-packages-v2:" + key)
 	}
 	if r.Retarget {
-		return hash(anygpu.Rebuild + ":" + r.Platform + ":" + key)
+		// Preserve the key of a recipe saved before GPU translation was retired.
+		return hash("retarget-v3" + ":" + r.Platform + ":" + key)
 	}
 	return key
 }

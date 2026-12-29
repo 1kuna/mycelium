@@ -81,10 +81,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
-	formFault, asReported := q.formFault(a, outcome, cause), outcome
-	if formFault != "" {
-		outcome = contract.OutcomePlanned // the form's limit, not the job's or the machine's fault
-	}
 	ended := w.now
 	expired := a.ExpiredAt != nil
 	if expired {
@@ -102,6 +98,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j = w.job(a.Ref.Job)
 	}
 	if j == nil {
+		return
+	}
+	if j.Trial != nil {
+		a.Outcome, a.Cause = contract.OutcomeCancelled, nil
+		if j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
+			q.finish(w, j, contract.StateCancelled, "", automaticChecksRemoved)
+		}
 		return
 	}
 	if outcome == contract.OutcomeHostFault && cause != nil && cause.Code == contract.CauseGPUServerLost {
@@ -155,10 +158,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if outcome == contract.OutcomeAccepted {
 		o.Name = workName(j) // stalls are judged against these runs only
-		if v := q.variants[j.ID]; j.Trial == nil && j.Spec.Extension == "" && a.Variant >= 0 && a.Variant < len(v) && v[a.Variant].Form != nil && v[a.Variant].Form.Check {
-			o.Form = &contract.FormResult{Program: q.program(j), Version: formVersion(a)} // an extension checks itself each time
-			w.dropSource(j.ID)
-		}
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -207,9 +206,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		// A refused allocation alone says nothing about this job's peak.
 		o.Outcome = contract.OutcomeHostFault
 	}
-	if formFault != "" && onlyRoom(a, cause) {
-		o.Outcome = asReported // what it used is still evidence of what it needs
-	}
 	if c := j.SaveFor(a.VariantKey); c != nil && c.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = c.SaveSeconds
 	}
@@ -228,9 +224,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
-	if j.Trial == nil { // the queue's own checks cost their project nothing
-		q.chargeUsage(w, j.Spec.Project, a, o.Run)
-	}
+	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
 		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
 			recordLoss(j)
@@ -262,25 +256,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		a.StartedAt == nil && a.Phase == contract.PhaseRefused && cause != nil && cause.Code != contract.CauseIsolatedBuildUnavailable {
 		lastLaunchStep = "received the launch grant"
 	}
-	if j.Trial != nil {
-		w.trialEnded(j, a, outcome, cause, res, formFault)
-	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
-	case j.Trial != nil && outcome != contract.OutcomeAccepted:
+	case j.Spec.Needs.Translate == "" && !contract.WrittenKey(a.VariantKey) && outcome != contract.OutcomeAccepted:
 		j.Cause = cause
-		q.finish(w, j, contract.StateCancelled, "", "check ended without a result: "+cmp.Or(formFault, causeText(cause)))
-	case formFault != "":
-		j.Cause, j.FormFailed, j.FormWhy, j.FormBy = cause, a.VariantKey, formFault, formVersion(a)
-		if rebuildFault(cause) {
-			j.FormWhy = ""
-			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause, j.FormBy)
-		} else if onlyRoom(a, cause) {
-			j.FormWhy = ""
-			w.formVerdict(j.ID, a.Machine, q.work(j), a.VariantKey, contract.FormResult{Program: q.program(j), Version: j.FormBy, Unsettled: formFault})
-		}
-		q.requeue(w, j, "runs as written instead: "+formFault)
+		q.requeue(w, j, "runs as written after a legacy translated attempt ended")
 	case j.Spec.ReplicaDrainSeconds > 0 && a.Stop != nil && priorityStop(a.Stop.Cause):
 		// Demand ends with this drain. Only a new request may load a successor.
 		j.CancelledAt = tptr(w.now)
@@ -293,10 +274,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			})
 		}
 		j.ExitCode, j.Cause, j.Outputs, j.RebuiltBy = res.ExitCode, nil, res.Outputs, a.RebuiltBy
-		if j.FormFailed != "" && j.FormWhy != "" && contract.WrittenKey(a.VariantKey) {
-			// The job was fine as written, so the form was at fault.
-			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
-		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case unsuited:
 		j.Cause, j.NoGuest = cause, cmp.Or(cause.Reason, causeText(cause))

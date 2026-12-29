@@ -261,7 +261,7 @@ func (p *pass) preferFreshSetup(j *job, later []*job, machines []*machine, tried
 func (p *pass) setupProbe(j *job, m *machine, retry bool) bool {
 	for vi := range j.v.Variants {
 		r := p.route(j, vi, m)
-		if r.never != "" || r.block != nil || r.trial || r.worse || m.breaks(r) != m.brokenMachine {
+		if r.never != "" || r.block != nil || m.breaks(r) != m.brokenMachine {
 			continue
 		}
 		f := j.v.Refusals.Launch(m.v.ID, contract.VariantKeyOn(*r.v, m.v.Inventory.KindFor(r.v.Target)))
