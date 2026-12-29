@@ -928,9 +928,17 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	for _, r := range started {
 		select {
 		case <-r.done:
-			return fail(faultSidecar, "", fmt.Errorf("sidecar %s exited before the command", r.name))
 		default:
+			// The observer may be behind the kernel. The unreaped child still owns its PID.
+			alive, err := sameProcess(r.cmd.Process.Pid, "")
+			if err != nil {
+				return fail(faultLauncher, "exit_unobserved", fmt.Errorf("check sidecar %s: %w", r.name, err))
+			}
+			if alive {
+				continue
+			}
 		}
+		return fail(faultSidecar, "", fmt.Errorf("sidecar %s exited before the command", r.name))
 	}
 	if proof != nil {
 		proof.ReadyUS = time.Now().UnixMicro()
