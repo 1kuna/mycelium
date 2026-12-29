@@ -981,6 +981,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			a.rec.EnvironmentView = view
 			w.mu.Unlock()
 		},
+
+		ManageSidecarStop: len(sidecars) > 0,
 	}
 	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
@@ -1670,10 +1672,34 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		}()
 	}
 	done := a.proc.Done()
+	sidecars, _ := a.proc.(interface{ SidecarFailure() (string, bool) })
+	var sidecarPoll <-chan time.Time
+	if sidecars != nil {
+		if _, managed := sidecars.SidecarFailure(); managed {
+			sidecarPoll = w.clock.After(firstPeriod)
+		}
+	}
 	for {
 		select {
 		case exit := <-done:
 			return exit, true
+		case <-sidecarPoll:
+			sidecarPoll = nil
+			reason, _ := sidecars.SidecarFailure()
+			if reason != "" {
+				w.mu.Lock()
+				if a.live() && a.stop == nil {
+					stop := stopReq{cause: contract.StopSidecar, reason: reason, save: a.launch.Resumable}
+					if !stop.save {
+						stop.grace = contract.SidecarStopGrace
+					}
+					w.haltLocked(a, stop)
+					w.mu.Unlock()
+					continue
+				}
+				w.mu.Unlock()
+			}
+			sidecarPoll = w.clock.After(firstPeriod)
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
@@ -1742,6 +1768,12 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()
 	stop := a.rec.Stopped
+	if stop != nil && stop.Kind == contract.StopSidecar &&
+		(exit.OOM || exit.MemoryLimitHit || exit.DiskFull || exit.Cause != nil && exit.Cause.Code == contract.CauseGPUServerLost) {
+		// A kernel resource failure or loss of the GPU server can also
+		// explain the sidecar's death. Preserve that independent evidence.
+		stop = nil
+	}
 	reading, pipelineFault, beside := a.reading, a.pipelineFault, a.beside.load()
 	var ramAtExit *contract.Refusal
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
