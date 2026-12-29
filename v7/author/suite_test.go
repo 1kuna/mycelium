@@ -299,7 +299,7 @@ func TestNamedFilesKeepExternalOwnershipAndSkipEscapingLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := nameFiles(t.Context(), root, tree, [][]string{{"python3", filepath.Join(other, "run.py")}}, nil, nil, []string{"data"}, false, "", "")
+	n, err := nameFiles(t.Context(), root, tree, [][]string{{"python3", filepath.Join(other, "run.py")}}, nil, nil, []string{"data"}, false, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -572,7 +572,7 @@ func TestNameFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		commands := [][]string{command}
-		n, err := nameFiles(ctx, dir, tree, commands, nil, inputs, bare, production, "", "")
+		n, err := nameFiles(ctx, dir, tree, commands, nil, inputs, bare, production, "", "", false)
 		return n, commands[0], err
 	}
 	n, command, err := name(false, nil, []string{other + "/set"}, "python", "local-only/try.py", "--scene="+other+"/scene.json", other+"/set/one.txt",

@@ -23,6 +23,8 @@ type Sent struct {
 	Added   []string          `json:"added,omitempty"`
 	Deleted []string          `json:"deleted,omitempty"`
 	Left    []string          `json:"left_out,omitempty"`
+
+	leftUntracked bool
 }
 
 // Uncommitted reports that the job's files aren't those of the base commit.
@@ -90,6 +92,18 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 		if err := os.Chtimes(index, info.ModTime(), info.ModTime()); err != nil {
 			return "", nil, err
 		}
+		if s.trackedOnly {
+			// git add -N marks a path without staging it. add -u would add it.
+			pending, err := run("", "diff", "--name-only", "--diff-filter=A", "--ita-invisible-in-index", "-z", "--")
+			if err != nil {
+				return "", nil, err
+			}
+			if pending != "" {
+				if _, err := run(pending, "update-index", "--force-remove", "-z", "--stdin"); err != nil {
+					return "", nil, err
+				}
+			}
+		}
 		if _, err := run("", "add", "-u"); err != nil {
 			return "", nil, err
 		}
@@ -104,6 +118,8 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	for _, name := range strings.Split(untracked, "\x00") {
 		switch {
 		case name == "":
+		case s.trackedOnly:
+			sent.leftUntracked = true
 		case strings.HasSuffix(name, "/"):
 			sent.Left = append(sent.Left, name+" (a separate Git repository)")
 		case holdsCredential(name, filepath.Join(root, name)) || privateKey(filepath.Join(root, name)):

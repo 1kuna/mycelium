@@ -196,7 +196,8 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	production := o.Class != nil && *o.Class == "production"
-	tree, sent, err := worktree(ctx, root, source{}, production)
+	trackedOnly := empty == "" && checkoutAdapter(root).TrackedOnly
+	tree, sent, err := worktree(ctx, root, source{trackedOnly: trackedOnly}, production)
 	var refused *Refusal
 	if errors.As(err, &refused) {
 		return contract.Submission{}, nil, err
@@ -208,13 +209,13 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if len(cmd.Trials) > 0 {
 		commands = trialCommands(root, command, cmd.Trials)
 	}
-	if empty == "" && inferred {
+	if empty == "" && inferred && !trackedOnly {
 		file := under(cwd, original[0])
 		if rel, err := filepath.Rel(root, file); err == nil && filepath.IsLocal(rel) && git(ctx, root, "check-ignore", "-q", "--", rel).Run() == nil {
 			return contract.Submission{}, nil, refusal(64, fmt.Sprintf("nothing sent. Git ignores %q. Check with git check-ignore -v -- %q", original[0], original[0]))
 		}
 	}
-	names, err := nameFiles(ctx, local, tree, commands, variables, o.Inputs, cmd.Files, production, dir, empty)
+	names, err := nameFiles(ctx, local, tree, commands, variables, o.Inputs, cmd.Files, production, dir, empty, trackedOnly)
 	// Check ownership before giving import advice as well as before staging.
 	if names != nil && cmd.CheckProject != nil {
 		owners := []FileOwner{{Root: local, Project: project, Hints: hints}}
@@ -322,6 +323,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, contract.KeepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
+	if sent.leftUntracked {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Unstaged new files stay here. Use git add FILE or --input FILE to send them.")
+	}
 	if e.pythonDefault {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
 	}

@@ -166,7 +166,7 @@ func TestNoGitInputHintInLinkedWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	named, err := nameFiles(t.Context(), dir, tree, [][]string{{"sh", "run.sh"}}, nil, nil, nil, false, "", "")
+	named, err := nameFiles(t.Context(), dir, tree, [][]string{{"sh", "run.sh"}}, nil, nil, nil, false, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

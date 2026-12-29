@@ -19,6 +19,8 @@ type adapterFile struct {
 	Project string           `yaml:"project"`
 	Default string           `yaml:"default"`
 	Entries map[string]entry `yaml:"entries"`
+
+	TrackedOnly bool `yaml:"tracked_only,omitempty"`
 }
 
 type entry struct {
@@ -63,6 +65,7 @@ type piece struct {
 }
 
 type source struct {
+	trackedOnly   bool
 	emptySnapshot bool
 	AdapterFile   string   `json:"-" yaml:"-"`
 	Paths         []string `json:"paths,omitempty" yaml:"paths,omitempty"`

@@ -558,18 +558,26 @@ func KnownCheckoutProject(ctx context.Context) string {
 // adapterProject keeps a plain command under the name the project's saved
 // entries use, so its history, share and policy stay together.
 func adapterProject(root string) string {
-	var a struct {
-		Project string `yaml:"project"`
-	}
+	return checkoutAdapter(root).Project
+}
+
+type projectSettings struct {
+	Project     string `yaml:"project"`
+	TrackedOnly bool   `yaml:"tracked_only"`
+}
+
+// Portable runs only need the checkout's project and upload policy.
+func checkoutAdapter(root string) projectSettings {
+	var a projectSettings
 	name := filepath.Join(".mycelium", "adapter.yaml")
 	data, err := os.ReadFile(filepath.Join(root, name))
 	if errors.Is(err, os.ErrNotExist) { // Git may ignore it, so a worktree has none
 		data, err = os.ReadFile(filepath.Join(mainCheckout(root), name))
 	}
 	if err != nil || yaml.Unmarshal(data, &a) != nil {
-		return ""
+		return projectSettings{}
 	}
-	return a.Project
+	return a
 }
 
 // launched are tools that fetch a project's own packages. Workers don't carry
