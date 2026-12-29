@@ -376,7 +376,7 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 		<-entered
 
 		if !q.mu.TryLock() {
-			t.Fatal("view held the queue lock during fan-out advice")
+			t.Fatal("view held the queue lock during the retained read")
 		}
 		q.mu.Unlock()
 		reply, err := q.Checkin(e.ctx, contract.Checkin{Machine: "m0", Session: "s"})

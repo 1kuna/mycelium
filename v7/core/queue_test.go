@@ -831,10 +831,11 @@ func TestViewKeepsJobsAcrossRetentionTransition(t *testing.T) {
 					t.Fatalf("expected two jobs before change: %+v", before.Jobs)
 				}
 
-				synctest.Wait() // finish the initial plan before blocking the retained read
-				e.q.retained.mu.Lock()
-				unblockRead := sync.OnceFunc(e.q.retained.mu.Unlock)
+				read := make(chan struct{})
+				resumeRead := make(chan struct{})
+				unblockRead := sync.OnceFunc(func() { close(resumeRead) })
 				defer unblockRead()
+				snapshotTaken := sync.OnceFunc(func() { close(read) })
 
 				var changeErr error
 				commit := make(chan struct{})
@@ -860,13 +861,22 @@ func TestViewKeepsJobsAcrossRetentionTransition(t *testing.T) {
 				}
 				var view contract.View
 				var viewErr error
-				go func() { view, viewErr = e.q.View(e.ctx) }()
+				go func() {
+					view, viewErr = e.q.consistentView(e.ctx, func(now time.Time, seq uint64, unlock func()) (contract.View, error) {
+						return e.q.view(now, seq, func() {
+							unlock()
+							snapshotTaken()
+							<-resumeRead
+						})
+					})
+				}()
 				synctest.Wait()
 				if name == "resume already writing" {
 					unblockWriter()
 					synctest.Wait()
 					must(t, changeErr)
 				} else {
+					<-read
 					must(t, change())
 				}
 				unblockRead()
