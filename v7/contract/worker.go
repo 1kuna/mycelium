@@ -1050,6 +1050,8 @@ type LogSpan struct {
 	Offset int64  `json:"offset"`
 	Count  int64  `json:"count"`
 	Data   []byte `json:"data"`
+	// SkipFrom declares a gap from the last confirmed cursor to Offset.
+	SkipFrom *int64 `json:"skip_from,omitempty"`
 	// Apart is how much of the stream up to the end of this Mycelium wrote, or
 	// the job once it had started over: nothing a job that goes on from its
 	// save would print. Only told for jobs that are saved whole.
@@ -1061,14 +1063,19 @@ type LogSpan struct {
 }
 
 func (s LogSpan) Valid() bool {
-	return s.Stream == "combined" && s.Count > 0 && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
-		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count
+	return s.Stream == "combined" && (s.Count > 0 || s.Count == 0 && s.SkipFrom != nil) && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
+		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count &&
+		(s.SkipFrom == nil || *s.SkipFrom >= 0 && *s.SkipFrom < s.Offset)
 }
 
 const LogCursorConflict = "log_cursor_conflict"
 
 // Allow for worst-case JSON escaping in the retained log row.
 const LogSpanLimit = 256 << 10
+
+// RunningLogBytes is the output retained per running attempt and the
+// backlog a worker tries to send on reconnect.
+const RunningLogBytes = 256 << 20
 
 // SleepNotice is POST /api/workers/sleep: macOS announced sleep. The queue
 // treats the machine's attempts as lost now and resumes them elsewhere from

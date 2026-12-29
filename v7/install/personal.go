@@ -45,6 +45,14 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	if err != nil {
 		return err
 	}
+	locked := l.OS == "darwin" && (args[0] == "join" || args[0] == "move")
+	if locked {
+		unlock, err := (Setup{Layout: l}).lockWorkerInstall()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	marker := filepath.Join(l.base(), enrolledMarker)
 	n, readErr := client.ReadInstalled(l.Config())
 	if readErr == nil && !n.PersonalApp {
@@ -60,7 +68,7 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		if !joined(marker, n) {
 			return errors.New("join the fleet first")
 		}
-		return movePersonalData(ctx, l, *data)
+		return movePersonalData(ctx, l, *data, stderr)
 	case "join":
 		if joined(marker, n) {
 			return nil
@@ -93,6 +101,9 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			}
 			if err := runStep(step, "install", "Installing the worker", func() error {
 				s.Authorize(addr, token, pin)
+				if locked {
+					return s.apply(ctx)
+				}
 				return s.Apply(ctx)
 			}); err != nil {
 				return err

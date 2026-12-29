@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -254,7 +255,7 @@ func supervise(path string, disposable bool) int {
 	exits := os.NewFile(3, "exit")
 	var record *os.File
 	var p *plan
-	var log io.Writer = io.Discard
+	output := &supervisorOutput{spool: io.Discard, live: os.Stdout}
 	finish := func(rec exitRecord) int {
 		// Publish only the typed cause, to both the live stream and the
 		// spool an adopting worker reads. Installer output is private.
@@ -263,9 +264,13 @@ func supervise(path string, disposable bool) int {
 			if c.Reason != "" {
 				line += ": " + c.Reason
 			}
-			fmt.Fprintln(log, line)
-			fmt.Fprintln(os.Stdout, line)
+			fmt.Fprintln(output, line)
 		}
+		output.mu.Lock()
+		if output.dropped != 0 {
+			fmt.Fprintf(os.Stderr, "mycelium runtime: dropped %d bytes of output after a log write failed\n", output.dropped)
+		}
+		output.mu.Unlock()
 		rec.At = time.Now()
 		data, _ := json.Marshal(rec)
 		exits.Write(append(data, '\n'))
@@ -336,7 +341,7 @@ func supervise(path string, disposable bool) int {
 			return fault(err)
 		}
 		defer f.Close()
-		log = f
+		output.spool = f
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -346,11 +351,10 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
-	var live io.Writer = os.Stdout
 	if p.DiscardOutput {
-		live = io.Discard
+		output.live = io.Discard
 	}
-	endEngines := superviseEngines(p, io.MultiWriter(log, live))
+	endEngines := superviseEngines(p, output)
 	defer endEngines()
 	launchCommand := "launch"
 	if p.Policy.IsolatedBuild {
@@ -456,7 +460,7 @@ func supervise(path string, disposable bool) int {
 	go func() {
 		defer close(copied)
 		defer outR.Close()
-		relaySupervisorOutput(outR, log, live, os.Stderr)
+		relaySupervisorOutput(outR, output, io.Discard, os.Stderr)
 	}()
 	go func() {
 		for sig := range terms {
@@ -592,6 +596,34 @@ func supervise(path string, disposable bool) int {
 	outR.SetReadDeadline(time.Now().Add(time.Second))
 	<-copied
 	return finish(rec)
+}
+
+// The supervisor's copy and the worker pipe see the same prefix even when
+// an engine and the command print concurrently. The pipe can disappear
+// during an upgrade, in which case the next worker reads from the file.
+type supervisorOutput struct {
+	mu          sync.Mutex
+	spool, live io.Writer
+	dropped     int64
+}
+
+func (w *supervisorOutput) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.dropped != 0 {
+		note := fmt.Appendf(nil, "\nmycelium: %d bytes of log output dropped after a write failed\n", w.dropped)
+		n, err := w.spool.Write(note)
+		w.live.Write(note[:n])
+		if err != nil {
+			w.dropped += int64(len(p))
+			return 0, err
+		}
+		w.dropped = 0
+	}
+	n, err := w.spool.Write(p)
+	w.live.Write(p[:n])
+	w.dropped += int64(len(p) - n)
+	return n, err
 }
 
 func relaySupervisorOutput(out io.Reader, spool, live, diagnostics io.Writer) {
