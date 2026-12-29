@@ -229,7 +229,10 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 		}
 		if err != nil {
 			if errors.Is(err, errStartupCheck) {
-				status = http.StatusConflict
+				status, code = http.StatusServiceUnavailable, "release_pending"
+				if errors.Is(err, worker.ErrReleaseRefused) {
+					status, code = http.StatusConflict, "release_refused"
+				}
 			}
 			apiError(w, status, code, reason+err.Error())
 			return

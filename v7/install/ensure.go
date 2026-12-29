@@ -71,17 +71,17 @@ func Ensure(ctx context.Context, exe string, b Build, commit func() error) error
 	}
 	if released {
 		// A file that reports another version would be restarted into forever.
-		v, err := ReportedVersion(ctx, next)
+		v, err := reportBuild(ctx, next)
 		if err != nil {
 			return fmt.Errorf("release %s does not run here: %w", b.Version, err)
 		}
-		if v != b.Version {
-			return fmt.Errorf("release %s reports version %s", b.Version, v)
+		if v.Version != b.Version {
+			return fmt.Errorf("release %s reports version %s", b.Version, v.Version)
 		}
-	}
-	if b.Check != nil {
-		if err := b.Check(ctx, next); err != nil {
-			return fmt.Errorf("%w: %w", errStartupCheck, err)
+		if v.StartupCheck == "1" && b.Check != nil {
+			if err := b.Check(ctx, next); err != nil {
+				return fmt.Errorf("%w: %w", errStartupCheck, err)
+			}
 		}
 	}
 	if commit != nil {
@@ -107,6 +107,16 @@ func Ensure(ctx context.Context, exe string, b Build, commit func() error) error
 // ReportedVersion runs the myce at path, which reads no configuration and
 // contacts nothing to answer.
 func ReportedVersion(ctx context.Context, path string) (string, error) {
+	v, err := reportBuild(ctx, path)
+	return v.Version, err
+}
+
+type buildReport struct {
+	Version      string `json:"version"`
+	StartupCheck string `json:"startup_check"`
+}
+
+func reportBuild(ctx context.Context, path string) (v buildReport, err error) {
 	for {
 		out, err := exec.CommandContext(ctx, path, "version").Output()
 		if errors.Is(err, syscall.ETXTBSY) {
@@ -114,17 +124,16 @@ func ReportedVersion(ctx context.Context, path string) (string, error) {
 			// descriptor until its own exec.
 			select {
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return v, ctx.Err()
 			case <-time.After(10 * time.Millisecond):
 				continue
 			}
 		}
 		if err != nil {
-			return "", err
+			return v, err
 		}
-		var v struct{ Version string }
 		err = json.Unmarshal(out, &v)
-		return v.Version, err
+		return v, err
 	}
 }
 

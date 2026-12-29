@@ -90,6 +90,31 @@ func (f *releaseWorkers) build(file, source, version string) {
 	}
 }
 
+func (f *releaseWorkers) buildPrevious(file, version string) {
+	f.t.Helper()
+	if source := os.Getenv("MYCE_TEST_PREVIOUS_SOURCE"); source != "" {
+		f.command(f.t.Context(), nil, "go", "-C", source, "build", "-ldflags", "-X main.version="+version, "-o", file, "./v7/cmd")
+	} else {
+		// The default fixture models the command surface before startup checks.
+		src, err := filepath.Abs("../cmd/main.go")
+		f.check(err)
+		raw, err := os.ReadFile(src)
+		f.check(err)
+		legacy := strings.NewReplacer(`cli.StartupCheck = "1"`, "", `"__check-start"`, `"__unused-check"`).Replace(string(raw))
+		if legacy == string(raw) {
+			f.t.Fatal("could not build a fixture without the startup check")
+		}
+		replacement := filepath.Join(f.root, "legacy.go")
+		f.write(replacement, []byte(legacy), 0600)
+		overlay := filepath.Join(f.root, "legacy-overlay.json")
+		f.jsonFile(overlay, map[string]any{"Replace": map[string]string{src: replacement}})
+		f.command(f.t.Context(), nil, "go", "build", "-overlay", overlay, "-ldflags", "-X main.version="+version, "-o", file, "../cmd")
+	}
+	if runtime.GOOS == "darwin" {
+		f.command(f.t.Context(), nil, "codesign", "--force", "--sign", "-", "--identifier", "myce-laptop-release-fixture", file)
+	}
+}
+
 // installQueue installs bin as the queue on the busy worker's machine.
 func (f *releaseWorkers) installQueue(ctx context.Context, bin string, options ...string) {
 	f.t.Helper()
@@ -416,7 +441,7 @@ func (f *releaseWorkers) approve(ctx context.Context) {
 	}
 }
 
-func (f *releaseWorkers) finish(ctx context.Context, version string) {
+func (f *releaseWorkers) finish(ctx context.Context, version, awayVersion string) {
 	f.t.Helper()
 	want, err := client.Identify(f.next)
 	f.check(err)
@@ -435,7 +460,7 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 	}
 	_, err = exec.CommandContext(ctx, "kill", "-0", fmt.Sprint(f.busy.Process.Pid)).Output()
 	f.check(err)
-	if m := f.machine(ctx, "away"); m.Release.Version != oldTestRelease ||
+	if m := f.machine(ctx, "away"); m.Release.Version != awayVersion ||
 		m.Inventory.WorkerService != pendingTestUnit {
 		f.t.Fatalf("offline worker lost its last observed state: %+v", m)
 	}
@@ -513,7 +538,7 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	running = f.startQueue(ctx)
 	f.busy = f.worker("busy", false)
 	f.approve(ctx)
-	f.finish(ctx, release)
+	f.finish(ctx, release, oldTestRelease)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())
 
@@ -555,7 +580,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "fixture failed at startup")
 		os.Exit(1)
 	}
-	fmt.Printf("{\"version\":%q}\n", version)
+	fmt.Printf("{\"version\":%q,\"startup_check\":\"1\"}\n", version)
 }
 `), 0600)
 	bad := filepath.Join(f.root, "broken")
@@ -608,7 +633,42 @@ func main() {
 	offset := f.queueLogOffset()
 	f.approve(ctx)
 	f.followQueue(ctx, offset)
-	f.finish(ctx, recovered)
+	f.finish(ctx, recovered, oldTestRelease)
+	f.check(running.Process.Signal(os.Interrupt))
+	f.check(running.Wait())
+}
+
+// An emergency release may republish the exact previous source under a fresh
+// release label. Both the queue and a separate worker must accept it.
+func TestReleaseCanReturnToPreviousSource(t *testing.T) {
+	const current, back = "v7.2.0", "v7.3.0"
+	f := buildReleaseWorkers(t, current)
+	ctx, cancel := testhost.Context(t)
+	defer cancel()
+	f.buildPrevious(f.old, oldTestRelease)
+	f.installQueue(ctx, f.old)
+	running := f.startQueue(ctx)
+	f.start(ctx)
+	away := f.worker("away", false)
+	approve := func(file, version string) {
+		f.serveRelease(file, version)
+		f.rejectBadSignature(ctx)
+		offset := f.queueLogOffset()
+		f.approve(ctx)
+		f.followQueue(ctx, offset)
+	}
+	approve(f.next, current)
+	f.eventually(ctx, "both workers run the new source", func() bool {
+		busy, away := f.machine(ctx, "busy"), f.machine(ctx, "away")
+		return busy.Fresh && away.Fresh && busy.Release.Version == current && away.Release.Version == current
+	})
+	f.check(away.Process.Signal(os.Interrupt))
+	f.check(away.Wait())
+
+	f.next = filepath.Join(f.root, "previous-source")
+	f.buildPrevious(f.next, back)
+	approve(f.next, back)
+	f.finish(ctx, back, current)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())
 }

@@ -1479,9 +1479,10 @@ Previously printed invites stay bound to their original release. Generate new
 invites after approval.
 
 Approval sets the fleet target and the onboarding default. Before replacing a
-running queue or worker, Mycelium runs the verified candidate against the
-installed configuration and authority in a read-only startup check. A failed
-check leaves that service on its current binary. Database migration, listener
+running queue or worker, Mycelium checks the installed configuration and
+authority with verified candidates that advertise read-only startup checks.
+A failed check leaves the service on its current binary. A check that times
+out can be retried. Database migration, listener
 binding and custody transfer happen during startup after replacement. Failures
 at those stages still use the [manual rollback procedure](#roll-back-one-v7-release).
 

@@ -586,6 +586,9 @@ func initCmd(ctx context.Context, s stdio, args []string) error {
 // Commit is this binary's source commit, set by the build.
 var Commit = ""
 
+// StartupCheck is set by a binary that implements the release startup check.
+var StartupCheck string
+
 func version(ctx context.Context, s stdio, args []string) error {
 	f := flag.NewFlagSet("version", flag.ContinueOnError)
 	f.SetOutput(s.err)
@@ -602,7 +605,11 @@ func version(ctx context.Context, s stdio, args []string) error {
 	if *v != "" && *v != Version || *goos != "" && *goos != runtime.GOOS || *arch != "" && *arch != runtime.GOARCH {
 		return errors.New("release version or target mismatch")
 	}
-	return printJSON(s.out, map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol})
+	info := map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol}
+	if StartupCheck != "" {
+		info["startup_check"] = StartupCheck
+	}
+	return printJSON(s.out, info)
 }
 
 func holdUntil(until string, now time.Time) (time.Time, error) {

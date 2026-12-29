@@ -12,10 +12,25 @@ import (
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
+	"mycelium/v7/worker"
 )
+
+func TestStartupCheckTimeoutCanBeRetried(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = checkStart("queue", nil)(ctx, exe)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, worker.ErrReleaseRefused) {
+		t.Fatalf("startup timeout was not retryable: %v", err)
+	}
+}
 
 func TestQueueListenerWaitsForItsAddress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
