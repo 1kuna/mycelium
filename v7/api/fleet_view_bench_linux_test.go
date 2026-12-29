@@ -220,4 +220,7 @@ func TestFleetViewJSON(t *testing.T) {
 		t.Fatalf("expected a priced comparison on the job: %v", j.VariantAdvice)
 	}
 	t.Logf("priced comparisons: %d; status JSON without comparison text: %x", priced, sha256.Sum256(data))
+	if priced != 0 {
+		t.Errorf("fleet view included %d priced comparisons", priced)
+	}
 }
