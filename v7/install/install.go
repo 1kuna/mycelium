@@ -315,7 +315,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if !strings.HasPrefix(queue, "https://") {
 		pin = ""
 	}
-	n.Personal = n.Personal || !isSet(f, "personal") && laptop()
+	n.Personal = role == "worker" && (n.Personal || !isSet(f, "personal") && laptop())
 	// The service keeps the PATH it ran with (uv, pixi and npm live there),
 	// and a Linux worker keeps r6.77's GPU library environment beside it.
 	n.Path, n.UnitEnv = cmpOr(n.Path, os.Getenv("PATH")), ""
@@ -493,16 +493,18 @@ func (s Setup) Apply(ctx context.Context) error {
 			return err
 		}
 	}
-	return s.apply(ctx)
+	return s.apply(ctx, false)
 }
 
-// apply assumes the caller holds the install lock for a real worker.
-func (s Setup) apply(ctx context.Context) error {
+// apply assumes the caller holds the install lock for a worker service.
+func (s Setup) apply(ctx context.Context, foreground bool) error {
 	if err := ensureSelf(ctx, s.Binary()); err != nil {
 		return err
 	}
-	if err := s.linkCommand(); err != nil {
-		return err
+	if !foreground {
+		if err := s.linkCommand(); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
@@ -515,7 +517,7 @@ func (s Setup) apply(ctx context.Context) error {
 	if err := s.writeAuthority(); err != nil {
 		return err
 	}
-	if err := writeJSON(s.Config(), s.Node); err != nil {
+	if err := writeJSON(s.Config(), s.Node); err != nil || foreground {
 		return err
 	}
 	return s.applyUnit(ctx)

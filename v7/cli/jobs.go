@@ -33,8 +33,8 @@ import (
 func status(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "status")
 	asJSON := f.Bool("json", false, "print the queue's status document")
-	history := f.Bool("history", false, "print retained evidence as JSON")
-	sections := f.String("sections", "", "print these status sections as JSON (jobs, machines, alerts, idle, usage, storage)")
+	history := f.Bool("history", false, "print full fleet status or one job's event ledger as JSON")
+	sections := f.String("sections", "", "select status sections as JSON (jobs, machines, health, alerts, work, idle, usage, storage, diagnostics)")
 	project := f.String("project", "", "print one short report of this project's retained jobs: counts, then what failed or stalled")
 	since := f.Duration("since", 0, "with --project, only jobs submitted within this long")
 	if err := parseMixed(f, args); err != nil {
@@ -176,14 +176,6 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 			}
 			if !j.State.Terminal() {
 				open = append(open, j.ID)
-			}
-			// Placement advice is for a look at one job that has no machine yet, and
-			// statusLine already printed comparisons in the variant advice.
-			if len(ids) == 1 && j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
-				j.Portability.Comparisons = nil
-				if err := printPortability(s.out, j.Portability); err != nil {
-					return err
-				}
 			}
 		}
 	}
@@ -493,9 +485,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			return nil
 		}
 		if !w.State.Terminal() {
-			return progress.line(s.err, waitLine(w))
+			return progress.line(s.err, detailedWait(w))
 		}
-		_, err := fmt.Fprintln(s.out, waitLine(w))
+		_, err := fmt.Fprintln(s.out, detailedWait(w))
 		return err
 	})
 	var action *waitIntervention

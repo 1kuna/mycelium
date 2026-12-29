@@ -10,14 +10,22 @@ import (
 
 func TestBackupStageWritesOnlyChangedPages(t *testing.T) {
 	dir := t.TempDir()
-	db := openTest(t, filepath.Join(dir, "queue.db"))
-	defer db.Close()
+	path := filepath.Join(dir, "queue.db")
+	db := openTest(t, path)
 	stage := filepath.Join(dir, "stage.db")
 	if _, err := db.Write(func(tx *Tx) error {
 		return tx.Put(Settings, "payload", strings.Repeat("x", 4<<20))
 	}); err != nil {
+		db.Close()
 		t.Fatal(err)
 	}
+	// Drain the setup WAL and join its background checkpoint before sampling
+	// process writes. The small change below stays under the checkpoint threshold.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openTest(t, path)
+	defer db.Close()
 	fullStart := writtenByProcess(t)
 	if _, err := db.Backup(t.Context(), stage); err != nil {
 		t.Fatal(err)

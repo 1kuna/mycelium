@@ -398,7 +398,7 @@ func (l *lent) Prepare(context.Context, contract.EnvRequest) (contract.Activatio
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.held["env"]++
-	return contract.Activation{Key: "env"}, nil
+	return contract.Activation{Key: "env", HeldKeys: []string{"env"}}, nil
 }
 
 func (l *lent) Hold(key string) bool {
@@ -705,7 +705,7 @@ func TestLaneRenewsEachLoanWithItsDonor(t *testing.T) {
 	if a, b := first.uses(), second.uses(); a != 1 || b != 1 {
 		t.Fatalf("renewed holds are %d and %d, want one on each donor", a, b)
 	}
-	if old.ReleaseKey() == next.ReleaseKey() {
+	if slices.Equal(old.HeldKeys, next.HeldKeys) {
 		t.Fatal("both prepares returned the same release key")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -715,7 +715,7 @@ func TestLaneRenewsEachLoanWithItsDonor(t *testing.T) {
 		act   contract.Activation
 		donor *lent
 	}{{next, second}, {old, first}} {
-		e.Release(tc.act.ReleaseKey())
+		e.Release(tc.act.HeldKeys...)
 		select {
 		case key := <-tc.donor.released:
 			if key != tc.act.Key {

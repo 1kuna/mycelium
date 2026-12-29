@@ -27,8 +27,6 @@ type workerRounds struct {
 	evidence       contract.WorkerEvidence
 	staging        *stagingPublication
 	sendingStaging chan *stagingPublication
-	details        workerDetails
-	fetching       chan workerDetails
 }
 
 type handoff struct {
@@ -322,53 +320,6 @@ func (w *worker) confirmRound(c contract.Checkin, reply contract.CheckinReply) e
 	w.saved = c.Session == w.session
 	w.mu.Unlock()
 	return nil
-}
-
-type workerDetails struct {
-	version contract.WorkerVersion
-	data    contract.WorkerDetails
-}
-
-func (w *worker) resolveDetails(reply *contract.CheckinReply) bool {
-	if reply.Details == nil {
-		return true
-	}
-	version := *reply.Details
-	if w.cfg.FetchDetails == nil || version.Bytes <= 0 || version.Bytes > contract.WorkerEvidenceLimit {
-		return false
-	}
-	r := &w.rounds
-	select {
-	case r.details = <-r.fetching:
-		r.fetching = nil
-	default:
-	}
-	if r.details.version == version {
-		d := r.details.data
-		if d.Machine != w.cfg.Node.Host || d.Session != w.session || d.Ledger != w.ledger {
-			return false
-		}
-		reply.ReleasePreparations = d.ReleasePreparations
-		reply.DiskNeed, reply.ProductionDisk, reply.Recipe = d.DiskNeed, d.ProductionDisk, d.Recipe
-		reply.Tools = append(reply.Tools, d.Tools...)
-		return true
-	}
-	if r.fetching == nil {
-		done := make(chan workerDetails, 1)
-		r.fetching = done
-		w.wg.Go(func() {
-			var data bytes.Buffer
-			var d workerDetails
-			dst := limitedWriter{dst: &data, left: version.Bytes}
-			if err := w.cfg.FetchDetails(w.ctx, version, &dst); err == nil && contract.VersionOf(data.Bytes()) == version &&
-				json.Unmarshal(data.Bytes(), &d.data) == nil {
-				d.version = version
-			}
-			done <- d
-			w.poke()
-		})
-	}
-	return false
 }
 
 type stagingCache interface {

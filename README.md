@@ -15,7 +15,8 @@ job and it runs on whichever of your machines is free and has the right hardware
 ## Quick start
 
 Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.26.7+ on macOS or
-Linux. No GPU needed: the GPUs are pretend, but the jobs really run.
+Linux. On macOS, install the Xcode command-line tools first (`xcode-select --install`
+if you don't have them). No GPU needed: the GPUs are pretend, but the jobs really run.
 
 ```sh
 git clone https://github.com/1kuna/mycelium.git
@@ -78,7 +79,7 @@ with one computer that stays on, in the folder where you built `myce`:
 ./myce install queue
 ./myce install worker
 ./myce status
-./myce run --portable=false -- echo hello
+./myce run --portable=false --wait -- echo hello
 ```
 
 The first two commands install the queue and a worker as background services
@@ -88,6 +89,8 @@ runs jobs), and the job prints `hello`. On Linux they keep running after you log
 out; if this computer doesn't allow that, install prints the one command that
 does. To remove everything, run `./myce uninstall`, then
 `./myce uninstall --role queue`, which also deletes the queue's jobs.
+
+To update this installation, follow [the source upgrade steps](docs/operations.md#update-a-single-hub-built-from-source).
 
 ### Add a computer
 

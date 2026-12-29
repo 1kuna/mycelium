@@ -533,7 +533,6 @@ type PrefetchSource interface {
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Demand         *DemandVersion  `json:"demand,omitempty"`
-	Details        *WorkerVersion  `json:"details,omitempty"`
 	Offers         []LaunchVersion `json:"offers,omitempty"`
 	Seal           *TerminalSeal   `json:"seal,omitempty"`
 	Moved          *QueueMoved     `json:"moved,omitempty"`            // the only field set when present
@@ -572,21 +571,6 @@ type CheckinReply struct {
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
 	BuildShares         map[string]int     `json:"build_shares,omitempty"`        // builds under way whose lead job now has another Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
-}
-
-// WorkerDetails can be fetched ahead of the next check-in. A start,
-// stop, release or preparation order always comes from a bound reply.
-type WorkerDetails struct {
-	ParityGeneration    uint64             `json:"parity_generation,omitempty"`
-	PolicyRevision      uint64             `json:"policy_revision,omitempty"` // plan that authorized the deferred recipe
-	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
-	Machine             string             `json:"machine"`
-	Session             string             `json:"session"`
-	Ledger              string             `json:"ledger"`
-	DiskNeed            map[string]uint64  `json:"disk_need,omitempty"`
-	ProductionDisk      map[string]uint64  `json:"production_disk,omitempty"`
-	Tools               []string           `json:"tools,omitempty"`
-	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`
 }
 
 func (r CheckinReply) FitsControl() bool {

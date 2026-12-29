@@ -1250,6 +1250,7 @@ func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.Policy.Tool, p.Policy.Enforcer = "bwrap", "bwrap"
+		p.PreparedOverlays = true
 		args, err := confineArgv(p, []string{"/bin/true"})
 		if err != nil {
 			t.Fatal(err)
@@ -1260,32 +1261,6 @@ func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 			bind <= hide || bind+2 >= len(args) || args[bind+1] != canonical(image) || args[bind+2] != canonical(image) {
 			t.Fatalf("%s exposed the wrong cache directories: %v", isolation, args)
 		}
-	}
-}
-
-func TestLegacySupervisorOverlayInvocation(t *testing.T) {
-	image := t.TempDir()
-	view := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
-	r := New(Config{}).(*Runner)
-	probe := contract.EnvironmentOverlay{Image: image, Root: t.TempDir()}
-	requireOverlay(t, r, &probe, "", "unsandboxed")
-	probe.Close()
-	cleanOverlayTestView(t, view.Root)
-	for _, dir := range []string{"upper", "work"} {
-		if err := os.Mkdir(filepath.Join(view.Root, dir), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	h := r.host.(linuxHost)
-	// An in-flight supervisor from the previous release can exec the new
-	// helper at the installed binary path with this single-view argv.
-	cmd := exec.CommandContext(t.Context(), h.tool, "--die-with-parent", "--unshare-user",
-		"--dev-bind", "/", "/", "--ro-bind", image, image, "--cap-add", "CAP_SYS_ADMIN",
-		"--cap-add", "CAP_DAC_OVERRIDE", "--cap-add", "CAP_FOWNER", "--cap-add", "CAP_SETPCAP",
-		"--", r.exe, childArg, "overlay", image, view.Root, "/bin/sh", "-ec", "echo upgraded")
-	out, err := cmd.CombinedOutput()
-	if err != nil || string(out) != "upgraded\n" {
-		t.Fatalf("legacy supervisor lost its launch during upgrade: %v, %s", err, out)
 	}
 }
 

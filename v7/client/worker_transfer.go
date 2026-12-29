@@ -37,9 +37,6 @@ func (c *Client) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) 
 func (c *Client) FetchLaunch(ctx context.Context, r contract.LaunchRequest, dst io.Writer) error {
 	return c.workerStream(ctx, "/api/workers/launch", r, dst)
 }
-func (c *Client) FetchDetails(ctx context.Context, v contract.WorkerVersion, dst io.Writer) error {
-	return c.workerStream(ctx, "/api/workers/details", v, dst)
-}
 func (c *Client) FetchDemand(ctx context.Context, v contract.DemandVersion, page int64) (contract.DemandReply, error) {
 	var reply contract.DemandReply
 	err := c.worker(ctx, "/api/workers/demand", contract.DemandPageRequest{Version: v, Page: page}, &reply)

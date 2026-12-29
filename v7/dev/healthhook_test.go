@@ -128,6 +128,7 @@ func TestUnreadableMemoryHealth(t *testing.T) {
 			}
 		}
 	}
+	clock.Advance(time.Second)
 	opened := deliveries(1)
 	if len(opened) != 1 || opened[0].State != "open" || opened[0].Code != "memory_unreadable" || !opened[0].Since.Equal(first) {
 		t.Fatalf("opening = %+v", opened)
@@ -143,6 +144,7 @@ func TestUnreadableMemoryHealth(t *testing.T) {
 	status(true)
 	checkin("linux", recovered)
 	status(false)
+	clock.Advance(time.Second)
 	closed := deliveries(2)
 	if len(closed) != 2 || closed[1].State != "closed" || closed[1].ID != opened[0].ID+"/closed" {
 		t.Fatalf("deliveries = %+v", closed)
