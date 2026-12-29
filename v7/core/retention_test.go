@@ -106,6 +106,32 @@ func TestPruneLogsNoneAcrossBatches(t *testing.T) {
 	}
 }
 
+func TestRecordRetentionHealthShowsOverduePass(t *testing.T) {
+	e := newEnv(t)
+	e.clock.Advance(2 * PruneEvery)
+	if got := e.q.RecordRetentionHealth(); got.State != "overdue" || !got.LastPass.IsZero() {
+		t.Fatalf("retention health with no pass = %+v", got)
+	}
+	if err := e.q.PruneRecords(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	last := e.clock.Now()
+	e.clock.Advance(2*PruneEvery - time.Nanosecond)
+	if got := e.q.RecordRetentionHealth(); got.State != "idle" || got.LastPass != last {
+		t.Fatalf("retention health before deadline = %+v", got)
+	}
+	e.clock.Advance(time.Nanosecond)
+	if got := e.q.RecordRetentionHealth(); got.State != "overdue" || got.LastPass != last {
+		t.Fatalf("retention health after deadline = %+v", got)
+	}
+	if err := e.q.PruneRecords(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.q.RecordRetentionHealth(); got.State != "idle" || got.LastPass != e.clock.Now() {
+		t.Fatalf("retention health after recovery = %+v", got)
+	}
+}
+
 func TestLegacyJobReads(t *testing.T) {
 	t.Parallel()
 	env := newEnv(t)
