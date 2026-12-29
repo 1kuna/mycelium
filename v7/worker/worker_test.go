@@ -3386,7 +3386,7 @@ func TestCommandExitGuidance(t *testing.T) {
 	if _, err := io.WriteString(spool, missing+"ordinary exit\n"); err != nil || spool.commandHint(int64(len(missing)), true) != "" {
 		t.Fatalf("consulted preparation output: %v", err)
 	}
-	if hint := spool.commandHint(0, true); !strings.Contains(hint, "uv pip compile requirements.txt") || strings.Contains(hint, "private_name") {
+	if hint := spool.commandHint(0, true); !strings.Contains(hint, "uv pip compile --universal requirements.txt") || strings.Contains(hint, "private_name") {
 		t.Fatalf("missing dependency hint: %q", hint)
 	}
 	for _, c := range []struct{ log, output, want string }{
