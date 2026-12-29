@@ -53,6 +53,28 @@ func TestNodeInstallersCanBeSuppliedWithoutPreparingTheirLocks(t *testing.T) {
 	}
 }
 
+func TestLockedNodeDefersOversizedEntryMetadata(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{
+		"package.json":      `{"private":true}`,
+		"package-lock.json": `{"lockfileVersion":3,"packages":{}}`,
+		"pixi.toml":         "[workspace]\n",
+		"pixi.lock":         "version: 6\nenvironments: {}\npackages: []\n",
+		"app/package.json":  `{"main":"main.js","description":"` + strings.Repeat("a", maxDocument) + `"}`,
+		"app/main.js":       "console.log('ok')",
+	})
+	t.Chdir(dir)
+	discovery := &Discovery{}
+	sub, _, err := Portable(t.Context(), PortableOptions{
+		Command: []string{"node", "./app"}, Project: "fixture", Resolve: true, Discovery: discovery,
+	}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !discovery.Inferred.Partial || sub.Spec.Environment.LockFile != "package-lock.json" {
+		t.Fatal("expected partial script discovery and the frozen lock")
+	}
+}
+
 func TestYarnClassicTokenIsDetected(t *testing.T) {
 	if !secretSetting([]byte(`"//registry.example.invalid/:_authToken" "fixture-token"`)) {
 		t.Fatal("a literal token in a classic Yarn setting was accepted")

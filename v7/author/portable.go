@@ -499,7 +499,7 @@ func nodeDependency(imports map[string]bool, specifier string) {
 
 // Stop on eval, test, stdin or unfamiliar options. Their arguments need
 // not be file names, and discovery never invokes the local Node runtime.
-func (t *scriptTree) nodeSources(args []string, d *Discovery) ([]string, error) {
+func (t *scriptTree) nodeSources(args []string, d *Discovery, locked bool) ([]string, error) {
 	var entries, requires []string
 options:
 	for len(args) > 0 {
@@ -513,6 +513,10 @@ options:
 				break
 			}
 			file, err := t.nodeEntry(d.projectPath(arg))
+			if locked && errors.Is(err, errNodeBudget) {
+				d.Inferred.Partial = true
+				break
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1066,7 +1070,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	}
 	entries := []string{name}
 	if cmd[0] == "node" {
-		entries, err = tree.nodeSources(cmd[1:], d)
+		entries, err = tree.nodeSources(cmd[1:], d, env.NodeBackend(s.Environment.LockFile) != "")
 		if err != nil {
 			return err
 		}
