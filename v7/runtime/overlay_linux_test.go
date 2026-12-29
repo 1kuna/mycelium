@@ -1393,3 +1393,36 @@ exec bwrap --unshare-user --uid 0 --gid 0 --cap-add ALL --dev-bind / / sh -ec '
 	}
 	t.Log(logs.String())
 }
+
+func TestMemoryRefusalDrainsAttachedLauncher(t *testing.T) {
+	// This confiner reports readiness, then stays in the supervisor's
+	// session. Losing the control pipe alone does not end it.
+	tool := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\nprintf '{\"ready\":true}\\n' >&3\nexec /bin/sleep 3\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := t.TempDir()
+	copy := filepath.Join(cache, contract.ImageCopiesDir, "attempt", "main")
+	if err := os.MkdirAll(copy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{cfg: Config{PrivateWheelCache: cache}, exe: exe,
+		host: linuxHost{enforcer: "bwrap", tool: tool}}
+	r.once.Do(func() {})
+	s := spec(t, "touch ran")
+	s.Dirs.Tmp, s.Dirs.Scratch = s.Dirs.Work, s.Dirs.Work
+	s.ImageCopies = []string{copy}
+	recorded := false
+	s.Record = func(contract.Custody) error {
+		recorded = true
+		return contract.ErrLaunchRAM
+	}
+	proc, err := r.Start(t.Context(), s)
+	if !recorded || proc != nil || !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("attached launch refusal: custody recorded %t, process %v, error %v", recorded, proc, err)
+	}
+}
