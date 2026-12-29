@@ -284,7 +284,7 @@ func portableCommand(ctx context.Context, cmd PortableOptions, o contract.Overri
 	}
 	if lock == "" && !installer {
 		lock, unused, err = commandLockMode(ctx, root, tree, dir, tool, automatic == nil)
-		if manager := env.NodeBackend(lock); automatic != nil && manager != "npm" && manager != "" && nodeCommandManager(tool) == "" {
+		if manager := env.NodeBackend(lock); automatic != nil && manager != "npm" && manager != "" {
 			*automatic = manager
 		}
 		if err != nil {
@@ -429,7 +429,7 @@ func portableCommand(ctx context.Context, cmd PortableOptions, o contract.Overri
 		}
 	}
 	if e.Environment.Backend == "pnpm" || e.Environment.Backend == "yarn" {
-		e.Environment.OptionalNode = automatic != nil && *automatic != ""
+		e.Environment.OptionalNode = automatic != nil && *automatic != "" && nodeCommandManager(tool) == ""
 		if err := attachNodeWorkspace(ctx, &e.Environment, root, tree); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}

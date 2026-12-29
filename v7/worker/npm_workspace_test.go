@@ -3,11 +3,13 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"syscall"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -271,41 +273,64 @@ func TestNodeMemberHasWritablePackageView(t *testing.T) {
 	}
 }
 
-type unavailablePNPM struct{ fakeEnvs }
+type unavailablePNPM struct {
+	fakeEnvs
+	err error
+}
 
 func (e unavailablePNPM) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
 	if req.Recipe.Backend == "pnpm" {
-		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{
-			Operation: "environment", Class: "job", Code: contract.CauseEnvironmentBuildFailed,
-			DetailCode: contract.BuildDiagnosticUnsolvable,
-		}}
+		return contract.Activation{}, e.err
 	}
 	return e.fakeEnvs.Prepare(ctx, req)
 }
 
 func TestOptionalNodeLockFailureRunsCommand(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		optional bool
+	ce := func(op, class, code, detail string) error {
+		return &contract.CauseError{Cause: contract.Cause{Operation: op, Class: class, Code: code, DetailCode: detail, Reason: "fixture"}}
+	}
+	for _, failure := range []struct {
+		name string
+		err  error
 	}{
-		{"automatic", true},
-		{"requested", false},
+		{"job_unsolvable", ce("environment", "job", contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticUnsolvable)},
+		{"host_network", ce("environment", "host", contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticNetwork)},
+		{"host_installer", ce("environment", "host", contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticInstaller)},
+		{"host_setup", ce("environment", "host", contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticSetup)},
+		{"host_sandbox", ce("environment", "host", contract.CauseIsolatedBuildUnavailable, contract.BuildDiagnosticSandbox)},
+		{"host_disk_limit", ce("environment", "host", contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit)},
+		{"host_lock_timeout", ce("environment", "host", contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticLockTimeout)},
+		{"cache_not_ready", ce("environment", "host", contract.CauseEnvironmentNotReady, "")},
+		{"launch_busy", ce("launch", "host", contract.CauseLaunchBusy, "")},
+		{"process_capacity", ce("launch", "host", contract.CauseProcessCapacity, "")},
+		{"descriptor_capacity", ce("launch", "host", contract.CauseDescriptorCapacity, "")},
+		{"supervisor_busy", ce("launch", "host", contract.CauseSupervisorExecutableBusy, "")},
+		{"ram_probe", ce("launch", "host", contract.CauseRAMProbeUnavailable, "")},
+		{"memory_headroom", ce("environment", "host", contract.CauseMemoryHeadroom, "")},
+		{"wrapped_ENOMEM", fmt.Errorf("install: %w", syscall.ENOMEM)},
+		{"wrapped_ENOSPC", fmt.Errorf("install: %w", syscall.ENOSPC)},
+		{"network_wrapping_ENOMEM", &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticInstaller}, Err: syscall.ENOMEM}},
+		{"plain_error", errors.New("fixture")},
+		{"contact_lost", ce("environment", "host", contract.CauseContactLost, "")},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			h.w.cfg.Envs = unavailablePNPM{}
-			entry := start(ref1, func(l *contract.Launch) {
-				l.Variant.Environment = &contract.EnvironmentRecipe{
-					Backend: "pnpm", LockFile: "pnpm-lock.yaml", OptionalNode: tc.optional,
+		for _, optional := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/optional=%v", failure.name, optional), func(t *testing.T) {
+				h := newHarness(t)
+				h.w.cfg.Envs = unavailablePNPM{err: failure.err}
+				entry := start(ref1, func(l *contract.Launch) {
+					l.Variant.Environment = &contract.EnvironmentRecipe{
+						Backend: "pnpm", LockFile: "pnpm-lock.yaml", OptionalNode: optional,
+					}
+					l.Command = []string{"node", "--version"}
+				})
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
+				h.cycle()
+				h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
+				want := failure.name == "job_unsolvable" && optional
+				if ran := h.runner.count() == 1; ran != want {
+					t.Fatalf("ran the command: %v, want %v", ran, want)
 				}
-				l.Command = []string{"node", "--version"}
 			})
-			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
-			h.cycle()
-			h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
-			if ran := h.runner.count() == 1; ran != tc.optional {
-				t.Fatalf("ran the command: %v, want %v", ran, tc.optional)
-			}
-		})
+		}
 	}
 }

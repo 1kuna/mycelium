@@ -445,25 +445,29 @@ func credentialFile(name string) bool {
 // These hold settings, and sometimes a secret among them.
 var settingsFile = regexp.MustCompile(`(?i)(^|/)(\.npmrc|\.yarnrc(?:\.yml)?|pnpm-workspace\.yaml|\.pypirc|\.netrc|auth\.json|\.kube/config|\.docker/config\.json)$`)
 
-const secretSettingKey = `(?:_authToken|_auth|_password|npmAuthToken|npmAuthIdent|auth|key|access|refresh|auth_?token|access_token|refresh_token|token|passw(?:or)?d|secret|api[-_]?key|(?:client-)?key-data|private_?key)`
-const secretSettingValue = `(\$\{\w+(?:[:?+-]{1,2})?\}|[^\s"',}]+)`
+var secretValue = regexp.MustCompile(`(?i)(?:_auth|"auth"|"key"|"access"|"refresh"|auth_?token|token|passw(?:or)?d|secret|api[-_]?key|key-data|private_?key)["']?[ \t]*[=:][ \t]*["']?([^\s"',}]+)|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
+var notSecret = regexp.MustCompile(`^(\$\{?\w+\??\}?|[{\[].*|true|false|null)$`)
 
-var secretValue = regexp.MustCompile(`(?im)(?:^|[ \t"'\[{,]|/:)` + secretSettingKey + `["']?[ \t]*[=:][ \t]*["']?` + secretSettingValue + `|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
-var classicYarnSecret = regexp.MustCompile(`(?im)^[ \t]*["']?(?://[^\s"']+/:)?(?:_authToken|_auth|_password|npmAuthIdent)["']?[ \t]+["']?` + secretSettingValue)
-var notSecret = regexp.MustCompile(`^(\$\w+|\$\{\w+(?:[:?+-]{1,2})?\}|[{\[].*|true|false|null)$`)
-
-// secretSetting finds a password or token written out in a settings file.
+// secretSetting finds a password or token that is written out, not one taken
+// from a variable.
 func secretSetting(data []byte, name string) bool {
-	for _, m := range secretValue.FindAllSubmatch(data, -1) {
-		if !notSecret.Match(bytes.Join(m[1:], nil)) {
+	pattern := secretValue
+	switch strings.ToLower(path.Base(name)) {
+	case "pnpm-workspace.yaml":
+		pattern = pnpmWorkspaceSecret
+	case ".yarnrc.yml":
+		data = emptyYarnAuth.ReplaceAll(data, []byte("${1}$$${2}${3}${4}${5}"))
+		if explicitSettingSecret(data, yarnAuthIdent) {
+			return true
+		}
+	case ".yarnrc":
+		if explicitSettingSecret(data, classicYarnSecret) {
 			return true
 		}
 	}
-	if path.Base(name) == ".yarnrc" {
-		for _, m := range classicYarnSecret.FindAllSubmatch(data, -1) {
-			if !notSecret.Match(m[1]) {
-				return true
-			}
+	for _, m := range pattern.FindAllSubmatch(data, -1) {
+		if !notSecret.Match(bytes.Join(m[1:], nil)) {
+			return true
 		}
 	}
 	return bytes.Contains(data, []byte("PRIVATE KEY-----"))
@@ -489,7 +493,7 @@ func holdsCredential(name, file string) bool {
 
 var errEnvironmentCredentials = errors.New("remove embedded credentials from environment files")
 
-var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|(?:https?|ssh)://[^/[:space:]@:"']*:[^/[:space:]@"']+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
+var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
 
 func checkCredentialArgs(cmd []string) error {
 	token := os.Getenv(contract.EnvToken)
@@ -1033,7 +1037,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
 			}
-			if credentialArg.Match(data) {
+			if frozenEnvironmentCredential(s.Environment.Backend, file, data) {
 				return errEnvironmentCredentials
 			}
 			d.Observed.Locks = append(d.Observed.Locks, h.Name)

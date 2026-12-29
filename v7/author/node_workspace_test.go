@@ -1,7 +1,10 @@
 package author
 
 import (
+	"bytes"
+	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -85,7 +88,7 @@ func TestYarnClassicTokenIsDetected(t *testing.T) {
 }
 
 func TestYarnReleaseFitsFrozenSource(t *testing.T) {
-	const examples = `"valid uri format like dotenv://:key_1234@dotenv.org/vault/.env.vault?"; "ssh://"+user+"@"+host;`
+	const examples = `"Must be in valid uri format like dotenv://:key_1234@dotenv.org/vault/.env.vault?environment=development"; "ssh://"+user+"@"+host;`
 	data := examples + strings.Repeat("/", 3<<20)
 	dir, _ := checkout(t, map[string]string{
 		"package.json":            `{"private":true}`,
@@ -108,7 +111,7 @@ func TestYarnReleaseFitsFrozenSource(t *testing.T) {
 	if got := sub.Spec.Environment.Files[".yarn/releases/test.cjs"]; string(got) != data {
 		t.Fatalf("froze %d bytes of a %d-byte release", len(got), len(data))
 	}
-	if !credentialArg.Match([]byte(`const registry = "https://fixture-user:fixture-token@registry.example.invalid";`)) {
+	if !frozenEnvironmentCredential("yarn", ".yarn/releases/test.cjs", []byte(`const registry = "https://fixture-user:fixture-token@registry.example.invalid";`)) {
 		t.Fatal("a literal credential in a Yarn release file was accepted")
 	}
 }
@@ -200,11 +203,24 @@ func TestNodeSettingsWithoutSecrets(t *testing.T) {
 
 func TestNodeEnvironmentAllowsUsernameOnlyURLs(t *testing.T) {
 	for _, name := range []string{"package.json", ".yarn/releases/test.cjs"} {
-		if credentialArg.Match([]byte(`"ssh://git@github.com/sample/example"`)) {
+		if frozenEnvironmentCredential("yarn", name, []byte(`"ssh://git@github.com/sample/example"`)) {
 			t.Errorf("%s: a username alone is not a credential", name)
 		}
-		if !credentialArg.Match([]byte(`"https://user:password@registry.example.invalid"`)) {
-			t.Errorf("%s: a password went undetected", name)
+		for _, text := range []string{
+			`"https://user:password@registry.example.invalid"`,
+			`"https://fixture-token@github.com/sample/example"`,
+			`"ssh://git:fixture-token@registry.example.invalid"`,
+			`"dotenv://:fixture-token@registry.example.invalid/vault"`,
+			`"git+ssh://git@github.com/sample/example?token=fixture-token"`,
+		} {
+			if !frozenEnvironmentCredential("yarn", name, []byte(text)) {
+				t.Errorf("%s: URL credential went undetected", name)
+			}
+		}
+	}
+	for _, file := range []string{"pixi.toml", "pixi.lock"} {
+		if !frozenEnvironmentCredential("yarn", file, []byte(`"ssh://git@github.com/sample/example"`)) {
+			t.Errorf("%s: a preexisting frozen file was exempted from its credential check", file)
 		}
 	}
 }
@@ -221,24 +237,115 @@ func TestAutomaticNodeLockUsesPreviousBehaviorWhenUnavailable(t *testing.T) {
 			})
 			t.Chdir(dir)
 			d := &Discovery{}
-			sub, release, err := Portable(t.Context(), PortableOptions{Command: []string{"node", "run.js"}, Discovery: d, Resolve: true}, contract.Overrides{})
-			if release != nil {
-				defer release()
-			}
-			if err != nil || sub.Spec.Environment.Backend == "pnpm" || !slices.ContainsFunc(d.Notes, func(note string) bool {
-				return strings.Contains(note, "pnpm packages were not installed")
-			}) {
-				t.Fatalf("portable command: recipe %s, notes %v, error %v", sub.Spec.Environment.Backend, d.Notes, err)
-			}
-			for _, opts := range []PortableOptions{
-				{Lock: "pnpm-lock.yaml", Command: []string{"node", "run.js"}},
-				{Command: []string{"pnpm", "test"}},
-			} {
-				opts.Resolve = true
-				if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err == nil {
-					t.Fatalf("expected refusal for %v", opts.Command)
+			for _, command := range [][]string{{"node", "run.js"}, {"pnpm", "test"}} {
+				sub, release, err := Portable(t.Context(), PortableOptions{Command: command, Discovery: d, Resolve: true}, contract.Overrides{})
+				if release != nil {
+					defer release()
 				}
+				if err != nil || sub.Spec.Environment.Backend == "pnpm" || !slices.ContainsFunc(d.Notes, func(note string) bool {
+					return strings.Contains(note, "pnpm packages were not installed")
+				}) {
+					t.Fatalf("%v: recipe %s, notes %v, error %v", command, sub.Spec.Environment.Backend, d.Notes, err)
+				}
+			}
+			opts := PortableOptions{Lock: "pnpm-lock.yaml", Command: []string{"pnpm", "test"}, Resolve: true}
+			if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err == nil {
+				t.Fatalf("expected explicit lock refusal for %v", opts.Command)
 			}
 		})
 	}
+}
+
+func TestAutomaticYarnPnPUsesPreviousBehavior(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{
+		"package.json":            `{"packageManager":"yarn@4.5.3","scripts":{"test":"node check.cjs"}}`,
+		"yarn.lock":               "__metadata: {version: 8}\n",
+		".yarnrc.yml":             "yarnPath: .yarn/releases/yarn.cjs\n",
+		".yarn/releases/yarn.cjs": "console.log('fixture')",
+		"pixi.toml":               "[workspace]\n",
+		"pixi.lock":               "version: 6\nenvironments: {}\npackages: []\n",
+	})
+	t.Chdir(dir)
+	opts := PortableOptions{Command: []string{"yarn", "test"}, Resolve: true}
+	sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
+	if err != nil || sub.Spec.Environment.Backend == "yarn" {
+		t.Fatalf("PnP command did not use the previous path: backend %q, %v", sub.Spec.Environment.Backend, err)
+	}
+	opts.Lock = "yarn.lock"
+	if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err == nil {
+		t.Fatal("an explicit PnP lock should still be refused")
+	}
+}
+
+func TestPortableKeepsSettingsAndArgumentCredentialsLocal(t *testing.T) {
+	for _, test := range []struct{ file, key string }{
+		{"auth.json", "OPENAI_API_KEY"}, {"auth.json", "client_secret"}, {"auth.json", "id_token"}, {"auth.json", "accessToken"},
+		{".npmrc", "npm_token"}, {".docker/config.json", "identitytoken"},
+		{".kube/config", "id-token"}, {".kube/config", "refresh-token"}, {".kube/config", "client-secret"},
+	} {
+		t.Run(test.file+"/"+test.key, func(t *testing.T) {
+			body := fmt.Sprintf("%s=fixture-value\n", test.key)
+			if strings.HasSuffix(test.file, ".json") {
+				body = fmt.Sprintf(`{%q:"fixture-value"}`, test.key)
+			}
+			dir, _ := checkout(t, map[string]string{test.file: body, "run.sh": "true\n"})
+			t.Chdir(dir)
+			opts := PortableOptions{Command: []string{"bash", "run.sh"}, Resolve: true}
+			if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err == nil || !strings.Contains(err.Error(), "holds a password or token") {
+				t.Fatalf("expected a refusal for %s: %v", test.file, err)
+			}
+		})
+	}
+	for _, arg := range []string{"https://fixture-token@github.com/fixture/project", "postgres://user:pass@registry.example.invalid/fixture"} {
+		if err := checkCredentialArgs([]string{"echo", arg}); err == nil {
+			t.Error("expected a refusal for a credential in a command URL")
+		}
+	}
+}
+
+// Use the original scanners as an oracle for file types and command arguments
+// that were already checked before the pnpm and Yarn support.
+func TestNodeSupportPreservesExistingCredentialScans(t *testing.T) {
+	legacySetting := regexp.MustCompile(`(?i)(?:_auth|"auth"|"key"|"access"|"refresh"|auth_?token|token|passw(?:or)?d|secret|api[-_]?key|key-data|private_?key)["']?[ \t]*[=:][ \t]*["']?([^\s"',}]+)|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
+	legacyNonSecret := regexp.MustCompile(`^(\$\{?\w+\??\}?|[{\[].*|true|false|null)$`)
+	legacyArgument := regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
+	settings := []string{".npmrc", ".pypirc", ".netrc", "auth.json", ".kube/config", ".docker/config.json"}
+	keys := []string{
+		"auth", "_auth", "key", "access", "refresh", "auth_token", "accessToken", "id-token",
+		"refresh-token", "identitytoken", "npm_token", "npmAuthToken", "token", "password",
+		"passwd", "secret", "client_secret", "client-secret", "api-key", "OPENAI_API_KEY",
+		"id_token", "client-key-data", "privateKey", "setuptools", "catalog",
+	}
+	values := []string{"fixture-value", "${FIXTURE_TOKEN}", "${FIXTURE_TOKEN-}", "${FIXTURE_TOKEN:-}", "true", "https://fixture:password@registry.example.invalid"}
+	shapes := []string{"%s=%s", "%s = '%s'", "%s: %s", "{%q:%q}", "%s %s"}
+	checked := 0
+	for _, name := range settings {
+		for _, key := range keys {
+			for _, value := range values {
+				for _, shape := range shapes {
+					data := fmt.Appendf(nil, shape, key, value)
+					want := false
+					for _, match := range legacySetting.FindAllSubmatch(data, -1) {
+						want = want || !legacyNonSecret.Match(bytes.Join(match[1:], nil))
+					}
+					if got := secretSetting(data, name); got != want {
+						t.Errorf("%s %q: expected main result %v", name, data, want)
+					}
+					checked++
+				}
+			}
+		}
+	}
+	args := []string{"--token=x", "arg --password x", "authorization: Bearer fixture", "?key=fixture", "?signature=fixture", "https://registry.example.invalid", "git@host:path", "arg=value"}
+	for _, scheme := range []string{"http", "https", "ssh", "git+ssh", "postgres", "mongodb+srv", "dotenv", "ftp"} {
+		for _, authority := range []string{"user", "user:pass", ":token", "token", "git"} {
+			args = append(args, scheme+"://"+authority+"@registry.example.invalid/path")
+		}
+	}
+	for _, arg := range args {
+		if got, want := checkCredentialArgs([]string{"echo", arg}) != nil, legacyArgument.MatchString(arg); got != want {
+			t.Errorf("%q: expected main result %v", arg, want)
+		}
+	}
+	t.Logf("matched main on %d settings and %d command arguments", checked, len(args))
 }

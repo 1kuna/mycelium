@@ -125,8 +125,6 @@ func nodeInstallerVerdict(output []byte) *unsolvable {
 	switch {
 	case strings.Contains(text, "ERR_PNPM_OUTDATED_LOCKFILE"), strings.Contains(text, "YN0028:"):
 		return &unsolvable{detail: contract.BuildDiagnosticUnsolvable, why: "the package manifest and lock are out of sync"}
-	case strings.Contains(text, "ELIFECYCLE"), strings.Contains(text, "YN0009:"):
-		return &unsolvable{detail: contract.BuildDiagnosticUnsolvable, why: "an install script failed. If it needs project files, use --lock none and the project's own installer"}
 	default:
 		return nil
 	}

@@ -860,11 +860,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		act, err = w.prepareEnvironment(a, req)
 		if err != nil && npm != nil && npm.OptionalNode && npm.NeedsNodePackageLocks() && a.launchCtx.Err() == nil {
 			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			packageFailure := cause.Operation == "environment" && cause.Code == contract.CauseEnvironmentBuildFailed &&
-				cause.DetailCode == contract.BuildDiagnosticUnsolvable
-			if (packageFailure || cause.LaunchFaultCode() == "") && environmentHeadroom(cause, err) == nil &&
-				cause.Code != contract.CauseContactLost && cause.Code != contract.CauseFormRefused {
-				reason := environmentFailure(cause, err, l.Logs != "none").Reason
+			if cause.Operation == "environment" && cause.Class == "job" && cause.Code == contract.CauseEnvironmentBuildFailed &&
+				cause.DetailCode == contract.BuildDiagnosticUnsolvable {
+				reason := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
 				fmt.Fprintf(logs, "note: %s packages were not installed: %s\n", npm.Backend, reason)
 				act.CloseViews()
 				act, err = contract.Activation{}, nil
