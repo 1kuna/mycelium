@@ -31,8 +31,8 @@ From either machine, use the installed command to check that both joined:
 "$HOME/.local/bin/myce" status
 ```
 
-Check that both machines are listed. Mycelium detects laptops and lends them
-when idle, plugged in and cool.
+Check that both machines are listed. On a personal machine, switch lending
+to On to take work even while you use it.
 
 ## 3. Run a first real job
 

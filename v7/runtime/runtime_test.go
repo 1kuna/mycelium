@@ -1800,3 +1800,110 @@ func TestWorkerSurvivesClosedSupervisorDiagnosticSink(t *testing.T) {
 		t.Fatalf("worker exited while relaying a diagnostic: %v", err)
 	}
 }
+
+func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cooperative bool
+	}{
+		{name: "ordinary"},
+		{name: "intel", cooperative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			makeFile := func(name string) error {
+				return os.WriteFile(filepath.Join(dir, name), nil, 0600)
+			}
+			hasFile := func(name string) bool {
+				_, err := os.Stat(filepath.Join(dir, name))
+				return err == nil
+			}
+			p := plan{Members: []member{
+				{Name: "early", Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, Argv: []string{"/bin/sh", "-c",
+					`while [ ! -f fail ]; do sleep .02; done; exit 1`}},
+				{Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, Argv: []string{"/bin/sh", "-c",
+					`trap 'touch term' TERM; touch ready; while [ ! -f finish ]; do sleep .02; done`}},
+			}}
+			// Exercise the launcher's real Intel policy without opening a card.
+			if tc.cooperative {
+				p.Devices = []contract.Device{{Platform: "xpu"}}
+			}
+			body, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(planPath(dir), body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			self, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := os.CreateTemp(dir, "status")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer result.Close()
+			cmd := exec.Command(self, childArg, "launch", planPath(dir))
+			cmd.ExtraFiles = []*os.File{result}
+			input, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				input.Close()
+				t.Fatal(err)
+			}
+			ended := make(chan struct{})
+			go func() {
+				_ = cmd.Wait() // a sidecar failure gives a nonzero exit
+				close(ended)
+			}()
+			t.Cleanup(func() {
+				_ = makeFile("finish")
+				_ = input.Close()
+				<-ended
+			})
+			waitFor(t, "main installs its TERM trap", func() bool { return hasFile("ready") })
+			failedAt := time.Now()
+			if err := makeFile("fail"); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "sidecar failure sends TERM", func() bool { return hasFile("term") })
+			if tc.cooperative {
+				select {
+				case <-ended:
+					t.Fatal("Intel launcher ended while its main command was still running")
+				case <-time.After(sidecarGrace + 500*time.Millisecond):
+				}
+				if err := makeFile("finish"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-ended:
+			case <-time.After(2 * sidecarGrace):
+				t.Fatal("sidecar failure left the launcher waiting for main")
+			}
+			if _, err := result.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			var started, exit launchStatus
+			dec := json.NewDecoder(result)
+			if err := errors.Join(dec.Decode(&started), dec.Decode(&exit)); err != nil {
+				t.Fatal(err)
+			}
+			if started.Started == nil || exit.Fault != faultSidecar || !strings.Contains(exit.Cause, "sidecar early exited") {
+				t.Fatalf("sidecar failure lost: %+v", exit)
+			}
+			if tc.cooperative {
+				if exit.Signaled || exit.Code != 125 {
+					t.Fatalf("Intel launcher did not let its main command exit: %+v", exit)
+				}
+			} else if !exit.Signaled || exit.Code != 128+int(syscall.SIGKILL) || time.Since(failedAt) < sidecarGrace {
+				t.Fatalf("ordinary launcher did not give its main command the grace before SIGKILL: %+v", exit)
+			}
+		})
+	}
+}

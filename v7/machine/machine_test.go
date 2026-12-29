@@ -4,7 +4,35 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"mycelium/v7/contract"
 )
+
+func TestRestartRequiresTheOnlyMaintenanceHold(t *testing.T) {
+	own := contract.MaintenanceHold{ID: "restart", Reason: restartHold}
+	for _, tc := range []struct {
+		name string
+		st   contract.HostState
+		want bool
+	}{
+		{"old queue", contract.HostState{Off: restartHold}, true},
+		{"only own hold", contract.HostState{Off: restartHold, Maintenance: []contract.MaintenanceHold{own}}, true},
+		{"another hold", contract.HostState{Off: restartHold, Maintenance: []contract.MaintenanceHold{
+			own, {ID: "repair", Owner: "agent", Reason: "disk repair"},
+		}}, false},
+		{"same reason from another owner", contract.HostState{Off: restartHold, Maintenance: []contract.MaintenanceHold{
+			{ID: "repair", Owner: "agent", Reason: restartHold},
+		}}, false},
+		{"device held", contract.HostState{Off: restartHold, DevicesOff: map[string]string{"gpu": "repair"}}, false},
+		{"timed hold", contract.HostState{Off: restartHold, Holds: contract.HostHolds{{ID: "timed", Reason: "repair"}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := restartHoldAlone(tc.st); got != tc.want {
+				t.Fatalf("restartHoldAlone = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestReconcileRepairsDriftAndNamesWhatNeedsAPerson(t *testing.T) {
 	sleep, restarted := false, false

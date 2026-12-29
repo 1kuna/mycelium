@@ -387,6 +387,41 @@ func TestDetach(t *testing.T) {
 	}
 }
 
+func TestAttachAllowsFiveComputersFromOneAddress(t *testing.T) {
+	_, srv, _ := attachServer(t)
+	client := srv.Client()
+	for i := range 5 {
+		k := testKnock
+		k.Machine = fmt.Sprintf("computer-%d", i)
+		k.Select = fmt.Sprintf("%02d", i)
+		k.Credential = fmt.Sprintf("%064x", i+1)
+		body, err := json.Marshal(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Post(srv.URL+RouteAttachKnock, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("computer %d got HTTP %d, want 200", i+1, res.StatusCode)
+		}
+	}
+	res, err := client.Get(srv.URL + routeAttachPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var waiting []pendingComputer
+	if err := json.NewDecoder(res.Body).Decode(&waiting); err != nil {
+		t.Fatal(err)
+	}
+	if len(waiting) != 5 {
+		t.Fatalf("%d computers waiting, want 5", len(waiting))
+	}
+}
+
 // Two computers that picked the same number: neither passkey is tried.
 func TestAttachAmbiguousNumber(t *testing.T) {
 	q, srv, _ := attachServer(t)

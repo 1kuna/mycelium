@@ -1,4 +1,3 @@
-default: mycelium-gate-full-linux
 entries:
     mycelium-gate-full-linux:
         advanced:

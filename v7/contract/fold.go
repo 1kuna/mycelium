@@ -34,10 +34,9 @@ func SubmissionFingerprint(s Spec) string {
 }
 
 // FoldAdvanced moves the advanced section onto the flat fields and
-// lowers advanced.pin, with r6.77's rules: a field set in both places with
+// lowers advanced.pin. A field set in both places with
 // different values, a second pin kind, a pin beside a legacy selector of the
-// same kind, or a pin reason that is not "architecture: WHY" or
-// "data_residency: WHY" is refused. beside holds requirement reasons a
+// same kind, or a missing pin reason is refused. beside holds requirement reasons a
 // read-only request sends next to the spec. Folding twice is harmless.
 func (s *Spec) FoldAdvanced(beside map[string]string) error {
 	a := s.Advanced
@@ -80,15 +79,14 @@ func (s *Spec) FoldAdvanced(beside map[string]string) error {
 		}
 		key, value = kv[0], kv[1]
 	}
-	category, detail, _ := strings.Cut(strings.TrimSpace(p.Reason), ":")
 	listed := key == "host" && len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 ||
 		key == "device" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 ||
 		key == "target" && len(s.Targets) > 0
 	switch {
 	case key == "" || key == "several":
 		return foldErr("job_placement_invalid", "pin", "advanced.pin names exactly one of host, device or target")
-	case strings.TrimSpace(detail) == "" || category != "architecture" && category != "data_residency":
-		return foldErr("job_placement_invalid", "pin", `advanced.pin.reason starts with "architecture:" or "data_residency:" and says why`)
+	case strings.TrimSpace(p.Reason) == "":
+		return foldErr("job_placement_invalid", "pin", "advanced.pin.reason is required")
 	case s.RequirementReasons[key] != "" || beside[key] != "" || listed:
 		return foldErr("job_placement_invalid", "pin", "advanced.pin."+key+" cannot be combined with a legacy selector or requirement_reasons."+key+"; keep only the pin")
 	}

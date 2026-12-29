@@ -437,5 +437,4 @@ jobs:
         with:
           name: Mycelium-Windows-amd64
           path: ${{ runner.temp }}/Mycelium-Windows-amd64.msi
-          retention-days: 1
           if-no-files-found: error
