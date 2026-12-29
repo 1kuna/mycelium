@@ -193,8 +193,13 @@ func TestSubmitterPortabilityWarnsOnlyWhenPlacementBlocksCapacity(t *testing.T) 
 		var out, stderr bytes.Buffer
 		var got contract.Job
 		if code := cli.Main([]string{"status", j.ID, "--json", "--queue", f.srv.URL, "--token", f.token}, nil, &out, &stderr); code != 0 ||
-			json.Unmarshal(out.Bytes(), &got) != nil || !reflect.DeepEqual(got.Portability, p) {
+			json.Unmarshal(out.Bytes(), &got) != nil || got.Portability == nil || len(got.Portability.Blocked) != 1 {
 			t.Fatalf("%s: status exited %d with stdout %q, stderr %q", tc.spec.Name, code, out.String(), stderr.String())
+		}
+		// Idle follows the latest plan, which can run between the two replies.
+		got.Portability.Blocked[0].Idle = b.Idle
+		if !reflect.DeepEqual(got.Portability, p) {
+			t.Fatalf("%s: status reports %+v, submit reported %+v", tc.spec.Name, got.Portability, p)
 		}
 	}
 }
