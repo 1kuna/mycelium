@@ -408,6 +408,7 @@ func (m *machine) freeFor(r *route, name string, g gone) int64 {
 		return 0
 	}
 	n, more, full := pl.Free, int64(0), !m.relief || r != nil && !r.build && r.j.v.Class == "production"
+	capped := r != nil && r.est.HostSource == contract.MemoryRAMProbe
 	for _, h := range m.holds {
 		if g != nil && g(h) {
 			n += max(0, h.need[name]-clamp(h.kept[name]))
@@ -415,7 +416,11 @@ func (m *machine) freeFor(r *route, name string, g gone) int64 {
 		}
 		full = full || h.production()
 		if h.full != nil {
-			more += h.full[name] - h.need[name]
+			if capped && h.serves() {
+				n -= h.full[name] - h.need[name]
+			} else {
+				more += h.full[name] - h.need[name]
+			}
 		}
 	}
 	if full {

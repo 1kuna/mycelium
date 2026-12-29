@@ -398,7 +398,7 @@ func (p *pass) probeRAM(routes []*route) choice {
 			!m.v.Inventory.EnforcesRAMProbe(*r.v) ||
 			slices.ContainsFunc(v.Variants, func(x contract.Variant) bool {
 				return x.Target.Platform != "cpu" || x.Cards != 0 || x.FirstRunHost != 0
-			}) || m.bears(r, nil) || !m.widens(r, nil) {
+			}) || m.bears(r, nil) && m.widens(r, nil) {
 			continue
 		}
 		capped := *r

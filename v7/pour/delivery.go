@@ -50,6 +50,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 		pin = ""
 	}
 	r.ram, r.cores, r.width, r.whole = clamp(st.Expected["ram"]), st.Cores, len(st.Devices), st.Whole
+	r.est.HostSource = st.MemorySources["ram"]
 	for _, c := range m.cards {
 		if slices.Contains(st.Devices, c.d.ID) && lane.DeviceFor(*r.v, *c.d, pin) {
 			r.cards = append(r.cards, c)
