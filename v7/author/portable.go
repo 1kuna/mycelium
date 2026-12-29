@@ -192,7 +192,7 @@ func commandRuntime(tool string) (family, python string) {
 // the lock installs them, see provided.
 var lockedBy = map[string]string{
 	"pytest": "python", "py.test": "python", "torchrun": "python",
-	"npm": "node", "npx": "node", "pnpm": "node", "pnpx": "node", "yarn": "node", "yarnpkg": "node",
+	"npm": "node", "npx": "node",
 	"tsx": "node", "ts-node": "node",
 }
 
@@ -213,7 +213,7 @@ func commandLockMode(ctx context.Context, root, tree, dir, tool string, previous
 	// Only files Git tracks or would add can reach the job. An ignored lock must not
 	// block a command that ran without it. Interpreters still refuse one.
 	names, err := git(offline(ctx), root, "ls-tree", "--name-only", tree, "--",
-		"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "pylock.toml", "requirements.txt").Output()
+		"package-lock.json", "pylock.toml", "requirements.txt").Output()
 	if err != nil {
 		return "", nil, errors.New("cannot read the committed files, commit the project first")
 	}
@@ -223,25 +223,15 @@ func commandLockMode(ctx context.Context, root, tree, dir, tool string, previous
 	if family == "python" || family == "node" || tool == "npm" || tool == "npx" {
 		has = exists
 	}
-	manager := nodeCommandManager(tool)
-	if name := lockedBy[tool]; name != "" && manager == "" {
+	if name := lockedBy[tool]; name != "" {
 		family = name
 	}
-	uv, pixi := exists("uv.lock"), exists("pixi.lock")
-	node := ""
-	if !previous && (family == "node" || manager != "") {
-		node, err = commandNodeLock(root, dir, path.Base(tool), exists)
-		if err != nil {
-			return node, nil, err
+	if !previous && (family == "node" || nodeCommandManager(tool) != "") {
+		if candidate, err := commandNodeLock(root, dir, path.Base(tool), exists); candidate != "" || err != nil {
+			return candidate, nil, err
 		}
-		if manager != "" && env.NodeBackend(node) == manager {
-			family = "node"
-		} else if manager != "" {
-			node = "" // retain the previous behavior for another manager's lock
-		}
-	} else if has("package-lock.json") {
-		node = "package-lock.json"
 	}
+	npm, uv, pixi := has("package-lock.json"), exists("uv.lock"), exists("pixi.lock")
 	var python string
 	for _, file := range []string{"requirements.txt", "pylock.toml"} {
 		if has(file) {
@@ -262,8 +252,8 @@ func commandLockMode(ctx context.Context, root, tree, dir, tool string, previous
 		}
 	}
 	switch {
-	case node != "" && family == "node":
-		return node, nil, nil
+	case npm && family == "node":
+		return "package-lock.json", nil, nil
 	case uv && tool == "uv":
 		return "uv.lock", nil, nil
 	case pixi && tool == "pixi":
@@ -276,10 +266,10 @@ func commandLockMode(ctx context.Context, root, tree, dir, tool string, previous
 		lock = "pixi.lock"
 	case family == "python":
 		lock = python
-	case launcher && node != "" && python != "":
-		return "", nil, choose(python, node)
-	case launcher && node != "":
-		lock = node
+	case launcher && npm && python != "":
+		return "", nil, choose(python, "package-lock.json")
+	case launcher && npm:
+		lock = "package-lock.json"
 	case launcher:
 		lock = python
 	}
@@ -287,8 +277,8 @@ func commandLockMode(ctx context.Context, root, tree, dir, tool string, previous
 		if python != "" && lock == "" {
 			unused = append(unused, python)
 		}
-		if node != "" && lock != node {
-			unused = append(unused, node)
+		if npm && lock != "package-lock.json" {
+			unused = append(unused, "package-lock.json")
 		}
 	}
 	return lock, unused, nil

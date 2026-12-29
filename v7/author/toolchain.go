@@ -579,8 +579,8 @@ var launched = []string{"uv", "uvx", "node", "npm", "npx"}
 // onlyLaunched keeps those of tools, and the Python they were asked for.
 func onlyLaunched(tools map[string]bool) map[string]bool {
 	out := map[string]bool{}
-	for _, tool := range launched {
-		if tools[tool] {
+	for tool, selected := range tools {
+		if selected && (slices.Contains(launched, tool) || tool == "pnpm" || tool == "yarn") {
 			out[tool] = true
 		}
 	}
