@@ -707,9 +707,17 @@ func TestOrdinaryBuildReportsUnconfirmedStop(t *testing.T) {
 				if tc.blocked {
 					gate = make(chan struct{})
 					release = sync.OnceFunc(func() { close(gate) })
-					t.Cleanup(release)
 				}
 				done := make(chan contract.Exit, 1)
+				defer func() {
+					if release != nil {
+						release()
+					}
+					select {
+					case done <- contract.Exit{Signaled: true}:
+					default:
+					}
+				}()
 				cache := newCacheWithClock(t.TempDir(), nil, stalledBuildRunner{
 					done: done, stopErr: tc.stopErr, stopGate: gate,
 				}, contract.SystemClock{})
