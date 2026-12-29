@@ -592,21 +592,29 @@ type Use struct {
 
 // LogRow is one chunk of an attempt's output.
 type LogRow struct {
-	Job     string    `json:"job"`
-	Attempt int       `json:"attempt"`
-	At      time.Time `json:"at"`
-	Text    string    `json:"text"`
-	Raw     []byte    `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
-	End     int64     `json:"end,omitempty"`   // worker's stream offset after this chunk
-	Apart   int64     `json:"apart,omitempty"` // LogSpan.Apart
-	Tail    bool      `json:"tail,omitempty"`  // LogSpan.Tail
+	Job       string        `json:"job"`
+	Attempt   int           `json:"attempt"`
+	At        time.Time     `json:"at"`
+	Text      string        `json:"text"`
+	Raw       []byte        `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
+	End       int64         `json:"end,omitempty"`   // worker's stream offset after this chunk
+	Apart     int64         `json:"apart,omitempty"` // LogSpan.Apart
+	Tail      bool          `json:"tail,omitempty"`  // LogSpan.Tail
+	Notice    string        `json:"notice,omitempty"`
+	Retention *LogRetention `json:"retention,omitempty"`
+}
+
+type LogRetention struct {
+	Bytes   int64 `json:"bytes"`
+	Removed int64 `json:"removed,omitempty"`
+	Through int64 `json:"through,omitempty"` // sequence of the cumulative notice
 }
 
 func (r LogRow) Contents() string {
 	if r.Raw != nil {
-		return string(r.Raw)
+		return r.Notice + string(r.Raw)
 	}
-	return r.Text
+	return r.Notice + r.Text
 }
 
 // ---- typed access ------------------------------------------------------

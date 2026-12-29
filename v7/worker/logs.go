@@ -15,28 +15,33 @@ import (
 	"unicode/utf8"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // spool keeps an attempt's output on its own disk, in order, until the
 // queue has it. Offline, nothing is lost and memory doesn't grow; after a
 // worker restart the sent offset carries on from the file beside it.
 type spool struct {
-	path, sentPath, aheadPath string
+	path, sentPath, aheadPath, reclaimedPath string
 
-	mu   sync.Mutex // appends
-	f    *os.File
-	size int64
+	mu     sync.Mutex // file and length
+	f      *os.File
+	size   int64
+	logErr error // stop at the first missing byte so adoption can resume here
 
-	send  sync.Mutex // one sender at a time, so chunks arrive in order
-	sent  int64      // guarded by send
-	base  int64      // bytes of private output excluded from the stream
-	ahead int64      // guarded by send: bytes the queue has that this file lost
-	apart string     // contract.LogApartFile
-	tail  string     // contract.LogTailFile
+	send         sync.Mutex // one sender at a time, so chunks arrive in order
+	sent         int64      // guarded by send
+	reclaimed    int64      // acknowledged prefix, persisted before punching holes
+	punched      int64      // last completed hole punch in this process
+	reclaimTried int64      // avoid retrying a failed punch on every cursor update
+	base         int64      // bytes of private output excluded from the stream
+	ahead        int64      // guarded by send: bytes the queue has that this file lost
+	apart        string     // contract.LogApartFile
+	tail         string     // contract.LogTailFile
 }
 
 func openSpool(root string) (*spool, error) {
-	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), aheadPath: filepath.Join(root, contract.LogAheadFile), apart: filepath.Join(root, contract.LogApartFile), tail: filepath.Join(root, contract.LogTailFile)}
+	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), aheadPath: filepath.Join(root, contract.LogAheadFile), apart: filepath.Join(root, contract.LogApartFile), reclaimedPath: filepath.Join(root, contract.LogReclaimedFile), tail: filepath.Join(root, contract.LogTailFile)}
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
@@ -54,6 +59,26 @@ func openSpool(root string) (*spool, error) {
 		if err == nil && n >= 0 && n <= s.size {
 			s.sent = n
 		}
+	}
+	if data, err := os.ReadFile(s.reclaimedPath); err == nil {
+		s.reclaimed, err = strconv.ParseInt(string(data), 10, 64)
+		if err != nil || s.reclaimed < 0 {
+			f.Close()
+			return nil, fmt.Errorf("%w: invalid reclaimed prefix", errSpool)
+		}
+		if s.reclaimed > s.size {
+			// Only confirmed bytes may be a hole. The durable cursor
+			// also restores the file's minimum logical length if the
+			// last append did not reach disk.
+			if err := f.Truncate(s.reclaimed); err != nil {
+				f.Close()
+				return nil, err
+			}
+			s.size = s.reclaimed
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		f.Close()
+		return nil, err
 	}
 	if data, err := os.ReadFile(s.aheadPath); err == nil {
 		s.ahead, _ = strconv.ParseInt(string(data), 10, 64)
@@ -84,8 +109,15 @@ func (s *spool) Write(p []byte) (int, error) {
 	if s.f == nil {
 		return 0, os.ErrClosed
 	}
+	if s.logErr != nil {
+		return 0, s.logErr
+	}
 	n, err := s.f.Write(p)
 	s.size += int64(n)
+	if err != nil {
+		s.logErr = err
+		log.Printf("worker: dropping log output after a spool write failed: %v", err)
+	}
 	return n, err
 }
 
@@ -177,10 +209,14 @@ func (s *spool) close() {
 // when a full chunk holds one, and never inside a character unless the output
 // ends there: readers show each chunk as text. Caller holds s.send.
 func (s *spool) next(last bool) ([]byte, error) {
+	return s.nextAt(s.sent, last)
+}
+
+func (s *spool) nextAt(start int64, last bool) ([]byte, error) {
 	s.mu.Lock()
 	size, closed := s.size, s.f == nil
 	s.mu.Unlock()
-	if closed || size <= s.sent {
+	if closed || size <= start {
 		return nil, nil
 	}
 	f, err := os.Open(s.path)
@@ -188,19 +224,19 @@ func (s *spool) next(last bool) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, min(size-s.sent, contract.LogSpanLimit))
-	if _, err := f.ReadAt(buf, s.sent); err != nil {
+	buf := make([]byte, min(size-start, contract.LogSpanLimit))
+	if _, err := f.ReadAt(buf, start); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
-		return nil, fmt.Errorf("%w: read at offset %d: %w", errSpool, s.sent, err)
+		return nil, fmt.Errorf("%w: read at offset %d: %w", errSpool, start, err)
 	}
 	if len(buf) == contract.LogSpanLimit {
 		if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
 			buf = buf[:i+1]
 		}
 	}
-	if !last || s.sent+int64(len(buf)) < size {
+	if !last || start+int64(len(buf)) < size {
 		buf = buf[:len(buf)-splitCharacter(buf)]
 	}
 	return buf, nil
@@ -233,8 +269,60 @@ func (s *spool) recordCursor(offset int64) {
 	}
 }
 
-// flushAttempt sends the attempt's unsent output: one chunk, or everything
-// when all is set (before the result, so logs never trail it).
+// The file keeps its logical length for supervisor adoption and byte cursors.
+// Reclaim in large extents so small jobs add no disk sync or metadata writes.
+const reclaimLogExtent = 4 * contract.LogSpanLimit
+
+type supervisorLogReclaimer interface {
+	ReclaimLog(through int64) error
+}
+
+func (w *worker) reclaimLog(a *attempt) {
+	s := a.spool
+	through := s.sent / reclaimLogExtent * reclaimLogExtent
+	if through <= s.reclaimTried {
+		return
+	}
+	if through > s.reclaimed {
+		// Persist the absolute fence before changing the file. This small
+		// record survives independently of the spool's pending writes.
+		if err := localfs.WriteDurable(s.reclaimedPath, strconv.AppendInt(nil, through, 10)); err != nil {
+			log.Printf("worker: log spool: retain confirmed cursor: %v", err)
+			return
+		}
+		s.reclaimed = through
+	}
+	s.reclaimTried = through
+	// The old private installer bytes were never uploaded.
+	first := max(s.punched, (s.base+(64<<10)-1)/(64<<10)*(64<<10))
+	// Open without O_APPEND for filesystems which require a normal
+	// writable handle for sparse operations.
+	if through > first {
+		f, err := os.OpenFile(s.path, os.O_WRONLY, 0)
+		if err == nil {
+			err = localfs.PunchHole(f, first, through-first)
+			f.Close()
+		}
+		if err != nil {
+			// The bytes remain on disk. Retry once another extent is confirmed.
+			log.Printf("worker: log spool: release disk blocks: %v", err)
+		} else {
+			s.punched = through
+		}
+	}
+
+	w.mu.Lock()
+	proc, start := a.proc, a.rec.LogBase
+	w.mu.Unlock()
+	if reclaimer, ok := proc.(supervisorLogReclaimer); ok && through > start && s.ahead == 0 {
+		if err := reclaimer.ReclaimLog(through - start); err != nil {
+			log.Printf("worker: log spool: release supervisor disk blocks: %v", err)
+		}
+	}
+}
+
+// flushAttempt sends one turn of output, or everything before sending the
+// result so logs never trail it.
 func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 	if a.launch.Logs == "none" {
 		return nil // also skip any backlog written before an upgrade
@@ -242,12 +330,17 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 	s := a.spool
 	s.send.Lock()
 	defer s.send.Unlock()
+	allowSkip := true
 	for {
-		chunk, err := s.next(all)
+		start := max(s.sent, s.reclaimed)
+		if allowSkip {
+			start = max(start, s.length()-contract.RunningLogBytes)
+		}
+		chunk, err := s.nextAt(start, all)
 		if err != nil || len(chunk) == 0 {
 			return err
 		}
-		span := &contract.LogSpan{Stream: "combined", Offset: s.sent - s.base, Count: int64(len(chunk)), Data: chunk}
+		span := &contract.LogSpan{Stream: "combined", Offset: start - s.base, Count: int64(len(chunk)), Data: chunk}
 		if a.launch.SavesWhole {
 			// It is written before what it is about, so it is there by now.
 			if tail, ok, err := s.tailFrom(); err != nil {
@@ -269,19 +362,33 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 			span.Apart += s.ahead
 		}
 		span.Offset += s.ahead
+		if start > s.sent {
+			from := s.sent - s.base + s.ahead
+			span.SkipFrom = &from
+		}
 		entry := contract.LogChunk{Ref: a.ref, Span: span}
 		batch := contract.LogBatch{Machine: w.cfg.Node.Host, Session: w.session, Chunks: []contract.LogChunk{entry}}
-		next := s.sent + int64(len(chunk))
+		next := start + int64(len(chunk))
 		if err := w.cfg.API.AppendLogs(ctx, batch); err != nil {
 			var refusal *contract.APIError
 			if !errors.As(err, &refusal) || refusal.Code != contract.LogCursorConflict || refusal.LogOffset == nil {
 				return err
 			}
 			cursor := *refusal.LogOffset
-			if cursor < 0 || cursor == span.Offset {
+			if cursor < 0 || cursor == span.Offset && span.SkipFrom == nil {
 				return fmt.Errorf("%w: the queue refuses offset %d and asks for %d", errSpool, span.Offset, cursor)
 			}
-			if next = s.base + cursor - s.ahead; next < s.base || next > s.length() {
+			if span.SkipFrom != nil && cursor == *span.SkipFrom {
+				// An older queue expects contiguous bytes. Fall back while
+				// those bytes are still available.
+				if !allowSkip || s.sent < s.reclaimed {
+					return fmt.Errorf("%w: queue cannot record the gap before offset %d", errSpool, span.Offset)
+				}
+				allowSkip = false
+				continue
+			}
+			next = s.base + cursor - s.ahead
+			if next < s.base || next > s.length() {
 				// The file lost output that the queue has. What it holds
 				// now was written later, so it follows that.
 				s.ahead = cursor - (s.sent - s.base)
@@ -292,6 +399,7 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 			}
 		}
 		s.recordCursor(next)
+		w.reclaimLog(a)
 		if !all {
 			return nil
 		}

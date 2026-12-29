@@ -163,6 +163,10 @@ const (
 // the queue has.
 const LogSentFile = "log.sent"
 
+// LogReclaimedFile fences the prefix of a worker spool whose durable
+// queue copy allows its disk blocks to be deallocated.
+const LogReclaimedFile = "log.reclaimed"
+
 // LogAheadFile, beside it, is there once the log has lost output that the queue
 // has. It says how many bytes.
 const LogAheadFile = "log.ahead"

@@ -42,6 +42,7 @@ type plan struct {
 	PrivateData bool                 `json:"private_data,omitempty"` // worker owns deletion, including temporary layers
 	KernelGroup bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
 	TestScratch string               `json:"test_scratch,omitempty"`
+	OrderedLog  bool                 `json:"ordered_log,omitempty"` // supervisor writes its file and pipe in the same order
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
