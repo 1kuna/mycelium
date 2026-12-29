@@ -204,6 +204,46 @@ func (s Spec) MemoryRecipe() WorkKey {
 		s.Args, s.Files, s.SharedInputs, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation})
 }
 
+// CheckoutMemoryRecipe identifies comparable RAM use across revisions of a
+// staged checkout. Keep the full invocation and other inputs. Only the staged
+// source contents and the generated checkout and cd scripts may change.
+func (s Spec) CheckoutMemoryRecipe() WorkKey {
+	if _, ok := s.Files[SourceBundle]; !ok || s.Project == "" || len(s.Run.Command) == 0 ||
+		s.WorkerData == WorkerDataEphemeral || s.Execution != nil || s.Extension != "" ||
+		s.ExtensionDigest != "" || len(s.Reference) != 0 || s.FanOut != nil {
+		return ""
+	}
+	files := make(FileManifest)
+	for name, ref := range s.Files {
+		if !SourcePart(name) {
+			files[name] = ref
+		}
+	}
+	s.Files = files
+	s.Run.Command = slices.Clone(s.Run.Command)
+	command := s.Run.Command
+	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
+		switch command[3] {
+		case "myce-git":
+			command[2] = ""
+			command = command[4:]
+		case "myce-cd":
+			if len(command) == 5 {
+				return ""
+			}
+			command[2] = ""
+			command = command[5:]
+		default:
+			command = nil
+		}
+	}
+	return recipeKey(struct {
+		Invocation WorkKey
+		Tools      []string
+		Cores      int
+	}{s.MemoryRecipe(), s.Needs.Tools, s.Needs.CPUCores})
+}
+
 func memorySidecars(sidecars []Sidecar) []Sidecar {
 	sidecars = slices.Clone(sidecars)
 	for i := range sidecars {

@@ -259,7 +259,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		r.est.KindHost, r.est.KindCard = 0, 0 // other jobs never decide what production gets
 	}
 	tried := func(s contract.MemorySource) bool {
-		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
+		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryCheckout || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
 	}
 	beside := func(n uint64) int64 { // with what the guest's own system takes
 		if n == 0 {

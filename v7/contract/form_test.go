@@ -1,9 +1,48 @@
 package contract
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestCheckoutMemoryRecipe(t *testing.T) {
+	base := Spec{Project: "project", Run: RunSpec{Command: []string{
+		"sh", "-c", "checkout v1", "myce-git", "sh", "-c", "cd v1", "myce-cd", "./package", "tool", "--filter", "one",
+	}}, Files: FileManifest{SourceBundle: {SHA256: "old"}, FirstSourcePart: {SHA256: "old part"}, "input": {SHA256: "input"}}}
+	next := base
+	next.Files = FileManifest{SourceBundle: {SHA256: "new"}, "input": {SHA256: "input"}}
+	next.Run.Command = slices.Clone(base.Run.Command)
+	next.Run.Command[2], next.Run.Command[6] = "checkout v2", "cd v2"
+	key := base.CheckoutMemoryRecipe()
+	if key == "" || next.CheckoutMemoryRecipe() != key || next.MemoryRecipe() == base.MemoryRecipe() {
+		t.Fatal("only checkout memory history should follow the invocation across source and generated wrapper changes")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Spec)
+	}{
+		{"filter", func(s *Spec) { s.Run.Command[11] = "two" }},
+		{"directory", func(s *Spec) { s.Run.Command[8] = "./other" }},
+		{"project", func(s *Spec) { s.Project = "another" }},
+		{"input", func(s *Spec) { s.Files["input"] = FileRef{SHA256: "different"} }},
+		{"shell", func(s *Spec) { s.Run.Command[9] = "sh -c 'different command'" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := next
+			s.Files = FileManifest{SourceBundle: next.Files[SourceBundle], "input": next.Files["input"]}
+			s.Run.Command = slices.Clone(next.Run.Command)
+			tc.change(&s)
+			if s.CheckoutMemoryRecipe() == key {
+				t.Fatal("changed invocation reused checkout memory")
+			}
+		})
+	}
+	next.WorkerData = WorkerDataEphemeral
+	if next.CheckoutMemoryRecipe() != "" {
+		t.Fatal("ephemeral work has a checkout memory key")
+	}
+}
 
 func TestProgramRecipe(t *testing.T) {
 	job := func(command ...string) Spec { return Spec{Project: "p", Run: RunSpec{Command: command}} }

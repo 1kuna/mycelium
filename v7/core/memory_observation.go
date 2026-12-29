@@ -53,6 +53,23 @@ func memoryWork(j *store.Job) contract.WorkKey {
 	return key
 }
 
+func checkoutMemory(j *store.Job) contract.WorkKey {
+	if j.Parent != "" || j.Trial != nil {
+		return ""
+	}
+	key := j.Spec.CheckoutMemoryRecipe()
+	if key != "" && j.Dependency != nil {
+		key = key.WithDependencies(j.Dependency.Files)
+	}
+	return key
+}
+
+func checkoutPeak(o contract.Observation, a *store.Attempt) bool {
+	pk := o.Peaks["ram"]
+	return o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0 &&
+		a.Target.Platform == "cpu" && !a.PrivateData
+}
+
 // A move can teach R5 only when the current R4 rule would have ordered it.
 // Keep the actual cause and peak on the attempt for status and history.
 func excludeUnprovenMemoryStop(o *contract.Observation, a *store.Attempt) {
@@ -113,6 +130,15 @@ func (q *Queue) loadObservations(tx *store.Tx) error {
 	type recipePair struct{ memory, work contract.WorkKey }
 	stops := map[string][]*store.Attempt{}
 	recipes := map[string]recipePair{}
+	checkouts := map[string]contract.WorkKey{}
+	if err := tx.Jobs(`json_type(data, ?) IS NOT NULL`, []any{`$.spec.files."` + contract.SourceBundle + `"`}, func(j *store.Job) error {
+		if key := checkoutMemory(j); key != "" {
+			checkouts[j.ID] = key
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	return tx.Scan(store.Observations, "n > 0 ORDER BY n", nil, func(_ string, data []byte) error {
 		var o contract.Observation
 		if err := json.Unmarshal(data, &o); err != nil {
@@ -172,6 +198,17 @@ func (q *Queue) loadObservations(tx *store.Tx) error {
 					excludeUnprovenMemoryStop(&o, a)
 					break
 				}
+			}
+		}
+		if key, pk := checkouts[o.Job], o.Peaks["ram"]; key != "" && o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0 {
+			if err := tx.Attempts("job=?", []any{o.Job}, func(a *store.Attempt) error {
+				if a.Outcome == contract.OutcomeAccepted && a.EndedAt != nil && a.EndedAt.Equal(o.At) &&
+					a.Machine == o.Machine && a.VariantKey == o.Variant && checkoutPeak(o, a) {
+					o.CheckoutMemory = key
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 		}
 		q.obs = append(q.obs, o)

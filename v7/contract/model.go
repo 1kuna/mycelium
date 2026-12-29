@@ -695,6 +695,8 @@ type Observation struct {
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
 	Name        string              `json:"name,omitempty"`  // project/name: what its runs are compared by for stalls
 	Quiet       time.Duration       `json:"quiet,omitempty"` // longest stretch without a sign of work (AttemptReading.Quiet)
+
+	CheckoutMemory WorkKey `json:"-"` // derived from retained checkout jobs for RAM admission
 }
 
 // A failed command consumes a trial key but gives no output verdict.
@@ -1193,6 +1195,7 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 type EstimateInput struct {
 	Job                       string
 	Work, MemoryWork          WorkKey
+	CheckoutMemory            WorkKey
 	Program                   WorkKey // the kind of work; empty: Work
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
@@ -1217,7 +1220,7 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.Ephemeral}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, CheckoutMemory: j.CheckoutMemory, Program: j.Program, Ephemeral: j.Ephemeral}
 	d := j.SetupDisk
 	if !j.PriceInputs {
 		return input
@@ -1418,6 +1421,8 @@ const (
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	CheckoutMemory WorkKey `json:"-"`
+
 	ProductionHelper bool `json:"-"` // an upstream job that production needs
 
 	PlacementCost *PlacementCost `json:",omitempty"`
@@ -2082,6 +2087,7 @@ const (
 	MemoryDeclared  MemorySource = "declared"
 	MemoryLearned   MemorySource = "learned"
 	MemorySibling   MemorySource = "sibling"
+	MemoryCheckout  MemorySource = "checkout_history"
 	MemoryDoubled   MemorySource = "doubled"
 	MemoryMedian    MemorySource = "platform_median"
 	MemoryCapacity  MemorySource = "capacity"

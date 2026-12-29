@@ -380,11 +380,20 @@ func Build(prior *State, obs []contract.Observation, now time.Time) contract.Est
 	})
 	for _, o := range sorted {
 		e.fold(o)
+		if pk := o.Peaks["ram"]; o.CheckoutMemory != "" && o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0 {
+			if e.checkoutRAM == nil {
+				e.checkoutRAM = map[string]uint64{}
+			}
+			e.checkoutRAM[windowKey(o.CheckoutMemory, family(o.Variant, o.Platform.MemoryLayout), "ram")] = pk.Bytes
+		}
 	}
 	return e
 }
 
-type estimator struct{ *State }
+type estimator struct {
+	*State
+	checkoutRAM map[string]uint64 // newest clean peak in retained observations, by checkout recipe and execution family
+}
 
 func (s *State) route(k string) *route {
 	r := s.Routes[k]
@@ -795,6 +804,12 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	fam := family(vk, layout)
 	host, device := v.DeclaredMemory(layout)
 	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), host, true)
+	if !input.Ephemeral && input.CheckoutMemory != "" && v.Target.Platform == "cpu" && v.Form == nil &&
+		(out.HostSource == contract.MemoryMedian || out.HostSource == contract.MemoryCapacity) {
+		if peak := e.checkoutRAM[windowKey(input.CheckoutMemory, fam, "ram")]; peak > 0 {
+			out.PeakHost, out.HostSource = peak, contract.MemoryCheckout
+		}
+	}
 	if out.PeakHost < v.MinHostBytes {
 		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
 	}

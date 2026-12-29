@@ -220,6 +220,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
+	if checkoutPeak(o, a) {
+		o.CheckoutMemory = checkoutMemory(j)
+	}
 	// A memory stop recast as planned above is still no evidence of need.
 	o.Stopped = a.StartedAt != nil && o.Outcome == outcome &&
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
