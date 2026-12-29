@@ -196,3 +196,31 @@ func TestSummaryKeepsFirstFailureAndCountsAllOmittedLines(t *testing.T) {
 		}
 	}
 }
+
+func TestSummaryKeepsFatalEndAfterManyErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, log string
+		want      []string
+	}{
+		{"disk quota", strings.Repeat("ERROR: earlier diagnostic before shutdown\n", 300) + "fatal: disk quota exceeded\n", []string{"fatal: disk quota exceeded"}},
+		{"panic", strings.Repeat("--- FAIL: TestEarlier (0.00s)\n", 200) + "panic: unexpected panic\nexit status 2\n", []string{"panic: unexpected panic", "exit status 2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api, url := newFake(t)
+			api.add(contract.Job{ID: jobID})
+			api.logs[jobID] = []contract.Log{{Seq: 1, Text: tc.log}}
+			c, err := client.New(client.Config{Queue: url, Token: token})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, limit := range []int{outcomeBytes, 750} {
+				_, detail, _ := commandOutcome(t.Context(), c, contract.Job{ID: jobID, State: contract.StateFailed}, limit)
+				for _, want := range tc.want {
+					if !strings.Contains(detail, want) || len(detail) > limit {
+						t.Errorf("limit %d: missing %q or over budget (%d bytes): %q", limit, want, len(detail), detail)
+					}
+				}
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -127,10 +128,10 @@ func (s *logSummary) endLine() {
 	switch {
 	case failLine.MatchString(line), missingInput(line) != "", missingModule.MatchString(line):
 		s.following = 3
-		s.failures.keep(saved, s.limit)
+		s.failures.push(saved, s.limit)
 	case s.following > 0:
 		s.following--
-		s.context.keep(saved, s.limit)
+		s.context.push(saved, s.limit)
 	}
 }
 
@@ -145,17 +146,22 @@ func (s *logSummary) finish() (text, counts string, excerpted bool) {
 	if !s.excerpted {
 		return s.short.String(), counts, false
 	}
-	chosen := s.failures
+	var chosen summaryLines
 	used := make(map[int]bool)
-	for _, line := range chosen.lines {
-		used[line.n] = true
-	}
 	keep := func(line summaryLine) {
 		if !used[line.n] && chosen.keep(line, s.limit) {
 			used[line.n] = true
 		}
 	}
-	for _, line := range s.context.lines {
+	failures := s.failures.lines
+	if len(failures) > 0 {
+		keep(failures[len(failures)-1])
+	}
+	keep(s.tail[(s.n-1)%len(s.tail)])
+	for _, line := range slices.Backward(failures) {
+		keep(line)
+	}
+	for _, line := range slices.Backward(s.context.lines) {
 		keep(line)
 	}
 	for i := s.n - 1; i >= max(tailStart, s.n-12); i-- {
@@ -180,6 +186,14 @@ func (s *logSummary) finish() (text, counts string, excerpted bool) {
 type summaryLines struct {
 	lines []summaryLine
 	bytes int
+}
+
+func (s *summaryLines) push(line summaryLine, limit int) {
+	line.text = strings.ToValidUTF8(line.text[:min(400, len(line.text))], "")
+	s.lines = append(s.lines, line)
+	for s.bytes += len(line.text) + 1; s.bytes > limit; s.lines = s.lines[1:] {
+		s.bytes -= len(s.lines[0].text) + 1
+	}
 }
 
 func (s *summaryLines) keep(line summaryLine, limit int) bool {
