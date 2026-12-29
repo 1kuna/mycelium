@@ -5107,6 +5107,7 @@ func TestFinishedTreeWithMountDoesNotBlockAnotherJob(t *testing.T) {
 					}
 				}, false, func() {})
 			}
+			h.cycle()
 			h.until(func() bool {
 				r, ok := h.report(ref1)
 				return ok && r.Phase == contract.PhaseExited && r.FilesStay &&
