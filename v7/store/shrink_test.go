@@ -39,7 +39,7 @@ func bloated(t *testing.T) string {
 				return err
 			}
 		}
-		_, err := tx.Exec(Logs, "n>1")
+		_, err := tx.Expire(Logs, "n>1")
 		return err
 	})
 	for _, stmt := range []string{
