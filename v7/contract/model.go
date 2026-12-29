@@ -1704,12 +1704,11 @@ func (p Policy) DeviceHeld(machine string, d Device, j *JobView, v *Variant) boo
 	return false
 }
 
-// Policy restricts eligibility and concurrency independently of job order.
+// Policy restricts eligibility independently of job order.
 type Policy struct {
 	ExtensionDeviceHolds []ExtensionDeviceHold `json:"extension_device_holds,omitempty"`
 	Revision             uint64
 	Allow                map[string][]string
-	Limits               map[string]int
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
 	MachineClasses       map[string][]string            `json:",omitempty"` // the only job classes a machine takes, for every project
 	StoredOn             map[string][]string            `json:",omitempty"` // the only machines that keep a project's files

@@ -2507,6 +2507,143 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	}
 }
 
+func TestSetupFailuresStayWithTheirRecipe(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "darwin"))
+	add := func(id, recipe string, failed bool) {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost, v.Environment = gb, &contract.EnvironmentRecipe{Key: recipe}
+		if failed {
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Kind: contract.RefusedSetup,
+				Reason: "installer exited unsuccessfully", At: w.now, After: time.Minute, Times: 1,
+				Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
+		}
+		w.submit(j)
+	}
+	add("a1", "one", true)
+	add("a2", "one", true)
+	add("b1", "two", true)
+	add("b2", "two", true)
+	add("same-one", "one", false)
+	add("same-two", "two", false)
+	add("unrelated", "other", false)
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "unrelated" {
+		t.Fatalf("want only the unrelated recipe to start: %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+	other := w.jobs["unrelated"]
+	other.v.PrivateDisk.ScratchBytes = gb
+	volume := &w.machines[0].Sample.Disk[0]
+	free, room := volume.FreeBytes, volume.RoomBytes
+	volume.FreeBytes, volume.RoomBytes = 0, 0
+	if p = New().Plan(w.snapshot()); len(p.Starts) != 0 || !strings.Contains(p.Reasons[other.v.ID].Detail, "disk") {
+		t.Fatalf("full disk must hold the unrelated recipe too: %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+	volume.FreeBytes, volume.RoomBytes = free, room
+	other.v.Variants[0].Tools = []string{"compiler"}
+	w.machines[0].Inventory.ToolsAsked = []string{"compiler"}
+	if p = New().Plan(w.snapshot()); len(p.Starts) != 0 || !strings.Contains(p.Reasons[other.v.ID].Detail, "missing tool compiler") {
+		t.Fatalf("missing tool must hold the unrelated recipe too: %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+}
+
+func TestSidecarSetupFailureDoesNotHoldMainRecipe(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "darwin"))
+	for _, id := range []string{"failed-1", "failed-2", "failed-3", "sidecar", "main"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost = gb
+		v.Environment = &contract.EnvironmentRecipe{Key: "main"}
+		if id != "main" {
+			v.SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "sidecar"}}
+		}
+		if strings.HasPrefix(id, "failed") {
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: "sidecar",
+				Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now, After: time.Minute,
+				Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
+		}
+		w.submit(j)
+	}
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "main" ||
+		!strings.Contains(p.Reasons["sidecar"].Detail, "3 jobs needing this environment") {
+		t.Fatalf("want only the main recipe to start: starts %+v, sidecar reason %+v", p.Starts, p.Reasons["sidecar"])
+	}
+	for _, id := range []string{"failed-1", "failed-2", "failed-3"} {
+		w.jobs[id].v.Refusals[0].Recipe = ""
+	}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 2 {
+		t.Fatalf("ambiguous failures of one recipe set should only hold those jobs: starts %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+}
+
+func TestSuccessfulSetupClearsMachineHold(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "darwin"))
+	for _, id := range []string{"failed-1", "failed-2", "failed-3", "new"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost, v.Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		if id != "new" {
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: id,
+				Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now, After: time.Minute,
+				Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
+		}
+		w.submit(j)
+	}
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 0 || !strings.Contains(p.Reasons["new"].Detail, "different environments") {
+		t.Fatalf("want a machine-wide hold: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+	peer := box("b", 16, 64, "darwin")
+	w.machines = append(w.machines, peer)
+	w.jobs["new"].v.PinHost = "a"
+	for _, id := range []string{"failed-1", "failed-2", "failed-3"} {
+		job := w.jobs[id]
+		refusal := job.v.Refusals[0]
+		refusal.Machine, refusal.Worker = "b", peer.Worker()
+		job.v.Refusals = job.v.Refusals.With(refusal)
+	}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "new" {
+		t.Fatalf("matching failures on a peer should not implicate this machine: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+	w.machines = w.machines[:1]
+	w.now = w.now.Add(time.Second)
+	w.machines[0].SetUp = map[string]time.Time{"repaired": w.now}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "new" {
+		t.Fatalf("a new recipe should start after setup worked: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+}
+
+func TestSetupProbeGoesToFreshRecipeBesideUnrelatedBuild(t *testing.T) {
+	m := box("a", 16, 64, "darwin")
+	m.Environments = map[string]contract.EnvironmentPreparation{"unrelated": {State: contract.EnvironmentBuilding}}
+	w := newWorld(m)
+	for i := range 3 {
+		id := fmt.Sprint("retry-", i)
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost, v.Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: id,
+			Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now.Add(-2 * time.Minute), After: time.Minute,
+			Worker: m.Worker()}}
+		w.submit(j)
+	}
+	for _, id := range []string{"fresh", "next"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		j.v.Project = "less-senior"
+		j.v.Variants[0].FirstRunHost, j.v.Variants[0].Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		w.submit(j)
+	}
+	w.usage["less-senior"] = 1000
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "fresh" {
+		t.Fatalf("want one probe using the first untried recipe: starts %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+}
+
 // A machine that cannot set up one job after another is asked with one at a
 // time until that works. The rest go where there is room for them, and
 // production is not held up by what happened to others.
@@ -5003,7 +5140,7 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 }
 
 // Replay saved grants after a restart. A busier CPU alone must not undo
-// a grant, while maintenance and a tighter project limit still apply.
+// a grant, while maintenance and a tighter fan-out limit still apply.
 func TestSavedGrantDelivery(t *testing.T) {
 	for _, n := range []int{2, 4, 8} {
 		w := newWorld(box("m", 16, 64, "linux"))
@@ -5022,16 +5159,18 @@ func TestSavedGrantDelivery(t *testing.T) {
 			t.Fatalf("recovered %d of %d: %v", len(starts), n, err)
 		}
 		for _, mode := range []string{"busy", "off", "limited"} {
-			m, policy := s.Machines[0], s.Policy
+			m, jobs := s.Machines[0], slices.Clone(s.Jobs)
 			switch mode {
 			case "busy":
 				m.Sample.FreeCPUs = 0
 			case "off":
 				m.Off = "maintenance"
 			case "limited":
-				policy.Limits = map[string]int{"p": 1}
+				for i := range jobs {
+					jobs[i].Group, jobs[i].GroupLimit = "fan-out", 1
+				}
 			}
-			d := New().(contract.Deliverer).Delivery(s.Now, policy, m, slices.Clone(s.Jobs))
+			d := New().(contract.Deliverer).Delivery(s.Now, s.Policy, m, jobs)
 			for i, st := range starts {
 				lacks, _ := d.Check(st)
 				want := mode == "busy" || mode == "limited" && i == 0

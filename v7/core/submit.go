@@ -748,7 +748,7 @@ func (q *Queue) endStartWait(j *store.Job, now time.Time) {
 
 // pausesWindow names the plan's waits that pause a relative start window:
 // an environment or check not ready yet, room or disk held by other work
-// (including a project limit or a machine an operator took off), or a release
+// (including a fan-out limit or a machine an operator took off), or a release
 // in progress. A route that can't start at all, a silent machine and a slow
 // launch still count against it.
 func pausesWindow(code string) bool {

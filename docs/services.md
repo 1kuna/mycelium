@@ -783,7 +783,7 @@ loads nothing. Each further engine needs another wait that long. An added
 engine ranks below all other work and stops none of it. It must fit beside
 current work and every waiting job that could start on that machine without a
 person acting first, with room left on each card such a job could use. Jobs
-waiting for another job, a project limit or a launch retry count too. The queue builds the engine's Python
+waiting for another job, a fan-out limit or a launch retry count too. The queue builds the engine's Python
 environment first if the machine lacks it. The gateway withdraws the engine if the burst ends before it
 starts. It counts as idle like any other engine. Set `--idle-seconds` once on the gateway to change the idle window
 for every alias. Clients share the loaded engine automatically.
