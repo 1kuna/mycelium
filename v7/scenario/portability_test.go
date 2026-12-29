@@ -89,8 +89,9 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	}
 	statusText, _ := call("status", j.ID)
 	wait, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{j.ID}})
-	if err != nil || len(wait.Jobs) != 1 || !slices.Equal(wait.Jobs[0].VariantAdvice, got.VariantAdvice) {
-		t.Fatalf("wait differs from status: %+v %v", wait, err)
+	planAdvice := got.VariantAdvice[len(got.Portability.Comparisons):]
+	if err != nil || len(wait.Jobs) != 1 || !slices.Equal(wait.Jobs[0].VariantAdvice, planAdvice) {
+		t.Fatalf("wait advice differs from the plan's %v: %+v %v", planAdvice, wait, err)
 	}
 	if !strings.Contains(statusText, "2 idle machines") || !strings.Contains(statusText, impact) {
 		t.Fatalf("status: %s", statusText)

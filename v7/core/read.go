@@ -963,7 +963,6 @@ type waitSnapshot struct {
 }
 
 func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, error) {
-	ports := q.portAdvice
 	q.mu.Unlock()
 	for i, files := range reply.outputs {
 		row := &reply.Jobs[i]
@@ -981,14 +980,6 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 			}
 			return nil
 		})
-	}
-	if ports != nil {
-		for i := range reply.Jobs {
-			j := &reply.Jobs[i]
-			if !j.State.Terminal() {
-				j.VariantAdvice = ports(j.ID, j.VariantAdvice)
-			}
-		}
 	}
 	return reply.WaitReply, err
 }

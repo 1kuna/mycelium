@@ -26,7 +26,7 @@ import (
 // reported as CPU seconds per elapsed minute, including system time.
 func BenchmarkFleetView(b *testing.B) {
 	b.Run("after_plan", func(b *testing.B) {
-		q, _ := benchmarkFleet(b)
+		q := benchmarkFleet(b)
 		for b.Loop() {
 			b.StopTimer()
 			if err := q.Tick(b.Context()); err != nil {
@@ -39,10 +39,10 @@ func BenchmarkFleetView(b *testing.B) {
 		}
 	})
 	b.Run("with_hook_and_two_status_readers", func(b *testing.B) {
-		q, clock := benchmarkFleet(b)
+		q := benchmarkFleet(b)
 		ctx, cancel := context.WithCancel(b.Context())
 		delivered := make(chan error, 1)
-		go func() { delivered <- Deliver(ctx, q, "/bin/true", nil, clock) }()
+		go func() { delivered <- Deliver(ctx, q, "/bin/true", nil, contract.SystemClock{}) }()
 		defer func() {
 			cancel()
 			if err := <-delivered; err != nil {
@@ -107,7 +107,7 @@ func processCPU(tb testing.TB) float64 {
 	return float64(usage.Utime.Nano()+usage.Stime.Nano()) / float64(time.Second)
 }
 
-func benchmarkFleet(tb testing.TB) (*core.Queue, *contract.FakeClock) {
+func benchmarkFleet(tb testing.TB) *core.Queue {
 	tb.Helper()
 	dbPath := filepath.Join(tb.TempDir(), "queue.db")
 	clock := contract.NewFakeClock(t0)
@@ -121,6 +121,15 @@ func benchmarkFleet(tb testing.TB) (*core.Queue, *contract.FakeClock) {
 			job.Spec.Name = fmt.Sprintf("entry-%02d", i%64)
 			job.Spec.Run.Command = []string{job.Spec.Name}
 			if err := tx.PutJob(&store.Job{ID: job.ID, Spec: job.Spec, Queued: job.Queued, WaitingSince: job.Queued, State: job.State, Revision: 1}); err != nil {
+				return err
+			}
+		}
+		finished := t0.Add(-time.Hour)
+		for i := range 45000 {
+			id := fmt.Sprintf("retained-%05d", i)
+			j := &store.Job{ID: id, Spec: contract.Spec{Name: "finished", Project: "example"},
+				State: contract.StateSucceeded, Revision: 2, Attempt: 1, Queued: finished.Add(-time.Minute), FinishedAt: &finished}
+			if err := tx.PutJob(j); err != nil {
 				return err
 			}
 		}
@@ -161,13 +170,17 @@ func benchmarkFleet(tb testing.TB) (*core.Queue, *contract.FakeClock) {
 			tb.Fatal(err)
 		}
 	}
-	return q, clock
+	// Prime retained summaries, as on a queue serving repeated status reads.
+	if v, err := q.View(tb.Context()); err != nil || v.Retained != 45000 {
+		tb.Fatalf("prime retained view: %d finished, %v", v.Retained, err)
+	}
+	return q
 }
 
 // TestFleetViewJSON prints a comparable digest after removing only the
 // priced comparison lines and their use as the headline's next action.
 func TestFleetViewJSON(t *testing.T) {
-	q, _ := benchmarkFleet(t)
+	q := benchmarkFleet(t)
 	if err := q.Tick(t.Context()); err != nil {
 		t.Fatal(err)
 	}
