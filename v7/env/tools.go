@@ -39,6 +39,7 @@ type ToolProbe struct {
 	files     map[string]toolFile
 	sdks      map[string][]compilerSDK
 	developer func() string // a Mac's full Xcode developer folder, "" without one
+	metal     func(developer string) metalToolchain
 }
 
 type compilerSDK struct {
@@ -55,9 +56,14 @@ func NativeToolProbe() ToolProbe {
 		)
 	}
 	if runtime.GOOS == "darwin" {
-		return ToolProbe{developer: func() string {
-			return xcodeDeveloper("/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer")
-		}}
+		return ToolProbe{
+			developer: func() string {
+				return xcodeDeveloper("/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer")
+			},
+			metal: func(developer string) metalToolchain {
+				return findMetalToolchain(developer, metalMounts)
+			},
+		}
 	}
 	return ToolProbe{}
 }
@@ -96,6 +102,9 @@ func linuxToolProbe(cuda, intel []string) ToolProbe {
 }
 
 func (p *ToolProbe) lookup(name string) (string, compilerSDK) {
+	if name == "metal" && p.metal != nil {
+		return p.metal(p.developer()).compiler, compilerSDK{}
+	}
 	path, err := exec.LookPath(name)
 	if err == nil {
 		if p.xcodeLauncher(name, path) && p.developer() == "" {
@@ -120,10 +129,16 @@ func (p *ToolProbe) xcodeLauncher(name, path string) bool {
 	return p.developer != nil && slices.Contains(xcodeTools, name) && filepath.Dir(path) == "/usr/bin"
 }
 
-// Activate adds only the fallback used for a requested compiler. Keep
-// the worker's explicit paths first and other attempts independent.
+// Activate selects the installed tools for this job. Keep explicit paths
+// first and other attempts independent.
 func (p *ToolProbe) Activate(job map[string]string, tools []string) {
 	for _, name := range tools {
+		if name == "metal" && p.metal != nil {
+			if job["DEVELOPER_DIR"] == "" {
+				job["DEVELOPER_DIR"] = p.developer()
+			}
+			continue
+		}
 		path, sdk := p.lookup(name)
 		if p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
 			job["DEVELOPER_DIR"] = p.developer()
@@ -132,6 +147,21 @@ func (p *ToolProbe) Activate(job map[string]string, tools []string) {
 			job["PATH"] = joinPath(job["PATH"], sdk.bin)
 			job["LD_LIBRARY_PATH"] = joinPath(job["LD_LIBRARY_PATH"], sdk.libraries)
 		}
+	}
+	if p.metal == nil || job["DEVELOPER_DIR"] == "" {
+		return
+	}
+	metal := p.metal(job["DEVELOPER_DIR"])
+	if metal.compiler == "" {
+		return
+	}
+	if slices.Contains(tools, "metal") {
+		job["PATH"] = joinPath(job["PATH"], filepath.Dir(metal.compiler))
+	}
+	if metal.id != "" && job["TOOLCHAINS"] == "" {
+		job["TOOLCHAINS"] = metal.id
+		job["EXTERNAL_TOOLCHAINS_DIR"] = joinPath(job["EXTERNAL_TOOLCHAINS_DIR"], metal.search)
+		job["MYCE_METAL_COMPILER"] = metal.compiler
 	}
 }
 

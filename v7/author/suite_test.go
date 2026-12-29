@@ -927,10 +927,10 @@ func TestLandSameBytesKeepsNewerReceipt(t *testing.T) {
 	}
 }
 
-func TestPortableSimctlRequiresFullXcode(t *testing.T) {
+func TestPortableXcrunDeclaresToolRequirements(t *testing.T) {
 	dir, _ := checkout(t, map[string]string{"sample": "fixture"})
 	t.Chdir(dir)
-	for arg, want := range map[string]string{"simctl": "xcrun,xcodebuild", "clang": "xcrun"} {
+	for arg, want := range map[string]string{"simctl": "xcrun,xcodebuild", "clang": "xcrun", "metal": "xcrun,metal", "metallib": "xcrun,metal"} {
 		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"xcrun", arg, "list"}, OS: "macos", Project: "p", Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
 		if err != nil {
 			t.Fatal(err)

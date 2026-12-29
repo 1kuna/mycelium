@@ -3,8 +3,30 @@
 set -eu
 dir=${0%/*}
 tool=${0##*/}
+
+# Apple's xcrun can still resolve the bundled stub even when xcodebuild
+# resolves the selected Metal compiler. Handle Metal through the shared copy
+# and leave the rest of xcrun's tools and options with Apple.
+run_metal() {
+    [[ -n ${MYCE_METAL_COMPILER-} ]] || return 0
+    local index binary
+    for ((index=1; index <= $#; index++)); do
+        case ${!index} in
+            --sdk) index=$((index + 1)) ;;
+            --find|-f|--run|-r|--no-cache|-n|--verbose|-v|--log|-l) ;;
+            metal|metallib)
+                binary=${MYCE_METAL_COMPILER%/*}/${!index}
+                [[ -x $binary ]] || return 0
+                exec /usr/bin/xcrun "${@:1:index-1}" "$binary" "${@:index+1}"
+                ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
 case "$tool" in
     xcrun)
+        run_metal "$@"
         [[ ${1-} == simctl && ${2-} != --set ]] || exec /usr/bin/xcrun "$@"
         ;;
     xcodebuild)

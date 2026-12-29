@@ -201,6 +201,14 @@ func TestDarwinSimulatorTools(t *testing.T) {
 	check("build -version", "xcodebuild", "-version")
 	check("build build -destination platform=macOS", "xcodebuild", "build", "-destination", "platform=macOS")
 	check("run clang", "xcrun", "clang")
+	metal := filepath.Join(t.TempDir(), "metal")
+	if err := os.WriteFile(metal, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MYCE_METAL_COMPILER", metal)
+	check("run "+metal+" --version", "xcrun", "metal", "--version")
+	check("run --sdk macosx --find "+metal, "xcrun", "--sdk", "macosx", "--find", "metal")
+	check("run clang", "xcrun", "clang")
 	check("run simctl --set custom list", "xcrun", "simctl", "--set", "custom", "list")
 	check("build test -DVTSimulatorSetLocation=custom -destination platform=iOS Simulator", "xcodebuild", "test", "-DVTSimulatorSetLocation=custom", "-destination", "platform=iOS Simulator")
 	if _, err := os.Stat(filepath.Join(dir, "devices")); !os.IsNotExist(err) {
