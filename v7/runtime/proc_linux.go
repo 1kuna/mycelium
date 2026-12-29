@@ -359,7 +359,15 @@ func sessionUsage(pid int, birth string) (usage, error) {
 		return usage{}, err
 	}
 	defer root.Close()
-	return readProcUsage(root, pid, birth)
+	u, err := readProcUsage(root, pid, birth)
+	if errors.Is(err, syscall.EAGAIN) {
+		// The address space can disappear before /proc reports exit, or a
+		// sibling may replace the last listed thread. Retry this same
+		// incarnation so short-lived forks don't spoil the entire census.
+		time.Sleep(time.Millisecond)
+		return readProcUsage(root, pid, birth)
+	}
+	return u, err
 }
 
 // An open proc directory names this incarnation even if its PID is reused.

@@ -935,7 +935,7 @@ func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 	check := func(want bool) {
 		t.Helper()
 		previous := g.reaper
-		pids, err := g.matchMembers(table, func(int, string) (bool, error) { return true, nil })
+		pids, err := g.matchMembers(table, func(int, string) (bool, error) { return true, nil }, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1168,21 +1168,23 @@ func TestSharedHostNiceFallback(t *testing.T) {
 // parent number. No PID allocation or signalling is needed on the test host.
 func TestSessionRejectsAmbiguousParentNumber(t *testing.T) {
 	for _, parentReplacedBeforeRead := range []bool{false, true} {
-		g := newSessionGroup(10, nil)
-		g.birth = "100"
-		table := []procInfo{
-			{pid: 10, sid: 10, birth: "100"},
-			{pid: 11, sid: 10, birth: "200", recent: parentReplacedBeforeRead},
-			{pid: 12, ppid: 11, sid: 12, birth: "150"},
-		}
-		pids, err := g.matchMembers(table, func(pid int, birth string) (bool, error) {
-			if pid != 11 || birth != "200" {
-				t.Fatalf("unexpected parent verification: %d %s", pid, birth)
+		for _, sampling := range []bool{false, true} {
+			g := newSessionGroup(10, nil)
+			g.birth = "100"
+			table := []procInfo{
+				{pid: 10, sid: 10, birth: "100"},
+				{pid: 11, sid: 10, birth: "200", recent: parentReplacedBeforeRead},
+				{pid: 12, ppid: 11, sid: 12, birth: "150"},
 			}
-			return parentReplacedBeforeRead, nil
-		})
-		if slices.Contains(pids, 12) || !errors.Is(err, errUnprovenMember) || g.known[12] != "" {
-			t.Fatalf("ambiguous parent authorized a process: pids=%v known=%v err=%v", pids, g.known, err)
+			pids, err := g.matchMembers(table, func(pid int, birth string) (bool, error) {
+				if pid != 11 || birth != "200" {
+					t.Fatalf("unexpected parent verification: %d %s", pid, birth)
+				}
+				return parentReplacedBeforeRead, nil
+			}, sampling)
+			if slices.Contains(pids, 12) || !errors.Is(err, errUnprovenMember) || g.known[12] != "" {
+				t.Fatalf("ambiguous parent authorized a process (sampling=%t): pids=%v known=%v err=%v", sampling, pids, g.known, err)
+			}
 		}
 	}
 }
@@ -1251,5 +1253,69 @@ func TestGroupRSSWithAllListedThreadsExiting(t *testing.T) {
 	defer root.Close()
 	if rss, err := groupRSS(root, 51); rss != 0 || !errors.Is(err, syscall.EAGAIN) {
 		t.Fatalf("missing sibling census reported as a memory reading: %d, %v", rss, err)
+	}
+}
+
+func TestSessionIgnoresYoungProcessOnlyWhileSampling(t *testing.T) {
+	g := newSessionGroup(10, nil)
+	g.birth = "100"
+	table := []procInfo{
+		{pid: 10, sid: 10, birth: "100"},
+		{pid: 11, ppid: 10, sid: 10, birth: "200", recent: true},
+	}
+	alive := func(int, string) (bool, error) { return true, nil }
+	pids, err := g.matchMembers(table, alive, true)
+	if err != nil || !slices.Equal(pids, []int{10}) || g.known[11] != "" {
+		t.Fatalf("sampling a young process: pids=%v known=%v err=%v", pids, g.known, err)
+	}
+	pids, err = g.matchMembers(table, alive, false)
+	if !errors.Is(err, errUnprovenMember) || !slices.Equal(pids, []int{10}) || g.known[11] != "" {
+		t.Fatalf("strict census forgot a young process: pids=%v known=%v err=%v", pids, g.known, err)
+	}
+	table[1].recent = false
+	pids, err = g.matchMembers(table, alive, true)
+	if err != nil || !slices.Equal(pids, []int{10, 11}) || g.known[11] != "200" {
+		t.Fatalf("sampling a mature process: pids=%v known=%v err=%v", pids, g.known, err)
+	}
+}
+
+func TestSessionReadingDuringForks(t *testing.T) {
+	s := spec(t, `
+sleep 60 &
+echo "$!" > mature
+i=0
+while [ "$i" -lt 16 ]; do
+	(while :; do /bin/true; done) &
+	i=$((i + 1))
+done
+: > ready
+wait
+`)
+	s.Isolation = "unsandboxed"
+	p := start(t, New(Config{}), s).(*process)
+	g := p.g.(*sessionGroup)
+	waitFor(t, "fork loops", func() bool {
+		_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
+		return err == nil
+	})
+	data, err := os.ReadFile(filepath.Join(s.Dirs.Work, "mature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mature, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "mature child counted", func() bool {
+		_, _ = g.usage()
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.used.live[mature].ram > 0
+	})
+	for i := range 100 {
+		r, err := p.Reading()
+		if err != nil || !r.Clean || r.Footprint["ram"] == 0 || r.HighWater["ram"] == 0 {
+			t.Fatalf("reading %d lost memory accounting: clean=%t ram=%d peak=%d: %v", i, r.Clean, r.Footprint["ram"], r.HighWater["ram"], err)
+		}
 	}
 }

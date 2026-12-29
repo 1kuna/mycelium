@@ -744,7 +744,7 @@ func TestOrdinaryBuildReportsUnconfirmedStop(t *testing.T) {
 				}
 				synctest.Wait()
 				reports := cache.Leftovers()
-				if len(reports) != 1 || !reports[0].NeedsOperator || reports[0].Name != "env-test" || !strings.Contains(reports[0].Reason, tc.reason) {
+				if len(reports) != 1 || reports[0].NeedsOperator != (tc.stopErr != nil) || reports[0].Name != "env-test" || !strings.Contains(reports[0].Reason, tc.reason) {
 					t.Fatalf("build custody hold missing: %+v", reports)
 				}
 				select {

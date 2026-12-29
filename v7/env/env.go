@@ -1524,13 +1524,14 @@ func (c *Cache) stopOrdinaryBuild(ctx context.Context, ref contract.AttemptRef, 
 	}
 	var pending *BuildCleanupPending
 	errors.As(err, &pending) // every error from stopBuildStep carries custody
-	report := Leftover{Name: ref.Job, Since: since, NeedsOperator: true,
+	report := Leftover{Name: ref.Job, Since: since,
 		Reason: "the ordinary installer stop has not returned"}
 	c.buildStops.set(pending, report)
 	defer c.buildStops.set(pending, Leftover{})
 	<-pending.KillReturned
 	report.Reason = "the ordinary installer has not exited after its stop request"
 	if pending.stopErr != nil {
+		report.NeedsOperator = true
 		report.Reason = "the ordinary installer stop did not clear the process tree"
 		var failure *contract.CauseError
 		if errors.As(pending.stopErr, &failure) && failure.Cause.Reason != "" {

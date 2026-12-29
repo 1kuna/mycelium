@@ -283,7 +283,11 @@ type deviceUsage struct {
 
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
-	pids, perr := p.g.members()
+	members := p.g.members
+	if g, ok := p.g.(*sessionGroup); ok && len(p.plan.Devices) == 0 {
+		members = g.readingMembers
+	}
+	pids, perr := members()
 	own, baseRAM := len(pids), use.ram
 	containers, incomplete := p.addContainers(&use, &pids)
 	var held map[string]uint64
