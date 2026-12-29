@@ -15,38 +15,39 @@ import (
 // machine is one computer's room during a pass: what is measured free, less
 // what the work already there is still expected to grow into.
 type machine struct {
-	v        *contract.MachineView
-	i        int
-	pools    map[string]*room.Pool
-	cards    []*card
-	cores    float64 // most it lends
-	idle     float64 // cores nothing uses, and those lent; negative once more is asked than it has
-	lent     float64 // of idle, what work there uses beyond its charge
+	v       *contract.MachineView
+	i       int
+	pools   map[string]*room.Pool
+	cards   []*card
+	cores   float64 // most it lends
+	idle    float64 // cores nothing uses, and those lent; negative once more is asked than it has
+	lent    float64 // of idle, what work there uses beyond its charge
+	slots   int     // plain macOS job accounts left
+	setups  int     // launches its worker will still prepare at once
+	disk    disk
+	base    disk // before this pass's starts
+	holds   []*hold
+	claims  []*claim
+	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
+	wanted  map[bool]string        // work waits for it that nobody can say when it fits
+	block   *contract.Reason       // nothing new may start here now
+	refresh bool                   // waiting for the next check-in or capacity sample
+	broken  *broken
+	build   build
+	empty   int64                 // RAM there would be with none of this work there
+	noSpare bool                  // it has no GPU server ready for the next job
+	failing time.Time             // since when its worker finds none
+	asOf    time.Time             // when a forecast looks at it, if later than now
+	tight   bool                  // too short of something for any start until work leaves
+	lagged  bool                  // the reading still includes an attempt that has gone
+	large   int64                 // what a job of unknown size may turn out to take; zero when nothing says
+	relief  bool                  // its worker makes room by itself once memory runs short
+	agreed  bool                  // its starts were weighed when they were planned
+	took    []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
+	likes   map[*job]sizes
+	cpuPeak int64 // largest recent measured CPU peak for an enforced trial
+
 	exitIdle float64 // apparent idle cores credited to an exit while the host was busy
-	slots    int     // plain macOS job accounts left
-	setups   int     // launches its worker will still prepare at once
-	disk     disk
-	base     disk // before this pass's starts
-	holds    []*hold
-	claims   []*claim
-	queued   map[bool]time.Duration // work waiting for it, on its GPUs or not
-	wanted   map[bool]string        // work waits for it that nobody can say when it fits
-	block    *contract.Reason       // nothing new may start here now
-	refresh  bool                   // waiting for the next check-in or capacity sample
-	broken   *broken
-	build    build
-	empty    int64                 // RAM there would be with none of this work there
-	noSpare  bool                  // it has no GPU server ready for the next job
-	failing  time.Time             // since when its worker finds none
-	asOf     time.Time             // when a forecast looks at it, if later than now
-	tight    bool                  // too short of something for any start until work leaves
-	lagged   bool                  // the reading still includes an attempt that has gone
-	large    int64                 // what a job of unknown size may turn out to take; zero when nothing says
-	relief   bool                  // its worker makes room by itself once memory runs short
-	agreed   bool                  // its starts were weighed when they were planned
-	took     []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
-	likes    map[*job]sizes
-	cpuPeak  int64 // largest recent measured CPU peak for an enforced trial
 }
 
 type card struct {

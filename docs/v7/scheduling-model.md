@@ -4,6 +4,15 @@ The queue evaluates a consistent snapshot with an injected clock. It decides
 rank, memory, placement, release and idle accounting in one pass. Workers
 recheck custody and current memory before launching a grant. [v7 spec](spec.md#24-placement-never-stuck-one-estimate-one-objective)
 
+## CPU room after an exit
+
+An exit can free cores before the next host reading. When the last CPU
+interval showed less than one idle core, other runnable work may already be
+using those cores. The planner ignores that exit credit for ordinary CPU
+starts until another reading establishes room. A reading with at least one
+idle core keeps the immediate refill. The grant records the CPU interval's
+end, its measured idle cores and the exit credit added since that measurement.
+
 ## Stopping holders
 
 Use the same rules for ordinary attempts, interactive servers and resident

@@ -206,6 +206,7 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	}
 	memory(s)
 	busy, all, cpuErr := cpu()
+	cpuAt := time.Now()
 	if cpuErr != nil {
 		log.Printf("probe: CPU reading: %v", cpuErr)
 	}
@@ -225,7 +226,7 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	p.lastAt = s.At
 	idle := p.cpu.last
 	if cpuErr == nil {
-		idle = p.cpu.idle(cpuTicks{busy, all}, s.At)
+		idle = p.cpu.idle(cpuTicks{busy, all}, cpuAt)
 	}
 	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to

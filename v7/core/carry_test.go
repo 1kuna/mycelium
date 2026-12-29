@@ -38,20 +38,36 @@ func movable() contract.Spec {
 func TestAGrantNamesItsReading(t *testing.T) {
 	e := newEnv(t)
 	e.submit(movable())
+	cpu := contract.CPUReading{At: e.clock.Now().Add(-time.Second), Idle: 3, ExitCredit: 2}
 	in := contract.Checkin{Machine: "a", Session: "s1", Inventory: &inventory, SupportsSharedHost: true,
-		Sample: contract.Sample{Sequence: 7, At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30}}}}
+		Sample: contract.Sample{Sequence: 7, At: e.clock.Now(), CPU: &cpu, FreeCPUs: 5, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30}}}}
 	if _, err := e.q.Checkin(e.ctx, in); err != nil {
 		t.Fatal(err)
 	}
 	e.tick()
 	in.Sample.Sequence, in.Sample.At = 8, e.clock.Now()
+	in.Sample.CPU = &contract.CPUReading{At: in.Sample.At, Idle: 5}
 	r, err := e.q.Checkin(e.ctx, in)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := find(r, contract.ActStart); d == nil || d.Launch.PlannedOn != (contract.PlanSample{Session: "s1", Sequence: 7}) {
-		t.Fatalf("granted %+v", d)
+	d := find(r, contract.ActStart)
+	if d == nil || d.Launch == nil {
+		t.Fatalf("missing launch: %+v", d)
 	}
+	check := func(reading contract.PlanSample) {
+		t.Helper()
+		if reading.Session != "s1" || reading.Sequence != 7 || reading.CPU == nil ||
+			!reading.CPU.At.Equal(cpu.At) || reading.CPU.Idle != cpu.Idle || reading.CPU.ExitCredit != cpu.ExitCredit {
+			t.Fatalf("grant lost the CPU measurement: %+v, CPU %+v", reading, reading.CPU)
+		}
+	}
+	check(d.Launch.PlannedOn)
+	e.reopen()
+	e.q.mu.Lock()
+	reading := e.q.attempts[store.AttemptID(d.Ref)].PlannedOn
+	e.q.mu.Unlock()
+	check(reading)
 }
 
 // A move the worker finds impossible is taken back: the attempt runs on, nothing orders it
