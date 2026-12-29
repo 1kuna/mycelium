@@ -114,10 +114,11 @@ type Job struct {
 // PipelineMember links a stage's ordinary resident jobs and logical item jobs.
 type PipelineMember struct {
 	contract.PipelineJob
-	Index  int                      `json:"index"`
-	Units  int                      `json:"units,omitempty"`
-	Inputs []string                 `json:"inputs,omitempty"`
-	Launch *contract.PipelineLaunch `json:"launch,omitempty"`
+	Index    int                          `json:"index"`
+	Units    int                          `json:"units,omitempty"`
+	Inputs   []string                     `json:"inputs,omitempty"`
+	Launch   *contract.PipelineLaunch     `json:"launch,omitempty"`
+	Prepared *contract.PipelineSettlement `json:"prepared,omitempty"` // verified outputs held until the scoped deletion receipt
 }
 
 // PieceHold is the pause a piece of fan-out p holds while p is paused: p's

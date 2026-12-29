@@ -58,8 +58,10 @@ new `--key`.
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
 - **Locks.** Mycelium finds the lock in the project root. Python commands use
-  `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`. Node
-  commands use `package-lock.json` first. For another file, or when Mycelium
+  `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`.
+  Use `--lock` for a named requirements file such as `requirements-dev.txt`.
+  A Python lock without a project version uses 3.12.
+  Node commands use `package-lock.json` first. For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
   uses the worker's own tools, for a command that needs none of the project's
   packages. Without `--lock`, tools like `uv run` can create a lockfile and send

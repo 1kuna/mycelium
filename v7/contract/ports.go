@@ -44,7 +44,7 @@ type Queue interface {
 	Reprioritize(ctx context.Context, id string, r PriorityRequest) (Job, error)
 	Pause(ctx context.Context, id string, r PauseJobRequest) (Job, error)
 	Resume(ctx context.Context, id string, r ResumeJobRequest) (Job, error)
-	Logs(ctx context.Context, id string, after int64) ([]Log, error)
+	LogPage(ctx context.Context, id string, after int64, rows int) (LogPage, error)
 	Ledger(ctx context.Context, id string, after, highWater, limit int) (LedgerPage, error)
 
 	// Reads for status, resolve and portability (package api projects them).

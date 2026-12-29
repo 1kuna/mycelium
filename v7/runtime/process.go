@@ -321,8 +321,15 @@ type deviceUsage struct {
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
 	members := p.g.members
-	if g, ok := p.g.(*sessionGroup); ok && len(p.plan.Devices) == 0 {
-		members = g.readingMembers
+	if g, ok := p.g.(*sessionGroup); ok && !p.plan.hasDevice("xpu") {
+		canOmit := omitAnyNewMember
+		if p.plan.readsCUDAProcesses() {
+			// The CUDA snapshot already tells us which PIDs held compute
+			// memory. A PID it lists still needs proof before we can count
+			// it. Intel usage is read later from live descriptors.
+			canOmit = cuda.omitsPID
+		}
+		members = func() ([]int, error) { return g.readingMembers(canOmit) }
 	}
 	pids, perr := members()
 	own, baseRAM := len(pids), use.ram
