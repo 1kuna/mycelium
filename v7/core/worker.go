@@ -451,7 +451,7 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 			// released first; the worker repeats the receipt until acked.
 			if a == nil && retainedReport(r) && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
-					return reconcileRetained(tx, c, r, reply)
+					return reconcileRetained(tx, c, r, w.now, reply)
 				})
 				continue
 			}
@@ -894,6 +894,10 @@ func completedRAMReading(c contract.Checkin) store.RAMReading {
 // process that may still run.
 func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*contract.Directive, bool) {
 	id := store.AttemptID(a.Ref)
+	if r.PrivateData && (a.WorkerData != contract.WorkerDataEphemeral || !a.Reported) {
+		a = w.attempt(id)
+		a.WorkerData, a.Reported = contract.WorkerDataEphemeral, true
+	}
 	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
 	if a.ExpiredAt != nil && a.EndedAt == nil {
 		j := w.jobOr(a.Ref.Job)
@@ -1506,9 +1510,14 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			}
 			offered := w.attempt(id)
 			offered.Unsent, offered.Ledger = false, c.Ledger
+			offered.WorkerData = "retained"
 			if offered.MemorySources["ram"] == contract.MemoryRAMProbe {
 				w.job(a.Ref.Job).RAMProbeTried = true
 			}
+		}
+		if (d.Launch.WorkerData == contract.WorkerDataEphemeral || !rec.Inventory.RetainsData(rec.InteractiveReserveGB)) &&
+			w.attemptOr(id).WorkerData != contract.WorkerDataEphemeral {
+			w.attempt(id).WorkerData = contract.WorkerDataEphemeral
 		}
 		reply.Directives = append(reply.Directives, d)
 	}
@@ -1680,26 +1689,31 @@ func retainedReport(r contract.AttemptReport) bool {
 	return r.PrivateData || r.Phase == contract.PhaseExited
 }
 
-func reconcileRetained(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply) error {
+func reconcileRetained(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, now time.Time, reply *contract.CheckinReply) error {
 	var a store.Attempt
 	ok, err := tx.Get(store.Attempts, store.AttemptID(r.Ref), &a)
 	if err != nil {
 		return err
 	}
-	return acknowledgeRetained(&a, ok, c, r, reply, tx.PutAttempt)
-}
-
-func acknowledgeRetained(a *store.Attempt, ok bool, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply, save func(*store.Attempt) error) error {
+	if !ok && r.PrivateData {
+		return reconcileExpiredDeletion(tx, c, r, now, reply)
+	}
 	if !ok || a.Ref != r.Ref || a.Machine != c.Machine || a.Live() || a.EndedAt == nil ||
 		!r.PrivateData && (a.Session != c.Session || !a.ResultTransferred || a.Phase != contract.PhaseExited) {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
+	if r.PrivateData && !a.Unsent && (a.WorkerData != contract.WorkerDataEphemeral || !a.Reported) {
+		a.WorkerData, a.Reported = contract.WorkerDataEphemeral, true
+		if err := tx.PutAttempt(&a); err != nil {
+			return err
+		}
+	}
 	if r.Phase != contract.PhaseReleased {
 		// A refusal reply can be lost before the worker journals release.
 		// A restart then reports the original staging record again.
 		if r.Phase != contract.PhaseRecovering {
-			reply.Directives = append(reply.Directives, releaseDirective(a))
+			reply.Directives = append(reply.Directives, releaseDirective(&a))
 		}
 		return nil
 	}
@@ -1709,17 +1723,51 @@ func acknowledgeRetained(a *store.Attempt, ok bool, c contract.Checkin, r contra
 		return nil
 	}
 	d := r.Deletion
-	if !d.Verified || d.Machine != c.Machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+	if !verifiedDeletion(d, c.Machine) {
 		return nil
 	}
-	if a.Deletion == nil {
+	if a.Deletion == nil || !a.Deletion.Verified {
 		a.Deletion = d
-		if err := save(a); err != nil {
+		if err := tx.PutAttempt(&a); err != nil {
 			return err
 		}
 	}
 	reply.DeletionAcks = append(reply.DeletionAcks, r.Ref)
 	return nil
+}
+
+func reconcileExpiredDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, now time.Time, reply *contract.CheckinReply) error {
+	d, ok, err := tx.ExpiredDeletion(r.Ref)
+	if err != nil {
+		return err
+	}
+	if !ok || d.Machine != c.Machine {
+		reply.Stale = append(reply.Stale, r.Ref)
+		return nil
+	}
+	if r.Phase != contract.PhaseReleased {
+		if r.Phase != contract.PhaseRecovering {
+			reply.Directives = append(reply.Directives, contract.Directive{Ref: r.Ref, Action: contract.ActRelease,
+				ResultAccepted: d.ResultAccepted, ResultAbandoned: d.ResultAbandoned})
+		}
+		return nil
+	}
+	if !verifiedDeletion(r.Deletion, c.Machine) || !d.ResultAccepted && !d.ResultAbandoned {
+		return nil
+	}
+	if d.SettledAt == 0 {
+		d.SettledAt = now.UnixNano()
+		if err := tx.PutExpiredDeletion(r.Ref, d); err != nil {
+			return err
+		}
+	}
+	reply.DeletionAcks = append(reply.DeletionAcks, r.Ref)
+	return nil
+}
+
+func verifiedDeletion(d *contract.DeletionReceipt, machine string) bool {
+	return d != nil && d.Verified && !d.NothingHeld && d.Machine == machine && !d.At.IsZero() &&
+		slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"})
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,

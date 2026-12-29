@@ -520,7 +520,6 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 		return out, nil
 	}
 	live := out.Machine != ""
-	ephemeral := out.Spec.WorkerData == contract.WorkerDataEphemeral
 	err := q.jobAttempts(out.ID, func(a *store.Attempt) error {
 		if !live && a.Ref.Attempt == out.Attempt {
 			current(&out, ck, a)
@@ -535,11 +534,8 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 			out.ReleasedAttempts[a.Ref.Attempt] = a.Machine
 		}
 		deletion := a.Deletion
-		if deletion == nil && ephemeral && a.Machine != "" && a.Released && a.EndedAt != nil &&
-			(a.Unsent || a.ReleaseSource == "custody_ledger" && !a.Reported && a.StartedAt == nil && !a.ResultTransferred) {
-			// Both proofs already survive replay: no offer, or a settled offer
-			// absent from the complete original launch ledger with no evidence
-			// of staging or execution. No worker removal report can follow.
+		private := privateDeletionExpected(out.Spec, a)
+		if deletion == nil && private && nothingStaged(a) {
 			deletion = &contract.DeletionReceipt{Machine: a.Machine, At: *a.EndedAt, NothingHeld: true, Verified: true, Removed: []string{}}
 		}
 		if deletion != nil {
@@ -547,8 +543,8 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 				out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
 			}
 			out.WorkerDataDeletions[a.Ref.Attempt] = *deletion
-		} else if ephemeral && a.Machine != "" && a.EndedAt != nil {
-			// Released without proof yet: the host still owes the receipt.
+		}
+		if private && (deletion == nil || !deletion.Verified) {
 			if out.WorkerDataPending == nil {
 				out.WorkerDataPending = map[int]string{}
 			}
@@ -566,6 +562,21 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 		return a.Attempt - b.Attempt
 	})
 	return out, err
+}
+
+// Old offers lack the effective mode. A worker could have staged privately
+// under its host policy, regardless of the job's requested mode.
+func privateDeletionExpected(spec contract.Spec, a *store.Attempt) bool {
+	return a.Machine != "" && a.EndedAt != nil &&
+		(spec.WorkerData == contract.WorkerDataEphemeral || a.WorkerData == contract.WorkerDataEphemeral ||
+			a.WorkerData == "" && !a.Unsent && !nothingStaged(a))
+}
+
+func nothingStaged(a *store.Attempt) bool {
+	// No offer was sent, or the complete original launch ledger settled the
+	// offer and the queue has no evidence of staging or execution.
+	return a.Released && a.EndedAt != nil &&
+		(a.Unsent || a.ReleaseSource == "custody_ledger" && !a.Reported && a.StartedAt == nil && !a.ResultTransferred)
 }
 
 // current fills the reply's fields from the job's current attempt; ck is

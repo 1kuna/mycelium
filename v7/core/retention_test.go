@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -385,6 +386,130 @@ func TestRetentionWaitsForRelease(t *testing.T) {
 	must(t, env.q.PruneRecords(t.Context()))
 	if _, err := env.q.Job(t.Context(), "held"); code(err) != contract.CodeJobUnknown {
 		t.Fatalf("lookup of released job: %v, want job unknown", err)
+	}
+}
+
+func TestExpiredPrivateDeletion(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"ephemeral", "host policy", "legacy", "removed", "retained"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("run")
+			if mode == "ephemeral" || mode == "removed" {
+				s.Advanced = &contract.Advanced{WorkerData: contract.WorkerDataEphemeral}
+			}
+			job := e.submit(s)
+			inv := inventory
+			if mode == "host policy" {
+				inv.StorageRole = contract.NoRetainedData
+			}
+			e.checkinInventory(e.clock.Now(), "m1", "s1", inv)
+			e.tick()
+			start := find(e.checkinInventory(e.clock.Now(), "m1", "s1", inv), contract.ActStart)
+			if start == nil {
+				t.Fatal("no start offer")
+			}
+			ref := start.Ref
+			e.checkinInventory(e.clock.Now(), "m1", "s1", inv, running(ref))
+			if mode == "legacy" {
+				// A running offer from before the upgrade does not say
+				// whether host policy forced it to stage privately.
+				_, err := e.q.db.Write(func(tx *store.Tx) error {
+					var a store.Attempt
+					ok, err := tx.Get(store.Attempts, store.AttemptID(ref), &a)
+					if err != nil || !ok {
+						return fmt.Errorf("running attempt found=%v: %w", ok, err)
+					}
+					a.WorkerData = ""
+					return tx.PutAttempt(&a)
+				})
+				must(t, err)
+				e.reopen()
+			}
+			must(t, e.complete("m1", "s1", ref, true, contract.OutcomeAccepted, nil))
+			wantPending := mode != "retained"
+			if got := e.job(job.ID).WorkerDataPending; (got[ref.Attempt] == "m1") != wantPending {
+				t.Fatalf("pending before expiry: %v", got)
+			}
+			checkRecord := func(present, settled bool) {
+				t.Helper()
+				must(t, e.q.db.Read(func(tx *store.Tx) error {
+					d, ok, err := tx.ExpiredDeletion(ref)
+					if ok != present || ok && (d.Machine != "m1" || (d.SettledAt != 0) != settled) {
+						t.Fatalf("expired deletion: %+v, present=%v, want present=%v settled=%v", d, ok, present, settled)
+					}
+					return err
+				}))
+			}
+			e.clock.Advance(RecordRetention - time.Second)
+			must(t, e.q.PruneRecords(e.ctx))
+			_ = e.job(job.ID)
+			checkRecord(false, false)
+			e.clock.Advance(2 * time.Second)
+			must(t, e.q.PruneRecords(e.ctx))
+			e.reopen()
+			if _, err := e.q.Job(e.ctx, job.ID); code(err) != contract.CodeJobUnknown {
+				t.Fatalf("expired job lookup: %v", err)
+			}
+			must(t, e.q.db.Read(func(tx *store.Tx) error {
+				n, err := tx.Count(store.Attempts, "job = ?", job.ID)
+				if n != 0 {
+					t.Fatalf("retention left %d attempt rows", n)
+				}
+				return err
+			}))
+			checkRecord(wantPending, false)
+
+			r := contract.AttemptReport{Ref: ref, PrivateData: true, Phase: contract.PhaseReleased,
+				Deletion: &contract.DeletionReceipt{Machine: "m1", At: e.clock.Now(), Removed: []string{"attempt_tree", "custody_payload"}}}
+			if mode == "removed" {
+				e.clock.Advance(machineLossGrace + time.Second)
+				waiting, err := e.q.Leave(e.ctx, "m1", false)
+				must(t, err)
+				if waiting {
+					t.Fatal("removal is still waiting")
+				}
+				e.reopen()
+				if _, err := e.q.HostState(e.ctx, "m1"); code(err) != contract.CodeMachineUnknown {
+					t.Fatalf("removed machine lookup: %v", err)
+				}
+				checkRecord(false, false)
+			}
+			send := func(report contract.AttemptReport) contract.CheckinReply {
+				return custodyCheckin(e, "m1", "s2", "s1", report)
+			}
+			if mode == "removed" || mode == "retained" {
+				r.Deletion.Verified = true
+				if reply := send(r); len(reply.DeletionAcks) != 0 || !slices.Contains(reply.Stale, ref) {
+					t.Fatalf("report without obligation: %+v", reply)
+				}
+				checkRecord(false, false)
+				return
+			}
+			replay := contract.AttemptReport{Ref: ref, PrivateData: true, Phase: contract.PhaseExited}
+			if d := find(send(replay), contract.ActRelease); d == nil || !d.ResultAccepted || d.Ref != ref {
+				t.Fatalf("expired result transfer: %+v", d)
+			}
+			if reply := send(r); len(reply.DeletionAcks) != 0 || len(reply.Stale) != 0 {
+				t.Fatalf("unverified receipt: %+v", reply)
+			}
+			checkRecord(true, false)
+			r.Deletion.Verified = true
+			if reply := e.checkin("m2", "other", r); len(reply.DeletionAcks) != 0 || !slices.Contains(reply.Stale, ref) {
+				t.Fatalf("foreign receipt: %+v", reply)
+			}
+			checkRecord(true, false)
+			for range 2 {
+				if reply := send(r); !slices.Contains(reply.DeletionAcks, ref) || len(reply.Stale) != 0 {
+					t.Fatalf("verified receipt: %+v", reply)
+				}
+				e.reopen() // the worker may have lost the acknowledgement
+				checkRecord(true, true)
+			}
+			e.clock.Advance(RecordRetention + time.Second)
+			must(t, e.q.PruneRecords(e.ctx))
+			checkRecord(false, false)
+		})
 	}
 }
 

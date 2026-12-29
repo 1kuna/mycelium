@@ -302,6 +302,7 @@ type Attempt struct {
 	Cause             *contract.Cause              `json:"cause,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
 	ReleaseSource     string                       `json:"release_source,omitempty"`
+	WorkerData        string                       `json:"worker_data,omitempty"` // effective mode at offer; empty on older records
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	Sending           []contract.FileRef           `json:"sending,omitempty"`            // contract.CheckpointPublication.Sending, until that save is accepted
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
@@ -689,6 +690,52 @@ func (t *Tx) Submission(project, key string) (*Submission, error) {
 }
 
 func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
+
+// DeleteMachine forgets both the inventory and expired deletion obligations
+// in the same transaction. Leaving or going silent alone keeps them.
+func (t *Tx) DeleteMachine(id string) error {
+	if err := t.Delete(Machines, id); err != nil {
+		return err
+	}
+	_, err := t.Expire(Settings, deletionRange+" AND json_extract(data, '$.machine') = ?",
+		expiredDeletionPrefix, expiredDeletionEnd, id)
+	return err
+}
+
+// Use the existing settings table so the previous release can open and
+// preserve these records without a schema change.
+const (
+	expiredDeletionPrefix = "core.expired-deletion/"
+	expiredDeletionEnd    = "core.expired-deletion0"
+	deletionRange         = "id >= ? AND id < ?"
+)
+
+// ExpiredDeletion is the portion of an expired attempt needed for private
+// cleanup. Its key is the attempt ref. SettledAt keeps receipt retries
+// idempotent for a retention window, without retaining the receipt body.
+type ExpiredDeletion struct {
+	Machine         string `json:"machine"`
+	ResultAccepted  bool   `json:"result_accepted,omitempty"`
+	ResultAbandoned bool   `json:"result_abandoned,omitempty"`
+	SettledAt       int64  `json:"settled_at,omitempty"` // queue time, Unix nanoseconds
+}
+
+func (t *Tx) ExpiredDeletion(ref contract.AttemptRef) (ExpiredDeletion, bool, error) {
+	var d ExpiredDeletion
+	ok, err := t.Get(Settings, expiredDeletionPrefix+AttemptID(ref), &d)
+	return d, ok, err
+}
+
+func (t *Tx) PutExpiredDeletion(ref contract.AttemptRef, d ExpiredDeletion) error {
+	return t.Put(Settings, expiredDeletionPrefix+AttemptID(ref), d)
+}
+
+func (t *Tx) PruneSettledDeletions(cutoff time.Time, limit int) (int64, error) {
+	return t.Expire(Settings, `id IN (
+		SELECT id FROM settings WHERE `+deletionRange+`
+		AND json_extract(data, '$.settled_at') < ? LIMIT ?
+	)`, expiredDeletionPrefix, expiredDeletionEnd, cutoff.UnixNano(), limit)
+}
 
 // SeeFiles records that holders named refs at time at. A file keeps every
 // owner it was ever named for. A new name clears a pending drop.
