@@ -11,7 +11,6 @@ import (
 	stdhash "hash"
 	"io"
 	"io/fs"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -96,7 +95,7 @@ type archivePlan interface {
 // serveWheels starts a broker for plan. A caller whose disk reservation
 // covers the downloads passes no room.
 // The installer gets an archive only once admit accepts it, if there is one.
-func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, room wheelRoom, plan archivePlan, admit func(*os.File, int64) error, reportRefusal bool) ([]byte, *wheelServer, error) {
+func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, room wheelRoom, plan archivePlan, admit func(*os.File, int64) error) ([]byte, *wheelServer, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
@@ -129,7 +128,7 @@ func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, r
 		if entry.done == nil {
 			entry.done = make(chan struct{})
 			w.fetches.Add(1)
-			go w.fetch(ctx, key, scratch, entry, reportRefusal)
+			go w.fetch(ctx, key, scratch, entry)
 		}
 		done := entry.done
 		w.mu.Unlock()
@@ -199,16 +198,9 @@ func (e *servedWheel) settle(f *os.File, err error) {
 
 // fetch belongs to the installer, so a client's retried range request
 // can reuse it. The installer cancels all outstanding fetches when it exits.
-func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *servedWheel, reportRefusal bool) {
+func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *servedWheel) {
 	defer w.fetches.Done()
 	defer close(entry.done)
-	defer func() {
-		if reportRefusal && ctx.Err() == nil && entry.err != nil && !transientWheelFailure(entry.err) {
-			// uv reports only the HTTP status. Keep the broker's diagnosis
-			// in the worker log, once for this fetch even if uv retries it.
-			log.Printf("worker: environment %q: wheel %q refused: %.1024q", short(key), entry.wheel.filename, entry.err.Error())
-		}
-	}()
 	if entry.wheel.size > 0 {
 		entry.settle(w.openProjectWheel(ctx, scratch, entry.wheel))
 		return
@@ -452,18 +444,12 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 	if err := errors.Join(f.Chmod(0400), f.Close()); err != nil {
 		return nil, err
 	}
-	publish := ctx
-	if retain {
-		// The full digest is verified. Finish publishing these bytes even
-		// if the installer stopped as the last bytes arrived.
-		publish = context.WithoutCancel(ctx)
-	}
-	unlock, err := c.lockKeyContext(publish, publicWheelDir+"/"+wheel.digest)
+	unlock, err := c.lockKeyContext(ctx, publicWheelDir+"/"+wheel.digest)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	if err := publish.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := os.Rename(f.Name(), cached); err != nil {
@@ -471,9 +457,6 @@ func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cach
 	}
 	now := c.clock.Now()
 	_ = os.Chtimes(cached, now, now)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	return confine.Open(filepath.Dir(cached), filepath.Base(cached))
 }
 

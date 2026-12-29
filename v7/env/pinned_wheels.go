@@ -125,7 +125,7 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if in.budget != nil {
 		room, admit = in.budget.room, in.budget.admit
 	}
-	lock, server, err := wheels.serveWheels(fetch, in.scratch, r.Key, "", room, plan, admit, !req.PrivateOutput)
+	lock, server, err := wheels.serveWheels(fetch, in.scratch, r.Key, "", room, plan, admit)
 	if err != nil {
 		return false, err
 	}

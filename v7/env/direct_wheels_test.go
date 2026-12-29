@@ -1,13 +1,11 @@
 package env
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,81 +23,6 @@ import (
 type wheelTransport func(*http.Request) (*http.Response, error)
 
 func (f wheelTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-type wheelBodyFunc func([]byte) (int, error)
-
-func (f wheelBodyFunc) Read(p []byte) (int, error) { return f(p) }
-
-func TestCanceledDownloadPublishesVerifiedWheel(t *testing.T) {
-	const payload = "verified wheel"
-	wheel := directWheel{
-		filename: "fixture-1.0-py3-none-any.whl",
-		source:   "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl",
-		digest:   fmt.Sprintf("%x", sha256.Sum256([]byte(payload))),
-	}
-	original := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = original })
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	http.DefaultTransport = wheelTransport(func(req *http.Request) (*http.Response, error) {
-		body := wheelBodyFunc(func(p []byte) (int, error) {
-			cancel() // the installer stops as the final bytes arrive
-			return copy(p, payload), io.EOF
-		})
-		return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(payload)), Body: io.NopCloser(body)}, nil
-	})
-	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
-	file, err := cache.openDirectWheel(ctx, wheel, t.TempDir(), true, nil)
-	if file != nil {
-		file.Close()
-	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled download returned %v", err)
-	}
-	path := filepath.Join(cache.root, publicWheelDir, wheel.digest)
-	got, err := os.ReadFile(path)
-	if err != nil || string(got) != payload {
-		t.Fatalf("cancellation lost the verified archive: %q, %v", got, err)
-	}
-}
-
-func TestWheelBrokerLogsRefusedWheel(t *testing.T) {
-	const name = "fixture-1.0-py3-none-any.whl"
-	plan := wheelPlan{document: map[string]any{}}
-	plan.add([]namedWheel{{name: "fixture", version: "1.0", wheel: directWheel{
-		filename: name, source: "https://files.pythonhosted.org/" + name,
-		digest: fmt.Sprintf("%x", sha256.Sum256([]byte("expected"))),
-	}}})
-	useRegistry(t, &wheelRegistry{files: map[string][]byte{name: []byte("wrong bytes")}})
-	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
-	_, server, err := cache.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", nil, plan, nil, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.release()
-	var diagnostic bytes.Buffer
-	previous := log.Writer()
-	log.SetOutput(&diagnostic)
-	defer log.SetOutput(previous)
-	for path := range server.wheels {
-		client := http.Client{Transport: &http.Transport{}}
-		response, err := client.Get(server.origin() + path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, readErr := io.ReadAll(response.Body)
-		response.Body.Close()
-		if response.StatusCode != http.StatusUnprocessableEntity {
-			t.Fatalf("wheel broker returned %d with body %q (%v)", response.StatusCode, body, readErr)
-		}
-	}
-	if err := server.close(); !errors.Is(err, contract.ErrPublicEnvironment) {
-		t.Fatalf("broker error = %v", err)
-	}
-	if got := diagnostic.String(); !strings.Contains(got, "SHA-256 mismatch for wheel "+name) {
-		t.Fatalf("wheel refusal diagnostic = %q", got)
-	}
-}
 
 func TestDirectWheelCache(t *testing.T) {
 	const payload = "wheel fixture"
@@ -372,7 +295,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", nil, plan, nil, false)
+	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", nil, plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
