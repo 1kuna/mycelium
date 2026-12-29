@@ -28,7 +28,7 @@ func hash(v any) string {
 }
 
 const npmCachePrefix = "npm-v1-"
-const requirementsCachePrefix = "requirements-v1-"
+const requirementsCacheSuffix = "-requirements-v1"
 
 // RecipeKey is an environment's content identity: equal keys build equal
 // environments on one machine. Where the lock was read from is not
@@ -38,8 +38,8 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 }
 
 func requirementsKey(r contract.EnvironmentRecipe, key string) string {
-	if resolveRequirements(r) && !strings.HasPrefix(key, requirementsCachePrefix) {
-		return requirementsCachePrefix + key
+	if resolveRequirements(r) && !strings.HasSuffix(key, requirementsCacheSuffix) {
+		return key + requirementsCacheSuffix
 	}
 	return key
 }

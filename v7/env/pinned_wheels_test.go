@@ -387,7 +387,7 @@ type directInstallRunner struct {
 }
 
 func (r *directInstallRunner) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
-	if slices.Contains(spec.Command, "sync") && slices.Contains(spec.Command, "requirements.txt") {
+	if slices.Contains(spec.Command, "install") && slices.Contains(spec.Command, "requirements.txt") {
 		r.direct++
 		spec.Command = append(slices.Clone(spec.Command), "--no-index", "--find-links", r.wheels)
 	}

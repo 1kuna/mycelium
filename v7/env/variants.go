@@ -396,7 +396,7 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	// request carries that key and only the locks. Rehash old keys when
 	// the recipe has the bundle or needs the current npm cache format.
 	if r.Key == "" || ambiguousBundledBinary(r) || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) ||
-		resolveRequirements(r) && !strings.HasPrefix(r.Key, requirementsCachePrefix) {
+		resolveRequirements(r) && !strings.HasSuffix(r.Key, requirementsCacheSuffix) {
 		r.Key = RecipeKey(r)
 	}
 	if r.LockedWheels() {
