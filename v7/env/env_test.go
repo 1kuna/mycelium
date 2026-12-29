@@ -497,7 +497,7 @@ esac
 // an activation script (conda-forge's dotnet-sdk does). Jobs get the
 // activation Pixi reports, and an environment built before that was
 // recorded is rebuilt rather than reused.
-func TestPixiEnvironmentUsesPixiActivation(t *testing.T) {
+func TestPixiShellHookActivation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses shell executables")
 	}
@@ -512,6 +512,10 @@ install)
   printf '#!/bin/sh\necho "tool $TOOL_HOME"\n' > "$prefix/lib/tool/tool"
   /bin/chmod +x "$prefix/lib/tool/tool" ;;
 shell-hook)
+  if [ -f "${0%/*}/invalid-activation" ]; then
+    echo '{"environment_variables":{"TOOL_HOME":"valid","PATH":42}}'
+    exit 0
+  fi
   echo "WARN activation notice" >&2
   printf '{"environment_variables":{"CONDA_PREFIX":"%s","TOOL_HOME":"%s","TOOL_NOLOGO":"1","PATH":"%s:%s:%s"},"activation_scripts":[]}\n' \
     "$prefix" "$prefix/lib/tool" "$prefix/lib/tool" "$prefix/bin" "$PATH" ;;
@@ -527,6 +531,18 @@ esac
 		"pixi.lock": []byte("version: 7\nenvironments: {default: {}}\npackages: []"),
 	}}
 	recipe.Key = RecipeKey(recipe)
+	invalid := filepath.Join(bin, "invalid-activation")
+	mustWrite(t, invalid, nil, 0o600)
+	if _, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe}); err == nil ||
+		!strings.Contains(err.Error(), "pixi shell-hook printed no activation") {
+		t.Fatalf("invalid activation should fail the build, got %v", err)
+	}
+	if slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
+		t.Fatal("published an environment with an invalid activation")
+	}
+	if err := os.Remove(invalid); err != nil {
+		t.Fatal(err)
+	}
 	dir := c.envDir(recipe.Key)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -564,37 +580,6 @@ esac
 	}
 	if exists(leftover) {
 		t.Fatal("a stale published environment was rebuilt in place")
-	}
-}
-
-func TestPixiRejectsPartiallyDecodedActivation(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fixture uses shell executables")
-	}
-	bin := t.TempDir()
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/bin")
-	pixi := `#!/bin/sh
-case "$1" in
-install) /bin/mkdir -p .pixi/envs/default/bin ;;
-shell-hook) echo '{"environment_variables":{"TOOL_HOME":"valid","PATH":42}}' ;;
-*) exit 2 ;;
-esac
-`
-	if err := os.WriteFile(filepath.Join(bin, "pixi"), []byte(pixi), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	c, _, _ := newCache(t)
-	recipe := contract.EnvironmentRecipe{Backend: "pixi", LockFile: "env/pixi.lock", Files: map[string][]byte{
-		"pixi.toml": []byte("[workspace]"),
-		"pixi.lock": []byte("version: 7\nenvironments: {default: {}}\npackages: []"),
-	}}
-	recipe.Key = RecipeKey(recipe)
-	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
-	if err == nil || !strings.Contains(err.Error(), "pixi shell-hook printed no activation") {
-		t.Fatalf("invalid activation should fail the build, got %v", err)
-	}
-	if slices.Contains(c.Ready(contract.Inventory{}), recipe.Key) {
-		t.Fatal("published an environment with an invalid activation")
 	}
 }
 
