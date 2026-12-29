@@ -26,9 +26,8 @@ new `--key`.
   ignores it or it lies outside the project. An outside file lands in the
   project's root and its argument is rewritten to match. For a file or folder
   that only the script names, add `--input PATH`, or `--input DEST=PATH` to
-  choose its place. Use `--resolve` to check literal Python and Node imports
-  and get hints about files that may need `--input`. Computed paths and
-  dynamic imports can be missed. Production jobs take code only from commits.
+  choose its place. Mycelium stops if an import would be missing and notes
+  other files that stay here. Production jobs take code only from commits.
 - **Git history doesn't go.** The job sees a fresh repository with one commit.
 - **Outside Git**, only named regular files and local Python imports go.
   Hidden files and symlinks stay here.
