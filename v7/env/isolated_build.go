@@ -73,7 +73,7 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 		project = ""
 	}
 	r.PublicPackages = false
-	return hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + RecipeKey(r)})
+	return requirementsKey(r, hash(struct{ Project, Recipe string }{project, "isolated-python-image-v2:" + baseRecipeKey(r)}))
 }
 
 // The queue compiles every live job's recipes on each plan; parsing the same
@@ -750,6 +750,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	var installed bool
 	var unpacked uint64 // the most that the archives so far take
+	resolve := resolveRequirements(r)
 	linked := c.keepsWheels(req) && linkedRequirements(string(r.Files["requirements.txt"]))
 	// Nothing in this install writes more than its archives unpack to, and
 	// uv gets no archive before the machine has reserved that. The worker's
@@ -777,7 +778,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if c.keepsWheels(req) && publicPythonRecipe(r) || linked && !gitRequirement.Match(r.Files["requirements.txt"]) {
 		err = installWheels(nil)
 	}
-	if err == nil && !installed && linked {
+	if err == nil && !installed && linked && !resolve {
 		// Only the packages without a wheel need the volume, which costs far
 		// more for each file. The rest is most of the image.
 		if err = mount(); err != nil {
@@ -813,11 +814,15 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		case "requirements.txt":
 			err = run(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
 			if err == nil {
-				args := []string{"pip", "sync", "--python", python}
+				flags := []string{"--python", python}
 				if public {
-					args = append(args, "--only-binary", ":all:")
+					flags = append(flags, "--only-binary", ":all:")
 				}
-				err = run(environ, append(args, "requirements.txt")...)
+				if resolve {
+					err = installRequirements(ctx, func(args ...string) error { return run(environ, args...) }, flags...)
+				} else {
+					err = run(environ, append(append([]string{"pip", "sync"}, flags...), "requirements.txt")...)
+				}
 			}
 		}
 	}

@@ -129,6 +129,56 @@ func run(t *testing.T, dir string, argv ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestRequirementsCacheUpgrade(t *testing.T) {
+	r := pythonRequirements("pytest==8.4.2\n")
+	r.Key = baseRecipeKey(r)
+	if RecipeKey(r) == r.Key {
+		t.Fatal("the dependency-aware installer needs a separate cache key")
+	}
+	cache := New(t.TempDir(), nil, &stepRunner{}).(*Cache)
+	dir := cache.envDir(r.Key)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(dir, markerFile), []byte(`{"key":"`+r.Key+`","backend":"uv"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
+	var miss *CacheMiss
+	if !errors.As(err, &miss) || miss.Key != RecipeKey(r) {
+		t.Fatalf("cache-only setup must miss the old installed environment: %v", err)
+	}
+	r.Files["requirements.txt"] = []byte("pytest==8.4.2 --hash=sha256:" + strings.Repeat("a", 64))
+	if RecipeKey(r) != baseRecipeKey(r) {
+		t.Fatal("an authored hash must preserve the old cache key")
+	}
+}
+
+func TestInstallRequirementsFallsBackOnlyAfterResolutionFailure(t *testing.T) {
+	conflict := &unsolvable{why: "incompatible pins", err: errors.New("uv exited with status 1")}
+	host := errors.New("worker ran out of disk")
+	for _, tc := range []struct {
+		err  error
+		want []string
+	}{
+		{nil, []string{"install"}},
+		{conflict, []string{"install", "sync"}},
+		{host, []string{"install"}},
+	} {
+		var calls []string
+		err := installRequirements(t.Context(), func(args ...string) error {
+			calls = append(calls, args[1])
+			if len(calls) == 1 {
+				return tc.err
+			}
+			return nil
+		}, "--python", "fixture")
+		if !slices.Equal(calls, tc.want) || (err != nil) != (tc.err == host) {
+			t.Fatalf("installer calls %v, error %v, initial error %v", calls, err, tc.err)
+		}
+	}
+}
+
 // A uv lock builds once from its exact bytes, offline-capable, and is reused
 // until evicted; eviction makes the next use a rebuild.
 func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {

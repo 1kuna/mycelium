@@ -395,7 +395,8 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	// Registration hashes the entire build bundle. A read-only advice
 	// request carries that key and only the locks. Rehash old keys when
 	// the recipe has the bundle or needs the current npm cache format.
-	if r.Key == "" || ambiguousBundledBinary(r) || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
+	if r.Key == "" || ambiguousBundledBinary(r) || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) ||
+		resolveRequirements(r) && !strings.HasPrefix(r.Key, requirementsCachePrefix) {
 		r.Key = RecipeKey(r)
 	}
 	if r.LockedWheels() {

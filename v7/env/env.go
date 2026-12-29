@@ -522,10 +522,12 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		}
 		recipe.Key = hash([]string{"native", r.Extension.Digest, contract.VariantKey(contract.Variant{Target: r.Target})})
 		r.CacheOnly, r.ViewRoot = false, "" // image requirements still apply to the sidecars
-	} else if recipe.Key == "" || recipe.LockedNPM() || ambiguousBundledBinary(recipe) {
-		// A saved recipe may carry an old npm key or a key that only
-		// identified the bundled binary by its basename. Running attempts
-		// keep their original cache holds.
+	} else if recipe.IsolatedImage() {
+		recipe.Key = requirementsKey(recipe, recipe.Key)
+		recipe.ImageKey = recipe.Key
+	} else if recipe.Key == "" || recipe.LockedNPM() || resolveRequirements(recipe) || ambiguousBundledBinary(recipe) {
+		// A saved recipe may carry an older installer or bundled binary key.
+		// Running attempts keep their original cache holds.
 		recipe.Key = RecipeKey(recipe)
 	}
 	r.Recipe = recipe
@@ -1253,6 +1255,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err != nil {
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
+	resolve := resolveRequirements(r)
 	for _, step := range steps {
 		argv := step.argv
 		tool := argv[0]
@@ -1298,7 +1301,13 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				}})
 		}
 		if err == nil && !installed {
-			err = run(argv, stepEnv, lockRoot)
+			if step.python != "" && resolve {
+				err = installRequirements(ctx, func(args ...string) error {
+					return run(append([]string{argv[0]}, args...), stepEnv, lockRoot)
+				}, "--python", step.python)
+			} else {
+				err = run(argv, stepEnv, lockRoot)
+			}
 		}
 		if err != nil {
 			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
