@@ -591,31 +591,43 @@ func copyVerified(ctx context.Context, p, dest string, want contract.FileRef) er
 		return err
 	}
 	defer in.Close()
-	var out *os.File
-	var r io.Reader
 	if localfs.CloneFile(in, dest) == nil {
-		if err = os.Chmod(dest, 0600); err == nil {
-			out, err = os.OpenFile(dest, os.O_RDWR, 0)
+		err = verifyClone(ctx, dest, want)
+		if err == nil {
+			return nil
 		}
-		if err != nil {
-			return errors.Join(err, os.Remove(dest))
+		if rm := os.Remove(dest); rm != nil || errors.Is(err, errChanged) || ctx.Err() != nil {
+			return errors.Join(err, rm)
 		}
-		r = out
-	} else {
-		out, err = os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
-		r = io.TeeReader(in, out)
 	}
-	got, err := hashReader(ctx, r)
-	if err == nil && got != want {
-		err = errChanged
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
 	}
+	err = verifyInput(ctx, io.TeeReader(in, out), want)
 	if err = errors.Join(err, out.Sync(), out.Close()); err != nil {
 		return errors.Join(err, os.Remove(dest))
 	}
 	return nil
+}
+
+func verifyClone(ctx context.Context, dest string, want contract.FileRef) error {
+	if err := os.Chmod(dest, 0600); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(dest, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(verifyInput(ctx, f, want), f.Sync(), f.Close())
+}
+
+func verifyInput(ctx context.Context, r io.Reader, want contract.FileRef) error {
+	got, err := hashReader(ctx, r)
+	if err == nil && got != want {
+		return errChanged
+	}
+	return err
 }
 
 var errChanged = errors.New("file changed while freezing")

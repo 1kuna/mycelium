@@ -1,15 +1,107 @@
 package author
 
 import (
+	"errors"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
 	"unsafe"
 
+	"golang.org/x/sys/unix"
+
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 )
+
+func TestSubmitInputsWithDarwinMetadata(t *testing.T) {
+	t.Chdir(project(t, "synth", true))
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	readOnly := filepath.Join(dir, "readonly")
+	acl := filepath.Join(dir, "acl")
+	for name, mode := range map[string]os.FileMode{locked: 0644, readOnly: 0400, acl: 0644} {
+		if err := os.WriteFile(name, []byte(filepath.Base(name)), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := localfs.Clone(locked, filepath.Join(dir, "probe")); err != nil {
+		t.Skipf("no copy-on-write clones: %v", err)
+	}
+	const attribute = "org.mycelium.test"
+	if err := unix.Setxattr(locked, attribute, []byte("metadata"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chflags(locked, unix.UF_IMMUTABLE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Chflags(locked, 0) })
+	if out, err := exec.Command("/bin/chmod", "+a", "everyone deny delete", acl).CombinedOutput(); err != nil {
+		t.Fatalf("set ACL: %s: %v", out, err)
+	}
+	t.Cleanup(func() { _ = exec.Command("/bin/chmod", "-N", acl).Run() })
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]string{"locked": locked, "readonly": readOnly, "acl": acl, "via-link": filepath.Join(link, "readonly")}
+	sub, release := freezeEntry(t, "", "", contract.Overrides{Inputs: inputs})
+	for name, original := range inputs {
+		staged := sub.LocalInputs[name]
+		st, err := os.Stat(staged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Flags&unix.UF_IMMUTABLE != 0 {
+			t.Fatalf("%s: private clone has mode %v or is locked", name, st.Mode())
+		}
+		if data, err := os.ReadFile(staged); err != nil || string(data) != filepath.Base(original) {
+			t.Fatalf("%s: staged input bytes: %q, %v", name, data, err)
+		}
+	}
+	if _, err := unix.Getxattr(sub.LocalInputs["locked"], attribute, nil); err != nil {
+		t.Fatalf("the locked input did not take the clone path: %v", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(locked, &st); err != nil || st.Flags&unix.UF_IMMUTABLE == 0 {
+		t.Fatalf("original file lost its lock: %v", err)
+	}
+	storeDir := t.TempDir()
+	store, err := files.OpenStore(storeDir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(store.Handler())
+	defer server.Close()
+	c, err := client.New(client.Config{Queue: server.URL, HTTP: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := c.PutPath(t.Context(), sub.LocalInputs["locked"])
+	if err != nil || ref != sub.Spec.Files["locked"] {
+		t.Fatalf("upload: %v, %v", ref, err)
+	}
+	blob := filepath.Join(storeDir, "blobs", ref.SHA256[:2], ref.SHA256)
+	if _, err := unix.Getxattr(blob, attribute, nil); !errors.Is(err, unix.ENOATTR) {
+		t.Fatalf("uploaded blob xattr: %v", err)
+	}
+	release()
+	if err := RecordJob(sub.Receipt, contract.Job{ID: "accepted", State: contract.StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range sub.LocalInputs {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("acknowledged receipt kept staged bytes: %v", err)
+		}
+	}
+	if stages, err := filepath.Glob(filepath.Join(filepath.Dir(filepath.Dir(sub.Receipt)), ".freeze-*")); err != nil || len(stages) != 0 {
+		t.Fatalf("private stage survived: %v, %v", stages, err)
+	}
+}
 
 // Darwin charges dirty pages to the writing process even if a receipt is
 // reclaimed before the test ends. Inode numbers cannot tell us that.
