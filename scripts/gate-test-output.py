@@ -5,20 +5,18 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 
 parser = argparse.ArgumentParser()
 parser.add_argument("packages", nargs="*")
-parser.add_argument("--linux-files")
+parser.add_argument("--linux-tests", nargs=2, metavar=("FILES", "NAMES"),
+                    help="Linux-only source files and the pipe-separated test names selected from them")
 parser.add_argument("--expected-skips", help="fail on a skipped test this file does not list for this system")
 args = parser.parse_args()
-linux_tests = None
-if args.linux_files is not None:
-    package, = args.packages
-    names = subprocess.check_output(["go", "run", "scripts/gate-test-names.go", package,
-                                     *args.linux_files.split(",")], text=True)
-    linux_tests = set(names.splitlines())
+linux_files = linux_tests = None
+if args.linux_tests is not None:
+    linux_files, names = args.linux_tests
+    linux_tests = set(names.split("|"))
 
 TOP = 10
 failures = {}
@@ -85,7 +83,7 @@ if summary:
 
 missing = required - (tested & passed)
 for package in sorted(missing):
-    source = f" from Linux-only files {args.linux_files}" if linux_tests is not None else ""
+    source = f" from Linux-only files {linux_files}" if linux_tests is not None else ""
     print(f"{package}: release requires a passing package and at least one passing test{source}", file=sys.stderr)
 
 if report := os.environ.get("GATE_FAILURE_REPORT"):

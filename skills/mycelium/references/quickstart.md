@@ -12,7 +12,7 @@ myce run --wait -- sh -c 'echo "hello from $(uname -sm)"'
 In Git, the job gets the project and starts in your current subfolder.
 Outside Git, a command like `myce run -- python3 demo.py data.csv` sends
 the named files and local Python imports. With no local files, the example
-above runs in an empty folder using the worker's tools. Add `--portable=false`
+above runs in an empty folder using the worker's tools, as a new job each time. Add `--portable=false`
 to get that behavior inside Git too.
 With `--wait`, the CLI streams its logs and returns its exit code, even with `MYCE_NOTIFY`
 set. Use `myce run --id-only -- COMMAND ARGS` to save an ID for a

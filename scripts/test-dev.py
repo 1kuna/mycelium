@@ -79,6 +79,11 @@ func TestSkipped(t *testing.T) { t.Skip("fixture") }
         self.assertIn("myce run -- go test -count=1 ./one", output)
         self.assertNotIn("./...", output)
 
+    def test_explain_prints_remote_core_command_without_running_locally(self):
+        self.put("v7/core/core.go", "package core\n")
+        self.assertIn("myce run -- go test -count=1 ./v7/core", self.dev("--explain"))
+        self.assertIn("The full core suite writes large databases", self.dev(status=2))
+
     def test_default_runs_selected_go_package(self):
         self.put("one/one.go", "package one\nconst edited = 1\n")
         self.put("one/one_test.go", "package one\nimport \"testing\"\nfunc TestExample(t *testing.T) {}\n")

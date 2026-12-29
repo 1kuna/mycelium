@@ -313,7 +313,7 @@ def main():
     if not packages:
         print("No Go packages selected. Specify a local package and optional test names.")
         return 2
-    if not args.package and not args.tests and "./v7/core" in packages:
+    if not args.explain and not args.package and not args.tests and "./v7/core" in packages:
         print("The full core suite writes large databases. Pick a test with ./scripts/dev.sh "
               "--explain TestName or use the fleet quick gate for package coverage.")
         return 2

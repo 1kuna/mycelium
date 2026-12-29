@@ -82,15 +82,20 @@ func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNo
 
 // Cancel cancels a job by ID or unique prefix. It is idempotent.
 func (q *Queue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.cancelID(id)
+	return q.CancelInProject(ctx, id, "")
 }
 
-func (q *Queue) cancelID(id string) (contract.Cancellation, error) {
+// CancelInProject checks the project together with the cancellation decision.
+// An empty project preserves the legacy ID route.
+func (q *Queue) CancelInProject(ctx context.Context, id, project string) (contract.Cancellation, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	j, err := q.find(id)
 	if err != nil {
 		return contract.Cancellation{}, err
+	}
+	if project != "" && j.Spec.Project != project {
+		return contract.Cancellation{}, apiErr(403, "job_project_mismatch", "specify the owning project")
 	}
 	return q.cancelJob(j)
 }

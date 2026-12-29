@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // host is one platform's runner: how attempts are grouped and confined.
@@ -125,7 +126,8 @@ type process struct {
 	read       usage         // the last reading, taken then
 	waited     time.Duration // for a processor, up to then
 	started    time.Time
-	serverLost bool // its GPU server ended while its supervisor lived
+	logPunched int64 // accessed under the attempt's spool lock
+	serverLost bool  // its GPU server ended while its supervisor lived
 
 	sidecarFailure string // early failure delivered on the supervisor pipe
 }
@@ -143,6 +145,35 @@ func (p *process) Ref() contract.AttemptRef { return p.plan.Ref }
 func (p *process) Custody() contract.Custody {
 	return contract.Custody{Ref: p.plan.Ref, Leader: p.leader, Birth: p.birth, Group: p.g.id(),
 		Dirs: p.plan.Dirs, Eval: p.plan.Eval != nil}
+}
+
+// ReclaimLog releases the supervisor copy of an acknowledged worker
+// prefix. Preserve absolute positions so adoption can still seek directly.
+func (p *process) ReclaimLog(through int64) error {
+	const block = 64 << 10
+	first := max(p.logPunched, (p.plan.LogStart+block-1)/block*block)
+	end := (p.plan.LogStart + through) / block * block
+	if end <= first {
+		return nil
+	}
+	f, err := os.OpenFile(logPath(p.plan.Dirs.Root), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	end = min(end, info.Size()/block*block)
+	if end <= first {
+		return nil
+	}
+	if err := localfs.PunchHole(f, first, end-first); err != nil {
+		return err
+	}
+	p.logPunched = end
+	return nil
 }
 
 // LiveTree verifies the supervisor identity for this exact process group.
@@ -321,8 +352,15 @@ type deviceUsage struct {
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
 	members := p.g.members
-	if g, ok := p.g.(*sessionGroup); ok && len(p.plan.Devices) == 0 {
-		members = g.readingMembers
+	if g, ok := p.g.(*sessionGroup); ok && !p.plan.hasDevice("xpu") {
+		canOmit := omitAnyNewMember
+		if p.plan.readsCUDAProcesses() {
+			// The CUDA snapshot already tells us which PIDs held compute
+			// memory. A PID it lists still needs proof before we can count
+			// it. Intel usage is read later from live descriptors.
+			canOmit = cuda.omitsPID
+		}
+		members = func() ([]int, error) { return g.readingMembers(canOmit) }
 	}
 	pids, perr := members()
 	own, baseRAM := len(pids), use.ram

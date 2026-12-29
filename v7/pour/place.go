@@ -676,6 +676,7 @@ func (p *pass) begin(j *job, c choice) *hold {
 		b.trying = true
 	}
 	h.back, h.brief = c.back, c.brief
+	h.buildRoom = m.buildRoom()
 	h.end, h.sure = p.endOf(h), p.hardEnd(h)
 	if !h.back && !c.brief && len(m.claims) > 0 {
 		h.beside = m.claims[0].j.v.ID
@@ -1506,6 +1507,7 @@ func (p *pass) try() {
 		if c := pick(p.lastly(now)); c.r != nil {
 			trying[key(j, c.r.v, c.r.m)] = true
 			h := c.r.m.add(c.r, c.devs, p.now)
+			h.buildRoom = c.r.m.buildRoom()
 			c.r.m.setups--
 			c.r.m.disk = c.r.m.disk.spend(c.r.writes)
 			p.out.Trials = append(p.out.Trials, p.startOf(h, "checks this form against a known-good result"))

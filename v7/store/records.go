@@ -114,10 +114,11 @@ type Job struct {
 // PipelineMember links a stage's ordinary resident jobs and logical item jobs.
 type PipelineMember struct {
 	contract.PipelineJob
-	Index  int                      `json:"index"`
-	Units  int                      `json:"units,omitempty"`
-	Inputs []string                 `json:"inputs,omitempty"`
-	Launch *contract.PipelineLaunch `json:"launch,omitempty"`
+	Index    int                          `json:"index"`
+	Units    int                          `json:"units,omitempty"`
+	Inputs   []string                     `json:"inputs,omitempty"`
+	Launch   *contract.PipelineLaunch     `json:"launch,omitempty"`
+	Prepared *contract.PipelineSettlement `json:"prepared,omitempty"` // verified outputs held until the scoped deletion receipt
 }
 
 // PieceHold is the pause a piece of fan-out p holds while p is paused: p's
@@ -197,6 +198,9 @@ func (j *Job) SaveFor(variant string) *Checkpoint {
 
 // NewestSave is the job's furthest save, whichever form wrote it.
 func (j *Job) NewestSave() *Checkpoint {
+	if len(j.FormSaves) == 0 {
+		return j.Checkpoint
+	}
 	newest := j.Checkpoint
 	for _, form := range slices.Sorted(maps.Keys(j.FormSaves)) {
 		if s := j.FormSaves[form]; newest == nil || s.Generation > newest.Generation {
@@ -265,6 +269,7 @@ type Attempt struct {
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
 	AfterOpenings []string                         `json:"after_openings,omitempty"`
+	BuildRoom     int64                            `json:"build_room,omitempty"`
 	AfterPrewarm  string                           `json:"after_prewarm,omitempty"`
 	GrantOrder    int                              `json:"grant_order,omitempty"` // rank order among grants from one plan
 	Backfill      bool                             `json:"backfill,omitempty"`    // admitted as movable backfill behind a fence
@@ -592,14 +597,21 @@ type Use struct {
 
 // LogRow is one chunk of an attempt's output.
 type LogRow struct {
-	Job     string    `json:"job"`
-	Attempt int       `json:"attempt"`
-	At      time.Time `json:"at"`
-	Text    string    `json:"text"`
-	Raw     []byte    `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
-	End     int64     `json:"end,omitempty"`   // worker's stream offset after this chunk
-	Apart   int64     `json:"apart,omitempty"` // LogSpan.Apart
-	Tail    bool      `json:"tail,omitempty"`  // LogSpan.Tail
+	Job       string        `json:"job"`
+	Attempt   int           `json:"attempt"`
+	At        time.Time     `json:"at"`
+	Text      string        `json:"text"`
+	Raw       []byte        `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
+	End       int64         `json:"end,omitempty"`   // worker's stream offset after this chunk
+	Apart     int64         `json:"apart,omitempty"` // LogSpan.Apart
+	Tail      bool          `json:"tail,omitempty"`  // LogSpan.Tail
+	Retention *LogRetention `json:"retention,omitempty"`
+}
+
+type LogRetention struct {
+	Bytes   int64 `json:"bytes"`
+	Removed int64 `json:"removed,omitempty"`
+	Through int64 `json:"through,omitempty"` // sequence of the cumulative notice
 }
 
 func (r LogRow) Contents() string {

@@ -73,29 +73,31 @@ func (g *sessionGroup) close()                  {}
 func (g *sessionGroup) members() ([]int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.scan(false)
+	return g.scan(nil)
 }
 
 // readingMembers returns the proven subset for a process reading. Cleanup
 // uses members, which requires a census with no unresolved newcomers.
-func (g *sessionGroup) readingMembers() ([]int, error) {
+func (g *sessionGroup) readingMembers(canOmit func(int) bool) ([]int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.scan(true)
+	return g.scan(canOmit)
 }
 
+func omitAnyNewMember(int) bool { return true }
+
 // scan reads the process table and returns live members. Callers hold mu.
-// Sampling may omit processes whose start tick overlaps the census.
-func (g *sessionGroup) scan(sampling bool) ([]int, error) {
+// A sampling caller may allow omission of a process that overlaps the first tick.
+func (g *sessionGroup) scan(canOmit func(int) bool) ([]int, error) {
 	if g.sid == 0 || g.done {
 		return nil, nil
 	}
-	pids, err := g.readMembers(sampling)
+	pids, err := g.readMembers(canOmit)
 	if errors.Is(err, errUnprovenMember) {
 		// The next tick can resolve a process just forked or reparented.
 		// If it cannot, leave the tree alone and report the uncertainty.
 		time.Sleep(processCensusRetry)
-		pids, err = g.readMembers(sampling)
+		pids, err = g.readMembers(canOmit)
 	}
 	if err != nil && !errors.Is(err, errUnprovenMember) {
 		return nil, err
@@ -109,7 +111,7 @@ func (g *sessionGroup) scan(sampling bool) ([]int, error) {
 			// The supervisor can exit between enumeration and this check,
 			// especially after the last kill pass. Discard the stale targets.
 			// Keep their births so a surviving member still needs proof.
-			pids, err = g.readMembers(sampling)
+			pids, err = g.readMembers(canOmit)
 			if err != nil {
 				return nil, err
 			}
@@ -121,12 +123,12 @@ func (g *sessionGroup) scan(sampling bool) ([]int, error) {
 	return pids, err
 }
 
-func (g *sessionGroup) readMembers(sampling bool) ([]int, error) {
+func (g *sessionGroup) readMembers(canOmit func(int) bool) ([]int, error) {
 	table, err := procTable()
 	if err != nil {
 		return nil, err
 	}
-	return g.matchMembers(table, sameProcess, sampling)
+	return g.matchMembers(table, sameProcess, canOmit)
 }
 
 var errUnprovenSession = errors.New("session has live members without a verified supervisor")
@@ -135,7 +137,7 @@ var errUnprovenMember = errors.New("session membership changed during the proces
 // A SID with a missing leader can be a replacement session whose leader
 // already exited. Check the supervisor after the scan before trusting the
 // session or its descendants. A mismatched leader proves this SID was reused.
-func (g *sessionGroup) matchMembers(table []procInfo, alive func(int, string) (bool, error), sampling bool) ([]int, error) {
+func (g *sessionGroup) matchMembers(table []procInfo, alive func(int, string) (bool, error), canOmit func(int) bool) ([]int, error) {
 	in := map[int]procInfo{}
 	g.unsure = 0
 	g.reaper = reaperState{}
@@ -193,7 +195,7 @@ func (g *sessionGroup) matchMembers(table []procInfo, alive func(int, string) (b
 					// first tick and still the same process afterward.
 					parent := in[p.ppid]
 					if parent.recent {
-						if !sampling || !p.recent {
+						if !p.recent || canOmit == nil || !canOmit(p.pid) {
 							unproven = errUnprovenMember
 						}
 						continue
@@ -203,7 +205,7 @@ func (g *sessionGroup) matchMembers(table []procInfo, alive func(int, string) (b
 						return nil, custodyError(err)
 					}
 					if !same {
-						if !sampling || !p.recent {
+						if !p.recent || canOmit == nil || !canOmit(p.pid) {
 							unproven = errUnprovenMember
 						}
 						continue
@@ -233,7 +235,7 @@ func (g *sessionGroup) matchMembers(table []procInfo, alive func(int, string) (b
 		}
 		if in[p.pid].pid != 0 {
 			if p.recent {
-				if !sampling {
+				if canOmit == nil || !canOmit(p.pid) {
 					unproven = errUnprovenMember
 				}
 				if g.known[p.pid] == p.birth {
@@ -262,7 +264,7 @@ func (g *sessionGroup) signal(sig syscall.Signal, pids []int) error {
 func (g *sessionGroup) terminateMembers(sent map[int]string) (bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	pids, err := g.scan(false)
+	pids, err := g.scan(nil)
 	if err != nil && !errors.Is(err, errUnprovenMember) {
 		return false, err
 	}
@@ -288,7 +290,7 @@ func (g *sessionGroup) background(on bool, keep float64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.split.change(on, keep, &g.used, func(stay map[int]bool) error {
-		return setTreeBackground(on, stay, func() ([]int, error) { return g.scan(false) })
+		return setTreeBackground(on, stay, func() ([]int, error) { return g.scan(nil) })
 	})
 }
 
@@ -402,7 +404,7 @@ func (g *sessionGroup) killMembers() error {
 // An unreadable process may be a member or a member's child. Only report
 // an empty tree once a scan finds no member and places every process.
 func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
-	pids, err := g.scan(false)
+	pids, err := g.scan(nil)
 	if errors.Is(err, errUnprovenMember) && len(pids) != 0 {
 		// Slow down the forks using the proven members. Leave uncertain
 		// processes alone, and keep the supervisor to collect orphans.
@@ -453,7 +455,7 @@ func (g *sessionGroup) leaderAlone(pids []int, previous reaperState) bool {
 func (g *sessionGroup) usage() (usage, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	pids, err := g.scan(true)
+	pids, err := g.scan(omitAnyNewMember)
 	if err != nil {
 		return usage{}, err
 	}

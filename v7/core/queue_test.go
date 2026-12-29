@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -385,6 +386,36 @@ func TestCancelResolvesOnlyAnExactOrUniqueJob(t *testing.T) {
 	}
 }
 
+func TestCancelRouteChecksProjectAndKeepsLegacyRequests(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	j := e.submit(spec("continue"))
+	e.start("m1", "s1")
+	before := e.job(j.ID)
+	handler := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	cancel := func(id, scope string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/jobs/"+id+"/cancel"+scope, nil)
+		req.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	if w := cancel(j.ID, "?project=other"); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "job_project_mismatch") {
+		t.Fatalf("wrong project got %d %s", w.Code, w.Body)
+	}
+	if got := e.job(j.ID); got.State != contract.StateRunning || got.Revision != before.Revision {
+		t.Fatalf("refused request changed the running job: %+v", got)
+	}
+	if w := cancel(j.ID, "?project=p"); w.Code != http.StatusOK {
+		t.Fatalf("own project got %d %s", w.Code, w.Body)
+	}
+	legacy := e.submit(spec("legacy"))
+	if w := cancel(legacy.ID, ""); w.Code != http.StatusOK || e.job(legacy.ID).State != contract.StateCancelled {
+		t.Fatalf("legacy request got %d %s", w.Code, w.Body)
+	}
+}
+
 func TestLateStandaloneWriteFailureDoesNotPublish(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -460,6 +491,13 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 		})
 	}()
 	synctest.Wait()
+	var view contract.View
+	var viewErr error
+	go func() { view, viewErr = q.View(e.ctx) }()
+	synctest.Wait()
+	if viewErr != nil || view.Seq != base || len(view.Jobs) != 2 {
+		t.Errorf("view before commit: cursor %d jobs %v error %v", view.Seq, view.Jobs, viewErr)
+	}
 
 	// The sweep arrived first. Registration needs the next durable turn,
 	// but neither waiter should obstruct an unrelated worker's report.
@@ -478,11 +516,12 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 	e.clock.Advance(time.Second)
 	r := running(other)
 	r.ApplicationProgress = &contract.ProgressReport{Completed: 2, Total: 5, UpdatedAt: e.clock.Now()}
+	missing := contract.AttemptRef{Job: "no-such-job", Attempt: 1}
 	beforeHeartbeat := q.placementVersion.Load()
 	var beat contract.CheckinReply
 	var beatErr error
 	go func() {
-		beat, beatErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m3", Session: "s3", Attempts: []contract.AttemptReport{r}})
+		beat, beatErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m3", Session: "s3", Attempts: []contract.AttemptReport{r, running(missing)}})
 	}()
 	var affected contract.CheckinReply
 	var affectedErr error
@@ -496,7 +535,8 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 	if affected.Period != 0 {
 		t.Error("answered before cancellation settled")
 	}
-	if beatErr != nil || len(beat.Directives) != 0 || beat.Period != idlePeriod || registered.Period != 0 || sweepSeq != 0 {
+	if beatErr != nil || len(beat.Directives) != 0 || !slices.Equal(beat.Stale, []contract.AttemptRef{missing}) ||
+		beat.Period != busyPeriod || registered.Period != 0 || sweepSeq != 0 {
 		t.Errorf("before commit: heartbeat %+v %v, registration %+v, sweep %d", beat, beatErr, registered, sweepSeq)
 	}
 	close(resume)
@@ -681,6 +721,186 @@ func TestReadsDuringCommit(t *testing.T) {
 	})
 }
 
+func TestViewIncludesPublishedJobEvent(t *testing.T) {
+	for _, name := range []string{"submit", "resume"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t)
+				change := func() (contract.Job, error) {
+					return e.q.Submit(e.ctx, contract.SubmitRequest{Spec: spec("run")})
+				}
+				if name == "resume" {
+					_, err := e.q.db.Write(func(tx *store.Tx) error {
+						return tx.PutJob(&store.Job{
+							ID: "failed", Spec: spec("run"), State: contract.StateFailed,
+							Diagnostic: "infrastructure_retries_exhausted", Queued: t0, FinishedAt: tptr(t0),
+							Revision: 1, Checkpoint: &store.Checkpoint{Generation: 1, Files: contract.FileManifest{"save": ref(1)}},
+						})
+					})
+					must(t, err)
+					view, err := e.q.View(e.ctx)
+					must(t, err)
+					if view.Retained != 1 || len(view.Jobs) != 1 || view.Jobs[0].State != contract.StateFailed {
+						t.Fatalf("checkpoint job missing before resume: %+v", view.Jobs)
+					}
+					change = func() (contract.Job, error) {
+						return e.q.Resume(e.ctx, "failed", contract.ResumeJobRequest{})
+					}
+				}
+				ctx, cancel := context.WithCancel(e.ctx)
+				defer cancel()
+				stream, err := e.q.Events(ctx, e.q.EventSequence())
+				must(t, err)
+				install := make(chan struct{})
+				defer func() {
+					if install != nil {
+						close(install)
+					}
+				}()
+				gate := install
+				e.q.db.Subscribe(func(store.Commit) { <-gate })
+				var changeErr error
+				go func() { _, changeErr = change() }()
+				synctest.Wait()
+				var event contract.Event
+				select {
+				case event = <-stream.Events:
+				default:
+					t.Fatal("job event was not published")
+				}
+				if event.Kind != "job" || event.State != contract.StateQueued {
+					t.Fatalf("expected a queued job event: %+v", event)
+				}
+				var view contract.View
+				var viewErr error
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					view, viewErr = e.q.View(ctx)
+				}()
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Errorf("view answered before install: event %d, view %d, jobs %+v", event.Seq, view.Seq, view.Jobs)
+				default:
+				}
+				close(install)
+				install = nil
+				synctest.Wait()
+				<-done
+				must(t, changeErr)
+				must(t, viewErr)
+				if view.Seq < event.Seq || len(view.Jobs) != 1 || view.Jobs[0].ID != event.Job || view.Jobs[0].State != event.State {
+					t.Fatalf("view does not include event %+v: cursor %d jobs %+v", event, view.Seq, view.Jobs)
+				}
+			})
+		})
+	}
+}
+
+func TestViewKeepsJobsAcrossRetentionTransition(t *testing.T) {
+	for _, name := range []string{"resume already writing", "resume after live snapshot", "finish after live snapshot"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t)
+				anchor := e.submit(spec("anchor"))
+				id := "failed"
+				change := func() error {
+					_, err := e.q.Resume(e.ctx, id, contract.ResumeJobRequest{})
+					return err
+				}
+				if name == "finish after live snapshot" {
+					id = e.submit(spec("finish")).ID
+					change = func() error {
+						_, err := e.q.Cancel(e.ctx, id)
+						return err
+					}
+				} else {
+					_, err := e.q.db.Write(func(tx *store.Tx) error {
+						return tx.PutJob(&store.Job{
+							ID: id, Spec: spec("resume"), State: contract.StateFailed,
+							Diagnostic: "infrastructure_retries_exhausted", Queued: t0, FinishedAt: tptr(t0),
+							Revision: 1, Checkpoint: &store.Checkpoint{Generation: 1, Files: contract.FileManifest{"save": ref(1)}},
+						})
+					})
+					must(t, err)
+				}
+				before, err := e.q.View(e.ctx)
+				must(t, err)
+				if len(before.Jobs) != 2 {
+					t.Fatalf("expected two jobs before change: %+v", before.Jobs)
+				}
+
+				captured, read := make(chan struct{}), make(chan struct{})
+				unblockRead := sync.OnceFunc(func() { close(read) })
+				defer unblockRead()
+				afterSnapshot := sync.OnceFunc(func() {
+					close(captured)
+					<-read
+				})
+				synctest.Wait() // the initial plan must leave the advice hook alone
+				e.q.mu.Lock()
+				e.q.portAdvice = func(id string, advice []string) []string {
+					if id == anchor.ID {
+						afterSnapshot()
+					}
+					return advice
+				}
+				e.q.mu.Unlock()
+
+				var changeErr error
+				commit := make(chan struct{})
+				unblockWriter := sync.OnceFunc(func() { close(commit) })
+				defer unblockWriter()
+				if name == "resume already writing" {
+					writing := make(chan struct{})
+					go func() {
+						e.q.mu.Lock()
+						defer e.q.mu.Unlock()
+						changeErr = e.q.tx(func(w *txn) error {
+							j := w.job(id)
+							j.State, j.FinishedAt = contract.StateQueued, nil
+							w.extra = append(w.extra, func(*store.Tx) error {
+								close(writing)
+								<-commit
+								return nil
+							})
+							return nil
+						})
+					}()
+					<-writing
+				}
+				var view contract.View
+				var viewErr error
+				go func() { view, viewErr = e.q.View(e.ctx) }()
+				synctest.Wait()
+				if name == "resume already writing" {
+					unblockWriter()
+					synctest.Wait()
+					must(t, changeErr)
+				} else {
+					select {
+					case <-captured:
+					default:
+						t.Fatal("view did not capture the live jobs")
+					}
+					must(t, change())
+				}
+				unblockRead()
+				synctest.Wait()
+				must(t, viewErr)
+				ids := make([]string, 0, len(view.Jobs))
+				for _, j := range view.Jobs {
+					ids = append(ids, j.ID)
+				}
+				if !slices.Contains(ids, id) || !slices.Contains(ids, anchor.ID) || len(ids) != 2 {
+					t.Fatalf("expected jobs %s and %s once each, got %v", id, anchor.ID, ids)
+				}
+			})
+		})
+	}
+}
+
 func TestCheckinWriterFairness(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -749,7 +969,7 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 	ordinary, err := q.Submit(ctx, contract.SubmitRequest{Spec: s})
 	must(t, err)
 	ordinaryChild := ordinary.FanOut.Children[0]
-	_, err = c.Cancel(ctx, ordinaryChild)
+	_, err = c.CancelInProject(ctx, ordinaryChild, s.Project)
 	must(t, err)
 	if _, err := c.WithdrawReplica(ctx, ordinaryChild); code(err) != "replica_not_queued" {
 		t.Fatalf("withdrawal accepted a cancelled ordinary piece: %v", err)
@@ -3649,9 +3869,10 @@ func TestSubmitValidationCodes(t *testing.T) {
 		}
 	}
 	s := spec("x")
-	s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "m1", Reason: "data_residency: only box with the dataset"}}
+	const pinReason = "reproduce a test failure on this machine"
+	s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "m1", Reason: pinReason}}
 	j := e.submit(s)
-	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] == "" || j.Spec.Advanced != nil {
+	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] != pinReason || j.Spec.Advanced != nil {
 		t.Fatalf("pin not folded: %+v", j.Spec)
 	}
 }
@@ -5454,20 +5675,6 @@ func TestVolumeAdmissionRejectsOldReceipts(t *testing.T) {
 	}
 }
 
-type viewClock struct {
-	contract.Clock
-	sampled chan struct{}
-}
-
-func (c viewClock) Now() time.Time {
-	now := c.Clock.Now()
-	select {
-	case c.sampled <- struct{}{}:
-	default:
-	}
-	return now
-}
-
 func TestResolveSeesActiveHostReservation(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -5503,8 +5710,6 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	if v, err := e.q.View(t.Context()); err != nil || v.Retained != 0 {
 		t.Fatal(v.Retained, err)
 	}
-	sampled := make(chan struct{}, 1)
-	e.q.clock = viewClock{e.clock, sampled}
 	task := spec("task")
 	task.Files = contract.FileManifest{"in": ref(1)}
 	e.blobs.add(ref(1))
@@ -5512,27 +5717,22 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	if _, err := e.q.Cancel(t.Context(), job.ID); err != nil {
 		t.Fatal(err)
 	}
-	// Drain setup samples after the planner exits so only View can signal.
 	e.q.wg.Wait()
-	select {
-	case <-sampled:
-	default:
-	}
 	e.clock.Advance(e.q.resultRetention())
 	cutoff := e.clock.Now()
 	var view contract.View
 	var viewErr error
 	done := make(chan struct{})
+	base := e.q.EventSequence()
 	seq, err := e.q.db.Write(func(tx *store.Tx) error {
 		go func() {
 			defer close(done)
 			view, viewErr = e.q.View(t.Context())
 		}()
-		// The standalone writer holds the sequence lock until commit.
 		select {
-		case <-sampled:
+		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Error("View waited for the writer before sampling the clock")
+			t.Error("View waited for the standalone writer")
 		}
 		e.clock.Advance(time.Nanosecond)
 		return tx.Put(store.Settings, "example", 1)
@@ -5541,7 +5741,7 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-done
-	if viewErr != nil || view.Seq != seq || view.At != cutoff ||
+	if viewErr != nil || view.Seq != base || view.At != cutoff ||
 		view.Retained != 1 || len(view.Jobs) != 1 || view.Jobs[0].ID != job.ID {
 		t.Fatalf("lost view at retention cutoff: %+v %v", view, viewErr)
 	}
@@ -5550,15 +5750,15 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	closed, err := store.Open(filepath.Join(t.TempDir(), "closed.db"), e.clock)
 	must(t, err)
 	must(t, closed.Close())
-	e.q.mu.Lock()
+	e.q.mu.RLock()
 	db := e.q.db
 	e.q.db = closed // any read fails
-	again, err := e.q.view(cutoff, seq)
+	again, err := e.q.view(cutoff, seq, e.q.mu.RUnlock)
 	e.q.db = db
 	if err != nil || len(again.Jobs) != 1 || again.Jobs[0].Spec.Run.Command[0] != "task" || again.Jobs[0].Spec.Files != nil {
 		t.Fatal(again.Jobs, err)
 	}
-	if later, err := e.q.View(t.Context()); err != nil || len(later.Jobs) != 0 {
+	if later, err := e.q.View(t.Context()); err != nil || later.Seq != seq || len(later.Jobs) != 0 {
 		t.Fatalf("next view retained expired job: %+v %v", later, err)
 	}
 }

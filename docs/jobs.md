@@ -133,7 +133,7 @@ advanced:
 | `start_window` / `start_by` | None | Production must start within this window, or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |
 | `require_target` | `false` | Refuse submission unless a qualified target could ever fit it |
-| `pin` | None | `{host \| device \| target: X, reason: "architecture: …"}`: the one hard placement pin |
+| `pin` | None | `{host \| device \| target: X, reason: "reproduce a test failure"}` |
 | `requirement_reasons` | None | Why a resource minimum or required backend exists |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |
 | `preemptible` | `false` | Allow restarting from scratch to free room for higher-priority work or a scarce route |
@@ -251,11 +251,17 @@ is refused (HTTP 409). Cancel by ID or by project and key:
 
 ```sh
 myce cancel --wait JOB_ID
+myce cancel JOB_ID --project PROJECT
 myce cancel --wait --project PROJECT --key KEY
 ```
 
+For a job ID, the CLI uses the current checkout's project unless you pass
+`--project`. If you pass several IDs, it checks all of their projects before
+sending a cancellation. It prints one JSON acknowledgement per cancelled job.
+
 `POST /api/jobs`, `POST /api/jobs/ID/cancel` and `POST /api/jobs/cancel`
-(`{project, submission_key}`) are the HTTP forms.
+(`{project, submission_key}`) are the HTTP forms. Add `?project=PROJECT` to the
+ID route for the queue to verify the project before cancelling.
 
 ## Abort and wait for release
 
@@ -272,6 +278,8 @@ myce pause JOB --reason "review new inputs" [--until 2026-12-01T15:00:00Z]
 myce resume JOB
 myce pause JOB --yield --project NAME --reason TEXT   # a running job, through a save
 ```
+
+Use `--project NAME` for any pause outside the job's checkout.
 
 A paused job keeps its ID, key, inputs and queue age, and is left out of
 scheduling. A production start window is suspended while paused. A yield

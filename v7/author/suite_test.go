@@ -222,9 +222,15 @@ func TestWorktreeProject(t *testing.T) {
 	if got := project(); got != "declared" {
 		t.Errorf("a temporary copy filed under %q", got)
 	}
+	if got := KnownCheckoutProject(t.Context()); got != "declared" {
+		t.Errorf("a temporary copy's known sender project is %q", got)
+	}
 	senders = func() []string { return []string{scratch, t.TempDir()} }
 	if got := project(); got != "default" {
 		t.Errorf("an unknown temporary folder filed under %q", got)
+	}
+	if got := KnownCheckoutProject(t.Context()); got != "" {
+		t.Errorf("an unknown temporary folder claimed project %q", got)
 	}
 
 	// A sender on a share that stalled is left behind.

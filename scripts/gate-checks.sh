@@ -75,7 +75,7 @@ release_linux_tests() {
   local files names
   IFS=, read -r -a files <<< "$2"
   names=$(go run scripts/gate-test-names.go "$1" "${files[@]}" | paste -sd '|' -) || return 1
-  release_tests -p=1 -run "^($names)$" "$1" | test_output "$1" --linux-files "$2"
+  release_tests -p=1 -run "^($names)$" "$1" | test_output "$1" --linux-tests "$2" "$names"
 }
 if [[ $mode == release ]]; then
   if [[ ${1:-} == --shard ]]; then

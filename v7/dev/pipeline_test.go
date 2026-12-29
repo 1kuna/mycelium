@@ -224,7 +224,7 @@ pipeline:
 	if got := b.Pipeline.Attempts[0].Replica; got != replica {
 		t.Fatalf("B used %v, A used %v", got, replica)
 	}
-	cancel, err := c.Cancel(ctx, b.ID)
+	cancel, err := c.CancelInProject(ctx, b.ID, p.Project)
 	if err != nil || cancel.Release == nil || *cancel.Release != "pending" {
 		t.Fatalf("cancel before scoped cleanup: %+v %v", cancel, err)
 	}

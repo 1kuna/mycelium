@@ -105,11 +105,11 @@ sudo systemctl enable --now myce-xe-preempt-timeout.service
 Starting this oneshot performs the initial application/readback; no synthetic
 device event, worker unit change, user-manager reload or worker restart is
 needed. Confirm success before resuming GPU job submissions. Native boot and
-device-add proof require a separately authorized idle-host test.
+device-add tests wait until the host is idle.
 
 ## Verify and roll back
 
-After installation and each authorized reboot/device-add test:
+After installation and each reboot or device-add test:
 
 ```sh
 sudo /usr/bin/timeout --verbose --kill-after=2 10 /usr/local/libexec/myce-xe-preempt-timeout verify

@@ -311,6 +311,8 @@ type environment struct {
 	Python    string            `json:"python,omitempty" yaml:"python,omitempty"`
 	Platforms []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
 	Files     map[string][]byte `json:"files,omitempty" yaml:"-"`
+
+	pythonDefault bool
 }
 
 // UnmarshalYAML takes a catalog name as a scalar, or the five fields.

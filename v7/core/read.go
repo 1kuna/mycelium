@@ -3,10 +3,10 @@ package core
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -687,10 +687,52 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
-	q.mu.Lock()
-	// Keep the retention cutoff at view entry even if Seq waits on a writer.
-	now := q.clock.Now()
-	return q.view(now, q.writerSeq())
+	for {
+		v, reopenVersion, err := q.readView(ctx)
+		// A resume between the live snapshot and the retained read can
+		// remove a job from history before that snapshot includes it.
+		// Finishing a job cannot lose it: its live copy takes precedence.
+		if err != nil || reopenVersion == q.reopenVersion.Load() {
+			return v, err
+		}
+		if err := ctx.Err(); err != nil {
+			return contract.View{}, err
+		}
+	}
+}
+
+func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
+	if q.cfg.Shipping != nil {
+		// A shipped commit is visible in SQLite before it reaches the log.
+		// Keep the writer barrier before sampling the retained projection.
+		q.mu.Lock()
+		now := q.clock.Now()
+		seq := q.writerSeq()
+		version := q.reopenVersion.Load()
+		v, err := q.view(now, seq, q.mu.Unlock)
+		return v, version, err
+	}
+	q.mu.RLock()
+	seq := q.eventCursor()
+	// A view must include events already published when it starts. Wait
+	// for their memory install, even if a later decision starts writing.
+	// An unpublished resume can also remove its row from the retained read.
+	for w := q.pending; w != nil && (w.baseSeq < seq || w.reopensJob); w = q.pending {
+		if w.installed == nil {
+			w.installed = make(chan struct{})
+		}
+		installed := w.installed
+		q.mu.RUnlock()
+		select {
+		case <-installed:
+		case <-ctx.Done():
+			return contract.View{}, 0, ctx.Err()
+		}
+		q.mu.RLock()
+	}
+	version := q.reopenVersion.Load()
+	v, err := q.view(q.clock.Now(), seq, q.mu.RUnlock)
+	return v, version, err
 }
 
 // liveView projects a stable queue image. The caller holds the lock or
@@ -707,7 +749,10 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 		v.CapacitySpells = append(v.CapacitySpells, slot.spell(since, q.plan.At))
 	}
 	v.Seq = seq
-	live := map[string]bool{}
+	live := make(map[string]bool, len(q.jobs))
+	if len(q.jobs) > 0 {
+		v.Jobs = make([]contract.Job, 0, len(q.jobs))
+	}
 	for _, j := range q.jobs {
 		v.Jobs = append(v.Jobs, q.project(j))
 		live[j.ID] = true
@@ -731,7 +776,7 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	return v, live
 }
 
-func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
+func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, error) {
 	v, live := q.liveView(now, seq)
 	ports := q.portAdvice
 	if len(q.attempts) > 0 {
@@ -754,7 +799,7 @@ func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
 			return held
 		})
 	}
-	q.mu.Unlock()
+	unlock()
 	if ports != nil {
 		for i := range v.Jobs {
 			j := &v.Jobs[i]
@@ -763,13 +808,7 @@ func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
 	}
 
 	v.ResultRetention = q.resultRetention()
-	err := q.retainedJobs(now.Add(-v.ResultRetention).UnixNano(), func(j *store.Job) error {
-		if !live[j.ID] {
-			v.Jobs = append(v.Jobs, q.record(j))
-			v.Retained++
-		}
-		return nil
-	})
+	err := q.appendRetainedJobs(&v, live)
 	for i := range v.Jobs {
 		markRefused(&v.Jobs[i], v.Estimator)
 	}
@@ -786,8 +825,9 @@ type retainedJobs struct {
 	rows   map[string]*store.Job
 }
 
-func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
+func (q *Queue) appendRetainedJobs(v *contract.View, live map[string]bool) error {
 	const where = "live=0 AND finished >= ?"
+	cutoff := v.At.Add(-v.ResultRetention).UnixNano()
 	cache := &q.retained
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -827,13 +867,15 @@ func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
 			return err
 		}
 	}
+	v.Jobs = slices.Grow(v.Jobs, len(cache.rows))
 	for id, j := range cache.rows {
 		if j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			delete(cache.rows, id)
 			continue
 		}
-		if err := visit(j); err != nil {
-			return err
+		if !live[id] {
+			v.Jobs = append(v.Jobs, q.record(j))
+			v.Retained++
 		}
 	}
 	return nil
@@ -906,9 +948,7 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	if err != nil || moved || r.Seconds <= 0 {
 		return q.finishWait(reply, err)
 	}
-	q.evmu.Lock()
-	seq := q.lastSeq
-	q.evmu.Unlock()
+	seq := q.eventCursor()
 	q.mu.Unlock()
 	ids, err := waitForJobs(ctx, q.clock, q.Events, seq, r, reply.WaitReply)
 	if err != nil {
@@ -1034,58 +1074,97 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 	return reply, moved, nil
 }
 
-// Logs returns a job's log chunks after seq.
+// Logs collects the pages for in-process callers. The HTTP route reads one
+// page at a time.
 func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
+	out := []contract.Log{}
+	for {
+		page, err := q.LogPage(ctx, id, after, contract.LogPageRows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Chunks...)
+		if page.Next == 0 {
+			return out, nil
+		}
+		after = page.Next
+	}
+}
+
+var stopLogRead = errors.New("end of log read")
+
+// LogPage reads at most one page of visible log rows. One oversized chunk
+// is returned by itself so the sequence cursor can always make progress.
+func (q *Queue) LogPage(ctx context.Context, id string, after int64, rows int) (contract.LogPage, error) {
+	page := contract.LogPage{Chunks: []contract.Log{}}
+	// Reserve space for the response envelope and newline.
+	size := 64
+	err := q.scanLog(ctx, id, after, func(l contract.Log) error {
+		if len(page.Chunks) == max(1, min(rows, contract.LogPageRows)) {
+			page.Next = page.Chunks[len(page.Chunks)-1].Seq
+			return stopLogRead
+		}
+		encoded, err := json.Marshal(l)
+		if err != nil {
+			return err
+		}
+		if len(page.Chunks) > 0 && size+len(encoded)+1 > contract.LogPageBytes {
+			page.Next = page.Chunks[len(page.Chunks)-1].Seq
+			return stopLogRead
+		}
+		size += len(encoded) + 1
+		page.Chunks = append(page.Chunks, l)
+		return nil
+	})
+	return page, err
+}
+
+func (q *Queue) scanLog(ctx context.Context, id string, after int64, visit func(contract.Log) error) error {
 	q.mu.RLock()
 	j, err := q.find(id)
 	q.mu.RUnlock()
-	if err != nil {
-		return nil, err
+	if err != nil || j.Spec.Logs == "none" {
+		return err
 	}
-	if j.Spec.Logs == "none" {
-		return []contract.Log{}, nil
-	}
-	return q.logs(j.ID, after)
-}
-
-func (q *Queue) logs(id string, after int64) ([]contract.Log, error) {
-	const page = 1000
-	out := []contract.Log{}
-	for {
-		var tails []bool
-		all := out
-		if err := q.jobRows(store.Logs, id, after, math.MaxInt64, page, func(n int64, data []byte) error {
+	err = q.read(func(tx *store.Tx) error {
+		fates := map[int]int{}
+		return tx.Scan(store.Logs, "job = ? AND n > ? ORDER BY n", []any{j.ID, after}, func(n string, data []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			var row store.LogRow
 			if err := unmarshal(data, &row); err != nil {
 				return err
 			}
-			all, tails, after = append(all, contract.Log{Seq: n, Attempt: row.Attempt, Text: row.Contents()}), append(tails, row.Tail), n
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		if !slices.Contains(tails, true) {
-			return all, nil
-		}
-		fates, err := q.tailFates(id) // read after the rows, so none is older than they are
-		if err != nil {
-			return nil, err
-		}
-		for i, l := range all[len(out):] {
-			if !tails[i] || fates[l.Attempt] == tailShown {
-				out = append(out, l)
-			} else if fates[l.Attempt] != tailVoid {
-				return out, nil // not known yet: a reader comes back for the rest
+			if row.Tail {
+				fate, checked := fates[row.Attempt]
+				if !checked {
+					var err error
+					fate, err = logTailFate(tx, j.ID, row.Attempt)
+					if err != nil {
+						return err
+					}
+					fates[row.Attempt] = fate
+				}
+				switch fate {
+				case tailPending:
+					return stopLogRead // never advance past text still awaiting an outcome
+				case tailVoid:
+					return nil
+				}
 			}
-		}
-		if len(tails) < page || len(out) >= page { // a short page is the last one
-			return out, nil
-		}
+			return visit(contract.Log{Seq: atoi64(n), Attempt: row.Attempt, Text: row.Contents()})
+		})
+	})
+	if errors.Is(err, stopLogRead) {
+		return nil
 	}
+	return err
 }
 
 const (
-	tailShown = 1 + iota
+	tailPending = iota
+	tailShown
 	tailVoid
 )
 
@@ -1093,29 +1172,23 @@ func (q *Queue) jobAttempts(id string, visit func(*store.Attempt) error) error {
 	return q.read(func(tx *store.Tx) error { return tx.Attempts("job = ?", []any{id}, visit) })
 }
 
-// tailFates says for each ended attempt of a job whether what it printed after
-// its last copy counts (LogSpan.Tail), or the job went on from the copy.
-func (q *Queue) tailFates(id string) (map[int]int, error) {
-	fates := map[int]int{}
-	if err := q.jobAttempts(id, func(a *store.Attempt) error {
-		switch moves := a.Outcome == contract.OutcomeHostFault || a.Outcome == contract.OutcomePlanned || a.Cause != nil && a.Cause.Code == contract.CauseMemoryOverExpected; {
-		case a.EndedAt == nil:
-		case moves:
-			fates[a.Ref.Attempt] = tailVoid
-		default:
-			fates[a.Ref.Attempt] = tailShown
-		}
-		return nil
-	}); err != nil {
-		return nil, err
+// logTailFate uses the same snapshot as the log row, so the decision cannot
+// predate the append or race the job advancing to another attempt.
+func logTailFate(tx *store.Tx, id string, attempt int) (int, error) {
+	var a store.Attempt
+	found, err := tx.Get(store.Attempts, store.AttemptID(contract.AttemptRef{Job: id, Attempt: attempt}), &a)
+	if err != nil || !found || a.EndedAt == nil {
+		return tailPending, err
 	}
-	var j *store.Job
-	var err error
-	err = q.read(func(tx *store.Tx) (err error) { j, err = tx.Job(id); return err })
-	if err == nil && j != nil && j.State.Terminal() && fates[j.Attempt] == tailVoid {
-		fates[j.Attempt] = tailShown // nothing prints it again
+	if a.Outcome != contract.OutcomeHostFault && a.Outcome != contract.OutcomePlanned &&
+		(a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
+		return tailShown, nil
 	}
-	return fates, err
+	j, err := tx.Job(id)
+	if err == nil && j != nil && j.State.Terminal() && j.Attempt == attempt {
+		return tailShown, nil // nothing prints it again
+	}
+	return tailVoid, err
 }
 
 // Ledger pages a job's retained evidence up to highWater; a negative

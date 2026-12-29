@@ -695,8 +695,12 @@ func TestOrdinaryBuildReportsUnconfirmedStop(t *testing.T) {
 		name, reason string
 		stopErr      error
 		blocked      bool
+		stuck        bool
 	}{
 		{name: "failed", reason: "did not clear", stopErr: errors.New("installer stop failed")},
+		{name: "stuck in kernel", reason: StuckInstaller, stuck: true, stopErr: &contract.CauseError{
+			Cause: contract.Cause{Code: "custody_unresolved", Reason: "attempt threads remain in uninterruptible kernel sleep after the stop request"},
+		}},
 		{name: "missing exit", reason: "has not exited"},
 		{name: "blocked", reason: "has not returned", blocked: true},
 	} {
@@ -744,7 +748,7 @@ func TestOrdinaryBuildReportsUnconfirmedStop(t *testing.T) {
 				}
 				synctest.Wait()
 				reports := cache.Leftovers()
-				if len(reports) != 1 || reports[0].NeedsOperator != (tc.stopErr != nil) || reports[0].Name != "env-test" || !strings.Contains(reports[0].Reason, tc.reason) {
+				if len(reports) != 1 || reports[0].NeedsOperator != (tc.stopErr != nil && !tc.stuck) || reports[0].Name != "env-test" || !strings.Contains(reports[0].Reason, tc.reason) {
 					t.Fatalf("build custody hold missing: %+v", reports)
 				}
 				select {
@@ -754,6 +758,25 @@ func TestOrdinaryBuildReportsUnconfirmedStop(t *testing.T) {
 				}
 				if _, err := os.Stat(custody); err != nil {
 					t.Fatalf("reported stop removed custody: %v", err)
+				}
+				if tc.blocked {
+					time.Sleep(5*time.Minute - reportBuildStopAfter - time.Second)
+					if reports := cache.Leftovers(); len(reports) != 1 || reports[0].NeedsOperator {
+						t.Fatalf("reported a blocked stop to the operator too soon: %+v", reports)
+					}
+					time.Sleep(time.Second)
+					synctest.Wait()
+					if reports := cache.Leftovers(); len(reports) != 1 || !reports[0].NeedsOperator ||
+						!strings.Contains(reports[0].Reason, "five minutes") {
+						t.Fatalf("blocked stop never reached the operator: %+v", reports)
+					}
+				}
+				if tc.stuck || tc.name == "missing exit" {
+					time.Sleep(5 * time.Minute)
+					synctest.Wait()
+					if reports := cache.Leftovers(); len(reports) != 1 || reports[0].NeedsOperator {
+						t.Fatalf("waiting for exit unexpectedly reached the operator: %+v", reports)
+					}
 				}
 				done <- contract.Exit{Signaled: true}
 				if gate != nil {

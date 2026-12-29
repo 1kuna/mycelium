@@ -41,6 +41,7 @@ type hub struct {
 
 type hubBody struct {
 	io.ReadCloser
+	ctx        context.Context
 	tick, done func()
 	progress   int
 }
@@ -49,6 +50,9 @@ type hubBody struct {
 // one more window, and even a short final block must finish within it.
 func (b *hubBody) Read(buf []byte) (int, error) {
 	n, err := b.ReadCloser.Read(buf)
+	if err != nil && context.Cause(b.ctx) == errStalled {
+		err = errStalled
+	}
 	b.progress += n
 	const quantum = 60 << 10
 	if b.progress >= quantum {
@@ -90,7 +94,15 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 		if !s.private {
 			partial = filepath.Join(s.root, "tmp", "partial", filepath.Base(key))
 		}
-		return s.hub.snapshot(ctx, m, tmp, partial, func(files []sibling) error {
+		var share *modelSharing
+		if t, ok := s.t.(*transfer); ok && !s.private {
+			receipt := modelReceipt(s.root, filepath.Base(key))
+			if err := removeModelPart(receipt); err != nil {
+				return 0, err
+			}
+			share = &modelSharing{transfer: t, receipt: receipt, id: filepath.Base(key)}
+		}
+		return s.hub.snapshot(ctx, m, tmp, partial, share, func(files []sibling) error {
 			return s.apart(guest, tmp, func(a *apart) error {
 				for _, f := range files {
 					if err := a.add(f.Name); err != nil {
@@ -132,13 +144,14 @@ func (h hub) public(ctx context.Context, m contract.ModelSnapshot) (bool, error)
 	}
 	defer res.Body.Close()
 	var info struct {
-		Private *bool `json:"private"`
-		Gated   any   `json:"gated"` // false, or how access is granted
+		SHA     string `json:"sha"`
+		Private *bool  `json:"private"`
+		Gated   any    `json:"gated"` // false, or how access is granted
 	}
 	if err := json.NewDecoder(io.LimitReader(res.Body, 64*mib)).Decode(&info); err != nil {
 		return false, fail("input_staging", "invalid_response", "", err)
 	}
-	return info.Private != nil && !*info.Private && info.Gated == false, nil
+	return info.SHA == m.Revision && info.Private != nil && !*info.Private && info.Gated == false, nil
 }
 
 // sibling is one file of a hub revision listing.
@@ -158,26 +171,22 @@ type sibling struct {
 // files are verified by the SHA-256 the hub lists; small files by their Git
 // blob SHA-1. keeps says whether the disk tells their names apart, and need
 // asks the sweep for the snapshot's room once its size is known.
-func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, partial string, keeps func([]sibling) error, need func(uint64) error) (uint64, error) {
-	res, err := h.get(ctx, h.url("api", "models", m.Repo, "revision", m.Revision)+"?blobs=true")
+func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, partial string, share *modelSharing, keeps func([]sibling) error, need func(uint64) error) (uint64, error) {
+	anonymous := h
+	anonymous.tokenFile = ""
+	list := h
+	if share != nil {
+		list = anonymous
+	}
+	info, err := list.list(ctx, m)
+	public := err == nil && info.public()
+	if share != nil && !public && h.tokenFile != "" {
+		info, err = h.list(ctx, m)
+	}
 	if err != nil {
 		return 0, err
 	}
-	var info struct {
-		Private  *bool     `json:"private"`
-		Gated    any       `json:"gated"`
-		SHA      string    `json:"sha"`
-		Siblings []sibling `json:"siblings"`
-	}
-	err = json.NewDecoder(io.LimitReader(res.Body, 64*mib)).Decode(&info)
-	res.Body.Close()
-	if err != nil {
-		return 0, fail("input_staging", "invalid_response", "", err)
-	}
-	if info.SHA != m.Revision {
-		return 0, fail("input_staging", "not_found", "model_snapshot_revision", errors.New("the hub has no such revision"))
-	}
-	if ctx.Value(publicModelsKey{}) != nil && (info.Private == nil || *info.Private || info.Gated != false) {
+	if ctx.Value(publicModelsKey{}) != nil && !info.public() {
 		return 0, fail("input_staging", "permission_denied", "model_requires_launch", nil)
 	}
 	want := map[string]bool{}
@@ -247,12 +256,65 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, parti
 		p.current.Store(&download{start: time.Now(), saved: saved, total: total})
 		defer p.current.Store(nil)
 	}
+	var peer source
+	var refs map[string]contract.FileRef
+	if public && share != nil {
+		peer = share.find(ctx)
+		refs = make(map[string]contract.FileRef, len(picked))
+	}
 	for _, f := range picked {
-		if err := h.fetch(ctx, m, f, filepath.Join(dest, filepath.FromSlash(f.Name))); err != nil {
+		ref, err := h.fetch(ctx, m, f, filepath.Join(dest, filepath.FromSlash(f.Name)), share, &peer)
+		if err != nil {
 			return 0, err
 		}
+		if refs != nil {
+			refs[f.Name] = ref
+		}
+	}
+	if refs != nil {
+		share.publish(m, refs)
 	}
 	return total, nil
+}
+
+type modelListing struct {
+	Private  *bool     `json:"private"`
+	Gated    any       `json:"gated"`
+	SHA      string    `json:"sha"`
+	Siblings []sibling `json:"siblings"`
+}
+
+func (info modelListing) public() bool {
+	return info.Private != nil && !*info.Private && info.Gated == false
+}
+
+func (h hub) list(ctx context.Context, m contract.ModelSnapshot) (modelListing, error) {
+	var retry pace
+	for tries := 0; ; tries++ {
+		info, err := h.listOnce(ctx, m)
+		if err == nil || tries == 2 || !modelRetryable(err) || ctx.Err() != nil {
+			return info, err
+		}
+		if err := retry.wait(ctx, err); err != nil {
+			return modelListing{}, err
+		}
+	}
+}
+
+func (h hub) listOnce(ctx context.Context, m contract.ModelSnapshot) (modelListing, error) {
+	var info modelListing
+	res, err := h.get(ctx, h.url("api", "models", m.Repo, "revision", m.Revision)+"?blobs=true")
+	if err != nil {
+		return info, err
+	}
+	defer res.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64*mib)).Decode(&info); err != nil {
+		return info, fail("input_staging", "invalid_response", "", err)
+	}
+	if info.SHA != m.Revision {
+		return info, fail("input_staging", "not_found", "model_snapshot_revision", errors.New("the hub has no such revision"))
+	}
+	return info, nil
 }
 
 func mismatch(err error) error {
@@ -288,6 +350,7 @@ func (h hub) getRange(ctx context.Context, raw string, offset, size int64) (*htt
 		return nil, err
 	}
 	if offset > 0 {
+		req.Header.Set("Accept-Encoding", "identity")
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
 	if h.tokenFile != "" {
@@ -298,12 +361,15 @@ func (h hub) getRange(ctx context.Context, raw string, offset, size int64) (*htt
 	ctx, tick, done := watchProgress(ctx, h.idle)
 	res, err := h.hc.Do(req.WithContext(ctx))
 	if err != nil {
+		if context.Cause(ctx) == errStalled {
+			err = errStalled
+		}
 		done()
 		return nil, fail("input_staging", "connection_refused", "", err)
 	}
 	if res.StatusCode == http.StatusOK || offset > 0 && res.StatusCode == http.StatusPartialContent && res.Header.Get("Content-Range") == fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size) {
 		tick()
-		res.Body = &hubBody{ReadCloser: res.Body, tick: tick, done: done}
+		res.Body = &hubBody{ReadCloser: res.Body, ctx: ctx, tick: tick, done: done}
 		return res, nil
 	}
 	done()
@@ -317,7 +383,7 @@ func (h hub) getRange(ctx context.Context, raw string, offset, size int64) (*htt
 	case res.StatusCode == http.StatusNotFound:
 		return nil, fail("input_staging", "not_found", "model_snapshot_revision", nil)
 	}
-	return nil, fail("input_staging", "io_error", "", fmt.Errorf("model hub HTTP %d", res.StatusCode))
+	return nil, fail("input_staging", "io_error", "", &contract.APIError{Status: res.StatusCode, Message: fmt.Sprintf("model hub HTTP %d", res.StatusCode)})
 }
 
 func loopback(host string) bool {

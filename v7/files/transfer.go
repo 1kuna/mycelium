@@ -719,7 +719,11 @@ func (t *transfer) confirms(ctx context.Context, src source, ref contract.FileRe
 // holders asks the queue who holds ref. A queue that cannot say leaves the
 // queue as the only source.
 func (t *transfer) holders(ctx context.Context, ref contract.FileRef) []contract.FileHolder {
-	res, done, err := t.do(ctx, &pace{}, http.MethodGet, holdersPath+ref.SHA256, nil, 0, nil)
+	return t.lookupHolders(ctx, holdersPath+ref.SHA256)
+}
+
+func (t *transfer) lookupHolders(ctx context.Context, path string) []contract.FileHolder {
+	res, done, err := t.do(ctx, &pace{}, http.MethodGet, path, nil, 0, nil)
 	if err != nil {
 		return nil
 	}
