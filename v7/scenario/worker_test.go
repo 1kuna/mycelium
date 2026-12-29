@@ -134,6 +134,7 @@ type live struct {
 type liveWorker struct {
 	node   contract.NodeConfig
 	prober *probe.FakeProber
+	native bool
 	stop   context.CancelFunc
 	done   chan error
 	bound  chan struct{}
@@ -218,11 +219,15 @@ func (l *live) startWorker(name string) {
 	w := l.workers[name]
 	ctx, stop := context.WithCancel(context.Background())
 	w.stop, w.done, w.bound = stop, make(chan error, 1), make(chan struct{})
-	cache := filepath.Join(w.node.CacheRoot, "environments")
-	run := runtime.New(runtime.Config{StateRoot: w.node.StateRoot, PublicImages: env.PublicImageRoot(cache)})
+	var run contract.Runner
+	if !w.native {
+		cache := filepath.Join(w.node.CacheRoot, "environments")
+		r := runtime.New(runtime.Config{StateRoot: w.node.StateRoot, PublicImages: env.PublicImageRoot(cache)})
+		run = commandRunner{r.(*runtime.Runner)}
+	}
 	go func() {
 		w.done <- dev.RunWorker(ctx, dev.WorkerConfig{Node: w.node, API: l.c, Transfer: files.NewTransfer(l.srv.URL, "live-token", nil),
-			Runner: commandRunner{run.(*runtime.Runner)}, Bound: func() { close(w.bound) },
+			Runner: run, Bound: func() { close(w.bound) },
 			Prober: w.prober, Clock: contract.SystemClock{}, Version: "v7-scenario", Disk: roomyDisk})
 	}()
 }
