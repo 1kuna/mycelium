@@ -385,6 +385,36 @@ func TestCancelResolvesOnlyAnExactOrUniqueJob(t *testing.T) {
 	}
 }
 
+func TestCancelRouteChecksProjectAndKeepsLegacyRequests(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	j := e.submit(spec("continue"))
+	e.start("m1", "s1")
+	before := e.job(j.ID)
+	handler := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	cancel := func(id, scope string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/jobs/"+id+"/cancel"+scope, nil)
+		req.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	if w := cancel(j.ID, "?project=other"); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "job_project_mismatch") {
+		t.Fatalf("wrong project got %d %s", w.Code, w.Body)
+	}
+	if got := e.job(j.ID); got.State != contract.StateRunning || got.Revision != before.Revision {
+		t.Fatalf("refused request changed the running job: %+v", got)
+	}
+	if w := cancel(j.ID, "?project=p"); w.Code != http.StatusOK {
+		t.Fatalf("own project got %d %s", w.Code, w.Body)
+	}
+	legacy := e.submit(spec("legacy"))
+	if w := cancel(legacy.ID, ""); w.Code != http.StatusOK || e.job(legacy.ID).State != contract.StateCancelled {
+		t.Fatalf("legacy request got %d %s", w.Code, w.Body)
+	}
+}
+
 func TestLateStandaloneWriteFailureDoesNotPublish(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

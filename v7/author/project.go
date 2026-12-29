@@ -167,7 +167,19 @@ var senders = func() []string {
 // Keep evidence separate from the chosen name. A renamed checkout, an
 // edited adapter or an explicit override must not shed another data rule.
 func commandProject(root string, loose bool) (string, string, []string, error) {
-	var name, note string
+	name, hints, err := localProject(root, loose)
+	if err != nil {
+		return "", "", nil, err
+	}
+	var note string
+	if name == "" {
+		name, note = senderName()
+	}
+	return name, note, append(hints, name), nil
+}
+
+func localProject(root string, loose bool) (string, []string, error) {
+	var name string
 	var folders []string
 	var inferred string
 	if loose {
@@ -200,7 +212,7 @@ func commandProject(root string, loose bool) (string, string, []string, error) {
 		if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
 			project := adapterProject(dir)
 			if project == "" {
-				return "", "", nil, refusal(64, "cannot identify the project. Check .mycelium/adapter.yaml before sending files")
+				return "", nil, refusal(64, "cannot identify the project. Check .mycelium/adapter.yaml before sending files")
 			}
 			declared = cmp.Or(declared, project)
 			hints = append(hints, project)
@@ -209,11 +221,7 @@ func commandProject(root string, loose bool) (string, string, []string, error) {
 	if inferred != "" {
 		hints = append(hints, inferred)
 	}
-	name = cmp.Or(declared, name)
-	if name == "" {
-		name, note = senderName()
-	}
-	return name, note, append(hints, name), nil
+	return cmp.Or(declared, name), hints, nil
 }
 
 func adapterAncestor(dir string) string {

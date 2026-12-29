@@ -222,10 +222,13 @@ func TestCLIGolden(t *testing.T) {
 				}
 			}
 		}, stdout: "12 passed\n[attempt 2]\nagain\n"},
-		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, stdout: `~"route":"pause"`},
+		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, setup: func(f *fakeAPI) {
+			f.jobs[queued.ID].Spec.Project = "example"
+		}, stdout: `~"route":"pause"`},
 		{name: "pause yield needs confirm only with yield", args: []string{"pause", "job3", "--reason", "x", "--confirm-restart"}, stderr: "requires --yield", code: 1},
 		{name: "resume", args: []string{"resume", "job3"}, stdout: `~"if_revision":0`},
 		{name: "cancel", args: []string{"cancel", "job2"}, setup: func(f *fakeAPI) {
+			f.jobs[running.ID].Spec.Project = "example"
 			f.cancel = contract.Cancellation{JobID: ptr("job2aaaa"), State: "cancelled", WillNotRun: true, Release: ptr("confirmed")}
 		}, stdout: `~"will_not_run":true`},
 		{name: "cancel wait pending", args: []string{"cancel", "--wait", "--timeout", "100ms", "--project", "p", "--key", "k"}, setup: func(f *fakeAPI) {

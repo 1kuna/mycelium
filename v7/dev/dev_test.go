@@ -880,9 +880,9 @@ YAML
 job=$(myce submit split.yaml)
 piece=$(myce status "$job" --json | sed -n 's/.*"children":\["\([^"]*\)".*/\1/p')
 test -n "$piece"
-myce pause "$piece" --reason "piece check" >/dev/null
-myce pause "$job" --reason "first deadline" --until 2098-01-01T00:00:00Z >/dev/null
-myce pause "$job" --reason "extended deadline" --until 2099-01-01T00:00:00Z > extended
+myce pause "$piece" --project example --reason "piece check" >/dev/null
+myce pause "$job" --project example --reason "first deadline" --until 2098-01-01T00:00:00Z >/dev/null
+myce pause "$job" --project example --reason "extended deadline" --until 2099-01-01T00:00:00Z > extended
 grep -q '2099-01-01' extended
 myce resume "$piece" > inherited
 grep -q '"state":"paused"' inherited

@@ -20,6 +20,7 @@ import signal
 import sys
 from contextlib import contextmanager
 import socket
+import shlex
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -238,7 +239,8 @@ class EntryInterrupted(KeyboardInterrupt):
 
     def __init__(self, job_id: str, project: str, key: str):
         super().__init__(f"detached; job {job_id} continues; re-attach: repeat the call with "
-                         f"the same key={key!r} (project {project!r}); cancel explicitly: myce cancel {job_id}")
+                         f"the same key={key!r} (project {project!r}); cancel explicitly: "
+                         f"myce cancel {shlex.quote(job_id)} --project {shlex.quote(project)}")
         self.job_id, self.project, self.key = job_id, project, key
         self.cancelled = False
 
@@ -1716,9 +1718,19 @@ class Client:
             "if_revision": current.get("pause_revision", 0),
         })
 
-    def cancel(self, job_id: str) -> dict[str, Any]:
-        """Acknowledge no future execution with an idempotent cancellation."""
-        reply = self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
+    def cancel(self, job_id: str, *, project: str | None = None) -> dict[str, Any]:
+        """Cancel by ID. Pass project to verify ownership before sending the request."""
+        scope = ""
+        if project is not None:
+            if not project:
+                raise ValueError("project must be nonempty")
+            job = self.get(job_id)
+            owner = job["spec"]["project"]
+            if owner != project:
+                raise ValueError(f"job {job['id']} belongs to project {owner!r}")
+            job_id = job["id"]
+            scope = "?" + urlencode({"project": project})
+        reply = self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel{scope}", {}, replay_safe=True)
         return _cancellation_reply(reply)
 
     def withdraw_replica(self, job_id: str) -> dict[str, Any]:

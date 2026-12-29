@@ -529,15 +529,15 @@ func (s *suite) addLaunchers(ctx context.Context, root string, locked environmen
 	}
 }
 
-// CheckoutProject is the project that work sent from the current folder is
-// filed under. It is empty outside a checkout.
+// CheckoutProject identifies the current checkout without guessing from the
+// sender's parent processes. It is empty when the checkout has no known project.
 func CheckoutProject(ctx context.Context) string {
 	top, err := git(ctx, ".", "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return ""
 	}
 	root := strings.TrimRight(string(top), "\r\n")
-	name, _ := projectName(root)
+	name, _, _ := localProject(root, false)
 	return name
 }
 
