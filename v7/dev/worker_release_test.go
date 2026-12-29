@@ -100,10 +100,11 @@ func (f *releaseWorkers) buildPrevious(file, version string) {
 		f.check(err)
 		raw, err := os.ReadFile(src)
 		f.check(err)
-		legacy := strings.NewReplacer(`cli.StartupCheck = "1"`, "", `"__check-start"`, `"__unused-check"`).Replace(string(raw))
-		if legacy == string(raw) {
+		const advertises, accepts = `cli.StartupCheck = "1"`, `args[0] == "__check-start"`
+		if !bytes.Contains(raw, []byte(advertises)) || !bytes.Contains(raw, []byte(accepts)) {
 			f.t.Fatal("could not build a fixture without the startup check")
 		}
+		legacy := strings.NewReplacer(advertises, "", accepts, `args[0] == "__unused-check"`).Replace(string(raw))
 		replacement := filepath.Join(f.root, "legacy.go")
 		f.write(replacement, []byte(legacy), 0600)
 		overlay := filepath.Join(f.root, "legacy-overlay.json")
