@@ -691,18 +691,37 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
+	for {
+		v, reopenVersion, err := q.readView(ctx)
+		// A resume between the live snapshot and the retained read can
+		// remove a job from history before that snapshot includes it.
+		// Finishing a job cannot lose it: its live copy takes precedence.
+		if err != nil || reopenVersion == q.reopenVersion.Load() {
+			return v, err
+		}
+		if err := ctx.Err(); err != nil {
+			return contract.View{}, err
+		}
+	}
+}
+
+func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
 	if q.cfg.Shipping != nil {
 		// A shipped commit is visible in SQLite before it reaches the log.
 		// Keep the writer barrier before sampling the retained projection.
 		q.mu.Lock()
 		now := q.clock.Now()
-		return q.view(now, q.writerSeq(), q.mu.Unlock)
+		seq := q.writerSeq()
+		version := q.reopenVersion.Load()
+		v, err := q.view(now, seq, q.mu.Unlock)
+		return v, version, err
 	}
 	q.mu.RLock()
 	seq := q.eventCursor()
 	// A view must include events already published when it starts. Wait
 	// for their memory install, even if a later decision starts writing.
-	for w := q.pending; w != nil && w.baseSeq < seq; w = q.pending {
+	// An unpublished resume can also remove its row from the retained read.
+	for w := q.pending; w != nil && (w.baseSeq < seq || w.reopensJob); w = q.pending {
 		if w.installed == nil {
 			w.installed = make(chan struct{})
 		}
@@ -711,11 +730,13 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 		select {
 		case <-installed:
 		case <-ctx.Done():
-			return contract.View{}, ctx.Err()
+			return contract.View{}, 0, ctx.Err()
 		}
 		q.mu.RLock()
 	}
-	return q.view(q.clock.Now(), seq, q.mu.RUnlock)
+	version := q.reopenVersion.Load()
+	v, err := q.view(q.clock.Now(), seq, q.mu.RUnlock)
+	return v, version, err
 }
 
 // liveView projects a stable queue image. The caller holds the lock or

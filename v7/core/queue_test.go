@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -761,6 +762,109 @@ func TestViewIncludesPublishedJobEvent(t *testing.T) {
 				must(t, viewErr)
 				if view.Seq < event.Seq || len(view.Jobs) != 1 || view.Jobs[0].ID != event.Job || view.Jobs[0].State != event.State {
 					t.Fatalf("view does not include event %+v: cursor %d jobs %+v", event, view.Seq, view.Jobs)
+				}
+			})
+		})
+	}
+}
+
+func TestViewKeepsJobsAcrossRetentionTransition(t *testing.T) {
+	for _, name := range []string{"resume already writing", "resume after live snapshot", "finish after live snapshot"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t)
+				anchor := e.submit(spec("anchor"))
+				id := "failed"
+				change := func() error {
+					_, err := e.q.Resume(e.ctx, id, contract.ResumeJobRequest{})
+					return err
+				}
+				if name == "finish after live snapshot" {
+					id = e.submit(spec("finish")).ID
+					change = func() error {
+						_, err := e.q.Cancel(e.ctx, id)
+						return err
+					}
+				} else {
+					_, err := e.q.db.Write(func(tx *store.Tx) error {
+						return tx.PutJob(&store.Job{
+							ID: id, Spec: spec("resume"), State: contract.StateFailed,
+							Diagnostic: "infrastructure_retries_exhausted", Queued: t0, FinishedAt: tptr(t0),
+							Revision: 1, Checkpoint: &store.Checkpoint{Generation: 1, Files: contract.FileManifest{"save": ref(1)}},
+						})
+					})
+					must(t, err)
+				}
+				before, err := e.q.View(e.ctx)
+				must(t, err)
+				if len(before.Jobs) != 2 {
+					t.Fatalf("expected two jobs before change: %+v", before.Jobs)
+				}
+
+				captured, read := make(chan struct{}), make(chan struct{})
+				unblockRead := sync.OnceFunc(func() { close(read) })
+				defer unblockRead()
+				afterSnapshot := sync.OnceFunc(func() {
+					close(captured)
+					<-read
+				})
+				synctest.Wait() // the initial plan must leave the advice hook alone
+				e.q.mu.Lock()
+				e.q.portAdvice = func(id string, advice []string) []string {
+					if id == anchor.ID {
+						afterSnapshot()
+					}
+					return advice
+				}
+				e.q.mu.Unlock()
+
+				var changeErr error
+				commit := make(chan struct{})
+				unblockWriter := sync.OnceFunc(func() { close(commit) })
+				defer unblockWriter()
+				if name == "resume already writing" {
+					writing := make(chan struct{})
+					go func() {
+						e.q.mu.Lock()
+						defer e.q.mu.Unlock()
+						changeErr = e.q.tx(func(w *txn) error {
+							j := w.job(id)
+							j.State, j.FinishedAt = contract.StateQueued, nil
+							w.extra = append(w.extra, func(*store.Tx) error {
+								close(writing)
+								<-commit
+								return nil
+							})
+							return nil
+						})
+					}()
+					<-writing
+				}
+				var view contract.View
+				var viewErr error
+				go func() { view, viewErr = e.q.View(e.ctx) }()
+				synctest.Wait()
+				if name == "resume already writing" {
+					unblockWriter()
+					synctest.Wait()
+					must(t, changeErr)
+				} else {
+					select {
+					case <-captured:
+					default:
+						t.Fatal("view did not capture the live jobs")
+					}
+					must(t, change())
+				}
+				unblockRead()
+				synctest.Wait()
+				must(t, viewErr)
+				ids := make([]string, 0, len(view.Jobs))
+				for _, j := range view.Jobs {
+					ids = append(ids, j.ID)
+				}
+				if !slices.Contains(ids, id) || !slices.Contains(ids, anchor.ID) || len(ids) != 2 {
+					t.Fatalf("expected jobs %s and %s once each, got %v", id, anchor.ID, ids)
 				}
 			})
 		})

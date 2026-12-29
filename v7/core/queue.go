@@ -133,10 +133,11 @@ type Queue struct {
 	closed   bool
 	wg       sync.WaitGroup
 
-	evmu     sync.Mutex
-	lastSeq  uint64
-	subs     map[*subscriber]bool // nil once the queue closes
-	retained retainedJobs
+	evmu          sync.Mutex
+	lastSeq       uint64
+	subs          map[*subscriber]bool // nil once the queue closes
+	retained      retainedJobs
+	reopenVersion atomic.Uint64 // advances before a decision can move a retained job to live
 }
 
 // A decision owns the writer from staging through publication.
@@ -638,6 +639,7 @@ type txn struct {
 	now             time.Time
 	baseSeq         uint64        // event cursor before this decision can become visible
 	installed       chan struct{} // allocated only when a view awaits publication
+	reopensJob      bool
 	jobs            map[string]*store.Job
 	before          map[string]contract.JobState
 	attempts        map[string]*store.Attempt
@@ -699,6 +701,13 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 		return err
 	}
 	w.baseSeq = q.eventCursor()
+	for id, before := range w.before {
+		if before.Terminal() && !w.jobs[id].State.Terminal() {
+			w.reopensJob = true
+			q.reopenVersion.Add(1)
+			break
+		}
+	}
 	q.pending = w
 	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
 	q.pending = nil
