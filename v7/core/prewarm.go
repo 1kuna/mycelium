@@ -81,7 +81,6 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 	updated := *p
 	updated.Fault = fault
 	w.machine(m.ID).SetBuild(&updated)
-
 }
 
 // settleBuilds clears each ended or failed receipt and applies a recorded
