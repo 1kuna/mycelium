@@ -62,7 +62,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
-	system := f.String("os", "", "restrict a project command or an entry's declared targets to macos or linux[/arm64|/amd64]")
+	system := f.String("os", "", "restrict a project command or saved entry to macos or linux[/arm64|/amd64]")
 	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
@@ -78,7 +78,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
-	project := f.String("project", "default", "project for a plain command. Saved entries and job files use their declared project without per-file project checks")
+	project := f.String("project", "default", "project for a command, or the saved entry's declared project")
 	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
 	preemptible := f.Bool("preemptible", false, "allow restart from scratch when higher-priority work needs room")
 	class := f.String("class", "", "job class (default: experiment)")
@@ -90,7 +90,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	summary := f.Bool("summary", false, "wait for a compact outcome, or group placement decisions with --resolve")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
-	f.Func("output", "inline command output NAME to keep for myce result or --out (repeatable)", func(v string) error {
+	f.Func("output", "output NAME to keep for myce result or --out (repeatable)", func(v string) error {
 		outputs = append(outputs, v)
 		return nil
 	})
@@ -112,6 +112,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 	inputs := map[string]string{}
 	var files []string
 	useEntry := *adapter != "" || *entry != "" || f.NArg() == 0
+	if useEntry && *detach {
+		*idOnly, *detach = true, false
+	}
 	for _, v := range inputArgs {
 		dest, local, ok := strings.Cut(v, "=")
 		if _, err := os.Stat(v); !useEntry && v != "" && (err == nil || !ok) {
@@ -227,8 +230,8 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
 	if useEntry {
-		o.OS = *system
-		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
+		o.OS, o.Project, o.Name, o.Outputs = *system, explicit(f, "project", project), explicit(f, "name", name), outputs
+		for _, opt := range []string{"gpu", "cpu"} {
 			if isSet(f, opt) {
 				return fmt.Errorf("--%s is not supported with an adapter entry", opt)
 			}

@@ -71,6 +71,9 @@ func identifyInput(ctx context.Context, root, dest, local string) (fileRef, erro
 }
 
 func newPlan(ctx context.Context, root string, p selected, o contract.Overrides) (*plan, error) {
+	if o.Project != nil && (*o.Project == "" || *o.Project != p.Project) {
+		return nil, refusal(64, fmt.Sprintf("--project must match the adapter project %q", p.Project))
+	}
 	if err := checkCredentialArgs(o.Args); err != nil {
 		return nil, refusal(64, "entry_invalid: "+err.Error())
 	}
@@ -98,10 +101,10 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		}
 		p.Deadline = &d
 	}
+	if p.Native == nil && len(p.Targets) == 0 && p.production() {
+		return nil, refusal(64, "entry_invalid: "+productionTargets)
+	}
 	if o.OS != "" {
-		if len(p.Targets) == 0 {
-			return nil, refusal(64, "--os needs declared targets; the entry declares no targets")
-		}
 		narrowed, err := narrowTargets(p.Targets, o.OS)
 		if errors.Is(err, errTargetSystem) {
 			var allowed []string
@@ -123,8 +126,27 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		}
 		p.Targets = narrowed
 	}
-	if p.Native == nil && len(p.Targets) == 0 && p.production() {
-		return nil, refusal(64, "entry_invalid: "+productionTargets)
+	renamed := o.Name != nil && *o.Name != p.Name
+	if renamed {
+		if strings.TrimSpace(*o.Name) == "" {
+			return nil, refusal(64, "--name must not be empty")
+		}
+		p.Name = *o.Name
+	}
+	outputCount := len(p.Outputs)
+	if len(o.Outputs) > 0 {
+		p.Outputs = maps.Clone(p.Outputs)
+		if p.Outputs == nil {
+			p.Outputs = map[string]string{}
+		}
+		for _, name := range o.Outputs {
+			if !outputDeclaration(name) {
+				return nil, refusal(64, "--output must be a valid relative file, folder or glob")
+			}
+			if _, declared := p.Outputs[name]; !declared {
+				p.Outputs[name] = "results"
+			}
+		}
 	}
 	args := o.Args
 	if args == nil {
@@ -151,6 +173,12 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	}{string(p.canonical), args})
 	if o.OS != "" {
 		pl.intent = digest([]any{pl.intent, p.Targets})
+	}
+	if renamed {
+		pl.intent = digest([]string{pl.intent, "name", p.Name})
+	}
+	if len(p.Outputs) > outputCount {
+		pl.intent = digest([]any{pl.intent, p.Outputs})
 	}
 	if len(p.Reference) != 0 {
 		pl.intent = digest(struct {

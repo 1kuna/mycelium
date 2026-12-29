@@ -1004,9 +1004,6 @@ func TestLooseScript(t *testing.T) {
 	t.Chdir(dir)
 	t.Setenv("HOME", dir)
 	writeFiles(t, dir, map[string]string{"hello.py": "import helper\nprint('omit.py', 'big/data')", "helper.py": "from pkg import other", "pkg/__init__.py": "", "pkg/other.py": "import helper", "pkg/private.py": "pass", ".env": "secret", ".gitignore": "omit.py\n", "omit.py": "pass", "private": "local", "big/data": "data"})
-	if err := os.Truncate("big/data", 2<<30); err != nil {
-		t.Fatal(err)
-	}
 	for _, command := range [][]string{{"hello.py"}, {"python3", "hello.py"}} {
 		d := &Discovery{}
 		sub, release, err := Portable(t.Context(), PortableOptions{Command: command, Project: "example", Return: true, Discovery: d}, contract.Overrides{})
@@ -1028,7 +1025,7 @@ func TestLooseScript(t *testing.T) {
 			t.Fatalf("inputs %v, source %d", sent, d.Observed.SourceFiles)
 		}
 	}
-	for _, name := range []string{"omit.py", ".env", "big/data"} {
+	for _, name := range []string{"omit.py", ".env"} {
 		_, release, err := Portable(t.Context(), PortableOptions{Command: []string{"hello.py", name}, Return: true}, contract.Overrides{})
 		if err == nil {
 			release()

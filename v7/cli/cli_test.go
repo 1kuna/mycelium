@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1281,7 +1282,7 @@ entries:
 	}{
 		{"report", "macos/arm64", ""},
 		{"report", "linux/arm64", "linux/amd64, macos/arm64"},
-		{"portable", "macos", "entry declares no targets"},
+		{"portable", "macos/arm64", ""},
 	} {
 		t.Run(tc.entry+"/"+tc.system, func(t *testing.T) {
 			_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", tc.entry, "--os", tc.system)
@@ -1316,6 +1317,43 @@ entries:
 	}
 	if keys["macos"] != keys["macos/arm64"] || keys["macos"] == keys["linux"] {
 		t.Fatalf("submission keys don't reflect narrowed targets: %v", keys)
+	}
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", "portable", "--os", "macos/arm64", "--class", "production"); code != 64 ||
+		!strings.Contains(diagnostic, "production") || !strings.Contains(diagnostic, "targets") {
+		t.Fatalf("production without declared targets: exit %d, diagnostic %q", code, diagnostic)
+	}
+}
+
+func TestRunSavedEntryOverrides(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  report:
+    run: {command: [echo, report]}
+    outputs: {original.txt: reports}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	t.Setenv("MYCE_NOTIFY", "inherited")
+	for _, mode := range []string{"--resolve", "--detach"} {
+		for _, project := range []string{"other", "Example", " example", "example ", ""} {
+			_, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "report", "--project="+project)
+			if code != 64 || !strings.Contains(diagnostic, "must match the adapter project") || len(f.requests) != 0 {
+				t.Fatalf("%s project %q: exit %d, diagnostic %q, requests %v", mode, project, code, diagnostic, f.requests)
+			}
+		}
+	}
+	for _, mode := range []string{"--detach", "--id-only"} {
+		out, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "report", "--project", "example",
+			"--name", "one run", "--output", "original.txt", "--output", "extra.txt")
+		var spec contract.Spec
+		if code != 0 || out != jobID+"\n" || diagnostic != "" ||
+			json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.Project != "example" || spec.Name != "one run" ||
+			!maps.Equal(spec.Outputs, map[string]string{"original.txt": "reports", "extra.txt": "results"}) {
+			t.Fatalf("%s: exit %d, stdout %q, diagnostic %q, spec %+v", mode, code, out, diagnostic, spec)
+		}
 	}
 }
 
