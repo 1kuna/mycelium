@@ -139,14 +139,14 @@ from measured variation. See [install and qualify](https://github.com/1kuna/myce
 
 ## Pins
 
-Mycelium chooses the machine. Pin only for architecture or data residency, and say why:
+Mycelium chooses the machine. Pin a saved entry only when the work needs a specific host, device or target.
 
 ```yaml
 advanced:
-  pin: {target: linux/amd64/cuda, reason: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"}
+  pin: {target: linux/amd64/cuda, reason: "custom CUDA kernels with no XPU, Metal or CPU build yet"}
 ```
 
-A pin names one `host`, `device` or `target` (`os/arch/platform`); its reason starts with `architecture:` or `data_residency:`. Open an issue in your project to port the work, so the pin has an owner. Waiting, urgency or a familiar machine are not reasons.
+A pin names one `host`, `device` or `target` (`os/arch/platform`) and requires a reason.
 
 ## Smoke-test the frozen source
 
@@ -174,4 +174,4 @@ Results computed with NumPy or SciPy can differ in the last digits between machi
 
 For a registered extension, run `myce portability --extension NAME@VERSION --project PROJECT --summary`. Read each device's native check separately. Use `myce status --sections machines` to match HOST and DEVICE before running the suggested check with a fresh key. An unavailable device must wait. If automatic qualification fails after a pass, compare runtime paths in the job environment before rechecking. Ephemeral jobs have a private home directory. On no-retained-data workers a failed route stays blocked in memory until a successful recheck, fingerprint change or worker restart. `parity recorded` covers the project, extension name and machine kind. For missing parity, compare verified outputs before running the suggested `myce parity add` command.
 
-For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs. Use `advanced.pin` only for a hard architecture or data residency requirement and record why.
+For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs.
