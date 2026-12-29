@@ -206,12 +206,15 @@ func TestPublicModelPeer(t *testing.T) {
 }
 
 func TestModelSlowOrInterruptedPeer(t *testing.T) {
-	data := pattern(100_000)
-	ref := refOf(data)
 	const cut = 90_000
 	model := contract.ModelSnapshot{Repo: "org/model", Revision: strings.Repeat("a", 40)}
-	for _, tc := range []string{"slow", "drop", "cancel", "bad prefix"} {
+	for _, tc := range []string{"slow", "slow despite hub setup time", "drop", "cancel", "bad prefix"} {
 		t.Run(tc, func(t *testing.T) {
+			data := pattern(100_000)
+			if tc == "slow despite hub setup time" {
+				data = pattern(2_000_000)
+			}
+			ref := refOf(data)
 			var mu sync.Mutex
 			var ranges []string
 			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +225,13 @@ func TestModelSlowOrInterruptedPeer(t *testing.T) {
 				mu.Lock()
 				ranges = append(ranges, r.Header.Get("Range"))
 				mu.Unlock()
+				if tc == "slow despite hub setup time" {
+					select {
+					case <-r.Context().Done():
+						return
+					case <-time.After(250 * time.Millisecond):
+					}
+				}
 				http.ServeContent(w, r, "weights", time.Time{}, bytes.NewReader(data))
 			}))
 			defer hub.Close()
@@ -236,20 +246,25 @@ func TestModelSlowOrInterruptedPeer(t *testing.T) {
 				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 				w.Header().Set("ETag", `"`+ref.SHA256+`"`)
 				flush := w.(http.Flusher)
-				if tc == "slow" {
-					tick := time.NewTicker(100 * time.Millisecond)
+				if strings.HasPrefix(tc, "slow") {
+					period, chunk := 100*time.Millisecond, 1
+					if tc == "slow despite hub setup time" {
+						period, chunk = 20*time.Millisecond, 16<<10
+					}
+					tick := time.NewTicker(period)
 					defer tick.Stop()
-					for _, b := range data {
+					for at := 0; at < len(data); at += chunk {
 						select {
 						case <-r.Context().Done():
 							return
 						case <-tick.C:
 						}
-						if _, err := w.Write([]byte{b}); err != nil {
+						if _, err := w.Write(data[at:min(at+chunk, len(data))]); err != nil {
 							return
 						}
 						flush.Flush()
 					}
+					return
 				}
 				prefix := bytes.Clone(data[:cut])
 				if strings.Contains(tc, "bad prefix") {
@@ -313,10 +328,13 @@ func TestModelSlowOrInterruptedPeer(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch tc {
-			case "slow":
+			case "slow", "slow despite hub setup time":
 				got := s.moved.peer.Load()
 				sample := s.moved.hub.Load() - (ref.SizeBytes - got)
-				if got <= 0 || sample <= 0 || sample > 16<<10 || len(ranges) != 2 || ranges[1] != fmt.Sprintf("bytes=%d-", got) {
+				if got <= 0 || sample <= 0 || len(ranges) != 2 || ranges[1] != fmt.Sprintf("bytes=%d-", got) {
+					t.Fatalf("peer landed %d bytes, origin sampled %d bytes, ranges %q", got, sample, ranges)
+				}
+				if tc == "slow" && sample > 16<<10 {
 					t.Fatalf("peer landed %d bytes, origin sampled %d bytes, ranges %q", got, sample, ranges)
 				}
 			case "bad prefix":

@@ -150,10 +150,11 @@ func (h hub) compareModelSources(ctx context.Context, stopPeer context.CancelFun
 		if start >= size {
 			return
 		}
-		end := min(start+sample, size)
+		end := start + min(sample, size-start)
+		started := time.Now()
 		res, err := h.getSpan(ctx, raw, start, end, size, true)
 		if err == nil {
-			faster := h.modelSampleFaster(res, start, end, size, peer)
+			faster := h.modelSampleFaster(res, started, start, end, size, peer)
 			res.Body.Close()
 			if faster {
 				stopPeer()
@@ -164,11 +165,13 @@ func (h hub) compareModelSources(ctx context.Context, stopPeer context.CancelFun
 	}
 }
 
-func (h hub) modelSampleFaster(res *http.Response, start, end, size int64, peer *atomic.Int64) bool {
+func (h hub) modelSampleFaster(res *http.Response, started time.Time, start, end, size int64, peer *atomic.Int64) bool {
 	// Check during the sample so a slow origin on a small file does not
 	// have to send the entire sample once it has already overtaken the peer.
 	var buf [4 << 10]byte
-	for sampled := int64(0); sampled < end-start; {
+	headers := time.Now()
+	var sampled int64
+	for sampled < end-start {
 		n, err := io.ReadFull(res.Body, buf[:min(int64(len(buf)), end-start-sampled)])
 		sampled += int64(n)
 		h.moved.hub.Add(int64(n))
@@ -186,10 +189,23 @@ func (h hub) modelSampleFaster(res *http.Response, start, end, size int64, peer 
 			return true
 		}
 		if err != nil {
-			break
+			return false
 		}
 	}
-	return false
+
+	// The hub's connection setup can outweigh a small sample even when
+	// the hub would finish a large file much sooner. Include that cost
+	// once in the estimate for the bytes still to come.
+	after := peer.Load()
+	remaining := size - after
+	originBytes := remaining
+	if res.StatusCode == http.StatusOK {
+		originBytes = size
+	}
+	now := time.Now()
+	originTime := headers.Sub(started).Seconds() + now.Sub(headers).Seconds()*float64(originBytes)/float64(sampled)
+	peerTime := now.Sub(started).Seconds() * float64(remaining) / float64(after-start)
+	return remaining > 0 && originTime < peerTime
 }
 
 func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {
