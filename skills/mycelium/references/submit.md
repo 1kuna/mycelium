@@ -70,11 +70,14 @@ new `--key`.
   it back as a new file.
 - **Tools.** A `pixi.lock` in the root, or the only one in the script's folder,
   supplies its tools. Otherwise Mycelium supplies the tools the command names,
-  itself or in the shell scripts it runs, such as ffmpeg, Node, Go or uv. The
+  itself or in the shell scripts it runs, such as ffmpeg, Node, Go or uv.
+  Declare tools the command doesn't show with `--needs '{tools: [rg, zstd]}'`.
+  Placement requires the worker to have any declared tool the job's environment
+  doesn't supply, such as `make` or `xcodebuild`. The
   project's own file sets the version, such as `go.mod`, `.nvmrc`,
   `.python-version`, `.tool-versions` or `rust-toolchain.toml`. Without one,
-  it's the version this machine uses. A tool that only a test starts isn't
-  found, so declare it: `--needs '{tools: [make]}'`.
+  it's the version this machine uses, or a conda-forge version if you declared
+  the tool and it isn't installed here.
 - **Python with uv.** `uv run` works as it does here, development groups
   included. When a project only installs dependencies, Mycelium prepares them
   from `uv.lock` and first checks it with the `uv` on your `PATH`.

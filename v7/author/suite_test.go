@@ -319,6 +319,7 @@ func TestSuiteTools(t *testing.T) {
 	bin := t.TempDir()
 	for name, body := range map[string]string{
 		"node": "echo v26.8.1", "npm": "echo 11.2.0", "ffmpeg": "echo ffmpeg version 8.1", "uv": "echo uv 0.9.27",
+		"rg":   "echo ripgrep 15.1.0",
 		"pixi": `printf 'version: 6\n' > "${3%/*}/pixi.lock"`,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0755); err != nil {
@@ -392,6 +393,17 @@ func TestSuiteTools(t *testing.T) {
 	// Workers have no launchers, so --lock none and a saved entry get one too.
 	// Any other tool stays the worker's own.
 	bare, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
+	t.Run("portable declared tools", func(t *testing.T) {
+		t.Chdir(bare)
+		d := &Discovery{}
+		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"uv", "run", "a.py"}, OS: "macos", Project: "p", Discovery: d, Resolve: true, Needs: "{tools: [rg, deno, xcodebuild]}"}, contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(sub.Spec.Needs.Tools, []string{"xcodebuild"}) || !slices.Equal(d.Inferred.Supplied, []string{"deno *", "ripgrep 15", "uv 0.9"}) {
+			t.Fatalf("supplied %v, host tools %v", d.Inferred.Supplied, sub.Spec.Needs.Tools)
+		}
+	})
 	tree, _, err = worktree(ctx, bare, source{}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -480,6 +492,29 @@ func TestSuiteTools(t *testing.T) {
 			!strings.Contains(made, "xz") || strings.Contains(made, "uv") != (tc.supplied != "") {
 			t.Fatalf("%+v: supplied %v, asked for %v, notes %v, manifest %s", tc, d.Inferred.Supplied, sub.Spec.Needs.Tools, d.Notes, made)
 		}
+	}
+	for _, pkg := range []string{"ripgrep", "xz"} {
+		t.Run("declared tool with project lock containing "+pkg, func(t *testing.T) {
+			dir, _ := checkout(t, map[string]string{
+				"pixi.lock": lock(conda + pkg + "-1.2.3-h82af818_0.conda\n"),
+				"pixi.toml": "[workspace]\nchannels = ['conda-forge']\nplatforms = ['linux-64']\n",
+			})
+			t.Chdir(dir)
+			d := &Discovery{}
+			sub, _, err := Portable(ctx, PortableOptions{Command: []string{"sh", "-c", "true"}, OS: "linux", Project: "p", Discovery: d, Resolve: true, Needs: "{tools: [rg, xcodebuild]}"}, contract.Overrides{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"xcodebuild"}
+			var notes []string
+			if pkg == "xz" {
+				want = []string{"rg", "xcodebuild"}
+				notes = []string{"pixi.lock does not supply rg, so the job needs it on the worker"}
+			}
+			if !slices.Equal(sub.Spec.Needs.Tools, want) || !slices.Equal(d.Notes, notes) || len(d.Inferred.Supplied) != 0 {
+				t.Fatalf("supplied %v, host tools %v, notes %v", d.Inferred.Supplied, sub.Spec.Needs.Tools, d.Notes)
+			}
+		})
 	}
 }
 

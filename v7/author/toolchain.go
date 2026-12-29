@@ -29,7 +29,7 @@ import (
 var packages = map[string]string{
 	"uv": "uv", "uvx": "uv", "node": "nodejs", "npm": "nodejs", "npx": "nodejs", "pnpm": "pnpm", "yarn": "yarn",
 	"bun": "bun", "deno": "deno", "go": "go-cgo", "cargo": "rust", "rustc": "rust", "java": "openjdk", "ruby": "ruby",
-	"ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "magick": "imagemagick", "sqlite3": "sqlite", "jq": "jq", "rg": "ripgrep",
+	"ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "magick": "imagemagick", "sqlite3": "sqlite", "jq": "jq", "rg": "ripgrep", "zstd": "zstd",
 	"pdfinfo": "poppler", "pdftotext": "poppler", "pdftoppm": "poppler", "nginx": "nginx",
 	"cmake": "cmake", "ninja": "ninja", "just": "just", "python": "python", "python3": "python",
 }
@@ -167,7 +167,7 @@ func installed(ctx context.Context, pkg, tool string) (string, bool) {
 // project's own files ask for, or else at the release series this machine
 // runs. A tool that is in neither is left out: the suite already runs without
 // it here. dirs are the folders the command works in.
-func (s *suite) generate(ctx context.Context, root string, tools map[string]bool, dirs []string) error {
+func (s *suite) generate(ctx context.Context, root string, tools map[string]bool, dirs []string, declared ...string) error {
 	guessed, wanted, wider := map[string]string{}, map[string]string{}, map[string]string{}
 	requests := map[string]*request{}
 	python := "" // the command may name one, down to its patch release
@@ -195,6 +195,10 @@ func (s *suite) generate(ctx context.Context, root string, tools map[string]bool
 					wider[pkg] = a.String()
 				}
 			}
+			continue
+		}
+		if !found && slices.Contains(declared, tool) && tool != "python3" {
+			guessed[pkg] = "*"
 			continue
 		}
 		if !found || tool == "python3" { // every worker has a Python 3
@@ -435,7 +439,20 @@ func (s *suite) supplies(tool string) bool {
 	return pkg != " " && slices.ContainsFunc(s.supplied, func(name string) bool { return strings.HasPrefix(name, pkg) })
 }
 
-func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string) (suite, error) {
+func lockedTool(e contract.Environment, tool string, on []contract.ExecutionTarget) bool {
+	if pkg := packages[tool]; pkg != "" && pixiInstalls(e.Files["pixi.lock"], pkg, on) {
+		return true
+	}
+	switch path.Base(e.LockFile) {
+	case "pixi.lock", "uv.lock":
+		// provided also accepts tools whose presence these locks don't prove.
+		return false
+	default:
+		return provided(e, tool, on)
+	}
+}
+
+func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string, declared ...string) (suite, error) {
 	s := suite{command: command, lock: lock}
 	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
@@ -479,8 +496,13 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 	}
 	if s.lock == "" {
 		if s.lock = toolLock(files, command); s.lock == "" {
+			for _, tool := range declared {
+				if packages[tool] != "" {
+					tools[tool] = true
+				}
+			}
 			// The worker may have the tools, or the command may do without.
-			if err := s.generate(ctx, root, tools, dirs); err != nil {
+			if err := s.generate(ctx, root, tools, dirs, declared...); err != nil {
 				var refused *Refusal
 				if errors.As(err, &refused) {
 					return s, err

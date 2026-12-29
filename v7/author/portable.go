@@ -1081,7 +1081,7 @@ func (pl *plan) inspect(ctx context.Context, s *contract.Spec, stage string, sou
 		}
 	}
 	d.Inferred.Imports = slices.Sorted(maps.Keys(tree.imports))
-	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
+	d.Inferred.Tools = slices.DeleteFunc(slices.Clone(s.Needs.Tools), func(tool string) bool { return slices.Contains(d.Observed.Tools, tool) })
 	// Reject local dependency paths before invoking the lock checker.
 	recipe := *s
 	normalizeRequirements(&recipe.Environment)
