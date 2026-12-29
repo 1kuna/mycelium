@@ -388,7 +388,13 @@ type healthDelivery struct {
 type healthRecord = contract.HealthDelivery
 
 func (d *healthDelivery) pass(ctx context.Context) (time.Time, error) {
-	view, err := d.q.View(ctx)
+	read := d.q.View
+	if q, ok := d.q.(interface {
+		AlertView(context.Context) (contract.View, error)
+	}); ok {
+		read = q.AlertView
+	}
+	view, err := read(ctx)
 	if err != nil {
 		return time.Time{}, err
 	}

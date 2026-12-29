@@ -687,8 +687,12 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
+	return q.consistentView(ctx, q.view)
+}
+
+func (q *Queue) consistentView(ctx context.Context, project func(time.Time, uint64, func()) (contract.View, error)) (contract.View, error) {
 	for {
-		v, reopenVersion, err := q.readView(ctx)
+		v, reopenVersion, err := q.readView(ctx, project)
 		// A resume between the live snapshot and the retained read can
 		// remove a job from history before that snapshot includes it.
 		// Finishing a job cannot lose it: its live copy takes precedence.
@@ -701,7 +705,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	}
 }
 
-func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
+func (q *Queue) readView(ctx context.Context, project func(time.Time, uint64, func()) (contract.View, error)) (contract.View, uint64, error) {
 	if q.cfg.Shipping != nil {
 		// A shipped commit is visible in SQLite before it reaches the log.
 		// Keep the writer barrier before sampling the retained projection.
@@ -709,7 +713,7 @@ func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
 		now := q.clock.Now()
 		seq := q.writerSeq()
 		version := q.reopenVersion.Load()
-		v, err := q.view(now, seq, q.mu.Unlock)
+		v, err := project(now, seq, q.mu.Unlock)
 		return v, version, err
 	}
 	q.mu.RLock()
@@ -731,7 +735,7 @@ func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
 		q.mu.RLock()
 	}
 	version := q.reopenVersion.Load()
-	v, err := q.view(q.clock.Now(), seq, q.mu.RUnlock)
+	v, err := project(q.clock.Now(), seq, q.mu.RUnlock)
 	return v, version, err
 }
 
@@ -761,19 +765,59 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	for _, a := range q.attempts {
 		running[a.Machine] = append(running[a.Machine], q.attemptView(a))
 	}
+	q.viewMachines(&v, running)
+	for _, e := range q.exts {
+		v.Extensions = append(v.Extensions, e)
+	}
+	return v, live
+}
+
+func (q *Queue) viewMachines(v *contract.View, running map[string][]contract.RunningAttempt) {
 	v.Alerts = q.moveAlerts()
 	for _, m := range q.machines {
-		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))
+		v.Machines = append(v.Machines, q.machineView(m, v.At, running[m.rec.ID]))
 		if fault := m.rec.RAMFault; fault.Confirmed {
 			v.Alerts = append(v.Alerts, contract.Alert{Code: contract.AlertMemoryUnreadable, Owner: contract.OwnerOperator,
 				Machine: m.rec.ID, Since: fault.Since,
 				Text: m.rec.ID + " cannot read available RAM. New work waits, and the worker cannot act on host memory pressure."})
 		}
 	}
-	for _, e := range q.exts {
-		v.Extensions = append(v.Extensions, e)
+}
+
+// AlertView supplies the health hook with machine and plan facts, wait
+// timestamps for idle and storage alerts, and finished live placements.
+// Retained job summaries have no placement, so only their waits can matter.
+func (q *Queue) AlertView(ctx context.Context) (contract.View, error) {
+	return q.consistentView(ctx, q.alertView)
+}
+
+func (q *Queue) alertView(now time.Time, seq uint64, unlock func()) (contract.View, error) {
+	v := contract.View{At: now, OpenedAt: q.openedAt, Seq: seq, Plan: q.plan}
+	q.viewMachines(&v, nil)
+	waits := make(map[string]bool, len(v.Plan.Idle))
+	for _, slot := range v.Plan.Idle {
+		waits[slot.Job] = true
 	}
-	return v, live
+	for id, reason := range v.Plan.Reasons {
+		if reason.Code == contract.ReasonStorageDown {
+			waits[id] = true
+		}
+	}
+	for id, j := range q.jobs {
+		if j.FinishedAt != nil {
+			v.Jobs = append(v.Jobs, q.project(j))
+		} else if waits[id] {
+			v.Jobs = append(v.Jobs, contract.Job{ID: id, Queued: j.Queued, WaitingSince: j.WaitingSince})
+		}
+		delete(waits, id)
+	}
+	unlock()
+	if len(waits) == 0 {
+		return v, nil
+	}
+	v.ResultRetention = q.resultRetention()
+	err := q.appendRetainedJobs(&v, nil, waits)
+	return v, err
 }
 
 func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, error) {
@@ -800,7 +844,7 @@ func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, e
 	}
 	unlock()
 	v.ResultRetention = q.resultRetention()
-	err := q.appendRetainedJobs(&v, live)
+	err := q.appendRetainedJobs(&v, live, nil)
 	for i := range v.Jobs {
 		markRefused(&v.Jobs[i], v.Estimator)
 	}
@@ -817,7 +861,7 @@ type retainedJobs struct {
 	rows   map[string]*store.Job
 }
 
-func (q *Queue) appendRetainedJobs(v *contract.View, live map[string]bool) error {
+func (q *Queue) appendRetainedJobs(v *contract.View, live, waits map[string]bool) error {
 	const where = "live=0 AND finished >= ?"
 	cutoff := v.At.Add(-v.ResultRetention).UnixNano()
 	cache := &q.retained
@@ -858,6 +902,14 @@ func (q *Queue) appendRetainedJobs(v *contract.View, live map[string]bool) error
 			cache.rows = nil
 			return err
 		}
+	}
+	if waits != nil {
+		for id := range waits {
+			if j := cache.rows[id]; j != nil && j.FinishedAt != nil && j.FinishedAt.UnixNano() >= cutoff {
+				v.Jobs = append(v.Jobs, contract.Job{ID: id, Queued: j.Queued, WaitingSince: j.WaitingSince})
+			}
+		}
+		return nil
 	}
 	v.Jobs = slices.Grow(v.Jobs, len(cache.rows))
 	for id, j := range cache.rows {
