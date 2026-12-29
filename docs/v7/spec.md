@@ -603,26 +603,22 @@ status codes and error codes. Specifics a writer can miss:
 
 ### 3.3 Job spec
 
-- The wire form is `contract.Spec` exactly (the r6.77 JSON field set). The
-  test `TestSpecDecodesDocumentedExamples` pins it to the documented examples.
+- `POST /api/jobs` accepts `contract.Spec` as JSON.
+  `TestSpecDecodesDocumentedExamples` checks that the published job examples'
+  specs still decode with unknown fields refused.
 - `diagnostics.reports` (`[{path, format}]`) is accepted as r6.77 accepted
   it. r6.77 kept each report file when the command failed (and parsed its
   JUnit failures into a summary that §3.7 retires); v7 folds each report into
   `keep_on_failure` with its format. The fold runs after the submission key
   is answered, so a keyed resend matches the body as sent.
-- The authoring forms (batch YAML and adapter entries) are r6.77's: the top
-  fields of `docs/jobs.md` (`name`, `project`, `priority`/`class`,
-  `deadline`, `submission_key`, `run.command`, `run.env`, `needs.*`,
-  `environment`, `targets`, `inputs`, `shared_inputs`, `model_snapshots`,
-  `outputs`, `pieces`, `after`) plus `advanced:` with the fields of
-  `contract.Advanced`. YAML is strict: one document, at most 1 MiB, unknown
-  fields refused. `needs.platform` takes `cuda|xpu|metal|cpu|fake|any`, a
-  `{required: [...]}` or a `{preferred: [...]}`. YAML `pieces:` lowers to wire
-  `fan_out`.
-- Adapter file: `docs/adapter.md` is the format reference. Package `author`
-  must lower every entry r6.77 accepts to the same wire spec, so
-  content-derived submission keys stay stable. `v7/author/testdata/golden`
-  holds r6.77's recorded output.
+- [Batch YAML](../jobs.md) and [adapter entries](../adapter.md) use strict
+  YAML with one document, a 1 MiB limit and unknown fields refused. Batch
+  files declare `fan_out.pieces`. In a plain adapter entry, top-level `pieces`
+  lowers to `fan_out` and can name per-piece local inputs.
+- The [r6.77 authoring fixtures](../../v7/author/testdata/golden) check
+  compatible submission keys and serialized specs. The
+  [v7 grammar fixtures](../../v7/author/grammar_parity_test.go) also cover
+  later authoring behavior and bundled extension registration.
 - Validation refusals keep their r6.77 codes for the cases the skill and docs
   name: `checkpoint_policy_unsupported`, `job_worker_data_unsupported`,
   `job_platform_invalid`, `job_placement_invalid`, `job_execution_invalid`,

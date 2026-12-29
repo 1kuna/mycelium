@@ -28,7 +28,7 @@ type queueSide struct {
 
 // newQueueSide serves a store over HTTP with the bearer check package api
 // puts in front of it, and returns a transfer pointed at it.
-func newQueueSide(t *testing.T, opts ...StoreOption) *queueSide {
+func newQueueSide(t testing.TB, opts ...StoreOption) *queueSide {
 	t.Helper()
 	b, err := OpenStore(t.TempDir(), 0, opts...)
 	if err != nil {
@@ -37,7 +37,7 @@ func newQueueSide(t *testing.T, opts ...StoreOption) *queueSide {
 	return serveQueueSide(t, b)
 }
 
-func serveQueueSide(t *testing.T, s *Store) *queueSide {
+func serveQueueSide(t testing.TB, s *Store) *queueSide {
 	t.Helper()
 	s.disk = roomy
 	h := s.Handler()
@@ -66,7 +66,7 @@ func refOf(data []byte) contract.FileRef {
 	return contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
 }
 
-func writeFile(t *testing.T, path string, data []byte) {
+func writeFile(t testing.TB, path string, data []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)

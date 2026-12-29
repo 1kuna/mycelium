@@ -180,10 +180,21 @@ the queue store's bytes in and out, and cache hits and misses.
 
 ## Two kept copies, with or without a NAS
 
-A file the queue's index references is safe when two machines that share
-no host keep it. The queue's own store is one. The other is a worker that lends storage
-(`--storage-gb`) and serves peers. No NAS is needed, and a fleet of one
-machine works at one copy.
+With a mounted queue file store, the NAS keeps the second copy. The queue
+can release a legacy worker copy when its local copy still exists and the
+background copy process verified the NAS copy. If the mount changes after
+verification, the next comparison can restore the NAS copy from the
+queue's disk. A designated storage worker can also hold a copy, including
+when a storage policy requires a copy to move during a NAS outage.
+
+When the queue disk needs room, the cold tier rechecks the NAS copy
+immediately before removing the queue's local copy. This can leave the
+NAS as the only copy, including after a worker released its copy earlier.
+
+Without a NAS, the queue's own store and another machine can keep two
+independent copies. Set both `--storage-role storage` and `--storage-gb`
+on a worker to offer space there, or lend a separate storage disk.
+A fleet of one machine works at one copy.
 
 Each worker's cache has two kinds of file. Cache files can be evicted. Kept
 files never are: a kept file is a name in `kept/` beside the cache, usually
@@ -195,20 +206,20 @@ in its answer to the worker's holdings report:
   verifies it and syncs it before reporting it kept.
 - **drop** removes the kept name. The bytes stay as an ordinary cache entry.
 
-The queue picks the machine for a copy in this order: machines installed
-with `--storage-role storage`, then machines whose cache already has the
-bytes, then the most room left in the reservation. A worker copies each
-result into its cache before uploading it, so the second copy of a result is
-normally its producer's and nothing is sent for it. A job succeeds on the
-one verified copy in the queue's store, as before.
+Among eligible keepers, the queue prefers the machine that would resume
+the job, then a designated storage machine, then one that already has the
+bytes, then the most room left in the reservation. A worker that offers to
+keep files can cache a result before uploading it, so keeping it there
+requires no transfer. A job can succeed with one verified copy in the
+queue's store.
 
 When a holder stops reporting, its copies stop counting and the queue asks
 another machine to keep the file, fetched from the survivor. A holder that
 comes back reports its kept files again, and the queue drops the extra copy.
-A copy is always added before one is removed, and a machine is told to drop
-a file only while two other machines on different hosts report it kept, or
-after retention has removed the file. A worker whose kept files leave no
-room for a job's write has them moved to another machine first.
+A copy is added before one is removed. A worker can release a redundant
+copy when two independent copies remain, or after retention removes the
+file. A worker whose kept files leave no room for a job's write has them
+moved to another machine when needed.
 
 A copy counts only at the file's own size, which the queue's index or its
 store gives. Reports are numbered within a worker's session, and one that

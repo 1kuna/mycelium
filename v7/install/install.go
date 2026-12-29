@@ -204,7 +204,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		} else {
 			f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", n.ReserveGB, "host RAM the owner keeps for itself")
 			f.StringVar(&n.Role, "role", cmpOr(n.Role, "node"), "node, services, or interactive (a shared host that lends a slice)")
-			f.StringVar(&n.StorageRole, "storage-role", n.StorageRole, "storage prefers this machine for the fleet's kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
+			f.StringVar(&n.StorageRole, "storage-role", n.StorageRole, "storage offers this machine's reservation for kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
 			f.Float64Var(&n.SliceGB, "slice-gb", n.SliceGB, "interactive host: the RAM slice it lends")
 			f.Float64Var(&n.StorageGB, "storage-gb", n.StorageGB, storageUsage)
 			f.StringVar(&n.StorageDisk, "storage-disk", n.StorageDisk, "an existing folder on another disk or a mounted share, lent only to keep the fleet's files (a NAS joins this way)")
@@ -270,7 +270,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New("setup-permits must be positive")
 	}
 	if n.StorageRole != "" && n.StorageRole != contract.NoRetainedData && n.StorageRole != contract.StorageMachine {
-		return errors.New("storage-role must be storage, no-retained-data or empty for automatic selection")
+		return errors.New("storage-role must be storage, no-retained-data or empty")
 	}
 	if (n.StorageDisk == "") != (n.StorageDiskGB <= 0) {
 		return errors.New("storage-disk and storage-disk-gb go together")

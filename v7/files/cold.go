@@ -84,11 +84,13 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 	defer s.index.mu.Unlock()
 	s.index.now = clock.Now
 	s.index.onShare = func(sha string, only bool) (good, there bool) {
-		var since time.Time
-		if now := clock.Now(); only {
-			since = later(now.Add(-readAgain), s.errands.failedAt(now))
+		if only {
+			now := clock.Now()
+			return c.copies.readBack(sha, later(now.Add(-readAgain), s.errands.failedAt(now)))
 		}
-		return c.copies.readBack(sha, since)
+		file := c.copies.get(sha)
+		_, changing := c.mutations.Load(sha)
+		return file.hot && file.coldGood() && !changing, file.cold != nil
 	}
 	return c
 }
