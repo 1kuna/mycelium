@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,7 +48,7 @@ func (w *worker) saveKeptReport(a *attempt, name string, source *os.File) string
 	}
 	dir := w.keptReportDir(a.ref)
 	dest := filepath.Join(dir, filepath.FromSlash(name))
-	err := copyKeptReport(dest, source)
+	err := w.copyKeptReport(a.ctx, dest, source)
 	if w.keptReportsForbidden() {
 		_ = os.RemoveAll(dir)
 		return ""
@@ -61,7 +60,17 @@ func (w *worker) saveKeptReport(a *attempt, name string, source *os.File) string
 	return "; the worker kept a local copy for recovery"
 }
 
-func copyKeptReport(dest string, source *os.File) error {
+func (w *worker) copyKeptReport(ctx context.Context, dest string, source *os.File) error {
+	info, err := source.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	hold, err := w.cfg.Sweeper.Need(ctx, dest, uint64(size))
+	if err != nil {
+		return err
+	}
+	defer hold.Release()
 	dir := filepath.Dir(dest)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -71,7 +80,7 @@ func copyKeptReport(dest string, source *os.File) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	_, err = io.Copy(tmp, io.NewSectionReader(source, 0, math.MaxInt64))
+	_, err = io.CopyN(tmp, io.NewSectionReader(source, 0, size), size)
 	if err == nil {
 		err = tmp.Sync()
 	}

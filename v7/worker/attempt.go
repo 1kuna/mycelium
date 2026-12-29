@@ -2212,18 +2212,16 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 				if !w.uploadKept(a, &res, slices.Sorted(maps.Keys(previous))) {
 					return context.Canceled
 				}
-				if !maps.Equal(previous, res.Kept) && !w.retryCustody(a, func() error {
+				if !maps.Equal(previous, res.Kept) {
 					w.lockRecord(a)
-					defer w.mu.Unlock()
 					rec, updated := a.rec, res
 					rec.Result = &updated
 					if err := w.writeRecordLocked(a, rec); err != nil {
-						return err
+						log.Printf("worker: %v: record updated failure report: %v; sending the result", a.ref, err)
+					} else {
+						a.rec = rec
 					}
-					a.rec = rec
-					return nil
-				}) {
-					return context.Canceled
+					w.mu.Unlock()
 				}
 			}
 			again := *api
