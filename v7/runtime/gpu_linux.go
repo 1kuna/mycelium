@@ -115,7 +115,7 @@ type computeMemory struct {
 
 func (c computeMemory) omitsPID(pid int) bool {
 	_, seen := c.byPID[pid]
-	return c.err == nil && !seen
+	return c.err == nil && c.byPID != nil && !seen
 }
 
 // readComputeMemory runs once per sample, including on unified CUDA hosts.

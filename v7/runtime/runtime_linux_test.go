@@ -1286,6 +1286,9 @@ func TestSessionIgnoresYoungProcessOnlyWhileSampling(t *testing.T) {
 	}
 	// Even a row with zero bytes can be a CUDA context. Omit only a PID
 	// absent from the compute snapshot, never an unproven GPU holder.
+	if (computeMemory{}).omitsPID(11) {
+		t.Fatal("an unavailable compute snapshot cannot rule out a CUDA context")
+	}
 	cuda := computeMemory{byPID: map[int]map[string]gpuReading{11: {"0000:01:00.0": {}}}}
 	pids, err = g.matchMembers(table, alive, cuda.omitsPID)
 	if !errors.Is(err, errUnprovenMember) || !slices.Equal(pids, []int{10}) || g.known[11] != "" {
