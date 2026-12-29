@@ -124,6 +124,8 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s%s", why, gib(min(r.opening, m.empty)), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case m.freeFor(r, "ram", nil) < r.ram:
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
+	case r.guest != "" && m.freeFor(r, r.guest, nil) < r.ram:
+		return fmt.Sprintf("needs %s of guest RAM, %s is available", gib(r.ram), gib(max(0, m.freeFor(r, r.guest, nil))))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return m.disk.waits(r)
 	case m.setups <= 0:
@@ -132,31 +134,64 @@ func (p *pass) lacks(r *route) string {
 		return "plain macOS job accounts are in use"
 	case !m.gains(r, nil):
 		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.idle))
-	case r.whole:
-		return "needs exclusive use of the " + r.v.Target.Platform + " device"
-	case r.width > 1:
-		return fmt.Sprintf("needs capacity on %d %s cards", r.width, r.v.Target.Platform)
-	case r.width > 0 && slices.ContainsFunc(m.holds, func(h *hold) bool { return h.whole && len(h.devs) > 0 }):
-		return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device"
 	case m.shortAtOnce(r):
 		return fmt.Sprintf("needs %s of RAM free at once to start beside the work on the cuda device: %s is free or can be freed, and %s more is file cache its worker can't free%s",
 			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim), m.holders("ram"))
-	case !m.bears(r, nil):
+	case !m.agreed && !m.bears(r, nil):
 		return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram"))
 	case !m.agreed && !m.widens(r, nil):
 		return "waiting for memory readings from other jobs whose size is still unknown"
-	case r.width > 0 && r.cards[0].pool == nil:
-		return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
-	case r.width > 0 && !r.rest && slices.ContainsFunc(r.cards, func(c *card) bool { return m.free(c.d.ID, nil) >= r.card }):
-		return fmt.Sprintf("a %s card has the memory it needs, but the work there now may not have this beside it", r.v.Target.Platform)
-	case r.width > 0 && !r.rest:
-		return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
-	case r.width > 0:
-		return "needs a " + r.v.Target.Platform + " card to itself until its size is known"
-	case slices.ContainsFunc(m.holds, func(h *hold) bool { return h.host }):
-		return "a running attempt has exclusive use of the machine"
 	}
-	return "needs the machine to itself"
+	holder, _, owner := m.hostRoom(r, nil)
+	switch {
+	case holder != nil && r.host:
+		return "needs the machine to itself"
+	case holder != nil && holder.host:
+		return "a running attempt has exclusive use of the machine"
+	case holder != nil:
+		return "there is too little RAM to try this job beside a running service"
+	case owner != nil:
+		return fmt.Sprintf("job %s limits concurrency on this machine to %d", owner.v.ID, owner.v.PlacementCost.HostLimit())
+	}
+	if r.width > 0 && m.chooseCards(r, nil) == nil {
+		switch {
+		case r.whole:
+			return "needs exclusive use of the " + r.v.Target.Platform + " device"
+		case r.width > 1:
+			return fmt.Sprintf("needs capacity on %d %s cards", r.width, r.v.Target.Platform)
+		case slices.ContainsFunc(m.holds, func(h *hold) bool {
+			return h.whole && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(h.devs, c.d.ID) })
+		}):
+			return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device"
+		case r.cards[0].pool == nil:
+			return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
+		case !r.rest && slices.ContainsFunc(r.cards, func(c *card) bool { return m.free(c.d.ID, nil) >= r.card }):
+			return fmt.Sprintf("a %s card has the memory it needs, but the work there now may not have this beside it", r.v.Target.Platform)
+		case !r.rest:
+			return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
+		default:
+			return "needs a " + r.v.Target.Platform + " card to itself until its size is known"
+		}
+	}
+	if ahead := m.wanted[r.width > 0]; r.j.v.Spare && r.j.v.ReplicaDrain > 0 && ahead != "" && ahead != r.j.v.ID {
+		if j := p.jobs[ahead]; j != nil && j.start != nil {
+			return "this replica was held back for job " + ahead + ", which is starting in this plan"
+		}
+		return "waiting for job " + ahead + " because this replica would still be draining when its room comes back"
+	}
+	if b := m.breaks(r); b != nil && b.trying {
+		return "another job is checking whether setup works again"
+	}
+	if len(m.claims) != 0 {
+		if c, _ := p.fits(r, nil); c.blockedBy != nil {
+			waiting, holder := r.j.v, c.blockedBy.j.v
+			if waiting.Replica && holder.Replica && waiting.Group != "" && waiting.Group == holder.Group {
+				return "the room is reserved for this set's own replica"
+			}
+			return "the room is promised to job " + holder.ID
+		}
+	}
+	return "the planner did not identify what this job is waiting for"
 }
 
 // frees names the cards c waits for and what has to end there, and a model
@@ -210,7 +245,7 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 	r := h.r
 	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, LetInBy: h.beside, Cores: h.cores,
 		ForecastStart: h.start, Expected: map[string]uint64{}, MemorySources: map[string]contract.MemorySource{},
-		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, Why: why}
+		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, BuildRoom: h.buildRoom, Why: why}
 	if p.agents && !urgent(r.j) {
 		if r.m.v.AgentHost {
 			s.HostChoice = "Used the agent host because no other suitable machine could start soon enough."

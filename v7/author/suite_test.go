@@ -47,6 +47,27 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
+func TestLooseNamedInputsOver100MiB(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"one.bin", "two.bin"} {
+		writeFiles(t, ".", map[string]string{name: ""})
+		if err := os.Truncate(name, 60<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	discovery := &Discovery{}
+	sub, _, err := Portable(t.Context(), PortableOptions{
+		Command: []string{"wc", "-c", "one.bin", "two.bin"}, Resolve: true, Discovery: discovery,
+	}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Spec.Files["one.bin"].SizeBytes != 60<<20 || sub.Spec.Files["two.bin"].SizeBytes != 60<<20 ||
+		!slices.Equal(discovery.Named, []string{"one.bin (62.9 MB)", "two.bin (62.9 MB)"}) {
+		t.Fatalf("inputs: %+v, named: %v", sub.Spec.Files, discovery.Named)
+	}
+}
+
 // A project needs no commit at all.
 func TestWorktreeWithoutCommit(t *testing.T) {
 	dir := t.TempDir()
@@ -222,9 +243,15 @@ func TestWorktreeProject(t *testing.T) {
 	if got := project(); got != "declared" {
 		t.Errorf("a temporary copy filed under %q", got)
 	}
+	if got := KnownCheckoutProject(t.Context()); got != "declared" {
+		t.Errorf("a temporary copy's known sender project is %q", got)
+	}
 	senders = func() []string { return []string{scratch, t.TempDir()} }
 	if got := project(); got != "default" {
 		t.Errorf("an unknown temporary folder filed under %q", got)
+	}
+	if got := KnownCheckoutProject(t.Context()); got != "" {
+		t.Errorf("an unknown temporary folder claimed project %q", got)
 	}
 
 	// A sender on a share that stalled is left behind.
@@ -619,9 +646,12 @@ func TestNameFiles(t *testing.T) {
 	if err := errors.Join(os.Symlink(other+"/scene.json", other+"/set/link.json"), os.Symlink(other+"/set/deep", other+"/set/again"), os.Symlink(other+"/set", other+"/set/loop")); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 3 || !slices.Equal(n.sent, []string{other + "/set (3 files, 1 KB)"}) ||
+	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 3 ||
 		len(n.notes) != 1 || !strings.Contains(n.notes[0], "link.json -> "+other+"/scene.json") {
-		t.Fatalf("folder %v %q %q %v", n, n.sent, n.notes, err)
+		t.Fatalf("folder %v: %v", n, err)
+	}
+	if sent, _ := n.reportNamed(); !slices.Equal(sent, []string{other + "/set (3 files, 1 KB)"}) {
+		t.Fatalf("folder notice: %q", sent)
 	}
 	if _, _, err = name(false, map[string]string{"prod.env": other + "/home/prod.env"}, nil, "cat", other+"/home/prod.env"); err != nil {
 		t.Fatalf("a file sent on purpose: %v", err)
@@ -983,9 +1013,6 @@ func TestLooseScript(t *testing.T) {
 	t.Chdir(dir)
 	t.Setenv("HOME", dir)
 	writeFiles(t, dir, map[string]string{"hello.py": "import helper\nprint('omit.py', 'big/data')", "helper.py": "from pkg import other", "pkg/__init__.py": "", "pkg/other.py": "import helper", "pkg/private.py": "pass", ".env": "secret", ".gitignore": "omit.py\n", "omit.py": "pass", "private": "local", "big/data": "data"})
-	if err := os.Truncate("big/data", 2<<30); err != nil {
-		t.Fatal(err)
-	}
 	for _, command := range [][]string{{"hello.py"}, {"python3", "hello.py"}} {
 		d := &Discovery{}
 		sub, release, err := Portable(t.Context(), PortableOptions{Command: command, Project: "example", Return: true, Discovery: d}, contract.Overrides{})
@@ -1007,7 +1034,7 @@ func TestLooseScript(t *testing.T) {
 			t.Fatalf("inputs %v, source %d", sent, d.Observed.SourceFiles)
 		}
 	}
-	for _, name := range []string{"omit.py", ".env", "big/data"} {
+	for _, name := range []string{"omit.py", ".env"} {
 		_, release, err := Portable(t.Context(), PortableOptions{Command: []string{"hello.py", name}, Return: true}, contract.Overrides{})
 		if err == nil {
 			release()

@@ -612,12 +612,16 @@ func shellWords(command []string) string {
 		if strings.ContainsAny(word, "\n\r") {
 			return ""
 		}
-		if !simpleWord.MatchString(word) {
-			word = "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
-		}
-		args = append(args, word)
+		args = append(args, shellWord(word))
 	}
 	return strings.Join(args, " ")
+}
+
+func shellWord(word string) string {
+	if simpleWord.MatchString(word) {
+		return word
+	}
+	return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
 }
 
 var missingInputPatterns = []*regexp.Regexp{

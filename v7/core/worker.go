@@ -293,8 +293,16 @@ func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 	now := q.clock.Now()
 	_, err := q.reconcileCheckin(stage, c, now, &reply)
 	if err != nil || staged != nil || reply.PrepareKey != "" ||
-		len(reply.Directives)+len(reply.Stale)+len(reply.ReleaseAcks)+len(reply.DeletionAcks) != 0 {
+		len(reply.Directives)+len(reply.ReleaseAcks)+len(reply.DeletionAcks) != 0 {
 		return contract.CheckinReply{}, false
+	}
+	// A missing attempt can be reported stale from the committed ledger.
+	// The pending decision above cannot add one on this machine. Leave
+	// refusals of still-tracked attempts to the ordinary reconciliation.
+	for _, ref := range reply.Stale {
+		if q.attempts[store.AttemptID(ref)] != nil {
+			return contract.CheckinReply{}, false
+		}
 	}
 	q.publishCheckin(c, now, false, &reply)
 	return reply, true
@@ -1327,7 +1335,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 }
 
 func deliveryStart(a *store.Attempt) contract.Start {
-	return contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, MemorySources: a.MemorySources, WholePeaks: a.WholePeaks}
+	return contract.Start{AfterOpenings: a.AfterOpenings, BuildRoom: a.BuildRoom, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, MemorySources: a.MemorySources, WholePeaks: a.WholePeaks}
 }
 
 // First offers and replays need the same permission and physical devices.

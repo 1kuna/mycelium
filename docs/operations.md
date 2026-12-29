@@ -399,17 +399,21 @@ Running attempts keep running. The command performs these steps in order.
    stops the deploy, and `prove.log` in the deploy ledger has the output. A Mac
    that is away is passed over if another one passes. `--outage` skips this
    step to restore service.
-4. Requires the `main-quick` results for the main push of this exact commit.
+4. Requires the `main-quick` release jobs for the main push of this exact
+   commit. If there is no main push run for the commit, a manual run of the
+   same workflow and commit in this repository can satisfy those checks.
+   If main skipped the commit, its cancelled push run still takes precedence
+   over a passing manual run.
    It doesn't contact the queue, so a fix can ship while the queue is down.
    The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
    macOS runners lack Metal and System Integrity Protection, which their tests
    check. The `release` job passes only after every other package's
    native macOS tests, every Linux-only test and the largest supported jobs
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
-   to 30 minutes for the run to appear, then until it ends. A failed or missing
-   job, or a change of checkout, stops publication. Rerun a failed job on
-   GitHub, then rerun the deploy. If a newer commit replaced the run, deploy
-   that commit.
+   to 30 minutes for a run to appear and proceeds once both jobs pass. A
+   failed or missing job, or a change of checkout, stops publication. Rerun a
+   failed job on GitHub, then rerun the deploy. If a newer commit replaced the
+   run, deploy that commit.
 
    A commit that is not on main, such as a few fixes on top of the live
    version, needs a full run of its own with the same jobs passed. Start it
@@ -1679,11 +1683,13 @@ background allowance set by `nas_copy_bytes_per_second` in `file-store.json`.
 refusals. The queue's log gives the cause of a refusal.
 
 The queue publishes `queue-backup.db`. Each pass copies
-one committed state to a file beside `queue.db`, checks every page and row
-there, then copies it to the mount and checks that copy before replacing the
-previous backup. After a restart the next pass waits until the published backup
-is as old as the interval. Allow local space for one copy of the database, and space on
-the mount for the previous backup and the new one. A pass refuses to replace a
+one committed state to a private staging file beside `queue.db`, checks every
+page and row there, then copies it to the mount and checks that copy before
+replacing the previous backup. Later passes update only changed pages in a
+plain database's local staging file. The stage occupies local space for one
+complete copy between passes. A restart discards that stage and waits until
+the published backup is as old as the interval. Allow space on the mount for
+the previous backup and the new one. A pass refuses to replace a
 backup of another queue or a newer one. Start a new queue once before adding
 `queue-backup.json`: a new queue refuses a directory that already holds other
 files.

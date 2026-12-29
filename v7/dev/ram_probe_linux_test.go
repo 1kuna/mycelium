@@ -169,7 +169,7 @@ with open(os.path.join(os.environ["TMPDIR"], "probe-marker"), "x") as marker:
 	if waiting.Starts != 1 {
 		t.Fatalf("retry started before the growth guard had room: %d starts", waiting.Starts)
 	}
-	if _, err := c.Cancel(ctx, holder.ID); err != nil {
+	if _, err := c.CancelInProject(ctx, holder.ID, "fixture"); err != nil {
 		t.Fatal(err)
 	}
 	large = jobWhen(large.ID, contract.StateSucceeded)

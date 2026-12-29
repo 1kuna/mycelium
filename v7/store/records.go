@@ -198,6 +198,9 @@ func (j *Job) SaveFor(variant string) *Checkpoint {
 
 // NewestSave is the job's furthest save, whichever form wrote it.
 func (j *Job) NewestSave() *Checkpoint {
+	if len(j.FormSaves) == 0 {
+		return j.Checkpoint
+	}
 	newest := j.Checkpoint
 	for _, form := range slices.Sorted(maps.Keys(j.FormSaves)) {
 		if s := j.FormSaves[form]; newest == nil || s.Generation > newest.Generation {
@@ -266,6 +269,7 @@ type Attempt struct {
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
 	AfterOpenings []string                         `json:"after_openings,omitempty"`
+	BuildRoom     int64                            `json:"build_room,omitempty"`
 	AfterPrewarm  string                           `json:"after_prewarm,omitempty"`
 	GrantOrder    int                              `json:"grant_order,omitempty"` // rank order among grants from one plan
 	Backfill      bool                             `json:"backfill,omitempty"`    // admitted as movable backfill behind a fence

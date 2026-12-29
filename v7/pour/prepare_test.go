@@ -2,12 +2,14 @@ package pour
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/room"
 )
 
 // Different environments are set up at once while each has a permit and disk,
@@ -53,6 +55,205 @@ func TestReadyJobsStartBesideSetups(t *testing.T) {
 	}
 	if p := New().Plan(w.snapshot()); len(p.Starts) != 2 || len(p.Builds["a"]) != 0 {
 		t.Fatalf("%d starts and builds %v in 2 permits", len(p.Starts), p.Builds["a"])
+	}
+}
+
+func TestReadyJobsLeaveRoomForActiveBuildRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, class string
+		short       uint64
+		want        []string
+	}{
+		{"first try", "test", 0, []string{"large", "small"}},
+		{"active retry", "test", 2 * gb, []string{"small"}},
+		{"production takes priority", "production", 2 * gb, []string{"large"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
+			m.Prewarm = true
+			m.Environments = map[string]contract.EnvironmentPreparation{"env": {
+				State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: tc.short,
+			}}
+			w := newWorld(m)
+			waiting := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
+			waiting.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+			large, small := work("large", time.Minute, 1, 6, "linux"), work("small", time.Minute, 1, 1, "linux")
+			large.v.Class, large.v.Variants[0].FirstRunHost, small.v.Variants[0].FirstRunHost = tc.class, 6*gb, gb
+			w.submit(waiting, large, small)
+			s := w.snapshot()
+			p := New().Plan(s)
+			var starts []string
+			for _, st := range p.Starts {
+				starts = append(starts, st.Job)
+			}
+			slices.Sort(starts)
+			if !slices.Equal(starts, tc.want) {
+				t.Errorf("starts %v, want %v, reasons %+v", starts, tc.want, p.Reasons)
+			}
+			checkPlannedDelivery(t, s, p)
+		})
+	}
+}
+
+func checkPlannedDelivery(t *testing.T, s contract.Snapshot, p contract.Plan) {
+	t.Helper()
+	d := planner{}.Delivery(s.Now, s.Policy, s.Machines[0], slices.Clone(s.Jobs))
+	for _, st := range p.Starts {
+		if why, _ := d.Check(st); why != "" {
+			t.Fatalf("delivery refused its own plan's grant for %s (build room %d): %s", st.Job, st.BuildRoom, why)
+		}
+	}
+}
+
+func TestReadyJobAheadOfBuildKeepsItsGrant(t *testing.T) {
+	m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
+	m.Prewarm = true
+	m.Environments = map[string]contract.EnvironmentPreparation{"env": {
+		State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: 3 * gb,
+	}}
+	w := newWorld(m)
+	ready := work("ready", time.Minute, 1, 6, "linux")
+	ready.v.Priority, ready.v.Variants[0].FirstRunHost = "urgent", 6*gb
+	building := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
+	building.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+	w.submit(ready, building)
+	s := w.snapshot()
+	p := New().Plan(s)
+	if len(p.Starts) != 1 || p.Starts[0].Job != "ready" || p.Starts[0].BuildRoom != 0 || p.Build("a", "env") == nil {
+		t.Fatalf("want a grant ahead of the build: starts %+v, builds %+v", p.Starts, p.Builds)
+	}
+	checkPlannedDelivery(t, s, p)
+}
+
+func TestDeliveryRechecksBuildRetryAfterRAMCommitmentsChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		states []contract.EnvironmentPreparation
+		want   int64
+	}{
+		{"active retry", []contract.EnvironmentPreparation{
+			{State: contract.EnvironmentBuilding, ShortRAM: gb, HeldRAM: gb / 8},
+		}, int64(2*gb - gb/8)},
+		{"two active retries", []contract.EnvironmentPreparation{
+			{State: contract.EnvironmentBuilding, ShortRAM: gb, HeldRAM: gb / 8},
+			{State: contract.EnvironmentBuilding, ShortRAM: gb, HeldRAM: gb / 8},
+		}, int64(4*gb - gb/4)},
+		{"between tries", []contract.EnvironmentPreparation{
+			{State: contract.EnvironmentFailed, ShortRAM: gb, RetryRAM: &contract.BuildRAMWait{Room: 40 * gb}},
+		}, int64(2 * gb)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 8, 48, "linux", gpu("cuda:0", "cuda", 24))
+			m.Prewarm = true
+			m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].ReserveBytes = 40*gb, 4*gb
+			m.Environments = map[string]contract.EnvironmentPreparation{}
+			w := newWorld(m)
+			for i, state := range tc.states {
+				key := fmt.Sprint("env", i)
+				m.Environments[key] = state
+				building := onGPU(work(key, time.Minute, 1, 1, "linux"), "cuda", 1)
+				building.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: key}
+				w.submit(building)
+			}
+			ready := work("ready", time.Minute, 1, 6, "linux")
+			ready.v.Variants[0].FirstRunHost = 6 * gb
+			w.submit(ready)
+			s := w.snapshot()
+			m = s.Machines[0]
+			m.Running = []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "running", Attempt: 1}, Expected: map[string]uint64{"ram": 26 * gb}}}
+			s.Machines[0] = m
+			p := New().Plan(s)
+			if len(p.Starts) != 1 || p.Starts[0].Job != "ready" || p.Starts[0].BuildRoom != tc.want {
+				t.Fatalf("expected a grant leaving %d bytes for builds: starts %+v, reasons %+v", tc.want, p.Starts, p.Reasons)
+			}
+			checkPlannedDelivery(t, s, p)
+			// Leave enough for the grant, but only 2 GiB for builds (zero for
+			// a single retry). Checking just the last build would miss this.
+			committed := uint64(30 * gb)
+			if len(tc.states) > 1 {
+				committed -= 2 * gb
+			}
+			m.Running[0].Expected = map[string]uint64{"ram": committed}
+			d := planner{}.Delivery(s.Now, s.Policy, m, s.Jobs)
+			if why, _ := d.Check(p.Starts[0]); why != "the environment build is using its retry room" {
+				t.Errorf("delivery after commitments changed: %q", why)
+			}
+			if remaining := room.RAM(&m, s.Now); remaining < uint64(tc.want) {
+				t.Errorf("withholding the grant leaves only %d bytes for builds", remaining)
+			}
+		})
+	}
+}
+
+func TestPlannedGrantsFitAtDeliveryBesideBuilds(t *testing.T) {
+	random := rand.New(rand.NewPCG(13, 21))
+	var withClaim, ahead, capped, probeWithClaim int
+	for i := range 1000 {
+		m := box("a", 16, uint64(8+random.IntN(16)), "linux", gpu("cuda:0", "cuda", 24))
+		m.Prewarm = true
+		m.Inventory.Containment = "cgroup-v2"
+		m.Inventory.Sandbox = []string{"bwrap"}
+		m.Environments = map[string]contract.EnvironmentPreparation{}
+		m.Inventory.RAMProbes = true
+		for range ramProbeSamples {
+			m.Unsized = append(m.Unsized, contract.UnsizedRun{
+				CPU: true, Well: true, RAM: 5 * gb, Start: t0.Add(-time.Hour), End: t0.Add(-time.Minute),
+			})
+		}
+		w := newWorld(m)
+		if i%2 == 0 {
+			w.median = gb
+			service := work("service", time.Hour, 1, 2, "linux")
+			service.v.Class = "interactive"
+			service.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: service.v.ID, Attempt: 1}, Machine: m.ID,
+				Class: service.v.Class, Cores: 1, StartedAt: t0.Add(-time.Minute), Guessed: true,
+				Expected: map[string]uint64{"ram": uint64(3+random.IntN(6)) * gb},
+			}
+			w.submit(service)
+		}
+		for n := range 8 {
+			id := fmt.Sprintf("job-%d", n)
+			size := uint64(1 + random.IntN(7))
+			j := work(id, time.Minute, 1, size, "linux")
+			j.v.Variants[0].FirstRunHost = size * gb
+			if random.IntN(3) == 0 {
+				j = onGPU(j, "cuda", 1)
+				j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: id}
+				m.Environments[id] = contract.EnvironmentPreparation{
+					State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: uint64(1+random.IntN(4)) * gb,
+				}
+			} else if limit := random.IntN(3); limit != 0 {
+				j.v.Variants[0].FirstRunHost = 0
+				if limit == 1 {
+					j.v.RAMLimit, j.v.Variants[0].Isolation = size*gb, "sandboxed"
+				}
+			}
+			w.submit(j)
+		}
+		s := w.snapshot()
+		p := New().Plan(s)
+		if len(p.Builds["a"]) == 0 {
+			continue
+		}
+		t.Run(fmt.Sprint(i), func(t *testing.T) { checkPlannedDelivery(t, s, p) })
+		for _, st := range p.Starts {
+			if st.MemorySources["ram"] == contract.MemoryHardLimit {
+				capped++
+			}
+			if st.BuildRoom > 0 {
+				withClaim++
+				if st.MemorySources["ram"] == contract.MemoryRAMProbe {
+					probeWithClaim++
+				}
+			} else {
+				ahead++
+			}
+		}
+	}
+	if withClaim == 0 || ahead == 0 || capped == 0 || probeWithClaim == 0 {
+		t.Fatalf("need grants ahead of and behind build claims, hard limits, and probes behind build claims, got %d, %d, %d and %d",
+			ahead, withClaim, capped, probeWithClaim)
 	}
 }
 
