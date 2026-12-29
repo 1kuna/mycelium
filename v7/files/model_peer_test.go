@@ -70,7 +70,7 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 					w.WriteHeader(http.StatusPartialContent)
 				}
 				if request <= tc.drops {
-					w.Write(data[start : offset*request/tc.drops])
+					w.Write(data[start:dropAt(request)])
 					w.(http.Flusher).Flush()
 					if tc.tiny {
 						// An HTTP/2 reset can overtake a tiny body on the client.
