@@ -484,8 +484,7 @@ def _lower_pin(spec: dict[str, Any]) -> None:
 
     The pin becomes the host list, device selector or target it names plus its
     reason, which is exactly the hard pin a previous-release queue enforces.
-    The checks and messages mirror the queue's pinRule; a refused pin raises
-    ValueError("job_placement_invalid: ...") before anything is sent.
+    A refused pin raises ValueError("job_placement_invalid: ...") locally.
     """
     advanced = spec.get("advanced")
     pin = advanced.get("pin") if isinstance(advanced, dict) else None
@@ -499,9 +498,8 @@ def _lower_pin(spec: dict[str, Any]) -> None:
     if len(named) != 1:
         refuse("advanced.pin names exactly one of host, device or target")
     reason = str(pin.get("reason") or "")
-    category, colon, detail = reason.strip().partition(":")
-    if not colon or not detail.strip() or category not in ("architecture", "data_residency"):
-        refuse('advanced.pin.reason starts with "architecture:" or "data_residency:" and says why')
+    if not reason.strip():
+        refuse("advanced.pin.reason is required")
     key, value = named[0], str(pin[named[0]])
     gpu = (spec.get("needs") or {}).get("gpu") or {}
     holders = [place for place in (advanced, spec) if isinstance(place.get("requirement_reasons"), Mapping)]

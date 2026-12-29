@@ -70,9 +70,9 @@ product minus what the rulings retired.
 - A job is a plain command (`myce run -- CMD`), an adapter entry in the
   project's `.mycelium/adapter.yaml`, a batch YAML (`myce submit`), or a
   registered extension. All lower to one wire `Spec`.
-- A job states needs, not hosts: platforms it supports, hard minimums with
-  reasons, tools, network, environment lock, targets. A host, device or target
-  is named only through one reasoned `advanced.pin`.
+- A job states the platforms it supports, hard minimums with reasons, tools,
+  network, environment lock and targets. Use one reasoned `advanced.pin` if a
+  particular host, device or target is needed, including for tests.
 - No GPU-to-CPU fallback unless `advanced.allow_cpu_fallback`.
 - Classes are `production`, `interactive`, `deadline`, `experiment` (default),
   `ci`, `test`, `batch`, `rollout` and `eval`. Production comes first,

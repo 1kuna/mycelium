@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mycelium import Client
+from mycelium.client import APIError
 
 REASON = "data_residency: the recordings stay on this machine"
 CASES = Path(__file__).with_name("fixtures") / "pin_cases.json"
@@ -38,6 +39,21 @@ class PinTests(unittest.TestCase):
                          {"advanced": {"resumable": True, "allowed_machines": ["b"], "requirement_reasons": {"host": REASON}}})
         self.assertEqual(self.sent({"needs": {"gpu": {"count": 1}}, "advanced": {"pin": {"device": "7", "reason": REASON}}}),
                          {"needs": {"gpu": {"count": 1, "devices": ["7"]}}, "advanced": {"requirement_reasons": {"device": REASON}}})
+
+    def test_queue_pin_refusal_surfaces_the_queue_message(self):
+        client = Client(token="fixture")
+        reason = "reproduce a test failure on this machine"
+        message = 'advanced.pin.reason starts with "architecture:" or "data_residency:" and says why'
+        error = APIError(400, json.dumps({"code": "job_placement_invalid", "error": message}))
+        spec = {**BASE, "advanced": {"pin": {"host": "b", "reason": reason}}}
+        with patch.object(client, "_call", side_effect=error) as call:
+            with self.assertRaises(APIError) as refused:
+                client.submit(spec)
+        self.assertEqual(refused.exception.code, "job_placement_invalid")
+        self.assertEqual(str(refused.exception), f"Mycelium HTTP 400: {error.body}")
+        call.assert_called_once()
+        self.assertEqual(call.call_args.args[2]["advanced"],
+                         {"allowed_machines": ["b"], "requirement_reasons": {"host": reason}})
 
     def test_pin_cases(self):
         """The pinned client validation cases retain their published outcomes."""
