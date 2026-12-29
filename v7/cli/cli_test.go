@@ -424,7 +424,7 @@ func TestConcurrentReceipts(t *testing.T) {
 		_, a := newFlags(s, "run")
 		a.queue, a.token, a.joining = srv.URL, token, ""
 		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
-		var r receipt
+		var r entryRunReply
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
 		}
@@ -1234,7 +1234,7 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	}})
 	t.Chdir(project(t))
 	stdout, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--key", "portability")
-	var r receipt
+	var r entryRunReply
 	if err := json.Unmarshal([]byte(stdout), &r); code != 0 || err != nil || r.Portability == nil ||
 		r.Portability.EligibleMachines != 1 || !strings.Contains(stderr, "darwin/arm64/metal") {
 		t.Fatalf("exit %d stdout %q stderr %q decode %v", code, stdout, stderr, err)
@@ -2113,7 +2113,7 @@ func TestPortableQualification(t *testing.T) {
 	}
 	// A caller that waits through the SDK needs the verified job receipt
 	// without a second freeze, download, or a trial's machine pin.
-	var adopted receipt
+	var adopted entryRunReply
 	if data := run(0, 7, "--verified", "--key", "one-command"); json.Unmarshal([]byte(data), &adopted) != nil ||
 		adopted.JobID != final.ID || !adopted.Spec.VerifiedOnly || len(adopted.Spec.AllowedMachines) != 0 {
 		t.Fatalf("expected the original verified receipt: %s", data)
@@ -3122,7 +3122,11 @@ func TestEntryRunIDOnlyWritesReceiptWithoutInheritedReceiver(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Name() != "receipt.json" {
 		t.Fatalf("receipt contents %v: %v", entries, err)
 	}
-	var got receipt
+	var got struct {
+		JobID  string            `json:"job_id"`
+		Status contract.JobState `json:"status"`
+		Spec   contract.Spec     `json:"spec"`
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
