@@ -145,51 +145,56 @@ def on_main(commit):
     return descends('origin/main', ancestor=commit)
 
 
-def latest_ci_run(commit, event):
+def manual_ci_run(commit):
+    # The run list from gh run list does not expose the source repository.
     repo = '1kuna/mycelium'
     workflow = 'main-quick.yml'
-    fields = ['-f', f'head_sha={commit}', '-f', f'event={event}', '-F', 'per_page=100']
-    if event == 'push':
-        fields += ['-f', 'branch=main']
     pages = json.loads(run('gh', 'api', '--method', 'GET', '--paginate', '--slurp',
-                           f'repos/{repo}/actions/workflows/{workflow}/runs', *fields))
-    return max((item for page in pages for item in page['workflow_runs']
-                if item['head_sha'] == commit and item['event'] == event
-                and item['path'] == f'.github/workflows/{workflow}'
-                and (item.get('repository') or {}).get('full_name') == repo
-                and (item.get('head_repository') or {}).get('full_name') == repo
-                and (event != 'push' or item['head_branch'] == 'main')),
-               key=lambda item: item['run_number'], default=None)
+                           f'repos/{repo}/actions/workflows/{workflow}/runs',
+                           '-f', 'event=workflow_dispatch', '-f', f'head_sha={commit}', '-F', 'per_page=100'))
+    evidence = max((item for page in pages for item in page['workflow_runs']
+                    if item['head_sha'] == commit and item['event'] == 'workflow_dispatch'
+                    and item['path'] == f'.github/workflows/{workflow}'
+                    and (item.get('repository') or {}).get('full_name') == repo
+                    and (item.get('head_repository') or {}).get('full_name') == repo),
+                   key=lambda item: item['run_number'], default=None)
+    return evidence['id'] if evidence else None
 
 
-def check_ci(commit, out, deadline):
-    """Require the latest main push, or the latest dispatch if no main push exists."""
+def check_ci(commit, out, deadline, main=True):
+    """Use the exact main push when it exists, otherwise try a manual run."""
+    gh = ['gh', 'run', '--repo', '1kuna/mycelium']
+
+    def main_push():
+        runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
+                              '--commit', commit, '--limit', '1', '--json', 'databaseId'))
+        return runs[0]['databaseId'] if runs else None
+
     saw_push = False
     while True:
-        push = latest_ci_run(commit, 'push')
+        push = main_push() if main else None
         saw_push = saw_push or push is not None
-        evidence = push if saw_push else latest_ci_run(commit, 'workflow_dispatch')
-        if evidence:
-            number = evidence['id']
+        number = push if saw_push else manual_ci_run(commit)
+        if number is not None:
+            evidence = json.loads(run(*gh, 'view', str(number), '--json', 'headSha,status,conclusion,jobs'))
+            if evidence['headSha'] != commit:
+                raise ValueError(f'main-quick run {number} is not for {commit}')
+            jobs = {job['name']: job for job in evidence['jobs']}
+            done = [name for name in RELEASE_JOBS if jobs.get(name, {}).get('status') == 'completed']
+            failed = [name for name in done if jobs[name]['conclusion'] != 'success']
             if evidence['status'] == 'completed':
-                if evidence['conclusion'] != 'success':
-                    message = f'main-quick run {number} for {commit} ended with {evidence["conclusion"]}'
-                    if evidence['event'] == 'push' and evidence['conclusion'] == 'cancelled':
-                        message += '; rerun it or deploy a newer commit'
-                    raise ValueError(message)
-                attempt = evidence['run_attempt']
-                pages = json.loads(run('gh', 'api', '--paginate', '--slurp',
-                                       f'repos/1kuna/mycelium/actions/runs/{number}/attempts/{attempt}/jobs?per_page=100'))
-                passed = {job['name'] for page in pages for job in page['jobs']
-                          if job['status'] == 'completed' and job['conclusion'] == 'success'}
-                missing = [name for name in RELEASE_JOBS if name not in passed]
-                if missing:
-                    raise ValueError(f'no passing {", ".join(missing)} check for {commit} in main-quick run {number}')
-                # A push may have appeared while we read the dispatch jobs.
-                if evidence['event'] == 'workflow_dispatch' and latest_ci_run(commit, 'push'):
+                failed += [name for name in RELEASE_JOBS if name not in jobs]
+            if failed and evidence['conclusion'] == 'cancelled':
+                raise ValueError(f'main-quick run {number} for {commit} was cancelled, usually because a newer commit '
+                                 'replaced it; deploy a newer commit')
+            if failed:
+                raise ValueError(f'no passing {", ".join(failed)} check for {commit} in main-quick run {number}')
+            if len(done) == len(RELEASE_JOBS):
+                # A push might have appeared while we read the manual run.
+                if main and not saw_push and main_push() is not None:
                     saw_push = True
                     continue
-                print(f'ci: {", ".join(RELEASE_JOBS)} passed in main-quick run {number}', file=out, flush=True)
+                print(f'ci: {", ".join(done)} passed in main-quick run {number}', file=out, flush=True)
                 return
         elif time.monotonic() > deadline:
             if saw_push:
@@ -391,7 +396,7 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
                 check_real_mac(evidence)
                 if proof:
                     proof.result()
-                check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT)
+                check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT, target.get('main', True))
             t = mark('tests', t)
             target.update(artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
             save(intent, target)
