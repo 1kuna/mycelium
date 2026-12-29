@@ -515,12 +515,14 @@ type base struct {
 // machine is the live file. Pages in it may be newer than the recorded entry,
 // and the entries that follow bring the rest there.
 type baseStore struct {
-	queue *store.Claim
-	live  *pageFile
-	log   *raftLog
-	mu    sync.Mutex
-	fail  func(error)                       // ends the member
-	noted atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
+	queue   *store.Claim
+	live    *pageFile
+	log     *raftLog
+	mu      sync.Mutex
+	catchup catchup
+	room    func() bool
+	fail    func(error)                       // ends the member
+	noted   atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
 }
 
 var (
@@ -631,6 +633,8 @@ func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
 
 // Open has raft send the live file, proven page by page.
 func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := b.live.missing(); err != nil {
 		return nil, nil, err
 	}
@@ -667,10 +671,9 @@ func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
 		w.CloseWithError(err)
 	}()
 	// The file can grow meanwhile. The entries that follow bring the rest.
-	return &at.SnapshotMeta, struct {
-		io.Reader
-		io.Closer
-	}{io.LimitReader(r, at.Size), r}, nil
+	s := &transfer{Reader: io.LimitReader(r, at.Size), stream: r, base: b}
+	b.retain(s)
+	return &at.SnapshotMeta, s, nil
 }
 
 func (b *baseStore) Create(v raft.SnapshotVersion, index, term uint64, c raft.Configuration, ci uint64, _ raft.Transport) (raft.SnapshotSink, error) {
@@ -710,6 +713,9 @@ func (s *baseSink) Close() (err error) {
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
+	if s.b.holding() {
+		return raft.ErrNothingNewToSnapshot
+	}
 	if err := s.b.newer(s.SnapshotMeta); err != nil {
 		return err
 	}
