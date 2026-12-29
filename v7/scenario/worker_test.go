@@ -165,7 +165,13 @@ func newLiveConfigured(t *testing.T, devices []probe.FakeDevice, cfg dev.QueueCo
 	var b [6]byte
 	rand.Read(b[:])
 	l := &live{t: t, ctx: t.Context(), root: t.TempDir(), workers: map[string]*liveWorker{}, marker: "myce-scenario-" + hex.EncodeToString(b[:])}
-	cfg.DB, cfg.Clock, cfg.Retention = filepath.Join(l.root, "queue", "queue.db"), contract.SystemClock{}, core.DefaultFileRetention
+	cfg.DB = filepath.Join(l.root, "queue", "queue.db")
+	if cfg.Clock == nil {
+		cfg.Clock = contract.SystemClock{}
+	}
+	if cfg.Retention == 0 {
+		cfg.Retention = core.DefaultFileRetention
+	}
 	l.queue = cfg
 	l.openQueue()
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
