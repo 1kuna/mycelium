@@ -455,5 +455,9 @@ func TestBackupHealthShowsOverdueVerification(t *testing.T) {
 			}
 		}
 	}}
-	n.backup.runPasses(ctx, backupConfig{Directory: t.TempDir(), IntervalSeconds: int64(interval / time.Second)})
+	dir := filepath.Join(t.TempDir(), "backup")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	n.backup.runPasses(ctx, backupConfig{Directory: dir, IntervalSeconds: int64(interval / time.Second)})
 }
