@@ -17,6 +17,7 @@ Pause only for real stops; order work with `after:`.
 
 `myce host off HOST --reason TEXT` holds a host for your agent session.
 `myce host on HOST` releases your hold and lists any that remain.
+If your hold is still listed after changing sessions, run `myce host on HOST --hold ID`.
 
 For automated control, use the same
 [pause and resume routes](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#pause-queued-work)

@@ -670,6 +670,9 @@ func (s *server) hostOff(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if st.MaintenanceReleased {
+		w.Header().Set(contract.HeaderMaintenanceReleased, "true")
+	}
 	reply(w, st)
 }
 

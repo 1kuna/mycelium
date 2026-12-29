@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -122,7 +123,7 @@ func host(ctx context.Context, s stdio, args []string) error {
 	}
 	r.Machine, r.Device = f.Arg(0), f.Arg(1)
 	if action == "on" || action == "off" && r.Hold == nil {
-		r.Owner = agentSession()
+		r.Owner = maintenanceOwner()
 	}
 	c, err := a.client()
 	if err != nil {
@@ -134,7 +135,12 @@ func host(ctx context.Context, s stdio, args []string) error {
 		read += "?detail=full"
 	}
 	var raw []byte
-	if action != "status" {
+	var released bool
+	if action == "on" {
+		var reply client.RawResponse
+		err = c.Call(ctx, http.MethodPost, path, r, &reply)
+		raw, released = reply.Body, reply.Header.Get(contract.HeaderMaintenanceReleased) == "true"
+	} else if action != "status" {
 		err = c.Call(ctx, http.MethodPost, path, r, &raw)
 	}
 	if err == nil {
@@ -156,7 +162,54 @@ func host(ctx context.Context, s stdio, args []string) error {
 	if raw != nil {
 		err = errors.Join(printRaw(s.out, raw), err)
 	}
+	if err == nil && action == "on" {
+		err = remainingMaintenance(s.err, r, raw, released)
+	}
 	return err
+}
+
+func remainingMaintenance(out io.Writer, request contract.HostOff, raw []byte, released bool) error {
+	var st contract.HostState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return err
+	}
+	printHold := func(id, device, owner, reason string, since time.Time) {
+		scope := request.Machine
+		if device != "" {
+			scope += "/" + device
+		}
+		if owner == "" {
+			owner = "shell or older client"
+		}
+		when := "creation time unknown"
+		if !since.IsZero() {
+			when = "since " + since.Local().Format(time.RFC3339)
+		}
+		fmt.Fprintln(out, redact(fmt.Sprintf("%q is still held by %q (%s): %q. To lift: myce host on %s --hold %s",
+			scope, owner, when, reason, maintenanceArg(request.Machine), maintenanceArg(id))))
+	}
+	blocked := false
+	for _, h := range st.Maintenance {
+		if request.Device == "" || h.Device == "" || h.Device == request.Device {
+			blocked = true
+			printHold(h.ID, h.Device, h.Owner, h.Reason, h.Since)
+		}
+	}
+	for _, h := range st.Holds {
+		blocked = true
+		printHold(h.ID, "", "timed hold", h.Reason, time.Time{})
+	}
+	if blocked && request.Lift == "" && !released {
+		return errors.New("no maintenance hold was released")
+	}
+	return nil
+}
+
+func maintenanceArg(value string) string {
+	if value != "" && strings.Trim(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-") == "" {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody unchanged")

@@ -2100,8 +2100,10 @@ myce host on HOST DEVICE
 
 Plain `host off` keeps one hold per agent session on the host or device.
 `host on` releases that session's hold and shows any remaining owners,
-reasons and hold IDs. Older clients and shells without an agent session
-share a separate hold. To deliberately lift any one hold, use
+reasons, creation times where known, and commands to lift them. If holds
+remain and yours could not be released, the command exits nonzero. Older
+clients and shells without an agent session share a separate hold. To lift
+one specific hold, use
 `myce host on HOST --hold ID`. The queue logs explicit maintenance lifts.
 
 For a **timed hold**, name the exceptions once on the machine.
@@ -2130,12 +2132,17 @@ If a release needs to check its packages on a machine held for its project, use
 `--only PROJECT,extension-check`. This also allows other projects' package
 checks, which are usually short.
 
-Holds follow the machine ID across departure and rejoin. Before returning
+Timed holds follow the machine ID across departure and rejoin. Before returning
 to a queue release without timed holds, list them with `myce host status HOST`
 for each affected machine. **The old queue stops enforcing them.** Wait for
 expiry or arrange ordinary maintenance first if the restriction must continue.
 The records survive older machine writes. Returning to a supporting release
 restores enforcement until the original deadline.
+
+Before rolling back to a queue without per-session maintenance, record
+the plain holds and coordinate with their owners. The older queue uses one
+reason per host or device. Its next machine write drops the individual records,
+and one `host on` can reopen the host for everyone.
 
 Production waits when its eligible hosts are disabled. Explicit start and
 give-up deadlines still apply. Host status shows the installed

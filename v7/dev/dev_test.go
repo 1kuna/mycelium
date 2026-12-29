@@ -817,18 +817,34 @@ func TestDevMaintenanceAndPauseControls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	code := Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", `
-unset CLAUDE_CODE_SESSION_ID T3CODE_THREAD_ID
-export CODEX_THREAD_ID=first-fixture
+unset CLAUDE_CODE_SESSION_ID CODEX_SESSION_ID CODEX_THREAD_ID T3CODE_THREAD_ID
+myce host off fake-1 --reason "shared hold fixture" >/dev/null
+export CLAUDE_CODE_SESSION_ID=11111111-1111-4111-8111-111111111111
+if myce host on fake-1 > shared 2> advice; then exit 1; fi
+grep -q '"off":"shared hold fixture"' shared
+grep -q 'shell or older client' advice
+id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' shared)
+test -n "$id"
+myce host on fake-1 --hold "$id" >/dev/null
 myce host off fake-1 --reason "maintenance A" --wait > first
 myce host off fake-1 --reason "maintenance A" > retry
 id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' first)
 test -n "$id"
 grep -q "$id" retry
-export CODEX_THREAD_ID=second-fixture
+export CODEX_THREAD_ID=22222222-2222-4222-8222-222222222222
 myce host off fake-1 --reason "maintenance B" > second
+grep -q '"off":"2 maintenance holds"' second
 grep -q 'maintenance A' second
 grep -q 'maintenance B' second
-export CODEX_THREAD_ID=first-fixture
+myce status | grep -q '2 maintenance holds'
+(export CODEX_THREAD_ID=33333333-3333-4333-8333-333333333333
+ if myce host on fake-1 > unchanged 2> advice; then exit 1; fi)
+grep -q '"off":"2 maintenance holds"' unchanged
+grep -q 'Claude 11111111-1111-4111-8111-111111111111' advice
+grep -q 'Codex 22222222-2222-4222-8222-222222222222' advice
+grep -q 'since ' advice
+grep -q 'myce host on fake-1 --hold ' advice
+unset CODEX_THREAD_ID
 myce host on fake-1 > partial
 grep -q '"off":"maintenance B"' partial
 if grep -q 'maintenance A' partial; then exit 1; fi
@@ -852,7 +868,7 @@ grep -q '2099-01-01' extended
 myce resume "$piece" > inherited
 grep -q '"state":"paused"' inherited
 grep -q 'extended deadline' inherited
-export CODEX_THREAD_ID=second-fixture
+export CODEX_THREAD_ID=22222222-2222-4222-8222-222222222222
 myce host on fake-1 > open
 if grep -q '"off":' open; then exit 1; fi
 myce resume "$job" >/dev/null

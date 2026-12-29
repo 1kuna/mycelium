@@ -47,8 +47,13 @@ func TestPlainMaintenanceOwnersSurviveLostReplyAndRestart(t *testing.T) {
 				t.Fatalf("retry changed the hold: %+v (was %+v)", got, original)
 			}
 			second := contract.HostOff{Device: device, Off: true, Owner: "agent-b", Reason: "measure hardware"}
-			if got := change(second).Maintenance; len(got) != 3 || got[1] != original[1] || got[2].Owner != second.Owner || got[2].Reason != second.Reason {
-				t.Fatalf("second operator changed existing holds: %+v", got)
+			st := change(second)
+			if got := st.Maintenance; len(got) != 3 || got[1] != original[1] || got[2].Owner != second.Owner || got[2].Reason != second.Reason ||
+				!got[2].Since.Equal(e.clock.Now()) {
+				t.Fatalf("second operator changed existing holds or lost its creation time: %+v", got)
+			}
+			if device == "" && st.Off != "3 maintenance holds" || device != "" && st.DevicesOff[device] != "3 maintenance holds" {
+				t.Fatalf("summary hid concurrent holds: %+v", st)
 			}
 			// Previous-release on requests can still release their own hold.
 			change(contract.HostOff{Device: device})
@@ -57,7 +62,7 @@ func TestPlainMaintenanceOwnersSurviveLostReplyAndRestart(t *testing.T) {
 			}
 			change(contract.HostOff{Owner: first.Owner, Device: device})
 			e.reopen()
-			st := change(contract.HostOff{Owner: first.Owner, Device: device})
+			st = change(contract.HostOff{Owner: first.Owner, Device: device})
 			if len(st.Maintenance) != 1 || st.Maintenance[0].Owner != second.Owner ||
 				device == "" && st.Off != second.Reason || device != "" && st.DevicesOff[device] != second.Reason {
 				t.Fatalf("second hold no longer blocks work: %+v", st)
@@ -88,13 +93,18 @@ func TestExtendFanOutPauseSurvivesLostReplyAndRestart(t *testing.T) {
 	first, later := t0.Add(time.Hour), t0.Add(2*time.Hour)
 	pause(pieces[0], contract.PauseJobRequest{Reason: "piece check", Until: &first})
 	direct := pause(pieces[1], contract.PauseJobRequest{Reason: "another piece check"})
-	prior := pause(parent.ID, contract.PauseJobRequest{Reason: "maintenance", Until: &first})
+	initialRevision := e.job(parent.ID).PauseRevision
+	initial := contract.PauseJobRequest{Reason: "maintenance", Until: &first, IfRevision: &initialRevision}
+	prior := pause(parent.ID, initial)
 	e.clock.Advance(30 * time.Minute)
-	extension := contract.PauseJobRequest{Reason: "maintenance extended", Until: &later}
+	extension := contract.PauseJobRequest{Reason: "maintenance extended", Until: &later, IfRevision: &prior.PauseRevision}
 	saved := pause(parent.ID, extension) // discard the reply before retrying
 	e.reopen()
 	if j := pause(parent.ID, extension); j.PauseRevision != saved.PauseRevision || j.PauseRevision == prior.PauseRevision {
 		t.Fatalf("pause revision after retry = %d, first pause %d, extension %d", j.PauseRevision, prior.PauseRevision, saved.PauseRevision)
+	}
+	if _, err := e.q.Pause(e.ctx, parent.ID, initial); code(err) != "job_pause_revision_conflict" {
+		t.Fatalf("late retry replaced the newer pause: %v", err)
 	}
 	j, err := e.q.Resume(e.ctx, pieces[1], contract.ResumeJobRequest{IfRevision: direct.PauseRevision})
 	if err != nil || j.State != contract.StatePaused || j.Pause.Parent != parent.ID || j.Hold == nil ||

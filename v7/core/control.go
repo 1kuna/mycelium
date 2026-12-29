@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"maps"
 	"slices"
@@ -295,6 +296,8 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, err
 		return nil, apiErr(409, "job_pause_conflict", "this pause requires resolving the job's recorded blocker")
 	case j.Pause != nil && j.Pause.Parent == "" && j.Pause.Reason == r.Reason && sameTime(j.Pause.Until, r.Until):
 		return j, nil // the original reply may have been lost
+	case r.IfRevision != nil && *r.IfRevision != j.PauseRevision:
+		return nil, apiErr(409, "job_pause_revision_conflict", "the pause changed; read the job before changing it again")
 	case r.Until != nil && !r.Until.After(now):
 		return nil, fieldErr("job_pause_invalid", "until", "until must be a future absolute time")
 	case !paused && j.State != contract.StateQueued && !(r.Yield && (j.State == contract.StateRunning || j.State == contract.StateStopping)):
@@ -622,7 +625,7 @@ func (q *Queue) setMaintenance(r contract.HostOff, holds []contract.MaintenanceH
 			reason = "maintenance"
 		}
 		if index < 0 {
-			holds = append(holds, contract.MaintenanceHold{ID: newID(), Owner: r.Owner, Device: r.Device, Reason: reason, ExpectedReturn: r.ExpectedReturn})
+			holds = append(holds, contract.MaintenanceHold{ID: newID(), Owner: r.Owner, Device: r.Device, Reason: reason, Since: q.clock.Now(), ExpectedReturn: r.ExpectedReturn})
 		} else {
 			if !r.Stop && holds[index].Reason == reason && sameTime(holds[index].ExpectedReturn, r.ExpectedReturn) {
 				return q.hostState(r.Machine), nil
@@ -640,8 +643,11 @@ func (q *Queue) setMaintenance(r contract.HostOff, holds []contract.MaintenanceH
 		m := w.machine(r.Machine)
 		m.Maintenance = holds
 		m.Off, m.ExpectedReturn, m.DevicesOff = "", nil, nil
+		var hostHolds int
+		deviceHolds := make(map[string]int)
 		for _, h := range holds {
 			if h.Device == "" {
+				hostHolds++
 				if m.Off == "" {
 					m.Off, m.ExpectedReturn = h.Reason, h.ExpectedReturn
 				}
@@ -650,8 +656,19 @@ func (q *Queue) setMaintenance(r contract.HostOff, holds []contract.MaintenanceH
 			if m.DevicesOff == nil {
 				m.DevicesOff = make(map[string]string)
 			}
+			deviceHolds[h.Device]++
 			if m.DevicesOff[h.Device] == "" {
 				m.DevicesOff[h.Device] = h.Reason
+			}
+		}
+		// The legacy summary must not look like one specific hold when
+		// several apply. Older Mac helpers compare it to their own reason.
+		if hostHolds > 0 && len(holds) > 1 {
+			m.Off, m.ExpectedReturn = fmt.Sprintf("%d maintenance holds", len(holds)), nil
+		}
+		for device, count := range deviceHolds {
+			if count > 1 {
+				m.DevicesOff[device] = fmt.Sprintf("%d maintenance holds", count)
 			}
 		}
 		w.kick = true
@@ -667,6 +684,7 @@ func (q *Queue) setMaintenance(r contract.HostOff, holds []contract.MaintenanceH
 		return contract.HostState{}, err
 	}
 	st := q.hostState(r.Machine)
+	st.MaintenanceReleased = !r.Off && r.Lift == ""
 	st.LiftedMaintenance = lifted
 	return st, nil
 }

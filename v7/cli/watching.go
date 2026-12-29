@@ -7,12 +7,38 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 )
+
+var sessionUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+// Use a provider's conversation ID when a launcher and provider are both
+// present. In particular, a Codex child can inherit its Claude parent's ID.
+func maintenanceOwner() string {
+	for _, candidate := range []struct{ env, label string }{
+		{"CODEX_THREAD_ID", "Codex"},
+		{"CLAUDE_CODE_SESSION_ID", "Claude"},
+		{"CODEX_SESSION_ID", "Codex"},
+		{"T3CODE_THREAD_ID", "T3"},
+	} {
+		id := os.Getenv(candidate.env)
+		if id == "" {
+			continue
+		}
+		if sessionUUID.MatchString(id) {
+			return candidate.label + " " + strings.ToLower(id)
+		}
+		// Launcher IDs can include task names or paths.
+		digest := sha256.Sum256([]byte(id))
+		return fmt.Sprintf("%s session %x", candidate.label, digest[:8])
+	}
+	return ""
+}
 
 // An agent that has a command waiting for a job hears how it ends, so another
 // look tells it nothing. Each wait holds a shared lock on a file named for the
