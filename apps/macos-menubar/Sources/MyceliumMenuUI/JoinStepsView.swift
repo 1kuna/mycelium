@@ -24,6 +24,7 @@ public struct JoinStepsView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             icon(step.state)
                 .frame(width: 14)
+                .accessibilityLabel(Text(step.state.rawValue))
             VStack(alignment: .leading, spacing: 3) {
                 Text(step.title)
                     .font(.system(size: 12))
