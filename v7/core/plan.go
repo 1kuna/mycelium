@@ -960,7 +960,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 			w.job(parent.ID).PiecesRan = true
 		}
 	}
-	a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
+	a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence, CPU: m.sample.CPU}
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning
 	reason := "granted: " + st.Why

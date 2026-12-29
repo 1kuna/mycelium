@@ -124,7 +124,7 @@ func (w *worker) freeCoresLocked(a *attempt, end time.Time) {
 		g.cores = a.reading.CPUSeconds / ran
 	}
 	w.gone = append(w.gone, g)
-	w.sample.FreeCPUs = min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.sample.CPUFrom, w.sample.CPUTo))
+	creditExit(&w.sample, min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.sample.CPUFrom, w.sample.CPUTo)))
 }
 
 // freeGoneLocked does the same in a new reading, for the commands that ended
@@ -137,5 +137,14 @@ func (w *worker) freeGoneLocked(s *contract.Sample) {
 		free += g.during(s.CPUFrom, s.CPUTo)
 		return s.CPUFrom.IsZero() || !g.end.After(s.CPUFrom)
 	})
-	s.FreeCPUs = max(s.FreeCPUs, min(free, w.sample.FreeCPUs))
+	creditExit(s, max(s.FreeCPUs, min(free, w.sample.FreeCPUs)))
+}
+
+func creditExit(s *contract.Sample, free float64) {
+	if s.CPU != nil && free > s.FreeCPUs {
+		reading := *s.CPU
+		reading.ExitCredit += free - s.FreeCPUs
+		s.CPU = &reading // a check-in can still be encoding the old sample
+	}
+	s.FreeCPUs = free
 }

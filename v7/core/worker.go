@@ -1194,7 +1194,8 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	if (a.InputFetch == nil) != (b.InputFetch == nil) || a.InputFetch != nil && (a.InputFetch.Failed != b.InputFetch.Failed || a.InputFetch.Failure != b.InputFetch.Failure) {
 		return true
 	}
-	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) ||
+		int(a.FreeCPUs-a.CPU.UnverifiedExit()) != int(b.FreeCPUs-b.CPU.UnverifiedExit()) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {

@@ -15,37 +15,38 @@ import (
 // machine is one computer's room during a pass: what is measured free, less
 // what the work already there is still expected to grow into.
 type machine struct {
-	v       *contract.MachineView
-	i       int
-	pools   map[string]*room.Pool
-	cards   []*card
-	cores   float64 // most it lends
-	idle    float64 // cores nothing uses, and those lent; negative once more is asked than it has
-	lent    float64 // of idle, what work there uses beyond its charge
-	slots   int     // plain macOS job accounts left
-	setups  int     // launches its worker will still prepare at once
-	disk    disk
-	base    disk // before this pass's starts
-	holds   []*hold
-	claims  []*claim
-	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
-	wanted  map[bool]string        // work waits for it that nobody can say when it fits
-	block   *contract.Reason       // nothing new may start here now
-	refresh bool                   // waiting for the next check-in or capacity sample
-	broken  *broken
-	build   build
-	empty   int64                 // RAM there would be with none of this work there
-	noSpare bool                  // it has no GPU server ready for the next job
-	failing time.Time             // since when its worker finds none
-	asOf    time.Time             // when a forecast looks at it, if later than now
-	tight   bool                  // too short of something for any start until work leaves
-	lagged  bool                  // the reading still includes an attempt that has gone
-	large   int64                 // what a job of unknown size may turn out to take; zero when nothing says
-	relief  bool                  // its worker makes room by itself once memory runs short
-	agreed  bool                  // its starts were weighed when they were planned
-	took    []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
-	likes   map[*job]sizes
-	cpuPeak int64 // largest recent measured CPU peak for an enforced trial
+	v        *contract.MachineView
+	i        int
+	pools    map[string]*room.Pool
+	cards    []*card
+	cores    float64 // most it lends
+	idle     float64 // cores nothing uses, and those lent; negative once more is asked than it has
+	lent     float64 // of idle, what work there uses beyond its charge
+	exitIdle float64 // apparent idle cores credited to an exit while the host was busy
+	slots    int     // plain macOS job accounts left
+	setups   int     // launches its worker will still prepare at once
+	disk     disk
+	base     disk // before this pass's starts
+	holds    []*hold
+	claims   []*claim
+	queued   map[bool]time.Duration // work waiting for it, on its GPUs or not
+	wanted   map[bool]string        // work waits for it that nobody can say when it fits
+	block    *contract.Reason       // nothing new may start here now
+	refresh  bool                   // waiting for the next check-in or capacity sample
+	broken   *broken
+	build    build
+	empty    int64                 // RAM there would be with none of this work there
+	noSpare  bool                  // it has no GPU server ready for the next job
+	failing  time.Time             // since when its worker finds none
+	asOf     time.Time             // when a forecast looks at it, if later than now
+	tight    bool                  // too short of something for any start until work leaves
+	lagged   bool                  // the reading still includes an attempt that has gone
+	large    int64                 // what a job of unknown size may turn out to take; zero when nothing says
+	relief   bool                  // its worker makes room by itself once memory runs short
+	agreed   bool                  // its starts were weighed when they were planned
+	took     []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
+	likes    map[*job]sizes
+	cpuPeak  int64 // largest recent measured CPU peak for an enforced trial
 }
 
 type card struct {
@@ -279,6 +280,10 @@ func (p *pass) account(m *machine) {
 	m.lent = m.idle - min(m.cores-used, v.Sample.FreeCPUs-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
+	}
+	if credit := v.Sample.CPU.UnverifiedExit(); credit > 0 {
+		verified := min(m.cores-used, v.Sample.FreeCPUs-credit+lent-unread)
+		m.exitIdle = max(0, m.idle-verified)
 	}
 	// Work on its way here holds its place until it lands.
 	for _, o := range p.s.Machines {
@@ -704,7 +709,8 @@ func (h *hold) guesses() bool {
 // shares those that work of its own rank or lower uses, but not with others
 // that came this way, or one machine could get all that another had.
 func (m *machine) gains(r *route, g gone) bool {
-	idle, outranked := m.gets(r.j, m.spare(g), g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
+	spare := m.spareFor(r, g)
+	idle, outranked := m.gets(r.j, spare, g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
 	if r.j.v.CutOff {
 		left := m.cores
@@ -725,7 +731,7 @@ func (m *machine) gains(r *route, g gone) bool {
 		return r.width > 0 || !sated
 	}
 	below := m.below(r.j.tier, g)
-	room := m.gets(r.j, m.spare(g)+below, g) // stopping what it outranks would add nothing to this
+	room := m.gets(r.j, spare+below, g) // stopping what it outranks would add nothing to this
 	if outranked || r.width > 0 || want <= room+1e-9 {
 		return !outranked || want <= room+1e-9
 	}
@@ -777,6 +783,17 @@ func (h *hold) asks() float64 {
 // cutOff says whether h's job came here because its machine went silent.
 func (h *hold) cutOff() bool {
 	return h.a != nil && h.a.CutOff || h.a == nil && h.j != nil && h.j.v.CutOff
+}
+
+// spareFor leaves production, interactive and accelerator placement on
+// their existing policy. Ordinary CPU starts wait for real idle cores
+// when the last CPU reading could not distinguish saturation from backlog.
+func (m *machine) spareFor(r *route, g gone) float64 {
+	spare := m.spare(g)
+	if r.width == 0 && ordinary(r.j.v) && !r.j.v.ProductionHelper && !r.j.v.Replica && !r.j.v.ResidentStage {
+		return spare - m.exitIdle
+	}
+	return spare
 }
 
 // spare is how many cores are unused once the work g marks is gone.

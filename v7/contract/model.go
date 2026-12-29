@@ -456,6 +456,24 @@ func (f *InputFetch) Refusal(id string) string {
 	return f.Refused[id]
 }
 
+// CPUReading separates measured idle cores from the credit for a process
+// that exited after the measured interval began.
+type CPUReading struct {
+	At         time.Time `json:"at"`
+	Idle       float64   `json:"idle"`
+	ExitCredit float64   `json:"exit_credit,omitempty"`
+}
+
+// UnverifiedExit is credit that cannot stand in for a new reading. If the old
+// interval did not show even one spare core, queued threads may have taken
+// the exiting process's cores immediately.
+func (c *CPUReading) UnverifiedExit() float64 {
+	if c != nil && c.Idle < 1 {
+		return c.ExitCredit
+	}
+	return 0
+}
+
 // Sample is one live reading, taken together.
 type Sample struct {
 	InputFetch     *InputFetch     `json:"input_fetch,omitempty"`
@@ -467,6 +485,7 @@ type Sample struct {
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
 	Relieves       bool            `json:"relieves,omitempty"`              // the worker makes room by itself once memory runs short, so work there may count for less than its grant
+	CPU            *CPUReading     `json:"cpu,omitempty"`                   // nil on older workers
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
 	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using

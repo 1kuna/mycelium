@@ -133,7 +133,7 @@ func (p *pass) lacks(r *route) string {
 	case r.slot && m.slots < 1:
 		return "plain macOS job accounts are in use"
 	case !m.gains(r, nil):
-		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.idle))
+		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.spareFor(r, nil)))
 	case m.shortAtOnce(r):
 		return fmt.Sprintf("needs %s of RAM free at once to start beside the work on the cuda device: %s is free or can be freed, and %s more is file cache its worker can't free%s",
 			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim), m.holders("ram"))

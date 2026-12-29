@@ -879,8 +879,9 @@ type Directive struct {
 // PlanSample identifies the worker reading used to grant a reservation.
 // A successor can inherit custody, but starts its own sequence at one.
 type PlanSample struct {
-	Session  string `json:"session"`
-	Sequence uint64 `json:"sequence"`
+	Session  string      `json:"session"`
+	Sequence uint64      `json:"sequence"`
+	CPU      *CPUReading `json:"cpu,omitempty"`
 }
 
 // LaunchVersion identifies verified launch metadata. The digest commits

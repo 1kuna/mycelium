@@ -229,6 +229,9 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	}
 	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
+	if !s.CPUTo.IsZero() {
+		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs}
+	}
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false
