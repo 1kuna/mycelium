@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"strconv"
 	"strings"
@@ -353,7 +352,7 @@ func setBackground(pid int, background bool) error {
 // seconds, and disk bytes where the kernel lets this user see them.
 func sessionUsage(pid int, birth string) (usage, error) {
 	root, err := os.OpenRoot(fmt.Sprintf("/proc/%d", pid))
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+	if errors.Is(err, os.ErrNotExist) {
 		return usage{}, syscall.ESRCH
 	}
 	if err != nil {
@@ -414,7 +413,15 @@ func groupRSS(root *os.Root, pid int) (uint64, error) {
 	if !errors.Is(err, syscall.ESRCH) {
 		return rss, err
 	}
-	tasks, err := readProcTasks(root.FS())
+	dir, err := root.Open("task")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return 0, syscall.ESRCH
+		}
+		return 0, err
+	}
+	defer dir.Close()
+	tasks, err := dir.ReadDir(-1)
 	if err != nil {
 		return 0, err
 	}
@@ -453,14 +460,6 @@ func groupRSS(root *os.Root, pid int) (uint64, error) {
 	return 0, fmt.Errorf("memory for process %d (%s threads): %w", pid, f[17], syscall.EAGAIN)
 }
 
-func readProcTasks(proc fs.FS) ([]fs.DirEntry, error) {
-	tasks, err := fs.ReadDir(proc, "task")
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-		return nil, syscall.ESRCH
-	}
-	return tasks, err
-}
-
 func taskRSS(file *os.File, err error) (uint64, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
@@ -494,7 +493,7 @@ func taskRSS(file *os.File, err error) (uint64, error) {
 			complete = true
 		}
 	}
-	if err := sc.Err(); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+	if err := sc.Err(); errors.Is(err, syscall.ESRCH) {
 		return 0, syscall.ESRCH
 	} else if err != nil {
 		return 0, err
