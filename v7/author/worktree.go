@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"mycelium/v7/localfs"
 )
 
 const UnstagedNote = "Unstaged new files stay here. Use git add FILE or --input FILE=FILE to send them."
@@ -82,17 +84,7 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	}
 	real, err := os.Open(under(root, strings.TrimRight(string(current), "\r\n")))
 	if err == nil {
-		// Git rechecks same-size edits when the file is as new as the index.
-		// A freshly timestamped copy would make those entries look clean.
-		info, statErr := real.Stat()
-		data, readErr := io.ReadAll(real)
-		if err := errors.Join(statErr, readErr, real.Close()); err != nil {
-			return "", nil, err
-		}
-		if err := os.WriteFile(index, data, 0600); err != nil {
-			return "", nil, err
-		}
-		if err := os.Chtimes(index, info.ModTime(), info.ModTime()); err != nil {
+		if err := errors.Join(copyWorktreeIndex(real, index), real.Close()); err != nil {
 			return "", nil, err
 		}
 		if s.trackedOnly {
@@ -193,6 +185,29 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 		return "", nil, refusal(64, fmt.Sprintf("a production job needs committed source, so its result can be traced to exact code. Commit or remove %s first, or run without production priority", strings.Join(names[:min(5, len(names))], ", ")))
 	}
 	return tree, sent, nil
+}
+
+func copyWorktreeIndex(real *os.File, dest string) error {
+	info, err := real.Stat()
+	if err != nil {
+		return err
+	}
+	if localfs.CloneFile(real, dest) == nil {
+		if err := os.Chmod(dest, 0600); err != nil {
+			return err
+		}
+	} else {
+		data, err := io.ReadAll(real)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(dest, data, 0600); err != nil {
+			return err
+		}
+	}
+	// Git rechecks same-size edits when the file is as new as the index.
+	// A freshly timestamped copy would make those entries look clean.
+	return os.Chtimes(dest, info.ModTime(), info.ModTime())
 }
 
 // JobSource finds what this checkout sent for a job, or nil when another
