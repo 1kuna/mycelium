@@ -1177,6 +1177,10 @@ func (s *Stager) PruneStaging() error {
 		if entry.IsDir() && entry.Name() == "partial" {
 			continue
 		}
+		if entry.IsDir() && entry.Name() == "public-models" {
+			s.pruneModelReceipts()
+			continue
+		}
 		err = errors.Join(err, os.RemoveAll(filepath.Join(root, entry.Name())))
 	}
 	return err
@@ -1310,8 +1314,11 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
 		return false, err
 	}
-	if kind == "files" && !s.private {
+	switch {
+	case kind == "files" && !s.private:
 		s.chunks.remove(name)
+	case kind == "trees" && !s.private:
+		_ = os.Remove(modelReceipt(s.root, name))
 	}
 	s.evictions.Add(1)
 	return true, os.RemoveAll(s.usesDir(key))

@@ -110,14 +110,14 @@ esac
                     if result == 'expired':
                         self.assertEqual(gate.returncode, 125)
 
-    def test_linux_gate_refuses_dirty_adapter_before_submission(self):
+    def test_linux_gate_submits_with_uncommitted_adapter_changes(self):
         root, run = self.linux_gate()
         (root / '.mycelium/adapter.yaml').write_text('edited command\n')
-        for mode in ('quick', 'full'):
-            gate = run(mode, result=mode)
-            self.assertNotEqual(gate.returncode, 0)
-            self.assertIn('adapter', gate.stderr)
-            self.assertEqual(gate.stdout, '')
+        for mode, entry in (('quick', 'mycelium-gate-quick'), ('full', 'mycelium-gate-full-linux')):
+            with self.subTest(mode=mode):
+                gate = run(mode, result=mode)
+                self.assertEqual(gate.returncode, 0, gate.stderr)
+                self.assertEqual(gate.stdout.splitlines()[0], f'run --entry {entry}')
 
     def test_gate_wrapper(self):
         script = Path(__file__).resolve().with_name('gate-profile.sh')

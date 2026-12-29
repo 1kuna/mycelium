@@ -302,6 +302,39 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	return out.String(), errOut.String(), code
 }
 
+func TestHostMaintenanceOnOlderQueue(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "11111111-1111-4111-8111-111111111111")
+	for _, action := range []string{"off", "on"} {
+		t.Run(action, func(t *testing.T) {
+			var rejected, accepted atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request contract.HostOff
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Off != (action == "off") {
+					t.Errorf("unexpected maintenance request: %+v %v", request, err)
+					http.Error(w, "bad maintenance request", http.StatusBadRequest)
+					return
+				}
+				if request.Owner != "" {
+					rejected.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+					send(w, contract.APIError{Code: contract.CodeRequestInvalid, Field: "owner"})
+					return
+				}
+				accepted.Add(1)
+				send(w, contract.HostState{Machine: "fixture", Holds: []contract.HostHold{{ID: "timer", Reason: "timed fixture"}}})
+			}))
+			defer srv.Close()
+			out, diagnostic, code := runCLI(t, srv.URL, "", "host", action, "fixture")
+			if code != 0 || !strings.Contains(out, `"machine":"fixture"`) || rejected.Load() != 1 || accepted.Load() != 1 {
+				t.Fatalf("exit %d: %q %q (%d rejected, %d accepted)", code, out, diagnostic, rejected.Load(), accepted.Load())
+			}
+			if action == "on" && !strings.Contains(diagnostic, "timed fixture") {
+				t.Fatalf("timed hold missing from advice: %q", diagnostic)
+			}
+		})
+	}
+}
+
 func TestHostWaitTimeout(t *testing.T) {
 	for _, action := range []string{"status", "off"} {
 		t.Run(action, func(t *testing.T) {

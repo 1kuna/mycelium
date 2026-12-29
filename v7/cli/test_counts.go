@@ -17,6 +17,10 @@ var (
 
 func testCounts(lines []string) string {
 	xctest, swiftTesting := swiftCounts(lines)
+	return testCountsWithSwift(lines, xctest, swiftTesting)
+}
+
+func testCountsWithSwift(lines []string, xctest, swiftTesting runnerCount) string {
 	var totals []string
 	hasTests := xctest.count > 0 || swiftTesting.count > 0
 	for _, line := range lines[max(0, len(lines)-40):] {
@@ -45,40 +49,51 @@ type runnerCount struct {
 	last  string
 }
 
-func swiftCounts(lines []string) (xctest, swiftTesting runnerCount) {
-	var fallback runnerCount
-	allTests := false
+func swiftCounts(lines []string) (runnerCount, runnerCount) {
+	var swift swiftLogCounts
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if match := xctestCount.FindStringSubmatch(line); match != nil {
-			count, err := strconv.Atoi(match[1])
-			if err == nil {
-				if count > 0 || fallback.count == 0 {
-					fallback = runnerCount{count, 1, line}
-				}
-				if allTests {
-					xctest.count += count
-					xctest.runs++
-					xctest.last = line
-				}
+		swift.add(line)
+	}
+	return swift.totals()
+}
+
+type swiftLogCounts struct {
+	xctest, testing, fallback runnerCount
+	allTests                  bool
+}
+
+func (s *swiftLogCounts) add(line string) {
+	line = strings.TrimSpace(line)
+	if match := xctestCount.FindStringSubmatch(line); match != nil {
+		count, err := strconv.Atoi(match[1])
+		if err == nil {
+			if count > 0 || s.fallback.count == 0 {
+				s.fallback = runnerCount{count, 1, line}
+			}
+			if s.allTests {
+				s.xctest.count += count
+				s.xctest.runs++
+				s.xctest.last = line
 			}
 		}
-		if match := swiftTestingCount.FindStringSubmatch(line); match != nil {
-			if count, err := strconv.Atoi(match[1]); err == nil {
-				swiftTesting.count += count
-				swiftTesting.runs++
-				swiftTesting.last = line
-			}
+	}
+	if match := swiftTestingCount.FindStringSubmatch(line); match != nil {
+		if count, err := strconv.Atoi(match[1]); err == nil {
+			s.testing.count += count
+			s.testing.runs++
+			s.testing.last = line
 		}
-		// XCTest repeats the same count for the test bundle and its enclosing
-		// "All tests" suite. Only the enclosing suite counts toward the total.
-		allTests = strings.HasPrefix(line, "Test Suite 'All tests' passed") ||
-			strings.HasPrefix(line, "Test Suite 'All tests' failed")
 	}
-	if xctest.runs == 0 {
-		xctest = fallback
+	// XCTest repeats the bundle total in its enclosing "All tests" suite.
+	s.allTests = strings.HasPrefix(line, "Test Suite 'All tests' passed") ||
+		strings.HasPrefix(line, "Test Suite 'All tests' failed")
+}
+
+func (s swiftLogCounts) totals() (runnerCount, runnerCount) {
+	if s.xctest.runs == 0 {
+		return s.fallback, s.testing
 	}
-	return xctest, swiftTesting
+	return s.xctest, s.testing
 }
 
 func swiftCountLine(xctest, swiftTesting runnerCount, hasTests bool) string {

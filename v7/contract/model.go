@@ -2136,6 +2136,7 @@ const (
 	StopCancel   StopCause = "cancel"
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
+	StopSidecar  StopCause = "sidecar_failed"
 	StopPause    StopCause = "pause" // myce pause --yield
 	StopForm     StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
 	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving

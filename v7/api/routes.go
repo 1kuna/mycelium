@@ -258,15 +258,61 @@ func (s *server) logs(w http.ResponseWriter, r *http.Request) {
 		after = n
 	}
 	id := r.PathValue("id")
-	logs, err := s.q.Logs(r.Context(), id, after)
+	page, err := s.q.LogPage(r.Context(), id, after, contract.LogPageRows)
 	if err != nil {
 		s.failJob(w, err, id)
 		return
 	}
-	if logs == nil {
-		logs = []contract.Log{}
+	if r.URL.Query().Get("page") == "1" {
+		reply(w, page)
+		return
 	}
-	reply(w, logs)
+	s.legacyLogs(w, r, id, page)
+}
+
+// Older clients stop after any array shorter than 256 rows. Keep that
+// framing by streaming bounded pages to the writer, with no read transaction
+// open during network I/O.
+func (s *server) legacyLogs(w http.ResponseWriter, r *http.Request, id string, page contract.LogPage) {
+	w.Header().Set("Content-Type", "application/json")
+	count := 0
+	for {
+		data, err := json.Marshal(page.Chunks)
+		if err != nil {
+			logReplyFailed(w, err)
+			return
+		}
+		if count > 0 {
+			if len(page.Chunks) == 0 {
+				data = data[1:] // just close the array
+			} else {
+				data[0] = ','
+			}
+		}
+		count += len(page.Chunks)
+		done := page.Next == 0 || count == contract.LogPageRows
+		if done {
+			data = append(data, '\n')
+		} else {
+			data = data[:len(data)-1] // the next write continues the array
+		}
+		if _, err := w.Write(data); err != nil || done {
+			return
+		}
+		page, err = s.q.LogPage(r.Context(), id, page.Next, contract.LogPageRows-count)
+		if err != nil {
+			logReplyFailed(w, err)
+			return
+		}
+	}
+}
+
+// A streaming reply may already have started. Leave the JSON incomplete so
+// clients report a read error instead of treating it as the end of the log.
+func logReplyFailed(w http.ResponseWriter, err error) {
+	if f, ok := w.(*failure); ok {
+		f.cause = err
+	}
 }
 
 func (s *server) attachNotify(w http.ResponseWriter, r *http.Request) {
@@ -669,6 +715,9 @@ func (s *server) hostOff(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		fail(w, err)
 		return
+	}
+	if !body.Off && body.Action == "" {
+		w.Header().Set(contract.HeaderMaintenanceReleased, strconv.FormatBool(st.MaintenanceReleased))
 	}
 	reply(w, st)
 }

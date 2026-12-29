@@ -114,10 +114,11 @@ type Job struct {
 // PipelineMember links a stage's ordinary resident jobs and logical item jobs.
 type PipelineMember struct {
 	contract.PipelineJob
-	Index  int                      `json:"index"`
-	Units  int                      `json:"units,omitempty"`
-	Inputs []string                 `json:"inputs,omitempty"`
-	Launch *contract.PipelineLaunch `json:"launch,omitempty"`
+	Index    int                          `json:"index"`
+	Units    int                          `json:"units,omitempty"`
+	Inputs   []string                     `json:"inputs,omitempty"`
+	Launch   *contract.PipelineLaunch     `json:"launch,omitempty"`
+	Prepared *contract.PipelineSettlement `json:"prepared,omitempty"` // verified outputs held until the scoped deletion receipt
 }
 
 // PieceHold is the pause a piece of fan-out p holds while p is paused: p's
@@ -460,21 +461,22 @@ type Machine struct {
 	CachedResults        []CachedResult `json:"cached_results,omitempty"` // transfer hints until the next inventory
 	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"`
 
-	ID             string             `json:"id"`
-	Session        string             `json:"session,omitempty"`
-	Ledger         string             `json:"ledger,omitempty"`
-	Previous       []string           `json:"previous_sessions,omitempty"` // sessions Session took over that custody may still name; see core.Checkin
-	Version        string             `json:"version,omitempty"`
-	Inventory      contract.Inventory `json:"inventory"`
-	Role           string             `json:"role,omitempty"`
-	Off            string             `json:"off,omitempty"`
-	ExpectedReturn *time.Time         `json:"expected_return,omitempty"`
-	DevicesOff     map[string]string  `json:"devices_off,omitempty"`
-	Leaving        bool               `json:"leaving,omitempty"`
-	FirstSeen      time.Time          `json:"first_seen"`
-	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
-	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
-	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
+	ID             string                     `json:"id"`
+	Session        string                     `json:"session,omitempty"`
+	Ledger         string                     `json:"ledger,omitempty"`
+	Previous       []string                   `json:"previous_sessions,omitempty"` // sessions Session took over that custody may still name; see core.Checkin
+	Version        string                     `json:"version,omitempty"`
+	Inventory      contract.Inventory         `json:"inventory"`
+	Role           string                     `json:"role,omitempty"`
+	Off            string                     `json:"off,omitempty"`
+	ExpectedReturn *time.Time                 `json:"expected_return,omitempty"`
+	DevicesOff     map[string]string          `json:"devices_off,omitempty"`
+	Maintenance    []contract.MaintenanceHold `json:"maintenance,omitempty"`
+	Leaving        bool                       `json:"leaving,omitempty"`
+	FirstSeen      time.Time                  `json:"first_seen"`
+	Preparations   []*Preparation             `json:"preparations,omitempty"`  // one per build, each replaced and never edited
+	MemoryStopAt   time.Time                  `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
+	RAMFloor       uint64                     `json:"ram_floor,omitempty"`     // superseded reservation in this session
 
 	RAMFault RAMReadingFault `json:"ram_fault,omitzero"`
 

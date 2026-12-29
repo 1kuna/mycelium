@@ -1115,18 +1115,18 @@ func reportHold(s stdio, w contract.WaitState, changed bool) error {
 // redacted from job output.
 func drainLogs(ctx context.Context, c *client.Client, id string, cursor *int64, visit func(contract.Log) error) error {
 	for {
-		chunks, err := c.Logs(ctx, id, *cursor)
+		page, err := c.LogPage(ctx, id, *cursor)
 		if err != nil {
 			return err
 		}
-		for _, l := range chunks {
+		for _, l := range page.Chunks {
 			l.Text = c.Redact(l.Text)
 			if err := visit(l); err != nil {
 				return err
 			}
 			*cursor = l.Seq
 		}
-		if len(chunks) < 256 {
+		if page.Next == 0 {
 			return nil
 		}
 	}
@@ -1135,7 +1135,7 @@ func drainLogs(ctx context.Context, c *client.Client, id string, cursor *int64, 
 func pause(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "pause")
 	var r contract.PauseJobRequest
-	f.StringVar(&r.Reason, "reason", "", "required pause reason")
+	f.StringVar(&r.Reason, "reason", "", "required reason for starting or updating a pause")
 	until := f.String("until", "", "absolute RFC3339 resume time")
 	f.BoolVar(&r.Yield, "yield", false, "pause a running attempt after releasing it")
 	f.BoolVar(&r.ConfirmRestart, "confirm-restart", false, "allow --yield to discard non-resumable progress")
@@ -1157,16 +1157,24 @@ func pause(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	id := f.Arg(0)
+	j, err := c.Job(ctx, f.Arg(0), "")
+	if err != nil {
+		return err
+	}
+	r.IfRevision = &j.PauseRevision
 	if r.Yield { // a yield applies only to the attempt observed here
-		j, err := c.Job(ctx, id, "")
-		if err != nil {
-			return err
-		}
-		id, r.IfAttempt = j.ID, &j.Attempt
+		r.IfAttempt = &j.Attempt
 	}
 	var raw []byte
-	if err := c.Call(ctx, http.MethodPost, client.JobPath(id, "/pause"), r, &raw); err != nil {
+	path := client.JobPath(j.ID, "/pause")
+	err = c.Call(ctx, http.MethodPost, path, r, &raw)
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Code == contract.CodeRequestInvalid && api.Field == "if_revision" {
+		// The previous queue rejects unknown fields before making any change.
+		r.IfRevision = nil
+		err = c.Call(ctx, http.MethodPost, path, r, &raw)
+	}
+	if err != nil {
 		return err
 	}
 	return printRaw(s.out, raw)

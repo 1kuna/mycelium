@@ -48,9 +48,8 @@ const (
 	localNetwork = "/Library/Preferences/com.apple.network.local-network.plist"
 	updates      = "/Library/Preferences/com.apple.SoftwareUpdate.plist"
 	// macOS 27.3 dropped the link that opened Full Disk Access directly.
-	privacy     = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
-	interval    = 5 * time.Minute
-	restartHold = "Restarting to apply macOS settings"
+	privacy  = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+	interval = 5 * time.Minute
 
 	// Command is the hidden first argument of this package's entry points.
 	Command = "__machine"
@@ -791,8 +790,12 @@ func (m *mac) restartWhenIdle(ctx context.Context, findings []Finding) error {
 		if err := os.Remove(restartPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if st.Off == restartHold {
-			_, err = m.lending(ctx, "on")
+		if id, owned := restartHoldID(st); owned {
+			if id != "" {
+				_, err = m.lending(ctx, "on", "--hold", id)
+			} else {
+				_, err = m.lending(ctx, "on")
+			}
 		}
 		return err
 	}
@@ -802,14 +805,17 @@ func (m *mac) restartWhenIdle(ctx context.Context, findings []Finding) error {
 	if _, err := os.Stat(restartPath); err == nil {
 		return errors.New("a setting still waits for a restart after this Mac restarted for it; not restarting again")
 	}
-	if st.Off != "" && st.Off != restartHold || otherWork(ctx) {
+	if otherWork(ctx) {
 		return nil
 	}
 	if st.Off == "" {
+		if len(st.Holds) != 0 || len(st.DevicesOff) != 0 {
+			return nil
+		}
 		_, err = m.lending(ctx, "off", "--reason", restartHold)
 		return err // the next check reads a report made after the hold
 	}
-	if !st.Quiescent {
+	if !restartHoldAlone(st) || !st.Quiescent {
 		return nil
 	}
 	if err := publish(restartPath, nil, 0o644); err != nil {
@@ -830,10 +836,21 @@ func otherWork(ctx context.Context) bool {
 func Hold(ctx context.Context, c *client.Client, host string) error {
 	path := "/api/hosts/" + url.PathEscape(host) + "/maintenance"
 	var st contract.HostState
-	if err := c.Call(ctx, http.MethodPost, path, contract.HostOff{Machine: host, Off: true, Reason: restartHold}, &st); err != nil {
+	if err := c.Call(ctx, http.MethodGet, path, nil, &st); err != nil {
 		return err
 	}
-	for !st.Quiescent {
+	if st.Off == "" && len(st.Holds) == 0 && len(st.DevicesOff) == 0 {
+		if err := c.Call(ctx, http.MethodPost, path, contract.HostOff{Machine: host, Off: true, Reason: restartHold}, &st); err != nil {
+			return err
+		}
+	}
+	for {
+		if !restartHoldAlone(st) {
+			return errors.New("other maintenance holds this Mac; check myce host status " + host)
+		}
+		if st.Quiescent {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -843,7 +860,6 @@ func Hold(ctx context.Context, c *client.Client, host string) error {
 			return err
 		}
 	}
-	return nil
 }
 
 func (m *mac) lending(ctx context.Context, action string, flags ...string) (contract.HostState, error) {
