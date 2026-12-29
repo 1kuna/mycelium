@@ -640,9 +640,12 @@ func TestNameFiles(t *testing.T) {
 	if err := errors.Join(os.Symlink(other+"/scene.json", other+"/set/link.json"), os.Symlink(other+"/set/deep", other+"/set/again"), os.Symlink(other+"/set", other+"/set/loop")); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 3 || !slices.Equal(n.sent, []string{other + "/set (3 files, 1 KB)"}) ||
+	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 3 ||
 		len(n.notes) != 1 || !strings.Contains(n.notes[0], "link.json -> "+other+"/scene.json") {
-		t.Fatalf("folder %v %q %q %v", n, n.sent, n.notes, err)
+		t.Fatalf("folder %v: %v", n, err)
+	}
+	if sent, _ := n.reportNamed(); !slices.Equal(sent, []string{other + "/set (3 files, 1 KB)"}) {
+		t.Fatalf("folder notice: %q", sent)
 	}
 	if _, _, err = name(false, map[string]string{"prod.env": other + "/home/prod.env"}, nil, "cat", other+"/home/prod.env"); err != nil {
 		t.Fatalf("a file sent on purpose: %v", err)
