@@ -1274,16 +1274,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
 			})
 			if err != nil {
-				if r.NeedsNodePackageLocks() && filepath.Base(tool) == r.Backend && IsInstallerExit(err) {
-					if verdict := nodeInstallerVerdict(output.tail); verdict != nil {
-						logInstallerFailure(r.Key, err, output)
-						verdict.err = err
-						failure := buildFailure(contract.CauseEnvironmentBuildFailed, verdict.detail, verdict)
-						failure.Cause.Class = "job"
-						failure.Cause.Reason = verdict.why
-						return failure
-					}
-				}
 				return installerFailure(r.Key, err, output, lock, version)
 			}
 			m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])

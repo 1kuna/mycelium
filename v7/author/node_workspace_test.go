@@ -79,17 +79,16 @@ func TestLockedNodeDefersOversizedEntryMetadata(t *testing.T) {
 }
 
 func TestYarnClassicTokenIsDetected(t *testing.T) {
-	if !secretSetting([]byte(`"//registry.example.invalid/:_authToken" "fixture-token"`), ".yarnrc") {
+	if !nodeSettingsHoldCredential([]byte(`"//registry.example.invalid/:_authToken" "fixture-token"`)) {
 		t.Fatal("a literal token in a classic Yarn setting was accepted")
 	}
-	if secretSetting([]byte(`"//registry.example.invalid/:_authToken" "${YARN_TOKEN}"`), ".yarnrc") {
+	if nodeSettingsHoldCredential([]byte(`"//registry.example.invalid/:_authToken" "${YARN_TOKEN}"`)) {
 		t.Fatal("a variable reference in a classic Yarn setting was rejected")
 	}
 }
 
 func TestYarnReleaseFitsFrozenSource(t *testing.T) {
-	const examples = `"Must be in valid uri format like dotenv://:key_1234@dotenv.org/vault/.env.vault?environment=development"; "ssh://"+user+"@"+host;`
-	data := examples + strings.Repeat("/", 3<<20)
+	data := strings.Repeat("/", 3<<20)
 	dir, _ := checkout(t, map[string]string{
 		"package.json":            `{"private":true}`,
 		"yarn.lock":               "__metadata: {version: 8}\n",
@@ -111,9 +110,7 @@ func TestYarnReleaseFitsFrozenSource(t *testing.T) {
 	if got := sub.Spec.Environment.Files[".yarn/releases/test.cjs"]; string(got) != data {
 		t.Fatalf("froze %d bytes of a %d-byte release", len(got), len(data))
 	}
-	if !frozenEnvironmentCredential("yarn", ".yarn/releases/test.cjs", []byte(`const registry = "https://fixture-user:fixture-token@registry.example.invalid";`)) {
-		t.Fatal("a literal credential in a Yarn release file was accepted")
-	}
+
 }
 
 func TestFrozenNodeRefusesLocalFileDependency(t *testing.T) {
@@ -173,9 +170,15 @@ func TestPortableLockedNodeWorkspaceFromMember(t *testing.T) {
 			}
 			if test.config == ".yarnrc.yml" {
 				writeFiles(t, dir, map[string]string{"web/.yarnrc.yml": "nodeLinker: node-modules\nnpmAuthIdent: example:secret\n"})
-				_, _, err := Portable(t.Context(), PortableOptions{
-					Command: []string{"yarn", "test"}, Project: "fixture", Resolve: true,
-				}, contract.Overrides{})
+				opts := PortableOptions{Command: []string{"yarn", "test"}, Project: "fixture", Resolve: true, Discovery: &Discovery{}}
+				sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
+				if err != nil || sub.Spec.Environment.Backend == "yarn" || !slices.ContainsFunc(opts.Discovery.Notes, func(note string) bool {
+					return strings.Contains(note, "holds a password or token") && !strings.Contains(note, "example:secret")
+				}) {
+					t.Fatalf("expected the previous toolchain with a diagnostic, got %v, %v", sub.Spec.Environment.Backend, err)
+				}
+				opts.Lock = "web/yarn.lock"
+				_, _, err = Portable(t.Context(), opts, contract.Overrides{})
 				if err == nil || !strings.Contains(err.Error(), "holds a password or token") || strings.Contains(err.Error(), "example:secret") {
 					t.Fatalf("expected a credential refusal, got %v", err)
 				}
@@ -198,30 +201,6 @@ func TestNodeSettingsWithoutSecrets(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-	}
-}
-
-func TestNodeEnvironmentAllowsUsernameOnlyURLs(t *testing.T) {
-	for _, name := range []string{"package.json", ".yarn/releases/test.cjs"} {
-		if frozenEnvironmentCredential("yarn", name, []byte(`"ssh://git@github.com/sample/example"`)) {
-			t.Errorf("%s: a username alone is not a credential", name)
-		}
-		for _, text := range []string{
-			`"https://user:password@registry.example.invalid"`,
-			`"https://fixture-token@github.com/sample/example"`,
-			`"ssh://git:fixture-token@registry.example.invalid"`,
-			`"dotenv://:fixture-token@registry.example.invalid/vault"`,
-			`"git+ssh://git@github.com/sample/example?token=fixture-token"`,
-		} {
-			if !frozenEnvironmentCredential("yarn", name, []byte(text)) {
-				t.Errorf("%s: URL credential went undetected", name)
-			}
-		}
-	}
-	for _, file := range []string{"pixi.toml", "pixi.lock"} {
-		if !frozenEnvironmentCredential("yarn", file, []byte(`"ssh://git@github.com/sample/example"`)) {
-			t.Errorf("%s: a preexisting frozen file was exempted from its credential check", file)
-		}
 	}
 }
 
@@ -328,7 +307,7 @@ func TestNodeSupportPreservesExistingCredentialScans(t *testing.T) {
 					for _, match := range legacySetting.FindAllSubmatch(data, -1) {
 						want = want || !legacyNonSecret.Match(bytes.Join(match[1:], nil))
 					}
-					if got := secretSetting(data, name); got != want {
+					if got := secretSetting(data); got != want {
 						t.Errorf("%s %q: expected main result %v", name, data, want)
 					}
 					checked++

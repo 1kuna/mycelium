@@ -25,6 +25,10 @@ import (
 
 // spec is the authored job, in the r6.77 field order.
 type spec struct {
+	OptionalNode    *contract.NodeFallback `json:"optional_node,omitempty" yaml:"-"`
+	fallbackSource  contract.FileManifest
+	fallbackCommand []string
+
 	Reference           manifest                 `json:"reference,omitempty" yaml:"-"`
 	VerifiedOnly        bool                     `json:"verified_only,omitempty" yaml:"-"`
 	Pipeline            *pipelineSpec            `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
@@ -305,13 +309,12 @@ func (g *gpuSelection) UnmarshalYAML(n *yaml.Node) error {
 }
 
 type environment struct {
-	Backend      string            `json:"backend,omitempty" yaml:"backend,omitempty"`
-	Name         string            `json:"name,omitempty" yaml:"name,omitempty"`
-	LockFile     string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
-	Python       string            `json:"python,omitempty" yaml:"python,omitempty"`
-	Platforms    []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
-	Files        map[string][]byte `json:"files,omitempty" yaml:"-"`
-	OptionalNode bool              `json:"optional_node,omitempty" yaml:"-"`
+	Backend   string            `json:"backend,omitempty" yaml:"backend,omitempty"`
+	Name      string            `json:"name,omitempty" yaml:"name,omitempty"`
+	LockFile  string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
+	Python    string            `json:"python,omitempty" yaml:"python,omitempty"`
+	Platforms []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
+	Files     map[string][]byte `json:"files,omitempty" yaml:"-"`
 
 	pythonDefault bool
 }

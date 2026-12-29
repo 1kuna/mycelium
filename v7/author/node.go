@@ -1,7 +1,6 @@
 package author
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,34 +30,14 @@ func yarnReleaseFile(name string) bool {
 	return strings.HasPrefix(name, ".yarn/releases/") || strings.Contains(name, "/.yarn/releases/")
 }
 
-// These patterns apply only to the named Node settings files. The general
-// settings and command scanners keep their broader credential patterns.
-var pnpmWorkspaceSecret = regexp.MustCompile(`(?im)(?:^|[ \t"'\[{,]|/:)(?:_authToken|_auth|_password|auth|auth_?token|npm_token|access_token|refresh_token|token|passw(?:or)?d|secret|api[-_]?key|(?:client-)?key-data|private_?key)["']?[ \t]*[=:][ \t]*["']?([^\s"',}]+)|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
-var emptyYarnAuth = regexp.MustCompile(`(?im)^([ \t]*npmAuthToken[ \t]*:[ \t]*)(?:"\$\{(\w+):?-\}"|'\$\{(\w+):?-\}'|\$\{(\w+):?-\})([ \t]*(?:#[^\r\n]*)?\r?)$`)
-var yarnAuthIdent = regexp.MustCompile(`(?im)(?:^|[ \t"'\[{,])npmAuthIdent["']?[ \t]*:[ \t]*["']?([^\s"',}]+)`)
-var classicYarnSecret = regexp.MustCompile(`(?im)^[ \t]*["']?(?://[^\s"']+/:)?(?:_authToken|_auth|_password|npmAuthIdent)["']?[ \t]+["']?([^\s"',}]+)`)
+// Installer settings are frozen separately from the checkout. A setting
+// that might contain credentials can disable automatic preparation.
+var nodeSecretSetting = regexp.MustCompile(`(?im)(?:^|[ \t"'\[{,]|/:)(?:_authToken|_auth|_password|auth|npmAuthIdent|npmAuthToken|auth_?token|npm_token|access_token|refresh_token|token|passw(?:or)?d|secret|api[-_]?key|(?:client-)?key-data|private_?key)["']?(?:[ \t]*[=:][ \t]*|[ \t]+)["']?([^\s"',}]+)`)
 
-func explicitSettingSecret(data []byte, setting *regexp.Regexp) bool {
-	for _, match := range setting.FindAllSubmatch(data, -1) {
+func nodeSettingsHoldCredential(data []byte) bool {
+	for _, match := range nodeSecretSetting.FindAllSubmatch(data, -1) {
 		if !notSecret.Match(match[1]) {
 			return true
-		}
-	}
-	return false
-}
-
-var frozenGitSSHUser = regexp.MustCompile(`(?i)\b((?:git\+)?ssh://)git@`)
-
-// Bundled Yarn code also contains expressions that construct URL authorities
-// and the dotenv library's fixed placeholder in a format-error message.
-var yarnURLExpression = regexp.MustCompile(`://"\+\w+\+"@"\+|://\$\{\w+\?\w+\+"@":""\}|://\$\{\w+\?\x60\$\{\w+\}@\x60:""\}`)
-
-func frozenEnvironmentCredential(backend, file string, data []byte) bool {
-	if (backend == "pnpm" || backend == "yarn") && file != "pixi.lock" && file != "pixi.toml" {
-		data = frozenGitSSHUser.ReplaceAll(data, []byte("$1"))
-		if backend == "yarn" && yarnReleaseFile(file) {
-			data = yarnURLExpression.ReplaceAll(data, nil)
-			data = bytes.ReplaceAll(data, []byte("Must be in valid uri format like dotenv://:key_1234@dotenv.org/vault/.env.vault?environment=development"), nil)
 		}
 	}
 	return credentialArg.Match(data)
@@ -194,7 +173,7 @@ func attachNodeWorkspace(ctx context.Context, e *environment, root, tree string)
 			if err != nil {
 				return fmt.Errorf("freeze %s: %w", file, err)
 			}
-			if settingsFile.MatchString(name) && secretSetting(data, name) {
+			if (name == ".yarnrc" || name == ".yarnrc.yml" || name == "pnpm-workspace.yaml") && nodeSettingsHoldCredential(data) {
 				return fmt.Errorf("%s holds a password or token; keep credentials outside the staged source", file)
 			}
 			e.Files[name] = data

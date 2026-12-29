@@ -78,8 +78,9 @@ type Spec struct {
 	Execution *ExecutionSpec `json:"execution,omitempty" yaml:"execution,omitempty"`
 	Args      []string       `json:"args,omitempty" yaml:"args,omitempty"`
 
-	Environment Environment       `json:"environment,omitempty" yaml:"environment,omitempty"`
-	Targets     []ExecutionTarget `json:"targets,omitempty" yaml:"targets,omitempty"`
+	Environment  Environment       `json:"environment,omitempty" yaml:"environment,omitempty"`
+	Targets      []ExecutionTarget `json:"targets,omitempty" yaml:"targets,omitempty"`
+	OptionalNode *NodeFallback     `json:"optional_node,omitempty" yaml:"-"`
 
 	Extension       string          `json:"extension,omitempty" yaml:"extension,omitempty"`
 	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
@@ -371,14 +372,28 @@ func (g *GPUSelection) Invalid() (field, message string) {
 	return "", ""
 }
 
+// NodeFallback is the execution recipe the client would have submitted without
+// an automatically selected pnpm or Yarn lock.
+type NodeFallback struct {
+	Environment Environment       `json:"environment"`
+	Targets     []ExecutionTarget `json:"targets,omitempty"`
+	Tools       []string          `json:"tools,omitempty"`
+}
+
+func (s Spec) WithoutOptionalNode() Spec {
+	fallback := s.OptionalNode
+	s.Environment, s.Targets, s.Needs.Tools = fallback.Environment, fallback.Targets, fallback.Tools
+	s.OptionalNode = nil
+	return s
+}
+
 type Environment struct {
-	Backend      string            `json:"backend,omitempty" yaml:"backend,omitempty"`
-	Name         string            `json:"name,omitempty" yaml:"name,omitempty"`
-	LockFile     string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
-	Python       string            `json:"python,omitempty" yaml:"python,omitempty"`
-	Platforms    []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
-	Files        map[string][]byte `json:"files,omitempty" yaml:"-"`
-	OptionalNode bool              `json:"optional_node,omitempty" yaml:"-"`
+	Backend   string            `json:"backend,omitempty" yaml:"backend,omitempty"`
+	Name      string            `json:"name,omitempty" yaml:"name,omitempty"`
+	LockFile  string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
+	Python    string            `json:"python,omitempty" yaml:"python,omitempty"`
+	Platforms []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
+	Files     map[string][]byte `json:"files,omitempty" yaml:"-"`
 }
 
 // UnmarshalJSON treats an authored environment string as its name. The
@@ -650,7 +665,6 @@ type EnvironmentRecipe struct {
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
-	OptionalNode     bool              `json:"optional_node,omitempty" yaml:"-"`
 
 	TargetStaging              map[ExecutionTarget]uint64 `json:"-" yaml:"-"`                                       // derived estimates keyed by OS and architecture
 	StagingHint                *TargetStagingEstimate     `json:"staging_hint,omitempty" yaml:"-"`                  // worker-specific estimate in a persisted prewarm plan

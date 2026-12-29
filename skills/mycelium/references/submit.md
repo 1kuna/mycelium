@@ -62,10 +62,10 @@ new `--key`.
   `requirements-dev.txt`. A Python lock without a project version uses 3.12.
   Node commands look for `package-lock.json`,
   `pnpm-lock.yaml` or `yarn.lock` from your folder up to the project root.
-  For Yarn Berry, set `nodeLinker: node-modules` in `.yarnrc.yml`. If an
-  pnpm or Yarn lock was selected automatically and cannot be used, Mycelium
-  can run the command without preparing those packages. Worker and network
-  failures still follow the usual retry path.
+  For Yarn Berry, set `nodeLinker: node-modules` in `.yarnrc.yml`.
+  If Mycelium selects a pnpm or Yarn lock and cannot prepare it, it reports
+  why and runs with the project's previous toolchain. An explicit `--lock`
+  stops the job after its setup retries are exhausted.
   For an install script that needs project files, use `--lock none` with
   the project's own installer.
   For another file, or when Mycelium

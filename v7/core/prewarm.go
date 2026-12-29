@@ -142,6 +142,13 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 		if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
 			w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
 		}
+		if build.Recipe.NeedsNodePackageLocks() && !failure.BuildDiskReservationGrew() {
+			keys := q.variantsUsing(jid, id, p.Key)
+			if len(keys) != 0 && q.retryNodeSetup(w, w.job(jid), id, keys, failure) {
+				continue
+			}
+		}
+
 		switch {
 		case fault != "":
 			j = w.job(jid)

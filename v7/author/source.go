@@ -268,7 +268,7 @@ func (pl *plan) nextSourceFile(tr *tar.Reader) (*tar.Header, []byte, error) {
 				return h, nil, nil
 			}
 			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
-			if err != nil || !secretSetting(data, h.Name) {
+			if err != nil || !secretSetting(data) {
 				return h, data, err
 			}
 			why = "holds a password or token"

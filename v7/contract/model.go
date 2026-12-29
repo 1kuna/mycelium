@@ -1088,8 +1088,8 @@ func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 }
 
 func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
-	if v.ProjectNode() && v.Environment.OptionalNode && v.Environment.NeedsNodePackageLocks() {
-		return false // the attempt can run without packages if the install fails
+	if v.ProjectNode() && v.Environment.NeedsNodePackageLocks() {
+		return false // count failed setup attempts even if the worker cannot prewarm
 	}
 	if !m.Inventory.RetainsData(0) {
 		return false

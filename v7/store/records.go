@@ -53,7 +53,8 @@ type Job struct {
 	NoGuest         string    `json:"no_guest,omitempty"` // why a guest can't run it
 	CutOff          bool      `json:"cut_off,omitempty"`  // its machine went silent under it, and it hasn't run since
 	// Refusals are why machines could not take this job, each until it starts there.
-	Refusals contract.Refusals `json:"refusals,omitempty"`
+	Refusals          contract.Refusals `json:"refusals,omitempty"`
+	NodeSetupFailures int               `json:"node_setup_failures,omitempty"`
 	// SidecarFailures counts attempts in a row whose sidecar never got ready.
 	SidecarFailures int `json:"sidecar_failures,omitempty"`
 	// Thrown is what stops for other work cost it since its last save.

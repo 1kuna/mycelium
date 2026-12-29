@@ -285,7 +285,7 @@ func (e unavailablePNPM) Prepare(ctx context.Context, req contract.EnvRequest) (
 	return e.fakeEnvs.Prepare(ctx, req)
 }
 
-func TestOptionalNodeLockFailureRunsCommand(t *testing.T) {
+func TestNodeSetupFailureWaitsForQueueDecision(t *testing.T) {
 	ce := func(op, class, code, detail string) error {
 		return &contract.CauseError{Cause: contract.Cause{Operation: op, Class: class, Code: code, DetailCode: detail, Reason: "fixture"}}
 	}
@@ -313,24 +313,19 @@ func TestOptionalNodeLockFailureRunsCommand(t *testing.T) {
 		{"plain_error", errors.New("fixture")},
 		{"contact_lost", ce("environment", "host", contract.CauseContactLost, "")},
 	} {
-		for _, optional := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/optional=%v", failure.name, optional), func(t *testing.T) {
-				h := newHarness(t)
-				h.w.cfg.Envs = unavailablePNPM{err: failure.err}
-				entry := start(ref1, func(l *contract.Launch) {
-					l.Variant.Environment = &contract.EnvironmentRecipe{
-						Backend: "pnpm", LockFile: "pnpm-lock.yaml", OptionalNode: optional,
-					}
-					l.Command = []string{"node", "--version"}
-				})
-				h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
-				h.cycle()
-				h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
-				want := failure.name == "job_unsolvable" && optional
-				if ran := h.runner.count() == 1; ran != want {
-					t.Fatalf("ran the command: %v, want %v", ran, want)
-				}
+		t.Run(failure.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Envs = unavailablePNPM{err: failure.err}
+			entry := start(ref1, func(l *contract.Launch) {
+				l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "pnpm", LockFile: "pnpm-lock.yaml"}
+				l.Command = []string{"node", "--version"}
 			})
-		}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
+			h.cycle()
+			h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
+			if h.runner.count() != 0 {
+				t.Fatal("started before the queue decided how to retry the failed setup")
+			}
+		})
 	}
 }

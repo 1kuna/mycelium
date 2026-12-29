@@ -28,15 +28,12 @@ import (
 type Refusal struct {
 	Code    int
 	Message string
-	cause   error
 }
 
 func (r *Refusal) Error() string { return r.Message }
 func (r *Refusal) ExitCode() int { return r.Code }
 
-func (r *Refusal) Unwrap() error { return r.cause }
-
-func refusal(code int, msg string) error { return &Refusal{Code: code, Message: msg} }
+func refusal(code int, msg string) error { return &Refusal{code, msg} }
 
 // digest is the identity hash of every authored part: SHA-256 of its JSON.
 func digest(v any) string {
@@ -477,7 +474,7 @@ func (pl *plan) checkedSource(ctx context.Context, stage string, s *spec) (manif
 
 	if p.discovery != nil {
 		if err := pl.inspect(ctx, s, stage, source, names); err != nil {
-			return nil, &Refusal{Code: 64, Message: "portable command: " + err.Error(), cause: err}
+			return nil, refusal(64, "portable command: "+err.Error())
 		}
 	} else if err := pl.checkSource(stage, source); err != nil {
 		return nil, err
@@ -559,6 +556,10 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 			Inputs manifest
 		}{s.ProfileMemory, pl.args, pl.itemRefs})
 	}
+
+	if s.OptionalNode != nil && !maps.EqualFunc(s.Files.contract(), s.fallbackSource, contract.FileRef.SameBytes) {
+		return frozen{}, refusal(65, "entry_source_changed: source changed while saving the previous toolchain")
+	}
 	s.Inputs = nil
 	s.PrepareSource = true
 	switch {
@@ -573,6 +574,10 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	default:
 		s.Run.Command = checkedCommand(append(slices.Clone(s.Run.Command), pl.args...), p.Check)
 	}
+	if s.OptionalNode != nil && !slices.Equal(s.Run.Command, s.fallbackCommand) {
+		return frozen{}, refusal(64, "the previous toolchain needs to wrap the command differently")
+	}
+
 	if _, inParts := source[contract.FirstSourcePart]; pl.defaultKey && inParts {
 		// The spec names the parts, and another version may cut them
 		// differently. The key then differs too, so that repeating a command

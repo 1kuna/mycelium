@@ -117,16 +117,3 @@ func unwrapped(text string) string {
 	text = boxDrawing.ReplaceAllString(strings.ReplaceAll(text, "\r\n", "\n"), "")
 	return strings.Join(strings.Fields(strings.ReplaceAll(text, "-\n", "-")), " ")
 }
-
-// Only report a verdict on completed installs whose output identifies a
-// project problem. Transport and host failures can still succeed on retry.
-func nodeInstallerVerdict(output []byte) *unsolvable {
-	text := string(output)
-	switch {
-	case strings.Contains(text, `ERR_PNPM_OUTDATED_LOCKFILE`) && strings.Contains(text, `Cannot install with "frozen-lockfile"`),
-		strings.Contains(text, "YN0028:") && strings.Contains(text, "The lockfile would have been modified by this install"):
-		return &unsolvable{detail: contract.BuildDiagnosticUnsolvable, why: "the package manifest and lock are out of sync"}
-	default:
-		return nil
-	}
-}

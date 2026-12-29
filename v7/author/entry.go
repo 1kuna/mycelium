@@ -152,7 +152,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	var automatic string
 	sub, release, err := portableCommand(ctx, cmd, o, &automatic)
-	if err == nil || automatic == "" || published || ctx.Err() != nil || errors.Is(err, errEnvironmentCredentials) {
+	if err == nil || automatic == "" || published || ctx.Err() != nil {
 		return sub, release, err
 	}
 	var blocked *BlockedRetry
@@ -433,7 +433,6 @@ func portableCommand(ctx context.Context, cmd PortableOptions, o contract.Overri
 		}
 	}
 	if e.Environment.Backend == "pnpm" || e.Environment.Backend == "yarn" {
-		e.Environment.OptionalNode = automatic != nil && *automatic != "" && nodeCommandManager(tool) == ""
 		if err := attachNodeWorkspace(ctx, &e.Environment, root, tree); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
@@ -468,6 +467,17 @@ func portableCommand(ctx context.Context, cmd PortableOptions, o contract.Overri
 	}
 	p.discovery, p.sent = cmd.Discovery, sent
 	p.Source.Git = tree
+	if automatic != nil && *automatic != "" {
+		prior := cmd
+		prior.Resolve, prior.Discovery = true, nil
+		base, _, err := portableCommand(ctx, prior, o, nil)
+		if err != nil {
+			return contract.Submission{}, nil, err
+		}
+		p.OptionalNode = &contract.NodeFallback{Environment: base.Spec.Environment, Targets: base.Spec.Targets, Tools: base.Spec.Needs.Tools}
+		p.fallbackSource, p.fallbackCommand = base.Spec.Files, base.Spec.Run.Command
+	}
+
 	if cmd.Resolve {
 		sub, err := preview(ctx, root, p, o)
 		return sub, nil, err

@@ -67,7 +67,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		findings = append(findings, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file"))
 	}
 	if e := s.Environment; e.LockFile != "" {
-		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files, OptionalNode: e.OptionalNode}
+		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
 		findings = append(findings, LockFindings(r)...)
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.NodeLayerTargets = nodeLayerTargets(r)

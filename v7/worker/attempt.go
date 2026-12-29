@@ -858,27 +858,6 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
-		if err != nil && npm != nil && npm.OptionalNode && npm.NeedsNodePackageLocks() && a.launchCtx.Err() == nil {
-			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			if cause.Operation == "environment" && cause.Class == "job" && cause.Code == contract.CauseEnvironmentBuildFailed &&
-				cause.DetailCode == contract.BuildDiagnosticUnsolvable {
-				reason := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
-				fmt.Fprintf(logs, "note: %s packages were not installed: %s\n", npm.Backend, reason)
-				act.CloseViews()
-				act, err = contract.Activation{}, nil
-				if len(npm.Files["pixi.lock"]) != 0 && len(npm.Files["pixi.toml"]) != 0 {
-					req.Recipe = contract.EnvironmentRecipe{Backend: "pixi", LockFile: "pixi.lock",
-						Files: map[string][]byte{"pixi.lock": npm.Files["pixi.lock"], "pixi.toml": npm.Files["pixi.toml"]}}
-					req.Recipe.Key = env.RecipeKey(req.Recipe)
-					req.CacheOnly = false
-					if req.PrivateRoot != "" {
-						req.PrivateRoot = privateEnvironmentRoot(a.dirs)
-					}
-					act, err = w.prepareEnvironment(a, req)
-				}
-				npm = nil
-			}
-		}
 		defer act.CloseViews()
 		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
 		if err == nil && act.Loan != "" {

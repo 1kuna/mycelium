@@ -161,6 +161,15 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 			variantsErr = spec.ValidateResumeCompatibility(variants)
 		}
 	}
+	if spec.OptionalNode != nil && specErr == nil && extErr == nil {
+		base, err := spec.WithoutOptionalNode().PrepareJob()
+		baseVariants, baseErr := q.cfg.Variants(base, ext)
+		if err == nil && baseErr == nil {
+			baseErr = base.ValidateResumeCompatibility(baseVariants)
+		}
+		specErr = contract.ValidationErrors(err, baseErr)
+	}
+
 	var feasibleErr error
 	// Immediate admission checks placement under the commit lock with learned
 	// peaks. A static check here would reject jobs on first-run hints alone.
