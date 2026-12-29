@@ -7010,82 +7010,62 @@ func TestEphemeralAttemptReturnsEnvironmentLoan(t *testing.T) {
 	}
 }
 
-func TestFinalShutdownStopsUnboundAdoptedAttempt(t *testing.T) {
+func TestFinalShutdownWithUnboundAdoptedAttempts(t *testing.T) {
 	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	p := h.runner.proc(0)
-	h.runner.adopt[ref1] = p
+	active := contract.AttemptRef{Job: "active", Attempt: 1}
+	saving := contract.AttemptRef{Job: "saving", Attempt: 1}
+	draining := contract.AttemptRef{Job: "draining", Attempt: 1}
+	refs := []contract.AttemptRef{active, saving, draining}
+	for i, ref := range refs {
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref)}})
+		h.cycle()
+		h.until(h.phase(ref, contract.PhaseRunning), false)
+		proc := h.runner.proc(i)
+		if ref == saving {
+			(&stopReq{cause: contract.StopMove, save: true, grace: time.Hour}).keep(proc.dirs)
+		}
+		h.runner.adopt[ref] = proc
+	}
 	h.api.setOffline(true)
 	h.restart()
 	h.cycle()
-	if !h.w.lastCheckin.IsZero() || !h.phase(ref1, contract.PhaseRunning)() {
-		t.Fatal("fixture did not recover a running attempt without check-in")
+	if !h.w.lastCheckin.IsZero() || !h.phase(active, contract.PhaseRunning)() ||
+		!h.phase(saving, contract.PhaseSaving)() || !h.phase(draining, contract.PhaseRunning)() {
+		t.Fatal("fixture did not recover the attempts without check-in")
 	}
 
 	h.w.goodbye()
-	if term, killed, _ := p.state(); term != 0 || killed != 0 {
-		t.Fatal("an ordinary restart stopped the adopted attempt")
+	for _, ref := range []contract.AttemptRef{active, draining} {
+		if term, killed, _ := h.runner.adopt[ref].state(); term != 0 || killed != 0 {
+			t.Fatalf("an ordinary restart stopped the adopted attempt %s", ref.Job)
+		}
 	}
 
+	exited := h.runner.adopt[draining]
+	exited.mu.Lock()
+	exited.treeExit = h.clock.Now()
+	exited.mu.Unlock()
 	h.w.cfg.Final = func() bool { return true }
 	h.w.goodbye()
-	if term, killed, _ := p.state(); term != 1 || killed != 1 {
-		t.Errorf("final shutdown sent TERM %d times and KILL %d times, want one of each", term, killed)
+	for _, ref := range []contract.AttemptRef{active, saving} {
+		if term, killed, _ := h.runner.adopt[ref].state(); term != 1 || killed != 1 {
+			t.Errorf("final shutdown sent %s TERM %d times and KILL %d times, want one of each", ref.Job, term, killed)
+		}
+	}
+	if term, killed, _ := exited.state(); term != 0 || killed != 0 {
+		t.Errorf("final shutdown sent TERM %d times and KILL %d times after exact exit", term, killed)
+	}
+	if _, err := os.Stat(stopFile(exited.dirs)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("final shutdown wrote a stop receipt for an exited process: %v", err)
 	}
 	recs, err := readRecords(h.root)
-	if err != nil || len(recs) != 1 || recs[0].Released {
+	if err != nil || len(recs) != len(refs) {
 		t.Fatalf("final shutdown lost unconfirmed custody: %v, %v", recs, err)
 	}
-}
-
-func TestFinalShutdownEscalatesAdoptedStopWithoutCheckin(t *testing.T) {
-	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	p := h.runner.proc(0)
-	(&stopReq{cause: contract.StopMove, save: true, grace: time.Hour}).keep(p.dirs)
-	h.runner.adopt[ref1] = p
-	h.api.setOffline(true)
-	h.restart()
-	h.cycle()
-	if !h.w.lastCheckin.IsZero() || !h.phase(ref1, contract.PhaseSaving)() {
-		t.Fatal("fixture did not recover a saving attempt without check-in")
-	}
-
-	h.w.cfg.Final = func() bool { return true }
-	h.w.goodbye()
-	if term, killed, _ := p.state(); term != 1 || killed != 1 {
-		t.Fatalf("final shutdown sent TERM %d times and KILL %d times, want one of each", term, killed)
-	}
-}
-
-func TestFinalShutdownPreservesAdoptedExitWhileLogsDrain(t *testing.T) {
-	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	p := h.runner.proc(0)
-	h.runner.adopt[ref1] = p
-	h.api.setOffline(true)
-	h.restart()
-	h.cycle()
-	if !h.w.lastCheckin.IsZero() || !h.phase(ref1, contract.PhaseRunning)() {
-		t.Fatal("fixture did not recover a live attempt without check-in")
-	}
-	p.mu.Lock()
-	p.treeExit = h.clock.Now()
-	p.mu.Unlock()
-
-	h.w.cfg.Final = func() bool { return true }
-	h.w.goodbye()
-	if term, killed, _ := p.state(); term != 0 || killed != 0 {
-		t.Fatalf("final shutdown sent TERM %d times and KILL %d times after exact exit", term, killed)
-	}
-	if _, err := os.Stat(stopFile(p.dirs)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("final shutdown wrote a stop receipt for an exited process: %v", err)
+	for _, rec := range recs {
+		if rec.Released {
+			t.Errorf("final shutdown marked %v released before reconciliation", rec.Ref)
+		}
 	}
 }
 
