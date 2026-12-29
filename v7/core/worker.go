@@ -1327,7 +1327,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 }
 
 func deliveryStart(a *store.Attempt) contract.Start {
-	return contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, MemorySources: a.MemorySources, WholePeaks: a.WholePeaks}
+	return contract.Start{AfterOpenings: a.AfterOpenings, BuildRoom: a.BuildRoom, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, MemorySources: a.MemorySources, WholePeaks: a.WholePeaks}
 }
 
 // First offers and replays need the same permission and physical devices.
