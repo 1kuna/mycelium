@@ -381,15 +381,7 @@ func Build(prior *State, obs []contract.Observation, now time.Time) contract.Est
 	for _, o := range sorted {
 		e.fold(o)
 		if o.CheckoutMemory != "" {
-			pk := o.Peaks["ram"]
-			switch {
-			case o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0:
-				e.noteCheckoutRAM(o, pk.Bytes)
-			case o.MemoryShort(pk):
-				if past := max(pk.Bytes, pk.Expected); past > 0 {
-					e.noteCheckoutRAM(o, contract.AddBytes(past, past))
-				}
-			}
+			e.noteCheckoutRAM(o)
 		}
 	}
 	return e
@@ -397,24 +389,41 @@ func Build(prior *State, obs []contract.Observation, now time.Time) contract.Est
 
 type estimator struct {
 	*State
-	checkoutRAM map[string][]uint64
+	checkoutRAM map[string]checkoutRAMHistory
 }
 
-// Five recent runs protect a guess from one fast or cached result while
-// allowing sustained lower use to reclaim space.
+type checkoutRAMHistory struct {
+	clean []uint64
+	raise uint64
+}
+
+// Five recent clean runs protect against one fast or cached result. A
+// successful run clears a stop's provisional raise, just as for exact RAM.
 const checkoutRAMRuns = 5
 
-func (e *estimator) noteCheckoutRAM(o *contract.Observation, size uint64) {
+func (e *estimator) noteCheckoutRAM(o *contract.Observation) {
+	pk := o.Peaks["ram"]
+	clean := o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0
+	if !clean && !o.MemoryShort(pk) {
+		return
+	}
 	if e.checkoutRAM == nil {
-		e.checkoutRAM = map[string][]uint64{}
+		e.checkoutRAM = map[string]checkoutRAMHistory{}
 	}
 	key := windowKey(o.CheckoutMemory, family(o.Variant, o.Platform.MemoryLayout), "ram")
 	recent := e.checkoutRAM[key]
-	if len(recent) == checkoutRAMRuns {
-		copy(recent, recent[1:])
-		recent = recent[:len(recent)-1]
+	if clean {
+		if len(recent.clean) == checkoutRAMRuns {
+			copy(recent.clean, recent.clean[1:])
+			recent.clean = recent.clean[:len(recent.clean)-1]
+		}
+		recent.clean = append(recent.clean, pk.Bytes)
+		recent.raise = 0
+	} else {
+		past := max(pk.Bytes, pk.Expected)
+		recent.raise = max(recent.raise, contract.AddBytes(past, past))
 	}
-	e.checkoutRAM[key] = append(recent, size)
+	e.checkoutRAM[key] = recent
 }
 
 func (s *State) route(k string) *route {
@@ -826,8 +835,13 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", ceiling, reach, host, true)
 	if !input.Ephemeral && input.CheckoutMemory != "" && v.Target.Platform == "cpu" && v.Form == nil &&
 		(out.HostSource == contract.MemoryMedian || out.HostSource == contract.MemoryCapacity) {
-		if recent := e.checkoutRAM[windowKey(input.CheckoutMemory, fam, "ram")]; len(recent) > 0 && ceiling > 0 {
-			out.PeakHost = min(slices.Max(recent), ceiling, cmp.Or(reach, ceiling))
+		recent := e.checkoutRAM[windowKey(input.CheckoutMemory, fam, "ram")]
+		peak := recent.raise
+		if len(recent.clean) > 0 {
+			peak = max(peak, slices.Max(recent.clean))
+		}
+		if peak > 0 && ceiling > 0 {
+			out.PeakHost = min(peak, ceiling, cmp.Or(reach, ceiling))
 			out.HostSource, out.CheckoutHost = contract.MemoryMedian, true
 		}
 	}

@@ -35,14 +35,14 @@ func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 		}
 		return d
 	}
-	finish := func(d *contract.Directive, peak uint64, private bool) {
+	finish := func(d *contract.Directive, peak uint64, private, released bool) {
 		t.Helper()
 		r := running(d.Ref)
 		r.PrivateData = private
 		e.checkinInventory(e.clock.Now(), "a", "one", inv, r)
 		code := 0
 		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "a", Session: "one", Success: true,
-			ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: true, Run: time.Minute,
+			ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: released, Run: time.Minute,
 			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: peak, Clean: true}}, CPUCores: 6}))
 	}
 	checkCharge := func(d *contract.Directive, want uint64) {
@@ -54,14 +54,17 @@ func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 			t.Fatalf("received %d from %q, want %d from the earlier checkout", got, src, want)
 		}
 	}
-	finish(grant(1), 11*gib, false)
+	finish(grant(1), 11*gib, false, false)
 	e.reopen() // the transient hint is recovered from the retained job and attempt
+	if o := e.lastObs(); o.CheckoutMemory == "" {
+		t.Fatal("checkout hint lost while the finished attempt was still releasing")
+	}
 	second := grant(2)
 	checkCharge(second, 11*gib)
-	finish(second, 2*gib, false)
+	finish(second, 2*gib, false, true)
 	third := grant(3)
 	checkCharge(third, 11*gib)
-	finish(third, 4*gib, true)
+	finish(third, 4*gib, true, true)
 	if o := e.lastObs(); o.CheckoutMemory != "" {
 		t.Fatal("a private attempt taught checkout memory")
 	}

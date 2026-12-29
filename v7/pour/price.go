@@ -45,6 +45,8 @@ type route struct {
 	cores     float64
 	writes    writes
 
+	checkoutTrial bool // long-wait trial at less than the checkout guess
+
 	ready  time.Duration // getting ready, once it has room
 	run    time.Duration
 	spread time.Duration
@@ -249,6 +251,24 @@ func (p *pass) takes(r *route) {
 	}
 	// Each refusal here since its last success is one more failed try.
 	r.works = max(e.Success, 0.001) / float64(1+r.j.v.Refusals.Times(r.m.v.ID))
+}
+
+// checkoutInRoom is the smaller trial for makeDo. Only the part of a
+// guess that comes from earlier source can shrink. The trial still needs
+// the same launch and growth safeguards as any other unmeasured start.
+func (r *route) checkoutInRoom() *route {
+	if !r.est.CheckoutHost || !r.open() || r.squeezed || r.guest != "" || r.width != 0 || r.build {
+		return r
+	}
+	m := r.m
+	room := m.freeFor(r, "ram", nil)
+	least := max(1, clamp(r.v.MinHostBytes), clamp(r.j.v.RAMProbeFloor), clamp(r.est.KindHost), m.like(r.j).usual)
+	if room < least || room >= r.ram {
+		return r
+	}
+	trial := *r
+	trial.ram, trial.squeezed, trial.checkoutTrial = room, true, true
+	return &trial
 }
 
 // size turns what is known about memory into what to set aside. Evidence is

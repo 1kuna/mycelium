@@ -170,7 +170,13 @@ func (p *pass) makeDo(tier []*job) {
 			continue
 		}
 		long := p.long(j)
-		c := p.best(slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.worse && !r.squeezed || r.squeezed && !long }), nil)
+		routes := p.routes(j)
+		if long {
+			for i, r := range routes {
+				routes[i] = r.checkoutInRoom()
+			}
+		}
+		c := p.best(slices.DeleteFunc(routes, func(r *route) bool { return !r.worse && !r.squeezed || r.squeezed && !long }), nil)
 		if c.r == nil {
 			tried[p.shape(j)] = true
 			continue

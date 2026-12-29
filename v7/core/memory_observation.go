@@ -236,7 +236,7 @@ func (q *Queue) loadCheckoutAttempts(tx *store.Tx) (map[checkoutAttempt]contract
 		return nil, nil
 	}
 	attempts := make(map[checkoutAttempt]contract.WorkKey)
-	err := tx.Scan(store.Attempts, `live=0 AND json_type(data, '$.peaks.ram') IS NOT NULL`, nil, func(id string, data []byte) error {
+	err := tx.Scan(store.Attempts, `json_type(data, '$.ended_at') IS NOT NULL AND json_type(data, '$.peaks.ram') IS NOT NULL`, nil, func(id string, data []byte) error {
 		job, _, _ := strings.Cut(id, "/") // store.AttemptID places the job first
 		key := keys[job]
 		if key == "" {

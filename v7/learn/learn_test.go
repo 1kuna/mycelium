@@ -68,6 +68,11 @@ func TestCheckoutMemoryFallbackUsesOnlyAcceptedPeaks(t *testing.T) {
 		clean := sameSource
 		clean.At = t0.Add(time.Duration(8+i) * time.Minute)
 		subsequent = append(subsequent, clean)
+		if i == 0 {
+			if got := Build(nil, subsequent, t0.Add(time.Hour)).Estimate(input, v, m); !got.CheckoutHost || got.PeakHost != 11*gb {
+				t.Fatalf("one clean run must clear the raise and keep the older clean peak: %+v", got)
+			}
+		}
 	}
 	if got := Build(nil, subsequent, t0.Add(time.Hour)).Estimate(input, v, m); !got.CheckoutHost || got.PeakHost != 3*gb {
 		t.Fatalf("five clean runs did not replace older peaks: %+v", got)

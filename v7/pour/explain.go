@@ -299,7 +299,9 @@ func (r *route) why() string {
 	if r.away {
 		s += ", off its pinned machine and deleted after"
 	}
-	if r.short && r.squeezed {
+	if r.checkoutTrial {
+		s += fmt.Sprintf(", trying with %s of the %s estimated from earlier source", gib(r.ram), gib(r.stated[0]))
+	} else if r.short && r.squeezed {
 		s += fmt.Sprintf(", tried by itself in %s of the %s it is thought to need", gib(r.ram), gib(r.stated[0]))
 	}
 	return s
