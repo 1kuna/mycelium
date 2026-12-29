@@ -1368,8 +1368,8 @@ times the seconds a fetch or build of it took, per byte. The worker keeps
 that history in `cache-value.json` in its state root.
 
 `storage_gb` sets the size of the reservation. To offer space for
-[kept copies](files.md#two-kept-copies-with-or-without-a-nas) on a fleet
-without a mounted queue file store, add `--storage-role storage`.
+[kept copies](files.md#two-kept-copies-with-or-without-a-nas), add
+`--storage-role storage`.
 Kept files are pinned until the queue releases them. To lend a spare disk
 or a NAS share instead, mount
 it, create the folder, and install the worker that mounts it with

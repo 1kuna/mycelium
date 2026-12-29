@@ -640,7 +640,7 @@ func (x *index) look(now time.Time) {
 // and never repeated from an earlier answer: a machine that still reports
 // a file after being told to drop it is asked again only if that is still
 // right.
-func (x *index) instruct(machine string, h *holding, r contract.Holdings, shared func(string) bool) (keep []contract.FileRef, drop []string) {
+func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep []contract.FileRef, drop []string) {
 	if r.Room > 0 || len(h.kept) > 0 {
 		select {
 		case <-x.lent:
@@ -671,9 +671,9 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings, shared
 		h.review = set(h.review, sha)
 	}
 	h.releasing = nil
-	if shared != nil {
+	if x.onShare != nil && !h.storage {
 		for sha := range h.kept {
-			if shared(sha) {
+			if x.localAndShare(sha) {
 				h.review = set(h.review, sha)
 			}
 		}
@@ -684,7 +684,7 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings, shared
 		if _, gone := x.condemned[sha]; !kept && !(gone && has) {
 			continue
 		}
-		if x.mayDrop(sha, machine, shared) {
+		if x.mayDrop(sha, machine) {
 			h.releasing = set(h.releasing, sha)
 			drop = append(drop, sha)
 		} else {
@@ -767,7 +767,10 @@ func (x *index) file(sha string) (size int64, covered bool) {
 // copy there and enough others are left. Only machines
 // whose current list the queue holds count here, so a copy another machine
 // has since dropped never stands in for one.
-func (x *index) mayDrop(sha, machine string, shared func(string) bool) bool {
+func (x *index) mayDrop(sha, machine string) bool {
+	if h := x.machines[machine]; h != nil && !h.storage && x.localAndShare(sha) {
+		return true
+	}
 	size, _ := x.file(sha)
 	_, condemned := x.condemned[sha]
 	x.hear()
@@ -778,18 +781,23 @@ func (x *index) mayDrop(sha, machine string, shared func(string) bool) bool {
 		}
 	}
 	if slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine == machine && h.Barred }) && !condemned {
-		others := slices.ContainsFunc(hs, CopyHolder.counts)
-		if x.onShare == nil || safe(hs) {
-			return others
-		}
-		good, _ := x.onShare(sha, !others)
-		return good && (shared == nil || shared(sha))
+		return slices.ContainsFunc(hs, func(h CopyHolder) bool {
+			return h.counts() && (h.Machine != storeName || x.onShare == nil || x.localAndShare(sha))
+		})
 	}
-	// The mounted tier can replace a worker copy when the queue still has
-	// its own. It never counts toward permission to delete that local copy.
-	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine) ||
-		machine != storeName && shared != nil && shared(sha) &&
-			slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine == storeName && h.counts() })
+	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine)
+}
+
+// A remembered NAS check can only stand in for an extra copy while the
+// queue has its local copy. The cold tier alone verifies and demotes that copy.
+func (x *index) localAndShare(sha string) bool {
+	_, local := x.own[sha]
+	_, going := x.ownGoing[sha]
+	if x.onShare == nil || !local || going {
+		return false
+	}
+	good, _ := x.onShare(sha, false)
+	return good
 }
 
 // holdersOf lists the store and every machine that holds or is fetching
@@ -815,9 +823,8 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 		_, held := h.files[sha]
 		_, keeping := h.keeping[sha]
 		room := h.room - h.asking
-		// The mounted tier already tends every indexed file. Worker copies
-		// it inherits still count until the queue can safely release them.
-		if unnamed || x.onShare != nil {
+		// An older worker can still advertise its cap as a storage offer.
+		if unnamed || x.onShare != nil && !h.storage {
 			room = 0
 		}
 		failed := cmp.Or(h.failed[sha], &trouble{})
@@ -893,7 +900,7 @@ func (x *index) decide(sha string) {
 		}
 	}
 	if d.Keep == "" {
-		if delete(x.waiting, sha); d.Wants && x.onShare == nil {
+		if delete(x.waiting, sha); d.Wants {
 			x.waiting[sha] = !safe(all)
 		}
 		return
@@ -1066,7 +1073,7 @@ func (x *index) settleBatch(n int) bool {
 // idle reports a present machine that can fetch another file.
 func (x *index) idle() bool {
 	for _, h := range x.machines {
-		if h.present && slices.Contains(h.fetching[:], "") && h.room > 0 {
+		if h.present && slices.Contains(h.fetching[:], "") && h.room > 0 && (x.onShare == nil || h.storage) {
 			return true
 		}
 	}
@@ -1096,7 +1103,7 @@ func (x *index) releaseOwn() []string {
 	x.look(x.now())
 	var out []string
 	for sha := range x.ownReview {
-		if _, held := x.own[sha]; held && x.mayDrop(sha, storeName, nil) {
+		if _, held := x.own[sha]; held && x.mayDrop(sha, storeName) {
 			x.ownGoing = set(x.ownGoing, sha)
 			out = append(out, sha)
 		}
@@ -1113,7 +1120,7 @@ func (x *index) confirmOwn(sha string) bool {
 	defer x.mu.Unlock()
 	x.look(x.now())
 	delete(x.ownGoing, sha)
-	if _, held := x.own[sha]; held && x.mayDrop(sha, storeName, nil) {
+	if _, held := x.own[sha]; held && x.mayDrop(sha, storeName) {
 		x.ownGoing = set(x.ownGoing, sha)
 		return true
 	}

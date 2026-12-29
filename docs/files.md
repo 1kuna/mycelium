@@ -180,10 +180,16 @@ the queue store's bytes in and out, and cache hits and misses.
 
 ## Two kept copies, with or without a NAS
 
-With a mounted queue file store, the NAS keeps the second copy. A worker
-can release its existing copy once the queue still has its local copy and
-has verified the NAS copy on the current mount. The queue can demote its
-local copy when its own disk needs room.
+With a mounted queue file store, the NAS keeps the second copy. The queue
+can release a legacy worker copy when its local copy still exists and the
+background copy process verified the NAS copy. If the mount changes after
+verification, the next comparison can restore the NAS copy from the
+queue's disk. A designated storage worker can also hold a copy, including
+when a storage policy requires a copy to move during a NAS outage.
+
+When the queue disk needs room, the cold tier rechecks the NAS copy
+immediately before removing the queue's local copy. This can leave the
+NAS as the only copy, including after a worker released its copy earlier.
 
 Without a NAS, the queue's own store and another machine can keep two
 independent copies. Set both `--storage-role storage` and `--storage-gb`

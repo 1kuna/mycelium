@@ -702,8 +702,15 @@ func TestProductionFilesStayWithTheQueue(t *testing.T) {
 	}
 	f.want(plain.SHA256, "other")
 	onShare = true
+	if _, err := f.workers["other"].r.once(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.want(plain.SHA256, "other") // a remembered NAS check cannot replace the last reachable copy
+	if err := s.Put(t.Context(), bytes.NewReader(pattern(200)), plain); err != nil {
+		t.Fatal(err)
+	}
 	f.settle(nil)
-	f.want(plain.SHA256)
+	f.want(plain.SHA256, "queue-host")
 }
 
 // A machine drops a copy it may no longer keep once the one on the NAS was
@@ -1144,7 +1151,7 @@ func TestAFailingMachineIsGivenUpOn(t *testing.T) {
 					says.Failed = slices.Collect(maps.Keys(bad.keeping))
 				}
 				if bad.reported == f.now {
-					x.instruct("bad", bad, says, nil)
+					x.instruct("bad", bad, says)
 				}
 				x.mu.Unlock()
 				x.settle()

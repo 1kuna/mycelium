@@ -84,11 +84,13 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 	defer s.index.mu.Unlock()
 	s.index.now = clock.Now
 	s.index.onShare = func(sha string, only bool) (good, there bool) {
-		var since time.Time
-		if now := clock.Now(); only {
-			since = later(now.Add(-readAgain), s.errands.failedAt(now))
+		if only {
+			now := clock.Now()
+			return c.copies.readBack(sha, later(now.Add(-readAgain), s.errands.failedAt(now)))
 		}
-		return c.copies.readBack(sha, since)
+		file := c.copies.get(sha)
+		_, changing := c.mutations.Load(sha)
+		return file.hot && file.coldGood() && !changing, file.cold != nil
 	}
 	return c
 }
@@ -116,37 +118,6 @@ func (c *ColdTier) openVolume() (*os.Root, error) {
 
 func (c *ColdTier) checkVolume(root *os.Root) error {
 	return checkVolume(root, c.path, c.mount)
-}
-
-// releaseCopies checks a batch of already verified copies in the current
-// mount namespace. A bare mountpoint or a changed file grants no release.
-func (c *ColdTier) releaseCopies(ctx context.Context, kept []string) map[string]*coldCopy {
-	if len(kept) == 0 {
-		return nil
-	}
-	root, err := c.open()
-	if err != nil {
-		return nil
-	}
-	defer root.Close()
-	until := time.Now().Add(time.Second)
-	proof := make(map[string]*coldCopy)
-	for _, sha := range kept {
-		if ctx.Err() != nil || time.Now().After(until) || len(proof) == 256 {
-			break
-		}
-		f := c.copies.get(sha)
-		if !f.coldGood() {
-			continue
-		}
-		if info, err := c.shared(root, f.file); err == nil && info != nil && sameCopy(f.cold.info, info) {
-			proof[sha] = f.cold
-		}
-	}
-	if c.checkVolume(root) != nil {
-		return nil
-	}
-	return proof
 }
 
 func checkVolume(root *os.Root, path, mountPath string) error {
