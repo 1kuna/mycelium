@@ -611,6 +611,10 @@ func TestDevExitCodeAndUsage(t *testing.T) {
 	}
 }
 
+func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error)) (int, error) {
+	return sessionWithListener(ctx, args, stdin, stdout, stderr, start, net.Listen)
+}
+
 func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
 	workerErr := errors.New("fixture worker failed")
 	closed := make(chan struct{})

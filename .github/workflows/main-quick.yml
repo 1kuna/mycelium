@@ -97,7 +97,7 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/env -run '^TestIsolatedBuildGitLockExcludesSecondOpen$'
-          MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/scenario -run '^TestPackageBuildCannotReadRunningJobFiles$' -timeout=3m
+          MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/scenario -run '^Test(PackageBuildCannotReadRunningJobFiles|WorkerCleanupPreservesMountedFiles|WorkerRetriesResultAfterFullUploadVolume)$' -timeout=3m
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
           go test -v -race -count=1 ./v7/wsl -run '^TestMissingGuestConfirmRetainsExactExit$'
       - name: Exercise npm package views with memory accounting
