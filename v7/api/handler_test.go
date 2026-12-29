@@ -757,7 +757,7 @@ func TestRetiredPipelineSubmissionExplainsMigration(t *testing.T) {
 	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token})
 	w := serve(h, call{method: "POST", path: "/api/jobs", body: `{"project":"p","pipeline":{}}`})
 	reply := decodeBody(t, w)
-	if w.Code != 400 || reply["field"] != "pipeline" || reply["message"] != contract.PipelineRemoved {
+	if w.Code != 400 || reply["field"] != "pipeline" || reply["error"] != contract.PipelineRemoved {
 		t.Errorf("status %d, body %s", w.Code, w.Body)
 	}
 }
