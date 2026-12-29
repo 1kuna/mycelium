@@ -46,7 +46,7 @@ func host(ctx context.Context, s stdio, args []string) error {
 	}
 	var shared, agents bool
 	if action == "on" {
-		f.StringVar(&r.Lift, "hold", "", "lift only this timed hold ID")
+		f.StringVar(&r.Lift, "hold", "", "lift only this hold ID")
 	}
 	if action == "profile" {
 		f.BoolVar(&agents, "agents", false, "use this agent host last for ordinary jobs")
@@ -121,6 +121,9 @@ func host(ctx context.Context, s stdio, args []string) error {
 		r.ExpectedReturn = &t
 	}
 	r.Machine, r.Device = f.Arg(0), f.Arg(1)
+	if action == "on" || action == "off" && r.Hold == nil {
+		r.Owner = agentSession()
+	}
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -162,13 +165,24 @@ var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody un
 // cleanup. Waiting only observes: a timeout releases nothing.
 func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byte, request contract.HostOff) ([]byte, error) {
 	observedOff := false
+	var holdID string
 	for {
 		var st contract.HostState
 		if err := json.Unmarshal(raw, &st); err != nil {
 			return raw, err
 		}
+		if holdID != "" && !slices.ContainsFunc(st.Maintenance, func(h contract.MaintenanceHold) bool { return h.ID == holdID }) {
+			return raw, fmt.Errorf("maintenance hold %s on %s was lifted while waiting; run myce host off %s --wait again to restore it", holdID, request.Machine, request.Machine)
+		}
 		if request.Off && observedOff && st.Off == "" {
 			return raw, fmt.Errorf("host %s was turned back on while waiting for maintenance; run myce host off %s --wait again to drain it", request.Machine, request.Machine)
+		}
+		if request.Off && holdID == "" {
+			if i := slices.IndexFunc(st.Maintenance, func(h contract.MaintenanceHold) bool {
+				return h.Owner == request.Owner && h.Device == request.Device
+			}); i >= 0 {
+				holdID = st.Maintenance[i].ID
+			}
 		}
 		// Older replies may omit the off reason even after a successful drain.
 		observedOff = st.Off != ""

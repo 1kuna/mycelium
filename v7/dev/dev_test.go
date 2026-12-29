@@ -801,6 +801,68 @@ func TestDevReportsListenerFailureAfterBind(t *testing.T) {
 	}
 }
 
+func TestDevMaintenanceAndPauseControls(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	t.Chdir(t.TempDir())
+	var out, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	code := Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", `
+unset CLAUDE_CODE_SESSION_ID T3CODE_THREAD_ID
+export CODEX_THREAD_ID=first-fixture
+myce host off fake-1 --reason "maintenance A" --wait > first
+myce host off fake-1 --reason "maintenance A" > retry
+id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' first)
+test -n "$id"
+grep -q "$id" retry
+export CODEX_THREAD_ID=second-fixture
+myce host off fake-1 --reason "maintenance B" > second
+grep -q 'maintenance A' second
+grep -q 'maintenance B' second
+export CODEX_THREAD_ID=first-fixture
+myce host on fake-1 > partial
+grep -q '"off":"maintenance B"' partial
+if grep -q 'maintenance A' partial; then exit 1; fi
+cat > split.yaml <<'YAML'
+name: split
+project: example
+run:
+  command: [echo]
+fan_out:
+  pieces:
+    - {key: one, args: [one]}
+    - {key: two, args: [two]}
+YAML
+job=$(myce submit split.yaml)
+piece=$(myce status "$job" --json | sed -n 's/.*"children":\["\([^"]*\)".*/\1/p')
+test -n "$piece"
+myce pause "$piece" --reason "piece check" >/dev/null
+myce pause "$job" --reason "first deadline" --until 2098-01-01T00:00:00Z >/dev/null
+myce pause "$job" --reason "extended deadline" --until 2099-01-01T00:00:00Z > extended
+grep -q '2099-01-01' extended
+myce resume "$piece" > inherited
+grep -q '"state":"paused"' inherited
+grep -q 'extended deadline' inherited
+export CODEX_THREAD_ID=second-fixture
+myce host on fake-1 > open
+if grep -q '"off":' open; then exit 1; fi
+myce resume "$job" >/dev/null
+myce wait "$job" --timeout 20s
+`}, nil, &out, &stderr)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, &out, &stderr)
+	}
+}
+
 func TestDevTimedHostHold(t *testing.T) {
 	exe, _ := os.Executable()
 	bin := t.TempDir()

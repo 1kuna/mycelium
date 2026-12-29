@@ -3,8 +3,9 @@
 Every command keeps the job's ID and key.
 
 - `myce pause JOB_ID --reason TEXT` pauses a queued job (`--until RFC3339`
-  resumes it automatically); `myce resume JOB_ID` resumes it. A start window
-  is suspended while paused.
+  resumes it automatically). Pause again to change the deadline or reason.
+  `myce resume JOB_ID` releases the job's pause. A piece still waits if its
+  parent is paused. A start window is suspended while paused.
 - `myce pause JOB_ID --yield --project NAME --reason TEXT` stops a running
   job through a save; wait for `paused` before resuming. A job that can't save
   needs `--confirm-restart`.
@@ -13,6 +14,9 @@ Every command keeps the job's ID and key.
   deadline. Cancel a pieces job through its parent.
 
 Pause only for real stops; order work with `after:`.
+
+`myce host off HOST --reason TEXT` holds a host for your agent session.
+`myce host on HOST` releases your hold and lists any that remain.
 
 For automated control, use the same
 [pause and resume routes](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#pause-queued-work)

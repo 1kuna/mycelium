@@ -1329,6 +1329,9 @@ func deliveryStart(a *store.Attempt) contract.Start {
 // First offers and replays need the same permission and physical devices.
 // Only a first offer needs to charge capacity again.
 func (q *Queue) startBlocker(j *store.Job, l *contract.Launch, m *contract.MachineView) string {
+	if p := store.PieceHold(q.jobs[j.Parent]); p != nil {
+		return "parent " + p.Parent + " is paused: " + p.Reason
+	}
 	job := q.jobView(j, nil)
 	v := &l.Variant
 	if why, _ := job.Never(v, m, false); why != "" {

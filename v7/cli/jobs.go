@@ -1089,7 +1089,7 @@ func drainLogs(ctx context.Context, c *client.Client, id string, cursor *int64, 
 func pause(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "pause")
 	var r contract.PauseJobRequest
-	f.StringVar(&r.Reason, "reason", "", "required pause reason")
+	f.StringVar(&r.Reason, "reason", "", "required reason for starting or updating a pause")
 	until := f.String("until", "", "absolute RFC3339 resume time")
 	f.BoolVar(&r.Yield, "yield", false, "pause a running attempt after releasing it")
 	f.BoolVar(&r.ConfirmRestart, "confirm-restart", false, "allow --yield to discard non-resumable progress")

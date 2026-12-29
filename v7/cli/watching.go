@@ -23,10 +23,18 @@ func watchFile(id string) string {
 	if err != nil {
 		return ""
 	}
-	// Only the harness knows what a session is. A person has none.
+	if session := agentSession(); session != "" {
+		return filepath.Join(cache, "mycelium", "waits", id+"-"+session)
+	}
+	return ""
+}
+
+// Only the harness knows what a session is. A person has none.
+func agentSession() string {
 	for _, name := range []string{"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "T3CODE_THREAD_ID"} {
 		if session := os.Getenv(name); session != "" {
-			return filepath.Join(cache, "mycelium", "waits", fmt.Sprintf("%s-%x", id, sha256.Sum256([]byte(session)))[:len(id)+17])
+			digest := sha256.Sum256([]byte(session))
+			return fmt.Sprintf("%x", digest[:8])
 		}
 	}
 	return ""
