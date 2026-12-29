@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -201,14 +202,38 @@ func TestDarwinSimulatorTools(t *testing.T) {
 	check("build -version", "xcodebuild", "-version")
 	check("build build -destination platform=macOS", "xcodebuild", "build", "-destination", "platform=macOS")
 	check("run clang", "xcrun", "clang")
-	metal := filepath.Join(t.TempDir(), "metal")
-	if err := os.WriteFile(metal, nil, 0700); err != nil {
+	metalDir := t.TempDir()
+	for _, tool := range []string{"metal", "metallib"} {
+		if err := os.WriteFile(filepath.Join(metalDir, tool), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("MYCE_METAL_COMPILER", filepath.Join(metalDir, "metal"))
+	t.Setenv("MYCE_METAL_TOOLCHAIN", "com.apple.dt.toolchain.Metal.test")
+	t.Setenv("TOOLCHAINS", "com.apple.dt.toolchain.Metal.test")
+	fixture, err := os.ReadFile("../author/testdata/xcrun.json")
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("MYCE_METAL_COMPILER", metal)
-	check("run "+metal+" --version", "xcrun", "metal", "--version")
-	check("run --sdk macosx --find "+metal, "xcrun", "--sdk", "macosx", "--find", "metal")
-	check("run clang", "xcrun", "clang")
+	var cases []struct {
+		Args    []string
+		Replace int
+	}
+	if err := json.Unmarshal(fixture, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		if c.Args[0] == "simctl" {
+			continue // The simulator wrapper supplies a device set below.
+		}
+		want := slices.Clone(c.Args)
+		if c.Replace >= 0 {
+			want[c.Replace] = filepath.Join(metalDir, want[c.Replace])
+		}
+		check("run "+strings.Join(want, " "), append([]string{"xcrun"}, c.Args...)...)
+	}
+	t.Setenv("TOOLCHAINS", "XcodeDefault")
+	check("run --find metal", "xcrun", "--find", "metal")
 	check("run simctl --set custom list", "xcrun", "simctl", "--set", "custom", "list")
 	check("build test -DVTSimulatorSetLocation=custom -destination platform=iOS Simulator", "xcodebuild", "test", "-DVTSimulatorSetLocation=custom", "-destination", "platform=iOS Simulator")
 	if _, err := os.Stat(filepath.Join(dir, "devices")); !os.IsNotExist(err) {

@@ -49,7 +49,7 @@ func TestMetalToolchainTracksSharedMount(t *testing.T) {
 	path := mount("27.3.47.0.before")
 	first := probe.Versions(t.Context(), tools)["metal"]
 	job := map[string]string{"PATH": "/usr/bin", "EXTERNAL_TOOLCHAINS_DIR": "/other"}
-	probe.Activate(job, tools.Names)
+	activation := probe.Activate(job, tools.Names)
 	mountDir := filepath.Join(mounts, "com.apple.MobileAsset.MetalToolchain-v27.3.47.0.before")
 	want := map[string]string{
 		"PATH":                    "/usr/bin:" + filepath.Dir(path),
@@ -57,12 +57,22 @@ func TestMetalToolchainTracksSharedMount(t *testing.T) {
 		"EXTERNAL_TOOLCHAINS_DIR": "/other:" + mountDir,
 		"TOOLCHAINS":              id,
 		"MYCE_METAL_COMPILER":     path,
+		"MYCE_METAL_TOOLCHAIN":    id,
 	}
 	if first == "" || !reflect.DeepEqual(job, want) {
 		t.Fatalf("advertised revision %q, activated %v, want %v", first, job, want)
 	}
+	if !activation.MetalAvailable() || activation.CustomMetal() {
+		t.Fatalf("did not select the available default Metal compiler: %+v", activation)
+	}
+	if conflict := probe.PathConflict(job["PATH"], tools.Names, &activation); conflict != "" {
+		t.Fatalf("verified path conflict: %s", conflict)
+	}
 	if err := os.Rename(mountDir, filepath.Join(mounts, "com.apple.MobileAsset.MetalToolchain-v27.3.47.0.after")); err != nil {
 		t.Fatal(err)
+	}
+	if activation.MetalAvailable() {
+		t.Fatal("still allowed to start with the unmounted compiler")
 	}
 	if second := probe.Versions(t.Context(), tools)["metal"]; second == "" || second == first {
 		t.Fatalf("remount revision: %q -> %q", first, second)
@@ -116,7 +126,7 @@ func TestXcodeLauncherNeedsXcode(t *testing.T) {
 		t.Fatalf("Xcode update: %q -> %q", first, second)
 	}
 	probe.Activate(job, tools.Names)
-	if job["DEVELOPER_DIR"] != xcode || probe.PathConflict("/usr/bin", tools.Names) != "" {
+	if job["DEVELOPER_DIR"] != xcode || probe.PathConflict("/usr/bin", tools.Names, nil) != "" {
 		t.Fatalf("job doesn't use the Xcode found: %v", job)
 	}
 	job["DEVELOPER_DIR"] = "/chosen"

@@ -8,13 +8,18 @@ tool=${0##*/}
 # resolves the selected Metal compiler. Handle Metal through the shared copy
 # and leave the rest of xcrun's tools and options with Apple.
 run_metal() {
-    [[ -n ${MYCE_METAL_COMPILER-} ]] || return 0
-    local index binary
+    [[ -n ${MYCE_METAL_COMPILER-} && -n ${MYCE_METAL_TOOLCHAIN-} ]] || return 0
+    local index binary selected=${TOOLCHAINS-}
     for ((index=1; index <= $#; index++)); do
         case ${!index} in
-            --sdk) index=$((index + 1)) ;;
-            --find|-f|--run|-r|--no-cache|-n|--verbose|-v|--log|-l) ;;
+            --sdk|-sdk) index=$((index + 1)) ;;
+            --toolchain|-toolchain)
+                index=$((index + 1))
+                selected=${!index-}
+                ;;
+            --find|-find|-f|--run|-run|-r|--no-cache|-no-cache|-n|--kill-cache|-kill-cache|-k|--verbose|-verbose|-v|--log|-log|-l) ;;
             metal|metallib)
+                [[ $selected == "$MYCE_METAL_TOOLCHAIN" ]] || return 0
                 binary=${MYCE_METAL_COMPILER%/*}/${!index}
                 [[ -x $binary ]] || return 0
                 exec /usr/bin/xcrun "${@:1:index-1}" "$binary" "${@:index+1}"
