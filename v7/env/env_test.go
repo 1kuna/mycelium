@@ -426,6 +426,24 @@ func TestPNPMBuildRunsPinnedCorepack(t *testing.T) {
 	}
 }
 
+func TestNodeInstallerVerdictRequiresStaleLockEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		output string
+		stale  bool
+	}{
+		{`ERR_PNPM_OUTDATED_LOCKFILE Cannot install with "frozen-lockfile" because pnpm-lock.yaml is not up to date`, true},
+		{"YN0028: The lockfile would have been modified by this install, which is explicitly forbidden.", true},
+		{"ELIFECYCLE Command failed with exit code 137.", false},
+		{"YN0009: Couldn't be built successfully (exit code 1).", false},
+		{"ELIFECYCLE Command failed: connect ECONNREFUSED.", false},
+		{"Output mentioned ERR_PNPM_OUTDATED_LOCKFILE and YN0028: without a lock verdict.", false},
+	} {
+		if got := nodeInstallerVerdict([]byte(tc.output)) != nil; got != tc.stale {
+			t.Errorf("%q: stale lock verdict = %v, want %v", tc.output, got, tc.stale)
+		}
+	}
+}
+
 func TestYarnCopyModeMatchesManagerVersion(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct {

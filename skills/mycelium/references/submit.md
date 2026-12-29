@@ -63,8 +63,9 @@ new `--key`.
   Node commands look for `package-lock.json`,
   `pnpm-lock.yaml` or `yarn.lock` from your folder up to the project root.
   For Yarn Berry, set `nodeLinker: node-modules` in `.yarnrc.yml`. If an
-  automatically selected pnpm or Yarn lock can't be prepared, Mycelium
-  reports why and runs the plain command without installing those packages.
+  pnpm or Yarn lock was selected automatically and cannot be used, Mycelium
+  can run the command without preparing those packages. Worker and network
+  failures still follow the usual retry path.
   For an install script that needs project files, use `--lock none` with
   the project's own installer.
   For another file, or when Mycelium

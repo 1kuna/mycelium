@@ -123,7 +123,8 @@ func unwrapped(text string) string {
 func nodeInstallerVerdict(output []byte) *unsolvable {
 	text := string(output)
 	switch {
-	case strings.Contains(text, "ERR_PNPM_OUTDATED_LOCKFILE"), strings.Contains(text, "YN0028:"):
+	case strings.Contains(text, `ERR_PNPM_OUTDATED_LOCKFILE`) && strings.Contains(text, `Cannot install with "frozen-lockfile"`),
+		strings.Contains(text, "YN0028:") && strings.Contains(text, "The lockfile would have been modified by this install"):
 		return &unsolvable{detail: contract.BuildDiagnosticUnsolvable, why: "the package manifest and lock are out of sync"}
 	default:
 		return nil
