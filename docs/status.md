@@ -60,7 +60,7 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   attempt can be refused before that. A failed command adds its own error, so
   `myce logs` is only for the whole log. With `--json` it prints one document
   per line.
-  For a `needs_you` pause, fix what the hold names and read `myce logs JOB_ID` before resuming.
+  For a `needs_you` pause, fix what the hold names, then resume. If its reason isn't enough, read `myce logs JOB_ID`.
   For failures, stderr gives the same next step as the completion webhook.
 - Every view is a rendering of one projection: the committed state and the
   plan solved for it, read once per request. `--history` streams that
