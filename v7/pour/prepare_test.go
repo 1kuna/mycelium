@@ -187,14 +187,31 @@ func TestDeliveryRechecksBuildRetryAfterRAMCommitmentsChange(t *testing.T) {
 
 func TestPlannedGrantsFitAtDeliveryBesideBuilds(t *testing.T) {
 	random := rand.New(rand.NewPCG(13, 21))
-	var withClaim, ahead, capped int
+	var withClaim, ahead, capped, probeWithClaim int
 	for i := range 1000 {
 		m := box("a", 16, uint64(8+random.IntN(16)), "linux", gpu("cuda:0", "cuda", 24))
 		m.Prewarm = true
 		m.Inventory.Containment = "cgroup-v2"
 		m.Inventory.Sandbox = []string{"bwrap"}
 		m.Environments = map[string]contract.EnvironmentPreparation{}
+		m.Inventory.RAMProbes = true
+		for range ramProbeSamples {
+			m.Unsized = append(m.Unsized, contract.UnsizedRun{
+				CPU: true, Well: true, RAM: 5 * gb, Start: t0.Add(-time.Hour), End: t0.Add(-time.Minute),
+			})
+		}
 		w := newWorld(m)
+		if i%2 == 0 {
+			w.median = gb
+			service := work("service", time.Hour, 1, 2, "linux")
+			service.v.Class = "interactive"
+			service.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: service.v.ID, Attempt: 1}, Machine: m.ID,
+				Class: service.v.Class, Cores: 1, StartedAt: t0.Add(-time.Minute), Guessed: true,
+				Expected: map[string]uint64{"ram": uint64(3+random.IntN(6)) * gb},
+			}
+			w.submit(service)
+		}
 		for n := range 8 {
 			id := fmt.Sprintf("job-%d", n)
 			size := uint64(1 + random.IntN(7))
@@ -206,9 +223,11 @@ func TestPlannedGrantsFitAtDeliveryBesideBuilds(t *testing.T) {
 				m.Environments[id] = contract.EnvironmentPreparation{
 					State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: uint64(1+random.IntN(4)) * gb,
 				}
-			} else if random.IntN(2) == 0 {
+			} else if limit := random.IntN(3); limit != 0 {
 				j.v.Variants[0].FirstRunHost = 0
-				j.v.RAMLimit, j.v.Variants[0].Isolation = size*gb, "sandboxed"
+				if limit == 1 {
+					j.v.RAMLimit, j.v.Variants[0].Isolation = size*gb, "sandboxed"
+				}
 			}
 			w.submit(j)
 		}
@@ -224,13 +243,17 @@ func TestPlannedGrantsFitAtDeliveryBesideBuilds(t *testing.T) {
 			}
 			if st.BuildRoom > 0 {
 				withClaim++
+				if st.MemorySources["ram"] == contract.MemoryRAMProbe {
+					probeWithClaim++
+				}
 			} else {
 				ahead++
 			}
 		}
 	}
-	if withClaim == 0 || ahead == 0 || capped == 0 {
-		t.Fatalf("need grants ahead of and behind build claims and capped grants, got %d, %d and %d", ahead, withClaim, capped)
+	if withClaim == 0 || ahead == 0 || capped == 0 || probeWithClaim == 0 {
+		t.Fatalf("need grants ahead of and behind build claims, hard limits, and probes behind build claims, got %d, %d, %d and %d",
+			ahead, withClaim, capped, probeWithClaim)
 	}
 }
 

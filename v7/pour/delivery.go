@@ -92,7 +92,9 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	if !m.holdsBeside(r) {
 		return p.lacks(r), false
 	}
-	if st.BuildRoom > 0 && ordinary(j.v) && !j.v.ProductionHelper && m.freeFor(r, "ram", nil)-r.ram < st.BuildRoom {
+	// Match the planner's build accounting. holdsBeside already checked
+	// that a RAM probe leaves the service's full grant available.
+	if st.BuildRoom > 0 && ordinary(j.v) && !j.v.ProductionHelper && m.free("ram", nil)-r.ram < st.BuildRoom {
 		return "the environment build is using its retry room", false
 	}
 	j.start = m.add(r, st.Devices, p.now)
