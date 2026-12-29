@@ -13,6 +13,8 @@ Every command keeps the job's ID and key.
   released its machine; exit 75 means release was still pending at the
   deadline. Cancel a pieces job through its parent.
 
+Outside the job's checkout, use `--project NAME` with `myce cancel` or `myce pause`.
+
 Order work with `after:`.
 
 `myce host off HOST --reason TEXT` holds a host for your agent session.

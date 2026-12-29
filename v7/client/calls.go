@@ -118,10 +118,12 @@ func (c *Client) wait(ctx context.Context, w contract.WaitRequest, once bool) (c
 	return reply, c.do(ctx, r, &reply)
 }
 
-// Cancel and CancelKey are idempotent, so both replay after a lost reply.
-func (c *Client) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
+// CancelInProject binds cancellation to the project on supporting queues.
+// Cancellation is idempotent, so it replays after a lost reply.
+func (c *Client) CancelInProject(ctx context.Context, id, project string) (contract.Cancellation, error) {
 	var ack contract.Cancellation
-	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/cancel"), replay: true}, &ack)
+	path := JobPath(id, "/cancel") + "?" + url.Values{"project": {project}}.Encode()
+	return ack, c.do(ctx, request{method: http.MethodPost, path: path, replay: true}, &ack)
 }
 
 // WithdrawReplica releases an ungranted replica, leaving a racing grant intact.

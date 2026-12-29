@@ -38,6 +38,7 @@ type Queue interface {
 	SubmissionJob(ctx context.Context, lookup SubmissionLookup) (Job, error)
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
+	CancelInProject(ctx context.Context, id, project string) (Cancellation, error)
 	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)
 	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
 	AttachNotify(ctx context.Context, id string, r AttachNotifyRequest) (string, error)
