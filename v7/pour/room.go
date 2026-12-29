@@ -467,7 +467,7 @@ func (m *machine) hostRoom(r *route, g gone) (*hold, int, *job) {
 			}
 			continue
 		}
-		if h.host || r.host || r.squeezed && h.serves() {
+		if h.host || r.host || r.squeezed && !r.checkoutTrial && h.serves() {
 			return h, slots, nil
 		}
 		crowd++

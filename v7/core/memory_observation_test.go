@@ -1,11 +1,89 @@
 package core
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
+
+func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
+	e.reopen()
+	e.blobs.add(ref(1), ref(2), ref(3), ref(4), ref(5))
+	s := spec("tool", "test", "--filter", "fast")
+	inv := inventory
+	inv.Kind.MemoryLayout = "discrete"
+	report := func() contract.CheckinReply { return e.checkinInventory(e.clock.Now(), "a", "one", inv) }
+	grant := func(revision int) *contract.Directive {
+		t.Helper()
+		s.Files = contract.FileManifest{contract.SourceBundle: ref(revision)}
+		e.submit(s)
+		report()
+		e.tick()
+		d := find(report(), contract.ActStart)
+		if d == nil || d.Launch == nil {
+			t.Fatal("missing checkout start")
+		}
+		return d
+	}
+	finish := func(d *contract.Directive, peak uint64, private, released bool) {
+		t.Helper()
+		r := running(d.Ref)
+		r.PrivateData = private
+		e.checkinInventory(e.clock.Now(), "a", "one", inv, r)
+		code := 0
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "a", Session: "one", Success: true,
+			ExitCode: &code, Outcome: contract.OutcomeAccepted, Released: released, Run: time.Minute,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: peak, Clean: true}}, CPUCores: 6}))
+	}
+	checkCharge := func(d *contract.Directive, want uint64) {
+		t.Helper()
+		e.q.mu.Lock()
+		defer e.q.mu.Unlock()
+		src := e.q.attempts[store.AttemptID(d.Ref)].MemorySources["ram"]
+		if got := d.Launch.Expected["ram"]; got != want || src != contract.MemoryGuess {
+			t.Fatalf("received %d from %q, want %d from the earlier checkout", got, src, want)
+		}
+	}
+	finish(grant(1), 11*gib, false, false)
+	e.reopen() // the transient hint is recovered from the retained job and attempt
+	if o := e.lastObs(); o.CheckoutMemory == "" {
+		t.Fatal("checkout hint lost while the finished attempt was still releasing")
+	}
+	second := grant(2)
+	checkCharge(second, 11*gib)
+	finish(second, 2*gib, false, true)
+	third := grant(3)
+	checkCharge(third, 11*gib)
+	finish(third, 4*gib, true, true)
+	if o := e.lastObs(); o.CheckoutMemory != "" {
+		t.Fatal("a private attempt taught checkout memory")
+	}
+	data, err := json.Marshal(contract.Observation{CheckoutMemory: "transient-checkout-key"})
+	must(t, err)
+	if bytes.Contains(data, []byte("transient-checkout-key")) {
+		t.Fatal("checkout keys must not be written to observations")
+	}
+	e.reopen()
+	fourth := grant(4)
+	checkCharge(fourth, 11*gib)
+	e.checkinInventory(e.clock.Now(), "a", "one", inv, running(fourth.Ref))
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: fourth.Ref, Machine: "a", Session: "one", Released: true,
+		Outcome: contract.OutcomeJobFault, Run: time.Minute,
+		Cause: &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"},
+		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 13 * gib, Expected: 11 * gib, Killed: true}}}))
+	e.reopen()
+	checkCharge(grant(5), 26*gib)
+}
 
 func TestReplayMemoryRecipeFromRetainedJob(t *testing.T) {
 	t.Parallel()

@@ -70,8 +70,20 @@ platform family.
 | Clean exact-recipe history | Maximum of the last 20 learned peaks for the frozen command, environment and inputs |
 | Clean sibling history | Maximum of the last 20 accepted peaks for the base recipe, shared by its pieces |
 | Declared first-run size | Host and device values charged to their respective pools, with hard minimums applied |
+| Same CPU command from a different checkout snapshot | Largest of the last five clean RAM peaks and any unresolved memory-stop raise, capped at live reach |
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
+
+Checkout history gives ordinary CPU work a starting guess and follows the
+same admission safeguards as the RAM family median. It matches the project,
+invocation, inputs and execution family. A proven memory stop raises that
+guess until the next clean success. After a long wait beside an active
+production or interactive job, the planner may try a smaller opening when
+only checkout history would keep the job waiting.
+Production, interactive work, private attempts and jobs in the fallback
+project do not supply this history.
+Checkout contents still identify exact runs and their timing and result
+proofs.
 
 An opted-in `memory_limit_gb` can also
 bound the cold RAM fallback for native, bubblewrap-sandboxed Linux CPU

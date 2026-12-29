@@ -170,7 +170,13 @@ func (p *pass) makeDo(tier []*job) {
 			continue
 		}
 		long := p.long(j)
-		c := p.best(slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.worse && !r.squeezed || r.squeezed && !long }), nil)
+		routes := p.routes(j)
+		if long {
+			for i, r := range routes {
+				routes[i] = r.checkoutInRoom()
+			}
+		}
+		c := p.best(slices.DeleteFunc(routes, func(r *route) bool { return !r.worse && !r.squeezed || r.squeezed && !long }), nil)
 		if c.r == nil {
 			tried[p.shape(j)] = true
 			continue
@@ -524,6 +530,13 @@ func (p *pass) besidesDisk(r *route) (choice, bool) {
 // everything claimed.
 func (p *pass) fits(r *route, g gone) (choice, bool) {
 	m := r.m
+	if r.checkoutTrial && slices.ContainsFunc(m.claims, func(c *claim) bool { return c.j == r.j }) {
+		// The trial replaces this job's full opening if it starts. Keep other
+		// openings in force, and restore its opening if the trial does not fit.
+		claims := m.claims
+		m.claims = slices.DeleteFunc(slices.Clone(claims), func(c *claim) bool { return c.j == r.j })
+		defer func() { m.claims = claims }()
+	}
 	devs, ok := m.fit(r, g)
 	if !ok {
 		return choice{}, false
