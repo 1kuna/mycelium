@@ -834,7 +834,6 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 			}
 			// A replacement worker must advertise what it can build and unpack itself.
 			rec.Inventory.TargetedIsolatedStaging, rec.Inventory.UnhashedImages, rec.Inventory.SourceParts = false, false, false
-			rec.Inventory.NodePackageLocks = false
 			rec.Leaving, rec.Previous = false, nil
 			// The installers are gone, but let a successor deliver a published marker even if its
 			// first contact arrives while the cache inventory is uploading.
@@ -2120,6 +2119,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	s := j.Spec
 	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{
+		OptionalNode:          s.OptionalNode,
 		ComparisonFingerprint: a.ComparisonFingerprint,
 		CacheOutputs:          a.CacheOutputs,
 		PlannedOn:             a.PlannedOn,

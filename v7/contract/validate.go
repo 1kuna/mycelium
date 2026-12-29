@@ -90,14 +90,6 @@ func (s *Spec) ValidateJob() error {
 	var findings []error
 	extension := s.Extension != "" || s.ExtensionDigest != ""
 	findings = append(findings, s.ValidateReferences())
-	if s.OptionalNode != nil {
-		e := s.Environment
-		if (e.Backend != "pnpm" && e.Backend != "yarn") || e.LockFile == "" || extension ||
-			s.Execution != nil || s.Pipeline != nil || s.ResumeCompatibility != nil ||
-			s.OptionalNode.Environment.Backend == "pnpm" || s.OptionalNode.Environment.Backend == "yarn" {
-			findings = append(findings, foldErr("job_environment_invalid", "optional_node", "an automatic Node lock needs a previous plain-command recipe"))
-		}
-	}
 	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
 	if hasRun && hasExec || !hasRun && !hasExec && !extension {
 		findings = append(findings, foldErr("job_execution_invalid", "run", "run or execution must describe one command"))

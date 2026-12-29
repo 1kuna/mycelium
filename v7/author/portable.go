@@ -201,11 +201,7 @@ var launchers = []string{"sh", "bash", "dash", "zsh", "ksh", "env", "make", "jus
 
 // commandLock picks the project lock for a command. A tool with no known
 // language keeps to uv.lock or pixi.lock, and unused lists the rest.
-func commandLock(ctx context.Context, root, tree, dir, tool string) (lock string, unused []string, err error) {
-	return commandLockMode(ctx, root, tree, dir, tool, false)
-}
-
-func commandLockMode(ctx context.Context, root, tree, dir, tool string, previous bool) (lock string, unused []string, err error) {
+func commandLock(ctx context.Context, root, tree, tool string) (lock string, unused []string, err error) {
 	exists := func(file string) bool {
 		_, err := os.Lstat(filepath.Join(root, file))
 		return err == nil
@@ -225,11 +221,6 @@ func commandLockMode(ctx context.Context, root, tree, dir, tool string, previous
 	}
 	if name := lockedBy[tool]; name != "" {
 		family = name
-	}
-	if !previous && (family == "node" || nodeCommandManager(tool) != "") {
-		if candidate, err := commandNodeLock(root, dir, path.Base(tool), exists); candidate != "" || err != nil {
-			return candidate, nil, err
-		}
 	}
 	npm, uv, pixi := has("package-lock.json"), exists("uv.lock"), exists("pixi.lock")
 	var python string
@@ -974,6 +965,8 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	defer done()
 	tree.archive = f
 	tr := tar.NewReader(f)
+	nodeRecipe := s.OptionalNode
+	nodeFiles := 0
 	var sources []string
 	found := false
 	for {
@@ -1006,7 +999,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		if lock, ok := s.Environment.Files[file]; inside && ok && d.suite.generated[file] == nil {
 			data := settings
 			if data == nil {
-				data, err = io.ReadAll(io.LimitReader(tr, lockFileLimit(file)+1))
+				data, err = io.ReadAll(io.LimitReader(tr, maxDocument+1))
 			}
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
@@ -1014,7 +1007,24 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 			if credentialArg.Match(data) {
 				return errors.New("remove embedded credentials from environment files")
 			}
+			settings = data
 			d.Observed.Locks = append(d.Observed.Locks, h.Name)
+		}
+		if s.OptionalNode != nil {
+			file, inside := strings.CutPrefix(h.Name, path.Dir(nodeRecipe.LockFile)+"/")
+			if path.Dir(nodeRecipe.LockFile) == "." {
+				file, inside = h.Name, true
+			}
+			if frozen, ok := nodeRecipe.Files[file]; inside && ok {
+				data := settings
+				if data == nil {
+					data, err = io.ReadAll(io.LimitReader(tr, maxDocument+1))
+				}
+				if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, frozen) || credentialArg.Match(data) {
+					s.OptionalNode = nil
+				}
+				nodeFiles++
+			}
 		}
 		if direct && h.Typeflag == tar.TypeReg && strings.HasPrefix(h.Name, name+".") {
 			if _, ok := compilers[strings.TrimPrefix(h.Name, name)]; ok {
@@ -1064,6 +1074,10 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 				}
 			}
 		}
+	}
+	if nodeRecipe != nil && (s.OptionalNode == nil || nodeFiles != len(nodeRecipe.Files)) {
+		d.Notes = append(d.Notes, nodeRecipe.Backend+" packages were not installed: settings could not be verified against the staged source")
+		s.OptionalNode = nil
 	}
 	entries := []string{name}
 	if cmd[0] == "node" {

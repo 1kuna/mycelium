@@ -80,7 +80,7 @@ type Spec struct {
 
 	Environment  Environment       `json:"environment,omitempty" yaml:"environment,omitempty"`
 	Targets      []ExecutionTarget `json:"targets,omitempty" yaml:"targets,omitempty"`
-	OptionalNode *NodeFallback     `json:"optional_node,omitempty" yaml:"-"`
+	OptionalNode *Environment      `json:"optional_node,omitempty" yaml:"-"` // best-effort preparation of a plain command
 
 	Extension       string          `json:"extension,omitempty" yaml:"extension,omitempty"`
 	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
@@ -370,21 +370,6 @@ func (g *GPUSelection) Invalid() (field, message string) {
 		return "count", "GPU count must be positive"
 	}
 	return "", ""
-}
-
-// NodeFallback is the execution recipe the client would have submitted without
-// an automatically selected pnpm or Yarn lock.
-type NodeFallback struct {
-	Environment Environment       `json:"environment"`
-	Targets     []ExecutionTarget `json:"targets,omitempty"`
-	Tools       []string          `json:"tools,omitempty"`
-}
-
-func (s Spec) WithoutOptionalNode() Spec {
-	fallback := s.OptionalNode
-	s.Environment, s.Targets, s.Needs.Tools = fallback.Environment, fallback.Targets, fallback.Tools
-	s.OptionalNode = nil
-	return s
 }
 
 type Environment struct {

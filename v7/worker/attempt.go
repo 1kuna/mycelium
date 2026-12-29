@@ -671,7 +671,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	l := &a.launch
 	// A resumed attempt may choose a view after its previous worker fell
 	// back to an attempt-local install. Settle the old writer first.
-	if a.rec.PrivateData && !w.settlePrivateInstall(a) {
+	if (a.rec.PrivateData || usesPrivateNode(l)) && !w.settlePrivateInstall(a) {
 		return nil
 	}
 	if res, stopped := w.interrupted(a); stopped {
@@ -831,6 +831,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		logs = io.Discard
 	}
 	npm := npmRecipe(l)
+	var nodeRoot string
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
 		w.mu.Lock()
@@ -855,6 +856,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		if l.Variant.Environment != nil {
 			req.Recipe = *l.Variant.Environment
+		}
+		privateNode := l.Extension == nil && req.Recipe.NeedsNodePackageLocks()
+		if privateNode {
+			req.AttemptOnly, req.CacheOnly, req.PrivateRoot = true, false, privateNodeRoot(a.dirs)
 		}
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
@@ -904,6 +909,42 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		if l.CheckOnly {
 			return w.checked(a, began, nil), nil
+		}
+		if privateNode {
+			if err := placeNodeModules(a.launchCtx, a.dirs, req.Recipe, &act); err != nil {
+				return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err, l.Logs != "none"), err), nil
+			}
+			nodeRoot = act.Dir
+		}
+	}
+	if l.OptionalNode != nil && npm == nil && nodeRoot == "" && l.Extension == nil && !inGuest(l, devices) {
+		optional, err := w.prepareOptionalNode(a, *l.OptionalNode, act)
+		if res, stopped := w.interrupted(a); stopped {
+			return res, nil
+		}
+		if err != nil {
+			if l.Logs != "none" {
+				note := fmt.Sprintf("%s%s: %s", contract.NodePreparationNote, l.OptionalNode.Backend, nodePreparationReason(err))
+				fmt.Fprintln(ours{a.spool}, note)
+				w.mu.Lock()
+				view := contract.EnvironmentView{}
+				if a.rec.EnvironmentView != nil {
+					view = *a.rec.EnvironmentView
+				}
+				view.NodePreparation = note
+				a.rec.EnvironmentView = &view
+				w.mu.Unlock()
+			}
+		} else {
+			nodeRoot = optional.Dir
+			if base := act.Env["PATH"]; base != "" {
+				optional.Env["PATH"] += string(os.PathListSeparator) + base
+			}
+			act.Env = maps.Clone(act.Env)
+			if act.Env == nil {
+				act.Env = make(map[string]string)
+			}
+			maps.Copy(act.Env, optional.Env)
 		}
 	}
 	npmRoot := act.Dir
@@ -955,7 +996,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
-		PreserveScratch: workerUsesScratch(l),
+		PreserveScratch: workerUsesScratch(l) || nodeRoot != "",
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
 		Production:      l.Class == "production",
@@ -1019,6 +1060,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if act.ExtensionRoot != "" {
 		spec.ReadRoots = withRoot(spec.ReadRoots, act.ExtensionRoot)
+	}
+	if nodeRoot != "" {
+		spec.ReadRoots = withRoot(spec.ReadRoots, nodeRoot)
+		spec.ExecRoots = withRoot(spec.ExecRoots, nodeRoot)
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
@@ -2404,6 +2449,11 @@ func (w *worker) settlePrivateInstall(a *attempt) bool {
 		if err := env.SettlePrivateBuilds(w.ctx, privateEnvironmentRoot(a.dirs), w.cfg.Runner, io.Discard, replayGrant); err != nil {
 			return err
 		}
+		if usesPrivateNode(&a.launch) {
+			if err := env.SettlePrivateBuilds(w.ctx, privateNodeRoot(a.dirs), w.cfg.Runner, io.Discard, replayGrant); err != nil {
+				return err
+			}
+		}
 		if npmRecipe(&a.launch) != nil {
 			return env.SettlePrivateBuilds(w.ctx, privateNPMRoot(a.dirs), w.cfg.Runner, io.Discard, replayGrant)
 		}
@@ -2433,7 +2483,7 @@ func (w *worker) end(a *attempt) {
 	}
 	w.mu.Unlock()
 	defer w.cfg.Envs.Release(a.envKeys...)
-	if private && noProcess && !w.settlePrivateInstall(a) {
+	if (private || usesPrivateNode(&a.launch)) && noProcess && !w.settlePrivateInstall(a) {
 		return
 	}
 	// The queue accepted the result, or released the attempt knowing it

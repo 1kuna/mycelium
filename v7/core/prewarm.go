@@ -12,14 +12,14 @@ import (
 )
 
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
-	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) || v.NeedsNodePackageLocks() && !inv.NodePackageLocks {
+	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) {
 		return false
 	}
 	if !v.UsesLockedNode() {
 		return true
 	}
 	lane, ok := inv.Lane(v.Target)
-	return ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNode() || lane.SupportsReadOnlyCache())
+	return ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
 }
 
 // settlePreparations records each failure report on its own receipt once, or
@@ -143,13 +143,6 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 		if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
 			w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
 		}
-		if build.Recipe.NeedsNodePackageLocks() && !failure.BuildDiskReservationGrew() {
-			keys := q.variantsUsing(jid, id, p.Key)
-			if len(keys) != 0 && q.retryNodeSetup(w, w.job(jid), id, p.Key, keys, failure) {
-				continue
-			}
-		}
-
 		switch {
 		case fault != "":
 			j = w.job(jid)
@@ -264,7 +257,6 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 		case q.builderReturned(b.LostBuilders):
 		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
-		case r.NeedsNodePackageLocks() && !m.Inventory.NodePackageLocks:
 		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for
 		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
 		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):

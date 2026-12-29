@@ -1207,6 +1207,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: map[string]string{}}
 	env := buildEnv(c.root, dir)
+	env["PATH"] = joinPath(req.BuildPath, env["PATH"])
 	if node && !r.LockedNPM() {
 		m.Variables = map[string]string{
 			"COREPACK_HOME":                   rootPlaceholder + "/" + nodeTools + "/corepack",

@@ -227,10 +227,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	}
 	if len(p.Environment.Files) > 0 {
 		pl.intent = digest(struct {
-			Intent       string
-			Environment  map[string][]byte
-			OptionalNode *contract.NodeFallback `json:",omitempty"`
-		}{pl.intent, p.Environment.Files, p.OptionalNode})
+			Intent      string
+			Environment map[string][]byte
+		}{pl.intent, p.Environment.Files})
 	}
 	if len(pl.itemRefs) > 0 {
 		// Local filenames aren't identity: equal bytes elsewhere adopt.
@@ -352,7 +351,7 @@ func readLockFile(project *os.Root, name string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	limit := lockFileLimit(filepath.ToSlash(name))
+	limit := int64(maxDocument)
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("exceeds %d MiB", limit>>20)
@@ -558,9 +557,6 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		}{s.ProfileMemory, pl.args, pl.itemRefs})
 	}
 
-	if s.OptionalNode != nil && !maps.EqualFunc(s.Files.contract(), s.fallbackSource, contract.FileRef.SameBytes) {
-		return frozen{}, refusal(65, "entry_source_changed: source changed while saving the previous toolchain")
-	}
 	s.Inputs = nil
 	s.PrepareSource = true
 	switch {
@@ -574,9 +570,6 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		s.Execution = &e
 	default:
 		s.Run.Command = checkedCommand(append(slices.Clone(s.Run.Command), pl.args...), p.Check)
-	}
-	if s.OptionalNode != nil && !slices.Equal(s.Run.Command, s.fallbackCommand) {
-		return frozen{}, refusal(64, "the previous toolchain needs to wrap the command differently")
 	}
 
 	if _, inParts := source[contract.FirstSourcePart]; pl.defaultKey && inParts {

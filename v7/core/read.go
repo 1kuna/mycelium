@@ -963,6 +963,7 @@ type waitSnapshot struct {
 	contract.WaitReply
 	// Defer attempt reads until after releasing q.mu.
 	diagnostics map[int]contract.AttemptRef
+	nodeSetup   map[int]contract.AttemptRef
 	outputs     map[int]contract.FileManifest
 }
 
@@ -982,6 +983,21 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 					return err
 				}
 				reply.Jobs[i].Next = action
+			}
+			return nil
+		})
+	}
+	if err == nil && len(reply.nodeSetup) > 0 {
+		err = q.db.Read(func(tx *store.Tx) error {
+			for i, ref := range reply.nodeSetup {
+				var a store.Attempt
+				_, err := tx.Get(store.Attempts, store.AttemptID(ref), &a)
+				if err != nil {
+					return err
+				}
+				if a.EnvironmentView != nil {
+					reply.Jobs[i].NodePreparation = a.EnvironmentView.NodePreparation
+				}
 			}
 			return nil
 		})
@@ -1047,6 +1063,12 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 			return waitSnapshot{}, false, err
 		}
 		s := q.waitState(j)
+		if j.State.Terminal() && j.Spec.OptionalNode != nil && j.Attempt > 0 {
+			if reply.nodeSetup == nil {
+				reply.nodeSetup = make(map[int]contract.AttemptRef)
+			}
+			reply.nodeSetup[len(reply.Jobs)] = contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+		}
 		if j.State == contract.StateSucceeded && len(j.Outputs) > 0 {
 			if reply.outputs == nil {
 				reply.outputs = make(map[int]contract.FileManifest)

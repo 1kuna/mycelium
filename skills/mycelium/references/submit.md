@@ -60,14 +60,13 @@ new `--key`.
 - **Locks.** Python commands use `uv.lock` or `pixi.lock`, then `pylock.toml`,
   then `requirements.txt`. Use `--lock` for a named requirements file such as
   `requirements-dev.txt`. A Python lock without a project version uses 3.12.
-  Node commands look for `package-lock.json`,
-  `pnpm-lock.yaml` or `yarn.lock` from your folder up to the project root.
-  For Yarn Berry, set `nodeLinker: node-modules` in `.yarnrc.yml`.
-  If Mycelium selects a pnpm or Yarn lock and cannot prepare it, it reports
-  why and runs with the project's previous toolchain. An explicit `--lock`
-  stops the job after its setup retries are exhausted.
-  For an install script that needs project files, use `--lock none` with
-  the project's own installer.
+  Node commands can use a root `package-lock.json`. For pnpm and Yarn, Mycelium
+  looks for the lock from your folder up to the root and tries a frozen install
+  before running the command. For Yarn Berry, set `nodeLinker: node-modules`
+  in `.yarnrc.yml`. If that install fails, Mycelium reports why and runs the
+  command with the usual toolchain. A lock named with `--lock` is required
+  and its install failure stops the job. For installs that need project source
+  during setup, use `--lock none` and run your own install command.
   For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
   uses the worker's own tools, for a command that needs none of the project's

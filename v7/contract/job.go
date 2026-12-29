@@ -534,6 +534,7 @@ type WaitReply struct {
 }
 
 type WaitState struct {
+	NodePreparation string      `json:"node_preparation,omitempty"`
 	Attempt         int         `json:"attempt,omitempty"`
 	ExitCode        *int        `json:"exit_code,omitempty"`
 	Logs            string      `json:"logs,omitempty"`

@@ -1045,3 +1045,39 @@ func TestWaitRetriesSpreadAfterQueueRestart(t *testing.T) {
 		}
 	})
 }
+
+func TestSubmitOptionalNodeToOldQueue(t *testing.T) {
+	var calls atomic.Int32
+	s := contract.Spec{SubmissionKey: "stable-key", OptionalNode: &contract.Environment{Backend: "pnpm", LockFile: "pnpm-lock.yaml"}}
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got contract.Spec
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if got.SubmissionKey != s.SubmissionKey || contract.SubmissionFingerprint(got) != contract.SubmissionFingerprint(s) {
+			t.Errorf("submission identity changed on call %d", calls.Load()+1)
+		}
+		switch calls.Add(1) {
+		case 1:
+			if got.OptionalNode == nil {
+				t.Error("advisory recipe was missing on the first call")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"code":"request_invalid","field":"optional_node","message":"unknown field"}`)
+		case 2:
+			if got.OptionalNode != nil {
+				t.Error("advisory recipe was sent to an old queue again")
+			}
+			fmt.Fprint(w, `{"id":"accepted"}`)
+		default:
+			t.Error("unexpected submission")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	job, err := c.Submit(t.Context(), s, "")
+	if err != nil || job.ID != "accepted" || calls.Load() != 2 {
+		t.Fatalf("job = %q, calls = %d, error = %v", job.ID, calls.Load(), err)
+	}
+}

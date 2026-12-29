@@ -630,6 +630,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 		}
 		if summary {
 			progress.show(s.err, w)
+			if w.NodePreparation != "" {
+				fmt.Fprintln(s.err, c.Redact(w.NodePreparation))
+			}
 			return nil
 		}
 		if changed && !w.State.Terminal() {

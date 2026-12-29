@@ -743,6 +743,7 @@ type EnvRequest struct {
 	BuildRegistryWait       func(bool)             // reports a confirmed upstream server outage while replaying an installer step
 	BackgroundRAM           uint64                 // run a recipe only, in background priority, with this RAM limit
 	AttemptOnly             bool                   // all package, image and extension paths belong to PrivateRoot
+	BuildPath               string                 // tools already activated for this attempt
 	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks
 	Recipe                  EnvironmentRecipe
 	Target                  ExecutionTarget

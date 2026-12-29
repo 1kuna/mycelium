@@ -470,6 +470,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		if open[w.ID] = w; w.State.Terminal() {
 			delete(open, w.ID)
+			if w.NodePreparation != "" {
+				fmt.Fprintln(s.err, c.Redact(w.NodePreparation))
+			}
 		}
 		switch w.State {
 		case contract.StateSucceeded:

@@ -447,14 +447,11 @@ func (q *Queue) load(tx *store.Tx) error {
 				}
 			}
 		}
-		root := cmp.Or(j.Parent, j.ID)
-		if parent != nil && parent.Spec.OptionalNode != nil && j.Spec.OptionalNode == nil {
-			parent, root = nil, j.ID
-		}
 		j.WorkRecipe = workRecipe(j, parent)
 		if j.Trial != nil {
 			continue
 		}
+		root := cmp.Or(j.Parent, j.ID)
 		if _, ok := programs[root]; !ok {
 			spec := j.Spec
 			if parent != nil {
@@ -966,9 +963,7 @@ func (w *txn) install() {
 			delete(q.pieces, id)
 			delete(q.specRefusals, id)
 		} else {
-			previous := q.jobs[id]
-			switched := previous != nil && previous.Spec.OptionalNode != nil && j.Spec.OptionalNode == nil
-			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || switched || w.before[id] == "") {
+			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || w.before[id] == "") {
 				q.compile(id, j.Spec)
 			}
 			q.jobs[id] = j

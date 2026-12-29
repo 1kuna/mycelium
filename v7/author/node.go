@@ -16,19 +16,9 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 	"gopkg.in/yaml.v3"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/env"
 )
-
-func lockFileLimit(name string) int64 {
-	if yarnReleaseFile(name) {
-		return 8 << 20
-	}
-	return maxDocument
-}
-
-func yarnReleaseFile(name string) bool {
-	return strings.HasPrefix(name, ".yarn/releases/") || strings.Contains(name, "/.yarn/releases/")
-}
 
 // Installer settings are frozen separately from the checkout. A setting
 // that might contain credentials can disable automatic preparation.
@@ -43,7 +33,33 @@ func nodeSettingsHoldCredential(data []byte) bool {
 	return credentialArg.Match(data)
 }
 
-var nodeLocks = []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
+var nodeLocks = []string{"pnpm-lock.yaml", "yarn.lock"}
+
+func optionalNodeRecipe(ctx context.Context, root, tree, dir, tool string, d *Discovery) *contract.Environment {
+	tool = path.Base(tool)
+	if family := lockedBy[tool]; tool != "node" && family != "node" && nodeCommandManager(tool) == "" {
+		return nil
+	}
+	lock, err := commandNodeLock(root, dir, tool, func(name string) bool {
+		_, err := os.Lstat(filepath.Join(root, filepath.FromSlash(name)))
+		return err == nil
+	})
+	if lock == "" {
+		return nil
+	}
+	e := environment{Backend: env.NodeBackend(lock), LockFile: lock}
+	if err == nil {
+		err = attachNodeWorkspace(ctx, &e, root, tree)
+	}
+	if err == nil {
+		err = contract.ValidationErrors(env.LockFindings(contract.EnvironmentRecipe{Backend: e.Backend, LockFile: lock, Files: e.Files})...)
+	}
+	if err != nil {
+		d.Notes = append(d.Notes, e.Backend+" packages were not installed: "+err.Error())
+		return nil
+	}
+	return &contract.Environment{Backend: e.Backend, LockFile: lock, Files: e.Files}
+}
 
 // Search from the command's directory so a lock in a nested project wins
 // over an outer workspace. At a shared root, a named manager owns its lock.
@@ -83,11 +99,6 @@ func commandNodeLock(root, dir, tool string, has func(string) bool) (string, err
 					}
 				}
 			}
-			for _, lock := range locks {
-				if env.NodeBackend(lock) == "npm" {
-					return lock, nil
-				}
-			}
 			return locks[0], fmt.Errorf("found %s; choose one with --lock before --", strings.Join(locks, ", "))
 		}
 		if dir == "." {
@@ -98,13 +109,24 @@ func commandNodeLock(root, dir, tool string, has func(string) bool) (string, err
 
 // Commands that install their own dependencies need a writable worktree.
 func installsNodePackages(command []string) bool {
-	switch command[0] {
-	case "pnpm":
-		return len(command) > 1 && slices.Contains([]string{"install", "i", "add", "remove", "update", "up"}, command[1])
-	case "yarn", "yarnpkg":
-		return len(command) == 1 || slices.Contains([]string{"install", "add", "remove", "up", "upgrade"}, command[1])
+	manager := nodeCommandManager(command[0])
+	if manager == "" || path.Base(command[0]) == "pnpx" {
+		return false
 	}
-	return false
+	for _, arg := range command[1:] {
+		if arg == "--" {
+			return false
+		}
+		if !strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "install", "i", "add", "remove", "update", "up", "upgrade":
+				return true
+			default:
+				return false
+			}
+		}
+	}
+	return manager == "yarn"
 }
 
 func nodeCommandManager(tool string) string {

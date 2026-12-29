@@ -370,6 +370,7 @@ type EnvironmentView struct {
 	TemporaryMethod string        `json:"temporary_method,omitempty"`
 	TemporaryReason string        `json:"temporary_reason,omitempty"`
 	NPMReason       string        `json:"npm_reason,omitempty"`
+	NodePreparation string        `json:"node_preparation,omitempty"`
 }
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
@@ -902,8 +903,12 @@ type LaunchPermit struct {
 }
 
 // Launch is everything a worker needs to run one exact attempt.
+// NodePreparationNote prefixes the worker's optional-install diagnostic.
+const NodePreparationNote = "mycelium: packages were not prepared for "
+
 type Launch struct {
-	Trial                 string          `json:"trial,omitempty"` // TrialCheck or TrialNoise: the result is compared, never delivered
+	OptionalNode          *Environment    `json:"optional_node,omitempty"` // advisory, independent of the planned variant
+	Trial                 string          `json:"trial,omitempty"`         // TrialCheck or TrialNoise: the result is compared, never delivered
 	ComparisonFingerprint string          `json:"comparison_fingerprint,omitempty"`
 	CacheOutputs          bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
 	Pipeline              *PipelineLaunch `json:"pipeline,omitempty"`

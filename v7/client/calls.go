@@ -35,6 +35,10 @@ func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) 
 	if err != nil {
 		return job, err
 	}
+	if spec.OptionalNode != nil && len(body) > contract.RequestBodyLimit {
+		spec.OptionalNode = nil
+		return c.Submit(ctx, spec, notify)
+	}
 	r := request{method: http.MethodPost, path: "/api/jobs", body: body, replay: spec.SubmissionKey != ""}
 	if notify != "" {
 		r.path, r.header = "/api/jobs/notify", http.Header{contract.HeaderCompletionTarget: {notify}}
@@ -44,6 +48,12 @@ func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) 
 		r.wrote = &sent
 	}
 	err = c.do(ctx, r, &job)
+	var api *contract.APIError
+	if spec.OptionalNode != nil && errors.As(err, &api) && api.Status == http.StatusBadRequest &&
+		api.Code == contract.CodeRequestInvalid && api.Field == "optional_node" {
+		spec.OptionalNode = nil
+		return c.Submit(ctx, spec, notify)
+	}
 	if err == nil {
 		if job.ID != "" {
 			return job, nil

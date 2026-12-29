@@ -23,9 +23,9 @@ func TestPlainCommandNodeLockFallbacks(t *testing.T) {
 	for _, test := range []struct{ program, lock string }{
 		{"node", "package-lock.json"},
 		{"bash", "package-lock.json"},
-		{"pnpm", "pnpm-lock.yaml"},
+		{"pnpm", ""},
 	} {
-		lock, _, err := commandLock(t.Context(), dir, "HEAD", ".", test.program)
+		lock, _, err := commandLock(t.Context(), dir, "HEAD", test.program)
 		if err != nil || lock != test.lock {
 			t.Fatalf("%s: lock = %q, error = %v", test.program, lock, err)
 		}
@@ -35,15 +35,15 @@ func TestPlainCommandNodeLockFallbacks(t *testing.T) {
 		"yarn.lock":    "__metadata: {version: 8}\n",
 		".yarnrc.yml":  "nodeLinker: pnp\n",
 	})
-	if lock, _, err := commandLock(t.Context(), pnp, "HEAD", ".", "node"); err != nil || lock != "yarn.lock" {
-		t.Fatalf("PnP project should discover its lock before checking its linker: lock = %q, error = %v", lock, err)
+	if lock, _, err := commandLock(t.Context(), pnp, "HEAD", "node"); err != nil || lock != "" {
+		t.Fatalf("PnP should not change the main recipe: lock = %q, error = %v", lock, err)
 	}
 	python, _ := checkout(t, map[string]string{
 		"uv.lock":        "version = 1\n",
 		"yarn.lock":      "# yarn lockfile v1\n",
 		"pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
 	})
-	if lock, _, err := commandLock(t.Context(), python, "HEAD", ".", "bash"); err != nil || lock != "uv.lock" {
+	if lock, _, err := commandLock(t.Context(), python, "HEAD", "bash"); err != nil || lock != "uv.lock" {
 		t.Fatalf("shell command in a uv project: lock = %q, error = %v", lock, err)
 	}
 }
@@ -87,7 +87,7 @@ func TestYarnClassicTokenIsDetected(t *testing.T) {
 	}
 }
 
-func TestYarnReleaseFitsFrozenSource(t *testing.T) {
+func TestOversizedYarnReleaseKeepsBaseRecipe(t *testing.T) {
 	data := strings.Repeat("/", 3<<20)
 	dir, _ := checkout(t, map[string]string{
 		"package.json":            `{"private":true}`,
@@ -99,7 +99,7 @@ func TestYarnReleaseFitsFrozenSource(t *testing.T) {
 	})
 	t.Chdir(dir)
 	sub, release, err := Portable(t.Context(), PortableOptions{
-		Command: []string{"yarn", "test"}, Project: "fixture",
+		Command: []string{"yarn", "test"}, Project: "fixture", Resolve: true,
 	}, contract.Overrides{})
 	if err != nil {
 		t.Fatal(err)
@@ -107,8 +107,8 @@ func TestYarnReleaseFitsFrozenSource(t *testing.T) {
 	if release != nil {
 		defer release()
 	}
-	if got := sub.Spec.Environment.Files[".yarn/releases/test.cjs"]; string(got) != data {
-		t.Fatalf("froze %d bytes of a %d-byte release", len(got), len(data))
+	if sub.Spec.OptionalNode != nil {
+		t.Fatal("oversized Yarn release changed preparation")
 	}
 
 }
@@ -136,8 +136,6 @@ func TestPortableLockedNodeWorkspaceFromMember(t *testing.T) {
 	} {
 		t.Run(test.backend, func(t *testing.T) {
 			dir, _ := checkout(t, map[string]string{
-				"package.json":              `{"private":true}`,
-				"package-lock.json":         `{"lockfileVersion":3}`,
 				"web/package.json":          `{"private":true,"workspaces":["apps/*"]}`,
 				"web/" + test.lock:          test.data,
 				"web/" + test.config:        test.settings,
@@ -160,11 +158,11 @@ func TestPortableLockedNodeWorkspaceFromMember(t *testing.T) {
 				if release != nil {
 					release()
 				}
-				e := sub.Spec.Environment
-				if e.Backend != test.backend || e.LockFile != "web/"+test.lock ||
+				e := sub.Spec.OptionalNode
+				if e == nil || e.Backend != test.backend || e.LockFile != "web/"+test.lock ||
 					string(e.Files[test.config]) != test.settings || string(e.Files["apps/app/package.json"]) != edited ||
 					e.Files["apps/app/test.cjs"] != nil || e.Files["fixtures/package.json"] != nil ||
-					slices.Contains(sub.Spec.Needs.Tools, program) {
+					sub.Spec.Environment.Backend == test.backend {
 					t.Fatalf("wrong environment for %s: %+v", program, e)
 				}
 			}
@@ -172,7 +170,7 @@ func TestPortableLockedNodeWorkspaceFromMember(t *testing.T) {
 				writeFiles(t, dir, map[string]string{"web/.yarnrc.yml": "nodeLinker: node-modules\nnpmAuthIdent: example:secret\n"})
 				opts := PortableOptions{Command: []string{"yarn", "test"}, Project: "fixture", Resolve: true, Discovery: &Discovery{}}
 				sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
-				if err != nil || sub.Spec.Environment.Backend == "yarn" || !slices.ContainsFunc(opts.Discovery.Notes, func(note string) bool {
+				if err != nil || sub.Spec.OptionalNode != nil || !slices.ContainsFunc(opts.Discovery.Notes, func(note string) bool {
 					return strings.Contains(note, "holds a password or token") && !strings.Contains(note, "example:secret")
 				}) {
 					t.Fatalf("expected the previous toolchain with a diagnostic, got %v, %v", sub.Spec.Environment.Backend, err)
@@ -221,7 +219,7 @@ func TestAutomaticNodeLockUsesPreviousBehaviorWhenUnavailable(t *testing.T) {
 				if release != nil {
 					defer release()
 				}
-				if err != nil || sub.Spec.Environment.Backend == "pnpm" || !slices.ContainsFunc(d.Notes, func(note string) bool {
+				if err != nil || sub.Spec.OptionalNode != nil || !slices.ContainsFunc(d.Notes, func(note string) bool {
 					return strings.Contains(note, "pnpm packages were not installed")
 				}) {
 					t.Fatalf("%v: recipe %s, notes %v, error %v", command, sub.Spec.Environment.Backend, d.Notes, err)
@@ -247,7 +245,7 @@ func TestAutomaticYarnPnPUsesPreviousBehavior(t *testing.T) {
 	t.Chdir(dir)
 	opts := PortableOptions{Command: []string{"yarn", "test"}, Resolve: true}
 	sub, _, err := Portable(t.Context(), opts, contract.Overrides{})
-	if err != nil || sub.Spec.Environment.Backend == "yarn" {
+	if err != nil || sub.Spec.OptionalNode != nil {
 		t.Fatalf("PnP command did not use the previous path: backend %q, %v", sub.Spec.Environment.Backend, err)
 	}
 	opts.Lock = "yarn.lock"

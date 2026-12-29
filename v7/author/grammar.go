@@ -25,9 +25,7 @@ import (
 
 // spec is the authored job, in the r6.77 field order.
 type spec struct {
-	OptionalNode    *contract.NodeFallback `json:"optional_node,omitempty" yaml:"-"`
-	fallbackSource  contract.FileManifest
-	fallbackCommand []string
+	OptionalNode *contract.Environment `json:"optional_node,omitempty" yaml:"-"`
 
 	Reference           manifest                 `json:"reference,omitempty" yaml:"-"`
 	VerifiedOnly        bool                     `json:"verified_only,omitempty" yaml:"-"`

@@ -102,7 +102,7 @@ func (s *logSummary) endLine() {
 	s.line.Reset()
 	clipped := s.clipped
 	s.clipped, s.redraw = false, false
-	if setupLine.MatchString(line) {
+	if setupLine.MatchString(line) || strings.HasPrefix(line, contract.NodePreparationNote) {
 		return
 	}
 	if !s.excerpted {

@@ -47,8 +47,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return "its locked Pixi Node layer does not cover this system", ""
 	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
 		return "its worker has no verified wheel images", ""
-	case v.ProjectNode() && !lane.SupportsReadOnlyCache():
-		return "it cannot protect a read-only Node package cache", ""
+	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
+		return "it cannot protect a read-only npm cache", ""
 	case !lane.Allows(*v):
 		return "this guest runs plain commands only", ""
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:

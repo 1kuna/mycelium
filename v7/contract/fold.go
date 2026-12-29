@@ -27,6 +27,7 @@ type SubmissionLookup struct {
 // key returns the bound job; a different fingerprint is a conflict.
 func SubmissionFingerprint(s Spec) string {
 	s.SubmissionKey, s.AuthoringOrigin, s.JobPriority = "", "", ""
+	s.OptionalNode = nil   // old queues and workers can run the same command without it
 	s.OnlyPlatform = false // its needs already name the platform, and older tools don't send it
 	data, _ := json.Marshal(s)
 	sum := sha256.Sum256(data)
