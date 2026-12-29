@@ -3,11 +3,10 @@
 **Turn the computers you already own into one big computer.** Hand Mycelium a
 job and it runs on whichever of your machines is free and has the right hardware.
 
-- **What it is:** one program, `myce`, that runs on your own Linux computers and
-  Apple Silicon Macs. One of them is the hub and keeps the list of jobs. There is
-  no account and no cloud service.
-- **Adding a computer:** run `myce attach` on one you have, paste the line it
-  prints on the new one, and say yes. It then takes jobs by itself.
+- **What it is:** `myce` runs on your own computers. One is the hub and keeps
+  the list of jobs. There is no account or cloud service.
+- **Adding a computer:** connect it to your hub with `myce attach` or the
+  personal worker app. It then takes jobs by itself.
 - **What it isn't:** it doesn't make one program use several computers at once
   unless you split the work into jobs. Jobs run as your user, so run only code
   you trust.
@@ -72,8 +71,9 @@ test suite uses it the same way.
 
 ## Install it
 
-You need Linux or an Apple Silicon Mac, with working drivers for any GPU. Start
-with one computer that stays on, in the folder where you built `myce`:
+For this source install, use Linux or an Apple Silicon Mac with working GPU
+drivers if needed. Start with one computer that stays on, in the folder where
+you built `myce`:
 
 ```sh
 ./myce install queue
@@ -94,7 +94,10 @@ To update this installation, follow [the source upgrade steps](docs/operations.m
 
 ### Add a computer
 
-On the hub, or any computer that is already in, run:
+For a personal Mac or Windows PC, follow the
+[app enrollment instructions](docs/operations.md#4-add-each-other-machine).
+To attach a Linux computer or Mac from a terminal, run this on an existing
+fleet machine:
 
 ```sh
 ./myce attach
@@ -154,7 +157,8 @@ to send ordinary jobs elsewhere first.
 
 ## Supported systems
 
-Run CPU or accelerator work on Linux and Apple Silicon Mac workers. Browse
+Run CPU or accelerator work on Linux and Apple Silicon Mac workers. Windows 11
+x64 PCs can join as workers through the Windows tray app. Browse
 [isolation limits](docs/native-isolation.md) before submitting code you don't
 trust. The [approved design](docs/design-proposal.md#scope-and-later-work)
 lists supported scope and deferred work.
