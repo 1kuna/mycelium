@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,15 +22,44 @@ func TestWorkerSettlesCompletionAcrossQueueRestart(t *testing.T) {
 	committed := make(chan int, 1)
 	restarted := make(chan struct{})
 	release := sync.OnceFunc(func() { close(restarted) })
-	var first atomic.Bool
+	var gate sync.Mutex
+	var completing bool
 	l := newLiveConfigured(t, nil, dev.QueueConfig{Hook: hook}, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/workers/complete" || !first.CompareAndSwap(false, true) {
+			switch r.URL.Path {
+			case "/api/workers/checkin":
+				gate.Lock()
+				if !completing {
+					defer gate.Unlock()
+					next.ServeHTTP(w, r)
+					return
+				}
+				gate.Unlock()
+				// A check-in can learn about a committed result even when
+				// its completion reply is still held. Delay that check-in
+				// so the reopened queue has to settle the attempt.
+				select {
+				case <-r.Context().Done():
+					return
+				case <-restarted:
+					next.ServeHTTP(w, r)
+				}
+				return
+			case "/api/workers/complete":
+			default:
 				next.ServeHTTP(w, r)
 				return
 			}
+			gate.Lock()
+			if completing {
+				gate.Unlock()
+				next.ServeHTTP(w, r)
+				return
+			}
+			completing = true
 			rec := httptest.NewRecorder()
 			next.ServeHTTP(rec, r)
+			gate.Unlock()
 			committed <- rec.Code
 			select {
 			case <-r.Context().Done():
