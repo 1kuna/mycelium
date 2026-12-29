@@ -23,9 +23,15 @@ func mountNamespace(t *testing.T) bool {
 	const child = "MYCE_TEST_PRIVATE_MOUNT_NAMESPACE"
 	const launch = "launch"
 	const unavailable = "private user and mount namespaces unavailable"
+	required := os.Getenv("MYCE_TEST_REQUIRE_FUSE") == "1"
 	phase := os.Getenv(child)
 	if phase == t.Name() {
-		if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, "")
+		// AppArmor can allow the namespace and still deny mounts inside it.
+		if errors.Is(err, unix.EACCES) && !required {
+			t.Skip(unavailable)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		return true
@@ -51,7 +57,7 @@ func mountNamespace(t *testing.T) bool {
 	}
 	cmd.Env = append(os.Environ(), child+"="+next)
 	out, err := cmd.CombinedOutput()
-	if phase == launch && errors.Is(err, syscall.EPERM) && cmd.Process == nil {
+	if phase == launch && errors.Is(err, syscall.EPERM) && cmd.Process == nil && !required {
 		t.Skipf("%s: %v", unavailable, err)
 	}
 	t.Logf("%s", out)
