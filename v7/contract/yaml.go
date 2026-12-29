@@ -8,7 +8,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Authored YAML decodes straight into Spec. These four types also accept
+// Authored YAML decodes straight into Spec. These types also accept
 // the shorthands people write; their JSON is always the full object.
 
 var errPlatform = &APIError{Status: 400, Code: "job_platform_invalid", Message: "needs.platform takes cuda, xpu, metal, cpu, fake, any, {required: [...]} or {preferred: [...]}"}
@@ -153,4 +153,32 @@ func (k *KeepFile) UnmarshalYAML(n *yaml.Node) error {
 	}
 	type plain KeepFile
 	return n.Decode((*plain)(k))
+}
+
+// UnmarshalYAML keeps diagnostic reports as objects and names the report
+// section in errors. Unlike keep_on_failure, reports accept no path shorthand.
+func (d *Diagnostics) UnmarshalYAML(n *yaml.Node) error {
+	var fields map[string]yaml.Node
+	if err := n.Decode(&fields); err != nil {
+		return err
+	}
+	for field := range fields {
+		if field != "reports" {
+			return fmt.Errorf("unknown diagnostics field %q", field)
+		}
+	}
+	reports := fields["reports"]
+	var entries []map[string]yaml.Node
+	if err := reports.Decode(&entries); err != nil {
+		return fmt.Errorf("diagnostics.reports: %w", err)
+	}
+	for _, report := range entries {
+		for field := range report {
+			if field != "path" && field != "format" {
+				return fmt.Errorf("unknown diagnostics.reports field %q", field)
+			}
+		}
+	}
+	type plain Diagnostics
+	return n.Decode((*plain)(d))
 }

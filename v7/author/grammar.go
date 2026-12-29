@@ -80,9 +80,6 @@ type authoredFields struct {
 	Shared map[string]struct {
 		Manifest authoredManifest `yaml:"manifest"`
 	} `yaml:"shared_inputs"`
-	Diagnostics *struct {
-		Reports []map[string]yaml.Node `yaml:"reports"`
-	} `yaml:"diagnostics"`
 	Pipeline *struct {
 		Stages []struct {
 			Job authoredFields `yaml:"job"`

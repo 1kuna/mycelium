@@ -461,20 +461,21 @@ func TestConcurrentFreezeReconcilesKey(t *testing.T) {
 }
 
 func TestCheckRefusesMisspelledFailureReportFields(t *testing.T) {
-	documents := []string{
-		"project: fixture\nrun: {command: [true]}\nadvanced:\n  keep_on_failure: [run.log, {path: junit.xml, %s: pytest-junit}]\n",
-		"project: fixture\nentries:\n  test:\n    run: {command: [true]}\n    advanced:\n      keep_on_failure: [run.log, {path: junit.xml, %s: pytest-junit}]\n",
+	documents := []struct{ yaml, section string }{
+		{"project: fixture\nrun: {command: [true]}\nadvanced:\n  keep_on_failure: [run.log, {path: junit.xml, %s: pytest-junit}]\n", "keep_on_failure"},
+		{"project: fixture\nentries:\n  test:\n    run: {command: [true]}\n    advanced:\n      keep_on_failure: [run.log, {path: junit.xml, %s: pytest-junit}]\n", "keep_on_failure"},
+		{"project: fixture\nrun: {command: [true]}\ndiagnostics: {reports: [{path: junit.xml, %s: pytest-junit}]}\n", "diagnostics.reports"},
 	}
 	for i, doc := range documents {
 		path := filepath.Join(t.TempDir(), fmt.Sprintf("spec-%d.yaml", i))
 		for _, field := range []string{"formatt", "format"} {
-			if err := os.WriteFile(path, []byte(fmt.Sprintf(doc, field)), 0600); err != nil {
+			if err := os.WriteFile(path, []byte(fmt.Sprintf(doc.yaml, field)), 0600); err != nil {
 				t.Fatal(err)
 			}
 			err := Check(path, "")
 			if field == "formatt" {
-				if err == nil || !strings.Contains(err.Error(), field) {
-					t.Errorf("spec %d accepted %q: %v", i, field, err)
+				if err == nil || !strings.Contains(err.Error(), doc.section) || !strings.Contains(err.Error(), field) {
+					t.Errorf("spec %d did not name %s.%s: %v", i, doc.section, field, err)
 				}
 			} else if err != nil {
 				t.Errorf("spec %d rejected %q: %v", i, field, err)
