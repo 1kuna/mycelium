@@ -42,20 +42,9 @@ func submissionDelivery(job *store.Job, name string) contract.SubmissionDelivery
 	return contract.SubmissionDelivery{Payload: event, ReceiverName: name}
 }
 
-func (q *Queue) SubmissionHeads(_ context.Context, now time.Time) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, time.Time, error) {
-	out, err := q.submissionHeads(now)
-	return out.heads, out.oldest, out.nextRetry, err
-}
-
-type submissionBatch struct {
-	heads     []contract.SubmissionDelivery
-	oldest    *contract.SubmissionDelivery
-	nextRetry time.Time
-}
-
-func (q *Queue) submissionHeads(now time.Time) (out submissionBatch, err error) {
+func (q *Queue) SubmissionHeads(_ context.Context, now time.Time) (heads []contract.SubmissionDelivery, oldest *contract.SubmissionDelivery, nextRetry time.Time, err error) {
 	err = q.read(func(tx *store.Tx) error {
-		out.heads, out.oldest, out.nextRetry, err = tx.SubmissionHeads(now)
+		heads, oldest, nextRetry, err = tx.SubmissionHeads(now)
 		return err
 	})
 	return
@@ -95,24 +84,15 @@ func (q *Queue) resultRetention() time.Duration {
 }
 
 func (q *Queue) CompletionHeads(_ context.Context, now time.Time) ([]contract.CompletionDelivery, time.Time, error) {
-	out, err := q.completionHeads(now)
-	return out.heads, out.nextRetry, err
-}
-
-type completionBatch struct {
-	heads     []contract.CompletionDelivery
-	nextRetry time.Time
-}
-
-func (q *Queue) completionHeads(now time.Time) (completionBatch, error) {
 	retention := q.resultRetention()
-	var out completionBatch
+	var heads []contract.CompletionDelivery
+	var nextRetry time.Time
 	err := q.read(func(tx *store.Tx) error {
 		selected, next, err := tx.CompletionHeads(now, retention)
 		if err != nil {
 			return err
 		}
-		out.nextRetry = next
+		nextRetry = next
 		for _, head := range selected {
 			job := q.record(&head.Job)
 			if job.Next == "" && len(job.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(&head.Job) {
@@ -121,11 +101,11 @@ func (q *Queue) completionHeads(now time.Time) (completionBatch, error) {
 					return err
 				}
 			}
-			out.heads = append(out.heads, job.Completion(head.Outcome, head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention))))
+			heads = append(heads, job.Completion(head.Outcome, head.Job.FinishedAt.Add(min(retention, contract.WebhookRetention))))
 		}
 		return nil
 	})
-	return out, err
+	return heads, nextRetry, err
 }
 
 func (q *Queue) FailedCompletions(_ context.Context, now time.Time) (count contract.WebhookRetries, err error) {
