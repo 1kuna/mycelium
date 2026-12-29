@@ -120,8 +120,11 @@ func openPersonalData(path, id string) (*personalFolder, error) {
 		return nil, errors.New("no matching record of Mycelium ownership")
 	}
 	folder, err := openPersonalFolder(path)
-	if err != nil || id == "" {
+	if err != nil {
 		return nil, err
+	}
+	if id == "" {
+		return folder, nil
 	}
 	got, err := memberfs.DirectoryID(folder.root)
 	if err != nil || got != id {

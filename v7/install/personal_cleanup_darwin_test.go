@@ -14,7 +14,7 @@ import (
 )
 
 func TestPersonalCleanupPreservesUnverifiedData(t *testing.T) {
-	for _, scenario := range []string{"legacy", "unmarked", "missing disk", "replacement", "replaced by link"} {
+	for _, scenario := range []string{"legacy", "unmarked", "unverifiable filesystem", "missing disk", "replacement", "replaced by link"} {
 		t.Run(scenario, func(t *testing.T) {
 			l := Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}
 			parent, err := filepath.EvalSymlinks(t.TempDir())
@@ -50,6 +50,13 @@ func TestPersonalCleanupPreservesUnverifiedData(t *testing.T) {
 			}
 			checkPath := path
 			switch scenario {
+			case "unverifiable filesystem":
+				if err := writeJSON(l.personalDataRecord(), map[string]string{path: ""}); err != nil {
+					t.Fatal(err)
+				}
+				if err := linkPersonalData(l, chosen); err != nil {
+					t.Fatalf("retrying join on an unverifiable filesystem: %v", err)
+				}
 			case "missing disk":
 				if err := os.Rename(chosen, chosen+".disconnected"); err != nil {
 					t.Fatal(err)
