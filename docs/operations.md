@@ -98,6 +98,7 @@ holds before enabling lending.
   distro's default `python3`). Mycelium's uv and requirements environments
   supply their own Python headers.
 - **Hub only:** Git and Go 1.26.7 or newer (`go version`) to build `myce`.
+  On macOS, also install the Xcode Command Line Tools (`xcode-select --install`).
 
 ### 2. Install the hub
 
@@ -139,9 +140,10 @@ Install takes only what it can't measure:
 | `--personal` (worker) | The owner's own machine. On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 
-Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
-binaries while jobs run. If an initial install fails partway, fix the cause
-and rerun it. Existing installations keep their saved settings.
+Use [the source upgrade steps](#update-a-single-hub-built-from-source) for a
+single computer built from source or [rolling fleet upgrades](#rolling-fleet-upgrades)
+for signed releases. If an initial install fails partway, fix the cause and
+rerun it. Existing installations keep their saved settings.
 
 ### 3. Make the hub a worker too
 
@@ -267,14 +269,14 @@ releases your maintenance hold. See [status fields](status.md).
 ### 6. Run a first job
 
 ```sh
-./myce run --portable=false -- echo hello
-./myce run --gpu cuda -- nvidia-smi
+./myce run --portable=false --wait -- echo hello
+./myce run --portable=false --wait --gpu cuda -- nvidia-smi
 ```
 
 The first command runs on any free machine and prints `hello`. The second needs
 an Nvidia GPU. Use `--gpu xpu` for Intel or `--gpu metal` for Apple, with a
-command that exists there. `run` waits and streams the output. Add `--detach` to
-get a job ID instead, then use `myce wait ID` and `myce logs ID`.
+command that exists there. `--wait` streams the output. Replace `--wait` with
+`--detach` to get a job ID, then use `myce wait ID` and `myce logs ID`.
 Use `myce logs ID --after SEQ` to resume from a recorded sequence. For
 verified inline outputs, put `--out DIR --output NAME` before the command's
 `--` separator.
@@ -1440,6 +1442,32 @@ start (`systemctl --user show myce-queue.service -p MainPID,InvocationID`,
 or a new PID in `launchctl list`), then run
 `myce status --sections machines --json`. Confirm `queue_release` is the
 expected release and every online worker is `fresh`.
+
+## Update a single hub built from source
+
+If the queue and its only worker were installed from a checkout, update the
+source in that checkout and build it:
+
+```sh
+go build -o myce ./v7/cmd
+```
+
+Find the worker's ID under `myce status --sections machines`. Run
+`myce host off HOST --wait --timeout 30m` with that ID and wait for it to
+report that the worker is idle and cleanup is complete. If the wait times out,
+check `myce host status HOST` before proceeding.
+
+Reinstall both roles from the new build:
+
+```sh
+./myce install queue
+./myce install worker
+myce status --sections machines
+```
+
+This briefly restarts the queue and preserves its jobs and saved settings.
+Once the worker reports a fresh check-in, run `myce host on HOST` to accept
+work again.
 
 ## Rolling fleet upgrades
 

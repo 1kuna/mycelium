@@ -62,14 +62,12 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   per line.
   For a `needs_you` pause, fix what the hold names, then resume. If its reason isn't enough, read `myce logs JOB_ID`.
   For failures, stderr gives the same next step as the completion webhook.
-- Every view is a rendering of one projection: the committed state and the
-  plan solved for it, read once per request. `--history` streams that
-  projection's rows one at a time.
-- Everything else is the queue's JSON, printed as it arrives. `--json` is the
-  compact view (`CompactStatus`); `--sections jobs,machines` prints only those
-  sections, with current machine state only; `--history` returns retained
-  state (`Snapshot`) including health baselines and fault evidence, or the
-  job's whole record with a job ID.
+- Fleet `--json` returns compact job and machine rows.
+  `--sections jobs,machines` selects those sections and includes detailed
+  current machine rows. Fleet `--history` includes retained compact job rows,
+  the plan, idle slots and detailed machine rows.
+- `myce status JOB_ID --history` prints the job's retained event ledger as
+  one JSON document.
 - Active startup windows show the time left to start alongside the placement
   reason. Compact JSON carries `start_by`, `start_window`,
   `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.

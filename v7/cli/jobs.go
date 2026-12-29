@@ -33,8 +33,8 @@ import (
 func status(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "status")
 	asJSON := f.Bool("json", false, "print the queue's status document")
-	history := f.Bool("history", false, "print retained evidence as JSON")
-	sections := f.String("sections", "", "print these status sections as JSON (jobs, machines, alerts, idle, usage, storage)")
+	history := f.Bool("history", false, "print full fleet status or one job's event ledger as JSON")
+	sections := f.String("sections", "", "select status sections as JSON (jobs, machines, health, alerts, work, idle, usage, storage, diagnostics)")
 	project := f.String("project", "", "print one short report of this project's retained jobs: counts, then what failed or stalled")
 	since := f.Duration("since", 0, "with --project, only jobs submitted within this long")
 	if err := parseMixed(f, args); err != nil {
