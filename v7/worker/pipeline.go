@@ -377,7 +377,7 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 			case err == nil, requestStale(err), legacyPipelineQueue(err):
 				// An older queue needs the original receipt. A stale item
 				// still needs local deletion, and its resident may be current.
-			case ctx.Err() != nil, retryable(err):
+			case ctx.Err() != nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), retryable(err):
 				return false, false, err
 			default:
 				r.Outputs, r.Error = nil, fmt.Sprintf("could not store the item outputs: %v", err)

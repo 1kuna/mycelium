@@ -502,7 +502,7 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 		}
 	}
 	job, err := q.Submit(t.Context(), contract.SubmitRequest{Spec: contract.Spec{
-		Name: "replacement", Project: "example", Pipeline: &contract.PipelineSpec{
+		Name: "replacement", Project: "example", SubmissionKey: "replacement", Pipeline: &contract.PipelineSpec{
 			Stages: []contract.PipelineStage{{Name: "stage", Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}, Job: contract.Spec{
 				Run: contract.RunSpec{Command: []string{"true"}}, Outputs: map[string]string{"report": "file"},
 			}}},
