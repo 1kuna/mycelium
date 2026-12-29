@@ -478,11 +478,12 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 	e.clock.Advance(time.Second)
 	r := running(other)
 	r.ApplicationProgress = &contract.ProgressReport{Completed: 2, Total: 5, UpdatedAt: e.clock.Now()}
+	missing := contract.AttemptRef{Job: "no-such-job", Attempt: 1}
 	beforeHeartbeat := q.placementVersion.Load()
 	var beat contract.CheckinReply
 	var beatErr error
 	go func() {
-		beat, beatErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m3", Session: "s3", Attempts: []contract.AttemptReport{r}})
+		beat, beatErr = q.Checkin(e.ctx, contract.Checkin{Machine: "m3", Session: "s3", Attempts: []contract.AttemptReport{r, running(missing)}})
 	}()
 	var affected contract.CheckinReply
 	var affectedErr error
@@ -496,7 +497,8 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 	if affected.Period != 0 {
 		t.Error("answered before cancellation settled")
 	}
-	if beatErr != nil || len(beat.Directives) != 0 || beat.Period != idlePeriod || registered.Period != 0 || sweepSeq != 0 {
+	if beatErr != nil || len(beat.Directives) != 0 || !slices.Equal(beat.Stale, []contract.AttemptRef{missing}) ||
+		beat.Period != busyPeriod || registered.Period != 0 || sweepSeq != 0 {
 		t.Errorf("before commit: heartbeat %+v %v, registration %+v, sweep %d", beat, beatErr, registered, sweepSeq)
 	}
 	close(resume)
@@ -643,6 +645,7 @@ func TestReadsDuringCommit(t *testing.T) {
 		e := newEnv(t)
 		j := e.submit(spec("run"))
 		synctest.Wait()
+		base := e.q.EventSequence()
 		next := make(chan struct{})
 		e.q.db.Subscribe(func(store.Commit) { <-next })
 		var cancelErr error
@@ -659,10 +662,15 @@ func TestReadsDuringCommit(t *testing.T) {
 				t.Error(err)
 			}
 			answered++
+			view, err := e.q.View(e.ctx)
+			if err != nil || view.Seq != base || len(view.Jobs) != 1 || view.Jobs[0].State != contract.StateQueued {
+				t.Errorf("view during a commit: cursor %d jobs %v error %v", view.Seq, view.Jobs, err)
+			}
+			answered++
 		}()
 		synctest.Wait()
-		if answered != 2 {
-			t.Errorf("%d of 2 reads answered during a commit", answered)
+		if answered != 3 {
+			t.Errorf("%d of 3 reads answered during a commit", answered)
 		}
 		e.blobs.add(ref(1))
 		gone, hangUp := context.WithCancel(e.ctx)
@@ -5327,20 +5335,6 @@ func TestVolumeAdmissionRejectsOldReceipts(t *testing.T) {
 	}
 }
 
-type viewClock struct {
-	contract.Clock
-	sampled chan struct{}
-}
-
-func (c viewClock) Now() time.Time {
-	now := c.Clock.Now()
-	select {
-	case c.sampled <- struct{}{}:
-	default:
-	}
-	return now
-}
-
 func TestResolveSeesActiveHostReservation(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -5376,8 +5370,6 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	if v, err := e.q.View(t.Context()); err != nil || v.Retained != 0 {
 		t.Fatal(v.Retained, err)
 	}
-	sampled := make(chan struct{}, 1)
-	e.q.clock = viewClock{e.clock, sampled}
 	task := spec("task")
 	task.Files = contract.FileManifest{"in": ref(1)}
 	e.blobs.add(ref(1))
@@ -5385,27 +5377,22 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	if _, err := e.q.Cancel(t.Context(), job.ID); err != nil {
 		t.Fatal(err)
 	}
-	// Drain setup samples after the planner exits so only View can signal.
 	e.q.wg.Wait()
-	select {
-	case <-sampled:
-	default:
-	}
 	e.clock.Advance(e.q.resultRetention())
 	cutoff := e.clock.Now()
 	var view contract.View
 	var viewErr error
 	done := make(chan struct{})
+	base := e.q.EventSequence()
 	seq, err := e.q.db.Write(func(tx *store.Tx) error {
 		go func() {
 			defer close(done)
 			view, viewErr = e.q.View(t.Context())
 		}()
-		// The standalone writer holds the sequence lock until commit.
 		select {
-		case <-sampled:
+		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Error("View waited for the writer before sampling the clock")
+			t.Error("View waited for the standalone writer")
 		}
 		e.clock.Advance(time.Nanosecond)
 		return tx.Put(store.Settings, "example", 1)
@@ -5414,7 +5401,7 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-done
-	if viewErr != nil || view.Seq != seq || view.At != cutoff ||
+	if viewErr != nil || view.Seq != base || view.At != cutoff ||
 		view.Retained != 1 || len(view.Jobs) != 1 || view.Jobs[0].ID != job.ID {
 		t.Fatalf("lost view at retention cutoff: %+v %v", view, viewErr)
 	}
@@ -5423,15 +5410,15 @@ func TestStandaloneViewRetentionDuringWrite(t *testing.T) {
 	closed, err := store.Open(filepath.Join(t.TempDir(), "closed.db"), e.clock)
 	must(t, err)
 	must(t, closed.Close())
-	e.q.mu.Lock()
+	e.q.mu.RLock()
 	db := e.q.db
 	e.q.db = closed // any read fails
-	again, err := e.q.view(cutoff, seq)
+	again, err := e.q.view(cutoff, seq, e.q.mu.RUnlock)
 	e.q.db = db
 	if err != nil || len(again.Jobs) != 1 || again.Jobs[0].Spec.Run.Command[0] != "task" || again.Jobs[0].Spec.Files != nil {
 		t.Fatal(again.Jobs, err)
 	}
-	if later, err := e.q.View(t.Context()); err != nil || len(later.Jobs) != 0 {
+	if later, err := e.q.View(t.Context()); err != nil || later.Seq != seq || len(later.Jobs) != 0 {
 		t.Fatalf("next view retained expired job: %+v %v", later, err)
 	}
 }

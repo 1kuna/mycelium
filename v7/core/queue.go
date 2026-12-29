@@ -636,6 +636,7 @@ type txn struct {
 	frontier        *[]jobTask
 	q               *Queue
 	now             time.Time
+	baseSeq         uint64 // event cursor before this decision can become visible
 	jobs            map[string]*store.Job
 	before          map[string]contract.JobState
 	attempts        map[string]*store.Attempt
@@ -696,6 +697,7 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 	if err != nil || w == nil {
 		return err
 	}
+	w.baseSeq = q.eventCursor()
 	q.pending = w
 	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
 	q.pending = nil
@@ -1115,6 +1117,12 @@ func (q *Queue) publish(c store.Commit) {
 
 // EventSequence captures the current stream position without loading a view.
 func (q *Queue) EventSequence() uint64 { return q.db.Seq() }
+
+func (q *Queue) eventCursor() uint64 {
+	q.evmu.Lock()
+	defer q.evmu.Unlock()
+	return q.lastSeq
+}
 
 // Events delivers committed changes after seq, in order and without gaps.
 // A reader that falls behind continues from the change log, so a slow
