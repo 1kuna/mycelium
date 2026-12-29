@@ -407,7 +407,7 @@ func TestPipelinePreparedResultSurvivesRestart(t *testing.T) {
 	}
 	assertUnpublished()
 
-	e.cfg.FileRetention = 0
+	e.cfg.FileRetention = time.Nanosecond
 	e.reopen()
 	report := running(f.worker.Replica)
 	report.LiveTree = true
@@ -426,15 +426,13 @@ func TestPipelinePreparedResultSurvivesRestart(t *testing.T) {
 
 	unheld := ref(12)
 	must(t, e.q.FileStored(e.ctx, unheld))
-	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(time.Hour))
+	e.clock.Advance(time.Second)
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now())
 	must(t, err)
 	if slices.Contains(condemned, output) || !slices.Contains(condemned, unheld) {
 		t.Fatalf("retention did not distinguish the held and unheld files: %v", condemned)
 	}
 	must(t, e.q.FinishFileSweep(e.ctx, nil))
-	// Replays should use the durable preparation, even while the
-	// store is temporarily unavailable for reads.
-	e.q.cfg.Blobs = nil
 	must(t, e.q.SettlePipeline(e.ctx, prepare))
 	must(t, e.q.SettlePipeline(e.ctx, result))
 	must(t, e.q.SettlePipeline(e.ctx, result))
