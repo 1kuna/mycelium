@@ -699,26 +699,6 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 	return n, nil
 }
 
-// Exec runs a bulk statement on an append-only table (retention pruning).
-// Its effect is recorded as one change naming the statement's table.
-func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
-	if !t.write {
-		return 0, errReadOnly
-	}
-	if _, ok := appended[table]; !ok {
-		return 0, fmt.Errorf("store: exec on %s", table)
-	}
-	n, err := t.remove(table, where, args...)
-	if err != nil {
-		return 0, err
-	}
-	if n > 0 {
-		t.changes = append(t.changes, Change{Table: table, ID: "*", Op: "delete"})
-		return n, nil
-	}
-	return n, nil
-}
-
 // ErrDecode means Get read the row, but its contents cannot be decoded.
 // Retrying the read will return the same invalid data.
 var ErrDecode = errors.New("store: cannot decode row")

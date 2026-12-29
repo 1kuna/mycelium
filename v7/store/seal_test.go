@@ -78,7 +78,7 @@ func TestASealedQueueSaysNothing(t *testing.T) {
 		write(d, n)
 		if n%3 == 0 { // freed pages, and rows that move
 			if _, err := d.Write(func(tx *Tx) error {
-				_, err := tx.Exec(Logs, "job=?", fmt.Sprint("secret-id-", n-1))
+				_, err := tx.Expire(Logs, "job=?", fmt.Sprint("secret-id-", n-1))
 				return err
 			}); err != nil {
 				t.Fatal(err)
