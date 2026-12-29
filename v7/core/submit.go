@@ -660,6 +660,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 	sib, program := spec.SiblingRecipe(), spec.ProgramRecipe()
 	j := submissionJob(spec, fp, notify, id)
 	j.WorkRecipe, j.Program, j.MemoryRecipe = sib, program, spec.MemoryRecipe()
+	j.CheckoutMemoryRecipe = checkoutMemoryRecipe(j)
 	j.NameEnvironment()
 	jobs := []*store.Job{j}
 	files, own := splitFiles(spec.Files)
