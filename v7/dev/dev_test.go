@@ -173,15 +173,26 @@ func TestMain(m *testing.M) {
 	os.Exit(testhost.Run(m))
 }
 
+// useDevCLI puts the test binary on PATH as myce for the dev session.
+func useDevCLI(t *testing.T) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("V7DEV_AS_MYCE", "1")
+}
+
 // The acceptance command, on the real queue, API, workers and runner with
 // fake inventory: inside myce dev, myce run returns a verified output file
 // the shell then reads.
 func TestDevRunsCommandAndFetchesVerifiedOutput(t *testing.T) {
-	exe, _ := os.Executable()
-	bin := t.TempDir()
-	os.Symlink(exe, filepath.Join(bin, "myce"))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	t.Setenv(contract.EnvJoin, "/nonexistent/ambient-joining-file") // must not reach the child
 	t.Setenv("MYCE_DEV_SESSION_ROOT", "/nonexistent/outer-session")
 	t.Chdir(t.TempDir())
@@ -462,16 +473,7 @@ func mustGlob(t *testing.T, pattern string) []string {
 }
 
 func TestDevResolvesAndPlacesJobThatNeedsTar(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	t.Chdir(t.TempDir())
 	if err := os.WriteFile("adapter.yaml", []byte(`project: example
 entries:
@@ -504,16 +506,7 @@ grep '"reason": "eligible"' verified.json
 }
 
 func TestDevRetriesUsingVerifiedSourceDigest(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	t.Chdir(t.TempDir())
 	git := func(args ...string) string {
 		t.Helper()
@@ -806,16 +799,7 @@ func TestDevReportsListenerFailureAfterBind(t *testing.T) {
 }
 
 func TestDevMaintenanceAndPauseControls(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	t.Chdir(t.TempDir())
 	var out, stderr bytes.Buffer
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -903,13 +887,7 @@ myce wait "$job" --timeout 20s
 }
 
 func TestDevTimedHostHold(t *testing.T) {
-	exe, _ := os.Executable()
-	bin := t.TempDir()
-	if err := os.Symlink(exe, filepath.Join(bin, "myce")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
+	useDevCLI(t)
 	t.Chdir(t.TempDir())
 	var out, stderr bytes.Buffer
 	code := Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
