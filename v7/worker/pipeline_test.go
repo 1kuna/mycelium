@@ -679,13 +679,21 @@ func TestPipelinePreparationRecovery(t *testing.T) {
 				if _, err := root.Stat(path); err != nil {
 					t.Fatal(err)
 				}
+				if _, err := root.Stat(pipelineJournal + "item-1"); err != nil {
+					t.Fatal(err)
+				}
 				api.refusal = nil
 				done, _, err = w.finishPipelineItem(t.Context(), a, api, root, ref, true, false)
 			}
 			if err != nil || !done {
 				t.Fatalf("item held after recovery: done=%t, err=%v", done, err)
 			}
-			r := <-api.received
+			var r contract.PipelineSettlement
+			select {
+			case r = <-api.received:
+			default:
+				t.Fatal("no deletion receipt")
+			}
 			if tc.refusal.Status == 401 {
 				if r.Error != "" || r.Abandoned || !maps.Equal(r.Outputs, journal.Settlement.Outputs) {
 					t.Fatalf("lost good result: %+v", r)
