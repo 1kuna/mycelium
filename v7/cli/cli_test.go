@@ -2400,6 +2400,7 @@ func TestPortableLockSelection(t *testing.T) {
 		tools   string // required from the worker
 		unused  string
 		refuse  string
+		python  string
 	}{
 		{name: "nested Python", files: []string{"ci/requirements.txt", "ci/.python-version"}, command: "--lock ci/requirements.txt python3 run.py", lock: "ci/requirements.txt"},
 		{name: "nested Pixi", files: []string{"ci/pixi.toml", "ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", lock: "ci/pixi.lock"},
@@ -2445,8 +2446,8 @@ func TestPortableLockSelection(t *testing.T) {
 		{name: "unversioned Python beside a shell", files: py[:1], command: "bash run.sh", tools: "bash", unused: reqs},
 		{name: "unversioned Python beside Rust", files: py[:1], command: "rustc --version", lock: "pixi.lock", unused: reqs},
 		{name: "unversioned Python beside Node", files: py[:1], command: "node app.js", lock: "pixi.lock"},
-		{name: "no Python version", files: py[:1], command: "python3 run.py", refuse: "--lock none"},
-		{name: "explicit Python needs version", files: py[:1], command: "--lock requirements.txt sh run.sh", refuse: "--lock none"},
+		{name: "default Python version", files: py[:1], command: "python3 run.py", lock: reqs, python: "3.12"},
+		{name: "explicit lock gets default Python", files: py[:1], command: "--lock requirements.txt sh run.sh", lock: reqs, tools: "sh", python: "3.12"},
 		{name: "versioned command", files: py[:1], command: "python3.11 run.py", lock: reqs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2487,7 +2488,13 @@ func TestPortableLockSelection(t *testing.T) {
 				strings.Join(report.Discovery.Observed.UnusedLocks, " ") != tc.unused {
 				t.Fatalf("lock %q, tools %v, unused %v", got.Environment.LockFile, got.Needs.Tools, report.Discovery.Observed.UnusedLocks)
 			}
+			if tc.python != "" && req.Spec.Environment.Python != tc.python {
+				t.Fatalf("Python %q, want %q", req.Spec.Environment.Python, tc.python)
+			}
 			_, diagnostic, code = runCLI(t, url, "", append([]string{"run", "--detach"}, args...)...)
+			if tc.python != "" && strings.Count(diagnostic, "Using Python "+tc.python) != 1 {
+				t.Fatalf("expected one default version notice: %s", diagnostic)
+			}
 			if code != 0 || strings.Contains(diagnostic, "does not install") != (tc.unused != "") {
 				t.Fatalf("submission: %d %s", code, diagnostic)
 			}
