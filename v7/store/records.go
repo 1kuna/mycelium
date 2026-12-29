@@ -198,6 +198,9 @@ func (j *Job) SaveFor(variant string) *Checkpoint {
 
 // NewestSave is the job's furthest save, whichever form wrote it.
 func (j *Job) NewestSave() *Checkpoint {
+	if len(j.FormSaves) == 0 {
+		return j.Checkpoint
+	}
 	newest := j.Checkpoint
 	for _, form := range slices.Sorted(maps.Keys(j.FormSaves)) {
 		if s := j.FormSaves[form]; newest == nil || s.Generation > newest.Generation {
