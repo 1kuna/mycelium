@@ -1452,23 +1452,23 @@ source in that checkout and build it:
 go build -o myce ./v7/cmd
 ```
 
-Find the worker's ID under `myce status --sections machines`. Run
-`myce host off HOST --wait --timeout 30m` with that ID and wait for it to
-report that the worker is idle and cleanup is complete. If the wait times out,
-check `myce host status HOST` before proceeding.
+Find the worker's ID with `myce status --sections machines`. Run
+`myce host off HOST --wait --timeout 30m` with that ID. Wait for
+`"quiescent": true` before stopping the worker. If the wait times out, check
+`myce host status HOST`.
 
-Reinstall both roles from the new build:
+Stop the drained worker with `systemctl --user stop myce-worker.service` on
+Linux or `launchctl bootout "gui/$(id -u)/local.mycelium.worker"` on macOS.
+Then reinstall both roles:
 
 ```sh
 ./myce install queue
 ./myce install worker
 ```
 
-On Linux, restart the already-running worker with
-`systemctl --user restart myce-worker.service`. On macOS, the installer reloads
-the worker service. The queue restarts briefly and keeps its jobs and saved
-settings. Check `myce status --sections machines` for a fresh worker check-in
-after the restart, then run `myce host on HOST` to accept work again.
+The queue restarts briefly and keeps its jobs and saved settings. Check
+`myce status --sections machines` for a fresh worker check-in after the
+restart, then run `myce host on HOST` to accept work again.
 
 ## Rolling fleet upgrades
 
