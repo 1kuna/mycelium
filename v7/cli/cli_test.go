@@ -1261,6 +1261,64 @@ func commitProject(t *testing.T, dir string) {
 	}
 }
 
+func TestRunNarrowsSavedEntryOS(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  report:
+    run: {command: [echo, report]}
+    targets: [{os: linux, arch: amd64}, {os: darwin, arch: arm64}]
+  portable:
+    run: {command: [echo, portable]}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	f.resolveEligible = true
+	for _, tc := range []struct {
+		entry, system, diagnostic string
+	}{
+		{"report", "macos/arm64", ""},
+		{"report", "linux/arm64", "linux/amd64, macos/arm64"},
+		{"portable", "macos", "entry declares no targets"},
+	} {
+		t.Run(tc.entry+"/"+tc.system, func(t *testing.T) {
+			_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", tc.entry, "--os", tc.system)
+			if tc.diagnostic != "" {
+				if code != 64 || !strings.Contains(diagnostic, tc.diagnostic) {
+					t.Fatalf("exit %d, diagnostic %q", code, diagnostic)
+				}
+				return
+			}
+			var req adviceRequest
+			if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
+				!slices.Equal(req.Spec.Targets, []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}) {
+				t.Fatalf("exit %d, diagnostic %q, request %+v", code, diagnostic, req)
+			}
+		})
+	}
+	keys := map[string]string{}
+	for _, system := range []string{"macos", "linux", "macos/arm64"} {
+		var spec contract.Spec
+		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", system)
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.SubmissionKey == "" {
+			t.Fatalf("submit %s: exit %d, diagnostic %q, spec %+v", system, code, diagnostic, spec)
+		}
+		want := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
+		if system == "linux" {
+			want = contract.ExecutionTarget{OS: "linux", Arch: "amd64"}
+		}
+		if !slices.Equal(spec.Targets, []contract.ExecutionTarget{want}) {
+			t.Errorf("submit %s: targets %+v, want %+v", system, spec.Targets, want)
+		}
+		keys[system] = spec.SubmissionKey
+	}
+	if keys["macos"] != keys["macos/arm64"] || keys["macos"] == keys["linux"] {
+		t.Fatalf("submission keys don't reflect narrowed targets: %v", keys)
+	}
+}
+
 // init writes the smallest adapter into an empty checkout.
 func TestInit(t *testing.T) {
 	_, url := newFake(t)

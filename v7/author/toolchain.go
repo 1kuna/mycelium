@@ -694,6 +694,8 @@ func leadingVariables(command []string) (map[string]string, []string, error) {
 	return values, command, nil
 }
 
+var errTargetSystem = errors.New("the project's tools aren't locked for")
+
 // narrowTargets keeps the machine kinds that match a requested system.
 func narrowTargets(targets []target, system string) ([]target, error) {
 	if system == "" {
@@ -714,7 +716,7 @@ func narrowTargets(targets []target, system string) ([]target, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("the project's tools aren't locked for %s", system)
+		return nil, fmt.Errorf("%w %s", errTargetSystem, system)
 	}
 	return out, nil
 }

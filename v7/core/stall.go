@@ -127,8 +127,7 @@ func (q *Queue) setupOf(a *store.Attempt) string {
 	return what
 }
 
-// setupStatus says what a job that holds its place is still setting up, and what
-// to do when its check seems to hang. Nothing ends such a check by itself.
+// setupStatus reports preparation time and how long its check has been quiet.
 func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
 	now := q.clock.Now()
 	if !q.settingUp(j, a, now) {
@@ -136,7 +135,7 @@ func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
 	}
 	s := "setting up " + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
 	if silent := q.reading(a).SetupQuiet; j.Spec.Logs != "none" && silent >= time.Minute {
-		s += ", its check silent for " + silent.Round(time.Second).String() + ". If that is longer than it should take, run myce cancel " + j.ID + " and resubmit"
+		s += ", its check silent for " + silent.Round(time.Second).String()
 	}
 	return s
 }

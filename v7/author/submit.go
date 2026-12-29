@@ -98,6 +98,31 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		}
 		p.Deadline = &d
 	}
+	if o.OS != "" {
+		if len(p.Targets) == 0 {
+			return nil, refusal(64, "--os needs declared targets; the entry declares no targets")
+		}
+		narrowed, err := narrowTargets(p.Targets, o.OS)
+		if errors.Is(err, errTargetSystem) {
+			var allowed []string
+			for _, t := range p.Targets {
+				system := t.OS
+				if system == "darwin" {
+					system = "macos"
+				}
+				if t.Arch != "" {
+					system += "/" + t.Arch
+				}
+				allowed = append(allowed, system)
+			}
+			slices.Sort(allowed)
+			return nil, refusal(64, fmt.Sprintf("entry does not declare %s; declared targets: %s", o.OS, strings.Join(slices.Compact(allowed), ", ")))
+		}
+		if err != nil {
+			return nil, refusal(64, err.Error())
+		}
+		p.Targets = narrowed
+	}
 	if p.Native == nil && len(p.Targets) == 0 && p.production() {
 		return nil, refusal(64, "entry_invalid: "+productionTargets)
 	}
@@ -124,6 +149,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		Profile string
 		Args    []string
 	}{string(p.canonical), args})
+	if o.OS != "" {
+		pl.intent = digest([]any{pl.intent, p.Targets})
+	}
 	if len(p.Reference) != 0 {
 		pl.intent = digest(struct {
 			Intent       string

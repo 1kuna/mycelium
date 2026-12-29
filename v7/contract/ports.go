@@ -817,6 +817,7 @@ type Submission struct {
 
 type Overrides struct {
 	Platform    *string
+	OS          string
 	JobPriority string
 	Preemptible bool
 	Class       *string

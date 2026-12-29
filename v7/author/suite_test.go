@@ -47,6 +47,27 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
+func TestLooseNamedInputsOver100MiB(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"one.bin", "two.bin"} {
+		writeFiles(t, ".", map[string]string{name: ""})
+		if err := os.Truncate(name, 60<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	discovery := &Discovery{}
+	sub, _, err := Portable(t.Context(), PortableOptions{
+		Command: []string{"wc", "-c", "one.bin", "two.bin"}, Resolve: true, Discovery: discovery,
+	}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Spec.Files["one.bin"].SizeBytes != 60<<20 || sub.Spec.Files["two.bin"].SizeBytes != 60<<20 ||
+		!slices.Equal(discovery.Named, []string{"one.bin (62.9 MB)", "two.bin (62.9 MB)"}) {
+		t.Fatalf("inputs: %+v, named: %v", sub.Spec.Files, discovery.Named)
+	}
+}
+
 // A project needs no commit at all.
 func TestWorktreeWithoutCommit(t *testing.T) {
 	dir := t.TempDir()

@@ -124,6 +124,8 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s%s", why, gib(min(r.opening, m.empty)), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case m.freeFor(r, "ram", nil) < r.ram:
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
+	case r.guest != "" && m.freeFor(r, r.guest, nil) < r.ram:
+		return fmt.Sprintf("needs %s of guest RAM, %s is available", gib(r.ram), gib(max(0, m.freeFor(r, r.guest, nil))))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return m.disk.waits(r)
 	case m.setups <= 0:
@@ -141,10 +143,34 @@ func (p *pass) lacks(r *route) string {
 	case m.shortAtOnce(r):
 		return fmt.Sprintf("needs %s of RAM free at once to start beside the work on the cuda device: %s is free or can be freed, and %s more is file cache its worker can't free%s",
 			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim), m.holders("ram"))
-	case !m.bears(r, nil):
+	case !m.agreed && !m.bears(r, nil):
 		return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram"))
 	case !m.agreed && !m.widens(r, nil):
 		return "waiting for memory readings from other jobs whose size is still unknown"
+	}
+	holder, _, owner := m.hostRoom(r, nil)
+	switch {
+	case holder != nil && r.host:
+		return "needs the machine to itself"
+	case holder != nil && holder.host:
+		return "a running attempt has exclusive use of the machine"
+	case holder != nil:
+		return "there is too little RAM to try this job beside a running service"
+	case owner != nil:
+		return fmt.Sprintf("job %s limits concurrency on this machine to %d", owner.v.ID, owner.v.PlacementCost.HostLimit())
+	}
+	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] != "" {
+		return "waiting for job " + m.wanted[r.width > 0] + " because this replica would still be draining when its room comes back"
+	}
+	if b := m.breaks(r); b != nil && b.trying {
+		return "another job is checking whether setup works again"
+	}
+	if len(m.claims) != 0 {
+		if c, _ := p.fits(r, nil); c.blockedBy != nil {
+			return "the room is promised to job " + c.blockedBy.j.v.ID
+		}
+	}
+	switch {
 	case r.width > 0 && r.cards[0].pool == nil:
 		return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
 	case r.width > 0 && !r.rest && slices.ContainsFunc(r.cards, func(c *card) bool { return m.free(c.d.ID, nil) >= r.card }):
@@ -153,10 +179,8 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
 	case r.width > 0:
 		return "needs a " + r.v.Target.Platform + " card to itself until its size is known"
-	case slices.ContainsFunc(m.holds, func(h *hold) bool { return h.host }):
-		return "a running attempt has exclusive use of the machine"
 	}
-	return "needs the machine to itself"
+	return "the planner did not identify what this job is waiting for"
 }
 
 // frees names the cards c waits for and what has to end there, and a model

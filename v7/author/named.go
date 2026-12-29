@@ -24,7 +24,6 @@ type named struct {
 	ctx        context.Context
 	dir        string // working directory within the checkout
 	empty      string // disposable Git root for commands outside a checkout
-	bytes      int64
 	root       string // with links resolved
 	spelled    string // as the caller sees it
 	files      map[string]bool

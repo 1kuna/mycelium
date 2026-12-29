@@ -364,11 +364,12 @@ func (p *pass) routes(j *job) []*route {
 
 // choice is a route with the cards it would get and when it would finish.
 type choice struct {
-	r      *route
-	devs   []string
-	finish time.Duration
-	back   bool // may be put back when the job gathering room there is ready
-	brief  bool // done before the room gathered there is ready
+	r         *route
+	devs      []string
+	finish    time.Duration
+	back      bool   // may be put back when the job gathering room there is ready
+	brief     bool   // done before the room gathered there is ready
+	blockedBy *claim // a reservation this choice would take
 }
 
 // best picks among the routes that can start now: the soonest result, and
@@ -510,7 +511,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 
 func (p *pass) besidesDisk(r *route) (choice, bool) {
 	m := r.m
-	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
+	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] != "" {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
 	if b := m.breaks(r); b != nil && b.trying {
@@ -534,8 +535,11 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	if len(m.claims) == 0 {
 		return c, true
 	}
-	if g == nil && !r.known && slices.ContainsFunc(m.claims, func(c *claim) bool { return c.soon }) {
-		return c, false // it may use more than anyone thinks, and that room is about to be needed
+	if g == nil && !r.known {
+		if i := slices.IndexFunc(m.claims, func(c *claim) bool { return c.soon }); i >= 0 {
+			c.blockedBy = m.claims[i]
+			return c, false // it may use more than anyone thinks, and that room is about to be needed
+		}
 	}
 	grown := *r
 	if r.guessed { // it may turn out large, and use all of a card
@@ -544,12 +548,13 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	h := m.add(&grown, devs, p.now.Add(r.ready))
 	defer m.drop(h)
 	h.sure = p.hardEnd(h)
-	if m.honors(h, g) {
+	if c.blockedBy = m.conflict(h, g); c.blockedBy == nil {
 		return c, true // there is room for all of them, or it is out by then
 	}
 	if p.brief(r, c.finish) {
-		if h.likely = p.now.Add(c.finish + r.spread); m.honors(h, g) {
+		if h.likely = p.now.Add(c.finish + r.spread); m.conflict(h, g) == nil {
 			c.brief = true
+			c.blockedBy = nil
 			return c, true
 		}
 		h.likely = time.Time{}
@@ -557,7 +562,10 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	// It would be in the way, so it only borrows that room, and has to be
 	// quick to put back.
 	h.end, h.back, c.back = p.now, true, p.worthBack(r, c.finish)
-	return c, c.back && m.honors(h, g)
+	if c.back {
+		c.blockedBy = m.conflict(h, g)
+	}
+	return c, c.back && c.blockedBy == nil
 }
 
 // hardEnd is when h is gone whatever it does; zero when nothing says.
@@ -616,11 +624,11 @@ func (p *pass) bearable(r *route) time.Duration {
 	return max(2*p.typical.beat, r.run/10)
 }
 
-// honors checks that every claim still fits beside n when its time comes, in
+// conflict finds the first claim that no longer fits beside n when its time comes, in
 // order, if the work g marks is gone. Unless n is out by then it must also
 // leave each claim all the cores it uses, less what work under the claim
 // shares with it.
-func (m *machine) honors(n *hold, g gone) bool {
+func (m *machine) conflict(n *hold, g gone) *claim {
 	var kept []*hold
 	defer func() {
 		m.asOf = time.Time{}
@@ -645,11 +653,11 @@ func (m *machine) honors(n *hold, g gone) bool {
 			d = d.spend(h.r.writes)
 		}
 		if !ok || !d.later(c.r, false) || !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
-			return false
+			return c
 		}
 		kept = append(kept, m.add(c.r, devs, c.at))
 	}
-	return true
+	return nil
 }
 
 // out says whether h will have left when c needs its room.
@@ -1237,7 +1245,10 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	p.prepare(j, routes, best)
 	if best == nil {
 		if near != nil {
-			there.m.wanted[there.width > 0], j.aim = true, aim{r: there}
+			if _, wanted := there.m.wanted[there.width > 0]; !wanted {
+				there.m.wanted[there.width > 0] = j.v.ID
+			}
+			j.aim = aim{r: there}
 			if len(short) > 0 && near.Code == contract.ReasonMemoryHeadroom {
 				near.Detail = "no machine can start it now: " + strings.Join(short, "; ")
 			} else if len(short) > 0 {

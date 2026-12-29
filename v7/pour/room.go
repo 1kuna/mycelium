@@ -29,7 +29,7 @@ type machine struct {
 	holds   []*hold
 	claims  []*claim
 	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
-	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
+	wanted  map[bool]string        // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
 	refresh bool                   // waiting for the next check-in or capacity sample
 	broken  *broken
@@ -139,7 +139,7 @@ func lentCores(m *contract.MachineView) float64 {
 }
 
 func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
-	m := &machine{v: v, i: i, large: p.typical.large, relief: v.Sample.Relieves, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: lentCores(v)}
+	m := &machine{v: v, i: i, large: p.typical.large, relief: v.Sample.Relieves, queued: map[bool]time.Duration{}, wanted: map[bool]string{}, cores: lentCores(v)}
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		if pl.NoGPUServer {
@@ -435,7 +435,22 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	if r.build {
 		return nil, true
 	}
-	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
+	if holder, slots, owner := m.hostRoom(r, g); holder != nil || r.slot && slots < 1 || owner != nil ||
+		!m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
+		return nil, false
+	}
+	if r.width == 0 {
+		return nil, true
+	}
+	devs := m.chooseCards(r, g)
+	return devs, devs != nil
+}
+
+// hostRoom returns a holder that can't share with r, the free account slots,
+// and the job whose host-sharing limit would be exceeded.
+func (m *machine) hostRoom(r *route, g gone) (*hold, int, *job) {
+	owner, limit, crowd := r.j, r.j.v.PlacementCost.HostLimit(), 1
+	slots := m.slots
 	for _, h := range m.holds {
 		if g != nil && g(h) {
 			if h.slot {
@@ -444,23 +459,19 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 			continue
 		}
 		if h.host || r.host || r.squeezed && h.serves() {
-			return nil, false
+			return h, slots, nil
 		}
 		crowd++
 		if h.j != nil {
 			if n := h.j.v.PlacementCost.HostLimit(); n > 0 && (limit == 0 || n < limit) {
-				limit = n
+				owner, limit = h.j, n
 			}
 		}
 	}
-	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
-		return nil, false
+	if limit > 0 && crowd > limit {
+		return nil, slots, owner
 	}
-	if r.width == 0 {
-		return nil, true
-	}
-	devs := m.chooseCards(r, g)
-	return devs, devs != nil
+	return nil, slots, nil
 }
 
 // bears leaves room beside a service for each unknown job to turn out

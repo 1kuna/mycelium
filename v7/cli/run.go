@@ -62,7 +62,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
-	system := f.String("os", "", "restrict a project command to macos or linux[/arm64|/amd64]; omitted allows any compatible target")
+	system := f.String("os", "", "restrict a project command or an entry's declared targets to macos or linux[/arm64|/amd64]")
 	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
@@ -199,10 +199,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if *system == "" {
 			return fail(exitUsage, "--os needs a target, such as macos or linux/arm64")
 		}
-		if useEntry {
-			return fail(exitUsage, "--os is for project commands; set targets or variants in the adapter entry")
+		if !useEntry {
+			*portable = true
 		}
-		*portable = true
 	}
 	if len(references) != 0 || *verified {
 		*portable = true
@@ -228,6 +227,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
 	if useEntry {
+		o.OS = *system
 		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
 			if isSet(f, opt) {
 				return fmt.Errorf("--%s is not supported with an adapter entry", opt)

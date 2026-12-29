@@ -20,6 +20,25 @@ import (
 
 const gb = uint64(1) << 30
 
+func TestWaitNamesTheHostSharingLimit(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux"))
+	running := work("resident", time.Hour, 1, 2, "linux")
+	running.v.Variants[0].FirstRunHost = running.ram
+	running.v.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{}}}
+	running.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: running.v.ID}, Machine: "a", Cores: 1,
+		Expected: map[string]uint64{"ram": running.ram}, StartedAt: t0,
+	}
+	waiting := work("waiting", time.Minute, 1, 2, "linux")
+	waiting.v.Variants[0].FirstRunHost = waiting.ram
+	w.submit(running, waiting)
+	pl := w.step(t, 0)
+	if got := pl.Reasons[waiting.v.ID]; got.Code != contract.ReasonWaitingForRoom ||
+		got.Detail != "job resident limits concurrency on this machine to 1" {
+		t.Fatalf("reason: %+v, starts: %+v", got, pl.Starts)
+	}
+}
+
 func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
 	m := box("a", 32, 128, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32))
 	m.Allowance = 15 * time.Second
@@ -2394,7 +2413,19 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	unknown := onGPU(work("unknown", 6*time.Second, 1, 1, "linux"), "cuda", 0)
 	unknown.v.Variants[0].FirstRunHost = gb
 	w.submit(unknown)
-	w.step(t, time.Minute)
+	snapshot := w.snapshot()
+	p := newPass(&snapshot)
+	p.place(p.jobs[big.v.ID])
+	longRoute := p.route(p.jobs[long.v.ID], 0, p.machines[0])
+	if got := p.lacks(longRoute); got != "the room is promised to job big" {
+		t.Errorf("reservation detail: %q", got)
+	}
+	pl := w.step(t, time.Minute)
+	for _, j := range []*truth{long, unknown} {
+		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher || got.Detail != "behind big" {
+			t.Errorf("%s: reason %+v, want the job holding the room", j.v.ID, got)
+		}
+	}
 	if short.begun.IsZero() || !long.begun.IsZero() || !unknown.begun.IsZero() {
 		t.Fatalf("started: short %t, long %t, unknown %t; want only the short one", !short.begun.IsZero(), !long.begun.IsZero(), !unknown.begun.IsZero())
 	}
