@@ -294,9 +294,12 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if cmd.Discovery == nil {
 		cmd.Discovery = &Discovery{}
 	}
+	if err := cmd.applyNeeds(&e); err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
 	if lock := e.Environment.LockFile; isRequirements(lock) && e.Environment.Files == nil {
 		for name, value := range variables {
-			if (strings.HasPrefix(name, "UV_") || strings.HasPrefix(name, "PIP_")) && credentialArg.MatchString(value) {
+			if (strings.HasPrefix(name, "UV_") || strings.HasPrefix(name, "PIP_")) && checkRequirementCredentials([]byte(value)) != nil {
 				return contract.Submission{}, nil, refusal(64, "portable command: keep package index credentials out of job settings")
 			}
 		}
@@ -313,9 +316,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 				names.notes = append(names.notes, "Using Python "+version+" from this computer. Set .python-version or requires-python in pyproject.toml to choose another.")
 			}
 		}
-	}
-	if err := cmd.applyNeeds(&e); err != nil {
-		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	cmd.Discovery.dir, cmd.Discovery.loose = dir, empty != ""
 	if dir != "" && !names.folders[dir] {

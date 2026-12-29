@@ -1099,12 +1099,20 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 	}
 	d.Inferred.Imports = slices.Sorted(maps.Keys(tree.imports))
-	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
 	// Reject local dependency paths before invoking the lock checker.
-	if d.requirements == nil || !d.requirements.rewrite() {
-		if _, err := env.Variants(s.contract(), nil); err != nil {
-			return d.lockError(err)
+	if r := d.requirements; r != nil && r.rewrite() {
+		if len(pl.retryRequirements) != 0 && source[contract.SourceBundle] == pl.retrySource {
+			s.Environment.Files = map[string][]byte{filepath.Base(s.Environment.LockFile): pl.retryRequirements}
+		} else if err := r.freeze(ctx, stage, &s.Environment); err != nil {
+			return err
 		}
+		if pythonCommands[cmd[0]] != nil && !d.suite.supplies(cmd[0]) && !provided(s.Environment, cmd[0], s.Targets) {
+			requireTool(s, cmd[0])
+		}
+	}
+	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
+	if _, err := env.Variants(s.contract(), nil); err != nil {
+		return d.lockError(err)
 	}
 	if uv.check {
 		if err := pl.checkUVLock(ctx, s.Environment); err != nil {

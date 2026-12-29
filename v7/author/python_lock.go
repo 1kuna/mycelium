@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/v7/contract"
 	"mycelium/v7/env"
 )
 
@@ -213,11 +212,6 @@ func (r *requirementsInput) compile(ctx context.Context, stage, lock, python str
 	}
 	if len(data) == 0 {
 		data = []byte("# No packages for the selected Python version.\n")
-	}
-	if err := contract.ValidationErrors(env.LockFindings(contract.EnvironmentRecipe{
-		LockFile: "requirements.txt", Python: python, Files: map[string][]byte{"requirements.txt": data},
-	})...); err != nil {
-		return nil, err
 	}
 	return data, nil
 }

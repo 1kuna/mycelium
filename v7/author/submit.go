@@ -489,19 +489,6 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	if err != nil {
 		return frozen{}, err
 	}
-	if pl.discovery != nil && pl.discovery.requirements != nil && pl.discovery.requirements.rewrite() {
-		if len(pl.retryRequirements) != 0 && source[contract.SourceBundle] == pl.retrySource {
-			s.Environment.Files = map[string][]byte{filepath.Base(s.Environment.LockFile): pl.retryRequirements}
-		} else if err := pl.discovery.requirements.freeze(ctx, stage, &s.Environment); err != nil {
-			return frozen{}, refusal(64, "portable command: "+err.Error())
-		}
-		if tool := s.Run.Command[0]; pythonCommands[tool] != nil && !pl.discovery.suite.supplies(tool) && !provided(s.Environment, tool, s.Targets) {
-			requireTool(&s, tool)
-		}
-		if _, err := env.Variants(s.contract(), nil); err != nil {
-			return frozen{}, refusal(64, "portable command: "+pl.discovery.lockError(err).Error())
-		}
-	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"
 	s.RequireTarget = p.Native == nil

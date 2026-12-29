@@ -29,6 +29,10 @@ func TestPortableRequirementsFreezeIncludesAndReuseAcceptedPins(t *testing.T) {
 		"constraints.txt":  "pytest==8.4.2\n",
 	})
 	t.Chdir(dir)
+	input, err := readRequirements(dir, "requirements.txt")
+	if err != nil || !input.resolve() || len(input.files) != 3 {
+		t.Fatalf("expected an ordinary requirements list with two includes, got %+v, %v", input, err)
+	}
 	requirementsTestTool(t, "python3", "echo 3.11\n")
 	resolver := requirementsTestTool(t, "uv", `
 case " $* " in
