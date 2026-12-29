@@ -461,6 +461,10 @@ type EvalInputs struct {
 }
 
 type ProcessSpec struct {
+	// ManageSidecarStop gives the caller responsibility for stopping a command
+	// after a sidecar fails, using the caller's normal checkpoint allowance.
+	ManageSidecarStop bool
+
 	Target          ExecutionTarget
 	Ref             AttemptRef
 	Dirs            AttemptDirs

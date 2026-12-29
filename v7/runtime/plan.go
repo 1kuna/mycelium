@@ -25,6 +25,8 @@ type plan struct {
 	ExternalEngine bool   `json:"external_engine,omitempty"`
 	EngineDir      string `json:"engine_dir,omitempty"`
 
+	ManageSidecarStop bool `json:"manage_sidecar_stop,omitempty"`
+
 	Ref         contract.AttemptRef  `json:"ref"`
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
@@ -221,7 +223,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		return out
 	}
 
-	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, RAMProbe: s.RAMProbe,
+	p := &plan{ManageSidecarStop: s.ManageSidecarStop, Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, RAMProbe: s.RAMProbe,
 		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	if testChild {
 		p.TestScratch = os.Getenv(testScratchEnv)
