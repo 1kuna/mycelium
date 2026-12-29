@@ -245,7 +245,10 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "--lock needs a clean path inside the checkout without links")
 	}
 	if lock == "" {
-		if lock, unused, err = commandLock(ctx, root, tree, tool); err != nil {
+		if lock = commandRequirements(root, dir, path.Base(tool), command); lock == "" {
+			lock, unused, err = commandLock(ctx, root, tree, tool)
+		}
+		if err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
@@ -270,9 +273,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	const without = ", or add --lock none before -- to use the worker's own tools"
 	e, _, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
 		Lock: cmp.Or(lock, "none"), Python: python, Resumable: cmd.Resumable})
-	if errors.Is(err, errPythonVersion) {
-		return contract.Submission{}, nil, refusal(64, fmt.Sprintf("portable command: cannot tell the Python version for %s, commit a .python-version file such as 3.12, set requires-python in pyproject.toml, start the command with python3.X", lock)+without)
-	}
 	if err != nil {
 		reason := strings.TrimPrefix(err.Error(), "init: ")
 		if cmd.Lock == "" && lock != "" {
@@ -321,6 +321,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
+	if e.Environment.pythonDefault {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
+	}
 	if empty == "" && (dir != "" || inferred) && !sent.Uncommitted() {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Sending checkout at "+sent.Base[:min(12, len(sent.Base))])
 	}

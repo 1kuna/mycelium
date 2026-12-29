@@ -1,0 +1,154 @@
+package author
+
+import (
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/env"
+)
+
+func TestPythonLockVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, lock, rule, locked, pin, want string
+	}{
+		{name: "default", lock: "requirements.txt", want: "3.12"},
+		{name: "pin", lock: "requirements.txt", pin: "3.11.9", want: "3.11.9"},
+		{name: "project", lock: "requirements.txt", rule: ">=3.10,<3.12", want: "3.10"},
+		{name: "lock above default", lock: "uv.lock", locked: ">=3.13", want: "3.13"},
+		{name: "lock below default", lock: "uv.lock", locked: ">=3.10,<3.12", want: "3.10"},
+		{name: "lock excludes default", lock: "uv.lock", locked: "!=3.12.*", want: "3.11"},
+		{name: "project and lock", lock: "uv.lock", rule: ">=3.10", locked: ">=3.13", want: "3.13"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"run.py": "print(1)\n", tc.lock: ""}
+			if tc.lock == "uv.lock" {
+				files[tc.lock] = "requires-python = '" + tc.locked + "'\n"
+				files["pyproject.toml"] = "[project]\nname = 'sample'\nversion = '0.0.0'\n"
+			}
+			if tc.rule != "" {
+				files["pyproject.toml"] = "[project]\nrequires-python = '" + tc.rule + "'\n"
+			}
+			if tc.pin != "" {
+				files[".python-version"] = tc.pin + "\n"
+			}
+			dir, _ := checkout(t, files)
+			if tc.lock == "uv.lock" {
+				e, err := detectLock(dir, tc.lock, "")
+				if err != nil || e.Python != tc.want {
+					t.Fatalf("environment = %+v, error = %v, want Python %s", e, err, tc.want)
+				}
+				return
+			}
+			t.Chdir(dir)
+			d := &Discovery{}
+			sub, release, err := Portable(t.Context(), PortableOptions{
+				Command: []string{"python", "run.py"}, Discovery: d,
+			}, contract.Overrides{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			note := slices.ContainsFunc(d.Notes, func(s string) bool {
+				return strings.Contains(s, "Using Python 3.12") && strings.Contains(s, ".python-version")
+			})
+			if got := sub.Spec.Environment.Python; got != tc.want || note != (tc.name == "default") {
+				t.Fatalf("Python = %q, notes = %v, want Python %s", got, d.Notes, tc.want)
+			}
+		})
+	}
+}
+
+func TestNamedPythonRequirements(t *testing.T) {
+	const pin = "packaging==24.2\n"
+	dir, _ := checkout(t, map[string]string{
+		"run.py":                  "print(1)\n",
+		"ci/requirements-dev.txt": pin,
+		"requirements.lock":       pin,
+	})
+	t.Chdir(dir)
+	for _, tc := range []struct {
+		lock, arg, want string
+	}{
+		{lock: "ci/requirements-dev.txt", want: "ci/requirements.txt"},
+		{arg: "requirements.lock", want: "requirements.txt"},
+	} {
+		command := []string{"python", "run.py"}
+		if tc.arg != "" {
+			command = append(command, tc.arg)
+		}
+		sub, release, err := Portable(t.Context(), PortableOptions{
+			Command: command, Lock: tc.lock, Discovery: &Discovery{},
+		}, contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		e := sub.Spec.Environment
+		if e.LockFile != tc.want || len(e.Files) != 1 || string(e.Files["requirements.txt"]) != pin {
+			t.Fatalf("recipe = %+v, want %s", e, tc.want)
+		}
+		if _, err := env.Variants(sub.Spec, nil); err != nil {
+			t.Fatalf("existing environment recipe rejected: %v", err)
+		}
+	}
+}
+
+func TestSavedNamedPythonRequirements(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{
+		"run.py":            "print(1)\n",
+		"requirements.lock": "packaging==24.2\n",
+		".python-version":   "3.12\n",
+	})
+	if err := Init(dir, InitOptions{Lock: "requirements.lock", Command: []string{"python", "run.py"}}); err != nil {
+		t.Fatal(err)
+	}
+	sub, release, err := LockEntry(t.Context(), filepath.Join(dir, ".mycelium", "adapter.yaml"), "test", contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if e := sub.Spec.Environment; e.LockFile != "requirements.txt" || string(e.Files["requirements.txt"]) != "packaging==24.2\n" {
+		t.Fatalf("recipe = %+v", e)
+	}
+}
+
+func TestPythonRequirementsRejectUnrelatedAndIncludedFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"Cargo.lock", "yarn.lock", "poetry.lock", "Gemfile.lock", "notes.txt"} {
+		writeFiles(t, dir, map[string]string{name: "meeting notes\n", ".python-version": "3.12\n"})
+		e, err := detectLock(dir, name, "")
+		// yarn.lock belongs to Yarn and needs package.json.
+		if err == nil {
+			t.Errorf("%s accepted as %+v", name, e)
+		}
+	}
+	for _, include := range []string{"-r base.txt", "-cbase.txt", "--requirement=base.txt", "--constraint base.txt", "-\\\nr base.txt"} {
+		writeFiles(t, dir, map[string]string{"requirements.txt": include + "\n"})
+		err := attachLock(&environment{LockFile: "requirements.txt"}, dir)
+		if err == nil || !strings.Contains(err.Error(), "self-contained requirements") {
+			t.Errorf("include %q: %v", include, err)
+		}
+	}
+}
+
+func TestNoGitInputHintInLinkedWorktree(t *testing.T) {
+	_, git := checkout(t, map[string]string{"run.sh": "#!/bin/sh\ntest -f '.git'\n"})
+	dir := t.TempDir()
+	git("worktree", "add", "--detach", dir, "HEAD")
+	tree, _, err := worktree(t.Context(), dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	named, err := nameFiles(t.Context(), dir, tree, [][]string{{"sh", "run.sh"}}, nil, nil, nil, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, note := range named.notes {
+		if strings.Contains(note, "--input .git") {
+			t.Fatalf("suggested shipping Git metadata: %s", note)
+		}
+	}
+}

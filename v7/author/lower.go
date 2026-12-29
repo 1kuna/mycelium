@@ -1,6 +1,11 @@
 package author
 
-import "mycelium/v7/contract"
+import (
+	"path"
+	"path/filepath"
+
+	"mycelium/v7/contract"
+)
 
 // The grammar types carry r6.77's field order; these copy them onto the
 // wire types field by field.
@@ -20,6 +25,16 @@ func (s spec) contract() contract.Spec {
 		AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, SizeHint: contract.SizeHint(s.SizeHint),
 		MemoryLimitGB: s.MemoryLimitGB, WorkerData: s.WorkerData, AllowCPUFallback: s.AllowCPUFallback, ExclusiveDevice: s.ExclusiveDevice,
 		AuthoringOrigin: s.AuthoringOrigin, PrepareSource: s.PrepareSource, ProfileMemory: s.ProfileMemory,
+	}
+	if e := &out.Environment; (e.Backend == "" || e.Backend == "uv") && requirementsAlias(e.LockFile) {
+		// Keep the existing worker recipe spelling while the source archive
+		// and the command retain the project's original filename.
+		lock := filepath.ToSlash(e.LockFile)
+		data := e.Files[path.Base(lock)]
+		e.LockFile = path.Join(path.Dir(lock), "requirements.txt")
+		if e.Files != nil {
+			e.Files = map[string][]byte{"requirements.txt": data}
+		}
 	}
 	if s.Execution != nil {
 		e := s.Execution.contract()
