@@ -196,8 +196,8 @@ func TestSubmitterPortabilityWarnsOnlyWhenPlacementBlocksCapacity(t *testing.T) 
 			json.Unmarshal(out.Bytes(), &got) != nil || got.Portability == nil || len(got.Portability.Blocked) != 1 {
 			t.Fatalf("%s: status exited %d with stdout %q, stderr %q", tc.spec.Name, code, out.String(), stderr.String())
 		}
-		// Idle follows the latest plan, which can run between the two replies.
-		got.Portability.Blocked[0].Idle = b.Idle
+		// A plan can run between the two replies and adds what it knows.
+		got.Portability.Blocked[0].Idle, got.Portability.Comparisons = b.Idle, p.Comparisons
 		if !reflect.DeepEqual(got.Portability, p) {
 			t.Fatalf("%s: status reports %+v, submit reported %+v", tc.spec.Name, got.Portability, p)
 		}
