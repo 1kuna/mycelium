@@ -997,11 +997,28 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 		}
 		reports = nil
 	}
+	if h := e.job(first.Ref.Job).Hold; h == nil || h.Code != contract.ReasonDiskHeadroom {
+		t.Fatalf("the refused launch is not waiting for disk room: %+v", h)
+	}
+	s.Disk.MinScratchBytes = gib
+	smaller := e.submit(s)
+	e.tick()
+	var other *contract.Directive
+	for range 5 {
+		if other = start(); other != nil {
+			break
+		}
+	}
+	if other == nil || other.Ref.Job != smaller.ID {
+		t.Fatalf("a launch that fits could not pass the disk refusal: %+v", other)
+	}
+	start(running(other.Ref))
+	must(t, e.complete("m1", "s1", other.Ref, true, contract.OutcomeAccepted, nil))
 	for i := range store.entries {
 		store.entries[i].InUse = false
 	}
 	for range 5 {
-		if start() != nil {
+		if next := start(); next != nil && next.Ref.Job == first.Ref.Job {
 			must(t, reserve())
 			return
 		}

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 )
 
@@ -25,6 +26,49 @@ func TestUVDownloadSizeWithBracketsInCachePath(t *testing.T) {
 	entry, ok := c.uvDownloads(uvDownloadsKey)
 	if !ok || entry.Bytes != 5 {
 		t.Fatalf("download cache present = %t, bytes = %d, want 5 bytes", ok, entry.Bytes)
+	}
+}
+
+func TestIdleUVDownloadsMakeRoomDuringAttemptRecovery(t *testing.T) {
+	const mib = 1 << 20
+	root := t.TempDir()
+	sweep := files.NewSweeper(4 * mib)
+	files.SetDisk(sweep, func(string) (uint64, uint64, error) {
+		return 10 << 30, 20 << 30, nil
+	})
+	c := New(root, sweep, &stepRunner{}).(*Cache)
+	cache := filepath.Join(root, uvDownloadsKey)
+	download := filepath.Join(cache, "archive-v0", "wheel", "data")
+	lockPath := filepath.Join(cache, ".lock")
+	installed := filepath.Join(c.envDir("recovered"), "venv", "package")
+	mustWrite(t, download, make([]byte, 2*mib), 0600)
+	mustWrite(t, installed, make([]byte, 2*mib), 0600)
+	mustWrite(t, lockPath, nil, 0600)
+	release := c.HoldRecovered()
+	defer release()
+
+	// The recovered command holds its installed packages. An installer may
+	// also hold the downloads, but only for as long as it holds uv's lock.
+	lock, err := os.Open(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	if err := localfs.TrySharedLock(lock); err != nil {
+		t.Fatal(err)
+	}
+	ctx := files.WithBackground(t.Context())
+	if err := files.CheckHeadroom(ctx, sweep, root, mib); err == nil || !exists(download) {
+		t.Fatalf("prefetch took room from an installer: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := files.CheckHeadroom(ctx, sweep, root, mib); err != nil {
+		t.Fatalf("prefetch could not reclaim idle downloads during recovery: %v", err)
+	}
+	if exists(download) || !exists(installed) || !exists(lockPath) {
+		t.Fatal("sweep must remove only the idle download data")
 	}
 }
 
