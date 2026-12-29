@@ -29,6 +29,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/install"
@@ -161,9 +163,12 @@ func (f *releaseWorkers) queueCmd(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(ctx, l.Binary(), "queue", "--config", l.Config())
 }
 
-func (f *releaseWorkers) startQueue(ctx context.Context) *exec.Cmd {
+func (f *releaseWorkers) startQueue(ctx context.Context, homeOverride ...string) *exec.Cmd {
 	f.t.Helper()
 	home := filepath.Join(f.root, "busy")
+	if len(homeOverride) != 0 {
+		home = homeOverride[0]
+	}
 	offset := f.queueLogOffset()
 	f.proxy.Store(nil)
 	cmd := f.role(f.queueCmd(f.t.Context()), home, "queue.log")
@@ -578,8 +583,7 @@ var version string
 
 func main() {
 	if len(os.Args) != 2 || os.Args[1] != "version" {
-		fmt.Fprintln(os.Stderr, "fixture failed at startup")
-		os.Exit(1)
+		os.Exit(3)
 	}
 	fmt.Printf("{\"version\":%q,\"startup_check\":\"1\"}\n", version)
 }
@@ -588,7 +592,9 @@ func main() {
 	f.build(bad, filepath.Join(f.root, "broken.go"), broken)
 
 	f.installQueue(ctx, f.old)
-	running := f.startQueue(ctx)
+	linkedHome := filepath.Join(f.root, "linked-home")
+	f.check(os.Symlink(filepath.Join(f.root, "busy"), linkedHome))
+	running := f.startQueue(ctx, linkedHome)
 	f.start(ctx)
 	f.serveRelease(bad, broken)
 	f.rejectBadSignature(ctx) // also writes the files approval reads
@@ -599,7 +605,7 @@ func main() {
 	out, err := f.approvalCmd(checkCtx, f.queue, "release.json").CombinedOutput()
 	stopCheck()
 	if err == nil ||
-		!strings.Contains(string(out), "queue startup check: fixture failed at startup") {
+		!strings.Contains(string(out), "queue startup check: invalid installed configuration") {
 		t.Fatalf("approval did not report the startup failure: %v %s", err, out)
 	}
 	after, err := os.Stat(l.Binary())
@@ -637,6 +643,38 @@ func main() {
 	f.finish(ctx, recovered, oldTestRelease)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())
+}
+
+func TestStartupCheckCanBeStoppedDuringRead(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &releaseWorkers{t: t, root: root}
+	bin := filepath.Join(root, "myce")
+	f.build(bin, "../cmd", oldTestRelease)
+	config, credentials := filepath.Join(root, "config.json"), filepath.Join(root, "credentials")
+	f.write(credentials, []byte("MYCE_TOKEN=test\n"), 0600)
+	f.jsonFile(config, contract.NodeConfig{Credentials: credentials, StateRoot: root, Queue: "http://localhost"})
+	fifo := filepath.Join(root, "queue-cluster.json")
+	f.check(unix.Mkfifo(fifo, 0600))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "__check-start", "join", "--config", config)
+	f.check(cmd.Start())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var fd int
+	f.eventually(ctx, "the preflight opens the saved route", func() bool {
+		fd, err = unix.Open(fifo, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		return err == nil
+	})
+	defer unix.Close(fd) // keep the child blocked reading the route
+	f.check(cmd.Process.Signal(syscall.SIGTERM))
+	var exit *exec.ExitError
+	if err := <-done; !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+		t.Fatalf("preflight did not stop on SIGTERM while blocked in a read: %v", err)
+	}
 }
 
 // An emergency release may republish the exact previous source under a fresh

@@ -1482,12 +1482,12 @@ Approval sets the fleet target and the onboarding default. Before replacing a
 running queue or worker, Mycelium checks the installed configuration and
 authority with verified candidates that advertise read-only startup checks.
 A failed check leaves the service on its current binary. A check that times
-out can be retried. Database migration, listener
-binding and custody transfer happen during startup after replacement. Failures
+out can be retried. Database migration, listener binding and custody transfer
+happen during startup after replacement. Failures
 at those stages still use the [manual rollback procedure](#roll-back-one-v7-release).
 
-The queue replaces its own service first. Once it reports stable health on the target, workers
-pick up the release on eligible check-ins. Offline workers catch up when they
+The queue replaces its own service first. Once it reports stable health on the
+target, workers pick up the release on eligible check-ins. Offline workers catch up when they
 return. An online drained worker upgrades and retains its drain. Running
 attempts continue through live takeover when the worker proves exact custody.
 When custody cannot transfer, the worker upgrades after its obligations clear.

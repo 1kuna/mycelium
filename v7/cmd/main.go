@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -43,7 +44,7 @@ import (
 // version is this binary's release, set by the build (-X main.version).
 var version = "dev"
 
-const startupChecked = "startup checked\n"
+const startupRefused = 3 // The candidate recognized an invalid startup setting.
 
 func main() {
 	body.Reexec()
@@ -73,12 +74,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			case "join":
 				err = workerRole(args[2:], true)
 			default:
-				err = errors.New("expected queue or join")
+				return 1
 			}
 			if err == nil {
-				fmt.Fprint(stdout, startupChecked)
+				return 0
 			}
-			return roleExit(stderr, err)
+			var syntax *json.SyntaxError
+			var shape *json.UnmarshalTypeError
+			var address *net.AddrError
+			if errors.As(err, &syntax) || errors.As(err, &shape) || errors.As(err, &address) {
+				return startupRefused
+			}
+			return 1
 		case len(args) > 1 && args[0] == "queue" && args[1] == "restore-backup":
 			if len(args) != 4 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
 				return roleExit(stderr, errors.New("usage: myce queue restore-backup BACKUP STATE_DIR"))
@@ -195,7 +202,7 @@ func node(args []string, name string, check bool, extra func(*flag.FlagSet)) (n 
 			fmt.Fprintf(os.Stderr, "myce %s: the service's restart rule is not updated: %v\n", name, err)
 		}
 	}
-	err = readStartup(context.Background(), check, "the installed configuration", func() (err error) {
+	err = startup.Wait(context.Background(), "the installed configuration", func() (err error) {
 		if n, err = client.ReadInstalled(*config); err != nil {
 			return err
 		}
@@ -207,36 +214,21 @@ func node(args []string, name string, check bool, extra func(*flag.FlagSet)) (n 
 	return n, token, pin, err
 }
 
-// The candidate checks the same input once, without waiting or taking custody.
-func readStartup(ctx context.Context, check bool, what string, read func() error) error {
-	if check {
-		return read()
-	}
-	return startup.Wait(ctx, what, read)
-}
-
 func checkStart(role string, args []string) func(context.Context, string) error {
 	return func(ctx context.Context, candidate string) error {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, candidate, append([]string{"__check-start", role}, args...)...)
-		cmd.WaitDelay = time.Second
-		out, err := cmd.Output()
-		if err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("%s startup check: %w", role, ctx.Err())
-			}
-			var exit *exec.ExitError
-			if errors.As(err, &exit) {
-				detail := cmp.Or(strings.TrimSpace(string(exit.Stderr)), exit.Error())
-				return fmt.Errorf("%s startup check: %s: %w", role, detail, worker.ErrReleaseRefused)
-			}
-			return fmt.Errorf("%s startup check: %w", role, err)
+		if err := cmd.Run(); err == nil {
+			return nil
 		}
-		if string(out) != startupChecked {
-			return fmt.Errorf("%s startup check: candidate did not confirm: %w", role, worker.ErrReleaseRefused)
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s startup check: %w", role, ctx.Err())
 		}
-		return nil
+		if cmd.ProcessState.ExitCode() == startupRefused {
+			return fmt.Errorf("%s startup check: invalid installed configuration: %w", role, worker.ErrReleaseRefused)
+		}
+		return fmt.Errorf("%s startup check did not complete; try again", role)
 	}
 }
 
@@ -290,11 +282,18 @@ func queueRole(args []string, check bool) error {
 		cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
 		return err
 	}
+	var store dev.FileStoreConfig
+	readMember := func() (member *dev.StandbyConfig, err error) {
+		if store, err = dev.ReadFileStoreConfig(n.DB); err == nil {
+			member, err = queueMember(n, token, cert, store.SeatStore())
+		}
+		return member, err
+	}
 	if check {
 		if err := readIdentity(); err != nil {
 			return err
 		}
-		if _, err := dev.ReadFileStoreConfig(n.DB); err != nil {
+		if _, err := readMember(); err != nil {
 			return err
 		}
 		db, err := os.Open(n.DB)
@@ -345,13 +344,11 @@ func queueRole(args []string, check bool) error {
 	go whileStandingBy(runs, replaced)
 	var q *dev.QueueNode
 	err = startup.Wait(ctx, "the queue's database and file store", func() (err error) {
-		if cfg.FileStore, err = dev.ReadFileStoreConfig(n.DB); err != nil {
-			return err
-		}
-		member, err := queueMember(n, token, cert, cfg.FileStore.SeatStore())
+		member, err := readMember()
 		if err != nil {
 			return err
 		}
+		cfg.FileStore = store
 		if cfg.Standby, cfg.Leaves = member, nil; !n.Standbys {
 			cfg.Standby, cfg.Leaves = nil, member
 		}
@@ -381,17 +378,15 @@ func queueRole(args []string, check bool) error {
 	}
 	defer closeQueueRole(q.Close, os.Stderr)
 	var upgraded atomic.Bool
-	checkQueue := checkStart("queue", args)
 	checkRelease := func(ctx context.Context, candidate string) error {
-		if err := checkQueue(ctx, candidate); err != nil {
+		if err := checkStart("queue", args)(ctx, candidate); err != nil {
 			return err
 		}
-		home, _ := os.UserHomeDir()
-		worker := install.Layout{Home: home, OS: goruntime.GOOS, Role: "worker"}
-		if _, err := os.Stat(worker.Config()); worker.Binary() == exe && !errors.Is(err, os.ErrNotExist) {
-			return checkStart("join", []string{"--config", worker.Config()})(ctx, candidate)
+		config := client.DefaultConfigs()[0]
+		if _, err := os.Stat(config); errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		return nil
+		return checkStart("join", []string{"--config", config})(ctx, candidate)
 	}
 	self := &install.Self{Running: version, Exe: exe, Check: checkRelease, Restart: func() { upgraded.Store(true); stop() }}
 	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
@@ -548,12 +543,14 @@ func workerRole(args []string, check bool) (err error) {
 			}
 		}()
 	}
+	ctx := context.Background()
 	if !check {
 		install.Started(configPath)
 		n.Slice = runtime.WorkerSlice(n.Slice)
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if !check && n.PersonalApp && goruntime.GOOS == "darwin" {
 		// -s prevents idle system sleep on AC. Lid-close sleep still belongs
 		// to macOS and goes through the ordinary sleep notice and move path.
@@ -566,7 +563,7 @@ func workerRole(args []string, check bool) (err error) {
 		hc.Transport = install.FollowQueue(configPath, n.Queue, pin)
 	}
 	var moved string
-	if err := readStartup(ctx, check, "the record of this worker's queue", func() (err error) {
+	if err := startup.Wait(ctx, "the record of this worker's queue", func() (err error) {
 		moved, err = worker.MovedTo(n.StateRoot)
 		return err
 	}); err != nil {

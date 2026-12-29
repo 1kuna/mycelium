@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -15,9 +16,44 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/install"
 	"mycelium/v7/store"
 	"mycelium/v7/worker"
 )
+
+func TestStartupCheckTreatsUnconfirmedExitAsRetryable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	path := filepath.Join(t.TempDir(), "candidate")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho private-fixture >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	err := checkStart("join", nil)(t.Context(), path)
+	if err == nil || errors.Is(err, worker.ErrReleaseRefused) || strings.Contains(err.Error(), "private-fixture") {
+		t.Fatalf("unconfirmed check leaked diagnostics or stopped retries: %v", err)
+	}
+}
+
+func TestStartupCheckValidatesQueueJoiningAddress(t *testing.T) {
+	root := t.TempDir()
+	if _, _, err := install.TemporaryIdentity(root); err != nil {
+		t.Fatal(err)
+	}
+	db, creds, config := filepath.Join(root, "queue.db"), filepath.Join(root, "credentials"), filepath.Join(root, "config.json")
+	raw, err := json.Marshal(contract.NodeConfig{DB: db, Credentials: creds, JoiningListen: "invalid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string][]byte{db: nil, creds: []byte("MYCE_TOKEN=test\n"), config: raw} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := run([]string{"__check-start", "queue", "--config", config}, nil, &bytes.Buffer{}, &bytes.Buffer{}); code != startupRefused {
+		t.Fatalf("invalid joining address was not refused: exit %d", code)
+	}
+}
 
 func TestStartupCheckTimeoutCanBeRetried(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))

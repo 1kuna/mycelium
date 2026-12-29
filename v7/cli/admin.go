@@ -605,11 +605,7 @@ func version(ctx context.Context, s stdio, args []string) error {
 	if *v != "" && *v != Version || *goos != "" && *goos != runtime.GOOS || *arch != "" && *arch != runtime.GOARCH {
 		return errors.New("release version or target mismatch")
 	}
-	info := map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol}
-	if StartupCheck != "" {
-		info["startup_check"] = StartupCheck
-	}
-	return printJSON(s.out, info)
+	return printJSON(s.out, map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol, "startup_check": StartupCheck})
 }
 
 func holdUntil(until string, now time.Time) (time.Time, error) {
