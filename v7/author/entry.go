@@ -297,26 +297,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := cmd.applyNeeds(&e); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
-	if lock := e.Environment.LockFile; isRequirements(lock) && e.Environment.Files == nil {
-		for name, value := range variables {
-			if (strings.HasPrefix(name, "UV_") || strings.HasPrefix(name, "PIP_")) && checkRequirementCredentials([]byte(value)) != nil {
-				return contract.Submission{}, nil, refusal(64, "portable command: keep package index credentials out of job settings")
-			}
-		}
-		requirements, err := readRequirements(root, lock)
-		if err != nil {
-			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
-		}
-		e.Environment.Files = map[string][]byte{filepath.Base(lock): requirements.files[lock]}
-		cmd.Discovery.requirements = requirements
-		if e.Environment.pythonDefault && requirements.resolve() {
-			if version := senderPython(ctx, tool); version != "" {
-				e.Environment.Python = version
-				e.Environment.pythonDefault = false
-				names.notes = append(names.notes, "Using Python "+version+" from this computer. Set .python-version or requires-python in pyproject.toml to choose another.")
-			}
-		}
-	}
 	cmd.Discovery.dir, cmd.Discovery.loose = dir, empty != ""
 	if dir != "" && !names.folders[dir] {
 		names.makes[dir] = true
@@ -342,9 +322,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
-	if e.Environment.pythonDefault {
-		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
-	}
 	if empty == "" && (dir != "" || inferred) && !sent.Uncommitted() {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Sending checkout at "+sent.Base[:min(12, len(sent.Base))])
 	}
@@ -421,14 +398,22 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
-		resolvedTool := cmd.Discovery.requirements != nil && cmd.Discovery.requirements.rewrite() && pythonCommands[command[0]] != nil
-		if !resolvedTool && !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
+		if _, raw := unresolvedRequirements(locked); e.Environment.pythonDefault && raw != nil {
+			if version := senderPython(ctx, command[0]); version != "" {
+				e.Environment.Python, e.Environment.pythonDefault = version, false
+				cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Using Python "+version+" from this computer. Set .python-version or requires-python in pyproject.toml to choose another.")
+			}
+		}
+		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.spec, command[0])
 			// Command Line Tools also ship xcrun, but lack simctl.
 			if command[0] == "xcrun" && len(command) > 1 && command[1] == "simctl" {
 				requireTool(&e.spec, "xcodebuild")
 			}
 		}
+	}
+	if e.Environment.pythonDefault {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
 	}
 	if err := e.validate(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())

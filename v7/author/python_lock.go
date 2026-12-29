@@ -1,13 +1,12 @@
 package author
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,106 +23,36 @@ func requirementsAlias(name string) bool {
 	return path.Base(name) != "requirements.txt" && namedRequirements.MatchString(base)
 }
 
-func isRequirements(name string) bool {
-	return filepath.Base(name) == "requirements.txt" || requirementsAlias(name)
-}
-
-var requirementWhitespace = strings.NewReplacer("\r\n", "\n", "\r", "\n")
-var requirementsComment = regexp.MustCompile(`(?m)(?:^|[ \t]+)#.*$|\\\n`)
-var requirementHash = regexp.MustCompile(`(?:^|[ \t])--(?:require-hashes(?:[ \t]|$)|hash(?:[= \t]|$))`)
-var requirementURLQuery = regexp.MustCompile(`://[^\s#]+\?`)
+var requirementInclude = regexp.MustCompile(`^(?:-[rc]|--(?:requirement|constraint)(?:[= \t]|$))`)
+var requirementContinuation = regexp.MustCompile(`\\\r?\n`)
+var requirementHash = regexp.MustCompile(`(?m)(?:^|[ \t])--(?:require-hashes|hash)(?:[= \t\r\n]|$)`)
 var portablePython = regexp.MustCompile(`^3\.(?:[89]|1[0-4])$`)
 
-type requirementsInput struct {
-	files               map[string][]byte
-	hashed, constraints bool
-	lines               []string
-}
-
-func (r *requirementsInput) resolve() bool { return len(r.lines) != 0 && !r.hashed }
-func (r *requirementsInput) rewrite() bool { return r.resolve() || len(r.files) > 1 }
-
-func checkRequirementCredentials(data []byte) error {
-	token := os.Getenv("MYCE_TOKEN")
-	if credentialArg.Match(data) || requirementURLQuery.Match(data) || token != "" && strings.Contains(string(data), token) {
-		return errors.New("remove embedded credentials and URL queries from Python requirements, use separate index authentication")
+func checkRequirements(name string, data []byte) error {
+	for _, line := range strings.Split(requirementContinuation.ReplaceAllString(string(data), ""), "\n") {
+		if requirementInclude.MatchString(strings.TrimSpace(line)) {
+			return fmt.Errorf("%s includes another requirements or constraints file. Create a self-contained lock with uv pip compile %q -o requirements.lock, then run with --lock requirements.lock", name, name)
+		}
 	}
 	return nil
 }
 
-func readRequirements(root, name string) (*requirementsInput, error) {
-	project, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, err
+func unresolvedRequirements(e environment) (string, []byte) {
+	name := path.Base(e.LockFile)
+	if e.Backend != "" && e.Backend != "uv" || name != "requirements.txt" && !requirementsAlias(name) {
+		return "", nil
 	}
-	defer project.Close()
-
-	r := &requirementsInput{files: make(map[string][]byte)}
-	active := make(map[string]bool)
-	total, reads := 0, 0
-	var read func(string) error
-	read = func(file string) error {
-		reads++
-		if reads > 256 {
-			return errors.New("too many Python requirements includes")
-		}
-		if active[file] {
-			return errors.New("Python requirements include each other in a loop")
-		}
-		data, seen := r.files[file]
-		if !seen {
-			info, err := project.Lstat(file)
-			if err != nil || !info.Mode().IsRegular() {
-				return errors.New("Python requirements and includes must be regular files inside the checkout")
-			}
-			if info.Size() > int64(maxDocument-total) {
-				return errors.New("Python requirements and includes exceed 1 MiB")
-			}
-			data, err = readLockFile(project, file)
-			if err != nil {
-				return errors.New("cannot read Python requirements in the checkout")
-			}
-			if err := checkRequirementCredentials(data); err != nil {
-				return err
-			}
-			total += len(data)
-			r.files[file] = data
-		}
-		active[file] = true
-		defer delete(active, file)
-		logical := requirementsComment.ReplaceAllString(requirementWhitespace.Replace(strings.TrimPrefix(string(data), "\uFEFF")), " ")
-		for raw := range strings.SplitSeq(logical, "\n") {
-			line := strings.TrimSpace(raw)
-			if line == "" {
-				continue
-			}
-			if flag := requirementInclude.FindString(line); flag != "" {
-				relative := strings.TrimSpace(line[len(flag):])
-				if len(relative) > 1 && (relative[0] == '\'' || relative[0] == '"') && relative[len(relative)-1] == relative[0] {
-					relative = relative[1 : len(relative)-1]
-				}
-				if filepath.IsAbs(relative) || strings.ContainsAny(relative, ":\\$") {
-					return errors.New("Python requirements include must name a file inside the checkout")
-				}
-				child := path.Join(path.Dir(file), relative)
-				if relative == "" || !filepath.IsLocal(child) {
-					return errors.New("Python requirements include must name a file inside the checkout")
-				}
-				r.constraints = r.constraints || strings.HasPrefix(flag, "-c") || strings.HasPrefix(flag, "--constraint")
-				if err := read(child); err != nil {
-					return err
-				}
-				continue
-			}
-			r.hashed = r.hashed || requirementHash.MatchString(line)
-			r.lines = append(r.lines, line)
-		}
-		return nil
+	raw := e.Files[name]
+	if len(raw) == 0 || requirementHash.Match(raw) {
+		return "", nil
 	}
-	if err := read(name); err != nil {
-		return nil, err
+	for line := range bytes.Lines(raw) {
+		line = bytes.TrimSpace(line)
+		if len(line) != 0 && line[0] != '#' {
+			return name, raw
+		}
 	}
-	return r, nil
+	return "", nil
 }
 
 func senderPython(ctx context.Context, tool string) string {
@@ -142,95 +71,41 @@ func senderPython(ctx context.Context, tool string) string {
 	return ""
 }
 
-func (r *requirementsInput) freeze(ctx context.Context, stage string, e *environment) error {
-	if !r.rewrite() {
-		return nil
-	}
-	pins := []byte(strings.Join(r.lines, "\n") + "\n")
-	input := contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: e.Python, Files: map[string][]byte{"requirements.txt": pins}}
-	if err := contract.ValidationErrors(env.LockFindings(input)...); err != nil {
-		return err
-	}
-	if r.hashed {
-		if r.constraints {
-			return errors.New("combine hashed Python requirements and constraints into one lock before submitting")
-		}
-	} else {
-		var err error
-		pins, err = r.compile(ctx, stage, e.LockFile, e.Python)
-		if err != nil {
-			return err
-		}
-	}
-	e.Files = map[string][]byte{filepath.Base(e.LockFile): pins}
-	return nil
-}
-
-func (r *requirementsInput) compile(ctx context.Context, stage, lock, python string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+func compileRequirements(ctx context.Context, stage, python string, raw []byte) []byte {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	uv, err := env.AuthoringUV(ctx)
 	if err != nil {
-		return nil, errors.New("could not get uv to resolve Python requirements. Install uv or reconnect and retry")
+		return nil
 	}
-	work, err := os.MkdirTemp(stage, "requirements-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(work)
-	for name, data := range r.files {
-		file := filepath.Join(work, name)
-		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(file, data, 0600); err != nil {
-			return nil, err
-		}
-	}
-	pins, err := os.CreateTemp(stage, "requirements-lock-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(pins.Name())
-	// Avoid running builds on the sender without imposing that limit on workers.
+	// The sender resolves metadata only. Workers can still build sources.
 	cmd := exec.CommandContext(ctx, uv, "--no-config", "pip", "compile", "--universal", "--python-version", python,
-		"--no-header", "--no-annotate", "--emit-index-url", "--no-build", "--no-python-downloads", lock)
-	cmd.Dir, cmd.Stdout, cmd.Env = work, pins, pythonResolverEnv()
-	// Resolver errors can quote authenticated index URLs or Git settings.
-	err = errors.Join(cmd.Run(), pins.Close())
-	if err != nil {
-		return nil, fmt.Errorf("could not resolve %s for Python %s. Check package versions, index access and the network, or supply a complete hashed lock", lock, python)
+		"--no-header", "--no-annotate", "--emit-index-url", "--no-build", "--no-python-downloads", "-")
+	cmd.Dir, cmd.Stdin, cmd.Env = stage, bytes.NewReader(raw), pythonResolverEnv()
+	// Resolver diagnostics can quote credentials from local index or Git settings.
+	out, err := cmd.Output()
+	if err != nil || len(out) > maxDocument || checkCredentialArgs([]string{string(out)}) != nil {
+		return nil
 	}
-	root, err := os.OpenRoot(stage)
-	if err != nil {
-		return nil, err
+	recipe := contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: python, Files: map[string][]byte{"requirements.txt": out}}
+	if len(out) == 0 {
+		return []byte("# No packages for the selected Python version.\n")
 	}
-	defer root.Close()
-	data, err := readLockFile(root, filepath.Base(pins.Name()))
-	if err != nil {
-		return nil, errors.New("could not read resolved Python requirements within the submission size limit")
+	if len(env.LockFindings(recipe)) != 0 {
+		return nil
 	}
-	if err := checkRequirementCredentials(data); err != nil {
-		return nil, err
+	// Keep already complete lists of plain pins on their existing cache keys.
+	if len(bytes.TrimSpace(requirementPin.ReplaceAll(raw, nil))) == 0 {
+		original, resolved := requirementPin.FindAllString(string(raw), -1), requirementPin.FindAllString(string(out), -1)
+		slices.Sort(original)
+		slices.Sort(resolved)
+		if slices.Equal(original, resolved) {
+			return raw
+		}
 	}
-	if len(data) == 0 {
-		data = []byte("# No packages for the selected Python version.\n")
-	}
-	return data, nil
+	return out
 }
 
 func pythonResolverEnv() []string {
 	return slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "MYCE_") })
-}
-
-var requirementInclude = regexp.MustCompile(`^(?:-[rc]|--(?:requirement|constraint)(?:[= \t]|$))`)
-var requirementContinuation = regexp.MustCompile(`\\\r?\n`)
-
-func checkRequirements(name string, data []byte) error {
-	for _, line := range strings.Split(requirementContinuation.ReplaceAllString(string(data), ""), "\n") {
-		if requirementInclude.MatchString(strings.TrimSpace(line)) {
-			return fmt.Errorf("%s includes another requirements or constraints file. Use a self-contained requirements file or stage the included files and run the installer with --lock none", name)
-		}
-	}
-	return nil
 }

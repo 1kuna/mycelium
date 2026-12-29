@@ -45,18 +45,19 @@ func digest(v any) string {
 // plan is one entry's submission intent and the identities that freeze it.
 type plan struct {
 	selected
-	intent            string
-	root              string
-	args              []string
-	items             map[string]string // per-submission inputs: destination -> local path
-	itemRefs          manifest
-	inputRefs         manifest
-	commonRefs        manifest
-	sharedRefs        manifest
-	sourceID          string
-	cacheSource       bool
-	defaultKey        bool    // no --key: freeze settles it
-	retrySource       fileRef // accepted receipt's source bundle, if its local stage was reclaimed
+	intent      string
+	root        string
+	args        []string
+	items       map[string]string // per-submission inputs: destination -> local path
+	itemRefs    manifest
+	inputRefs   manifest
+	commonRefs  manifest
+	sharedRefs  manifest
+	sourceID    string
+	cacheSource bool
+	defaultKey  bool    // no --key: freeze settles it
+	retrySource fileRef // accepted receipt's source bundle, if its local stage was reclaimed
+
 	retryRequirements []byte
 }
 
@@ -231,9 +232,6 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 			Intent      string
 			Environment map[string][]byte
 		}{pl.intent, p.Environment.Files})
-	}
-	if p.discovery != nil && p.discovery.requirements != nil && p.discovery.requirements.rewrite() {
-		pl.intent = digest([]string{pl.intent, "resolved requirements"})
 	}
 	if len(pl.itemRefs) > 0 {
 		// Local filenames aren't identity: equal bytes elsewhere adopt.

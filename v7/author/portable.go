@@ -75,7 +75,6 @@ type Discovery struct {
 	localReferences  []string
 	tool             string
 	detectedLock     string
-	requirements     *requirementsInput
 	suite            suite
 	trial            []string // the first trial's arguments, inspected with the shared command
 	returns          bool
@@ -957,7 +956,6 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	tree.archive = f
 	tr := tar.NewReader(f)
 	var sources []string
-	requirementsSeen := 0
 	found := false
 	for {
 		h, err := pl.nextSourceFile(tr)
@@ -984,20 +982,6 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
-		}
-		if d.requirements != nil && h.Name != s.Environment.LockFile {
-			if want, ok := d.requirements.files[h.Name]; ok {
-				data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
-				if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, want) {
-					return errors.New("included requirements differ from frozen source")
-				}
-				requirementsSeen++
-			} else if h.Typeflag == tar.TypeReg && slices.Contains([]string{"pip.conf", "pip.ini", "uv.toml", "pyproject.toml"}, path.Base(h.Name)) {
-				data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
-				if err != nil || len(data) > maxDocument || credentialArg.Match(data) {
-					return errors.New("keep package index credentials out of project configuration")
-				}
-			}
 		}
 		file, inside := strings.CutPrefix(h.Name, lockDir(s.Environment))
 		if lock, ok := s.Environment.Files[file]; inside && ok && d.suite.generated[file] == nil {
@@ -1079,9 +1063,6 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	if len(d.Observed.Locks)+len(d.suite.generated) != len(s.Environment.Files) {
 		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
 	}
-	if d.requirements != nil && requirementsSeen+1 != len(d.requirements.files) {
-		return errors.New("included requirements missing from frozen source, track them and check Git export rules")
-	}
 	if _, input := s.Inputs[name]; name != "" && !found && (direct || !input) {
 		if len(sources) == 0 || d.tool != "" {
 			return fmt.Errorf("%s missing from frozen source, commit it or check Git export rules", name)
@@ -1099,20 +1080,19 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 	}
 	d.Inferred.Imports = slices.Sorted(maps.Keys(tree.imports))
-	// Reject local dependency paths before invoking the lock checker.
-	if r := d.requirements; r != nil && r.rewrite() {
-		if len(pl.retryRequirements) != 0 && source[contract.SourceBundle] == pl.retrySource {
-			s.Environment.Files = map[string][]byte{filepath.Base(s.Environment.LockFile): pl.retryRequirements}
-		} else if err := r.freeze(ctx, stage, &s.Environment); err != nil {
-			return d.lockError(err)
-		}
-		if pythonCommands[cmd[0]] != nil && !d.suite.supplies(cmd[0]) && !provided(s.Environment, cmd[0], s.Targets) {
-			requireTool(s, cmd[0])
-		}
-	}
 	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
+	// Reject local dependency paths before invoking the lock checker.
 	if _, err := env.Variants(s.contract(), nil); err != nil {
 		return d.lockError(err)
+	}
+	if name, raw := unresolvedRequirements(s.Environment); raw != nil {
+		if len(pl.retryRequirements) != 0 && source[contract.SourceBundle] == pl.retrySource {
+			s.Environment.Files = map[string][]byte{name: pl.retryRequirements}
+		} else if pins := compileRequirements(ctx, stage, s.Environment.Python, raw); pins != nil {
+			s.Environment.Files = map[string][]byte{name: pins}
+		} else {
+			d.Notes = append(d.Notes, "Could not resolve "+s.Environment.LockFile+" on this computer. Sending the original requirements.")
+		}
 	}
 	if uv.check {
 		if err := pl.checkUVLock(ctx, s.Environment); err != nil {

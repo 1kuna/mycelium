@@ -451,7 +451,7 @@ func (c *Cache) tool(ctx context.Context, name, searchPath string) (string, erro
 	return c.cachedTool(ctx, r, "", false)
 }
 
-// AuthoringUV uses the local uv or the same verified release a worker can fetch.
+// AuthoringUV looks up uv or fetches the verified worker release.
 func AuthoringUV(ctx context.Context) (string, error) {
 	if uv, err := exec.LookPath("uv"); err == nil {
 		return uv, nil
