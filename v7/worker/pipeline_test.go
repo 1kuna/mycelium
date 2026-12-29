@@ -393,8 +393,9 @@ func TestPipelineReuploadsBeforeDeletion(t *testing.T) {
 
 type pipelineReviewQueue struct {
 	*fakeAPI
-	refusal  error
-	received chan contract.PipelineSettlement
+	refusal    error
+	refuseOnce bool
+	received   chan contract.PipelineSettlement
 }
 
 func (p *pipelineReviewQueue) PullPipeline(context.Context, contract.PipelinePull) (contract.PipelineLeases, error) {
@@ -403,7 +404,11 @@ func (p *pipelineReviewQueue) PullPipeline(context.Context, contract.PipelinePul
 
 func (p *pipelineReviewQueue) SettlePipeline(_ context.Context, r contract.PipelineSettlement) error {
 	if r.DeletedAt.IsZero() {
-		return p.refusal
+		err := p.refusal
+		if p.refuseOnce {
+			p.refusal = nil
+		}
+		return err
 	}
 	p.received <- r
 	return nil
@@ -413,17 +418,19 @@ func TestPipelineExitCompletesAfterSettlementRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		prepare    error
+		refuseOnce bool
 		upload     error
 		badJournal bool
 	}{
 		{name: "previous queue", prepare: &contract.APIError{Status: 400, Code: "pipeline_invalid", Field: "deleted_at"}},
 		{name: "finished item", prepare: contract.ErrStale},
+		{name: "temporary hold refusal", prepare: &contract.APIError{Status: 401}, refuseOnce: true},
 		{name: "permanent upload error", upload: &contract.APIError{Status: 409, Code: "file_upload_conflict"}},
 		{name: "unreadable journal", badJournal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := makeHarness(t)
-			api := &pipelineReviewQueue{fakeAPI: h.api, refusal: tc.prepare, received: make(chan contract.PipelineSettlement, 3)}
+			api := &pipelineReviewQueue{fakeAPI: h.api, refusal: tc.prepare, refuseOnce: tc.refuseOnce, received: make(chan contract.PipelineSettlement, 3)}
 			cfg := h.config()
 			cfg.API = api
 			h.xfer.refuse = tc.upload
@@ -662,7 +669,7 @@ func TestPipelinePreparationRecovery(t *testing.T) {
 				Logs: "none", Pipeline: &contract.PipelineLaunch{Outputs: map[string]string{"report": "file"}},
 			}}
 			api := &pipelineReviewQueue{refusal: tc.refusal, received: make(chan contract.PipelineSettlement, 2)}
-			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			done, _, err := w.finishPipelineItem(ctx, a, api, root, ref, true, false)
 			if tc.refusal.Status == 401 {

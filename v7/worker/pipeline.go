@@ -262,6 +262,9 @@ func (w *worker) finishPipelineBatch(ctx context.Context, a *attempt, api contra
 				continue
 			}
 			finished, retire, err := w.finishPipelineItem(ctx, a, api, root, task.Ref, false, false)
+			if _, refused := errors.AsType[*pipelinePreparationRefusal](err); refused {
+				continue
+			}
 			if err != nil || retire {
 				return retire, err
 			}
@@ -362,14 +365,18 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 				if !errors.As(err, &apiErr) || (apiErr.Code != contract.CodeFileStoreBusy && apiErr.Code != contract.CodeArtifactUnknown) {
 					return err
 				}
-				// The upload was removed or damaged before the queue could
-				// hold it. The item still has its original output files.
+				// Repair a lost upload only from the original result. If it
+				// is also gone or changed, return the item for another run.
 				out, err := w.pipelineOutputs(ctx, a, dir+"/outputs")
-				if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return err
 				}
-				if !maps.Equal(out, r.Outputs) {
-					return &fs.PathError{Op: "verify original result", Path: name, Err: fs.ErrInvalid}
+				if err != nil || !maps.Equal(out, r.Outputs) {
+					r.Outputs, r.Abandoned = nil, true
+					return nil
 				}
 				return &contract.APIError{Status: 503, Code: apiErr.Code, Message: apiErr.Message}
 			})
@@ -377,16 +384,13 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 			case err == nil, requestStale(err), legacyPipelineQueue(err):
 				// An older queue needs the original receipt. A stale item
 				// still needs local deletion, and its resident may be current.
-			case ctx.Err() != nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), retryable(err):
+			case ctx.Err() != nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 				return false, false, err
 			default:
-				r.Outputs, r.Error = nil, fmt.Sprintf("could not store the item outputs: %v", err)
-				failed := *journal.Settlement
-				failed.Outputs, failed.Error = r.Outputs, r.Error
-				if a.launch.Logs == "none" {
-					failed.Error = "the resident reported an item failure"
-				}
-				journal.Settlement = &failed
+				return false, false, &pipelinePreparationRefusal{cause: err}
+			}
+			if r.Abandoned {
+				journal.Settlement.Outputs, journal.Settlement.Abandoned = nil, true
 				if err := pipelineWrite(root, journalPath, journal); err != nil {
 					return false, false, err
 				}
@@ -425,6 +429,12 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 	}
 	return true, false, root.Remove(journalPath)
 }
+
+// A refusal to take custody says nothing about whether the result is good.
+type pipelinePreparationRefusal struct{ cause error }
+
+func (e *pipelinePreparationRefusal) Error() string { return e.cause.Error() }
+func (e *pipelinePreparationRefusal) Unwrap() error { return e.cause }
 
 func legacyPipelineQueue(err error) bool {
 	var api *contract.APIError
@@ -500,8 +510,18 @@ func (w *worker) cleanExitedPipeline(a *attempt) {
 		}
 	}
 	for _, ref := range pending {
-		if _, _, err := w.finishPipelineItem(a.ctx, a, api, root, ref, true, resetFailed); err != nil && a.ctx.Err() == nil {
-			log.Printf("worker: %v: resident cleanup: %v", a.ref, err)
+		for a.ctx.Err() == nil {
+			_, _, err := w.finishPipelineItem(a.ctx, a, api, root, ref, true, resetFailed)
+			if err != nil && a.ctx.Err() == nil {
+				log.Printf("worker: %v: resident cleanup: %v", a.ref, err)
+			}
+			if _, refused := errors.AsType[*pipelinePreparationRefusal](err); !refused {
+				break
+			}
+			select {
+			case <-a.ctx.Done():
+			case <-w.clock.After(w.currentPeriod()):
+			}
 		}
 	}
 }
