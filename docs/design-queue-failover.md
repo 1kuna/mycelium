@@ -575,16 +575,19 @@ The new code is `v7/standby`, `ship.go` and `seal.go` in `v7/store`, and parts o
 
 ## The fault test
 
-`v7/standby/lab` generates the database, runs the load and injects the faults.
-On Linux with user namespaces and FUSE:
+`v7/standby/lab` runs queue members on one Linux host. Use `myce run` for the
+build and lab, with user namespaces, FUSE for `cuts`, and a size-limited scratch
+volume that is discarded when the job ends. `gen -files 3450` creates the large
+synthetic database. Give `bench` and `cuts` its `queue/queue.db` via `-db` and a
+fresh scratch directory via `-root` for each run.
 
-```sh
-go build -o /tmp/lab ./v7/standby/lab
-/tmp/lab gen -dir /tmp/lab-db -files 3450
-/tmp/lab bench -root /tmp/lab-run -db /tmp/lab-db/queue/queue.db
-/tmp/lab cuts -root /tmp/lab-run -db /tmp/lab-db/queue/queue.db -n 12
-```
+`bench` reports the longest gap between confirmed submissions. Its synthetic
+workers receive start instructions without launching commands. `cuts` checks
+acknowledged work through simulated faults. Its FUSE sync tracks which writes to
+keep across a simulated cut, and its write stall also stalls the health probe.
+Time to command start needs a real worker. To measure that time under disk
+contention, and to count physical writes per member, use separate machines.
 
-`LAB_BREAK=door` sends replies without waiting, and `LAB_BREAK=disk` uses a disk
-that lies about syncing. Both must fail. `LAB_DELAY=25ms` and `LAB_PROBERS=6`
-give the harsher settings.
+In `cuts`, `LAB_BREAK=door` sends replies without waiting, and `LAB_BREAK=disk`
+pretends to sync without recording it. Both are controls that should fail.
+`LAB_DELAY=25ms` and `LAB_PROBERS=6` increase network delay and probe traffic.
