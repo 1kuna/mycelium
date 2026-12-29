@@ -182,6 +182,9 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 		data, err := os.ReadFile(p)
 		if err == nil {
 			err = json.Unmarshal(data, &cfg)
+			if err != nil {
+				err = fmt.Errorf("read config %s: %w", p, err)
+			}
 		}
 		if err == nil {
 			// A setting this release doesn't know may be a misspelled limit
@@ -193,7 +196,9 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 			}
 			return cfg, nil
 		}
-		last = err
+		if last == nil || errors.Is(last, os.ErrNotExist) {
+			last = err
+		}
 	}
 	if path == "" && errors.Is(last, os.ErrNotExist) {
 		return contract.NodeConfig{}, errors.New("no queue configured: set --queue or MYCE_QUEUE, or install this machine")
@@ -296,8 +301,14 @@ func (r request) isWait() bool {
 	return route == contract.RouteWait || route == contract.RouteCheckinHint
 }
 
-// Call sends one JSON request and decodes the reply into out: an io.Writer
-// receives the raw body, *[]byte gets it, anything else is JSON-decoded.
+// RawResponse receives an undecoded body and its headers.
+type RawResponse struct {
+	Body   []byte
+	Header http.Header
+}
+
+// Call sends one JSON request. An io.Writer or *[]byte receives the raw
+// body, *RawResponse also receives headers, and other outputs are decoded.
 func (c *Client) Call(ctx context.Context, method, path string, in, out any) error {
 	r := request{method: method, path: path, replay: method == http.MethodGet || method == http.MethodHead}
 	if in != nil {
@@ -314,12 +325,15 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 	if err := c.exchange(ctx, r, func(resp *http.Response) error {
 		var err error
 		data, err = io.ReadAll(resp.Body)
+		if raw, ok := out.(*RawResponse); ok && err == nil {
+			raw.Body, raw.Header = data, resp.Header.Clone()
+		}
 		return err
 	}); err != nil {
 		return err
 	}
 	switch out := out.(type) {
-	case nil:
+	case nil, *RawResponse:
 	case io.Writer:
 		_, err := out.Write(data)
 		return err

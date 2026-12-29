@@ -357,18 +357,16 @@ the warm route wins 35.97 to 70.82. With 512 in and 1,024 out, loading
 wins 25.50 to 51.71. A 30 s queue wait moves that turn back to the warm
 route. The selector should reproduce all three outcomes.
 
-### Forecast acceptance
+### Forecast evaluation
 
 Freeze the curves and output-length predictor before replaying held-out
 mixed traffic. Record the prediction at arrival using only information
 then available. Measure through the final token, including waits and
 setup. Include cold and warm starts, bursts and mixed generation lengths.
-Require at least 20 completed turns in each short/long prompt × solo/shared
-hardware group. In **each** group require median absolute percentage
-error ≤20% and 90th percentile ≤40%, using actual elapsed time as
-the denominator. Count a timeout or missing prediction as infinite error.
-Reject the forecast on failure and repeat after tuning with a fresh
-holdout. These are proposed release thresholds.
+Report sample counts, percentage errors and excess latency over the fastest
+measured route for each short/long prompt × solo/shared hardware group.
+Use actual elapsed time as the error denominator and count a timeout or
+missing prediction as infinite error. Use a fresh holdout after tuning.
 
 ### Grow, drain and recover
 

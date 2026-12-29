@@ -19,6 +19,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
+	"github.com/dustin/go-humanize"
 
 	"mycelium/v7/author"
 	"mycelium/v7/client"
@@ -458,6 +461,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		return &exitError{2, err}
 	}
 	var succeeded []string
+	resultFiles := map[string]*contract.WaitResultFiles{}
 	var ended []outcome
 	var endStates []contract.WaitState
 	var overflow string
@@ -470,6 +474,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
+			if *outDir == "" && w.ResultFiles != nil {
+				resultFiles[w.ID] = w.ResultFiles
+			}
 		case contract.StateFailed, contract.StateCancelled:
 			endStates = append(endStates, w)
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
@@ -579,6 +586,23 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		ended, overflow = explainAll(ctx, c, ended, endStates, *summary)
 		if !*summary && *outDir == "" {
 			outcome = withOutput(ctx, c, s.err, outcome, succeeded, f.NArg() == 1)
+		}
+	}
+	if f.NArg() <= contract.WaitResultDetailsLimit {
+		for _, id := range succeeded {
+			if !sources[id].Returns {
+				showResultFiles(s.err, id, resultFiles[id])
+			}
+		}
+	} else if len(resultFiles) > 0 {
+		retained := false
+		for _, files := range resultFiles {
+			retained = retained || !files.Expired
+		}
+		if retained {
+			fmt.Fprintln(s.err, "To fetch retained files, repeat the wait with --out DIR.")
+		} else {
+			fmt.Fprintln(s.err, "The result files expired.")
 		}
 	}
 	failures := outcomeLines(ended)
@@ -819,6 +843,28 @@ type resultError struct {
 
 func (e *resultError) Error() string { return e.code + ": " + e.err.Error() }
 func (e *resultError) Unwrap() error { return e.err }
+
+func showResultFiles(notices io.Writer, id string, files *contract.WaitResultFiles) {
+	if files == nil || len(files.Names) == 0 {
+		return
+	}
+	var names []string
+	for _, name := range files.Names {
+		if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+			name = strconv.Quote(name)
+		}
+		names = append(names, name)
+	}
+	list := strings.Join(names, ", ")
+	if files.More > 0 {
+		list += fmt.Sprintf(" and %d more", files.More)
+	}
+	if files.Expired {
+		fmt.Fprintf(notices, "%s: Its files expired: %s.\n", id, list)
+		return
+	}
+	fmt.Fprintf(notices, "%s: Its files: %s (%s total). To get them: myce result %s --out DIR\n", id, list, humanize.Bytes(files.Bytes), id)
+}
 
 // fetchResult downloads a job's accepted outputs (a fan-out parent's as
 // KEY/NAME), or a failed attempt's kept files, verifying each file's size
@@ -1089,7 +1135,7 @@ func drainLogs(ctx context.Context, c *client.Client, id string, cursor *int64, 
 func pause(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "pause")
 	var r contract.PauseJobRequest
-	f.StringVar(&r.Reason, "reason", "", "required pause reason")
+	f.StringVar(&r.Reason, "reason", "", "required reason for starting or updating a pause")
 	until := f.String("until", "", "absolute RFC3339 resume time")
 	f.BoolVar(&r.Yield, "yield", false, "pause a running attempt after releasing it")
 	f.BoolVar(&r.ConfirmRestart, "confirm-restart", false, "allow --yield to discard non-resumable progress")
@@ -1111,16 +1157,24 @@ func pause(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	id := f.Arg(0)
+	j, err := c.Job(ctx, f.Arg(0), "")
+	if err != nil {
+		return err
+	}
+	r.IfRevision = &j.PauseRevision
 	if r.Yield { // a yield applies only to the attempt observed here
-		j, err := c.Job(ctx, id, "")
-		if err != nil {
-			return err
-		}
-		id, r.IfAttempt = j.ID, &j.Attempt
+		r.IfAttempt = &j.Attempt
 	}
 	var raw []byte
-	if err := c.Call(ctx, http.MethodPost, client.JobPath(id, "/pause"), r, &raw); err != nil {
+	path := client.JobPath(j.ID, "/pause")
+	err = c.Call(ctx, http.MethodPost, path, r, &raw)
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Code == contract.CodeRequestInvalid && api.Field == "if_revision" {
+		// The previous queue rejects unknown fields before making any change.
+		r.IfRevision = nil
+		err = c.Call(ctx, http.MethodPost, path, r, &raw)
+	}
+	if err != nil {
 		return err
 	}
 	return printRaw(s.out, raw)

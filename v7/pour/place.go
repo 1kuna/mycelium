@@ -275,16 +275,19 @@ func (p *pass) shape(j *job) string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" ||
+		v.Running != nil || v.Replica || v.ResidentStage || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v|%d|%t|%d", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%t|%v|%v|%d|%t|%d|%t|%t|%q", j.tier, v.Class, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
 		v.Allowed == nil, v.Allowed, v.Excluded, v.Closed, // nil allows any machine, and empty none
-		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk, v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor)
+		v.Ephemeral, v.Resumable, v.Preemptible, v.WallTime, v.PrivateDisk, v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor,
+		v.SourceInParts, v.ParityKinds == nil, v.ParityKinds)
 	for i := range v.Variants {
 		x := &v.Variants[i]
-		fmt.Fprintf(&b, "|%s,%d,%d,%d,%d,%d,%t,%s", contract.VariantKey(*x), x.CPUCores, x.FirstRunHost, x.FirstRunDevice, x.MinHostBytes, x.MinDeviceBytes, x.Exclusive, x.Isolation)
+		fmt.Fprintf(&b, "|%s,%d,%d,%d,%d,%d,%d,%t,%t,%t,%t,%q,%s", contract.VariantKey(*x), x.CPUCores, x.MinCPUCores,
+			x.FirstRunHost, x.FirstRunDevice, x.MinHostBytes, x.MinDeviceBytes, x.Exclusive, x.Shardable, x.PlatformConflict, x.Network, x.Tools, x.Isolation)
 	}
 	return b.String()
 }
@@ -395,7 +398,7 @@ func (p *pass) probeRAM(routes []*route) choice {
 			!m.v.Inventory.EnforcesRAMProbe(*r.v) ||
 			slices.ContainsFunc(v.Variants, func(x contract.Variant) bool {
 				return x.Target.Platform != "cpu" || x.Cards != 0 || x.FirstRunHost != 0
-			}) || m.bears(r, nil) || !m.widens(r, nil) {
+			}) || m.bears(r, nil) && m.widens(r, nil) {
 			continue
 		}
 		capped := *r

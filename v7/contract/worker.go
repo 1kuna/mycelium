@@ -296,6 +296,9 @@ type AttemptReport struct {
 // FirstSaveGrace is the existing allowance for a save with no measured duration.
 const FirstSaveGrace = 15 * time.Minute
 
+// SidecarStopGrace lets a non-saving command exit after a sidecar fails.
+const SidecarStopGrace = 5 * time.Second
+
 // FreezeTime is how long a program that holds so much RAM stands still to be
 // put away and brought back: freezing and thawing it, and packing its memory.
 // Both were measured between a Mac and a Linux machine and hardly depend on

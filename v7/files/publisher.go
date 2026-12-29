@@ -57,6 +57,7 @@ type publisher struct {
 	pruneBefore int64                     // durable local acknowledgement; retry incomplete retirement
 	refused     int64                     // newest generation found invalid; never retried
 	seen        os.FileInfo
+	missingFile string // a running save waits here before sending anything else
 }
 
 // NewPublisher returns the publisher for attempt ref's checkpoint folder
@@ -117,7 +118,7 @@ var errInvalidGeneration = contract.ErrCheckpointInvalid
 // broken: an error that proves the generation can never be published, as
 // opposed to a local read the next try may pass.
 func broken(err error) bool {
-	return errors.Is(err, errInvalidGeneration) || errors.Is(err, os.ErrNotExist) || errors.Is(err, confine.ErrNotRegular)
+	return errors.Is(err, errInvalidGeneration) || errors.Is(err, confine.ErrNotRegular)
 }
 
 // Run publishes each newer generation until ctx ends or the queue says the
@@ -192,6 +193,16 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		}
 		return err
 	}
+	if _, waiting := m.Body.Files[p.missingFile]; waiting && !final {
+		f, err := confine.Open(p.dir, p.missingFile)
+		if errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil {
+			f.Close()
+		}
+	}
+	p.missingFile = ""
 	if !final {
 		if err := writeAtomicMode(filepath.Join(p.dir, contract.CheckpointSending), data, checkpointStatusMode); err != nil {
 			return err
@@ -225,11 +236,17 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		if err == nil && got != want {
 			err = errInvalidGeneration
 		}
-		if broken(err) {
+		missing := errors.Is(err, os.ErrNotExist)
+		// Once the process exits it cannot finish this save. A planned
+		// stop must be able to resume from the last accepted generation.
+		if broken(err) || final && missing {
 			p.refused, p.seen = gen, info
 			return errInvalidGeneration
 		}
 		if err != nil {
+			if missing {
+				p.missingFile = name
+			}
 			return err
 		}
 	}

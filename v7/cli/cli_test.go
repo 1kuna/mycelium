@@ -302,6 +302,39 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	return out.String(), errOut.String(), code
 }
 
+func TestHostMaintenanceOnOlderQueue(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "11111111-1111-4111-8111-111111111111")
+	for _, action := range []string{"off", "on"} {
+		t.Run(action, func(t *testing.T) {
+			var rejected, accepted atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request contract.HostOff
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Off != (action == "off") {
+					t.Errorf("unexpected maintenance request: %+v %v", request, err)
+					http.Error(w, "bad maintenance request", http.StatusBadRequest)
+					return
+				}
+				if request.Owner != "" {
+					rejected.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+					send(w, contract.APIError{Code: contract.CodeRequestInvalid, Field: "owner"})
+					return
+				}
+				accepted.Add(1)
+				send(w, contract.HostState{Machine: "fixture", Holds: []contract.HostHold{{ID: "timer", Reason: "timed fixture"}}})
+			}))
+			defer srv.Close()
+			out, diagnostic, code := runCLI(t, srv.URL, "", "host", action, "fixture")
+			if code != 0 || !strings.Contains(out, `"machine":"fixture"`) || rejected.Load() != 1 || accepted.Load() != 1 {
+				t.Fatalf("exit %d: %q %q (%d rejected, %d accepted)", code, out, diagnostic, rejected.Load(), accepted.Load())
+			}
+			if action == "on" && !strings.Contains(diagnostic, "timed fixture") {
+				t.Fatalf("timed hold missing from advice: %q", diagnostic)
+			}
+		})
+	}
+}
+
 func TestHostWaitTimeout(t *testing.T) {
 	for _, action := range []string{"status", "off"} {
 		t.Run(action, func(t *testing.T) {
@@ -689,6 +722,40 @@ func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 		if !strings.Contains(text, h.Summary()) || strings.Contains(text, h.Next) || strings.Count(text, "--supersedes "+j.ID) != 1 {
 			t.Errorf("%v: %s", args, text)
 		}
+	}
+}
+
+func TestWaitReportsResultFilesWithoutJobLookups(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/wait" {
+			t.Errorf("unexpected lookup %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var req contract.WaitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid wait", 400)
+			return
+		}
+		var reply contract.WaitReply
+		for _, id := range req.IDs {
+			files := &contract.WaitResultFiles{Names: []string{"a/report.txt", "b/report.txt"}, More: 5, Bytes: 12000}
+			if id == "expired" {
+				files = &contract.WaitResultFiles{Names: []string{"old.txt"}, Expired: true}
+			}
+			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: id, State: contract.StateSucceeded, ResultFiles: files})
+		}
+		send(w, reply)
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--summary", "ready", "expired")
+	if code != 0 || out != "2 succeeded, 0 failed or cancelled\n" || diagnostic != "expired: Its files expired: old.txt.\nready: Its files: a/report.txt, b/report.txt and 5 more (12 kB total). To get them: myce result ready --out DIR\n" {
+		t.Fatalf("wait exit %d: %q %q", code, out, diagnostic)
+	}
+	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "a", "b", "c", "d", "e", "f", "g", "h", "i")
+	if code != 0 || out != "9 succeeded, 0 failed or cancelled\n" || diagnostic != "To fetch retained files, repeat the wait with --out DIR.\n" {
+		t.Fatalf("batch wait exit %d: %q %q", code, out, diagnostic)
 	}
 }
 

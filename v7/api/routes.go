@@ -670,6 +670,9 @@ func (s *server) hostOff(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if !body.Off && body.Action == "" {
+		w.Header().Set(contract.HeaderMaintenanceReleased, strconv.FormatBool(st.MaintenanceReleased))
+	}
 	reply(w, st)
 }
 
@@ -732,12 +735,13 @@ func (s *server) setPolicy(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	_, doc, err := s.q.Policy(r.Context())
-	if err != nil {
-		fail(w, err)
-		return
+	// Use this write's document so the revision and YAML stay together
+	// even if another writer has already committed a newer revision.
+	doc := body.YAML
+	if doc == "" {
+		doc = contract.DefaultPolicy
 	}
-	reply(w, contract.PolicyDocument{Revision: p.Revision, YAML: string(doc), Warning: p.Warning})
+	reply(w, contract.PolicyDocument{Revision: p.Revision, YAML: doc, Warning: p.Warning})
 }
 
 func (s *server) parity(w http.ResponseWriter, r *http.Request) {

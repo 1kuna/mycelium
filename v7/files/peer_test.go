@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -311,5 +312,36 @@ func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 	req.Header.Set("X-Forwarded-Host", "queue.example:443")
 	if h := requestHost(req); h != "queue.example" {
 		t.Fatalf("forwarded requestHost %q", h)
+	}
+}
+
+func TestRelayBlobReportsInterruptedChunkedResponse(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(32 << 10)
+	prefix := data[:len(data)/2]
+	ref := q.storeBytes(t, data)
+	if err := os.Remove(q.store.blobPath(ref.SHA256)); err != nil {
+		t.Fatal(err)
+	}
+	cert, pin, err := sessionCertificate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(prefix)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	holder.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	holder.StartTLS()
+	t.Cleanup(holder.Close)
+	q.store.index.report(contract.Holdings{Machine: "interrupted", Session: "session",
+		Version: contract.HoldingsVersion([]contract.FileRef{ref}, []string{ref.SHA256}), Files: []contract.FileRef{ref},
+		Kept: []string{ref.SHA256}, Peer: &contract.PeerEndpoint{Port: portOf(t, holder.URL), Pin: pin}}, "127.0.0.1")
+
+	res := rawRequest(t, q, http.MethodGet, blobsPath+ref.SHA256, nil, nil)
+	got, err := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK || len(got) == 0 || !bytes.HasPrefix(prefix, got) || err == nil {
+		t.Fatalf("interrupted relay: status %d, body length %d, error %v", res.StatusCode, len(got), err)
 	}
 }

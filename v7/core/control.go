@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"fmt"
+	"log"
 	"maps"
 	"slices"
 	"strings"
@@ -280,6 +282,7 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, err
 		return nil, err
 	}
 	now := q.clock.Now()
+	paused := j.State == contract.StatePaused
 	switch {
 	case j.State.Terminal() || j.CancelledAt != nil:
 		return nil, apiErr(409, "job_pause_conflict", "only queued jobs can pause")
@@ -289,17 +292,23 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, err
 		return nil, fieldErr("job_pause_invalid", "yield", "yield requires project and if_attempt")
 	case r.IfAttempt != nil && *r.IfAttempt != j.Attempt:
 		return nil, contract.ErrStale
+	case paused && j.Pause == nil:
+		return nil, apiErr(409, "job_pause_conflict", "this pause requires resolving the job's recorded blocker")
+	case j.Pause != nil && j.Pause.Parent == "" && j.Pause.Reason == r.Reason && sameTime(j.Pause.Until, r.Until):
+		return j, nil // the original reply may have been lost
+	case r.IfRevision != nil && *r.IfRevision != j.PauseRevision:
+		return nil, apiErr(409, "job_pause_revision_conflict", "the pause changed; read the job before changing it again")
 	case r.Until != nil && !r.Until.After(now):
 		return nil, fieldErr("job_pause_invalid", "until", "until must be a future absolute time")
-	case j.State != contract.StateQueued && !(r.Yield && (j.State == contract.StateRunning || j.State == contract.StateStopping)):
-		return nil, apiErr(409, "job_pause_conflict", "only queued jobs can pause; use --yield to stop a running job")
-	case j.State != contract.StateQueued && !saves(j, q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]) && !r.ConfirmRestart:
+	case !paused && j.State != contract.StateQueued && !(r.Yield && (j.State == contract.StateRunning || j.State == contract.StateStopping)):
+		return nil, apiErr(409, "job_pause_conflict", "use --yield to pause a running job")
+	case !paused && j.State != contract.StateQueued && !saves(j, q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]) && !r.ConfirmRestart:
 		return nil, apiErr(409, "job_yield_confirmation_required", "non-resumable work loses progress; confirm_restart is required")
 	}
 	pause := contract.JobPause{Reason: r.Reason, Until: r.Until}
 	err = q.tx(func(w *txn) error {
 		j = w.edit(j)
-		if j.State == contract.StateQueued {
+		if paused || j.State == contract.StateQueued {
 			q.pause(w, j, pause)
 			return nil
 		}
@@ -315,22 +324,47 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, err
 	return j, err
 }
 
-// pause pauses a queued job. A fan-out's pause holds all of its pieces: the
-// queued ones pause with it now, and requeue pauses any that return later.
+func sameTime(a, b *time.Time) bool {
+	return a == nil && b == nil || a != nil && b != nil && a.Equal(*b)
+}
+
+// pause starts or updates a pause. Queued pieces inherit the parent's pause
+// now, and requeue pauses any that return later.
 // Its live pieces are in memory; finished ones are never read.
 func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
 	q.endStartWait(j, w.now) // the pause takes over; resume moves the deadline on by it
 	j.Opening = nil
-	j.State, j.Pause, j.PausedAt = contract.StatePaused, &p, tptr(w.now)
+	if j.State != contract.StatePaused || j.PausedAt == nil {
+		j.PausedAt = tptr(w.now)
+	}
+	j.State, j.Pause = contract.StatePaused, &p
 	j.PauseRevision++
 	w.note(j.ID, "paused: "+p.Reason)
 	w.walkPieces(j, pauseChild)
 }
 
 func (q *Queue) pausePiece(w *txn, j *store.Job, id string) {
-	if c := w.jobOr(id); c != nil && c.State == contract.StateQueued {
-		q.pause(w, w.job(id), *store.PieceHold(j))
+	c := w.jobOr(id)
+	if c == nil {
+		return
 	}
+	switch c.State {
+	case contract.StateQueued:
+		q.pause(w, w.job(id), *store.PieceHold(j))
+	case contract.StatePaused:
+		if c.Pause != nil && c.Pause.Parent == j.ID {
+			q.pause(w, w.job(id), *store.PieceHold(j))
+		}
+	case contract.StateRunning:
+		a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}))
+		if a != nil && a.Unsent && a.Stop == nil {
+			q.stop(w, w.attempt(store.AttemptID(a.Ref)), contract.StopPause)
+		}
+	}
+}
+
+func parentPauseConflict(p contract.JobPause) error {
+	return apiErr(409, "job_pause_revision_conflict", "parent "+p.Parent+" holds this piece: "+p.Reason+"; change or resume the parent")
 }
 
 // Resume resumes a directly paused job at its current pause revision, or
@@ -357,8 +391,10 @@ func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, e
 		return nil, apiErr(410, contract.CodeResultExpired, "the checkpoint retention window has expired; resubmit the job")
 	case reopen && q.release(j) == "pending":
 		return nil, apiErr(409, "job_pause_conflict", "resume requires the failed attempt to release first")
-	case !reopen && (j.State != contract.StatePaused || j.Pause == nil || j.Pause.Parent != ""):
-		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires a direct pause or a recoverable failed checkpoint; pieces resume with their parent")
+	case !reopen && (j.State != contract.StatePaused || j.Pause == nil):
+		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires a direct pause or a recoverable failed checkpoint")
+	case !reopen && j.Pause.Parent != "":
+		return nil, parentPauseConflict(*j.Pause)
 	}
 	err = q.tx(func(w *txn) error {
 		j = w.edit(j)
@@ -386,6 +422,13 @@ func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, e
 }
 
 func (q *Queue) resume(w *txn, j *store.Job) {
+	// A piece's own timer or resume only clears its own pause. Convert it
+	// to the parent's pause in the same write, keeping the start window frozen.
+	if h := store.PieceHold(w.jobOr(j.Parent)); h != nil {
+		j.NeedsYou = ""
+		q.pause(w, j, *h)
+		return
+	}
 	if j.PausedAt != nil && j.StartBy != nil && j.Spec.StartBy == nil {
 		j.StartBy = tptr(j.StartBy.Add(w.now.Sub(*j.PausedAt))) // paused time never counts
 	}
@@ -437,15 +480,26 @@ func (q *Queue) leave(machine string, now bool) (bool, error) {
 		return false, apiErr(404, contract.CodeMachineUnknown, "machine is unknown")
 	}
 	if q.departed(machine) {
-		// Forget the inventory only. Any surviving reservation still
-		// belongs to this ID and needs exact release if it ever returns.
+		// Any surviving reservation still belongs to this ID and needs
+		// exact release if it ever returns.
+		var waived []string
 		err := q.tx(func(w *txn) error {
 			w.reportFence = machine
-			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
+			w.extra = append(w.extra, func(tx *store.Tx) (err error) {
+				waived, err = tx.DeleteMachine(machine)
+				return err
+			})
 			w.kick = true
 			return nil
 		})
 		if err == nil {
+			for _, id := range waived {
+				if current := q.attempts[id]; current != nil {
+					a := *current
+					a.DeletionWaived = true
+					q.attempts[id] = &a
+				}
+			}
 			delete(q.machines, machine)
 			q.contactMu.Lock()
 			delete(q.contacts, machine)
@@ -525,14 +579,21 @@ func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 // SetHostOff turns a machine or one device off or on for maintenance. With
 // Stop, current work moves through the move path.
 func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.HostState, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.setHostOff(r)
+	st, err := q.setHostOff(r)
+	if h := st.LiftedMaintenance; h != nil {
+		log.Printf("queue: %q lifted maintenance %q on %q (device %q), held by %q for %q", r.Owner, h.ID, r.Machine, h.Device, h.Owner, h.Reason)
+	}
+	return st, err
 }
 
 func (q *Queue) setHostOff(r contract.HostOff) (contract.HostState, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.machines[r.Machine] == nil {
 		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
+	}
+	if len(r.Owner) > 256 || strings.TrimSpace(r.Owner) != r.Owner {
+		return contract.HostState{}, fieldErr("host_control_invalid", "owner", "invalid maintenance owner")
 	}
 	if r.Hold != nil || r.Lift != "" || r.Yes || r.Action == "hold" || r.Action == "lift" {
 		return q.changeHold(r)
@@ -540,31 +601,92 @@ func (q *Queue) setHostOff(r contract.HostOff) (contract.HostState, error) {
 	if r.Action != "" || r.InteractiveReserveGB != 0 {
 		return q.setHostProfile(r)
 	}
-	reason := r.Reason
-	if r.Off && reason == "" {
-		reason = "maintenance"
+	holds := maintenance(&q.machines[r.Machine].rec)
+	i := slices.IndexFunc(holds, func(h contract.MaintenanceHold) bool {
+		return h.Owner == r.Owner && h.Device == r.Device
+	})
+	return q.setMaintenance(r, holds, i)
+}
+
+// Older queues stored just one reason per scope. Treat each as a separate
+// hold so an older request can still manage it without clearing new holds.
+func maintenance(m *store.Machine) []contract.MaintenanceHold {
+	if len(m.Maintenance) != 0 {
+		return m.Maintenance
+	}
+	var holds []contract.MaintenanceHold
+	if m.Off != "" {
+		holds = append(holds, contract.MaintenanceHold{ID: "legacy", Reason: m.Off, ExpectedReturn: m.ExpectedReturn})
+	}
+	for _, device := range slices.Sorted(maps.Keys(m.DevicesOff)) {
+		holds = append(holds, contract.MaintenanceHold{ID: "legacy:" + device, Device: device, Reason: m.DevicesOff[device]})
+	}
+	return holds
+}
+
+func (q *Queue) setMaintenance(r contract.HostOff, holds []contract.MaintenanceHold, index int) (contract.HostState, error) {
+	if !r.Off && index < 0 {
+		return q.hostState(r.Machine), nil
+	}
+	holds = slices.Clone(holds)
+	var lifted *contract.MaintenanceHold
+	if r.Off {
+		reason := r.Reason
+		if reason == "" {
+			reason = "maintenance"
+		}
+		if index < 0 {
+			holds = append(holds, contract.MaintenanceHold{ID: newID(), Owner: r.Owner, Device: r.Device, Reason: reason, Since: q.clock.Now(), ExpectedReturn: r.ExpectedReturn})
+		} else {
+			if !r.Stop && holds[index].Reason == reason && sameTime(holds[index].ExpectedReturn, r.ExpectedReturn) {
+				return q.hostState(r.Machine), nil
+			}
+			holds[index].Reason, holds[index].ExpectedReturn = reason, r.ExpectedReturn
+		}
+	} else {
+		if r.Lift != "" {
+			h := holds[index]
+			lifted = &h
+		}
+		holds = slices.Delete(holds, index, index+1)
 	}
 	err := q.tx(func(w *txn) error {
 		m := w.machine(r.Machine)
-		if r.Device == "" {
-			m.Off, m.ExpectedReturn = "", nil
-			if r.Off {
-				m.Off, m.ExpectedReturn = reason, r.ExpectedReturn
-				m.RAMFault = store.RAMReadingFault{Reading: m.RAMFault.Reading}
+		m.Maintenance = holds
+		m.Off, m.ExpectedReturn, m.DevicesOff = "", nil, nil
+		var hostHolds int
+		deviceHolds := make(map[string]int)
+		for _, h := range holds {
+			if h.Device == "" {
+				hostHolds++
+				if m.Off == "" {
+					m.Off, m.ExpectedReturn = h.Reason, h.ExpectedReturn
+				}
+				continue
 			}
-		} else {
-			off := map[string]string{}
-			for k, v := range m.DevicesOff {
-				off[k] = v
+			if m.DevicesOff == nil {
+				m.DevicesOff = make(map[string]string)
 			}
-			delete(off, r.Device)
-			if r.Off {
-				off[r.Device] = reason
+			deviceHolds[h.Device]++
+			if m.DevicesOff[h.Device] == "" {
+				m.DevicesOff[h.Device] = h.Reason
 			}
-			m.DevicesOff = off
+		}
+		// The legacy summary must not look like one specific hold when
+		// several apply. Older Mac helpers compare it to their own reason.
+		if hostHolds > 0 && len(holds) > 1 {
+			m.Off, m.ExpectedReturn = fmt.Sprintf("%d maintenance holds", len(holds)), nil
+		}
+		for device, count := range deviceHolds {
+			if count > 1 {
+				m.DevicesOff[device] = fmt.Sprintf("%d maintenance holds", count)
+			}
 		}
 		w.kick = true
 		if r.Off {
+			if r.Device == "" {
+				m.RAMFault = store.RAMReadingFault{Reading: m.RAMFault.Reading}
+			}
 			q.stopMachine(w, r.Machine, r.Device, contract.StopOff, r.Stop, nil)
 		}
 		return nil
@@ -572,10 +694,12 @@ func (q *Queue) setHostOff(r contract.HostOff) (contract.HostState, error) {
 	if err != nil {
 		return contract.HostState{}, err
 	}
-	return q.hostState(r.Machine), nil
+	st := q.hostState(r.Machine)
+	st.MaintenanceReleased = !r.Off && r.Lift == ""
+	st.LiftedMaintenance = lifted
+	return st, nil
 }
 
-// A drained host has no launch or build outstanding under the old profile.
 func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 	if r.Device != "" || r.Off || r.Stop || r.ExpectedReturn != nil || r.Reason != "" {
 		return contract.HostState{}, apiErr(400, "host_control_invalid", "a profile cannot change maintenance")
@@ -602,16 +726,21 @@ func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 	default:
 		return contract.HostState{}, apiErr(400, "host_control_invalid", "unknown host profile action")
 	}
-	st := q.hostState(r.Machine)
-	if st.Off == "" || !st.Quiescent {
-		return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
+	// Switching shared mode changes worker launch and retention behavior.
+	// A reserve edit within shared mode only changes admission for future offers.
+	if r.Action == "clear_profile" || m.rec.InteractiveReserveGB == 0 {
+		st := q.hostState(r.Machine)
+		if st.Off == "" || !st.Quiescent {
+			return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
+		}
 	}
 	if r.Action == "profile" {
 		if !m.supportsSharedHost {
 			return contract.HostState{}, apiErr(409, "worker_upgrade_required", "the worker must support shared host profiles")
 		}
 		sample := m.sample.WithInteractiveReserve(r.InteractiveReserveGB)
-		if sample.MemoryStale || !slices.ContainsFunc(sample.Pools, func(p contract.Pool) bool {
+		fresh := !m.lastSeen.IsZero() && q.clock.Now().Sub(m.lastSeen) <= m.allowance()
+		if !fresh || sample.MemoryStale || !slices.ContainsFunc(sample.Pools, func(p contract.Pool) bool {
 			return p.Name == "ram" && p.Ceiling() > 0
 		}) {
 			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the reserves")
@@ -673,6 +802,7 @@ func (q *Queue) hostState(id string) contract.HostState {
 	s := contract.HostState{Machine: id, AgentHost: m.rec.AgentHost, InteractiveReserveGB: m.rec.InteractiveReserveGB, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	now := q.clock.Now()
 	s.Holds = q.hostHolds[id].Active(now)
+	s.Maintenance = maintenance(&m.rec)
 	s.BuildCleanup = m.buildCleanupHold()
 	for _, key := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[key]
@@ -709,16 +839,24 @@ func (q *Queue) hostOpen(m *store.Machine, s contract.Spec, now time.Time) bool 
 	return !m.Leaving && m.Off == "" && q.hostHolds[m.ID].Active(now).Blocking(s.Project, s.EffectiveClass()) == nil
 }
 
-// changeHold leaves ordinary maintenance and other operators' holds intact.
+// changeHold adds a timed hold or lifts one named hold.
 func (q *Queue) changeHold(r contract.HostOff) (contract.HostState, error) {
 	invalid := apiErr(400, "host_control_invalid", "use a future --until, a reason and optional project, project/class or */class exceptions, or lift one hold by ID")
 	if r.Device != "" || r.ExpectedReturn != nil || r.InteractiveReserveGB != 0 || r.Off || r.Reason != "" {
 		return contract.HostState{}, invalid
 	}
+	lift := r.Action == "lift" && r.Lift != "" && r.Hold == nil && !r.Stop && !r.Yes
+	if lift {
+		holds := maintenance(&q.machines[r.Machine].rec)
+		i := slices.IndexFunc(holds, func(h contract.MaintenanceHold) bool { return h.ID == r.Lift })
+		if i >= 0 {
+			return q.setMaintenance(r, holds, i)
+		}
+	}
 	err := q.tx(func(w *txn) error {
 		active := slices.Clone(q.hostHolds[r.Machine].Active(w.now))
 		switch {
-		case r.Action == "lift" && r.Lift != "" && r.Hold == nil && !r.Stop && !r.Yes:
+		case lift:
 			i := slices.IndexFunc(active, func(h contract.HostHold) bool { return h.ID == r.Lift })
 			if i < 0 {
 				return apiErr(404, "hold_unknown", "no active hold with that ID on this machine")

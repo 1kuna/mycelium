@@ -77,16 +77,22 @@ func (p preservedAttempts) receipts(visit func(string, contract.AttemptRef, pres
 // around it, but only custody reconciliation can authorize removing it.
 func (p preservedAttempts) Entries() []contract.CacheEntry {
 	var entries []contract.CacheEntry
-	p.receipts(func(_ string, _ contract.AttemptRef, kept preservation) {
+	add := func(key, dir string) {
 		var bytes uint64
-		_ = filepath.Walk(kept.Path, func(_ string, info fs.FileInfo, err error) error {
+		_ = filepath.Walk(dir, func(_ string, info fs.FileInfo, err error) error {
 			if err == nil && info.Mode().IsRegular() {
 				bytes = contract.AddBytes(bytes, localfs.Allocated(info))
 			}
 			return nil
 		})
-		entries = append(entries, contract.CacheEntry{Key: "preserved-attempt:" + filepath.Base(kept.Path), Volume: p.stateRoot, Bytes: bytes, InUse: true})
+		entries = append(entries, contract.CacheEntry{Key: key + filepath.Base(dir), Volume: p.stateRoot, Bytes: bytes, InUse: true})
+	}
+	p.receipts(func(_ string, _ contract.AttemptRef, kept preservation) {
+		add("preserved-attempt:", kept.Path)
 	})
+	for _, dir := range keptReportDirs(p.stateRoot) {
+		add("kept-report:", dir)
+	}
 	return entries
 }
 
@@ -98,6 +104,7 @@ func (p preservedAttempts) Remove(context.Context, string) error {
 // of the job is still live. Retention can forget a job only after custody
 // clears. An unresolved release needs operator evidence, not an age limit.
 func (w *worker) reclaimPreserved(ctx context.Context) {
+	w.reclaimKeptReports(ctx)
 	jobs, ok := w.cfg.API.(interface {
 		Job(context.Context, string, string) (contract.Job, error)
 	})

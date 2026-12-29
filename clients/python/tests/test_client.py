@@ -439,7 +439,7 @@ class LocalFirstCheckpointTests(unittest.TestCase):
         from mycelium import CheckpointError
         unit = 4096
         total = (200 << 30) // unit
-        available = ((40 << 30) + (1 << 20)) // unit
+        available = (50 * 10**9 + (1 << 20)) // unit
         volume = os.statvfs_result((unit, unit, total, available, available, 0, 0, 0, 0, 255))
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"MYCE_CHECKPOINT_PROTOCOL": "checkpoint-local-files-v1"}):
             checkpoint = Checkpoint(folder)

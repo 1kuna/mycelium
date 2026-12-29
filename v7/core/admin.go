@@ -49,9 +49,7 @@ type policyDoc struct {
 }
 
 // DefaultPolicy is the policy before an owner sets one.
-const DefaultPolicy = `version: 1
-projects: {}
-`
+const DefaultPolicy = contract.DefaultPolicy
 
 // parsePolicy reads one strict YAML policy document.
 func parsePolicy(doc []byte) (contract.Policy, error) {

@@ -54,9 +54,7 @@ func (s *spec) fold() error {
 	return nil
 }
 
-// lowerPin applies the one reasoned hard placement:
-// exactly one of host, device or target, with an architecture or
-// data-residency reason, and no legacy selector for the same kind.
+// lowerPin applies one reasoned placement without a legacy selector of the same kind.
 func (s *spec) lowerPin(p pin) error {
 	var key, value string
 	for _, kv := range [][2]string{{"host", p.Host}, {"device", p.Device}, {"target", p.Target}} {
@@ -71,8 +69,8 @@ func (s *spec) lowerPin(p pin) error {
 	if key == "" {
 		return errors.New("advanced.pin names exactly one of host, device or target")
 	}
-	if !HardReason(p.Reason) {
-		return errors.New(`advanced.pin.reason starts with "architecture:" or "data_residency:" and says why`)
+	if strings.TrimSpace(p.Reason) == "" {
+		return errors.New("advanced.pin.reason is required")
 	}
 	_, reasoned := s.RequirementReasons[key]
 	listed := key == "host" && len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 ||
@@ -107,11 +105,4 @@ func (s *spec) lowerPin(p pin) error {
 	reasons[key] = p.Reason
 	s.RequirementReasons = reasons
 	return nil
-}
-
-// HardReason reports a placement reason that makes a selector hard:
-// "architecture: WHY" or "data_residency: WHY".
-func HardReason(reason string) bool {
-	category, detail, ok := strings.Cut(strings.TrimSpace(reason), ":")
-	return ok && strings.TrimSpace(detail) != "" && (category == "architecture" || category == "data_residency")
 }

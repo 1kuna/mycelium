@@ -11,15 +11,31 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Leftover is a build folder from an earlier worker process that this one is
-// still clearing. Nothing reuses or deletes it until its last process is gone.
+// Leftover is a stopped build that still holds its folder.
 type Leftover struct {
-	Name   string
-	Since  time.Time
-	Reason string // why it can't be cleared yet, in plain words
+	Name          string
+	Since         time.Time
+	Reason        string // why it can't be cleared yet, in plain words
+	NeedsOperator bool
+}
+
+type buildStopReports struct {
+	mu    sync.Mutex
+	stops map[*BuildCleanupPending]Leftover
+}
+
+func (s *buildStopReports) set(pending *BuildCleanupPending, report Leftover) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if report.Reason == "" {
+		delete(s.stops, pending)
+	} else {
+		s.stops[pending] = report
+	}
 }
 
 // StuckInstaller says why a killed installer is still there.
@@ -53,9 +69,16 @@ func (c *Cache) leaveBehind(stage string) (done func()) {
 	}
 }
 
-// Leftovers lists what RecoverBuilds is still clearing.
+// Leftovers lists builds this worker is still clearing or waiting to exit.
 func (c *Cache) Leftovers() []Leftover {
 	var out []Leftover
+	if c.buildStops != nil {
+		c.buildStops.mu.Lock()
+		for _, report := range c.buildStops.stops {
+			out = append(out, report)
+		}
+		c.buildStops.mu.Unlock()
+	}
 	for _, cache := range []*Cache{c.public, c.project} {
 		if cache == nil {
 			continue

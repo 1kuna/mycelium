@@ -177,6 +177,7 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
+	SidecarFailed     bool          `json:"sidecar_failed,omitempty"`
 	GoCacheSeeded     bool          `json:"go_cache_seeded,omitempty"`
 	TemporaryFallback bool          `json:"temporary_fallback,omitempty"`
 	Detail            string        `json:"detail,omitempty"`
@@ -193,11 +194,11 @@ type launchStatus struct {
 
 // Public faults (contract.Exit.Cause).
 const (
-	faultSidecar  = "sidecar_failed"        // a sidecar didn't start, wasn't ready, or exited first: the job's
-	faultCommand  = "command_not_started"   // the main command couldn't be executed: the job's
-	faultLauncher = "launcher_failed"       // the confined launcher ended without a status: the host's
-	faultSuper    = "supervisor_failed"     // the supervisor could not set the attempt up: the host's
-	faultOverlay  = "overlay_attach_failed" // private startup status before custody
+	faultSidecar  = string(contract.StopSidecar) // a sidecar didn't start, wasn't ready, or exited first: the job's
+	faultCommand  = "command_not_started"        // the main command couldn't be executed: the job's
+	faultLauncher = "launcher_failed"            // the confined launcher ended without a status: the host's
+	faultSuper    = "supervisor_failed"          // the supervisor could not set the attempt up: the host's
+	faultOverlay  = "overlay_attach_failed"      // private startup status before custody
 	faultCopy     = "image_copy_attach_failed"
 )
 
@@ -535,6 +536,14 @@ func supervise(path string, disposable bool) int {
 			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: record the command's start:", err)
 			}
+		case line.SidecarFailed:
+			if p.ManageSidecarStop && started != nil && line.Cause != "" {
+				data, _ := json.Marshal(exitRecord{Pending: true, Fault: faultSidecar, Cause: line.Cause})
+				if err := writeReserved(record, data); err != nil {
+					fmt.Fprintln(os.Stderr, "mycelium runtime: record the sidecar failure:", err)
+				}
+				exits.Write(append(data, '\n'))
+			}
 		default:
 			st, ended = line, true
 		}
@@ -672,8 +681,7 @@ func writeReserved(f *os.File, data []byte) error {
 	return err
 }
 
-// sidecarGrace bounds how long a sidecar may flush after TERM once main has
-// exited. Sidecars have no save path, so the grace buys only log output.
+// sidecarGrace bounds how long sidecars may flush after main exits.
 const sidecarGrace = 5 * time.Second
 
 // A direct child left waitable reserves its PID and hence its PGID. Observe
@@ -917,19 +925,52 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			}
 		}(r)
 	}
+	var forceMain <-chan time.Time
+	stopRequested := false
+	discardMeter := func() {
+		// A forced shutdown is never a clean measurement, even when the
+		// kill races the final wait observation.
+		if meter != nil {
+			meter.Close()
+			meter = nil
+		}
+	}
 	for waiting := true; waiting; {
 		select {
 		case <-main.done:
 			waiting = false
 		case <-terms:
+			stopRequested = true
+			forceMain = nil // the caller owns the deadline for a requested stop
 			if cooperative {
 				stopAll(syscall.SIGTERM)
 			} else {
 				send(main, syscall.SIGTERM)
 			}
 		case c := <-sidecarExit:
+			if cause != "" {
+				continue
+			}
 			cause = c
+			if p.ManageSidecarStop {
+				// The worker sends TERM after making the usual save request.
+				data, _ := json.Marshal(launchStatus{SidecarFailed: true, Cause: cause})
+				status.Write(append(data, '\n'))
+				continue
+			}
+			if stopRequested {
+				continue
+			}
 			send(main, syscall.SIGTERM)
+			if !cooperative {
+				deadline := time.NewTimer(contract.SidecarStopGrace)
+				defer deadline.Stop()
+				forceMain = deadline.C
+			}
+		case <-forceMain:
+			forceMain = nil
+			discardMeter()
+			send(main, syscall.SIGKILL)
 		case <-eof:
 			endAll()
 			if cooperative {
@@ -951,12 +992,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			select {
 			case <-r.done:
 			case <-deadline.C:
-				// A forced shutdown is never a clean measurement, even
-				// when the kill races the final wait observation.
-				if meter != nil {
-					meter.Close()
-					meter = nil
-				}
+				discardMeter()
 				break drain
 			}
 		}
