@@ -15,14 +15,17 @@ const catchupIdle = 30 * time.Second
 
 // The starting point's lock protects the holds and their acknowledged indexes.
 type catchup struct {
-	term    uint64
-	members []raft.Server
-	holds   map[catchupPeer]*catchupHold
+	term  uint64
+	holds map[catchupPeer]*catchupHold
 }
 
 type catchupPeer struct {
 	id raft.ServerID
 	at raft.ServerAddress
+}
+
+func (p catchupPeer) matches(s raft.Server) bool {
+	return s.ID == p.id && s.Address == p.at
 }
 
 type catchupHold struct {
@@ -58,13 +61,13 @@ func (b *baseStore) holding() bool {
 		return false
 	}
 	r := b.log.part.Load()
-	if r.State() != raft.Leader || r.CurrentTerm() != c.term ||
-		!slices.Equal(r.GetConfiguration().Configuration().Servers, c.members) || !b.room() {
+	if r.State() != raft.Leader || r.CurrentTerm() != c.term || !b.room() {
 		*c = catchup{}
 		return false
 	}
+	members := r.GetConfiguration().Configuration().Servers
 	for peer, hold := range c.holds {
-		if hold.idle() {
+		if hold.idle() || !slices.ContainsFunc(members, peer.matches) {
 			delete(c.holds, peer)
 		}
 	}
@@ -82,14 +85,14 @@ func (b *baseStore) retain(peer catchupPeer, req *raft.InstallSnapshotRequest, g
 		return nil
 	}
 	members := r.GetConfiguration().Configuration().Servers
-	if !slices.ContainsFunc(members, func(s raft.Server) bool { return s.ID == peer.id && s.Address == peer.at }) {
+	if !slices.ContainsFunc(members, peer.matches) {
 		return nil
 	}
 	if !held {
 		if !b.room() {
 			return nil
 		}
-		b.catchup = catchup{term: req.Term, members: members, holds: make(map[catchupPeer]*catchupHold)}
+		b.catchup = catchup{term: req.Term, holds: make(map[catchupPeer]*catchupHold)}
 	}
 	h := &catchupHold{started: time.Now(), through: req.LastLogIndex, sending: true}
 	b.catchup.holds[peer] = h

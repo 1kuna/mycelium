@@ -17,6 +17,5 @@ unshare -Urmn --kill-child sh -eu -c '
     ip link set lo up
     export TMPDIR="$1/ram" MYCE_TEST_SCRATCH="$1/ram"
     df -BG "$TMPDIR"
-    "$1/standby.test" -test.timeout=4m -test.run="^TestSnapshotCatchup$" -test.v
     MYCE_FULL_CATCHUP_TEST=1 "$1/standby.test" -test.timeout=12m -test.run="^TestSnapshotCatchup$" -test.v
 ' sh "$scratch"

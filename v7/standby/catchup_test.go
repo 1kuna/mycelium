@@ -65,17 +65,34 @@ func TestSnapshotCatchup(t *testing.T) {
 	resume := gatedSnapshot(t, transfers)
 	first, err := lead.logs.FirstIndex()
 	must(t, err)
-	submit(trailing + 32)
-	err = lead.Raft.Snapshot().Error()
-	if err == nil || !strings.HasSuffix(err.Error(), raft.ErrNothingNewToSnapshot.Error()) {
-		t.Fatalf("compaction while a snapshot was in flight: %v", err)
+	checkRetention := func(change string) {
+		t.Helper()
+		submit(trailing + 32)
+		err := lead.Raft.Snapshot().Error()
+		if err == nil || !strings.HasSuffix(err.Error(), raft.ErrNothingNewToSnapshot.Error()) {
+			t.Fatalf("%s: compaction while a snapshot was in flight: %v", change, err)
+		}
+		trimmed, err := lead.logs.FirstIndex()
+		must(t, err)
+		if trimmed != first {
+			t.Fatalf("%s: first log entry moved from %d to %d", change, first, trimmed)
+		}
+		t.Logf("%s: held the full copy across %d accepted jobs", change, trailing+32)
 	}
-	trimmed, err := lead.logs.FirstIndex()
-	must(t, err)
-	if trimmed != first {
-		t.Fatalf("first log entry moved from %d to %d during transfer", first, trimmed)
+	checkRetention("snapshot in flight")
+	if !full {
+		const unrelated = "unrelated"
+		original, replacement := address(t), address(t)
+		for replacement == original {
+			replacement = address(t)
+		}
+		must(t, lead.Raft.AddNonvoter(unrelated, raft.ServerAddress(original), 0, 0).Error())
+		checkRetention("unrelated member added")
+		must(t, lead.Raft.AddNonvoter(unrelated, raft.ServerAddress(replacement), 0, 0).Error())
+		checkRetention("unrelated member address changed")
+		must(t, lead.Raft.RemoveServer(unrelated, 0, 0).Error())
+		checkRetention("unrelated member removed")
 	}
-	t.Logf("held the first full copy across %d accepted jobs", trailing+32)
 	resume <- true
 	if !full {
 		waitCaughtUp(t, lead, next)
