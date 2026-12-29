@@ -129,20 +129,12 @@ func waitAdvice(open []string) string {
 	}
 	var parts []string
 	if len(heard) > 0 {
-		parts = append(parts, "Already waiting for "+strings.Join(heard, " ")+" in this session.")
+		parts = append(parts, "Your waiting command will report "+strings.Join(heard, " ")+" when it ends or needs you. No need to check again.")
 	}
 	if len(alone) > 0 {
-		parts = append(parts, "Wait for the outcome: "+compactWaitCommand(alone, ""))
+		parts = append(parts, "To hear when it ends, run this once in the background: myce wait "+strings.Join(alone, " "))
 	}
 	return strings.Join(parts, "\n")
-}
-
-func compactWaitCommand(ids []string, out string) string {
-	args := []string{"myce", "wait", "--summary"}
-	if out != "" {
-		args = append(args, "--out="+out)
-	}
-	return shellWords(append(args, ids...))
 }
 
 // stillWaiting counts the jobs a wait has left, and explains a lone one.

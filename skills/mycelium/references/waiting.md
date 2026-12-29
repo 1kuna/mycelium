@@ -18,8 +18,8 @@ A job submitted with or attached to a [completion receiver](../t3-binding.md)
 sends it one wake; a job with pieces sends one after its pieces settle. Without
 a receiver, nothing wakes you, so wait on the job.
 An attached `myce run` and `myce logs ID` report each retry's cause.
-`myce wait --summary` prints outcome counts and explains failures.
-For production jobs and jobs with `worker_data: ephemeral`, summary reports
+For several IDs, add `--summary` to print totals and explain failures.
+For production jobs and jobs with `worker_data: ephemeral`, wait reports
 give the cause and exit code on failure, with a `myce logs ID` command when
 logs are enabled. Jobs with `logs: none` have no log excerpt.
 Save each ID as it is printed, even if that submission then reports an error.
@@ -106,8 +106,7 @@ after an unconfirmed submit.
 
 ## Holds
 
-For why a job hasn't started, use `myce status JOB_ID`. Its text is already
-compact. Add `--json` for
+For why a job hasn't started, use `myce status JOB_ID`. Add `--json` for
 placement details. `hold.owner` says who clears the hold and
 `hold.next` is their next action. When Mycelium owns the wait, let it continue.
 Scheduled machine returns are shown when there is one.

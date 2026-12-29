@@ -16,7 +16,9 @@ myce run -- python local-only/try.py --seed {} --out out/{}.json ::: 1 2 3
 It waits, then prints the command's output, or a test suite's totals, on
 stdout. The verdict goes to stderr. Use `--wait` for streaming logs,
 `myce logs JOB_ID > run.log` to save retained logs, or `--detach` for only
-the job ID. If interrupted, use the printed resume command.
+the job ID. If interrupted, use the printed resume command. Repeating a
+finished command with the same files returns its saved result. Add a new
+`--key` to run it again.
 
 - **Files that go.** Every tracked file goes with its edits, and so does every
   new file Git doesn't ignore. So does a file the command names, even if Git

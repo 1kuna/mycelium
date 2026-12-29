@@ -364,7 +364,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	job, err := c.Submit(ctx, spec, *target)
 	if err != nil && ctx.Err() != nil {
-		return detached("", spec.Project, spec.SubmissionKey)
+		return detached(spec.Project, spec.SubmissionKey)
 	}
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
@@ -468,7 +468,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	}
 	job, err := c.Submit(ctx, sub.Spec, opts.target)
 	if err != nil && ctx.Err() != nil {
-		return detached("", sub.Spec.Project, sub.Spec.SubmissionKey)
+		return detached(sub.Spec.Project, sub.Spec.SubmissionKey)
 	}
 	if err != nil {
 		return err
@@ -666,7 +666,8 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	})
 	if ctx.Err() != nil {
 		if !last.State.Terminal() {
-			return fail(exitDetached, "%s continues. %s", id, resumeRun(id, out))
+			stop := shellWords([]string{"myce", "cancel", id, "--project", submitted.Project})
+			return fail(exitDetached, "%s continues. %s\nTo stop it: %s", id, resumeRun(id, out), stop)
 		}
 		if err != nil {
 			return interruptedResult(last, out, "log retrieval")
@@ -900,18 +901,19 @@ func interruptedResult(last contract.WaitState, out, phase string) error {
 }
 
 func resumeRun(id, out string) string {
-	if command := compactWaitCommand([]string{id}, out); command != "" {
+	args := []string{"myce", "wait", id}
+	if out != "" {
+		args = append(args, "--out="+out)
+	}
+	if command := shellWords(args); command != "" {
 		return "Resume with: " + command
 	}
 	return "Repeat the same run command to resume."
 }
 
 // detached recovers an interrupted submit whose reply may have been lost.
-func detached(id, project, key string) error {
-	if id == "" {
-		id = "ID unknown (submission reply interrupted)"
-	}
-	return fail(exitDetached, "detached; job %s continues; re-attach: rerun the same command with the same --key %q (project %q); cancel explicitly: myce cancel --project %q --key %q", id, key, project, project, key)
+func detached(project, key string) error {
+	return fail(exitDetached, "submission reply interrupted; ID unknown. Rerun with the same --key %q (project %q), or cancel with myce cancel --project %q --key %q", key, project, project, key)
 }
 
 type policyProjectRule struct {

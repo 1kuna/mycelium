@@ -333,7 +333,7 @@ func explain(ctx context.Context, c *client.Client, j contract.Job, limit int) s
 // explainAll gives each failed command's own explanation, so its reader need
 // not ask status and then logs. Reading back is a courtesy: a job that can't
 // be read keeps the wait's reason.
-func explainAll(ctx context.Context, c *client.Client, ended []outcome, states []contract.WaitState, summary bool) ([]outcome, string) {
+func explainAll(ctx context.Context, c *client.Client, ended []outcome, states []contract.WaitState) ([]outcome, string) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	n := min(len(ended), readBack)
@@ -355,18 +355,15 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, states [
 		if j.State != contract.StateFailed {
 			continue
 		}
-		budget := limit / n
+		budget := summaryLogLimit(j.Spec, limit/n)
 		if j.FanOut != nil {
-			pieces, codes := pieceFailures(ctx, c, j, budget, summary, false)
+			pieces, codes := pieceFailures(ctx, c, j, budget, true, false)
 			text := strings.Replace(out[i].text, oneLine(j.Reason), oneLine(pieceReason(j, codes)), 1)
 			out[i].text = clauses("\n", text, pieces)
 			continue
 		}
 		if reportedExit(j) == nil && j.StartedAt == nil && j.Starts == 0 && j.ExecutionCause == nil && j.Attempt == 0 {
 			continue
-		}
-		if summary {
-			budget = summaryLogLimit(j.Spec, budget)
 		}
 		head, detail := failedCommandOutcome(ctx, c, j, budget, len(out) == 1)
 		out[i].text = clauses("\n", strings.TrimPrefix(head, j.ID+" "), detail)
@@ -552,7 +549,7 @@ func withOutput(ctx context.Context, c *client.Client, diagnostic io.Writer, out
 		if err != nil || j.FanOut != nil || j.State != contract.StateSucceeded {
 			continue
 		}
-		head, detail, note := commandOutcome(ctx, c, j, outcomeBytes/len(ids))
+		head, detail, note := commandOutcome(ctx, c, j, summaryLogLimit(j.Spec, outcomeBytes/len(ids)))
 		if note != "" {
 			fmt.Fprintln(diagnostic, note)
 		}

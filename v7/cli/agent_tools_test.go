@@ -165,7 +165,7 @@ func TestReportsSuppressProtectedOutput(t *testing.T) {
 		{"ephemeral", contract.Spec{WorkerData: contract.WorkerDataEphemeral}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, command := range []string{"wait", "run"} {
+			for _, command := range []string{"wait", "wait --summary", "run"} {
 				for _, failed := range []bool{false, true} {
 					f, url := newFake(t)
 					j := contract.Job{ID: jobID, Spec: tc.spec, Attempt: 1, State: contract.StateSucceeded}
@@ -175,8 +175,11 @@ func TestReportsSuppressProtectedOutput(t *testing.T) {
 					f.add(j)
 					f.keys["protected"] = jobID
 					f.logs[jobID] = []contract.Log{{Seq: 1, Attempt: 1, Text: "private command output\n"}}
-					args := []string{"wait", jobID, "--summary"}
-					if command == "run" {
+					args := []string{"wait", jobID}
+					switch command {
+					case "wait --summary":
+						args = append(args, "--summary")
+					case "run":
 						args = []string{"run", "--portable=false", "--key", "protected", "--summary", "--", "true"}
 					}
 					wantExit := 0
@@ -250,7 +253,7 @@ func TestFailedWaitKeepsExitWhenLogReadTimesOut(t *testing.T) {
 	}))
 	defer srv.Close()
 	out, diag, code := runCLI(t, srv.URL, "", "wait", "--summary", "--timeout", "500ms", jobID)
-	if code != 1 || out != "0 succeeded, 1 failed or cancelled\n" ||
+	if code != 1 || out != "" || !strings.Contains(diag, "0 succeeded, 1 failed or cancelled") ||
 		!strings.Contains(diag, "failed with exit code 7. invalid input") || !strings.Contains(diag, "log read interrupted") {
 		t.Fatalf("wait: exit %d, stdout %q, stderr %q", code, out, diag)
 	}
