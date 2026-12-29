@@ -700,7 +700,6 @@ func (q *Queue) setMaintenance(r contract.HostOff, holds []contract.MaintenanceH
 	return st, nil
 }
 
-// A drained host has no launch or build outstanding under the old profile.
 func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 	if r.Device != "" || r.Off || r.Stop || r.ExpectedReturn != nil || r.Reason != "" {
 		return contract.HostState{}, apiErr(400, "host_control_invalid", "a profile cannot change maintenance")
@@ -727,16 +726,21 @@ func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 	default:
 		return contract.HostState{}, apiErr(400, "host_control_invalid", "unknown host profile action")
 	}
-	st := q.hostState(r.Machine)
-	if st.Off == "" || !st.Quiescent {
-		return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
+	// Switching shared mode changes worker launch and retention behavior.
+	// A reserve edit within shared mode only changes admission for future offers.
+	if r.Action == "clear_profile" || m.rec.InteractiveReserveGB == 0 {
+		st := q.hostState(r.Machine)
+		if st.Off == "" || !st.Quiescent {
+			return contract.HostState{}, apiErr(409, "host_not_drained", "take the host off and wait for it to become quiescent")
+		}
 	}
 	if r.Action == "profile" {
 		if !m.supportsSharedHost {
 			return contract.HostState{}, apiErr(409, "worker_upgrade_required", "the worker must support shared host profiles")
 		}
 		sample := m.sample.WithInteractiveReserve(r.InteractiveReserveGB)
-		if sample.MemoryStale || !slices.ContainsFunc(sample.Pools, func(p contract.Pool) bool {
+		fresh := !m.lastSeen.IsZero() && q.clock.Now().Sub(m.lastSeen) <= m.allowance()
+		if !fresh || sample.MemoryStale || !slices.ContainsFunc(sample.Pools, func(p contract.Pool) bool {
 			return p.Name == "ram" && p.Ceiling() > 0
 		}) {
 			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the reserves")
