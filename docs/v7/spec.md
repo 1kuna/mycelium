@@ -203,9 +203,11 @@ product minus what the rulings retired.
   serves shared inputs, and the queue keeps a second copy of its files on its
   [own NAS directory](../operations.md#keep-a-second-copy-on-a-nas). In shared
   mode every accepted portable generation needs verified shared backing.
-- Every file in the queue's store is also kept by a worker that lends
-  storage, on a different host, and copied again from the survivor when a
-  holder goes away ([two kept copies](../files.md#two-kept-copies-with-or-without-a-nas)).
+- A worker configured with `--storage-role storage` and a disk reservation,
+  or a separately lent disk, can keep eligible files on another host.
+  Without a NAS this can supply the second copy. If a holder goes away,
+  another eligible holder can copy the file from a survivor
+  ([two kept copies](../files.md#two-kept-copies-with-or-without-a-nas)).
 
 ### 2.4 Placement: never stuck, one estimate, one objective
 

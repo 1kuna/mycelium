@@ -47,6 +47,8 @@ func newFleet(t testing.TB) *fleet {
 	return f
 }
 
+// join models older reporters that offer their reservation even without
+// the storage role. The queue decides whether to use that offer.
 func (f *fleet) join(machine string, lent uint64, storage bool) *fleetWorker {
 	f.t.Helper()
 	cache := f.t.TempDir()
