@@ -109,23 +109,28 @@ func TestChunkDownloadKeepsRequestWhileCopyingCachedBytes(t *testing.T) {
 	s := NewStager(cache, "", q.t, NewSweeper(0))
 	stageInput(t, s, q.storeBytes(t, base))
 
-	// The queue can deliver both missing chunks while the worker is still
-	// writing the first cached chunk to its own disk.
-	asked := &cutTransport{base: q.srv.Client().Transport, cut: true}
-	tr := newTransfer(q.srv.URL, "secret-token", &http.Client{Transport: asked})
-	var delayed bool
-	tr.writePart = func(f *os.File, p []byte) (int, error) {
-		if !delayed {
-			delayed = true
-			time.Sleep(recoveryPeriod + 100*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		// The queue can deliver both missing chunks while the worker is still
+		// writing the first cached chunk to its own disk.
+		asked := &cutTransport{base: rivalTransport(q.directReads), cut: true}
+		tr := newTransfer(q.srv.URL, "secret-token", &http.Client{Transport: asked})
+		var delayed bool
+		tr.writePart = func(f *os.File, p []byte) (int, error) {
+			if !delayed {
+				delayed = true
+				time.Sleep(2 * recoveryPeriod)
+			}
+			return f.Write(p)
 		}
-		return f.Write(p)
-	}
-	stageInput(t, NewStager(cache, "", tr, NewSweeper(0)), q.storeBytes(t,
-		slices.Concat(base[:3*mib], []byte("first insertion"), base[3*mib:6*mib], []byte("second insertion"), base[6*mib:])))
-	if len(asked.ranges) != 1 || strings.Count(asked.ranges[0], ",") != 1 {
-		t.Fatalf("asked for %v: want both gaps in one request", asked.ranges)
-	}
+		stageInput(t, NewStager(cache, "", tr, NewSweeper(0)), q.storeBytes(t,
+			slices.Concat(base[:3*mib], []byte("first insertion"), base[3*mib:6*mib], []byte("second insertion"), base[6*mib:])))
+		if !delayed {
+			t.Fatal("download never reached the delayed write")
+		}
+		if len(asked.ranges) != 1 || strings.Count(asked.ranges[0], ",") != 1 {
+			t.Fatalf("asked for %v: want both gaps in one request", asked.ranges)
+		}
+	})
 }
 
 func TestFileDownloadTimesOnlyNetworkWaits(t *testing.T) {

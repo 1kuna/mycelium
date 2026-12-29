@@ -1,15 +1,17 @@
 package files
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -73,36 +75,42 @@ func TestSlowEnvironmentImageLookupIsNotAMiss(t *testing.T) {
 	if err := q.t.(*transfer).PutEnvironmentImage(t.Context(), id, want); err != nil {
 		t.Fatal(err)
 	}
-	var asked atomic.Int32
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch asked.Add(1) {
-		case 1:
-			io.WriteString(w, "<html>starting</html>")
-			return
-		case 2:
-			select {
-			case <-r.Context().Done():
-			case <-time.After(10 * time.Second):
+	synctest.Test(t, func(t *testing.T) {
+		var asked int
+		troubled := false
+		client := &http.Client{Transport: rivalTransport(func(r *http.Request) (*http.Response, error) {
+			asked++
+			rec := httptest.NewRecorder()
+			switch {
+			case troubled:
+				rec.Header().Set("Retry-After", "1")
+				rec.WriteHeader(http.StatusServiceUnavailable)
+			case asked == 1:
+				io.WriteString(rec, "<html>starting</html>")
+			case asked == 2:
+				select {
+				case <-r.Context().Done():
+					if !errors.Is(context.Cause(r.Context()), errStalled) {
+						t.Errorf("stalled lookup ended with %v", context.Cause(r.Context()))
+					}
+					return nil, r.Context().Err()
+				case <-time.After(10 * time.Second):
+					t.Error("stalled lookup did not time out")
+				}
+			default:
+				return q.directReads(r)
 			}
-			return
+			return rec.Result(), nil
+		})}
+		tr := NewTransfer(q.srv.URL, "secret-token", client).(*transfer)
+		got, found, err := tr.GetEnvironmentImage(t.Context(), id)
+		if err != nil || !found || !slices.Equal(got.WantedBy, want.WantedBy) || asked != 3 {
+			t.Fatalf("lookup = %+v, %v, %v after %d requests", got, found, err, asked)
 		}
-		q.store.Handler().ServeHTTP(w, r)
-	}))
-	defer slow.Close()
-	got, found, err := NewTransfer(slow.URL, "", slow.Client()).(*transfer).GetEnvironmentImage(t.Context(), id)
-	if err != nil || !found || !slices.Equal(got.WantedBy, want.WantedBy) || asked.Load() != 3 {
-		t.Fatalf("lookup = %+v, %v, %v after %d requests", got, found, err, asked.Load())
-	}
-
-	// A queue that keeps answering with trouble must not hold up a build.
-	asked.Store(0)
-	troubled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked.Add(1)
-		w.Header().Set("Retry-After", "1")
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer troubled.Close()
-	if _, found, err := NewTransfer(troubled.URL, "", troubled.Client()).(*transfer).GetEnvironmentImage(t.Context(), id); err == nil || found || asked.Load() != 5 {
-		t.Fatalf("troubled lookup = %v, %v after %d requests", found, err, asked.Load())
-	}
+		// A queue that keeps answering with trouble must not hold up a build.
+		asked, troubled = 0, true
+		if _, found, err := tr.GetEnvironmentImage(t.Context(), id); err == nil || found || asked != 5 {
+			t.Fatalf("troubled lookup = %v, %v after %d requests", found, err, asked)
+		}
+	})
 }

@@ -52,6 +52,13 @@ func serveQueueSide(t testing.TB, s *Store) *queueSide {
 	return &queueSide{store: s, srv: srv, t: NewTransfer(srv.URL, "secret-token", srv.Client())}
 }
 
+// directReads serves downloads without sockets so synctest can advance time.
+func (q *queueSide) directReads(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	q.srv.Config.Handler.ServeHTTP(rec, req)
+	return rec.Result(), nil
+}
+
 func (q *queueSide) storeBytes(t *testing.T, data []byte) contract.FileRef {
 	t.Helper()
 	ref := refOf(data)
