@@ -402,12 +402,14 @@ func (m *machine) free(name string, g gone) int64 { return m.freeFor(nil, name, 
 
 // freeFor is the same for r. Beside production everything counts for all it was
 // granted, as package room has it, whether production is there or is r.
+// A capped probe also leaves the unused part of any live service's grant.
 func (m *machine) freeFor(r *route, name string, g gone) int64 {
 	pl := m.pools[name]
 	if pl == nil {
 		return 0
 	}
 	n, more, full := pl.Free, int64(0), !m.relief || r != nil && !r.build && r.j.v.Class == "production"
+	capped := r != nil && r.est.HostSource == contract.MemoryRAMProbe
 	for _, h := range m.holds {
 		if g != nil && g(h) {
 			n += max(0, h.need[name]-clamp(h.kept[name]))
@@ -415,7 +417,11 @@ func (m *machine) freeFor(r *route, name string, g gone) int64 {
 		}
 		full = full || h.production()
 		if h.full != nil {
-			more += h.full[name] - h.need[name]
+			if capped && h.serves() {
+				n -= h.full[name] - h.need[name]
+			} else {
+				more += h.full[name] - h.need[name]
+			}
 		}
 	}
 	if full {

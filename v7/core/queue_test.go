@@ -1719,6 +1719,34 @@ func TestMachineThatCannotMove(t *testing.T) {
 	}
 }
 
+func TestRAMProbeDeliveryKeepsServiceGrant(t *testing.T) {
+	const gib = 1 << 30
+	now := newEnv(t).clock.Now()
+	service := contract.AttemptRef{Job: "service", Attempt: 1}
+	m := contract.MachineView{ID: "worker", Fresh: true, Lending: true, SetupPermits: 3, Inventory: inventory,
+		Sample: contract.Sample{At: now, Relieves: true, FreeCPUs: 8,
+			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 32 * gib, FreeBytes: 31 * gib}},
+			Attempts: []contract.AttemptReading{{Ref: service, Footprint: map[string]uint64{"ram": gib}}}},
+		Running: []contract.RunningAttempt{{Ref: service, Class: "interactive", Guessed: true,
+			Expected: map[string]uint64{"ram": 28 * gib}, Known: map[string]uint64{"ram": gib}}},
+	}
+	a := &store.Attempt{Ref: contract.AttemptRef{Job: "probe", Attempt: 1}, Machine: m.ID, Cores: 1,
+		Expected: map[string]uint64{"ram": 5 * gib}, MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryRAMProbe}}
+	j := contract.JobView{ID: a.Ref.Job, Class: "test", Ready: true, Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}}}}
+	check := func() string {
+		d := pour.New().(contract.Deliverer).Delivery(now, contract.Policy{}, m, []contract.JobView{j})
+		why, _ := d.Check(deliveryStart(a))
+		return why
+	}
+	if why := check(); !strings.Contains(why, "needs 5.0 GiB of RAM") {
+		t.Errorf("the service's unused grant should keep the probe out, got %q", why)
+	}
+	m.Running[0].Expected["ram"] -= gib
+	if why := check(); why != "" {
+		t.Errorf("the probe fits beside the whole service grant: %s", why)
+	}
+}
+
 func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
