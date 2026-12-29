@@ -209,6 +209,8 @@ const (
 	detailDarwinBootstrap   = "darwin_service_home_bootstrap"
 	detailDarwinAgentStatus = "darwin_service_home_status"
 	detailDarwinAgentExit   = "darwin_service_home_agent_exit"
+	detailDarwinSimStatus   = "darwin_simulator_service_status"
+	detailDarwinSimStop     = "darwin_simulator_service_stop"
 )
 
 type darwinServiceHomeError struct{ error }
@@ -226,6 +228,10 @@ func (e darwinServiceHomeError) status() launchStatus {
 			detail = detailDarwinAgentStatus
 		case 5:
 			detail = detailDarwinAgentExit
+		case 6:
+			detail = detailDarwinSimStatus
+		case 7:
+			detail = detailDarwinSimStop
 		}
 	}
 	return launchStatus{Code: 125, Fault: faultLauncher, Detail: detail,

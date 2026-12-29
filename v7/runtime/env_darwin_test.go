@@ -237,7 +237,14 @@ func TestDarwinSimulatorHomeWithAbsoluteToolPath(t *testing.T) {
 func TestDarwinSimulatorHomeSlowSetup(t *testing.T) {
 	// The bootstrap reply can take longer than the old ten-second cutoff.
 	script := `launchctl() {
-    if [[ $1 == bootstrap ]]; then /bin/sleep 11; else echo 'last exit code = 0'; fi
+    case "$*" in
+        bootstrap\ *) /bin/sleep 11 ;;
+        "print user/$UID/mycelium.simulator") echo 'last exit code = 0' ;;
+        "print user/$UID/com.apple.CoreSimulator.CoreSimulatorService")
+            echo 'Could not find service' >&2
+            return 113 ;;
+        *) return 1 ;;
+    esac
 }
 ` + strings.ReplaceAll(simulatorHome, "/bin/launchctl", "launchctl")
 	if err := runDarwinSimulatorHome(t.TempDir(), script); err != nil {
@@ -258,5 +265,36 @@ func TestDarwinSimulatorHomeFailedSetup(t *testing.T) {
 		cause.Class != "host" || cause.Code != "launch_failed" ||
 		cause.Reason != "launchctl bootstrap could not load the macOS job service home agent" {
 		t.Fatalf("reported status %+v and cause %+v", st, cause)
+	}
+}
+
+func TestDarwinSimulatorHomeRetiresOldService(t *testing.T) {
+	script := `launchctl() {
+    case "$*" in
+        bootstrap\ *) ;;
+        "print user/$UID/mycelium.simulator")
+            /usr/bin/touch "$dir/home-ready"
+            echo 'last exit code = 0' ;;
+        "print user/$UID/com.apple.CoreSimulator.CoreSimulatorService")
+            [[ -f $dir/home-ready ]] || return 1
+            if [[ -f $dir/exited ]]; then
+                /usr/bin/touch "$dir/exit-observed"
+                printf 'service = {\n\tstate = not running\n}\n'
+            else
+                printf 'service = {\n\tpid = 1234\n}\n'
+                if [[ -f $dir/signaled ]]; then /usr/bin/touch "$dir/exited"; fi
+            fi ;;
+        "kill SIGTERM user/$UID/com.apple.CoreSimulator.CoreSimulatorService")
+            /usr/bin/touch "$dir/signaled" ;;
+        *) return 1 ;;
+    esac
+}
+` + strings.ReplaceAll(simulatorHome, "/bin/launchctl", "launchctl")
+	dir := t.TempDir()
+	if err := runDarwinSimulatorHome(dir, script); err != nil {
+		t.Fatalf("service home setup failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "exit-observed")); err != nil {
+		t.Fatalf("setup returned before the old CoreSimulator service exited: %v", err)
 	}
 }

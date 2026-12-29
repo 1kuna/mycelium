@@ -118,6 +118,10 @@ func darwinServiceHomeReason(detail string) string {
 		return "launchctl print could not read the macOS job service home agent"
 	case detailDarwinAgentExit:
 		return "the macOS job service home agent exited unsuccessfully"
+	case detailDarwinSimStatus:
+		return "launchctl could not read the macOS job's CoreSimulator service"
+	case detailDarwinSimStop:
+		return "launchctl could not stop the macOS job's existing CoreSimulator service"
 	default:
 		return ""
 	}
