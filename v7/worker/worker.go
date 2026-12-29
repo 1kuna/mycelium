@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"maps"
 	"math"
@@ -48,23 +47,17 @@ type Publisher interface {
 }
 
 type Config struct {
-	// FetchLaunch uses a separate, rate-limited bulk transport. The
-	// command protocol requires it before the worker can accept grants.
-	FetchLaunch     func(context.Context, contract.LaunchRequest, io.Writer) error
-	PublishEvidence func(context.Context, []byte) (contract.WorkerVersion, error)
-	FetchDemand     func(context.Context, contract.DemandVersion, int64) (contract.DemandReply, error)
-	ConfirmDemand   func(context.Context, contract.DemandRequest) (contract.DemandAnswer, error)
-	SealKey         ed25519.PublicKey // pinned cluster key for a terminal export
-	Cluster         string            // expected replicated queue identity, empty for standalone
-	Node            contract.NodeConfig
-	API             contract.WorkerAPI
-	Runner          contract.Runner
-	Prober          contract.Prober
-	Envs            contract.Environments
-	Stager          contract.Stager
-	Transfer        contract.Transfer
-	Sweeper         contract.Sweeper
-	DiskTrim        <-chan os.Signal // local operator request to reclaim all idle cache
+	SealKey  ed25519.PublicKey // pinned cluster key for a terminal export
+	Cluster  string            // expected replicated queue identity, empty for standalone
+	Node     contract.NodeConfig
+	API      contract.WorkerAPI
+	Runner   contract.Runner
+	Prober   contract.Prober
+	Envs     contract.Environments
+	Stager   contract.Stager
+	Transfer contract.Transfer
+	Sweeper  contract.Sweeper
+	DiskTrim <-chan os.Signal // local operator request to reclaim all idle cache
 	// Off is the owner's switch. The first value ends this machine's work at
 	// once, letting saving jobs save; a later one stops those too. It needs
 	// no answer from the queue.
@@ -161,7 +154,6 @@ type worker struct {
 	heard             bool            // the latest check-in was confirmed, owned by the check-in loop
 	checkinFailures   int
 	demand            demandState
-	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
 	syncFile          func(*os.File) error // custody journals
 	environ           []string             // the worker's own environment, read once; jobs get the filtered part
@@ -336,7 +328,6 @@ func (w *worker) run(ctx context.Context) error {
 		return startError(ctx, err)
 	}
 	defer lock.Close()
-	defer w.closeDemand()
 	// Attempts outlive the signal to stop until the queue has heard goodbye.
 	attempts, endAttempts := context.WithCancel(context.WithoutCancel(ctx))
 	defer endAttempts()
@@ -1133,12 +1124,6 @@ func (w *worker) cycle(ctx context.Context) {
 			w.mu.Unlock()
 			return
 		}
-		if c.Evidence != nil {
-			if err := c.AttachEvidence(w.rounds.evidence); err != nil {
-				log.Printf("worker: recover acknowledged inventory: %v", err)
-				return
-			}
-		}
 	} else {
 		w.lastCheckin, w.heard = w.clock.Now(), true
 		w.answered.Store(w.lastCheckin.UnixNano())
@@ -1231,7 +1216,7 @@ func (w *worker) cycle(ctx context.Context) {
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
 	if w.cfg.Cluster != "" && !c.Retry && !c.Sample.MemoryStale {
-		w.acceptDemand(c, reply, private)
+		w.noteEvictionBinding(reply, private)
 		fresh = true
 	}
 	if private {
@@ -1266,9 +1251,6 @@ func (w *worker) cycle(ctx context.Context) {
 		if !c.Sample.MemoryStale {
 			w.poke()
 		}
-	}
-	if w.cfg.Cluster != "" && w.cfg.FetchLaunch != nil {
-		w.resolveLaunches(c, &reply)
 	}
 	w.apply(reply)
 	w.applyPreparation(reply)
@@ -2055,9 +2037,7 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
-		if _, paged := cache.(stagingCache); !paged || w.cfg.Cluster == "" || w.cfg.PublishEvidence == nil {
-			buildStaging = cache.IsolatedStaging()
-		}
+		buildStaging = cache.IsolatedStaging()
 	}
 	var unavailable []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface {
@@ -2397,15 +2377,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 		a := w.attempts[d.Ref]
 		switch d.Action {
 		case contract.ActStart:
-			if a == nil && !w.off && !w.reclaiming[d.Ref] && d.Launch != nil && d.Launch.Ref == d.Ref {
-				if d.Permit != nil && d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy) {
-					continue
-				}
-				if version := d.Launch.Pin; version != nil {
-					w.launches.pins = slices.DeleteFunc(w.launches.pins, func(pin launchPin) bool {
-						return pin.version == *version
-					})
-				}
+			if a == nil && !w.off && !w.reclaiming[d.Ref] && d.Permit == nil && d.Launch != nil && d.Launch.Ref == d.Ref {
 				w.startLocked(*d.Launch)
 			}
 		case contract.ActStop:

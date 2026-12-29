@@ -488,22 +488,21 @@ func (n *QueueNode) Leaving(machine string) contract.LeavingReply { return n.sto
 
 // WorkerConfig is one machine's worker.
 type WorkerConfig struct {
-	Cluster        string
-	SealKey        ed25519.PublicKey
-	WorkerTransfer contract.WorkerTransfer
-	Node           contract.NodeConfig
-	API            contract.WorkerAPI
-	Transfer       contract.Transfer
-	Prober         contract.Prober // probe.Local, or probe.Fake in myce dev
-	Runner         contract.Runner // optional platform assembly around the native runtime
-	Clock          contract.Clock
-	Version        string
-	Installed      bool
-	Bound          func()
-	DiskTrim       <-chan os.Signal
-	Off            <-chan os.Signal                             // the owner's switch
-	Storage        func() (float64, error)                      // the installed storage_gb, reread on each disk pass
-	Disk           func(string) (free, total uint64, err error) // files.SetDisk, for tests
+	Cluster   string
+	SealKey   ed25519.PublicKey
+	Node      contract.NodeConfig
+	API       contract.WorkerAPI
+	Transfer  contract.Transfer
+	Prober    contract.Prober // probe.Local, or probe.Fake in myce dev
+	Runner    contract.Runner // optional platform assembly around the native runtime
+	Clock     contract.Clock
+	Version   string
+	Installed bool
+	Bound     func()
+	DiskTrim  <-chan os.Signal
+	Off       <-chan os.Signal                             // the owner's switch
+	Storage   func() (float64, error)                      // the installed storage_gb, reread on each disk pass
+	Disk      func(string) (free, total uint64, err error) // files.SetDisk, for tests
 
 	BinarySHA256  string
 	WorkerService string
@@ -625,15 +624,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			cfg.Cluster, cfg.SealKey = profile.Cluster, profile.SealKey
 		}
 	}
-	if cfg.Cluster != "" {
-		t := cfg.WorkerTransfer
-		if t == nil {
-			return errors.New("missing replicated worker transport")
-		}
-		wc.Cluster, wc.SealKey = cfg.Cluster, cfg.SealKey
-		wc.FetchLaunch, wc.PublishEvidence = t.FetchLaunch, t.PublishEvidence
-		wc.FetchDemand, wc.ConfirmDemand = t.FetchDemand, t.ConfirmDemand
-	}
+	wc.Cluster, wc.SealKey = cfg.Cluster, cfg.SealKey
 	return worker.Run(ctx, wc)
 }
 

@@ -849,27 +849,6 @@ type Overrides struct {
 	Inputs      map[string]string
 }
 
-// WorkerTransfer carries versioned data outside the check-in round.
-type WorkerTransfer interface {
-	PublishEvidence(context.Context, []byte) (WorkerVersion, error)
-	FetchLaunch(context.Context, LaunchRequest, io.Writer) error
-	FetchDemand(context.Context, DemandVersion, int64) (DemandReply, error)
-	ConfirmDemand(context.Context, DemandRequest) (DemandAnswer, error)
-}
-
-type LaunchRequest struct {
-	Machine string        `json:"machine"`
-	Session string        `json:"session"`
-	Ledger  string        `json:"ledger"`
-	Version LaunchVersion `json:"version"`
-	Offset  int64         `json:"offset"`
-}
-
-type DemandPageRequest struct {
-	Version DemandVersion `json:"version"`
-	Page    int64         `json:"page"`
-}
-
 // FileSweep is the two-stage retention interface for a single writer.
 type FileSweep interface {
 	// CondemnFiles fences expired files held by no live or retained job,
