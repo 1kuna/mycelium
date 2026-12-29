@@ -57,34 +57,30 @@ func (m *modelSharing) find(ctx context.Context) source {
 	ctx, cancel := context.WithTimeout(ctx, 2*recoveryPeriod)
 	defer cancel()
 	holders := m.lookupHolders(ctx, holdersPath+m.id+"?public_model=1")
-	type answer struct {
-		source
-		wait time.Duration
-	}
-	answers := make(chan answer, len(holders))
+	started := time.Now()
+	answers := make(chan source, len(holders))
 	for _, h := range holders {
 		go func() {
 			if h.Key == "" {
-				answers <- answer{}
+				answers <- source{}
 				return
 			}
-			started := time.Now()
 			src := source{base: h.URL, hc: m.pinned(h.Pin), peer: &h}
 			res, done, err := m.doAt(ctx, src, &pace{}, http.MethodHead, peerModelsPath+m.id, nil, 0, nil)
 			if err == nil {
 				done()
 				if res.StatusCode == http.StatusOK && res.Header.Get(quietHeader) == "" {
-					answers <- answer{src, time.Since(started)}
+					answers <- src
 					return
 				}
 			}
-			answers <- answer{}
+			answers <- source{}
 		}()
 	}
 	for range holders {
-		if a := <-answers; a.peer != nil {
-			m.waitLeft = modelPeerWindow - a.wait
-			return a.source
+		if src := <-answers; src.peer != nil {
+			m.waitLeft = modelPeerWindow - time.Since(started)
+			return src
 		}
 	}
 	return source{}
@@ -109,7 +105,7 @@ func (m *modelSharing) get(ctx context.Context, src source, f sibling) (*http.Re
 	return res, ref, nil
 }
 
-// A sustained 8 MB/s is near the high end of observed hub speeds. Allow
+// The 8 MB/s floor is near the high end of small hub samples. Allow
 // five seconds of network wait for setup and bursts, across the snapshot.
 const modelPeerRate = 8_000_000
 const modelPeerWindow = 5 * recoveryPeriod

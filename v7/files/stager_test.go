@@ -1310,10 +1310,14 @@ func TestModelResume(t *testing.T) {
 					w.Write(weights)
 					return
 				}
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", prefix, len(weights)-1, len(weights)))
-				w.WriteHeader(http.StatusPartialContent)
-				data := bytes.Clone(weights[prefix:])
+				data := weights
+				if r.Header.Get("Range") != "" {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", prefix, len(weights)-1, len(weights)))
+					w.WriteHeader(http.StatusPartialContent)
+					data = data[prefix:]
+				}
 				if mode == "corrupt" {
+					data = bytes.Clone(data)
 					data[0] ^= 1
 				}
 				w.Write(data)
@@ -1372,6 +1376,11 @@ func TestModelResume(t *testing.T) {
 			if mode == "corrupt" {
 				if err := <-done; !errors.Is(err, ErrIntegrity) || len(s.Cached()) != 0 {
 					t.Fatalf("wrong digest: %v %v", err, s.Cached())
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if !slices.Equal(ranges, []string{"", fmt.Sprintf("bytes=%d-", prefix), ""}) {
+					t.Fatalf("expected one clean retry after digest mismatch, got %q", ranges)
 				}
 				return
 			}
