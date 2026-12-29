@@ -629,7 +629,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return errors.New("missing replicated worker transport")
 		}
 		wc.Cluster, wc.SealKey = cfg.Cluster, cfg.SealKey
-		wc.FetchLaunch, wc.FetchDetails, wc.PublishEvidence = t.FetchLaunch, t.FetchDetails, t.PublishEvidence
+		wc.FetchLaunch, wc.PublishEvidence = t.FetchLaunch, t.PublishEvidence
 		wc.FetchDemand, wc.ConfirmDemand = t.FetchDemand, t.ConfirmDemand
 	}
 	return worker.Run(ctx, wc)

@@ -2109,33 +2109,6 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 		if !api.last().Retry || !bytes.Equal(c.Frozen, api.last().Frozen) {
 			t.Fatal("restart lost the pending evidence version")
 		}
-		api.edit = nil
-		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger,
-			DiskNeed: map[string]uint64{strings.Repeat("v", 80000): 1}, Tools: []string{"job-tool"}}
-		data, err := json.Marshal(details)
-		if err != nil {
-			t.Fatal(err)
-		}
-		version := contract.VersionOf(data)
-		h.w.cfg.FetchDetails = func(ctx context.Context, v contract.WorkerVersion, dst io.Writer) error {
-			_, err := dst.Write(data)
-			return err
-		}
-		reply := contract.CheckinReply{Details: &version, Tools: []string{"preflight-tool"}}
-		h.api.push(reply, reply)
-		h.cycle()
-		synctest.Wait()
-		if len(h.w.diskNeed) != 0 {
-			t.Fatal("used details on the downloading round")
-		}
-		h.cycle()
-		if h.w.diskNeed[strings.Repeat("v", 80000)] != 1 {
-			t.Fatal("lost verified volume request")
-		}
-		synctest.Wait()
-		if got := strings.Join(h.w.inventory.ToolsAsked, ","); got != "job-tool,preflight-tool" {
-			t.Fatalf("lost tool request while attaching worker details: %s", got)
-		}
 	})
 }
 

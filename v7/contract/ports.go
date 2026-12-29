@@ -859,7 +859,6 @@ type Overrides struct {
 type WorkerTransfer interface {
 	PublishEvidence(context.Context, []byte) (WorkerVersion, error)
 	FetchLaunch(context.Context, LaunchRequest, io.Writer) error
-	FetchDetails(context.Context, WorkerVersion, io.Writer) error
 	FetchDemand(context.Context, DemandVersion, int64) (DemandReply, error)
 	ConfirmDemand(context.Context, DemandRequest) (DemandAnswer, error)
 }
