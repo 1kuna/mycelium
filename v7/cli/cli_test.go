@@ -3708,8 +3708,8 @@ func TestResolveBatchInputsBeforeUpload(t *testing.T) {
 		write("job.yaml", "name: batch\nproject: test\n"+body)
 		for _, args := range [][]string{resolve, submit} {
 			out, diagnostic, code := runCLI(t, url, "", args...)
-			if code == 0 || !strings.Contains(diagnostic, "inputs") || strings.Contains(out+diagnostic, "private-source") {
-				t.Errorf("%s did not refuse pipeline-local inputs safely", args[0])
+			if code == 0 || !strings.Contains(diagnostic, contract.PipelineRemoved) || strings.Contains(out+diagnostic, "private-source") {
+				t.Errorf("%s did not give the migration message for a retired pipeline", args[0])
 			}
 		}
 	}

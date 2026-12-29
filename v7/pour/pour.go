@@ -265,7 +265,7 @@ func (p *pass) learnTypical() {
 		if best != contract.Unknown {
 			p.jobs[v.ID].usual = best
 			runs = append(runs, best)
-		} else if a := v.Running; a != nil && !a.Launching && !v.Replica && !v.ResidentStage { // those run until told to stop
+		} else if a := v.Running; a != nil && !a.Launching && !v.Replica { // those run until told to stop
 			ages = append(ages, p.now.Sub(a.StartedAt))
 		}
 		if ram > 0 {

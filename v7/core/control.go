@@ -192,16 +192,8 @@ func cancellationAck(j *store.Job, release string) contract.Cancellation {
 // hold a machine, "confirmed" once all are proven released, and
 // "not_applicable" when it never ran.
 func (q *Queue) release(j *store.Job) string {
-	if q.holdsPipelineItem(nil, j) {
-		return releaseStatus(true, true)
-	}
-	for _, id := range j.Children {
-		if q.holdsPipelineItem(nil, q.jobs[id]) {
-			return releaseStatus(true, true)
-		}
-	}
 	for _, a := range q.attempts {
-		if a.Ref.Job == j.ID || a.PipelineParent == j.ID || slices.Contains(j.Children, a.Ref.Job) {
+		if a.Ref.Job == j.ID || a.LegacyPipelineParent == j.ID || slices.Contains(j.Children, a.Ref.Job) {
 			return releaseStatus(true, true)
 		}
 	}
@@ -838,7 +830,7 @@ func (w *txn) setHostHolds(id string, active contract.HostHolds) {
 	w.kick = true
 }
 
-// A first offer, a replay and a resident taking another batch all start
+// A first offer and a replay both start
 // new work. Already reported attempts and issued leases keep custody.
 func (q *Queue) hostOpen(m *store.Machine, s contract.Spec, now time.Time) bool {
 	return !m.Leaving && m.Off == "" && q.hostHolds[m.ID].Active(now).Blocking(s.Project, s.EffectiveClass()) == nil

@@ -457,28 +457,6 @@ func TestCheckinNamesRelease(t *testing.T) {
 
 // Request validation and commit must both price a build at the size a
 // worker measured, not at the larger cold estimate.
-func TestPipelineMeasuredStaging(t *testing.T) {
-	t.Parallel()
-	r := liveRig(t)
-	stage := isolatedStagingSpec(t)
-	variants, err := environment.Variants(stage, nil)
-	must(t, err)
-	measured := map[string]uint64{variants[0].Environment.ImageKey: 3 << 30}
-	w := r.station("worker")
-	w.Inventory.ResidentStages = true
-	w.Inventory.WheelImages, w.Inventory.IsolatedEnvironmentBuilds = true, "ready"
-	w.Sample.DiskAt = t0
-	w.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
-		TotalBytes: 48 << 30, FreeBytes: 48 << 30, RoomBytes: 8 << 30, LentBytes: 8 << 30}}
-	w.SetupPermits = 1
-	w.BuildStaging = measured
-	w.report(t)
-	r.queue(t, contract.Spec{Name: "measured", Project: "p", SubmissionKey: "measured",
-		Pipeline: &contract.PipelineSpec{
-			Stages: []contract.PipelineStage{{Name: "stage", Job: stage, Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}},
-			Tasks:  []contract.PipelineTask{{Key: "item"}},
-		}})
-}
 
 // Reusing a registered name and version for other files is the caller's
 // mistake, reported as a conflict.

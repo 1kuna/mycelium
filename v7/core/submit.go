@@ -22,9 +22,6 @@ const piecePrefix = contract.PiecePrefix
 // (project, submission_key). The binding is committed before the reply.
 func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
 	a := foldSubmission(r)
-	if a.submitted.Pipeline != nil {
-		return q.submitPipeline(ctx, a)
-	}
 	q.mu.Lock()
 	if j, err := q.replay(a); j != nil || err != nil {
 		return q.readJob(j, err)
@@ -183,7 +180,7 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	if filesErr != nil {
 		files = nil
 	}
-	inputErrs, err := q.checkFiles(ctx, spec, files, spec)
+	inputErrs, err := q.checkFiles(ctx, spec, files)
 	if err != nil {
 		return err
 	}
@@ -539,17 +536,14 @@ func (q *Queue) protect(ctx context.Context, s contract.Spec, files contract.Fil
 // checkFiles waits for second copies of owner's files while it checks what the
 // specs' inputs need. Those can include wheels, which wait for copies too, and a
 // submission has one time limit for all of it.
-func (q *Queue) checkFiles(ctx context.Context, owner contract.Spec, files contract.FileManifest, specs ...contract.Spec) (findings []error, err error) {
-	all := make([][]error, len(specs))
+func (q *Queue) checkFiles(ctx context.Context, spec contract.Spec, files contract.FileManifest) (findings []error, err error) {
 	var wg sync.WaitGroup
 	if q.cfg.CheckInputs != nil {
-		for i, s := range specs {
-			wg.Go(func() { all[i] = q.cfg.CheckInputs(ctx, s) })
-		}
+		wg.Go(func() { findings = q.cfg.CheckInputs(ctx, spec) })
 	}
-	err = q.protect(ctx, owner, files)
+	err = q.protect(ctx, spec, files)
 	wg.Wait()
-	return slices.Concat(all...), err
+	return findings, err
 }
 
 func (q *Queue) protectFor(ctx context.Context, owners map[string]int, files []contract.FileRef) error {
@@ -900,7 +894,7 @@ func pinsOf(s contract.Spec) (host, device string) {
 // compatibility checks used by placement. Caller holds q.mu.
 func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 	host, device := pinsOf(s)
-	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines,
+	v := contract.JobView{Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines,
 		Closed: q.policy.Closed(s.EffectiveClass()), PinHost: host, PinDevice: device}
 	setDisk(&v, &store.Job{Spec: s})
 	return v

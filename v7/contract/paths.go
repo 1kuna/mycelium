@@ -62,21 +62,19 @@ const (
 	RouteWithdrawReplica = "POST /api/jobs/{id}/withdraw-replica" // only before its first grant
 
 	// Worker (v7 protocol; WorkerProtocolHeader required).
-	RouteEvidence       = "POST /api/workers/evidence"
-	RoutePrefetch       = "POST /api/workers/prefetch"
-	RouteLaunch         = "POST /api/workers/launch"
-	RouteDetails        = "POST /api/workers/details"
-	RouteDemand         = "POST /api/workers/demand"
-	RouteConfirmDemand  = "POST /api/workers/demand/confirm"
-	RouteCheckin        = "POST /api/workers/checkin"
-	RouteCheckinHint    = "POST /api/workers/checkin-hint" // WorkerSession -> bool
-	RoutePipelinePull   = "POST /api/workers/pipeline/pull"
-	RoutePipelineSettle = "POST /api/workers/pipeline/settle"
-	RouteComplete       = "POST /api/workers/complete"
-	RouteCheckpoint     = "POST /api/workers/checkpoint"
-	RouteLogBatch       = "POST /api/workers/log-batch"
-	RouteSleep          = "POST /api/workers/sleep"
-	RouteLeave          = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
+	RouteEvidence      = "POST /api/workers/evidence"
+	RoutePrefetch      = "POST /api/workers/prefetch"
+	RouteLaunch        = "POST /api/workers/launch"
+	RouteDetails       = "POST /api/workers/details"
+	RouteDemand        = "POST /api/workers/demand"
+	RouteConfirmDemand = "POST /api/workers/demand/confirm"
+	RouteCheckin       = "POST /api/workers/checkin"
+	RouteCheckinHint   = "POST /api/workers/checkin-hint" // WorkerSession -> bool
+	RouteComplete      = "POST /api/workers/complete"
+	RouteCheckpoint    = "POST /api/workers/checkpoint"
+	RouteLogBatch      = "POST /api/workers/log-batch"
+	RouteSleep         = "POST /api/workers/sleep"
+	RouteLeave         = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
 
 	// Operator.
 	RouteHostOff   = "POST /api/hosts/{id}/maintenance"

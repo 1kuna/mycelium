@@ -17,12 +17,11 @@
 
 Mycelium sets `MYCE_DEVICE`, `MYCE_DEVICES`, `MYCE_GPU_COUNT`, `CUDA_VISIBLE_DEVICES` (with `CUDA_DEVICE_ORDER=PCI_BUS_ID`) and `ZE_AFFINITY_MASK` for the cards the attempt holds. Use `MYCE_DEVICE` for the first job-local accelerator. `MYCE_DEVICES` lists the granted physical selectors in order. For example, physical selector `1` can appear as `xpu:0` to the program. A sandbox can renumber the affinity mask. Never infer a PCI address from that mask or override the worker's visibility variables.
 
-## One card: batch through a resident model
+## One card: reuse a model load
 
-For finite inputs that share expensive setup, use a [resident stage](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)
-when the program can reset between items. Compare it with serial jobs on the
-same device using the same inputs, memory settings and `isolation: sandboxed`
-in both arms. Verify results and measure submission through download.
+Use one command that loads the model once and loops over its items. Use
+[fan-out pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces)
+when each item needs its own result and retry.
 
 On macOS, time first Metal device creation separately from model loading
 and inference. Plain jobs on dedicated workers can use a separate account,

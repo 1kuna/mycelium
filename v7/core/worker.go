@@ -1004,13 +1004,6 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		}
 		a = wa
 	}
-	// A draining resident can be replaced before Complete arrives. Fence
-	// that placement after started clears the previous attempt's holds.
-	if r.Stopping && r.Refused != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
-		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.Refusals.Disk(a.Machine).At.Before(r.Refused.At) {
-			w.waitForRoom(w.job(j.ID), a, r.Cause, r.Refused, contract.PoolPeak{})
-		}
-	}
 	switch r.Phase {
 	case contract.PhaseRecovering:
 		return nil, false // the worker holds custody but cannot yet signal the tree
@@ -2132,9 +2125,6 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if j.Trial != nil {
 		l.Trial = j.Trial.Kind
-	}
-	if pipelineResident(j) {
-		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
 	}
 	if s.Class == "production" {
 		l.OOMScoreAdj = 500

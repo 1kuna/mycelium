@@ -16,10 +16,10 @@ func (ref AttemptRef) KeptFileAction() string {
 }
 
 // NoStartRecorded applies to a failed command job. Ending a parent tells
-// us nothing about which pieces or stages actually started.
+// us nothing about which pieces actually started.
 func (j Job) NoStartRecorded() bool {
 	return j.State == StateFailed && j.Starts == 0 && j.StartedAt == nil && j.ExitCode == nil &&
-		j.FanOut == nil && j.Pipeline == nil && len(j.PipelineTasks) == 0
+		j.FanOut == nil
 }
 
 // FailureAction is the recovery step shown in the CLI and delivered to the
@@ -39,9 +39,6 @@ func (j Job) FailureRecovery() string {
 	if j.Next != "" {
 		return j.Next
 	}
-	if len(j.PipelineTasks) != 0 {
-		return "check the failed task-stage IDs in myce status " + j.ID + " --json, then resubmit with a new key after fixing the reported causes"
-	}
 	// A saved hold describes a past wait. Its action applied to a live job.
 	if j.DiagnosticCode == "give_up_at_reached" || len(j.PieceHolds) > 0 {
 		if j.Batch != nil {
@@ -50,13 +47,6 @@ func (j Job) FailureRecovery() string {
 		return "after all reported blockers clear, resubmit with a new key, a future give_up_at and --supersedes " + j.ID
 	}
 	switch j.DiagnosticCode {
-	case "pipeline_task_failed":
-		if j.Pipeline != nil && len(j.Pipeline.Attempts) > 0 {
-			replica := j.Pipeline.Attempts[len(j.Pipeline.Attempts)-1].Replica.Job
-			return "fix the reported cause before resubmitting, using myce logs " + replica + " for the resident log"
-		}
-	case "task_deadline":
-		return "review the task deadline and resubmit with a new key"
 	case "infrastructure_retries_exhausted":
 		if j.ResumeFiles != nil && !j.FilesExpired {
 			return "check fleet health and resume from the retained checkpoint once the infrastructure is repaired"

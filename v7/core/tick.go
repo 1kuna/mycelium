@@ -32,7 +32,6 @@ func (q *Queue) stageTick() ([]machineLoss, error) {
 	var lost []machineLoss
 	err := q.tx(func(w *txn) error {
 		lost = q.tickMachines(w)
-		q.tickPipelineItems(w)
 		return nil
 	})
 	return lost, err

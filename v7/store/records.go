@@ -13,8 +13,7 @@ import (
 
 // Job stores facts, including the final wait diagnosis of an expired job.
 type Job struct {
-	Pipeline      *PipelineMember              `json:"pipeline,omitempty"`
-	PipelineTasks map[string]map[string]string `json:"pipeline_tasks,omitempty"`
+	LegacyPipeline bool `json:"-"` // populated when reading retired records
 
 	Opening *contract.Opening `json:"opening,omitempty"`
 
@@ -110,16 +109,6 @@ type Job struct {
 	// EnvironmentID names Spec.Environment.Files where they are stored, once
 	// for every job that has the same. It is empty until something asked.
 	EnvironmentID string `json:"-"`
-}
-
-// PipelineMember links a stage's ordinary resident jobs and logical item jobs.
-type PipelineMember struct {
-	contract.PipelineJob
-	Index    int                          `json:"index"`
-	Units    int                          `json:"units,omitempty"`
-	Inputs   []string                     `json:"inputs,omitempty"`
-	Launch   *contract.PipelineLaunch     `json:"launch,omitempty"`
-	Prepared *contract.PipelineSettlement `json:"prepared,omitempty"` // verified outputs held until the scoped deletion receipt
 }
 
 // PieceHold is the pause a piece of fan-out p holds while p is paused: p's
@@ -242,6 +231,9 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	// Older queues granted a resident outside its parent's child list.
+	LegacyPipelineParent string `json:"pipeline_parent,omitempty"`
+
 	HostChoice            string            `json:"host_choice,omitempty"`
 	ReadyEnvironment      bool              `json:"ready_environment,omitempty"`
 	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
@@ -249,12 +241,6 @@ type Attempt struct {
 	ComparisonInvalidated bool              `json:"comparison_invalidated,omitempty"`
 	CacheOutputs          bool              `json:"cache_outputs,omitempty"`
 	DeviceIdentities      map[string]string `json:"device_identities,omitempty"`
-	PipelineFingerprints  map[string]string `json:"pipeline_fingerprints,omitempty"`
-
-	PipelineParent     string     `json:"pipeline_parent,omitempty"`
-	PipelineReadyAt    *time.Time `json:"pipeline_ready_at,omitempty"`
-	PipelineDispatched bool       `json:"pipeline_dispatched,omitempty"`
-	PipelineSettledAt  *time.Time `json:"pipeline_settled_at,omitempty"` // when this resident last finished with an item
 
 	DiskRoom      map[string]uint64                `json:"disk_room,omitempty"` // volume -> free room at the grant, after a disk refusal there
 	RAMRoom       uint64                           `json:"ram_room,omitempty"`  // free RAM at the grant

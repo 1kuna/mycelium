@@ -325,7 +325,7 @@ def _failure_message(job):
     reason = job.get("reason") or ""
     if (job["state"] == "failed" and job.get("starts") == 0
             and job.get("started_at") is None and job.get("exit_code") is None
-            and not (job.get("fan_out") or job.get("pipeline") or job.get("pipeline_tasks"))):
+            and not job.get("fan_out")):
         reason = ". ".join(filter(None, (reason, "No command start recorded")))
     return f"job {short} {job['state']}: {reason}; {advice}"
 
@@ -440,7 +440,17 @@ def _submission_spec(job, *, replicas=None, queue_replicas=False, notify=None):
     return spec
 
 
+def _reject_pipeline(spec: Mapping[str, Any]) -> None:
+    if "pipeline" in spec:
+        raise ValueError(
+            "Resident pipelines (pipeline:) were removed. Use one job that loops over its items, "
+            "or use fan-out jobs with after: for separate results. "
+            "See https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces"
+        )
+
+
 def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
+    _reject_pipeline(spec)
     result = copy.deepcopy(dict(spec))
     needs = result.get("needs", {})
     if needs is not None and not isinstance(needs, Mapping):
@@ -453,29 +463,7 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(result.get("environment"), str):
         result["environment"] = {"name": result["environment"]}
     _lower_pin(result)
-    pipeline = result.get("pipeline")
-    if isinstance(pipeline, dict):
-        if result.get("inputs"):
-            raise ValueError("pipeline inputs need uploaded file references on tasks or stage files")
-        for stage in _pipeline_stages(pipeline):
-            if isinstance(stage, dict) and isinstance(job := stage.get("job"), Mapping):
-                if job.get("inputs"):
-                    raise ValueError("stage inputs need uploaded file references on tasks or stage files")
-                if job.get("pipeline") is not None:
-                    raise ValueError("a pipeline stage cannot contain a pipeline")
-                if job.get("job_priority"):
-                    raise ValueError("set job_priority on the pipeline")
-                stage["job"] = _normalize(job)
     return result
-
-
-def _pipeline_stages(pipeline):
-    stages = pipeline.get("stages")
-    if stages is None:
-        return ()
-    if not isinstance(stages, (list, tuple)):
-        raise ValueError("pipeline.stages must be a list")
-    return stages
 
 
 _PIN_LEGACY = {"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}
@@ -893,9 +881,6 @@ class Client:
         after={"job": parent_id, "outputs": {local: "KEY/OUTPUT_NAME"}}
         waits for the whole fan-out parent. Set after.piece for early single-piece
         readiness on an ordinary job. fan_out may accompany the whole-parent form.
-
-        A keyed pipeline contains stages and input tasks. The response maps
-        keys to ordinary job IDs in pipeline_tasks[task_key][stage_name].
         """
         if not isinstance(job, Mapping):
             return self.submit_yaml(job, timeout=timeout, notify=notify, replicas=replicas,
@@ -964,13 +949,9 @@ class Client:
         job = yaml.safe_load(text)
         if not isinstance(job, Mapping):
             raise ValueError("job YAML must contain one mapping")
+        _reject_pipeline(job)
         if isinstance(source, Path):
-            if isinstance(pipeline := job.get("pipeline"), dict):
-                for stage in _pipeline_stages(pipeline):
-                    if isinstance(stage, dict) and isinstance(stage.get("job"), dict):
-                        environment_files(stage["job"].get("environment"), source.parent)
-            else:
-                environment_files(job.get("environment"), source.parent)
+            environment_files(job.get("environment"), source.parent)
         return self.submit({**job, "authoring_origin": "job_spec"}, timeout=timeout, notify=notify,
                            replicas=replicas, queue_replicas=queue_replicas)
 

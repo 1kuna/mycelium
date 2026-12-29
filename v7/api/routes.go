@@ -58,8 +58,6 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteCheckin, s.checkin)
 	m.HandleFunc(contract.RouteCheckinHint, s.checkinHint)
 	m.HandleFunc(contract.RouteComplete, s.complete)
-	m.HandleFunc(contract.RoutePipelinePull, s.pipelinePull)
-	m.HandleFunc(contract.RoutePipelineSettle, s.pipelineSettle)
 	m.HandleFunc(contract.RouteCheckpoint, s.checkpoint)
 	m.HandleFunc(contract.RouteLogBatch, s.logBatch)
 	m.HandleFunc(contract.RouteSleep, s.sleep)

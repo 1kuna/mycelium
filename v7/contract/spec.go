@@ -96,9 +96,8 @@ type Spec struct {
 	SharedInputs   map[string]SharedInput   `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 
-	Pipeline *PipelineSpec    `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
-	FanOut   *FanOut          `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
-	After    *PieceDependency `json:"after,omitempty" yaml:"after,omitempty"`
+	FanOut *FanOut          `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
+	After  *PieceDependency `json:"after,omitempty" yaml:"after,omitempty"`
 
 	Deadline *time.Time `json:"deadline,omitempty" yaml:"deadline,omitempty"`
 	Logs     string     `json:"logs,omitempty" yaml:"logs,omitempty"`
@@ -245,7 +244,7 @@ var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "only_platform", "outputs",
-	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "replica_spare", "require_target", "requirement_reasons", "resume_compatibility",
+	"placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "replica_spare", "require_target", "requirement_reasons", "resume_compatibility",
 	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
 }
 
@@ -734,3 +733,6 @@ func (i EnvironmentImage) Published() bool { return i.Archive.SizeBytes > 0 }
 func (s Spec) EffectiveClass() string {
 	return cmp.Or(s.Class, s.Priority, "experiment")
 }
+
+// PipelineRemoved explains how to migrate a retired job format.
+const PipelineRemoved = "Resident pipelines (pipeline:) were removed. Use one job that loops over its items, or use fan-out jobs with after: for separate results. See https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces"

@@ -56,19 +56,14 @@ func StaticFit(j *contract.JobView, v *contract.Variant, m *contract.MachineView
 // lacksCards says why no cards of m hold total bytes for j, and what would help.
 func lacksCards(j *contract.JobView, v *contract.Variant, m *contract.MachineView, lane contract.ExecutionLane, total uint64, shards bool) string {
 	var caps []uint64
-	unnamed := false
 	for _, d := range m.Inventory.Devices {
 		switch {
 		case !lane.DeviceFor(*v, d, j.PinDevice):
-		case j.ResidentStage && (d.Identity == "" || d.Fingerprint == ""):
-			unnamed = true
 		default:
 			caps = append(caps, d.MemoryBytes)
 		}
 	}
 	switch {
-	case len(caps) == 0 && unnamed:
-		return "resident stage needs a device identity and fingerprint"
 	case len(caps) == 0:
 		return "no " + v.Target.Platform + " GPU"
 	}

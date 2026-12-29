@@ -112,9 +112,6 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if err == nil && len(held) > 0 {
 		_, err = fmt.Fprintln(s.out, strings.Join(groupLines(held, 12, 5, "myce status --sections jobs"), "\n"))
 	}
-	if err == nil {
-		err = printPipelines(s.out, view.Pipelines)
-	}
 	for _, row := range view.Replicas {
 		if err != nil {
 			return err

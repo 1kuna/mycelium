@@ -39,8 +39,6 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return lane.CantWake(j.Needs), ""
 	case v.Form != nil && v.Form.Check && j.Class == "production":
 		return "production runs only the program its author wrote", ""
-	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
-		return "its worker does not support resident stages", ""
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "its locked Pixi Node layer does not cover this system", ""
 	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:

@@ -76,12 +76,10 @@ type WorkerSetup struct {
 // The queue reads it with the stored spec whole (completion delivery reads
 // supersedes); every reply carries Public's projection instead.
 type Job struct {
-	Pipeline      *PipelineJob                 `json:"pipeline,omitempty"`
-	PipelineTasks map[string]map[string]string `json:"pipeline_tasks,omitempty"`
-	ID            string                       `json:"id"`
-	State         JobState                     `json:"state"`
-	Spec          Spec                         `json:"spec"`
-	Revision      uint64                       `json:"revision"`
+	ID       string   `json:"id"`
+	State    JobState `json:"state"`
+	Spec     Spec     `json:"spec"`
+	Revision uint64   `json:"revision"`
 
 	Reason         string          `json:"reason,omitempty"`
 	VariantAdvice  []string        `json:"variant_advice,omitempty"`
@@ -650,19 +648,18 @@ type LedgerEntry struct {
 // The menu-bar app reads jobs[].{id,name,project,state,machine,since} and
 // local.{queue,host}; keep those names.
 type CompactStatus struct {
-	Pipelines []PipelineStageStatus `json:"pipelines,omitempty"`
-	Replicas  []ReplicaDevice       `json:"replicas,omitempty"`
-	Now       time.Time             `json:"now"`
-	Release   string                `json:"queue_release"`
-	Counts    map[string]int        `json:"counts"`
-	Numbers   FleetNumbers          `json:"numbers"`
-	Alerts    []Alert               `json:"alert_groups,omitempty"`
-	Machines  []CompactMachine      `json:"hyphas"`
-	Jobs      []CompactJob          `json:"jobs,omitempty"`
-	Paused    []CompactJob          `json:"paused,omitempty"`
-	Detail    string                `json:"detail"`
-	Local     *CompactLocal         `json:"local,omitempty"`
-	Hosts     map[string]string     `json:"host_states,omitempty"`
+	Replicas []ReplicaDevice   `json:"replicas,omitempty"`
+	Now      time.Time         `json:"now"`
+	Release  string            `json:"queue_release"`
+	Counts   map[string]int    `json:"counts"`
+	Numbers  FleetNumbers      `json:"numbers"`
+	Alerts   []Alert           `json:"alert_groups,omitempty"`
+	Machines []CompactMachine  `json:"hyphas"`
+	Jobs     []CompactJob      `json:"jobs,omitempty"`
+	Paused   []CompactJob      `json:"paused,omitempty"`
+	Detail   string            `json:"detail"`
+	Local    *CompactLocal     `json:"local,omitempty"`
+	Hosts    map[string]string `json:"host_states,omitempty"`
 }
 
 // ReplicaDevice counts process grants. The service checks connection readiness.

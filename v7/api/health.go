@@ -167,7 +167,7 @@ func readyProgress(v contract.View, out *contract.HealthReport) {
 }
 
 func healthOf(v contract.View, project string, from, through time.Time) contract.HealthReport {
-	out := contract.HealthReport{Pipelines: pipelineStatus(v, project), From: from, Through: through, Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
+	out := contract.HealthReport{From: from, Through: through, Now: v.At, Project: project, Machines: []contract.MachineHealth{}}
 	machines := map[string]*machineCapacity{}
 	machine := func(id string) *machineCapacity {
 		if m := machines[id]; m != nil {

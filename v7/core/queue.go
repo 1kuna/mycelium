@@ -302,6 +302,10 @@ func Open(cfg Config) (*Queue, error) {
 	}
 	q.lastSeq = db.Seq()
 	db.Subscribe(q.publish)
+	if err := q.retireLegacyPipelines(); err != nil {
+		q.Close()
+		return nil, err
+	}
 	if err := q.resolveOpened(); err != nil {
 		q.Close()
 		return nil, err
@@ -563,7 +567,7 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	for id, j := range q.jobs {
-		if !pipelineTask(j) {
+		if !j.LegacyPipeline {
 			q.compile(id, j.Spec)
 		}
 	}
@@ -575,9 +579,6 @@ func (q *Queue) load(tx *store.Tx) error {
 // needs) has no variants. The next tick settles the queued job as failed.
 func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.cfg.Variants(s, q.extensionFor(s))
-	if s.AuthoringOrigin == "pipeline_replica" {
-		v = contract.ResidentVariants(v)
-	}
 	if len(q.rebuildFor()) == 0 && !q.runsRebuilt(id) {
 		v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
 	}
@@ -963,7 +964,7 @@ func (w *txn) install() {
 			delete(q.pieces, id)
 			delete(q.specRefusals, id)
 		} else {
-			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || w.before[id] == "") {
+			if _, ok := q.variants[id]; !ok || w.before[id] == "" {
 				q.compile(id, j.Spec)
 			}
 			q.jobs[id] = j

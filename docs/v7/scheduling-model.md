@@ -6,7 +6,7 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
 
 ## Stopping holders
 
-Use the same rules for ordinary attempts, interactive servers and resident
+Use the same rules for ordinary attempts, interactive servers and their
 replicas. A stop can change the expected start of a waiter, the disposition
 of the stopped work, and eventually the physical ledger. Each has its own
 evidence.
@@ -123,13 +123,13 @@ evidence.
 
 These rules aren't all built. [#3034](https://github.com/1kuna/mycelium/issues/3034) lists what is missing.
 
-The same path handles mailbox drain, RAM pressure, preemption, rank reclaim,
+The same path handles RAM pressure, preemption, rank reclaim,
 scarce-host yield, explicit yield, cancel, leave, owner
 move, maintenance and stale-tree cleanup. A freeze alone gives no release
 forecast. Sleep transfers work under custody, then any returning tree uses
 the same cleanup path. Worker re-exec adopts trees. Upgrade drains use
 maintenance. `StopSplit` and `StopUpgrade` have no directive producer. Wall
-limits, the per-attempt memory cap, mailbox errors, sidecar startup or
+limits, the per-attempt memory cap, sidecar startup or
 readiness failures, and supervisor loss are fault paths even when they
 trigger the same teardown. A refusal with no tree needs no signal.
 
@@ -137,16 +137,8 @@ trigger the same teardown. A refusal with no tree needs no signal.
 
 | Review case | Expected outcome |
 | --- | --- |
-| r1 · Shared batch scratch | Give each task its own scratch and temp paths. A scoped receipt attests only to the verified task paths. The process and shared state are still shared. |
-| r1–r2 · Silent or replaced resident | Expire and reconcile each lease under custody. A replacement fences the old lease alone. Exact whole-tree cleanup can attest to deletion after replacement. |
-| r1–r2 · Stuck batch or one draining card | Close pulls and request exit without waiting for a batch result. Exact release can meet `start_by`. A stuck only card stays charged and the absolute deadline still binds. |
-| r1 · Hidden spare and unsupported placement | Spare replicas never start task deadline clocks or fail unrelated work. Reject unsupported pipeline-level placement and honor the stage recipe's placement. |
-| r1, r6 · RAM move with a live batch | Pure measured pressure requeues uncommitted leases without spending retries. Preserve accepted results and wait for freshly sampled RAM after exit. |
-| r1 · Malformed task result | Fail only that lease. Unrelated items in the batch can finish. |
-| r2, r7 · Task-only cancel in every custody mode | Fence the task result, then settle `cancel --wait` on exact scoped deletion. The resident and sibling leases continue. |
-| r2 · Lease recovery with a full downstream queue | Restore a lease only if its downstream room can be reserved again in the same transaction. |
-| r3 · Older drain beside a busy replica | Use the draining card's credible forecast before ordering a busy replica to yield. Reopened downstream room can start a replacement on a free card. |
-| r3–r4 · Sidecar exits during SIGTERM or fails independently | Expected shutdown leaves queued tasks ready. An independent failure retains its cause. |
+| r3 · Older drain beside a busy replica | Use the draining card's credible forecast before ordering a busy replica to yield. |
+| r3–r4 · Sidecar exits during SIGTERM or fails independently | An independent failure retains its cause. |
 | r3–r4, r6–r8 · Restart, missing stop time, signal error or failed journal | Keep the first window and stop evidence through adoption and exact cleanup. Unknown stops give no new credit. A checked live tree can receive a failed SIGTERM again. |
 | r4–r5, #3035 · Stalled drain or local memory stop on XPU | Route around the stop after its first window or when it cannot meet an absolute start deadline. Ask an eligible alternate to yield. Wait for exact release and a fresh memory check. |
 | r4–r6 · OOM during drain or memory move | Retain the OOM and kernel peak. Only a verified RAM move with a higher feasible reservation gets a free memory retry. |
@@ -156,7 +148,6 @@ trigger the same teardown. A refusal with no tree needs no signal.
 | r6 · Alternate route changes while a yield is pending | Keep one alternate in flight per waiter until its exact release or original deadline, even across restart. |
 | r6 · Three XPU hosts and six-second control windows | A queue-ordered stop without a save has delivery, shutdown and report windows. Another live host is spared at seconds six and twelve while the first release is still forecast. |
 | r7–r8 · Three-card waiter on four cards | Fence the free card and each partial release. Exclude an overdue drain and ask the remaining eligible holder to yield. Start on the first exact fitting three-card set. |
-| r8 · One busy replica, one ready task and another free card | The busy batch covers zero ready work. Admit another fitting replica when downstream room exists. |
 
 ## Verification
 

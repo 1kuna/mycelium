@@ -119,11 +119,14 @@ const jobInputs = "json_extract(data, '$.inputs')"
 // latter can't read the former, and must not: it would run the job without them.
 type storedJob struct {
 	Job
-	Spec storedSpec `json:"spec"`
+	Spec          storedSpec      `json:"spec"`
+	Pipeline      json.RawMessage `json:"pipeline,omitempty"`
+	PipelineTasks json.RawMessage `json:"pipeline_tasks,omitempty"`
 }
 
 type storedSpec struct {
 	contract.Spec
+	Pipeline    json.RawMessage   `json:"pipeline,omitempty"`
 	Environment storedEnvironment `json:"environment,omitempty"`
 }
 
@@ -153,9 +156,14 @@ func decodeRow(data []byte) (*Job, json.RawMessage, error) {
 	var row storedJob
 	err := json.Unmarshal(data, &row)
 	j := row.Job
+	j.LegacyPipeline = legacyFieldPresent(row.Pipeline) || legacyFieldPresent(row.PipelineTasks) || legacyFieldPresent(row.Spec.Pipeline) || row.Spec.AuthoringOrigin == "pipeline_replica"
 	j.Spec = row.Spec.Spec
 	j.Spec.Environment = contract.Environment(row.Spec.Environment.environmentFields)
 	return &j, row.Spec.Environment.Files, err
+}
+
+func legacyFieldPresent(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
 }
 
 // DecodeSummary reads a stored job without its input and environment files,

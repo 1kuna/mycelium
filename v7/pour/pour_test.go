@@ -1545,7 +1545,7 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 		t.Fatalf("trials %+v, builds %+v", pl.Trials, pl.Builds)
 	}
 	for name, serve := range map[string]func(*contract.JobView){
-		"replica": func(j *contract.JobView) { j.Replica = true }, "resident": func(j *contract.JobView) { j.ResidentStage = true },
+		"replica":     func(j *contract.JobView) { j.Replica = true },
 		"interactive": func(j *contract.JobView) { j.Class, j.WallTime = "interactive", 0 },
 	} {
 		s = w.snapshot()

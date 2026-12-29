@@ -18,8 +18,8 @@ environment: {backend: npm, lock_file: package-lock.json}         # npm (with pa
 ```
 
 Use one of these filenames. Entries resolve `lock_file` from the project
-root. For `myce spec check --resolve` and `myce submit`, jobs and pipeline
-stages resolve it from the directory containing the job file. Keep the lock
+root. For `myce spec check --resolve` and `myce submit`, jobs
+resolve it from the directory containing the job file. Keep the lock
 and its companions inside that directory. `--files-from` sets the base for
 `inputs` only. The queue freezes the submitted bytes into the job.
 Each file is limited to 1 MiB. Optional

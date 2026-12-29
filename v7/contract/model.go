@@ -90,10 +90,9 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
-	RAMProbes      bool   `json:"ram_probes,omitempty"` // worker supports enforced limits on native CPU payloads
-	ResidentStages bool   `json:"resident_stages,omitempty"`
-	BinarySHA256   string `json:"binary_sha256,omitempty"`
-	WorkerService  string `json:"worker_service,omitempty"`
+	RAMProbes     bool   `json:"ram_probes,omitempty"` // worker supports enforced limits on native CPU payloads
+	BinarySHA256  string `json:"binary_sha256,omitempty"`
+	WorkerService string `json:"worker_service,omitempty"`
 
 	Kind         MachineKind       `json:"kind"`
 	Lanes        []ExecutionLane   `json:"lanes,omitempty"`
@@ -1230,7 +1229,7 @@ func (m *MachineView) TransferHints() map[string]bool {
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.Ephemeral}
-	if j.Class != "production" && j.Class != "interactive" && !j.Replica && !j.ResidentStage && !j.ProductionHelper && j.RAMLimit == 0 {
+	if j.Class != "production" && j.Class != "interactive" && !j.Replica && !j.ProductionHelper && j.RAMLimit == 0 {
 		input.CheckoutMemory = j.CheckoutMemory
 	}
 	d := j.SetupDisk
@@ -1440,9 +1439,8 @@ type JobView struct {
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
-	ResidentStage bool
-	Entry         string `json:",omitempty"`
-	PortField     string `json:",omitempty"`
+	Entry         string         `json:",omitempty"`
+	PortField     string         `json:",omitempty"`
 
 	Opening       *Opening `json:",omitempty"`
 	ID            string
@@ -1456,7 +1454,7 @@ type JobView struct {
 	Deadline      *time.Time
 	StartBy       *time.Time
 	GiveUpAt      *time.Time
-	Stage         int // pipeline depth: later stages of a started pipeline go first (within project)
+	Stage         int // dependency depth within the project
 	Priority      string
 	Work          WorkKey
 	MemoryWork    WorkKey
@@ -2141,21 +2139,20 @@ type Start struct {
 type StopCause string
 
 const (
-	StopPreempt  StopCause = "preempt"      // higher tier needs the room
-	StopRank     StopCause = "rank"         // higher priority in the same class band
-	StopYield    StopCause = "scarce_yield" // portable work leaves a scarce host
-	StopMemory   StopCause = "memory"       // memory v2 R4
-	StopOwner    StopCause = "owner"        // owner return / pressure (worker freezes first)
-	StopLeave    StopCause = "leave"
-	StopOff      StopCause = "maintenance"
-	StopUpgrade  StopCause = "upgrade"
-	StopCancel   StopCause = "cancel"
-	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
-	StopPipeline StopCause = "resident_retire"
-	StopSidecar  StopCause = "sidecar_failed"
-	StopPause    StopCause = "pause" // myce pause --yield
-	StopForm     StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
-	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
+	StopPreempt StopCause = "preempt"      // higher tier needs the room
+	StopRank    StopCause = "rank"         // higher priority in the same class band
+	StopYield   StopCause = "scarce_yield" // portable work leaves a scarce host
+	StopMemory  StopCause = "memory"       // memory v2 R4
+	StopOwner   StopCause = "owner"        // owner return / pressure (worker freezes first)
+	StopLeave   StopCause = "leave"
+	StopOff     StopCause = "maintenance"
+	StopUpgrade StopCause = "upgrade"
+	StopCancel  StopCause = "cancel"
+	StopSplit   StopCause = "split" // network-split duplicate (keep the newest save)
+	StopSidecar StopCause = "sidecar_failed"
+	StopPause   StopCause = "pause" // myce pause --yield
+	StopForm    StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
+	StopMove    StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
 )
 
 type Stop struct {

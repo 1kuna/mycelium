@@ -141,13 +141,11 @@ func (s *Spec) NormalizeClass() error {
 	return nil
 }
 
-// ValidateSubmissionPriority handles the optional initial priority. A
-// pipeline's task commits let its residents yield between attempts.
+// ValidateSubmissionPriority handles the optional initial priority.
 func (s Spec) ValidateSubmissionPriority() error {
 	if s.JobPriority == "" {
 		return nil
 	}
-	s.Preemptible = s.Preemptible || s.Pipeline != nil
 	return s.ValidatePriority(s.JobPriority)
 }
 
@@ -174,7 +172,7 @@ func (s *Spec) ValidateReferences() error {
 		findings = append(findings, foldErr("job_reference_invalid", "trial", "use the identity from qualification for a keyed reference trial on one machine and target"))
 	}
 	if len(s.Reference) != 0 {
-		if extension || s.Execution != nil || s.After != nil || s.Pipeline != nil || s.FanOut != nil ||
+		if extension || s.Execution != nil || s.After != nil || s.FanOut != nil ||
 			len(s.Args) != 0 || len(s.SharedInputs) != 0 || len(s.ModelSnapshots) != 0 || s.Resumable || s.EffectiveClass() == "production" {
 			findings = append(findings, foldErr("job_reference_invalid", "reference", "use a single non-production command with frozen file inputs, or an adapter with native qualification and separate production approval"))
 		}

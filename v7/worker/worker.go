@@ -1165,7 +1165,6 @@ func (w *worker) cycle(ctx context.Context) {
 	// Inventory can change while the queue acknowledges an earlier report.
 	if c.Inventory != nil {
 		current := w.inventory
-		_, current.ResidentStages = w.cfg.API.(contract.PipelineControl)
 		w.sentInv = sameInventory(*c.Inventory, current)
 	}
 	if !w.saved {
@@ -2231,7 +2230,6 @@ func (w *worker) checkin() contract.Checkin {
 	w.reportFreshHost = w.hostProbes != 0
 	if !w.sentInv {
 		inv := w.inventory
-		_, inv.ResidentStages = w.cfg.API.(contract.PipelineControl)
 		c.Inventory = &inv
 	}
 	for _, a := range w.attempts {

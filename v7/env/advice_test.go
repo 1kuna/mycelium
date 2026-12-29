@@ -2,6 +2,7 @@ package env
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -117,35 +118,6 @@ func TestResolveChecksSchedulingBeforeOfferingTargets(t *testing.T) {
 			}
 		} else if len(r.Targets) != 0 || len(r.Findings) != 1 || r.Findings[0].Field != tc.field {
 			t.Errorf("%s: got %d targets and %+v", tc.spec, len(r.Targets), r.Findings)
-		}
-	}
-}
-
-func TestResolveRejectsInvalidPipelineBeforePlacement(t *testing.T) {
-	const valid = `{"spec":{"project":"p","submission_key":"key","job_priority":"low","pipeline":{
-		"stages":[{"name":"infer","job":{"run":{"command":["work"]}},
-			"batch":{"protocol":1,"max_items":1}}],
-		"tasks":[{"key":"one"}]}}}`
-	for _, tc := range []struct{ old, replacement, field string }{
-		{`"submission_key":"key",`, "", "submission_key"},
-		{`"project":"p"`, `"project":"p","allowed_machines":["w"]`, "allowed_machines"},
-		{`"run":`, `"pipeline":{},"run":`, "pipeline.stages[0].job"},
-		{`"run":`, `"isolation":"ci","run":`, "pipeline.stages[0].job.isolation"},
-		{`"protocol":1`, `"protocol":0`, "pipeline.stages[0].batch"},
-		{`"name":"infer"`, `"name":"infer","from":{"x":"out"}`, "pipeline.stages[0].from"},
-		{`["work"]`, `[]`, "pipeline.stages[0].job.run"},
-		{`{"key":"one"}`, `{"key":"one"},{"key":"one"}`, "pipeline.tasks.key"},
-		{`"key":"one"`, `"key":"one","units":{"missing":1}`, "pipeline.tasks.units"},
-		{`"key":"one"`, `"key":"one","inputs":[{"stage":"infer","name":"dir"},{"stage":"infer","name":"dir/item"}]`, "pipeline.tasks.inputs"},
-	} {
-		body := strings.Replace(valid, tc.old, tc.replacement, 1)
-		out, err := Resolve(t.Context(), []byte(body), fleet())
-		if err != nil {
-			t.Fatal(err)
-		}
-		r := out.(ResolveReport)
-		if len(r.Resolved) != 0 || len(r.Targets) != 0 || len(r.Findings) != 1 || r.Findings[0].Field != tc.field {
-			t.Errorf("invalid %s: got %d targets and %+v", tc.field, len(r.Targets), r.Findings)
 		}
 	}
 }
@@ -1066,5 +1038,13 @@ func TestAdviceRespectsProjectClassMachines(t *testing.T) {
 				t.Fatalf("job portability: %+v", report)
 			}
 		})
+	}
+}
+
+func TestResolveRetiredPipelineExplainsMigration(t *testing.T) {
+	_, err := Resolve(t.Context(), []byte(`{"spec":{"pipeline":null}}`), fleet())
+	var api *contract.APIError
+	if !errors.As(err, &api) || api.Field != "pipeline" || api.Message != contract.PipelineRemoved {
+		t.Fatalf("expected pipeline migration error, got %v", err)
 	}
 }

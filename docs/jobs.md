@@ -144,7 +144,7 @@ advanced:
 | `logs` | `keep` | `none` discards stdout and stderr and still reports the exit code and cause |
 
 With `logs: none`, Mycelium skips silence-based stall warnings. The
-setting applies to each piece and to all stages when set on a pipeline.
+setting applies to each piece.
 Files the command writes, including its declared outputs and logs kept by
 an external container engine, follow their own storage rules.
 
@@ -168,6 +168,10 @@ private temp directory as `HOME`, and `CFFIXED_USER_HOME` matches it so system
 frameworks such as Vision can keep their per-user caches there.
 
 ## Plain-command pieces
+
+To reuse expensive setup, such as loading a model, run a single command that
+loops over the items. Use fan-out pieces when each item needs its own result
+and retry. Use an `after:` job to consume their outputs.
 
 For `myce submit job.yaml`, put the pieces under `fan_out`. Each piece
 appends its arguments to the command.

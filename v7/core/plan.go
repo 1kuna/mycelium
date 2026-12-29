@@ -64,9 +64,6 @@ func (q *Queue) planPass() error {
 	defer q.planMu.Unlock()
 	q.lockForPlan()
 	defer q.mu.Unlock()
-	if err := q.syncPipelineResidents(); err != nil {
-		return err
-	}
 	publish, hints, err := q.stagePlan()
 	if err == nil {
 		publish()
@@ -320,15 +317,6 @@ func (q *Queue) snapshot() contract.Snapshot {
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
-	residentRecovering := map[string]bool{}
-	for _, j := range q.jobs {
-		if activePipelineItem(j) {
-			ref := j.Pipeline.Attempts[j.Attempt-1].Replica
-			if pipelineRecoveryPending(q.attempts[store.AttemptID(ref)]) {
-				residentRecovering[ref.Job] = true
-			}
-		}
-	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
 		j := q.jobs[a.Ref.Job]
@@ -371,7 +359,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 		}
 	}
 	for _, j := range q.jobs {
-		if len(j.Children) > 0 || pipelineTask(j) || residentRecovering[j.ID] {
+		if len(j.Children) > 0 {
 			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
@@ -662,10 +650,6 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 			break
 		}
 	}
-	if pipelineResident(j) {
-		v.ResidentStage = true
-		v.Stage = j.Pipeline.Index
-	}
 	v.Reason = coreReason(j)
 	// Wait for cleanup while the failed launch's custodian is connected.
 	// After machine loss the refusal proves the command never started.
@@ -938,27 +922,14 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a.ForecastStart = st.ForecastStart
 	// Bind physical identity when granting, before a new inventory can
 	// remap a selector on first delivery or a lost-reply retry.
-	bindResident := pipelineResident(wj)
 	if identity := wj.Spec.CheckIdentity(); identity != "" && len(st.Devices) == 1 {
 		a.DeviceIdentities = map[string]string{st.Devices[0]: identity}
 	} else if len(st.Devices) != 0 {
 		a.DeviceIdentities = make(map[string]string, len(st.Devices))
-		if bindResident {
-			a.PipelineFingerprints = make(map[string]string, len(st.Devices))
-		}
 		for _, d := range m.rec.Inventory.Devices {
 			if slices.Contains(st.Devices, d.ID) {
 				a.DeviceIdentities[d.ID] = d.Identity
-				if bindResident {
-					a.PipelineFingerprints[d.ID] = d.Fingerprint
-				}
 			}
-		}
-	}
-	if pipelineResident(wj) {
-		a.PipelineParent = wj.Pipeline.Pipeline
-		if parent := w.view(a.PipelineParent); parent != nil && !parent.PiecesRan {
-			w.job(parent.ID).PiecesRan = true
 		}
 	}
 	a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}

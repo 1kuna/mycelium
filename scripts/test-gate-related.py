@@ -48,8 +48,7 @@ class SelectorTests(unittest.TestCase):
     def test_quick_checks_edited_tools_and_executable_docs(self):
         for path, suite in (("scripts/dev.py", "@dev"),
                             ("skills/mycelium/scripts/go-cache-seed.py", "@go-cache-seed"),
-                            ("examples/quickstart.yaml", "@python-client"),
-                            ("docs/v7/pipelines.md", "v7/author")):
+                            ("examples/quickstart.yaml", "@python-client")):
             with self.subTest(path=path):
                 self.assertIn(suite, self.selection([path]))
 
@@ -119,7 +118,6 @@ class PullRequestSelectorTests(unittest.TestCase):
 
     def test_prose_and_executable_documents_have_distinct_consumers(self):
         self.assertEqual(self.selection("README.md", "docs/operations.md", "docs/assets/how-it-works.svg"), [])
-        self.assertEqual(self.selection("docs/v7/pipelines.md"), ["v7/author"])
         self.assertEqual(self.selection("examples/quickstart-input/hello.txt"), ["@python-client"])
 
     def test_embedded_skill_reaches_go_consumers_and_executable_guides_reach_python(self):

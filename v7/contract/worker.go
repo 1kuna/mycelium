@@ -906,7 +906,7 @@ type Launch struct {
 	Trial                 string          `json:"trial,omitempty"` // TrialCheck or TrialNoise: the result is compared, never delivered
 	ComparisonFingerprint string          `json:"comparison_fingerprint,omitempty"`
 	CacheOutputs          bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
-	Pipeline              *PipelineLaunch `json:"pipeline,omitempty"`
+	LegacyPipeline        json.RawMessage `json:"pipeline,omitempty"`
 	// Local to the worker. Only a verified pin can supply file paths.
 	InputFile            string         `json:"-"`
 	Pin                  *LaunchVersion `json:"-"`
@@ -1121,4 +1121,9 @@ type WorkerAPI interface {
 	PublishCheckpoint(ctx context.Context, p CheckpointPublication) (CheckpointAck, error)
 	AppendLogs(ctx context.Context, b LogBatch) error
 	Sleep(ctx context.Context, n SleepNotice) error
+}
+
+// IsLegacyPipeline detects offers or custody records from an older worker or queue.
+func (l *Launch) IsLegacyPipeline() bool {
+	return len(l.LegacyPipeline) > 0 && string(l.LegacyPipeline) != "null"
 }

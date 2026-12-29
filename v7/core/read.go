@@ -234,11 +234,6 @@ func (q *Queue) livePieces(j *store.Job) family {
 		}
 	}
 	f.live = map[string]bool{}
-	for _, p := range f.pieces {
-		if q.holdsPipelineItem(nil, q.jobs[p.id]) {
-			f.live[p.id] = true
-		}
-	}
 	for _, a := range q.attempts {
 		f.live[a.Ref.Job] = true
 	}
@@ -367,15 +362,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.Copies = append(out.Copies, attemptCopy(j.NewestSave(), a))
 		}
 	}
-	if pipelineTask(j) && j.Attempt > 0 {
-		a := j.Pipeline.Attempts[j.Attempt-1]
-		out.Machine, out.AssignedAt, out.StartedAt = a.Machine, &a.LeasedAt, a.Timing.StartedAt
-		out.ReleaseConfirmed = !q.holdsPipelineItem(nil, j)
-	}
 	if cur != nil {
-		if pipelineResident(j) {
-			out.Pipeline.ReadyAt = cur.PipelineReadyAt
-		}
 		current(&out, j.NewestSave(), cur)
 		if out.Reason == "" {
 			out.Reason = q.setupStatus(j, cur)
@@ -631,10 +618,7 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if j.State == contract.StateStopping && r != nil && r.Code != contract.ReasonReleasing {
 		return nil
 	}
-	if r == nil {
-		return q.pipelineWaitReason(j)
-	}
-	if q.planPolicyRevision != q.policy.Revision {
+	if r != nil && q.planPolicyRevision != q.policy.Revision {
 		r.VariantAdvice = nil
 	}
 	return r
@@ -896,11 +880,6 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	if j.Trial == nil { // nobody uses what a trial makes
 		out.RebuiltBy = j.MadeRebuilt()
 	}
-	out.PipelineTasks = j.PipelineTasks
-	if j.Pipeline != nil {
-		member := j.Pipeline.PipelineJob
-		out.Pipeline = &member
-	}
 	out.Spec.JobPriority = cmp.Or(j.Priority, "normal")
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
@@ -923,7 +902,6 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}
 	}
 	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
-		j.State == contract.StateFailed && (pipelineTask(j) || len(j.PipelineTasks) != 0) ||
 		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired || j.Diagnostic == contract.CodeResultRebuilt {
 		out.Next = out.FailureAction()
 	}

@@ -261,7 +261,7 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Queue = contract.QueueID(n.Queue.ID())
 	o.FeedbackDir = state.InboxDir(n.cfg.DB)
 	o.RecordRetention = n.Queue.RecordRetentionHealth
-	o.Pipeline, o.CheckinHints = n.Queue, n.Queue
+	o.CheckinHints = n.Queue
 	o.Standbys = seatRoutes(n.members)
 	if n.members != nil {
 		o.Seats, o.Holders = n.members.Seats, n.members.group.Holders

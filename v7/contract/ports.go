@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// RequestBodyLimit bounds a JSON control request, including a recovered
-// resident settlement. File contents travel separately through the store.
+// RequestBodyLimit bounds a JSON control request. File contents travel
+// separately through the store.
 const RequestBodyLimit = 64 << 20
 
 // A command can also carry identity fields and framing. A worker that

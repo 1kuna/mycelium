@@ -278,7 +278,6 @@ func TestGPUForms(t *testing.T) {
 		"compared with files":  {contract.Spec{Needs: on("xpu"), Environment: env(torch), Reference: contract.FileManifest{"r.json": {}}}, nil},
 		"a chosen platform":    {contract.Spec{Needs: on("xpu"), Environment: env(torch), OnlyPlatform: true}, nil},
 		"production":           {contract.Spec{Needs: on("xpu"), Environment: env(torch), Class: "production"}, nil},
-		"a pipeline's stage":   {contract.Spec{Needs: on("xpu"), Environment: env(torch), AuthoringOrigin: "pipeline_replica"}, nil},
 		"processor work alone": {contract.Spec{Environment: env(torch)}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {

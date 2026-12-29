@@ -366,7 +366,7 @@ func (p *pass) describe(m *machine, h *hold) {
 
 // serves reports work that runs until it is told to stop.
 func serves(v *contract.JobView) bool {
-	return v.Replica || v.ResidentStage || v.Class == "interactive" && v.WallTime == 0
+	return v.Replica || v.Class == "interactive" && v.WallTime == 0
 }
 
 // used says whether people or agents work on m themselves. Jobs there slow

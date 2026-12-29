@@ -27,7 +27,6 @@ import (
 type spec struct {
 	Reference           manifest                 `json:"reference,omitempty" yaml:"-"`
 	VerifiedOnly        bool                     `json:"verified_only,omitempty" yaml:"-"`
-	Pipeline            *pipelineSpec            `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
 	Supersedes          string                   `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	CheckpointPolicy    string                   `json:"checkpoint_policy,omitempty" yaml:"-"`
 	AuthoringOrigin     string                   `json:"authoring_origin,omitempty" yaml:"-"`

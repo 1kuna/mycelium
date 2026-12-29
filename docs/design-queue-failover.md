@@ -242,8 +242,7 @@ ahead. These fetches keep the same order, and at most two of four are over 1 GiB
 The queue's own copy can be the bad one. The queue decides that by reading it:
 wrong bytes count at once, and a read error after 30 s. If no good copy is left,
 the decision is refused with `file_store_busy`, and the sender uploads the file
-again, which replaces the damaged bytes. If the sender is a pipeline stage, which
-has deleted its files by then, the item runs again.
+again, which replaces the damaged bytes.
 
 A download of wrong bytes with no other copy fails at once with `file_damaged`.
 After a read error it's tried again, because a disk may recover. Before a decision

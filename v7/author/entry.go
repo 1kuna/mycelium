@@ -901,25 +901,22 @@ func Batch(path string) (contract.Submission, error) {
 func decodeBatch(data []byte, path string) (contract.Submission, error) {
 	var s spec
 	if err := strict(data, &s); err != nil {
+		var unknown *yaml.TypeError
+		if errors.As(err, &unknown) && slices.ContainsFunc(unknown.Errors, func(field string) bool {
+			return strings.HasSuffix(field, ": field pipeline not found in type author.spec")
+		}) {
+			return contract.Submission{}, refusal(64, contract.PipelineRemoved)
+		}
 		return contract.Submission{}, err
 	}
 	if err := s.fold(); err != nil {
 		return contract.Submission{}, err
 	}
-	if s.Pipeline == nil {
-		if err := attachLock(&s.Environment, filepath.Dir(path)); err != nil {
-			return contract.Submission{}, refusal(64, "job_environment_invalid: "+err.Error())
-		}
-	} else if len(s.Inputs) != 0 {
-		return contract.Submission{}, refusal(64, pipelineInputs)
+	if err := attachLock(&s.Environment, filepath.Dir(path)); err != nil {
+		return contract.Submission{}, refusal(64, "job_environment_invalid: "+err.Error())
 	}
 	s.AuthoringOrigin = "job_spec"
 	out := contract.Submission{Spec: s.contract(), LocalInputs: s.Inputs}
-	if s.Pipeline != nil {
-		var err error
-		out.Spec.Pipeline, err = s.Pipeline.lower(path)
-		return out, err
-	}
 	return out, nil
 }
 
@@ -1005,10 +1002,6 @@ func Check(path, entry string) error {
 	if err != nil {
 		return err
 	}
-	if sub.Spec.Pipeline != nil {
-		_, _, err = sub.Spec.PreparePipeline()
-	} else {
-		_, err = sub.Spec.PrepareJob()
-	}
+	_, err = sub.Spec.PrepareJob()
 	return err
 }

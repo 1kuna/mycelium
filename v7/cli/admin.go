@@ -436,14 +436,6 @@ func resolveSubmission(ctx context.Context, s stdio, a *authority, sub contract.
 	if err := advise(ctx, s, a, "/api/resolve", body, &report); err != nil {
 		return err
 	}
-	if sub.Spec.Pipeline != nil {
-		if len(report.Findings) > 0 {
-			return fmt.Errorf("%s: %s", path, report.Findings[0].Problem)
-		}
-		if len(report.Targets) > 0 && report.Targets[0].Stage == "" {
-			return errors.New("this queue did not check individual pipeline stages, use a v8 queue")
-		}
-	}
 	if !slices.ContainsFunc(report.Targets, func(t env.ResolveTarget) bool { return t.Eligible }) {
 		if h := report.Hold; h != nil && h.Kind == contract.ReasonParityRequired {
 			return fmt.Errorf("%s: %s. %s", path, h.Detail, h.Next)

@@ -27,9 +27,6 @@ const (
 	settleCancellation
 	markUpstream
 	priorityChild
-	failResidentItems
-	failResidentItem
-	ackPipelineDeletion
 )
 
 type jobTask struct {
@@ -64,7 +61,7 @@ func (t jobTask) advance(g *memoryGraph) {
 		t.Offset++
 		id = j.Children[len(j.Children)-int(t.Offset)]
 	} else {
-		if t.Op == cancelDependent && j.Parent != "" && !pipelineTask(j) {
+		if t.Op == cancelDependent && j.Parent != "" {
 			// A dependency always names a root. Piece selection is a
 			// separate field, decided when the piece finishes.
 			return

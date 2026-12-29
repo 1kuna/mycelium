@@ -190,7 +190,7 @@ entries:
 [Every kind of lock](https://github.com/1kuna/mycelium/blob/main/docs/environments.md#project-lock-files)
 
 Mycelium doesn't run container images. Lock the software instead, and run a
-server as a [native sidecar](gpu.md#one-card-batch-through-a-resident-model).
+server as a [native sidecar](gpu.md#one-card-reuse-a-model-load).
 
 ### Prebuilt Python wheels
 
@@ -295,9 +295,6 @@ with `myce wait --out DIR PARENT`.
 over. Submit known stages together. If a parent fails or is cancelled, so are
 the stages waiting on it.
 [Pieces and stages](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces)
-
-To put many items through one loaded model, use a
-[pipeline](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md).
 
 ## Less common
 

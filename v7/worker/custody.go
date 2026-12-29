@@ -627,6 +627,8 @@ func (w *worker) recover(ctx context.Context) error {
 			w.beginDeviceUse(a, false)
 			if r, ok := a.previousStop(); ok {
 				w.haltLocked(a, r)
+			} else if a.launch.IsLegacyPipeline() {
+				w.haltLocked(a, stopReq{cause: contract.StopCancel})
 			}
 		}
 		w.wg.Add(1)

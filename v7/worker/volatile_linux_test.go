@@ -49,7 +49,7 @@ func TestTranslatedReportSurvivesCommand(t *testing.T) {
 	p, err := run.New(run.Config{}).Start(t.Context(), contract.ProcessSpec{
 		Ref: contract.AttemptRef{Job: "translated", Attempt: 1}, Dirs: a.dirs, Env: env, Cores: 1, Isolation: "sandboxed",
 		Command:           []string{"/bin/sh", "-ec", `echo '{"checked":3,"random_ops":2}' > "$ANYGPU_LOG/1.json"`},
-		PreserveScratch:   workerUsesScratch(&a.launch),
+		PreserveScratch:   gpuForm(&a.launch),
 		EnvironmentStatus: func(v contract.EnvironmentView) { status = v },
 	})
 	if err != nil {

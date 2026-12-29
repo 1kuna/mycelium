@@ -146,22 +146,3 @@ spend no infrastructure retry. If no retry remains, expiry settles the job
 at once. A recovered attempt contributes one observation when it settles.
 The queue commits custody and accounting changes together, uses the injected
 clock, and verifies file bytes outside the queue lock.
-
-## Pipeline task leases
-
-A resident replica's grant tracks its process tree and resources. Each task
-lease inside the replica has its own result fence, keyed by task attempt,
-replica attempt, machine, and session. Committing a replacement task lease
-closes the previous lease's fence in that transaction, even if the pull
-reply is lost. It does not close sibling task fences.
-
-A returning replica's proof identifies the exact replica attempt. It
-allows the queue to reconcile that replica's outstanding task leases one
-by one. An expired lease can resume under the proving session only if the
-task still has that lease and no replacement lease committed. A live proof
-allows a still-held lease to resume. An exit proof can admit a pending
-result for an exact lease that the replica still owns. A committed task
-result or replacement lease stays fenced, including across replica
-recovery. Task output verification rechecks the individual fence before
-commit. Releasing the replica's reservation still requires physical release
-evidence for its tree and devices.

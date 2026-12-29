@@ -136,9 +136,7 @@ def pr_suites(paths):
         elif path in {"examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}:
             tests.add("@python-client")
         elif path.endswith(".md") and (directory == "." or path.startswith("docs/")):
-            # The quick gate already checks the Markdown links.
-            if path == "docs/v7/pipelines.md":
-                tests.add("v7/author")
+            continue  # The quick gate already checks Markdown links.
         elif path == "docs/assets/how-it-works.svg":
             continue
         elif path.endswith(".go"):
@@ -225,8 +223,6 @@ def select(base):
     if (any(path.startswith(("clients/python/", "skills/")) for path in paths)
             or paths & {"examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}):
         selection["@python-client"] = "."
-    if "docs/v7/pipelines.md" in paths:
-        selection["v7/author"] = "."
     if paths & {"scripts/dev.py", "scripts/dev.sh", "scripts/test-dev.py"}:
         selection["@dev"] = "."
     if paths & {"skills/mycelium/scripts/go-cache-seed.py", "scripts/test-go-cache-seed.py"}:

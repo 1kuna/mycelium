@@ -874,9 +874,6 @@ func (q *Queue) held() map[string]bool {
 			hold(refs(stored(j.Spec)))
 		}
 		hold(refs(j.Outputs))
-		if j.Pipeline != nil && j.Pipeline.Prepared != nil {
-			hold(refs(j.Pipeline.Prepared.Outputs))
-		}
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))
 		}

@@ -33,7 +33,6 @@ import (
 // set; Resolve and Portability likewise.
 type Options struct {
 	FeedbackDir     string // private inbox on the storage authority
-	Pipeline        contract.PipelineControl
 	CheckinHints    contract.CheckinHints
 	Token           string
 	Fingerprint     string // pinned joining identity, echoed by /api/ping
@@ -301,6 +300,9 @@ func decodeWith(w http.ResponseWriter, r *http.Request, v any, parse func([]byte
 	e := refusal(http.StatusBadRequest, contract.CodeRequestInvalid)
 	e.Message = message
 	e.Field = unknownField(err)
+	if e.Field == "pipeline" {
+		e.Message = contract.PipelineRemoved
+	}
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) && typeErr.Field != "" {
 		e.Field = typeErr.Field

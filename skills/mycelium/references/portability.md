@@ -164,7 +164,6 @@ Run `myce portability --all --summary` from the project root when creating or ch
 
 Use `myce run --resolve --summary -- COMMAND ARGS` or `myce run --entry NAME --resolve --summary -- ARGS` with the intended inputs and class. Check `targets[].reason` for blockers and `resource_wait` for current constraints on an eligible route. Omit `--summary` for individual worker reports and command discovery.
 
-For a resident pipeline, run `myce spec check --resolve pipeline.yaml`. Every stage needs a route. Read `targets[].stage` and `findings`. Use uploaded file references on stages and tasks.
 
 ## Same digits on every machine
 

@@ -45,7 +45,7 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 	}
 	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
 	if a == nil || j.State != contract.StateRunning || a.StartedAt == nil || !a.Executable() || a.Stop != nil ||
-		j.Pipeline != nil || j.Spec.EffectiveClass() == "interactive" {
+		j.Spec.EffectiveClass() == "interactive" {
 		return nil
 	}
 	r := q.reading(a)

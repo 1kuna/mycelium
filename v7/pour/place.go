@@ -282,7 +282,7 @@ func (p *pass) shape(j *job) string {
 func (j *job) shaped() string {
 	v := j.v
 	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" ||
-		v.Running != nil || v.Replica || v.ResidentStage || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" {
+		v.Running != nil || v.Replica || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" {
 		return v.ID
 	}
 	var b strings.Builder
@@ -397,7 +397,7 @@ func (p *pass) probeRAM(routes []*route) choice {
 	for _, r := range routes {
 		v, m := r.j.v, r.m
 		if m.cpuPeak == 0 || !r.open() || !r.guessed || r.squeezed || r.width != 0 || r.guest != "" ||
-			v.Running != nil || v.RAMProbeTried || v.RAMLimit != 0 || v.Replica || v.ResidentStage || v.Spare ||
+			v.Running != nil || v.RAMProbeTried || v.RAMLimit != 0 || v.Replica || v.Spare ||
 			v.Class == "production" || v.Class == "interactive" ||
 			!m.v.Inventory.EnforcesRAMProbe(*r.v) ||
 			slices.ContainsFunc(v.Variants, func(x contract.Variant) bool {
@@ -581,7 +581,7 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 // hardEnd is when h is gone whatever it does; zero when nothing says.
 func (p *pass) hardEnd(h *hold) time.Time {
 	v := h.j.v
-	if v.WallTime == 0 || v.Replica || v.ResidentStage || v.Resumable {
+	if v.WallTime == 0 || v.Replica || v.Resumable {
 		return time.Time{}
 	}
 	return later(p.now, h.start).Add(max(0, v.WallTime-max(0, p.now.Sub(h.start))))

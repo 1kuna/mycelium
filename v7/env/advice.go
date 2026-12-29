@@ -43,7 +43,6 @@ type ResolveReport struct {
 }
 
 type ResolveTarget struct {
-	Stage          string                   `json:"stage,omitempty"`
 	ResourceWait   string                   `json:"resource_wait,omitempty"`
 	Comparison     string                   `json:"comparison,omitempty"`
 	Devices        []string                 `json:"devices,omitempty"`
@@ -75,12 +74,21 @@ func decode(body []byte, v any) error {
 
 // Resolve distinguishes eligible targets from current resource waits.
 func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
-	var req resolveRequest
+	var req struct {
+		resolveRequest
+		Spec struct {
+			contract.Spec
+			Pipeline json.RawMessage `json:"pipeline"`
+		} `json:"spec"`
+	}
 	if err := decode(body, &req); err != nil {
 		return nil, err
 	}
 	report := ResolveReport{ObservedAt: v.At, Resolved: []string{}, Targets: []ResolveTarget{}, Findings: []ResolveFinding{}, Notes: []string{}}
-	s := req.Spec
+	if len(req.Spec.Pipeline) > 0 {
+		return nil, &contract.APIError{Status: 400, Code: contract.CodeRequestInvalid, Field: "pipeline", Message: contract.PipelineRemoved}
+	}
+	s := req.Spec.Spec
 	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
 		report.Findings = append(report.Findings, ResolveFinding{Field: "advanced", Side: "submitter", Problem: err.Error(), Fix: "correct the advanced section"})
 		return report, nil
@@ -100,7 +108,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	checks := []error{s.ValidateSubmissionKey(), s.NormalizeClass(), s.ValidateSubmissionPriority()}
 	// Coverage probes may ask about resources alone. An actual command
 	// can also be checked against admission's execution and file rules.
-	if s.Pipeline == nil && (s.Run.Command != nil || s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "") {
+	if s.Run.Command != nil || s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
 		s.FoldDiagnostics()
 		checks = append(checks, s.ValidateJob())
 	} else {
@@ -114,11 +122,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	if len(report.Findings) > start {
 		return report, nil
 	}
-	if s.Pipeline != nil {
-		report.stages(&s, v)
-	} else {
-		report.placements(s, req.Recipe, v)
-	}
+	report.placements(s, req.Recipe, v)
 	return report, nil
 }
 
@@ -133,9 +137,6 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 	}
 	job := previewJob(s, x, &v)
 	var parity *contract.Hold
-	if job.ResidentStage {
-		variants = contract.ResidentVariants(variants)
-	}
 	// Saved grant indexes matter in the queue only. A CPU placeholder
 	// must not hide the missing accelerator implementation in a preview.
 	if slices.ContainsFunc(variants, func(v contract.Variant) bool { return !v.PlatformConflict }) {
@@ -251,44 +252,6 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 		}
 		report.Hold = &contract.Hold{Kind: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Reason: "no machine in the fleet can run this spec now",
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
-	}
-}
-
-// No worker runs the pipeline parent. A different worker may be needed for
-// each stage, and one missing stage blocks the whole pipeline.
-func (report *ResolveReport) stages(parent *contract.Spec, view contract.View) {
-	pipeline, _, err := parent.PreparePipeline()
-	if err != nil {
-		report.Findings = append(report.Findings, finding(err))
-		return
-	}
-	for i, stage := range pipeline.Stages {
-		field := fmt.Sprintf("pipeline.stages[%d].job", i)
-		var r ResolveReport
-		r.placements(stage.Job, nil, view)
-		for _, t := range r.Targets {
-			t.Stage = stage.Name
-			report.Targets = append(report.Targets, t)
-		}
-		for _, f := range r.Findings {
-			f.Field = field + "." + f.Field
-			report.Findings = append(report.Findings, f)
-		}
-		for _, note := range r.Notes {
-			report.Notes = append(report.Notes, stage.Name+": "+note)
-		}
-		if len(r.Resolved) == 0 && len(r.Findings) == 0 {
-			f := ResolveFinding{Field: field, Side: "worker",
-				Problem: "no eligible worker for stage " + stage.Name, Fix: "check the stage's targets and worker requirements"}
-			if r.Hold != nil && r.Hold.Kind == contract.ReasonParityRequired {
-				f.Side, f.Problem, f.Fix = "submitter", stage.Name+": "+r.Hold.Detail, r.Hold.Next
-			}
-			report.Findings = append(report.Findings, f)
-		}
-		report.Resolved = append(report.Resolved, r.Resolved...)
-	}
-	if len(report.Findings) != 0 {
-		report.Resolved = []string{}
 	}
 }
 
@@ -480,7 +443,6 @@ func previewJob(s contract.Spec, x *contract.Extension, view *contract.View) con
 	if !j.Recheck && x.NeedsProductionParity(j.Class) && view.ApprovedKinds != nil {
 		j.ParityKinds = view.ApprovedKinds(j.Project, "extension:"+x.Name)
 	}
-	j.ResidentStage = s.AuthoringOrigin == "pipeline_replica"
 	j.Extension, j.PlacementCost = s.Extension, s.PlacementCost
 	j.RAMLimit = s.ColdRAMLimit()
 	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral

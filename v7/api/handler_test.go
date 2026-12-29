@@ -348,7 +348,6 @@ func allRoutes() []string {
 		contract.RouteWait, contract.RouteStatus, contract.RouteStatusPage, contract.RouteWatch, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
 		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteCheckin, contract.RouteCheckinHint, contract.RouteComplete,
-		contract.RoutePipelinePull, contract.RoutePipelineSettle,
 		contract.RouteEvidence, contract.RoutePrefetch, contract.RouteLaunch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
 		contract.RouteHostState, contract.RoutePolicyGet, contract.RoutePolicySet, contract.RouteParityList, contract.RouteParityAdd,
@@ -682,10 +681,6 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 	whole := true
 	hold := contract.Reason{Code: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Clears: "the producer finishes", By: &at, Next: "wait", Detail: "d", Machine: "m1"}.Hold()
 	j := contract.Job{
-		PipelineTasks: map[string]map[string]string{"task": {"stage": "job-id"}},
-		Pipeline: &contract.PipelineJob{Pipeline: "pipeline-id", Stage: "stage", Task: "task", TaskID: "task-id", ReadyAt: &at,
-			Attempts: []contract.PipelineTaskAttempt{{Replica: contract.AttemptRef{Job: "resident", Attempt: 1},
-				Machine: "m1", LeasedAt: at, DeletedAt: &at, Timing: contract.PipelineTiming{InputReadyAt: &at, StartedAt: &at, FinishedAt: &at}}}},
 		ID: id, State: contract.StateFailed, Revision: 4, Reason: "exit 3", DiagnosticCode: "command_exit",
 		EnvironmentPreparation: &contract.EnvironmentPreparation{Machine: "m1", State: contract.EnvironmentFailed, Detail: "build failed", RetryAt: &at},
 		VariantAdvice:          []string{"test another variant"},
@@ -755,5 +750,14 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "private/dir") {
 		t.Fatalf("reply carries the extension check's directory: %s", w.Body)
+	}
+}
+
+func TestRetiredPipelineSubmissionExplainsMigration(t *testing.T) {
+	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token})
+	w := serve(h, call{method: "POST", path: "/api/jobs", body: `{"project":"p","pipeline":{}}`})
+	reply := decodeBody(t, w)
+	if w.Code != 400 || reply["field"] != "pipeline" || reply["message"] != contract.PipelineRemoved {
+		t.Errorf("status %d, body %s", w.Code, w.Body)
 	}
 }

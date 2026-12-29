@@ -216,7 +216,7 @@ every machine. The planner uses the same rules for placement and read-only expla
 1. **Rank.** Class band, then job priority. Then a job whose gathered room is
    due, so what others gave up for it isn't wasted. Then the project that has
    used the least lately (24-hour half-life). Inside a project: later stages of
-   started pipelines, deadline, age and stable ID.
+   started dependency chains, deadline, age and stable ID.
 2. **Only what waiting can't change rules a machine out.** Its system or GPU
    maker, a pin, allow-list or exclusion, a missing sandbox, a minimum the
    author set (`min_device_memory_gb`, `min_cpu_cores`), or a checkpoint that
@@ -718,9 +718,9 @@ ordinary folders and records that reason in the environment status when it
 cannot mount the view. The working directory stays on ordinary storage for
 source, outputs and restart or adoption state. Use `MYCE_WORK_DIR` for tools
 that require an ordinary filesystem.
-Resident pipelines and translated GPU jobs keep scratch on ordinary storage
-so workers can read live pipeline messages and post-exit translation reports.
-Their temporary directories still use the volatile view.
+Translated GPU jobs keep scratch on ordinary storage so workers can read
+post-exit translation reports. Their temporary directories still use the
+volatile view.
 
 ## 4. Architecture
 

@@ -28,15 +28,15 @@ until the queue confirms acceptance or release. If mounting fails, the worker
 uses ordinary folders and records why in the job environment status. `work/` stays
 on ordinary storage because it contains source, outputs and restart state.
 Tools that require an ordinary filesystem can use `MYCE_WORK_DIR`.
-Resident pipelines and translated GPU jobs keep scratch on ordinary storage
-so workers can read live pipeline messages and post-exit translation reports.
-Their temporary directories still use the volatile view.
+Translated GPU jobs keep scratch on ordinary storage so workers can read
+post-exit translation reports. Their temporary directories still use the
+volatile view.
 
 ## Discard command output
 
 `advanced: {logs: none}` discards stdout and stderr. Wait still reports the
 exit code and cause. Silence does not count toward stall warnings. The
-setting reaches pieces and resident stages of a logs-off pipeline. Use the
+setting applies to each piece. Use the
 job's file settings for any files it writes.
 A running attempt keeps up to 256 MiB of recent output. The log gives the
 number of older bytes removed and reports gaps when the worker skips a backlog.

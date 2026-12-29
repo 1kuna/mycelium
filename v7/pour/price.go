@@ -381,22 +381,14 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		pin = ""
 	}
 	var caps []uint64
-	unnamed := false
 	for _, c := range m.cards {
 		if !lane.DeviceFor(*v, *c.d, pin) {
-			continue
-		}
-		if r.j.v.ResidentStage && (c.d.Identity == "" || c.d.Fingerprint == "") {
-			unnamed = true
 			continue
 		}
 		r.cards = append(r.cards, c)
 		caps = append(caps, c.d.MemoryBytes)
 	}
 	if len(caps) == 0 {
-		if unnamed {
-			return "resident stage needs a device identity and fingerprint"
-		}
 		return "no " + v.Target.Platform + " GPU"
 	}
 	unified := lane.Kind.MemoryLayout == "unified" || r.cards[0].d.Unified

@@ -106,7 +106,7 @@ func testNPMModulesView(t *testing.T, r *Runner, node string, private, linked bo
 			}
 		}
 		s.Isolation, s.Workdir = isolation, workspace
-		s.PreserveScratch = true // as used by GPU translation and resident pipelines
+		s.PreserveScratch = true // as used by GPU translation
 		s.ReadOnly, s.ReadRoots = []string{cache}, []string{cache, node}
 		if linked {
 			s.ReadOnly = append(s.ReadOnly, registry)
@@ -519,36 +519,6 @@ printf fresh > "$TMPDIR/fresh"`}
 	}
 	if exit := waitExitOf(t, p2); exit.Code != 0 {
 		t.Fatalf("fresh volatile attempt failed: %+v", exit)
-	}
-}
-
-func TestResidentPipelineKeepsScratchProtocolVisible(t *testing.T) {
-	if sandboxMode().enforcer != "bwrap" {
-		t.Skip("bubblewrap is required for volatile attempt directories")
-	}
-	r := New(Config{}).(*Runner)
-	s := spec(t, `set -eu
-printf protocol > "$MYCE_SCRATCH_DIR/pipeline-protocol"
-printf temporary > "$TMPDIR/temporary"
-`)
-	s.PreserveScratch = true
-	s.Isolation = "sandboxed"
-	s.Env[contract.EnvScratch] = s.Dirs.Scratch
-	s.Env["TMPDIR"] = s.Dirs.Tmp
-	var status contract.EnvironmentView
-	s.EnvironmentStatus = func(view contract.EnvironmentView) { status = view }
-	p := start(t, r, s)
-	if exit := waitExitOf(t, p); exit.Code != 0 {
-		t.Fatalf("pipeline-compatible launch failed: %+v", exit)
-	}
-	if status.Method != "overlayfs_volatile" || status.Reason == "" {
-		t.Fatalf("pipeline temporary status = %+v", status)
-	}
-	if got, err := os.ReadFile(filepath.Join(s.Dirs.Scratch, "pipeline-protocol")); err != nil || string(got) != "protocol" {
-		t.Fatalf("scratch protocol = %q, %v", got, err)
-	}
-	if _, err := os.Stat(filepath.Join(s.Dirs.Tmp, "temporary")); !os.IsNotExist(err) {
-		t.Fatalf("temporary file survived outside volatile view: %v", err)
 	}
 }
 

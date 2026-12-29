@@ -848,9 +848,6 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 		}
 		j.PiecesRan = j.PiecesRan || t.ran
 	}
-	if pipelineResident(j) && state == contract.StateFailed {
-		q.failPipelineStage(w, j)
-	}
 	var next []jobTask
 	if len(j.Children) != 0 {
 		j.PiecesRan = j.PiecesRan || q.ran(j)
@@ -920,25 +917,6 @@ func (out accepted) failure(total int) (string, []contract.PieceHold) {
 			holds = groupHold(holds, index, *h)
 		}
 	}
-	if out.pipeline {
-		// The parent is the agent's single completion. Keep task/stage
-		// keys with their cause, including when several share a resident.
-		groups := map[string][]string{}
-		var order []string
-		for _, key := range failed {
-			cause := cmp.Or(out.findings[key], string(out.ends[key].state), "missing task")
-			if len(groups[cause]) == 0 {
-				order = append(order, cause)
-			}
-			groups[cause] = append(groups[cause], key)
-		}
-		var report strings.Builder
-		fmt.Fprintf(&report, "%d/%d task stages failed or cancelled", len(failed), total)
-		for _, cause := range order {
-			fmt.Fprintf(&report, "; %s: %s", strings.Join(groups[cause], ", "), cause)
-		}
-		return report.String(), holds
-	}
 	shown := failed[:min(10, len(failed))]
 	reason := fmt.Sprintf("%d/%d pieces failed: %s", len(failed), total, strings.Join(shown, ", "))
 	if len(failed) > len(shown) {
@@ -957,7 +935,6 @@ func (out accepted) failure(total int) (string, []contract.PieceHold) {
 // `after:` edges on a piece read this tally instead of its stored row, so
 // they read no rows under q.mu.
 type accepted struct {
-	pipeline bool
 	files    contract.FileManifest
 	n        int
 	ran      bool
@@ -986,7 +963,6 @@ func newAccepted() accepted {
 // write commits.
 func (a accepted) clone() accepted {
 	c := newAccepted()
-	c.pipeline = a.pipeline
 	maps.Copy(c.files, a.files)
 	maps.Copy(c.done, a.done)
 	maps.Copy(c.ends, a.ends)
@@ -1024,13 +1000,8 @@ func (a *accepted) count(c *store.Job) {
 	a.ends[c.Piece] = end
 	if c.State != contract.StateSucceeded {
 		a.failed = append(a.failed, c.Piece)
-		a.pipeline = pipelineTask(c)
 		if c.State == contract.StateFailed {
 			finding := c.Diagnostic + ": " + c.Reason
-			if a.pipeline && c.Diagnostic == "pipeline_task_failed" && len(c.Pipeline.Attempts) > 0 {
-				last := c.Pipeline.Attempts[len(c.Pipeline.Attempts)-1]
-				finding += " (myce logs " + last.Replica.Job + ")"
-			}
 			a.findings[c.Piece] = finding
 		}
 		return
@@ -1345,7 +1316,7 @@ func (q *Queue) settleCancel(w *txn, j *store.Job) {
 	if j.State.Terminal() {
 		return
 	}
-	if q.holding(w, j.ID) || q.holdsPipelineItem(w, j) {
+	if q.holding(w, j.ID) {
 		j.State = contract.StateStopping
 		return
 	}

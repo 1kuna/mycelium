@@ -55,15 +55,11 @@ class AuthoringOriginTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "lock_file"):
                     client.submit(path)
             call.assert_not_called()
-            for prefix in ("", "pipeline:\n  stages:\n    - job:\n        "):
-                path.write_text(prefix + locked.replace("env/uv.lock", "env/../env/uv.lock"))
-                client.submit(path)
-                spec = call.call_args.args[2]
-                if prefix:
-                    spec = spec["pipeline"]["stages"][0]["job"]
-                files = spec["environment"]["files"]
-                self.assertEqual({n: base64.b64decode(b) for n, b in files.items()},
-                                 {"uv.lock": b"version = 1\n", "pyproject.toml": b"[project]\n"})
+            path.write_text(locked.replace("env/uv.lock", "env/../env/uv.lock"))
+            client.submit(path)
+            files = call.call_args.args[2]["environment"]["files"]
+            self.assertEqual({n: base64.b64decode(b) for n, b in files.items()},
+                             {"uv.lock": b"version = 1\n", "pyproject.toml": b"[project]\n"})
             client.submit(locked)
             self.assertNotIn("files", call.call_args.args[2]["environment"])
 
@@ -161,41 +157,12 @@ class AuthoringOriginTests(unittest.TestCase):
             self.assertNotIn("MYCE_TOKEN", run.call_args.kwargs["env"])
             self.assertNotIn("installed-secret", command)
 
-    def test_malformed_pipeline_stages_name_the_field(self):
+    def test_retired_pipeline_points_to_fan_out(self):
         client = Client(token="fixture")
         with patch.object(client, "_call") as call:
-            with self.assertRaisesRegex(ValueError, r"pipeline\.stages must be a list"):
-                client.submit({"pipeline": {"stages": 2}})
+            with self.assertRaisesRegex(ValueError, "fan-out jobs with after:"):
+                client.submit({"pipeline": None})
             call.assert_not_called()
-
-    def test_yaml_path_checks_stage_shape_before_freezing_locks(self):
-        try:
-            import yaml  # noqa: F401
-        except ImportError:
-            self.skipTest("install yaml extra")
-        client = Client(token="fixture")
-        with tempfile.TemporaryDirectory() as folder, patch.object(client, "_call") as call:
-            path = Path(folder, "job.yaml")
-            path.write_text("pipeline:\n  stages: 2\n")
-            with self.assertRaisesRegex(ValueError, r"pipeline\.stages must be a list"):
-                client.submit(path)
-            call.assert_not_called()
-
-    def test_pipeline_inputs_are_file_references(self):
-        client = Client(token="fixture")
-        with patch.object(client, "_call", return_value={"id": "job"}) as call:
-            local = {"inputs": {"data": "private-source"}}
-            for spec in ({**local, "pipeline": {}}, {"pipeline": {"stages": [{"job": local}]}}):
-                with self.assertRaisesRegex(ValueError, "inputs") as error:
-                    client.submit(spec)
-                self.assertNotIn("private-source", str(error.exception))
-            for field, value in (("pipeline", {}), ("job_priority", "urgent")):
-                with self.assertRaisesRegex(ValueError, field):
-                    client.submit({"pipeline": {"stages": [{"job": {field: value}}]}})
-            call.assert_not_called()
-            tasks = [{"key": "one", "inputs": [{"stage": "infer", "name": "data", "file": {"digest": "uploaded"}}]}]
-            client.submit({"job_priority": "low", "pipeline": {"stages": [{"job": {}}], "tasks": tasks}})
-            self.assertEqual(call.call_args.args[2]["pipeline"]["tasks"], tasks)
 
     def test_python_mappings_are_labelled_python(self):
         client = Client(token="fixture")

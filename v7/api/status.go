@@ -27,7 +27,7 @@ func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatu
 }
 
 func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell, includeJobs bool) contract.CompactStatus {
-	out := contract.CompactStatus{Pipelines: pipelineStatus(v, ""), Now: v.At, Counts: map[string]int{}, Numbers: numbers(v, spells), Alerts: alerts(v, spells), Local: local}
+	out := contract.CompactStatus{Now: v.At, Counts: map[string]int{}, Numbers: numbers(v, spells), Alerts: alerts(v, spells), Local: local}
 	for i := range v.Jobs {
 		j := &v.Jobs[i]
 		if j.FanOut != nil && j.FanOut.Replicas {
@@ -696,9 +696,6 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	filtered := o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != ""
 	doc := statusDoc{CompactStatus: compactStatus(v, s.o.Local, spells, !filtered)}
 	doc.Release = s.o.Release
-	if o.project != "" {
-		doc.Pipelines = pipelineStatus(v, o.project)
-	}
 	page := &jobsPage{Mode: o.jobs, Total: len(doc.Jobs) + len(doc.Paused)}
 	if filtered {
 		doc.Jobs, doc.Paused, page = selectJobs(v, o)

@@ -286,7 +286,7 @@ assert result["state"] == "succeeded", result.get("reason")
 client.download_results(job["id"], "accepted")  # verified {name: path}
 ```
 
-When you pass a `Path`, the client reads each job or pipeline stage's
+When you pass a `Path`, the client reads the job's
 `environment.lock_file` and its companions relative to the YAML file.
 Mappings and YAML strings must carry their own environment files.
 

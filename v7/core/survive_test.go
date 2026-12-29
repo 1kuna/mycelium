@@ -526,23 +526,3 @@ tiers: [*class]
 
 // The worker deletes an item's files before it settles, so nobody can send a
 // damaged result again. The item runs again.
-func TestAPipelineItemWhoseResultIsLostRunsAgain(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	b := &survivingBlobs{fakeBlobs: e.blobs}
-	e.cfg.Blobs = b
-	e.reopen()
-	f := pipelineOn(e, 1, 0, inventory)
-	first := f.pull(f.worker).Tasks[0].Ref
-	b.damaged = true
-	f.finish(f.worker, first, "")
-	b.damaged = false
-	again := f.pull(f.worker).Tasks
-	if len(again) != 1 || again[0].Ref.Job != first.Job || again[0].Ref.Attempt != first.Attempt+1 {
-		t.Fatalf("leased %+v after %+v", again, first)
-	}
-	f.finish(f.worker, again[0].Ref, "")
-	if got := e.job(first.Job); got.State != contract.StateSucceeded {
-		t.Fatalf("state %s", got.State)
-	}
-}
