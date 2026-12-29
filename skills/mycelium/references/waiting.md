@@ -326,6 +326,9 @@ the loss in its history. A command failure still ends the job.
   - `stop`: `kind` (such as `memory`, `preempt`, `owner`), `outcome`,
     `cause`, and `readings` (the pool sample behind the stop).
 
+For a command with new checkout contents, a RAM `guess` can use retained
+runs of the same command. The room wait explains when it does.
+
 Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
 in `advanced.disk`. The machine keeps the declared disk for the job until its
 command ends.

@@ -18,7 +18,7 @@ func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 	e := newEnv(t)
 	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
 	e.reopen()
-	e.blobs.add(ref(1), ref(2), ref(3), ref(4))
+	e.blobs.add(ref(1), ref(2), ref(3), ref(4), ref(5))
 	s := spec("tool", "test", "--filter", "fast")
 	inv := inventory
 	inv.Kind.MemoryLayout = "discrete"
@@ -50,7 +50,7 @@ func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 		e.q.mu.Lock()
 		defer e.q.mu.Unlock()
 		src := e.q.attempts[store.AttemptID(d.Ref)].MemorySources["ram"]
-		if got := d.Launch.Expected["ram"]; got != want || src != contract.MemoryCheckout {
+		if got := d.Launch.Expected["ram"]; got != want || src != contract.MemoryGuess {
 			t.Fatalf("received %d from %q, want %d from the earlier checkout", got, src, want)
 		}
 	}
@@ -60,8 +60,8 @@ func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 	checkCharge(second, 11*gib)
 	finish(second, 2*gib, false)
 	third := grant(3)
-	checkCharge(third, 2*gib)
-	finish(third, 24*gib, true)
+	checkCharge(third, 11*gib)
+	finish(third, 4*gib, true)
 	if o := e.lastObs(); o.CheckoutMemory != "" {
 		t.Fatal("a private attempt taught checkout memory")
 	}
@@ -71,7 +71,15 @@ func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 		t.Fatal("checkout keys must not be written to observations")
 	}
 	e.reopen()
-	checkCharge(grant(4), 2*gib)
+	fourth := grant(4)
+	checkCharge(fourth, 11*gib)
+	e.checkinInventory(e.clock.Now(), "a", "one", inv, running(fourth.Ref))
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: fourth.Ref, Machine: "a", Session: "one", Released: true,
+		Outcome: contract.OutcomeJobFault, Run: time.Minute,
+		Cause: &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"},
+		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 13 * gib, Expected: 11 * gib, Killed: true}}}))
+	e.reopen()
+	checkCharge(grant(5), 26*gib)
 }
 
 func TestReplayMemoryRecipeFromRetainedJob(t *testing.T) {

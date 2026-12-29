@@ -208,9 +208,10 @@ func (s Spec) MemoryRecipe() WorkKey {
 // staged checkout. Keep the full invocation and other inputs. Only the staged
 // source contents and the generated checkout and cd scripts may change.
 func (s Spec) CheckoutMemoryRecipe() WorkKey {
-	if _, ok := s.Files[SourceBundle]; !ok || s.Project == "" || len(s.Run.Command) == 0 ||
+	if _, ok := s.Files[SourceBundle]; !ok || s.Project == "" || s.Project == "default" || len(s.Run.Command) == 0 ||
 		s.WorkerData == WorkerDataEphemeral || s.Execution != nil || s.Extension != "" ||
-		s.ExtensionDigest != "" || len(s.Reference) != 0 || s.FanOut != nil {
+		s.ExtensionDigest != "" || len(s.Reference) != 0 || s.FanOut != nil ||
+		s.EffectiveClass() == "production" || s.EffectiveClass() == "interactive" {
 		return ""
 	}
 	files := make(FileManifest)
@@ -241,7 +242,8 @@ func (s Spec) CheckoutMemoryRecipe() WorkKey {
 		Invocation WorkKey
 		Tools      []string
 		Cores      int
-	}{s.MemoryRecipe(), s.Needs.Tools, s.Needs.CPUCores})
+		Network    bool
+	}{s.MemoryRecipe(), s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network})
 }
 
 func memorySidecars(sidecars []Sidecar) []Sidecar {

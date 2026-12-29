@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
 	"mycelium/v7/room"
 )
 
@@ -4983,5 +4984,83 @@ func TestYieldFencePassCost(t *testing.T) {
 		if one, many := allocs(14), allocs(7); many > 2*one {
 			t.Errorf("%s: %.0f allocations with one set, %.0f with 3432", tc.name, one, many)
 		}
+	}
+}
+
+func TestCheckoutMemoryUsesGuessAdmission(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 10, 24, "darwin"))
+	w.median = gb
+	for _, id := range []string{"first", "second", "third", "fourth"} {
+		w.submit(work(id, time.Minute, 1, 11, "darwin"))
+	}
+	s := w.snapshot()
+	rk := contract.RouteKey{Machine: "a"}
+	for i := range s.Jobs {
+		e := s.Jobs[i].Estimates[rk]
+		e.PeakHost, e.HostSource, e.CheckoutHost = gb, contract.MemoryMedian, true
+		s.Jobs[i].Estimates[rk] = e
+	}
+	p := New().Plan(s)
+	if len(p.Starts) != 1 || p.Starts[0].MemorySources["ram"] != contract.MemoryGuess {
+		t.Fatalf("Only one unsized Mac start can proceed: starts=%+v, waits=%+v", p.Starts, p.Reasons)
+	}
+
+	// Same-source evidence can raise the opening. Earlier-source history
+	// should also prevent a smaller generic kind from shrinking the guess.
+	s.Jobs = s.Jobs[:1]
+	job := &s.Jobs[0]
+	e := job.Estimates[rk]
+	e.KindHost = 6 * gb
+	for _, tc := range []struct{ peak, want uint64 }{{gb, 6 * gb}, {11 * gb, 11 * gb}} {
+		e.PeakHost = tc.peak
+		job.Estimates[rk] = e
+		p = New().Plan(s)
+		if len(p.Starts) != 1 || p.Starts[0].Expected["ram"] != tc.want {
+			t.Fatalf("checkout peak %d, want charge %d: %+v, %+v", tc.peak, tc.want, p.Starts, p.Reasons)
+		}
+	}
+}
+
+func TestCheckoutMemoryLeavesServiceStartsAlone(t *testing.T) {
+	for _, class := range []string{"production", "interactive"} {
+		t.Run(class, func(t *testing.T) {
+			w := newWorld(box("a", 10, 24, "darwin"))
+			ordinary := work("running", time.Hour, 1, 16, "darwin")
+			ordinary.v.Preemptible = true
+			ordinary.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: ordinary.v.ID, Attempt: 1}, Machine: "a",
+				StartedAt: w.now.Add(-time.Minute), Cores: 1, Expected: map[string]uint64{"ram": 16 * gb},
+			}
+			service := work("waiting", time.Hour, 1, 0, "darwin")
+			service.v.Class = class
+			w.submit(ordinary, service)
+			s := w.snapshot()
+			vm, v := s.Machines[0], &s.Jobs[1]
+			variant := v.Variants[0]
+			v.CheckoutMemory = "same invocation"
+			history := contract.Observation{
+				At: w.now.Add(-time.Hour), Variant: contract.VariantKey(variant), Platform: vm.Inventory.Kind,
+				Machine: vm.ID, Outcome: contract.OutcomeAccepted, Work: "previous revision", MemoryWork: "previous revision",
+				Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 20 * gb, Clean: true}}, CheckoutMemory: v.CheckoutMemory,
+			}
+			typical := history
+			typical.Work, typical.MemoryWork, typical.CheckoutMemory = "typical job", "typical job", ""
+			typical.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: gb, Clean: true}}
+			second := typical
+			second.Work, second.MemoryWork = "another job", "another job"
+			est := learn.Build(nil, []contract.Observation{history, typical, second}, w.now)
+			input := v.EstimateInput(nil)
+			rk := contract.RouteKey{Machine: vm.ID}
+			estWithHistory := est.Estimate(input, variant, vm)
+			if estWithHistory.CheckoutHost {
+				t.Fatal("ordinary run sized a service")
+			}
+			v.Estimates[rk] = estWithHistory
+			plan := New().Plan(s)
+			if len(plan.Stops) != 0 || len(plan.Starts) != 1 || plan.Starts[0].Job != v.ID {
+				t.Fatalf("service must start without stopping the holder: starts=%+v stops=%+v waits=%+v", plan.Starts, plan.Stops, plan.Reasons)
+			}
+		})
 	}
 }

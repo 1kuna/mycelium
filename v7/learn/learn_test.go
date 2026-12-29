@@ -28,13 +28,13 @@ func TestCheckoutMemoryFallbackUsesOnlyAcceptedPeaks(t *testing.T) {
 		o := history
 		o.At = history.At.Add(time.Duration(i+1) * time.Minute)
 		o.Outcome, o.Stopped = outcome, outcome == contract.OutcomePlanned
-		o.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: gb, Clean: true, Killed: i == 1}}
+		o.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: gb, Clean: true, Expected: 2 * gb, Killed: i == 1}}
 		subsequent = append(subsequent, o)
 	}
 	m := machine("a", "fp1")
 	input := contract.EstimateInput{Work: "new source", MemoryWork: "new source", CheckoutMemory: history.CheckoutMemory}
 	est := Build(nil, subsequent, t0.Add(time.Hour))
-	if got := est.Estimate(input, v, m); got.HostSource != contract.MemoryCheckout || got.PeakHost != 11*gb {
+	if got := est.Estimate(input, v, m); (!got.CheckoutHost || got.HostSource != contract.MemoryMedian) || got.PeakHost != 11*gb {
 		t.Fatalf("a failed or stopped attempt replaced the fallback: %+v", got)
 	}
 	sameSource := history
@@ -49,11 +49,34 @@ func TestCheckoutMemoryFallbackUsesOnlyAcceptedPeaks(t *testing.T) {
 	if got := est.Estimate(input, v, m); got.HostSource != contract.MemoryLearned || got.PeakHost != 3*gb {
 		t.Fatalf("checkout history overrode the current source's measurement: %+v", got)
 	}
+	small := m
+	small.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 10 * gb, FreeBytes: 10 * gb, ReserveBytes: 2 * gb}}
+	input.MemoryWork, input.Work = "another checkout", "another checkout"
+	if got := est.Estimate(input, v, small); !got.CheckoutHost || got.PeakHost != 8*gb {
+		t.Fatalf("checkout guess should fit the machine's lending ceiling: %+v", got)
+	}
+	stop := history
+	stop.At = t0.Add(7 * time.Minute)
+	stop.Outcome = contract.OutcomeJobFault
+	stop.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: 13 * gb, Expected: 11 * gb, OverE: true}}
+	subsequent = append(subsequent, stop)
+	est = Build(nil, subsequent, t0.Add(time.Hour))
+	if got := est.Estimate(input, v, m); !got.CheckoutHost || got.PeakHost != 26*gb {
+		t.Fatalf("checkout guess forgot a proven memory stop: %+v", got)
+	}
+	for i := range 5 {
+		clean := sameSource
+		clean.At = t0.Add(time.Duration(8+i) * time.Minute)
+		subsequent = append(subsequent, clean)
+	}
+	if got := Build(nil, subsequent, t0.Add(time.Hour)).Estimate(input, v, m); !got.CheckoutHost || got.PeakHost != 3*gb {
+		t.Fatalf("five clean runs did not replace older peaks: %+v", got)
+	}
 	for _, other := range []contract.EstimateInput{
 		{Work: "new source", CheckoutMemory: "other project's command"},
 		{Work: "new source", CheckoutMemory: history.CheckoutMemory, Ephemeral: true},
 	} {
-		if got := est.Estimate(other, v, m); got.HostSource == contract.MemoryCheckout {
+		if got := est.Estimate(other, v, m); got.CheckoutHost {
 			t.Fatalf("checkout history crossed a project or retention boundary: %+v", got)
 		}
 	}

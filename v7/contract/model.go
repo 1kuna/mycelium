@@ -699,6 +699,14 @@ type Observation struct {
 	CheckoutMemory WorkKey `json:"-"` // derived from retained checkout jobs for RAM admission
 }
 
+// MemoryShort reports a proven shortage above the admission estimate, or a
+// kernel kill attributed to the job. A host fault within its grant is not one.
+func (o Observation) MemoryShort(pk PoolPeak) bool {
+	return (o.Outcome == OutcomeJobFault || o.Outcome == OutcomeHostFault) &&
+		(pk.Killed || o.Outcome == OutcomeJobFault && pk.OverE) &&
+		!(pk.Killed && o.Outcome == OutcomeHostFault && pk.Expected > 0 && pk.Bytes <= pk.Expected)
+}
+
 // A failed command consumes a trial key but gives no output verdict.
 // Remember only its most recent identity, separately from the comparison.
 type FailedTrial struct {
@@ -1148,6 +1156,7 @@ type Estimate struct {
 	Success            float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
 	Samples            float64       `json:"samples"`                 // effective sample count
 	PeakHost           uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
+	CheckoutHost       bool          `json:"-"`                       // RAM was guessed from earlier source
 	HostSource         MemorySource  `json:"-"`
 	CardSource         MemorySource  `json:"-"`
 	KindHost, KindCard uint64        `json:"-"`         // the most its kind of work has needed in this form; 0 = not seen
@@ -1220,7 +1229,10 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, CheckoutMemory: j.CheckoutMemory, Program: j.Program, Ephemeral: j.Ephemeral}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.Ephemeral}
+	if j.Class != "production" && j.Class != "interactive" && !j.Replica && !j.ResidentStage && !j.ProductionHelper && j.RAMLimit == 0 {
+		input.CheckoutMemory = j.CheckoutMemory
+	}
 	d := j.SetupDisk
 	if !j.PriceInputs {
 		return input
@@ -2087,7 +2099,6 @@ const (
 	MemoryDeclared  MemorySource = "declared"
 	MemoryLearned   MemorySource = "learned"
 	MemorySibling   MemorySource = "sibling"
-	MemoryCheckout  MemorySource = "checkout_history"
 	MemoryDoubled   MemorySource = "doubled"
 	MemoryMedian    MemorySource = "platform_median"
 	MemoryCapacity  MemorySource = "capacity"

@@ -92,7 +92,11 @@ func (m *machine) shortAtOnce(r *route) bool {
 // waitsForRoom is the reason r waits, with what a person can do about it where
 // file cache its worker can't free is all that is in the way.
 func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
-	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, p.lacks(r))
+	detail := p.lacks(r)
+	if r.est.CheckoutHost {
+		detail += "; RAM estimate uses earlier versions of the same command"
+	}
+	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, detail)
 	if r.sameOpening() {
 		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
 	}

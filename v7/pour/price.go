@@ -259,7 +259,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		r.est.KindHost, r.est.KindCard = 0, 0 // other jobs never decide what production gets
 	}
 	tried := func(s contract.MemorySource) bool {
-		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryCheckout || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
+		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
 	}
 	beside := func(n uint64) int64 { // with what the guest's own system takes
 		if n == 0 {
@@ -295,7 +295,12 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.ram = beside(r.est.PeakHost)
 	written := r.ram
 	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; kind > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && kind > r.ram) {
-		r.guessed, r.ram = true, kind // others of its kind have needed this much
+		r.guessed = true
+		if r.est.CheckoutHost {
+			r.ram = max(r.ram, min(size, kind))
+		} else {
+			r.ram = kind // others of its kind have needed this much
+		}
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
@@ -313,6 +318,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
 		r.ram = max(r.ram, min(size, m.like(r.j).usual)) // or what those like it there are on their way to
+	}
+	if r.est.CheckoutHost {
+		r.ram = min(r.ram, size)
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	least = max(least+clamp(lane.GuestRAM), clamp(r.j.v.RAMProbeFloor))

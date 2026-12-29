@@ -42,6 +42,19 @@ func TestCheckoutMemoryRecipe(t *testing.T) {
 	if next.CheckoutMemoryRecipe() != "" {
 		t.Fatal("ephemeral work has a checkout memory key")
 	}
+	for _, class := range []string{"production", "interactive"} {
+		s := base
+		s.Class = class
+		if s.CheckoutMemoryRecipe() != "" {
+			t.Fatalf("%s submits must not use checkout memory", class)
+		}
+	}
+	s := base
+	s.Project = "default"
+	if s.CheckoutMemoryRecipe() != "" {
+		t.Fatal("unrelated folders share the default project")
+	}
+
 }
 
 func TestProgramRecipe(t *testing.T) {

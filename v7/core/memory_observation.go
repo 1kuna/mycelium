@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
@@ -53,7 +54,7 @@ func memoryWork(j *store.Job) contract.WorkKey {
 	return key
 }
 
-func checkoutMemory(j *store.Job) contract.WorkKey {
+func checkoutMemoryRecipe(j *store.Job) contract.WorkKey {
 	if j.Parent != "" || j.Trial != nil {
 		return ""
 	}
@@ -66,8 +67,8 @@ func checkoutMemory(j *store.Job) contract.WorkKey {
 
 func checkoutPeak(o contract.Observation, a *store.Attempt) bool {
 	pk := o.Peaks["ram"]
-	return o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0 &&
-		a.Target.Platform == "cpu" && !a.PrivateData
+	return a.Target.Platform == "cpu" && !a.PrivateData &&
+		(o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0 || o.MemoryShort(pk))
 }
 
 // A move can teach R5 only when the current R4 rule would have ordered it.
@@ -127,18 +128,17 @@ func provenMemoryStop(a *store.Attempt) bool {
 // affected job and its indexed attempts are read at most once. Imports without
 // a retained job cannot teach an exact or sibling memory recipe.
 func (q *Queue) loadObservations(tx *store.Tx) error {
+	checkouts, err := q.loadCheckoutAttempts(tx)
+	if err != nil {
+		return err
+	}
+	return q.scanObservations(tx, checkouts)
+}
+
+func (q *Queue) scanObservations(tx *store.Tx, checkouts map[checkoutAttempt]contract.WorkKey) error {
 	type recipePair struct{ memory, work contract.WorkKey }
 	stops := map[string][]*store.Attempt{}
 	recipes := map[string]recipePair{}
-	checkouts := map[string]contract.WorkKey{}
-	if err := tx.Jobs(`json_type(data, ?) IS NOT NULL`, []any{`$.spec.files."` + contract.SourceBundle + `"`}, func(j *store.Job) error {
-		if key := checkoutMemory(j); key != "" {
-			checkouts[j.ID] = key
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
 	return tx.Scan(store.Observations, "n > 0 ORDER BY n", nil, func(_ string, data []byte) error {
 		var o contract.Observation
 		if err := json.Unmarshal(data, &o); err != nil {
@@ -200,18 +200,68 @@ func (q *Queue) loadObservations(tx *store.Tx) error {
 				}
 			}
 		}
-		if key, pk := checkouts[o.Job], o.Peaks["ram"]; key != "" && o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0 {
-			if err := tx.Attempts("job=?", []any{o.Job}, func(a *store.Attempt) error {
-				if a.Outcome == contract.OutcomeAccepted && a.EndedAt != nil && a.EndedAt.Equal(o.At) &&
-					a.Machine == o.Machine && a.VariantKey == o.Variant && checkoutPeak(o, a) {
-					o.CheckoutMemory = key
-				}
-				return nil
-			}); err != nil {
-				return err
-			}
+		if pk := o.Peaks["ram"]; o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0 || o.MemoryShort(pk) {
+			o.CheckoutMemory = checkouts[checkoutAttempt{o.Job, o.Machine, o.Variant, o.At.UnixNano(), o.Outcome == contract.OutcomeAccepted}]
 		}
 		q.obs = append(q.obs, o)
 		return nil
 	})
+}
+
+// checkoutAttempt matches a retained observation to its attempt without
+// indexing the full attempt records in memory. Some stop outcomes are recast
+// for learning, so only successful observations require the same outcome.
+type checkoutAttempt struct {
+	job, machine, variant string
+	ended                 int64
+	accepted              bool
+}
+
+func (q *Queue) loadCheckoutAttempts(tx *store.Tx) (map[checkoutAttempt]contract.WorkKey, error) {
+	keys := make(map[string]contract.WorkKey)
+	for id, j := range q.jobs {
+		if key := j.CheckoutMemoryRecipe; key != "" {
+			keys[id] = key
+		}
+	}
+	if err := tx.Jobs(`live=0 AND json_type(data, ?) IS NOT NULL`, []any{`$.spec.files."` + contract.SourceBundle + `"`}, func(j *store.Job) error {
+		if key := checkoutMemoryRecipe(j); key != "" {
+			keys[j.ID] = key
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	attempts := make(map[checkoutAttempt]contract.WorkKey)
+	err := tx.Scan(store.Attempts, `live=0 AND json_type(data, '$.peaks.ram') IS NOT NULL`, nil, func(id string, data []byte) error {
+		job, _, _ := strings.Cut(id, "/") // store.AttemptID places the job first
+		key := keys[job]
+		if key == "" {
+			return nil
+		}
+		var a struct {
+			Target  contract.ExecutionTarget `json:"target"`
+			Machine string                   `json:"machine"`
+			Variant string                   `json:"variant_key"`
+			EndedAt *time.Time               `json:"ended_at"`
+			Outcome contract.Outcome         `json:"outcome"`
+			Private bool                     `json:"private_data"`
+		}
+		if err := json.Unmarshal(data, &a); err != nil {
+			return err
+		}
+		if a.EndedAt != nil {
+			match := checkoutAttempt{job, a.Machine, a.Variant, a.EndedAt.UnixNano(), a.Outcome == contract.OutcomeAccepted}
+			if a.Private || a.Target.Platform != "cpu" {
+				attempts[match] = ""
+			} else if _, exists := attempts[match]; !exists {
+				attempts[match] = key
+			}
+		}
+		return nil
+	})
+	return attempts, err
 }
