@@ -289,38 +289,44 @@ func (s *server) logs(w http.ResponseWriter, r *http.Request) {
 // open during network I/O.
 func (s *server) legacyLogs(w http.ResponseWriter, r *http.Request, id string, page contract.LogPage) {
 	w.Header().Set("Content-Type", "application/json")
-	if _, err := w.Write([]byte("[")); err != nil {
-		return
-	}
-	enc := json.NewEncoder(w)
 	count := 0
 	for {
-		for _, chunk := range page.Chunks {
-			if count > 0 {
-				if _, err := w.Write([]byte(",")); err != nil {
-					return
-				}
-			}
-			if err := enc.Encode(chunk); err != nil {
-				return
-			}
-			count++
+		data, err := json.Marshal(page.Chunks)
+		if err != nil {
+			logReplyFailed(w, err)
+			return
 		}
-		if page.Next == 0 || count == contract.LogPageRows {
-			break
+		if count > 0 {
+			if len(page.Chunks) == 0 {
+				data = data[1:] // just close the array
+			} else {
+				data[0] = ','
+			}
 		}
-		var err error
+		count += len(page.Chunks)
+		done := page.Next == 0 || count == contract.LogPageRows
+		if done {
+			data = append(data, '\n')
+		} else {
+			data = data[:len(data)-1] // the next write continues the array
+		}
+		if _, err := w.Write(data); err != nil || done {
+			return
+		}
 		page, err = s.q.LogPage(r.Context(), id, page.Next, contract.LogPageRows-count)
 		if err != nil {
-			// The response has started. Leave the JSON incomplete so clients
-			// report a read error instead of treating it as the end of the log.
-			if f, ok := w.(*failure); ok {
-				f.cause = err
-			}
+			logReplyFailed(w, err)
 			return
 		}
 	}
-	_, _ = w.Write([]byte("]\n"))
+}
+
+// A streaming reply may already have started. Leave the JSON incomplete so
+// clients report a read error instead of treating it as the end of the log.
+func logReplyFailed(w http.ResponseWriter, err error) {
+	if f, ok := w.(*failure); ok {
+		f.cause = err
+	}
 }
 
 func (s *server) attachNotify(w http.ResponseWriter, r *http.Request) {
