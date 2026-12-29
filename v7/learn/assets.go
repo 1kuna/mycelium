@@ -30,22 +30,11 @@ func (a *Assets) Ran() { a.Runs++ }
 // Read records one attempt reading key. produced is how long fetching or
 // building it took on a miss, and zero on a hit.
 func (a *Assets) Read(key string, produced time.Duration, bytes uint64) {
-	if a.Keys == nil {
-		a.Keys = map[string]*asset{}
-	}
+	a.Produced(key, produced, bytes)
 	e := a.Keys[key]
-	if e == nil {
-		e = &asset{}
-		a.Keys[key] = e
-	}
 	if e.Reuse == 0 || e.At != a.Runs {
 		e.Reuse = e.reuse(a.Runs) + 1
 		e.At = a.Runs
-	}
-	if produced > 0 {
-		e.Seconds = produced.Seconds()
-		a.Bytes = a.Bytes*decay + float64(bytes)
-		a.Secs = a.Secs*decay + produced.Seconds()
 	}
 }
 
