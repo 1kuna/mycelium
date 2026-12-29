@@ -1764,8 +1764,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	// Let a fresh sample free the exited tree's compute while item
 	// uploads and deletion receipts still hold result custody.
-	if a.launch.Pipeline != nil {
-		w.cleanExitedPipeline(a)
+	if a.launch.Pipeline != nil && !w.cleanExitedPipeline(a) {
+		return nil
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()

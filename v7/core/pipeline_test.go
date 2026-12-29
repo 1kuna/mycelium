@@ -380,3 +380,66 @@ func TestPipelineSubmitReportsIndependentStageErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestPipelinePreparedResultSurvivesRestart(t *testing.T) {
+	f := newPipelineFixture(t, 2)
+	e := f.e
+	item := f.pull(f.worker).Tasks[0].Ref
+	result := f.result(f.worker, item, "")
+	output := result.Outputs["out"]
+	prepare := result
+	prepare.Custody, prepare.DeletedAt = true, time.Time{}
+	e.blobs.expire(output)
+	if err := e.q.SettlePipeline(e.ctx, prepare); code(err) != contract.CodeFileStoreBusy {
+		t.Fatalf("missing upload should request a resend: %v", err)
+	}
+	if j := e.job(item.Job); j.State != contract.StateRunning || j.Attempt != item.Attempt {
+		t.Fatalf("failed preparation changed the item: %+v", j)
+	}
+	e.blobs.add(output)
+	must(t, e.q.SettlePipeline(e.ctx, prepare))
+	assertUnpublished := func() {
+		t.Helper()
+		j := e.job(item.Job)
+		if j.State != contract.StateRunning || len(j.OutputRefs) != 0 || j.Pipeline.Attempts[0].DeletedAt != nil {
+			t.Fatalf("preparation published or released the item: %+v", j)
+		}
+	}
+	assertUnpublished()
+
+	e.cfg.FileRetention = 0
+	e.reopen()
+	report := running(f.worker.Replica)
+	report.LiveTree = true
+	f.checkin(f.worker.Machine, "restarted", f.worker.Session, report)
+	if err := e.q.SettlePipeline(e.ctx, prepare); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("old session prepared the item: %v", err)
+	}
+	prepare.Session = "restarted"
+	result.Session, result.Custody = prepare.Session, true
+	wrong := result
+	wrong.Outputs = contract.FileManifest{"out": ref(11)}
+	if err := e.q.SettlePipeline(e.ctx, wrong); err == nil {
+		t.Fatal("accepted deletion receipt for a different result")
+	}
+	assertUnpublished()
+
+	unheld := ref(12)
+	must(t, e.q.FileStored(e.ctx, unheld))
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(time.Hour))
+	must(t, err)
+	if slices.Contains(condemned, output) || !slices.Contains(condemned, unheld) {
+		t.Fatalf("retention did not distinguish the held and unheld files: %v", condemned)
+	}
+	must(t, e.q.FinishFileSweep(e.ctx, nil))
+	// Replays should use the durable preparation, even while the
+	// store is temporarily unavailable for reads.
+	e.q.cfg.Blobs = nil
+	must(t, e.q.SettlePipeline(e.ctx, prepare))
+	must(t, e.q.SettlePipeline(e.ctx, result))
+	must(t, e.q.SettlePipeline(e.ctx, result))
+	if j := e.job(item.Job); j.State != contract.StateSucceeded || j.Attempt != item.Attempt ||
+		j.OutputRefs["out"] != output || j.Pipeline.Attempts[0].DeletedAt == nil {
+		t.Fatalf("prepared result did not settle exactly once: %+v", j)
+	}
+}

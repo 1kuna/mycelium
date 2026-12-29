@@ -284,6 +284,7 @@ type PipelineSettlement struct {
 	Outputs   FileManifest   `json:"outputs,omitempty"`
 	Error     string         `json:"error,omitempty"`
 	Abandoned bool           `json:"abandoned,omitempty"`
+	Custody   bool           `json:"custody,omitempty"` // with no DeletedAt, take custody; with DeletedAt, settle the held result
 	DeletedAt time.Time      `json:"deleted_at"`
 	Timing    PipelineTiming `json:"timing,omitzero"`
 }

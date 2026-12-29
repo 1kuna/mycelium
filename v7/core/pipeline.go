@@ -428,56 +428,108 @@ func pipelineItemCancelled(j *store.Job, now time.Time) bool {
 	return j.CancelledAt != nil || j.Pause != nil || j.Spec.Deadline != nil && !now.Before(*j.Spec.Deadline)
 }
 
-// SettlePipeline verifies bytes outside q.mu and rechecks the exact resident,
-// session and logical lease before exposing a result to downstream work.
+// SettlePipeline takes custody without publishing when the worker requests
+// preparation. Only the exact deletion receipt publishes the held result.
 func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlement) error {
-	if r.DeletedAt.IsZero() {
+	preparing := pipelinePreparing(r)
+	if preparing {
+		if r.Abandoned || r.Error != "" || len(r.Outputs) == 0 {
+			return pipelineField("custody", "prepare a successful result with outputs before scoped deletion")
+		}
+	} else if r.DeletedAt.IsZero() {
 		return pipelineField("deleted_at", "verify removal of the scoped task tree before settling")
 	}
-	q.mu.Lock()
-	err := q.checkPipelineSettlement(r)
-	verify, epoch, spec := pipelinePublishes(q.jobs[r.Ref.Job], r, q.clock.Now()), q.epoch, q.specOf(r.Ref.Job)
-	q.mu.Unlock()
+	err := q.receivePipeline(ctx, r, preparing)
 	if err == errPipelineSettled {
-		return nil
+		err = nil
 	}
+	if preparing && err == nil {
+		// The worker can delete its copy as soon as it receives this
+		// reply, including a reply to a replay after a lost response.
+		err = q.Confirm()
+	}
+	return err
+}
+
+func (q *Queue) receivePipeline(ctx context.Context, r contract.PipelineSettlement, preparing bool) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	verify, err := q.pipelineSettlementNeedsFiles(r)
 	if err != nil {
 		return err
 	}
-	var statErr error
 	if verify {
-		statErr = q.checkHeld(ctx, "outputs", spec, r.Outputs)
-		var api *contract.APIError
-		if errors.As(statErr, &api) && api.Code == contract.CodeFileStoreBusy {
-			// The worker has deleted its own copy, so the item runs again.
-			r.Abandoned, r.Error = true, "the stored copy of its result was lost or damaged"
-		}
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := q.checkPipelineSettlement(r); err == errPipelineSettled {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	if pipelinePublishes(q.jobs[r.Ref.Job], r, q.clock.Now()) {
-		if !verify {
-			return apiErr(503, contract.CodeCustodyPending, "retry task settlement after control changed")
-		}
-		if err := q.fenced("outputs", epoch, r.Outputs); err != nil {
+		epoch, spec := q.epoch, q.specOf(r.Ref.Job)
+		q.mu.Unlock()
+		statErr := q.checkHeld(ctx, "outputs", spec, r.Outputs)
+		q.mu.Lock()
+		verify, err = q.pipelineSettlementNeedsFiles(r)
+		if err != nil {
 			return err
 		}
-		if statErr != nil {
-			return statErr
+		if verify {
+			var api *contract.APIError
+			switch {
+			case !preparing && errors.As(statErr, &api) && api.Code == contract.CodeFileStoreBusy:
+				// Previous-release workers have already deleted their copy.
+				r.Abandoned, r.Error = true, "the stored copy of its result was lost or damaged"
+			default:
+				if err := q.fenced("outputs", epoch, r.Outputs); err != nil {
+					return err
+				}
+				if statErr != nil {
+					return statErr
+				}
+			}
 		}
 	}
-	return q.settlePipeline(r)
+	if !preparing {
+		return q.settlePipeline(r)
+	}
+	if !verify {
+		return nil // already holds this exact result
+	}
+	return q.tx(func(w *txn) error {
+		j := w.job(r.Ref.Job)
+		r.Outputs = maps.Clone(r.Outputs)
+		editPipeline(j).Prepared = &r
+		w.name(j.Spec, refs(r.Outputs)...)
+		return nil
+	})
+}
+
+// Caller holds q.mu. Only a current item attempt can take custody, even
+// if a concurrent pause or cancellation will later discard the result.
+func (q *Queue) pipelineSettlementNeedsFiles(r contract.PipelineSettlement) (bool, error) {
+	if err := q.checkPipelineSettlement(r); err != nil {
+		return false, err
+	}
+	j := q.jobs[r.Ref.Job]
+	if j != nil && j.Pipeline.Prepared != nil && j.Pipeline.Prepared.Ref == r.Ref {
+		if r.Abandoned || r.Error != "" || !maps.Equal(j.Pipeline.Prepared.Outputs, r.Outputs) {
+			return false, pipelineField("outputs", "use the result already held for this item attempt")
+		}
+		return false, nil
+	}
+	if r.Custody && !pipelinePreparing(r) {
+		return false, apiErr(503, contract.CodeCustodyPending, "the queue has no prepared result for this task attempt")
+	}
+	return pipelinePreparing(r) || pipelinePublishes(j, r, q.clock.Now()), nil
+}
+
+func pipelinePreparing(r contract.PipelineSettlement) bool {
+	return r.Custody && r.DeletedAt.IsZero()
 }
 
 func (q *Queue) settlePipeline(r contract.PipelineSettlement) error {
 	return q.tx(func(w *txn) error {
 		j := w.job(r.Ref.Job)
-		lease := &editPipeline(j).Attempts[r.Ref.Attempt-1]
+		member := editPipeline(j)
+		lease := &member.Attempts[r.Ref.Attempt-1]
+		if held := member.Prepared; held != nil && held.Ref == r.Ref {
+			r.Outputs, r.Timing = held.Outputs, held.Timing
+			member.Prepared = nil
+		}
 		lease.DeletedAt, lease.Timing = &r.DeletedAt, r.Timing
 		if q.attempts[store.AttemptID(r.Replica)] != nil {
 			w.attempt(store.AttemptID(r.Replica)).PipelineSettledAt = tptr(w.now)
@@ -525,7 +577,11 @@ func (q *Queue) checkPipelineSettlement(r contract.PipelineSettlement) error {
 	if err := q.publicationFence(r.Replica, r.Machine, r.Session); err != nil {
 		return err
 	}
-	if !pipelinePublishes(j, r, q.clock.Now()) {
+	if pipelinePreparing(r) {
+		if !activePipelineItem(j) || j.Attempt != r.Ref.Attempt {
+			return contract.ErrStale
+		}
+	} else if !pipelinePublishes(j, r, q.clock.Now()) {
 		return nil
 	}
 	// Mapped outputs are explicit files. Optional additional folders or
@@ -584,11 +640,14 @@ func (q *Queue) tickPipelineItems(w *txn) {
 				}
 				continue
 			}
+			j = w.job(j.ID)
+			if j.Pipeline.Prepared != nil {
+				editPipeline(j).Prepared = nil
+			}
 			if j.CancelledAt != nil {
-				q.settleCancel(w, w.job(j.ID))
+				q.settleCancel(w, j)
 				continue
 			}
-			j = w.job(j.ID)
 			q.requeue(w, j, "resident custody ended before item settlement")
 			if pause := j.Pause; pause != nil && j.State == contract.StateQueued {
 				q.pause(w, j, *pause)
