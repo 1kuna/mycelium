@@ -192,7 +192,8 @@ func commandRuntime(tool string) (family, python string) {
 // the lock installs them, see provided.
 var lockedBy = map[string]string{
 	"pytest": "python", "py.test": "python", "torchrun": "python",
-	"npm": "node", "npx": "node", "tsx": "node", "ts-node": "node",
+	"npm": "node", "npx": "node", "pnpm": "node", "pnpx": "node", "yarn": "node", "yarnpkg": "node",
+	"tsx": "node", "ts-node": "node",
 }
 
 // These run project code in any language.
@@ -200,7 +201,7 @@ var launchers = []string{"sh", "bash", "dash", "zsh", "ksh", "env", "make", "jus
 
 // commandLock picks the project lock for a command. A tool with no known
 // language keeps to uv.lock or pixi.lock, and unused lists the rest.
-func commandLock(ctx context.Context, root, tree, tool string) (lock string, unused []string, err error) {
+func commandLock(ctx context.Context, root, tree, dir, tool string) (lock string, unused []string, err error) {
 	exists := func(file string) bool {
 		_, err := os.Lstat(filepath.Join(root, file))
 		return err == nil
@@ -208,7 +209,7 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 	// Only files Git tracks or would add can reach the job. An ignored lock must not
 	// block a command that ran without it. Interpreters still refuse one.
 	names, err := git(offline(ctx), root, "ls-tree", "--name-only", tree, "--",
-		"package-lock.json", "pylock.toml", "requirements.txt").Output()
+		"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "pylock.toml", "requirements.txt").Output()
 	if err != nil {
 		return "", nil, errors.New("cannot read the committed files, commit the project first")
 	}
@@ -221,7 +222,23 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 	if name := lockedBy[tool]; name != "" {
 		family = name
 	}
-	npm, uv, pixi := has("package-lock.json"), exists("uv.lock"), exists("pixi.lock")
+	uv, pixi := exists("uv.lock"), exists("pixi.lock")
+	node := ""
+	if family == "node" {
+		node, err = commandNodeLock(root, dir, path.Base(tool), exists)
+	} else if slices.Contains(launchers, path.Base(tool)) {
+		node, err = commandNodeLock(root, ".", "", has)
+	} else {
+		for _, name := range nodeLocks {
+			if has(name) {
+				node = name
+				break
+			}
+		}
+	}
+	if err != nil {
+		return "", nil, err
+	}
 	var python string
 	for _, file := range []string{"requirements.txt", "pylock.toml"} {
 		if has(file) {
@@ -242,8 +259,8 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 		}
 	}
 	switch {
-	case npm && family == "node":
-		return "package-lock.json", nil, nil
+	case node != "" && family == "node":
+		return node, nil, nil
 	case uv && tool == "uv":
 		return "uv.lock", nil, nil
 	case pixi && tool == "pixi":
@@ -256,10 +273,10 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 		lock = "pixi.lock"
 	case family == "python":
 		lock = python
-	case launcher && npm && python != "":
-		return "", nil, choose(python, "package-lock.json")
-	case launcher && npm:
-		lock = "package-lock.json"
+	case launcher && node != "" && python != "":
+		return "", nil, choose(python, node)
+	case launcher && node != "":
+		lock = node
 	case launcher:
 		lock = python
 	}
@@ -267,8 +284,8 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 		if python != "" && lock == "" {
 			unused = append(unused, python)
 		}
-		if npm && lock != "package-lock.json" {
-			unused = append(unused, "package-lock.json")
+		if node != "" && lock != node {
+			unused = append(unused, node)
 		}
 	}
 	return lock, unused, nil
@@ -300,6 +317,10 @@ func provided(e environment, tool string, on []target) bool {
 		return packages[tool] == "" || tool == "python3" || pixiInstalls(e.Files[file], packages[tool], on)
 	case "package-lock.json":
 		return family == "node" || tool == "npm" || tool == "npx" || npmBin(e.Files[file], tool)
+	case "pnpm-lock.yaml":
+		return slices.Contains([]string{"node", "npm", "npx", "pnpm", "pnpx"}, tool)
+	case "yarn.lock":
+		return slices.Contains([]string{"node", "npm", "npx", "yarn", "yarnpkg"}, tool)
 	case "pylock.toml", "requirements.txt":
 		if family == "python" {
 			return true
@@ -415,9 +436,9 @@ func credentialFile(name string) bool {
 }
 
 // These hold settings, and sometimes a secret among them.
-var settingsFile = regexp.MustCompile(`(?i)(^|/)(\.npmrc|\.pypirc|\.netrc|auth\.json|\.kube/config|\.docker/config\.json)$`)
+var settingsFile = regexp.MustCompile(`(?i)(^|/)(\.npmrc|\.yarnrc(?:\.yml)?|pnpm-workspace\.yaml|\.pypirc|\.netrc|auth\.json|\.kube/config|\.docker/config\.json)$`)
 
-var secretValue = regexp.MustCompile(`(?i)(?:_auth|"auth"|"key"|"access"|"refresh"|auth_?token|token|passw(?:or)?d|secret|api[-_]?key|key-data|private_?key)["']?[ \t]*[=:][ \t]*["']?([^\s"',}]+)|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
+var secretValue = regexp.MustCompile(`(?i)(?:_auth|"auth"|"key"|"access"|"refresh"|auth_?token|npmAuthIdent|token|passw(?:or)?d|secret|api[-_]?key|key-data|private_?key)["']?[ \t]*[=:][ \t]*["']?([^\s"',}]+)|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
 var notSecret = regexp.MustCompile(`^(\$\{?\w+\??\}?|[{\[].*|true|false|null)$`)
 
 // secretSetting finds a password or token that is written out, not one taken
@@ -955,7 +976,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	var sources []string
 	found := false
 	for {
-		h, err := pl.nextSourceFile(tr)
+		h, settings, err := pl.nextSourceFile(tr)
 		if err == io.EOF {
 			break
 		}
@@ -982,7 +1003,10 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 		file, inside := strings.CutPrefix(h.Name, lockDir(s.Environment))
 		if lock, ok := s.Environment.Files[file]; inside && ok && d.suite.generated[file] == nil {
-			data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
+			data := settings
+			if data == nil {
+				data, err = io.ReadAll(io.LimitReader(tr, maxDocument+1))
+			}
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
 			}

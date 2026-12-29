@@ -39,9 +39,8 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		Files                                      map[string][]byte
 		Assets                                     contract.FileManifest
 	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets})
-	if r.LockedNPM() {
-		// Rebuild legacy npm trees with the correct Node toolchain and
-		// read-only publication before linking to them from staged source.
+	if r.LockedNode() {
+		// All prepared Node trees use the same read-only publication format.
 		return npmCachePrefix + key
 	}
 	if r.PublicPackages {
@@ -80,7 +79,7 @@ func withExtensionFiles(r contract.EnvironmentRecipe, x *contract.Extension) con
 	if r.LockFile != "" {
 		dir := path.Dir(r.LockFile)
 		names, _ := LockFiles(r.Backend, r.LockFile)
-		if r.Backend == "npm" {
+		if r.LockedNode() {
 			names = append(names, "pixi.lock", "pixi.toml")
 		}
 		for _, n := range names {
@@ -103,8 +102,8 @@ func LockFiles(backend, lock string) ([]string, error) {
 	switch {
 	case backend == "pixi" && name == "pixi.lock":
 		return []string{"pixi.lock", "pixi.toml"}, nil
-	case backend == "npm" && name == "package-lock.json":
-		return []string{"package-lock.json", "package.json"}, nil
+	case backend != "" && backend == NodeBackend(name):
+		return []string{name, "package.json"}, nil
 	case (backend == "" || backend == "uv") && name == wheelPlanFile:
 		return []string{wheelPlanFile}, nil
 	case (backend == "" || backend == "uv") && name == "requirements.txt":
@@ -140,12 +139,25 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 			name = "default"
 		}
 		addPixi(name, "pixi", "install", "--frozen", "--environment", name)
-	case r.Backend == "npm":
+	case r.LockedNode():
 		if len(r.Files["pixi.lock"]) > 0 {
 			addPixi("default", "pixi", "install", "--frozen")
 		}
-		add(map[string]string{"PATH": filepath.Join("node_modules", ".bin"), "NODE_PATH": "node_modules"},
-			"npm", "ci", "--cache", filepath.Join(root, "downloads", "npm"), "--prefer-offline", "--no-audit", "--no-fund")
+		modules := map[string]string{"PATH": filepath.Join("node_modules", ".bin"), "NODE_PATH": "node_modules"}
+		npmCache := filepath.Join(root, "downloads", "npm")
+		if r.LockedNPM() {
+			add(modules, "npm", "ci", "--cache", npmCache, "--prefer-offline", "--no-audit", "--no-fund")
+			break
+		}
+		manager, args, err := nodeInstall(r, root)
+		if err != nil {
+			return nil, err
+		}
+		add(map[string]string{"PATH": filepath.Join(nodeTools, "node_modules", ".bin")},
+			"npm", "install", "--prefix", nodeTools, "--cache", npmCache, "--prefer-offline",
+			"--no-save", "--no-package-lock", "--no-audit", "--no-fund", "--ignore-scripts", "corepack@0.34.6")
+		add(nil, "corepack", "install", "--global", manager)
+		add(modules, append([]string{r.Backend}, args...)...)
 	case r.Backend == "" || r.Backend == "uv":
 		if r.Python == "" {
 			return nil, errors.New("a Python lock file requires a python version")

@@ -147,10 +147,11 @@ func npmResolvesToMember(packages map[string]npmLockPackage, members map[string]
 	}
 }
 
-// npmLockFindings uses only frozen recipe inputs. Differences here hold on
+// nodeLockFindings uses only frozen recipe inputs. Differences here hold on
 // every worker, so they are job faults even before a package manager runs.
-func npmLockFindings(r contract.EnvironmentRecipe) []error {
+func nodeLockFindings(r contract.EnvironmentRecipe) []error {
 	var findings []error
+	lockName := path.Base(r.LockFile)
 	add := func(message string) {
 		findings = append(findings, invalid("job_environment_invalid", message))
 	}
@@ -160,12 +161,12 @@ func npmLockFindings(r contract.EnvironmentRecipe) []error {
 		var workspace map[string]any
 		switch b := r.Files["pixi.toml"]; {
 		case len(b) == 0:
-			add("the npm Node layer needs a nonempty pixi.toml beside package-lock.json")
+			add(fmt.Sprintf("the %s Node layer needs a nonempty pixi.toml beside %s", r.Backend, lockName))
 		case toml.Unmarshal(b, &workspace) != nil:
 			add("pixi.toml must be valid TOML")
 		}
 		if b := r.Files["pixi.lock"]; len(b) == 0 {
-			add("the npm Node layer needs a nonempty pixi.lock beside package-lock.json")
+			add(fmt.Sprintf("the %s Node layer needs a nonempty pixi.lock beside %s", r.Backend, lockName))
 		} else if finding := pixiLockFinding(b); finding != "" {
 			add(finding + " Regenerate it with pixi lock.")
 		}
@@ -230,10 +231,10 @@ var pixiNodeTargets = map[string]contract.ExecutionTarget{
 	"win-arm64":     {OS: "windows", Arch: "arm64"},
 }
 
-// npmNodeLayerTargets uses the default environment's declared platforms.
+// nodeLayerTargets uses the default environment's declared platforms.
 // A V7 Pixi lock can use platform names distinct from conda subdirectories.
-func npmNodeLayerTargets(r contract.EnvironmentRecipe) []contract.ExecutionTarget {
-	if !r.LockedNPM() || len(r.Files["pixi.lock"]) == 0 {
+func nodeLayerTargets(r contract.EnvironmentRecipe) []contract.ExecutionTarget {
+	if !r.LockedNode() || len(r.Files["pixi.lock"]) == 0 {
 		return nil
 	}
 	var lock struct {

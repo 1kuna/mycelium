@@ -253,11 +253,11 @@ func (b *bundle) link(n, target string) error {
 
 // nextSourceFile checks exactly what will be uploaded, including settings
 // exported by Git. Only settings files need their contents inspected.
-func (pl *plan) nextSourceFile(tr *tar.Reader) (*tar.Header, error) {
+func (pl *plan) nextSourceFile(tr *tar.Reader) (*tar.Header, []byte, error) {
 	for {
 		h, err := tr.Next()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if h.Typeflag == tar.TypeXGlobalHeader {
 			continue // names the parts, not a file
@@ -265,11 +265,11 @@ func (pl *plan) nextSourceFile(tr *tar.Reader) (*tar.Header, error) {
 		why := "looks like a credential"
 		if !credentialFile(h.Name) {
 			if !settingsFile.MatchString(h.Name) || h.Typeflag != tar.TypeReg {
-				return h, nil
+				return h, nil, nil
 			}
 			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
 			if err != nil || !secretSetting(data) {
-				return h, err
+				return h, data, err
 			}
 			why = "holds a password or token"
 		}
@@ -280,7 +280,7 @@ func (pl *plan) nextSourceFile(tr *tar.Reader) (*tar.Header, error) {
 		if pl.discovery == nil {
 			action += " For a harmless fixture, add it back with --input DEST=PATH."
 		}
-		return nil, fmt.Errorf("nothing was sent: %s %s. %s", h.Name, why, action)
+		return nil, nil, fmt.Errorf("nothing was sent: %s %s. %s", h.Name, why, action)
 	}
 }
 
@@ -294,7 +294,7 @@ func (pl *plan) checkSource(stage string, source manifest) error {
 	defer done()
 	tr := tar.NewReader(f)
 	for {
-		_, err := pl.nextSourceFile(tr)
+		_, _, err := pl.nextSourceFile(tr)
 		if err == io.EOF {
 			return nil
 		}

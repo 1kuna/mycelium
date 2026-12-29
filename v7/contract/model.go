@@ -931,9 +931,13 @@ func (v Variant) ProjectNPM() bool {
 	return v.Extension == "" && v.Environment.LockedNPM()
 }
 
-func (v Variant) UsesLockedNPM() bool {
-	return v.Environment.LockedNPM() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
-		return r.LockedNPM()
+func (v Variant) ProjectNode() bool {
+	return v.Extension == "" && v.Environment.LockedNode()
+}
+
+func (v Variant) UsesLockedNode() bool {
+	return v.Environment.LockedNode() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return r.LockedNode()
 	})
 }
 

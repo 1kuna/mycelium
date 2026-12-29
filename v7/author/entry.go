@@ -245,7 +245,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "--lock needs a clean path inside the checkout without links")
 	}
 	if lock == "" {
-		if lock, unused, err = commandLock(ctx, root, tree, tool); err != nil {
+		if lock, unused, err = commandLock(ctx, root, tree, dir, tool); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
@@ -367,7 +367,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		for i, file := range files {
 			files[i] = path.Join(path.Dir(filepath.ToSlash(lock)), file)
 		}
-		if e.Environment.Backend == "npm" {
+		if env.NodeBackend(lock) != "" {
 			for _, file := range []string{"pixi.lock", "pixi.toml"} {
 				file = path.Join(path.Dir(lock), file)
 				if _, err := os.Lstat(filepath.Join(root, file)); !errors.Is(err, os.ErrNotExist) {
@@ -386,7 +386,12 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: Git ignores "+strings.Join(files, " or ")+", so the job would not get it. Track it"+without)
 		}
 	}
-	if e.Environment.Backend == "npm" && suite.generated != nil {
+	if e.Environment.Backend == "pnpm" || e.Environment.Backend == "yarn" {
+		if err := attachNodeWorkspace(ctx, &e.Environment, root, tree); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
+		}
+	}
+	if env.NodeBackend(e.Environment.LockFile) != "" && suite.generated != nil {
 		if err := attachLock(&e.Environment, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}

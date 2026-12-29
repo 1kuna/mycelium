@@ -18,6 +18,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"gopkg.in/yaml.v3"
 
+	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
 
@@ -457,7 +458,7 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		}
 	}
 	dirs := workDirs(files, strings.Join(command, " "), said)
-	if path.Base(s.lock) == "package-lock.json" && !slices.Contains(files, path.Join(path.Dir(s.lock), "pixi.lock")) && !slices.Contains(files, path.Join(path.Dir(s.lock), "pixi.toml")) {
+	if env.NodeBackend(s.lock) != "" && !slices.Contains(files, path.Join(path.Dir(s.lock), "pixi.lock")) && !slices.Contains(files, path.Join(path.Dir(s.lock), "pixi.toml")) {
 		// The lock holds the packages but not the Node that runs them.
 		err := s.generate(ctx, root, map[string]bool{"node": true}, dirs)
 		var refused *Refusal

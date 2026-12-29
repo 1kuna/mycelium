@@ -512,7 +512,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		}
 		recipe.Key = hash([]string{"native", r.Extension.Digest, contract.VariantKey(contract.Variant{Target: r.Target})})
 		r.CacheOnly, r.ViewRoot = false, "" // image requirements still apply to the sidecars
-	} else if recipe.Key == "" || recipe.LockedNPM() {
+	} else if recipe.Key == "" || recipe.LockedNode() {
 		// A recovered launch may carry a pre-upgrade npm key. Keep running
 		// attempts' holds on their original paths, derive new ones at setup.
 		recipe.Key = RecipeKey(recipe)
@@ -907,7 +907,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}
 	// A stale published build is replaced from scratch, so wait like an
 	// eviction until no attempt can still be running from it.
-	if exists(filepath.Join(dir, markerFile)) || r.LockedNPM() && exists(dir) {
+	if exists(filepath.Join(dir, markerFile)) || r.LockedNode() && exists(dir) {
 		if err := c.waitToReplace(ctx, r.Key); err != nil {
 			return contract.Activation{}, err
 		}
@@ -1140,7 +1140,7 @@ func writeFile(p string, b []byte) error {
 func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer, hold contract.DiskReservation) (_ marker, err error) {
 	dir := c.envDir(r.Key)
 	custom := len(r.Build) > 0
-	npm := r.LockedNPM()
+	node := r.LockedNode()
 	uv := r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
 	if uv {
 		if err := validateUVLock(r.Files["uv.lock"]); err != nil {
@@ -1162,7 +1162,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	// A stale published tree carries the published ACL on macOS. Files a
 	// rebuild creates beneath it inherit entries in an order chmod refuses
 	// to extend, so a rebuild starts clean like an unpublished uv install.
-	if custom || uv || npm || exists(filepath.Join(dir, markerFile)) {
+	if custom || uv || node || exists(filepath.Join(dir, markerFile)) {
 		if err := os.RemoveAll(dir); err != nil {
 			return marker{}, err
 		}
@@ -1198,6 +1198,14 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: map[string]string{}}
 	env := buildEnv(c.root, dir)
+	if node && !r.LockedNPM() {
+		m.Variables = map[string]string{
+			"COREPACK_HOME":                   rootPlaceholder + "/" + nodeTools + "/corepack",
+			"COREPACK_ENABLE_AUTO_PIN":        "0",
+			"COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+			"COREPACK_DEFAULT_TO_LATEST":      "0",
+		}
+	}
 	if r.Binary != "" || custom && r.LockFile == "" {
 		activate(m.Activation, map[string]string{"PATH": "bin"})
 	}
@@ -1306,9 +1314,9 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			return marker{}, err
 		}
 	}
-	if npm {
+	if node {
 		m.NPMBuildVersion = npmBuildVersion
-		// npm ci can leave no directory for a lock with zero packages.
+		// A lock with zero dependencies can leave no node_modules.
 		if err := os.MkdirAll(filepath.Join(dir, "node_modules"), 0o755); err != nil {
 			return marker{}, err
 		}

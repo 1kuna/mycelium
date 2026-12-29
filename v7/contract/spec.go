@@ -676,6 +676,11 @@ func (r EnvironmentRecipe) SelectImage() EnvironmentRecipe {
 	return r
 }
 
+// LockedNode reports a recipe that prepares a Node package manager's project lock.
+func (r *EnvironmentRecipe) LockedNode() bool {
+	return r != nil && r.LockFile != "" && (r.Backend == "npm" || r.Backend == "pnpm" || r.Backend == "yarn")
+}
+
 func (r *EnvironmentRecipe) LockedNPM() bool {
 	return r != nil && r.Backend == "npm" && r.LockFile != ""
 }

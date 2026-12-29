@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/env"
 )
 
 // InitOptions is `myce init`.
@@ -167,11 +169,12 @@ func detectLock(root, lock, python string) (*environment, error) {
 	base, dir := path.Base(lock), path.Dir(lock)
 	near := func(name string) string { return path.Join(dir, name) }
 	switch base {
-	case "package-lock.json":
+	case "package-lock.json", "pnpm-lock.yaml", "yarn.lock":
+		backend := env.NodeBackend(base)
 		if !has(lock) || !has(near("package.json")) {
-			return nil, errors.New("init: npm needs package-lock.json and package.json beside the lock")
+			return nil, fmt.Errorf("init: %s needs %s and package.json beside the lock", backend, base)
 		}
-		return &environment{Backend: "npm", LockFile: lock}, nil
+		return &environment{Backend: backend, LockFile: lock}, nil
 	case "pixi.lock":
 		if !has(lock) || !has(near("pixi.toml")) {
 			return nil, errors.New("init: a Pixi environment needs pixi.lock and pixi.toml beside the lock")

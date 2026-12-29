@@ -70,7 +70,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
 		findings = append(findings, LockFindings(r)...)
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
-		r.NodeLayerTargets = npmNodeLayerTargets(r)
+		r.NodeLayerTargets = nodeLayerTargets(r)
 		r.Key = RecipeKey(r)
 		selectImage(&r, s)
 		if r.LockedWheels() {
@@ -209,8 +209,13 @@ func LockFindings(r contract.EnvironmentRecipe) []error {
 	if (r.Backend == "" || r.Backend == "uv") && localLockSource(r) {
 		findings = append(findings, invalid("job_environment_invalid", "environment locks cannot refer to job or local filesystem paths"))
 	}
-	if r.Backend == "npm" {
-		findings = append(findings, npmLockFindings(r)...)
+	if r.LockedNode() {
+		findings = append(findings, nodeLockFindings(r)...)
+		if !r.LockedNPM() {
+			if _, _, err := nodeInstall(r, ""); err != nil {
+				findings = append(findings, invalid("job_environment_invalid", err.Error()))
+			}
+		}
 	}
 	return findings
 }
@@ -377,7 +382,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 // keep checking their PATH for them. uv and Pixi are fetched when missing,
 // and a Pixi layer brings its own Node.
 func addBuildTools(v *contract.Variant, r contract.EnvironmentRecipe) {
-	if !r.LockedNPM() || len(r.Files["pixi.lock"]) > 0 {
+	if !r.LockedNode() || len(r.Files["pixi.lock"]) > 0 {
 		return
 	}
 	v.Tools = slices.Clone(v.Tools) // the spec's own list
@@ -391,11 +396,11 @@ func addBuildTools(v *contract.Variant, r contract.EnvironmentRecipe) {
 func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platform string) contract.EnvironmentRecipe {
 	r = withExtensionFiles(r, x)
 	r.Platform = platform
-	r.NodeLayerTargets = npmNodeLayerTargets(r)
+	r.NodeLayerTargets = nodeLayerTargets(r)
 	// Registration hashes the entire build bundle. A read-only advice
 	// request carries that key and only the locks. Rehash legacy npm keys
 	// for the current cache format, as preparation does.
-	if r.Key == "" || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
+	if r.Key == "" || r.LockedNode() && !strings.HasPrefix(r.Key, npmCachePrefix) {
 		r.Key = RecipeKey(r)
 	}
 	if r.LockedWheels() {

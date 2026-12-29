@@ -25,7 +25,7 @@ const (
 
 // Pixi and npm copy packages into installed environments too. They lock single
 // packages, not the cache, so theirs goes only while nothing is being installed.
-var packageDownloads = []string{"downloads/pixi", "downloads/npm"}
+var packageDownloads = []string{"downloads/pixi", "downloads/npm", "downloads/pnpm", "downloads/yarn"}
 
 // installing reports whether an installer may be using the package caches.
 // Unless it does, they stay idle until idle is called.

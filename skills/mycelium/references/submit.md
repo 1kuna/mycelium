@@ -55,9 +55,11 @@ new `--key`.
   otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
-- **Locks.** Mycelium finds the lock in the project root. Python commands use
-  `uv.lock` or `pixi.lock`, then `pylock.toml`, then `requirements.txt`. Node
-  commands use `package-lock.json` first. For another file, or when Mycelium
+- **Locks.** Python commands use `uv.lock` or `pixi.lock`, then `pylock.toml`,
+  then `requirements.txt`. Node commands look for `package-lock.json`,
+  `pnpm-lock.yaml` or `yarn.lock` from your folder up to the project root.
+  Yarn Berry requires `nodeLinker: node-modules` in `.yarnrc.yml`.
+  For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
   uses the worker's own tools, for a command that needs none of the project's
   packages. Without `--lock`, tools like `uv run` can create a lockfile and send

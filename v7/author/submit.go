@@ -152,7 +152,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	}
 	// Uploaded lock bytes are intent: an edited lock is a new submission.
 	lockErr := attachLock(&p.Environment, root)
-	if e := p.Environment; e.Backend == "npm" && e.LockFile != "" && e.Files != nil {
+	if e := p.Environment; env.NodeBackend(e.LockFile) != "" && e.Files != nil {
 		var validationErr error
 		if p.Native == nil && p.Extension == "" && p.ExtensionDigest == "" {
 			_, validationErr = env.Variants(p.spec.contract(), nil)
@@ -248,7 +248,7 @@ func attachLock(e *environment, root string) error {
 			findings = append(findings, err)
 		}
 	}
-	if e.Backend == "npm" {
+	if env.NodeBackend(e.LockFile) != "" {
 		for _, n := range []string{"pixi.lock", "pixi.toml"} {
 			if err := read(n, true); err != nil {
 				findings = append(findings, err)

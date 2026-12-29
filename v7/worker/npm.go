@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"mycelium/v7/contract"
@@ -17,12 +18,23 @@ import (
 	"mycelium/v7/localfs"
 )
 
-// npmWorkspaceView keeps npm's module layout in a protected sibling of Work.
+// npmWorkspaceView keeps the package manager's layout in a protected sibling of Work.
 // Packages that resolve a dependency to a member need the same workspace
 // links as the staged source. Otherwise link packages to the prepared cache.
 func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract.AttemptDirs, r *contract.EnvironmentRecipe, cache string) (_ string, err error) {
 	members, copyModules := env.NPMWorkspaceLayout(r.Files)
-	if len(members) == 0 || len(r.Files[members[0]]) == 0 {
+	if !r.LockedNPM() {
+		// Keep links within the native module layout, including pnpm's
+		// virtual store. Rebase only links that point back to workspaces.
+		copyModules = true
+		for name := range r.Files {
+			if name != "package.json" && path.Base(name) == "package.json" {
+				members = append(members, name)
+			}
+		}
+		slices.Sort(members)
+	}
+	if r.LockedNPM() && (len(members) == 0 || len(r.Files[members[0]]) == 0) {
 		return cache, nil // older submissions did not freeze workspace manifests
 	}
 	if !filepath.IsAbs(cache) {
@@ -45,6 +57,15 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 		return "", err
 	}
 	defer staged.Close()
+	if r.Backend == "yarn" {
+		// Berry's command runner reads its install state from the project.
+		if err := linkYarnInstallState(staged, prepared); err != nil {
+			return "", err
+		}
+	}
+	if len(members) == 0 {
+		return cache, nil
+	}
 	view, err := os.MkdirTemp(dirs.Root, "npm-workspaces-")
 	if err != nil {
 		return "", err
@@ -60,7 +81,7 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 		member := filepath.FromSlash(path.Dir(manifest))
 		info, err := staged.Stat(filepath.FromSlash(manifest))
 		if err != nil || !info.Mode().IsRegular() {
-			return "", fmt.Errorf("npm workspace manifest %s is missing from staged source", manifest)
+			return "", fmt.Errorf("%s workspace manifest %s is missing from staged source", r.Backend, manifest)
 		}
 		sources[filepath.Join(cache, member)] = filepath.Join(project, member)
 		layout = append(layout, filepath.Join(member, "node_modules"))
@@ -69,7 +90,7 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 		source, dest := filepath.Join(cache, name), filepath.Join(view, name)
 		info, err := prepared.Lstat(name)
 		if name != "node_modules" && errors.Is(err, fs.ErrNotExist) {
-			continue // npm hoisted all of this member's dependencies
+			continue // the manager did not need a separate layout here
 		}
 		if err != nil {
 			return "", err
@@ -97,12 +118,37 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 			}
 		}
 	}
-	for _, manifest := range members {
-		if err := linkNPMWorkspaceBins(staged, view, filepath.FromSlash(path.Dir(manifest)), r.Files[manifest]); err != nil {
-			return "", err
+	if r.LockedNPM() {
+		for _, manifest := range members {
+			if err := linkNPMWorkspaceBins(staged, view, filepath.FromSlash(path.Dir(manifest)), r.Files[manifest]); err != nil {
+				return "", err
+			}
 		}
 	}
 	return view, nil
+}
+
+// Berry can reconstruct the state from node_modules, but sharing the state
+// produced by install also gives Yarn the exact workspace and peer resolution.
+func linkYarnInstallState(staged, cache *os.Root) error {
+	const name = ".yarn/install-state.gz"
+	info, err := cache.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // Yarn Classic
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("cached Yarn install state is not a regular file")
+	}
+	if _, err := staged.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := staged.MkdirAll(".yarn", 0o755); err != nil {
+		return err
+	}
+	return staged.Symlink(filepath.Join(cache.Name(), filepath.FromSlash(name)), name)
 }
 
 // Link packages as units, but keep scopes and .bin as directories in the view.
@@ -265,7 +311,7 @@ func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members ma
 
 func npmRecipe(l *contract.Launch) *contract.EnvironmentRecipe {
 	r := l.Variant.Environment
-	if l.Extension == nil && l.Variant.ProjectNPM() {
+	if l.Extension == nil && l.Variant.ProjectNode() {
 		return r
 	}
 	return nil
