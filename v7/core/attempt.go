@@ -220,6 +220,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
+	if checkoutPeak(o, a) {
+		o.CheckoutMemory = j.CheckoutMemoryRecipe
+	}
 	// A memory stop recast as planned above is still no evidence of need.
 	o.Stopped = a.StartedAt != nil && o.Outcome == outcome &&
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
@@ -369,7 +372,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.PackagesRefused():
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
-		q.retryEnvironmentBuild(w, j, a.Machine, []string{a.VariantKey}, cause)
+		q.retryEnvironmentBuild(w, j, a.Machine, "", []string{a.VariantKey}, cause)
 	case qualificationRefusal:
 		j.Cause = cause
 		j.Refusals = j.Refusals.Once(a.Machine, w.now)
@@ -471,7 +474,7 @@ func (w *txn) workerOf(a *store.Attempt) contract.WorkerID {
 	return on
 }
 
-func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
+func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine, recipe string, variants []string, cause *contract.Cause) {
 	j.Cause = cause
 	finding := cmp.Or(cause.Reason, causeText(cause))
 	if cause.DetailCode != "" {
@@ -479,7 +482,7 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 	}
 	recordLoss(j)
 	for _, key := range variants {
-		q.retryLaunch(w, j, contract.Refusal{Machine: machine, Variant: key, Kind: contract.RefusedSetup, Reason: "environment build failed: " + finding, Worker: w.machine(machine).Worker()})
+		q.retryLaunch(w, j, contract.Refusal{Machine: machine, Variant: key, Recipe: recipe, Kind: contract.RefusedSetup, Reason: "environment build failed: " + finding, Worker: w.machine(machine).Worker()})
 	}
 	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
 }
@@ -590,8 +593,8 @@ func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
 	}
 	j.Refusals = j.Refusals.Without(of(a.Machine))
 	m := q.machines[a.Machine]
-	if vs := q.variants[j.ID]; m != nil && a.Prepare && a.Variant >= 0 && a.Variant < len(vs) {
-		m.noteSetUp(&vs[a.Variant], w.now.Add(-a.RunBeforeReport))
+	if vs := q.variants[j.ID]; m != nil && a.Prepare && a.Variant >= 0 && a.Variant < len(vs) && vs[a.Variant].Environment != nil {
+		m.noteSetUp(vs[a.Variant].Environment.Key, w.now.Add(-a.RunBeforeReport))
 	}
 	if m == nil || !replicaEngine(j) {
 		return
@@ -1151,6 +1154,9 @@ func (q *Queue) follow(w *txn, j *store.Job, dep *contract.DependencyState) {
 	d := *dep
 	d.Files = maps.Clone(dep.Files)
 	j.Dependency, j.WaitingSince = &d, w.now
+	if key := j.CheckoutMemoryRecipe; key != "" {
+		j.CheckoutMemoryRecipe = key.WithDependencies(d.Files)
+	}
 	w.note(j.ID, "upstream ready")
 	q.markReady(w, j)
 }

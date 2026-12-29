@@ -45,6 +45,8 @@ type route struct {
 	cores     float64
 	writes    writes
 
+	checkoutTrial bool // long-wait trial at less than the checkout guess
+
 	ready  time.Duration // getting ready, once it has room
 	run    time.Duration
 	spread time.Duration
@@ -148,8 +150,8 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	p.takes(r)
-	r.block = p.blocked(r, lane, pending)
 	r.missing = v.MissingBeforeGrant(isPrivate(j.v, v), m.v, m.v.Ready)
+	r.block = p.blocked(r, lane, pending)
 	if r.missing != nil {
 		if broke := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); broke != "" {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
@@ -251,6 +253,27 @@ func (p *pass) takes(r *route) {
 	r.works = max(e.Success, 0.001) / float64(1+r.j.v.Refusals.Times(r.m.v.ID))
 }
 
+// checkoutInRoom is the smaller trial for makeDo. Only the part of a
+// guess that comes from earlier source can shrink. The trial still needs
+// the same launch and growth safeguards as any other unmeasured start.
+func (r *route) checkoutInRoom() *route {
+	if !r.est.CheckoutHost || !r.open() || r.squeezed || r.guest != "" || r.width != 0 || r.build {
+		return r
+	}
+	m := r.m
+	if !slices.ContainsFunc(m.holds, func(h *hold) bool { return h.a != nil && !h.a.Exited && !h.leaves && h.serves() }) {
+		return r // ordinarily the earlier-source guess can wait for running work to finish
+	}
+	room := m.freeFor(r, "ram", nil)
+	least := max(1, clamp(r.v.MinHostBytes), clamp(r.j.v.RAMProbeFloor), clamp(r.est.KindHost), m.like(r.j).usual)
+	if room < least || room >= r.ram {
+		return r
+	}
+	trial := *r
+	trial.ram, trial.squeezed, trial.checkoutTrial = room, true, true
+	return &trial
+}
+
 // size turns what is known about memory into what to set aside. Evidence is
 // a limit. A declaration, or nothing at all, only decides how much to try.
 func (p *pass) size(r *route, lane contract.ExecutionLane) string {
@@ -295,7 +318,12 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.ram = beside(r.est.PeakHost)
 	written := r.ram
 	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; kind > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && kind > r.ram) {
-		r.guessed, r.ram = true, kind // others of its kind have needed this much
+		r.guessed = true
+		if r.est.CheckoutHost {
+			r.ram = max(r.ram, min(size, kind))
+		} else {
+			r.ram = kind // others of its kind have needed this much
+		}
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
@@ -313,6 +341,9 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
 		r.ram = max(r.ram, min(size, m.like(r.j).usual)) // or what those like it there are on their way to
+	}
+	if r.est.CheckoutHost {
+		r.ram = min(r.ram, size)
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	least = max(least+clamp(lane.GuestRAM), clamp(r.j.v.RAMProbeFloor))
@@ -524,7 +555,11 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if b := m.breaks(r); b != nil {
 		if until := b.last.Add(contract.EnvironmentRetryDelay); b.trying || until.After(p.now) {
 			until = later(until, soon)
-			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d jobs in a row could not be set up here, so one is tried at a time. %s", b.jobs, b.detail))
+			scope := "jobs needing this environment could not be set up"
+			if b == m.brokenMachine {
+				scope = "jobs needing different environments could not be set up on this machine"
+			}
+			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d %s, so one is tried at a time. %s", b.jobs, scope, b.detail))
 		}
 	}
 	for _, f := range j.RefusedBy(m.v, contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))) {

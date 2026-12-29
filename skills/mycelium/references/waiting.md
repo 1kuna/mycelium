@@ -149,7 +149,7 @@ observed by the planner.
 | `extension_device_hold` | operator | The operator excluded this extension digest from the fitting card. It clears when another eligible device opens or the operator removes the hold. |
 | `custody_unconfirmed` | operator | An earlier attempt's reservation lacks exact release evidence. Send the operator the machine and attempt IDs from the hold. |
 | `owner_busy` | operator | The owner's machine is switched Off, or the owner's use leaves no room. |
-| `project_limit` | operator | The project's limit or the fan-out's `max_concurrency` is reached. |
+| `project_limit` | operator | The fan-out has reached its `max_concurrency`. A slot opens when a running piece finishes. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
 Holds clear themselves or by their owner's action, and send no completion.
@@ -325,6 +325,9 @@ the loss in its history. A command failure still ends the job.
     `pools` (`gib` and `source` per pool).
   - `stop`: `kind` (such as `memory`, `preempt`, `owner`), `outcome`,
     `cause`, and `readings` (the pool sample behind the stop).
+
+For a command with new checkout contents, a RAM `guess` can use retained
+runs of the same command. The room wait explains when it does.
 
 Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
 in `advanced.disk`. The machine keeps the declared disk for the job until its

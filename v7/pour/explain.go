@@ -30,7 +30,7 @@ var says = map[string][2]string{
 	contract.ReasonOwnerBusy:           {"the owner lends the machine", "switch lending on, or wait for the owner"},
 	contract.ReasonLaunchFailure:       {"the worker reports a new session, release, or inventory fingerprint", "inspect the worker logs and restart the worker after repairing the launch fault"},
 	contract.ReasonRetrying:            {"the retry delay passes, or the worker restarts", "Mycelium tries again; if it keeps failing, check the worker log and the storage its inputs come from"},
-	contract.ReasonProjectLimit:        {"a running job of the project finishes", "raise the project's limit in the policy, or wait"},
+	contract.ReasonProjectLimit:        {"a running piece of the fan-out finishes", "adjust the fan-out limit on a future submission, or wait"},
 	contract.ReasonDiskHeadroom:        {"a fresh worker sample shows more disk room", "free room on the worker volume or wait for the sweep"},
 	contract.ReasonMemoryHeadroom:      {"a fresh worker sample shows more usable RAM", "free RAM on the worker or wait for its memory pressure to clear"},
 }
@@ -92,7 +92,11 @@ func (m *machine) shortAtOnce(r *route) bool {
 // waitsForRoom is the reason r waits, with what a person can do about it where
 // file cache its worker can't free is all that is in the way.
 func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
-	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, p.lacks(r))
+	detail := p.lacks(r)
+	if r.est.CheckoutHost {
+		detail += "; RAM estimate uses earlier versions of the same command"
+	}
+	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, detail)
 	if r.sameOpening() {
 		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
 	}
@@ -295,7 +299,9 @@ func (r *route) why() string {
 	if r.away {
 		s += ", off its pinned machine and deleted after"
 	}
-	if r.short && r.squeezed {
+	if r.checkoutTrial {
+		s += fmt.Sprintf(", trying with %s of the %s estimated from earlier source", gib(r.ram), gib(r.stated[0]))
+	} else if r.short && r.squeezed {
 		s += fmt.Sprintf(", tried by itself in %s of the %s it is thought to need", gib(r.ram), gib(r.stated[0]))
 	}
 	return s

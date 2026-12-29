@@ -26,19 +26,20 @@ type Job struct {
 	// RebuiltBy is what rebuilt programs made its result, whole or in part.
 	RebuiltBy []contract.RebuiltBy `json:"rebuilt_by,omitempty"`
 
-	ID           string            `json:"id"`
-	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
-	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
-	Program      contract.WorkKey  `json:"-"`    // cached kind of work
-	MemoryRecipe contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
-	State        contract.JobState `json:"state"`
-	Revision     uint64            `json:"revision"`
-	Queued       time.Time         `json:"queued"`
-	WaitingSince time.Time         `json:"waiting_since"`
-	Priority     string            `json:"priority,omitempty"`
-	Front        int               `json:"front,omitempty"`
-	Fingerprint  string            `json:"fingerprint,omitempty"`
-	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
+	ID                   string            `json:"id"`
+	Spec                 contract.Spec     `json:"spec"` // folded and validated; no Advanced
+	WorkRecipe           contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
+	Program              contract.WorkKey  `json:"-"`    // cached kind of work
+	CheckoutMemoryRecipe contract.WorkKey  `json:"-"`    // cached admission hint across staged source edits
+	MemoryRecipe         contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
+	State                contract.JobState `json:"state"`
+	Revision             uint64            `json:"revision"`
+	Queued               time.Time         `json:"queued"`
+	WaitingSince         time.Time         `json:"waiting_since"`
+	Priority             string            `json:"priority,omitempty"`
+	Front                int               `json:"front,omitempty"`
+	Fingerprint          string            `json:"fingerprint,omitempty"`
+	Notify               string            `json:"notify,omitempty"` // completion target (--notify)
 
 	Attempt         int       `json:"attempt"`                // current attempt
 	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt

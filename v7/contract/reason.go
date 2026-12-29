@@ -52,7 +52,7 @@ const (
 	ReasonMachineOff          = "machine_off"         // operator: host or device maintenance / off-limits
 	ReasonCustodyUnconfirmed  = "custody_unconfirmed" // operator: a past reservation lacks exact release evidence
 	ReasonOwnerBusy           = "owner_busy"          // machine_owner: lending off or owner pressure
-	ReasonProjectLimit        = "project_limit"       // policy_owner: project limit or fan-out concurrency
+	ReasonProjectLimit        = "project_limit"       // fan-out concurrency
 	ReasonLaunchFailure       = "launch_failure"      // operator: a launch prerequisite failed on this route
 	ReasonStorageDown         = "storage_unavailable" // operator: a declared NAS root is unreachable
 )
