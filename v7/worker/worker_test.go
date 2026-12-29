@@ -6452,6 +6452,13 @@ type publishedRecipes struct {
 
 func (p publishedRecipes) Ready(contract.Inventory) []string { return p.keys }
 
+type cachedStager struct {
+	contract.Stager
+	keys []string
+}
+
+func (s cachedStager) Cached() []string { return s.keys }
+
 func TestDiskFreshnessCachePublication(t *testing.T) {
 	h := newHarness(t)
 	h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, FreeBytes: 50 << 30}}
