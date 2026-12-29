@@ -37,6 +37,12 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 	if !filepath.IsAbs(cache) {
 		return "", errors.New("npm cache root is unavailable")
 	}
+	// Compare indirect links and workspace roots using the same spelling,
+	// including when macOS places the cache beneath a symlinked temp folder.
+	cache, err = filepath.EvalSymlinks(cache)
+	if err != nil {
+		return "", err
+	}
 	prepared, err := os.OpenRoot(cache)
 	if err != nil {
 		return "", err

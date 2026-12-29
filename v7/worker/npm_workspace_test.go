@@ -156,6 +156,10 @@ func TestNPMWorkspaceUsesStagedMembers(t *testing.T) {
 
 func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 	cache, root := t.TempDir(), t.TempDir()
+	alias := filepath.Join(root, "cache-alias")
+	if err := os.Symlink(cache, alias); err != nil {
+		t.Fatal(err)
+	}
 	work := filepath.Join(root, "work")
 	for _, dir := range []string{
 		filepath.Join(cache, "node_modules", ".pnpm", "dep@1", "node_modules", "dep"),
@@ -187,7 +191,7 @@ func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 	recipe := &contract.EnvironmentRecipe{Backend: "pnpm", LockFile: "pnpm-lock.yaml", Files: map[string][]byte{
 		"packages/value/package.json": []byte(manifest),
 	}}
-	view, err := npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, cache)
+	view, err := npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, alias)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +209,7 @@ func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 	if err := os.Symlink(filepath.Join("..", "..", "..", "value"), internal); err != nil {
 		t.Fatal(err)
 	}
-	view, err = npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, cache)
+	view, err = npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, alias)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +225,7 @@ func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 		[]byte(`{"name":"dep","peerDependencies":{"value":"*"}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	view, err = npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, cache)
+	view, err = npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, alias)
 	if err != nil {
 		t.Fatal(err)
 	}
