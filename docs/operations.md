@@ -1406,6 +1406,9 @@ cannot adopt the process tree, or receives no result acknowledgement, it
 keeps the attempt files for operator recovery. Its worker state root holds
 the path, time and reason in `preserved/ATTEMPT.json`. Check custody and
 retrieve any unique files before releasing one of these directories.
+If file storage refuses a failed job's report, the job's failure names the
+file. A worker whose policy allows retained data keeps its local copy in
+the attempt directory for recovery until the job record expires.
 
 ### Publisher trust
 

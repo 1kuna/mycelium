@@ -27,12 +27,18 @@ type preservation struct {
 	Escalated bool      `json:"escalated,omitempty"`
 }
 
+const keptReportRecovery = "failure report could not be uploaded"
+
+func (w *worker) preservedAttemptPath(root string) string {
+	return filepath.Join(w.cfg.Node.StateRoot, "preserved", filepath.Base(root)+".json")
+}
+
 func (w *worker) preserveAttempt(root, reason string) error {
 	dir := filepath.Join(w.cfg.Node.StateRoot, "preserved")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, filepath.Base(root)+".json")
+	path := w.preservedAttemptPath(root)
 	if _, err := os.Stat(path); err == nil {
 		return nil
 	}
@@ -41,7 +47,7 @@ func (w *worker) preserveAttempt(root, reason string) error {
 		return err
 	}
 	log.Printf("worker: preserved %s: %s", root, reason)
-	if err := writeAtomic(path, data); err != nil {
+	if err := replaceFile(path, data, (*os.File).Sync); err != nil {
 		return err
 	}
 	select {
@@ -115,6 +121,11 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 		var api *contract.APIError
 		expired := errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == contract.CodeJobUnknown
 		if !expired && (err != nil || job.ID != ref.Job) {
+			return
+		}
+		// A normal completion release says the queue has the failure
+		// receipt. A report that could not be uploaded still needs recovery.
+		if kept.Reason == keptReportRecovery && !expired {
 			return
 		}
 		if !expired && job.ReleasedAttempts[ref.Attempt] != w.cfg.Node.Host {

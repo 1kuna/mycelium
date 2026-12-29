@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1859,7 +1860,13 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		return nil
 	}
 	if res.Outcome == contract.OutcomeJobFault {
-		res.Kept = w.uploadKept(a)
+		var paths []string
+		for _, file := range a.launch.KeepOnFailure {
+			paths = append(paths, file.Path)
+		}
+		if !w.uploadKept(a, &res, paths) {
+			return nil
+		}
 	}
 	if a.ctx.Err() != nil {
 		return nil
@@ -2050,26 +2057,71 @@ func collects(l *contract.Launch) []string {
 	return names
 }
 
-// uploadKept publishes the keep_on_failure files that exist, opened beneath
-// the work folder (confine). A file the failed command never wrote, or left
-// as anything but a regular file reached without symlinks, is simply
-// absent.
-func (w *worker) uploadKept(a *attempt) contract.FileManifest {
+// uploadKept adds diagnostics to the existing failure cause, leaving the
+// command's exit code and retry policy intact.
+func (w *worker) uploadKept(a *attempt, res *contract.AttemptResult, paths []string) bool {
 	kept := contract.FileManifest{}
-	for _, k := range a.launch.KeepOnFailure {
-		ref, _, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path), false)
-		if err != nil {
-			if !jobsFile(err) {
-				log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
-			}
-			continue
+	var warnings []string
+	keepLocal := false
+	for _, path := range paths {
+		f, err := confine.Open(a.dirs.Work, filepath.ToSlash(path))
+		if err != nil && errors.Is(err, fs.ErrNotExist) && res.Kept[path].SHA256 == "" {
+			continue // the command never produced this optional file
 		}
-		kept[k.Path] = ref
+		if err == nil {
+			var ref contract.FileRef
+			ref, _, err = w.putFile(a, f, false)
+			f.Close()
+			if err == nil {
+				kept[path] = ref
+				continue
+			}
+			keepLocal = true
+		}
+		if a.ctx.Err() != nil || requestStale(err) {
+			return false
+		}
+		log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, path, err)
+		reason := "could not read the file"
+		var api *contract.APIError
+		switch {
+		case errors.As(err, &api):
+			reason = fmt.Sprintf("file storage refused the upload (HTTP %d)", api.Status)
+			if status := http.StatusText(api.Status); status != "" {
+				reason += ": " + status
+			}
+		case errors.Is(err, fs.ErrPermission):
+			reason = "permission denied"
+		case errors.Is(err, confine.ErrNotRegular), errors.Is(err, fs.ErrInvalid):
+			reason = "expected a regular file beneath the work directory without symlinks"
+		case errors.Is(err, fs.ErrNotExist):
+			reason = "the file disappeared before it could be kept"
+		}
+		warnings = append(warnings, fmt.Sprintf("could not keep %q: %s", path, reason))
 	}
-	if len(kept) == 0 {
-		return nil
+	if keepLocal && !a.rec.PrivateData && !a.launch.NoRetainedData {
+		if !w.retryCustody(a, func() error { return w.preserveAttempt(a.dirs.Root, keptReportRecovery) }) {
+			return false
+		}
+		warnings = append(warnings, "the worker kept the local attempt files for recovery")
 	}
-	return kept
+	if len(warnings) > 0 && res.Cause != nil {
+		cause := *res.Cause
+		if cause.Class == "command_exit" && cause.Code == "" && cause.ExitCode != nil {
+			cause.Code = "command_failed"
+			cause.Reason = fmt.Sprintf("the command exited with code %d", *cause.ExitCode)
+		}
+		if cause.Reason != "" {
+			warnings = append([]string{cause.Reason}, warnings...)
+		}
+		cause.Reason = strings.Join(warnings, ". ")
+		res.Cause = &cause
+	}
+	res.Kept = nil
+	if len(kept) > 0 {
+		res.Kept = kept
+	}
+	return true
 }
 
 // putIn uploads the job's file rel beneath dir from one confined handle,
@@ -2080,6 +2132,10 @@ func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileR
 		return contract.FileRef{}, false, err
 	}
 	defer f.Close()
+	return w.putFile(a, f, wanted)
+}
+
+func (w *worker) putFile(a *attempt, f *os.File, wanted bool) (contract.FileRef, bool, error) {
 	var ref, adopted contract.FileRef
 	if cache, ok := w.cfg.Stager.(interface {
 		Adopt(context.Context, *os.File, bool) contract.FileRef
@@ -2087,7 +2143,7 @@ func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileR
 		// The producer's cache is the cheapest place for a second copy.
 		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
-	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
+	err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
 	cached := adopted.SHA256 != "" && adopted == ref
 	if info, statErr := f.Stat(); statErr == nil {
 		ref.Executable = info.Mode()&0o100 != 0
@@ -2144,7 +2200,8 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		}
 		err := w.cfg.API.Complete(a.ctx, res)
 		var api *contract.APIError
-		if errors.As(err, &api) && api.Code == contract.CodeFileStoreBusy {
+		if errors.As(err, &api) && (api.Code == contract.CodeFileStoreBusy ||
+			api.Code == contract.CodeArtifactUnknown && len(res.Kept) > 0) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
 			if res.Success {
@@ -2153,9 +2210,27 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 				}
 			}
 			if len(res.Kept) > 0 {
-				w.uploadKept(a)
+				previous := res.Kept
+				if !w.uploadKept(a, &res, slices.Sorted(maps.Keys(previous))) {
+					return context.Canceled
+				}
+				if !maps.Equal(previous, res.Kept) && !w.retryCustody(a, func() error {
+					w.lockRecord(a)
+					defer w.mu.Unlock()
+					rec, updated := a.rec, res
+					rec.Result = &updated
+					if err := w.writeRecordLocked(a, rec); err != nil {
+						return err
+					}
+					a.rec = rec
+					return nil
+				}) {
+					return context.Canceled
+				}
 			}
-			return api
+			again := *api
+			again.Status = http.StatusServiceUnavailable
+			return &again
 		}
 		return err
 	})
@@ -2321,6 +2396,13 @@ func (w *worker) end(a *attempt) {
 		keep = false
 	}
 	w.mu.Unlock()
+	if !private && !a.launch.NoRetainedData && a.dirs.Root != "" {
+		// A recovery receipt may have been written before this process
+		// adopted the attempt or delivered its result.
+		if _, err := os.Stat(w.preservedAttemptPath(a.dirs.Root)); !errors.Is(err, fs.ErrNotExist) {
+			keep = true
+		}
+	}
 	defer w.cfg.Envs.Release(a.envKeys...)
 	if private && noProcess && !w.settlePrivateInstall(a) {
 		return
