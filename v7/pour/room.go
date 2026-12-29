@@ -32,7 +32,7 @@ type machine struct {
 	wanted  map[bool]string        // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
 	refresh bool                   // waiting for the next check-in or capacity sample
-	broken  *broken
+	broken  map[string]*broken
 	build   build
 	empty   int64                 // RAM there would be with none of this work there
 	noSpare bool                  // it has no GPU server ready for the next job
@@ -47,7 +47,8 @@ type machine struct {
 	likes   map[*job]sizes
 	cpuPeak int64 // largest recent measured CPU peak for an enforced trial
 
-	exitIdle float64 // apparent idle cores credited to an exit while the host was busy
+	brokenMachine *broken
+	exitIdle      float64 // apparent idle cores credited to an exit while the host was busy
 }
 
 type card struct {
@@ -174,7 +175,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
 	m.block, m.refresh = p.blockOf(m)
-	m.broken = p.brokenSetups(m)
+	p.brokenSetups(m)
 	m.tally()
 	return m
 }

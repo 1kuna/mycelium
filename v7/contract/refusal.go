@@ -15,6 +15,7 @@ import (
 type Refusal struct {
 	Machine string `json:"machine,omitempty"`
 	Variant string `json:"variant,omitempty"` // a failed launch speaks for one variant, all else for any
+	Recipe  string `json:"recipe,omitempty"`  // exact environment recipe that failed to build
 	Kind    string `json:"kind"`
 	Reason  string `json:"reason,omitempty"`
 

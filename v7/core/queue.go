@@ -1052,17 +1052,17 @@ func unsizedRun(a *store.Attempt) (contract.UnsizedRun, bool) {
 	return run, true
 }
 
-// noteSetUp remembers that a command began in the environment of v, set up here
-// for it. That shows this machine can set it up, and a short job ends before any
-// plan sees it. An environment that was ready already would show nothing.
-func (m *machine) noteSetUp(v *contract.Variant, now time.Time) {
-	if v.Environment == nil {
+// noteSetUp remembers a successful build, including setup for a short job
+// that may already have ended when the next plan sees it. A cached recipe
+// does not count as a successful build.
+func (m *machine) noteSetUp(recipe string, now time.Time) {
+	if recipe == "" {
 		return
 	}
 	// A new map each time: a plan may still read the old one.
-	kept := map[string]time.Time{v.Environment.Key: now}
+	kept := map[string]time.Time{recipe: now}
 	for key, at := range m.setUp {
-		if key != v.Environment.Key && now.Sub(at) < contract.SetupDisproves {
+		if key != recipe && now.Sub(at) < contract.SetupDisproves {
 			kept[key] = at
 		}
 	}
