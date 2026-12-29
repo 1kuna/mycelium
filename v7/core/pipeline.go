@@ -443,11 +443,6 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 	if err == errPipelineSettled {
 		err = nil
 	}
-	if preparing && err == nil {
-		// The worker can delete its copy as soon as it receives this
-		// reply, including a reply to a replay after a lost response.
-		err = q.Confirm()
-	}
 	return err
 }
 
@@ -510,9 +505,6 @@ func (q *Queue) pipelineSettlementNeedsFiles(r contract.PipelineSettlement) (boo
 			return false, pipelineField("outputs", "use the result already held for this item attempt")
 		}
 		return false, nil
-	}
-	if r.Custody && !pipelinePreparing(r) {
-		return false, apiErr(503, contract.CodeCustodyPending, "the queue has no prepared result for this task attempt")
 	}
 	return pipelinePreparing(r) || pipelinePublishes(j, r, q.clock.Now()), nil
 }

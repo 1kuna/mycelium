@@ -347,7 +347,7 @@ func (p *pipelineResendReceiver) SettlePipeline(_ context.Context, r contract.Pi
 		}
 		return nil
 	}
-	if !r.Custody || p.prepares != 2 {
+	if r.Custody || p.prepares != 2 {
 		p.t.Fatalf("deleted without the exact preparation: %+v", r)
 	}
 	if _, err := p.root.Stat(p.path); !errors.Is(err, fs.ErrNotExist) {
@@ -387,5 +387,195 @@ func TestPipelineReuploadsBeforeDeletion(t *testing.T) {
 	done, retire, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false)
 	if err != nil || !done || retire {
 		t.Fatalf("repaired item did not settle: done=%t retire=%t err=%v", done, retire, err)
+	}
+}
+
+type pipelineReviewQueue struct {
+	*fakeAPI
+	refusal  error
+	received chan contract.PipelineSettlement
+}
+
+func (p *pipelineReviewQueue) PullPipeline(context.Context, contract.PipelinePull) (contract.PipelineLeases, error) {
+	return contract.PipelineLeases{}, nil
+}
+
+func (p *pipelineReviewQueue) SettlePipeline(_ context.Context, r contract.PipelineSettlement) error {
+	if r.DeletedAt.IsZero() {
+		return p.refusal
+	}
+	p.received <- r
+	return nil
+}
+
+func TestPipelineExitCompletesAfterSettlementRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		prepare    error
+		upload     error
+		badJournal bool
+	}{
+		{name: "previous queue", prepare: &contract.APIError{Status: 400, Code: "pipeline_invalid", Field: "deleted_at"}},
+		{name: "finished item", prepare: contract.ErrStale},
+		{name: "permanent upload error", upload: &contract.APIError{Status: 409, Code: "file_upload_conflict"}},
+		{name: "unreadable journal", badJournal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := makeHarness(t)
+			api := &pipelineReviewQueue{fakeAPI: h.api, refusal: tc.prepare, received: make(chan contract.PipelineSettlement, 3)}
+			cfg := h.config()
+			cfg.API = api
+			h.xfer.refuse = tc.upload
+			h.bootWith(cfg)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Pipeline = &contract.PipelineLaunch{Outputs: map[string]string{"report": "file"}}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			proc := h.runner.proc(0)
+			root, err := os.OpenRoot(proc.dirs.Root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			ref := contract.AttemptRef{Job: "item", Attempt: 1}
+			path := pipelineDir + "/item-1"
+			if err := root.MkdirAll(path+"/outputs", 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := root.WriteFile(path+"/outputs/report", []byte("report"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := pipelineWrite(root, path+"/result.json", contract.PipelineTaskResult{Ref: ref, Reset: true}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.badJournal {
+				err = root.WriteFile(pipelineJournal+"item-1", []byte("{"), 0600)
+			} else {
+				err = pipelineWrite(root, pipelineJournal+"item-1", pipelineItemJournal{Ref: ref})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			proc.exit(contract.Exit{Code: 37})
+			h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+			if res, _ := h.api.result(); res.ExitCode == nil || *res.ExitCode != 37 {
+				t.Fatalf("resident result lost: %+v", res)
+			}
+			if tc.badJournal {
+				return
+			}
+			select {
+			case r := <-api.received:
+				if r.Custody || r.Ref != ref || (r.Error != "") != (tc.upload != nil) {
+					t.Fatalf("unexpected deletion receipt: %+v", r)
+				}
+			default:
+				t.Fatal("no deletion receipt")
+			}
+		})
+	}
+}
+
+func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
+	a := makeHarness(t)
+	q := openContactQueue(t, a.clock)
+	boot := func(h *harness, host string) {
+		h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 8 })
+		cfg := h.config()
+		cfg.API, cfg.Node.Host = q, host
+		h.bootWith(cfg)
+	}
+	boot(a, "original")
+	workers := []*harness{a}
+	step := func() {
+		t.Helper()
+		for _, h := range workers {
+			h.recorded()
+		}
+		a.clock.Advance(contract.IdlePeriod)
+		if err := q.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range workers {
+			h.cycle()
+		}
+	}
+	job, err := q.Submit(t.Context(), contract.SubmitRequest{Spec: contract.Spec{
+		Name: "replacement", Project: "example", Pipeline: &contract.PipelineSpec{
+			Stages: []contract.PipelineStage{{Name: "stage", Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}, Job: contract.Spec{
+				Run: contract.RunSpec{Command: []string{"true"}}, Outputs: map[string]string{"report": "file"},
+			}}},
+			Tasks: []contract.PipelineTask{{Key: "first"}, {Key: "second"}},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitProcess := func(h *harness) *fakeProc {
+		var proc *fakeProc
+		h.wait(func() bool {
+			h.runner.mu.Lock()
+			if len(h.runner.procs) > 0 {
+				proc = h.runner.procs[0]
+			}
+			h.runner.mu.Unlock()
+			return proc != nil && h.phase(proc.ref, contract.PhaseRunning)()
+		}, false, step)
+		return proc
+	}
+	original := waitProcess(a)
+	lease, err := q.PullPipeline(t.Context(), contract.PipelinePull{PipelineWorker: contract.PipelineWorker{
+		Replica: original.ref, Machine: "original", Session: a.w.session,
+	}, Ready: contract.PipelineReady{Protocol: 1, MaxItems: 1}})
+	if err != nil || len(lease.Tasks) != 1 {
+		t.Fatalf("original lease: %+v, %v", lease, err)
+	}
+	item := lease.Tasks[0].Ref
+	if _, err := q.SetHostOff(t.Context(), contract.HostOff{Machine: "original", Off: true, Stop: true}); err != nil {
+		t.Fatal(err)
+	}
+	b := makeHarness(t)
+	b.clock, b.prober.clock = a.clock, a.clock
+	boot(b, "replacement")
+	workers = append(workers, b)
+	replacement := waitProcess(b)
+	replacement.exit(contract.Exit{Code: 37})
+	read := func(id string) contract.Job {
+		row, err := q.Job(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	a.wait(func() bool { return read(item.Job).State == contract.StateFailed }, false, step)
+	if got := read(job.ID); got.State != contract.StateFailed {
+		t.Fatalf("replacement failure did not settle its pipeline: %s", got.State)
+	}
+	root, err := os.OpenRoot(original.dirs.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	name, _ := attemptName(item)
+	dir := pipelineDir + "/" + name
+	if err := root.MkdirAll(dir+"/outputs", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(dir+"/outputs/report", []byte("report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipelineWrite(root, dir+"/result.json", contract.PipelineTaskResult{Ref: item, Reset: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipelineWrite(root, pipelineJournal+name, pipelineItemJournal{Ref: item}); err != nil {
+		t.Fatal(err)
+	}
+	original.exit(contract.Exit{Code: 15})
+	a.wait(func() bool {
+		return read(original.ref.Job).ReleasedAttempts[original.ref.Attempt] == "original"
+	}, false, step)
+	if got := read(item.Job); got.Pipeline.Attempts[0].DeletedAt == nil {
+		t.Fatal("the retiring worker did not send the item's deletion receipt")
 	}
 }

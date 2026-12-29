@@ -27,7 +27,6 @@ type pipelineItemJournal struct {
 	Ref        contract.AttemptRef          `json:"ref"`
 	StagedAt   *time.Time                   `json:"staged_at,omitempty"`
 	Settlement *contract.PipelineSettlement `json:"settlement,omitempty"`
-	Prepared   bool                         `json:"prepared,omitempty"`
 }
 
 func (w *worker) supervisePipeline(a *attempt) (contract.Exit, bool) {
@@ -332,10 +331,6 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 					if ctx.Err() != nil {
 						return false, false, ctx.Err()
 					}
-					var transfer *pipelineOutputTransfer
-					if errors.As(err, &transfer) {
-						return false, false, err
-					}
 					settlement.Error = err.Error()
 				} else {
 					settlement.Outputs = out
@@ -357,11 +352,12 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 	}
 	r := *journal.Settlement
 	r.PipelineWorker = w.pipelineWorker(a)
-	if len(r.Outputs) > 0 && !journal.Prepared {
+	if len(r.Outputs) > 0 {
 		if _, err := root.Lstat(dir); err == nil {
-			r.Custody = true
 			err = w.pipelineRetry(ctx, func() error {
-				err := api.SettlePipeline(ctx, r)
+				prepare := r
+				prepare.Custody = true
+				err := api.SettlePipeline(ctx, prepare)
 				var apiErr *contract.APIError
 				if !errors.As(err, &apiErr) || (apiErr.Code != contract.CodeFileStoreBusy && apiErr.Code != contract.CodeArtifactUnknown) {
 					return err
@@ -377,12 +373,23 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 				}
 				return &contract.APIError{Status: 503, Code: apiErr.Code, Message: apiErr.Message}
 			})
-			if err != nil {
+			switch {
+			case err == nil, requestStale(err), legacyPipelineQueue(err):
+				// An older queue needs the original receipt. A stale item
+				// still needs local deletion, and its resident may be current.
+			case ctx.Err() != nil, retryable(err):
 				return false, false, err
-			}
-			journal.Prepared = true
-			if err := pipelineWrite(root, journalPath, journal); err != nil {
-				return false, false, err
+			default:
+				r.Outputs, r.Error = nil, fmt.Sprintf("could not store the item outputs: %v", err)
+				failed := *journal.Settlement
+				failed.Outputs, failed.Error = r.Outputs, r.Error
+				if a.launch.Logs == "none" {
+					failed.Error = "the resident reported an item failure"
+				}
+				journal.Settlement = &failed
+				if err := pipelineWrite(root, journalPath, journal); err != nil {
+					return false, false, err
+				}
 			}
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return false, false, err
@@ -411,7 +418,6 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 	if a.launch.Logs == "none" && r.Error != "" {
 		r.Error = "the resident reported an item failure"
 	}
-	r.Custody = journal.Prepared
 	r.DeletedAt = w.clock.Now()
 	err = w.pipelineRetry(ctx, func() error { return api.SettlePipeline(ctx, r) })
 	if err != nil && !requestStale(err) {
@@ -420,9 +426,10 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 	return true, false, root.Remove(journalPath)
 }
 
-type pipelineOutputTransfer struct{ error }
-
-func (e *pipelineOutputTransfer) Unwrap() error { return e.error }
+func legacyPipelineQueue(err error) bool {
+	var api *contract.APIError
+	return errors.As(err, &api) && api.Status == 400 && api.Code == "pipeline_invalid" && api.Field == "deleted_at"
+}
 
 func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (contract.FileManifest, error) {
 	out := contract.FileManifest{}
@@ -445,34 +452,31 @@ func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (c
 		}
 		f.Close()
 		if err != nil {
-			return nil, &pipelineOutputTransfer{fmt.Errorf("transfer item output %s: %w", name, err)}
+			return nil, fmt.Errorf("transfer item output %s: %w", name, err)
 		}
 		out[name] = ref
 	}
 	return out, nil
 }
 
-func (w *worker) cleanExitedPipeline(a *attempt) error {
+func (w *worker) cleanExitedPipeline(a *attempt) {
 	api, ok := w.cfg.API.(contract.PipelineControl)
-	if !ok {
-		return errors.New("worker transport lacks resident stage support")
-	}
-	if !w.awaitBound(a.ctx) {
-		return a.ctx.Err()
+	if !ok || !w.awaitBound(a.ctx) {
+		return
 	}
 	root, err := os.OpenRoot(a.dirs.Root)
 	if err != nil {
-		return err
+		return
 	}
 	defer root.Close()
 	dir, err := root.Open(".")
 	if err != nil {
-		return err
+		return
 	}
 	defer dir.Close()
 	names, err := dir.Readdirnames(-1)
 	if err != nil {
-		return err
+		return
 	}
 	var pending []contract.AttemptRef
 	resetFailed := false
@@ -482,7 +486,8 @@ func (w *worker) cleanExitedPipeline(a *attempt) error {
 		}
 		var journal pipelineItemJournal
 		if err := readPipelineRecord(a.dirs.Root, name, &journal); err != nil {
-			return fmt.Errorf("read resident item journal: %w", err)
+			log.Printf("worker: %v: resident cleanup journal: %v", a.ref, err)
+			continue
 		}
 		pending = append(pending, journal.Ref)
 		if journal.Settlement == nil {
@@ -495,23 +500,10 @@ func (w *worker) cleanExitedPipeline(a *attempt) error {
 		}
 	}
 	for _, ref := range pending {
-		if _, _, err := w.finishPipelineItem(a.ctx, a, api, root, ref, true, resetFailed); err != nil {
-			return err
+		if _, _, err := w.finishPipelineItem(a.ctx, a, api, root, ref, true, resetFailed); err != nil && a.ctx.Err() == nil {
+			log.Printf("worker: %v: resident cleanup: %v", a.ref, err)
 		}
 	}
-	return nil
-}
-
-func (w *worker) finishExitedPipeline(a *attempt) bool {
-	err := w.retry(a, func() error {
-		err := w.cleanExitedPipeline(a)
-		if err == nil || requestStale(err) || a.ctx.Err() != nil {
-			return err
-		}
-		log.Printf("worker: %v: resident cleanup: %v", a.ref, err)
-		return &contract.APIError{Status: 503, Code: contract.CodeCustodyPending, Message: "waiting to settle a resident item"}
-	})
-	return err == nil
 }
 
 func pipelineCancelItem(root *os.Root, ref contract.AttemptRef) error {

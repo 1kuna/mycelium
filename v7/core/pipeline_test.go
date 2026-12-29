@@ -441,3 +441,16 @@ func TestPipelinePreparedResultSurvivesRestart(t *testing.T) {
 		t.Fatalf("prepared result did not settle exactly once: %+v", j)
 	}
 }
+
+func TestPipelineReceiptAfterRestoringQueueBeforePreparation(t *testing.T) {
+	f := newPipelineFixture(t, 1)
+	item := f.pull(f.worker).Tasks[0].Ref
+	// A worker that already removed its copy may send the old custody
+	// flag after the queue is restored to before preparation.
+	receipt := f.result(f.worker, item, "")
+	receipt.Custody = true
+	must(t, f.e.q.SettlePipeline(f.e.ctx, receipt))
+	if got := f.e.job(item.Job); got.State != contract.StateSucceeded || got.Pipeline.Attempts[0].DeletedAt == nil {
+		t.Fatalf("restored queue did not accept the stored output: %+v", got)
+	}
+}
