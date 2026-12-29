@@ -188,7 +188,11 @@ func (p *pass) lacks(r *route) string {
 	}
 	if len(m.claims) != 0 {
 		if c, _ := p.fits(r, nil); c.blockedBy != nil {
-			return "the room is promised to job " + c.blockedBy.j.v.ID
+			waiting, holder := r.j.v, c.blockedBy.j.v
+			if waiting.Replica && holder.Replica && waiting.Group != "" && waiting.Group == holder.Group {
+				return "the room is reserved for this set's own replica"
+			}
+			return "the room is promised to job " + holder.ID
 		}
 	}
 	return "the planner did not identify what this job is waiting for"
