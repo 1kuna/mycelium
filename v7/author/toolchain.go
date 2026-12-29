@@ -160,7 +160,11 @@ func installed(ctx context.Context, pkg, tool string) (string, bool) {
 	cmd := exec.CommandContext(ctx, exe, arg)
 	cmd.Dir = os.TempDir() // inside the project it may turn into another version
 	out, _ := cmd.CombinedOutput()
-	return toolVersion.FindString(string(out)), true
+	version := string(out)
+	if pkg == "zstd" { // the banner puts "64-bit" before the version
+		_, version, _ = strings.Cut(version, " v")
+	}
+	return toolVersion.FindString(version), true
 }
 
 // generate locks the named tools for every kind of worker, at the version the

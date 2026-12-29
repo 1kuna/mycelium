@@ -319,7 +319,7 @@ func TestSuiteTools(t *testing.T) {
 	bin := t.TempDir()
 	for name, body := range map[string]string{
 		"node": "echo v26.8.1", "npm": "echo 11.2.0", "ffmpeg": "echo ffmpeg version 8.1", "uv": "echo uv 0.9.27",
-		"rg":   "echo ripgrep 15.1.0",
+		"rg": "echo ripgrep 15.1.0", "zstd": "echo '*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***'",
 		"pixi": `printf 'version: 6\n' > "${3%/*}/pixi.lock"`,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0755); err != nil {
@@ -396,11 +396,11 @@ func TestSuiteTools(t *testing.T) {
 	t.Run("portable declared tools", func(t *testing.T) {
 		t.Chdir(bare)
 		d := &Discovery{}
-		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"uv", "run", "a.py"}, OS: "macos", Project: "p", Discovery: d, Resolve: true, Needs: "{tools: [rg, deno, xcodebuild]}"}, contract.Overrides{})
+		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"uv", "run", "a.py"}, OS: "macos", Project: "p", Discovery: d, Resolve: true, Needs: "{tools: [rg, deno, zstd, xcodebuild]}"}, contract.Overrides{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(sub.Spec.Needs.Tools, []string{"xcodebuild"}) || !slices.Equal(d.Inferred.Supplied, []string{"deno *", "ripgrep 15", "uv 0.9"}) {
+		if !slices.Equal(sub.Spec.Needs.Tools, []string{"xcodebuild"}) || !slices.Equal(d.Inferred.Supplied, []string{"deno *", "ripgrep 15", "uv 0.9", "zstd 1.6"}) {
 			t.Fatalf("supplied %v, host tools %v", d.Inferred.Supplied, sub.Spec.Needs.Tools)
 		}
 	})
