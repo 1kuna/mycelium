@@ -1254,6 +1254,18 @@ func TestGroupRSSWithAllListedThreadsExiting(t *testing.T) {
 	if rss, err := groupRSS(root, 51); rss != 0 || !errors.Is(err, syscall.EAGAIN) {
 		t.Fatalf("missing sibling census reported as a memory reading: %d, %v", rss, err)
 	}
+	// The sole task can be scheduled out after exit_mm and before it
+	// reaches the zombie state. It has no sibling with an address space.
+	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte("51 (worker) R"+strings.Repeat(" 1", 18)+" 100\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	status := "State:\tR (running)\nnonvoluntary_ctxt_switches:\t1\n"
+	if err := os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if rss, err := groupRSS(root, 51); rss != 0 || !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("a sole task that dropped its address space: rss=%d, err=%v", rss, err)
+	}
 }
 
 func TestSessionIgnoresYoungProcessOnlyWhileSampling(t *testing.T) {

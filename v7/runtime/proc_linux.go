@@ -449,10 +449,15 @@ func groupRSS(root *os.Root, pid int) (uint64, error) {
 	if err == nil && deadThreadGroup(f) {
 		err = syscall.ESRCH
 	}
-	if err == nil {
-		err = syscall.EAGAIN
+	if err != nil {
+		return 0, err
 	}
-	return 0, err
+	if f[17] == "1" {
+		// The only task may have dropped its memory before appearing
+		// as a zombie. With no sibling left, its status is enough.
+		return taskRSS(root.Open("status"))
+	}
+	return 0, fmt.Errorf("memory for process %d (%s threads): %w", pid, f[17], syscall.EAGAIN)
 }
 
 func taskRSS(file *os.File, err error) (uint64, error) {
