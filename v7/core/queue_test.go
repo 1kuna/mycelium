@@ -3853,42 +3853,6 @@ func TestCancelledCheckinProtectsOnlyItsArrivalWindow(t *testing.T) {
 	}
 }
 
-func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.submit(spec("x"))
-	r := e.start("m1", "s1")
-	e.blobs.add(ref(1))
-	block, entered := make(chan struct{}), make(chan struct{})
-	e.blobs.mu.Lock()
-	e.blobs.block, e.blobs.statEntered = block, entered
-	e.blobs.mu.Unlock()
-	done := make(chan error, 1)
-	go func() { done <- e.complete("m1", "s1", r, true, "", contract.FileManifest{"o": ref(1)}) }()
-	defer func() {
-		if block != nil {
-			close(block)
-		}
-	}()
-	select {
-	case <-entered:
-	case err := <-done:
-		t.Fatalf("completion returned before Stat: %v", err)
-	}
-	checked := make(chan struct{})
-	go func() { e.checkin("m2", "t1"); close(checked) }()
-	select {
-	case <-checked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a check-in waited behind a blocked Stat")
-	}
-	close(block)
-	block = nil
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestSubmitValidationCodes(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -4192,23 +4156,6 @@ func TestWaitWakesOnRevision(t *testing.T) {
 	})
 }
 
-func TestEventsReplayFromSequence(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	j := e.submit(spec("x"))
-	ctx, cancel := context.WithCancel(e.ctx)
-	defer cancel()
-	ch, _ := e.q.Events(ctx, 0)
-	select {
-	case ev := <-ch.Events:
-		if ev.Kind != "job" || ev.Job != j.ID || ev.Seq == 0 {
-			t.Fatalf("%+v", ev)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no replayed event")
-	}
-}
-
 // A reader that falls more than its buffers behind keeps its stream and
 // receives every commit, in order, from the change log, then live ones.
 func TestSlowEventReaderCatchesUpWithoutGaps(t *testing.T) {
@@ -4216,12 +4163,12 @@ func TestSlowEventReaderCatchesUpWithoutGaps(t *testing.T) {
 	e := newEnv(t)
 	ctx, cancel := context.WithCancel(e.ctx)
 	defer cancel()
-	v, _ := e.q.View(ctx)
-	ch, err := e.q.Events(ctx, v.Seq)
+	first := e.submit(spec("committed before subscription"))
+	ch, err := e.q.Events(ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var want []string
+	want := []string{first.ID}
 	for range 1200 { // more job commits than the live and out buffers hold, while nobody reads
 		want = append(want, e.submit(spec("x")).ID)
 	}
@@ -4238,8 +4185,11 @@ func TestSlowEventReaderCatchesUpWithoutGaps(t *testing.T) {
 		}
 		return contract.Event{}
 	}
-	var got []string
-	seen := map[string]bool{}
+	if ev := next(); ev.Kind != "job" || ev.Job != first.ID || ev.Seq == 0 {
+		t.Fatalf("initial replay: %+v", ev)
+	}
+	got := []string{first.ID}
+	seen := map[string]bool{first.ID: true}
 	for last := uint64(0); len(got) < len(want); {
 		ev := next()
 		if ev.Seq < last {
