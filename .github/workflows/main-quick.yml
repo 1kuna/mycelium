@@ -100,6 +100,34 @@ jobs:
           MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/scenario -run '^TestPackageBuildCannotReadRunningJobFiles$' -timeout=3m
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
           go test -v -race -count=1 ./v7/wsl -run '^TestMissingGuestConfirmRetainsExactExit$'
+      - name: Verify the package isolation scenario rejects a synthetic read grant
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          test = Path("v7/scenario/build_isolation_linux_test.go")
+          text = test.read_text()
+          old = "\tt.Parallel()\n"
+          assert text.count(old) == 1
+          text = text.replace(old, "")
+          old = "\tprobe := make(chan string, 1)"
+          assert text.count(old) == 1
+          text = text.replace(old, '\tt.Setenv("MYCE_FIXTURE_READ_GRANT", filepath.Join(work, "live-input"))\n' + old)
+          test.write_text(text)
+          plan = Path("v7/runtime/plan.go")
+          text = plan.read_text()
+          old = "\t\tread = append(read, excludeHidden(canonicalAll(buildSystemRoots()), dataRoots)...)"
+          assert text.count(old) == 1
+          text = text.replace(old, '\t\tif grant := os.Getenv("MYCE_FIXTURE_READ_GRANT"); grant != "" {\n\t\t\tread = append(read, grant)\n\t\t\ts.ReadRoots = append(s.ReadRoots, grant)\n\t\t}\n' + old)
+          plan.write_text(text)
+          PYTHON
+          set +e
+          MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/scenario -run '^TestPackageBuildCannotReadRunningJobFiles$' -timeout=3m > "$RUNNER_TEMP/isolation-proof.log" 2>&1
+          result=$?
+          set -e
+          cat "$RUNNER_TEMP/isolation-proof.log"
+          test "$result" -eq 1
+          rg -F "isolated package build could read the running job's fixture" "$RUNNER_TEMP/isolation-proof.log"
+          git restore v7/scenario/build_isolation_linux_test.go v7/runtime/plan.go
       - name: Exercise npm package views with memory accounting
         if: github.event_name == 'pull_request'
         run: |
