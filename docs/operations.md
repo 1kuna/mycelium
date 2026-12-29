@@ -1556,7 +1556,9 @@ uninstall cannot verify that the data belongs to this installation, it reports
 the path it left behind. Older app installations used the chosen folder
 directly, so uninstall leaves its contents and reports their size when
 available. NAS data and other external storage stay in place. Keep the queue
-reachable until uninstall finishes. If it stops partway through, run it again.
+reachable until uninstall finishes. On macOS, uninstall stops the worker and
+removes its LaunchAgent before deleting worker data. If cleanup stops partway
+through, run uninstall again from the same account.
 
 `myce uninstall --role queue` stops the local queue and deletes its state,
 including its jobs and database. Follow the queue backup procedures first.

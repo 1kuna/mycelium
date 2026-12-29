@@ -237,10 +237,10 @@ func removePersonalChild(parent *os.Root, dir *os.File, name string, expected os
 	return unix.Unlinkat(int(dir.Fd()), name, unix.AT_REMOVEDIR)
 }
 
-// Like localfs.RemoveTree, try with the installed permissions first. If mode
-// bits block cleanup, restore owner access on the already opened directory.
-func unlinkPrivateEntry(dir *os.File, unlink func() error) error {
-	err := unlink()
+// Try the installed permissions first: a worker may have access through an
+// ACL even when it lacks the owner bits and cannot chmod the directory.
+func withPrivateDirWrite(dir *os.File, change func() error) error {
+	err := change()
 	if !errors.Is(err, os.ErrPermission) {
 		return err
 	}
@@ -255,7 +255,7 @@ func unlinkPrivateEntry(dir *os.File, unlink func() error) error {
 	if chmodErr := dir.Chmod(mode | 0o700); chmodErr != nil {
 		return errors.Join(err, chmodErr)
 	}
-	return unlink()
+	return change()
 }
 
 // A directory with no read access cannot be opened for descriptor-based
@@ -276,13 +276,18 @@ func preparePrivateChild(root *os.Root, dir *os.File, name string, info os.FileI
 		if err != nil || !os.SameFile(info, opened) {
 			return "", errors.New("the worker data directory changed while opening it")
 		}
-		return name, child.Chmod(mode | 0o700)
+		// An inherited ACL may already grant search and deletion without
+		// permission to chmod. Let traversal and deletion test that access.
+		_ = child.Chmod(mode | 0o700)
+		return name, nil
 	}
 	if !errors.Is(err, os.ErrPermission) {
 		return "", err
 	}
 	moved := ".uninstall-dir-" + rand.Text()
-	if err := root.Rename(name, moved); err != nil {
+	if err := withPrivateDirWrite(dir, func() error {
+		return root.Rename(name, moved)
+	}); err != nil {
 		return "", err
 	}
 	current, err := root.Lstat(moved)
@@ -292,8 +297,8 @@ func preparePrivateChild(root *os.Root, dir *os.File, name string, info os.FileI
 	return moved, unix.Fchmodat(parentFD, moved, uint32(mode|0o700), unix.AT_SYMLINK_NOFOLLOW)
 }
 
-// Walk only the private tree. Remove links as entries and stop at mount
-// points so even a mounted directory inside worker storage stays intact.
+// Unlike localfs.RemoveTree, check the device of each directory before
+// opening it. Remove links as entries and stop at nested mount points.
 func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 	dir, err := root.Open(".")
 	if err != nil {
@@ -310,7 +315,7 @@ func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 		}
 		name := entry.Name()
 		if !entry.IsDir() {
-			if err := unlinkPrivateEntry(dir, func() error {
+			if err := withPrivateDirWrite(dir, func() error {
 				return unix.Unlinkat(int(dir.Fd()), name, 0)
 			}); err != nil {
 				return err
@@ -341,7 +346,7 @@ func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 		if err != nil {
 			return err
 		}
-		if err := unlinkPrivateEntry(dir, func() error {
+		if err := withPrivateDirWrite(dir, func() error {
 			return removePersonalChild(root, dir, name, info)
 		}); err != nil {
 			return err

@@ -199,41 +199,66 @@ func TestPersonalDataMoveKeepsNewOwnership(t *testing.T) {
 }
 
 func TestPersonalCleanupReadOnlyDirectory(t *testing.T) {
-	for _, mode := range []os.FileMode{0o000, 0o300, 0o444, 0o555, 0o600} {
-		t.Run(fmt.Sprintf("%03o", mode), func(t *testing.T) { testPersonalCleanupRestrictedDirectory(t, mode) })
+	// Cover every combination of owner bits at each depth and every
+	// parent/child pair. Preserve read-all modes seen in real caches.
+	modes := []os.FileMode{0o000, 0o100, 0o200, 0o300, 0o444, 0o555, 0o600, 0o700}
+	for i, parent := range modes {
+		for j, child := range modes {
+			deep := modes[i^j]
+			for _, interrupted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%03o/%03o/%03o/interrupted=%t", parent, child, deep, interrupted), func(t *testing.T) {
+					testPersonalCleanupRestrictedDirectories(t, [3]os.FileMode{parent, child, deep}, interrupted)
+				})
+			}
+		}
 	}
 }
 
-func testPersonalCleanupRestrictedDirectory(t *testing.T, mode os.FileMode) {
+func testPersonalCleanupRestrictedDirectories(t *testing.T, modes [3]os.FileMode, interrupted bool) {
 	t.Helper()
 	l := Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}
 	if err := linkPersonalData(l, filepath.Join(t.TempDir(), "data")); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(l.State(), "cache")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	sub := filepath.Join(dir, "package")
-	if err := os.Mkdir(sub, 0o700); err != nil {
+	deep := filepath.Join(sub, "nested")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(sub, "file"), nil, 0o600); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"first", "second"} {
+		if err := os.WriteFile(filepath.Join(deep, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	outside := t.TempDir()
 	if err := os.Chmod(outside, 0o555); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(outside, 0o700) })
-	if err := os.Symlink(outside, filepath.Join(dir, "outside")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(dir, "z-outside")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, mode); err != nil {
-		t.Fatal(err)
+	dirs := [3]string{dir, sub, deep}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Chmod(dirs[i], modes[i]); err != nil {
+			t.Fatal(err)
+		}
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	t.Cleanup(func() {
+		for _, dir := range dirs {
+			_ = os.Chmod(dir, 0o700)
+		}
+	})
 	cfg := contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}
+	if interrupted {
+		// Stop after visiting all three directories and deleting the
+		// first file. The retry must find repaired or renamed folders.
+		ctx := &interruptedCleanup{Context: t.Context(), stopAfter: 4}
+		if err := l.uninstallPersonalData(ctx, cfg, io.Discard); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cleanup did not reach the interruption: %v", err)
+		}
+	}
 	var stderr bytes.Buffer
 	if err := l.uninstallPersonalData(t.Context(), cfg, &stderr); err != nil {
 		t.Fatal(err)
@@ -349,8 +374,69 @@ func TestMacUninstallRequiresOwnerLaunchDomain(t *testing.T) {
 				}
 			} else if err == nil || !strings.Contains(err.Error(), "could not confirm the worker stopped") {
 				t.Fatalf("uninstall lacked proof the worker stopped: %v", err)
+			} else if _, err := os.Stat(l.Unit()); err != nil {
+				t.Fatalf("uninstall removed the LaunchAgent without stop proof: %v", err)
 			}
 		})
+	}
+}
+
+func TestMacUninstallStopsHelperReloadBeforeStateCleanup(t *testing.T) {
+	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+	cfg := contract.NodeConfig{StateRoot: l.State()}
+	if err := writeJSON(l.Config(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(l.Unit(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeExitedAttempt(t, l.State())
+
+	oldService, oldProbe := Service, installProbe
+	t.Cleanup(func() { Service, installProbe = oldService, oldProbe })
+	var stops, idleChecks int
+	Service = func(_ context.Context, name string, args ...string) error {
+		stops++
+		if name != "launchctl" || len(args) != 2 || args[0] != "bootout" {
+			t.Fatalf("unexpected service command %s %v", name, args)
+		}
+		_, err := os.Stat(l.Unit())
+		switch stops {
+		case 1:
+			if err != nil {
+				t.Fatalf("LaunchAgent removed before stopping the worker: %v", err)
+			}
+		case 2:
+			if idleChecks != 1 || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("second stop must follow an idle check and LaunchAgent removal: %d, %v", idleChecks, err)
+			}
+		default:
+			t.Fatalf("unexpected stop %d", stops)
+		}
+		return nil
+	}
+	installProbe.output = func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		if name == "/bin/ps" {
+			idleChecks++
+		}
+		return nil, nil
+	}
+	if err := l.end(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if stops != 2 || idleChecks != 2 {
+		t.Fatalf("expected stop and idle proof after removing the plist, got %d stops and %d idle checks", stops, idleChecks)
+	}
+	for _, path := range []string{l.Config(), filepath.Join(l.State(), "custody", "fixture-1.json")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("retry data was removed before cleanup: %v", err)
+		}
+	}
+	if err := l.remove(cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(l.State()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worker state remains after cleanup: %v", err)
 	}
 }
 

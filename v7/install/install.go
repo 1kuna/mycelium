@@ -31,6 +31,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/worker"
 )
 
@@ -780,7 +781,7 @@ var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker f
 // A computer lent only while a command ran never had a service.
 func (l Layout) end(ctx context.Context) error {
 	macWorker := l.OS == "darwin" && l.Role == "worker" && l.Root == ""
-	_, unitErr := os.Stat(l.Unit())
+	_, unitErr := os.Lstat(l.Unit())
 	if macWorker {
 		if err := l.requireMacWorkerOwner(os.Getuid(), os.Geteuid()); err != nil {
 			return err
@@ -795,6 +796,30 @@ func (l Layout) end(ctx context.Context) error {
 		return err
 	}
 	defer os.Remove(ending(l.Config()))
+	unitMissing := errors.Is(unitErr, os.ErrNotExist)
+	if err := l.stopWorkerForRemoval(ctx, macWorker, unitMissing); err != nil {
+		return err
+	}
+	if !macWorker {
+		return nil
+	}
+	// The Mac's maintenance helper bootstraps a missing worker from this
+	// plist. Remove it before touching state, then stop again in case the
+	// helper loaded the service between the first stop and the unlink.
+	removeErr := os.Remove(l.Unit())
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return fmt.Errorf("remove the stopped worker's LaunchAgent: %w", removeErr)
+	}
+	if err := localfs.SyncParent(l.Unit()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("persist removal of the stopped worker's LaunchAgent: %w", err)
+	}
+	if unitMissing && errors.Is(removeErr, os.ErrNotExist) {
+		return nil
+	}
+	return l.stopWorkerForRemoval(ctx, true, true)
+}
+
+func (l Layout) stopWorkerForRemoval(ctx context.Context, macWorker, unitMissing bool) error {
 	s := Setup{Layout: l}
 	checkIdle := s.checkWorkerIdle
 	if err := l.stop(ctx); err != nil {
@@ -804,8 +829,9 @@ func (l Layout) end(ctx context.Context) error {
 		unloaded, noSession := l.macWorkerUnloaded(ctx)
 		switch {
 		case unloaded:
-		case noSession && errors.Is(unitErr, os.ErrNotExist):
-			// A leftover foreground attachment has no LaunchAgent.
+		case noSession && unitMissing:
+			// No GUI session and no plist for a LaunchAgent. Still check
+			// for foreground workers and live job trees.
 			checkIdle = s.checkMacWorkerProcessesIdle
 		default:
 			return fmt.Errorf("could not confirm the worker stopped in its owner's launchd domain: %w. Log in as the worker account on this Mac's screen and retry", err)
