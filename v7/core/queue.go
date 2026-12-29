@@ -636,7 +636,8 @@ type txn struct {
 	frontier        *[]jobTask
 	q               *Queue
 	now             time.Time
-	baseSeq         uint64 // event cursor before this decision can become visible
+	baseSeq         uint64        // event cursor before this decision can become visible
+	installed       chan struct{} // allocated only when a view awaits publication
 	jobs            map[string]*store.Job
 	before          map[string]contract.JobState
 	attempts        map[string]*store.Attempt
@@ -701,6 +702,9 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 	q.pending = w
 	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
 	q.pending = nil
+	if w.installed != nil {
+		defer close(w.installed)
+	}
 	if err != nil {
 		return err
 	}

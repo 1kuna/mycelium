@@ -699,12 +699,23 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 		return q.view(now, q.writerSeq(), q.mu.Unlock)
 	}
 	q.mu.RLock()
-	// A decision can reach the event stream before it reaches memory.
-	// Start from the earlier cursor while its live changes are pending.
-	if w := q.pending; w != nil {
-		return q.view(q.clock.Now(), w.baseSeq, q.mu.RUnlock)
+	seq := q.eventCursor()
+	// A view must include events already published when it starts. Wait
+	// for their memory install, even if a later decision starts writing.
+	for w := q.pending; w != nil && w.baseSeq < seq; w = q.pending {
+		if w.installed == nil {
+			w.installed = make(chan struct{})
+		}
+		installed := w.installed
+		q.mu.RUnlock()
+		select {
+		case <-installed:
+		case <-ctx.Done():
+			return contract.View{}, ctx.Err()
+		}
+		q.mu.RLock()
 	}
-	return q.view(q.clock.Now(), q.eventCursor(), q.mu.RUnlock)
+	return q.view(q.clock.Now(), seq, q.mu.RUnlock)
 }
 
 // liveView projects a stable queue image. The caller holds the lock or

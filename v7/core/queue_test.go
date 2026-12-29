@@ -460,6 +460,13 @@ func checkinDuringCommit(t *testing.T, rollback bool) {
 		})
 	}()
 	synctest.Wait()
+	var view contract.View
+	var viewErr error
+	go func() { view, viewErr = q.View(e.ctx) }()
+	synctest.Wait()
+	if viewErr != nil || view.Seq != base || len(view.Jobs) != 2 {
+		t.Errorf("view before commit: cursor %d jobs %v error %v", view.Seq, view.Jobs, viewErr)
+	}
 
 	// The sweep arrived first. Registration needs the next durable turn,
 	// but neither waiter should obstruct an unrelated worker's report.
@@ -645,7 +652,6 @@ func TestReadsDuringCommit(t *testing.T) {
 		e := newEnv(t)
 		j := e.submit(spec("run"))
 		synctest.Wait()
-		base := e.q.EventSequence()
 		next := make(chan struct{})
 		e.q.db.Subscribe(func(store.Commit) { <-next })
 		var cancelErr error
@@ -662,15 +668,10 @@ func TestReadsDuringCommit(t *testing.T) {
 				t.Error(err)
 			}
 			answered++
-			view, err := e.q.View(e.ctx)
-			if err != nil || view.Seq != base || len(view.Jobs) != 1 || view.Jobs[0].State != contract.StateQueued {
-				t.Errorf("view during a commit: cursor %d jobs %v error %v", view.Seq, view.Jobs, err)
-			}
-			answered++
 		}()
 		synctest.Wait()
-		if answered != 3 {
-			t.Errorf("%d of 3 reads answered during a commit", answered)
+		if answered != 2 {
+			t.Errorf("%d of 2 reads answered during a commit", answered)
 		}
 		e.blobs.add(ref(1))
 		gone, hangUp := context.WithCancel(e.ctx)
@@ -687,6 +688,83 @@ func TestReadsDuringCommit(t *testing.T) {
 			t.Fatalf("after the commit: %s %v", got.State, cancelErr)
 		}
 	})
+}
+
+func TestViewIncludesPublishedJobEvent(t *testing.T) {
+	for _, name := range []string{"submit", "resume"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t)
+				change := func() (contract.Job, error) {
+					return e.q.Submit(e.ctx, contract.SubmitRequest{Spec: spec("run")})
+				}
+				if name == "resume" {
+					_, err := e.q.db.Write(func(tx *store.Tx) error {
+						return tx.PutJob(&store.Job{
+							ID: "failed", Spec: spec("run"), State: contract.StateFailed,
+							Diagnostic: "infrastructure_retries_exhausted", Queued: t0, FinishedAt: tptr(t0),
+							Revision: 1, Checkpoint: &store.Checkpoint{Generation: 1, Files: contract.FileManifest{"save": ref(1)}},
+						})
+					})
+					must(t, err)
+					view, err := e.q.View(e.ctx)
+					must(t, err)
+					if view.Retained != 1 || len(view.Jobs) != 1 || view.Jobs[0].State != contract.StateFailed {
+						t.Fatalf("checkpoint job missing before resume: %+v", view.Jobs)
+					}
+					change = func() (contract.Job, error) {
+						return e.q.Resume(e.ctx, "failed", contract.ResumeJobRequest{})
+					}
+				}
+				ctx, cancel := context.WithCancel(e.ctx)
+				defer cancel()
+				stream, err := e.q.Events(ctx, e.q.EventSequence())
+				must(t, err)
+				install := make(chan struct{})
+				defer func() {
+					if install != nil {
+						close(install)
+					}
+				}()
+				gate := install
+				e.q.db.Subscribe(func(store.Commit) { <-gate })
+				var changeErr error
+				go func() { _, changeErr = change() }()
+				synctest.Wait()
+				var event contract.Event
+				select {
+				case event = <-stream.Events:
+				default:
+					t.Fatal("job event was not published")
+				}
+				if event.Kind != "job" || event.State != contract.StateQueued {
+					t.Fatalf("expected a queued job event: %+v", event)
+				}
+				var view contract.View
+				var viewErr error
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					view, viewErr = e.q.View(ctx)
+				}()
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Errorf("view answered before install: event %d, view %d, jobs %+v", event.Seq, view.Seq, view.Jobs)
+				default:
+				}
+				close(install)
+				install = nil
+				synctest.Wait()
+				<-done
+				must(t, changeErr)
+				must(t, viewErr)
+				if view.Seq < event.Seq || len(view.Jobs) != 1 || view.Jobs[0].ID != event.Job || view.Jobs[0].State != event.State {
+					t.Fatalf("view does not include event %+v: cursor %d jobs %+v", event, view.Seq, view.Jobs)
+				}
+			})
+		})
+	}
 }
 
 func TestCheckinWriterFairness(t *testing.T) {
