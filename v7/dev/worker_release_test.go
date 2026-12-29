@@ -469,8 +469,10 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 		t.Fatal("queue re-exec call could not be instrumented")
 	}
 	paused := filepath.Join(f.root, "pause.go")
-	f.write(paused, []byte(beforeExec+`if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
-		return err
+	f.write(paused, []byte(beforeExec+`if len(os.Args) > 1 && os.Args[1] == "queue" {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
+			return err
+		}
 	}
 	return syscall.Exec(`+execCall), 0600)
 	overlay := filepath.Join(f.root, "overlay.json")
