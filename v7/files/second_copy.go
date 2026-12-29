@@ -96,10 +96,11 @@ type copyList struct {
 	unindexed []contract.FileRef // on the share under no index row
 	rowless   []contract.FileRef // the same, after a try at giving them one failed
 
-	scanned    bool
-	state      string
-	reason     atomic.Pointer[string]
-	lastCopied time.Time
+	scanned       bool
+	state         string
+	reason        atomic.Pointer[string]
+	lastCopied    time.Time
+	comparisonDue time.Time
 
 	proven provenCopies
 
@@ -629,9 +630,18 @@ func (l *copyList) next(want func(*fileCopies) bool, lists ...*[]storedFile) (st
 // readBack reads one file on the share whole. That can take long, so after
 // each MiB it lets new files and local headroom go first.
 func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile, paused func() bool) error {
-	t := newTurn(ctx, c.clock, nil, speed{rests: always})
-	defer t.end()
-	t.between = func() error {
+	at := c.background(ctx, root, paused, always)
+	room := at.restCheck
+	at.restCheck = func() error {
+		if paused() {
+			return interruption{errColdPaused}
+		}
+		if err := room(); err != nil {
+			return interruption{err}
+		}
+		return nil
+	}
+	at.between = func() error {
 		if paused() {
 			return interruption{errColdPaused}
 		}
@@ -640,6 +650,8 @@ func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile,
 		}
 		return nil
 	}
+	t := newTurn(ctx, c.clock, nil, at)
+	defer t.end()
 	_, err := c.readCopy(ctx, root, file, t)
 	return err
 }
@@ -854,6 +866,9 @@ func (c *ColdTier) scan(ctx context.Context, root *os.Root, paused func() bool) 
 		log.Printf("queue: %d copies failed since the last comparison", l.refusals)
 	}
 	l.scanned, l.landings, l.refusals, l.partial = true, true, 0, local == nil || hot.partial || cold.partial
+	if !l.partial {
+		l.comparisonDue = c.clock.Now().Add(2 * scanEvery)
+	}
 	keep := maps.Collect(maps.All(cold.files)) // with those that still lack a row
 	for key := range l.files {
 		keep[key] = nil
@@ -1169,7 +1184,19 @@ func (c *ColdTier) Health() contract.FileCopiesHealth {
 		}
 	}
 	scanned := l.scanned
+	overdue := !c.clock.Now().Before(l.comparisonDue)
 	l.mu.Unlock()
+	if overdue {
+		switch out.State {
+		case "", "starting", "ready":
+			out.State = "waiting"
+		}
+		reason := "file copy comparison is overdue"
+		if out.Reason != "" {
+			reason += ", " + out.Reason
+		}
+		out.Reason = reason
+	}
 	if !scanned {
 		if out.State == "" {
 			out.State = "starting"
@@ -1223,7 +1250,7 @@ type turn struct {
 // speed is how fast one copy goes.
 type speed struct {
 	between   func() error  // other work to let in after each MiB
-	checkRest bool          // check for headroom during long pacing rests
+	restCheck func() error  // check for headroom during long pacing rests
 	rests     func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
 	moved     *atomic.Int64 // when bytes last moved, for whoever waits for them
 }
@@ -1233,7 +1260,7 @@ func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() 
 	// After each minute of copying, spend up to that much time making
 	// room, finishing the last file. No debt carries into the next copy.
 	since := c.clock.Now()
-	return speed{rests: rests, checkRest: true, between: func() error {
+	check := func() error {
 		now := c.clock.Now()
 		copied := now.Sub(since)
 		if copied < time.Minute {
@@ -1242,7 +1269,8 @@ func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() 
 		err := c.makeRoom(ctx, root, paused, now.Add(copied))
 		since = c.clock.Now()
 		return err
-	}}
+	}
+	return speed{rests: rests, between: check, restCheck: check}
 }
 
 func always() bool { return true }
@@ -1306,10 +1334,10 @@ func (t *turn) rest() error {
 			if wait <= 0 {
 				break
 			}
-			if t.checkRest {
+			if t.restCheck != nil {
 				// The copy has already yielded its disk turn. Let an overdue
 				// room check run now, and recheck during a long wait.
-				if err := t.between(); err != nil {
+				if err := t.restCheck(); err != nil {
 					return err
 				}
 				wait = min(until.Sub(t.clock.Now()), time.Minute)

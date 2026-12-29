@@ -77,6 +77,44 @@ func counts(t *testing.T, c *ColdTier) contract.FileCopyCounts {
 	return *h.Counts
 }
 
+func TestCopyHealthReportsOverdueComparisons(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	clock.Advance(2 * scanEvery)
+	if got := c.Health(); got.State != "waiting" || !strings.Contains(got.Reason, "comparison is overdue") || got.Counts != nil {
+		t.Errorf("health without a first comparison = %+v", got)
+	}
+	store(t, s, "result")
+	copyAll(t, c)
+	clock.Advance(2*scanEvery - time.Nanosecond)
+	if got := c.Health(); got.State != "ready" {
+		t.Fatalf("health before the deadline = %+v", got)
+	}
+	clock.Advance(time.Nanosecond)
+	if got := c.Health(); got.State != "waiting" || !strings.Contains(got.Reason, "comparison is overdue") ||
+		got.Counts == nil || got.Counts.Files != 1 {
+		t.Errorf("health after two missed comparisons = %+v", got)
+	}
+
+	// Fail a share listing without losing the previously copied file.
+	broken := filepath.Join(c.path, "blobs", "zz")
+	if err := os.WriteFile(broken, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copyAll(t, c)
+	if got := c.Health(); got.State != "waiting" || !strings.Contains(got.Reason, "comparison is overdue") ||
+		!strings.Contains(got.Reason, "some files could not be read") {
+		t.Errorf("partial comparison health = %+v", got)
+	}
+	if err := os.Remove(broken); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(scanEvery)
+	copyAll(t, c)
+	if got := c.Health(); got.State != "ready" || got.Reason != "" {
+		t.Fatalf("health after comparison resumed = %+v", got)
+	}
+}
+
 func TestEveryFileGetsASecondCopyWithoutDiskPressure(t *testing.T) {
 	s, c, index, _ := secondCopies(t)
 	if h := c.Health(); h.State != "starting" || h.Counts != nil {
@@ -1169,4 +1207,41 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 	}
 	t.Run("replacement during read-back", func(t *testing.T) { replacement(t, false) })
 	t.Run("replacement on every read-back", func(t *testing.T) { replacement(t, true) })
+}
+
+func TestMakeRoomDuringReadBackRest(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	old := store(t, s, "aged result")
+	checking := store(t, s, strings.Repeat("x", 2*mib))
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.clock = advancingCopyClock{clock}
+	root, err := c.openShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	start := clock.Now()
+	const slowRead = 75 * time.Second
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if ref == checking && step != nil {
+			step.work(func() {
+				clock.Advance(slowRead)
+				forceCold(s)
+			})
+		}
+		if ref == old && clock.Now().Sub(start) != slowRead {
+			t.Errorf("room check waited until %v, want %v", clock.Now().Sub(start), slowRead)
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	if err := c.readBack(t.Context(), root, blobFile(checking), noPause); err != nil {
+		t.Fatal(err)
+	}
+	assertHot(t, s, old, false)
+	readBlob(t, s, old, "aged result")
 }
