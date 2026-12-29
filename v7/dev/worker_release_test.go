@@ -81,10 +81,9 @@ func buildReleaseWorkers(t *testing.T, version string) *releaseWorkers {
 	return f
 }
 
-func (f *releaseWorkers) build(file, source, version string, options ...string) {
+func (f *releaseWorkers) build(file, source, version string) {
 	f.t.Helper()
-	args := append([]string{"build"}, options...)
-	f.command(f.t.Context(), nil, "go", append(args, "-ldflags", "-X main.version="+version, "-o", file, source)...)
+	f.command(f.t.Context(), nil, "go", "build", "-ldflags", "-X main.version="+version, "-o", file, source)
 	if runtime.GOOS == "darwin" {
 		f.command(f.t.Context(), nil, "codesign", "--force", "--sign", "-", "--identifier", "myce-laptop-release-fixture", file)
 	}
@@ -458,25 +457,6 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	f := buildReleaseWorkers(t, release)
 	ctx, cancel := testhost.Context(t)
 	defer cancel()
-	// Pause the old queue at the exec boundary so the test need not win a
-	// race between observing the rename and delivering SIGSTOP.
-	src, err := filepath.Abs("../cmd/reexec_unix.go")
-	f.check(err)
-	raw, err := os.ReadFile(src)
-	f.check(err)
-	beforeExec, execCall, ok := strings.Cut(string(raw), "return syscall.Exec(")
-	if !ok {
-		t.Fatal("queue re-exec call could not be instrumented")
-	}
-	paused := filepath.Join(f.root, "pause.go")
-	f.write(paused, []byte(beforeExec+`if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
-		return err
-	}
-	return syscall.Exec(`+execCall), 0600)
-	overlay := filepath.Join(f.root, "overlay.json")
-	f.jsonFile(overlay, map[string]any{"Replace": map[string]string{src: paused}})
-	f.build(f.old, "../cmd", oldTestRelease, "-overlay", overlay)
-
 	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "queue"}
 	f.installQueue(ctx, f.old)
 	running := f.startQueue(ctx)
@@ -491,15 +471,19 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	f.check(f.busy.Process.Signal(syscall.SIGSTOP))
 	approve := f.approvalCmd(ctx, f.queue, "release.json")
 	f.check(approve.Start())
-	f.eventually(ctx, "queue stops before re-exec", func() bool {
-		out, err := exec.CommandContext(ctx, "ps", "-o", "stat=", "-p", strconv.Itoa(running.Process.Pid)).Output()
-		return err == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "T")
-	})
-	now, err := os.Stat(l.Binary())
-	f.check(err)
-	if os.SameFile(before, now) {
-		t.Fatal("the approved release did not replace the shared binary before re-exec")
+	for {
+		now, err := os.Stat(l.Binary())
+		f.check(err) // the path is never missing
+		if !os.SameFile(before, now) {
+			break
+		}
+		if ctx.Err() != nil {
+			f.explain()
+			t.Fatalf("the approved release never replaced the shared binary: %v", ctx.Err())
+		}
 	}
+	// Stop the queue first, so what is checked is what is killed.
+	f.check(running.Process.Signal(syscall.SIGSTOP))
 	if f.image(ctx, running.Process.Pid) != before.Sys().(*syscall.Stat_t).Ino {
 		t.Fatal("the queue re-executed before the kill")
 	}

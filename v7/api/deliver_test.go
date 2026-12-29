@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -349,6 +350,7 @@ func TestHealthHook(t *testing.T) {
 	f.view.Machines = []contract.MachineView{{ID: "m2", Fresh: true, Sample: contract.Sample{At: t0}}}
 	f.mu.Unlock()
 	f.publish(contract.Event{Kind: "machine", Machine: "m2"})
+	clock.Advance(time.Second)
 	eventually(t, "the closing to be recorded", func() bool {
 		data, _ := f.Setting(context.Background(), healthSetting)
 		return len(deliveries()) == 2 && string(data) == "{}"
@@ -371,6 +373,61 @@ func TestHealthHook(t *testing.T) {
 			t.Errorf("the hook saw the fleet token")
 		}
 	}
+}
+
+type healthReads struct {
+	*fakeQueue
+	calls chan struct{}
+}
+
+func (q healthReads) View(ctx context.Context) (contract.View, error) {
+	q.calls <- struct{}{}
+	return q.fakeQueue.View(ctx)
+}
+
+func TestHealthHookCoalescesChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := contract.NewFakeClock(t0)
+		q := healthReads{newFake(), make(chan struct{}, 8)}
+		d := healthDelivery{q: q, status: new(HookStatus), clock: clock}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		changed := make(chan struct{}, 1)
+		nudge := func() {
+			select {
+			case changed <- struct{}{}:
+			default:
+			}
+			synctest.Wait()
+		}
+		expect := func(want int) {
+			t.Helper()
+			if got := len(q.calls); got != want {
+				t.Fatalf("views: %d, want %d", got, want)
+			}
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); d.run(ctx, changed) }()
+		synctest.Wait()
+		expect(1)
+		nudge()
+		nudge()
+		clock.Advance(999 * time.Millisecond)
+		synctest.Wait()
+		expect(1)
+		clock.Advance(time.Millisecond)
+		synctest.Wait()
+		expect(2)
+		clock.Advance(time.Second)
+		synctest.Wait()
+		expect(2) // the burst had one pass
+		nudge()
+		expect(3)
+		nudge() // shutdown can cancel a pending pass
+		cancel()
+		<-done
+		expect(3)
+	})
 }
 
 func TestBlockedHealthCheckDoesNotDelayCompletion(t *testing.T) {
