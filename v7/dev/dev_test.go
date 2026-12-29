@@ -221,9 +221,9 @@ cat >probe.sh <<'SH'
 set -eu
 find . -type f | sort >received.txt
 cat edited.txt >>received.txt
-for file
-do
-  cat "${file#--opt=}" >>received.txt
+while [ "$#" -gt 0 ]; do
+  cat "${1#--opt=}" >>received.txt
+  shift
 done
 SH
 git add -- .
