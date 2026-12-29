@@ -1565,7 +1565,9 @@ directly, so uninstall leaves its contents and reports their size when
 available. NAS data and other external storage stay in place. Keep the queue
 reachable until uninstall finishes. On macOS, uninstall stops the worker and
 removes its LaunchAgent before deleting worker data. If cleanup stops partway
-through, run uninstall again from the same account.
+through, run uninstall again from the same account before rejoining. If
+uninstall reports a mounted disk inside worker data, eject that disk or
+restart the Mac, then run uninstall again.
 
 `myce uninstall --role queue` stops the local queue and deletes its state,
 including its jobs and database. Follow the queue backup procedures first.

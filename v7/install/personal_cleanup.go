@@ -211,10 +211,17 @@ func removeMacWorkerState(path string) error {
 }
 
 func (f *personalFolder) remove(ctx context.Context) error {
-	if err := retireMacCustody(f.root); err != nil {
+	parent, err := f.parent.Stat(".")
+	if err != nil {
 		return err
 	}
 	dev := f.info.Sys().(*syscall.Stat_t).Dev
+	if parent.Sys().(*syscall.Stat_t).Dev != dev {
+		return &localfs.MountBoundaryError{Path: f.root.Name()}
+	}
+	if err := retireMacCustody(f.root); err != nil {
+		return err
+	}
 	if err := emptyPersonalFolder(ctx, f.root, uint64(dev)); err != nil {
 		return err
 	}
@@ -259,9 +266,8 @@ func withPrivateDirWrite(dir *os.File, change func() error) error {
 }
 
 // A directory with no read access cannot be opened for descriptor-based
-// chmod on macOS. First rename it within its pinned parent, which also
-// refuses a mounted directory. Repair the moved entry without following
-// links, and verify it's the same directory before traversing it.
+// chmod on macOS. Move it to a new name in the verified worker folder
+// and check its identity again before trying to restore owner access.
 func preparePrivateChild(root *os.Root, dir *os.File, name string, info os.FileInfo) (string, error) {
 	mode := info.Mode().Perm()
 	if mode&0o500 == 0o500 {
@@ -291,14 +297,17 @@ func preparePrivateChild(root *os.Root, dir *os.File, name string, info os.FileI
 		return "", err
 	}
 	current, err := root.Lstat(moved)
+	if err == nil && current.Sys().(*syscall.Stat_t).Dev != info.Sys().(*syscall.Stat_t).Dev {
+		return "", &localfs.MountBoundaryError{Path: filepath.Join(root.Name(), moved)}
+	}
 	if err != nil || !os.SameFile(info, current) {
 		return "", errors.New("the worker data directory changed during cleanup")
 	}
 	return moved, unix.Fchmodat(parentFD, moved, uint32(mode|0o700), unix.AT_SYMLINK_NOFOLLOW)
 }
 
-// Unlike localfs.RemoveTree, check the device of each directory before
-// opening it. Remove links as entries and stop at nested mount points.
+// Keep personal cleanup's permission recovery for owner-owned directories
+// that cannot be opened even for descriptor-based chmod on macOS.
 func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 	dir, err := root.Open(".")
 	if err != nil {
@@ -326,8 +335,11 @@ func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 		if err != nil {
 			return err
 		}
-		if !info.IsDir() || uint64(info.Sys().(*syscall.Stat_t).Dev) != dev {
-			return fmt.Errorf("changed or mounted folder %q inside worker data", name)
+		if uint64(info.Sys().(*syscall.Stat_t).Dev) != dev {
+			return &localfs.MountBoundaryError{Path: filepath.Join(root.Name(), name)}
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("worker data directory %q changed during cleanup", filepath.Join(root.Name(), name))
 		}
 		name, err = preparePrivateChild(root, dir, name, info)
 		if err != nil {
