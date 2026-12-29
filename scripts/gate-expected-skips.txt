@@ -1,6 +1,5 @@
 # Tests CI may skip: system, test, what it needs. Anything else that skips fails.
 any TestOperations a GPU and a Python with PyTorch
-any TestPublicModelFromHuggingFace opt-in live public model download
 any TestRemoveTreeMountAfterInspection an opt-in isolated mount namespace or disposable disk image
 any TestRemoveTreeMountBoundary an opt-in isolated mount namespace or disposable disk image
 darwin TestCandidate a release binary and a spare Mac
