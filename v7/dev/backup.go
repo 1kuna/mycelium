@@ -54,14 +54,15 @@ func readBackupConfig(dir string) (backupConfig, error) {
 }
 
 type queueBackup struct {
-	queue    *core.Queue
-	stage    string // the local copy of the running pass
-	clock    contract.Clock
-	budget   *files.NASCopyBudget
-	dir      string
-	status   atomic.Pointer[contract.QueueBackupHealth]
-	written  atomic.Int64
-	verifyBy atomic.Pointer[time.Time]
+	queue      *core.Queue
+	stage      string // this run's private local stage, reused between passes
+	clock      contract.Clock
+	budget     *files.NASCopyBudget
+	dir        string
+	stageProof *backupHeader // known contents of this run's verified local stage
+	status     atomic.Pointer[contract.QueueBackupHealth]
+	written    atomic.Int64
+	verifyBy   atomic.Pointer[time.Time]
 }
 
 func (b *queueBackup) health() contract.QueueBackupHealth {
@@ -90,6 +91,11 @@ func (b *queueBackup) run(ctx context.Context) {
 	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
 		log.Printf("queue backup: %v", err)
 	}
+	defer func() {
+		if err := store.RemoveCopy(b.stage); err != nil {
+			log.Printf("queue backup: %v", err)
+		}
+	}()
 	cfg, err := readBackupConfig(b.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		b.status.Store(&contract.QueueBackupHealth{State: "disabled"})
@@ -160,7 +166,7 @@ func (b *queueBackup) recent(ctx context.Context, dir *os.Root, interval time.Du
 	defer f.Close()
 	h, _, err := b.prior(f)
 	age := b.clock.Now().Sub(h.snapshotAt())
-	if err != nil || age < 0 || age >= interval || h.verify(pacedReader{ctx, f}) != nil {
+	if err != nil || age < 0 || age >= interval || h.verify(backupReader{ctx, f, true}) != nil {
 		return 0
 	}
 	b.status.Store(&contract.QueueBackupHealth{State: "ready", SnapshotAt: h.snapshotAt(), Sequence: h.Sequence})
@@ -207,7 +213,7 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	h, current, err := b.prior(f)
 	if f != nil {
 		if err == nil && current {
-			err = h.verify(pacedReader{ctx, f})
+			err = h.verify(backupReader{ctx, f, true})
 		}
 		err = errors.Join(err, f.Close())
 	}
@@ -232,10 +238,7 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	}
 	defer dir.Remove(pending)
 	defer f.Close()
-	hash := sha256.New()
-	at, seq, err := b.write(ctx, func(ctx context.Context) *bufio.Writer {
-		return bufio.NewWriterSize(backupWriter{ctx, b, io.MultiWriter(f, hash)}, backupBuffer)
-	})
+	h, err = b.write(ctx, f)
 	if err != nil {
 		return err
 	}
@@ -245,7 +248,7 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	if err := verifyBackup(ctx, dir, pending, [sha256.Size]byte(hash.Sum(nil))); err != nil {
+	if err := verifyBackup(ctx, dir, pending, h); err != nil {
 		return err
 	}
 	if err := checkMount(); err != nil {
@@ -266,7 +269,7 @@ func (b *queueBackup) publish(ctx context.Context, dir *os.Root, checkMount func
 	if err != nil {
 		return err
 	}
-	b.status.Store(&contract.QueueBackupHealth{State: "ready", SnapshotAt: at, Sequence: seq})
+	b.status.Store(&contract.QueueBackupHealth{State: "ready", SnapshotAt: h.snapshotAt(), Sequence: h.Sequence})
 	return nil
 }
 
@@ -282,31 +285,23 @@ func (w backupWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func verifyBackup(ctx context.Context, dir *os.Root, name string, want [sha256.Size]byte) error {
+func verifyBackup(ctx context.Context, dir *os.Root, name string, want backupHeader) error {
 	in, err := dir.Open(name)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	hash := sha256.New()
-	buf := make([]byte, backupBuffer)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n, err := in.Read(buf)
-		hash.Write(buf[:n])
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
+	reader := bufio.NewReaderSize(backupReader{ctx, in, false}, backupBuffer)
+	got, err := readBackupHeader(reader)
+	if err != nil {
+		return err
 	}
-	if got := hash.Sum(nil); [sha256.Size]byte(got) != want {
+	if got != want {
 		return fmt.Errorf("queue backup readback: %w", store.ErrCorrupt)
 	}
-	return nil
+	// Compare against the digest made before transfer. Hashing only what
+	// was sent would accept bytes that changed in the stage during transfer.
+	return want.verify(reader)
 }
 
 var backupMagic = [8]byte{'M', 'Y', 'C', 'E', 'Q', 'D', 'B', 1}
@@ -383,49 +378,94 @@ func (h backupHeader) verify(in io.Reader) error {
 	return err
 }
 
-// write streams one state through a writer it opens, and flushes it. It copies
+// write streams one state to dst and returns its header. It copies
 // the database on the local disk first, so a slow mount never holds the
 // queue's WAL open.
-func (b *queueBackup) write(ctx context.Context, open func(context.Context) *bufio.Writer) (at time.Time, seq uint64, err error) {
-	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
-		return at, 0, err
+func (b *queueBackup) write(ctx context.Context, dst io.Writer) (backupHeader, error) {
+	reuse := b.stageProof != nil && b.checkStage(ctx) == nil
+	b.stageProof = nil
+	if err := ctx.Err(); err != nil {
+		return backupHeader{}, err
 	}
-	defer store.RemoveCopy(b.stage)
-	at = b.clock.Now().UTC()
-	if seq, err = b.queue.Backup(ctx, b.stage); err != nil {
-		return at, 0, err
+	if !reuse {
+		if err := store.RemoveCopy(b.stage); err != nil {
+			return backupHeader{}, err
+		}
+	}
+	at := b.clock.Now().UTC()
+	var seq uint64
+	var err error
+	if reuse {
+		seq, err = b.queue.RefreshBackup(ctx, b.stage)
+		if err != nil && ctx.Err() == nil {
+			if removeErr := store.RemoveCopy(b.stage); removeErr != nil {
+				return backupHeader{}, errors.Join(err, removeErr)
+			}
+			reuse = false
+		}
+	}
+	if !reuse {
+		seq, err = b.queue.Backup(ctx, b.stage)
+	}
+	if err != nil {
+		return backupHeader{}, err
 	}
 	if err := b.queue.Confirm(); err != nil { // a backup never holds what didn't happen
-		return at, 0, err
+		return backupHeader{}, err
+	}
+	key, err := store.KeyID(b.stage)
+	if err != nil {
+		return backupHeader{}, err
+	}
+	if key != "" {
+		// Sealed stages use full copies and have no value between passes.
+		defer store.RemoveCopy(b.stage)
 	}
 	h := backupHeader{Magic: backupMagic, Queue: b.queue.ID(), Generation: b.queue.Generation(), Sequence: seq, At: at.UnixNano()}
 	in, err := store.OpenPlain(b.stage) // the backup's own place may hold it readable
 	if err != nil {
-		return at, 0, err
+		return backupHeader{}, err
 	}
-	h.Digest, err = h.digest(bufio.NewReaderSize(pacedReader{ctx, in}, 1<<20))
+	h.Digest, err = h.digest(bufio.NewReaderSize(backupReader{ctx, in, true}, 1<<20))
 	if err = errors.Join(err, in.Close()); err != nil {
-		return at, 0, err
+		return backupHeader{}, err
+	}
+	if key == "" {
+		b.stageProof = &h
 	}
 	if in, err = store.OpenPlain(b.stage); err != nil {
-		return at, 0, err
+		return backupHeader{}, err
 	}
 	defer in.Close()
-	out := open(ctx)
+	out := bufio.NewWriterSize(backupWriter{ctx, b, dst}, backupBuffer)
 	if err := binary.Write(out, binary.BigEndian, h); err != nil {
-		return at, 0, err
+		return backupHeader{}, err
 	}
 	_, err = io.Copy(out, in)
-	return at, seq, errors.Join(err, out.Flush())
+	return h, errors.Join(err, out.Flush())
 }
 
-// pacedReader leaves the disk to others between reads.
-type pacedReader struct {
-	ctx context.Context
-	in  io.Reader
+func (b *queueBackup) checkStage(ctx context.Context) error {
+	in, err := store.OpenPlain(b.stage)
+	if err != nil {
+		return err
+	}
+	return errors.Join(b.stageProof.verify(bufio.NewReaderSize(backupReader{ctx, in, true}, 1<<20)), in.Close())
 }
 
-func (r pacedReader) Read(p []byte) (int, error) {
+type backupReader struct {
+	ctx  context.Context
+	in   io.Reader
+	pace bool // local reads leave the disk to others between reads
+}
+
+func (r backupReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !r.pace {
+		return r.in.Read(p)
+	}
 	start := time.Now()
 	n, err := r.in.Read(p)
 	if err == nil {

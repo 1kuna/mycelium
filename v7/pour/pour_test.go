@@ -86,6 +86,22 @@ func TestSpareReplicaReportsCardMemory(t *testing.T) {
 	}
 }
 
+func TestReplicaStatusNamesItsOwnReservation(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	first := onGPU(work("first", time.Minute, 1, 2, "linux"), "cuda", 8)
+	first.v.Replica, first.v.Group = true, "replicas"
+	w.submit(first)
+	snapshot := w.snapshot()
+	p := newPass(&snapshot)
+	j, m := p.jobs[first.v.ID], p.machines[0]
+	m.claims = []*claim{{j: j, soon: true}}
+	p.replicas()
+	where := contract.ReplicaLocation{Parent: first.v.Group, Machine: m.v.ID, Device: "cuda:0"}
+	if got := p.out.ReplicaReasons[where]; got != "the room is reserved for this set's own replica" {
+		t.Fatalf("replica status: %q", got)
+	}
+}
+
 func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
 	m := box("a", 32, 128, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32))
 	m.Allowance = 15 * time.Second

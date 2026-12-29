@@ -1360,6 +1360,42 @@ entries:
 	}
 }
 
+func TestInvalidWorkerDataRefusedBeforeUpload(t *testing.T) {
+	t.Chdir(project(t))
+	files := map[string]string{
+		".mycelium/adapter.yaml": `
+project: example
+entries:
+  report:
+    advanced: {worker_data: Ephemeral}
+    run: {command: [cat, payload.txt]}
+`,
+		"job.yaml": `
+name: report
+project: example
+advanced: {worker_data: Ephemeral}
+run: {command: [cat, payload.txt]}
+inputs: {payload.txt: payload.txt}
+`,
+		"payload.txt": "fixture payload",
+	}
+	for name, data := range files {
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"run", "--id-only", "--entry", "report"}, {"submit", "job.yaml"}} {
+		f, url := newFake(t)
+		out, diag, code := runCLI(t, url, "", args...)
+		f.mu.Lock()
+		requests := slices.Clone(f.requests)
+		f.mu.Unlock()
+		if code == 0 || out != "" || !strings.Contains(diag, "worker_data must be empty (the default) or ephemeral") || len(requests) != 0 {
+			t.Errorf("%v: exit %d, stdout %q, diagnostic %q, requests %v", args, code, out, diag, requests)
+		}
+	}
+}
+
 func TestRunSavedEntryOverrides(t *testing.T) {
 	t.Chdir(project(t))
 	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
