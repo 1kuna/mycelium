@@ -27,9 +27,10 @@ func (q *Queue) retryNodeSetup(w *txn, j *store.Job, machine, recipe string, key
 	}
 	why := cmp.Or(cause.Reason, causeText(cause))
 	if j.Spec.OptionalNode == nil {
-		j.Cause = cause
-		q.finish(w, j, contract.StateFailed, cmp.Or(cause.DetailCode, cause.Code),
-			fmt.Sprintf("%s setup failed after %d tries: %s", e.Backend, j.NodeSetupFailures, why))
+		final := *cause
+		final.Reason = fmt.Sprintf("%s setup failed after %d tries: %s", e.Backend, j.NodeSetupFailures, why)
+		j.Cause = &final
+		q.finish(w, j, contract.StateFailed, cmp.Or(cause.DetailCode, cause.Code), final.Reason)
 		return true
 	}
 

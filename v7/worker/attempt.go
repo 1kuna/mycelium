@@ -1348,6 +1348,12 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	var refusalLog []byte
 	if a.launch.Logs != "none" {
 		refusalLog = env.QualificationOutput(err)
+		if len(refusalLog) == 0 && a.launch.Variant.NeedsNodePackageLocks() {
+			_, tail := env.InstallerEvidence(err)
+			if tail != "" {
+				refusalLog = []byte(strings.TrimRight(tail, "\n") + "\n")
+			}
+		}
 	}
 	if a.spool != nil && a.launch.Logs != "none" && len(refusalLog) == 0 {
 		if err != nil {
