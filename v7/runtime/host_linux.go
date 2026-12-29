@@ -425,10 +425,13 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	if p.Overlay == nil && pol.PrivateWheelCache != "" {
 		a = append(a, "--tmpfs", pol.PrivateWheelCache)
 	}
-	if len(p.launchOverlays()) == 0 || pol.Sandbox {
+	if !p.PreparedOverlays && len(p.launchOverlays()) > 0 {
+		return nil, errors.New("runtime: environment overlays require prepared attachments")
+	}
+	if !p.PreparedOverlays || pol.Sandbox {
 		a = append(a, copyBinds...)
 	}
-	if len(p.launchOverlays()) > 0 {
+	if p.PreparedOverlays {
 		if pol.Sandbox {
 			// Mount before the PID sandbox enters its descendant user
 			// namespace. Its regular launcher then binds the merged view.
@@ -439,17 +442,10 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)
 		}
 		a = append(a, copyBinds...)
-		entry := "overlay-set"
-		if p.PreparedOverlays {
-			entry = "overlay-attach"
-		}
-		overlay := []string{p.Exe, childArg, entry}
+		overlay := []string{p.Exe, childArg, "overlay-attach"}
 		for _, view := range p.overlays() {
 			a = append(a, "--ro-bind", view.Image, view.Image)
 			overlay = append(overlay, view.Image)
-			if !p.PreparedOverlays {
-				overlay = append(overlay, view.Root)
-			}
 		}
 		if len(p.VolatileOverlays) > 0 {
 			// The underlying job directories must stay writable on fallback.

@@ -204,7 +204,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	// A private image already lives at its final, attempt-owned path, and a
 	// guest that borrows a shared one can't write to it.
 	if req.AttemptOnly || req.Lent {
-		return activation(dir, m), nil
+		return c.withSharedHold(activation(dir, m)), nil
 	}
 	// A published image does not expose the shared activation path.
 	act := contract.Activation{Key: key, Build: m.Build}
@@ -245,7 +245,7 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 			fmt.Fprintf(logs, "environment %s: copied verified image for the attempt\n", short(key))
 		}
 	}
-	return act, nil
+	return c.withSharedHold(act), nil
 }
 
 // The recipe lock serializes refresh and installation. For an unhashed

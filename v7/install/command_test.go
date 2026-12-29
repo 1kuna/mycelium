@@ -16,6 +16,16 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestPersonalHelpListsDiscovery(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, flag := range []string{"--help", "-h"} {
+		var out, stderr bytes.Buffer
+		if code := Main([]string{"personal", flag}, &out, &stderr); code != 0 || !strings.Contains(out.String(), "join|move|discover") {
+			t.Fatalf("personal %s exited %d, stdout %q, stderr %q", flag, code, &out, &stderr)
+		}
+	}
+}
+
 func TestInstallCommandRoutes(t *testing.T) {
 	mux := http.NewServeMux()
 	var mu sync.Mutex

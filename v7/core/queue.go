@@ -609,11 +609,15 @@ func (q *Queue) Close() error {
 	q.mu.Unlock()
 	q.wg.Wait()
 	q.evmu.Lock()
-	for s := range q.subs {
-		close(s.live)
-	}
+	subs := q.subs
 	q.subs = nil
 	q.evmu.Unlock()
+	for s := range subs {
+		s.stop()
+	}
+	for s := range subs {
+		<-s.done
+	}
 	return q.db.Close()
 }
 
@@ -1100,6 +1104,8 @@ type subscriber struct {
 	live    chan store.Commit
 	behind  chan struct{} // capacity 1
 	lagging bool          // guarded by evmu: the publisher skips this reader
+	stop    context.CancelFunc
+	done    chan struct{}
 }
 
 // publish runs on the writer after each commit. It never blocks: a reader
@@ -1148,18 +1154,21 @@ func (q *Queue) eventCursor() uint64 {
 // reader never loses its stream. The channel closes when ctx ends or the
 // queue closes.
 func (q *Queue) Events(ctx context.Context, after uint64) (contract.EventStream, error) {
-	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1)}
 	q.evmu.Lock()
 	if q.subs == nil {
 		q.evmu.Unlock()
 		return contract.EventStream{}, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
 	}
+	ctx, stop := context.WithCancel(ctx)
+	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1), stop: stop, done: make(chan struct{})}
 	upTo := q.lastSeq
 	q.subs[s] = true
 	q.evmu.Unlock()
 	out := make(chan contract.Event, 64)
 	ended := make(chan error, 1)
 	go func() {
+		defer close(s.done)
+		defer stop()
 		defer close(out)
 		defer close(ended)
 		defer func() {
@@ -1190,10 +1199,7 @@ func (q *Queue) Events(ctx context.Context, after uint64) (contract.EventStream,
 				after = upTo
 			}
 			select {
-			case c, ok := <-s.live:
-				if !ok {
-					return
-				}
+			case c := <-s.live:
 				if c.Seq > after && !send(c) {
 					return
 				}

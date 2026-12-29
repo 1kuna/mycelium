@@ -716,7 +716,7 @@ const (
 // Environments builds and verifies locked environments per machine and
 // runs derived qualification. Shared GPU recipes build before a grant.
 type Environments interface {
-	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
+	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // caller releases Activation.HeldKeys, including on error
 	Release(keys ...string)
 	RecoverBuilds(ctx context.Context)         // clear unfinished image builds in the background
 	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
@@ -791,21 +791,13 @@ type Activation struct {
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
 	Lent            bool          // Dir is on the machine the lane borrows from
-	Loan            string        // release this hold by name when lent
+	Loan            string        // donor loan for the launched process
 	Build           time.Duration // measured; feeds the setup estimate
+	HeldKeys        []string      // shared cache or donor holds acquired by this Prepare, one key per hold
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
-	Command     []string
-	Sidecars    []Sidecar
-	SidecarKeys []string // cache holds acquired for this Prepare
-}
-
-// ReleaseKey is the hold acquired by Prepare.
-func (a Activation) ReleaseKey() string {
-	if a.Loan != "" {
-		return a.Loan
-	}
-	return a.Key
+	Command  []string
+	Sidecars []Sidecar
 }
 
 // CloseViews releases unused attachments once launch has taken its own.
@@ -859,7 +851,6 @@ type Overrides struct {
 type WorkerTransfer interface {
 	PublishEvidence(context.Context, []byte) (WorkerVersion, error)
 	FetchLaunch(context.Context, LaunchRequest, io.Writer) error
-	FetchDetails(context.Context, WorkerVersion, io.Writer) error
 	FetchDemand(context.Context, DemandVersion, int64) (DemandReply, error)
 	ConfirmDemand(context.Context, DemandRequest) (DemandAnswer, error)
 }
