@@ -132,7 +132,14 @@ func (c *Cache) uvDownloads(key string) (contract.CacheEntry, bool) {
 	}
 	for _, entry := range entries {
 		if uvDownloadData(entry) {
-			return contract.CacheEntry{Key: key, Volume: dir, LastUsed: info.ModTime(), Bytes: c.downloadBytes(dir, false)}, true
+			lock, err := lockUVDownloads(dir)
+			if err == nil {
+				lock.Close()
+			}
+			return contract.CacheEntry{
+				Key: key, Volume: dir, LastUsed: info.ModTime(),
+				Bytes: c.downloadBytes(dir, false), InUse: err != nil,
+			}, true
 		}
 	}
 	return contract.CacheEntry{}, false
@@ -162,26 +169,48 @@ func lockUVDownloads(dir string) (*os.File, error) {
 }
 
 func (c *Cache) removeUVDownloads(ctx context.Context, key string) error {
+	detached, err := c.detachUVDownloads(ctx, key)
+	for _, path := range detached {
+		if ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+		err = errors.Join(err, os.RemoveAll(path))
+	}
+	return err
+}
+
+func (c *Cache) detachUVDownloads(ctx context.Context, key string) ([]string, error) {
 	dir := filepath.Join(c.root, key)
 	lock, err := lockUVDownloads(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer lock.Close()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var failures error
+	// uv can trust a cached wheel record even when its unpacked archive
+	// is missing. Keep archives intact until all indexes are detached.
+	if archive := slices.IndexFunc(entries, func(e fs.DirEntry) bool { return e.Name() == "archive-v0" }); archive >= 0 {
+		last := len(entries) - 1
+		entries[last], entries[archive] = entries[archive], entries[last]
+	}
+	var detached []string
 	for _, entry := range entries {
+		if !uvDownloadData(entry) {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
-			return errors.Join(failures, err)
+			return detached, err
 		}
-		if uvDownloadData(entry) {
-			failures = errors.Join(failures, os.RemoveAll(filepath.Join(dir, entry.Name())))
+		trash := filepath.Join(c.root, "downloads", evictedDownloads+rand.Text())
+		if err := os.Rename(filepath.Join(dir, entry.Name()), trash); err != nil {
+			return detached, err
 		}
+		detached = append(detached, trash)
 	}
-	return failures
+	return detached, nil
 }
 
 // uv unpacks each wheel in a .tmpXXXXXX directory at the cache root, then
@@ -198,26 +227,53 @@ func (c *Cache) removePartialDownloads(ctx context.Context) error {
 	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
 		failures = errors.Join(failures, c.evictPartialDownloads(ctx, key))
 	}
-	// This also finishes a pass that an earlier worker did not complete.
+	return failures
+}
+
+func (c *Cache) evictedDownloadEntries() []contract.CacheEntry {
+	var out []contract.CacheEntry
 	root := filepath.Join(c.root, "downloads")
-	dirs, err := os.ReadDir(root)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return errors.Join(failures, err)
-	}
+	dirs, _ := os.ReadDir(root)
 	for _, d := range dirs {
-		if !d.IsDir() || !strings.HasPrefix(d.Name(), evictedDownloads) {
+		if !strings.HasPrefix(d.Name(), evictedDownloads) {
 			continue
 		}
-		dir := filepath.Join(root, d.Name())
-		entries, err := os.ReadDir(dir)
-		failures = errors.Join(failures, err)
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return errors.Join(failures, err)
+		path := filepath.Join(root, d.Name())
+		if info, err := d.Info(); err == nil {
+			var bytes uint64
+			if info.IsDir() {
+				bytes = treeBytes(path)
+			} else if info.Mode().IsRegular() {
+				bytes = uint64(info.Size())
 			}
-			failures = errors.Join(failures, os.RemoveAll(filepath.Join(dir, entry.Name())))
+			out = append(out, contract.CacheEntry{
+				Key: filepath.Join("downloads", d.Name()), Volume: root,
+				LastUsed: info.ModTime(), Bytes: bytes, InUse: true,
+			})
 		}
-		failures = errors.Join(failures, os.RemoveAll(dir))
+	}
+	return out
+}
+
+// Detached downloads no longer have readers, even during process recovery.
+func (c *Cache) pruneEvictedDownloads(ctx context.Context) error {
+	root := filepath.Join(c.root, "downloads")
+	dirs, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var failures error
+	for _, d := range dirs {
+		if !strings.HasPrefix(d.Name(), evictedDownloads) {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(failures, err)
+		}
+		failures = errors.Join(failures, os.RemoveAll(filepath.Join(root, d.Name())))
 	}
 	return failures
 }

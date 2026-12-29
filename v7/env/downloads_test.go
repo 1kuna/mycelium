@@ -12,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 )
@@ -23,6 +25,7 @@ func TestUVDownloadSizeWithBracketsInCachePath(t *testing.T) {
 	c := &Cache{root: filepath.Join(t.TempDir(), "cache[local]")}
 	path := filepath.Join(c.root, uvDownloadsKey, "archive-v0", "wheel", "data")
 	mustWrite(t, path, []byte("wheel"), 0600)
+	mustWrite(t, filepath.Join(c.root, uvDownloadsKey, ".lock"), nil, 0600)
 	entry, ok := c.uvDownloads(uvDownloadsKey)
 	if !ok || entry.Bytes != 5 {
 		t.Fatalf("download cache present = %t, bytes = %d, want 5 bytes", ok, entry.Bytes)
@@ -32,7 +35,7 @@ func TestUVDownloadSizeWithBracketsInCachePath(t *testing.T) {
 func TestIdleUVDownloadsMakeRoomDuringAttemptRecovery(t *testing.T) {
 	const mib = 1 << 20
 	root := t.TempDir()
-	sweep := files.NewSweeper(4 * mib)
+	sweep := files.NewSweeper(5 * mib)
 	files.SetDisk(sweep, func(string) (uint64, uint64, error) {
 		return 10 << 30, 20 << 30, nil
 	})
@@ -44,6 +47,9 @@ func TestIdleUVDownloadsMakeRoomDuringAttemptRecovery(t *testing.T) {
 	mustWrite(t, download, make([]byte, 2*mib), 0600)
 	mustWrite(t, installed, make([]byte, 2*mib), 0600)
 	mustWrite(t, lockPath, nil, 0600)
+	model := &shelf{entry: contract.CacheEntry{Key: "model", Volume: root, Bytes: mib}}
+	sweep.Register(model)
+	files.Read(sweep, "model", time.Minute, mib)
 	release := c.HoldRecovered()
 	defer release()
 
@@ -58,18 +64,131 @@ func TestIdleUVDownloadsMakeRoomDuringAttemptRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := files.WithBackground(t.Context())
-	if err := files.CheckHeadroom(ctx, sweep, root, mib); err == nil || !exists(download) {
-		t.Fatalf("prefetch took room from an installer: %v", err)
+	if err := files.CheckHeadroom(ctx, sweep, root, 2*mib); err == nil || !exists(download) || model.gone {
+		t.Fatalf("prefetch should refuse without removing the busy cache or the model: %v", err)
 	}
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := files.CheckHeadroom(ctx, sweep, root, mib); err != nil {
+	if err := files.CheckHeadroom(ctx, sweep, root, 2*mib); err != nil {
 		t.Fatalf("prefetch could not reclaim idle downloads during recovery: %v", err)
 	}
 	if exists(download) || !exists(installed) || !exists(lockPath) {
 		t.Fatal("sweep must remove only the idle download data")
 	}
+}
+
+// Kill the eviction subprocess at each boundary between filesystem operations.
+// The real uv must be able to install and import from every surviving state.
+func TestInterruptedUVDownloadEviction(t *testing.T) {
+	if root := os.Getenv("MYCE_TEST_UV_EVICTION_ROOT"); root != "" {
+		step, err := strconv.Atoi(os.Getenv("MYCE_TEST_UV_EVICTION_STEP"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &Cache{root: root}
+		err = c.removeUVDownloads(&interruptEviction{Context: t.Context(), step: step}, uvDownloadsKey)
+		t.Fatalf("eviction completed before interruption: %v", err)
+	}
+	need(t, "uv")
+	need(t, "python3")
+	wheel := fixtureWheel(t, "fixture")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "fixture-1.0-py3-none-any.whl", time.Time{}, bytes.NewReader(wheel))
+	}))
+	defer server.Close()
+
+	install := func(t *testing.T, cache string) {
+		t.Helper()
+		target := t.TempDir()
+		cmd := exec.CommandContext(t.Context(), "uv", "pip", "install", "--no-config", "--no-deps", "--no-index",
+			"--no-python-downloads", "--target", target, "fixture @ "+server.URL+"/fixture-1.0-py3-none-any.whl")
+		cmd.Env = append(os.Environ(), "UV_OFFLINE=0", "UV_CACHE_DIR="+cache, "NO_PROXY=127.0.0.1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("uv install: %v\n%s", err, out)
+		}
+		cmd = exec.CommandContext(t.Context(), "python3", "-I", "-S", "-c",
+			"import sys; sys.path.insert(0, sys.argv[1]); import fixture; assert fixture.__version__ == '1.0'", target)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("import after install: %v\n%s", err, out)
+		}
+	}
+
+	for step := 0; ; step++ {
+		root := t.TempDir()
+		cache := filepath.Join(root, uvDownloadsKey)
+		install(t, cache)
+		entries, err := os.ReadDir(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buckets := len(slices.DeleteFunc(entries, func(e os.DirEntry) bool { return !uvDownloadData(e) }))
+		if buckets <= 1 || !exists(filepath.Join(cache, "archive-v0")) {
+			t.Fatalf("expected unpacked archive and index buckets, found %d cache entries", buckets)
+		}
+		if step >= 2*buckets {
+			break
+		}
+		t.Run(strconv.Itoa(step), func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInterruptedUVDownloadEviction$")
+			cmd.Env = append(os.Environ(), "MYCE_TEST_UV_EVICTION_ROOT="+root, "MYCE_TEST_UV_EVICTION_STEP="+strconv.Itoa(step))
+			if out, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("interrupting eviction")) ||
+				cmd.ProcessState.ExitCode() != -1 {
+				t.Fatalf("expected killed eviction subprocess: %v\n%s", err, out)
+			}
+			if got := exists(filepath.Join(cache, "archive-v0")); got != (step < buckets) {
+				t.Fatalf("archive present = %v at step %d", got, step)
+			}
+			c, _, _ := newCache(t)
+			c.root = root
+			release := c.HoldRecovered()
+			defer release()
+			detached := c.evictedDownloadEntries()
+			if want := min(step, 2*buckets-step); len(detached) != want {
+				t.Fatalf("detached entries = %d, want %d", len(detached), want)
+			}
+			if step == buckets {
+				all := c.Entries()
+				var charged uint64
+				for _, entry := range detached {
+					if !slices.Contains(all, entry) {
+						t.Fatalf("detached entry is missing from quota: %+v", entry)
+					}
+					charged += entry.Bytes
+				}
+				if charged == 0 {
+					t.Fatal("detached wheel and indexes carry no quota charge")
+				}
+			}
+			install(t, cache)
+			if err := c.PruneRetired(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if left := c.evictedDownloadEntries(); len(left) != 0 {
+				t.Fatalf("evicted downloads left after pruning during recovery: %v", left)
+			}
+		})
+	}
+}
+
+type interruptEviction struct {
+	context.Context
+	step int
+}
+
+func (c *interruptEviction) Err() error {
+	if c.step == 0 {
+		fmt.Fprintln(os.Stderr, "interrupting eviction")
+		self, err := os.FindProcess(os.Getpid())
+		if err != nil {
+			panic(err)
+		}
+		if err := self.Kill(); err != nil {
+			panic(err)
+		}
+	}
+	c.step--
+	return c.Context.Err()
 }
 
 func partialDownloads(t *testing.T, cache string) []string {

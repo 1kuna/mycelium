@@ -1000,7 +1000,7 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 	if h := e.job(first.Ref.Job).Hold; h == nil || h.Code != contract.ReasonDiskHeadroom {
 		t.Fatalf("the refused launch is not waiting for disk room: %+v", h)
 	}
-	s.Disk.MinScratchBytes = gib
+	s.Disk = &contract.DiskNeeds{MinScratchBytes: gib}
 	smaller := e.submit(s)
 	e.tick()
 	var other *contract.Directive

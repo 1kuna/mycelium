@@ -2241,7 +2241,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			out = append(out, downloads)
 		}
 	}
-	return out
+	return append(out, c.evictedDownloadEntries()...)
 }
 
 // Remove evicts one environment that nothing holds. An image's card checks
