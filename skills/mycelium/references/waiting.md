@@ -149,7 +149,7 @@ observed by the planner.
 | `extension_device_hold` | operator | The operator excluded this extension digest from the fitting card. It clears when another eligible device opens or the operator removes the hold. |
 | `custody_unconfirmed` | operator | An earlier attempt's reservation lacks exact release evidence. Send the operator the machine and attempt IDs from the hold. |
 | `owner_busy` | operator | The owner's machine is switched Off, or the owner's use leaves no room. |
-| `project_limit` | operator | The project's limit or the fan-out's `max_concurrency` is reached. |
+| `project_limit` | operator | The fan-out has reached its `max_concurrency`. A slot opens when a running piece finishes. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
 Holds clear themselves or by their owner's action, and send no completion.

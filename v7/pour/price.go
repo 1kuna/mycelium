@@ -150,8 +150,8 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	p.takes(r)
-	r.block = p.blocked(r, lane, pending)
 	r.missing = v.MissingBeforeGrant(isPrivate(j.v, v), m.v, m.v.Ready)
+	r.block = p.blocked(r, lane, pending)
 	if r.missing != nil {
 		if broke := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); broke != "" {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
@@ -555,7 +555,11 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if b := m.breaks(r); b != nil {
 		if until := b.last.Add(contract.EnvironmentRetryDelay); b.trying || until.After(p.now) {
 			until = later(until, soon)
-			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d jobs in a row could not be set up here, so one is tried at a time. %s", b.jobs, b.detail))
+			scope := "jobs needing this environment could not be set up"
+			if b == m.brokenMachine {
+				scope = "jobs needing different environments could not be set up on this machine"
+			}
+			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d %s, so one is tried at a time. %s", b.jobs, scope, b.detail))
 		}
 	}
 	for _, f := range j.RefusedBy(m.v, contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))) {
