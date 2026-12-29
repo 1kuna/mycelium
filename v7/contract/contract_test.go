@@ -49,8 +49,7 @@ func TestSubmissionReceiverClassFilter(t *testing.T) {
 	}
 }
 
-// The documented job examples' specs decode into Spec with unknown fields
-// refused: the wire field set matches r6.77's documented surface.
+// The published job examples' specs decode into Spec with unknown fields refused.
 func TestSpecDecodesDocumentedExamples(t *testing.T) {
 	paths, _ := filepath.Glob("../../docs/schemas/examples/job-*.json")
 	if len(paths) == 0 {
