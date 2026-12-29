@@ -58,6 +58,37 @@ func TestUnpackManyHardLinks(t *testing.T) {
 	}
 }
 
+func TestReturnFilesPreservesExitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, exit string
+		want       int
+	}{
+		{"exit 137", "exit 137", 137},
+		{"exit 143", "exit 143", 143},
+		{"signal delivered to wrapper", `kill -TERM "$PPID"`, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			script := "echo changed > report.txt; " + tc.exit
+			argv := returnFiles([]string{"sh", "-c", script}, nil, nil, nil)
+			cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...)
+			cmd.Dir = work
+			log, err := cmd.CombinedOutput()
+			if got := cmd.ProcessState.ExitCode(); got != tc.want {
+				t.Errorf("exit status %d, want %d: %v: %s", got, tc.want, err, log)
+			}
+			out := t.TempDir()
+			names, _, err := Unpack(filepath.Join(work, WrittenFiles), out)
+			if err != nil || !slices.Equal(names, []string{"report.txt"}) {
+				t.Fatalf("returned files %q: %v", names, err)
+			}
+			if data, err := os.ReadFile(filepath.Join(out, "report.txt")); err != nil || string(data) != "changed\n" {
+				t.Fatalf("report = %q: %v", data, err)
+			}
+		})
+	}
+}
+
 func TestProjectReturnSizes(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
