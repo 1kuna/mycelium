@@ -96,23 +96,44 @@ type measuredDownloads struct {
 // downloadBytes measures a cache again only once a package came or went. One
 // that is changing keeps its last size.
 func (c *Cache) downloadBytes(dir string, busy bool) uint64 {
-	last, _ := c.downloadSizes.Load(dir)
-	size, _ := last.(measuredDownloads)
 	if busy {
+		last, _ := c.downloadSizes.Load(dir)
+		size, _ := last.(measuredDownloads)
 		return size.bytes
 	}
-	var changed time.Time
-	root := os.DirFS(dir)
-	for _, pattern := range []string{".", "*", "*/*"} {
-		dirs, _ := fs.Glob(root, pattern)
-		for _, d := range dirs {
-			if info, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(d))); err == nil && info.IsDir() && info.ModTime().After(changed) {
-				changed = info.ModTime()
+	info, err := os.Stat(dir)
+	if err != nil {
+		return 0
+	}
+	entries, _ := os.ReadDir(dir)
+	return c.measureDownloadBytes(dir, info.ModTime(), entries)
+}
+
+func (c *Cache) measureDownloadBytes(dir string, changed time.Time, entries []fs.DirEntry) uint64 {
+	last, _ := c.downloadSizes.Load(dir)
+	size, _ := last.(measuredDownloads)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if info, err := entry.Info(); err == nil && info.ModTime().After(changed) {
+			changed = info.ModTime()
+		}
+		children, _ := os.ReadDir(path)
+		for _, child := range children {
+			if child.IsDir() {
+				if info, err := child.Info(); err == nil && info.ModTime().After(changed) {
+					changed = info.ModTime()
+				}
 			}
 		}
 	}
 	if !size.changed.Equal(changed) {
-		size = measuredDownloads{changed, treeBytes(dir)}
+		size = measuredDownloads{changed: changed}
+		for _, entry := range entries {
+			size.bytes += downloadEntryBytes(filepath.Join(dir, entry.Name()), entry)
+		}
 		c.downloadSizes.Store(dir, size)
 	}
 	return size.bytes
@@ -130,19 +151,18 @@ func (c *Cache) uvDownloads(key string) (contract.CacheEntry, bool) {
 	if err != nil {
 		return contract.CacheEntry{}, false
 	}
-	for _, entry := range entries {
-		if uvDownloadData(entry) {
-			lock, err := lockUVDownloads(dir)
-			if err == nil {
-				lock.Close()
-			}
-			return contract.CacheEntry{
-				Key: key, Volume: dir, LastUsed: info.ModTime(),
-				Bytes: c.downloadBytes(dir, false), InUse: err != nil,
-			}, true
-		}
+	entries = slices.DeleteFunc(entries, func(entry fs.DirEntry) bool { return !uvDownloadData(entry) })
+	if len(entries) == 0 {
+		return contract.CacheEntry{}, false
 	}
-	return contract.CacheEntry{}, false
+	lock, err := lockUVDownloads(dir)
+	if err == nil {
+		lock.Close()
+	}
+	return contract.CacheEntry{
+		Key: key, Volume: dir, LastUsed: info.ModTime(),
+		Bytes: c.measureDownloadBytes(dir, info.ModTime(), entries), InUse: err != nil,
+	}, true
 }
 
 func uvDownloadData(entry fs.DirEntry) bool {
@@ -150,7 +170,7 @@ func uvDownloadData(entry fs.DirEntry) bool {
 	case ".lock", ".gitignore", "CACHEDIR.TAG":
 		return false
 	default:
-		return true
+		return !strings.HasPrefix(entry.Name(), evictedDownloads)
 	}
 }
 
@@ -170,11 +190,10 @@ func lockUVDownloads(dir string) (*os.File, error) {
 
 func (c *Cache) removeUVDownloads(ctx context.Context, key string) error {
 	detached, err := c.detachUVDownloads(ctx, key)
+	err = errors.Join(err, ctx.Err())
+	// Once detached, finish unlinking even if this write was cancelled.
 	for _, path := range detached {
-		if ctx.Err() != nil {
-			return errors.Join(err, ctx.Err())
-		}
-		err = errors.Join(err, os.RemoveAll(path))
+		err = errors.Join(err, c.removeEvictedDownload(path))
 	}
 	return err
 }
@@ -204,7 +223,7 @@ func (c *Cache) detachUVDownloads(ctx context.Context, key string) ([]string, er
 		if err := ctx.Err(); err != nil {
 			return detached, err
 		}
-		trash := filepath.Join(c.root, "downloads", evictedDownloads+rand.Text())
+		trash := filepath.Join(dir, evictedDownloads+rand.Text())
 		if err := os.Rename(filepath.Join(dir, entry.Name()), trash); err != nil {
 			return detached, err
 		}
@@ -230,50 +249,65 @@ func (c *Cache) removePartialDownloads(ctx context.Context) error {
 	return failures
 }
 
+func downloadEntryBytes(path string, entry fs.DirEntry) uint64 {
+	if entry.IsDir() {
+		return treeBytes(path)
+	}
+	if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+		return uint64(info.Size())
+	}
+	return 0
+}
+
 func (c *Cache) evictedDownloadEntries() []contract.CacheEntry {
 	var out []contract.CacheEntry
-	root := filepath.Join(c.root, "downloads")
-	dirs, _ := os.ReadDir(root)
-	for _, d := range dirs {
-		if !strings.HasPrefix(d.Name(), evictedDownloads) {
-			continue
-		}
-		path := filepath.Join(root, d.Name())
-		if info, err := d.Info(); err == nil {
-			var bytes uint64
-			if info.IsDir() {
-				bytes = treeBytes(path)
-			} else if info.Mode().IsRegular() {
-				bytes = uint64(info.Size())
+	_ = c.visitEvictedDownloads(func(key, root, path string, d fs.DirEntry) error {
+		cached, ok := c.evictedDownloadSizes.Load(path)
+		if !ok {
+			cached, _ = c.evictedDownloadSizes.LoadOrStore(path, downloadEntryBytes(path, d))
+			if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+				c.evictedDownloadSizes.Delete(path)
 			}
-			out = append(out, contract.CacheEntry{
-				Key: filepath.Join("downloads", d.Name()), Volume: root,
-				LastUsed: info.ModTime(), Bytes: bytes, InUse: true,
-			})
 		}
-	}
+		out = append(out, contract.CacheEntry{Key: key, Volume: root, Bytes: cached.(uint64), InUse: true})
+		return nil
+	})
 	return out
+}
+
+func (c *Cache) removeEvictedDownload(path string) error {
+	if err := os.RemoveAll(path); err != nil {
+		return err
+	}
+	c.evictedDownloadSizes.Delete(path)
+	return nil
 }
 
 // Detached downloads no longer have readers, even during process recovery.
 func (c *Cache) pruneEvictedDownloads(ctx context.Context) error {
-	root := filepath.Join(c.root, "downloads")
-	dirs, err := os.ReadDir(root)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
+	return c.visitEvictedDownloads(func(_, _, path string, _ fs.DirEntry) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return c.removeEvictedDownload(path)
+	})
+}
+
+func (c *Cache) visitEvictedDownloads(visit func(key, root, path string, entry fs.DirEntry) error) error {
 	var failures error
-	for _, d := range dirs {
-		if !strings.HasPrefix(d.Name(), evictedDownloads) {
+	for _, folder := range []string{"downloads", uvDownloadsKey, publicUVDownloadsKey, retiredPublicUVDownloadsKey} {
+		root := filepath.Join(c.root, folder)
+		entries, err := os.ReadDir(root)
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err := ctx.Err(); err != nil {
-			return errors.Join(failures, err)
+		failures = errors.Join(failures, err)
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), evictedDownloads) {
+				key := filepath.Join(folder, entry.Name())
+				failures = errors.Join(failures, visit(key, root, filepath.Join(root, entry.Name()), entry))
+			}
 		}
-		failures = errors.Join(failures, os.RemoveAll(filepath.Join(root, d.Name())))
 	}
 	return failures
 }

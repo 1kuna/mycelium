@@ -86,7 +86,8 @@ type Cache struct {
 	buildTools   *Cache               // worker-owned pinned tools for scoped builds
 	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
-	downloadSizes sync.Map // download cache folder -> measuredDownloads
+	downloadSizes        sync.Map // download cache folder -> measuredDownloads
+	evictedDownloadSizes sync.Map // detached path -> charged bytes until removed
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 

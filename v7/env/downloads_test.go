@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -87,8 +88,19 @@ func TestInterruptedUVDownloadEviction(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := &Cache{root: root}
-		err = c.removeUVDownloads(&interruptEviction{Context: t.Context(), step: step}, uvDownloadsKey)
-		t.Fatalf("eviction completed before interruption: %v", err)
+		detached, err := c.detachUVDownloads(&evictionCheckpoint{
+			Context: t.Context(), step: step, stop: killEviction,
+		}, uvDownloadsKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range detached[:step-len(detached)] {
+			if err := c.removeEvictedDownload(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		killEviction()
+		return
 	}
 	need(t, "uv")
 	need(t, "python3")
@@ -171,24 +183,89 @@ func TestInterruptedUVDownloadEviction(t *testing.T) {
 	}
 }
 
-type interruptEviction struct {
+type evictionCheckpoint struct {
 	context.Context
 	step int
+	stop func()
 }
 
-func (c *interruptEviction) Err() error {
+func (c *evictionCheckpoint) Err() error {
 	if c.step == 0 {
-		fmt.Fprintln(os.Stderr, "interrupting eviction")
-		self, err := os.FindProcess(os.Getpid())
-		if err != nil {
-			panic(err)
-		}
-		if err := self.Kill(); err != nil {
-			panic(err)
-		}
+		c.stop()
 	}
 	c.step--
 	return c.Context.Err()
+}
+
+func killEviction() {
+	fmt.Fprintln(os.Stderr, "interrupting eviction")
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		panic(err)
+	}
+	if err := self.Kill(); err != nil {
+		panic(err)
+	}
+}
+
+func TestCancelledUVRemovalStillDeletesDetachedBuckets(t *testing.T) {
+	c, _, _ := newCache(t)
+	cache := filepath.Join(c.root, uvDownloadsKey)
+	index := filepath.Join(cache, "wheels-v5", "index")
+	archive := filepath.Join(cache, "archive-v0", "wheel")
+	for _, path := range []string{index, archive, filepath.Join(cache, ".lock")} {
+		mustWrite(t, path, []byte("content"), 0600)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := c.removeUVDownloads(&evictionCheckpoint{
+		Context: ctx, step: 1, stop: cancel,
+	}, uvDownloadsKey)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation after the first rename: %v", err)
+	}
+	if exists(index) || !exists(archive) || len(c.evictedDownloadEntries()) != 0 {
+		t.Fatal("cancelled removal did not clean up exactly the detached index")
+	}
+}
+
+func TestDetachedUVDownloadsKeepTheirChargeUntilDeleted(t *testing.T) {
+	c, _, _ := newCache(t)
+	cache := filepath.Join(c.root, uvDownloadsKey)
+	target := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(cache), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, cache); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	mustWrite(t, filepath.Join(target, ".lock"), nil, 0600)
+	mustWrite(t, filepath.Join(target, "archive-v0", "wheel", "data"), []byte("archive"), 0600)
+	detached, err := c.detachUVDownloads(t.Context(), uvDownloadsKey)
+	if err != nil || len(detached) != 1 || filepath.Dir(detached[0]) != cache {
+		t.Fatalf("expected archive to be detached inside the linked cache: %v, %v", detached, err)
+	}
+	if _, ok := c.uvDownloads(uvDownloadsKey); ok {
+		t.Fatal("detached archive also counted as active downloads")
+	}
+	entries := c.evictedDownloadEntries()
+	if len(entries) != 1 || entries[0].Bytes != 7 || entries[0].Volume != cache {
+		t.Fatalf("want seven bytes charged to the linked cache volume, got %+v", entries)
+	}
+	// Simulate an interrupted unlink. A listing keeps the original
+	// conservative charge without walking the shrinking tree again.
+	if err := os.Remove(filepath.Join(detached[0], "wheel", "data")); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.evictedDownloadEntries(); !slices.Equal(got, entries) {
+		t.Fatalf("listing changed the cached charge: %+v", got)
+	}
+	if err := c.pruneEvictedDownloads(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.evictedDownloadSizes.Load(detached[0]); ok || len(c.evictedDownloadEntries()) != 0 {
+		t.Fatal("deleting the detached archive should clear its cached charge")
+	}
 }
 
 func partialDownloads(t *testing.T, cache string) []string {
