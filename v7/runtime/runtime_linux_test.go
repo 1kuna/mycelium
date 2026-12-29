@@ -1291,6 +1291,29 @@ func TestSessionIgnoresYoungProcessOnlyWhileSampling(t *testing.T) {
 	}
 }
 
+type procTaskReadFailure struct {
+	fs.FS
+	err error
+}
+
+func (p procTaskReadFailure) ReadDir(path string) ([]fs.DirEntry, error) {
+	return nil, &fs.PathError{Op: "readdir", Path: path, Err: p.err}
+}
+
+func TestProcTaskReadDisappeared(t *testing.T) {
+	for _, err := range []error{syscall.ENOENT, syscall.ESRCH, syscall.EACCES} {
+		t.Run(err.Error(), func(t *testing.T) {
+			want := err
+			if want == syscall.ENOENT {
+				want = syscall.ESRCH
+			}
+			if _, err := readProcTasks(procTaskReadFailure{err: err}); err != want && (want != syscall.EACCES || !errors.Is(err, want)) {
+				t.Fatalf("task directory read returned %v, want %v", err, want)
+			}
+		})
+	}
+}
+
 func TestSessionReadingDuringForks(t *testing.T) {
 	s := spec(t, `
 sleep 60 &
