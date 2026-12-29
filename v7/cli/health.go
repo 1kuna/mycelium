@@ -308,7 +308,7 @@ func printReliability(out io.Writer, r *contract.Reliability) {
 func printHealthWaits(out io.Writer, waiting []contract.WaitState, summary bool) {
 	if !summary {
 		for _, w := range waiting {
-			fmt.Fprintln(out, waitLine(w))
+			fmt.Fprintln(out, detailedWait(w))
 		}
 		return
 	}
@@ -351,7 +351,7 @@ func printHealthWaits(out io.Writer, waiting []contract.WaitState, summary bool)
 		if n > 1 {
 			fmt.Fprintf(out, "%d jobs, example ", n)
 		}
-		fmt.Fprintln(out, waitLine(waiting[i]))
+		fmt.Fprintln(out, detailedWait(waiting[i]))
 	}
 }
 

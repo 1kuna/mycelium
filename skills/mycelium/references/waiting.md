@@ -108,8 +108,8 @@ after an unconfirmed submit.
 
 ## Holds
 
-A waiting job has exactly one reason from the queue's current plan, shown as
-`hold` in `myce status JOB_ID --json`. `hold.owner` says who clears it and
+For why a job hasn't started, use `myce status JOB_ID`. Add `--json` for
+placement details. `hold.owner` says who clears the hold and
 `hold.next` is their next action. When Mycelium owns the wait, let it continue.
 Scheduled machine returns are shown when there is one.
 `hold.detail` can name the measured requirement or the job it waits behind.

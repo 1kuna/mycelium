@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -51,10 +52,15 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	}
 	id, runLine := call("run", "--project", "beta", "--gpu", "cuda", "--name", "hello", "--portable=false", "--detach", "--", "echo", "hello")
 	beta := strings.TrimSpace(id)
-	if strings.Count(runLine, "\n") != 1 || !strings.Contains(runLine, "1 of 3 fleet machines eligible") ||
-		!strings.Contains(runLine, "darwin/arm64/metal") || !strings.Contains(runLine, "linux/amd64/cpu") {
-		t.Fatalf("run output stdout %q stderr %q", id, runLine)
+	if beta == "" || runLine != "" {
+		t.Fatalf("detached run stdout %q stderr %q", id, runLine)
 	}
+	rawBeta, _ := call("status", beta, "--json")
+	var submitted contract.Job
+	if err := json.Unmarshal([]byte(rawBeta), &submitted); err != nil {
+		t.Fatal(err)
+	}
+	validate(submitted.Portability)
 	f.tick()
 	f.wait(6 * time.Second)
 	f.tick()
@@ -92,7 +98,8 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	if err != nil || len(wait.Jobs) != 1 || !slices.Equal(wait.Jobs[0].VariantAdvice, got.VariantAdvice) {
 		t.Fatalf("wait differs from status: %+v %v", wait, err)
 	}
-	if !strings.Contains(statusText, "2 idle machines") || !strings.Contains(statusText, impact) {
+	if !strings.Contains(statusText, j.ID+" queued") || strings.Contains(statusText, "Portability:") ||
+		strings.Contains(statusText, impact) || !strings.Contains(strings.Join(got.VariantAdvice, " "), impact) {
 		t.Fatalf("status: %s", statusText)
 	}
 	example, err := json.Marshal(got.Portability)
@@ -179,8 +186,9 @@ func TestSubmitterPortabilityWarnsOnlyWhenPlacementBlocksCapacity(t *testing.T) 
 			t.Fatalf("%s: block %+v", tc.spec.Name, b)
 		}
 		var out, stderr bytes.Buffer
-		if code := cli.Main([]string{"status", j.ID, "--queue", f.srv.URL, "--token", f.token}, nil, &out, &stderr); code != 0 ||
-			!strings.Contains(out.String(), "blocks mac-b") || strings.Contains(out.String(), "without a reason") != tc.unreasoned {
+		var got contract.Job
+		if code := cli.Main([]string{"status", j.ID, "--json", "--queue", f.srv.URL, "--token", f.token}, nil, &out, &stderr); code != 0 ||
+			json.Unmarshal(out.Bytes(), &got) != nil || !reflect.DeepEqual(got.Portability, p) {
 			t.Fatalf("%s: status exited %d with stdout %q, stderr %q", tc.spec.Name, code, out.String(), stderr.String())
 		}
 	}
