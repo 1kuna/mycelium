@@ -108,12 +108,13 @@ func (s Spec) ValidateTranslation() error {
 	return nil
 }
 
-// ValidateTranslation applies project data residency rules to an opt-in.
+// ValidateTranslation checks the opt-in against the spec and current project policy.
 func (p Policy) ValidateTranslation(s Spec) error {
-	if s.Needs.Translate != "" {
-		if _, restricted := p.StoredOn[s.Project]; restricted {
-			return foldErr("job_translation_invalid", "needs.translate", "CUDA translation is unavailable for projects with data residency rules")
-		}
+	if err := s.ValidateTranslation(); err != nil {
+		return err
+	}
+	if _, restricted := p.StoredOn[s.Project]; s.Needs.Translate != "" && restricted {
+		return foldErr("job_translation_invalid", "needs.translate", "CUDA translation is unavailable for projects with data residency rules")
 	}
 	return nil
 }

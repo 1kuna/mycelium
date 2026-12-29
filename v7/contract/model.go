@@ -1470,6 +1470,8 @@ const (
 type JobView struct {
 	CheckoutMemory WorkKey `json:"-"`
 
+	TranslationBlocker string `json:",omitempty"` // why current policy forbids this translation opt-in
+
 	ProductionHelper bool `json:"-"` // an upstream job that production needs
 
 	PlacementCost *PlacementCost `json:",omitempty"`

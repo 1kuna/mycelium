@@ -13,6 +13,9 @@ import (
 // yet. lasting leaves out what the machine's next report may change: its tools
 // and its checks of extensions.
 func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending string) {
+	if j.TranslationBlocker != "" {
+		return j.TranslationBlocker, ""
+	}
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {

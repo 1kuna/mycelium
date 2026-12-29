@@ -6418,16 +6418,21 @@ func TestLegacyCheckinAndStatusUseQueueReceiptTime(t *testing.T) {
 	read("/api/health", time.Time{})
 }
 
-func TestSubmitOptInTranslation(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.cfg.Variants, e.cfg.Planner, e.cfg.RebuildFor = buildenv.Variants, pour.New(), []string{}
-	e.reopen()
+func optInTranslationSpec() contract.Spec {
 	s := spec("python", "evaluate.py")
 	s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"metal"}}, Translate: "cuda"}
 	s.Environment = contract.Environment{Python: "3.12", LockFile: "requirements.txt", Files: map[string][]byte{
 		"requirements.txt": []byte("torch==2.9.1\n"),
 	}}
+	return s
+}
+
+func TestSubmitOptInTranslation(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Planner, e.cfg.RebuildFor = buildenv.Variants, pour.New(), []string{}
+	e.reopen()
+	s := optInTranslationSpec()
 	refuse := func(s contract.Spec, what string) {
 		t.Helper()
 		if j, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); j.ID != "" || err == nil || !strings.Contains(err.Error(), what) {
@@ -6468,5 +6473,67 @@ func TestSubmitOptInTranslation(t *testing.T) {
 	written := e.submit(s)
 	if v := variants(written.ID); len(v) != 1 || v[0].Form != nil {
 		t.Fatalf("ordinary Metal job acquired a translation: %+v", v)
+	}
+}
+
+func TestOptInTranslationRechecksResidency(t *testing.T) {
+	for _, timing := range []string{"before placement", "before delivery"} {
+		t.Run(timing, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Variants, e.cfg.Planner, e.cfg.RebuildFor = buildenv.Variants, pour.New(), []string{}
+			e.reopen()
+			s := optInTranslationSpec()
+			variants, err := buildenv.Variants(s, nil)
+			must(t, err)
+			mac := inventory
+			mac.Kind = contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}, MemoryLayout: "unified"}
+			mac.Devices = []contract.Device{{ID: "metal:0", Platform: "metal", MemoryBytes: mac.RAMBytes, Unified: true}}
+			mac.Forms, mac.FormVersion = []string{contract.FormCUDAOnMetal}, "test-shim"
+			checkin := func() *contract.Directive {
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "mac", Session: "session", Inventory: &mac,
+					Ready: []string{variants[0].Environment.Key}, Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: mac.RAMBytes, FreeBytes: 30 << 30}}}})
+				must(t, err)
+				return find(reply, contract.ActStart)
+			}
+			checkin()
+			restrict := func() {
+				_, err := e.q.SetPolicy(e.ctx, []byte("version: 1\nprojects: {p: {stored_on: []}}\n"), 0)
+				must(t, err)
+			}
+			var j contract.Job
+			if timing == "before placement" {
+				func() {
+					e.q.planMu.Lock()
+					defer e.q.planMu.Unlock()
+					j = e.submit(s)
+					restrict()
+				}()
+				e.tick()
+				if got := e.job(j.ID); got.Attempt != 0 {
+					t.Errorf("restricted job got grant %d", got.Attempt)
+				}
+			} else {
+				j = e.submit(s)
+				e.tick()
+				if got := e.job(j.ID); got.Attempt != 1 {
+					t.Fatalf("test needs a grant before the policy changes, got %d (%s)", got.Attempt, got.Reason)
+				}
+				restrict()
+			}
+			if d := checkin(); d != nil {
+				t.Fatalf("restricted job received launch %v", d.Ref)
+			}
+			e.tick()
+			if got := e.job(j.ID); got.State != contract.StateQueued || !strings.Contains(got.Reason, "data residency rules") {
+				t.Fatalf("expected a residency hold, got %s: %s", got.State, got.Reason)
+			}
+			_, err = e.q.SetPolicy(e.ctx, []byte(DefaultPolicy), 1)
+			must(t, err)
+			e.tick()
+			if d := checkin(); d == nil || d.Ref.Job != j.ID || d.Launch.Variant.Form == nil || d.Launch.Variant.Form.Kind != contract.FormCUDAOnMetal {
+				t.Fatalf("expected a translated launch after lifting the restriction, got %+v", d)
+			}
+		})
 	}
 }
