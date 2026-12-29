@@ -191,3 +191,149 @@ func TestPersonalDataMoveKeepsNewOwnership(t *testing.T) {
 		t.Fatalf("uninstall left moved data: %v\n%s", err, &stderr)
 	}
 }
+
+func TestPersonalCleanupReadOnlyDirectory(t *testing.T) {
+	l := Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}
+	if err := linkPersonalData(l, filepath.Join(t.TempDir(), "data")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(l.State(), "cache")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Chmod(outside, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(outside, 0o700) })
+	if err := os.Symlink(outside, filepath.Join(dir, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	cfg := contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}
+	var stderr bytes.Buffer
+	if err := l.uninstallPersonalData(t.Context(), cfg, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(l.State()); !os.IsNotExist(err) {
+		t.Fatalf("worker data remains or is unreadable: %v", err)
+	}
+	if info, err := os.Stat(outside); err != nil || info.Mode().Perm() != 0o555 {
+		t.Fatalf("cleanup changed permissions on the link target: %v, %v", info, err)
+	}
+}
+
+func TestPersonalCleanupAfterInterruptedMove(t *testing.T) {
+	l := Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}
+	if err := linkPersonalData(l, filepath.Join(t.TempDir(), "data")); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Readlink(l.State())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := newPersonalData(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.recordPersonalData(next, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(l.State()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(next, l.State()); err != nil {
+		t.Fatal(err)
+	}
+	// A move interrupted just after switching the link leaves two paths.
+	cfg := contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}
+	var stderr bytes.Buffer
+	if err := l.uninstallPersonalData(t.Context(), cfg, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{old, next} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("worker data remains at %q: %v", path, err)
+		}
+	}
+}
+
+type launchctlStatus int
+
+func (e launchctlStatus) Error() string { return fmt.Sprintf("launchctl exited with status %d", e) }
+func (e launchctlStatus) ExitCode() int { return int(e) }
+
+func TestMacUninstallRequiresOwnerLaunchDomain(t *testing.T) {
+	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+	if err := writeFile(l.Unit(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldService, oldProbe := Service, installProbe
+	t.Cleanup(func() { Service, installProbe = oldService, oldProbe })
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	target := domain + "/local.mycelium.worker"
+	Service = func(_ context.Context, name string, args ...string) error {
+		if name != "launchctl" || args[0] != "bootout" || args[1] != target {
+			t.Fatalf("unexpected service command %s %v", name, args)
+		}
+		return errors.New("bootout failed")
+	}
+	for _, tc := range []struct {
+		name       string
+		serviceErr error
+		domainErr  error
+	}{
+		{name: "service still loaded"},
+		{name: "query denied", serviceErr: errors.New("permission denied")},
+		{name: "unavailable GUI domain", serviceErr: launchctlStatus(113), domainErr: errors.New("no GUI domain")},
+		{name: "confirmed already unloaded", serviceErr: launchctlStatus(113)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installProbe.output = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				if args[0] != "print" {
+					return nil, nil // An unrelated launchctl list may be empty.
+				}
+				switch args[1] {
+				case target:
+					return nil, tc.serviceErr
+				case domain:
+					return nil, tc.domainErr
+				default:
+					t.Fatalf("checked another launchd domain: %v", args)
+					return nil, nil
+				}
+			}
+			err := l.end(t.Context())
+			if tc.name == "confirmed already unloaded" {
+				if err != nil {
+					t.Fatalf("uninstall could not resume as the owner: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "could not confirm the worker stopped") {
+				t.Fatalf("uninstall lacked proof the worker stopped: %v", err)
+			}
+		})
+	}
+}
+
+func TestMacUninstallRequiresInstallingAccount(t *testing.T) {
+	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+	owner, other := os.Getuid(), os.Getuid()+1
+	if err := l.requireMacWorkerOwner(owner, owner); err != nil {
+		t.Fatalf("the worker account was refused: %v", err)
+	}
+	for _, ids := range [][2]int{{other, other}, {owner, other}} {
+		if err := l.requireMacWorkerOwner(ids[0], ids[1]); err == nil {
+			t.Fatalf("allowed a different account to uninstall: %v", ids)
+		}
+	}
+}

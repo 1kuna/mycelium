@@ -718,6 +718,11 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return err
 	}
 	if l.OS == "darwin" && l.Role == "worker" {
+		if l.Root == "" {
+			if err := l.requireMacWorkerOwner(os.Getuid(), os.Geteuid()); err != nil {
+				return err
+			}
+		}
 		unlock, err := (Setup{Layout: l}).lockWorkerInstall()
 		if err != nil {
 			return err
@@ -774,7 +779,12 @@ var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker f
 // plain stop leaves jobs running for the next worker, and here none follows.
 // A computer lent only while a command ran never had a service.
 func (l Layout) end(ctx context.Context) error {
-	if _, err := os.Stat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+	macWorker := l.OS == "darwin" && l.Role == "worker" && l.Root == ""
+	if macWorker {
+		if err := l.requireMacWorkerOwner(os.Getuid(), os.Geteuid()); err != nil {
+			return err
+		}
+	} else if _, err := os.Stat(l.Unit()); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if l.Role != "worker" {
@@ -785,8 +795,11 @@ func (l Layout) end(ctx context.Context) error {
 	}
 	defer os.Remove(ending(l.Config()))
 	if err := l.stop(ctx); err != nil {
-		if l.OS != "darwin" || !l.macWorkerUnloaded(ctx) {
+		if !macWorker {
 			return err
+		}
+		if !l.macWorkerUnloaded(ctx) {
+			return fmt.Errorf("could not confirm the worker stopped in its owner's launchd domain: %w", err)
 		}
 	}
 
@@ -866,7 +879,7 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	return nil
 }
 
-const waitingForJob = "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)"
+const waitingForJob = "waiting for the running non-resumable job to finish (to restart it elsewhere now, cancel this command and run myce uninstall --now)"
 
 // drain waits until no file this machine keeps is the only copy (unless now),
 // then leaves and waits until the queue holds no attempt from it: removing its state then
@@ -909,7 +922,7 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 		}
 		if left.Known && !said {
 			said = true
-			fmt.Fprintln(stdout, onlyCopies(left.Only)+" (myce uninstall --now doesn't wait)")
+			fmt.Fprintln(stdout, onlyCopies(left.Only)+" (to skip the wait, cancel this command and run myce uninstall --now)")
 		}
 		if err := pause(ctx); err != nil {
 			return err

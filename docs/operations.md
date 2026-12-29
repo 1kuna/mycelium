@@ -1538,8 +1538,9 @@ checking in as `DOWN`.
 
 ## Remove a worker for good
 
-Run `myce uninstall` on the worker. For a temporary departure, use `myce leave`
-and rejoin later.
+Run `myce uninstall` on the worker. On macOS, run it from the account that
+installed the worker. For a temporary departure, use `myce leave` and rejoin
+later.
 
 Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or

@@ -69,7 +69,7 @@ func linkPersonalData(l Layout, path string) error {
 	if err != nil {
 		return err
 	}
-	if err := l.recordPersonalData(dst); err != nil {
+	if err := l.recordPersonalData(dst, ""); err != nil {
 		_ = os.Remove(dst)
 		return err
 	}
@@ -182,7 +182,7 @@ func movePersonalData(ctx context.Context, l Layout, path string, stderr io.Writ
 	if err != nil || len(diff) != 0 {
 		return errors.New("the new location did not verify against the original data")
 	}
-	if err := l.recordPersonalData(dst); err != nil {
+	if err := l.recordPersonalData(dst, old); err != nil {
 		return err
 	}
 	next := l.State() + ".move-" + strconv.Itoa(os.Getpid())

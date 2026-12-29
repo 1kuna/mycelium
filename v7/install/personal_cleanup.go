@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -42,7 +44,7 @@ func readPersonalData(l Layout) (map[string]string, error) {
 // Record the volume and directory identity outside the chosen folder. The
 // record survives a partially deleted tree. Keep both identities during a move
 // so a crash before switching the link leaves its old target verifiable.
-func (l Layout) recordPersonalData(path string) error {
+func (l Layout) recordPersonalData(path, previous string) error {
 	folder, err := openPersonalFolder(path)
 	if err != nil {
 		return err
@@ -58,6 +60,11 @@ func (l Layout) recordPersonalData(path string) error {
 	records, err := readPersonalData(l)
 	if err != nil {
 		return err
+	}
+	if previous != "" {
+		if _, known := records[previous]; !known {
+			records[previous] = "" // Report an unverified legacy copy.
+		}
 	}
 	records[path] = id
 	return writeJSON(l.personalDataRecord(), records)
@@ -144,10 +151,15 @@ func (f *personalFolder) remove(ctx context.Context) error {
 	if err := emptyPersonalFolder(ctx, f.root, uint64(dev)); err != nil {
 		return err
 	}
-	return removePersonalChild(f.parent, f.name, f.info)
+	dir, err := f.parent.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return removePersonalChild(f.parent, dir, f.name, f.info)
 }
 
-func removePersonalChild(parent *os.Root, name string, expected os.FileInfo) error {
+func removePersonalChild(parent *os.Root, dir *os.File, name string, expected os.FileInfo) error {
 	current, err := parent.Lstat(name)
 	if err != nil {
 		return err
@@ -155,17 +167,38 @@ func removePersonalChild(parent *os.Root, name string, expected os.FileInfo) err
 	if !os.SameFile(current, expected) {
 		return errors.New("the worker data directory changed during cleanup")
 	}
-	dir, err := parent.Open(".")
-	if err != nil {
+	return unix.Unlinkat(int(dir.Fd()), name, unix.AT_REMOVEDIR)
+}
+
+// Like localfs.RemoveTree, try with the installed permissions first. If mode
+// bits block cleanup, restore owner access on the already opened directory.
+func unlinkPrivateEntry(dir *os.File, unlink func() error) error {
+	err := unlink()
+	if !errors.Is(err, os.ErrPermission) {
 		return err
 	}
-	defer dir.Close()
-	return unix.Unlinkat(int(dir.Fd()), name, unix.AT_REMOVEDIR)
+	info, statErr := dir.Stat()
+	if statErr != nil {
+		return errors.Join(err, statErr)
+	}
+	mode := info.Mode().Perm()
+	if mode&0o700 == 0o700 {
+		return err
+	}
+	if chmodErr := dir.Chmod(mode | 0o700); chmodErr != nil {
+		return errors.Join(err, chmodErr)
+	}
+	return unlink()
 }
 
 // Walk only the private tree. Remove links as entries and stop at mount
 // points so even a mounted directory inside worker storage stays intact.
 func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return err
@@ -176,7 +209,9 @@ func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 		}
 		name := entry.Name()
 		if !entry.IsDir() {
-			if err := root.Remove(name); err != nil {
+			if err := unlinkPrivateEntry(dir, func() error {
+				return unix.Unlinkat(int(dir.Fd()), name, 0)
+			}); err != nil {
 				return err
 			}
 			continue
@@ -194,7 +229,9 @@ func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 		if err != nil {
 			return err
 		}
-		if err := removePersonalChild(root, name, info); err != nil {
+		if err := unlinkPrivateEntry(dir, func() error {
+			return removePersonalChild(root, dir, name, info)
+		}); err != nil {
 			return err
 		}
 	}
@@ -209,7 +246,7 @@ func cleanPersonalData(ctx context.Context, path, id string, stderr io.Writer) e
 	folder, err := openPersonalData(path, id)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "Worker data path %q is unavailable. If the disk was disconnected, its data stays there.\n", path)
+			fmt.Fprintf(stderr, "Worker data path %q is missing or its disk is unavailable.\n", path)
 		} else {
 			fmt.Fprintf(stderr, "Left worker data at %q: %v.\n", path, err)
 		}
@@ -226,7 +263,7 @@ func cleanPersonalData(ctx context.Context, path, id string, stderr io.Writer) e
 func reportLegacyPersonalData(ctx context.Context, path string, stderr io.Writer) {
 	folder, err := openPersonalFolder(path)
 	if errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(stderr, "Worker data path %q is unavailable. If the disk was disconnected, its data stays there.\n", path)
+		fmt.Fprintf(stderr, "Worker data path %q is missing or its disk is unavailable.\n", path)
 		return
 	}
 	if err != nil {
@@ -285,5 +322,18 @@ func (l Layout) uninstallPersonalData(ctx context.Context, cfg contract.NodeConf
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(l.base(), path)
 	}
-	return cleanPersonalData(ctx, path, id, stderr)
+	if err := cleanPersonalData(ctx, path, id, stderr); err != nil {
+		return err
+	}
+	// An interrupted move can leave a second private copy after switching
+	// the link. Check the other recorded locations before deleting the record.
+	for _, other := range slices.Sorted(maps.Keys(records)) {
+		if other == path {
+			continue
+		}
+		if err := cleanPersonalData(ctx, other, records[other], stderr); err != nil {
+			return err
+		}
+	}
+	return nil
 }

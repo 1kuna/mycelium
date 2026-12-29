@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -215,17 +216,29 @@ func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string
 	return nil
 }
 
-// A previous uninstall can have already booted out the launch agent.
-func (l Layout) macWorkerUnloaded(ctx context.Context) bool {
-	out, err := installProbe.output(ctx, "/bin/launchctl", "list")
+// The LaunchAgent is loaded in the GUI domain of the installation's home.
+func (l Layout) requireMacWorkerOwner(uid, euid int) error {
+	info, err := os.Stat(l.Home)
 	if err != nil {
+		return fmt.Errorf("could not identify the Mac worker's account: %w", err)
+	}
+	owner := int(info.Sys().(*syscall.Stat_t).Uid)
+	if uid != owner || euid != owner {
+		return fmt.Errorf("run myce uninstall as the Mac worker's account (UID %d), without sudo", owner)
+	}
+	return nil
+}
+
+// A retry may find the service already unloaded. Check the same explicit
+// target bootout uses, then verify its GUI domain is accessible.
+func (l Layout) macWorkerUnloaded(ctx context.Context) bool {
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	_, err := installProbe.output(ctx, "/bin/launchctl", "print", domain+"/local.mycelium.worker")
+	var exit interface{ ExitCode() int }
+	const serviceNotFound = 113 // launchctl's result for a missing service
+	if !errors.As(err, &exit) || exit.ExitCode() != serviceNotFound {
 		return false
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 3 && fields[2] == "local.mycelium.worker" {
-			return false
-		}
-	}
-	return true
+	_, err = installProbe.output(ctx, "/bin/launchctl", "print", domain)
+	return err == nil
 }
