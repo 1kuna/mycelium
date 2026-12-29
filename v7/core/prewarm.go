@@ -145,7 +145,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 		}
 		if build.Recipe.NeedsNodePackageLocks() && !failure.BuildDiskReservationGrew() {
 			keys := q.variantsUsing(jid, id, p.Key)
-			if len(keys) != 0 && q.retryNodeSetup(w, w.job(jid), id, keys, failure) {
+			if len(keys) != 0 && q.retryNodeSetup(w, w.job(jid), id, p.Key, keys, failure) {
 				continue
 			}
 		}

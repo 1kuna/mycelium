@@ -326,7 +326,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak"))
 	case a.StartedAt == nil && a.Phase == contract.PhaseRefused && cause != nil &&
 		(buildRefusal || cause.Operation == "environment" && (outcome == contract.OutcomeHostFault || outcome == contract.OutcomeJobFault)) &&
-		q.retryNodeSetup(w, j, a.Machine, []string{a.VariantKey}, cause):
+		q.retryNodeSetup(w, j, a.Machine, "", []string{a.VariantKey}, cause):
 	case outcome == contract.OutcomeJobFault:
 		if res != nil {
 			j.ExitCode = res.ExitCode

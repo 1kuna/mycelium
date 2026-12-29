@@ -49,7 +49,7 @@ func TestNodeSetupFailureBudgetSurvivesRestart(t *testing.T) {
 								e.q.plan.Builds = map[string][]*contract.Build{"m1": {{Recipe: r, Jobs: []string{j.ID}}}}
 								e.q.settleBuild(w, "m1", &store.Preparation{Key: r.Key,
 									Fault: &store.BuildFault{Cause: fail, Log: "install stderr\n"}})
-							} else if !e.q.retryNodeSetup(w, row, "m1", []string{"linux/amd64/cpu/0"}, fail) {
+							} else if !e.q.retryNodeSetup(w, row, "m1", "", []string{"linux/amd64/cpu/0"}, fail) {
 								t.Fatal("Node setup failure did not use its retry budget")
 							}
 							if row.NodeSetupFailures != i {

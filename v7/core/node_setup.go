@@ -14,7 +14,7 @@ const maxNodeSetupTries = 3
 // retryNodeSetup handles both attempted launches and background preparations.
 // Ordinary environment retry holds steer the next try to another worker when
 // one is available.
-func (q *Queue) retryNodeSetup(w *txn, j *store.Job, machine string, keys []string, cause *contract.Cause) bool {
+func (q *Queue) retryNodeSetup(w *txn, j *store.Job, machine, recipe string, keys []string, cause *contract.Cause) bool {
 	e := j.Spec.Environment
 	r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile}
 	if !r.NeedsNodePackageLocks() || cause.BuildDiskReservationGrew() {
@@ -22,7 +22,7 @@ func (q *Queue) retryNodeSetup(w *txn, j *store.Job, machine string, keys []stri
 	}
 	j.NodeSetupFailures++
 	if j.NodeSetupFailures < maxNodeSetupTries {
-		q.retryEnvironmentBuild(w, j, machine, keys, cause)
+		q.retryEnvironmentBuild(w, j, machine, recipe, keys, cause)
 		return true
 	}
 	why := cmp.Or(cause.Reason, causeText(cause))
