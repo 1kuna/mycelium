@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -30,7 +31,9 @@ type linuxHost struct {
 
 func grantLaunchPlan(*plan) error { return nil }
 
-func prepareDarwinJobLaunch(*plan) error { return fmt.Errorf("Darwin job identities require macOS") }
+func prepareDarwinJobLaunch(*plan, *time.Duration) error {
+	return fmt.Errorf("Darwin job identities require macOS")
+}
 
 func armDarwinJobLease(*plan) error { return fmt.Errorf("Darwin job accounts require macOS") }
 

@@ -128,15 +128,19 @@ choose a device type supported by that runtime and run:
 xcodebuild test -scheme Sample -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
-The first simulator command gives the account's launchd services a writable
-home. The job starts with an empty device set. A named iOS Simulator
+Before starting an Xcode job, Mycelium gives its launchd services a writable
+home and lets any CoreSimulator service already running in that account exit.
+The next service instance gets that home. If setup outlasts the worker's
+start authorization, the queue can retry the job on another Mac.
+Simulator commands share a device set that starts empty. A named iOS Simulator
 destination creates the matching device if missing. For a custom name, run
 `xcrun simctl create` in the same job. Calls to `xcrun simctl` and
 `xcodebuild` share the set until the attempt ends. Use a single job for
 create, boot and test. Devices and their IDs do not persist across attempts.
 
-Explicit device sets and absolute tool paths bypass this setup. Xcode may
-still log a warning about its default set under `/var/empty` while using
+Explicit device sets and absolute tool paths bypass automatic device set
+selection. Xcode may still log a warning about its default set under
+`/var/empty` while using
 the job's set. Check the test result. This setup does not apply to Seatbelt
 jobs or extensions.
 

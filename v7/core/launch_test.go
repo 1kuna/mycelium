@@ -146,7 +146,7 @@ func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 func TestLaunchFailureDecision(t *testing.T) {
 	t.Parallel()
 	for _, via := range []string{"refusal", "exit"} {
-		for _, code := range []string{"launch_unavailable", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
+		for _, code := range []string{"launch_unavailable", "launch_failed", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
 			t.Run(via+"/"+code, func(t *testing.T) {
 				e := newEnv(t)
 				e.cfg.Planner = pour.New()

@@ -95,6 +95,10 @@ func (r exitRecord) cause() *contract.Cause {
 	case contract.CauseRAMProbeUnavailable:
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	case faultLauncher, faultSuper:
+		if reason := darwinServiceHomeReason(r.Detail); r.Fault == faultLauncher && reason != "" {
+			// A pre-command launch failure retries without charging a job loss.
+			return &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed", DetailCode: r.Detail, Reason: reason}
+		}
 		c := &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault, DetailCode: r.Detail}
 		if r.Errno != 0 {
 			c.Reason = r.Errno.Error()
@@ -102,6 +106,29 @@ func (r exitRecord) cause() *contract.Cause {
 		return c
 	}
 	return nil
+}
+
+func darwinServiceHomeReason(detail string) string {
+	switch detail {
+	case detailDarwinServiceHome:
+		return "could not prepare the macOS job service home"
+	case detailDarwinHomeDirs:
+		return "could not create the macOS job service home directories"
+	case detailDarwinBootstrap:
+		return "launchctl bootstrap could not load the macOS job service home agent"
+	case detailDarwinAgentStatus:
+		return "launchctl print could not read the macOS job service home agent"
+	case detailDarwinAgentExit:
+		return "the macOS job service home agent exited unsuccessfully"
+	case detailDarwinSimStatus:
+		return "launchctl could not read the macOS job's CoreSimulator service"
+	case detailDarwinSimStop:
+		return "launchctl could not stop the macOS job's existing CoreSimulator service"
+	case detailDarwinHomeTimeout:
+		return "macOS job service home setup outlasted the worker's start authorization"
+	default:
+		return ""
+	}
 }
 
 type process struct {
