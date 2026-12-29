@@ -23,7 +23,7 @@ import (
 
 // outcomeBytes is what one finished command may cost its reader. The whole
 // log stays one command away.
-const outcomeBytes = contract.LogTailBytes
+const outcomeBytes = 6000
 
 // statusBytes is what the failures in one status reply may cost.
 const statusBytes = 3000
@@ -175,57 +175,6 @@ func reportLog(log string) string {
 	return text.String()
 }
 
-// What the worker says while it prepares the tools isn't the command's output.
-var setupLine = regexp.MustCompile(`(?m)^environment [0-9a-f]{12}: .*\n`)
-
-// jobLog reads the displayed suffix of the last attempt. When talking to
-// a previous queue, consume its pages while retaining only that suffix.
-func jobLog(ctx context.Context, c *client.Client, id string, limit int) (string, bool, error) {
-	page, legacy, err := c.LogTail(ctx, id, limit)
-	if err != nil {
-		return "", false, err
-	}
-	if !legacy {
-		var text strings.Builder
-		for _, l := range page.Chunks {
-			text.WriteString(c.Redact(l.Text))
-		}
-		return setupLine.ReplaceAllString(text.String(), ""), page.Shortened, nil
-	}
-
-	var text string
-	var shortened bool
-	var cursor int64
-	attempt := -1
-	consume := func(l contract.Log) error {
-		if l.Attempt != attempt {
-			attempt, text, shortened = l.Attempt, "", false
-		}
-		if len(l.Text) >= limit {
-			shortened = shortened || len(text)+len(l.Text) > limit
-			text = strings.Clone(l.Text[len(l.Text)-limit:])
-		} else {
-			drop := max(0, len(text)+len(l.Text)-limit)
-			shortened = shortened || drop > 0
-			text = text[drop:] + l.Text
-		}
-		return nil
-	}
-	for _, l := range page.Chunks {
-		l.Text = c.Redact(l.Text)
-		_ = consume(l)
-		cursor = l.Seq
-	}
-	if len(page.Chunks) >= contract.LogPageRows {
-		page = contract.LogPage{}
-		err = drainLogs(ctx, c, id, &cursor, consume)
-	}
-	for len(text) > 0 && !utf8.RuneStart(text[0]) {
-		text = text[1:]
-	}
-	return setupLine.ReplaceAllString(text, ""), shortened, err
-}
-
 // commandOutcome is the whole answer to an attached run: the result, where
 // it ran and how long it took, then the command's own output within limit
 // bytes, or what explains a failure.
@@ -252,16 +201,18 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	if j.Spec.Logs == "none" || limit <= 0 {
 		return head, "", ""
 	}
-	log, tailShortened, err := jobLog(ctx, c, j.ID, limit)
+	log, counts, excerpted, err := jobLog(ctx, c, j.ID, limit, !ok)
 	if err != nil {
 		if ctx.Err() != nil {
 			return head, "", "log read interrupted; " + fullLog(j.ID)
 		}
 		return head, "", "log unavailable: " + oneLine(reportLog(err.Error())) + "; " + fullLog(j.ID)
 	}
-	log = reportLog(log)
-	counts, detail, shortened := outcomeText(log, !ok, limit)
-	shortened = shortened || tailShortened
+	_, detail, shortened := outcomeText(log, !ok, limit)
+	if ok && counts != "" {
+		detail, shortened, excerpted = "", false, false
+	}
+	shortened = shortened || excerpted
 	if shortened {
 		note = fullLog(j.ID)
 	}

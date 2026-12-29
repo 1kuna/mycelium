@@ -76,7 +76,7 @@ func TestLogHTTPLegacyContinuation(t *testing.T) {
 	}
 }
 
-func TestLogHTTPModernContinuationAndTail(t *testing.T) {
+func TestLogHTTPModernContinuation(t *testing.T) {
 	const chunks = 3
 	// A single chunk crosses the budget when it is escaped by JSON.
 	text := strings.Repeat("<", (contract.LogPageBytes/6)+1)
@@ -98,15 +98,6 @@ func TestLogHTTPModernContinuationAndTail(t *testing.T) {
 		after = page.Next
 	}
 
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, logRequest(path+"?tail=53"))
-	var tail contract.LogPage
-	if err := json.Unmarshal(w.Body.Bytes(), &tail); w.Code != http.StatusOK || err != nil {
-		t.Fatalf("tail: HTTP %d, %v", w.Code, err)
-	}
-	if !tail.Shortened || tail.Next != 0 || len(tail.Chunks) != 1 || tail.Chunks[0].Seq != chunks || tail.Chunks[0].Text != text[:53] {
-		t.Fatalf("unexpected tail: %+v", tail)
-	}
 }
 
 // Dispatch four requests together and hold each writer at its first write.

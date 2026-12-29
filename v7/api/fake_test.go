@@ -196,10 +196,6 @@ func (f *fakeQueue) LogPage(ctx context.Context, id string, after int64, rows in
 	return contract.LogPage{Chunks: []contract.Log{}}, err
 }
 
-func (f *fakeQueue) LogTail(ctx context.Context, id string, _ int) (contract.LogPage, error) {
-	return f.LogPage(ctx, id, 0, 0)
-}
-
 func (f *fakeQueue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {
 	if err := f.enter("Ledger"); err != nil {
 		return contract.LedgerPage{}, err

@@ -7,14 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
@@ -1061,7 +1059,7 @@ func (q *Queue) LogPage(ctx context.Context, id string, after int64, rows int) (
 	page := contract.LogPage{Chunks: []contract.Log{}}
 	// Reserve space for the response envelope and newline.
 	size := 64
-	err := q.scanLog(ctx, id, " AND n > ? ORDER BY n", []any{after}, false, func(l contract.Log) error {
+	err := q.scanLog(ctx, id, after, func(l contract.Log) error {
 		if len(page.Chunks) == max(1, min(rows, contract.LogPageRows)) {
 			page.Next = page.Chunks[len(page.Chunks)-1].Seq
 			return stopLogRead
@@ -1081,41 +1079,7 @@ func (q *Queue) LogPage(ctx context.Context, id string, after int64, rows int) (
 	return page, err
 }
 
-// LogTail takes only the requested suffix of the newest visible attempt.
-// SQL walks the job's sequence index backwards and stops at the byte budget.
-func (q *Queue) LogTail(ctx context.Context, id string, limit int) (contract.LogPage, error) {
-	page := contract.LogPage{Chunks: []contract.Log{}}
-	left := max(0, min(limit, contract.LogTailBytes))
-	attempt := -1
-	err := q.scanLog(ctx, id, " ORDER BY n DESC", nil, true, func(l contract.Log) error {
-		if attempt < 0 {
-			attempt = l.Attempt
-		} else if l.Attempt != attempt {
-			return stopLogRead
-		}
-		if len(l.Text) > left {
-			page.Shortened = true
-			text := l.Text[len(l.Text)-left:]
-			// Avoid starting with a partial UTF-8 code point.
-			for len(text) > 0 && !utf8.RuneStart(text[0]) {
-				text = text[1:]
-			}
-			l.Text = strings.Clone(text)
-		}
-		if len(l.Text) > 0 {
-			page.Chunks = append(page.Chunks, l)
-			left -= len(l.Text)
-		}
-		if page.Shortened {
-			return stopLogRead
-		}
-		return nil
-	})
-	slices.Reverse(page.Chunks)
-	return page, err
-}
-
-func (q *Queue) scanLog(ctx context.Context, id, order string, args []any, backward bool, visit func(contract.Log) error) error {
+func (q *Queue) scanLog(ctx context.Context, id string, after int64, visit func(contract.Log) error) error {
 	q.mu.RLock()
 	j, err := q.find(id)
 	q.mu.RUnlock()
@@ -1124,7 +1088,7 @@ func (q *Queue) scanLog(ctx context.Context, id, order string, args []any, backw
 	}
 	err = q.read(func(tx *store.Tx) error {
 		fates := map[int]int{}
-		return tx.Scan(store.Logs, "job = ?"+order, append([]any{j.ID}, args...), func(n string, data []byte) error {
+		return tx.Scan(store.Logs, "job = ? AND n > ? ORDER BY n", []any{j.ID, after}, func(n string, data []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -1144,10 +1108,7 @@ func (q *Queue) scanLog(ctx context.Context, id, order string, args []any, backw
 				}
 				switch fate {
 				case tailPending:
-					if !backward {
-						return stopLogRead // never advance past text still awaiting an outcome
-					}
-					return nil
+					return stopLogRead // never advance past text still awaiting an outcome
 				case tailVoid:
 					return nil
 				}

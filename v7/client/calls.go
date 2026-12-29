@@ -167,12 +167,6 @@ func (c *Client) LogPage(ctx context.Context, id string, after int64) (contract.
 	return page, nil
 }
 
-// LogTail returns the requested suffix. A previous queue ignores the tail
-// query and returns its first array, which the caller can scan in order.
-func (c *Client) LogTail(ctx context.Context, id string, limit int) (page contract.LogPage, legacy bool, err error) {
-	return c.readLog(ctx, id, "?tail="+strconv.Itoa(limit))
-}
-
 func (c *Client) readLog(ctx context.Context, id, query string) (page contract.LogPage, legacy bool, err error) {
 	var raw []byte
 	if err = c.Call(ctx, http.MethodGet, JobPath(id, "/logs"+query), nil, &raw); err != nil {

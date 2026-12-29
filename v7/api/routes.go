@@ -258,20 +258,6 @@ func (s *server) logs(w http.ResponseWriter, r *http.Request) {
 		after = n
 	}
 	id := r.PathValue("id")
-	if v := r.URL.Query().Get("tail"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 || n > contract.LogTailBytes {
-			fail(w, refusal(http.StatusBadRequest, contract.CodeRequestInvalid))
-			return
-		}
-		page, err := s.q.LogTail(r.Context(), id, n)
-		if err != nil {
-			s.failJob(w, err, id)
-			return
-		}
-		reply(w, page)
-		return
-	}
 	page, err := s.q.LogPage(r.Context(), id, after, contract.LogPageRows)
 	if err != nil {
 		s.failJob(w, err, id)

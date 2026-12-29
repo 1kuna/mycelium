@@ -579,15 +579,13 @@ type Log struct {
 // there is nothing more to read now. A following reader can still poll
 // from the last displayed sequence.
 type LogPage struct {
-	Chunks    []Log `json:"chunks"`
-	Next      int64 `json:"next,omitempty"`
-	Shortened bool  `json:"shortened,omitempty"`
+	Chunks []Log `json:"chunks"`
+	Next   int64 `json:"next,omitempty"`
 }
 
 const (
 	LogPageBytes = 2 << 20
 	LogPageRows  = 256 // the previous clients continue at this length
-	LogTailBytes = 6000
 )
 
 // QueueProgress is GET /api/ping's queue_progress, the r6.77 shape the

@@ -50,43 +50,44 @@ func TestOutcomeText(t *testing.T) {
 	}
 }
 
-func TestJobLogUsesTailAndFallsBackToPreviousQueue(t *testing.T) {
+func TestSummaryKeepsEarlyFailureAcrossLogPages(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
-		var afters []string
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			query := r.URL.Query()
-			if query.Get("tail") == "12" {
+			switch r.URL.Query().Get("after") {
+			case "0":
+				head := []contract.Log{{Seq: 1, Attempt: 2, Text: "--- FA"}}
 				if !legacy {
-					send(w, contract.LogPage{Chunks: []contract.Log{{Seq: 302, Attempt: 2, Text: "second last\n"}}, Shortened: true})
+					send(w, contract.LogPage{Chunks: head, Next: 1})
 					return
 				}
-				chunks := make([]contract.Log, 300)
-				for i := range chunks {
-					chunks[i] = contract.Log{Seq: int64(i + 1), Attempt: 1, Text: "previous attempt\n"}
+				head = make([]contract.Log, contract.LogPageRows)
+				for i := range head {
+					head[i] = contract.Log{Seq: int64(i + 1), Attempt: 1, Text: "older attempt\n"}
 				}
-				send(w, chunks)
-				return
-			}
-			afters = append(afters, query.Get("after"))
-			if !legacy || query.Get("after") != "300" {
+				head[len(head)-1].Attempt, head[len(head)-1].Text = 2, "--- FA"
+				send(w, head)
+			case "1", "256":
+				chunks := []contract.Log{{Seq: 257, Attempt: 2, Text: "IL: TestEarly\n    expected a result\n" + strings.Repeat("ok  example/packages/that/finish/after/the/failure\n", 200)}}
+				if legacy {
+					send(w, chunks)
+				} else {
+					send(w, contract.LogPage{Chunks: chunks})
+				}
+			default:
 				t.Errorf("unexpected log request %s", r.URL)
 				http.NotFound(w, r)
-				return
 			}
-			send(w, []contract.Log{
-				{Seq: 301, Attempt: 2, Text: "first line\n"},
-				{Seq: 302, Attempt: 2, Text: "second last\n"},
-			})
 		}))
 		c, err := client.New(client.Config{Queue: server.URL, Token: token})
 		if err != nil {
 			server.Close()
 			t.Fatal(err)
 		}
-		tail, shortened, err := jobLog(t.Context(), c, jobID, 12)
+		_, detail, note := commandOutcome(t.Context(), c, contract.Job{ID: jobID, State: contract.StateFailed}, 750)
 		server.Close()
-		if tail != "second last\n" || !shortened || err != nil || legacy != slices.Equal(afters, []string{"300"}) {
-			t.Fatalf("legacy %t: %q, shortened %t, afters %v, err %v", legacy, tail, shortened, afters, err)
+		if !strings.Contains(detail, "--- FAIL: TestEarly") || !strings.Contains(detail, "expected a result") ||
+			strings.Contains(detail, "older attempt") || note != fullLog(jobID) {
+			t.Fatalf("legacy %t: detail %q, note %q", legacy, detail, note)
 		}
 	}
 }
