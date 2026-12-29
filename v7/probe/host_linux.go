@@ -99,6 +99,27 @@ func readCPU() (uint64, uint64, error) {
 	return readCPUTicks(data)
 }
 
+func cpuDemand() float64 {
+	data, _ := os.ReadFile("/proc/loadavg")
+	return runnableTasks(data)
+}
+
+func runnableTasks(data []byte) float64 {
+	fields := strings.Fields(string(data))
+	if len(fields) < 4 {
+		return 0
+	}
+	running, _, ok := strings.Cut(fields[3], "/")
+	if !ok {
+		return 0
+	}
+	n, err := strconv.ParseUint(running, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return float64(n)
+}
+
 func readCPUTicks(data []byte) (uint64, uint64, error) {
 	line, _, _ := strings.Cut(string(data), "\n")
 	f := strings.Fields(line)

@@ -18,7 +18,7 @@ func TestExitCreditNeedsMeasuredRoom(t *testing.T) {
 			s := w.snapshot()
 			m := &s.Machines[0]
 			m.Sample.FreeCPUs = 2
-			m.Sample.CPU = &contract.CPUReading{At: t0, ExitCredit: 2}
+			m.Sample.CPU = &contract.CPUReading{At: t0, Demand: 20, ExitCredit: 2}
 			p := New().Plan(s)
 			if len(p.Starts) != 0 || !strings.Contains(p.Reasons[j.v.ID].Detail, "0.0 are idle") {
 				t.Fatalf("an exit on a busy host must wait for a reading: starts=%+v waits=%+v", p.Starts, p.Reasons)
@@ -33,11 +33,16 @@ func TestExitCreditNeedsMeasuredRoom(t *testing.T) {
 			}
 			s.Jobs[0].Class = "experiment"
 
-			// Already-idle processors are evidence the ended job's cores
-			// can go to the next one without waiting for a new interval.
-			m.Sample.CPU = &contract.CPUReading{At: t0, Idle: 1, ExitCredit: 1}
-			if p := New().Plan(s); len(p.Starts) != 1 {
-				t.Fatalf("refill on an unsaturated host waited: %+v", p.Reasons)
+			for _, reading := range []contract.CPUReading{
+				{At: t0, Idle: 1, Demand: 20, ExitCredit: 1}, // explicitly idle, despite prior load
+				{At: t0, Demand: 8, ExitCredit: 2},           // full, no backlog
+				{At: t0, Demand: 9, ExitCredit: 2},           // full, plus the sampler
+				{At: t0, ExitCredit: 2},                      // unavailable demand reading
+			} {
+				m.Sample.CPU = &reading
+				if p := New().Plan(s); len(p.Starts) != 1 {
+					t.Fatalf("refill without observed backlog waited: reading=%+v waits=%+v", reading, p.Reasons)
+				}
 			}
 			m.Sample.CPU = &contract.CPUReading{At: t0.Add(time.Second), Idle: 2}
 			if p := New().Plan(s); len(p.Starts) != 1 {

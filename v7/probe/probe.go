@@ -207,8 +207,11 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	memory(s)
 	busy, all, cpuErr := cpu()
 	cpuAt := time.Now()
+	var demand float64
 	if cpuErr != nil {
 		log.Printf("probe: CPU reading: %v", cpuErr)
+	} else {
+		demand = cpuDemand()
 	}
 	p.mu.Lock()
 	inv := *p.inv // Memory read it
@@ -226,12 +229,16 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	p.lastAt = s.At
 	idle := p.cpu.last
 	if cpuErr == nil {
+		last := p.cpu.to
 		idle = p.cpu.idle(cpuTicks{busy, all}, cpuAt)
+		if !p.cpu.to.Equal(last) {
+			p.cpu.demand = demand
+		}
 	}
 	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	if !s.CPUTo.IsZero() {
-		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs}
+		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs, Demand: p.cpu.demand}
 	}
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
@@ -333,6 +340,7 @@ type cpuMeter struct {
 	last float64   // idle fraction of the last measured interval
 
 	from, to time.Time // that interval
+	demand   float64   // runnable tasks or load at the end of that interval
 }
 
 // idle folds in a reading. Until an interval is long enough to measure, the

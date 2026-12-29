@@ -5,6 +5,7 @@ package probe
 #include <mach/mach.h>
 #include <notify.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <sys/sysctl.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -193,6 +194,14 @@ func readCPU() (uint64, uint64, error) {
 		return 0, 0, errors.New("probe: host CPU load unavailable")
 	}
 	return uint64(busy), uint64(total), nil
+}
+
+func cpuDemand() float64 {
+	var load C.double
+	if C.getloadavg(&load, 1) != 1 {
+		return 0
+	}
+	return float64(load)
 }
 
 func diskBytes() uint64 { return uint64(C.myce_disk()) }

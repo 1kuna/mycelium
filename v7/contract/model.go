@@ -461,14 +461,15 @@ func (f *InputFetch) Refusal(id string) string {
 type CPUReading struct {
 	At         time.Time `json:"at"`
 	Idle       float64   `json:"idle"`
+	Demand     float64   `json:"demand,omitempty"` // runnable tasks on Linux, one-minute load on macOS
 	ExitCredit float64   `json:"exit_credit,omitempty"`
 }
 
-// UnverifiedExit is credit that cannot stand in for a new reading. If the old
-// interval did not show even one spare core, queued threads may have taken
-// the exiting process's cores immediately.
-func (c *CPUReading) UnverifiedExit() float64 {
-	if c != nil && c.Idle < 1 {
+// UnverifiedExit is credit that cannot stand in for a new reading. A full
+// machine can refill promptly. When demand exceeds its cores even after
+// allowing for the sampler, queued threads can take an exiting job's cores.
+func (c *CPUReading) UnverifiedExit(cores int) float64 {
+	if c != nil && cores > 0 && c.Idle < 1 && c.Demand > float64(cores)+1 {
 		return c.ExitCredit
 	}
 	return 0

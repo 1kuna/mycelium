@@ -282,7 +282,7 @@ func (p *pass) account(m *machine) {
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
 	}
-	if credit := v.Sample.CPU.UnverifiedExit(); credit > 0 {
+	if credit := v.Sample.CPU.UnverifiedExit(v.Inventory.LogicalCPUs); credit > 0 {
 		verified := min(m.cores-used, v.Sample.FreeCPUs-credit+lent-unread)
 		m.exitIdle = max(0, m.idle-verified)
 	}
@@ -788,7 +788,7 @@ func (h *hold) cutOff() bool {
 
 // spareFor leaves production, interactive and accelerator placement on
 // their existing policy. Ordinary CPU starts wait for real idle cores
-// when the last CPU reading could not distinguish saturation from backlog.
+// when the last CPU reading showed a backlog.
 func (m *machine) spareFor(r *route, g gone) float64 {
 	spare := m.spare(g)
 	if r.width == 0 && ordinary(r.j.v) && !r.j.v.ProductionHelper && !r.j.v.Replica && !r.j.v.ResidentStage {
