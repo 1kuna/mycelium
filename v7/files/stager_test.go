@@ -314,38 +314,54 @@ func TestStageSourceInParts(t *testing.T) {
 
 	for name, l := range map[string]contract.Launch{"launch": {Source: &source, Inputs: inputs}, "pinned": pin} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			sw := NewSweeper(0).(*sweeper)
-			sw.disk = roomy
-			admitted := 0
-			slow := observingSweep{sw, func() {
-				if admitted++; admitted == 6 { // three parts fetched and unpacked: before the last unpack
-					time.Sleep(1100 * time.Millisecond)
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				sw := NewSweeper(0).(*sweeper)
+				sw.disk = roomy
+				delayed := false
+				slow := observingSweep{sw, func() {
+					if delayed {
+						return
+					}
+					extracted := 0
+					for _, name := range []string{"z.py", "a.py", "lib/b.py"} {
+						if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+							extracted++
+						}
+					}
+					if extracted == 1 {
+						delayed = true
+						time.Sleep(2 * time.Second)
+					}
+				}}
+				tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rivalTransport(q.directReads)})
+				if _, err := NewStager(t.TempDir(), "", tr, slow).Stage(t.Context(), l, dir); err != nil {
+					t.Fatal(err)
 				}
-			}}
-			if _, err := NewStager(t.TempDir(), "", q.t, slow).Stage(context.Background(), l, dir); err != nil {
-				t.Fatal(err)
-			}
-			got, times := map[string]string{}, map[time.Time]bool{}
-			err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
+				if !delayed {
+					t.Fatal("staging never paused between source parts")
+				}
+				got, times := map[string]string{}, map[time.Time]bool{}
+				err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
+					if err != nil || d.IsDir() {
+						return err
+					}
+					data, err := os.ReadFile(filepath.Join(dir, p))
+					got[p] = string(data)
+					if info, ierr := d.Info(); ierr != nil {
+						err = errors.Join(err, ierr)
+					} else if got[p] == "source" {
+						times[info.ModTime()] = true
+					}
 					return err
+				})
+				if err != nil || !maps.Equal(got, want) {
+					t.Fatalf("work folder %v, want %v (%v)", got, want, err)
 				}
-				data, err := os.ReadFile(filepath.Join(dir, p))
-				got[p] = string(data)
-				if info, ierr := d.Info(); ierr != nil {
-					err = errors.Join(err, ierr)
-				} else if got[p] == "source" {
-					times[info.ModTime()] = true
+				if len(times) != 1 {
+					t.Fatalf("files of one source have %d times, want one: %v", len(times), times)
 				}
-				return err
 			})
-			if err != nil || !maps.Equal(got, want) {
-				t.Fatalf("work folder %v, want %v (%v)", got, want, err)
-			}
-			if len(times) != 1 {
-				t.Fatalf("files of one source have %d times, want one: %v", len(times), times)
-			}
 		})
 	}
 }
