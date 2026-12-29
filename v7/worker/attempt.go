@@ -1760,6 +1760,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
 	w.freeCoresLocked(a, end)
+	w.checkExitCPULocked()
 	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()

@@ -113,3 +113,6 @@ func (q *qosQueue) Complete(_ context.Context, r contract.AttemptResult) error {
 	q.cancel()
 	return nil
 }
+
+// A worker with no running attempts sends a sleep notice when it stops.
+func (q *qosQueue) Sleep(context.Context, contract.SleepNotice) error { return nil }

@@ -86,7 +86,8 @@ type Cache struct {
 	buildTools   *Cache               // worker-owned pinned tools for scoped builds
 	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
-	downloadSizes sync.Map // download cache folder -> measuredDownloads
+	downloadSizes        sync.Map // download cache folder -> measuredDownloads
+	evictedDownloadSizes sync.Map // detached path -> charged bytes until removed
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
@@ -2202,11 +2203,6 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			}
 		}
 	}
-	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey, retiredPublicUVDownloadsKey} {
-		if downloads, ok := c.uvDownloads(key); ok {
-			out = append(out, downloads)
-		}
-	}
 	out = append(out, c.packageDownloads()...)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
@@ -2235,11 +2231,18 @@ func (c *Cache) Entries() []contract.CacheEntry {
 		out = append(out, contract.CacheEntry{Key: pythonDir, Volume: c.root, Bytes: c.downloadBytes(dir, false), InUse: true, Environment: true})
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for i := range out {
 		out[i].InUse = out[i].InUse || c.recovered > 0 || c.inUse[out[i].Key] > 0
 	}
-	return out
+	c.mu.Unlock()
+	// Recovered commands can read the installed environments. uv copies
+	// packages into them, and removeUVDownloads checks the installer's lock.
+	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey, retiredPublicUVDownloadsKey} {
+		if downloads, ok := c.uvDownloads(key); ok {
+			out = append(out, downloads)
+		}
+	}
+	return append(out, c.evictedDownloadEntries()...)
 }
 
 // Remove evicts one environment that nothing holds. An image's card checks

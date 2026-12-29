@@ -455,6 +455,21 @@ func (f *InputFetch) Refusal(id string) string {
 	return f.Refused[id]
 }
 
+// CPUReading separates measured idle cores from the credit for a process
+// that exited after the measured interval began.
+type CPUReading struct {
+	At         time.Time    `json:"at"`
+	Idle       float64      `json:"idle"`
+	ExitCredit float64      `json:"exit_credit,omitempty"`
+	AfterExit  *CPUInterval `json:"after_exit,omitempty"`
+}
+
+// CPUInterval is a short reading of host idle time taken after an exit.
+type CPUInterval struct {
+	At           time.Time `json:"at"`
+	IdleFraction float64   `json:"idle_fraction"`
+}
+
 // Sample is one live reading, taken together.
 type Sample struct {
 	InputFetch     *InputFetch     `json:"input_fetch,omitempty"`
@@ -466,6 +481,7 @@ type Sample struct {
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
 	Relieves       bool            `json:"relieves,omitempty"`              // the worker makes room by itself once memory runs short, so work there may count for less than its grant
+	CPU            *CPUReading     `json:"cpu,omitempty"`                   // nil on older workers
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
 	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
@@ -485,6 +501,21 @@ type Sample struct {
 	Stall   StallSense    `json:"stall,omitzero"`
 	Devices []DeviceSense `json:"devices,omitempty"`
 	Fill    Fill          `json:"fill,omitzero"`
+}
+
+// MeasuredCPUs supplies ordinary placement with observed room. Older workers
+// report only FreeCPUs, which already includes their exit estimates.
+func (s Sample) MeasuredCPUs(cores int) float64 {
+	if s.CPU == nil {
+		return s.FreeCPUs
+	}
+	if after := s.CPU.AfterExit; after != nil && after.At.After(s.CPU.At) {
+		// The regular path lends CPU used by environment setup. Retain that
+		// allowance without lending CPU that came from speculative exit credit.
+		build := max(0, s.FreeCPUs-s.CPU.ExitCredit-s.CPU.Idle)
+		return min(s.FreeCPUs, after.IdleFraction*float64(cores)+build)
+	}
+	return s.FreeCPUs - s.CPU.ExitCredit
 }
 
 // PendingWrite is one live reservation on a worker volume. IDs are

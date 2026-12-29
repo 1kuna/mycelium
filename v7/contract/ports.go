@@ -696,6 +696,11 @@ type Prober interface {
 	DropCache(ctx context.Context) error
 }
 
+// ExitCPUProber takes a CPU-only interval separately from the full sample.
+type ExitCPUProber interface {
+	CPUAfterExit(context.Context) (CPUInterval, error)
+}
+
 type HostSignal string
 
 const (

@@ -48,6 +48,7 @@ type machine struct {
 	cpuPeak int64 // largest recent measured CPU peak for an enforced trial
 
 	brokenMachine *broken
+	measuredDelta float64 // measured room minus room with speculative credit
 }
 
 type card struct {
@@ -281,6 +282,13 @@ func (p *pass) account(m *machine) {
 	m.lent = m.idle - min(m.cores-used, v.Sample.FreeCPUs-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
+	}
+	if measured := v.Sample.MeasuredCPUs(v.Inventory.LogicalCPUs); measured != v.Sample.FreeCPUs {
+		idle := min(m.cores-used, measured+lent-unread)
+		if len(m.holds) == 0 && m.cores == 1 && measured > 0 {
+			idle = 1
+		}
+		m.measuredDelta = idle - m.idle
 	}
 	// Work on its way here holds its place until it lands.
 	for _, o := range p.s.Machines {
@@ -706,7 +714,8 @@ func (h *hold) guesses() bool {
 // shares those that work of its own rank or lower uses, but not with others
 // that came this way, or one machine could get all that another had.
 func (m *machine) gains(r *route, g gone) bool {
-	idle, outranked := m.gets(r.j, m.spare(g), g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
+	spare := m.spareFor(r, g)
+	idle, outranked := m.gets(r.j, spare, g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
 	if r.j.v.CutOff {
 		left := m.cores
@@ -727,7 +736,7 @@ func (m *machine) gains(r *route, g gone) bool {
 		return r.width > 0 || !sated
 	}
 	below := m.below(r.j.tier, g)
-	room := m.gets(r.j, m.spare(g)+below, g) // stopping what it outranks would add nothing to this
+	room := m.gets(r.j, spare+below, g) // stopping what it outranks would add nothing to this
 	if outranked || r.width > 0 || want <= room+1e-9 {
 		return !outranked || want <= room+1e-9
 	}
@@ -779,6 +788,17 @@ func (h *hold) asks() float64 {
 // cutOff says whether h's job came here because its machine went silent.
 func (h *hold) cutOff() bool {
 	return h.a != nil && h.a.CutOff || h.a == nil && h.j != nil && h.j.v.CutOff
+}
+
+// spareFor leaves production, interactive and accelerator placement on
+// their existing policy. Ordinary CPU starts wait for real idle cores
+// while the worker checks the room again after an exit.
+func (m *machine) spareFor(r *route, g gone) float64 {
+	spare := m.spare(g)
+	if r.width == 0 && ordinary(r.j.v) && !r.j.v.ProductionHelper && !r.j.v.Replica && !r.j.v.ResidentStage {
+		return spare + m.measuredDelta
+	}
+	return spare
 }
 
 // spare is how many cores are unused once the work g marks is gone.

@@ -642,7 +642,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// A lost builder can return with exactly its previous report. Its
 	// availability changed even when the environment and sample did not.
 	if changed || m.lost || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.offered != offered || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
-		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
+		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine], m.rec.Inventory.LogicalCPUs) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) || (c.Sample.HasVolumeLedger() || c.Sample.InputFetch != nil) && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments, m.sample, c.Sample) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
@@ -1181,13 +1181,15 @@ func (q *Queue) afterRelease(w *txn, job string) {
 
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
-func roomChanged(a, b contract.Sample, scratch uint64) bool {
+func roomChanged(a, b contract.Sample, scratch uint64, cores int) bool {
 	// The last speculative refusal changes admission. Byte progress already
 	// rides the existing disk write samples.
 	if (a.InputFetch == nil) != (b.InputFetch == nil) || a.InputFetch != nil && (a.InputFetch.Failed != b.InputFetch.Failed || a.InputFetch.Failure != b.InputFetch.Failure) {
 		return true
 	}
-	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	aMeasured, bMeasured := a.MeasuredCPUs(cores), b.MeasuredCPUs(cores)
+	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) ||
+		(aMeasured != a.FreeCPUs || bMeasured != b.FreeCPUs) && aMeasured != bMeasured || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {

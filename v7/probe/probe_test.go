@@ -171,6 +171,9 @@ func TestLocalReadsThisMachine(t *testing.T) {
 	if got := p.cpu.base; got.total <= base.total {
 		t.Fatalf("CPU counters did not advance in %v: %+v then %+v", cpuInterval, base, got)
 	}
+	if !s.CPUTo.Equal(s.At) {
+		t.Fatalf("CPU interval must end at its sample timestamp: %v versus %v", s.CPUTo, s.At)
+	}
 	if len(s.Pools) == 0 || s.Pools[0].Name != "ram" || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].FreeBytes == 0 {
 		t.Fatalf("pools %+v", s.Pools)
 	}
