@@ -6430,7 +6430,7 @@ func optInTranslationSpec() contract.Spec {
 func TestSubmitOptInTranslation(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Variants, e.cfg.Planner, e.cfg.RebuildFor = buildenv.Variants, pour.New(), []string{}
+	e.cfg.Variants, e.cfg.Planner = buildenv.Variants, pour.New()
 	e.reopen()
 	s := optInTranslationSpec()
 	refuse := func(s contract.Spec, what string) {
@@ -6497,7 +6497,7 @@ func TestOptInTranslationRechecksResidency(t *testing.T) {
 	for _, timing := range []string{"before placement", "before delivery"} {
 		t.Run(timing, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Variants, e.cfg.Planner, e.cfg.RebuildFor = buildenv.Variants, pour.New(), []string{}
+			e.cfg.Variants, e.cfg.Planner = buildenv.Variants, pour.New()
 			e.reopen()
 			s := optInTranslationSpec()
 			variants, err := buildenv.Variants(s, nil)

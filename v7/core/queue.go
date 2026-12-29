@@ -43,7 +43,6 @@ type Config struct {
 	Blobs       contract.Blobs                               // Stat outside the lock only
 	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
 	Planner     contract.Planner
-	RebuildFor  []string // ignored legacy setting
 
 	Show          func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn         func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
@@ -338,14 +337,19 @@ func (q *Queue) RefreshBackup(ctx context.Context, path string) (uint64, error) 
 	return q.db.RefreshBackup(ctx, path)
 }
 
-// resolveOpened decides every waiting consumer as the queue opens. A stage
-// imported, or written by an earlier build, whose producer has already
-// finished settles now instead of waiting on it for good.
+// resolveOpened settles work left waiting by an import or an earlier build.
 func (q *Queue) resolveOpened() error {
-	var waiting []string
+	var waiting, retiredTrials []string
 	rows := map[string]*store.Job{}
 	err := q.db.Read(func(tx *store.Tx) error {
 		for id, j := range q.jobs {
+			if j.Trial != nil && !j.State.Terminal() {
+				a := q.attempts[store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})]
+				if a == nil || !a.Executable() {
+					retiredTrials = append(retiredTrials, id)
+				}
+				continue
+			}
 			a := j.Spec.After
 			if !waitingForDependency(j) {
 				continue
@@ -359,14 +363,18 @@ func (q *Queue) resolveOpened() error {
 		}
 		return nil
 	})
-	if err != nil || len(waiting) == 0 {
+	if err != nil || len(waiting)+len(retiredTrials) == 0 {
 		return err
 	}
 	slices.Sort(waiting)
+	slices.Sort(retiredTrials)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.tx(func(w *txn) error {
 		w.rows = rows
+		for _, id := range retiredTrials {
+			q.finish(w, w.job(id), contract.StateCancelled, "", automaticChecksRemoved)
+		}
 		for _, id := range waiting {
 			w.walk(jobTask{ID: id, Op: resolveDependency})
 		}

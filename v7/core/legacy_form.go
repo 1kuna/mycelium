@@ -10,6 +10,8 @@ import (
 	"mycelium/v7/store"
 )
 
+const automaticChecksRemoved = "automatic GPU checks were removed"
+
 func formsOf(i contract.Inventory) string { return cmp.Or(i.FormVersion, anygpu.Version()) }
 
 // formVersion is the translation a rebuilt attempt was granted under, "" for

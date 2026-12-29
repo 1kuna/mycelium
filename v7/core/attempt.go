@@ -103,7 +103,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Trial != nil {
 		a.Outcome, a.Cause = contract.OutcomeCancelled, nil
 		if j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
-			q.finish(w, j, contract.StateCancelled, "", "automatic GPU checks were removed")
+			q.finish(w, j, contract.StateCancelled, "", automaticChecksRemoved)
 		}
 		return
 	}

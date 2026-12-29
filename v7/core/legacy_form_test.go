@@ -95,6 +95,41 @@ func TestLegacyGPUTranslationRecords(t *testing.T) {
 	}
 }
 
+func TestIdleAutomaticTrialsAreCancelledOnOpen(t *testing.T) {
+	e := newEnv(t)
+	at := e.clock.Now()
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"never-granted", "ended", "expired"} {
+			j := &store.Job{ID: id, Spec: spec("true"), State: contract.StateQueued, Trial: &store.Trial{Job: id}}
+			if id != "never-granted" {
+				j.Attempt, j.LastGranted = 1, 1
+				a := store.Attempt{Ref: contract.AttemptRef{Job: id, Attempt: 1}}
+				if id == "ended" {
+					a.EndedAt, a.Released, a.Outcome = &at, true, contract.OutcomePlanned
+				} else {
+					a.ExpiredAt = &at
+				}
+				if err := tx.PutAttempt(&a); err != nil {
+					return err
+				}
+			}
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e.reopen()
+	for _, id := range []string{"never-granted", "ended", "expired"} {
+		j, err := e.q.Job(t.Context(), id)
+		must(t, err)
+		if j.State != contract.StateCancelled || j.Reason != "automatic GPU checks were removed" {
+			t.Fatalf("%s: trial state %s, reason %q", id, j.State, j.Reason)
+		}
+	}
+}
+
 func TestUnfinishedAutomaticTrialIsCancelled(t *testing.T) {
 	for _, mode := range []string{"match", "mismatch", "failure", "lost worker"} {
 		t.Run(mode, func(t *testing.T) {

@@ -1202,10 +1202,9 @@ type Estimate struct {
 	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
 	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
-	FormLeft int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
-	Refused  string    `json:"refused,omitempty"`   // why this form can never run this work here
-	TryAfter time.Time `json:"-"`                   // tries of this form settled nothing, so the next waits until then
-	KindRuns uint64    `json:"-"`                   // jobs of its kind that ended well as written
+	FormLeft int    `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
+	Refused  string `json:"refused,omitempty"`   // why this form can never run this work here
+	KindRuns uint64 `json:"-"`                   // jobs of its kind that ended well as written
 }
 
 // OnDevices starts from an unoccupied card. Placement can then apply
