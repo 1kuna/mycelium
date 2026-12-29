@@ -32,6 +32,7 @@ import (
 // and --sections print the queue's documents.
 func status(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "status")
+	f.Bool("summary", false, "same compact snapshot as the default")
 	asJSON := f.Bool("json", false, "print the queue's status document")
 	history := f.Bool("history", false, "print full fleet status or one job's event ledger as JSON")
 	sections := f.String("sections", "", "select status sections as JSON (jobs, machines, health, alerts, work, idle, usage, storage, diagnostics)")

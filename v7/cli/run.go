@@ -89,7 +89,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
 	summary := f.Bool("summary", false, "wait for a compact outcome, or group placement decisions with --resolve")
-	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
+	outDir := f.String("out", "", "wait and download verified outputs into DIR after success")
 	var outputs []string
 	f.Func("output", "output NAME to keep for myce result or --out (repeatable)", func(v string) error {
 		outputs = append(outputs, v)
@@ -500,6 +500,9 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 		return fail(exitUsage, "cannot verify the saved submission with the queue. Retry with the same key: %v", err)
 	}
 	sub := contract.Submission{Spec: blocked.Spec, Receipt: blocked.Receipt}
+	if note := sourceNote(author.ReceiptSource(sub.Receipt)); note != "" {
+		fmt.Fprintln(s.err, job.ID+" source: "+note)
+	}
 	return finishEntry(ctx, s, c, sub, func() {}, opts, nil, job)
 }
 
@@ -663,7 +666,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	})
 	if ctx.Err() != nil {
 		if !last.State.Terminal() {
-			return detached(id, submitted.Project, submitted.SubmissionKey)
+			return fail(exitDetached, "%s continues. %s", id, resumeRun(id, out))
 		}
 		if err != nil {
 			return interruptedResult(last, out, "log retrieval")
@@ -672,14 +675,10 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	if err != nil {
 		var action *waitIntervention
 		if errors.As(err, &action) {
-			reattach := "myce wait " + id
-			if out != "" {
-				reattach += " --out DIR"
-			}
-			return fail(exitDetached, "%s\nReattach with %s.", action, reattach)
+			return fail(exitDetached, "%s\n%s", action, resumeRun(id, out))
 		}
 		if summary {
-			return fail(exitInfra, "%s wait: %s; next: retry myce wait %s", id, err, id)
+			return fail(exitInfra, "%s wait: %s\n%s", id, err, resumeRun(id, out))
 		}
 		if last.State == contract.StateFailed {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
@@ -688,9 +687,6 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 			return fail(exitInfra, "%s", err)
 		}
 		return err
-	}
-	if note := sourceNote(author.JobSource(id)); note != "" {
-		fmt.Fprintln(s.err, id+" source: "+note)
 	}
 	if author.JobReturns(id) {
 		return returned(ctx, s, c, id, last, summary, out, logsOff, limit)
@@ -802,7 +798,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
-		return fail(exitInfra, "%s %s, but its files are not here: %s\nTry again with myce wait %s", id, displayState(j.State), err, id)
+		return fail(exitInfra, "%s %s, but its files are not here: %s\n%s", id, displayState(j.State), err, resumeRun(id, out))
 	}
 	if note != "" {
 		fmt.Fprintln(s.err, note)
@@ -893,24 +889,27 @@ func commandExit(j contract.Job) int {
 }
 
 func interruptedResult(last contract.WaitState, out, phase string) error {
-	wait := "myce wait " + last.ID
-	if out != "" && last.State == contract.StateSucceeded {
-		wait += " --out DIR"
+	if last.State != contract.StateSucceeded {
+		out = ""
 	}
+	next := resumeRun(last.ID, out)
 	if phase == "log retrieval" {
-		wait = "myce logs " + last.ID + " for logs or " + wait
+		next += "\nFor logs: myce logs " + last.ID
 	}
-	return fail(exitDetached, "%s %s. %s interrupted. Run %s.", last.ID, displayState(last.State), phase, wait)
+	return fail(exitDetached, "%s %s. %s interrupted.\n%s", last.ID, displayState(last.State), phase, next)
 }
 
-// detached changes nothing in the queue, even after an uncertain submit.
+func resumeRun(id, out string) string {
+	if command := compactWaitCommand([]string{id}, out); command != "" {
+		return "Resume with: " + command
+	}
+	return "Repeat the same run command to resume."
+}
+
+// detached recovers an interrupted submit whose reply may have been lost.
 func detached(id, project, key string) error {
 	if id == "" {
 		id = "ID unknown (submission reply interrupted)"
-	}
-	if author.JobReturns(id) {
-		return fail(exitDetached, "detached; job %s continues. Repeat the same command or run myce wait %s to rejoin it. To stop it, run %s", id, id,
-			shellWords([]string{"myce", "cancel", id, "--project", project}))
 	}
 	return fail(exitDetached, "detached; job %s continues; re-attach: rerun the same command with the same --key %q (project %q); cancel explicitly: myce cancel --project %q --key %q", id, key, project, project, key)
 }

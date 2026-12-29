@@ -53,7 +53,7 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	if code != 0 || out != "demo paused · attempt 3. paused: checking inputs; next: myce resume demo\n" {
 		t.Fatalf("status exit %d: %s %s", code, out, diagnostic)
 	}
-	if diagnostic != "To hear when it ends, run this once in the background: myce wait demo\n" {
+	if diagnostic != "Wait for the outcome: myce wait --summary demo\n" {
 		t.Fatalf("missing the way to be told: %s", diagnostic)
 	}
 	w := contract.WaitState{ID: j.ID, State: j.State, Hold: j.Hold, VariantAdvice: j.VariantAdvice}
@@ -87,13 +87,13 @@ func TestStatusAnswersForSeveralJobs(t *testing.T) {
 	f.add(contract.Job{ID: "broke", State: contract.StateFailed, Attempt: 1, Machine: "m2", StartedAt: &started, FinishedAt: &ended,
 		ExitCode: ptr(3), Reason: "the command exited with code 3"})
 	f.logs["broke"] = []contract.Log{{Seq: 1, Attempt: 1, Text: "KeyError: rate\n"}}
-	out, diagnostic, code := runCLI(t, url, "", "status", "going", "broke")
+	out, diagnostic, code := runCLI(t, url, "", "status", "going", "broke", "--summary")
 	for _, want := range []string{"going running for 12m · attempt 1 on m1\n", "broke failed with exit code 3 after 10m, 2m0s ago", "KeyError: rate"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in %s", want, out)
 		}
 	}
-	if code != 0 || !strings.HasSuffix(diagnostic, "myce wait going\n") {
+	if code != 0 || !strings.HasSuffix(diagnostic, "myce wait --summary going\n") {
 		t.Fatalf("exit %d: %s", code, diagnostic)
 	}
 	out, _, code = runCLI(t, url, "", "status", "--json", "going", "broke")

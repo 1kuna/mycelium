@@ -61,11 +61,11 @@ func TestAttachedRunInterruptedAfterCompletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			var stdout, stderr bytes.Buffer
-			out := t.TempDir()
+			out := filepath.Join(t.TempDir(), "output folder")
 			err = follow(ctx, stdio{out: &stdout, err: &stderr}, c, contract.Job{ID: jobID}, contract.Spec{Project: "fixture", SubmissionKey: "same"}, true, false, out)
 			var exit *exitError
 			if !errors.As(err, &exit) || exit.code != exitDetached || !strings.Contains(err.Error(), jobID+" succeeded") ||
-				!strings.Contains(err.Error(), "myce wait "+jobID+" --out DIR") {
+				!strings.Contains(err.Error(), "myce wait --summary '--out="+out+"' "+jobID) {
 				t.Fatalf("interrupted %s: %v", phase, err)
 			}
 			if _, err := os.Stat(filepath.Join(out, "answer.txt")); !os.IsNotExist(err) {

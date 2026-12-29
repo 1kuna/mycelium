@@ -17,19 +17,13 @@ verifies the copies that can stay. See the [storage reservation settings](https:
 A job submitted with or attached to a [completion receiver](../t3-binding.md)
 sends it one wake; a job with pieces sends one after its pieces settle. Without
 a receiver, nothing wakes you, so wait on the job.
-When a job is still active, `myce wait` says it will report the outcome.
-For one job, `myce wait ID` and ordinary project commands also show a short
-waiting line and a running line if they see those stages. Progress goes to
-stderr. `myce wait --summary` and multi-job waits skip the individual stages.
-An attached `myce run` and `myce logs ID` show the recorded reason for each retry.
-Failed commands include the cause, exit code, available last output and
-next step. `myce wait --summary` prints outcome counts on stdout.
+An attached `myce run` and `myce logs ID` report each retry's cause.
+`myce wait --summary` prints outcome counts and explains failures.
 For production jobs and jobs with `worker_data: ephemeral`, summary reports
 give the cause and exit code on failure, with a `myce logs ID` command when
 logs are enabled. Jobs with `logs: none` have no log excerpt.
 Save each ID as it is printed, even if that submission then reports an error.
-Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
-The wait tells you how to fetch retained outputs on stderr.
+Pass several IDs to get one outcome. The wait shows how to fetch files.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
 outputs add the piece key to the path. Use `--verbose` for status, retry
@@ -112,7 +106,8 @@ after an unconfirmed submit.
 
 ## Holds
 
-For why a job hasn't started, use `myce status JOB_ID`. Add `--json` for
+For why a job hasn't started, use `myce status JOB_ID`. Its text is already
+compact. Add `--json` for
 placement details. `hold.owner` says who clears the hold and
 `hold.next` is their next action. When Mycelium owns the wait, let it continue.
 Scheduled machine returns are shown when there is one.
