@@ -75,6 +75,7 @@ type Discovery struct {
 	localReferences  []string
 	tool             string
 	detectedLock     string
+	requirements     *requirementsInput
 	suite            suite
 	trial            []string // the first trial's arguments, inspected with the shared command
 	returns          bool
@@ -234,7 +235,6 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 	}
 	launcher := slices.Contains(launchers, path.Base(tool))
 	// An unversioned requirements file cannot supply a general launcher.
-	// Python and explicitly selected environments still require a version.
 	if launcher && python == "requirements.txt" && !uv && !pixi {
 		if version, err := projectPython(root); err == nil && version == "" {
 			unused = append(unused, python)
@@ -957,6 +957,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	tree.archive = f
 	tr := tar.NewReader(f)
 	var sources []string
+	requirementsSeen := 0
 	found := false
 	for {
 		h, err := pl.nextSourceFile(tr)
@@ -983,6 +984,20 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
+		}
+		if d.requirements != nil && h.Name != s.Environment.LockFile {
+			if want, ok := d.requirements.files[h.Name]; ok {
+				data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
+				if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, want) {
+					return errors.New("included requirements differ from frozen source")
+				}
+				requirementsSeen++
+			} else if h.Typeflag == tar.TypeReg && slices.Contains([]string{"pip.conf", "pip.ini", "uv.toml", "pyproject.toml"}, path.Base(h.Name)) {
+				data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
+				if err != nil || len(data) > maxDocument || credentialArg.Match(data) {
+					return errors.New("keep package index credentials out of project configuration")
+				}
+			}
 		}
 		file, inside := strings.CutPrefix(h.Name, lockDir(s.Environment))
 		if lock, ok := s.Environment.Files[file]; inside && ok && d.suite.generated[file] == nil {
@@ -1064,6 +1079,9 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	if len(d.Observed.Locks)+len(d.suite.generated) != len(s.Environment.Files) {
 		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
 	}
+	if d.requirements != nil && requirementsSeen+1 != len(d.requirements.files) {
+		return errors.New("included requirements missing from frozen source, track them and check Git export rules")
+	}
 	if _, input := s.Inputs[name]; name != "" && !found && (direct || !input) {
 		if len(sources) == 0 || d.tool != "" {
 			return fmt.Errorf("%s missing from frozen source, commit it or check Git export rules", name)
@@ -1083,8 +1101,10 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	d.Inferred.Imports = slices.Sorted(maps.Keys(tree.imports))
 	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
 	// Reject local dependency paths before invoking the lock checker.
-	if _, err := env.Variants(s.contract(), nil); err != nil {
-		return d.lockError(err)
+	if d.requirements == nil || !d.requirements.rewrite() {
+		if _, err := env.Variants(s.contract(), nil); err != nil {
+			return d.lockError(err)
+		}
 	}
 	if uv.check {
 		if err := pl.checkUVLock(ctx, s.Environment); err != nil {

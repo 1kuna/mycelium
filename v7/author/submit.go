@@ -45,18 +45,19 @@ func digest(v any) string {
 // plan is one entry's submission intent and the identities that freeze it.
 type plan struct {
 	selected
-	intent      string
-	root        string
-	args        []string
-	items       map[string]string // per-submission inputs: destination -> local path
-	itemRefs    manifest
-	inputRefs   manifest
-	commonRefs  manifest
-	sharedRefs  manifest
-	sourceID    string
-	cacheSource bool
-	defaultKey  bool    // no --key: freeze settles it
-	retrySource fileRef // accepted receipt's source bundle, if its local stage was reclaimed
+	intent            string
+	root              string
+	args              []string
+	items             map[string]string // per-submission inputs: destination -> local path
+	itemRefs          manifest
+	inputRefs         manifest
+	commonRefs        manifest
+	sharedRefs        manifest
+	sourceID          string
+	cacheSource       bool
+	defaultKey        bool    // no --key: freeze settles it
+	retrySource       fileRef // accepted receipt's source bundle, if its local stage was reclaimed
+	retryRequirements []byte
 }
 
 func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
@@ -230,6 +231,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 			Intent      string
 			Environment map[string][]byte
 		}{pl.intent, p.Environment.Files})
+	}
+	if p.discovery != nil && p.discovery.requirements != nil && p.discovery.requirements.rewrite() {
+		pl.intent = digest([]string{pl.intent, "resolved requirements"})
 	}
 	if len(pl.itemRefs) > 0 {
 		// Local filenames aren't identity: equal bytes elsewhere adopt.
@@ -484,6 +488,19 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	source, err := pl.checkedSource(ctx, stage, &s)
 	if err != nil {
 		return frozen{}, err
+	}
+	if pl.discovery != nil && pl.discovery.requirements != nil && pl.discovery.requirements.rewrite() {
+		if len(pl.retryRequirements) != 0 && source[contract.SourceBundle] == pl.retrySource {
+			s.Environment.Files = map[string][]byte{filepath.Base(s.Environment.LockFile): pl.retryRequirements}
+		} else if err := pl.discovery.requirements.freeze(ctx, stage, &s.Environment); err != nil {
+			return frozen{}, refusal(64, "portable command: "+err.Error())
+		}
+		if tool := s.Run.Command[0]; pythonCommands[tool] != nil && !pl.discovery.suite.supplies(tool) && !provided(s.Environment, tool, s.Targets) {
+			requireTool(&s, tool)
+		}
+		if _, err := env.Variants(s.contract(), nil); err != nil {
+			return frozen{}, refusal(64, "portable command: "+pl.discovery.lockError(err).Error())
+		}
 	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"

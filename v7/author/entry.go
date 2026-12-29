@@ -294,6 +294,26 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if cmd.Discovery == nil {
 		cmd.Discovery = &Discovery{}
 	}
+	if lock := e.Environment.LockFile; isRequirements(lock) && e.Environment.Files == nil {
+		for name, value := range variables {
+			if (strings.HasPrefix(name, "UV_") || strings.HasPrefix(name, "PIP_")) && credentialArg.MatchString(value) {
+				return contract.Submission{}, nil, refusal(64, "portable command: keep package index credentials out of job settings")
+			}
+		}
+		requirements, err := readRequirements(root, lock)
+		if err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+		}
+		e.Environment.Files = map[string][]byte{filepath.Base(lock): requirements.files[lock]}
+		cmd.Discovery.requirements = requirements
+		if e.Environment.pythonDefault && requirements.resolve() {
+			if version := senderPython(ctx, tool); version != "" {
+				e.Environment.Python = version
+				e.Environment.pythonDefault = false
+				names.notes = append(names.notes, "Using Python "+version+" from this computer. Set .python-version or requires-python in pyproject.toml to choose another.")
+			}
+		}
+	}
 	if err := cmd.applyNeeds(&e); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -401,7 +421,8 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
-		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
+		resolvedTool := cmd.Discovery.requirements != nil && cmd.Discovery.requirements.rewrite() && pythonCommands[command[0]] != nil
+		if !resolvedTool && !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.spec, command[0])
 			// Command Line Tools also ship xcrun, but lack simctl.
 			if command[0] == "xcrun" && len(command) > 1 && command[1] == "simctl" {
@@ -595,6 +616,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if r.JobID != "" {
 		saved := r.Spec.Files[contract.SourceBundle]
 		pl.retrySource = fileRef{SHA256: saved.SHA256, SizeBytes: saved.SizeBytes}
+		pl.retryRequirements = r.Spec.Environment.Files["requirements.txt"]
 	}
 	stage, guard, err := beginFreeze(receipts)
 	unlock()

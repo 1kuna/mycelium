@@ -1,6 +1,7 @@
 package author
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -9,6 +10,76 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 )
+
+func requirementsTestTool(t *testing.T, name, script string) string {
+	t.Helper()
+	bin := t.TempDir()
+	file := filepath.Join(bin, name)
+	if err := os.WriteFile(file, []byte("#!/bin/sh\nset -eu\n"+script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return file
+}
+
+func TestPortableRequirementsFreezeIncludesAndReuseAcceptedPins(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{
+		"requirements.txt": "-r deps/test.in\n-c constraints.txt\n",
+		"deps/test.in":     "pytest[testing]>=8.4 ; sys_platform == 'linux'\n",
+		"constraints.txt":  "pytest==8.4.2\n",
+	})
+	t.Chdir(dir)
+	requirementsTestTool(t, "python3", "echo 3.11\n")
+	resolver := requirementsTestTool(t, "uv", `
+case " $* " in
+  *" pip compile --universal --python-version 3.11 "*) ;;
+  *) exit 1 ;;
+esac
+test -z "${MYCE_TOKEN-}"
+test -f deps/test.in
+test -f constraints.txt
+printf '%s\n' "pluggy==1.6.0 ; sys_platform == 'linux'" "pytest==8.4.2 ; sys_platform == 'linux'"
+`)
+	t.Setenv("MYCE_TOKEN", "fixture-private-token")
+	cmd := PortableOptions{Command: []string{"python3", "-m", "pytest"}, Discovery: &Discovery{}}
+	submit := func() (contract.Submission, func()) {
+		t.Helper()
+		sub, release, err := Portable(t.Context(), cmd, contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sub, release
+	}
+	first, release := submit()
+	release()
+	if err := RecordJob(first.Receipt, contract.Job{ID: "fixture", State: contract.JobState("succeeded")}); err != nil {
+		t.Fatal(err)
+	}
+	lock := string(first.Spec.Environment.Files["requirements.txt"])
+	if first.Spec.Environment.Python != "3.11" || !strings.Contains(lock, "pluggy==1.6.0") || !strings.Contains(lock, "sys_platform == 'linux'") {
+		t.Fatalf("resolved environment = %+v", first.Spec.Environment)
+	}
+	if err := os.WriteFile(resolver, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	repeat, release := submit()
+	defer release()
+	if first.Spec.SubmissionKey != repeat.Spec.SubmissionKey || contract.SubmissionFingerprint(first.Spec) != contract.SubmissionFingerprint(repeat.Spec) {
+		t.Fatal("repeating accepted work changed its key or pins")
+	}
+}
+
+func TestPortableRequirementsRejectCredentialsInInclude(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{
+		"requirements.txt": "-r deps.in\n",
+		"deps.in":          "--index-url https://user:fixture-secret@example.invalid/simple\npytest\n",
+	})
+	t.Chdir(dir)
+	_, _, err := Portable(t.Context(), PortableOptions{Command: []string{"python3", "-m", "pytest"}}, contract.Overrides{})
+	if err == nil || !strings.Contains(err.Error(), "remove embedded credentials") || strings.Contains(err.Error(), "fixture-secret") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
 
 func TestPythonLockVersion(t *testing.T) {
 	for _, tc := range []struct {
@@ -63,7 +134,8 @@ func TestPythonLockVersion(t *testing.T) {
 }
 
 func TestNamedPythonRequirements(t *testing.T) {
-	const pin = "packaging==24.2\n"
+	pin := "packaging==24.2 --hash=sha256:" + strings.Repeat("a", 64) + "\n"
+	requirementsTestTool(t, "uv", "exit 1\n")
 	dir, _ := checkout(t, map[string]string{
 		"run.py":                  "print(1)\n",
 		"ci/requirements-dev.txt": pin,

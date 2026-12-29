@@ -451,6 +451,18 @@ func (c *Cache) tool(ctx context.Context, name, searchPath string) (string, erro
 	return c.cachedTool(ctx, r, "", false)
 }
 
+// AuthoringUV uses the local uv or the same verified release a worker can fetch.
+func AuthoringUV(ctx context.Context) (string, error) {
+	if uv, err := exec.LookPath("uv"); err == nil {
+		return uv, nil
+	}
+	root, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return newCacheAt(filepath.Join(root, "myce", "authoring"), nil, nil, nil).tool(ctx, "uv", "")
+}
+
 func (c *Cache) cachedTool(ctx context.Context, r toolRelease, digest string, noEvict bool) (string, error) {
 	unlock, err := c.lockKeyContext(ctx, "tools/"+r.name)
 	if err != nil {
