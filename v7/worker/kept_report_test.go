@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 func TestFailedCommandReportsUnkeptFile(t *testing.T) {
@@ -128,5 +130,80 @@ func TestRecoveredReportUploadClearsLocalCopy(t *testing.T) {
 	}
 	if _, err := os.Stat(local); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("uploaded report still has a recovery directory: %v", err)
+	}
+}
+
+type keptRetryQueue struct {
+	*fakeAPI
+	afterRefusal func() error
+}
+
+func (q *keptRetryQueue) Complete(ctx context.Context, r contract.AttemptResult) error {
+	err := q.fakeAPI.Complete(ctx, r)
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Code == contract.CodeFileStoreBusy {
+		if err := q.afterRefusal(); err != nil {
+			return err
+		}
+	}
+	return err
+}
+
+func TestFailedCommandCompletesWhenKeptRecordCannotBeUpdated(t *testing.T) {
+	h := makeHarness(t)
+	h.api.busy = 1
+	blocked := recordPath(h.root, ref1) + ".tmp"
+	api := &keptRetryQueue{fakeAPI: h.api, afterRefusal: func() error {
+		h.xfer.mu.Lock()
+		h.xfer.refuse = &contract.APIError{Status: 413, Code: "file_too_large"}
+		h.xfer.mu.Unlock()
+		return os.Mkdir(blocked, 0700)
+	}}
+	cfg := h.config()
+	cfg.API = api
+	h.bootWith(cfg)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.KeepOnFailure = []contract.KeepFile{{Path: "report.txt"}}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if err := os.WriteFile(filepath.Join(h.runner.spec(0).Dirs.Work, "report.txt"), []byte("report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.runner.proc(0).exit(contract.Exit{Code: 37})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+	res, _ := h.api.result()
+	if res.ExitCode == nil || *res.ExitCode != 37 || len(res.Kept) != 0 || res.Cause == nil || !strings.Contains(res.Cause.Reason, "report.txt") {
+		t.Fatalf("wrong failure after lost upload: %+v", res)
+	}
+}
+
+type keptReportNoRoom struct{ fakeSweeper }
+
+func (keptReportNoRoom) Need(context.Context, string, uint64) (contract.DiskReservation, error) {
+	return nil, files.ErrNoRoom
+}
+
+func TestKeptReportRecoveryRespectsFreeSpaceFloor(t *testing.T) {
+	h := makeHarness(t)
+	cfg := h.config()
+	cfg.Sweeper = keptReportNoRoom{}
+	h.bootWith(cfg)
+	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{})
+	defer a.cancel()
+	path := filepath.Join(t.TempDir(), "report.txt")
+	if err := os.WriteFile(path, []byte("report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	if note := h.w.saveKeptReport(a, "report.txt", source); !strings.Contains(note, "could not save") {
+		t.Fatalf("expected a refused local copy: %q", note)
+	}
+	if _, err := os.Stat(h.w.keptReportDir(ref1)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("report consumed reserved space: %v", err)
 	}
 }
