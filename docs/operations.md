@@ -2221,9 +2221,9 @@ a timer.
 
 ### Shared interactive hosts
 
-Use the normal queue-first release to install shared-host support. Subsequent
-profile edits take effect live. Choose a positive whole number of GiB for
-`BURST_GIB` based on the extra memory the owner needs during a busy period.
+Use the normal queue-first release to install shared-host support. Choose a
+positive whole number of GiB for `BURST_GIB` based on the extra memory the owner
+needs during a busy period. To enable the shared profile, drain the host first.
 
 ```sh
 myce host off HOST --wait --timeout 30m
@@ -2238,6 +2238,11 @@ requires a fresh, quiescent worker, including cleanup and any outstanding
 environment build offer. Check `interactive_reserve_gb` before resuming
 lending. To remove the override, use `myce host profile HOST --shared=false`
 in the same sequence. The installed role and slice still apply.
+
+To change an existing shared reserve, run the same `myce host profile HOST
+--shared=true --interactive-reserve-gb BURST_GIB` command while the worker is
+reporting fresh RAM readings. Running attempts keep their grants. A higher
+reserve can hold new offers until enough memory is available.
 
 A shared host is the last choice, because jobs there slow down whoever works on
 it. A job goes there only when no other host can start it about as soon: within
@@ -2269,7 +2274,7 @@ and deadline, even after the requesting job leaves. After five minutes
 the owner changes to `operator`. Follow `next` by draining the host with
 `myce host off HOST` and inspecting the worker logs for the stalled installer.
 The worker keeps the RAM reserved until both the stop call and the installer
-tree finish. Confirm quiescence before changing the profile or resuming.
+tree finish. Confirm quiescence before switching shared mode or resuming.
 
 ### Keep a computer's network quiet for a while
 

@@ -23,3 +23,6 @@ An owner pause survives worker loss and replacement. After an infrastructure
 failure before the command started, `myce status JOB_ID` can offer a resume;
 `myce resume` or `client.resume()` with the same ID reuses the retained
 checkpoint, which the queue keeps until you resume or cancel.
+
+Changing an existing shared host's reserve takes effect for new offers. Drain
+the host before enabling or removing its shared profile.
