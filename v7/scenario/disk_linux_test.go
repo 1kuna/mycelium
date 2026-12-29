@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,12 +21,17 @@ func TestWorkerRetriesResultAfterFullUploadVolume(t *testing.T) {
 	ref := refOf(strings.Repeat("X", 2<<20))
 	failed := make(chan int, 1)
 	var once sync.Once
+	var lostReply atomic.Bool
 	l := newLive(t, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPatch && r.URL.Path == contract.RouteUploads+ref.SHA256 {
 				rec := httptest.NewRecorder()
 				next.ServeHTTP(rec, r)
 				once.Do(func() { failed <- rec.Code })
+				if rec.Code == http.StatusNoContent && lostReply.CompareAndSwap(false, true) {
+					http.Error(w, "upload reply lost after commit", http.StatusBadGateway)
+					return
+				}
 				for k, v := range rec.Header() {
 					w.Header()[k] = v
 				}
@@ -62,6 +68,9 @@ func TestWorkerRetriesResultAfterFullUploadVolume(t *testing.T) {
 	detach()
 	l.finishes(j.ID)
 	got := l.job(j.ID)
+	if !lostReply.Load() {
+		t.Fatal("fixture never lost a successful upload reply")
+	}
 	if got.State != contract.StateSucceeded || got.Attempt != 1 || got.Starts != 1 || !got.OutputRefs["result.txt"].SameBytes(ref) {
 		t.Fatalf("after space returned: %s, attempt %d, %d starts, refs %v", got.State, got.Attempt, got.Starts, got.OutputRefs)
 	}
