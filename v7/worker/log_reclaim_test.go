@@ -151,3 +151,41 @@ func TestLogContinuesAfterQueueRollsBackPastReclaimedPrefix(t *testing.T) {
 		t.Fatalf("queue got end %d and output %q", api.end, api.text)
 	}
 }
+
+type oldLogAPI struct {
+	*fakeAPI
+	rejectedGap bool
+}
+
+func (api *oldLogAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
+	span := b.Chunks[0].Span
+	if span.Count == 0 {
+		api.rejectedGap = span.SkipFrom != nil
+		return &contract.APIError{Status: 400, Code: contract.CodeRequestInvalid}
+	}
+	return api.fakeAPI.AppendLogs(ctx, b)
+}
+
+func TestOlderQueueReceivesResultAfterRejectingFinalLogGap(t *testing.T) {
+	sp, err := openSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	if _, err := sp.Write([]byte("before the disk filled\n")); err != nil {
+		t.Fatal(err)
+	}
+	sp.dropped = 42
+	api := &oldLogAPI{fakeAPI: &fakeAPI{session: "worker", ev: &events{}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	bound := make(chan struct{})
+	close(bound)
+	w := &worker{cfg: Config{API: api}, ctx: t.Context(), session: api.session, bound: bound}
+	a := &attempt{ctx: ctx, cancel: cancel, ref: ref1, spool: sp}
+	result := contract.AttemptResult{Ref: ref1, Success: true, Outcome: contract.OutcomeAccepted}
+	w.deliver(a, result)
+	if !api.rejectedGap || len(api.results) != 1 || api.results[0].Ref != ref1 || !api.results[0].Success {
+		t.Fatalf("older queue rejected final gap: %t, received results: %+v", api.rejectedGap, api.results)
+	}
+}

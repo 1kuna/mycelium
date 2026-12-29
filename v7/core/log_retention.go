@@ -19,17 +19,21 @@ func keepRunningLog(tx *store.Tx, row, last *store.LogRow, limit int64) error {
 	if last != nil {
 		if last.Retention != nil {
 			state = *last.Retention
-		} else if last.End > 0 {
+		} else if last.End > 0 && last.End <= limit {
 			// Older span rows already track how much output they cover.
 			state.Bytes = last.End
-		} else if err := tx.Scan(store.Logs, attempt, args, func(_ string, data []byte) error {
+		} else if err := tx.Scan(store.Logs, attempt+" ORDER BY n DESC", args, func(_ string, data []byte) error {
 			var prior store.LogRow
 			if err := unmarshal(data, &prior); err != nil {
 				return err
 			}
+			if r := prior.Retention; r != nil { // an older queue appended after this
+				state.Bytes, state.Removed, state.Through = state.Bytes+r.Bytes, r.Removed, r.Through
+				return enoughLogTrim
+			}
 			state.Bytes += int64(len(prior.Contents()))
 			return nil
-		}); err != nil {
+		}); err != nil && !errors.Is(err, enoughLogTrim) {
 			return err
 		}
 	}

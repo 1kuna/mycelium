@@ -80,6 +80,46 @@ func TestLogGapRetriesFromTheDurableCursor(t *testing.T) {
 	}
 }
 
+func TestRunningLogKeepsItsEndAfterQueueDowngrade(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("running"))
+	ref := e.start("worker", "session")
+	const limit = 64 << 10
+	const chunk = 4 << 10
+	var offset int64
+	appendText := func(text string, trim bool) {
+		t.Helper()
+		c := contract.LogChunk{Ref: ref, Span: &contract.LogSpan{Stream: "combined", Offset: offset, Count: int64(len(text)), Data: []byte(text)}}
+		// The older queue appends the same span without retention metadata.
+		_, err := e.q.db.Write(func(tx *store.Tx) error { return appendLog(tx, c, t0, trim, limit) })
+		must(t, err)
+		offset += int64(len(text))
+	}
+	for range 32 {
+		appendText(strings.Repeat("x", chunk), true)
+	}
+	const failure = "fatal: preserve this failure\n"
+	appendText(failure, true)
+	appendText(strings.Repeat("y", chunk), false)
+	appendText(strings.Repeat("z", chunk), false)
+	e.reopen()
+	appendText("end\n", true)
+	rows, err := e.q.Logs(t.Context(), ref.Job, 0)
+	must(t, err)
+	if len(rows) == 0 || !strings.HasPrefix(rows[0].Text, "mycelium: ") {
+		t.Fatalf("missing trim notice across %d rows", len(rows))
+	}
+	var size int
+	var found bool
+	for _, row := range rows[1:] {
+		size += len(row.Text)
+		found = found || row.Text == failure
+	}
+	if !found || size > limit || size <= limit-chunk {
+		t.Fatalf("retained %d bytes across %d rows, failure present: %t", size, len(rows), found)
+	}
+}
+
 // Linux reports bytes charged to this process, including SQLite's WAL.
 func processWriteBytes() int64 {
 	data, err := os.ReadFile("/proc/self/io")

@@ -22,7 +22,7 @@ func TestAdoptionReadsUnconfirmedSupervisorLogAfterReclaim(t *testing.T) {
 	if err := os.WriteFile(path, bytes.Join([][]byte{before, confirmed, unconfirmed}, nil), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: root}, LogStart: block, OrderedLog: true}, gone: make(chan struct{})}
+	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: root}, LogStart: block}, gone: make(chan struct{})}
 	if err := p.ReclaimLog(int64(len(confirmed))); err != nil {
 		t.Fatal(err)
 	}
@@ -30,10 +30,11 @@ func TestAdoptionReadsUnconfirmedSupervisorLogAfterReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix, err := io.ReadAll(io.LimitReader(f, block))
+	prefix, err := io.ReadAll(io.LimitReader(f, block+int64(len(confirmed))))
 	f.Close()
-	if err != nil || !bytes.Equal(prefix, before) {
-		t.Fatalf("earlier bytes changed: %v", err)
+	want := append(bytes.Clone(before), make([]byte, len(confirmed))...)
+	if err != nil || !bytes.Equal(prefix, want) {
+		t.Fatalf("confirmed blocks were not reclaimed, or earlier bytes changed: %v", err)
 	}
 	close(p.gone)
 	var adopted bytes.Buffer

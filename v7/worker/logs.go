@@ -447,6 +447,9 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 		next := start + int64(len(chunk))
 		if err := w.cfg.API.AppendLogs(ctx, batch); err != nil {
 			var refusal *contract.APIError
+			if len(chunk) == 0 && errors.As(err, &refusal) && refusal.Code == contract.CodeRequestInvalid {
+				return fmt.Errorf("%w: an older queue cannot record the gap at the end", errSpool)
+			}
 			if !errors.As(err, &refusal) || refusal.Code != contract.LogCursorConflict || refusal.LogOffset == nil {
 				return err
 			}

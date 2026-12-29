@@ -150,9 +150,6 @@ func (p *process) Custody() contract.Custody {
 // ReclaimLog releases the supervisor copy of an acknowledged worker
 // prefix. Preserve absolute positions so adoption can still seek directly.
 func (p *process) ReclaimLog(through int64) error {
-	if !p.plan.OrderedLog {
-		return nil // the old supervisor's pipe and file could be ordered differently
-	}
 	const block = 64 << 10
 	first := max(p.logPunched, (p.plan.LogStart+block-1)/block*block)
 	end := (p.plan.LogStart + through) / block * block
