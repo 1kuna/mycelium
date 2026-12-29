@@ -104,6 +104,9 @@ func (s Spec) ValidateTranslation() error {
 	case !slices.Equal(s.Needs.Platform.Required, []string{"metal"}) || s.AllowCPUFallback ||
 		s.Needs.Platform.Any || len(s.Needs.Platform.Preferred) != 0:
 		return invalid("CUDA translation requires needs.platform: metal")
+	case slices.Contains(s.Environment.Platforms, FormCUDAOnMetal) ||
+		slices.ContainsFunc(s.Targets, func(t ExecutionTarget) bool { return t.Platform == FormCUDAOnMetal }):
+		return invalid("use metal in target and environment platform selectors; cuda-on-metal is reserved")
 	}
 	return nil
 }
