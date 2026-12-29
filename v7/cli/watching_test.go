@@ -26,7 +26,7 @@ func TestStatusKnowsThisSessionIsWaiting(t *testing.T) {
 	f, url := newFake(t)
 	f.add(contract.Job{ID: "going", State: contract.StateRunning})
 	advice := func() string { _, diagnostic, _ := runCLI(t, url, "", "status", "going"); return diagnostic }
-	const start, watched = "run this once in the background: myce wait going", "No need to check again"
+	const start, watched = "In the background: myce wait going", "Background wait reports completion or holds for going"
 	if got := advice(); !strings.Contains(got, start) {
 		t.Fatalf("nobody waits: %s", got)
 	}

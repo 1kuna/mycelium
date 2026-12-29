@@ -129,10 +129,10 @@ func waitAdvice(open []string) string {
 	}
 	var parts []string
 	if len(heard) > 0 {
-		parts = append(parts, "Your waiting command will report "+strings.Join(heard, " ")+" when it ends or needs you. No need to check again.")
+		parts = append(parts, "Background wait reports completion or holds for "+strings.Join(heard, " "))
 	}
 	if len(alone) > 0 {
-		parts = append(parts, "To hear when it ends, run this once in the background: myce wait "+strings.Join(alone, " "))
+		parts = append(parts, "In the background: myce wait "+strings.Join(alone, " "))
 	}
 	return strings.Join(parts, "\n")
 }

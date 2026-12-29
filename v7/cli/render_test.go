@@ -53,7 +53,7 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	if code != 0 || out != "demo paused · attempt 3. paused: checking inputs; next: myce resume demo\n" {
 		t.Fatalf("status exit %d: %s %s", code, out, diagnostic)
 	}
-	if diagnostic != "To hear when it ends, run this once in the background: myce wait demo\n" {
+	if diagnostic != "In the background: myce wait demo\n" {
 		t.Fatalf("missing the way to be told: %s", diagnostic)
 	}
 	w := contract.WaitState{ID: j.ID, State: j.State, Hold: j.Hold, VariantAdvice: j.VariantAdvice}
