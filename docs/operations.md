@@ -24,8 +24,7 @@ cases before choosing a disposition. Check for a missing capability,
 discoverability problem, confusing default, poor diagnostics, incorrect
 behavior, or unresolved evidence. Check existing issues separately before
 proposing new work. Repeat the original workflow from its consumer command
-to verify a fix. Queue operations and public publication require their own
-authorization.
+to verify a fix. Ask before publishing anything.
 
 Record a short finding and its verification for the reports you reviewed.
 The IDs under `reports` identify the exact evidence to remove.
@@ -1949,7 +1948,7 @@ and permissions; generate native service metadata rather than copying units.
    never apply a destructive sync to the backup. Compare SHA-256 manifests,
    including non-default roots, and verify permissions/modes separately.
 5. Run SQLite `PRAGMA integrity_check` on the local restored DB before activation.
-   Do not vacuum as part of relocation. Restore all state before starting a fresh
+   Keep the verified backup. Restore all state before starting a fresh
    installation; never expose an empty DB or newly generated identity. Run
    `myce queue claim` only on the queue that replaces the source, never on a
    rehearsal copy. Use the

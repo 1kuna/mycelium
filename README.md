@@ -46,8 +46,8 @@ everything down. The last line is the downloaded result.
   without picking the machine yourself.
 - **Put idle computers to work:** builds, tests, simulations, rendering, data
   processing, model runs and training.
-- **Keep the computers you use responsive.** Mark a machine as in daily use and
-  it only takes work while you're away.
+- **Lend personal computers by switch.** They can take work while lending is
+  set to On, even while you use them.
 - **Pick up where a job left off.** Jobs that save checkpoints can stop and
   resume, even on another machine.
 - **Use what you have:** Nvidia, Intel or Apple GPUs, or just CPUs, on Linux
