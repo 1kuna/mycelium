@@ -38,13 +38,15 @@ func Register(in contract.Extension) (contract.Extension, error) {
 	}
 	d := yaml.NewDecoder(bytes.NewReader(in.Files["extension.yaml"]))
 	d.KnownFields(true)
-	if err := d.Decode(&x); err != nil {
+	var authored extensionYAML
+	if err := d.Decode(&authored); err != nil {
 		return x, fmt.Errorf("extension.yaml: %w", err)
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF {
 		return x, errors.New("expected one extension description")
 	}
+	x = authored.extension()
 	x.Files = in.Files
 	if err := validate(x); err != nil {
 		return x, err

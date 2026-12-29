@@ -131,7 +131,7 @@ func TestPythonRequirementsRejectUnrelatedAndIncludedFiles(t *testing.T) {
 		if findings := env.LockFindings(legacy); len(findings) == 0 {
 			t.Errorf("the existing worker validator accepted include %q", include)
 		}
-		err := attachLock(&environment{LockFile: "requirements.txt"}, dir)
+		err := attachLock(&contract.Environment{LockFile: "requirements.txt"}, dir)
 		if err == nil || !strings.Contains(err.Error(), "self-contained requirements") {
 			t.Errorf("include %q: %v", include, err)
 		}
