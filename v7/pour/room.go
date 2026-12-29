@@ -32,7 +32,7 @@ type machine struct {
 	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
 	refresh bool                   // waiting for the next check-in or capacity sample
-	broken  *broken
+	broken  map[string]*broken
 	build   build
 	empty   int64                 // RAM there would be with none of this work there
 	noSpare bool                  // it has no GPU server ready for the next job

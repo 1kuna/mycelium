@@ -1908,24 +1908,21 @@ func TestRecordedDelivery(t *testing.T) {
 	}
 }
 
-// Replay the cross product of control changes and check-in orders between
-// a single plan's grants and their first offers. The winner comes from
-// the recorded plan, independently of the order workers return.
+// Replay control changes and check-in orders between a plan and delivery.
+// Legacy policy keys also parse when the queue reloads the saved document.
 func TestGrantTransitions(t *testing.T) {
 	t.Parallel()
 	for _, change := range []string{"none", "off-first", "off-second", "cpu-first", "ram-first", "ineligible-first"} {
-		for _, limit := range []int{1, 2} {
-			for _, first := range []int{0, 1} {
-				for _, restart := range []bool{false, true} {
-					name := fmt.Sprintf("%s/limit=%d/first=%d/restart=%t", change, limit, first, restart)
-					t.Run(name, func(t *testing.T) { checkGrantTransition(t, change, limit, first, restart) })
-				}
+		for _, first := range []int{0, 1} {
+			for _, restart := range []bool{false, true} {
+				name := fmt.Sprintf("%s/first=%d/restart=%t", change, first, restart)
+				t.Run(name, func(t *testing.T) { checkGrantTransition(t, change, first, restart) })
 			}
 		}
 	}
 }
 
-func checkGrantTransition(t *testing.T, change string, limit, first int, restart bool) {
+func checkGrantTransition(t *testing.T, change string, first int, restart bool) {
 	e := newEnv(t)
 	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
@@ -1961,7 +1958,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 			t.Fatalf("maintenance must withdraw before another check-in: %+v %v", hs, err)
 		}
 	}
-	doc := fmt.Sprintf("version: 1\ntiers:\n  - name: all\n    selectors: [\"*/*\"]\nprojects:\n  p: {max_concurrent: %d}\n", limit)
+	doc := "version: 1\nprojects:\n  p: {max_concurrent: 1, max_concurrent_experiments: 0, max_memory_share: 0}\n"
 	if _, err := e.q.SetPolicy(e.ctx, []byte(doc), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -2000,8 +1997,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 				t.Fatal(err)
 			}
 			start := find(reply, contract.ActStart)
-			earlierPending := i == 1 && first == 1 && off != 0
-			want := i != off && !short && offers < limit && !(earlierPending && limit == 1)
+			want := i != off && !short
 			if (start != nil) != want || start != nil && (start.Ref.Job != st.Job || start.Ref.Attempt != 1) {
 				t.Fatalf("grant %d: want offer %t, got %+v", i, want, start)
 			}
@@ -2009,7 +2005,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 				offers++
 				continue
 			}
-			if short && limit == 2 {
+			if short {
 				page, err := e.q.Ledger(e.ctx, st.Job, 0, -1, 10)
 				must(t, err)
 				last := page.Entries[len(page.Entries)-1]
@@ -3989,7 +3985,7 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 		t.Fatalf("stale revision: %v", err)
 	}
 	p, err := e.q.SetPolicy(e.ctx, doc, 0)
-	if err != nil || p.Revision != 1 || p.Limits["p"] != 3 {
+	if err != nil || p.Revision != 1 {
 		t.Fatalf("%+v %v", p, err)
 	}
 	if _, err := e.q.SetPolicy(e.ctx, []byte("version: 1\ntiers: []\nbogus: 1\n"), 1); err == nil {
@@ -4487,26 +4483,18 @@ type rankPlanner struct {
 	inner  *fakePlanner
 	during func(contract.Snapshot)
 	device string
-	limit  bool // hold jobs whose project is at its policy limit, as the planner does
+	fanOut string // the fixture project whose jobs share one fan-out slot
 }
 
 func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 	if p.during != nil {
 		p.during(s)
 	}
-	if p.limit {
-		running := map[string]int{}
-		for _, j := range s.Jobs {
-			if j.Running != nil {
-				running[j.Project]++
-			}
-		}
+	if p.fanOut != "" && slices.ContainsFunc(s.Jobs, func(j contract.JobView) bool {
+		return j.Project == p.fanOut && j.Running != nil
+	}) {
 		s.Jobs = slices.DeleteFunc(slices.Clone(s.Jobs), func(j contract.JobView) bool {
-			limit, ok := s.Policy.Limits[j.Project]
-			if ok && j.Running == nil && j.State == contract.StateQueued && running[j.Project] >= limit {
-				return true
-			}
-			return false
+			return j.Project == p.fanOut && j.Running == nil && j.State == contract.StateQueued
 		})
 	}
 	slices.SortStableFunc(s.Jobs, func(a, b contract.JobView) int {
