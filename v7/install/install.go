@@ -31,6 +31,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/worker"
 )
 
@@ -492,6 +493,11 @@ func (s Setup) Apply(ctx context.Context) error {
 			return err
 		}
 	}
+	return s.apply(ctx)
+}
+
+// apply assumes the caller holds the install lock for a real worker.
+func (s Setup) apply(ctx context.Context) error {
 	if err := ensureSelf(ctx, s.Binary()); err != nil {
 		return err
 	}
@@ -712,6 +718,18 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
+	if l.OS == "darwin" && l.Role == "worker" {
+		if l.Root == "" {
+			if err := l.requireMacWorkerOwner(os.Getuid(), os.Geteuid()); err != nil {
+				return err
+			}
+		}
+		unlock, err := (Setup{Layout: l}).lockWorkerInstall()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	cfg, err := client.ReadInstalled(l.Config())
 	if err != nil {
 		return fmt.Errorf("nothing installed at %s: %w", l.Config(), err)
@@ -746,6 +764,9 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			fmt.Fprintln(stderr, detachHint(cfg.Host, err))
 		}
 	}
+	if err := l.uninstallPersonalData(ctx, cfg, stderr); err != nil {
+		return err
+	}
 	if err := l.remove(cfg, true); err != nil {
 		return err
 	}
@@ -759,7 +780,13 @@ var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker f
 // plain stop leaves jobs running for the next worker, and here none follows.
 // A computer lent only while a command ran never had a service.
 func (l Layout) end(ctx context.Context) error {
-	if _, err := os.Stat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+	macWorker := l.OS == "darwin" && l.Role == "worker" && l.Root == ""
+	_, unitErr := os.Lstat(l.Unit())
+	if macWorker {
+		if err := l.requireMacWorkerOwner(os.Getuid(), os.Geteuid()); err != nil {
+			return err
+		}
+	} else if errors.Is(unitErr, os.ErrNotExist) {
 		return nil
 	}
 	if l.Role != "worker" {
@@ -769,12 +796,49 @@ func (l Layout) end(ctx context.Context) error {
 		return err
 	}
 	defer os.Remove(ending(l.Config()))
-	if err := l.stop(ctx); err != nil {
+	unitMissing := errors.Is(unitErr, os.ErrNotExist)
+	if err := l.stopWorkerForRemoval(ctx, macWorker, unitMissing); err != nil {
 		return err
 	}
+	if !macWorker {
+		return nil
+	}
+	// The Mac's maintenance helper bootstraps a missing worker from this
+	// plist. Remove it before touching state, then stop again in case the
+	// helper loaded the service between the first stop and the unlink.
+	removeErr := os.Remove(l.Unit())
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return fmt.Errorf("remove the stopped worker's LaunchAgent: %w", removeErr)
+	}
+	if err := localfs.SyncParent(l.Unit()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("persist removal of the stopped worker's LaunchAgent: %w", err)
+	}
+	if unitMissing && errors.Is(removeErr, os.ErrNotExist) {
+		return nil
+	}
+	return l.stopWorkerForRemoval(ctx, true, true)
+}
+
+func (l Layout) stopWorkerForRemoval(ctx context.Context, macWorker, unitMissing bool) error {
 	s := Setup{Layout: l}
+	checkIdle := s.checkWorkerIdle
+	if err := l.stop(ctx); err != nil {
+		if !macWorker {
+			return err
+		}
+		unloaded, noSession := l.macWorkerUnloaded(ctx)
+		switch {
+		case unloaded:
+		case noSession && unitMissing:
+			// No GUI session and no plist for a LaunchAgent. Still check
+			// for foreground workers and live job trees.
+			checkIdle = s.checkMacWorkerProcessesIdle
+		default:
+			return fmt.Errorf("could not confirm the worker stopped in its owner's launchd domain: %w. Log in as the worker account on this Mac's screen and retry", err)
+		}
+	}
 	for started := time.Now(); ; {
-		err := s.checkWorkerIdle(ctx)
+		err := checkIdle(ctx)
 		if !errors.Is(err, errWorkerBusy) {
 			if err == nil && l.OS == "linux" && l.Root == "" {
 				// It isn't loaded when this worker never ran.
@@ -812,6 +876,24 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	if l.Role == "worker" {
 		installed = append(installed, filepath.Join(l.base(), enrolledMarker))
 	}
+	macWorker := l.OS == "darwin" && l.Role == "worker"
+	personalMac := macWorker && cfg.PersonalApp
+	if macWorker && !personalMac {
+		// Keep the settings until a Mac can retry from a partial cleanup.
+		if err := removeMacWorkerState(cfg.StateRoot); err != nil {
+			return err
+		}
+	}
+	if personalMac {
+		if info, err := os.Lstat(l.State()); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(l.State()); err != nil {
+				return err
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		installed = append(installed, l.personalDataRecord())
+	}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
 	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
@@ -825,7 +907,9 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 			errs = append(errs, err)
 		}
 	}
-	errs = append(errs, os.RemoveAll(cfg.StateRoot))
+	if !macWorker {
+		errs = append(errs, os.RemoveAll(cfg.StateRoot))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
@@ -835,7 +919,7 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	return nil
 }
 
-const waitingForJob = "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)"
+const waitingForJob = "waiting for the running non-resumable job to finish (to restart it elsewhere now, cancel this command and run myce uninstall --now)"
 
 // drain waits until no file this machine keeps is the only copy (unless now),
 // then leaves and waits until the queue holds no attempt from it: removing its state then
@@ -878,7 +962,7 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 		}
 		if left.Known && !said {
 			said = true
-			fmt.Fprintln(stdout, onlyCopies(left.Only)+" (myce uninstall --now doesn't wait)")
+			fmt.Fprintln(stdout, onlyCopies(left.Only)+" (to skip the wait, cancel this command and run myce uninstall --now)")
 		}
 		if err := pause(ctx); err != nil {
 			return err
