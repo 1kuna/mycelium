@@ -140,12 +140,10 @@ func namedByLive(j *store.Job, named map[string]bool) {
 // in short transactions: after downtime the backlog is large, and every
 // check-in's commit waits for the writer.
 func (q *Queue) PruneRecords(ctx context.Context) (err error) {
-	now, err := q.DeletionTime()
-	if err != nil {
-		return err
+	status := contract.RecordRetentionHealth{State: "pruning_history"}
+	if previous := q.retentionHealth.status.Load(); previous != nil {
+		status.LastPass = previous.LastPass
 	}
-	db := q.maintenance()
-	status := contract.RecordRetentionHealth{State: "pruning_history", Cutoff: now.Add(-RecordRetention)}
 	q.publishRetentionStatus(status)
 	defer func() {
 		status.State, status.LastPass = "idle", q.clock.Now()
@@ -154,6 +152,12 @@ func (q *Queue) PruneRecords(ctx context.Context) (err error) {
 		}
 		q.publishRetentionStatus(status)
 	}()
+	now, err := q.DeletionTime()
+	if err != nil {
+		return err
+	}
+	status.Cutoff = now.Add(-RecordRetention)
+	db := q.maintenance()
 	// Drain the receipt backlog in bounded writes, just like the journal below.
 	completionCutoff := now.Add(-contract.WebhookRetention)
 	for {

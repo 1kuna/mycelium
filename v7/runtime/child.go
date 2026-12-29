@@ -131,23 +131,14 @@ func RunChild() {
 		}
 	case "confine":
 		err = confine(os.Args[3], os.Args[4:])
-	case "overlay":
-		// Supervisors from the preceding release pass one pair followed by
-		// the command. They can reach the newly installed child binary.
-		if len(os.Args) < 6 {
-			err = errors.New("an overlay image, an attempt directory and a command are required")
-		} else {
-			args := append([]string{os.Args[3], os.Args[4], "--"}, os.Args[5:]...)
-			err = mountEnvironment(args, false)
-		}
 	case "overlay-open":
 		err = openEnvironmentOverlay(os.Args[3:], int(contract.OverlayStageCount), false)
 	case "overlay-open-volatile":
 		err = openEnvironmentOverlay(os.Args[3:], 1, false)
 	case "overlay-open-npm":
 		err = openEnvironmentOverlay(os.Args[3:], 1, true)
-	case "overlay-set", "overlay-attach":
-		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-attach")
+	case "overlay-attach":
+		err = attachEnvironment(os.Args[3:])
 	default:
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}

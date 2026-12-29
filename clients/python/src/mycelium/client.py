@@ -1552,22 +1552,20 @@ class Client:
                project: str | None = None, since: str | None = None,
                limit: int | None = None, before: str | None = None,
                sections: str | None = None, snapshot: bool = False) -> dict[str, Any]:
-        """Return the compact status view: counts, alert_groups, hyphas, jobs, paused.
+        """Return fleet status with compact job and machine rows.
 
-        The default is a few KB: running/waiting jobs with full IDs and reasons,
-        paused jobs grouped by project and reason with their ids, one row per
-        hypha. snapshot=True returns the summary snapshot shape (full current
-        job and machine objects) for callers that need it; any of full, jobs,
-        limit, before or sections also returns a snapshot. Job reasons are
-        last committed facts; sections="jobs" opts into fresh diagnostic planning.
-        sections accepts a comma-separated selection of jobs,machines,storage,
-        work,health,usage,diagnostics,idle, with current machine state only.
-        full=True restores every existing field and all retained jobs. The queue streams one consistent document;
-        this method materializes the returned dict in client memory.
-        jobs="recent" adds a capacity-sized terminal
-        page; jobs="all" pages history; jobs="active" keeps current/cleanup work.
-        For completion, wait() or wait_many() blocks until a job ends.
-        project/since (queued-at RFC3339) filter jobs only.
+        By default, job rows cover current work. full=True adds plan details,
+        idle slots and detailed machine rows, and defaults to all retained
+        jobs. snapshot=True is accepted for compatibility and uses the same
+        response shape.
+        sections selects comma-separated sections: jobs, machines, health,
+        alerts, work, idle, storage, usage, diagnostics. Selecting machines
+        includes detailed current machine rows.
+        jobs="recent" adds a page of finished jobs. jobs="all" includes
+        retained jobs, and jobs="active" selects current and cleanup work.
+        Use limit and before to page job rows. project and since filter jobs;
+        since accepts a queued-at RFC3339 timestamp or a duration like "2h".
+        Use wait() or wait_many() to wait for completion.
         """
         query = {key: value for key, value in {
             "detail": "full" if full else None, "jobs": jobs, "project": project,

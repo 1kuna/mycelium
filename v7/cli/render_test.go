@@ -42,7 +42,9 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	f, url := newFake(t)
 	j := contract.Job{
 		ID: "demo", State: contract.StatePaused, Attempt: 3, Starts: 0,
-		Reason: "waiting for memory",
+		Reason:        "waiting for memory",
+		VariantAdvice: []string{"test another variant"},
+		Portability:   &contract.JobPortability{FleetMachines: 2},
 		Hold: &contract.Hold{Kind: contract.ReasonPaused, Owner: contract.OwnerYou,
 			Reason: "paused: checking inputs", Next: "myce resume demo"},
 	}
@@ -54,11 +56,17 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	if diagnostic != "To hear when it ends, run this once in the background: myce wait demo\n" {
 		t.Fatalf("missing the way to be told: %s", diagnostic)
 	}
-	if line := waitLine(contract.WaitState{ID: j.ID, State: j.State, Hold: j.Hold}); !strings.Contains(line, "myce resume demo") {
+	w := contract.WaitState{ID: j.ID, State: j.State, Hold: j.Hold, VariantAdvice: j.VariantAdvice}
+	if line := waitLine(w); !strings.Contains(line, "myce resume demo") || strings.Contains(line, "variant") || !strings.Contains(detailedWait(w), "test another variant") {
 		t.Fatalf("paused wait: %s", line)
 	}
-	if _, diagnostic, code := runCLI(t, url, "", "status", j.ID, "--json"); code != 0 || diagnostic != "" {
+	if raw, diagnostic, code := runCLI(t, url, "", "status", j.ID, "--json"); code != 0 || diagnostic != "" ||
+		!strings.Contains(raw, "test another variant") || !strings.Contains(raw, "fleet_machines") {
 		t.Fatalf("structured status exit %d: %s", code, diagnostic)
+	}
+	w = contract.WaitState{ID: j.ID, State: contract.StateRunning, StartedAt: ptr(time.Now().Add(-time.Minute))}
+	if line := waitLine(w); line != "demo running" {
+		t.Fatalf("elapsed time would repeat progress on every update: %s", line)
 	}
 	j.State, j.Queued, j.Starts = contract.StateQueued, time.Now().Add(-90*time.Minute), 1
 	if got := statusLine(j); !strings.HasPrefix(got, "queued for 1h30m, started 1 time · attempt 3. ") {

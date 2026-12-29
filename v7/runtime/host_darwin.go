@@ -129,7 +129,7 @@ func darwinACLCannotGrant(path string, info os.FileInfo) bool {
 	return C.myce_acl_cannot_grant(name, C.dev_t(st.Dev), C.ino_t(st.Ino), C.mode_t(st.Mode), C.uid_t(st.Uid)) != 0
 }
 
-func mountEnvironment([]string, bool) error {
+func attachEnvironment([]string) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 

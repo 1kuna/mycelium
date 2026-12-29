@@ -831,22 +831,11 @@ func TestViewKeepsJobsAcrossRetentionTransition(t *testing.T) {
 					t.Fatalf("expected two jobs before change: %+v", before.Jobs)
 				}
 
-				captured, read := make(chan struct{}), make(chan struct{})
-				unblockRead := sync.OnceFunc(func() { close(read) })
+				read := make(chan struct{})
+				resumeRead := make(chan struct{})
+				unblockRead := sync.OnceFunc(func() { close(resumeRead) })
 				defer unblockRead()
-				afterSnapshot := sync.OnceFunc(func() {
-					close(captured)
-					<-read
-				})
-				synctest.Wait() // the initial plan must leave the advice hook alone
-				e.q.mu.Lock()
-				e.q.portAdvice = func(id string, advice []string) []string {
-					if id == anchor.ID {
-						afterSnapshot()
-					}
-					return advice
-				}
-				e.q.mu.Unlock()
+				snapshotTaken := sync.OnceFunc(func() { close(read) })
 
 				var changeErr error
 				commit := make(chan struct{})
@@ -872,18 +861,22 @@ func TestViewKeepsJobsAcrossRetentionTransition(t *testing.T) {
 				}
 				var view contract.View
 				var viewErr error
-				go func() { view, viewErr = e.q.View(e.ctx) }()
+				go func() {
+					view, viewErr = e.q.consistentView(e.ctx, func(now time.Time, seq uint64, unlock func()) (contract.View, error) {
+						return e.q.view(now, seq, func() {
+							unlock()
+							snapshotTaken()
+							<-resumeRead
+						})
+					})
+				}()
 				synctest.Wait()
 				if name == "resume already writing" {
 					unblockWriter()
 					synctest.Wait()
 					must(t, changeErr)
 				} else {
-					select {
-					case <-captured:
-					default:
-						t.Fatal("view did not capture the live jobs")
-					}
+					<-read
 					must(t, change())
 				}
 				unblockRead()
