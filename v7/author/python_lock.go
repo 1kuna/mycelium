@@ -192,8 +192,9 @@ func (r *requirementsInput) compile(ctx context.Context, stage, lock, python str
 		return nil, err
 	}
 	defer os.Remove(pins.Name())
+	// Avoid running builds on the sender without imposing that limit on workers.
 	cmd := exec.CommandContext(ctx, uv, "--no-config", "pip", "compile", "--universal", "--python-version", python,
-		"--no-header", "--no-annotate", "--emit-index-url", "--emit-build-options", "--no-build", "--no-python-downloads", lock)
+		"--no-header", "--no-annotate", "--emit-index-url", "--no-build", "--no-python-downloads", lock)
 	cmd.Dir, cmd.Stdout, cmd.Env = work, pins, pythonResolverEnv()
 	// Resolver errors can quote authenticated index URLs or Git settings.
 	err = errors.Join(cmd.Run(), pins.Close())

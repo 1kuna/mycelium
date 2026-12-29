@@ -39,6 +39,9 @@ case " $* " in
   *" pip compile --universal --python-version 3.11 "*) ;;
   *) exit 1 ;;
 esac
+case " $* " in
+  *" --emit-build-options "*) exit 1 ;;
+esac
 test -z "${MYCE_TOKEN-}"
 test -f deps/test.in
 test -f constraints.txt
