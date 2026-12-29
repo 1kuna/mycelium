@@ -648,13 +648,14 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rev := strings.Repeat("ab", 20)
 				downloading := make(chan struct{})
+				started := sync.OnceFunc(func() { close(downloading) })
 				hc := &http.Client{Transport: rivalTransport(func(req *http.Request) (*http.Response, error) {
 					if strings.HasPrefix(req.URL.Path, "/api/") {
 						listing := fmt.Sprintf(`{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
 						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(listing))}, nil
 					}
 					if stage == "headers" {
-						close(downloading)
+						started()
 						<-req.Context().Done()
 						return nil, context.Cause(req.Context())
 					}
@@ -664,7 +665,7 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 							writer.CloseWithError(err)
 							return
 						}
-						close(downloading)
+						started()
 						<-req.Context().Done()
 						writer.CloseWithError(context.Cause(req.Context()))
 					}()
