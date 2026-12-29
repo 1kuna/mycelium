@@ -1,6 +1,7 @@
 // Package author reads the authoring files (the project adapter and batch
-// job YAML) into contract.Spec, freezes the committed source, and derives
-// content submission keys.
+// job YAML) into contract.Spec. For project commands and entries it freezes
+// the selected source, such as the working tree or a Git revision, and
+// derives content submission keys.
 package author
 
 import (
