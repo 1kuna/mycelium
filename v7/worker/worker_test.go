@@ -2243,6 +2243,7 @@ func TestRestartHoldsAdoptedPublicImage(t *testing.T) {
 		t.Fatalf("attempt custody: %+v, %v", recs, err)
 	}
 	rec := recs[0]
+	rec.EnvironmentHolds = nil // a legacy record already named its public image
 	rec.PublicEnvironment = key
 	rec.EnvironmentView = &contract.EnvironmentView{Method: "overlayfs"}
 	if err := writeRecord(h.root, rec); err != nil {
@@ -2281,6 +2282,83 @@ func TestRestartHoldsAdoptedPublicImage(t *testing.T) {
 	}, false)
 	if err := public.Remove(t.Context(), key); err != nil {
 		t.Fatalf("adopted attempt's image hold survived release: %v", err)
+	}
+}
+
+type sidecarEnvs struct{ fakeEnvs }
+
+func (e sidecarEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	act, err := e.fakeEnvs.Prepare(ctx, req)
+	act.SidecarKeys = []string{"sidecar"}
+	return act, err
+}
+
+func TestRestartRestoresRecordedEnvironmentHolds(t *testing.T) {
+	for _, recordKind := range []string{"current", "legacy", "unknown version"} {
+		t.Run(recordKind, func(t *testing.T) {
+			h := makeHarness(t)
+			h.envs = sidecarEnvs{}
+			h.boot()
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Variant.Environment = &contract.EnvironmentRecipe{}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			live := h.runner.proc(0)
+			h.stop()
+			h.w.wg.Wait()
+
+			recs, err := readRecords(h.root)
+			if err != nil || len(recs) != 1 {
+				t.Fatalf("attempt custody: %+v, %v", recs, err)
+			}
+			rec := recs[0]
+			if holds := rec.EnvironmentHolds; holds == nil || !slices.Equal(holds.Keys, []string{"sidecar", "env"}) {
+				t.Fatalf("custody did not record the preparation holds: %+v", holds)
+			}
+			switch recordKind {
+			case "legacy":
+				rec.EnvironmentHolds = nil
+			case "unknown version":
+				rec.EnvironmentHolds.Version++
+			}
+			if err := writeRecord(h.root, rec); err != nil {
+				t.Fatal(err)
+			}
+			cache := filepath.Join(h.root, "cache", "environments")
+			for _, key := range []string{"env", "sidecar", "idle"} {
+				entry := filepath.Join(cache, "envs-v2", key)
+				if err := os.MkdirAll(entry, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(entry, ".myce-env.json"), []byte(fmt.Sprintf(`{"key":%q}`, key)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.runner.adopt[ref1] = live
+			h.envs = env.New(cache, nil, h.runner)
+			h.boot()
+			if !h.phase(ref1, contract.PhaseRunning)() {
+				t.Fatal("attempt was not adopted")
+			}
+			for _, key := range []string{"env", "sidecar"} {
+				if err := h.envs.Remove(t.Context(), key); err == nil {
+					t.Fatalf("adopted attempt lost its %s environment", key)
+				}
+			}
+			if err := h.envs.Remove(t.Context(), "idle"); (err == nil) != (recordKind == "current") {
+				t.Fatalf("unrelated environment eviction with %s custody: %v", recordKind, err)
+			}
+
+			h.cycle()
+			live.exit(contract.Exit{})
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
+			h.cycle()
+			h.until(func() bool {
+				return !slices.ContainsFunc(h.envs.Entries(), func(e contract.CacheEntry) bool { return e.InUse })
+			}, false)
+		})
 	}
 }
 

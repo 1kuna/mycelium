@@ -38,38 +38,46 @@ func (c *Cache) publishedEnvironments() ([]string, error) {
 	return published, nil
 }
 
-// HoldRecovered protects legacy environments and the recorded public images
-// until custody settles. The legacy record lacks a list of individual keys.
-// The worker takes these holds before enabling its sweep or accepting grants.
+// HoldRecovered protects all legacy environments and the recorded images
+// until an attempt recovered without a complete list of its keys releases.
 func (c *Cache) HoldRecovered(publicKeys ...string) func() {
-	c.mu.Lock()
-	c.recovered++
-	c.mu.Unlock()
-	if c.public != nil {
-		c.public.mu.Lock()
-		for _, key := range publicKeys {
-			c.public.inUse[key]++
+	return c.HoldRecoveredKeys(nil, publicKeys...)
+}
+
+// HoldRecoveredKeys restores attempt holds before the sweep starts. The
+// recorded image and view keys belong to the public or project cache.
+func (c *Cache) HoldRecoveredKeys(keys []string, publicKeys ...string) func() {
+	for _, cache := range []*Cache{c, c.public, c.project} {
+		if cache == nil {
+			continue
 		}
-		c.public.mu.Unlock()
-	}
-	if c.project != nil {
-		c.project.mu.Lock()
-		for _, key := range publicKeys {
-			c.project.inUse[key]++
+		cache.mu.Lock()
+		for _, key := range keys {
+			cache.inUse[key]++
 		}
-		c.project.mu.Unlock()
+		if cache != c {
+			for _, key := range publicKeys {
+				cache.inUse[key]++
+			}
+		} else if keys == nil {
+			cache.recovered++
+		}
+		cache.mu.Unlock()
 	}
 	return func() {
+		c.Release(keys...)
 		if c.public != nil {
 			c.public.Release(publicKeys...)
 		}
 		if c.project != nil {
 			c.project.Release(publicKeys...)
 		}
-		c.mu.Lock()
-		c.recovered--
-		c.notifyUsersChanged()
-		c.mu.Unlock()
+		if keys == nil {
+			c.mu.Lock()
+			c.recovered--
+			c.notifyUsersChanged()
+			c.mu.Unlock()
+		}
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -174,6 +175,26 @@ func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
 			t.Fatalf("replacement marker did not match the recipe: %+v, %v", m, err)
 		}
 	})
+}
+
+func TestRecoveredEnvironmentHoldsEndWithLastReader(t *testing.T) {
+	cache := New(t.TempDir(), nil, &stepRunner{}).(*Cache)
+	for _, key := range []string{"held", "idle"} {
+		mustWrite(t, filepath.Join(cache.envDir(key), markerFile), []byte(fmt.Sprintf(`{"key":%q}`, key)), 0600)
+	}
+	first := cache.HoldRecoveredKeys([]string{"held"})
+	last := cache.HoldRecoveredKeys([]string{"held"})
+	first()
+	if err := cache.Remove(t.Context(), "held"); err == nil {
+		t.Fatal("the first reader's exit released the last reader's hold")
+	}
+	if err := cache.Remove(t.Context(), "idle"); err != nil {
+		t.Fatalf("unrelated environment was held: %v", err)
+	}
+	last()
+	if err := cache.Remove(t.Context(), "held"); err != nil {
+		t.Fatalf("last reader's hold remained: %v", err)
+	}
 }
 
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {

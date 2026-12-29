@@ -46,6 +46,7 @@ type record struct {
 	DeleteTree           bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
 	PrivateData          bool                      `json:"private_data,omitempty"`
 	EnvironmentView      *contract.EnvironmentView `json:"environment_view,omitempty"`
+	EnvironmentHolds     *environmentHolds         `json:"environment_holds,omitempty"`
 	PublicEnvironment    string                    `json:"public_environment,omitempty"`
 	RetainedImages       []string                  `json:"retained_images,omitempty"`
 	ImageViews           []string                  `json:"image_views,omitempty"`
@@ -60,6 +61,15 @@ type record struct {
 	// keeps the exit but not why, and the result can wait on the queue past
 	// this worker's end.
 	Stopped *stopped `json:"stopped,omitempty"`
+}
+
+const environmentHoldsVersion = 1
+
+// environmentHolds names the cache holds acquired by preparation. An empty
+// list explicitly records that preparation took no local environment holds.
+type environmentHolds struct {
+	Version int      `json:"version"`
+	Keys    []string `json:"keys"`
 }
 
 // stopped is what a stop makes of the attempt it ended.
@@ -474,7 +484,11 @@ func (w *worker) recover(ctx context.Context) error {
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
 			}
-			holds[rec.Ref] = w.cfg.Envs.HoldRecovered(images...)
+			if h := rec.EnvironmentHolds; rec.Custody != nil && h != nil && h.Version == environmentHoldsVersion && h.Keys != nil {
+				holds[rec.Ref] = w.cfg.Envs.HoldRecoveredKeys(h.Keys, images...)
+			} else {
+				holds[rec.Ref] = w.cfg.Envs.HoldRecovered(images...)
+			}
 		}
 	}
 	w.mu.Lock()

@@ -1045,6 +1045,11 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.EnvironmentHolds = nil
+		if !act.Lent && act.Loan == "" {
+			keys := slices.DeleteFunc(append([]string{}, a.envKeys...), func(key string) bool { return key == "" })
+			a.rec.EnvironmentHolds = &environmentHolds{Version: environmentHoldsVersion, Keys: keys}
+		}
 		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache
 		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
