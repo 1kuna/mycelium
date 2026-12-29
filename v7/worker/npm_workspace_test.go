@@ -200,9 +200,12 @@ func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 	if err := os.Symlink(filepath.Join("..", "..", "..", "value"), internal); err != nil {
 		t.Fatal(err)
 	}
-	copyNeeded, err := nestedNodeWorkspaceLinks(t.Context(), cache, []string{"node_modules"},
-		map[string]string{filepath.Join(cache, "packages", "value"): filepath.Join(work, "packages", "value")}, nil, false)
-	if err != nil || !copyNeeded {
-		t.Fatalf("cached registry package could resolve the old workspace: copy=%t, %v", copyNeeded, err)
+	view, err = npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link = filepath.Join(view, "node_modules", ".pnpm", "dep@1", "node_modules", "value")
+	if dest, err := os.Readlink(link); err != nil || dest != filepath.Join(work, "packages", "value") {
+		t.Fatalf("virtual store workspace link resolves to %q: %v", dest, err)
 	}
 }

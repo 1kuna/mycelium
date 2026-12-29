@@ -3339,7 +3339,7 @@ func TestNodePackageLocksNeedAWorkerThatPreparesThem(t *testing.T) {
 	e.reopen()
 	old, able := inventory, inventory
 	old.Tools, able.Tools = []string{"node", "npm"}, []string{"node", "npm"}
-	able.NodePackageLocks = true
+	must(t, json.Unmarshal([]byte(`{"node_package_locks":true}`), &able))
 	starts := func(session, previous string, inv *contract.Inventory) bool {
 		t.Helper()
 		var started bool
@@ -3368,6 +3368,26 @@ func TestNodePackageLocksNeedAWorkerThatPreparesThem(t *testing.T) {
 	}
 	if !starts("updated", "replaced", &able) {
 		t.Fatal("worker that can prepare pnpm lockfiles received no job")
+	}
+}
+
+func TestNodePackageLockPrewarmChecksCurrentWorker(t *testing.T) {
+	t.Parallel()
+	recipe := &contract.EnvironmentRecipe{Key: "recipe", Backend: "yarn", LockFile: "yarn.lock"}
+	q := &Queue{plan: contract.Plan{
+		Builds: map[string][]*contract.Build{"m": {{Recipe: recipe, Lead: "lead"}}},
+	}}
+	m := &store.Machine{ID: "m", Inventory: inventory}
+	checkin := contract.Checkin{Prewarm: true, Sample: contract.Sample{At: t0}}
+	prepare := func() []*contract.Build {
+		return q.selectedBuilds(&txn{now: t0}, m, checkin, false)
+	}
+	if len(prepare()) != 0 {
+		t.Fatal("older worker got a preparation intended for its predecessor")
+	}
+	must(t, json.Unmarshal([]byte(`{"node_package_locks":true}`), &m.Inventory))
+	if len(prepare()) != 1 {
+		t.Fatal("worker with installer support missed its planned preparation")
 	}
 }
 

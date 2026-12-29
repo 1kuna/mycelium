@@ -89,7 +89,7 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 		}
 	}
 	if !r.LockedNPM() {
-		copyModules, err = nestedNodeWorkspaceLinks(ctx, cache, layout, sources, names, r.Backend == "yarn")
+		copyModules, err = nestedNodeWorkspaceLinks(ctx, cache, layout, sources, names)
 		if err != nil {
 			return "", err
 		}
@@ -138,7 +138,7 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 
 // Node resolves a linked package at its real location. A package that needs a
 // workspace from within the cached layout must move with the workspace links.
-func nestedNodeWorkspaceLinks(ctx context.Context, cache string, layout []string, sources map[string]string, names map[string]bool, hoisted bool) (bool, error) {
+func nestedNodeWorkspaceLinks(ctx context.Context, cache string, layout []string, sources map[string]string, names map[string]bool) (bool, error) {
 	needsCopy := errors.New("package needs a staged workspace")
 	for _, modules := range layout {
 		root := filepath.Join(cache, modules)
@@ -162,16 +162,19 @@ func nestedNodeWorkspaceLinks(ctx context.Context, cache string, layout []string
 				if err != nil {
 					return err
 				}
-				if nodeWorkspaceTarget(name, target, sources) != "" {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(parent, target)
+				}
+				if nodeWorkspaceTarget(target, sources) != "" {
 					return needsCopy
 				}
 			}
-			if hoisted && entry.Type().IsRegular() && entry.Name() == "package.json" &&
+			if len(names) > 0 && entry.Type().IsRegular() && entry.Name() == "package.json" &&
 				(filepath.Base(filepath.Dir(parent)) == "node_modules" ||
 					strings.HasPrefix(filepath.Base(filepath.Dir(parent)), "@") &&
 						filepath.Base(filepath.Dir(filepath.Dir(parent))) == "node_modules") {
-				// Yarn can resolve a peer (or a hoisted dep) at the root
-				// without leaving a symlink inside the registry package.
+				// Hoisted layouts can resolve a peer or dependency at the
+				// root without leaving a symlink inside the package.
 				data, err := os.ReadFile(name)
 				if err != nil {
 					return err
@@ -199,10 +202,7 @@ func nestedNodeWorkspaceLinks(ctx context.Context, cache string, layout []string
 	return false, nil
 }
 
-func nodeWorkspaceTarget(link, target string, members map[string]string) string {
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(filepath.Dir(link), target)
-	}
+func nodeWorkspaceTarget(target string, members map[string]string) string {
 	if staged := npmStagedTarget(target, members); staged != "" {
 		return staged
 	}
@@ -273,7 +273,7 @@ func linkNPMWorkspacePackages(ctx context.Context, cache *os.Root, modules, view
 				if !filepath.IsAbs(raw) {
 					resolved = filepath.Join(filepath.Dir(target), raw)
 				}
-				if staged := nodeWorkspaceTarget(target, raw, members); staged != "" {
+				if staged := nodeWorkspaceTarget(resolved, members); staged != "" {
 					target = staged
 				} else if dir == ".bin" {
 					// Keep npm's executable links through the view when
@@ -383,7 +383,7 @@ func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members ma
 			}
 			target = filepath.Join(cache, relative, target)
 		}
-		if staged := nodeWorkspaceTarget(filepath.Join(cache, filepath.Base(name)), target, members); staged != "" {
+		if staged := nodeWorkspaceTarget(target, members); staged != "" {
 			if err := os.Remove(name); err != nil {
 				return err
 			}

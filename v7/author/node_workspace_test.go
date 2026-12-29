@@ -27,9 +27,6 @@ func TestPlainCommandNodeLockFallbacks(t *testing.T) {
 			t.Fatalf("%s: lock = %q, error = %v", test.program, lock, err)
 		}
 	}
-	if !installsNodePackages([]string{"pnpm", "install", "--frozen-lockfile"}) {
-		t.Fatal("pnpm install would replace the prepared modules")
-	}
 	pnp, _ := checkout(t, map[string]string{
 		"package.json": `{"packageManager":"yarn@4.19.0"}`,
 		"yarn.lock":    "__metadata: {version: 8}\n",

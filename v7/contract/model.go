@@ -937,8 +937,9 @@ func (v Variant) ProjectNode() bool {
 }
 
 func (v Variant) NeedsNodePackageLocks() bool {
-	requires := func(r *EnvironmentRecipe) bool { return r.LockedNode() && !r.LockedNPM() }
-	return requires(v.Environment) || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool { return requires(&r) })
+	return v.Environment.NeedsNodePackageLocks() || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool {
+		return r.NeedsNodePackageLocks()
+	})
 }
 
 func (v Variant) UsesLockedNode() bool {

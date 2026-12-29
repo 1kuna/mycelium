@@ -685,6 +685,11 @@ func (r *EnvironmentRecipe) LockedNPM() bool {
 	return r != nil && r.Backend == "npm" && r.LockFile != ""
 }
 
+// NeedsNodePackageLocks reports whether the recipe needs the pnpm or Yarn installer.
+func (r *EnvironmentRecipe) NeedsNodePackageLocks() bool {
+	return r.LockedNode() && !r.LockedNPM()
+}
+
 func (r *EnvironmentRecipe) allowsNodeTarget(t ExecutionTarget) bool {
 	return r == nil || r.NodeLayerTargets == nil || slices.ContainsFunc(r.NodeLayerTargets, func(n ExecutionTarget) bool {
 		return (t.OS == "" || n.OS == t.OS) && (t.Arch == "" || n.Arch == t.Arch)

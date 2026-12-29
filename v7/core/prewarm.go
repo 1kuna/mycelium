@@ -256,6 +256,7 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 		case q.builderReturned(b.LostBuilders):
 		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
+		case r.NeedsNodePackageLocks() && !m.Inventory.NodePackageLocks:
 		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for
 		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
 		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):
