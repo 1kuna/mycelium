@@ -651,6 +651,9 @@ func (s Setup) UnitText() string {
 	if s.Node.Personal {
 		life = `<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>`
 	}
+	if s.Role == "worker" {
+		life += `<key>ProcessType</key><string>Interactive</string>`
+	}
 	esc := func(v string) string { return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(v) }
 	env := ""
 	if s.Node.Path != "" {
