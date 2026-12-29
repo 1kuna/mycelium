@@ -65,7 +65,6 @@ const (
 	RouteEvidence       = "POST /api/workers/evidence"
 	RoutePrefetch       = "POST /api/workers/prefetch"
 	RouteLaunch         = "POST /api/workers/launch"
-	RouteDetails        = "POST /api/workers/details"
 	RouteDemand         = "POST /api/workers/demand"
 	RouteConfirmDemand  = "POST /api/workers/demand/confirm"
 	RouteCheckin        = "POST /api/workers/checkin"

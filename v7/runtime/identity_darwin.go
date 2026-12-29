@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"mycelium/v7/contract"
@@ -510,7 +511,7 @@ func grantLaunchPlan(p *plan) error {
 	return darwinACL(ctx, planPath(p.Dirs.Root), read, false)
 }
 
-func prepareDarwinJobLaunch(p *plan) error {
+func prepareDarwinJobLaunch(p *plan, before *time.Duration) error {
 	uid := uint32(os.Getuid())
 	if uid < 1<<30 || p.Policy.JobUID != uid || uint32(os.Geteuid()) != uid {
 		return errors.New("plain macOS launcher is outside its job identity")
@@ -530,7 +531,20 @@ func prepareDarwinJobLaunch(p *plan) error {
 		}
 	}
 	seedDarwinGoCache(p)
-	return installDarwinSimulatorTools(p)
+	// Use the supervisor's existing start fence for the launchd call and
+	// any wait for the old service to exit.
+	ctx := context.Background()
+	if before != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *before-contract.SinceBoot(contract.SystemClock{}))
+		defer cancel()
+	}
+	if err := installDarwinSimulatorTools(p, func(dir string) error {
+		return runDarwinSimulatorHome(ctx, dir, simulatorHome)
+	}); err != nil {
+		return darwinServiceHomeError{err}
+	}
+	return nil
 }
 
 // Clone as the job account so it owns its writes. Never update the

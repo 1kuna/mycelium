@@ -741,7 +741,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		_, err := os.Stat(s.Binary())
 		mine := errors.Is(err, os.ErrNotExist) // a myce that was here before stays
 		s.Node.Slice, s.Node.Here = "", true
-		if err := s.place(ctx); err != nil {
+		if err := s.apply(ctx, true); err != nil {
 			return err
 		}
 		c := exec.CommandContext(ctx, s.Binary(), "join", "--config", s.Config())
@@ -800,14 +800,6 @@ func serviceManager(ctx context.Context) bool {
 		return true
 	}
 	return exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Run() == nil
-}
-
-// place writes everything Apply does, without a service.
-func (s Setup) place(ctx context.Context) error {
-	if err := os.MkdirAll(s.State(), 0o700); err != nil {
-		return err
-	}
-	return errors.Join(s.writeAuthority(), ensureSelf(ctx, s.Binary()), writeJSON(s.Config(), s.Node))
 }
 
 // takeBack ends this computer's access, so nothing is left at the queue of a

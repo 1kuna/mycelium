@@ -54,7 +54,6 @@ type Config struct {
 	PublishEvidence func(context.Context, []byte) (contract.WorkerVersion, error)
 	FetchDemand     func(context.Context, contract.DemandVersion, int64) (contract.DemandReply, error)
 	ConfirmDemand   func(context.Context, contract.DemandRequest) (contract.DemandAnswer, error)
-	FetchDetails    func(context.Context, contract.WorkerVersion, io.Writer) error
 	SealKey         ed25519.PublicKey // pinned cluster key for a terminal export
 	Cluster         string            // expected replicated queue identity, empty for standalone
 	Node            contract.NodeConfig
@@ -1235,12 +1234,9 @@ func (w *worker) cycle(ctx context.Context) {
 		w.acceptDemand(c, reply, private)
 		fresh = true
 	}
-	detailsReady := w.cfg.Cluster == "" || w.resolveDetails(&reply)
 	if private {
-		// Build size history is useful even on hosts that must release
-		// all cache protection while the next detail transfer is pending.
 		w.setNeeded(nil, "")
-	} else if detailsReady && (reply.NeededVersion == "" || reply.NeededVersion != c.NeededVersion) {
+	} else if reply.NeededVersion == "" || reply.NeededVersion != c.NeededVersion {
 		w.setNeeded(reply.Needed, reply.NeededVersion)
 	}
 	if trim {
@@ -1249,17 +1245,15 @@ func (w *worker) cycle(ctx context.Context) {
 		default:
 		}
 	}
-	if detailsReady {
-		keep := map[string]uint64{}
-		for _, vol := range c.Sample.Disk {
-			if bytes := reply.ProductionDisk[vol.ID]; bytes > 0 && len(vol.Roots) > 0 {
-				keep[vol.Roots[0]] = bytes
-			}
+	keep := map[string]uint64{}
+	for _, vol := range c.Sample.Disk {
+		if bytes := reply.ProductionDisk[vol.ID]; bytes > 0 && len(vol.Roots) > 0 {
+			keep[vol.Roots[0]] = bytes
 		}
-		files.Keep(w.cfg.Sweeper, keep)
-		w.requestDisk(c.Sample.Disk, reply.DiskNeed, reply.ProductionDisk)
-		w.answerTools(reply.Tools)
 	}
+	files.Keep(w.cfg.Sweeper, keep)
+	w.requestDisk(c.Sample.Disk, reply.DiskNeed, reply.ProductionDisk)
+	w.answerTools(reply.Tools)
 	if canPrefetch {
 		w.prefetch(ctx, reply.Prefetch)
 	}
@@ -1277,9 +1271,7 @@ func (w *worker) cycle(ctx context.Context) {
 		w.resolveLaunches(c, &reply)
 	}
 	w.apply(reply)
-	if detailsReady {
-		w.applyPreparation(reply)
-	}
+	w.applyPreparation(reply)
 	w.setLaunchReady(ready)
 	if w.cfg.Cluster == "" || !c.Retry { // the queue may have counted a retried round when it first arrived
 		w.mu.Lock()

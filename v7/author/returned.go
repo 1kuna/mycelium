@@ -393,7 +393,7 @@ func (s *Sent) home(name string) string {
 // replaces reports that the copy here may give way: it is already
 // the same, what the job started from, or an earlier run's result. same means
 // there is nothing to write.
-func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing, info fs.FileInfo) (ok, same bool, err error) {
+func (r *receipt) replaces(ctx context.Context, name, home, target string, written contract.FileRef, last landing, info fs.FileInfo) (ok, same bool, err error) {
 	if !info.Mode().IsRegular() {
 		return false, false, nil
 	}

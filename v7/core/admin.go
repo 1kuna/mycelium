@@ -387,9 +387,10 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
 	q.mu.RLock()
-	epoch := q.epoch
+	epoch := q.beginFileCheck()
 	_, known := q.exts[e.Digest]
 	q.mu.RUnlock()
+	defer q.endFileCheck(epoch)
 	if !known {
 		// A sweep that finished before this epoch is only visible in the store.
 		if q.cfg.Blobs != nil {
@@ -725,6 +726,29 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	return out, nil
 }
 
+type fileFenceBatch struct {
+	epoch uint64
+	files map[string]bool
+}
+
+// beginFileCheck protects the epoch until the caller rechecks its files or
+// abandons the operation. The caller holds at least a read lock on q.mu.
+func (q *Queue) beginFileCheck() uint64 {
+	q.fileCheckMu.Lock()
+	defer q.fileCheckMu.Unlock()
+	q.fileChecks[q.epoch]++
+	return q.epoch
+}
+
+func (q *Queue) endFileCheck(epoch uint64) {
+	q.fileCheckMu.Lock()
+	defer q.fileCheckMu.Unlock()
+	q.fileChecks[epoch]--
+	if q.fileChecks[epoch] == 0 {
+		delete(q.fileChecks, epoch)
+	}
+}
+
 // releaseCondemned ends the current condemnation. Each released file is
 // fenced at the next epoch, so a caller that read its bytes before the
 // release retries. Fences are written in short holds while the files are
@@ -733,7 +757,21 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 func (q *Queue) releaseCondemned() {
 	q.mu.Lock()
 	old, next := q.condemned, q.epoch+1
+	q.fileCheckMu.Lock()
+	first := next
+	for epoch := range q.fileChecks {
+		first = min(first, epoch)
+	}
+	q.fileCheckMu.Unlock()
+	if first == next {
+		q.fence, q.condemned = map[string]uint64{}, map[string]bool{}
+		q.epoch = next
+		q.fileFenceHistory = nil
+		q.mu.Unlock()
+		return
+	}
 	q.mu.Unlock()
+	q.pruneFileFences(first)
 	for chunk := range slices.Chunk(slices.Collect(maps.Keys(old)), pruneBatch) {
 		q.mu.Lock()
 		for _, sha := range chunk {
@@ -744,6 +782,31 @@ func (q *Queue) releaseCondemned() {
 	q.mu.Lock()
 	q.epoch, q.condemned = next, map[string]bool{}
 	q.mu.Unlock()
+	if len(old) > 0 {
+		q.fileFenceHistory = append(q.fileFenceHistory, fileFenceBatch{next, old})
+	}
+}
+
+// New checks cannot start before first, so no check can use these fence
+// entries. As in releaseCondemned, keep large batches out of a single lock hold.
+func (q *Queue) pruneFileFences(first uint64) {
+	keep := 0
+	for _, batch := range q.fileFenceHistory {
+		if batch.epoch > first {
+			break
+		}
+		for chunk := range slices.Chunk(slices.Collect(maps.Keys(batch.files)), pruneBatch) {
+			q.mu.Lock()
+			for _, sha := range chunk {
+				if q.fence[sha] == batch.epoch {
+					delete(q.fence, sha)
+				}
+			}
+			q.mu.Unlock()
+		}
+		keep++
+	}
+	q.fileFenceHistory = slices.Delete(q.fileFenceHistory, 0, keep)
 }
 
 // FilesDropped signals that a sweep can consider files for early removal.
@@ -1003,8 +1066,9 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 		return false, nil
 	}
 	q.mu.RLock()
-	epoch := q.epoch
+	epoch := q.beginFileCheck()
 	q.mu.RUnlock()
+	defer q.endFileCheck(epoch)
 	ok, err := q.cfg.Blobs.Stat(ctx, ref)
 	if err != nil || !ok {
 		return false, err

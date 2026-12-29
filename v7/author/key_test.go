@@ -253,7 +253,7 @@ func TestAdapterPinNeedsOnlyAReason(t *testing.T) {
 	}
 	entry := adapter.Entries["e"]
 	if !slices.Equal(entry.AllowedMachines, []string{"h"}) || entry.RequirementReasons["host"] != "because" {
-		t.Fatalf("pin was not preserved: %+v", entry.spec)
+		t.Fatalf("pin was not preserved: %+v", entry.Spec)
 	}
 	for _, empty := range []string{"", "   "} {
 		doc := strings.Replace(string(fixture), "reason: because", "reason: '"+empty+"'", 1)

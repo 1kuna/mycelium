@@ -131,23 +131,14 @@ func RunChild() {
 		}
 	case "confine":
 		err = confine(os.Args[3], os.Args[4:])
-	case "overlay":
-		// Supervisors from the preceding release pass one pair followed by
-		// the command. They can reach the newly installed child binary.
-		if len(os.Args) < 6 {
-			err = errors.New("an overlay image, an attempt directory and a command are required")
-		} else {
-			args := append([]string{os.Args[3], os.Args[4], "--"}, os.Args[5:]...)
-			err = mountEnvironment(args, false)
-		}
 	case "overlay-open":
 		err = openEnvironmentOverlay(os.Args[3:], int(contract.OverlayStageCount), false)
 	case "overlay-open-volatile":
 		err = openEnvironmentOverlay(os.Args[3:], 1, false)
 	case "overlay-open-npm":
 		err = openEnvironmentOverlay(os.Args[3:], 1, true)
-	case "overlay-set", "overlay-attach":
-		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-attach")
+	case "overlay-attach":
+		err = attachEnvironment(os.Args[3:])
 	default:
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}
@@ -202,6 +193,46 @@ const (
 	faultOverlay  = "overlay_attach_failed"      // private startup status before custody
 	faultCopy     = "image_copy_attach_failed"
 )
+
+// The launcher reports a step, never launchctl's output, which can include
+// the job's environment and paths.
+const (
+	detailDarwinServiceHome = "darwin_service_home"
+	detailDarwinHomeDirs    = "darwin_service_home_dirs"
+	detailDarwinBootstrap   = "darwin_service_home_bootstrap"
+	detailDarwinAgentStatus = "darwin_service_home_status"
+	detailDarwinAgentExit   = "darwin_service_home_agent_exit"
+	detailDarwinSimStatus   = "darwin_simulator_service_status"
+	detailDarwinSimStop     = "darwin_simulator_service_stop"
+	detailDarwinHomeTimeout = "darwin_service_home_timeout"
+)
+
+type darwinServiceHomeError struct{ error }
+
+func (e darwinServiceHomeError) status() launchStatus {
+	detail := detailDarwinServiceHome
+	var exited *exec.ExitError
+	if errors.Is(e.error, context.DeadlineExceeded) {
+		detail = detailDarwinHomeTimeout
+	} else if errors.As(e.error, &exited) {
+		switch exited.ExitCode() {
+		case 2:
+			detail = detailDarwinHomeDirs
+		case 3:
+			detail = detailDarwinBootstrap
+		case 4:
+			detail = detailDarwinAgentStatus
+		case 5:
+			detail = detailDarwinAgentExit
+		case 6:
+			detail = detailDarwinSimStatus
+		case 7:
+			detail = detailDarwinSimStop
+		}
+	}
+	return launchStatus{Code: 125, Fault: faultLauncher, Detail: detail,
+		Resource: launchResource(e.error), Errno: launchErrno(e.error)}
+}
 
 // The worker may itself have inherited files without FD_CLOEXEC. Go's
 // ExtraFiles maps the requested files but doesn't close those other files.
@@ -791,9 +822,6 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	var status *os.File
 	if jobUID {
 		status = os.Stderr
-		if err := prepareDarwinJobLaunch(p); err != nil {
-			return 125, err
-		}
 	} else {
 		syscall.CloseOnExec(3) // members must not hold the status pipe open
 		status = os.NewFile(3, "status")
@@ -806,6 +834,16 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		var ok bool
 		if before, ok = parseGo(line); !ok {
 			return 125, errors.New("the supervisor ended before launch")
+		}
+	}
+	if jobUID {
+		if err := prepareDarwinJobLaunch(p, before); err != nil {
+			var serviceHome darwinServiceHomeError
+			if errors.As(err, &serviceHome) {
+				st := serviceHome.status()
+				return st.Code, json.NewEncoder(status).Encode(st)
+			}
+			return 125, err
 		}
 	}
 	var started []*launchMember

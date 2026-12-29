@@ -337,6 +337,18 @@ def _report_wait(job, previous):
     return notice
 
 
+def _require_result(job, *, extension=False):
+    if job.get("files_expired"):
+        raise APIError(410, json.dumps({
+            "code": "result_expired", "error": "stored job files expired after the retention window"}))
+    if job["state"] == "succeeded":
+        return
+    if extension:
+        raise APIError(409, json.dumps({
+            "code": "job_" + job["state"], "job_id": job["id"], "error": _failure_message(job)}))
+    raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+
+
 def _job_reply(reply: Any) -> dict[str, Any]:
     if not isinstance(reply, dict) or any(
             not isinstance(reply.get(field), str) or not reply[field]
@@ -1008,11 +1020,7 @@ class Client:
                                     "extension": extension, "submission_key": key, "authoring_origin": "extension",
                                     "files": files, **({"after": copy.deepcopy(dict(after))} if after is not None else {})},
                                    timeout=timeout, notify=notify)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "job_" + job["state"], "job_id": job["id"],
-                "error": _failure_message(job)}))
+        _require_result(job, extension=True)
         self.download_results(job, outputs)
         return job
 
@@ -1420,10 +1428,7 @@ class Client:
         Queue/worker paths are never interpreted as local paths.
         """
         job = self.get(job_id)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+        _require_result(job)
         ref = (job.get("output_refs") or {}).get(artifact)
         if ref is None:
             raise APIError(404, json.dumps({"code": "artifact_unknown", "error": "accepted artifact not found"}))
@@ -1440,10 +1445,7 @@ class Client:
         """
         if isinstance(job, str):
             job = self.get(job)
-        if job.get("files_expired"):
-            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-        if job["state"] != "succeeded":
-            raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+        _require_result(job)
         refs = dict(job.get("output_refs") or {})
         fan_out = job.get("fan_out") or {}
         pieces = fan_out.get("results") or {}
@@ -1461,10 +1463,7 @@ class Client:
                         "code": "job_reply_invalid", "error": "queue returned an invalid fan-out piece",
                     }))
                 if child["state"] == "succeeded":
-                    if child.get("files_expired"):
-                        raise APIError(410, json.dumps({
-                            "code": "result_expired", "error": "stored job files expired after the retention window",
-                        }))
+                    _require_result(child)
                     pieces[key] = child
         for key, piece in pieces.items():
             for name, ref in (piece.get("output_refs") or {}).items():
@@ -1553,22 +1552,20 @@ class Client:
                project: str | None = None, since: str | None = None,
                limit: int | None = None, before: str | None = None,
                sections: str | None = None, snapshot: bool = False) -> dict[str, Any]:
-        """Return the compact status view: counts, alert_groups, hyphas, jobs, paused.
+        """Return fleet status with compact job and machine rows.
 
-        The default is a few KB: running/waiting jobs with full IDs and reasons,
-        paused jobs grouped by project and reason with their ids, one row per
-        hypha. snapshot=True returns the summary snapshot shape (full current
-        job and machine objects) for callers that need it; any of full, jobs,
-        limit, before or sections also returns a snapshot. Job reasons are
-        last committed facts; sections="jobs" opts into fresh diagnostic planning.
-        sections accepts a comma-separated selection of jobs,machines,storage,
-        work,health,usage,diagnostics,idle, with current machine state only.
-        full=True restores every existing field and all retained jobs. The queue streams one consistent document;
-        this method materializes the returned dict in client memory.
-        jobs="recent" adds a capacity-sized terminal
-        page; jobs="all" pages history; jobs="active" keeps current/cleanup work.
-        For completion, wait() or wait_many() blocks until a job ends.
-        project/since (queued-at RFC3339) filter jobs only.
+        By default, job rows cover current work. full=True adds plan details,
+        idle slots and detailed machine rows, and defaults to all retained
+        jobs. snapshot=True is accepted for compatibility and uses the same
+        response shape.
+        sections selects comma-separated sections: jobs, machines, health,
+        alerts, work, idle, storage, usage, diagnostics. Selecting machines
+        includes detailed current machine rows.
+        jobs="recent" adds a page of finished jobs. jobs="all" includes
+        retained jobs, and jobs="active" selects current and cleanup work.
+        Use limit and before to page job rows. project and since filter jobs;
+        since accepts a queued-at RFC3339 timestamp or a duration like "2h".
+        Use wait() or wait_many() to wait for completion.
         """
         query = {key: value for key, value in {
             "detail": "full" if full else None, "jobs": jobs, "project": project,

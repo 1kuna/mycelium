@@ -855,15 +855,15 @@ func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, logs)
 	}
-	if len(act.SidecarKeys) != 1 || !slices.Equal(act.SidecarKeys, second.SidecarKeys) {
-		t.Fatalf("sidecar cache holds: %v and %v", act.SidecarKeys, second.SidecarKeys)
+	if len(act.HeldKeys) != 2 || act.HeldKeys[0] != act.Key || !slices.Equal(act.HeldKeys, second.HeldKeys) {
+		t.Fatalf("main and sidecar cache holds: %v and %v", act.HeldKeys, second.HeldKeys)
 	}
-	sidecar := act.SidecarKeys[0]
-	c.Release(act.Key, sidecar)
+	sidecar := act.HeldKeys[1]
+	c.Release(act.HeldKeys...)
 	if err := c.Remove(t.Context(), sidecar); err == nil {
 		t.Fatal("evicted the sidecar environment still held by the second launch")
 	}
-	c.Release(second.Key, sidecar)
+	c.Release(second.HeldKeys...)
 	if err := c.Remove(t.Context(), sidecar); err != nil {
 		t.Fatal(err)
 	}
@@ -1267,7 +1267,7 @@ func TestQualificationRecoversAfterHostFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the failure kept the extension off this machine: %v", err)
 			}
-			c.Release(append(act.SidecarKeys, act.Key)...)
+			c.Release(act.HeldKeys...)
 		})
 	}
 }
