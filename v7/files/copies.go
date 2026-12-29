@@ -1362,7 +1362,7 @@ func (s *Store) shortfall(worker uint64) (uint64, error) {
 	if floor == 0 {
 		floor = Floor(total)
 	}
-	target := max(worker, min(total/5, 150*gib), floor+min(s.Demand(), ^uint64(0)-floor))
+	target := max(worker, cleanLine(total), floor+min(s.Demand(), ^uint64(0)-floor))
 	return target - min(target, free), nil
 }
 
