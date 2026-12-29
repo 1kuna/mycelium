@@ -276,9 +276,11 @@ myce pause JOB --yield --project NAME --reason TEXT   # a running job, through a
 A paused job keeps its ID, key, inputs and queue age, and is left out of
 scheduling. A production start window is suspended while paused. A yield
 stops a running job through the normal save path and waits for its exact
-release; non-resumable work needs `--confirm-restart`. Pausing a parent pauses
-its pieces. HTTP: `POST /api/jobs/JOB/pause` and `/resume` with
-`{"if_revision": N}` from the job's `pause_revision`. Python:
+release; non-resumable work needs `--confirm-restart`. Run `myce pause` again
+to change the reason or end time without resuming. A piece that resumes under
+a paused parent still waits and shows the parent's hold. For
+`POST /api/jobs/JOB/pause` or `/resume`, use the job's `pause_revision` as
+`if_revision` to guard against changes since you read it. Python:
 `client.pause(job_id, project=..., reason=..., yield_=True)` and
 `client.resume(job_id)`.
 

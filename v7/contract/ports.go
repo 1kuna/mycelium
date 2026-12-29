@@ -304,15 +304,29 @@ type HostOff struct {
 
 	Machine        string     `json:"machine"`
 	Device         string     `json:"device,omitempty"` // one device; "" = whole host
+	Owner          string     `json:"owner,omitempty"`  // operator identity for plain maintenance
 	Off            bool       `json:"off"`
 	Reason         string     `json:"reason,omitempty"`
 	ExpectedReturn *time.Time `json:"expected_return,omitempty"`
 	Stop           bool       `json:"stop,omitempty"` // stop current work through the move path
 }
 
+// MaintenanceHold blocks all new work on a host or device until lifted.
+type MaintenanceHold struct {
+	ID             string     `json:"id"`
+	Owner          string     `json:"owner,omitempty"` // empty for an older client
+	Device         string     `json:"device,omitempty"`
+	Reason         string     `json:"reason"`
+	Since          time.Time  `json:"since,omitzero"`
+	ExpectedReturn *time.Time `json:"expected_return,omitempty"`
+}
+
 type HostState struct {
 	AgentHost            bool              `json:"agent_host,omitempty"`
 	Holds                HostHolds         `json:"holds,omitempty"`
+	Maintenance          []MaintenanceHold `json:"maintenance,omitempty"`
+	MaintenanceReleased  bool              `json:"-"`
+	LiftedMaintenance    *MaintenanceHold  `json:"lifted_maintenance,omitempty"`
 	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
 	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
 

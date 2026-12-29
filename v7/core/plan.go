@@ -1044,7 +1044,7 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 		left := map[formUse]int{}
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
-			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && q.takesForm(j, st, left) {
+			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && store.PieceHold(w.jobOr(j.Parent)) == nil && q.takesForm(j, st, left) {
 				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
 					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])

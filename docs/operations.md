@@ -258,8 +258,8 @@ On the hub:
 ```
 
 The first line counts the machines that joined and how many are available. A
-personal machine becomes available when its user steps away. If someone turned
-a machine off, `myce host on HOST` turns it back on. See [status fields](status.md).
+personal machine becomes available when its user steps away. `myce host on HOST`
+releases your maintenance hold. See [status fields](status.md).
 
 ### 6. Run a first job
 
@@ -2091,12 +2091,20 @@ queue host. Status shows the result of each.
 myce host status HOST [--wait] [--history]
 myce host off HOST [--wait] [--timeout 30s]       # finish running work, take no more
 myce host off HOST --stop [--wait]                # take no more; requeue running work
-myce host on HOST                                 # undo off
+myce host on HOST                                 # release your hold
 myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
 myce host profile HOST --shared=false
 myce host off HOST DEVICE --reason TEXT
 myce host on HOST DEVICE
 ```
+
+Plain `host off` keeps one hold per agent session on the host or device.
+`host on` releases that session's hold and shows any remaining owners,
+reasons, creation times where known, and commands to lift them. If holds
+remain and yours could not be released, the command exits nonzero. Older
+clients and shells without an agent session share a separate hold. To lift
+one specific hold, use
+`myce host on HOST --hold ID`. The queue logs explicit maintenance lifts.
 
 For a **timed hold**, name the exceptions once on the machine.
 
@@ -2124,15 +2132,20 @@ If a release needs to check its packages on a machine held for its project, use
 `--only PROJECT,extension-check`. This also allows other projects' package
 checks, which are usually short.
 
-Holds follow the machine ID across departure and rejoin. Before returning
+Timed holds follow the machine ID across departure and rejoin. Before returning
 to a queue release without timed holds, list them with `myce host status HOST`
 for each affected machine. **The old queue stops enforcing them.** Wait for
 expiry or arrange ordinary maintenance first if the restriction must continue.
 The records survive older machine writes. Returning to a supporting release
 restores enforcement until the original deadline.
 
+Before rolling back to a queue without per-session maintenance, record
+the plain holds and coordinate with their owners. The older queue uses one
+reason per host or device. Its next machine write drops the individual records,
+and one `host on` can reopen the host for everyone.
+
 Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Host status shows the installed
+give-up deadlines still apply. Host status shows the installed
 role and slice, interactive reserve, attempts and holds. With `--wait`, host
 maintenance waits for a fresh report proving quiescence. A timeout leaves
 custody as recorded by the queue. See [shared interactive hosts](#shared-interactive-hosts)
