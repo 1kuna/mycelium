@@ -43,7 +43,9 @@ func TestFailedCommandReportsUnkeptFile(t *testing.T) {
 				}
 			}
 			if tc.privacy == "before" {
-				h.api.push(contract.CheckinReply{NoRetainedData: true})
+				h.api.mu.Lock()
+				h.api.noRetainedData = true
+				h.api.mu.Unlock()
 				h.cycle()
 			}
 			if tc.blockRecovery {
@@ -71,8 +73,10 @@ func TestFailedCommandReportsUnkeptFile(t *testing.T) {
 				h.api.jobs = map[string]contract.Job{ref1.Job: {ID: ref1.Job, State: contract.StateFailed,
 					ReleasedAttempts: map[int]string{ref1.Attempt: h.w.cfg.Node.Host}}}
 				h.api.mu.Unlock()
-				if tc.privacy != "" {
-					h.api.push(contract.CheckinReply{NoRetainedData: true})
+				if tc.privacy == "after" {
+					h.api.mu.Lock()
+					h.api.noRetainedData = true
+					h.api.mu.Unlock()
 					h.cycle()
 				}
 				h.w.reclaimPreserved(h.ctx)
