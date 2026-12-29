@@ -226,6 +226,8 @@ func (darwinHost) protectsPublicImages() bool { return true }
 
 type computeMemory struct{}
 
+func (computeMemory) omitsPID(int) bool { return true }
+
 func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
 
 func setOOMScore(int) error { return nil }

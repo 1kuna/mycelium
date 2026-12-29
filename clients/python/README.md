@@ -168,7 +168,7 @@ Cold totals include preparation, load and service once each. Grids before
 version 5 lack per-job residency evidence and remain historical measurements.
 
 Use `mycelium.performance.replay(training_samples(recipes), holdout)`
-for the offline forecast gate. Supply each turn as an arrival and result
+to evaluate forecasts offline. Supply each turn as an arrival and result
 pair with a distinct ID. The arrival gives the model digest, feature tuple
 and prompt size as `bucket`, the same size (`short` or `long`) as `size`,
 `shared`, `cold`, `burst`, `prompt_tokens`, `input_bytes`, output `budget`
@@ -183,11 +183,10 @@ Its costs are `wait_us` and `setup_us` at arrival, including any remaining
 load time. Replay uses the gateway's completion bounds and first-token
 tie break, then scores the selected route's projected median. The result gives
 `output_tokens` and `elapsed_us` by route through the final token.
-A missing elapsed time counts as a timeout. Each size and sharing group
-requires 20 paired turns with every offered route timed. Provisional limits
-for excess latency over the fastest route are 5% median and 10% p90.
-Exact wins and replay with known output length are diagnostics. Arrival-time
-forecast error must also meet the 20% median and 40% p90 limits.
+A missing elapsed time counts as a timeout. The report gives sample counts,
+forecast errors, and excess latency over the fastest measured route for
+each prompt size and sharing group. Exact wins and replay with known output
+length help explain the routing decisions.
 
 ## Run a portable command
 
@@ -328,11 +327,14 @@ Mappings and YAML strings must carry their own environment files.
 - `upload_file`, `submit_and_wait` (keyed, retried) and `download_result`
   move files with size and SHA-256 checks.
 
-Outside waits, a stalled queue can raise `QueueStalledError` (`queue_stalled`,
-a `TimeoutError`). Reads and keyed submissions are safe to repeat.
-`Client(timeout=...)` and `Client(transfer_timeout=...)` set your own bounds.
-Stalled transfers raise `TransferStalledError`. `APIError` keeps the HTTP
-status and body. Unkeyed writes are never replayed.
+Reads and keyed submissions report throttling or a restart on stderr and
+retry until the queue recovers or the caller's deadline expires.
+`Client(timeout=...)` bounds queue calls and `Client(transfer_timeout=...)`
+bounds transfers. A queue that answers progress checks while holding its lock
+can raise `QueueStalledError` (`queue_stalled`, a `TimeoutError`) outside waits.
+Stalled transfers raise `TransferStalledError`. Permanent refusals such as
+failed authorization raise `APIError` immediately with the HTTP status and
+body. Unkeyed writes are never replayed.
 
 ## Installed queue authority
 

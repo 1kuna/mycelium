@@ -139,8 +139,9 @@ temporary file beside its destination and renaming it into place.
    XPU uses cooperative termination and retains its device reservation
    until exact exit is proven.
 
-The worker verifies scoped deletion before settling an item. A deletion
-receipt on the item confirms cleanup of that item's files. The resident's
+The queue verifies and holds a successful item's outputs before the worker
+deletes its copy. The worker verifies scoped deletion before settling an
+item. The deletion receipt confirms cleanup and makes the result available. The resident's
 ordinary custody and cleanup records track its process tree separately.
 Committed results survive worker and queue restart. Work interrupted before
 commit can be replayed with a new attempt number. Use the stable `task_id`

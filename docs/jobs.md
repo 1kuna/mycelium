@@ -133,7 +133,7 @@ advanced:
 | `start_window` / `start_by` | None | Production must start within this window, or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |
 | `require_target` | `false` | Refuse submission unless a qualified target could ever fit it |
-| `pin` | None | `{host \| device \| target: X, reason: "architecture: …"}`: the one hard placement pin |
+| `pin` | None | `{host \| device \| target: X, reason: "reproduce a test failure"}` |
 | `requirement_reasons` | None | Why a resource minimum or required backend exists |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |
 | `preemptible` | `false` | Allow restarting from scratch to free room for higher-priority work or a scarce route |

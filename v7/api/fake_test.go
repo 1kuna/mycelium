@@ -195,12 +195,12 @@ func (f *fakeQueue) Resume(ctx context.Context, id string, r contract.ResumeJobR
 	return f.find(id)
 }
 
-func (f *fakeQueue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
+func (f *fakeQueue) LogPage(ctx context.Context, id string, after int64, rows int) (contract.LogPage, error) {
 	if err := f.enter("Logs"); err != nil {
-		return nil, err
+		return contract.LogPage{}, err
 	}
 	_, err := f.find(id)
-	return nil, err
+	return contract.LogPage{Chunks: []contract.Log{}}, err
 }
 
 func (f *fakeQueue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {

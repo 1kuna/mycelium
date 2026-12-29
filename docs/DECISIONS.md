@@ -59,7 +59,7 @@ The maintainer’s words are in quotes. The [design](design-proposal.md) describ
 ## Development and releases
 
 - 2026-12-22 · “the way we test experimental stuff, it gets proven in a way before it's merged.” On uncommitted work, “mycelium should be able to run everything”. On trying new features, 2026-12-24, “you can enable the features that you added because we need to test them somehow.”
-- 2026-12-13 · “after every few changes, or like before every big release, we do a review”. Risky changes get one independent review. 2026-12-26, “lets cut adversarial reviews for things that arent risky.”
+- Risky changes get one independent review. 2026-12-26, “lets cut adversarial reviews for things that arent risky.”
 - 2026-11-24 · “development should not depend on the fleet so we should instead just minimize those tests to the essentials.”
 - 2026-12-08 · For coordinated contract changes, “switchover period happens at night and we don’t keep a backwards compatibility”. For rolling updates, support the previous release only (2026-11-10).
 - 2026-10-27 and 2026-11-16 · One easy command updates every machine “without emptying them”. Running work continues through [signed updates](operations.md#deploy-a-v7-hotfix).
