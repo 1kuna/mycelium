@@ -1,7 +1,6 @@
 package author
 
 import (
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,76 +9,6 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 )
-
-func TestPortableRequirementsResolveOrKeepOriginal(t *testing.T) {
-	const raw = "pytest==8.4.2\n"
-	const pins = "colorama==0.4.6 ; sys_platform == 'win32'\n" + raw
-	dir, _ := checkout(t, map[string]string{"requirements.txt": raw, "payload.bin": strings.Repeat("x", 5<<20)})
-	t.Chdir(dir)
-	bin := t.TempDir()
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("MYCE_TOKEN", "fixture-secret")
-	uv := filepath.Join(bin, "uv")
-	writeResolver := func(body string) {
-		t.Helper()
-		if err := os.WriteFile(uv, []byte("#!/bin/sh\nset -eu\n"+body), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	submit := func(key string) (contract.Submission, []string) {
-		t.Helper()
-		d := &Discovery{}
-		sub, done, err := Portable(t.Context(), PortableOptions{Command: []string{"python3.12", "-m", "pytest"}, Discovery: d}, contract.Overrides{Key: key})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer done()
-		return sub, d.Notes
-	}
-	writeResolver("test -z \"${MYCE_TOKEN-}\"\ntest \"$(cat)\" = 'pytest==8.4.2'\ncat <<'PINS'\n" + pins + "PINS\n")
-	first, _ := submit("")
-	if _, ok := first.Spec.Files[contract.FirstSourcePart]; !ok {
-		t.Fatal("fixture did not produce multipart source")
-	}
-	if got := first.Spec.Environment.Files["requirements.txt"]; string(got) != pins {
-		t.Fatalf("resolved lock = %q", got)
-	}
-	if err := RecordJob(first.Receipt, contract.Job{ID: "fixture", State: contract.JobState("succeeded")}); err != nil {
-		t.Fatal(err)
-	}
-	writeResolver("exit 1\n")
-	repeat, _ := submit("")
-	if contract.SubmissionFingerprint(first.Spec) != contract.SubmissionFingerprint(repeat.Spec) {
-		t.Error("repeat discarded its resolved requirements")
-	}
-	fallback, notes := submit("fallback")
-	if got := fallback.Spec.Environment.Files["requirements.txt"]; string(got) != raw ||
-		!slices.Contains(notes, "Could not resolve requirements.txt on this computer. Sending the original requirements.") {
-		t.Fatalf("fallback lock = %q, notes = %q", got, notes)
-	}
-	t.Run("installer options", func(t *testing.T) {
-		const input = "--only-binary :all:\n" + raw
-		if err := os.WriteFile("requirements.txt", []byte(input), 0600); err != nil {
-			t.Fatal(err)
-		}
-		writeResolver("cat <<'PINS'\n" + pins + "PINS\n")
-		sub, _ := submit("binary")
-		if string(sub.Spec.Environment.Files["requirements.txt"]) != input {
-			t.Fatal("resolution discarded installer options")
-		}
-	})
-	t.Run("private index environment", func(t *testing.T) {
-		if err := os.WriteFile("requirements.txt", []byte(raw), 0600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("UV_INDEX_URL", "https://index.example.invalid/fixture-private-token/simple")
-		writeResolver("printf '%s\\n' \"--index-url ${UV_INDEX_URL:-unset}\" 'pytest==8.4.2'\n")
-		sub, _ := submit("private")
-		if string(sub.Spec.Environment.Files["requirements.txt"]) != raw {
-			t.Fatal("resolution rewrote requirements with a private index configured")
-		}
-	})
-}
 
 func TestPythonLockVersion(t *testing.T) {
 	for _, tc := range []struct {
@@ -203,7 +132,7 @@ func TestPythonRequirementsRejectUnrelatedAndIncludedFiles(t *testing.T) {
 			t.Errorf("the existing worker validator accepted include %q", include)
 		}
 		err := attachLock(&environment{LockFile: "requirements.txt"}, dir)
-		if err == nil || !strings.Contains(err.Error(), `uv pip compile "requirements.txt" -o requirements.lock`) {
+		if err == nil || !strings.Contains(err.Error(), "self-contained requirements") {
 			t.Errorf("include %q: %v", include, err)
 		}
 	}

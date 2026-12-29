@@ -1,7 +1,6 @@
 package author
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -323,6 +322,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
+	if e.Environment.pythonDefault {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
+	}
 	if empty == "" && (dir != "" || inferred) && !sent.Uncommitted() {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Sending checkout at "+sent.Base[:min(12, len(sent.Base))])
 	}
@@ -399,12 +401,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
-		if _, raw := unresolvedRequirements(locked); e.Environment.pythonDefault && raw != nil {
-			if version := senderPython(ctx, command[0]); version != "" {
-				e.Environment.Python, e.Environment.pythonDefault = version, false
-				cmd.Discovery.Notes = append(cmd.Discovery.Notes, "Using Python "+version+" from this computer. Set .python-version or requires-python in pyproject.toml to choose another.")
-			}
-		}
 		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.spec, command[0])
 			// Command Line Tools also ship xcrun, but lack simctl.
@@ -412,9 +408,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 				requireTool(&e.spec, "xcodebuild")
 			}
 		}
-	}
-	if e.Environment.pythonDefault {
-		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
 	}
 	if err := e.validate(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
@@ -558,7 +551,6 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 }
 
 func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePublish func(contract.Submission) error) (string, receipt, func(), error) {
-	pl.receipts = receipts
 	lockPath := filepath.Join(receipts, "submit.lock")
 	lock := func() (func(), error) { return lockCheckout(ctx, lockPath, pl.Deadline, pl.Name, key) }
 	dirFor := func(key string) string { return filepath.Join(receipts, digest([]string{pl.Project, key})) }
@@ -639,14 +631,6 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	}
 	if ready {
 		return pinSubmission(lockPath, dir, current)
-	}
-	if current.JobID != "" && pl.discovery != nil && sameRequirementsSource(r.Spec, current.Spec) &&
-		!bytes.Equal(r.Spec.Environment.Files["requirements.txt"], current.Spec.Environment.Files["requirements.txt"]) {
-		r.Spec.Environment.Files = current.Spec.Environment.Files
-		r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
-		if err := writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
-			return "", receipt{}, nil, err
-		}
 	}
 	if err := guard.Close(); err != nil {
 		return "", receipt{}, nil, err
