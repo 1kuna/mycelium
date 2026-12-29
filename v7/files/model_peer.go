@@ -145,12 +145,19 @@ func (h hub) copyPeer(ctx context.Context, sharing *modelSharing, peer source, f
 	res.Body = body
 	n, err := copyModel(ctx, res, file, sums, progress, 0, size)
 	h.moved.peer.Add(n)
+	if err == nil {
+		// A completed file can pay for ordinary request latency. A slow
+		// response still spends the allowance before it can earn this back.
+		sharing.waitLeft = min(modelPeerWindow, sharing.waitLeft+50*time.Millisecond)
+	}
 	return n, ref, err
 }
 
 type modelVisibility struct {
-	id    string
-	until time.Time
+	id      string
+	until   time.Time
+	stamp   os.FileInfo
+	receipt publicModelReceipt
 }
 
 func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +182,8 @@ func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	file, ref, model, err := p.models.openPublicModel(id, name)
+	cached := p.publicModel.Load()
+	file, ref, model, err := p.models.openPublicModel(id, name, cached)
 	lock.Release(1)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
@@ -189,21 +197,22 @@ func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {
 	}
 	// Each new snapshot probes with HEAD and gets a fresh anonymous check.
 	// Reuse that answer briefly for GETs in the same snapshot.
-	cached := p.publicModel.Load()
-	if r.Method == http.MethodHead || cached == nil || cached.id != id || !time.Now().Before(cached.until) {
+	if r.Method == http.MethodHead || model != cached || !time.Now().Before(model.until) {
 		started := time.Now()
 		anonymous := p.models.hub
 		anonymous.tokenFile = ""
 		ctx, cancel := context.WithTimeout(r.Context(), 2*recoveryPeriod)
 		defer cancel()
-		if public, err := anonymous.public(ctx, model); err != nil || !public {
+		if public, err := anonymous.public(ctx, model.receipt.Model); err != nil || !public {
 			if cached != nil && cached.id == id {
 				p.publicModel.CompareAndSwap(cached, nil)
 			}
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		p.publicModel.Store(&modelVisibility{id, started.Add(time.Minute)})
+		checked := *model
+		checked.until = started.Add(time.Minute)
+		p.publicModel.Store(&checked)
 	}
 	if file == nil {
 		w.WriteHeader(http.StatusOK)
@@ -213,43 +222,57 @@ func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {
 	serveFile(w, r, file, ref.SizeBytes, &p.moved.served)
 }
 
-func (s *Stager) openPublicModel(id, name string) (*os.File, contract.FileRef, contract.ModelSnapshot, error) {
+func (s *Stager) openPublicModel(id, name string, cached *modelVisibility) (*os.File, contract.FileRef, *modelVisibility, error) {
 	tree := filepath.Join(s.root, "trees", id)
 	var ref contract.FileRef
-	var receiptInfo publicModelReceipt
 	if _, err := os.Stat(tree); err != nil {
-		return nil, ref, contract.ModelSnapshot{}, err
+		return nil, ref, nil, err
 	}
-	receipt, err := os.Open(modelReceipt(s.root, id))
-	if err != nil {
-		return nil, ref, contract.ModelSnapshot{}, err
+	model, err := readModelReceipt(modelReceipt(s.root, id), id, cached)
+	if err != nil || name == "" {
+		return nil, ref, model, err
 	}
-	defer receipt.Close()
-	if err := json.NewDecoder(io.LimitReader(receipt, jsonLimit)).Decode(&receiptInfo); err != nil {
-		return nil, ref, contract.ModelSnapshot{}, err
-	}
-	if validateModel(receiptInfo.Model) != nil || contract.ModelKey(receiptInfo.Model) != "trees/"+id {
-		return nil, ref, contract.ModelSnapshot{}, ErrIntegrity
-	}
-	if name == "" {
-		return nil, ref, receiptInfo.Model, nil
-	}
-	ref = receiptInfo.Files[name]
+	ref = model.receipt.Files[name]
 	if !validRef(ref) {
-		return nil, ref, contract.ModelSnapshot{}, ErrIntegrity
+		return nil, ref, nil, ErrIntegrity
 	}
 	root, err := os.OpenRoot(tree)
 	if err != nil {
-		return nil, ref, contract.ModelSnapshot{}, err
+		return nil, ref, nil, err
 	}
 	defer root.Close()
 	file, err := root.Open(filepath.FromSlash(name))
 	if err != nil {
-		return nil, ref, contract.ModelSnapshot{}, err
+		return nil, ref, nil, err
 	}
 	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() != ref.SizeBytes {
 		file.Close()
-		return nil, ref, contract.ModelSnapshot{}, ErrIntegrity
+		return nil, ref, nil, ErrIntegrity
 	}
-	return file, ref, receiptInfo.Model, nil
+	return file, ref, model, nil
+}
+
+// Checked under the tree lock. A rebuild publishes a new receipt by rename.
+func readModelReceipt(path, id string, cached *modelVisibility) (*modelVisibility, error) {
+	stamp, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if cached != nil && cached.id == id && os.SameFile(stamp, cached.stamp) &&
+		stamp.Size() == cached.stamp.Size() && stamp.ModTime().Equal(cached.stamp.ModTime()) {
+		return cached, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	model := &modelVisibility{id: id, stamp: stamp}
+	if err := json.NewDecoder(io.LimitReader(file, jsonLimit)).Decode(&model.receipt); err != nil {
+		return nil, err
+	}
+	if snapshot := model.receipt.Model; validateModel(snapshot) != nil || contract.ModelKey(snapshot) != "trees/"+id {
+		return nil, ErrIntegrity
+	}
+	return model, nil
 }
