@@ -570,7 +570,16 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 	boot(b, "replacement")
 	workers = append(workers, b)
 	replacement := waitProcess(b, "replacement")
-	replacement.exit(contract.Exit{Code: 37})
+	// Publish the replacement's fault at a fixed point in the scenario.
+	// Its runtime is unrelated to the retiring worker's late settlement.
+	started := b.clock.Now()
+	if err := q.Complete(t.Context(), contract.AttemptResult{
+		Ref: replacement.ref, Machine: "replacement", Session: b.w.session, StartedAt: &started,
+		Outcome: contract.OutcomeJobFault,
+		Cause:   &contract.Cause{Operation: "run", Class: "job", Code: "resident_protocol"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	read := func(id string) contract.Job {
 		row, err := q.Job(t.Context(), id)
 		if err != nil {
@@ -578,7 +587,9 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 		}
 		return row
 	}
-	a.wait(func() bool { return read(item.Job).State == contract.StateFailed }, false, step)
+	if got := read(item.Job); got.State != contract.StateFailed {
+		t.Fatalf("replacement failure left the leased item %s: %s", got.State, got.Reason)
+	}
 	if got := read(job.ID); got.State != contract.StateFailed {
 		t.Fatalf("replacement failure did not settle its pipeline: %s", got.State)
 	}
