@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -23,18 +24,19 @@ func (q *Queue) retireLegacyPipelines() error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.tx(func(w *txn) error {
+		// Fence the whole batch before stop and dependency callbacks run.
+		// Otherwise one item can settle another with a generic failure.
 		for _, id := range ids {
-			w.walk(jobTask{ID: id, Op: stopGrants})
+			w.job(id).State = contract.StateFailed
 		}
-		// Settle roots before their items so a batch cannot acquire a generic
-		// piece failure while its legacy items are being retired.
-		for _, items := range []bool{false, true} {
-			for _, id := range ids {
-				j := w.view(id)
-				if (j.Parent != "") == items && !j.State.Terminal() {
-					q.finish(w, w.job(id), contract.StateFailed, "pipeline_removed", contract.PipelineRemoved)
-				}
+		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+			a := q.attempts[id]
+			if j := q.jobs[a.Ref.Job]; j != nil && j.LegacyPipeline {
+				q.cancelAttempt(w, w.attempt(id))
 			}
+		}
+		for _, id := range ids {
+			q.finish(w, w.job(id), contract.StateFailed, "pipeline_removed", contract.PipelineRemoved)
 		}
 		return nil
 	})
