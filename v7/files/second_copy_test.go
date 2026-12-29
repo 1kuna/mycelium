@@ -992,6 +992,40 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 			}
 		})
 	}
+	t.Run("slow write followed by a pacing rest", func(t *testing.T) {
+		s, c, _, clock := secondCopies(t)
+		s.disk = roomy
+		old := store(t, s, "aged result")
+		copyAll(t, c)
+		clock.Advance(coldMinAge)
+		root, err := c.openShare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		start := clock.Now()
+		ctx := t.Context()
+		copyTurn := newTurn(ctx, advancingCopyClock{clock}, nil, c.background(ctx, root, noPause, always))
+		defer copyTurn.end()
+		const slowWrite = 75 * time.Second
+		copyTurn.work(func() {
+			clock.Advance(slowWrite)
+			forceCold(s)
+		})
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+			if ref == old && clock.Now().Sub(start) != slowWrite {
+				t.Errorf("reclamation waited for the copy's rest: %v", clock.Now().Sub(start))
+			}
+			return verify(root, path, ref, ctx, step)
+		}
+		if err := copyTurn.rest(); err != nil {
+			t.Fatal(err)
+		}
+		assertHot(t, s, old, false)
+		readBlob(t, s, old, "aged result")
+	})
 	t.Run("slow and busy candidates", func(t *testing.T) {
 		s, c, _, clock := secondCopies(t)
 		s.disk = roomy
