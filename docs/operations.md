@@ -400,7 +400,9 @@ Running attempts keep running. The command performs these steps in order.
    stops the deploy, and `prove.log` in the deploy ledger has the output. A Mac
    that is away is passed over if another one passes. `--outage` skips this
    step to restore service.
-4. Requires the `main-quick` results for the main push of this exact commit.
+4. Requires a passing `main-quick` run for this exact commit in this repository.
+   The latest push run on main takes precedence. If there is no such push
+   run, the latest manually dispatched run can satisfy the same checks.
    It doesn't contact the queue, so a fix can ship while the queue is down.
    The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
    macOS runners lack Metal and System Integrity Protection, which their tests
@@ -408,9 +410,9 @@ Running attempts keep running. The command performs these steps in order.
    native macOS tests, every Linux-only test and the largest supported jobs
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
    to 30 minutes for the run to appear, then until it ends. A failed or missing
-   job, or a change of checkout, stops publication. Rerun a failed job on
-   GitHub, then rerun the deploy. If a newer commit replaced the run, deploy
-   that commit.
+   job, an unsuccessful run, or a change of checkout stops publication. Rerun
+   all jobs on GitHub so both required jobs pass in the same attempt. Then
+   rerun the deploy. If a newer commit replaced the run, deploy that commit.
 
    A commit that is not on main, such as a few fixes on top of the live
    version, needs a full run of its own with the same jobs passed. Start it

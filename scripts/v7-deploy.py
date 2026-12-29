@@ -145,32 +145,47 @@ def on_main(commit):
     return descends('origin/main', ancestor=commit)
 
 
-def check_ci(commit, out, deadline, main=True):
-    """Require main-quick's release evidence for this exact commit: from its
-    push to main, or from a run started by hand if it is not on main.
-    Nothing here talks to the queue being replaced."""
-    started = ['--event', 'push', '--branch', 'main'] if main else ['--event', 'workflow_dispatch']
-    gh = ['gh', 'run', '--repo', '1kuna/mycelium']
+def latest_ci_run(commit, event):
+    repo = '1kuna/mycelium'
+    workflow = 'main-quick.yml'
+    fields = ['-f', f'head_sha={commit}', '-f', f'event={event}', '-F', 'per_page=100']
+    if event == 'push':
+        fields += ['-f', 'branch=main']
+    pages = json.loads(run('gh', 'api', '--method', 'GET', '--paginate', '--slurp',
+                           f'repos/{repo}/actions/workflows/{workflow}/runs', *fields))
+    return max((item for page in pages for item in page['workflow_runs']
+                if item['head_sha'] == commit and item['event'] == event
+                and item['path'] == f'.github/workflows/{workflow}'
+                and (item.get('repository') or {}).get('full_name') == repo
+                and (item.get('head_repository') or {}).get('full_name') == repo
+                and (event != 'push' or item['head_branch'] == 'main')),
+               key=lambda item: item['run_number'], default=None)
+
+
+def check_ci(commit, out, deadline):
+    """Require the latest main push, or the latest dispatch if no main push exists."""
     while True:
-        runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', *started,
-                              '--commit', commit, '--limit', '1', '--json', 'databaseId'))
-        if runs:
-            number = runs[0]['databaseId']
-            evidence = json.loads(run(*gh, 'view', str(number), '--json', 'headSha,status,conclusion,jobs'))
-            if evidence['headSha'] != commit:
-                raise ValueError(f'main-quick run {number} is not for {commit}')
-            jobs = {job['name']: job for job in evidence['jobs']}
-            done = [name for name in RELEASE_JOBS if jobs.get(name, {}).get('status') == 'completed']
-            failed = [name for name in done if jobs[name]['conclusion'] != 'success']
+        evidence = latest_ci_run(commit, 'push') or latest_ci_run(commit, 'workflow_dispatch')
+        if evidence:
+            number = evidence['id']
             if evidence['status'] == 'completed':
-                failed += [name for name in RELEASE_JOBS if name not in jobs]
-            if failed and evidence['conclusion'] == 'cancelled':
-                raise ValueError(f'main-quick run {number} for {commit} was cancelled, usually because a newer commit '
-                                 'replaced it; deploy a newer commit')
-            if failed:
-                raise ValueError(f'no passing {", ".join(failed)} check for {commit} in main-quick run {number}')
-            if len(done) == len(RELEASE_JOBS):
-                print(f'ci: {", ".join(done)} passed in main-quick run {number}', file=out, flush=True)
+                if evidence['conclusion'] != 'success':
+                    message = f'main-quick run {number} for {commit} ended with {evidence["conclusion"]}'
+                    if evidence['event'] == 'push' and evidence['conclusion'] == 'cancelled':
+                        message += '; rerun it or deploy a newer commit'
+                    raise ValueError(message)
+                attempt = evidence['run_attempt']
+                pages = json.loads(run('gh', 'api', '--paginate', '--slurp',
+                                       f'repos/1kuna/mycelium/actions/runs/{number}/attempts/{attempt}/jobs?per_page=100'))
+                passed = {job['name'] for page in pages for job in page['jobs']
+                          if job['status'] == 'completed' and job['conclusion'] == 'success'}
+                missing = [name for name in RELEASE_JOBS if name not in passed]
+                if missing:
+                    raise ValueError(f'no passing {", ".join(missing)} check for {commit} in main-quick run {number}')
+                # A push may have appeared while we read the dispatch jobs.
+                if evidence['event'] == 'workflow_dispatch' and latest_ci_run(commit, 'push'):
+                    continue
+                print(f'ci: {", ".join(RELEASE_JOBS)} passed in main-quick run {number}', file=out, flush=True)
                 return
         elif time.monotonic() > deadline:
             raise ValueError(f'main-quick never started for {commit}')
@@ -370,7 +385,7 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
                 check_real_mac(evidence)
                 if proof:
                     proof.result()
-                check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT, target.get('main', True))
+                check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT)
             t = mark('tests', t)
             target.update(artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
             save(intent, target)
