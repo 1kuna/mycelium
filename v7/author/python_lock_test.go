@@ -100,6 +100,7 @@ func TestSavedNamedPythonRequirements(t *testing.T) {
 		"requirements.lock": "packaging==24.2\n",
 		".python-version":   "3.12\n",
 	})
+	t.Chdir(dir)
 	if err := Init(dir, InitOptions{Lock: "requirements.lock", Command: []string{"python", "run.py"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +126,11 @@ func TestPythonRequirementsRejectUnrelatedAndIncludedFiles(t *testing.T) {
 	}
 	for _, include := range []string{"-r base.txt", "-cbase.txt", "--requirement=base.txt", "--constraint base.txt", "-\\\nr base.txt"} {
 		writeFiles(t, dir, map[string]string{"requirements.txt": include + "\n"})
+		legacy := contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: "3.12",
+			Files: map[string][]byte{"requirements.txt": []byte(include + "\n")}}
+		if findings := env.LockFindings(legacy); len(findings) == 0 {
+			t.Errorf("the existing worker validator accepted include %q", include)
+		}
 		err := attachLock(&environment{LockFile: "requirements.txt"}, dir)
 		if err == nil || !strings.Contains(err.Error(), "self-contained requirements") {
 			t.Errorf("include %q: %v", include, err)
