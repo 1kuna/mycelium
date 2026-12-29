@@ -118,7 +118,7 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			if err := runStep(step, "install", "Installing the worker", func() error {
 				s.Authorize(addr, token, pin)
 				if locked {
-					return s.apply(ctx)
+					return s.apply(ctx, false)
 				}
 				return s.Apply(ctx)
 			}); err != nil {
