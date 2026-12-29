@@ -668,6 +668,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
+	if l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU {
+		cause := &contract.Cause{Operation: "launch", Class: "form", Code: contract.CauseFormRefused,
+			Reason: "automatic GPU translation has been retired"}
+		return w.refuse(a, cause, nil)
+	}
 	// A replay can encounter a tighter limit than the original grant.
 	w.mu.Lock()
 	// The adaptive window controls new custody. A smaller window must

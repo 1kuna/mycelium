@@ -1635,30 +1635,13 @@ The queue uses `pour` for placement, delivery and previews. It logs and ignores
 legacy `planner` and `shadow` settings. To roll back, restore the previous
 release with its default planner. Running attempts keep their grants.
 
-`"rebuild_for"` names the GPU platforms that jobs written for another maker may
-run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
-`["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
-written. `"rebuild_projects": ["name"]` limits it to the jobs of those projects:
-any other project's run as written and are never checked, and `[]` means none.
-While the file has a setting this release doesn't know, such as a misspelled one,
-nothing is rebuilt and the queue's log names it. What already runs in a
-rebuilt form finishes, and proofs are kept.
-
-A release from before rebuilt forms counts a rebuilt program's crash against
-the job itself, which also fails production waiting for it. Before going back
-to one after `pour` has been in charge:
-
-1. Set `"rebuild_for": []` and restart the queue role. Older releases don't know
-   `rebuild_projects`, so removing projects there is not enough. That also drops every
-   checkpoint a rebuilt run saved, so those jobs go on from their last save as
-   written, or start over.
-2. Wait until nothing runs in a rebuilt form. In `myce status --sections jobs`,
-   such a job's `execution_target` names a GPU platform its spec doesn't ask for.
-3. Install the older release. It also lets production take a result that was
-   made in a rebuilt form earlier, so run such a job again first if production
-   needs it.
-
-Restart the queue role after changing rebuild settings.
+The queue accepts the old `rebuild_for` and `rebuild_projects` settings for
+configuration compatibility. It ignores them. Historical GPU translation
+records and proofs remain readable. Keep `"rebuild_for": []` if rolling back to
+a release that could start translated jobs. Releases from before translation
+support can accept old translated results as inputs to production. Run those
+producers again as written before production takes their results on such a
+release.
 
 If the planner crashes, nothing new starts, running work goes
 on, and `myce health` shows `planner_failed` with the cause. The queue tries

@@ -55,7 +55,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		if r.m.v.Holds.Blocking(j.v.Project, j.v.Class) != nil {
 			continue
 		}
-		if !r.trial && r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
+		if r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
 			state.Machine = r.m.v.ID
 			p.out.Environments[j.v.ID] = state
@@ -63,7 +63,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			return
 		}
 		refused := r.block != nil && r.block.Code == contract.ReasonDiskHeadroom
-		if r.never != "" || r.trial || r.block != nil && !refused && r.block.Code != contract.ReasonWaitingForRoom {
+		if r.never != "" || r.block != nil && !refused && r.block.Code != contract.ReasonWaitingForRoom {
 			continue
 		}
 		if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
@@ -285,18 +285,15 @@ func (p *pass) claimToBuild(c *claim) {
 	}
 }
 
-// build asks r's machine for the environment r lacks. One for a trial is
-// charged to no job, and goes behind every start.
+// build asks r's machine for the environment r lacks.
 func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation, lost []contract.LostBuilder) {
-	m, v, trial := best.m, best.m.v, j.tier == contract.TrialTier
+	m, v := best.m, best.m.v
 	replaces := p.replaces(j, best)
 	if b := m.breaks(best); b != nil {
 		b.trying = true
 	}
 	if p.out.Build(v.ID, best.missing.Key) == nil {
-		if !trial {
-			m.build.key = best.missing.Key
-		}
+		m.build.key = best.missing.Key
 		if state.State != contract.EnvironmentBuilding {
 			if replaces == "" {
 				if !slices.Contains(m.build.active, best.missing.Key) {
@@ -311,14 +308,7 @@ func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation,
 		b.LostBuilders = lost
 	}
 	b.Replaces = cmp.Or(b.Replaces, replaces)
-	if rebuilt(best.v) {
-		b.Form = &contract.FormBuild{Job: j.v.ID, Work: j.v.Work, Program: kind(j), Variant: contract.VariantKeyOn(*best.v, v.Inventory.KindFor(best.v.Target))}
-	}
-	if trial {
-		if b.Jobs = b.Jobs[:len(b.Jobs)-1]; len(b.Jobs) == 0 {
-			b.DiskWeight = 1
-		}
-	}
+
 }
 
 // prepareToo adds j to what is being prepared for a job of the same shape.

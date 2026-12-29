@@ -310,13 +310,11 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
 		}
-		if !*resolve {
-			if plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
-				fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
-			}
-			for _, note := range cmd.Discovery.Notes {
-				fmt.Fprintln(s.err, "note: "+note)
-			}
+		if !*resolve && plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
+			fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
+		}
+		for _, note := range cmd.Discovery.Notes {
+			fmt.Fprintln(s.err, "note: "+note)
 		}
 		if supplied := cmd.Discovery.Inferred.Supplied; len(supplied) > 0 && !*resolve {
 			fmt.Fprintln(s.err, "Supplied "+strings.Join(supplied, ", ")+".")

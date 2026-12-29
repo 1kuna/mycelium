@@ -44,6 +44,15 @@ type pinnedInstall struct {
 	built   *sourceWheels
 }
 
+var (
+	requirementName   = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*)(\[[^\]]*\])?\s*(==|@)\s*(\S+)\s*(;.*)?$`)
+	requirementHashes = regexp.MustCompile(`(?:[ \t]+--hash(?:=|[ \t]+)[a-zA-Z0-9]+:[a-fA-F0-9]+)+$`)
+)
+
+func withoutHashes(line string) string {
+	return requirementHashes.ReplaceAllString(line, "")
+}
+
 // syncPinnedWheels installs registry pins from archives the worker keeps.
 // uv downloads and unpacks all its wheels at once and discards every
 // unfinished one when it stops, so a large install that keeps being

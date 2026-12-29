@@ -21,7 +21,6 @@ type route struct {
 	never   string                      // why it can never run here
 	block   *contract.Reason            // why it cannot start now, other than room
 	missing *contract.EnvironmentRecipe // has to be built before a start
-	trial   bool                        // unproven: may only run beside the normal route
 	build   bool                        // only the RAM to build missing
 
 	ram       int64
@@ -54,7 +53,6 @@ type route struct {
 	known  bool          // run was measured, not assumed
 	stays  time.Duration // nearly any job there would be done by then
 	away   bool          // not where its author pinned it
-	worse  bool          // a rebuilt form that takes longer than the job's own
 }
 
 // isPrivate says whether everything the attempt touches is deleted after it.
@@ -62,9 +60,7 @@ func isPrivate(j *contract.JobView, v *contract.Variant) bool {
 	return j.Ephemeral || v.LeavesPin()
 }
 
-func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
-
-func worse(r *route) bool { return r.worse }
+func (r *route) open() bool { return r.never == "" && r.block == nil && r.missing == nil }
 
 // route prices form vi of j on m, once per pass.
 func (p *pass) route(j *job, vi int, m *machine) *route {
@@ -73,9 +69,7 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	}
 	cached := &j.routes[m.i*len(j.v.Variants)+vi]
 	if *cached == nil {
-		if *cached = p.unproven(j, vi, m); *cached == nil {
-			*cached = p.price(j, vi, m)
-		}
+		*cached = p.price(j, vi, m)
 	}
 	r := *cached
 	// Keep the cached price independent of starts made during this pass.
@@ -92,28 +86,6 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	return r
 }
 
-// unproven is the route of a rebuilt form that no job may take now, or nil
-// for any other. Only a trial, or the reason a job waits, has a use for its
-// price: they ask price.
-func (p *pass) unproven(j *job, vi int, m *machine) *route {
-	v := &j.v.Variants[vi]
-	if !rebuilt(v) {
-		return nil
-	}
-	e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
-	switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
-	case !ok:
-		r.never, _ = r.j.v.Never(r.v, r.m.v, false)
-		r.never = cmp.Or(r.never, "nothing is rebuilt for it here")
-		return r
-	case e.Refused == "" && e.FormLeft <= 0:
-		r.trial = true
-		r.never, _ = r.j.v.Never(r.v, r.m.v, false)
-		return r
-	}
-	return nil
-}
-
 func (p *pass) price(j *job, vi int, m *machine) *route {
 	est, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
 	if !ok {
@@ -127,7 +99,6 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	v := r.v
-	r.trial = v.Form != nil && v.Form.Check && est.FormLeft <= 0 // a program that follows its files to a borrowed lane is unchanged
 	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
 	r.cores = max(cmp.Or(est.Cores, float64(v.CPUCores), 1), float64(v.MinCPUCores))
 	if limit := j.v.RAMLimit; est.HostSource == contract.MemoryCapacity && limit > 0 && (est.PeakHost == 0 || limit < est.PeakHost) &&
@@ -135,10 +106,6 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		r.est.PeakHost, r.est.HostSource = limit, contract.MemoryHardLimit // its worker holds it to that
 	}
 	if r.never = p.size(r, lane); r.never != "" {
-		return r
-	}
-	if w := j.v.WallTime; v.Form != nil && v.Form.Check && w > 0 && !j.v.Resumable && est.Duration != contract.Unknown && est.Duration > w {
-		r.never = "its rebuilt form takes longer here than its time limit"
 		return r
 	}
 	if v.Cards == 0 && !r.allows(nil) {
@@ -163,18 +130,13 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 	}
 	// A missing model is a prerequisite for GPU admission. Prefetch runs in the background,
 	// so a cold job keeps the device available to work that is already local.
-	if f := m.v.Sample.InputFetch; v.Cards > 0 && f != nil && f.Refusal(j.v.ID) == "" && r.block == nil && r.missing == nil && !r.trial && j.v.State == contract.StateQueued &&
+	if f := m.v.Sample.InputFetch; v.Cards > 0 && f != nil && f.Refusal(j.v.ID) == "" && r.block == nil && r.missing == nil && j.v.State == contract.StateQueued &&
 		j.v.Running == nil && !urgent(j) && !isPrivate(j.v, v) && missingModel(j.v, m) && p.supportsPrefetch(j.v, m) {
 		at := p.soon(m).Add(r.ready)
 		x := p.reason(contract.ReasonPreparing, m.v.ID, &at, "waiting for its model to be cached")
 		if p.waitForProduction(m, j.v, 0, "") {
 			x = p.productionReason(j.v, m.v.ID)
 		}
-		r.block = &x
-	}
-	if r.block == nil && p.now.Before(est.TryAfter) {
-		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
-		x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"
 		r.block = &x
 	}
 	return r
@@ -221,9 +183,6 @@ func (p *pass) takes(r *route) {
 	r.known, r.run, r.spread = e.Duration != contract.Unknown, e.Duration, e.Spread
 	if !r.known {
 		r.run = cmp.Or(r.j.usual, p.typical.run)
-		if x := p.typical.slower[rebuiltKind(r.v)]; x > 0 {
-			r.run = time.Duration(float64(r.run) * x)
-		}
 		r.spread = r.run
 	} else if r.spread == contract.Unknown {
 		r.spread = r.run
@@ -236,7 +195,6 @@ func (p *pass) takes(r *route) {
 			}
 		}
 	}
-	r.worse = !urgent(r.j) && rebuilt(r.v) && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	r.stays = r.run
 	if !r.known && r.j.usual == 0 {
 		r.stays = p.typical.stays
@@ -316,7 +274,6 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	kind := beside(r.est.KindHost)
 	r.ram = beside(r.est.PeakHost)
-	written := r.ram
 	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; kind > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && kind > r.ram) {
 		r.guessed = true
 		if r.est.CheckoutHost {
@@ -357,15 +314,11 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	// Twice what it ran out at is only a guess, so anything past that will do.
 	switch {
 	case r.ram <= most:
-	case r.est.HostSource == contract.MemoryDoubled && !rebuilt(v) && most > clamp(r.est.HostPast):
+	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast):
 		r.ram, r.guessed, r.squeezed = most, true, true
 	case r.last() && r.ram <= could:
 	case r.last():
 		return fmt.Sprintf("it needs about %s and this machine lends %s", gib(r.ram), gib(could))
-	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
-		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
-	case rebuilt(v):
-		return fmt.Sprintf("rebuilt it needs about %s and this machine lends %s", gib(r.ram), gib(most))
 	case tried(r.est.HostSource):
 		r.ram, r.guessed, r.squeezed = most, true, true // the best this machine has may be enough
 	case r.ram > could:
@@ -421,9 +374,6 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if width == 0 {
 		if !tried(r.est.CardSource) {
 			return fmt.Sprintf("it has used %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
-		}
-		if rebuilt(v) {
-			return fmt.Sprintf("rebuilt it needs about %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
 		}
 		width, share, r.squeezed, r.guessed, r.holds = 1, slices.Max(caps), true, true, false
 		if leastCard > clamp(share) { // one card is less than it can work with

@@ -2378,14 +2378,31 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 	}
 }
 
-// A worker updated while it stages a rebuilt job starts the launch over. Its
-// translation is not the one the job was granted under, so it hands it back.
-func TestARebuiltJobRunsUnderItsGrantedTranslation(t *testing.T) {
+// A persisted launch from an older worker cannot start with a missing
+// translation. It must return the grant without executing the command.
+func TestRetiredTranslationCannotRestartOnWorkerUpgrade(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	l := *start(ref1).Launch
+	l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}, "older"
+	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
+	if err := writeRecord(h.root, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	if r, ok := h.report(ref1); h.runner.count() != 0 || !ok || r.Cause == nil || r.Cause.Code != contract.CauseFormRefused {
+		t.Fatalf("retired translation started or gave the wrong refusal: %+v", r)
+	}
+}
+
+func TestOptInRunsUnderItsGrantedTranslation(t *testing.T) {
 	for version, runs := range map[string]bool{anygpu.Version(): true, "earlier": false} {
 		h := newHarness(t)
 		h.cycle()
 		l := *start(ref1).Launch
-		l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}, version
+		l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormCUDAOnMetal, From: "cuda"}, version
 		rec := record{Ref: ref1, Session: h.w.session, Launch: l, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
 		if err := writeRecord(h.root, rec); err != nil {
 			t.Fatal(err)

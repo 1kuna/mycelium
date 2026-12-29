@@ -206,20 +206,6 @@ func (f FormResult) Then(next FormResult, at time.Time) FormResult {
 	return next
 }
 
-// FormBlocker says why a planner may not put a job on form v there, given what
-// is known about it; "" means it may.
-func (v Variant) FormBlocker(e Estimate) string {
-	switch {
-	case v.Form == nil:
-		return ""
-	case e.Refused != "":
-		return e.Refused
-	case v.Form.Check && e.FormLeft <= 0:
-		return "not yet shown to give the same answer there"
-	}
-	return ""
-}
-
 // Trial runs: the ordinary one, and one with rounding-sized noise that shows
 // how far the program's own answer moves.
 const (

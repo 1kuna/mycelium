@@ -265,7 +265,14 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
-	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS)
+	if cmd.Discovery == nil {
+		cmd.Discovery = &Discovery{}
+	}
+	var requirements entry
+	if err := cmd.applyNeeds(&requirements); err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
+	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS, requirements.Needs.Tools...)
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -294,6 +301,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "portable command: "+reason)
 	}
 	e.Run.Env, e.Pieces = variables, pieces
+	e.Needs, e.Disk = requirements.Needs, requirements.Disk
 	if suite.environment.LockFile != "" {
 		e.Environment = suite.environment
 	}
@@ -305,12 +313,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	if !production && suite.supplies("go") {
 		e.defaultGoFlags(ctx, root, tree, o.Inputs)
-	}
-	if cmd.Discovery == nil {
-		cmd.Discovery = &Discovery{}
-	}
-	if err := cmd.applyNeeds(&e); err != nil {
-		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	cmd.Discovery.dir, cmd.Discovery.loose = dir, empty != ""
 	if dir != "" && !names.folders[dir] {
@@ -414,12 +416,31 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		maps.Copy(e.Environment.Files, suite.generated)
 	}
-	if !strings.ContainsAny(command[0], "/\\") {
+	bareCommand := !strings.ContainsAny(command[0], "/\\")
+	if bareCommand || len(e.Needs.Tools) != 0 {
 		locked := e.Environment
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
-		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
+		var workerTools []string
+		e.Needs.Tools = slices.DeleteFunc(e.Needs.Tools, func(tool string) bool {
+			if suite.supplies(tool) || lockedTool(locked, tool, e.Targets) {
+				return true
+			}
+			if packages[tool] != "" {
+				workerTools = append(workerTools, tool)
+			}
+			return false
+		})
+		if len(workerTools) != 0 {
+			missing := strings.Join(workerTools, ", ")
+			note := "could not supply " + missing
+			if locked.LockFile != "" && suite.generated == nil {
+				note = locked.LockFile + " does not supply " + missing
+			}
+			cmd.Discovery.Notes = append(cmd.Discovery.Notes, note+", so the job needs these tools on the worker")
+		}
+		if bareCommand && !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.Spec, command[0])
 			// Command Line Tools also ship xcrun, but lack simctl.
 			if command[0] == "xcrun" && len(command) > 1 && command[1] == "simctl" {

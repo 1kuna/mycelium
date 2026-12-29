@@ -6430,7 +6430,7 @@ func optInTranslationSpec() contract.Spec {
 func TestSubmitOptInTranslation(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Variants, e.cfg.Planner, e.cfg.RebuildFor = buildenv.Variants, pour.New(), []string{}
+	e.cfg.Variants, e.cfg.Planner = buildenv.Variants, pour.New()
 	e.reopen()
 	s := optInTranslationSpec()
 	refuse := func(s contract.Spec, what string) {
@@ -6476,11 +6476,28 @@ func TestSubmitOptInTranslation(t *testing.T) {
 	}
 }
 
+func TestNamingThePlatformKeepsTheOptInKey(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Planner = buildenv.Variants, pour.New()
+	e.reopen()
+	mac := inventory
+	mac.Kind = contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}}
+	mac.Forms, mac.FormVersion = []string{contract.FormCUDAOnMetal}, "fixture"
+	e.checkinInventory(e.clock.Now(), "mac", "session", mac)
+	s := optInTranslationSpec()
+	s.SubmissionKey = "same"
+	first := e.submit(s)
+	s.OnlyPlatform = true
+	if again := e.submit(s); again.ID != first.ID {
+		t.Fatalf("first job %s, named-platform job %s", first.ID, again.ID)
+	}
+}
+
 func TestOptInTranslationRechecksResidency(t *testing.T) {
 	for _, timing := range []string{"before placement", "before delivery"} {
 		t.Run(timing, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Variants, e.cfg.Planner, e.cfg.RebuildFor = buildenv.Variants, pour.New(), []string{}
+			e.cfg.Variants, e.cfg.Planner = buildenv.Variants, pour.New()
 			e.reopen()
 			s := optInTranslationSpec()
 			variants, err := buildenv.Variants(s, nil)

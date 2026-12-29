@@ -519,9 +519,6 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
 	q.shareBuilds(c, reply)
-	if m := q.machines[c.Machine]; m != nil {
-		q.keepRebuilds(m, c, reply)
-	}
 	reply.NeededVersion = demand.version
 	if c.NeededVersion != demand.version {
 		reply.Needed = demand.needed
@@ -1463,6 +1460,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "worker off, held or leaving"
 		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint(d.Launch.Variant):
 			withdrawn = "worker changed since reference placement"
+		case w.jobOr(a.Ref.Job).Spec.Needs.Translate == "" && !contract.WrittenKey(a.VariantKey):
+			withdrawn = "automatic GPU translation is retired"
 		case len(a.RebuiltBy) > 0 && formVersion(a) != formsOf(inv):
 			withdrawn = "worker's GPU translation changed since placement"
 		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:

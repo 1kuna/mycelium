@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -167,43 +166,6 @@ func TestOnlyAttributedEndsTeach(t *testing.T) {
 	}
 }
 
-// A verdict on a form belongs to one kind of work, one form and one version of
-// the feature, on every machine of its kind, and outlives a restart.
-func TestFormVerdict(t *testing.T) {
-	v := cpuVariant
-	v.Target.Platform, v.Form = "cuda", &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
-	at := func(version string, shown bool, refused string) *State {
-		o := obs(0, "a", contract.OutcomePlanned, 0)
-		o.Variant, o.Form = contract.VariantKey(v), &contract.FormResult{Program: "w", Version: version, Shown: shown, Refused: refused}
-		s, restored := &State{}, &State{}
-		s.Fold([]contract.Observation{o}, nil)
-		b, err := json.Marshal(s)
-		if err == nil {
-			err = json.Unmarshal(b, restored)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		return restored
-	}
-	now, other := t0.Add(time.Hour), workInput("")
-	other.Work = "w2"
-	shown := Build(at(anygpu.Version(), true, ""), nil, now)
-	if e := shown.Estimate(workInput(""), v, machine("b", "fp2")); e.FormLeft == 0 {
-		t.Error("shown on one machine, not on another of its kind")
-	}
-	for name, e := range map[string]contract.Estimate{
-		"other work":      shown.Estimate(other, v, machine("a", "fp1")),
-		"as written":      shown.Estimate(workInput(""), cpuVariant, machine("a", "fp1")),
-		"another version": Build(at("old", true, ""), nil, now).Estimate(workInput(""), v, machine("a", "fp1")),
-		"refused":         Build(at(anygpu.Version(), false, "no"), nil, now).Estimate(workInput(""), v, machine("a", "fp1")),
-	} {
-		if e.FormLeft > 0 || (e.Refused != "") != (name == "refused") {
-			t.Errorf("%s: shown %v, refused %q", name, e.FormLeft > 0, e.Refused)
-		}
-	}
-}
-
 // Verdicts under one version of the translation never touch another's, and a
 // machine goes by the version it runs.
 func TestFormVersionsStayApart(t *testing.T) {
@@ -228,8 +190,8 @@ func TestFormVersionsStayApart(t *testing.T) {
 	if e := on("old"); e.FormLeft != 0 || e.Refused != "wrong" {
 		t.Errorf("old = %d left, refused %q", e.FormLeft, e.Refused)
 	}
-	if e := on("slow"); e.Refused != "" || !e.TryAfter.After(t0) {
-		t.Errorf("a failed download = refused %q, next try %v", e.Refused, e.TryAfter)
+	if e := on("slow"); e.Refused != "" {
+		t.Errorf("a failed download = refused %q", e.Refused)
 	}
 }
 
