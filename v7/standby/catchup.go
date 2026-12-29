@@ -3,84 +3,120 @@ package standby
 import (
 	"io"
 	"slices"
+	"sync/atomic"
+	"time"
 
 	"github.com/hashicorp/raft"
 
 	"mycelium/v7/localfs"
 )
 
-// catchup holds a starting point and the log after it while a member takes
-// the full file and then its tail. The starting point's lock protects it.
+const catchupIdle = 30 * time.Second
+
+// The starting point's lock protects the holds and their acknowledged indexes.
 type catchup struct {
 	term    uint64
 	members []raft.Server
-	sending map[*transfer]struct{}
-	waiting map[raft.ServerID]struct{}
+	holds   map[catchupPeer]*catchupHold
 }
 
-type transfer struct {
+type catchupPeer struct {
+	id raft.ServerID
+	at raft.ServerAddress
+}
+
+type catchupHold struct {
+	started  time.Time
+	progress atomic.Int64 // elapsed since started, also read by the snapshot stream
+	through  uint64
+	sending  bool
+}
+
+func (h *catchupHold) idle() bool {
+	return time.Since(h.started)-time.Duration(h.progress.Load()) >= catchupIdle
+}
+
+func (h *catchupHold) advanced() { h.progress.Store(int64(time.Since(h.started))) }
+
+type catchupReader struct {
 	io.Reader
-	stream io.Closer
-	base   *baseStore
+	hold *catchupHold
 }
 
-func (s *transfer) Close() error {
-	err := s.stream.Close()
-	s.base.mu.Lock()
-	delete(s.base.catchup.sending, s)
-	s.base.mu.Unlock()
-	return err
+func (s catchupReader) Read(p []byte) (int, error) {
+	n, err := s.Reader.Read(p)
+	if n > 0 {
+		s.hold.advanced()
+	}
+	return n, err
 }
 
-// retain runs with b.mu held, so compaction cannot move the starting point
-// between opening the file and protecting the log.
-func (b *baseStore) retain(s *transfer) {
-	if b.log == nil {
-		return
-	}
-	r := b.log.part.Load()
-	if r == nil || r.State() != raft.Leader {
-		return
-	}
-	if !b.holding() {
-		if !b.room() {
-			return
-		}
-		b.catchup = catchup{term: r.CurrentTerm(), members: r.GetConfiguration().Configuration().Servers,
-			sending: make(map[*transfer]struct{}), waiting: make(map[raft.ServerID]struct{})}
-	}
-	b.catchup.sending[s] = struct{}{}
-}
-
-// holding runs both before scheduling a snapshot and when it publishes.
-// A new term or membership can leave a replication goroutine without another
-// reply. Disk headroom takes precedence over finishing a transfer.
+// holding runs before scheduling a snapshot and again when it publishes.
 func (b *baseStore) holding() bool {
 	c := &b.catchup
-	if len(c.sending)+len(c.waiting) == 0 {
+	if len(c.holds) == 0 {
 		return false
 	}
 	r := b.log.part.Load()
-	if r.State() == raft.Leader && r.CurrentTerm() == c.term &&
-		slices.Equal(r.GetConfiguration().Configuration().Servers, c.members) && b.room() {
-		return true
+	if r.State() != raft.Leader || r.CurrentTerm() != c.term ||
+		!slices.Equal(r.GetConfiguration().Configuration().Servers, c.members) || !b.room() {
+		*c = catchup{}
+		return false
 	}
-	*c = catchup{}
-	return false
+	for peer, hold := range c.holds {
+		if hold.idle() {
+			delete(c.holds, peer)
+		}
+	}
+	return len(c.holds) > 0
+}
+
+// retain starts at the transport, where Raft supplies the destination. Check
+// the starting point again in case it moved between Open and this RPC.
+func (b *baseStore) retain(peer catchupPeer, req *raft.InstallSnapshotRequest, generation uint64) *catchupHold {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	held := b.holding()
+	r := b.log.part.Load()
+	if r == nil || r.State() != raft.Leader || r.CurrentTerm() != req.Term || b.generation != generation {
+		return nil
+	}
+	members := r.GetConfiguration().Configuration().Servers
+	if !slices.ContainsFunc(members, func(s raft.Server) bool { return s.ID == peer.id && s.Address == peer.at }) {
+		return nil
+	}
+	if !held {
+		if !b.room() {
+			return nil
+		}
+		b.catchup = catchup{term: req.Term, members: members, holds: make(map[catchupPeer]*catchupHold)}
+	}
+	h := &catchupHold{started: time.Now(), through: req.LastLogIndex, sending: true}
+	b.catchup.holds[peer] = h
+	return h
 }
 
 func (t transport) InstallSnapshot(id raft.ServerID, at raft.ServerAddress, req *raft.InstallSnapshotRequest, resp *raft.InstallSnapshotResponse, data io.Reader) error {
-	err := t.NetworkTransport.InstallSnapshot(id, at, req, resp, data)
-	s, ok := data.(*transfer)
-	if err == nil && resp.Success && ok {
-		b := s.base
-		b.mu.Lock()
-		if b.holding() && b.catchup.term == req.Term {
-			if _, sending := b.catchup.sending[s]; sending {
-				b.catchup.waiting[id] = struct{}{}
-			}
+	stream, ok := data.(snapshotStream)
+	if !ok {
+		return t.NetworkTransport.InstallSnapshot(id, at, req, resp, data)
+	}
+	b := t.n.logs.base
+	peer := catchupPeer{id, at}
+	h := b.retain(peer, req, stream.generation)
+	if h == nil {
+		return t.NetworkTransport.InstallSnapshot(id, at, req, resp, data)
+	}
+	err := t.NetworkTransport.InstallSnapshot(id, at, req, resp, catchupReader{data, h})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.holding() && b.catchup.holds[peer] == h {
+		if err != nil || !resp.Success || resp.Term > req.Term {
+			delete(b.catchup.holds, peer)
+		} else {
+			h.sending = false
+			h.advanced()
 		}
-		b.mu.Unlock()
 	}
 	return err
 }
@@ -91,15 +127,20 @@ func (t transport) AppendEntries(id raft.ServerID, at raft.ServerAddress, req *r
 		return err // a heartbeat acknowledges no log entries
 	}
 	b := t.n.logs.base
+	peer := catchupPeer{id, at}
 	b.mu.Lock()
-	if _, ok := b.catchup.waiting[id]; ok && b.catchup.term == req.Term {
+	defer b.mu.Unlock()
+	if h := b.catchup.holds[peer]; h != nil && !h.sending && b.catchup.term == req.Term {
 		through := req.PrevLogEntry + uint64(len(req.Entries))
 		// Leave room for writes arriving as the peer switches to pipelining.
-		if err != nil || !resp.Success || through+t.n.cfg.Trailing/2 >= t.n.Raft.LastIndex() {
-			delete(b.catchup.waiting, id)
+		if err != nil || !resp.Success || resp.Term > req.Term || h.idle() ||
+			through+t.n.cfg.Trailing/2 >= t.n.Raft.LastIndex() {
+			delete(b.catchup.holds, peer)
+		} else if through > h.through {
+			h.through = through
+			h.advanced()
 		}
 	}
-	b.mu.Unlock()
 	return err
 }
 
@@ -108,7 +149,8 @@ func (t transport) AppendEntries(id raft.ServerID, at raft.ServerAddress, req *r
 func (t transport) AppendEntriesPipeline(id raft.ServerID, at raft.ServerAddress) (raft.AppendPipeline, error) {
 	b := t.n.logs.base
 	b.mu.Lock()
-	_, pending := b.catchup.waiting[id]
+	h := b.catchup.holds[catchupPeer{id, at}]
+	pending := h != nil && !h.idle()
 	b.mu.Unlock()
 	if pending {
 		return nil, raft.ErrPipelineReplicationNotSupported

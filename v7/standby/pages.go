@@ -515,14 +515,15 @@ type base struct {
 // machine is the live file. Pages in it may be newer than the recorded entry,
 // and the entries that follow bring the rest there.
 type baseStore struct {
-	queue   *store.Claim
-	live    *pageFile
-	log     *raftLog
-	mu      sync.Mutex
-	catchup catchup
-	room    func() bool
-	fail    func(error)                       // ends the member
-	noted   atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
+	queue      *store.Claim
+	live       *pageFile
+	log        *raftLog
+	mu         sync.Mutex
+	generation uint64 // changes when the starting point moves
+	catchup    catchup
+	room       func() bool
+	fail       func(error)                       // ends the member
+	noted      atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
 }
 
 var (
@@ -592,7 +593,11 @@ func (b *baseStore) save(at base) error {
 	for _, sum := range at.sums {
 		raw = binary.LittleEndian.AppendUint32(raw, sum)
 	}
-	return localfs.WriteDurable(filepath.Join(b.queue.Dir(), baseName), binary.LittleEndian.AppendUint32(raw, pageSum(raw)))
+	if err := localfs.WriteDurable(filepath.Join(b.queue.Dir(), baseName), binary.LittleEndian.AppendUint32(raw, pageSum(raw))); err != nil {
+		return err
+	}
+	b.generation++
+	return nil
 }
 
 // load returns nil before there is a starting point.
@@ -629,6 +634,12 @@ func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
 		return nil, err
 	}
 	return []*raft.SnapshotMeta{&at.SnapshotMeta}, nil
+}
+
+type snapshotStream struct {
+	io.Reader
+	io.Closer
+	generation uint64
 }
 
 // Open has raft send the live file, proven page by page.
@@ -671,9 +682,7 @@ func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
 		w.CloseWithError(err)
 	}()
 	// The file can grow meanwhile. The entries that follow bring the rest.
-	s := &transfer{Reader: io.LimitReader(r, at.Size), stream: r, base: b}
-	b.retain(s)
-	return &at.SnapshotMeta, s, nil
+	return &at.SnapshotMeta, snapshotStream{io.LimitReader(r, at.Size), r, b.generation}, nil
 }
 
 func (b *baseStore) Create(v raft.SnapshotVersion, index, term uint64, c raft.Configuration, ci uint64, _ raft.Transport) (raft.SnapshotSink, error) {

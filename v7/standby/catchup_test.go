@@ -23,68 +23,24 @@ import (
 	"mycelium/v7/store"
 )
 
-// The test uses three real Raft members and databases on loopback. The proxy
-// gates only snapshot RPCs, leaving votes, writes, and heartbeats alone.
+// The proxy gates only snapshots. Writes, votes, and heartbeats continue.
 func TestSnapshotCatchup(t *testing.T) {
+	full := os.Getenv("MYCE_FULL_CATCHUP_TEST") == "1"
 	trailing, size := 16, int64(8<<20)
-	if os.Getenv("MYCE_FULL_CATCHUP_TEST") == "1" {
+	if full {
 		trailing, size = defaultTrailing, 713216*4096
 	}
-	baseline := os.Getenv("MYCE_CATCHUP_BASELINE") == "1"
-	home := Config{ID: "home", Listen: address(t), Queue: take(t, t.TempDir()), Trailing: uint64(trailing)}
-	fillCatchupQueue(t, home.Queue, size)
-	seed(t, home)
-	start := func(c Config) *queue {
-		n, err := Start(c)
-		must(t, err)
-		q := &queue{Node: n}
-		t.Cleanup(func() {
-			if q.Node == nil {
-				return
-			}
-			if q.db != nil {
-				must(t, q.db.Close())
-			}
-			must(t, q.Close())
-		})
-		return q
-	}
-	lead := start(home)
-	lead.lead(t)
-	if !baseline && size < 1<<30 {
-		b := lead.logs.base
-		b.mu.Lock()
-		b.room = func() bool { return true }
-		b.mu.Unlock()
-	}
-	join := func(id string) *queue {
-		q := start(Config{ID: id, Listen: address(t), Queue: take(t, t.TempDir()), Joins: true, Trailing: uint64(trailing)})
-		q.Admit(lead.Raft.CurrentTerm())
-		return q
-	}
-	add := func(q *queue, destination string) {
-		must(t, lead.Raft.AddVoter(q.ID(), raft.ServerAddress(destination), 0, 0).Error())
-	}
-	peer := join("peer")
-	add(peer, peer.cfg.Listen)
+	lead := catchupLeader(t, trailing, size, full)
+	peer := startCatchupMember(t, lead, "peer")
+	must(t, lead.Raft.AddVoter(peer.ID(), raft.ServerAddress(peer.cfg.Listen), 0, 0).Error())
 	waitCaughtUp(t, lead, peer)
 
 	var ids []string
-	submit := func(count int) {
-		for range count {
-			id := fmt.Sprintf("job-%06d", len(ids))
-			_, err := lead.db.Write(func(tx *store.Tx) error {
-				return tx.PutJob(&store.Job{ID: id, Spec: contract.Spec{Project: "lab", SubmissionKey: id}, State: contract.StateQueued})
-			})
-			must(t, err)
-			ids = append(ids, id)
-		}
-		must(t, lead.Confirm())
-	}
+	submit := func(count int) { ids = submitCatchupJobs(t, lead, ids, count) }
 	var recovering Config
-	if size >= 1<<30 {
-		old := join("lost-wal")
-		add(old, old.cfg.Listen)
+	if full {
+		old := startCatchupMember(t, lead, "lost-wal")
+		must(t, lead.Raft.AddVoter(old.ID(), raft.ServerAddress(old.cfg.Listen), 0, 0).Error())
 		waitCaughtUp(t, lead, old)
 		_, err := old.logs.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 		must(t, err)
@@ -101,44 +57,30 @@ func TestSnapshotCatchup(t *testing.T) {
 		recovering = Config{Listen: address(t), Queue: take(t, t.TempDir()), Joins: true, Trailing: uint64(trailing)}
 	}
 	recovering.ID = "next"
-	next := start(recovering)
+	next := startCatchup(t, recovering)
 	next.Admit(lead.Raft.CurrentTerm())
 	at, transfers, copies := catchupProxy(t, next.cfg.Listen)
-	add(next, at)
+	must(t, lead.Raft.AddNonvoter(next.ID(), raft.ServerAddress(at), 0, 0).Error())
 
-	for round := 1; ; round++ {
-		var resume chan bool
-		select {
-		case resume = <-transfers:
-		case <-time.After(time.Minute):
-			t.Fatal("no full snapshot reached the recovering member")
-		}
-		first := lead.Raft.LastIndex()
-		start, err := lead.logs.base.load()
-		must(t, err)
-		submit(trailing + 32)
-		err = lead.Raft.Snapshot().Error()
-		if err != nil && !strings.HasSuffix(err.Error(), raft.ErrNothingNewToSnapshot.Error()) {
-			t.Fatal(err)
-		}
-		now, errAt := lead.logs.base.load()
-		must(t, errAt)
-		if !baseline && now.Index != start.Index {
-			t.Fatalf("starting point moved from %d to %d during transfer", start.Index, now.Index)
-		}
-		t.Logf("full copy %d held across %d new entries and %d confirmed jobs, compaction: %v", round, lead.Raft.LastIndex()-first, trailing+32, err)
-		resume <- true
-		if !baseline || round == 2 {
-			break
-		}
+	resume := gatedSnapshot(t, transfers)
+	first, err := lead.logs.FirstIndex()
+	must(t, err)
+	submit(trailing + 32)
+	err = lead.Raft.Snapshot().Error()
+	if err == nil || !strings.HasSuffix(err.Error(), raft.ErrNothingNewToSnapshot.Error()) {
+		t.Fatalf("compaction while a snapshot was in flight: %v", err)
 	}
-
-	if baseline {
-		select {
-		case <-transfers:
-			t.Logf("full copy %d started with follower applied %d and leader last %d", copies.Load(), next.Raft.AppliedIndex(), lead.Raft.LastIndex())
-		case <-time.After(2 * time.Minute):
-			t.Fatal("baseline did not need a third full copy")
+	trimmed, err := lead.logs.FirstIndex()
+	must(t, err)
+	if trimmed != first {
+		t.Fatalf("first log entry moved from %d to %d during transfer", first, trimmed)
+	}
+	t.Logf("held the first full copy across %d accepted jobs", trailing+32)
+	resume <- true
+	if !full {
+		waitCaughtUp(t, lead, next)
+		if copies.Load() != 1 {
+			t.Fatalf("receiver caught up after %d full copies", copies.Load())
 		}
 		return
 	}
@@ -169,8 +111,6 @@ func TestSnapshotCatchup(t *testing.T) {
 	meta, interrupted, err := lead.logs.base.Open("")
 	must(t, err)
 	defer interrupted.Close()
-	submit(trailing + 32)
-	waitCaughtUp(t, lead, next)
 	request := &raft.InstallSnapshotRequest{
 		RPCHeader:       raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte(lead.ID()), Addr: []byte(lead.cfg.Listen)},
 		SnapshotVersion: meta.Version, Term: lead.Raft.CurrentTerm(), LastLogIndex: meta.Index, LastLogTerm: meta.Term,
@@ -182,12 +122,9 @@ func TestSnapshotCatchup(t *testing.T) {
 		err := lead.trans.(transport).InstallSnapshot(next.ID(), raft.ServerAddress(at), request, &reply, interrupted)
 		aborted <- errors.Join(err, interrupted.Close())
 	}()
-	var resume chan bool
-	select {
-	case resume = <-transfers:
-	case <-time.After(time.Minute):
-		t.Fatal("no second stream to abort")
-	}
+	resume = gatedSnapshot(t, transfers)
+	submit(trailing + 32)
+	waitCaughtUp(t, lead, next)
 	waitForCopies(t, next, 2)
 	before, freeBefore := catchupLogSpace(t, lead)
 	if before > 512<<20 {
@@ -214,10 +151,8 @@ func TestSnapshotCatchup(t *testing.T) {
 
 	waitCaughtUp(t, lead, next)
 	waitForCopies(t, next, 1)
-	if size < 1<<30 {
-		checkRetentionDiskFloor(t, lead)
-		checkRetentionMembership(t, lead, peer)
-	}
+	must(t, lead.Raft.AddVoter(next.ID(), raft.ServerAddress(at), 0, 0).Error())
+	waitCaughtUp(t, lead, next)
 	lead.file.mu.Lock()
 	wantSums := slices.Clone(lead.file.sums)
 	lead.file.mu.Unlock()
@@ -241,17 +176,106 @@ func TestSnapshotCatchup(t *testing.T) {
 				return err
 			}
 			if j == nil || j.Spec.SubmissionKey != id {
-				return fmt.Errorf("confirmed job %q missing after takeover", id)
+				return fmt.Errorf("accepted job %q missing after takeover", id)
 			}
 		}
 		return nil
 	}))
-	t.Logf("page checksums matched and all %d confirmed job IDs survived takeover", len(ids))
-	if size >= 1<<30 {
-		free, total, err := localfs.Usage(next.cfg.Queue.Dir())
-		must(t, err)
-		t.Logf("lab volume used %d of %d bytes after takeover", total-free, total)
+	t.Logf("page checksums matched and all %d accepted job IDs survived takeover", len(ids))
+	free, total, err := localfs.Usage(next.cfg.Queue.Dir())
+	must(t, err)
+	t.Logf("lab volume used %d of %d bytes after takeover", total-free, total)
+}
+
+func TestRemovedMemberCannotHoldSnapshot(t *testing.T) {
+	lead := catchupLeader(t, 16, 8<<20, false)
+	ids := submitCatchupJobs(t, lead, nil, 48)
+	must(t, lead.Raft.Snapshot().Error())
+
+	member := startCatchupMember(t, lead, "removed")
+	at, transfers, _ := catchupProxy(t, member.cfg.Listen)
+	must(t, lead.Raft.AddNonvoter(member.ID(), raft.ServerAddress(at), 0, 0).Error())
+	first := gatedSnapshot(t, transfers)
+	must(t, lead.Raft.RemoveServer(member.ID(), 0, 0).Error())
+	first <- false
+	retry := gatedSnapshot(t, transfers) // Raft makes one final attempt after removal.
+
+	submitCatchupJobs(t, lead, ids, 48)
+	before, err := lead.logs.FirstIndex()
+	must(t, err)
+	must(t, lead.Raft.Snapshot().Error())
+	after, err := lead.logs.FirstIndex()
+	must(t, err)
+	if after <= before {
+		t.Fatalf("removed receiver pinned the log at %d", before)
 	}
+	t.Logf("trimmed the log from %d to %d during the removed receiver's last copy", before, after)
+	retry <- true
+}
+
+func gatedSnapshot(t *testing.T, transfers <-chan chan bool) chan bool {
+	t.Helper()
+	select {
+	case resume := <-transfers:
+		return resume
+	case <-time.After(time.Minute):
+		t.Fatal("no full snapshot reached the receiver")
+		return nil
+	}
+}
+
+func catchupLeader(t *testing.T, trailing int, size int64, full bool) *queue {
+	t.Helper()
+	cfg := Config{ID: "home", Listen: address(t), Queue: take(t, t.TempDir()), Trailing: uint64(trailing)}
+	fillCatchupQueue(t, cfg.Queue, size)
+	seed(t, cfg)
+	lead := startCatchup(t, cfg)
+	lead.lead(t)
+	if !full {
+		b := lead.logs.base
+		b.mu.Lock()
+		b.room = func() bool { return true }
+		b.mu.Unlock()
+	}
+	return lead
+}
+
+func startCatchupMember(t *testing.T, lead *queue, id string) *queue {
+	t.Helper()
+	member := startCatchup(t, Config{ID: id, Listen: address(t), Queue: take(t, t.TempDir()), Joins: true, Trailing: lead.cfg.Trailing})
+	member.Admit(lead.Raft.CurrentTerm())
+	return member
+}
+
+func startCatchup(t *testing.T, cfg Config) *queue {
+	t.Helper()
+	n, err := Start(cfg)
+	must(t, err)
+	q := &queue{Node: n}
+	t.Cleanup(func() {
+		if q.Node == nil {
+			return
+		}
+		if q.db != nil {
+			must(t, q.db.Close())
+		}
+		must(t, q.Close())
+	})
+	return q
+}
+
+func submitCatchupJobs(t *testing.T, lead *queue, ids []string, count int) []string {
+	t.Helper()
+	for range count {
+		id := fmt.Sprintf("job-%06d", len(ids))
+		_, err := lead.db.Write(func(tx *store.Tx) error {
+			return tx.PutJob(&store.Job{ID: id, Spec: contract.Spec{Project: "lab", SubmissionKey: id}, State: contract.StateQueued})
+		})
+		must(t, err)
+		ids = append(ids, id)
+	}
+	must(t, lead.Confirm())
+	return ids
 }
 
 func loseCatchupWAL(t *testing.T, q *queue) Config {
@@ -279,44 +303,6 @@ func loseCatchupWAL(t *testing.T, q *queue) Config {
 		t.Fatalf("missing WAL did not cause a corrupt log refusal: %v", err)
 	}
 	return c
-}
-
-func checkRetentionMembership(t *testing.T, lead, peer *queue) {
-	t.Helper()
-	b := lead.logs.base
-	_, stream, err := b.Open("")
-	must(t, err)
-	defer stream.Close()
-	b.mu.Lock()
-	held := b.holding()
-	b.mu.Unlock()
-	must(t, lead.Raft.DemoteVoter(peer.ID(), 0, 0).Error())
-	b.mu.Lock()
-	released := !b.holding()
-	b.mu.Unlock()
-	must(t, lead.Raft.AddVoter(peer.ID(), raft.ServerAddress(peer.cfg.Listen), 0, 0).Error())
-	if !held || !released {
-		t.Fatalf("membership changed retention: held=%t released=%t", held, released)
-	}
-}
-
-func checkRetentionDiskFloor(t *testing.T, lead *queue) {
-	t.Helper()
-	b := lead.logs.base
-	_, stream, err := b.Open("")
-	must(t, err)
-	defer stream.Close()
-	b.mu.Lock()
-	held := b.holding()
-	room := b.room
-	b.room = func() bool { return false }
-	released := !b.holding()
-	b.room = room
-	stayedReleased := !b.holding()
-	b.mu.Unlock()
-	if !held || !released || !stayedReleased {
-		t.Fatalf("disk floor changed retention: held=%t released=%t stayed released=%t", held, released, stayedReleased)
-	}
 }
 
 func waitForCopies(t *testing.T, receiver *queue, want int) {
