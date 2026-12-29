@@ -40,9 +40,12 @@ func otherForm() contract.Variant {
 // ran and what it went on from. The workers report their newest one instead.
 func TestRandomLivesOfRebuiltWork(t *testing.T) {
 	t.Parallel()
-	from, n := 0, 200
-	if v := os.Getenv("REBUILT_LIVES"); v != "" { // e.g. 0-3000
-		fmt.Sscanf(v, "%d-%d", &from, &n)
+	const corpusSize = 200
+	from, n := 0, corpusSize
+	if v := os.Getenv("REBUILT_LIVES"); v != "" { // e.g. 20-40
+		if count, err := fmt.Sscanf(v, "%d-%d", &from, &n); err != nil || count != 2 || from < 0 || n <= from {
+			t.Fatalf("invalid REBUILT_LIVES range %q: use START-END, with END exclusive", v)
+		}
 	}
 	seen, bads, first := map[string]int{}, map[string]int{}, map[string]string{}
 	for seed := from; seed < n; seed++ {
@@ -57,6 +60,11 @@ func TestRandomLivesOfRebuiltWork(t *testing.T) {
 	}
 	for _, k := range slices.Sorted(maps.Keys(bads)) {
 		t.Errorf("%d x %s\n%s", bads[k], k, first[k])
+	}
+	// A replay of selected seeds checks every invariant for those lives.
+	// Only the full corpus is expected to exercise every transition.
+	if from != 0 || n < corpusSize {
+		return
 	}
 	for _, k := range []string{"updated before delivery", "updated while staging", "updated while running", "turned off while running"} {
 		if seen[k] == 0 {
