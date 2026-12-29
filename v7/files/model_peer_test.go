@@ -43,6 +43,7 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 			var mu sync.Mutex
 			var ranges []string
 			var requests []time.Time
+			var progress ModelProgress
 			dropAt := func(i int) int {
 				if tc.tiny {
 					return i
@@ -71,6 +72,20 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 				if request <= tc.drops {
 					w.Write(data[start : offset*request/tc.drops])
 					w.(http.Flusher).Flush()
+					if tc.tiny {
+						// An HTTP/2 reset can overtake a tiny body on the client.
+						// Cut the stream once staging has actually saved the byte.
+						var report contract.InputFetch
+						progress.Report(&report)
+						for report.Done < uint64(dropAt(request)) {
+							select {
+							case <-r.Context().Done():
+								return
+							case <-time.After(time.Millisecond):
+								progress.Report(&report)
+							}
+						}
+					}
 					panic(http.ErrAbortHandler)
 				}
 				suffix := bytes.Clone(data[start:])
@@ -87,7 +102,9 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 			}
 			defer hub.Close()
 			s := NewStager(t.TempDir(), "", nil, nil, WithHub(hub.URL, "", hub.Client()))
-			path, _, err := s.model(t.Context(), m, t.TempDir(), false)
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			path, _, err := s.model(progress.Track(ctx), m, t.TempDir(), false)
 			if tc.changed {
 				if cause, _ := CauseOf(err); cause.Code != "model_snapshot_mismatch" || len(s.Cached()) != 0 {
 					t.Fatalf("changed response published or unexpected error: %v, %v", s.Cached(), err)
