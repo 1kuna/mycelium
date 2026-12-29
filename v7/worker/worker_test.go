@@ -5043,6 +5043,89 @@ func (r cleanupRunner) RemoveReleasedAttempt(_ context.Context, root string) err
 	return r.remove(root)
 }
 
+type mountedCleanupRunner struct {
+	*fakeRunner
+	root     string
+	detached atomic.Bool
+}
+
+func (r *mountedCleanupRunner) OverlayViewsIdle(root string) error {
+	if root == r.root && !r.detached.Load() {
+		return &localfs.MountBoundaryError{Path: filepath.Join(root, "work", "volume")}
+	}
+	return nil
+}
+
+func TestFinishedTreeWithMountDoesNotBlockAnotherJob(t *testing.T) {
+	for _, preserved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preserved=%t", preserved), func(t *testing.T) {
+			h := makeHarness(t)
+			h.api.custodyProofs = true
+			cfg := h.config()
+			dirs := attemptDirs(h.root, "job-1-1")
+			if err := makeDirs(dirs); err != nil {
+				t.Fatal(err)
+			}
+			if !preserved {
+				path := recordPath(h.root, ref1)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				journal, err := json.Marshal(record{Ref: ref1, Dirs: dirs, Session: "previous", Released: true, DeleteTree: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writeAtomic(path, journal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runner := &mountedCleanupRunner{fakeRunner: h.runner, root: dirs.Root}
+			cfg.Runner = runner
+			h.bootWith(cfg)
+			if preserved {
+				if err := h.w.preserveAttempt(dirs.Root, "fixture custody pending"); err != nil {
+					t.Fatal(err)
+				}
+				h.api.mu.Lock()
+				h.api.jobs = map[string]contract.Job{ref1.Job: {
+					ID: ref1.Job, State: contract.StateSucceeded,
+					Spec: contract.Spec{WorkerData: contract.WorkerDataEphemeral}, ReleasedAttempts: map[int]string{1: h.w.cfg.Node.Host},
+				}}
+				h.api.mu.Unlock()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					h.w.reclaimPreserved(h.ctx)
+				}()
+				defer func() { h.stop(); <-done; h.w.preservedCleanup.Wait() }()
+				h.wait(func() bool {
+					select {
+					case <-done:
+						return true
+					default:
+						return false
+					}
+				}, false, func() {})
+			}
+			h.cycle()
+			h.until(func() bool {
+				r, ok := h.report(ref1)
+				return ok && r.Phase == contract.PhaseExited && r.FilesStay &&
+					strings.Contains(r.Held, filepath.Join(dirs.Work, "volume"))
+			}, false)
+
+			next := contract.AttemptRef{Job: "job-2", Attempt: 1}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(next)}})
+			h.until(h.phase(next, contract.PhaseRunning), false)
+			if _, err := os.Stat(dirs.Root); err != nil {
+				t.Fatalf("blocked attempt folder changed: %v", err)
+			}
+			runner.detached.Store(true)
+			h.untilReleased(ref1, true)
+		})
+	}
+}
+
 func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root can remove the permission fixture")
@@ -6606,6 +6689,7 @@ func TestReclaimedPreservedEphemeralAttemptSendsReceipt(t *testing.T) {
 	}}
 	h.api.mu.Unlock()
 	h.w.reclaimPreserved(h.ctx)
+	h.w.preservedCleanup.Wait()
 	if _, err := os.Stat(dirs.Root); !os.IsNotExist(err) {
 		t.Fatalf("preserved ephemeral tree remains: %v", err)
 	}
