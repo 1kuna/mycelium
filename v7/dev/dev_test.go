@@ -339,17 +339,34 @@ cat detached/r.txt
 	}
 	out.Reset()
 	errOut.Reset()
-	code = Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	code = Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", `
 mkdir input
 cat > adapter.yaml <<'YAML'
 project: example
 entries:
+  archive:
+    needs: {tools: [tar]}
+    source: {directory: input}
+    run:
+      command: [sh, -ec, "echo archived > payload.txt; tar -cf result.tar payload.txt"]
+    outputs: {result.tar: results}
   storage:
     source: {directory: input}
     run:
       command: [sh, -c, "echo kept > r.txt"]
     outputs: {r.txt: results}
 YAML
+set -x
+myce spec check --resolve --entry archive adapter.yaml > preview.json
+grep 'verified after submission' preview.json
+myce run --adapter adapter.yaml --entry archive --wait --out result
+tar -xOf result/result.tar payload.txt > archived.txt
+grep -Fx archived archived.txt
+myce spec check --resolve --entry archive adapter.yaml > verified.json
+grep '"reason": "eligible"' verified.json
+
 myce run --adapter adapter.yaml --entry storage > receipt.json
 job=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' receipt.json)
 myce status "$job" --json >/dev/null
@@ -592,39 +609,6 @@ func mustGlob(t *testing.T, pattern string) []string {
 		t.Fatal(err)
 	}
 	return matches
-}
-
-func TestDevResolvesAndPlacesJobThatNeedsTar(t *testing.T) {
-	useDevCLI(t)
-	t.Chdir(t.TempDir())
-	if err := os.WriteFile("adapter.yaml", []byte(`project: example
-entries:
-  archive:
-    needs: {tools: [tar]}
-    source: {directory: input}
-    run:
-      command: [sh, -ec, "echo archived > payload.txt; tar -cf result.tar payload.txt"]
-    outputs: {result.tar: results}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir("input", 0o700); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	var out, errOut bytes.Buffer
-	code := Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", `
-myce spec check --resolve --entry archive adapter.yaml > preview.json
-grep 'verified after submission' preview.json
-myce run --adapter adapter.yaml --entry archive --wait --out result
-tar -xOf result/result.tar payload.txt
-myce spec check --resolve --entry archive adapter.yaml > verified.json
-grep '"reason": "eligible"' verified.json
-`}, strings.NewReader(""), &out, &errOut)
-	if code != 0 || !strings.Contains(out.String(), "\narchived\n") {
-		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, &out, &errOut)
-	}
 }
 
 func TestDevRetriesUsingVerifiedSourceDigest(t *testing.T) {
