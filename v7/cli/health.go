@@ -216,6 +216,10 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 				}
 				fmt.Fprintf(&text, "  DOWN: its worker has not checked in %s. The worker starts again by itself while the computer is on; its own log says what it is waiting for (journalctl --user -u myce-worker on Linux, ~/.local/share/mycelium/worker/service.log on a Mac).\n", seen)
 			}
+			for _, hold := range m.UnconfirmedReleases {
+				fmt.Fprintf(&text, "  Release unconfirmed for attempt %s/%d on %s after %s. Check this worker's log for custody or check-in errors.\n",
+					hold.Ref.Job, hold.Ref.Attempt, strings.Join(hold.Devices, ", "), report.Now.Sub(hold.Since).Round(time.Second))
+			}
 			if l := m.Leftover; l != nil {
 				fmt.Fprintf(&text, "  Clearing a stopped environment setup: %s.", l.Cause.Reason)
 				if l.Next != "" {
