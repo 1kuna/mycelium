@@ -1168,7 +1168,8 @@ func pause(ctx context.Context, s stdio, args []string) error {
 		r.Project = author.KnownCheckoutProject(ctx)
 	}
 	if r.Project == "" || r.Project != j.Spec.Project {
-		return fmt.Errorf("job %s belongs to project %q. Add %s to pause it", j.ID, j.Spec.Project, shellWords([]string{"--project", j.Spec.Project}))
+		return fmt.Errorf("job %s belongs to project %q. To pause it, run %s", j.ID, j.Spec.Project,
+			projectControlRetry(f, j.Spec.Project, []string{j.ID}))
 	}
 	r.IfRevision = &j.PauseRevision
 	if r.Yield { // a yield applies only to the attempt observed here
@@ -1270,19 +1271,35 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	// exact IDs so an ambiguous prefix cannot change meaning after the check.
 	ids := make([]string, 0, f.NArg())
 	seen := make(map[string]bool)
+	byProject := make(map[string][]string)
+	var projects []string
+	var mismatch string
 	for _, id := range f.Args() {
 		j, err := c.Job(ctx, id, "")
 		if err != nil {
 			return err
 		}
-		if *project == "" || *project != j.Spec.Project {
-			return fmt.Errorf("job %s belongs to project %q. To cancel it, run %s", j.ID, j.Spec.Project,
-				shellWords([]string{"myce", "cancel", j.ID, "--project", j.Spec.Project}))
-		}
 		if !seen[j.ID] {
 			seen[j.ID] = true
 			ids = append(ids, j.ID)
+			if len(byProject[j.Spec.Project]) == 0 {
+				projects = append(projects, j.Spec.Project)
+			}
+			byProject[j.Spec.Project] = append(byProject[j.Spec.Project], j.ID)
 		}
+		if mismatch == "" && (*project == "" || *project != j.Spec.Project) {
+			mismatch = fmt.Sprintf("job %s belongs to project %q.", j.ID, j.Spec.Project)
+		}
+	}
+	if mismatch != "" {
+		var retries []string
+		for _, name := range projects {
+			retries = append(retries, projectControlRetry(f, name, byProject[name]))
+		}
+		if len(retries) == 1 {
+			return fmt.Errorf("%s To cancel, run %s", mismatch, retries[0])
+		}
+		return fmt.Errorf("%s To cancel, run one command per project:\n%s", mismatch, strings.Join(retries, "\n"))
 	}
 	acks := make([]contract.Cancellation, 0, len(ids))
 	var result error
@@ -1298,6 +1315,27 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 		result = errors.Join(result, finishCancellation(ctx, s.out, c, ack, *project, *confirm))
 	}
 	return result
+}
+
+func projectControlRetry(f *flag.FlagSet, project string, ids []string) string {
+	command := append([]string{"myce", f.Name()}, ids...)
+	command = append(command, "--project", project)
+	f.Visit(func(option *flag.Flag) {
+		switch option.Name {
+		case "project", "token":
+		case "wait", "yield", "confirm-restart":
+			if option.Value.String() == "true" {
+				command = append(command, "--"+option.Name)
+			}
+		default:
+			command = append(command, "--"+option.Name, option.Value.String())
+		}
+	})
+	// Keep a caller-supplied multiline pause reason inside its shell quotes.
+	for i, word := range command {
+		command[i] = shellWord(word)
+	}
+	return strings.Join(command, " ")
 }
 
 func finishCancellation(ctx context.Context, out io.Writer, c *client.Client, ack contract.Cancellation, project string, confirm bool) error {

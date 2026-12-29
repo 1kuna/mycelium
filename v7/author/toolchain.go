@@ -543,10 +543,14 @@ func CheckoutProject(ctx context.Context) string {
 // before a command can change a job. The submission default supplies no evidence.
 func KnownCheckoutProject(ctx context.Context) string {
 	root := checkoutRoot(ctx)
-	if root == "" {
-		return ""
+	loose := root == ""
+	if loose {
+		root, _ = os.Getwd()
+		if root == "" || adapterAncestor(root) == "" {
+			return ""
+		}
 	}
-	name, _, _ := knownProject(root, false)
+	name, _, _ := knownProject(root, loose)
 	return name
 }
 

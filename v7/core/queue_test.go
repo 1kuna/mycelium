@@ -779,7 +779,7 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 	ordinary, err := q.Submit(ctx, contract.SubmitRequest{Spec: s})
 	must(t, err)
 	ordinaryChild := ordinary.FanOut.Children[0]
-	_, err = c.Cancel(ctx, ordinaryChild)
+	_, err = c.CancelInProject(ctx, ordinaryChild, s.Project)
 	must(t, err)
 	if _, err := c.WithdrawReplica(ctx, ordinaryChild); code(err) != "replica_not_queued" {
 		t.Fatalf("withdrawal accepted a cancelled ordinary piece: %v", err)

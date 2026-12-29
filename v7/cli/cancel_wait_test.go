@@ -88,23 +88,36 @@ func TestCancelPendingGivesRetryForAcknowledgedJob(t *testing.T) {
 func TestCancelChecksEveryJobProjectBeforeSending(t *testing.T) {
 	home := project(t)
 	unknown := t.TempDir()
-	unnamed := t.TempDir()
-	if err := os.WriteFile(filepath.Join(unnamed, "README"), nil, 0o600); err != nil {
+	adapter := filepath.Join(unknown, "adapter")
+	subfolder := filepath.Join(adapter, "subfolder")
+	if err := os.MkdirAll(filepath.Join(adapter, ".mycelium"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	commitProject(t, unnamed)
+	if err := os.Mkdir(subfolder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adapter, ".mycelium", "adapter.yaml"), []byte("project: example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name, dir, refusal string
-		args, cancelled    []string
+		name, dir                string
+		args, refusal, cancelled []string
 	}{
 		{name: "own", dir: home, args: []string{"local"}, cancelled: []string{"local-job"}},
-		{name: "foreign", dir: home, args: []string{"foreign-job"}, refusal: "myce cancel foreign-job --project other"},
-		{name: "unknown checkout", dir: unknown, args: []string{"local-job"}, refusal: "myce cancel local-job --project example"},
-		{name: "unnamed temporary checkout", dir: unnamed, args: []string{"default-job"}, refusal: "myce cancel default-job --project default"},
+		{name: "loose adapter subfolder", dir: subfolder, args: []string{"local"}, cancelled: []string{"local-job"}},
+		{name: "foreign", dir: home, args: []string{"foreign-job"}, refusal: []string{"myce cancel foreign-job --project other"}},
+		{name: "unknown folder", dir: unknown, args: []string{"local-job"}, refusal: []string{"myce cancel local-job --project example"}},
+		{name: "default job from unknown folder", dir: unknown, args: []string{"default-job"}, refusal: []string{"myce cancel default-job --project default"}},
 		{name: "explicit", dir: unknown, args: []string{"foreign-job", "--project", "other"}, cancelled: []string{"foreign-job"}},
-		{name: "explicit mismatch", dir: home, args: []string{"foreign-job", "--project", "wrong"}, refusal: "myce cancel foreign-job --project other"},
-		{name: "mixed batch", dir: home, args: []string{"local-job", "foreign-job"}, refusal: "myce cancel foreign-job --project other"},
-		{name: "unknown job in batch", dir: home, args: []string{"local-job", "missing-job"}, refusal: contract.CodeJobUnknown},
+		{name: "explicit mismatch", dir: home, args: []string{"foreign-job", "--project", "wrong"}, refusal: []string{"myce cancel foreign-job --project other"}},
+		{name: "same-project batch refusal", dir: unknown, args: []string{"local", "second-job", "--wait", "--timeout", "30s"}, refusal: []string{
+			"myce cancel local-job second-job --project example --timeout 30s --wait",
+		}},
+		{name: "mixed batch", dir: home, args: []string{"local-job", "foreign-job", "second-job", "--wait", "--timeout", "30s"}, refusal: []string{
+			"myce cancel local-job second-job --project example --timeout 30s --wait",
+			"myce cancel foreign-job --project other --timeout 30s --wait",
+		}},
+		{name: "unknown job in batch", dir: home, args: []string{"local-job", "missing-job"}, refusal: []string{contract.CodeJobUnknown}},
 		{name: "own batch", dir: home, args: []string{"local", "second-job", "local-job"}, cancelled: []string{"local-job", "second-job"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,9 +128,14 @@ func TestCancelChecksEveryJobProjectBeforeSending(t *testing.T) {
 			}
 			f.cancel = contract.Cancellation{WillNotRun: true, Release: ptr("confirmed")}
 			out, diagnostic, code := runCLI(t, url, "", append([]string{"cancel"}, tc.args...)...)
-			if tc.refusal != "" {
-				if code == 0 || out != "" || !strings.Contains(diagnostic, tc.refusal) {
+			if len(tc.refusal) != 0 {
+				if code == 0 || out != "" {
 					t.Fatalf("exit %d: %q %q", code, out, diagnostic)
+				}
+				for _, want := range tc.refusal {
+					if !strings.Contains(diagnostic, want) {
+						t.Fatalf("refusal %q is missing %q", diagnostic, want)
+					}
 				}
 			} else if code != 0 || strings.Count(out, "\n") != len(tc.cancelled) {
 				t.Fatalf("exit %d: %q %q", code, out, diagnostic)
@@ -141,8 +159,10 @@ func TestPauseRequiresOwningProject(t *testing.T) {
 	t.Chdir(project(t))
 	f, url := newFake(t)
 	f.add(contract.Job{ID: "foreign-job", Spec: contract.Spec{Project: "other"}})
-	out, diagnostic, code := runCLI(t, url, "", "pause", "foreign-job", "--reason", "fixture")
-	if code == 0 || out != "" || !strings.Contains(diagnostic, "--project other") {
+	args := []string{"pause", "foreign-job", "--reason", "fixture reason\nsecond line", "--until", "2030-01-01T00:00:00Z", "--yield", "--confirm-restart"}
+	out, diagnostic, code := runCLI(t, url, "", args...)
+	want := "myce pause foreign-job --project other --confirm-restart --reason 'fixture reason\nsecond line' --until '2030-01-01T00:00:00Z' --yield"
+	if code == 0 || out != "" || !strings.Contains(diagnostic, want) {
 		t.Fatalf("exit %d: %q %q", code, out, diagnostic)
 	}
 	f.mu.Lock()
@@ -151,7 +171,7 @@ func TestPauseRequiresOwningProject(t *testing.T) {
 	if posted {
 		t.Fatal("sent a pause for another project")
 	}
-	out, diagnostic, code = runCLI(t, url, "", "pause", "foreign-job", "--reason", "fixture", "--project", "other")
+	out, diagnostic, code = runCLI(t, url, "", append(args, "--project", "other")...)
 	if code != 0 || !strings.Contains(out, `"project":"other"`) {
 		t.Fatalf("explicit pause exited %d: %q %q", code, out, diagnostic)
 	}

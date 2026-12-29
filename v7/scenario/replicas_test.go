@@ -305,7 +305,7 @@ func TestSpareReplicaLeavesTheOnlyUsableCard(t *testing.T) {
 		t.Fatal("a spare replica stopped running work")
 	}
 	load("ordinary", false, short)
-	if _, err := f.c.Cancel(f.ctx, waiting); err != nil {
+	if _, err := f.c.CancelInProject(f.ctx, waiting, batch.Project); err != nil {
 		t.Fatal(err)
 	}
 	f.step()
@@ -403,7 +403,7 @@ func TestPreviewChoosesWhereToLoad(t *testing.T) {
 	sets[0].Run.Command = []string{"other-engine"}
 	check(onCUDA, refused, stuck)
 	sets[0] = recipe("cuda")
-	if _, err := f.c.Cancel(f.ctx, refused); err != nil {
+	if _, err := f.c.CancelInProject(f.ctx, refused, recipe("cuda").Project); err != nil {
 		t.Fatal(err)
 	}
 	f.step()
@@ -422,7 +422,7 @@ func TestPreviewChoosesWhereToLoad(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := f.c.Cancel(f.ctx, stuck); err != nil {
+	if _, err := f.c.CancelInProject(f.ctx, stuck, recipe("xpu").Project); err != nil {
 		t.Fatal(err)
 	}
 	f.step()
@@ -453,7 +453,7 @@ func TestReplicaResizeBeforeRelease(t *testing.T) {
 	if m.stopped(child) != nil || f.state(next) != contract.StateQueued {
 		t.Fatal("replacement must wait for explicit release")
 	}
-	if _, err := f.c.Cancel(f.ctx, old.ID); err != nil {
+	if _, err := f.c.CancelInProject(f.ctx, old.ID, old.Spec.Project); err != nil {
 		t.Fatal(err)
 	}
 	f.until("old engine draining", func() bool { return m.stopped(child) != nil })
@@ -978,7 +978,7 @@ func TestStoppedRunsRaiseDeclaredMemory(t *testing.T) {
 	declared := m.attempt(first).launch.Expected["ram"]
 	m.attempt(first).foot = declared / 2
 	f.step()
-	if _, err := f.c.Cancel(f.ctx, first); err != nil {
+	if _, err := f.c.CancelInProject(f.ctx, first, s.Project); err != nil {
 		t.Fatal(err)
 	}
 	f.until("engine released", func() bool { return m.stopped(first) != nil })
