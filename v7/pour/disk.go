@@ -64,7 +64,7 @@ type writes struct {
 }
 
 func newDisk(m *contract.MachineView) disk {
-	d := disk{freed: m.DiskLeaving, vols: map[string]vol{}, have: map[string]bool{}, coming: map[string]uint64{}, private: map[contract.AttemptRef]uint64{}, copies: map[string]copying{}}
+	d := disk{freed: m.DiskLeaving, vols: map[string]vol{}, have: make(map[string]bool, len(m.Cached)+len(m.Ready)), coming: map[string]uint64{}, private: map[contract.AttemptRef]uint64{}, copies: map[string]copying{}}
 	var least *contract.DiskVolume
 	for i := range m.Sample.Disk {
 		v := &m.Sample.Disk[i]

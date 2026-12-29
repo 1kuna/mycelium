@@ -778,7 +778,6 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 
 func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, error) {
 	v, live := q.liveView(now, seq)
-	ports := q.portAdvice
 	if len(q.attempts) > 0 {
 		// Snapshot the same immutable rows as the readings. Only resolve
 		// needs the staging manifests, and only after releasing q.mu.
@@ -800,13 +799,6 @@ func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, e
 		})
 	}
 	unlock()
-	if ports != nil {
-		for i := range v.Jobs {
-			j := &v.Jobs[i]
-			j.VariantAdvice = ports(j.ID, j.VariantAdvice)
-		}
-	}
-
 	v.ResultRetention = q.resultRetention()
 	err := q.appendRetainedJobs(&v, live)
 	for i := range v.Jobs {

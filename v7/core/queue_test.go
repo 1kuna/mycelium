@@ -831,22 +831,10 @@ func TestViewKeepsJobsAcrossRetentionTransition(t *testing.T) {
 					t.Fatalf("expected two jobs before change: %+v", before.Jobs)
 				}
 
-				captured, read := make(chan struct{}), make(chan struct{})
-				unblockRead := sync.OnceFunc(func() { close(read) })
+				synctest.Wait() // finish the initial plan before blocking the retained read
+				e.q.retained.mu.Lock()
+				unblockRead := sync.OnceFunc(e.q.retained.mu.Unlock)
 				defer unblockRead()
-				afterSnapshot := sync.OnceFunc(func() {
-					close(captured)
-					<-read
-				})
-				synctest.Wait() // the initial plan must leave the advice hook alone
-				e.q.mu.Lock()
-				e.q.portAdvice = func(id string, advice []string) []string {
-					if id == anchor.ID {
-						afterSnapshot()
-					}
-					return advice
-				}
-				e.q.mu.Unlock()
 
 				var changeErr error
 				commit := make(chan struct{})
@@ -879,11 +867,6 @@ func TestViewKeepsJobsAcrossRetentionTransition(t *testing.T) {
 					synctest.Wait()
 					must(t, changeErr)
 				} else {
-					select {
-					case <-captured:
-					default:
-						t.Fatal("view did not capture the live jobs")
-					}
 					must(t, change())
 				}
 				unblockRead()
