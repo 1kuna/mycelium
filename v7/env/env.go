@@ -1270,6 +1270,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 						verdict.err = err
 						failure := buildFailure(contract.CauseEnvironmentBuildFailed, verdict.detail, verdict)
 						failure.Cause.Class = "job"
+						failure.Cause.Reason = verdict.why
 						return failure
 					}
 				}
