@@ -664,6 +664,7 @@ func BenchmarkRelease34000LegacyKeeps(b *testing.B) {
 		if entries := w.keeper.Entries(); len(entries) != 0 {
 			b.Fatalf("%d kept names remain", len(entries))
 		}
+		b.StartTimer()
 	}
 }
 
