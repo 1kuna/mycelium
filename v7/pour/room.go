@@ -87,7 +87,8 @@ type hold struct {
 	back   bool              // started to be put back when a bigger job is ready
 	disk   uint64            // what it gives back there once it has gone
 
-	forAdmission bool // stopped by this proposed replica set
+	buildRoom    int64 // free RAM already claimed by builds when this job was placed
+	forAdmission bool  // stopped by this proposed replica set
 }
 
 func (h *hold) id() string {
