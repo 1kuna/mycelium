@@ -159,8 +159,7 @@ func (inv Inventory) SupportsTargetedStaging() bool {
 	return inv.TargetedIsolatedStaging && inv.IsolatedEnvironmentBuilds == "ready"
 }
 
-// StorageMachine is the storage role of a machine its operator set aside
-// to keep the fleet's files: the queue prefers it for kept copies.
+// StorageMachine offers the worker's reservation for the fleet's kept files.
 const StorageMachine = "storage"
 
 // RetainsData governs storage offers and worker file lifetime. A live

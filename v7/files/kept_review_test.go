@@ -23,7 +23,7 @@ func (f *fleet) lend(via, root string) *fleetWorker {
 	}
 	f.t.Cleanup(func() { peers.Close() })
 	w := &fleetWorker{cache: root, stager: NewStager(root, "", tr, NewSweeper(lent)), peers: peers}
-	w.keeper = w.stager.Keep(lent)
+	w.keeper = w.stager.Keep(true)
 	w.r = &reporter{base: f.q.srv.URL, token: "secret-token", hc: f.q.srv.Client(), dir: filepath.Join(root, "files"), moved: moved,
 		keeper: w.keeper, marker: filepath.Join(root, diskMarker),
 		report: contract.Holdings{Machine: via + "+storage", Via: via, Session: randomName(), Storage: true, Peer: peers.Endpoint()}}

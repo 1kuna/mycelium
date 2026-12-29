@@ -270,13 +270,13 @@ func appendUnique(dst, src []string) []string {
 	return dst
 }
 
-// A temporary local filesystem error leaves the journal in place. Try at
-// the normal contact period and preserve it if this process shuts down.
+// A temporary local filesystem error leaves the journal in place.
 func (w *worker) retryCustody(a *attempt, op func() error) bool {
 	return w.retryCustodyWhile(w.ctx, a, op)
 }
 
 func (w *worker) retryCustodyWhile(ctx context.Context, a *attempt, op func() error) bool {
+	var previousReason string
 	for failed := false; ; failed = true {
 		err := op()
 		var mount *localfs.MountBoundaryError
@@ -292,20 +292,26 @@ func (w *worker) retryCustodyWhile(ctx context.Context, a *attempt, op func() er
 		if err == nil {
 			return true
 		}
-		if atMount {
-			if changed {
+		reason := err.Error()
+		if reason != previousReason {
+			if atMount || w.cfg.Cluster == "" {
 				log.Printf("worker: %v: deletion pending: %v", a.ref, err)
-				w.poke()
+			} else {
+				log.Printf("worker: %v: custody update pending: %v", a.ref, err)
 			}
-		} else if w.cfg.Cluster == "" {
-			log.Printf("worker: %v: deletion pending: %v", a.ref, err)
-		} else {
-			log.Printf("worker: %v: custody update pending: %v", a.ref, err)
+			previousReason = reason
+		}
+		if changed {
+			w.poke()
+		}
+		period := w.currentPeriod()
+		if failed && (atMount || errors.Is(err, fs.ErrPermission)) {
+			period = max(period, 30*time.Second)
 		}
 		select {
 		case <-ctx.Done():
 			return false
-		case <-w.clock.After(w.currentPeriod()):
+		case <-w.clock.After(period):
 		}
 	}
 }
@@ -332,8 +338,8 @@ func (w *worker) removeReleasedTree(root string) error {
 	if helperErr := runner.RemoveReleasedAttempt(w.ctx, root); helperErr != nil {
 		return errors.Join(err, helperErr)
 	}
-	if _, err := os.Lstat(root); !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("attempt tree still present or unreadable after helper removal: %v", err)
+	if _, statErr := os.Lstat(root); !errors.Is(statErr, fs.ErrNotExist) {
+		return fmt.Errorf("attempt tree still present or unreadable after helper removal: %w", errors.Join(err, statErr))
 	}
 	return nil
 }

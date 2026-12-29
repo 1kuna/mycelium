@@ -687,7 +687,10 @@ func TestProductionFilesStayWithTheQueue(t *testing.T) {
 	// The queue's own copy can have moved to the NAS.
 	onShare := false
 	s.index.mu.Lock()
-	s.index.onShare = func(sha string, _ bool) (bool, bool) { return onShare && sha == plain.SHA256, sha == plain.SHA256 }
+	s.index.onShare = func(sha string, only bool) (bool, bool) {
+		there := sha == plain.SHA256
+		return there && onShare && !only, there
+	}
 	s.index.mu.Unlock()
 	s.index.removed(plain.SHA256, false)
 	if err := os.Remove(s.blobPath(plain.SHA256)); err != nil {
@@ -702,8 +705,15 @@ func TestProductionFilesStayWithTheQueue(t *testing.T) {
 	}
 	f.want(plain.SHA256, "other")
 	onShare = true
+	if _, err := f.workers["other"].r.once(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.want(plain.SHA256, "other") // a remembered NAS check cannot replace the last reachable copy
+	if err := s.Put(t.Context(), bytes.NewReader(pattern(200)), plain); err != nil {
+		t.Fatal(err)
+	}
 	f.settle(nil)
-	f.want(plain.SHA256)
+	f.want(plain.SHA256, "queue-host")
 }
 
 // A machine drops a copy it may no longer keep once the one on the NAS was

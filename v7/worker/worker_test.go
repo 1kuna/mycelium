@@ -5126,6 +5126,41 @@ func TestFinishedTreeWithMountDoesNotBlockAnotherJob(t *testing.T) {
 	}
 }
 
+func TestCustodyDeletionSlowsDownAndOnlyLogsChangedErrors(t *testing.T) {
+	var logs bytes.Buffer
+	out := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(out) })
+	synctest.Test(t, func(t *testing.T) {
+		w := &worker{clock: contract.SystemClock{}, period: firstPeriod}
+		reasons := []error{
+			fmt.Errorf("fixture tree blocked: %w", os.ErrPermission),
+			fmt.Errorf("fixture tree blocked: %w", os.ErrPermission),
+			fmt.Errorf("fixture tree still blocked: %w", os.ErrPermission),
+			nil,
+		}
+		var tried []time.Time
+		if !w.retryCustodyWhile(t.Context(), &attempt{}, func() error {
+			tried = append(tried, time.Now())
+			return reasons[len(tried)-1]
+		}) {
+			t.Fatal("deletion never finished")
+		}
+		want := []time.Duration{firstPeriod, 30 * time.Second, 30 * time.Second}
+		for i, period := range want {
+			if got := tried[i+1].Sub(tried[i]); got != period {
+				t.Errorf("retry %d after %s, want %s", i+1, got, period)
+			}
+		}
+	})
+	log.SetOutput(out)
+	for _, reason := range []string{"fixture tree blocked", "fixture tree still blocked"} {
+		if n := strings.Count(logs.String(), reason); n != 1 {
+			t.Errorf("%q logged %d times, want once", reason, n)
+		}
+	}
+}
+
 func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root can remove the permission fixture")

@@ -384,7 +384,7 @@ func (t *transfer) LendDisk(ctx context.Context, host, root string, lent uint64)
 	}
 	context.AfterFunc(ctx, func() { peers.Close() })
 	share := Sharing{Machine: host + "+storage", Via: host, CacheRoot: root, Serve: true, Storage: true, marker: marker,
-		Keeper: NewStager(root, "", t, NewSweeper(lent)).Keep(lent)}
+		Keeper: NewStager(root, "", t, NewSweeper(lent)).Keep(true)}
 	go ReportHoldings(ctx, t.base, t.token, t.hc, share, peers, moved)
 	return nil
 }
