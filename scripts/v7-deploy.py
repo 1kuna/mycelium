@@ -184,6 +184,14 @@ def check_ci(commit, out, deadline, main=True):
             failed = [name for name in done if jobs[name]['conclusion'] != 'success']
             if evidence['status'] == 'completed':
                 failed += [name for name in RELEASE_JOBS if name not in jobs]
+            if failed and main and not saw_push:
+                # Main's push may still be making its way into the run list.
+                if main_push() is not None:
+                    saw_push = True
+                    continue
+                if time.monotonic() <= deadline:
+                    time.sleep(CI_POLL)
+                    continue
             if failed and evidence['conclusion'] == 'cancelled':
                 raise ValueError(f'main-quick run {number} for {commit} was cancelled, usually because a newer commit '
                                  'replaced it; deploy a newer commit')

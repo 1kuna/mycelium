@@ -220,6 +220,7 @@ esac
                                    input="".join(json.dumps(e) + "\n" for e in events),
                                    env=dict(os.environ, GATE_FAILURE_REPORT=str(report)),
                                    text=True, capture_output=True)
+            self.assertTrue(report.is_file(), proof.stderr)
             self.assertEqual(report.read_text(), expected_report, proof.stderr)
             return proof
 
@@ -237,8 +238,8 @@ esac
             events = [dict(package, Test="TestFloor", Action=common),
                       dict(package, Test="TestLinuxPressureNotification", Action=linux), package]
             report = "mycelium/v7/probe: failed (TestFloor)\n" if common == "fail" else ""
-            proof = self.parse_gate_events(events, "./v7/probe", "--linux-files", "host_linux_test.go",
-                                           expected_report=report)
+            proof = self.parse_gate_events(events, "./v7/probe", "--linux-tests", "host_linux_test.go",
+                                           "TestLinuxPressureNotification", expected_report=report)
             self.assertEqual(proof.returncode, expected, proof.stderr)
             if linux == "skip":
                 self.assertIn("Linux-only files host_linux_test.go", proof.stderr)
@@ -352,7 +353,7 @@ esac
                     self.assertRaisesRegex(ValueError, "never started"):
                 deploy.check_ci("commit", io.StringIO(), 0)
         incomplete = json.dumps(dict(headSha="commit", status="completed", conclusion="success", jobs=jobs[:1]))
-        with patch.object(deploy, "run", side_effect=["[]", listing(manual), incomplete]), \
+        with patch.object(deploy, "run", side_effect=["[]", listing(manual), incomplete, "[]"]), \
                 self.assertRaisesRegex(ValueError, "no passing"):
             deploy.check_ci("commit", io.StringIO(), 0)
         push = '[{"databaseId": 7}]'
@@ -360,6 +361,25 @@ esac
         with patch.object(deploy, "run", side_effect=["[]", listing(manual), passed, push, push, failed]), \
                 self.assertRaisesRegex(ValueError, "run 7"):
             deploy.check_ci("commit", io.StringIO(), 0)
+
+    def test_bad_manual_ci_run_waits_for_the_main_push(self):
+        push = '[{"databaseId": 7}]'
+        jobs = [{"name": name, "status": "completed", "conclusion": "success"} for name in deploy.RELEASE_JOBS]
+        passed = json.dumps(dict(headSha="commit", status="completed", conclusion="success", jobs=jobs))
+        for outcome in ("failure", "cancelled"):
+            bad_manual = json.dumps(dict(headSha="commit", status="completed", conclusion=outcome, jobs=[]))
+            for recheck in (push, "[]"):
+                with self.subTest(outcome=outcome, recheck=recheck):
+                    out = io.StringIO()
+                    replies = ["[]", bad_manual, recheck, push, passed]
+                    with patch.object(deploy, "manual_ci_run", return_value=8) as manual, \
+                            patch.object(deploy, "run", side_effect=replies) as run, \
+                            patch.object(deploy.time, "sleep") as sleep:
+                        deploy.check_ci("commit", out, float("inf"))
+                    manual.assert_called_once_with("commit")
+                    self.assertEqual(sleep.call_count, int(recheck == "[]"))
+                    self.assertEqual(run.call_args.args[5:7], ("7", "--json"))
+                    self.assertIn("run 7", out.getvalue())
 
     def test_a_release_branch_must_contain_the_live_version(self):
         with tempfile.TemporaryDirectory() as tmp:

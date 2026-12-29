@@ -402,6 +402,8 @@ Running attempts keep running. The command performs these steps in order.
 4. Requires the `main-quick` release jobs for the main push of this exact
    commit. If there is no main push run for the commit, a manual run of the
    same workflow and commit in this repository can satisfy those checks.
+   If main skipped the commit, its cancelled push run still takes precedence
+   over a passing manual run.
    It doesn't contact the queue, so a fix can ship while the queue is down.
    The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
    macOS runners lack Metal and System Integrity Protection, which their tests
