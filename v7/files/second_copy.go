@@ -1222,9 +1222,10 @@ type turn struct {
 
 // speed is how fast one copy goes.
 type speed struct {
-	between func() error  // other work to let in after each MiB
-	rests   func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
-	moved   *atomic.Int64 // when bytes last moved, for whoever waits for them
+	between   func() error  // other work to let in after each MiB
+	checkRest bool          // check for headroom during long pacing rests
+	rests     func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
+	moved     *atomic.Int64 // when bytes last moved, for whoever waits for them
 }
 
 // Only the driver can run a room check. Concurrent errands never enter it.
@@ -1232,7 +1233,7 @@ func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() 
 	// After each minute of copying, spend up to that much time making
 	// room, finishing the last file. No debt carries into the next copy.
 	since := c.clock.Now()
-	return speed{rests: rests, between: func() error {
+	return speed{rests: rests, checkRest: true, between: func() error {
 		now := c.clock.Now()
 		copied := now.Sub(since)
 		if copied < time.Minute {
@@ -1298,11 +1299,29 @@ func (t *turn) rest() error {
 		dropCached(t.src, t.read, t.bytes)
 	}
 	t.read += t.bytes
-	if rest := 2*t.busy - t.clock.Now().Sub(t.start); t.rests != nil && rest > 0 && t.rests() {
-		select {
-		case <-t.ctx.Done():
-			return t.ctx.Err()
-		case <-t.clock.After(rest):
+	if t.rests != nil && t.rests() {
+		until := t.start.Add(2 * t.busy)
+		for {
+			wait := until.Sub(t.clock.Now())
+			if wait <= 0 {
+				break
+			}
+			if t.checkRest {
+				// The copy has already yielded its disk turn. Let an overdue
+				// room check run now, and recheck during a long wait.
+				if err := t.between(); err != nil {
+					return err
+				}
+				wait = min(until.Sub(t.clock.Now()), time.Minute)
+				if wait <= 0 {
+					break
+				}
+			}
+			select {
+			case <-t.ctx.Done():
+				return t.ctx.Err()
+			case <-t.clock.After(wait):
+			}
 		}
 	}
 	if t.between != nil {
