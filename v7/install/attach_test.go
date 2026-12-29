@@ -430,3 +430,47 @@ func TestAttachLimitsGuesses(t *testing.T) {
 		t.Fatalf("went on with nobody there: %v", err)
 	}
 }
+
+type attachProgressQueue struct {
+	attachQueue
+	jobs map[string]contract.Job
+	errs map[string]error
+}
+
+func (q *attachProgressQueue) Job(_ context.Context, id string) (contract.Job, error) {
+	return q.jobs[id], q.errs[id]
+}
+
+func TestAttachProgressRetriesTransientJobRead(t *testing.T) {
+	q := &attachProgressQueue{
+		jobs: map[string]contract.Job{"j": {State: contract.StateSucceeded}},
+		errs: map[string]error{
+			"j":       errors.New("temporary queue read error"),
+			"missing": &contract.APIError{Status: http.StatusNotFound, Code: contract.CodeJobUnknown},
+		},
+	}
+	d := attachDesk{q: q, ran: map[string]map[string]bool{"fixture": {"j": true, "missing": true}}, did: map[string]int{}}
+
+	read := func() int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/attach/self", nil)
+		req.Header.Set("X-Myce-Attached", "fixture")
+		rec := httptest.NewRecorder()
+		d.self(rec, req)
+		var out AttachedSelf
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("status %d: %s (%v)", rec.Code, rec.Body.String(), err)
+		}
+		return out.Finished
+	}
+	if got := read(); got != 0 || d.ran["fixture"]["missing"] {
+		t.Fatalf("first read finished %d and kept jobs %v", got, d.ran["fixture"])
+	}
+	delete(q.errs, "j")
+	if got := read(); got != 1 {
+		t.Fatalf("second read finished %d, want 1", got)
+	}
+	if got := read(); got != 1 {
+		t.Fatalf("third read finished %d, want 1", got)
+	}
+}

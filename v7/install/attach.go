@@ -491,6 +491,10 @@ func (d *attachDesk) self(w http.ResponseWriter, r *http.Request) {
 	d.mu.Unlock()
 	for _, id := range ended {
 		j, err := d.q.Job(r.Context(), id)
+		var api *contract.APIError
+		if err != nil && (!errors.As(err, &api) || api.Code != contract.CodeJobUnknown) {
+			continue
+		}
 		if err == nil && !j.State.Terminal() {
 			continue
 		}
