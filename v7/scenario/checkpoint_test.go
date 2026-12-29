@@ -15,7 +15,6 @@ func TestWorkerRefusesSameSizeDamagedCheckpoint(t *testing.T) {
 	t.Parallel()
 	l := newLive(t)
 	s, _ := l.counter("damaged-save", 6)
-	s.WorkerData = contract.WorkerDataEphemeral
 	// Leave the accepted save alone when the first process is told to move.
 	s.Run.Command[3] = strings.Replace(helperJob, "\n    step += 1", "\n    if stop:\n        sys.exit(143)\n    step += 1", 1)
 	j := l.submit(s)
