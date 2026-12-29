@@ -138,6 +138,11 @@ type environmentFields contract.Environment
 
 func storedRow(j *Job) storedJob {
 	row := storedJob{Job: *j, Spec: storedSpec{Spec: j.Spec}}
+	// A queue that drops needs.translate during rollback still sees a
+	// required platform that no worker offers and cannot dispatch the job.
+	if j.Spec.Needs.Translate == "cuda" {
+		row.Spec.Needs.Platform.Required = []string{contract.FormCUDAOnMetal}
+	}
 	if j.Inputs != "" {
 		row.Spec.Files = j.OwnInputs
 	}
@@ -154,6 +159,10 @@ func decodeRow(data []byte) (*Job, json.RawMessage, error) {
 	err := json.Unmarshal(data, &row)
 	j := row.Job
 	j.Spec = row.Spec.Spec
+	if required := j.Spec.Needs.Platform.Required; len(required) == 1 && required[0] == contract.FormCUDAOnMetal {
+		j.Spec.Needs.Platform.Required = []string{"metal"}
+		j.Spec.Needs.Translate = "cuda"
+	}
 	j.Spec.Environment = contract.Environment(row.Spec.Environment.environmentFields)
 	return &j, row.Spec.Environment.Files, err
 }

@@ -106,8 +106,9 @@ that CUDA was translated to Metal. Use public or synthetic inputs for
 experiments. Production jobs, private data and projects with data residency
 rules cannot use this route.
 
-Before relying on it, compare a frozen input against a known-good result.
-For exact output, run the script with the same lock and requirements:
+Before relying on translation, run one comparison against a known-good
+result using the same frozen input. For exact output, run the script with
+the same lock and requirements:
 
 ```sh
 myce run --needs '{platform: metal, translate: cuda}' --lock requirements.txt \
