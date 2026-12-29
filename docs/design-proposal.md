@@ -62,10 +62,10 @@ A job is a plain command, an entry in the project's instruction file, or a
 qualified extension. Start with [START-HERE](START-HERE.md); the
 [jobs guide](jobs.md) lists every field and command.
 
-- **Needs, not hosts.** A job states the CPU, memory and accelerator it needs and
-  which software variants exist, never which machine to use. It names a host or
-  platform only for a hard requirement, as one reasoned `advanced.pin`. Pins are an optional,
-  situational feature.
+- **Job requirements.** A job states the CPU, memory and accelerator it needs and
+  which software variants exist. Use one reasoned `advanced.pin` when a
+  particular host, device or target is needed, for example to reproduce a
+  test failure.
 - **A few up-front fields, the rest advanced.** Everything else sits under
   `advanced`, where Mycelium picks defaults that change only when needed.
 - **No GPU-to-CPU fallback** unless the job opts in explicitly.

@@ -49,6 +49,11 @@ share a cause share a line. Other running jobs keep the wait open. The
 stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
 wait through. Read `myce logs ID` to see the last output.
 
+`myce run` returns the command's own exit code, or 1 for another failed or
+cancelled job. 125 means starting, waiting or downloading failed, which can
+happen after the command succeeded. 126 means it stopped waiting and the job is
+still there. Both print how to continue.
+
 ### Stalled or slow
 
 `stall` in `myce status ID --json` and wait replies means a running command
