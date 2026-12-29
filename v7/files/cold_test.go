@@ -296,9 +296,9 @@ func TestColdTierFollowsIndexAgeAndBothVolumeFloors(t *testing.T) {
 	}
 	s.disk = func(string) (uint64, uint64, error) {
 		if _, err := os.Stat(s.blobPath(old.SHA256)); missing(err) {
-			return 200, 1000, nil
+			return cleanLine(1000), 1000, nil
 		}
-		return 199, 1000, nil
+		return cleanLine(1000) - 1, 1000, nil
 	}
 	goodDisk := c.disk
 	c.disk = func(*os.Root) (uint64, uint64, error) { return 100, 1000, nil }

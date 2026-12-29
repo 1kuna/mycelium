@@ -1136,7 +1136,12 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 // reservation: 100 GB or a quarter of the volume, whichever is smaller, and
 // never below the floor. A reservation replaces it.
 func headroom(total uint64) uint64 {
-	return max(Floor(total), min(total/4, 100e9))
+	return max(Floor(total), cleanLine(total))
+}
+
+// cleanLine is the free space routine cleanup aims for, on workers and in the queue's store.
+func cleanLine(total uint64) uint64 {
+	return min(total/4, 100e9)
 }
 
 type candidate struct {

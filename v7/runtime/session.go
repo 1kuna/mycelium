@@ -24,6 +24,7 @@ type procInfo struct {
 	zombie         bool
 	stopped        bool // Linux group stop observed in /proc
 	unready        bool // listed but not yet readable: just forked (macOS); anyone's, perhaps the attempt's
+	recent         bool // Linux start tick overlaps the start of this census
 }
 
 // sessionGroup is an attempt tree without a cgroup: the supervisor's
@@ -72,28 +73,45 @@ func (g *sessionGroup) close()                  {}
 func (g *sessionGroup) members() ([]int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.scan()
+	return g.scan(nil)
 }
 
+// readingMembers returns the proven subset for a process reading. Cleanup
+// uses members, which requires a census with no unresolved newcomers.
+func (g *sessionGroup) readingMembers(canOmit func(int) bool) ([]int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.scan(canOmit)
+}
+
+func omitAnyNewMember(int) bool { return true }
+
 // scan reads the process table and returns live members. Callers hold mu.
-func (g *sessionGroup) scan() ([]int, error) {
+// A sampling caller may allow omission of a process that overlaps the first tick.
+func (g *sessionGroup) scan(canOmit func(int) bool) ([]int, error) {
 	if g.sid == 0 || g.done {
 		return nil, nil
 	}
-	pids, err := g.readMembers()
-	if err != nil {
+	pids, err := g.readMembers(canOmit)
+	if errors.Is(err, errUnprovenMember) {
+		// The next tick can resolve a process just forked or reparented.
+		// If it cannot, leave the tree alone and report the uncertainty.
+		time.Sleep(processCensusRetry)
+		pids, err = g.readMembers(canOmit)
+	}
+	if err != nil && !errors.Is(err, errUnprovenMember) {
 		return nil, err
 	}
 	if g.known[g.sid] != "" {
-		alive, err := sameProcess(g.sid, g.birth)
-		if err != nil {
-			return nil, custodyError(err)
+		alive, checkErr := sameProcess(g.sid, g.birth)
+		if checkErr != nil {
+			return nil, custodyError(checkErr)
 		}
 		if !alive {
 			// The supervisor can exit between enumeration and this check,
 			// especially after the last kill pass. Discard the stale targets.
 			// Keep their births so a surviving member still needs proof.
-			pids, err = g.readMembers()
+			pids, err = g.readMembers(canOmit)
 			if err != nil {
 				return nil, err
 			}
@@ -102,33 +120,38 @@ func (g *sessionGroup) scan() ([]int, error) {
 			}
 		}
 	}
-	return pids, nil
+	return pids, err
 }
 
-func (g *sessionGroup) readMembers() ([]int, error) {
+func (g *sessionGroup) readMembers(canOmit func(int) bool) ([]int, error) {
 	table, err := procTable()
 	if err != nil {
 		return nil, err
 	}
-	return g.liveMembers(table)
+	return g.matchMembers(table, sameProcess, canOmit)
 }
 
 var errUnprovenSession = errors.New("session has live members without a verified supervisor")
+var errUnprovenMember = errors.New("session membership changed during the process census")
 
 // A SID with a missing leader can be a replacement session whose leader
 // already exited. Check the supervisor after the scan before trusting the
 // session or its descendants. A mismatched leader proves this SID was reused.
-func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
-	in := map[int]bool{}
+func (g *sessionGroup) matchMembers(table []procInfo, alive func(int, string) (bool, error), canOmit func(int) bool) ([]int, error) {
+	in := map[int]procInfo{}
 	g.unsure = 0
 	g.reaper = reaperState{}
 	verified := false
+	var unproven error
 	for _, p := range table {
 		if p.pid == g.sid && !p.unready {
 			if g.birth != "" && g.birth != p.birth {
 				g.reused = true
 			}
 			verified = !p.zombie && g.birth != "" && !g.reused
+			if verified && p.recent {
+				return nil, custodyError(errUnprovenMember)
+			}
 			g.reaper.stopped = p.stopped
 			break
 		}
@@ -142,11 +165,11 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 				g.reaper.zombies++
 			}
 		case verified && (p.sid == g.sid || g.known[p.pid] == p.birth):
-			in[p.pid] = true
+			in[p.pid] = p
 		case g.marked != nil:
 			member, sure := g.marked(p.pid)
 			if member {
-				in[p.pid] = true
+				in[p.pid] = p
 			}
 			if !sure {
 				g.unsure++
@@ -155,7 +178,7 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 	}
 	if !verified {
 		for _, p := range table {
-			if p.zombie || p.unready || in[p.pid] {
+			if p.zombie || p.unready || in[p.pid].pid != 0 {
 				continue
 			}
 			if (!g.reused && p.sid == g.sid) || g.known[p.pid] == p.birth {
@@ -166,8 +189,29 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 	for grew := true; grew; {
 		grew = false
 		for _, p := range table {
-			if !p.zombie && !p.unready && !in[p.pid] && in[p.ppid] {
-				in[p.pid], grew = true, true
+			if !p.zombie && !p.unready && in[p.pid].pid == 0 && in[p.ppid].pid != 0 {
+				if runtime.GOOS == "linux" {
+					// The parent must span the census: born before its
+					// first tick and still the same process afterward.
+					parent := in[p.ppid]
+					if parent.recent {
+						if !p.recent || canOmit == nil || !canOmit(p.pid) {
+							unproven = errUnprovenMember
+						}
+						continue
+					}
+					same, err := alive(p.ppid, parent.birth)
+					if err != nil {
+						return nil, custodyError(err)
+					}
+					if !same {
+						if !p.recent || canOmit == nil || !canOmit(p.pid) {
+							unproven = errUnprovenMember
+						}
+						continue
+					}
+				}
+				in[p.pid], grew = p, true
 			}
 		}
 	}
@@ -177,7 +221,7 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 		if p.unready {
 			// A different session and a definite absence of this attempt's
 			// mark can place a process even without its birth identity.
-			outside := p.sid > 0 && p.sid != g.sid && p.pid != g.sid && p.ppid != g.sid && !in[p.ppid]
+			outside := p.sid > 0 && p.sid != g.sid && p.pid != g.sid && p.ppid != g.sid && in[p.ppid].pid == 0
 			if outside && g.known[p.pid] == "" && g.marked != nil {
 				if member, sure := g.marked(p.pid); sure && !member {
 					continue
@@ -189,13 +233,22 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 			}
 			continue
 		}
-		if in[p.pid] {
+		if in[p.pid].pid != 0 {
+			if p.recent {
+				if canOmit == nil || !canOmit(p.pid) {
+					unproven = errUnprovenMember
+				}
+				if g.known[p.pid] == p.birth {
+					known[p.pid] = p.birth
+				}
+				continue
+			}
 			known[p.pid] = p.birth
 			out = append(out, p.pid)
 		}
 	}
 	g.known = known
-	return out, nil
+	return out, custodyError(unproven)
 }
 
 func (g *sessionGroup) signal(sig syscall.Signal, pids []int) error {
@@ -208,11 +261,36 @@ func (g *sessionGroup) signal(sig syscall.Signal, pids []int) error {
 	return custodyError(failed)
 }
 
+func (g *sessionGroup) terminateMembers(sent map[int]string) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	pids, err := g.scan(nil)
+	if err != nil && !errors.Is(err, errUnprovenMember) {
+		return false, err
+	}
+	empty := err == nil && g.unsure == 0
+	for _, pid := range pids {
+		if pid == syscall.Getpid() {
+			continue // the subreaper itself when it drains its descendants
+		}
+		empty = false
+		birth := g.known[pid]
+		if sent[pid] == birth {
+			continue
+		}
+		if err := g.deliver(pid, birth, syscall.SIGTERM); err != nil {
+			return false, custodyError(err)
+		}
+		sent[pid] = birth
+	}
+	return empty, nil
+}
+
 func (g *sessionGroup) background(on bool, keep float64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.split.change(on, keep, &g.used, func(stay map[int]bool) error {
-		return setTreeBackground(on, stay, g.scan)
+		return setTreeBackground(on, stay, func() ([]int, error) { return g.scan(nil) })
 	})
 }
 
@@ -326,7 +404,12 @@ func (g *sessionGroup) killMembers() error {
 // An unreadable process may be a member or a member's child. Only report
 // an empty tree once a scan finds no member and places every process.
 func (g *sessionGroup) killPass(previous reaperState) (bool, error) {
-	pids, err := g.scan()
+	pids, err := g.scan(nil)
+	if errors.Is(err, errUnprovenMember) && len(pids) != 0 {
+		// Slow down the forks using the proven members. Leave uncertain
+		// processes alone, and keep the supervisor to collect orphans.
+		return false, g.signal(syscall.SIGSTOP, pids)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -372,14 +455,14 @@ func (g *sessionGroup) leaderAlone(pids []int, previous reaperState) bool {
 func (g *sessionGroup) usage() (usage, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	pids, err := g.scan()
+	pids, err := g.scan(omitAnyNewMember)
 	if err != nil {
 		return usage{}, err
 	}
 	var failed error
 	now := map[int]usage{}
 	for _, pid := range pids {
-		u, err := procUsage(pid)
+		u, err := sessionUsage(pid, g.known[pid])
 		if err != nil {
 			if err != syscall.ESRCH && failed == nil {
 				failed = err
@@ -388,7 +471,11 @@ func (g *sessionGroup) usage() (usage, error) {
 		}
 		now[pid] = u
 	}
-	return g.used.total(now), failed
+	if failed != nil {
+		// Keep the CPU and disk ledger until a complete sample.
+		return usage{}, failed
+	}
+	return g.used.total(now), nil
 }
 
 // usageLedger adds up a tree from its processes, keeping what the ones

@@ -50,10 +50,10 @@ const (
 	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks after ?from=OFFSET, a stretch at a time: 32-byte SHA-256, 4-byte big-endian length
 	RouteInputClaim   = "POST /api/files/input-claims"       // {project,class,file} -> {id,...}; any claim is good
 	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
-	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
-	RouteLeaving      = "POST /api/files/leaving"        // Leaving -> LeavingReply
-	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers
-	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
+	RouteHoldings     = "POST /api/files/holdings"           // Holdings -> HoldingsReply; GET -> HoldingsSummary
+	RouteLeaving      = "POST /api/files/leaving"            // Leaving -> LeavingReply
+	RouteHolders      = "GET /api/files/holders/{hash}"      // -> FileHolders: machines serving the file to peers
+	RouteSuspects     = "POST /api/files/holders/{hash}"     // FileSuspects: holders whose bytes failed the digest
 
 	RouteEnvironmentImage    = "GET /api/files/environment-images/{id}" // -> EnvironmentImage: a published image or a want
 	RouteEnvironmentImagePut = "PUT /api/files/environment-images/{id}" // EnvironmentImage; without an archive, WantedBy asks for one
@@ -97,8 +97,9 @@ const (
 
 // Headers.
 const (
-	HeaderCompletionTarget = "X-Myce-Completion-Target"
-	HeaderInputClaim       = "X-Myce-Input-Claim"
+	HeaderCompletionTarget    = "X-Myce-Completion-Target"
+	HeaderInputClaim          = "X-Myce-Input-Claim"
+	HeaderMaintenanceReleased = "X-Myce-Maintenance-Released"
 )
 
 // Environment variables a job sees (docs/jobs.md "What a job sees",

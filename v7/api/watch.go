@@ -372,23 +372,23 @@ func drawMachine(m *contract.MachineView, now time.Time, names map[string]string
 	for _, pool := range m.Sample.Pools {
 		pools[pool.Name] = pool
 	}
-	taken := func(name string) *uint64 {
+	taken := func(name string, capacity uint64) *uint64 {
 		pool, ok := pools[name]
-		if !live || !ok || pool.CapacityBytes == 0 {
+		if !live || m.Sample.MemoryStale || !ok || pool.CapacityBytes == 0 || capacity == 0 {
 			return nil
 		}
-		used := pool.CapacityBytes - min(pool.FreeBytes, pool.CapacityBytes)
+		used := capacity - min(pool.FreeBytes, capacity)
 		return &used
 	}
 	if live {
 		used := coresUsed(m)
 		out.Used = &used
 	}
-	out.MemUsed = taken("ram")
+	out.MemUsed = taken("ram", out.Memory)
 	for _, d := range m.Inventory.Devices {
 		g := watchedGPU{Kind: d.Platform}
 		if !d.Unified {
-			g.Memory, g.MemUsed = d.MemoryBytes, taken(d.ID)
+			g.Memory, g.MemUsed = d.MemoryBytes, taken(d.ID, d.MemoryBytes)
 		}
 		for _, sense := range m.Sample.Devices {
 			if live && sense.ID == d.ID {

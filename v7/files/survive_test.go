@@ -1263,6 +1263,29 @@ func TestASmallFileComesBackBesideHugeOnes(t *testing.T) {
 	}
 }
 
+func TestCanceledFetchBackDoesNotClaimCopy(t *testing.T) {
+	s := newFleet(t).q.store
+	x := s.index
+	x.referenced(nil)
+	x.policy = &contract.Policy{StoredOn: map[string][]string{"strict": {}}}
+	ref := fileNo(0, 1000).FileRef
+	x.owners[ref.SHA256] = contract.Spec{Project: "strict"}.FileOwners()
+	x.report(contract.Holdings{
+		Machine: "a", Session: "s", Peer: &contract.PeerEndpoint{Port: 1},
+		Room: 1000, Version: "1", Files: []contract.FileRef{ref}, Kept: []string{ref.SHA256},
+	}, "127.0.0.1")
+	x.settle()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if s.bringBack(ctx) {
+		t.Fatal("canceled runner tried a fetch")
+	}
+	if got, ok := x.nextBack(); !ok || got != ref {
+		t.Fatalf("wanted copy no longer available to another runner: %+v, %v", got, ok)
+	}
+}
+
 // What a failed read left doesn't outlive the copy: the share has the file.
 func TestAMissingCopyIsNotAnUnreadableOne(t *testing.T) {
 	s, c, _, _ := secondCopies(t)
@@ -1604,5 +1627,23 @@ func TestEverythingIsHandedBack(t *testing.T) {
 	}
 	if left, err := os.ReadDir(root); len(left) != 0 || err != nil {
 		t.Errorf("still there: %v %v", left, err)
+	}
+}
+
+func TestCanceledCopyErrandReturnsToIdle(t *testing.T) {
+	s, c, _, clock := coldFixture(t)
+	ref := blobFile(refOf([]byte("copy to a second store")))
+	r := s.errands
+	now := clock.Now()
+	r.ask([]storedFile{ref}, ref.SizeBytes, now)
+	r.look([]storedFile{ref}, []standing{alone}, []fileCopies{{hot: true}}, time.Minute, now, now)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.runErrands(ctx, func() bool {
+		cancel()
+		return true
+	})
+	if r.has(ref) {
+		t.Fatal("canceled runner left its copy marked in progress")
 	}
 }

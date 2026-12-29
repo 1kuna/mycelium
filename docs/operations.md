@@ -24,8 +24,7 @@ cases before choosing a disposition. Check for a missing capability,
 discoverability problem, confusing default, poor diagnostics, incorrect
 behavior, or unresolved evidence. Check existing issues separately before
 proposing new work. Repeat the original workflow from its consumer command
-to verify a fix. Queue operations and public publication require their own
-authorization.
+to verify a fix. Ask before publishing anything.
 
 Record a short finding and its verification for the reports you reviewed.
 The IDs under `reports` identify the exact evidence to remove.
@@ -258,8 +257,8 @@ On the hub:
 ```
 
 The first line counts the machines that joined and how many are available. A
-personal machine becomes available when its user steps away. If someone turned
-a machine off, `myce host on HOST` turns it back on. See [status fields](status.md).
+personal machine becomes available when its user steps away. `myce host on HOST`
+releases your maintenance hold. See [status fields](status.md).
 
 ### 6. Run a first job
 
@@ -1406,6 +1405,10 @@ cannot adopt the process tree, or receives no result acknowledgement, it
 keeps the attempt files for operator recovery. Its worker state root holds
 the path, time and reason in `preserved/ATTEMPT.json`. Check custody and
 retrieve any unique files before releasing one of these directories.
+If file storage refuses a failed job's report, the job's failure names the
+file. A worker whose policy allows retained data saves just the refused
+report in `preserved/ATTEMPT.reports/` when it can. A successful re-upload,
+a switch to no retained data, or expiry of the job record removes the copy.
 
 ### Publisher trust
 
@@ -1538,8 +1541,9 @@ checking in as `DOWN`.
 
 ## Remove a worker for good
 
-Run `myce uninstall` on the worker. For a temporary departure, use `myce leave`
-and rejoin later.
+Run `myce uninstall` on the worker. On macOS, run it from the account that
+installed the worker. For a temporary departure, use `myce leave` and rejoin
+later.
 
 Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or
@@ -1548,8 +1552,16 @@ this machine holds without waiting for copies. Then uninstall stops the service 
 deletes the binary, configuration, credential copy, log and worker state. The
 [file cache helper](#let-the-worker-drop-file-cache) goes too, or uninstall
 prints the command that removes it where that needs a password.
-External data directories and NAS data stay in place. Keep the queue reachable
-until it finishes. If it stops partway through, run it again.
+On a Mac joined through the app, uninstall removes Mycelium's private data
+subfolder and leaves the chosen folder and any other files in it. You can
+choose the same folder when joining again. If the disk is disconnected or
+uninstall cannot verify that the data belongs to this installation, it reports
+the path it left behind. Older app installations used the chosen folder
+directly, so uninstall leaves its contents and reports their size when
+available. NAS data and other external storage stay in place. Keep the queue
+reachable until uninstall finishes. On macOS, uninstall stops the worker and
+removes its LaunchAgent before deleting worker data. If cleanup stops partway
+through, run uninstall again from the same account.
 
 `myce uninstall --role queue` stops the local queue and deletes its state,
 including its jobs and database. Follow the queue backup procedures first.
@@ -1949,7 +1961,7 @@ and permissions; generate native service metadata rather than copying units.
    never apply a destructive sync to the backup. Compare SHA-256 manifests,
    including non-default roots, and verify permissions/modes separately.
 5. Run SQLite `PRAGMA integrity_check` on the local restored DB before activation.
-   Do not vacuum as part of relocation. Restore all state before starting a fresh
+   Keep the verified backup. Restore all state before starting a fresh
    installation; never expose an empty DB or newly generated identity. Run
    `myce queue claim` only on the queue that replaces the source, never on a
    rehearsal copy. Use the
@@ -2091,12 +2103,20 @@ queue host. Status shows the result of each.
 myce host status HOST [--wait] [--history]
 myce host off HOST [--wait] [--timeout 30s]       # finish running work, take no more
 myce host off HOST --stop [--wait]                # take no more; requeue running work
-myce host on HOST                                 # undo off
+myce host on HOST                                 # release your hold
 myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
 myce host profile HOST --shared=false
 myce host off HOST DEVICE --reason TEXT
 myce host on HOST DEVICE
 ```
+
+Plain `host off` keeps one hold per agent session on the host or device.
+`host on` releases that session's hold and shows any remaining owners,
+reasons, creation times where known, and commands to lift them. If holds
+remain and yours could not be released, the command exits nonzero. Older
+clients and shells without an agent session share a separate hold. To lift
+one specific hold, use
+`myce host on HOST --hold ID`. The queue logs explicit maintenance lifts.
 
 For a **timed hold**, name the exceptions once on the machine.
 
@@ -2124,15 +2144,20 @@ If a release needs to check its packages on a machine held for its project, use
 `--only PROJECT,extension-check`. This also allows other projects' package
 checks, which are usually short.
 
-Holds follow the machine ID across departure and rejoin. Before returning
+Timed holds follow the machine ID across departure and rejoin. Before returning
 to a queue release without timed holds, list them with `myce host status HOST`
 for each affected machine. **The old queue stops enforcing them.** Wait for
 expiry or arrange ordinary maintenance first if the restriction must continue.
 The records survive older machine writes. Returning to a supporting release
 restores enforcement until the original deadline.
 
+Before rolling back to a queue without per-session maintenance, record
+the plain holds and coordinate with their owners. The older queue uses one
+reason per host or device. Its next machine write drops the individual records,
+and one `host on` can reopen the host for everyone.
+
 Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Host status shows the installed
+give-up deadlines still apply. Host status shows the installed
 role and slice, interactive reserve, attempts and holds. With `--wait`, host
 maintenance waits for a fresh report proving quiescence. A timeout leaves
 custody as recorded by the queue. See [shared interactive hosts](#shared-interactive-hosts)
@@ -2221,9 +2246,9 @@ a timer.
 
 ### Shared interactive hosts
 
-Use the normal queue-first release to install shared-host support. Subsequent
-profile edits take effect live. Choose a positive whole number of GiB for
-`BURST_GIB` based on the extra memory the owner needs during a busy period.
+Use the normal queue-first release to install shared-host support. Choose a
+positive whole number of GiB for `BURST_GIB` based on the extra memory the owner
+needs during a busy period. To enable the shared profile, drain the host first.
 
 ```sh
 myce host off HOST --wait --timeout 30m
@@ -2238,6 +2263,11 @@ requires a fresh, quiescent worker, including cleanup and any outstanding
 environment build offer. Check `interactive_reserve_gb` before resuming
 lending. To remove the override, use `myce host profile HOST --shared=false`
 in the same sequence. The installed role and slice still apply.
+
+To change an existing shared reserve, run the same `myce host profile HOST
+--shared=true --interactive-reserve-gb BURST_GIB` command while the worker is
+reporting fresh RAM readings. Running attempts keep their grants. A higher
+reserve can hold new offers until enough memory is available.
 
 A shared host is the last choice, because jobs there slow down whoever works on
 it. A job goes there only when no other host can start it about as soon: within
@@ -2269,7 +2299,7 @@ and deadline, even after the requesting job leaves. After five minutes
 the owner changes to `operator`. Follow `next` by draining the host with
 `myce host off HOST` and inspecting the worker logs for the stalled installer.
 The worker keeps the RAM reserved until both the stop call and the installer
-tree finish. Confirm quiescence before changing the profile or resuming.
+tree finish. Confirm quiescence before switching shared mode or resuming.
 
 ### Keep a computer's network quiet for a while
 

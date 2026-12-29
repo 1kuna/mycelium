@@ -387,6 +387,41 @@ func TestDetach(t *testing.T) {
 	}
 }
 
+func TestAttachAllowsFiveComputersFromOneAddress(t *testing.T) {
+	_, srv, _ := attachServer(t)
+	client := srv.Client()
+	for i := range 5 {
+		k := testKnock
+		k.Machine = fmt.Sprintf("computer-%d", i)
+		k.Select = fmt.Sprintf("%02d", i)
+		k.Credential = fmt.Sprintf("%064x", i+1)
+		body, err := json.Marshal(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Post(srv.URL+RouteAttachKnock, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("computer %d got HTTP %d, want 200", i+1, res.StatusCode)
+		}
+	}
+	res, err := client.Get(srv.URL + routeAttachPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var waiting []pendingComputer
+	if err := json.NewDecoder(res.Body).Decode(&waiting); err != nil {
+		t.Fatal(err)
+	}
+	if len(waiting) != 5 {
+		t.Fatalf("%d computers waiting, want 5", len(waiting))
+	}
+}
+
 // Two computers that picked the same number: neither passkey is tried.
 func TestAttachAmbiguousNumber(t *testing.T) {
 	q, srv, _ := attachServer(t)
@@ -428,5 +463,49 @@ func TestAttachLimitsGuesses(t *testing.T) {
 	g.left = 0
 	if err := g.refill(); !errors.Is(err, errUnattended) {
 		t.Fatalf("went on with nobody there: %v", err)
+	}
+}
+
+type attachProgressQueue struct {
+	attachQueue
+	jobs map[string]contract.Job
+	errs map[string]error
+}
+
+func (q *attachProgressQueue) Job(_ context.Context, id string) (contract.Job, error) {
+	return q.jobs[id], q.errs[id]
+}
+
+func TestAttachProgressRetriesTransientJobRead(t *testing.T) {
+	q := &attachProgressQueue{
+		jobs: map[string]contract.Job{"j": {State: contract.StateSucceeded}},
+		errs: map[string]error{
+			"j":       errors.New("temporary queue read error"),
+			"missing": &contract.APIError{Status: http.StatusNotFound, Code: contract.CodeJobUnknown},
+		},
+	}
+	d := attachDesk{q: q, ran: map[string]map[string]bool{"fixture": {"j": true, "missing": true}}, did: map[string]int{}}
+
+	read := func() int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/attach/self", nil)
+		req.Header.Set("X-Myce-Attached", "fixture")
+		rec := httptest.NewRecorder()
+		d.self(rec, req)
+		var out AttachedSelf
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("status %d: %s (%v)", rec.Code, rec.Body.String(), err)
+		}
+		return out.Finished
+	}
+	if got := read(); got != 0 || d.ran["fixture"]["missing"] {
+		t.Fatalf("first read finished %d and kept jobs %v", got, d.ran["fixture"])
+	}
+	delete(q.errs, "j")
+	if got := read(); got != 1 {
+		t.Fatalf("second read finished %d, want 1", got)
+	}
+	if got := read(); got != 1 {
+		t.Fatalf("third read finished %d, want 1", got)
 	}
 }

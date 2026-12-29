@@ -20,12 +20,13 @@ waiting line and a running line if they see those stages. Progress goes to
 stderr. `myce wait --summary` and multi-job waits skip the individual stages.
 An attached `myce run` and `myce logs ID` show the recorded reason for each retry.
 Failed commands include the cause, exit code, available last output and
-next step. With `myce wait --summary`, success reports only outcome counts.
+next step. `myce wait --summary` prints outcome counts on stdout.
 For production jobs and jobs with `worker_data: ephemeral`, summary reports
 give the cause and exit code on failure, with a `myce logs ID` command when
 logs are enabled. Jobs with `logs: none` have no log excerpt.
 Save each ID as it is printed, even if that submission then reports an error.
 Use `myce wait JOB_A JOB_B` for one outcome after the named jobs settle.
+The wait tells you how to fetch retained outputs on stderr.
 Add `--out DIR` to fetch verified files for any succeeded jobs. One ID puts
 files directly in `DIR`; several put them under `DIR/JOB_ID/`. Fan-out
 outputs add the piece key to the path. Use `--verbose` for status, retry
@@ -47,6 +48,11 @@ each stall's evidence and the finished jobs' failures in one report. Jobs that
 share a cause share a line. Other running jobs keep the wait open. The
 stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
 wait through. Read `myce logs ID` to see the last output.
+
+`myce run` returns the command's own exit code, or 1 for another failed or
+cancelled job. 125 means starting, waiting or downloading failed, which can
+happen after the command succeeded. 126 means it stopped waiting and the job is
+still there. Both print how to continue.
 
 ### Stalled or slow
 

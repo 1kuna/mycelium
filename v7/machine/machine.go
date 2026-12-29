@@ -7,7 +7,28 @@ import (
 	"context"
 	"errors"
 	"strings"
+
+	"mycelium/v7/contract"
 )
+
+const restartHold = "Restarting to apply macOS settings"
+
+func restartHoldID(st contract.HostState) (string, bool) {
+	if len(st.Maintenance) == 0 {
+		return "", st.Off == restartHold // previous queue release
+	}
+	for _, h := range st.Maintenance {
+		if h.Device == "" && h.Owner == "" && h.Reason == restartHold {
+			return h.ID, true
+		}
+	}
+	return "", false
+}
+
+func restartHoldAlone(st contract.HostState) bool {
+	_, owned := restartHoldID(st)
+	return owned && len(st.Maintenance) <= 1 && len(st.Holds) == 0 && len(st.DevicesOff) == 0
+}
 
 // ErrRestart is a Check result: the setting is written and takes effect
 // when the machine next restarts.

@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 import contextlib
-import datetime as dt
 import hashlib
 import hmac
 import itertools
@@ -23,7 +22,7 @@ from aiohttp import web, WSMsgType
 
 from .checkpoint import _atomic_local
 from .gguf import Refusal
-from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, environment_files
+from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, _queue_timestamp, environment_files
 from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS, TurnDeadline, timeout
 
 
@@ -873,7 +872,7 @@ class Gateway:
             seconds = time.monotonic() - started
             if granted := current.get("assigned_at"):
                 # Time spent waiting for a card says nothing about the load.
-                granted = dt.datetime.fromisoformat(re.sub(r"\.\d+", "", granted).replace("Z", "+00:00")).timestamp()
+                granted = _queue_timestamp(granted)
                 seconds = min(seconds, max(0, self.clock() - granted))
             self.state.reload_ms[job] = self.state.cold_ms = max(1, round(1000 * seconds))
             self.state.activity[job] = self.clock()

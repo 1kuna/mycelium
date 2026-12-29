@@ -77,6 +77,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 		return verifyColdFile(ctx, root, path, ref, c.mount != "", budget, t)
 	}
 	c.copies.files, c.copies.wake = map[string]*fileCopies{}, make(chan struct{}, 1)
+	c.copies.comparisonDue = clock.Now().Add(2 * scanEvery)
 	c.copies.proven.path = filepath.Join(s.root, provenName)
 	s.cold = c
 	s.index.mu.Lock()

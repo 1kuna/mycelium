@@ -178,8 +178,8 @@ Rerunning the same command adopts the same job and fetches again. Exit codes
 | `78` | No qualified target |
 | `125` | Accepted, but waiting, transport or output verification failed |
 
-Without `--wait`, `myce run --entry NAME` prints a JSON receipt and returns;
-then `myce wait JOB_ID` and `myce result JOB_ID --out DIR`. Receipts live in
+Without `--wait`, `myce run --entry NAME` prints a JSON receipt and returns.
+Use `myce wait JOB_ID --out DIR` to wait and fetch the files. Receipts live in
 `.mycelium/receipts/`; keep them private and ignored. Use a new `--key` for an
 intentional repeat.
 

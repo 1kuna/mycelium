@@ -37,11 +37,11 @@ type plannedWheel struct {
 	wheel    directWheel
 }
 
-// parseWheelPlan reads uv's plan. Partial leaves out each package that has no
+// parseWheelPlan reads a wheel lock. Partial leaves out each package that has no
 // wheel instead of refusing the plan.
 func parseWheelPlan(data []byte, authored, partial bool) (wheelPlan, error) {
 	noWheel := fmt.Errorf("%w: every distribution must have a verified wheel", contract.ErrPublicEnvironment)
-	badPlan := fmt.Errorf("%w: uv did not produce a valid wheel plan", contract.ErrPublicEnvironmentBuild)
+	badPlan := fmt.Errorf("%w: invalid wheel plan", contract.ErrPublicEnvironmentBuild)
 	var raw struct {
 		Version  string           `toml:"lock-version"`
 		Creator  string           `toml:"created-by"`
@@ -50,10 +50,7 @@ func parseWheelPlan(data []byte, authored, partial bool) (wheelPlan, error) {
 		Packages []map[string]any `toml:"packages"`
 	}
 	err := toml.Unmarshal(data, &raw)
-	if err == nil && authored && raw.Creator != "uv" {
-		return wheelPlan{}, fmt.Errorf("%w: %s has created-by = %q, write created-by = \"uv\"", contract.ErrPublicEnvironmentBuild, wheelPlanFile, raw.Creator)
-	}
-	if err != nil || raw.Version != "1.0" || raw.Creator != "uv" {
+	if err != nil || raw.Version != "1.0" || raw.Creator == "" {
 		return wheelPlan{}, badPlan
 	}
 	if partial {

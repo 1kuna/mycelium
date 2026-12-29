@@ -130,14 +130,18 @@ func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key st
 	return reports
 }
 
-// The folder an earlier worker process left behind. Its memory is already in the
-// host reading, so it holds back no other work.
+// These stops still hold their original reservation or are already in the host
+// reading. The cleanup report does not reserve their memory a second time.
 func putLeftoverReport(reports map[string]contract.EnvironmentPreparation, l env.Leftover, now time.Time) map[string]contract.EnvironmentPreparation {
 	if reports == nil {
 		reports = make(map[string]contract.EnvironmentPreparation)
 	}
-	reports["leftover/"+l.Name] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, Detail: l.Reason, CleanupElapsed: now.Sub(l.Since),
-		Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: l.Reason}}
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: l.Reason}
+	if l.NeedsOperator {
+		cause.DetailCode = contract.BuildCleanupStopFailed
+	}
+	reports["leftover/"+l.Name] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding,
+		Detail: l.Reason, CleanupElapsed: now.Sub(l.Since), Cause: cause}
 	return reports
 }
 

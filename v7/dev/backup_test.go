@@ -419,3 +419,45 @@ func TestBackupRetriesBeforeNextInterval(t *testing.T) {
 		t.Fatalf("waits %v, health %+v", waits, n.backup.health())
 	}
 }
+
+func TestBackupHealthShowsOverdueVerification(t *testing.T) {
+	n := plainNode(t, t.TempDir())
+	defer n.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	const interval = time.Hour
+	clock := contract.NewFakeClock(time.Now())
+	var verified contract.QueueBackupHealth
+	passes := 0
+	n.backup.clock = backupClock{clock, func(wait time.Duration) {
+		passes++
+		switch passes {
+		case 1:
+			verified = n.backup.health()
+			if verified.State != "ready" {
+				t.Fatalf("first backup: %+v", verified)
+			}
+			clock.Advance(2*interval - time.Nanosecond)
+			if got := n.backup.health(); got.State != "ready" {
+				t.Fatalf("backup reported overdue before its deadline: %+v", got)
+			}
+			clock.Advance(time.Nanosecond)
+			if got := n.backup.health(); got.State != "overdue" ||
+				got.SnapshotAt != verified.SnapshotAt || got.Sequence != verified.Sequence {
+				t.Errorf("stalled backup health = %+v, want overdue with the last snapshot", got)
+			}
+		case 2:
+			defer cancel()
+			if got := n.backup.health(); got.State != "ready" ||
+				got.SnapshotAt != verified.SnapshotAt || got.Sequence != verified.Sequence {
+				t.Errorf("after rechecking the unchanged backup: %+v", got)
+			}
+		}
+	}}
+	dir := filepath.Join(t.TempDir(), "backup")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	n.backup.runPasses(ctx, backupConfig{Directory: dir, IntervalSeconds: int64(interval / time.Second)})
+}
