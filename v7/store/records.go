@@ -600,7 +600,6 @@ type LogRow struct {
 	End       int64         `json:"end,omitempty"`   // worker's stream offset after this chunk
 	Apart     int64         `json:"apart,omitempty"` // LogSpan.Apart
 	Tail      bool          `json:"tail,omitempty"`  // LogSpan.Tail
-	Notice    string        `json:"notice,omitempty"`
 	Retention *LogRetention `json:"retention,omitempty"`
 }
 
@@ -612,9 +611,9 @@ type LogRetention struct {
 
 func (r LogRow) Contents() string {
 	if r.Raw != nil {
-		return r.Notice + string(r.Raw)
+		return string(r.Raw)
 	}
-	return r.Notice + r.Text
+	return r.Text
 }
 
 // ---- typed access ------------------------------------------------------

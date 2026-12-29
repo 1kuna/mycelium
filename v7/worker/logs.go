@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,20 +20,28 @@ import (
 )
 
 // spool keeps an attempt's output on its own disk, in order, until the
-// queue has it. Offline, nothing is lost and memory doesn't grow; after a
-// worker restart the sent offset carries on from the file beside it.
+// queue has it or it falls outside the recent end. Sparse holes leave the
+// original byte offsets intact for queue retries and supervisor adoption.
+type logGap struct {
+	From, To int64
+}
+
 type spool struct {
 	path, sentPath, aheadPath, reclaimedPath string
 
-	mu     sync.Mutex // file and length
-	f      *os.File
-	size   int64
-	logErr error // stop at the first missing byte so adoption can resume here
+	mu         sync.Mutex // file and length
+	f          *os.File
+	size       int64
+	dropped    int64 // writes lost while the spool could not be extended
+	gaps       []logGap
+	punched    int64
+	punchTried int64
+	proc       supervisorLogReclaimer
+	procBase   int64
 
 	send         sync.Mutex // one sender at a time, so chunks arrive in order
 	sent         int64      // guarded by send
 	reclaimed    int64      // acknowledged prefix, persisted before punching holes
-	punched      int64      // last completed hole punch in this process
 	reclaimTried int64      // avoid retrying a failed punch on every cursor update
 	base         int64      // bytes of private output excluded from the stream
 	ahead        int64      // guarded by send: bytes the queue has that this file lost
@@ -52,6 +61,15 @@ func openSpool(root string) (*spool, error) {
 		return nil, err
 	}
 	s.f, s.size = f, info.Size()
+	if data, err := os.ReadFile(s.gapPath()); err == nil {
+		if err := json.Unmarshal(data, &s.gaps); err != nil {
+			f.Close()
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		f.Close()
+		return nil, err
+	}
 	if data, err := os.ReadFile(s.sentPath); err == nil {
 		n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
 		// Power can fail before this offset or the log's end reaches the
@@ -103,22 +121,89 @@ func openAttemptSpool(rec record) (*spool, error) {
 	return s, nil
 }
 
+func (s *spool) gapPath() string { return filepath.Join(filepath.Dir(s.path), contract.LogGapsFile) }
+
 func (s *spool) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.f == nil {
 		return 0, os.ErrClosed
 	}
-	if s.logErr != nil {
-		return 0, s.logErr
+	if s.dropped != 0 {
+		if err := s.saveGap(); err != nil {
+			s.dropped += int64(len(p))
+			return 0, err
+		}
 	}
 	n, err := s.f.Write(p)
 	s.size += int64(n)
-	if err != nil {
-		s.logErr = err
+	if n < len(p) {
+		s.dropped = int64(len(p) - n)
 		log.Printf("worker: dropping log output after a spool write failed: %v", err)
 	}
+	s.trimPrefix(s.offlineEdge())
 	return n, err
+}
+
+// Keep the worker and supervisor positions equal even when the worker
+// could not store some of the bytes. Record the gap before using its end.
+func (s *spool) saveGap() error {
+	end := s.size + s.dropped
+	gaps := append(s.gaps, logGap{s.size, end})
+	data, err := json.Marshal(gaps)
+	if err != nil {
+		return err
+	}
+	if err := localfs.WriteDurable(s.gapPath(), data); err != nil {
+		return err
+	}
+	if err := s.f.Truncate(end); err != nil {
+		return err
+	}
+	s.gaps, s.size, s.dropped = gaps, end, 0
+	return nil
+}
+
+// Round offline expiry down to one extent. That avoids punching holes on
+// each write while retaining at most one extent beyond the rolling limit.
+func (s *spool) offlineEdge() int64 {
+	return max(0, s.size-contract.RunningLogBytes) / reclaimLogExtent * reclaimLogExtent
+}
+
+// Caller holds s.mu. Offline reclamation never needs a queue request.
+func (s *spool) trimPrefix(through int64) {
+	if through <= s.punchTried {
+		return
+	}
+	s.punchTried = through
+	first := s.punched
+	f, err := os.OpenFile(s.path, os.O_WRONLY, 0)
+	if err == nil {
+		err = localfs.PunchHole(f, first, through-first)
+		f.Close()
+	}
+	if err != nil {
+		log.Printf("worker: log spool: release disk blocks: %v", err)
+	} else {
+		s.punched = through
+	}
+	s.trimSupervisor(through)
+}
+
+func (s *spool) setLogProcess(proc contract.Process, base int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.proc, _ = proc.(supervisorLogReclaimer)
+	s.procBase = base
+	s.trimSupervisor(s.punched)
+}
+
+func (s *spool) trimSupervisor(through int64) {
+	if s.proc != nil && through > s.procBase {
+		if err := s.proc.ReclaimLog(through - s.procBase); err != nil {
+			log.Printf("worker: log spool: release supervisor disk blocks: %v", err)
+		}
+	}
 }
 
 // ours writes what is Mycelium's own beside a job's output.
@@ -209,37 +294,56 @@ func (s *spool) close() {
 // when a full chunk holds one, and never inside a character unless the output
 // ends there: readers show each chunk as text. Caller holds s.send.
 func (s *spool) next(last bool) ([]byte, error) {
-	return s.nextAt(s.sent, last)
+	_, data, err := s.nextAt(s.sent, last, false)
+	return data, err
 }
 
-func (s *spool) nextAt(start int64, last bool) ([]byte, error) {
+func (s *spool) nextAt(start int64, last, allowSkip bool) (int64, []byte, error) {
 	s.mu.Lock()
-	size, closed := s.size, s.f == nil
-	s.mu.Unlock()
-	if closed || size <= start {
-		return nil, nil
+	defer s.mu.Unlock()
+	size := s.size
+	start = max(start, s.reclaimed, s.punched, s.offlineEdge())
+	if allowSkip {
+		start = max(start, size-contract.RunningLogBytes)
+	}
+	if last && s.dropped != 0 && s.f != nil && s.saveGap() == nil {
+		size = s.size
+	}
+	end := size
+	for _, gap := range s.gaps {
+		if start >= gap.To || gap.To > size {
+			continue
+		}
+		if start < gap.From {
+			end = gap.From
+			break
+		}
+		start = gap.To
+	}
+	if s.f == nil || size <= start {
+		return start, nil, nil
 	}
 	f, err := os.Open(s.path)
 	if err != nil {
-		return nil, err
+		return start, nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, min(size-start, contract.LogSpanLimit))
+	buf := make([]byte, min(end-start, contract.LogSpanLimit))
 	if _, err := f.ReadAt(buf, start); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
-		return nil, fmt.Errorf("%w: read at offset %d: %w", errSpool, start, err)
+		return start, nil, fmt.Errorf("%w: read at offset %d: %w", errSpool, start, err)
 	}
 	if len(buf) == contract.LogSpanLimit {
 		if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
 			buf = buf[:i+1]
 		}
 	}
-	if !last || start+int64(len(buf)) < size {
+	if start+int64(len(buf)) < end || !last && end == size {
 		buf = buf[:len(buf)-splitCharacter(buf)]
 	}
-	return buf, nil
+	return start, buf, nil
 }
 
 // splitCharacter is how many bytes at the end of b begin a UTF-8 character
@@ -277,15 +381,14 @@ type supervisorLogReclaimer interface {
 	ReclaimLog(through int64) error
 }
 
-func (w *worker) reclaimLog(a *attempt) {
-	s := a.spool
+func (s *spool) reclaimLog() {
 	through := s.sent / reclaimLogExtent * reclaimLogExtent
 	if through <= s.reclaimTried {
 		return
 	}
 	if through > s.reclaimed {
-		// Persist the absolute fence before changing the file. This small
-		// record survives independently of the spool's pending writes.
+		// The queue can roll back even if log.sent was lost in a power
+		// cut. Do not turn acknowledged output into holes without a fence.
 		if err := localfs.WriteDurable(s.reclaimedPath, strconv.AppendInt(nil, through, 10)); err != nil {
 			log.Printf("worker: log spool: retain confirmed cursor: %v", err)
 			return
@@ -293,32 +396,9 @@ func (w *worker) reclaimLog(a *attempt) {
 		s.reclaimed = through
 	}
 	s.reclaimTried = through
-	// The old private installer bytes were never uploaded.
-	first := max(s.punched, (s.base+(64<<10)-1)/(64<<10)*(64<<10))
-	// Open without O_APPEND for filesystems which require a normal
-	// writable handle for sparse operations.
-	if through > first {
-		f, err := os.OpenFile(s.path, os.O_WRONLY, 0)
-		if err == nil {
-			err = localfs.PunchHole(f, first, through-first)
-			f.Close()
-		}
-		if err != nil {
-			// The bytes remain on disk. Retry once another extent is confirmed.
-			log.Printf("worker: log spool: release disk blocks: %v", err)
-		} else {
-			s.punched = through
-		}
-	}
-
-	w.mu.Lock()
-	proc, start := a.proc, a.rec.LogBase
-	w.mu.Unlock()
-	if reclaimer, ok := proc.(supervisorLogReclaimer); ok && through > start && s.ahead == 0 {
-		if err := reclaimer.ReclaimLog(through - start); err != nil {
-			log.Printf("worker: log spool: release supervisor disk blocks: %v", err)
-		}
-	}
+	s.mu.Lock()
+	s.trimPrefix(through)
+	s.mu.Unlock()
 }
 
 // flushAttempt sends one turn of output, or everything before sending the
@@ -332,12 +412,8 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 	defer s.send.Unlock()
 	allowSkip := true
 	for {
-		start := max(s.sent, s.reclaimed)
-		if allowSkip {
-			start = max(start, s.length()-contract.RunningLogBytes)
-		}
-		chunk, err := s.nextAt(start, all)
-		if err != nil || len(chunk) == 0 {
+		start, chunk, err := s.nextAt(s.sent, all, allowSkip)
+		if err != nil || len(chunk) == 0 && start <= s.sent {
 			return err
 		}
 		span := &contract.LogSpan{Stream: "combined", Offset: start - s.base, Count: int64(len(chunk)), Data: chunk}
@@ -381,7 +457,7 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 			if span.SkipFrom != nil && cursor == *span.SkipFrom {
 				// An older queue expects contiguous bytes. Fall back while
 				// those bytes are still available.
-				if !allowSkip || s.sent < s.reclaimed {
+				if !allowSkip {
 					return fmt.Errorf("%w: queue cannot record the gap before offset %d", errSpool, span.Offset)
 				}
 				allowSkip = false
@@ -399,7 +475,7 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 			}
 		}
 		s.recordCursor(next)
-		w.reclaimLog(a)
+		s.reclaimLog()
 		if !all {
 			return nil
 		}

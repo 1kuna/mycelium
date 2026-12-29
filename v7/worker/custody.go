@@ -239,7 +239,7 @@ func (w *worker) prepareReplay(a *attempt) bool {
 			return removeAttemptTree(a.dirs.Work)
 		}
 		// The queue has some of the log, and what comes next follows it.
-		return removeAllBut(a.dirs.Root, "log", contract.LogSentFile, contract.LogReclaimedFile, contract.LogAheadFile, contract.LogApartFile)
+		return removeAllBut(a.dirs.Root, "log", contract.LogSentFile, contract.LogReclaimedFile, contract.LogGapsFile, contract.LogAheadFile, contract.LogApartFile)
 	}
 	return w.retryCustody(a, func() error {
 		for _, root := range []string{qualificationRoot(a.dirs), environmentViewsRoot(a.dirs)} {
@@ -599,6 +599,7 @@ func (w *worker) recover(ctx context.Context) error {
 		} else {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
+			sp.setLogProcess(proc, rec.LogBase)
 			log.Printf("worker: %v: adopted attempt custody (leader %d)", a.ref, custody.Leader)
 			a.rankLocked(a.priority)
 			w.resumePromise(a, false)

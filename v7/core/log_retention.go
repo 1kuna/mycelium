@@ -19,6 +19,9 @@ func keepRunningLog(tx *store.Tx, row, last *store.LogRow, limit int64) error {
 	if last != nil {
 		if last.Retention != nil {
 			state = *last.Retention
+		} else if last.End > 0 {
+			// Older span rows already track how much output they cover.
+			state.Bytes = last.End
 		} else if err := tx.Scan(store.Logs, attempt, args, func(_ string, data []byte) error {
 			var prior store.LogRow
 			if err := unmarshal(data, &prior); err != nil {
@@ -54,11 +57,15 @@ func keepRunningLog(tx *store.Tx, row, last *store.LogRow, limit int64) error {
 	if err != nil && !errors.Is(err, enoughLogTrim) {
 		return err
 	}
+	if err == nil {
+		// A legacy span can start beyond the bytes the queue actually has.
+		state.Bytes = int64(len(row.Contents()))
+	}
 	if state.Through == first {
 		return nil // keep even a single oversized legacy append
 	}
 	removed.Text = fmt.Sprintf("mycelium: %d bytes of earlier log output removed\n", state.Removed)
-	removed.Raw, removed.Notice, removed.Retention = nil, "", nil
+	removed.Raw, removed.Retention = nil, nil
 	return tx.TrimLogPrefix(row.Job, first, state.Through, removed)
 }
 

@@ -1063,7 +1063,7 @@ type LogSpan struct {
 }
 
 func (s LogSpan) Valid() bool {
-	return s.Stream == "combined" && s.Count > 0 && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
+	return s.Stream == "combined" && (s.Count > 0 || s.Count == 0 && s.SkipFrom != nil) && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
 		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count &&
 		(s.SkipFrom == nil || *s.SkipFrom >= 0 && *s.SkipFrom < s.Offset)
 }

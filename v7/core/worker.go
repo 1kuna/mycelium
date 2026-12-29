@@ -1945,10 +1945,12 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time, live bool, limi
 		}
 	}
 	if c.Span != nil {
-		from := c.Span.Offset
-		if c.Span.SkipFrom != nil {
-			from = *c.Span.SkipFrom
-			row.Notice = logGapNote(c.Span.Offset - from)
+		span := c.Span
+		from := span.Offset
+		var notice string
+		if span.SkipFrom != nil {
+			from = *span.SkipFrom
+			notice = logGapNote(span.Offset - from)
 		}
 		// A row stored without an offset can't say where the stream stands.
 		if last == nil || last.End != 0 {
@@ -1960,10 +1962,14 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time, live bool, limi
 				return &contract.APIError{Status: 409, Code: contract.LogCursorConflict, Message: "log offset differs from the stored log", LogOffset: &end}
 			}
 		}
-		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
-		row.Apart, row.Tail = c.Span.Apart, c.Span.Tail
-		if !utf8.ValidString(row.Text) {
-			row.Text, row.Raw = "", c.Span.Data
+		row.End = span.Offset + span.Count
+		row.Apart, row.Tail = span.Apart, span.Tail
+		if utf8.Valid(span.Data) {
+			row.Text = notice + string(span.Data)
+		} else if notice != "" {
+			row.Raw = append([]byte(notice), span.Data...)
+		} else {
+			row.Raw = span.Data
 		}
 	}
 	if live && !row.Tail {
