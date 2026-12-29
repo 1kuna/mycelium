@@ -355,7 +355,7 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, states [
 		if j.State != contract.StateFailed {
 			continue
 		}
-		budget := summaryLogLimit(j.Spec, limit/n)
+		budget := limit / n
 		if j.FanOut != nil {
 			pieces, codes := pieceFailures(ctx, c, j, budget, true, false)
 			text := strings.Replace(out[i].text, oneLine(j.Reason), oneLine(pieceReason(j, codes)), 1)
@@ -365,7 +365,7 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, states [
 		if reportedExit(j) == nil && j.StartedAt == nil && j.Starts == 0 && j.ExecutionCause == nil && j.Attempt == 0 {
 			continue
 		}
-		head, detail := failedCommandOutcome(ctx, c, j, budget, len(out) == 1)
+		head, detail := failedCommandOutcome(ctx, c, j, summaryLogLimit(j.Spec, budget), len(out) == 1)
 		out[i].text = clauses("\n", strings.TrimPrefix(head, j.ID+" "), detail)
 	}
 	return out, overflow.report("", overflowBytes)
@@ -418,7 +418,7 @@ func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, l
 		}
 		budget := limit / n
 		if summary {
-			budget = summaryLogLimit(j.Spec, budget)
+			budget = summaryLogLimit(parent.Spec, summaryLogLimit(j.Spec, budget))
 		}
 		if filesReturned {
 			j = afterFileReturn(j)
