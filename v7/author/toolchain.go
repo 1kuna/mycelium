@@ -16,7 +16,6 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
-	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -563,8 +562,8 @@ func adapterProject(root string) string {
 }
 
 type projectSettings struct {
-	Project     string
-	TrackedOnly bool
+	Project     string `yaml:"project"`
+	TrackedOnly bool   `yaml:"tracked_only"`
 }
 
 // Either checkout can restrict uploads from a linked worktree.
@@ -600,18 +599,11 @@ func readProjectSettings(root string) (*projectSettings, error) {
 	if err != nil {
 		return nil, refusal(64, "adapter_invalid: cannot read .mycelium/adapter.yaml")
 	}
-	var a struct {
-		Project     string    `yaml:"project"`
-		TrackedOnly yaml.Node `yaml:"tracked_only"`
-	}
+	var a projectSettings
 	if err := decodeYAML(data, &a, false); err != nil {
 		return nil, refusal(64, "adapter_invalid: cannot parse .mycelium/adapter.yaml: "+err.Error())
 	}
-	trackedOnly, err := trackedOnlyValue(a.TrackedOnly)
-	if err != nil {
-		return nil, refusal(64, "adapter_invalid: cannot parse .mycelium/adapter.yaml: "+err.Error())
-	}
-	return &projectSettings{Project: a.Project, TrackedOnly: trackedOnly}, nil
+	return &a, nil
 }
 
 // launched are tools that fetch a project's own packages. Workers don't carry

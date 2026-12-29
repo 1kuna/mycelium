@@ -20,7 +20,7 @@ type adapterFile struct {
 	Default string           `yaml:"default"`
 	Entries map[string]entry `yaml:"entries"`
 
-	TrackedOnly yaml.Node `yaml:"tracked_only,omitempty"`
+	TrackedOnly bool `yaml:"tracked_only,omitempty"`
 }
 
 type entry struct {

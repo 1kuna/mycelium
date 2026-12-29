@@ -335,9 +335,13 @@ func TestPortableTrackedOnlyAdapterSettings(t *testing.T) {
 		{name: "absent"},
 		{name: "off", settings: "tracked_only: false\n"},
 		{name: "on", settings: "tracked_only: true\n", omits: true},
+		{name: "legacy yes", settings: "tracked_only: yes\n", omits: true},
+		{name: "legacy on", settings: "tracked_only: on\n", omits: true},
+		{name: "empty", settings: "tracked_only:\n"},
+		{name: "null", settings: "tracked_only: null\n"},
 		{name: "malformed", settings: "tracked_only: [\n", invalid: true},
-		{name: "string", settings: "tracked_only: yes\n", invalid: true},
-		{name: "null", settings: "tracked_only: null\n", invalid: true},
+		{name: "string", settings: "tracked_only: maybe\n", invalid: true},
+		{name: "list", settings: "tracked_only: [true]\n", invalid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeFiles(t, root, map[string]string{adapter: "project: fixture\nmetadata: {owner: fixture}\n" + tc.settings})
