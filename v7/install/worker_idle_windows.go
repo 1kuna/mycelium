@@ -10,3 +10,5 @@ func (s Setup) lockWorkerInstall() (func(), error) {
 }
 
 func (s Setup) checkWorkerIdle(context.Context) error { return nil }
+
+func (Layout) macWorkerUnloaded(context.Context) bool { return false }

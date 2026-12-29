@@ -214,3 +214,18 @@ func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string
 	}
 	return nil
 }
+
+// A previous uninstall can have already booted out the launch agent.
+func (l Layout) macWorkerUnloaded(ctx context.Context) bool {
+	out, err := installProbe.output(ctx, "/bin/launchctl", "list")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[2] == "local.mycelium.worker" {
+			return false
+		}
+	}
+	return true
+}
