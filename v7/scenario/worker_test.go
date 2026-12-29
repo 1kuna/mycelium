@@ -864,6 +864,9 @@ func checkPrivateFiles(t *testing.T, root string, volatile bool) {
 }
 
 func testPrivateResult(t *testing.T, scenario string) {
+	// Successful commands exercise lost acknowledgements and receipt replay.
+	// The killed command isolates deletion after a signal exit.
+	recoverDelivery := scenario == "job" || scenario == "shared host"
 	transfer, accept := make(chan struct{}), make(chan struct{})
 	var result contract.AttemptResult
 	var firstComplete atomic.Bool
@@ -898,6 +901,10 @@ func testPrivateResult(t *testing.T, scenario string) {
 					case <-r.Context().Done():
 						return
 					}
+					if !recoverDelivery {
+						next.ServeHTTP(w, r)
+						return
+					}
 					response := httptest.NewRecorder()
 					next.ServeHTTP(response, r)
 					if response.Code != http.StatusNoContent && response.Code != http.StatusOK {
@@ -920,6 +927,9 @@ func testPrivateResult(t *testing.T, scenario string) {
 				_, _ = response.Body.WriteTo(w)
 				return
 			case "/api/workers/checkin":
+				if !recoverDelivery {
+					break
+				}
 				if firstComplete.Load() && !acceptRelease.Load() {
 					if gotStale.Load() {
 						select {
@@ -1020,20 +1030,20 @@ func testPrivateResult(t *testing.T, scenario string) {
 		return
 	}
 	l.finishes(j.ID)
-	select {
-	case <-recoveryCheckin:
-	case <-testhost.LastCall(t):
-		t.Fatal("worker never retried the lost Complete reply and checked in")
+	if recoverDelivery {
+		select {
+		case <-recoveryCheckin:
+		case <-testhost.LastCall(t):
+			t.Fatal("worker never retried the lost Complete reply and checked in")
+		}
+		checkPrivateFiles(t, root, volatile) // the worker still lacks confirmation of the lost reply
+		acceptRelease.Store(true)
 	}
-	checkPrivateFiles(t, root, volatile) // the worker still lacks confirmation of the lost reply
-	acceptRelease.Store(true)
 	j = l.job(j.ID)
 	if scenario == "killed" {
 		if j.State != contract.StateFailed || j.ExecutionCause == nil || !strings.Contains(j.ExecutionCause.Reason, "signal 9") {
 			t.Fatalf("killed command: %s %+v", j.State, j.ExecutionCause)
 		}
-	} else if got := l.result(j); j.State != contract.StateSucceeded || got != "ephemeral payloadephemeral payload" {
-		t.Fatalf("result = %q", got)
 	}
 	cache := filepath.Join(m.node.CacheRoot, "inputs", contract.FileKey(ref))
 	if _, err := os.Lstat(cache); !os.IsNotExist(err) {
@@ -1043,13 +1053,15 @@ func testPrivateResult(t *testing.T, scenario string) {
 		_, err := os.Lstat(root)
 		return os.IsNotExist(err)
 	})
-	if len(l.job(j.ID).WorkerDataDeletions) != 0 {
-		t.Fatal("queue recorded a receipt it never received")
+	if recoverDelivery {
+		if len(l.job(j.ID).WorkerDataDeletions) != 0 {
+			t.Fatal("queue recorded a receipt it never received")
+		}
+		// The unacknowledged receipt must survive a worker restart.
+		l.stopWorker(j.Machine)
+		l.startWorker(j.Machine)
+		acceptReceipt.Store(true)
 	}
-	// The unacknowledged receipt must survive a worker restart.
-	l.stopWorker(j.Machine)
-	l.startWorker(j.Machine)
-	acceptReceipt.Store(true)
 	l.eventually("receipt accepted", func() bool {
 		return l.job(j.ID).WorkerDataDeletions[j.Attempt].Verified
 	})
@@ -1064,6 +1076,12 @@ func testPrivateResult(t *testing.T, scenario string) {
 		_, err := os.Lstat(filepath.Join(m.node.StateRoot, "custody", name+".json"))
 		return os.IsNotExist(err)
 	})
+	if scenario != "killed" {
+		j = l.job(j.ID)
+		if j.State != contract.StateSucceeded || l.result(j) != "ephemeral payloadephemeral payload" {
+			t.Fatalf("result after deletion: %s", j.State)
+		}
+	}
 }
 
 func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
