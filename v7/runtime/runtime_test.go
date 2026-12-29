@@ -959,7 +959,7 @@ func TestDevCommandReservesGroupUntilLastSignal(t *testing.T) {
 func TestAdoptRefusesReusedPID(t *testing.T) {
 	s := spec(t, "true")
 	os.MkdirAll(s.Dirs.Root, 0o700)
-	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1658,7 +1658,7 @@ func TestPlanEnvironment(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := spec(t, "true")
 			s.Env, s.Devices = c.env, c.devices
-			p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return c.renumber })
+			p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return c.renumber }, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1686,7 +1686,7 @@ func TestSidecarPlanExpansion(t *testing.T) {
 	port := 4567
 	s.Env = map[string]string{"HELPER": "{sidecars.vllm.url}/v1", "MYCE_TOKEN": "t"}
 	s.Sidecars = []contract.Sidecar{{Name: "vllm", Command: []string{"serve", "--port", "{port}"}, Env: map[string]string{"MYCE_TOKEN": "t2"}, Port: &port}}
-	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1740,7 +1740,7 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 	stateCredential := filepath.Join(stateRoot, "worker", "credential")
 	dirs := contract.AttemptDirs{Root: filepath.Join(stateRoot, "a"), Work: filepath.Join(stateRoot, "a", "work")}
 	p, err := buildPlan(contract.ProcessSpec{Command: []string{"true"}, Dirs: dirs, Isolation: "sandboxed", ReadRoots: []string{root}},
-		Config{StateRoot: stateRoot, Hide: []string{token}, Credentials: []string{stateCredential}}, "/bin/true", func(bool) bool { return false })
+		Config{StateRoot: stateRoot, Hide: []string{token}, Credentials: []string{stateCredential}}, "/bin/true", func(bool) bool { return false }, nil)
 	if err != nil || !slices.Equal(p.Policy.Hide, []string{token, stateCredential}) {
 		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
 	}

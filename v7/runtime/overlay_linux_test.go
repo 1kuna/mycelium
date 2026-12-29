@@ -1161,7 +1161,7 @@ func TestProtectedCopyVerificationRefusesLaunch(t *testing.T) {
 	s := spec(t, "true")
 	s.ImageCopies = []string{copy}
 	plan := func(cache string) (*plan, error) {
-		return buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false })
+		return buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false }, nil)
 	}
 	if _, err := plan(""); !errors.Is(err, contract.ErrImageCopyUnavailable) {
 		t.Fatalf("missing cache mask: %v", err)
@@ -1245,7 +1245,7 @@ func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 	s.EnvOverlay = &contract.EnvironmentOverlay{Image: image, Root: filepath.Join(s.Dirs.Scratch, "environment-view")}
 	for _, isolation := range []string{"unsandboxed", "sandboxed"} {
 		s.Isolation = isolation
-		p, err := buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false })
+		p, err := buildPlan(s, Config{PrivateWheelCache: cache}, "/bin/sh", func(bool) bool { return false }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
