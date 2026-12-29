@@ -463,20 +463,30 @@ func TestInviteRedeemJoin(t *testing.T) {
 	}
 }
 
-// Upgrade verifies the artifact against the signed manifest before it
-// replaces the binary at the same path.
-func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
+func signedReleaseFixture(t *testing.T) (Release, []byte) {
+	t.Helper()
 	pub, keyFile := publisherKeys(t)
 	binary := fakeRelease("v7.1.0")
 	m := manifest("v7.1.0")
 	for i := range m.Artifacts {
 		m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
 	}
-	signed, _ := Sign(m, keyFile)
+	signed, err := Sign(m, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Release{Manifest: m, Signed: signed, Key: pub}, binary
+}
+
+// Upgrade verifies the artifact against the signed manifest before it
+// replaces the binary at the same path.
+func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
+	release, binary := signedReleaseFixture(t)
+	release.Origin = "https://r.example/v7.1.0"
 	serve := binary
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/fleet/release", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(Release{Signed: signed, Key: pub, Manifest: m, Origin: "https://r.example/v7.1.0"})
+		json.NewEncoder(w).Encode(release)
 	})
 	mux.HandleFunc("GET /api/fleet/artifact", func(w http.ResponseWriter, r *http.Request) { w.Write(serve) })
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{}`)) })
@@ -486,22 +496,22 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "myce")
 	os.WriteFile(exe, []byte("old"), 0o755)
 
-	valid := signed
-	signed = bytes.Replace(signed, []byte(m.Version), []byte("v7.9.9"), 1)
-	target := contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}
+	valid := release.Signed
+	release.Signed = bytes.Replace(valid, []byte(release.Manifest.Version), []byte("v7.9.9"), 1)
+	target := contract.ReleaseTarget{Version: release.Manifest.Version, SHA256: digest(binary)}
 	if err := Upgrade(context.Background(), c, target, exe); err == nil || !strings.Contains(err.Error(), "signature") {
 		t.Fatalf("tampered manifest: %v", err)
 	}
-	signed = valid
+	release.Signed = valid
 	serve = []byte("#!/bin/sh\necho bad\n")
-	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err == nil {
+	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: release.Manifest.Version, SHA256: digest(binary)}, exe); err == nil {
 		t.Fatal("an unverified artifact was installed")
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("a failed upgrade touched the binary")
 	}
 	serve = binary
-	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err != nil {
+	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: release.Manifest.Version, SHA256: digest(binary)}, exe); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
@@ -523,16 +533,7 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 func TestUpgradeResumesInterruptedArtifact(t *testing.T) {
 	for _, mode := range []string{"publisher supports range", "publisher serves whole files"} {
 		t.Run(mode, func(t *testing.T) {
-			pub, keyFile := publisherKeys(t)
-			binary := fakeRelease("v7.1.0")
-			m := manifest("v7.1.0")
-			for i := range m.Artifacts {
-				m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
-			}
-			signed, err := Sign(m, keyFile)
-			if err != nil {
-				t.Fatal(err)
-			}
+			release, binary := signedReleaseFixture(t)
 			var requests atomic.Int32
 			publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch requests.Add(1) {
@@ -558,7 +559,7 @@ func TestUpgradeResumesInterruptedArtifact(t *testing.T) {
 				}
 			}))
 			defer publisher.Close()
-			r, err := Approve(Approval{Signed: signed, Key: pub, Origin: publisher.URL,
+			r, err := Approve(Approval{Signed: release.Signed, Key: release.Key, Origin: publisher.URL,
 				CACert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw}))}, Release{}, false)
 			if err != nil {
 				t.Fatal(err)
@@ -614,13 +615,7 @@ func TestInviteLineAndBuildTargets(t *testing.T) {
 // match the signed manifest, and otherwise replaces its binary and restarts.
 // Workers are sent the release only once the queue runs it (Converge).
 func TestApprovalUpgradesQueueFirst(t *testing.T) {
-	pub, keyFile := publisherKeys(t)
-	binary := fakeRelease("v7.1.0")
-	m := manifest("v7.1.0")
-	for i := range m.Artifacts {
-		m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
-	}
-	signed, _ := Sign(m, keyFile)
+	release, binary := signedReleaseFixture(t)
 	serve := []byte("#!/bin/sh\necho tampered\n")
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(serve) }))
 	defer srv.Close()
@@ -642,7 +637,7 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 		Close bool
 	}
 	post := func() result {
-		body, _ := json.Marshal(Approval{Signed: signed, Key: pub, Origin: srv.URL + "/v7.1.0", CACert: ca, Provision: true})
+		body, _ := json.Marshal(Approval{Signed: release.Signed, Key: release.Key, Origin: srv.URL + "/v7.1.0", CACert: ca, Provision: true})
 		resp, err := http.Post(queue.URL+"/api/fleet/release", "application/json", bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)

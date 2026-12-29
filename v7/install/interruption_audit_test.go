@@ -15,26 +15,18 @@ import (
 )
 
 func TestAuditQueueUpgradeAfterApprovalBeforeBinaryRename(t *testing.T) {
-	pub, keyFile := publisherKeys(t)
-	binary := fakeRelease("v7.1.0")
-	m := manifest("v7.1.0")
-	for i := range m.Artifacts {
-		m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
-	}
-	signed, err := Sign(m, keyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	release, binary := signedReleaseFixture(t)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(binary) }))
 	defer srv.Close()
-	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+	release.Origin = srv.URL
+	release.CACert = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
 	exe := filepath.Join(t.TempDir(), "myce")
 	if err := os.WriteFile(exe, fakeRelease("v7.0.0"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	q := &settings{m: map[string][]byte{}}
 	// The approval row committed before the process could publish .next.
-	if err := storeRelease(t.Context(), q, Release{Signed: signed, Key: pub, Manifest: m, Origin: srv.URL, CACert: ca}); err != nil {
+	if err := storeRelease(t.Context(), q, release); err != nil {
 		t.Fatal(err)
 	}
 	self := &Self{Running: "v7.0.0", Exe: exe}
@@ -63,7 +55,7 @@ func TestAuditQueueUpgradeAfterApprovalBeforeBinaryRename(t *testing.T) {
 	if restart, err := self.Converge(t.Context(), q); err != nil || restart {
 		t.Fatalf("new binary after second interruption: restart %v, %v", restart, err)
 	}
-	if got := targets()[runtimeTarget()]; got.Version != m.Version || got.SHA256 != digest(binary) {
+	if got := targets()[runtimeTarget()]; got.Version != release.Manifest.Version || got.SHA256 != digest(binary) {
 		t.Fatal("queue running the approved binary did not enable targets")
 	}
 }
