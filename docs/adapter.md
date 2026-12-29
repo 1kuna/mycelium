@@ -61,7 +61,9 @@ See [native isolation](native-isolation.md).
 
 Set `tracked_only: true` at the top level of `.mycelium/adapter.yaml` to
 keep new unstaged files out of portable runs, trials, and saved entries that
-use the working tree. The setting defaults to false. Edited tracked files
+use the working tree. The setting defaults to false. A linked worktree uses
+it if either its own adapter or the main checkout enables it, so a branch
+cannot turn it off while the main checkout has it on. Edited tracked files
 still go, and `git add FILE` includes a new file. An entry's `source.paths`
 includes tracked and staged files under any listed directory. An exact
 file named in `source.paths` can go without staging.

@@ -46,11 +46,15 @@ func readDocument(path string) ([]byte, error) {
 // strict decodes exactly one YAML document of at most 1 MiB with unknown
 // fields refused.
 func strict(data []byte, v any) error {
+	return decodeYAML(data, v, true)
+}
+
+func decodeYAML(data []byte, v any, knownFields bool) error {
 	if len(data) > maxDocument {
 		return errDocumentTooLarge
 	}
 	d := yaml.NewDecoder(bytes.NewReader(data))
-	d.KnownFields(true)
+	d.KnownFields(knownFields)
 	if err := d.Decode(v); err != nil {
 		if err == io.EOF {
 			return errOneDocument
@@ -62,6 +66,24 @@ func strict(data []byte, v any) error {
 		return errOneDocument
 	}
 	return nil
+}
+
+func trackedOnlyValue(node yaml.Node) (bool, error) {
+	if node.Kind == 0 {
+		return false, nil
+	}
+	if node.Kind == yaml.AliasNode {
+		node = *node.Alias
+	}
+	if node.Kind == yaml.ScalarNode && node.ShortTag() == "!!bool" {
+		switch strings.ToLower(node.Value) {
+		case "true":
+			return true, nil
+		case "false":
+			return false, nil
+		}
+	}
+	return false, errors.New("tracked_only must be true or false")
 }
 
 func decodeAdapter(data []byte) (adapterFile, error) {
@@ -273,6 +295,10 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	if zero(p.Source) {
 		p.Source.Git = "HEAD"
 	}
+	var err error
+	if p.Source.trackedOnly, err = trackedOnlyValue(a.TrackedOnly); err != nil {
+		return p, err
+	}
 	if len(e.Variants) > 0 {
 		if p.Needs.Translate != "" {
 			return p, errors.New("needs.translate belongs on a plain entry or command")
@@ -298,7 +324,6 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	}
 	orderJob(value)
 	orderVariants(value, "")
-	var err error
 	p.canonical, err = yaml.Marshal(struct {
 		Project string     `yaml:"project"`
 		Name    string     `yaml:"entry"`

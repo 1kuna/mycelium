@@ -218,11 +218,11 @@ func localProject(root string, loose bool) (string, []string, error) {
 		hints = append(hints, filepath.Base(dir), normalizeProject(filepath.Base(dir)))
 		file := filepath.Join(dir, ".mycelium", "adapter.yaml")
 		if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
-			a, err := checkoutAdapter(dir)
+			a, err := readProjectSettings(dir)
 			if err != nil {
 				return "", nil, err
 			}
-			if a.Project == "" {
+			if a == nil || a.Project == "" {
 				return "", nil, refusal(64, "cannot identify the project. Check .mycelium/adapter.yaml before sending files")
 			}
 			declared = cmp.Or(declared, a.Project)

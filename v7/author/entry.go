@@ -69,8 +69,7 @@ func decodeEntry(ctx context.Context, data []byte, adapterPath, name string, nar
 	if rel, err := filepath.Rel(root, abs); err == nil && portable(rel) {
 		p.Source.AdapterFile = rel
 	}
-	p.Source.trackedOnly = a.TrackedOnly
-	if top := checkoutRoot(ctx); top != "" && abs != filepath.Join(top, ".mycelium", "adapter.yaml") {
+	if top := checkoutRoot(ctx); top != "" {
 		settings, err := checkoutAdapter(top)
 		if err != nil {
 			return selected{}, "", err

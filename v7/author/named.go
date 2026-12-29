@@ -908,7 +908,17 @@ func (n *named) mentions() error {
 				}
 			}
 		}
-		add := func(names []string) string { return "--input " + strings.Join(names[:min(5, len(names))], " --input ") }
+		add := func(names []string) string {
+			names = names[:min(5, len(names))]
+			args := make([]string, 0, len(names))
+			for _, name := range names {
+				if !filepath.IsAbs(name) {
+					name = n.relative(name)
+				}
+				args = append(args, "--input "+name)
+			}
+			return strings.Join(args, " ")
+		}
 		if len(imports) > 0 {
 			if n.trackedOnly {
 				return fmt.Errorf("nothing sent. %s imports %s outside the Git snapshot. Use git add for project files or add %s", script, strings.Join(imports, ", "), add(imports))

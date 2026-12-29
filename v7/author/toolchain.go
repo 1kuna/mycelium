@@ -563,32 +563,55 @@ func adapterProject(root string) string {
 }
 
 type projectSettings struct {
-	Project     string    `yaml:"project"`
-	TrackedOnly bool      `yaml:"tracked_only"`
-	Schema      int       `yaml:"schema"`
-	Default     string    `yaml:"default"`
-	Entries     yaml.Node `yaml:"entries"` // portable runs do not select a saved entry
+	Project     string
+	TrackedOnly bool
+}
+
+// Either checkout can restrict uploads from a linked worktree.
+func checkoutAdapter(root string) (projectSettings, error) {
+	local, err := readProjectSettings(root)
+	if err != nil {
+		return projectSettings{}, err
+	}
+	if main := mainCheckout(root); main != root {
+		inherited, err := readProjectSettings(main)
+		if err != nil {
+			return projectSettings{}, err
+		}
+		if local == nil {
+			local = inherited
+		} else if inherited != nil {
+			local.TrackedOnly = local.TrackedOnly || inherited.TrackedOnly
+		}
+	}
+	if local == nil {
+		return projectSettings{}, nil
+	}
+	return *local, nil
 }
 
 // Portable runs only need the checkout's project and upload policy.
-func checkoutAdapter(root string) (projectSettings, error) {
-	var a projectSettings
-	name := filepath.Join(".mycelium", "adapter.yaml")
-	file := filepath.Join(root, name)
+func readProjectSettings(root string) (*projectSettings, error) {
+	file := filepath.Join(root, ".mycelium", "adapter.yaml")
 	if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
-		file = filepath.Join(mainCheckout(root), name)
-		if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
-			return a, nil
-		}
+		return nil, nil
 	}
 	data, err := readDocument(file)
 	if err != nil {
-		return a, refusal(64, "adapter_invalid: cannot read .mycelium/adapter.yaml")
+		return nil, refusal(64, "adapter_invalid: cannot read .mycelium/adapter.yaml")
 	}
-	if err := strict(data, &a); err != nil {
-		return projectSettings{}, refusal(64, "adapter_invalid: cannot parse .mycelium/adapter.yaml: "+err.Error())
+	var a struct {
+		Project     string    `yaml:"project"`
+		TrackedOnly yaml.Node `yaml:"tracked_only"`
 	}
-	return a, nil
+	if err := decodeYAML(data, &a, false); err != nil {
+		return nil, refusal(64, "adapter_invalid: cannot parse .mycelium/adapter.yaml: "+err.Error())
+	}
+	trackedOnly, err := trackedOnlyValue(a.TrackedOnly)
+	if err != nil {
+		return nil, refusal(64, "adapter_invalid: cannot parse .mycelium/adapter.yaml: "+err.Error())
+	}
+	return &projectSettings{Project: a.Project, TrackedOnly: trackedOnly}, nil
 }
 
 // launched are tools that fetch a project's own packages. Workers don't carry
