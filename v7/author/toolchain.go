@@ -529,15 +529,24 @@ func (s *suite) addLaunchers(ctx context.Context, root string, locked environmen
 	}
 }
 
-// CheckoutProject identifies the current checkout without guessing from the
-// sender's parent processes. It is empty when the checkout has no known project.
+// CheckoutProject reports the project submission would use in this checkout.
 func CheckoutProject(ctx context.Context) string {
-	top, err := git(ctx, ".", "rev-parse", "--show-toplevel").Output()
-	if err != nil {
+	root := checkoutRoot(ctx)
+	if root == "" {
 		return ""
 	}
-	root := strings.TrimRight(string(top), "\r\n")
-	name, _, _ := localProject(root, false)
+	name, _ := projectName(root)
+	return name
+}
+
+// KnownCheckoutProject uses submission's lookup and requires project evidence
+// before a command can change a job. The submission default supplies no evidence.
+func KnownCheckoutProject(ctx context.Context) string {
+	root := checkoutRoot(ctx)
+	if root == "" {
+		return ""
+	}
+	name, _, _ := knownProject(root, false)
 	return name
 }
 

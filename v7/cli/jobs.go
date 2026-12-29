@@ -1165,7 +1165,7 @@ func pause(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	if r.Project == "" {
-		r.Project = author.CheckoutProject(ctx)
+		r.Project = author.KnownCheckoutProject(ctx)
 	}
 	if r.Project == "" || r.Project != j.Spec.Project {
 		return fmt.Errorf("job %s belongs to project %q. Add %s to pause it", j.ID, j.Spec.Project, shellWords([]string{"--project", j.Spec.Project}))
@@ -1264,7 +1264,7 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 		return finishCancellation(ctx, s.out, c, ack, *project, *confirm)
 	}
 	if *project == "" {
-		*project = author.CheckoutProject(ctx)
+		*project = author.KnownCheckoutProject(ctx)
 	}
 	// Resolve and check all targets before sending any cancellation. Send
 	// exact IDs so an ambiguous prefix cannot change meaning after the check.

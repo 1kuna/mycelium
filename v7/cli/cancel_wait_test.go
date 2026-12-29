@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -153,5 +154,36 @@ func TestPauseRequiresOwningProject(t *testing.T) {
 	out, diagnostic, code = runCLI(t, url, "", "pause", "foreign-job", "--reason", "fixture", "--project", "other")
 	if code != 0 || !strings.Contains(out, `"project":"other"`) {
 		t.Fatalf("explicit pause exited %d: %q %q", code, out, diagnostic)
+	}
+}
+
+func TestCancelFindsProjectInWorktreeSubfolder(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".gitignore"), []byte(".mycelium/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, home)
+	adapter := filepath.Join(home, ".mycelium")
+	if err := os.Mkdir(adapter, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adapter, "adapter.yaml"), []byte("project: example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	worktree := filepath.Join(t.TempDir(), "linked")
+	if out, err := exec.Command("git", "-C", home, "worktree", "add", "--detach", worktree).CombinedOutput(); err != nil {
+		t.Fatalf("add fixture worktree: %v %s", err, out)
+	}
+	subfolder := filepath.Join(worktree, "subfolder")
+	if err := os.Mkdir(subfolder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(subfolder)
+	f, url := newFake(t)
+	f.add(contract.Job{ID: jobID, Spec: contract.Spec{Project: "example"}})
+	f.cancel = contract.Cancellation{JobID: ptr(jobID), WillNotRun: true, Release: ptr("confirmed")}
+	out, diagnostic, code := runCLI(t, url, "", "cancel", jobID)
+	if code != 0 || !strings.Contains(out, `"release":"confirmed"`) {
+		t.Fatalf("worktree cancellation exited %d: %q %q", code, out, diagnostic)
 	}
 }
