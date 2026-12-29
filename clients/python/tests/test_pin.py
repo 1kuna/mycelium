@@ -7,7 +7,6 @@ from unittest.mock import patch
 from mycelium import Client
 from mycelium.client import APIError
 
-REASON = "data_residency: the recordings stay on this machine"
 CASES = Path(__file__).with_name("fixtures") / "pin_cases.json"
 BASE = {"name": "job", "project": "test", "priority": "experiment", "resumable": True,
         "run": {"command": ["echo", "done"]}, "needs": {"memory_gb": 8, "platform": {"any": True}}}
@@ -24,21 +23,6 @@ def merge(base, over):
 
 class PinTests(unittest.TestCase):
     """advanced.pin is sent as the reasoned legacy form, which every queue reads."""
-
-    def sent(self, spec):
-        client = Client(token="fixture")
-        with patch.object(client, "_call", return_value={"id": "job"}) as call:
-            client.submit({"name": "example", "project": "example", **spec})
-        body = dict(call.call_args.args[2])
-        for field in ("authoring_origin", "name", "project"):
-            body.pop(field)
-        return body
-
-    def test_pin_lowers_to_the_reasoned_legacy_form(self):
-        self.assertEqual(self.sent({"advanced": {"pin": {"host": "b", "reason": REASON}, "resumable": True}}),
-                         {"advanced": {"resumable": True, "allowed_machines": ["b"], "requirement_reasons": {"host": REASON}}})
-        self.assertEqual(self.sent({"needs": {"gpu": {"count": 1}}, "advanced": {"pin": {"device": "7", "reason": REASON}}}),
-                         {"needs": {"gpu": {"count": 1, "devices": ["7"]}}, "advanced": {"requirement_reasons": {"device": REASON}}})
 
     def test_queue_pin_refusal_surfaces_the_queue_message(self):
         client = Client(token="fixture")
@@ -73,11 +57,14 @@ class PinTests(unittest.TestCase):
                 client.submit(spec)
                 body = call.call_args.args[2]
                 advanced = body.get("advanced", {})
+                gpu = (body.get("needs") or {}).get("gpu") or {}
                 self.assertNotIn("pin", advanced)
                 got = {
                     "allowed_machines": advanced.get("allowed_machines") or body.get("allowed_machines"),
                     "excluded_machines": advanced.get("excluded_machines") or body.get("excluded_machines"),
-                    "devices": ((body.get("needs") or {}).get("gpu") or {}).get("devices"),
+                    "devices": gpu.get("devices"),
+                    "gpu_count": gpu.get("count"),
+                    "advanced_resumable": advanced.get("resumable"),
                     "targets": body.get("targets"),
                     "requirement_reasons": {**body.get("requirement_reasons", {}), **advanced.get("requirement_reasons", {})},
                 }
