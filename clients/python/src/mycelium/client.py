@@ -47,52 +47,38 @@ _READER_ORIGINS = {"job_spec", "extension"}
 _NOTIFY_SUBMIT_PATH = "/api/jobs/notify"
 _REPLICA_SUBMIT_PATH = "/api/jobs/replicas"
 _REPLICA_QUEUE_PATH = "/api/jobs/replicas/queue"
-QUEUE_RETRY_WINDOW = 120.0
 
 
 class _QueueRecovery:
-    """Back off across consecutive failures, bounded by the caller for waits."""
+    """Back off across consecutive failures within the caller's deadline."""
 
     def __init__(self, clock, jitter):
         self.clock = clock
         self.jitter = jitter or random.random
-        self.deadline = None
         self.delay = RECOVERY_PERIOD
         self.last_error = None
         self.pressure = Pace(jitter=jitter)
 
-    def expired(self, owner_end):
-        return (self.deadline is not None
-                and (owner_end is None or self.deadline < owner_end)
-                and self.clock.monotonic() >= self.deadline)
-
-    def error(self):
-        return TimeoutError(f"queue still unavailable after {QUEUE_RETRY_WINDOW:g}s of retries")
-
-    def end(self, owner_end):
-        if self.deadline is None:
-            return owner_end
-        return self.deadline if owner_end is None else min(self.deadline, owner_end)
-
     def pause(self, error, owner_end, started, *, waiting=False, verbose=True):
         now = self.clock.monotonic()
-        if isinstance(error, APIError) and error.status == 429:
+        busy = isinstance(error, APIError) and error.status == 429
+        if self.last_error is None and verbose:
+            if busy:
+                notice = "queue is rate limiting requests; retrying"
+            elif waiting:
+                notice = "queue stalled or unreachable, still waiting for job status"
+            else:
+                notice = "queue appears to be restarting; retrying"
+            print(f"myce: {notice}", file=sys.stderr)
+        self.last_error = error
+        if busy:
             self.pressure.observe(now - started)
             delay = self.pressure.next(now, error=error)
         else:
-            if self.last_error is None:
-                if waiting:
-                    if verbose:
-                        print("myce: queue stalled or unreachable, still waiting for job status", file=sys.stderr)
-                else:
-                    self.deadline = now + QUEUE_RETRY_WINDOW
-                    print("myce: queue appears to be restarting; retrying", file=sys.stderr)
-            self.last_error = error
             factor = 1 + self.jitter()
             delay = max(min(10.0, self.delay * factor), getattr(error, "retry_after", 0) * factor)
             self.delay = min(10.0, 2 * self.delay)
-        end = self.end(owner_end)
-        self.clock.sleep(delay if end is None else min(delay, max(0, end - now)))
+        self.clock.sleep(delay if owner_end is None else min(delay, max(0, owner_end - now)))
 
 
 class UnsupportedTLSRuntimeError(RuntimeError):
@@ -626,6 +612,9 @@ class Client:
                 return False
             return Client._retryable(cause, policy)
         cause = error.reason if isinstance(error, URLError) else error
+        if (policy in {"read", "keyed"} and isinstance(error, URLError)
+                and not isinstance(cause, OSError)):
+            return False
         if isinstance(cause, ssl.SSLError):
             # Only known broken-record/connection failures are recoverable.
             # Unknown TLS failures (including installed pin mismatches) fail closed.
@@ -675,17 +664,12 @@ class Client:
         backoff = Backoff(jitter=self._jitter)
         while True:
             started = self._clock.monotonic()
-            if recovery is not None and recovery.expired(end):
-                raise recovery.error() from recovery.last_error
-            attempt_end = recovery.end(end) if recovery is not None else end
-            remaining = None if attempt_end is None else attempt_end - started
+            remaining = None if end is None else end - started
             if remaining is not None and remaining <= 0:
                 raise expired()
             try:
                 return operation(remaining)
             except REQUEST_ERRORS as error:
-                if recovery is not None and recovery.expired(end):
-                    raise recovery.error() from error
                 if not self._retryable(error, policy):
                     raise
                 if recovery is not None:
@@ -781,7 +765,7 @@ class Client:
                 with self._open_request(request, timeout=remaining, replay_safe=replay_safe) as response:
                     reply = _read_reply(response)
                     return reply if raw else json.loads(reply)
-            attempt_end = None if remaining is None else self._clock.monotonic() + remaining
+            attempt_end = end
             if deadline is not None:
                 attempt_end = deadline if attempt_end is None else min(attempt_end, deadline)
             return self._watched(method, path, run, deadline=attempt_end)
