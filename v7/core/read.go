@@ -520,7 +520,7 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 		return out, nil
 	}
 	live := out.Machine != ""
-	visit := func(tx *store.Tx, a *store.Attempt) error {
+	err := q.jobAttempts(out.ID, func(a *store.Attempt) error {
 		if !live && a.Ref.Attempt == out.Attempt {
 			current(&out, ck, a)
 		}
@@ -534,11 +534,8 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 			out.ReleasedAttempts[a.Ref.Attempt] = a.Machine
 		}
 		deletion := a.Deletion
-		private, err := privateDeletionExpected(tx, out.Spec, a)
-		if err != nil {
-			return err
-		}
-		if deletion == nil && private && nothingStaged(a) {
+		private := a.ExpectsDeletion(out.Spec.WorkerData)
+		if deletion == nil && private && a.NothingStaged() {
 			deletion = &contract.DeletionReceipt{Machine: a.Machine, At: *a.EndedAt, NothingHeld: true, Verified: true, Removed: []string{}}
 		}
 		if deletion != nil {
@@ -560,39 +557,11 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 			out.KeptFiles[a.Ref.Attempt] = a.Kept
 		}
 		return nil
-	}
-	err := q.read(func(tx *store.Tx) error {
-		return tx.Attempts("job = ?", []any{out.ID}, func(a *store.Attempt) error { return visit(tx, a) })
 	})
 	slices.SortFunc(out.MemoryAttempts, func(a, b contract.AttemptMemory) int {
 		return a.Attempt - b.Attempt
 	})
 	return out, err
-}
-
-const retainedWorkerData = "retained"
-
-func privateDeletionExpected(tx *store.Tx, spec contract.Spec, a *store.Attempt) (bool, error) {
-	switch {
-	case a.Machine == "" || a.EndedAt == nil || a.DeletionWaived:
-		return false, nil
-	case spec.WorkerData == contract.WorkerDataEphemeral || a.WorkerData == contract.WorkerDataEphemeral:
-		return true, nil
-	case a.WorkerData != "" || a.Unsent || nothingStaged(a):
-		return false, nil
-	}
-	// Older offers omitted the effective mode. The recorded machine policy
-	// can still provide positive evidence that the worker staged privately.
-	var m store.Machine
-	found, err := tx.Get(store.Machines, a.Machine, &m)
-	return found && !m.Inventory.RetainsData(m.InteractiveReserveGB), err
-}
-
-func nothingStaged(a *store.Attempt) bool {
-	// No offer was sent, or the complete original launch ledger settled the
-	// offer and the queue has no evidence of staging or execution.
-	return a.Released && a.EndedAt != nil &&
-		(a.Unsent || a.ReleaseSource == "custody_ledger" && !a.Reported && a.StartedAt == nil && !a.ResultTransferred)
 }
 
 // current fills the reply's fields from the job's current attempt; ck is

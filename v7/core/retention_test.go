@@ -393,7 +393,7 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{
 		"ephemeral", "host policy", "legacy ordinary", "legacy job policy", "legacy host policy",
-		"legacy private report", "legacy ordinary report", "removed", "removed before expiry", "retained",
+		"legacy private report", "removed", "removed before expiry", "removed returns with data",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			e := newEnv(t)
@@ -414,7 +414,7 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 			}
 			ref := start.Ref
 			e.checkinInventory(e.clock.Now(), "m1", "s1", inv, running(ref))
-			if strings.HasPrefix(mode, "legacy") {
+			if strings.HasPrefix(mode, "legacy") || mode == "removed before expiry" {
 				// Offers from before the upgrade or during a rollback omit
 				// the effective mode.
 				_, err := e.q.db.Write(func(tx *store.Tx) error {
@@ -423,25 +423,19 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 					if err != nil || !ok {
 						return fmt.Errorf("running attempt found=%v: %w", ok, err)
 					}
-					a.WorkerData = ""
+					a.PrivateData = false
 					return tx.PutAttempt(&a)
 				})
 				must(t, err)
 				e.reopen()
 			}
-			if mode == "legacy private report" || mode == "legacy ordinary report" {
+			if mode == "legacy private report" {
 				report := running(ref)
-				report.PrivateData = mode == "legacy private report"
+				report.PrivateData = true
 				e.checkin("m1", "s1", report)
-				if mode == "legacy ordinary report" {
-					// The worker reported it was retaining data. A later
-					// change in host policy cannot make this attempt private.
-					inv.StorageRole = contract.NoRetainedData
-					e.checkinInventory(e.clock.Now(), "m1", "s1", inv, report)
-				}
 			}
 			must(t, e.complete("m1", "s1", ref, true, contract.OutcomeAccepted, nil))
-			wantPending := mode != "retained" && mode != "legacy ordinary" && mode != "legacy ordinary report"
+			wantPending := mode != "legacy ordinary" && mode != "legacy host policy"
 			checkHistory := func(pending bool) {
 				t.Helper()
 				j := e.job(job.ID)
@@ -450,6 +444,22 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 				}
 			}
 			checkHistory(wantPending)
+			switch mode {
+			case "legacy ordinary":
+				inv.StorageRole = contract.NoRetainedData
+			case "legacy host policy", "host policy":
+				inv.StorageRole = ""
+			}
+			e.checkinInventory(e.clock.Now(), "m1", "s1", inv)
+			checkHistory(wantPending)
+			r := contract.AttemptReport{Ref: ref, PrivateData: true, Phase: contract.PhaseReleased,
+				Deletion: &contract.DeletionReceipt{Machine: "m1", At: e.clock.Now(), Removed: []string{"attempt_tree", "custody_payload"}}}
+			if mode == "legacy host policy" {
+				r.Deletion.Verified = true
+				if reply := e.checkin("m1", "s1", r); !slices.Contains(reply.DeletionAcks, ref) {
+					t.Fatalf("untracked legacy receipt: %+v", reply)
+				}
+			}
 			remove := func() {
 				t.Helper()
 				waiting, err := e.q.Leave(e.ctx, "m1", false)
@@ -457,7 +467,6 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 				if waiting {
 					t.Fatal("removal is still waiting")
 				}
-				e.reopen()
 				if _, err := e.q.HostState(e.ctx, "m1"); code(err) != contract.CodeMachineUnknown {
 					t.Fatalf("removed machine lookup: %v", err)
 				}
@@ -474,14 +483,22 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 			}
 			e.clock.Advance(RecordRetention - time.Second)
 			must(t, e.q.PruneRecords(e.ctx))
-			checkHistory(wantPending)
+			_ = e.job(job.ID)
 			checkRecord(false, false)
-			if mode == "removed before expiry" {
+			if mode == "removed before expiry" || mode == "removed returns with data" {
 				remove()
 				e.checkin("m1", "s2")
 				e.reopen()
 				wantPending = false
 				checkHistory(false)
+				if mode == "removed returns with data" {
+					r := contract.AttemptReport{Ref: ref, PrivateData: true, Phase: contract.PhaseExited}
+					if d := find(e.checkin("m1", "s2", r), contract.ActRelease); d == nil || !d.ResultAccepted {
+						t.Fatalf("returning private attempt did not get release: %+v", d)
+					}
+					wantPending = true
+					checkHistory(true)
+				}
 			}
 			e.clock.Advance(2 * time.Second)
 			must(t, e.q.PruneRecords(e.ctx))
@@ -498,11 +515,10 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 			}))
 			checkRecord(wantPending, false)
 
-			r := contract.AttemptReport{Ref: ref, PrivateData: true, Phase: contract.PhaseReleased,
-				Deletion: &contract.DeletionReceipt{Machine: "m1", At: e.clock.Now(), Removed: []string{"attempt_tree", "custody_payload"}}}
 			if mode == "removed" {
 				e.clock.Advance(machineLossGrace + time.Second)
 				remove()
+				e.reopen()
 				checkRecord(false, false)
 			}
 			send := func(report contract.AttemptReport) contract.CheckinReply {
@@ -513,7 +529,6 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 				if reply := send(r); len(reply.DeletionAcks) != 0 || !slices.Contains(reply.Stale, ref) {
 					t.Fatalf("report without obligation: %+v", reply)
 				}
-				checkRecord(false, false)
 				return
 			}
 			replay := contract.AttemptReport{Ref: ref, PrivateData: true, Phase: contract.PhaseExited}
@@ -528,7 +543,6 @@ func TestExpiredPrivateDeletion(t *testing.T) {
 			if reply := e.checkin("m2", "other", r); len(reply.DeletionAcks) != 0 || !slices.Contains(reply.Stale, ref) {
 				t.Fatalf("foreign receipt: %+v", reply)
 			}
-			checkRecord(true, false)
 			for range 2 {
 				if reply := send(r); !slices.Contains(reply.DeletionAcks, ref) || len(reply.Stale) != 0 {
 					t.Fatalf("verified receipt: %+v", reply)

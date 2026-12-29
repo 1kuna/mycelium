@@ -894,12 +894,9 @@ func completedRAMReading(c contract.Checkin) store.RAMReading {
 // process that may still run.
 func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*contract.Directive, bool) {
 	id := store.AttemptID(a.Ref)
-	if r.PrivateData && (a.WorkerData != contract.WorkerDataEphemeral || !a.Reported) {
+	if r.PrivateData && (!a.PrivateData || !a.Reported || a.DeletionWaived) {
 		a = w.attempt(id)
-		a.WorkerData, a.Reported = contract.WorkerDataEphemeral, true
-	} else if a.WorkerData == "" {
-		a = w.attempt(id)
-		a.WorkerData = retainedWorkerData
+		a.PrivateData, a.Reported, a.DeletionWaived = true, true, false
 	}
 	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
 	if a.ExpiredAt != nil && a.EndedAt == nil {
@@ -1513,14 +1510,13 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			}
 			offered := w.attempt(id)
 			offered.Unsent, offered.Ledger = false, c.Ledger
-			offered.WorkerData = retainedWorkerData
 			if offered.MemorySources["ram"] == contract.MemoryRAMProbe {
 				w.job(a.Ref.Job).RAMProbeTried = true
 			}
 		}
 		if (d.Launch.WorkerData == contract.WorkerDataEphemeral || !rec.Inventory.RetainsData(rec.InteractiveReserveGB)) &&
-			w.attemptOr(id).WorkerData != contract.WorkerDataEphemeral {
-			w.attempt(id).WorkerData = contract.WorkerDataEphemeral
+			!w.attemptOr(id).PrivateData {
+			w.attempt(id).PrivateData = true
 		}
 		reply.Directives = append(reply.Directives, d)
 	}
@@ -1706,36 +1702,30 @@ func reconcileRetained(tx *store.Tx, c contract.Checkin, r contract.AttemptRepor
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
-	if r.PrivateData && !a.Unsent && (a.WorkerData != contract.WorkerDataEphemeral || !a.Reported) {
-		a.WorkerData, a.Reported = contract.WorkerDataEphemeral, true
-		if err := tx.PutAttempt(&a); err != nil {
-			return err
-		}
+	changed := r.PrivateData && !a.Unsent && (!a.PrivateData || !a.Reported || a.DeletionWaived)
+	if changed {
+		a.PrivateData, a.Reported, a.DeletionWaived = true, true, false
 	}
-	if r.Phase != contract.PhaseReleased {
+	switch {
+	case r.Phase != contract.PhaseReleased:
 		// A refusal reply can be lost before the worker journals release.
 		// A restart then reports the original staging record again.
 		if r.Phase != contract.PhaseRecovering {
 			reply.Directives = append(reply.Directives, releaseDirective(&a))
 		}
-		return nil
-	}
-	if !a.ResultTransferred && a.Outcome == contract.OutcomeAccepted {
+	case !a.ResultTransferred && a.Outcome == contract.OutcomeAccepted:
 		// An accepted outcome whose result never arrived is not settled.
 		reply.Stale = append(reply.Stale, r.Ref)
-		return nil
-	}
-	d := r.Deletion
-	if !verifiedDeletion(d, c.Machine) {
-		return nil
-	}
-	if a.Deletion == nil || !a.Deletion.Verified {
-		a.Deletion = d
-		if err := tx.PutAttempt(&a); err != nil {
-			return err
+	case verifiedDeletion(r.Deletion, c.Machine):
+		if a.Deletion == nil || !a.Deletion.Verified {
+			a.Deletion = r.Deletion
+			changed = true
 		}
+		reply.DeletionAcks = append(reply.DeletionAcks, r.Ref)
 	}
-	reply.DeletionAcks = append(reply.DeletionAcks, r.Ref)
+	if changed {
+		return tx.PutAttempt(&a)
+	}
 	return nil
 }
 

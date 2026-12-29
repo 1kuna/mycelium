@@ -302,7 +302,7 @@ type Attempt struct {
 	Cause             *contract.Cause              `json:"cause,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
 	ReleaseSource     string                       `json:"release_source,omitempty"`
-	WorkerData        string                       `json:"worker_data,omitempty"`     // effective mode at offer; empty on older records
+	PrivateData       bool                         `json:"private_data,omitempty"`    // established by a private offer or worker report
 	DeletionWaived    bool                         `json:"deletion_waived,omitempty"` // the machine was explicitly removed
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	Sending           []contract.FileRef           `json:"sending,omitempty"`            // contract.CheckpointPublication.Sending, until that save is accepted
@@ -333,6 +333,22 @@ type Attempt struct {
 
 // Live reports whether the attempt may still hold its machine.
 func (a *Attempt) Live() bool { return !a.Released }
+
+func (a *Attempt) ExpectsDeletion(jobMode string) bool {
+	return a.Machine != "" && a.EndedAt != nil && !a.DeletionWaived &&
+		(a.PrivateData || jobMode == contract.WorkerDataEphemeral)
+}
+
+func (a *Attempt) OwesDeletion(jobMode string) bool {
+	return a.ExpectsDeletion(jobMode) && !a.NothingStaged() && (a.Deletion == nil || !a.Deletion.Verified)
+}
+
+func (a *Attempt) NothingStaged() bool {
+	// No offer was sent, or the complete original launch ledger settled the
+	// offer and the queue has no evidence of staging or execution.
+	return a.Released && a.EndedAt != nil &&
+		(a.Unsent || a.ReleaseSource == "custody_ledger" && !a.Reported && a.StartedAt == nil && !a.ResultTransferred)
+}
 
 // Executable reports whether this grant can still run and publish.
 func (a *Attempt) Executable() bool { return a.EndedAt == nil && a.ExpiredAt == nil }
@@ -693,30 +709,36 @@ func (t *Tx) Submission(project, key string) (*Submission, error) {
 func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
 
 // DeleteMachine forgets the inventory and the machine's deletion obligations.
-// The caller marks live attempts in its transaction so future writes of
-// those in-memory records preserve the waiver.
-func (t *Tx) DeleteMachine(id string) error {
+// It returns changed live attempts so the caller can update its memory.
+func (t *Tx) DeleteMachine(id string) ([]string, error) {
 	var waived []*Attempt
-	if err := t.Attempts(`live = 0 AND json_extract(data, '$.machine') = ?
-		AND COALESCE(json_extract(data, '$.deletion_waived'), 0) = 0
-		AND COALESCE(json_extract(data, '$.deletion.verified'), 0) = 0`, []any{id}, func(a *Attempt) error {
-		a.DeletionWaived = true
-		waived = append(waived, a)
+	if err := t.Attempts(`json_extract(data, '$.machine') = ? AND json_extract(data, '$.ended_at') IS NOT NULL
+		AND (json_extract(data, '$.private_data') = 1 OR EXISTS (
+			SELECT 1 FROM jobs WHERE id = attempts.job AND json_extract(jobs.data, '$.spec.worker_data') = ?
+		))`, []any{id, contract.WorkerDataEphemeral}, func(a *Attempt) error {
+		if a.OwesDeletion(contract.WorkerDataEphemeral) {
+			waived = append(waived, a)
+		}
 		return nil
 	}); err != nil {
-		return err
+		return nil, err
 	}
+	var live []string
 	for _, a := range waived {
+		a.DeletionWaived = true
 		if err := t.PutAttempt(a); err != nil {
-			return err
+			return nil, err
+		}
+		if a.Live() {
+			live = append(live, AttemptID(a.Ref))
 		}
 	}
 	if err := t.Delete(Machines, id); err != nil {
-		return err
+		return nil, err
 	}
 	_, err := t.Expire(Settings, deletionRange+" AND json_extract(data, '$.machine') = ?",
 		expiredDeletionPrefix, expiredDeletionEnd, id)
-	return err
+	return live, err
 }
 
 // Use the existing settings table so the previous release can open and

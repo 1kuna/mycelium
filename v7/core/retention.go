@@ -446,14 +446,10 @@ func expireFamily(db pruningStore, id string, cutoff time.Time) (removed int, er
 				if !expiredAttempt(a, cutoff) {
 					return errFirst
 				}
-				if nothingStaged(a) || a.Deletion != nil && a.Deletion.Verified {
-					return nil
-				}
-				private, err := privateDeletionExpected(tx, j.Spec, a)
-				if private {
+				if a.OwesDeletion(j.Spec.WorkerData) {
 					pending = append(pending, a)
 				}
-				return err
+				return nil
 			})
 			if errors.Is(err, errFirst) {
 				return nil
