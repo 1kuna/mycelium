@@ -4,6 +4,15 @@ The queue evaluates a consistent snapshot with an injected clock. It decides
 rank, memory, placement, release and idle accounting in one pass. Workers
 recheck custody and current memory before launching a grant. [v7 spec](spec.md#24-placement-never-stuck-one-estimate-one-objective)
 
+## CPU room after an exit
+
+An exit can free cores before the next host reading, or other runnable
+work can take them. Ordinary CPU starts use measured idle cores. The worker
+takes a CPU-only reading over 200 ms and groups exits during the reading
+into one follow-up. The short reading can confirm room up to the regular
+sample’s credited capacity. Protected placements retain the existing exit
+credit.
+
 ## Stopping holders
 
 Use the same rules for ordinary attempts, interactive servers and resident

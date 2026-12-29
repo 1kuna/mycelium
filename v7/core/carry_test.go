@@ -54,6 +54,16 @@ func TestAGrantNamesItsReading(t *testing.T) {
 	}
 }
 
+func TestMeasuredExitRoomRequestsAPlan(t *testing.T) {
+	before := contract.Sample{FreeCPUs: .8, CPU: &contract.CPUReading{Idle: .1, ExitCredit: .7}}
+	after := before
+	after.CPU = &contract.CPUReading{Idle: .1, ExitCredit: .7,
+		AfterExit: &contract.CPUInterval{At: time.Unix(100, 0), IdleFraction: .1}}
+	if !roomChanged(before, after, 0, 8) {
+		t.Fatal("a sub-core opening after a CPU reading must request a new plan")
+	}
+}
+
 // A move the worker finds impossible is taken back: the attempt runs on, nothing orders it
 // again, and the planner is told why it stays.
 func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
