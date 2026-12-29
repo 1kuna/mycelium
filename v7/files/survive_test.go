@@ -687,7 +687,10 @@ func TestProductionFilesStayWithTheQueue(t *testing.T) {
 	// The queue's own copy can have moved to the NAS.
 	onShare := false
 	s.index.mu.Lock()
-	s.index.onShare = func(sha string, _ bool) (bool, bool) { return onShare && sha == plain.SHA256, sha == plain.SHA256 }
+	s.index.onShare = func(sha string, only bool) (bool, bool) {
+		there := sha == plain.SHA256
+		return there && onShare && !only, there
+	}
 	s.index.mu.Unlock()
 	s.index.removed(plain.SHA256, false)
 	if err := os.Remove(s.blobPath(plain.SHA256)); err != nil {
