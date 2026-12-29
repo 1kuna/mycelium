@@ -221,18 +221,19 @@ If these restrictions leave no common host, placement is refused.
 
 Set `projects.PROJECT.stored_on` to a list of machine IDs to say which other
 machines may keep the project's files as second copies. The queue's own file
-store, its disk and its NAS, always keeps them. An empty list, `[]`, leaves only
-that. Leave it out to let any machine that lends storage keep them, except
-files of production jobs: those stay with the queue unless `stored_on` names a
-machine. Files of jobs with `worker_data: ephemeral` always do. A file that
-several jobs or projects use goes only where all of them allow it, and an
-uploaded file goes nowhere until a job names it. A kept copy that isn't allowed,
-or no longer is, is dropped once the one on the NAS was read back, or two others
-count. Without a NAS it is dropped once the queue has one, so **files that must
-stay with the queue then have only that one copy**. If only machines that may
-not keep a file have it, the queue fetches it back first. The rule doesn't
-change where jobs run: use `allowed_machines` for that. A machine that ran a
-job can still have its files in its cache until the cache needs the room.
+store is always allowed. An empty list, `[]`, allows only the queue's store.
+Omit the list to allow any eligible [storage worker or lent disk](files.md#two-kept-copies-with-or-without-a-nas).
+Production files stay with the queue unless `stored_on` names an eligible
+machine. Files of jobs with `worker_data: ephemeral` always stay with the
+queue. A file that several jobs or projects use goes only where all of them
+allow it, and an uploaded file gets no worker copy until a job names it.
+A current copy on an allowed worker or lent disk lets the queue release a
+disallowed copy.
+Without a NAS, its local copy is enough. With a NAS, the queue requires its
+local copy and a verified NAS copy, or a recent NAS readback if the share
+alone must take custody. If only disallowed machines have a file, the queue
+fetches it back first. Use `allowed_machines` to control where jobs run.
+A machine that ran a job can still have its files cached until it needs the room.
 An earlier release didn't note whose files are whose. The queue finds that in
 its jobs when it starts, and leaves the rest as uploads that nobody named.
 
