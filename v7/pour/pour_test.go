@@ -21,6 +21,72 @@ import (
 
 const gb = uint64(1) << 30
 
+func TestWaitNamesTheHostSharingLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		exclusive bool
+		width     int
+	}{
+		{"shared", false, 1},
+		{"exclusive", true, 1},
+		{"multiple cards", false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := gpu("cuda:0", "cuda", 16)
+			card.Fingerprint = "gpu-fp"
+			w := newWorld(box("a", 8, 32, "linux", card, gpu("cuda:1", "cuda", 16)))
+			running := onGPU(work("resident", time.Hour, 1, 2, "linux"), "cuda", 8)
+			running.v.Variants[0].FirstRunHost, running.v.Variants[0].FirstRunDevice = running.ram, running.card
+			running.v.Variants[0].Exclusive = true
+			running.v.PinDevice = card.ID
+			running.v.Class, running.v.Replica, running.v.Preemptible, running.v.Group = "interactive", true, true, "residents"
+			running.v.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{
+				Machine: "a", Inventory: "fp", Device: card.ID, Fingerprint: card.Fingerprint, LowUS: 10, HighUS: 20,
+			}}}
+			running.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: running.v.ID}, Machine: "a", Cores: 1,
+				Devices: []string{card.ID}, Whole: true, Class: running.v.Class,
+				Expected: map[string]uint64{"ram": running.ram, "cuda:0": running.card}, StartedAt: t0,
+			}
+			waiting := onGPU(work("waiting", time.Minute, 1, 2, "linux"), "cuda", 8)
+			waiting.v.Variants[0].FirstRunHost, waiting.v.Variants[0].FirstRunDevice = waiting.ram, waiting.card
+			waiting.v.Variants[0].Exclusive, waiting.v.Variants[0].Cards = tc.exclusive, tc.width
+			w.submit(running, waiting)
+			pl := w.step(t, 0)
+			if got := pl.Reasons[waiting.v.ID]; got.Code != contract.ReasonWaitingForRoom ||
+				got.Detail != "job resident limits concurrency on this machine to 1" {
+				t.Fatalf("reason: %+v, starts: %+v", got, pl.Starts)
+			}
+		})
+	}
+}
+
+func TestSpareReplicaReportsCardMemory(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	live := onGPU(work("live", time.Hour, 1, 2, "linux"), "cuda", 12)
+	live.v.Class = "interactive" // A service has no forecast end, so gather records the spare in wanted.
+	live.v.Variants[0].FirstRunHost, live.v.Variants[0].FirstRunDevice = live.ram, live.card
+	live.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: live.v.ID}, Machine: "a", Cores: 1, Devices: []string{"cuda:0"}, Class: live.v.Class,
+		Expected: map[string]uint64{"ram": live.ram, "cuda:0": live.card}, StartedAt: t0,
+	}
+	spare := onGPU(work("spare", time.Minute, 1, 2, "linux"), "cuda", 8)
+	spare.v.Variants[0].FirstRunHost, spare.v.Variants[0].FirstRunDevice = spare.ram, spare.card
+	spare.v.Spare, spare.v.Replica, spare.v.ReplicaDrain, spare.v.Group = true, true, time.Minute, "replicas"
+	w.submit(live, spare)
+	snapshot := w.snapshot()
+	planner := newPass(&snapshot)
+	planner.pour()
+	if got := planner.byID["a"].wanted[true]; got != spare.v.ID {
+		t.Fatalf("wanted job: %q, want %q", got, spare.v.ID)
+	}
+	pl := planner.finish()
+	where := contract.ReplicaLocation{Parent: spare.v.Group, Machine: "a", Device: "cuda:0"}
+	if got := pl.ReplicaReasons[where]; got != "needs 8.0 GiB of cuda memory: usable device memory remains too low, held by live" {
+		t.Fatalf("replica reason: %q, waits: %+v", got, pl.Reasons)
+	}
+}
+
 func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
 	m := box("a", 32, 128, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32))
 	m.Allowance = 15 * time.Second
@@ -2395,7 +2461,19 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	unknown := onGPU(work("unknown", 6*time.Second, 1, 1, "linux"), "cuda", 0)
 	unknown.v.Variants[0].FirstRunHost = gb
 	w.submit(unknown)
-	w.step(t, time.Minute)
+	snapshot := w.snapshot()
+	p := newPass(&snapshot)
+	p.place(p.jobs[big.v.ID])
+	longRoute := p.route(p.jobs[long.v.ID], 0, p.machines[0])
+	if got := p.lacks(longRoute); got != "the room is promised to job big" {
+		t.Errorf("reservation detail: %q", got)
+	}
+	pl := w.step(t, time.Minute)
+	for _, j := range []*truth{long, unknown} {
+		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher || got.Detail != "behind big" {
+			t.Errorf("%s: reason %+v, want the job holding the room", j.v.ID, got)
+		}
+	}
 	if short.begun.IsZero() || !long.begun.IsZero() || !unknown.begun.IsZero() {
 		t.Fatalf("started: short %t, long %t, unknown %t; want only the short one", !short.begun.IsZero(), !long.begun.IsZero(), !unknown.begun.IsZero())
 	}
