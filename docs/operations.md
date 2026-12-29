@@ -1478,8 +1478,14 @@ restart, then run `myce host on HOST` to accept work again.
 Previously printed invites stay bound to their original release. Generate new
 invites after approval.
 
-Approval sets the fleet target and the onboarding default. The queue replaces
-its own service first. Once it reports stable health on the target, workers
+Approval sets the fleet target and the onboarding default. Before replacing a
+running queue or worker, Mycelium runs the verified candidate against the
+installed configuration and authority in a read-only startup check. A failed
+check leaves that service on its current binary. Database migration, listener
+binding and custody transfer happen during startup after replacement. Failures
+at those stages still use the [manual rollback procedure](#roll-back-one-v7-release).
+
+The queue replaces its own service first. Once it reports stable health on the target, workers
 pick up the release on eligible check-ins. Offline workers catch up when they
 return. An online drained worker upgrades and retains its drain. Running
 attempts continue through live takeover when the worker proves exact custody.

@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -515,10 +516,9 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	f.check(running.Wait())
 }
 
-// A release answers "version" and then fails as a queue. The worker sharing its
-// file keeps running the old build, and once a newer build recovers the queue no
-// machine is sent the failed one. The worker then follows the recovered queue
-// with its job still running.
+// A signed release answers "version" but fails its startup check. The queue
+// refuses it before publishing its binary or any worker targets. The shared
+// worker keeps its job through the refusal and the next successful upgrade.
 func TestReleaseItsQueueCannotRunReachesNoWorker(t *testing.T) {
 	const broken, recovered = "v7.2.0", "v7.3.0"
 	f := buildReleaseWorkers(t, recovered)
@@ -535,6 +535,7 @@ var version string
 
 func main() {
 	if len(os.Args) != 2 || os.Args[1] != "version" {
+		fmt.Fprintln(os.Stderr, "fixture failed at startup")
 		os.Exit(1)
 	}
 	fmt.Printf("{\"version\":%q}\n", version)
@@ -548,37 +549,40 @@ func main() {
 	f.start(ctx)
 	f.serveRelease(bad, broken)
 	f.rejectBadSignature(ctx) // also writes the files approval reads
-	if out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput(); err != nil {
-		t.Fatalf("approve: %v %s", err, out)
+	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "queue"}
+	before, err := os.Stat(l.Binary())
+	f.check(err)
+	if out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput(); err == nil ||
+		!strings.Contains(string(out), "queue startup check: fixture failed at startup") {
+		t.Fatalf("approval did not report the startup failure: %v %s", err, out)
 	}
-	if err := running.Wait(); err == nil {
-		t.Fatal("the broken release served")
+	after, err := os.Stat(l.Binary())
+	f.check(err)
+	if !os.SameFile(before, after) {
+		t.Fatal("failed startup check replaced the installed binary")
 	}
-	if err := f.queueCmd(ctx).Run(); err == nil {
-		t.Fatal("the broken release served after a restart")
+	c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
+	f.check(err)
+	var held install.Release
+	var apiErr *contract.APIError
+	if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &held); !errors.As(err, &apiErr) || apiErr.Code != contract.CodeArtifactUnknown {
+		t.Fatalf("queue did not keep serving without the failed release: %v", err)
+	}
+	if m := f.machine(ctx, "busy"); !m.Fresh || m.Release.Version != oldTestRelease {
+		t.Fatalf("worker changed after refused approval: %+v", m)
 	}
 
-	f.installQueue(ctx, f.next)
-	for range 2 {
-		running = f.startQueue(ctx)
-		c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
-		f.check(err)
-		var held install.Release
-		f.check(c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &held))
-		if held.Manifest.Version != broken || len(held.Targets) != 0 {
-			t.Fatalf("recovered queue sends workers %s: %+v", held.Manifest.Version, held.Targets)
-		}
-		// This process was never restarted from outside.
-		f.eventually(ctx, "the worker follows the recovered queue", func() bool {
-			m := f.machine(ctx, "busy")
-			return m.Fresh && m.Release.Version == recovered
-		})
-		f.check(running.Process.Signal(os.Interrupt))
-		f.check(running.Wait())
-	}
-	running = f.startQueue(ctx)
 	f.serveRelease(f.next, recovered)
 	f.rejectBadSignature(ctx)
+	l.Role = "worker"
+	workerConfig, err := os.ReadFile(l.Config())
+	f.check(err)
+	f.write(l.Config(), []byte("{"), 0600)
+	out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput()
+	f.write(l.Config(), workerConfig, 0600)
+	if err == nil || !strings.Contains(string(out), "join startup check") {
+		t.Fatalf("approval accepted a broken config on the shared worker: %v %s", err, out)
+	}
 	f.finish(ctx, recovered)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())

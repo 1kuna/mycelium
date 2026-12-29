@@ -141,6 +141,7 @@ type Self struct {
 	mu      sync.Mutex
 	Running string // this binary's release
 	Exe     string // its installed path, replaced in place
+	Check   func(context.Context, string) error
 	Restart func() // the approved binary is at Exe: restart into it
 }
 
@@ -422,7 +423,7 @@ func (s *Self) install(ctx context.Context, r Release, commit func() error) erro
 	if !ok {
 		return fmt.Errorf("release %s has no %s/%s artifact", r.Manifest.Version, runtime.GOOS, runtime.GOARCH)
 	}
-	return Ensure(ctx, s.Exe, Build{Version: r.Manifest.Version, SHA256: a.SHA256, Fetch: func(ctx context.Context, path string) error {
+	return Ensure(ctx, s.Exe, Build{Version: r.Manifest.Version, SHA256: a.SHA256, Check: s.Check, Fetch: func(ctx context.Context, path string) error {
 		return download(ctx, publisher(r.CACert), r.Origin+"/"+a.File, a, path)
 	}}, commit)
 }
@@ -670,15 +671,15 @@ func Sign(m Manifest, keyFile string) ([]byte, error) {
 // It reads the signed release from the queue, verifies it with the publisher
 // key and fetches the artifact through the queue. A worker then re-executes
 // and adopts its running attempts.
-func Upgrade(ctx context.Context, c *client.Client, target contract.ReleaseTarget, exe string) error {
+func Upgrade(ctx context.Context, c *client.Client, target contract.ReleaseTarget, exe string, check func(context.Context, string) error) error {
 	var r Release
 	if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &r); err != nil {
 		return err
 	}
-	return r.upgrade(ctx, c, target, exe)
+	return r.upgrade(ctx, c, target, exe, check)
 }
 
-func (r Release) upgrade(ctx context.Context, c *client.Client, target contract.ReleaseTarget, exe string) error {
+func (r Release) upgrade(ctx context.Context, c *client.Client, target contract.ReleaseTarget, exe string, check func(context.Context, string) error) error {
 	m, err := Verify(r.Signed, r.Key)
 	if err != nil {
 		return fmt.Errorf("%w: %w", worker.ErrReleaseRefused, err)
@@ -694,7 +695,7 @@ func (r Release) upgrade(ctx context.Context, c *client.Client, target contract.
 		return errors.New("approved artifact differs from check-in")
 	}
 	r.Manifest = m
-	err = Ensure(ctx, exe, Build{Version: m.Version, SHA256: a.SHA256, Fetch: func(ctx context.Context, path string) error {
+	err = Ensure(ctx, exe, Build{Version: m.Version, SHA256: a.SHA256, Check: check, Fetch: func(ctx context.Context, path string) error {
 		return c.GetPath(ctx, r.Target(a.OS, a.Arch).URL, contract.FileRef{SHA256: a.SHA256, SizeBytes: a.Size}, path)
 	}}, nil)
 	if errors.Is(err, errNewerInstalled) {
@@ -734,7 +735,7 @@ func upgradeCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if !ok {
 		return fmt.Errorf("the queue has not finished installing release %s, or it has no %s/%s build", r.Manifest.Version, runtime.GOOS, runtime.GOARCH)
 	}
-	if err := r.upgrade(ctx, c, target, exe); err != nil {
+	if err := r.upgrade(ctx, c, target, exe, nil); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "%s is release %s\n", exe, target.Version)

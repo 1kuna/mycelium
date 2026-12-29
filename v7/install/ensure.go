@@ -21,6 +21,7 @@ import (
 type Build struct {
 	Version, SHA256 string
 	Fetch           func(ctx context.Context, path string) error // writes the verified build to path
+	Check           func(ctx context.Context, path string) error // checks startup without changing the installation
 }
 
 var errNewerInstalled = errors.New("a newer release is installed")
@@ -73,6 +74,11 @@ func Ensure(ctx context.Context, exe string, b Build, commit func() error) error
 		}
 		if v != b.Version {
 			return fmt.Errorf("release %s reports version %s", b.Version, v)
+		}
+	}
+	if b.Check != nil {
+		if err := b.Check(ctx, next); err != nil {
+			return err
 		}
 	}
 	if commit != nil {

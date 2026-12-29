@@ -41,7 +41,7 @@ func platformCommand(args []string, in io.Reader, out io.Writer) (bool, error) {
 		if err != nil {
 			return true, err
 		}
-		return true, workerRole([]string{"--config", config})
+		return true, workerRole([]string{"--config", config}, false)
 	}
 	return true, install.WindowsPersonal(context.Background(), args[1:], in, out)
 }

@@ -43,6 +43,8 @@ import (
 // version is this binary's release, set by the build (-X main.version).
 var version = "dev"
 
+const startupChecked = "startup checked\n"
+
 func main() {
 	body.Reexec()
 	if body.IsGuest() {
@@ -62,6 +64,20 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
+		case len(args) > 1 && args[0] == "__check-start":
+			var err error
+			switch args[1] {
+			case "queue":
+				err = queueRole(args[2:], true)
+			case "join":
+				err = workerRole(args[2:], true)
+			default:
+				err = errors.New("expected queue or join")
+			}
+			if err == nil {
+				fmt.Fprint(stdout, startupChecked)
+			}
+			return roleExit(stderr, err)
 		case len(args) > 1 && args[0] == "queue" && args[1] == "restore-backup":
 			if len(args) != 4 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
 				return roleExit(stderr, errors.New("usage: myce queue restore-backup BACKUP STATE_DIR"))
@@ -89,13 +105,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		case len(args) > 1 && args[0] == "queue" && args[1] == "alerts":
 			return roleExit(stderr, queueAlerts(args[2:], stdin, stdout))
 		case args[0] == "queue":
-			err := queueRole(args[1:])
+			err := queueRole(args[1:], false)
 			if errors.Is(err, errUpgraded) {
 				err = reexec()
 			}
 			return roleExit(stderr, err)
 		case args[0] == "join" && !install.Handles(args):
-			return roleExit(stderr, workerRole(args[1:]))
+			return roleExit(stderr, workerRole(args[1:], false))
 		case args[0] == follow.Command:
 			return follow.Main(args[1:])
 		case args[0] == "dev":
@@ -163,7 +179,7 @@ func roleExit(stderr io.Writer, err error) int {
 // node reads the installed configuration, its fleet token and its pin (set
 // when the machine reaches the queue through the pinned endpoint). extra
 // adds a role's own flags.
-func node(args []string, name string, extra func(*flag.FlagSet)) (n contract.NodeConfig, token, pin string, err error) {
+func node(args []string, name string, check bool, extra func(*flag.FlagSet)) (n contract.NodeConfig, token, pin string, err error) {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	config := f.String("config", "", "installed config (default: the installed "+name+")")
 	if extra != nil {
@@ -172,13 +188,13 @@ func node(args []string, name string, extra func(*flag.FlagSet)) (n contract.Nod
 	if err := f.Parse(args); err != nil {
 		return contract.NodeConfig{}, "", "", err
 	}
-	if exe, err := executable(); err == nil {
+	if exe, err := executable(); !check && err == nil {
 		// First, so the rule holds however this start ends.
 		if err := install.KeepRunning(context.Background(), name, *config, exe); err != nil {
 			fmt.Fprintf(os.Stderr, "myce %s: the service's restart rule is not updated: %v\n", name, err)
 		}
 	}
-	err = startup.Wait(context.Background(), "the installed configuration", func() (err error) {
+	err = readStartup(context.Background(), check, "the installed configuration", func() (err error) {
 		if n, err = client.ReadInstalled(*config); err != nil {
 			return err
 		}
@@ -188,6 +204,37 @@ func node(args []string, name string, extra func(*flag.FlagSet)) (n contract.Nod
 		return nil
 	})
 	return n, token, pin, err
+}
+
+// The candidate checks the same input once, without waiting or taking custody.
+func readStartup(ctx context.Context, check bool, what string, read func() error) error {
+	if check {
+		return read()
+	}
+	return startup.Wait(ctx, what, read)
+}
+
+func checkStart(role string, args []string) func(context.Context, string) error {
+	return func(ctx context.Context, candidate string) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, candidate, append([]string{"__check-start", role}, args...)...)
+		out, err := cmd.Output()
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("%s startup check: %w", role, ctx.Err())
+			}
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && len(exit.Stderr) != 0 {
+				return fmt.Errorf("%s startup check: %s: %w", role, strings.TrimSpace(string(exit.Stderr)), worker.ErrReleaseRefused)
+			}
+			return fmt.Errorf("%s startup check: %w", role, err)
+		}
+		if string(out) != startupChecked {
+			return fmt.Errorf("%s startup check: candidate did not confirm: %w", role, worker.ErrReleaseRefused)
+		}
+		return nil
+	}
 }
 
 // errUpgraded: the queue's binary was replaced by the approved release;
@@ -220,10 +267,10 @@ func binaryReplaced(exe string) func() bool {
 // work through, announced over mDNS (discovery grants no trust). It runs
 // the approved release first: it returns errUpgraded, before serving or
 // after an approval, once that release's binary is in place.
-func queueRole(args []string) error {
+func queueRole(args []string, check bool) error {
 	var hook, debug string
 	var allow []string
-	n, token, pin, err := node(args, "queue", func(f *flag.FlagSet) {
+	n, token, pin, err := node(args, "queue", check, func(f *flag.FlagSet) {
 		f.StringVar(&debug, "debug-listen", "", "loopback address that serves unauthenticated pprof (default: off)")
 		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start; default: the installed health_hook)")
 		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the installed notify_allow)", func(v string) error {
@@ -233,6 +280,25 @@ func queueRole(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	root := filepath.Dir(n.DB)
+	var cert tls.Certificate
+	readIdentity := func() (err error) {
+		cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
+		return err
+	}
+	if check {
+		if err := readIdentity(); err != nil {
+			return err
+		}
+		if _, err := dev.ReadFileStoreConfig(n.DB); err != nil {
+			return err
+		}
+		db, err := os.Open(n.DB)
+		if err != nil {
+			return err
+		}
+		return db.Close()
 	}
 	unit := (install.Layout{OS: goruntime.GOOS, Role: "queue"}).Unit()
 	if err := runtime.PreferQueueIO(filepath.Base(unit)); err != nil {
@@ -258,12 +324,7 @@ func queueRole(args []string) error {
 	if n.Unknown != "" {
 		fmt.Fprintf(os.Stderr, "queue: config.json has a setting this release doesn't know, %s, so no job is rebuilt for another GPU until that is corrected or removed\n", n.Unknown)
 	}
-	root := filepath.Dir(n.DB)
-	var cert tls.Certificate
-	if err = startup.Wait(ctx, "the queue's joining identity", func() (err error) {
-		cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
-		return err
-	}); err != nil {
+	if err = startup.Wait(ctx, "the queue's joining identity", readIdentity); err != nil {
 		return err
 	}
 	exe, err := executable()
@@ -317,7 +378,19 @@ func queueRole(args []string) error {
 	}
 	defer closeQueueRole(q.Close, os.Stderr)
 	var upgraded atomic.Bool
-	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
+	checkQueue := checkStart("queue", args)
+	checkRelease := func(ctx context.Context, candidate string) error {
+		if err := checkQueue(ctx, candidate); err != nil {
+			return err
+		}
+		home, _ := os.UserHomeDir()
+		worker := install.Layout{Home: home, OS: goruntime.GOOS, Role: "worker"}
+		if _, err := os.Stat(worker.Config()); worker.Binary() == exe && !errors.Is(err, os.ErrNotExist) {
+			return checkStart("join", []string{"--config", worker.Config()})(ctx, candidate)
+		}
+		return nil
+	}
+	self := &install.Self{Running: version, Exe: exe, Check: checkRelease, Restart: func() { upgraded.Store(true); stop() }}
 	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
 		return errUpgraded
 	} else if err != nil && ctx.Err() == nil {
@@ -449,18 +522,21 @@ func restartAfter(off <-chan os.Signal, err error) error {
 // the queue names is fetched, verified and swapped in, and the worker
 // re-executes itself in place (same process, same service), adopting the
 // running attempts. It returns nil once the machine has left.
-func workerRole(args []string) (err error) {
-	off := ownerSwitch() // first, so an early Off is never lost
-	if err := runtime.ReapInheritedChildren(); err != nil {
-		return fmt.Errorf("restore inherited child waits: %w", err)
+func workerRole(args []string, check bool) (err error) {
+	var off <-chan os.Signal
+	if !check {
+		off = ownerSwitch() // first, so an early Off is never lost
+		if err := runtime.ReapInheritedChildren(); err != nil {
+			return fmt.Errorf("restore inherited child waits: %w", err)
+		}
 	}
 	var flags *flag.FlagSet
-	n, token, pin, err := node(args, "worker", func(f *flag.FlagSet) { flags = f })
+	n, token, pin, err := node(args, "worker", check, func(f *flag.FlagSet) { flags = f })
 	if err != nil {
 		return err
 	}
 	configPath := flags.Lookup("config").Value.String()
-	if n.Personal && goruntime.GOOS == "darwin" {
+	if !check && n.Personal && goruntime.GOOS == "darwin" {
 		// launchd starts a personal Mac's worker again only after a crash, and
 		// an error is a plain exit to it.
 		defer func() {
@@ -469,11 +545,13 @@ func workerRole(args []string) (err error) {
 			}
 		}()
 	}
-	install.Started(configPath)
-	n.Slice = runtime.WorkerSlice(n.Slice)
+	if !check {
+		install.Started(configPath)
+		n.Slice = runtime.WorkerSlice(n.Slice)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if n.PersonalApp && goruntime.GOOS == "darwin" {
+	if !check && n.PersonalApp && goruntime.GOOS == "darwin" {
 		// -s prevents idle system sleep on AC. Lid-close sleep still belongs
 		// to macOS and goes through the ordinary sleep notice and move path.
 		go func() {
@@ -485,7 +563,7 @@ func workerRole(args []string) (err error) {
 		hc.Transport = install.FollowQueue(configPath, n.Queue, pin)
 	}
 	var moved string
-	if err := startup.Wait(ctx, "the record of this worker's queue", func() (err error) {
+	if err := readStartup(ctx, check, "the record of this worker's queue", func() (err error) {
 		moved, err = worker.MovedTo(n.StateRoot)
 		return err
 	}); err != nil {
@@ -495,7 +573,7 @@ func workerRole(args []string) (err error) {
 		hc.Transport = client.OnlyQueue(moved, hc.Transport)
 	}
 	c, err := client.New(client.Config{Queue: n.Queue, Token: token, HTTP: hc})
-	if err != nil {
+	if err != nil || check {
 		return err
 	}
 	exe, err := executable()
@@ -504,7 +582,7 @@ func workerRole(args []string) (err error) {
 	}
 	replaced := binaryReplaced(exe)
 	upgrade := func(ctx context.Context, t contract.ReleaseTarget) error {
-		return install.Upgrade(ctx, c, t, exe)
+		return install.Upgrade(ctx, c, t, exe, checkStart("join", args))
 	}
 	binary, err := client.Identify(exe)
 	if err != nil {

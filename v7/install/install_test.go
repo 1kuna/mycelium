@@ -489,19 +489,19 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	valid := signed
 	signed = bytes.Replace(signed, []byte(m.Version), []byte("v7.9.9"), 1)
 	target := contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}
-	if err := Upgrade(context.Background(), c, target, exe); err == nil || !strings.Contains(err.Error(), "signature") {
+	if err := Upgrade(context.Background(), c, target, exe, nil); err == nil || !strings.Contains(err.Error(), "signature") {
 		t.Fatalf("tampered manifest: %v", err)
 	}
 	signed = valid
 	serve = []byte("#!/bin/sh\necho bad\n")
-	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err == nil {
+	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe, nil); err == nil {
 		t.Fatal("an unverified artifact was installed")
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("a failed upgrade touched the binary")
 	}
 	serve = binary
-	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err != nil {
+	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe, nil); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
@@ -583,7 +583,7 @@ func TestUpgradeResumesInterruptedArtifact(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			if err := Upgrade(ctx, c, *r.Target(goruntime.GOOS, goruntime.GOARCH), exe); err != nil {
+			if err := Upgrade(ctx, c, *r.Target(goruntime.GOOS, goruntime.GOARCH), exe, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got, err := os.ReadFile(exe); err != nil || !bytes.Equal(got, binary) {
