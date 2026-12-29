@@ -57,14 +57,14 @@ func (f sibling) identity() (int64, string) {
 
 // Only verified files are linked into the fresh tree. Even complete parts
 // are hashed again after a restart. The tree lock serializes all writers.
-func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, dest string, sharing *modelSharing, peer *source) (contract.FileRef, error) {
+func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, dest string) error {
 	size, digest := f.identity()
 	path := f.part
 	if path == "" {
 		path = dest
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return contract.FileRef{}, err
+		return err
 	}
 	wrote := f.offset < size
 	flags := os.O_RDWR | os.O_CREATE
@@ -73,12 +73,12 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 	}
 	file, err := os.OpenFile(path, flags, 0644)
 	if err != nil {
-		return contract.FileRef{}, err
+		return err
 	}
 	defer func() { file.Close() }()
-	discard := func(err error) (contract.FileRef, error) {
+	discard := func(err error) error {
 		file.Close()
-		return contract.FileRef{}, errors.Join(err, removeModelPart(path))
+		return errors.Join(err, removeModelPart(path))
 	}
 
 	sums := newModelHashes(f)
@@ -110,30 +110,8 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 		f.offset, sums, wrote = 0, newModelHashes(f), true
 		return nil
 	}
-	if peer.peer != nil && f.offset == 0 && size > 0 {
-		n, ref, err := h.copyPeer(ctx, sharing, *peer, f, file, sums, progress, size)
-		f.offset = n
-		if isModelWriteError(err) {
-			return discard(err)
-		}
-		if n == size && (sums.digest() != digest || sums.sha256() != ref.SHA256) {
-			err = mismatch(ErrIntegrity)
-		}
-		if err != nil {
-			*peer = source{} // don't pay for the same failed peer on each file
-			if errors.Is(err, ErrIntegrity) {
-				if err := reset(); err != nil {
-					return discard(err)
-				}
-			} else if n > 0 {
-				if err := file.Sync(); err != nil {
-					return discard(err)
-				}
-			}
-		}
-	}
 	if err := ctx.Err(); err != nil {
-		return contract.FileRef{}, err
+		return err
 	}
 	finish := func() error {
 		if err := h.copyHub(ctx, raw, file, sums, progress, &f.offset, size); err != nil {
@@ -157,9 +135,8 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 		if errors.Is(err, ErrIntegrity) || isModelWriteError(err) {
 			return discard(err)
 		}
-		return contract.FileRef{}, err
+		return err
 	}
-	ref := contract.FileRef{SHA256: sums.sha256(), SizeBytes: size}
 	if wrote {
 		if err := file.Sync(); err != nil {
 			return discard(err)
@@ -170,13 +147,13 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 	}
 	if f.part != "" {
 		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-			return contract.FileRef{}, err
+			return err
 		}
 		if err := os.Link(path, dest); err != nil {
-			return contract.FileRef{}, err
+			return err
 		}
 	}
-	return ref, nil
+	return nil
 }
 
 func (h hub) copyHub(ctx context.Context, raw string, file *os.File, sums modelHashes, progress *download, offset *int64, size int64) error {

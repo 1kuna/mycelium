@@ -38,7 +38,6 @@ type index struct {
 }
 
 type holding struct {
-	modelKey         string
 	session, version string
 	seq              uint64 // the session's latest report applied
 	host, pin, key   string // host "" serves no peers
@@ -96,9 +95,9 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 	}
 	h.seq = r.Seq
 	h.moved, h.reported = r.Moved, x.now()
-	h.host, h.port, h.pin, h.key, h.modelKey = "", 0, "", "", ""
+	h.host, h.port, h.pin, h.key = "", 0, "", ""
 	if r.Peer != nil {
-		h.host, h.port, h.pin, h.key, h.modelKey = host, r.Peer.Port, r.Peer.Pin, r.Peer.Key, r.Peer.PublicModelKey
+		h.host, h.port, h.pin, h.key = host, r.Peer.Port, r.Peer.Pin, r.Peer.Key
 	}
 	if full != nil {
 		x.replace(r.Machine, h, full)
@@ -187,21 +186,6 @@ func (x *index) Holders(sha, queueHost string) []contract.FileHolder {
 	slices.SortFunc(out, func(a, b contract.FileHolder) int {
 		return cmp.Or(x.machines[b.Machine].reported.Compare(x.machines[a.Machine].reported), strings.Compare(a.Machine, b.Machine))
 	})
-	return out
-}
-
-// Model peers are discovered without putting snapshot keys or files in the
-// content index used for custody. Each peer reports whether it can serve them.
-func (x *index) modelPeers(queueHost string) []contract.FileHolder {
-	now := x.now()
-	x.mu.RLock()
-	defer x.mu.RUnlock()
-	var out []contract.FileHolder
-	for name, h := range x.machines {
-		if h.modelKey != "" && h.host != "" && h.current(now) {
-			out = append(out, contract.FileHolder{Machine: name, URL: h.url(queueHost), Pin: h.pin, Key: h.modelKey})
-		}
-	}
 	return out
 }
 
@@ -309,13 +293,7 @@ func (s *Store) serveHolders(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
 		return
 	}
-	host := requestHost(r)
-	var holders []contract.FileHolder
-	if r.URL.Query().Get("public_model") == "1" {
-		holders = s.index.modelPeers(host)
-	} else {
-		holders = s.index.Holders(sha, host)
-	}
+	holders := s.index.Holders(sha, requestHost(r))
 	if holders == nil {
 		holders = []contract.FileHolder{}
 	}

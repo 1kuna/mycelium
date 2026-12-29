@@ -94,15 +94,7 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 		if !s.private {
 			partial = filepath.Join(s.root, "tmp", "partial", filepath.Base(key))
 		}
-		var share *modelSharing
-		if t, ok := s.t.(*transfer); ok && !s.private {
-			receipt := modelReceipt(s.root, filepath.Base(key))
-			if err := removeModelPart(receipt); err != nil {
-				return 0, err
-			}
-			share = &modelSharing{transfer: t, receipt: receipt, id: filepath.Base(key)}
-		}
-		return s.hub.snapshot(ctx, m, tmp, partial, share, func(files []sibling) error {
+		return s.hub.snapshot(ctx, m, tmp, partial, func(files []sibling) error {
 			return s.apart(guest, tmp, func(a *apart) error {
 				for _, f := range files {
 					if err := a.add(f.Name); err != nil {
@@ -171,18 +163,8 @@ type sibling struct {
 // files are verified by the SHA-256 the hub lists; small files by their Git
 // blob SHA-1. keeps says whether the disk tells their names apart, and need
 // asks the sweep for the snapshot's room once its size is known.
-func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, partial string, share *modelSharing, keeps func([]sibling) error, need func(uint64) error) (uint64, error) {
-	anonymous := h
-	anonymous.tokenFile = ""
-	list := h
-	if share != nil {
-		list = anonymous
-	}
-	info, err := list.list(ctx, m)
-	public := err == nil && info.public()
-	if share != nil && !public && h.tokenFile != "" {
-		info, err = h.list(ctx, m)
-	}
+func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, partial string, keeps func([]sibling) error, need func(uint64) error) (uint64, error) {
+	info, err := h.list(ctx, m)
 	if err != nil {
 		return 0, err
 	}
@@ -256,23 +238,10 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, parti
 		p.current.Store(&download{start: time.Now(), saved: saved, total: total})
 		defer p.current.Store(nil)
 	}
-	var peer source
-	var refs map[string]contract.FileRef
-	if public && share != nil {
-		peer = share.find(ctx)
-		refs = make(map[string]contract.FileRef, len(picked))
-	}
 	for _, f := range picked {
-		ref, err := h.fetch(ctx, m, f, filepath.Join(dest, filepath.FromSlash(f.Name)), share, &peer)
-		if err != nil {
+		if err := h.fetch(ctx, m, f, filepath.Join(dest, filepath.FromSlash(f.Name))); err != nil {
 			return 0, err
 		}
-		if refs != nil {
-			refs[f.Name] = ref
-		}
-	}
-	if refs != nil {
-		share.publish(m, refs)
 	}
 	return total, nil
 }
