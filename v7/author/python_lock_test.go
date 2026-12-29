@@ -14,7 +14,7 @@ import (
 func TestPortableRequirementsResolveOrKeepOriginal(t *testing.T) {
 	const raw = "pytest==8.4.2\n"
 	const pins = "colorama==0.4.6 ; sys_platform == 'win32'\n" + raw
-	dir, _ := checkout(t, map[string]string{"requirements.txt": raw})
+	dir, _ := checkout(t, map[string]string{"requirements.txt": raw, "payload.bin": strings.Repeat("x", 5<<20)})
 	t.Chdir(dir)
 	bin := t.TempDir()
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -37,7 +37,10 @@ func TestPortableRequirementsResolveOrKeepOriginal(t *testing.T) {
 		return sub, d.Notes
 	}
 	writeResolver("test -z \"${MYCE_TOKEN-}\"\ntest \"$(cat)\" = 'pytest==8.4.2'\ncat <<'PINS'\n" + pins + "PINS\n")
-	first, _ := submit("resolve")
+	first, _ := submit("")
+	if _, ok := first.Spec.Files[contract.FirstSourcePart]; !ok {
+		t.Fatal("fixture did not produce multipart source")
+	}
 	if got := first.Spec.Environment.Files["requirements.txt"]; string(got) != pins {
 		t.Fatalf("resolved lock = %q", got)
 	}
@@ -45,15 +48,37 @@ func TestPortableRequirementsResolveOrKeepOriginal(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeResolver("exit 1\n")
-	repeat, _ := submit("resolve")
+	repeat, _ := submit("")
 	if contract.SubmissionFingerprint(first.Spec) != contract.SubmissionFingerprint(repeat.Spec) {
-		t.Fatal("repeat discarded its resolved requirements")
+		t.Error("repeat discarded its resolved requirements")
 	}
 	fallback, notes := submit("fallback")
 	if got := fallback.Spec.Environment.Files["requirements.txt"]; string(got) != raw ||
 		!slices.Contains(notes, "Could not resolve requirements.txt on this computer. Sending the original requirements.") {
 		t.Fatalf("fallback lock = %q, notes = %q", got, notes)
 	}
+	t.Run("installer options", func(t *testing.T) {
+		const input = "--only-binary :all:\n" + raw
+		if err := os.WriteFile("requirements.txt", []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		writeResolver("cat <<'PINS'\n" + pins + "PINS\n")
+		sub, _ := submit("binary")
+		if string(sub.Spec.Environment.Files["requirements.txt"]) != input {
+			t.Fatal("resolution discarded installer options")
+		}
+	})
+	t.Run("private index environment", func(t *testing.T) {
+		if err := os.WriteFile("requirements.txt", []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("UV_INDEX_URL", "https://index.example.invalid/fixture-private-token/simple")
+		writeResolver("printf '%s\\n' \"--index-url ${UV_INDEX_URL:-unset}\" 'pytest==8.4.2'\n")
+		sub, _ := submit("private")
+		if string(sub.Spec.Environment.Files["requirements.txt"]) != raw {
+			t.Fatal("resolution rewrote requirements with a private index configured")
+		}
+	})
 }
 
 func TestPythonLockVersion(t *testing.T) {
