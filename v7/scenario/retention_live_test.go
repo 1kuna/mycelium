@@ -1,6 +1,9 @@
 package scenario
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,15 +32,25 @@ func TestWorkerReusesResultBytesWhileTheOldJobExpires(t *testing.T) {
 	const retention = time.Second
 	waiting, resume := make(chan struct{}), make(chan struct{})
 	resumeCompletion := sync.OnceFunc(func() { close(resume) })
-	var completions atomic.Int32
+	var held atomic.Bool
 	l := newLiveConfigured(t, nil, dev.QueueConfig{Clock: clock, Retention: retention}, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/workers/complete" && completions.Add(1) == 2 {
-				close(waiting)
-				select {
-				case <-r.Context().Done():
+			if r.URL.Path == "/api/workers/complete" {
+				body, err := io.ReadAll(r.Body)
+				var result contract.AttemptResult
+				if err != nil || json.Unmarshal(body, &result) != nil {
+					t.Error("could not read worker completion")
+					w.WriteHeader(http.StatusBadRequest)
 					return
-				case <-resume:
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if result.Machine == "fake-2" && held.CompareAndSwap(false, true) {
+					close(waiting)
+					select {
+					case <-r.Context().Done():
+						return
+					case <-resume:
+					}
 				}
 			}
 			next.ServeHTTP(w, r)
@@ -59,7 +72,7 @@ func TestWorkerReusesResultBytesWhileTheOldJobExpires(t *testing.T) {
 	first := l.submit(s)
 	l.finishes(first.ID)
 	old := l.job(first.ID)
-	if old.State != contract.StateSucceeded || old.OutputRefs["result.txt"].SHA256 == "" {
+	if old.State != contract.StateSucceeded || old.FinishedAt == nil || old.OutputRefs["result.txt"].SHA256 == "" {
 		t.Fatalf("first producer did not publish its result: %s", old.State)
 	}
 	clock.advance.Store(int64(2 * retention))
