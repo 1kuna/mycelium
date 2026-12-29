@@ -501,11 +501,11 @@ func (q *Queue) receivePipeline(ctx context.Context, r contract.PipelineSettleme
 // Caller holds q.mu. Only a current item attempt can take custody, even
 // if a concurrent pause or cancellation will later discard the result.
 func (q *Queue) pipelineSettlementNeedsFiles(r contract.PipelineSettlement) (bool, error) {
-	if err := q.checkPipelineSettlement(r); err != nil {
+	j, err := q.checkPipelineSettlement(r)
+	if err != nil {
 		return false, err
 	}
-	j := q.jobs[r.Ref.Job]
-	if j != nil && j.Pipeline.Prepared != nil && j.Pipeline.Prepared.Ref == r.Ref {
+	if j.Pipeline.Prepared != nil && j.Pipeline.Prepared.Ref == r.Ref {
 		if r.Abandoned || r.Error != "" || !maps.Equal(j.Pipeline.Prepared.Outputs, r.Outputs) {
 			return false, pipelineField("outputs", "use the result already held for this item attempt")
 		}
@@ -559,41 +559,41 @@ func (q *Queue) settlePipeline(r contract.PipelineSettlement) error {
 	})
 }
 
-func (q *Queue) checkPipelineSettlement(r contract.PipelineSettlement) error {
+func (q *Queue) checkPipelineSettlement(r contract.PipelineSettlement) (*store.Job, error) {
 	j := q.jobs[r.Ref.Job]
 	if j == nil && q.db != nil {
 		j = q.lookup(r.Ref.Job) // finished: a repeat after a lost reply
 	}
 	if !pipelineTask(j) || r.Ref.Attempt < 1 || r.Ref.Attempt > len(j.Pipeline.Attempts) {
-		return contract.ErrStale
+		return nil, contract.ErrStale
 	}
 	lease := j.Pipeline.Attempts[r.Ref.Attempt-1]
 	if lease.Replica != r.Replica || lease.Machine != r.Machine {
-		return contract.ErrStale
+		return nil, contract.ErrStale
 	}
 	if lease.DeletedAt != nil {
-		return errPipelineSettled
+		return nil, errPipelineSettled
 	}
 	if err := q.publicationFence(r.Replica, r.Machine, r.Session); err != nil {
-		return err
+		return nil, err
 	}
 	if pipelinePreparing(r) {
 		if !activePipelineItem(j) || j.Attempt != r.Ref.Attempt {
-			return contract.ErrStale
+			return nil, contract.ErrStale
 		}
 	} else if !pipelinePublishes(j, r, q.clock.Now()) {
-		return nil
+		return j, nil
 	}
 	// Mapped outputs are explicit files. Optional additional folders or
 	// globs have already been checked by the worker's normal collector.
 	for name := range j.Spec.Outputs {
 		if contract.PipelineInputName(name) {
 			if _, ok := r.Outputs[name]; !ok {
-				return pipelineField("outputs", "missing declared task output "+name)
+				return nil, pipelineField("outputs", "missing declared task output "+name)
 			}
 		}
 	}
-	return nil
+	return j, nil
 }
 
 func pipelinePublishes(j *store.Job, r contract.PipelineSettlement, now time.Time) bool {
@@ -690,7 +690,7 @@ func (q *Queue) failPipelineStage(w *txn, resident *store.Job) {
 	}
 	for _, id := range parent.Children {
 		j := w.view(id)
-		if j != nil && j.Pipeline.Index == resident.Pipeline.Index && !j.State.Terminal() && j.CancelledAt == nil {
+		if j != nil && j.Pipeline.Index == resident.Pipeline.Index && !j.State.Terminal() && j.CancelledAt == nil && j.Pipeline.Prepared == nil {
 			q.finish(w, w.job(id), contract.StateFailed, resident.Diagnostic, resident.Reason)
 		}
 	}

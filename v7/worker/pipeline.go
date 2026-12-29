@@ -452,24 +452,27 @@ func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (c
 	return out, nil
 }
 
-func (w *worker) cleanExitedPipeline(a *attempt) bool {
+func (w *worker) cleanExitedPipeline(a *attempt) error {
 	api, ok := w.cfg.API.(contract.PipelineControl)
-	if !ok || !w.awaitBound(a.ctx) {
-		return false
+	if !ok {
+		return errors.New("worker transport lacks resident stage support")
+	}
+	if !w.awaitBound(a.ctx) {
+		return a.ctx.Err()
 	}
 	root, err := os.OpenRoot(a.dirs.Root)
 	if err != nil {
-		return false
+		return err
 	}
 	defer root.Close()
 	dir, err := root.Open(".")
 	if err != nil {
-		return false
+		return err
 	}
 	defer dir.Close()
 	names, err := dir.Readdirnames(-1)
 	if err != nil {
-		return false
+		return err
 	}
 	var pending []contract.AttemptRef
 	resetFailed := false
@@ -479,8 +482,7 @@ func (w *worker) cleanExitedPipeline(a *attempt) bool {
 		}
 		var journal pipelineItemJournal
 		if err := readPipelineRecord(a.dirs.Root, name, &journal); err != nil {
-			log.Printf("worker: %v: resident cleanup journal: %v", a.ref, err)
-			continue
+			return fmt.Errorf("read resident item journal: %w", err)
 		}
 		pending = append(pending, journal.Ref)
 		if journal.Settlement == nil {
@@ -493,18 +495,23 @@ func (w *worker) cleanExitedPipeline(a *attempt) bool {
 		}
 	}
 	for _, ref := range pending {
-		if err := w.retry(a, func() error {
-			_, _, err := w.finishPipelineItem(a.ctx, a, api, root, ref, true, resetFailed)
-			if err != nil && !requestStale(err) && a.ctx.Err() == nil {
-				log.Printf("worker: %v: resident cleanup: %v", a.ref, err)
-				return &contract.APIError{Status: 503, Code: contract.CodeCustodyPending, Message: "waiting to settle a resident item"}
-			}
+		if _, _, err := w.finishPipelineItem(a.ctx, a, api, root, ref, true, resetFailed); err != nil {
 			return err
-		}); err != nil {
-			return false
 		}
 	}
-	return true
+	return nil
+}
+
+func (w *worker) finishExitedPipeline(a *attempt) bool {
+	err := w.retry(a, func() error {
+		err := w.cleanExitedPipeline(a)
+		if err == nil || requestStale(err) || a.ctx.Err() != nil {
+			return err
+		}
+		log.Printf("worker: %v: resident cleanup: %v", a.ref, err)
+		return &contract.APIError{Status: 503, Code: contract.CodeCustodyPending, Message: "waiting to settle a resident item"}
+	})
+	return err == nil
 }
 
 func pipelineCancelItem(root *os.Root, ref contract.AttemptRef) error {
