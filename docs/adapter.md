@@ -129,8 +129,9 @@ xcodebuild test -scheme Sample -destination 'platform=iOS Simulator,name=iPhone 
 
 Before starting an Xcode job, Mycelium gives its launchd services a writable
 home and lets any CoreSimulator service already running in that account exit.
-The next service instance gets that home. Simulator commands share a
-device set that starts empty. A named iOS Simulator
+The next service instance gets that home. If setup outlasts the worker's
+start authorization, the queue can retry the job on another Mac.
+Simulator commands share a device set that starts empty. A named iOS Simulator
 destination creates the matching device if missing. For a custom name, run
 `xcrun simctl create` in the same job. Calls to `xcrun simctl` and
 `xcodebuild` share the set until the attempt ends. Use a single job for

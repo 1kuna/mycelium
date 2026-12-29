@@ -122,6 +122,8 @@ func darwinServiceHomeReason(detail string) string {
 		return "launchctl could not read the macOS job's CoreSimulator service"
 	case detailDarwinSimStop:
 		return "launchctl could not stop the macOS job's existing CoreSimulator service"
+	case detailDarwinHomeTimeout:
+		return "macOS job service home setup outlasted the worker's start authorization"
 	default:
 		return ""
 	}

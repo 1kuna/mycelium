@@ -211,6 +211,7 @@ const (
 	detailDarwinAgentExit   = "darwin_service_home_agent_exit"
 	detailDarwinSimStatus   = "darwin_simulator_service_status"
 	detailDarwinSimStop     = "darwin_simulator_service_stop"
+	detailDarwinHomeTimeout = "darwin_service_home_timeout"
 )
 
 type darwinServiceHomeError struct{ error }
@@ -218,7 +219,9 @@ type darwinServiceHomeError struct{ error }
 func (e darwinServiceHomeError) status() launchStatus {
 	detail := detailDarwinServiceHome
 	var exited *exec.ExitError
-	if errors.As(e.error, &exited) {
+	if errors.Is(e.error, context.DeadlineExceeded) {
+		detail = detailDarwinHomeTimeout
+	} else if errors.As(e.error, &exited) {
 		switch exited.ExitCode() {
 		case 2:
 			detail = detailDarwinHomeDirs
@@ -788,14 +791,6 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	var status *os.File
 	if jobUID {
 		status = os.Stderr
-		if err := prepareDarwinJobLaunch(p); err != nil {
-			var serviceHome darwinServiceHomeError
-			if errors.As(err, &serviceHome) {
-				st := serviceHome.status()
-				return st.Code, json.NewEncoder(status).Encode(st)
-			}
-			return 125, err
-		}
 	} else {
 		syscall.CloseOnExec(3) // members must not hold the status pipe open
 		status = os.NewFile(3, "status")
@@ -808,6 +803,16 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		var ok bool
 		if before, ok = parseGo(line); !ok {
 			return 125, errors.New("the supervisor ended before launch")
+		}
+	}
+	if jobUID {
+		if err := prepareDarwinJobLaunch(p, before); err != nil {
+			var serviceHome darwinServiceHomeError
+			if errors.As(err, &serviceHome) {
+				st := serviceHome.status()
+				return st.Code, json.NewEncoder(status).Encode(st)
+			}
+			return 125, err
 		}
 	}
 	var started []*launchMember

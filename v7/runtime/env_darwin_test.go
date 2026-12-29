@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -247,7 +250,7 @@ func TestDarwinSimulatorHomeSlowSetup(t *testing.T) {
     esac
 }
 ` + strings.ReplaceAll(simulatorHome, "/bin/launchctl", "launchctl")
-	if err := runDarwinSimulatorHome(t.TempDir(), script); err != nil {
+	if err := runDarwinSimulatorHome(t.Context(), t.TempDir(), script); err != nil {
 		t.Fatalf("slow launchctl setup failed: %v", err)
 	}
 }
@@ -255,7 +258,7 @@ func TestDarwinSimulatorHomeSlowSetup(t *testing.T) {
 func TestDarwinSimulatorHomeFailedSetup(t *testing.T) {
 	script := `launchctl() { echo '/private/setup diagnostic' >&2; return 1; }
 ` + strings.ReplaceAll(simulatorHome, "/bin/launchctl", "launchctl")
-	err := runDarwinSimulatorHome(t.TempDir(), script)
+	err := runDarwinSimulatorHome(t.Context(), t.TempDir(), script)
 	if err == nil {
 		t.Fatal("failed launchctl bootstrap reported success")
 	}
@@ -291,10 +294,41 @@ func TestDarwinSimulatorHomeRetiresOldService(t *testing.T) {
 }
 ` + strings.ReplaceAll(simulatorHome, "/bin/launchctl", "launchctl")
 	dir := t.TempDir()
-	if err := runDarwinSimulatorHome(dir, script); err != nil {
+	if err := runDarwinSimulatorHome(t.Context(), dir, script); err != nil {
 		t.Fatalf("service home setup failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "exit-observed")); err != nil {
 		t.Fatalf("setup returned before the old CoreSimulator service exited: %v", err)
+	}
+}
+
+func TestDarwinSimulatorHomeStopExceedsAuthorization(t *testing.T) {
+	script := `launchctl() {
+    case "$*" in
+        bootstrap\ *) ;;
+        "kill SIGTERM user/$UID/com.apple.CoreSimulator.CoreSimulatorService")
+            /usr/bin/touch "$dir/signaled" ;;
+        "print user/$UID/mycelium.simulator") echo 'last exit code = 0' ;;
+        "print user/$UID/com.apple.CoreSimulator.CoreSimulatorService")
+            printf 'service = {\n\tpid = 1234\n}\n' ;;
+        *) return 1 ;;
+    esac
+}
+` + strings.ReplaceAll(simulatorHome, "/bin/launchctl", "launchctl")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	err := runDarwinSimulatorHome(ctx, dir, script)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("setup with an unresponsive CoreSimulator service returned %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "signaled")); err != nil {
+		t.Fatalf("the simulator stop was never requested: %v", err)
+	}
+	st := darwinServiceHomeError{err}.status()
+	cause := (exitRecord{Code: st.Code, Fault: st.Fault, Detail: st.Detail}).cause()
+	if cause == nil || cause.Class != "host" || cause.Code != "launch_failed" ||
+		cause.DetailCode != detailDarwinHomeTimeout || st.Started != nil {
+		t.Fatalf("reported status %+v and cause %+v", st, cause)
 	}
 }

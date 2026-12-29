@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	_ "embed"
 	"html"
 	"os"
@@ -64,16 +65,15 @@ func installDarwinSimulatorTools(p *plan, prepareHome func(string) error) error 
 	return nil
 }
 
-func prepareDarwinSimulatorHome(dir string) error {
-	return runDarwinSimulatorHome(dir, simulatorHome)
-}
-
-func runDarwinSimulatorHome(dir, script string) error {
-	// The attempt supervisor already owns this command's lifetime, including
-	// cancellation and teardown of the disposable account during setup.
-	cmd := exec.Command("/bin/bash", "-c", script, "mycelium.simulator", dir)
+func runDarwinSimulatorHome(ctx context.Context, dir, script string) error {
+	cmd := exec.CommandContext(ctx, "/bin/bash", "-c", script, "mycelium.simulator", dir)
 	cmd.Env = []string{"LC_ALL=C"}
-	return cmd.Run()
+	err := cmd.Run()
+	if err != nil && ctx.Err() != nil {
+		// The attempt supervisor tears down the account and any children.
+		return ctx.Err()
+	}
+	return err
 }
 
 func writeSimulatorTools(dir, developer string) error {
