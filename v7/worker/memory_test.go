@@ -283,7 +283,7 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 		{"and nothing else is left", []job{{class: "production", granted: 20, uses: 25}, prod}, 1, false, []int{0}, nil},
 		{"someone talks to a model there", []job{{class: "interactive", granted: 20, uses: 18}, low}, 1, true, []int{1}, nil},
 	} {
-		t.Run(c.name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			h := newHarness(t)
 			ram := func(free uint64, warning bool) contract.Pool {
 				return contract.Pool{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: free * memoryGiB, ReserveBytes: 2 * memoryGiB, OSWarning: warning}
@@ -316,6 +316,17 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 				return out
 			}
 			for i, want := range [][]int{c.stops, append(slices.Clone(c.stops), c.then...)} {
+				// The probe below reuses one reading throughout the round.
+				// Keep the killed trees alive until we check that reading.
+				hold := make(chan struct{})
+				allowExit := sync.OnceFunc(func() { close(hold) })
+				defer allowExit()
+				for k := range c.jobs {
+					p := h.runner.proc(k)
+					p.mu.Lock()
+					p.killHold = hold
+					p.mu.Unlock()
+				}
 				left := all
 				if i > 0 {
 					left = nil
@@ -337,6 +348,8 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 				if got := stopped(); !slices.Equal(got, want) {
 					t.Fatalf("round %d: stopped %v, want %v", i+1, got, want)
 				}
+				allowExit()
+				synctest.Wait()
 			}
 			for _, i := range stopped() {
 				j := c.jobs[i]
@@ -359,7 +372,8 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 					t.Errorf("%s ended as %s, want %s", ref(i).Job, got, want)
 				}
 			}
-		})
+		}
+		t.Run(c.name, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
