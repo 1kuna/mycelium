@@ -8,10 +8,10 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
 
 An exit can free cores before the next host reading, or other runnable
 work can take them. Ordinary CPU starts use measured idle cores. The worker
-takes one CPU-only reading over 200 ms for a group of exits and reports it
-promptly. Protected placements retain the existing exit credit. The grant
-records the CPU interval's end, measured idle cores, exit credit and any
-post-exit reading used to judge room.
+takes a CPU-only reading over 200 ms and groups exits during the reading
+into one follow-up. The short reading can confirm room up to the regular
+sample’s credited capacity. Protected placements retain the existing exit
+credit.
 
 ## Stopping holders
 

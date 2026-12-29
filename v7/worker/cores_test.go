@@ -34,10 +34,10 @@ func TestExitCreditIgnoresRepeatedCPUInterval(t *testing.T) {
 	at := time.Unix(100, 0)
 	a := &attempt{}
 	a.rec.StartedAt = at
-	s := contract.Sample{At: at, CPUTo: at.Add(time.Millisecond)}
+	s := contract.Sample{At: at, CPUTo: at}
 	a.beside.observe(s, contract.AttemptReading{}, 8)
 	s.At = at.Add(time.Second)
-	s.CPUFrom, s.CPUTo = s.CPUTo, s.CPUTo.Add(time.Second)
+	s.CPUFrom, s.CPUTo = s.CPUTo, s.At
 	a.beside.observe(s, contract.AttemptReading{CPUSeconds: 1}, 8)
 
 	s.At = s.At.Add(100 * time.Millisecond)
@@ -65,39 +65,90 @@ func (p *exitCPUProbe) CPUAfterExit(ctx context.Context) (contract.CPUInterval, 
 	}
 }
 
-func TestExitCPUReadingCoalescesAndWakesCheckin(t *testing.T) {
+func exitCPUHarness(t *testing.T) (*worker, *exitCPUProbe, time.Time) {
+	t.Helper()
 	h := newHarness(t)
 	w := h.w
 	p := &exitCPUProbe{called: make(chan struct{}, 3), result: make(chan contract.CPUInterval, 1)}
 	w.cfg.Prober, w.ctx = p, h.ctx
 	at := w.clock.Now()
-	w.mu.Lock()
 	w.inventory.LogicalCPUs = 8
-	w.sample = contract.Sample{FreeCPUs: 1, CPU: &contract.CPUReading{At: at, ExitCredit: 1}}
+	w.sample = contract.Sample{FreeCPUs: 2, CPU: &contract.CPUReading{At: at, ExitCredit: 2}}
+	return w, p, at
+}
+
+func awaitExitCPU(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatalf("missing %s", what)
+	}
+}
+
+func TestExitCPUReadingWakesCheckinWithConfirmedRoom(t *testing.T) {
+	w, p, at := exitCPUHarness(t)
+	w.mu.Lock()
 	w.checkExitCPULocked()
+	w.mu.Unlock()
+
+	awaitExitCPU(t, p.called, "CPU reading")
+	p.result <- contract.CPUInterval{At: at.Add(200 * time.Millisecond), IdleFraction: .5}
+	awaitExitCPU(t, w.wake, "check-in wake")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sample.CPU.AfterExit == nil || w.sample.MeasuredCPUs(8) != 2 || w.sample.FreeCPUs != 2 || w.sample.CPU.ExitCredit != 2 {
+		t.Fatalf("post-exit reading must confirm room without increasing the protected placement fields: %+v", w.sample)
+	}
+}
+
+func TestExitCPUReadingCoalescesExitsIntoOneFollowup(t *testing.T) {
+	w, p, at := exitCPUHarness(t)
+	w.mu.Lock()
+	w.checkExitCPULocked()
+	w.mu.Unlock()
+
+	awaitExitCPU(t, p.called, "first CPU reading")
+	w.mu.Lock()
 	w.checkExitCPULocked()
 	w.checkExitCPULocked()
 	w.mu.Unlock()
 
-	select {
-	case <-p.called:
-	case <-time.After(time.Second):
-		t.Fatal("exit did not request a CPU reading")
-	}
-	p.result <- contract.CPUInterval{At: at.Add(200 * time.Millisecond), IdleFraction: .5}
-	select {
-	case <-w.wake:
-	case <-time.After(time.Second):
-		t.Fatal("CPU reading did not wake the check-in")
-	}
+	p.result <- contract.CPUInterval{At: at.Add(200 * time.Millisecond), IdleFraction: .125}
+	awaitExitCPU(t, w.wake, "first check-in wake")
+	awaitExitCPU(t, p.called, "follow-up CPU reading")
+	finished := at.Add(400 * time.Millisecond)
+	p.result <- contract.CPUInterval{At: finished, IdleFraction: .25}
+	awaitExitCPU(t, w.wake, "follow-up check-in wake")
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.sample.CPU.AfterExit == nil || w.sample.MeasuredCPUs(8) != 4 || w.sample.FreeCPUs != 1 || w.sample.CPU.ExitCredit != 1 {
-		t.Fatalf("post-exit reading replaced the protected placement fields: %+v", w.sample)
+	if w.exitCPUChecks != 0 || !w.sample.CPU.AfterExit.At.Equal(finished) {
+		t.Fatalf("overlapping exits did not complete in one follow-up: %+v", w.sample.CPU)
 	}
 	select {
 	case <-p.called:
-		t.Fatal("overlapping exits started a second CPU reading")
+		t.Fatal("overlapping exits started an extra reading")
 	default:
+	}
+}
+
+func TestExitCPUReadingSurvivesLaunch(t *testing.T) {
+	w, p, at := exitCPUHarness(t)
+	w.mu.Lock()
+	w.checkExitCPULocked()
+	w.mu.Unlock()
+	awaitExitCPU(t, p.called, "CPU reading")
+
+	w.mu.Lock()
+	w.probeGeneration++
+	w.unpaired++
+	w.mu.Unlock()
+
+	p.result <- contract.CPUInterval{At: at.Add(200 * time.Millisecond), IdleFraction: .125}
+	awaitExitCPU(t, w.wake, "check-in wake during launch")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sample.MeasuredCPUs(8) != 1 {
+		t.Fatal("launch discarded the measured idle core")
 	}
 }

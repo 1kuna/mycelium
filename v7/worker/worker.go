@@ -250,7 +250,7 @@ type worker struct {
 	hostProbes        int           // full samples in progress, past or before their memory reading
 	awaitingHost      bool          // no full sample has published since this process started
 	reportFreshMemory bool          // the last check-in needs a newer memory reading
-	checkingExitCPU   bool          // an exit-triggered CPU-only interval is in progress
+	exitCPUChecks     uint8         // zero, one in progress, or one more queued
 	reportFreshHost   bool          // the last check-in went out during a full sample
 	probeGeneration   uint64        // changes invalidate a probe in flight
 	unpaired          int           // launches awaiting a measurable supervisor

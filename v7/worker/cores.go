@@ -127,23 +127,28 @@ func (w *worker) freeCoresLocked(a *attempt, end time.Time) {
 	creditExit(&w.sample, min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.sample.CPUFrom, w.sample.CPUTo)))
 }
 
-// checkExitCPULocked starts one short CPU-only reading for a burst of exits.
+// checkExitCPULocked takes a short CPU-only reading and coalesces exits during it.
 // Ordinary placement uses its measured idle time. Protected placements keep
 // the worker's existing immediately credited reading.
 func (w *worker) checkExitCPULocked() {
 	probe, ok := w.cfg.Prober.(contract.ExitCPUProber)
-	if !ok || w.checkingExitCPU || w.ctx == nil || w.asleep || w.unpaired != 0 {
+	if !ok || w.ctx == nil || w.asleep {
 		return
 	}
-	w.checkingExitCPU = true
-	ctx, generation := w.ctx, w.probeGeneration
+	w.exitCPUChecks = min(w.exitCPUChecks+1, 2)
+	if w.exitCPUChecks != 1 {
+		return
+	}
 	go func() {
-		interval, err := probe.CPUAfterExit(ctx)
+		interval, err := probe.CPUAfterExit(w.ctx)
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.checkingExitCPU = false
+		if w.exitCPUChecks == 2 {
+			defer w.checkExitCPULocked()
+		}
+		w.exitCPUChecks = 0
 		last := w.sample.CPU
-		if err != nil || w.asleep || generation != w.probeGeneration || last == nil || !interval.At.After(last.At) {
+		if err != nil || w.asleep || last == nil || !interval.At.After(last.At) {
 			return
 		}
 		cores := w.inventory.LogicalCPUs

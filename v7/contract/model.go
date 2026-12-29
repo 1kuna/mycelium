@@ -514,7 +514,7 @@ func (s Sample) MeasuredCPUs(cores int) float64 {
 		// The regular path lends CPU used by environment setup. Retain that
 		// allowance without lending CPU that came from speculative exit credit.
 		build := max(0, s.FreeCPUs-s.CPU.ExitCredit-s.CPU.Idle)
-		return min(float64(cores), after.IdleFraction*float64(cores)+build)
+		return min(s.FreeCPUs, after.IdleFraction*float64(cores)+build)
 	}
 	return s.FreeCPUs - s.CPU.ExitCredit
 }
