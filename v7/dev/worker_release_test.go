@@ -138,15 +138,28 @@ func (f *releaseWorkers) queueCmd(ctx context.Context) *exec.Cmd {
 func (f *releaseWorkers) startQueue(ctx context.Context) *exec.Cmd {
 	f.t.Helper()
 	home := filepath.Join(f.root, "busy")
+	offset := f.queueLogOffset()
+	f.proxy.Store(nil)
+	cmd := f.role(f.queueCmd(f.t.Context()), home, "queue.log")
+	f.followQueue(ctx, offset)
+	return cmd
+}
+
+func (f *releaseWorkers) queueLogOffset() int {
+	f.t.Helper()
+	home := filepath.Join(f.root, "busy")
 	log, err := os.ReadFile(filepath.Join(home, "queue.log"))
 	if !os.IsNotExist(err) {
 		f.check(err)
 	}
-	offset := len(log)
-	f.proxy.Store(nil)
-	cmd := f.role(f.queueCmd(f.t.Context()), home, "queue.log")
+	return len(log)
+}
+
+func (f *releaseWorkers) followQueue(ctx context.Context, offset int) {
+	f.t.Helper()
+	log := filepath.Join(f.root, "busy", "queue.log")
 	f.eventually(ctx, "queue serves", func() bool {
-		raw, err := os.ReadFile(filepath.Join(home, "queue.log"))
+		raw, err := os.ReadFile(log)
 		f.check(err)
 		// Only use a complete address announced by this invocation.
 		added := string(raw[offset:])
@@ -161,7 +174,6 @@ func (f *releaseWorkers) startQueue(ctx context.Context) *exec.Cmd {
 		}
 		return false
 	})
-	return cmd
 }
 
 // serveRelease publishes file, signed, from an HTTPS directory.
@@ -397,11 +409,15 @@ func (f *releaseWorkers) rejectBadSignature(ctx context.Context) {
 	}
 }
 
-func (f *releaseWorkers) finish(ctx context.Context, version string) {
+func (f *releaseWorkers) approve(ctx context.Context) {
 	f.t.Helper()
 	if out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput(); err != nil {
-		f.t.Fatalf("retry approval: %v %s", err, out)
+		f.t.Fatalf("approve: %v %s", err, out)
 	}
+}
+
+func (f *releaseWorkers) finish(ctx context.Context, version string) {
+	f.t.Helper()
 	want, err := client.Identify(f.next)
 	f.check(err)
 	current := func(name string) bool {
@@ -496,6 +512,7 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 
 	running = f.startQueue(ctx)
 	f.busy = f.worker("busy", false)
+	f.approve(ctx)
 	f.finish(ctx, release)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())
@@ -588,6 +605,9 @@ func main() {
 	if err == nil || !strings.Contains(string(out), "join startup check") {
 		t.Fatalf("approval accepted a broken config on the shared worker: %v %s", err, out)
 	}
+	offset := f.queueLogOffset()
+	f.approve(ctx)
+	f.followQueue(ctx, offset)
 	f.finish(ctx, recovered)
 	f.check(running.Process.Signal(os.Interrupt))
 	f.check(running.Wait())
