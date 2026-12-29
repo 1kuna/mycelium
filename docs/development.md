@@ -5,7 +5,7 @@ inventory never qualifies native hardware.
 
 The Go implementation is in [`v7/`](../v7), with the `myce` entry point in
 [`v7/cmd`](../v7/cmd) and its package map in the
-[architecture spec](v7/spec.md#42-packages-and-one-way-imports). The desktop
+[architecture spec](v7/spec.md#42-packages). The desktop
 apps live in [`apps/`](../apps), and the Python package and its tests in
 [`clients/python/`](../clients/python). Test and build commands live in
 [`scripts/`](../scripts) and use the locked gate environment in [`env/`](../env).

@@ -728,31 +728,19 @@ Their temporary directories still use the volatile view.
 
 In the `v7/` directory of the one module (`mycelium/v7/...`).
 
-### 4.2 Packages and one-way imports
+### 4.2 Packages
 
-```
-v7/contract   shared types; imports nothing from v7
-v7/store      <- contract                  SQLite facts, replay batches and durable apply
-v7/core       <- contract, store           queue authority; implements contract.Queue
-v7/learn      <- contract                  estimates (pure)
-v7/pour       <- contract                  planner (pure)
-v7/files      <- contract                  blob store, NAS copies, tus, transfer, stager, sweep
-v7/api        <- contract                  HTTP handler, status, page, health, delivery
-v7/env        <- contract                  environments, extensions, variants, resolve, portability
-v7/author     <- contract                  adapter and batch YAML, source freeze, receipts, init, smoke
-v7/runtime    <- contract                  process launch, isolation, custody, freeze (build tags)
-v7/probe      <- contract                  inventory, samplers, owner signals, fake inventory
-v7/worker     <- contract                  worker loop and move path
-v7/client     <- contract                  Go HTTP client (consumer + WorkerAPI)
-v7/cli        <- contract, client, author  myce commands
-v7/install    <- contract, client          install, join, invite, service units, release
-v7/dev        <- every package             myce dev
-v7/cmd        <- every package             main wiring
-```
-
-Only `cli` imports `client` and `author`; only `dev` and `cmd` import across
-pieces. Every other cross-piece call goes through a contract interface or
-function type, wired in `v7/cmd`.
+| Packages | Responsibility |
+| --- | --- |
+| `contract` | Shared types and interfaces. It imports no other v7 package. |
+| `core`, `store`, `standby` | Queue authority, SQLite persistence and replicated queue copies. |
+| `pour`, `room`, `learn` | Placement, resource budgets and learned estimates. |
+| `api`, `client`, `cli`, `author` | HTTP routes and delivery, Go client, commands, and job and adapter authoring. |
+| `files`, `localfs`, `env` | Blob transfer and storage, local filesystem operations, and environment preparation. |
+| `worker`, `runtime`, `probe` | Worker loop and attempt custody, process execution, and machine measurements. |
+| `body`, `follow`, `wsl` | Linux guest execution, checkpoint and relocation coordination, and the WSL bridge. |
+| `install`, `machine`, `winaccount` | Fleet setup and upgrades, host care, and the Windows job account. |
+| `dev`, `scenario`, `cmd` | Disposable fleet for development, whole-system tests, and executable wiring. |
 
 ### 4.3 Data flow
 

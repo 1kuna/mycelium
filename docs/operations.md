@@ -142,8 +142,7 @@ Install takes only what it can't measure:
 
 Use [the source upgrade steps](#update-a-single-hub-built-from-source) for a
 single computer built from source or [rolling fleet upgrades](#rolling-fleet-upgrades)
-for signed releases. If an initial install fails partway, fix the cause and
-rerun it. Existing installations keep their saved settings.
+for signed releases.
 
 ### 3. Make the hub a worker too
 
@@ -1314,10 +1313,9 @@ private inventory:
 A `queue-backup.bin` belongs to the retired replicated queue, and this release
 can't read it.
 
-[Restore the database](#schedule-queue-backups) onto an empty local store,
-install the configuration, and mount the share. Before making the recovered
-queue reachable by workers or producers, follow the
-[checks for a restored backup](#schedule-queue-backups).
+[Restore and verify the database](#restore-an-independent-queue-backup) in an
+empty local store. Install the configuration and mount the share before making
+the recovered queue reachable by workers or producers.
 Files are served from the share at once. Every copy is read back once, because
 the record of earlier checks was on the lost disk, so `unchecked` starts high
 and falls. Jobs resume from the checkpoint the backup knows, which can be up
@@ -1543,8 +1541,13 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 
 ## Recover
 
+- **Initial install stopped partway.** Fix the cause and rerun the installer.
+  Existing installations keep their saved settings.
 - [Worker restart and queue reconnect](#foreground-and-service-control)
-- [Queue backup, restore and relocation](#queue-backup-restore-and-relocation)
+- [Restore the queue from an independent backup](#restore-an-independent-queue-backup)
+- [Recover a damaged standby copy](#recover-a-damaged-standby-copy)
+- [Recover an empty installer journal after a Linux reboot](#recover-an-empty-private-installer-journal-after-a-linux-reboot)
+- [Other recovery procedures](#other-recovery-procedures)
 
 ## Foreground and service control
 
@@ -1731,6 +1734,8 @@ backup of another queue or a newer one. Start a new queue once before adding
 `queue-backup.json`: a new queue refuses a directory that already holds other
 files.
 
+#### Restore an independent queue backup
+
 To restore, stop the queue, move the damaged `queue.db`, `queue.db-wal` and
 `queue.db-shm` aside and run `myce queue restore-backup BACKUP_FILE QUEUE_DIR`
 with absolute paths. The command refuses a directory that still holds a
@@ -1782,7 +1787,7 @@ clean-up goes on by itself, later.
 machine has then forgotten decisions it helped to confirm and votes it gave, and
 nothing on it shows that. If a machine that lacks the last decisions is all this one
 finds, the two can run the queue without them. If a disk was put back,
-[do this first](#run-the-queue-on-more-than-one-machine).
+[follow the disk-image recovery steps](#recover-a-damaged-standby-copy).
 
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and
@@ -1853,6 +1858,11 @@ second copy of project wheels. A decision goes ahead with one copy of a file if
 [no other place can take it or its time is up](design-queue-failover.md#how-it-works),
 and `myce health` counts those decisions.
 
+#### Send the queue's commits through a log
+
+For the startup error about damage, see
+[recover a damaged standby copy](#recover-a-damaged-standby-copy).
+
 The queue then moves into `standby/`, beside where it was. Each commit is synced
 to a log there before any reply leaves. The log writes a copy of the queue,
 `copy-*.db`, with a checksum for every page. At each start the queue proves every
@@ -1893,6 +1903,8 @@ ends, which is likely on a Mac. The queue then ends before it confirms that
 decision. The next start is without the change, and works on a new database in
 another folder, which that program doesn't have open.
 
+#### Recover a damaged standby copy
+
 If a start says that this machine's copy of the queue is damaged, a file in
 `standby/` isn't what the queue left, or `standby.proof` beside it doesn't show that
 the log there is whole. A damaged, missing or older file is found, and so is a
@@ -1909,7 +1921,7 @@ Find out on the other machines, because this one's list of them can be out of da
   queue.
 - **Nobody does, for certain.** Keep the folder. `myce queue copy` may still get the
   queue out of it, and says if the last decisions could be missing. Otherwise
-  [restore a backup](#schedule-queue-backups) into an empty directory.
+  [restore a backup](#restore-an-independent-queue-backup) into an empty directory.
 
 **If the whole disk of a machine was put back** from an image or a snapshot, or the
 queue's whole folder was, `standby.proof` is as old as the log and shows nothing:
