@@ -1682,9 +1682,10 @@ The queue publishes `queue-backup.db`. Each pass copies
 one committed state to a private staging file beside `queue.db`, checks every
 page and row there, then copies it to the mount and checks that copy before
 replacing the previous backup. Later passes update only changed pages in a
-plain database's local staging file. After a restart the next pass waits until the published backup
-is as old as the interval. Allow local space for one copy of the database, and space on
-the mount for the previous backup and the new one. A pass refuses to replace a
+plain database's local staging file. The stage occupies local space for one
+complete copy between passes. A restart discards that stage and waits until
+the published backup is as old as the interval. Allow space on the mount for
+the previous backup and the new one. A pass refuses to replace a
 backup of another queue or a newer one. Start a new queue once before adding
 `queue-backup.json`: a new queue refuses a directory that already holds other
 files.

@@ -271,10 +271,18 @@ func TestInvalidBackupStageIsRebuilt(t *testing.T) {
 			path := n.backup.stage
 			switch fault {
 			case "damaged":
-				f, err := os.OpenFile(path, os.O_WRONLY, 0)
+				info, err := os.Stat(path)
 				require(err)
-				_, err = f.WriteAt([]byte("broken header"), 0)
+				f, err := os.OpenFile(path, os.O_RDWR, 0)
+				require(err)
+				at := info.Size() / 2
+				var damaged [1]byte
+				_, err = f.ReadAt(damaged[:], at)
+				require(err)
+				damaged[0] ^= 1
+				_, err = f.WriteAt(damaged[:], at)
 				require(errors.Join(err, f.Close()))
+				require(os.Chtimes(path, info.ModTime(), info.ModTime()))
 			case "interrupted":
 				require(os.Truncate(path, 8192))
 			case "older database":
@@ -385,6 +393,61 @@ func TestSlowMountLeavesTheQueueFree(t *testing.T) {
 	}
 }
 
+func TestBackupRefusesBytesChangedDuringTransfer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	n, mount := plainNode(t, t.TempDir()), t.TempDir()
+	defer n.Close()
+	require := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	require(publishPlain(ctx, n, mount))
+	published := n.backup.health().Sequence
+	require(n.Queue.SetSetting(ctx, "fill", []byte(strconv.Quote(strings.Repeat("x", 1<<20)))))
+	pace := pausedClock{waiting: make(chan struct{}), resume: make(chan time.Time)}
+	budget := n.backup.budget
+	n.backup.budget = files.NewNASCopyBudget(8<<20, pace)
+	done := make(chan error, 1)
+	go func() { done <- publishPlain(ctx, n, mount) }()
+	select {
+	case <-pace.waiting:
+	case err := <-done:
+		t.Fatalf("backup ended before the transfer paused: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	f, err := os.OpenFile(n.backup.stage, os.O_RDWR, 0)
+	require(err)
+	info, err := f.Stat()
+	require(err)
+	at := info.Size() - 1024
+	var corrupt [1]byte
+	_, err = f.ReadAt(corrupt[:], at)
+	require(err)
+	corrupt[0] ^= 1
+	_, err = f.WriteAt(corrupt[:], at)
+	require(errors.Join(err, f.Close()))
+	close(pace.resume)
+	if err := <-done; !errors.Is(err, errDamagedBackup) {
+		t.Fatalf("backup accepted a changed stage: %v", err)
+	}
+
+	image := filepath.Join(mount, backupName)
+	older := t.TempDir()
+	require(RestoreQueueBackup(ctx, image, older, io.Discard))
+	old := plainNode(t, older)
+	defer old.Close()
+	if got := old.Queue.EventSequence(); got != published {
+		t.Fatalf("failed pass replaced sequence %d with %d", published, got)
+	}
+	n.backup.budget = budget
+	require(publishPlain(ctx, n, mount))
+	require(RestoreQueueBackup(ctx, image, t.TempDir(), io.Discard))
+}
+
 // Killed while copying, checking or renaming, the last published backup
 // still restores and holds everything it was said to hold.
 func TestKilledBackupKeepsPublishedImage(t *testing.T) {
@@ -486,6 +549,18 @@ func TestDisabledBackupReclaimsAbandonedStaging(t *testing.T) {
 	}
 }
 
+func TestDisabledBackupReportsDisabledWhenStageCleanupFails(t *testing.T) {
+	dir := t.TempDir()
+	b := &queueBackup{dir: dir, stage: filepath.Join(dir, "queue-backup.staging")}
+	if err := os.MkdirAll(filepath.Join(b.stage, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b.run(t.Context())
+	if got := b.health(); got.State != "disabled" {
+		t.Fatalf("backup health = %+v, want disabled", got)
+	}
+}
+
 type backupClock struct {
 	*contract.FakeClock
 	onWait func(time.Duration)
@@ -504,6 +579,9 @@ func TestBackupRetriesBeforeNextInterval(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	dir := filepath.Join(t.TempDir(), "offline")
+	if err := os.MkdirAll(filepath.Join(n.backup.stage, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	var waits []time.Duration
 	n.backup.clock = backupClock{contract.NewFakeClock(time.Now()), func(d time.Duration) {
 		waits = append(waits, d)
@@ -515,12 +593,19 @@ func TestBackupRetriesBeforeNextInterval(t *testing.T) {
 			if err := os.Mkdir(dir, 0700); err != nil {
 				t.Fatal(err)
 			}
+		case 2:
+			if n.backup.health().State != "refused" {
+				t.Fatal("a pass should fail while it cannot remove the old stage")
+			}
+			if err := os.RemoveAll(n.backup.stage); err != nil {
+				t.Fatal(err)
+			}
 		default:
 			cancel()
 		}
 	}}
 	n.backup.runPasses(ctx, backupConfig{Directory: dir, IntervalSeconds: 3600})
-	if len(waits) != 2 || waits[0] != time.Minute || waits[1] != time.Hour || n.backup.health().State != "ready" {
+	if len(waits) != 3 || waits[0] != time.Minute || waits[1] != 2*time.Minute || waits[2] != time.Hour || n.backup.health().State != "ready" {
 		t.Fatalf("waits %v, health %+v", waits, n.backup.health())
 	}
 }
