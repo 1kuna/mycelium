@@ -382,7 +382,10 @@ func (w *worker) startLocked(l contract.Launch) {
 		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
-	go w.awaitAndEnd(a)
+	go func() {
+		defer w.wg.Done()
+		w.finishAttempt(a, nil)
+	}()
 }
 
 // life is the attempt's whole path: launch, run, settle, deliver, release,
@@ -463,25 +466,12 @@ func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 	if w.ctx.Err() != nil {
 		return
 	}
-	w.awaitRelease(a)
-	if w.ctx.Err() != nil {
-		return
-	}
-	w.end(a)
-}
-
-func (w *worker) awaitAndEnd(a *attempt) {
-	defer w.wg.Done()
-	w.awaitRelease(a)
-	if w.ctx.Err() == nil {
-		w.end(a)
-	}
-}
-
-func (w *worker) awaitRelease(a *attempt) {
 	select {
 	case <-a.released:
 	case <-a.ctx.Done():
+	}
+	if w.ctx.Err() == nil {
+		w.end(a)
 	}
 }
 
