@@ -1104,7 +1104,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		if len(pl.retryRequirements) != 0 && source[contract.SourceBundle] == pl.retrySource {
 			s.Environment.Files = map[string][]byte{filepath.Base(s.Environment.LockFile): pl.retryRequirements}
 		} else if err := r.freeze(ctx, stage, &s.Environment); err != nil {
-			return err
+			return d.lockError(err)
 		}
 		if pythonCommands[cmd[0]] != nil && !d.suite.supplies(cmd[0]) && !provided(s.Environment, cmd[0], s.Targets) {
 			requireTool(s, cmd[0])

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/env"
 )
 
@@ -60,8 +61,8 @@ func readRequirements(root, name string) (*requirementsInput, error) {
 	r := &requirementsInput{files: make(map[string][]byte)}
 	active := make(map[string]bool)
 	total, reads := 0, 0
-	var read func(string, bool) error
-	read = func(file string, constraint bool) error {
+	var read func(string) error
+	read = func(file string) error {
 		reads++
 		if reads > 256 {
 			return errors.New("too many Python requirements includes")
@@ -108,21 +109,18 @@ func readRequirements(root, name string) (*requirementsInput, error) {
 				if relative == "" || !filepath.IsLocal(child) {
 					return errors.New("Python requirements include must name a file inside the checkout")
 				}
-				isConstraint := constraint || strings.HasPrefix(flag, "-c") || strings.HasPrefix(flag, "--constraint")
-				r.constraints = r.constraints || isConstraint
-				if err := read(child, isConstraint); err != nil {
+				r.constraints = r.constraints || strings.HasPrefix(flag, "-c") || strings.HasPrefix(flag, "--constraint")
+				if err := read(child); err != nil {
 					return err
 				}
 				continue
 			}
 			r.hashed = r.hashed || requirementHash.MatchString(line)
-			if !constraint {
-				r.lines = append(r.lines, line)
-			}
+			r.lines = append(r.lines, line)
 		}
 		return nil
 	}
-	if err := read(name, false); err != nil {
+	if err := read(name); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -149,6 +147,10 @@ func (r *requirementsInput) freeze(ctx context.Context, stage string, e *environ
 		return nil
 	}
 	pins := []byte(strings.Join(r.lines, "\n") + "\n")
+	input := contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: e.Python, Files: map[string][]byte{"requirements.txt": pins}}
+	if err := contract.ValidationErrors(env.LockFindings(input)...); err != nil {
+		return err
+	}
 	if r.hashed {
 		if r.constraints {
 			return errors.New("combine hashed Python requirements and constraints into one lock before submitting")
