@@ -57,18 +57,22 @@ On macOS, configured workers run plain jobs under separate standard accounts.
 Jobs using Seatbelt cannot start a second Seatbelt profile.
 See [native isolation](native-isolation.md).
 
-### Send only tracked files with portable commands
+### Send only tracked files
 
 Set `tracked_only: true` at the top level of `.mycelium/adapter.yaml` to
-keep new unstaged files out of portable runs and trials. The setting defaults
-to false. Edited tracked files still go, and `git add FILE` includes a new
-file. A command argument that names a file outside the snapshot, including
-in a value like `--opt=path`, stops the run before upload. Use `--input FILE`
-to explicitly send a file or directory.
+keep new unstaged files out of portable runs, trials, and saved entries that
+use the working tree. The setting defaults to false. Edited tracked files
+still go, and `git add FILE` includes a new file. An entry's `source.paths`
+includes tracked and staged files under any listed directory. An exact
+file named in `source.paths` can go without staging.
 
-This covers portable source and command arguments. Environment lock files,
-saved entries' sources, and pending uploads prepared before opting in follow
-their existing rules. Upgrade the CLI before enabling the setting. Older
+A portable command argument that names a file outside the snapshot, including
+in a value like `--opt=path`, stops the run before upload. Use `--input` to
+send a file explicitly. Portable runs also accept directories as inputs.
+
+Environment lock files, entries with an explicitly declared directory or tar
+snapshot source, and pending uploads prepared before opting in follow their
+existing rules. Upgrade the CLI before enabling the setting. Older
 versions ignore it for portable commands and reject it for saved entries.
 
 ### Entries without targets

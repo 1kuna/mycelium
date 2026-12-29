@@ -829,6 +829,8 @@ type Submission struct {
 	LocalInputs map[string]string // destination -> local path, uploaded before submit
 	Source      string            // path of a frozen source bundle to upload, or ""
 	Receipt     string            // .mycelium/receipts path to record the job ID and key
+
+	LeftUntracked bool `json:"-"` // the current snapshot left new files behind
 }
 
 type Overrides struct {

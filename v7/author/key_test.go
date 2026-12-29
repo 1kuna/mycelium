@@ -206,7 +206,7 @@ func TestCheckReportsOversizedSpecBeforeProbing(t *testing.T) {
 		"check":      func() error { return Check(path, "test") },
 		"batch":      func() error { _, err := Batch(path); return err },
 		"entry list": func() error { _, err := AdapterEntries(path); return err },
-		"entry":      func() error { _, _, err := readEntry(path, "test", nil); return err },
+		"entry":      func() error { _, _, err := readEntry(t.Context(), path, "test", nil); return err },
 	}
 	for name, read := range readers {
 		if err := read(); err == nil || !strings.Contains(err.Error(), "document exceeds 1 MiB") {

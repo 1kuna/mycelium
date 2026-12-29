@@ -558,26 +558,37 @@ func KnownCheckoutProject(ctx context.Context) string {
 // adapterProject keeps a plain command under the name the project's saved
 // entries use, so its history, share and policy stay together.
 func adapterProject(root string) string {
-	return checkoutAdapter(root).Project
+	a, _ := checkoutAdapter(root)
+	return a.Project
 }
 
 type projectSettings struct {
-	Project     string `yaml:"project"`
-	TrackedOnly bool   `yaml:"tracked_only"`
+	Project     string    `yaml:"project"`
+	TrackedOnly bool      `yaml:"tracked_only"`
+	Schema      int       `yaml:"schema"`
+	Default     string    `yaml:"default"`
+	Entries     yaml.Node `yaml:"entries"` // portable runs do not select a saved entry
 }
 
 // Portable runs only need the checkout's project and upload policy.
-func checkoutAdapter(root string) projectSettings {
+func checkoutAdapter(root string) (projectSettings, error) {
 	var a projectSettings
 	name := filepath.Join(".mycelium", "adapter.yaml")
-	data, err := os.ReadFile(filepath.Join(root, name))
-	if errors.Is(err, os.ErrNotExist) { // Git may ignore it, so a worktree has none
-		data, err = os.ReadFile(filepath.Join(mainCheckout(root), name))
+	file := filepath.Join(root, name)
+	if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
+		file = filepath.Join(mainCheckout(root), name)
+		if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
+			return a, nil
+		}
 	}
-	if err != nil || yaml.Unmarshal(data, &a) != nil {
-		return projectSettings{}
+	data, err := readDocument(file)
+	if err != nil {
+		return a, refusal(64, "adapter_invalid: cannot read .mycelium/adapter.yaml")
 	}
-	return a
+	if err := strict(data, &a); err != nil {
+		return projectSettings{}, refusal(64, "adapter_invalid: cannot parse .mycelium/adapter.yaml: "+err.Error())
+	}
+	return a, nil
 }
 
 // launched are tools that fetch a project's own packages. Workers don't carry

@@ -23,7 +23,7 @@ import (
 // (cmd, or the entry's own) there with the network denied. Nothing reaches
 // the queue.
 func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []string) (err error) {
-	p, root, err := readEntry(adapterPath, entry, nil)
+	p, root, err := readEntry(ctx, adapterPath, entry, nil)
 	if err != nil {
 		return err
 	}

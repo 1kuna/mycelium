@@ -420,6 +420,9 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 	if err != nil {
 		return recoverEntry(ctx, s, a, o, opts, err)
 	}
+	if sub.LeftUntracked {
+		fmt.Fprintln(s.err, "note: "+author.UnstagedNote)
+	}
 	return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
 }
 

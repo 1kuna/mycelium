@@ -204,6 +204,11 @@ tracked_only: true
 entries:
   check:
     run: {command: [sh, probe.sh]}
+    outputs: {received.txt: results}
+  selected:
+    source: {git: HEAD, paths: [probe.sh, edited.txt, tests/, tests/picked.local]}
+    run: {command: [sh, probe.sh, tests/picked.local]}
+    outputs: {received.txt: results}
 YAML
 printf '*.local\n' >.gitignore
 printf 'ignored input\n' >ignored.local
@@ -226,6 +231,7 @@ printf 'edited tracked content\n' >edited.txt
 printf 'example database\n' >records.db
 printf 'example document\n' >tests/notes.txt
 printf 'example test\n' >tests/new_test.py
+printf 'explicit source file\n' >tests/picked.local
 git add -N tests/new_test.py
 printf 'example outside file\n' >"$base/outside.txt"
 printf '# local module\n' >helpers/__init__.py
@@ -267,9 +273,13 @@ verify() {
 }
 job=$(PATH="$base/bin:$PATH" myce run --lock none --id-only --output received.txt -- sh probe.sh 2>"$base/left")
 test -f during.txt
-grep -F 'Unstaged new files stay here. Use git add FILE or --input FILE' "$base/left"
+grep -F 'Unstaged new files stay here. Use git add FILE or --input FILE=FILE' "$base/left"
 verify unstaged "$job"
 if grep -Fx './tests/new_test.py' "$received"; then exit 1; fi
+job=$(myce run --entry check --id-only 2>"$base/left")
+grep -F 'Unstaged new files stay here' "$base/left"
+verify entry "$job"
+if grep -Ex '\./tests/(new_test.py|picked.local)' "$received"; then exit 1; fi
 
 git add tests/new_test.py
 job=$(myce run --lock none --id-only --output received.txt --input ignored.local \
@@ -278,6 +288,20 @@ verify staged "$job"
 grep -Fx './tests/new_test.py' "$received"
 grep -Fx 'ignored input' "$received"
 grep -Fx 'directory input' "$received"
+
+job=$(myce run --entry selected --id-only 2>"$base/left")
+grep -F 'Unstaged new files stay here' "$base/left"
+verify selected-paths "$job"
+grep -Fx './tests/new_test.py' "$received"
+grep -Fx 'explicit source file' "$received"
+
+printf 'tracked_only: [\n' >.mycelium/adapter.yaml
+reject 'cannot parse .mycelium/adapter.yaml' sh probe.sh
+printf 'project: fixture\ntrakced_only: true\n' >.mycelium/adapter.yaml
+reject 'field trakced_only not found' sh probe.sh
+rm .mycelium/adapter.yaml
+mkdir .mycelium/adapter.yaml
+reject 'cannot read .mycelium/adapter.yaml' sh probe.sh
 `}, nil, &out, &notices)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, &out, &notices)

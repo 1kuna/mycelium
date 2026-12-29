@@ -59,7 +59,7 @@ func TestSnapshotRecoversLegacyEmptySnapshotReceipt(t *testing.T) {
 		"source.tar":   "",
 	})
 	ctx := t.Context()
-	p, root, err := readEntry(adapter, "report", nil)
+	p, root, err := readEntry(t.Context(), adapter, "report", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
