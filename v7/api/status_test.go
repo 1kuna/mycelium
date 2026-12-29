@@ -348,6 +348,16 @@ func TestStatusQueries(t *testing.T) {
 	if whole["queue_release"] != "v7.0.0" || whole["hyphas"] == nil || whole["jobs"] == nil || whole["idle"] != nil {
 		t.Errorf("default document = %v", whole)
 	}
+	active := get("?jobs=active&limit=4")
+	activePage := active["jobs_page"].(map[string]any)
+	if activePage["total"] != float64(5) || activePage["returned"] != float64(4) || active["paused"] != nil {
+		t.Fatalf("first active page = %v", active)
+	}
+	nextActive := activePage["next_before"].(string)
+	lastActive := get("?jobs=active&limit=4&before=" + nextActive)
+	if paused, ok := lastActive["paused"].([]any); !ok || len(paused) != 1 || paused[0].(map[string]any)["id"] != "held" || lastActive["jobs"] != nil {
+		t.Fatalf("last active page = %v", lastActive)
+	}
 	jobsOnly := get("?sections=jobs")
 	if jobsOnly["jobs"] == nil || jobsOnly["hyphas"] != nil || jobsOnly["alert_groups"] != nil || jobsOnly["counts"] != nil {
 		t.Errorf("sections=jobs = %v", jobsOnly)

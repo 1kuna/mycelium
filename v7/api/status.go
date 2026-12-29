@@ -23,10 +23,12 @@ import (
 // fleet metrics, alerts, one row per machine, current and paused jobs, and
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
-	return compactStatus(v, local, idleSpells(v), true)
+	out := compactStatus(v, local, idleSpells(v))
+	out.Jobs, out.Paused, _ = selectJobs(v, statusQuery{jobs: "active"})
+	return out
 }
 
-func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell, includeJobs bool) contract.CompactStatus {
+func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell) contract.CompactStatus {
 	out := contract.CompactStatus{Pipelines: pipelineStatus(v, ""), Now: v.At, Counts: map[string]int{}, Numbers: numbers(v, spells), Alerts: alerts(v, spells), Local: local}
 	for i := range v.Jobs {
 		j := &v.Jobs[i]
@@ -35,13 +37,6 @@ func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell
 		}
 		if !j.State.Terminal() {
 			out.Counts[countKey(j.State)]++
-			if includeJobs {
-				if j.State == contract.StatePaused {
-					out.Paused = append(out.Paused, compactJob(j, v.At))
-				} else {
-					out.Jobs = append(out.Jobs, compactJob(j, v.At))
-				}
-			}
 		}
 	}
 	for _, m := range v.Machines {
@@ -61,11 +56,6 @@ func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell
 				out.Hosts[m.ID+"/"+d] = "off: " + why
 			}
 		}
-	}
-	if includeJobs {
-		order := jobOrder(v)
-		sortJobs(out.Jobs, order)
-		sortJobs(out.Paused, order)
 	}
 	slices.SortFunc(out.Replicas, func(a, b contract.ReplicaDevice) int {
 		return cmp.Or(cmp.Compare(a.Parent, b.Parent), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Device, b.Device))
@@ -142,15 +132,6 @@ func jobOrder(v contract.View) func(string, string) int {
 	return func(a, b string) int {
 		return cmp.Or(cmp.Compare(tiers[a], tiers[b]), cmp.Compare(cmp.Or(positions[a], len(positions)+1), cmp.Or(positions[b], len(positions)+1)), strings.Compare(a, b))
 	}
-}
-
-func sortJobs(js []contract.CompactJob, order func(string, string) int) {
-	slices.SortStableFunc(js, func(a, b contract.CompactJob) int {
-		if c := cmp.Compare(rankState(a.State), rankState(b.State)); c != 0 {
-			return c
-		}
-		return order(a.ID, b.ID)
-	})
 }
 
 func rankState(s contract.JobState) int {
@@ -693,21 +674,16 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 		o.since = v.At.Add(-o.sinceAge)
 	}
 	spells := idleSpells(v)
-	filtered := o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != ""
-	doc := statusDoc{CompactStatus: compactStatus(v, s.o.Local, spells, !filtered)}
+	doc := statusDoc{CompactStatus: compactStatus(v, s.o.Local, spells)}
 	doc.Release = s.o.Release
 	if o.project != "" {
 		doc.Pipelines = pipelineStatus(v, o.project)
 	}
-	page := &jobsPage{Mode: o.jobs, Total: len(doc.Jobs) + len(doc.Paused)}
-	if filtered {
-		doc.Jobs, doc.Paused, page = selectJobs(v, o)
-	}
+	doc.Jobs, doc.Paused, doc.JobsPage = selectJobs(v, o)
 	if !o.wants("jobs") {
 		doc.Jobs, doc.Paused = nil, nil
 	}
-	page.Returned = len(doc.Jobs) + len(doc.Paused)
-	doc.JobsPage = page
+	doc.JobsPage.Returned = len(doc.Jobs) + len(doc.Paused)
 	if !o.wants("machines", "storage") {
 		doc.Machines, doc.Hosts = nil, nil
 	}
@@ -794,8 +770,8 @@ func (s *idleSlot) explain(v *contract.View, j *contract.Job) {
 	}
 }
 
-// selectJobs pages the view's jobs for jobs=, project=, since=, limit= and
-// before= (newest first; before is the last ID of the previous page).
+// selectJobs orders active jobs by state and planner rank, and history by
+// submission time. Only rows on the chosen page are projected.
 func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.CompactJob, page *jobsPage) {
 	page = &jobsPage{Mode: o.jobs}
 	var picked []*contract.Job
