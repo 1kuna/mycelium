@@ -32,6 +32,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.reply_model = None
         self.leases = []
         self.lease_seconds = 120
+        self.renewal_reply = None
         self.renewed = asyncio.Event()
         self.lookups = 0
         self.checking = asyncio.Event()
@@ -58,6 +59,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 return web.Response(status=204)
             if request.method == "PUT":
                 self.renewed.set()
+                if self.renewal_reply is not None:
+                    return web.json_response(self.renewal_reply)
             key = "batch" if self.leases.count("POST") == 1 else "next"
             return web.json_response(dict(id=key, expires_in=self.lease_seconds))
 
@@ -848,6 +851,19 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "maximum context"):
                 await ask(128)
             self.assertEqual((self.lookups, len(self.calls)), (2, 2))
+
+    async def test_workflow_releases_lease_after_a_failed_renewal(self):
+        from mycelium.workflow import Workflow
+
+        self.lease_seconds = 0.15
+        self.renewal_reply = {}
+        with self.assertRaises(KeyError):
+            async with Workflow.open(self.base_url, "fixture-caller", self.row["model"]) as scope:
+                # Wait for the renewal task to fail without consuming its exception here.
+                finished = asyncio.Event()
+                scope.renewal.add_done_callback(lambda _: finished.set())
+                await asyncio.wait_for(finished.wait(), 2)
+        self.assertEqual(self.leases, ["POST", "PUT", "DELETE"])
 
     async def test_workflow_renews_under_connection_pressure(self):
         from aiohttp import ClientSession, TCPConnector
