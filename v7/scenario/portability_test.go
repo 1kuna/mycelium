@@ -176,21 +176,29 @@ func TestSubmitterPortabilityWarnsOnlyWhenPlacementBlocksCapacity(t *testing.T) 
 		{target, "targets", true},
 	} {
 		j := f.submit(tc.spec)
-		p := j.Portability
-		if p == nil || p.EligibleMachines != 1 || len(p.Blocked) != 1 {
-			t.Fatalf("%s: coverage %+v", tc.spec.Name, p)
+		checkCoverage := func(p *contract.JobPortability) {
+			if p == nil || p.EligibleMachines != 1 || len(p.Blocked) != 1 {
+				t.Fatalf("%s: coverage %+v", tc.spec.Name, p)
+			}
+			b := p.Blocked[0]
+			if b.Machine != "mac-b" || b.Cause != contract.CapacityPin ||
+				!slices.Equal(b.Placement, []contract.PortabilityPlacement{{Field: tc.field, Unreasoned: tc.unreasoned}}) {
+				t.Fatalf("%s: block %+v", tc.spec.Name, b)
+			}
 		}
-		b := p.Blocked[0]
-		if b.Machine != "mac-b" || b.Cause != contract.CapacityPin ||
-			!slices.Equal(b.Placement, []contract.PortabilityPlacement{{Field: tc.field, Unreasoned: tc.unreasoned}}) {
-			t.Fatalf("%s: block %+v", tc.spec.Name, b)
-		}
+		checkCoverage(j.Portability)
+
+		// Submit can reply before the first plan establishes whether a blocked
+		// machine was idle. Compare status to the API's report after that pass.
+		f.tick()
+		want := f.job(j.ID).Portability
 		var out, stderr bytes.Buffer
 		var got contract.Job
 		if code := cli.Main([]string{"status", j.ID, "--json", "--queue", f.srv.URL, "--token", f.token}, nil, &out, &stderr); code != 0 ||
-			json.Unmarshal(out.Bytes(), &got) != nil || !reflect.DeepEqual(got.Portability, p) {
+			json.Unmarshal(out.Bytes(), &got) != nil || !reflect.DeepEqual(got.Portability, want) {
 			t.Fatalf("%s: status exited %d with stdout %q, stderr %q", tc.spec.Name, code, out.String(), stderr.String())
 		}
+		checkCoverage(got.Portability)
 	}
 }
 
