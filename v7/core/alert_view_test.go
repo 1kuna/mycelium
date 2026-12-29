@@ -12,6 +12,9 @@ import (
 
 func TestAlertViewMatchesFleetAlerts(t *testing.T) {
 	e := newEnv(t)
+	e.q.mu.Lock()
+	e.q.planning = true // keep the fixture's plan in place
+	e.q.mu.Unlock()
 	waiting := e.submit(spec("waiting"))
 	retained := e.submit(spec("retained"))
 	e.clock.Advance(time.Second)
@@ -34,7 +37,7 @@ func TestAlertViewMatchesFleetAlerts(t *testing.T) {
 		ref := contract.AttemptRef{Job: id, Attempt: 1}
 		e.q.jobs[id] = &store.Job{ID: id, Spec: spec("failed"), State: contract.StateFailed, Attempt: 1,
 			FinishedAt: &finished, Cause: &contract.Cause{Class: string(contract.OutcomeHostFault)}}
-		e.q.attempts[store.AttemptID(ref)] = &store.Attempt{Ref: ref, Machine: "one"}
+		e.q.attempts[store.AttemptID(ref)] = &store.Attempt{Ref: ref, Machine: "one", Session: "session", EndedAt: &finished}
 	}
 	e.q.mu.Unlock()
 
@@ -42,6 +45,9 @@ func TestAlertViewMatchesFleetAlerts(t *testing.T) {
 	must(t, err)
 	full, err := e.q.View(t.Context())
 	must(t, err)
+	if full.Retained != 1 || retained.WaitingSince.IsZero() {
+		t.Fatalf("fixture lost the retained wait: %d retained, queued at %v", full.Retained, retained.WaitingSince)
+	}
 	got, want := api.Alerts(light), api.Alerts(full)
 	if !slices.Equal(got, want) {
 		t.Fatalf("alert view: %+v; fleet view: %+v", got, want)
