@@ -13,6 +13,8 @@ import (
 	"strings"
 )
 
+const UnstagedNote = "Unstaged new files stay here. Use git add FILE or --input FILE=FILE to send them."
+
 // Sent describes how a job's files differ from the last commit, in names
 // only. Left names files the job doesn't get, with the reason.
 type Sent struct {
@@ -23,6 +25,8 @@ type Sent struct {
 	Added   []string          `json:"added,omitempty"`
 	Deleted []string          `json:"deleted,omitempty"`
 	Left    []string          `json:"left_out,omitempty"`
+
+	leftUntracked bool
 }
 
 // Uncommitted reports that the job's files aren't those of the base commit.
@@ -49,10 +53,11 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	if len(paths) == 0 {
 		paths = []string{"."}
 	}
-	paths = append(paths, ":(exclude).mycelium/receipts")
+	excludes := []string{":(exclude).mycelium/receipts"}
 	if s.AdapterFile != "" {
-		paths = append(paths, ":(exclude,literal)"+s.AdapterFile)
+		excludes = append(excludes, ":(exclude,literal)"+s.AdapterFile)
 	}
+	paths = append(paths, excludes...)
 	dir, err := os.MkdirTemp("", "myce-index-")
 	if err != nil {
 		return "", nil, err
@@ -90,6 +95,18 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 		if err := os.Chtimes(index, info.ModTime(), info.ModTime()); err != nil {
 			return "", nil, err
 		}
+		if s.trackedOnly {
+			// git add -N marks a path without staging it. add -u would add it.
+			pending, err := run("", "diff", "--name-only", "--diff-filter=A", "--ita-invisible-in-index", "-z", "--")
+			if err != nil {
+				return "", nil, err
+			}
+			if pending != "" {
+				if _, err := run(pending, "update-index", "--force-remove", "-z", "--stdin"); err != nil {
+					return "", nil, err
+				}
+			}
+		}
 		if _, err := run("", "add", "-u"); err != nil {
 			return "", nil, err
 		}
@@ -100,10 +117,28 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	if err != nil {
 		return "", nil, err
 	}
+	if s.trackedOnly && len(s.Paths) > 0 {
+		var exact []string
+		for _, name := range s.Paths {
+			if info, err := os.Lstat(filepath.Join(root, name)); err == nil && info.Mode().IsRegular() {
+				exact = append(exact, ":(literal)"+name)
+			}
+		}
+		if len(exact) > 0 {
+			list := []string{"ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"}
+			ignored, err := run("", append(list, append(exact, excludes...)...)...)
+			if err != nil {
+				return "", nil, err
+			}
+			untracked += ignored
+		}
+	}
 	var add, credentials []string
 	for _, name := range strings.Split(untracked, "\x00") {
 		switch {
 		case name == "":
+		case s.trackedOnly && !slices.Contains(s.Paths, name):
+			sent.leftUntracked = true
 		case strings.HasSuffix(name, "/"):
 			sent.Left = append(sent.Left, name+" (a separate Git repository)")
 		case holdsCredential(name, filepath.Join(root, name)) || privateKey(filepath.Join(root, name)):
@@ -116,7 +151,14 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 		return "", nil, refusal(64, "nothing was sent: "+strings.Join(credentials, ", ")+" is new and looks like a credential. Add it to .gitignore, and it stays on this machine")
 	}
 	if len(add) > 0 {
-		if _, err = run(strings.Join(add, "\x00"), "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		args := []string{"--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"}
+		names := strings.Join(add, "\x00")
+		if s.trackedOnly {
+			// Add exact files without recursing if one became a directory.
+			args = []string{"update-index", "--add", "-z", "--stdin"}
+			names += "\x00"
+		}
+		if _, err = run(names, args...); err != nil {
 			return "", nil, err
 		}
 	}

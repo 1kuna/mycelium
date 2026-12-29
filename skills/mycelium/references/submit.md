@@ -28,6 +28,7 @@ new `--key`.
   that only the script names, add `--input PATH`, or `--input DEST=PATH` to
   choose its place. Mycelium stops if an import would be missing and notes
   other files that stay here. Production jobs take code only from commits.
+  With `tracked_only: true` in the project adapter, use `git add FILE` to include a new file in the source snapshot.
 - **Git history doesn't go.** The job sees a fresh repository with one commit.
 - **Outside Git**, only named regular files and local Python imports go.
   Hidden files and symlinks stay here.

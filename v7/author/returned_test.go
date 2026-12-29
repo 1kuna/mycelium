@@ -314,7 +314,7 @@ func TestReturnStagingStaysOutOfInputs(t *testing.T) {
 	const fixture = "data/.myce-put-expected/file"
 	writeFiles(t, root, map[string]string{private + "/.gitignore": putMarker, private + "/result": "partial", fixture: "keep"})
 	tree := strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))
-	n, err := nameFiles(t.Context(), root, tree, nil, nil, nil, []string{"data"}, false, "", "")
+	n, err := nameFiles(t.Context(), root, tree, nil, nil, nil, []string{"data"}, false, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

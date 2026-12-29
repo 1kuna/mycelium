@@ -188,6 +188,128 @@ func useDevCLI(t *testing.T) {
 	t.Setenv("V7DEV_AS_MYCE", "1")
 }
 
+func TestDevPortableTrackedOnly(t *testing.T) {
+	useDevCLI(t)
+	t.Chdir(t.TempDir())
+	var out, notices bytes.Buffer
+	code := Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
+base=$PWD
+export FIXTURE="$base/project" REAL_GIT="$(command -v git)"
+mkdir -p bin project/.mycelium project/tests project/fixtures project/helpers
+cd project
+git init -q
+cat >.mycelium/adapter.yaml <<'YAML'
+project: fixture
+tracked_only: true
+entries:
+  check:
+    run: {command: [sh, probe.sh]}
+    outputs: {received.txt: results}
+  selected:
+    source: {git: HEAD, paths: [probe.sh, edited.txt, tests/, tests/picked.local]}
+    run: {command: [sh, probe.sh, tests/picked.local]}
+    outputs: {received.txt: results}
+YAML
+printf '*.local\n' >.gitignore
+printf 'ignored input\n' >ignored.local
+ln -s ignored.local linked
+printf 'directory input\n' >fixtures/document.local
+printf 'before\n' >edited.txt
+printf 'import helpers\n' >report.py
+printf 'tracked module\n' >helpers/readme.txt
+cat >probe.sh <<'SH'
+set -eu
+find . -type f | sort >received.txt
+cat edited.txt >>received.txt
+while [ "$#" -gt 0 ]; do
+  cat "${1#--opt=}" >>received.txt
+  shift
+done
+SH
+git add -- .
+git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+printf 'edited tracked content\n' >edited.txt
+printf 'example database\n' >records.db
+printf 'example document\n' >tests/notes.txt
+printf 'example test\n' >tests/new_test.py
+printf 'explicit source file\n' >tests/picked.local
+git add -N tests/new_test.py
+printf 'example outside file\n' >"$base/outside.txt"
+printf '# local module\n' >helpers/__init__.py
+cat >"$base/bin/git" <<'SH'
+#!/bin/sh
+if [ -n "${GIT_INDEX_FILE:-}" ] && [ "${3:-}" = add ] && [ "${4:-}" = -u ]; then
+  printf 'created during snapshot\n' >"$FIXTURE/during.txt"
+fi
+exec "$REAL_GIT" "$@"
+SH
+chmod +x "$base/bin/git"
+
+reject() {
+  file=$1
+  shift
+  code=0
+  myce run --lock none --id-only -- "$@" >"$base/refused" 2>"$base/reason" || code=$?
+  test "$code" = 64
+  test ! -s "$base/refused"
+  grep -F "$file" "$base/reason"
+}
+reject ignored.local sh probe.sh --opt=ignored.local
+reject linked sh probe.sh --opt=linked
+reject tests/new_test.py sh probe.sh tests/new_test.py
+reject outside.txt sh probe.sh --opt=../outside.txt
+reject ignored.local sh probe.sh '--opt={}' ::: edited.txt ignored.local
+reject helpers/__init__.py python3 report.py
+
+verify() {
+  label=$1 job=$2
+  myce wait "$job" --timeout 30s >/dev/null
+  myce result "$job" --out "$base/$label"
+  received="$base/$label/received.txt"
+  grep -Fx 'edited tracked content' "$received"
+  if grep -Ex '\./(records.db|tests/notes.txt|during.txt|helpers/__init__.py)' "$received"; then
+    exit 1
+  fi
+  printf '%s job %s\n' "$label" "$job"
+}
+job=$(PATH="$base/bin:$PATH" myce run --lock none --id-only --output received.txt -- sh probe.sh 2>"$base/left")
+test -f during.txt
+grep -F 'Unstaged new files stay here. Use git add FILE or --input FILE=FILE' "$base/left"
+verify unstaged "$job"
+if grep -Fx './tests/new_test.py' "$received"; then exit 1; fi
+job=$(myce run --entry check --id-only 2>"$base/left")
+grep -F 'Unstaged new files stay here' "$base/left"
+verify entry "$job"
+if grep -Ex '\./tests/(new_test.py|picked.local)' "$received"; then exit 1; fi
+
+git add tests/new_test.py
+job=$(myce run --lock none --id-only --output received.txt --input ignored.local \
+  --input fixtures -- sh probe.sh --opt=ignored.local fixtures/document.local)
+verify staged "$job"
+grep -Fx './tests/new_test.py' "$received"
+grep -Fx 'ignored input' "$received"
+grep -Fx 'directory input' "$received"
+
+job=$(myce run --entry selected --id-only 2>"$base/left")
+grep -F 'Unstaged new files stay here' "$base/left"
+verify selected-paths "$job"
+grep -Fx './tests/new_test.py' "$received"
+grep -Fx 'explicit source file' "$received"
+
+printf 'tracked_only: [\n' >.mycelium/adapter.yaml
+reject 'cannot parse .mycelium/adapter.yaml' sh probe.sh
+printf 'project: fixture\ntracked_only: "true"\n' >.mycelium/adapter.yaml
+reject 'cannot unmarshal !!str' sh probe.sh
+rm .mycelium/adapter.yaml
+mkdir .mycelium/adapter.yaml
+reject 'cannot read .mycelium/adapter.yaml' sh probe.sh
+`}, nil, &out, &notices)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, &out, &notices)
+	}
+	t.Log(out.String())
+}
+
 // The acceptance command, on the real queue, API, workers and runner with
 // fake inventory: inside myce dev, myce run returns a verified output file
 // the shell then reads.

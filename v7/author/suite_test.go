@@ -264,6 +264,117 @@ func TestWorktreeProject(t *testing.T) {
 	<-asked
 }
 
+func TestTrackedOnlyWorktreeInheritance(t *testing.T) {
+	const adapter = ".mycelium/adapter.yaml"
+	const config = "project: fixture\nentries:\n  check:\n    run: {command: [sh, probe.sh]}\n"
+	home, git := checkout(t, map[string]string{adapter: config + "tracked_only: false\n", "probe.sh": "echo ok\n"})
+	linked := filepath.Join(t.TempDir(), "linked")
+	git("worktree", "add", "-q", "--detach", linked)
+	t.Chdir(linked)
+	ctx := t.Context()
+	o := contract.Overrides{}
+	check := func(t *testing.T, trackedOnly bool) {
+		for _, resolve := range []bool{false, true} {
+			for _, trials := range [][]string{nil, {"one", "two"}} {
+				d := &Discovery{}
+				_, release, err := Portable(ctx, PortableOptions{
+					Command: []string{"sh", "probe.sh"}, Trials: trials, Lock: "none", Discovery: d, Resolve: resolve,
+				}, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if release != nil {
+					release()
+				}
+				if added := slices.Contains(d.Observed.Added, "notes.txt"); added == trackedOnly {
+					t.Errorf("portable resolve=%t trials=%v added=%v, tracked_only=%t", resolve, trials, d.Observed.Added, trackedOnly)
+				}
+			}
+		}
+		sub, release, err := LockEntry(ctx, adapter, "check", o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if sub.LeftUntracked != trackedOnly {
+			t.Errorf("saved entry left files behind=%t, tracked_only=%t", sub.LeftUntracked, trackedOnly)
+		}
+		preview, err := PreviewEntry(ctx, adapter, "check", o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preview.Spec.Files[contract.SourceBundle] != sub.Spec.Files[contract.SourceBundle] {
+			t.Error("entry preview and submission froze different source")
+		}
+	}
+	writeFiles(t, linked, map[string]string{"notes.txt": "local"})
+	t.Run("main checkout", func(t *testing.T) {
+		writeFiles(t, home, map[string]string{adapter: config + "tracked_only: true\n"})
+		check(t, true)
+	})
+	t.Run("linked checkout", func(t *testing.T) {
+		writeFiles(t, home, map[string]string{adapter: config})
+		writeFiles(t, linked, map[string]string{adapter: config + "tracked_only: true\n"})
+		check(t, true)
+	})
+	t.Run("neither checkout", func(t *testing.T) {
+		writeFiles(t, linked, map[string]string{adapter: config})
+		check(t, false)
+	})
+}
+
+func TestPortableTrackedOnlyAdapterSettings(t *testing.T) {
+	const adapter = ".mycelium/adapter.yaml"
+	root, _ := checkout(t, map[string]string{"probe.sh": "echo ok\n"})
+	t.Chdir(root)
+	writeFiles(t, root, map[string]string{"notes.txt": "local"})
+	for _, tc := range []struct {
+		name, settings string
+		omits, invalid bool
+	}{
+		{name: "absent"},
+		{name: "off", settings: "tracked_only: false\n"},
+		{name: "on", settings: "tracked_only: true\n", omits: true},
+		{name: "first document only", settings: "tracked_only: true\n---\ntracked_only: false\n", omits: true},
+		{name: "legacy yes", settings: "tracked_only: yes\n", omits: true},
+		{name: "legacy on", settings: "tracked_only: on\n", omits: true},
+		{name: "empty", settings: "tracked_only:\n"},
+		{name: "null", settings: "tracked_only: null\n"},
+		{name: "malformed", settings: "tracked_only: [\n", invalid: true},
+		{name: "string", settings: "tracked_only: maybe\n", invalid: true},
+		{name: "list", settings: "tracked_only: [true]\n", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFiles(t, root, map[string]string{adapter: "project: fixture\nmetadata: {owner: fixture}\n" + tc.settings})
+			d := &Discovery{}
+			_, _, err := Portable(t.Context(), PortableOptions{Command: []string{"sh", "probe.sh"}, Lock: "none", Discovery: d, Resolve: true}, contract.Overrides{})
+			if tc.invalid {
+				var r *Refusal
+				if !errors.As(err, &r) || r.Code != 64 || !strings.Contains(r.Message, "cannot parse .mycelium/adapter.yaml") {
+					t.Fatalf("expected adapter refusal, got %v", err)
+				}
+			} else if err != nil || slices.Contains(d.Observed.Added, "notes.txt") == tc.omits {
+				t.Fatalf("added %v, want notes.txt omitted=%t: %v", d.Observed.Added, tc.omits, err)
+			}
+		})
+	}
+}
+
+func TestTrackedOnlyImportAdviceFromSubfolder(t *testing.T) {
+	root, _ := checkout(t, map[string]string{".mycelium/adapter.yaml": "project: fixture\ntracked_only: true\n", "sub/report.py": "import helper\n"})
+	writeFiles(t, root, map[string]string{"sub/helper.py": "pass\n"})
+	t.Chdir(filepath.Join(root, "sub"))
+	cmd := PortableOptions{Command: []string{"python3", "report.py"}, Lock: "none", Resolve: true}
+	_, _, err := Portable(t.Context(), cmd, contract.Overrides{})
+	if err == nil || !strings.HasSuffix(err.Error(), "--input helper.py") {
+		t.Fatalf("expected a path relative to subfolder, got %v", err)
+	}
+	cmd.Files = []string{"helper.py"}
+	if sub, _, err := Portable(t.Context(), cmd, contract.Overrides{}); err != nil || sub.Spec.Files["sub/helper.py"].SizeBytes == 0 {
+		t.Fatalf("retry didn't freeze helper.py: %v", err)
+	}
+}
+
 func TestAdapterAncestorKeepsLooseProjectIdentity(t *testing.T) {
 	root := t.TempDir()
 	child := filepath.Join(root, "scripts", "one-off")
@@ -299,7 +410,7 @@ func TestNamedFilesKeepExternalOwnershipAndSkipEscapingLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := nameFiles(t.Context(), root, tree, [][]string{{"python3", filepath.Join(other, "run.py")}}, nil, nil, []string{"data"}, false, "", "")
+	n, err := nameFiles(t.Context(), root, tree, [][]string{{"python3", filepath.Join(other, "run.py")}}, nil, nil, []string{"data"}, false, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -662,7 +773,7 @@ func TestNameFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		commands := [][]string{command}
-		n, err := nameFiles(ctx, dir, tree, commands, nil, inputs, bare, production, "", "")
+		n, err := nameFiles(ctx, dir, tree, commands, nil, inputs, bare, production, "", "", false)
 		return n, commands[0], err
 	}
 	n, command, err := name(false, nil, []string{other + "/set"}, "python", "local-only/try.py", "--scene="+other+"/scene.json", other+"/set/one.txt",

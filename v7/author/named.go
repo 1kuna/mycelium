@@ -39,6 +39,8 @@ type named struct {
 	notes      []string
 	projects   map[string]FileOwner // one entry per source checkout
 	checked    map[string]bool
+
+	trackedOnly bool
 }
 
 type namedNotice struct {
@@ -60,13 +62,13 @@ func (n *named) reportNamed() ([]string, string) {
 // nameFiles finds the files the commands name that the snapshot lacks, and
 // rewrites arguments that hold a path from this machine. inputs are the
 // caller's --input files by destination, bare the ones given only as a path.
-func nameFiles(ctx context.Context, root, tree string, commands [][]string, variables, inputs map[string]string, bare []string, production bool, dir, empty string) (*named, error) {
+func nameFiles(ctx context.Context, root, tree string, commands [][]string, variables, inputs map[string]string, bare []string, production bool, dir, empty string, trackedOnly bool) (*named, error) {
 	real, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, err
 	}
 	n := &named{ctx: ctx, dir: dir, empty: empty, root: real, spelled: root, outside: map[string]string{}, makes: map[string]bool{}, files: map[string]bool{}, folders: map[string]bool{".": true}, inputs: map[string]string{},
-		dest: map[string]string{}, production: production, scripts: map[string]string{}, projects: map[string]FileOwner{}, checked: map[string]bool{}}
+		dest: map[string]string{}, production: production, trackedOnly: trackedOnly, scripts: map[string]string{}, projects: map[string]FileOwner{}, checked: map[string]bool{}}
 	out, err := git(ctx, cmp.Or(empty, root), "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
 		return nil, err
@@ -146,6 +148,12 @@ func (n *named) link(name string) string {
 func (n *named) inside(abs string) (string, bool) {
 	rel, err := filepath.Rel(n.root, abs)
 	return filepath.ToSlash(rel), err == nil && filepath.IsLocal(rel)
+}
+
+func (n *named) inSnapshot(name, abs string) bool {
+	real, err := filepath.EvalSymlinks(abs)
+	target, in := n.inside(real)
+	return err == nil && in && n.files[name] && n.files[target]
 }
 
 // give adds one --input: a file, or every file in a folder. It says how much
@@ -520,6 +528,7 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 	name, in := n.inside(abs)
 	info, err := os.Stat(abs)
 	if in {
+		original := arg
 		if filepath.IsAbs(arg) {
 			arg = n.relative(name)
 		}
@@ -529,6 +538,12 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 		case info.IsDir():
 			n.wrote(name)
 			n.folder(name)
+		case info.Mode().IsRegular() && n.trackedOnly && n.inputs[name] == "":
+			spelled, _ := n.inside(under(filepath.Join(n.root, n.dir), original))
+			if !n.files[n.link(spelled)] || !n.inSnapshot(name, abs) {
+				return "", fmt.Errorf("nothing sent. %q is outside the Git snapshot. Use git add for the file or --input %q", original, original)
+			}
+			n.script(name, abs)
 		case info.Mode().IsRegular() && !n.files[name] && n.inputs[name] == "":
 			if n.dir != "" {
 				return "", fmt.Errorf("nothing sent. Git ignores %q. Check with git check-ignore -v -- %q", arg, arg)
@@ -557,6 +572,9 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 	}
 	if err == nil && !info.IsDir() && !info.Mode().IsRegular() {
 		return arg, nil // such as /dev/null
+	}
+	if n.trackedOnly && err == nil && info.Mode().IsRegular() {
+		return "", fmt.Errorf("nothing sent. %q is outside the checkout. Use --input %q", arg, arg)
 	}
 	if err != nil || output {
 		// A result for a folder elsewhere. The job writes to a stand-in, and
@@ -770,7 +788,7 @@ func (n *named) mentions() error {
 		stays := func(local string) (string, bool) {
 			local = n.abs(local)
 			info, err := os.Stat(local)
-			if err != nil || systemFile(info) || credentialFile(filepath.ToSlash(local)) {
+			if err != nil || !n.trackedOnly && systemFile(info) || credentialFile(filepath.ToSlash(local)) {
 				return "", false
 			}
 			name, in := n.inside(local)
@@ -780,6 +798,9 @@ func (n *named) mentions() error {
 			}
 			if info.IsDir() {
 				return name, !in && n.dest[local] == "" || in && !n.folders[name] && !slices.ContainsFunc(slices.Collect(maps.Keys(n.inputs)), func(sent string) bool { return strings.HasPrefix(sent, name+"/") })
+			}
+			if n.trackedOnly {
+				return name, info.Mode().IsRegular() && n.inputs[dest] == "" && (!in || !n.inSnapshot(dest, local))
 			}
 			return name, info.Mode().IsRegular() && !n.files[dest] && n.inputs[dest] == ""
 		}
@@ -820,7 +841,11 @@ func (n *named) mentions() error {
 					base := filepath.Join(dir, module)
 					found, missing := stays(base + ".py")
 					if _, err := os.Stat(filepath.Join(base, "__init__.py")); !missing && err == nil {
-						found, missing = stays(base)
+						target := base
+						if n.trackedOnly {
+							target = filepath.Join(base, "__init__.py")
+						}
+						found, missing = stays(target)
 					}
 					if missing {
 						real, err := filepath.EvalSymlinks(under(n.root, found))
@@ -883,12 +908,29 @@ func (n *named) mentions() error {
 				}
 			}
 		}
-		add := func(names []string) string { return "--input " + strings.Join(names[:min(5, len(names))], " --input ") }
+		add := func(names []string) string {
+			names = names[:min(5, len(names))]
+			args := make([]string, 0, len(names))
+			for _, name := range names {
+				if !filepath.IsAbs(name) {
+					name = n.relative(name)
+				}
+				args = append(args, "--input "+name)
+			}
+			return strings.Join(args, " ")
+		}
 		if len(imports) > 0 {
+			if n.trackedOnly {
+				return fmt.Errorf("nothing sent. %s imports %s outside the Git snapshot. Use git add for project files or add %s", script, strings.Join(imports, ", "), add(imports))
+			}
 			return fmt.Errorf("%s imports %s, which Git ignores or lies outside the project. Nothing was sent. Add %s", script, strings.Join(imports, ", "), add(imports))
 		}
 		if len(reads) > 0 {
-			n.notes = append(n.notes, fmt.Sprintf("%s mentions files that stay here because Git ignores them. If it reads them, add %s", script, add(reads)))
+			reason := "because Git ignores them"
+			if n.trackedOnly {
+				reason = "because they are outside the Git snapshot"
+			}
+			n.notes = append(n.notes, fmt.Sprintf("%s mentions files that stay here %s. If it reads them, add %s", script, reason, add(reads)))
 		}
 		if len(fixed) > 0 {
 			n.notes = append(n.notes, fmt.Sprintf("%s names %s, a path only this machine has. If it reads it, pass the path as an argument", script, strings.Join(fixed, ", ")))

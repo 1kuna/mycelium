@@ -26,7 +26,7 @@ import (
 
 // readEntry reads the adapter (default .mycelium/adapter.yaml under the
 // working directory, which is the project root) and selects one entry.
-func readEntry(adapterPath, name string, narrow *string) (selected, string, error) {
+func readEntry(ctx context.Context, adapterPath, name string, narrow *string) (selected, string, error) {
 	if adapterPath == "" {
 		adapterPath = filepath.Join(".mycelium", "adapter.yaml")
 	}
@@ -37,10 +37,10 @@ func readEntry(adapterPath, name string, narrow *string) (selected, string, erro
 	if err != nil {
 		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
 	}
-	return decodeEntry(data, adapterPath, name, narrow)
+	return decodeEntry(ctx, data, adapterPath, name, narrow)
 }
 
-func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selected, string, error) {
+func decodeEntry(ctx context.Context, data []byte, adapterPath, name string, narrow *string) (selected, string, error) {
 	root, err := os.Getwd()
 	if err != nil {
 		return selected{}, "", err
@@ -69,6 +69,13 @@ func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selecte
 	if rel, err := filepath.Rel(root, abs); err == nil && portable(rel) {
 		p.Source.AdapterFile = rel
 	}
+	if top := checkoutRoot(ctx); top != "" {
+		settings, err := checkoutAdapter(top)
+		if err != nil {
+			return selected{}, "", err
+		}
+		p.Source.trackedOnly = p.Source.trackedOnly || settings.TrackedOnly
+	}
 	return p, root, nil
 }
 
@@ -87,7 +94,7 @@ func (e *BlockedRetry) Unwrap() error { return e.error }
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
 func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) {
-	p, root, err := readEntry(adapterPath, entry, o.Platform)
+	p, root, err := readEntry(ctx, adapterPath, entry, o.Platform)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
@@ -100,7 +107,7 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 // PreviewEntry applies the same per-run arguments and inputs without
 // publishing a receipt or pinning the source for upload.
 func PreviewEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error) {
-	p, root, err := readEntry(adapterPath, entry, o.Platform)
+	p, root, err := readEntry(ctx, adapterPath, entry, o.Platform)
 	if err != nil {
 		return contract.Submission{}, err
 	}
@@ -196,7 +203,15 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	production := o.Class != nil && *o.Class == "production"
-	tree, sent, err := worktree(ctx, root, source{}, production)
+	var trackedOnly bool
+	if empty == "" {
+		settings, err := checkoutAdapter(root)
+		if err != nil {
+			return contract.Submission{}, nil, err
+		}
+		trackedOnly = settings.TrackedOnly
+	}
+	tree, sent, err := worktree(ctx, root, source{trackedOnly: trackedOnly}, production)
 	var refused *Refusal
 	if errors.As(err, &refused) {
 		return contract.Submission{}, nil, err
@@ -208,13 +223,13 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if len(cmd.Trials) > 0 {
 		commands = trialCommands(root, command, cmd.Trials)
 	}
-	if empty == "" && inferred {
+	if empty == "" && inferred && !trackedOnly {
 		file := under(cwd, original[0])
 		if rel, err := filepath.Rel(root, file); err == nil && filepath.IsLocal(rel) && git(ctx, root, "check-ignore", "-q", "--", rel).Run() == nil {
 			return contract.Submission{}, nil, refusal(64, fmt.Sprintf("nothing sent. Git ignores %q. Check with git check-ignore -v -- %q", original[0], original[0]))
 		}
 	}
-	names, err := nameFiles(ctx, local, tree, commands, variables, o.Inputs, cmd.Files, production, dir, empty)
+	names, err := nameFiles(ctx, local, tree, commands, variables, o.Inputs, cmd.Files, production, dir, empty, trackedOnly)
 	// Check ownership before giving import advice as well as before staging.
 	if names != nil && cmd.CheckProject != nil {
 		owners := []FileOwner{{Root: local, Project: project, Hints: hints}}
@@ -324,6 +339,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, contract.KeepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Notes = names.notes
+	if sent.leftUntracked {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, UnstagedNote)
+	}
 	if e.pythonDefault {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, defaultPythonNote)
 	}
@@ -539,6 +557,7 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		}
 	}
 	sub, err := stagedSubmission(dir, r)
+	sub.LeftUntracked = pl.sent != nil && pl.sent.leftUntracked
 	if err != nil {
 		release()
 		return contract.Submission{}, nil, err
@@ -734,7 +753,7 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	if !adapter {
 		return decodeBatch(data, path)
 	}
-	p, root, err := decodeEntry(data, path, entry, platform)
+	p, root, err := decodeEntry(ctx, data, path, entry, platform)
 	if err != nil {
 		return sub, err
 	}

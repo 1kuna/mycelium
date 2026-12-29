@@ -593,18 +593,53 @@ func KnownCheckoutProject(ctx context.Context) string {
 // adapterProject keeps a plain command under the name the project's saved
 // entries use, so its history, share and policy stay together.
 func adapterProject(root string) string {
-	var a struct {
-		Project string `yaml:"project"`
-	}
-	name := filepath.Join(".mycelium", "adapter.yaml")
-	data, err := os.ReadFile(filepath.Join(root, name))
-	if errors.Is(err, os.ErrNotExist) { // Git may ignore it, so a worktree has none
-		data, err = os.ReadFile(filepath.Join(mainCheckout(root), name))
-	}
-	if err != nil || yaml.Unmarshal(data, &a) != nil {
-		return ""
-	}
+	a, _ := checkoutAdapter(root)
 	return a.Project
+}
+
+type projectSettings struct {
+	Project     string `yaml:"project"`
+	TrackedOnly bool   `yaml:"tracked_only"`
+}
+
+// Either checkout can restrict uploads from a linked worktree.
+func checkoutAdapter(root string) (projectSettings, error) {
+	local, err := readProjectSettings(root)
+	if err != nil {
+		return projectSettings{}, err
+	}
+	if main := mainCheckout(root); main != root {
+		inherited, err := readProjectSettings(main)
+		if err != nil {
+			return projectSettings{}, err
+		}
+		if local == nil {
+			local = inherited
+		} else if inherited != nil {
+			local.TrackedOnly = local.TrackedOnly || inherited.TrackedOnly
+		}
+	}
+	if local == nil {
+		return projectSettings{}, nil
+	}
+	return *local, nil
+}
+
+// Portable runs only need the checkout's project and upload policy.
+func readProjectSettings(root string) (*projectSettings, error) {
+	file := filepath.Join(root, ".mycelium", "adapter.yaml")
+	if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	data, err := readDocument(file)
+	if err != nil {
+		return nil, refusal(64, "adapter_invalid: cannot read .mycelium/adapter.yaml")
+	}
+	var a projectSettings
+	if err := yaml.Unmarshal(data, &a); err != nil {
+		return nil, refusal(64, "adapter_invalid: cannot parse .mycelium/adapter.yaml: "+err.Error())
+	}
+	return &a, nil
 }
 
 // launched are tools that fetch a project's own packages. Workers don't carry

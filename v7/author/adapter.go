@@ -273,6 +273,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	if zero(p.Source) {
 		p.Source.Git = "HEAD"
 	}
+	p.Source.trackedOnly = a.TrackedOnly
 	if len(e.Variants) > 0 {
 		if p.Needs.Translate != "" {
 			return p, errors.New("needs.translate belongs on a plain entry or command")
