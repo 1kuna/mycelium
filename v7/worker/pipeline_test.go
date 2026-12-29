@@ -30,24 +30,45 @@ func (p *pipelineReceiver) SettlePipeline(_ context.Context, r contract.Pipeline
 	return nil
 }
 
-func TestPipelineRestartAfterItemDeletion(t *testing.T) {
+// These tests begin with a resident and one on-disk item, then exercise
+// different ways its result can be settled.
+type pipelineItemFixture struct {
+	root    *os.Root
+	replica *attempt
+	ref     contract.AttemptRef
+	item    string
+	journal string
+}
+
+func newPipelineItem(t *testing.T) pipelineItemFixture {
+	t.Helper()
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	t.Cleanup(func() { root.Close() })
 	ref := contract.AttemptRef{Job: "item", Attempt: 1}
 	name, _ := attemptName(ref)
-	path := pipelineDir + "/" + name
-	if err := root.MkdirAll(path, 0700); err != nil {
+	item := pipelineDir + "/" + name
+	if err := root.MkdirAll(item+"/outputs", 0700); err != nil {
 		t.Fatal(err)
 	}
-	replica := &attempt{ref: contract.AttemptRef{Job: "resident", Attempt: 1}, dirs: contract.AttemptDirs{Root: dir}}
+	return pipelineItemFixture{
+		root:    root,
+		ref:     ref,
+		item:    item,
+		journal: pipelineJournal + name,
+		replica: &attempt{ref: contract.AttemptRef{Job: "resident", Attempt: 1}, dirs: contract.AttemptDirs{Root: dir}},
+	}
+}
+
+func TestPipelineRestartAfterItemDeletion(t *testing.T) {
+	f := newPipelineItem(t)
 	api := new(pipelineReceiver)
 	finish := func(session string) error {
 		w := &worker{session: session, clock: contract.NewFakeClock(time.Unix(100, 0))}
-		_, _, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false)
+		_, _, err := w.finishPipelineItem(t.Context(), f.replica, api, f.root, f.ref, false, false)
 		return err
 	}
 	// A directory of small files can have more than a checkpoint marker's worth of references.
@@ -55,57 +76,42 @@ func TestPipelineRestartAfterItemDeletion(t *testing.T) {
 	for i := range 11000 {
 		outputs[fmt.Sprintf("parts/%05d", i)] = contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 10}
 	}
-	journal := pipelineItemJournal{Ref: ref, Settlement: &contract.PipelineSettlement{Ref: ref, Outputs: outputs}}
-	if err := pipelineWrite(root, pipelineJournal+name, journal); err != nil {
+	journal := pipelineItemJournal{Ref: f.ref, Settlement: &contract.PipelineSettlement{Ref: f.ref, Outputs: outputs}}
+	if err := pipelineWrite(f.root, f.journal, journal); err != nil {
 		t.Fatal(err)
 	}
 	if err := finish("original"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("lost acknowledgement: %v", err)
 	}
-	if _, err := root.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := f.root.Lstat(f.item); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("expected deleted item before restart: %v", err)
 	}
 	if err := finish("successor"); err != nil {
 		t.Fatal(err)
 	}
-	if api.got.Session != "successor" || api.got.Ref != ref || api.got.Replica != replica.ref || api.got.DeletedAt.IsZero() || !maps.Equal(outputs, api.got.Outputs) {
+	if api.got.Session != "successor" || api.got.Ref != f.ref || api.got.Replica != f.replica.ref || api.got.DeletedAt.IsZero() || !maps.Equal(outputs, api.got.Outputs) {
 		t.Fatal("successor did not recover the exact settlement")
 	}
-	if _, err := root.Lstat(pipelineJournal + name); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := f.root.Lstat(f.journal); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("journal after acknowledgement: %v", err)
 	}
 }
 
 func TestPipelineSettlementNamesMissingOutput(t *testing.T) {
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	ref := contract.AttemptRef{Job: "item", Attempt: 1}
-	name, _ := attemptName(ref)
-	item := pipelineDir + "/" + name
-	if err := root.MkdirAll(item+"/outputs", 0700); err != nil {
-		t.Fatal(err)
-	}
+	f := newPipelineItem(t)
 	now := time.Unix(100, 0)
-	if err := pipelineWrite(root, pipelineJournal+name, pipelineItemJournal{Ref: ref, StagedAt: &now}); err != nil {
+	if err := pipelineWrite(f.root, f.journal, pipelineItemJournal{Ref: f.ref, StagedAt: &now}); err != nil {
 		t.Fatal(err)
 	}
-	if err := pipelineWrite(root, item+"/result.json", contract.PipelineTaskResult{Ref: ref, Reset: true}); err != nil {
+	if err := pipelineWrite(f.root, f.item+"/result.json", contract.PipelineTaskResult{Ref: f.ref, Reset: true}); err != nil {
 		t.Fatal(err)
 	}
 	w := &worker{session: "successor", clock: contract.NewFakeClock(now)}
-	replica := &attempt{
-		ref:  contract.AttemptRef{Job: "resident", Attempt: 1},
-		dirs: contract.AttemptDirs{Root: dir},
-		launch: contract.Launch{Pipeline: &contract.PipelineLaunch{
-			Outputs: map[string]string{"summary.json": ""},
-		}},
+	f.replica.launch.Pipeline = &contract.PipelineLaunch{
+		Outputs: map[string]string{"summary.json": ""},
 	}
 	api := new(pipelineReceiver)
-	finished, retire, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false)
+	finished, retire, err := w.finishPipelineItem(t.Context(), f.replica, api, f.root, f.ref, false, false)
 	if err != nil || !finished || retire {
 		t.Fatalf("item did not settle: finished=%t retire=%t err=%v", finished, retire, err)
 	}
@@ -210,41 +216,26 @@ func TestPipelineSettlementPreservesOutputExecutability(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires Unix executable permission bits")
 	}
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	ref := contract.AttemptRef{Job: "item", Attempt: 1}
-	name, _ := attemptName(ref)
-	item := pipelineDir + "/" + name
-	if err := root.MkdirAll(item+"/outputs", 0700); err != nil {
-		t.Fatal(err)
-	}
+	f := newPipelineItem(t)
 	for file, mode := range map[string]fs.FileMode{"helper.sh": 0700, "data.txt": 0600} {
-		if err := root.WriteFile(item+"/outputs/"+file, []byte("#!/bin/sh\nexit 0\n"), mode); err != nil {
+		if err := f.root.WriteFile(f.item+"/outputs/"+file, []byte("#!/bin/sh\nexit 0\n"), mode); err != nil {
 			t.Fatal(err)
 		}
 	}
 	now := time.Unix(100, 0)
-	if err := pipelineWrite(root, pipelineJournal+name, pipelineItemJournal{Ref: ref, StagedAt: &now}); err != nil {
+	if err := pipelineWrite(f.root, f.journal, pipelineItemJournal{Ref: f.ref, StagedAt: &now}); err != nil {
 		t.Fatal(err)
 	}
-	if err := pipelineWrite(root, item+"/result.json", contract.PipelineTaskResult{Ref: ref, Reset: true}); err != nil {
+	if err := pipelineWrite(f.root, f.item+"/result.json", contract.PipelineTaskResult{Ref: f.ref, Reset: true}); err != nil {
 		t.Fatal(err)
 	}
 	h := makeHarness(t)
 	w := &worker{session: "successor", clock: h.clock, cfg: h.config()}
-	replica := &attempt{
-		ref:  contract.AttemptRef{Job: "resident", Attempt: 1},
-		dirs: contract.AttemptDirs{Root: dir},
-		launch: contract.Launch{Pipeline: &contract.PipelineLaunch{
-			Outputs: map[string]string{"helper.sh": "", "data.txt": ""},
-		}},
+	f.replica.launch.Pipeline = &contract.PipelineLaunch{
+		Outputs: map[string]string{"helper.sh": "", "data.txt": ""},
 	}
 	api := new(pipelineReceiver)
-	finished, retire, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false)
+	finished, retire, err := w.finishPipelineItem(t.Context(), f.replica, api, f.root, f.ref, false, false)
 	if err != nil || !finished || retire || api.got.Error != "" {
 		t.Fatalf("item did not settle: finished=%t retire=%t err=%v settlement=%+v", finished, retire, err, api.got)
 	}
@@ -286,34 +277,22 @@ func (p pipelineCustodyReceiver) SettlePipeline(_ context.Context, r contract.Pi
 }
 
 func TestPipelineKeepsOutputUntilQueueTakesCustody(t *testing.T) {
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
-	if err != nil {
+	f := newPipelineItem(t)
+	path := f.item + "/outputs/report"
+	if err := f.root.WriteFile(path, []byte("only copy"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
-	ref := contract.AttemptRef{Job: "item", Attempt: 1}
-	name, _ := attemptName(ref)
-	item := pipelineDir + "/" + name
-	if err := root.MkdirAll(item+"/outputs", 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := item + "/outputs/report"
-	if err := root.WriteFile(path, []byte("only copy"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	journal := pipelineItemJournal{Ref: ref, Settlement: &contract.PipelineSettlement{Ref: ref,
+	journal := pipelineItemJournal{Ref: f.ref, Settlement: &contract.PipelineSettlement{Ref: f.ref,
 		Outputs: contract.FileManifest{"report": {SHA256: strings.Repeat("a", 64), SizeBytes: 9}}}}
-	if err := pipelineWrite(root, pipelineJournal+name, journal); err != nil {
+	if err := pipelineWrite(f.root, f.journal, journal); err != nil {
 		t.Fatal(err)
 	}
 	w := &worker{clock: contract.NewFakeClock(time.Unix(100, 0))}
-	replica := &attempt{ref: contract.AttemptRef{Job: "resident", Attempt: 1}, dirs: contract.AttemptDirs{Root: dir}}
-	api := pipelineCustodyReceiver{root: root, path: path, t: t}
-	if _, _, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false); !errors.Is(err, context.Canceled) {
+	api := pipelineCustodyReceiver{root: f.root, path: path, t: t}
+	if _, _, err := w.finishPipelineItem(t.Context(), f.replica, api, f.root, f.ref, false, false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected interrupted settlement: %v", err)
 	}
-	if _, err := root.Stat(path); err != nil {
+	if _, err := f.root.Stat(path); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -358,34 +337,22 @@ func (p *pipelineResendReceiver) SettlePipeline(_ context.Context, r contract.Pi
 }
 
 func TestPipelineReuploadsBeforeDeletion(t *testing.T) {
-	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	ref := contract.AttemptRef{Job: "item", Attempt: 1}
-	name, _ := attemptName(ref)
-	item := pipelineDir + "/" + name
-	if err := root.MkdirAll(item+"/outputs", 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := item + "/outputs/report"
-	if err := root.WriteFile(path, []byte("only copy"), 0600); err != nil {
+	f := newPipelineItem(t)
+	path := f.item + "/outputs/report"
+	if err := f.root.WriteFile(path, []byte("only copy"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	h := makeHarness(t)
 	w := &worker{clock: contract.SystemClock{}, cfg: h.config()}
-	replica := &attempt{ref: contract.AttemptRef{Job: "resident", Attempt: 1}, dirs: contract.AttemptDirs{Root: dir},
-		launch: contract.Launch{Pipeline: &contract.PipelineLaunch{Outputs: map[string]string{"report": "file"}}}}
+	f.replica.launch.Pipeline = &contract.PipelineLaunch{Outputs: map[string]string{"report": "file"}}
 	out := h.xfer.ref("only copy")
 	delete(h.xfer.blobs, out.SHA256)
-	if err := pipelineWrite(root, pipelineJournal+name, pipelineItemJournal{Ref: ref,
-		Settlement: &contract.PipelineSettlement{Ref: ref, Outputs: contract.FileManifest{"report": out}}}); err != nil {
+	if err := pipelineWrite(f.root, f.journal, pipelineItemJournal{Ref: f.ref,
+		Settlement: &contract.PipelineSettlement{Ref: f.ref, Outputs: contract.FileManifest{"report": out}}}); err != nil {
 		t.Fatal(err)
 	}
-	api := &pipelineResendReceiver{t: t, root: root, path: path, xfer: h.xfer}
-	done, retire, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false)
+	api := &pipelineResendReceiver{t: t, root: f.root, path: path, xfer: h.xfer}
+	done, retire, err := w.finishPipelineItem(t.Context(), f.replica, api, f.root, f.ref, false, false)
 	if err != nil || !done || retire {
 		t.Fatalf("repaired item did not settle: done=%t retire=%t err=%v", done, retire, err)
 	}
