@@ -102,7 +102,11 @@ func hasLegacyPersonalData(path string) bool {
 		return false
 	}
 	defer folder.Close()
-	marker, err := folder.root.Lstat(personalDataMarker)
+	return hasLegacyPersonalMarker(folder.root)
+}
+
+func hasLegacyPersonalMarker(root *os.Root) bool {
+	marker, err := root.Lstat(personalDataMarker)
 	return err == nil && marker.Mode().IsRegular()
 }
 

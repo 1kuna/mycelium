@@ -234,6 +234,10 @@ func reportLegacyPersonalData(ctx context.Context, path string, stderr io.Writer
 		return
 	}
 	defer folder.Close()
+	if !hasLegacyPersonalMarker(folder.root) {
+		fmt.Fprintf(stderr, "Left worker data at %q: ownership could not be verified.\n", path)
+		return
+	}
 	var bytes int64
 	dev := folder.info.Sys().(*syscall.Stat_t).Dev
 	err = fs.WalkDir(folder.root.FS(), ".", func(_ string, d fs.DirEntry, err error) error {

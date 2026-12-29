@@ -95,8 +95,11 @@ func TestPersonalCleanupPreservesUnverifiedData(t *testing.T) {
 			if !strings.Contains(stderr.String(), fmt.Sprintf("%q", path)) {
 				t.Fatalf("uninstall did not report the path left behind: %s", &stderr)
 			}
-			if (scenario == "legacy" || scenario == "unmarked") && !strings.Contains(stderr.String(), "bytes on disk") {
+			if scenario == "legacy" && !strings.Contains(stderr.String(), "bytes on disk") {
 				t.Fatalf("uninstall did not report the size: %s", &stderr)
+			}
+			if scenario == "unmarked" && strings.Contains(stderr.String(), "bytes on disk") {
+				t.Fatalf("uninstall scanned the unmarked directory: %s", &stderr)
 			}
 			if scenario == "missing disk" && !strings.Contains(stderr.String(), "unavailable") {
 				t.Fatalf("uninstall did not report the missing disk: %s", &stderr)
