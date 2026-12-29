@@ -315,7 +315,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if !strings.HasPrefix(queue, "https://") {
 		pin = ""
 	}
-	n.Personal = n.Personal || !isSet(f, "personal") && laptop()
+	n.Personal = role == "worker" && (n.Personal || !isSet(f, "personal") && laptop())
 	// The service keeps the PATH it ran with (uv, pixi and npm live there),
 	// and a Linux worker keeps r6.77's GPU library environment beside it.
 	n.Path, n.UnitEnv = cmpOr(n.Path, os.Getenv("PATH")), ""
