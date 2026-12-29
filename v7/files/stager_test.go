@@ -419,7 +419,7 @@ func TestStagingOwesIncludesUnpackingAKeptSource(t *testing.T) {
 	q := newQueueSide(t)
 	launch := contract.Launch{Source: q.uploadedLaunch(t, nil).Source}
 	s := NewStager(t.TempDir(), "", q.t, NewSweeper(0))
-	keeper := s.Keep(lent)
+	keeper := s.Keep(true)
 	work := t.TempDir()
 	if _, err := s.Stage(t.Context(), launch, t.TempDir()); err != nil {
 		t.Fatal(err)
@@ -980,7 +980,7 @@ func TestConcurrentStageRepairsCorruptShard(t *testing.T) {
 	sw := NewSweeper(0).(*sweeper)
 	s = NewStager(cache, "", offlineTransfer{}, sw)
 	s.link = func(string, string) error { return errors.ErrUnsupported }
-	k := s.Keep(lent)
+	k := s.Keep(true)
 	data[0] ^= 1
 	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
 	if err := k.fetch(t.Context(), ref); err != nil {

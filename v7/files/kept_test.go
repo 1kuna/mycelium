@@ -54,7 +54,7 @@ func (f *fleet) join(machine string, lent uint64, storage bool) *fleetWorker {
 	if err := os.MkdirAll(filepath.Join(cache, "files"), 0o755); err != nil {
 		f.t.Fatal(err)
 	}
-	w.keeper = w.stager.Keep(lent)
+	w.keeper = w.stager.Keep(true)
 	w.r = &reporter{base: f.q.srv.URL, token: "secret-token", hc: f.q.srv.Client(), dir: filepath.Join(cache, "files"), moved: &t.moved,
 		keeper: w.keeper, report: contract.Holdings{Machine: machine, Session: randomName(), Storage: storage}}
 	f.workers[machine] = w
@@ -202,8 +202,8 @@ func (g stalledKeep) Get(ctx context.Context, ref contract.FileRef, dest string)
 func TestKeeperCoalescesWorkAcrossReports(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	g := stalledKeep{started: make(chan struct{}), finish: make(chan struct{})}
-	s := NewStager(t.TempDir(), "", g, NewSweeper(0))
-	k := s.Keep(lent)
+	s := NewStager(t.TempDir(), "", g, NewSweeper(lent))
+	k := s.Keep(true)
 	defer func() {
 		stop()
 		eventually(t, "keep cancellation", func() bool {
@@ -441,6 +441,42 @@ func TestRetentionAndReservations(t *testing.T) {
 	}
 }
 
+func TestKeeperUsesCurrentReservationOnlyWhenOffered(t *testing.T) {
+	sweep := NewSweeper(lent).(*sweeper)
+	for _, offer := range []bool{false, true} {
+		k := NewStager(t.TempDir(), "", nil, sweep).Keep(offer)
+		for _, cap := range []uint64{lent, 2 * lent, 0} {
+			sweep.Lend(cap)
+			var want int64
+			if offer {
+				want = int64(cap)
+			}
+			if got, _ := k.room(); got != want {
+				t.Errorf("reservation %d, offer %t: room %d, want %d", cap, offer, got, want)
+			}
+		}
+	}
+}
+
+func TestKeeperWithoutOfferStillObeysOlderQueuesRelease(t *testing.T) {
+	s := NewStager(t.TempDir(), "", nil, NewSweeper(lent))
+	k := s.Keep(false)
+	keep := refOf([]byte("request left over from the preceding session"))
+	drop := refOf([]byte("existing copy safe elsewhere"))
+	writeFile(t, filepath.Join(s.root, contract.FileKey(keep)), []byte("request left over from the preceding session"))
+	writeFile(t, keptPath(s.root, drop.SHA256), []byte("existing copy safe elsewhere"))
+	k.apply(t.Context(), contract.HoldingsReply{Keep: []contract.FileRef{keep}, Drop: []string{drop.SHA256}})
+	eventually(t, "refused keep", func() bool {
+		failed, _ := k.takeFailed()
+		return slices.Contains(failed, keep.SHA256)
+	})
+	for _, ref := range []contract.FileRef{keep, drop} {
+		if _, err := os.Stat(keptPath(s.root, ref.SHA256)); !os.IsNotExist(err) {
+			t.Errorf("unexpected kept file %s: %v", ref.SHA256, err)
+		}
+	}
+}
+
 // A machine whose kept files crowd out a job's write hands them to another
 // machine before it lets go.
 func TestKeptFilesMakeWayForWork(t *testing.T) {
@@ -464,6 +500,76 @@ func TestKeptFilesMakeWayForWork(t *testing.T) {
 	f.want(ref.SHA256, "b", "queue-host")
 	if err := CheckHeadroom(ctx, sweep, a.cache, lent); err != nil {
 		t.Fatalf("launch write after moving the kept copy: %v", err)
+	}
+}
+
+func TestMountedStoreReleasesLegacyKeeperOnlyWithBothQueueCopies(t *testing.T) {
+	f := newFleet(t)
+	w := f.join("legacy", lent, false)
+	ref := f.publish("legacy", pattern(1<<20))
+	f.settle(nil)
+	f.want(ref.SHA256, "legacy", "queue-host")
+	s := f.q.store
+	index := &coldInventory{}
+	if err := index.store(ref); err != nil {
+		t.Fatal(err)
+	}
+	stored := s.stored
+	s.stored = func(ref contract.FileRef) error { return errors.Join(stored(ref), index.store(ref)) }
+	c := s.WithColdTier(t.TempDir(), "", 1, index, contract.NewFakeClock(f.now), nil)
+	copyAll(t, c)
+	path := filepath.Join(c.path, blobFile(ref).path())
+
+	report := func() {
+		t.Helper()
+		if _, err := w.r.once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The bytes can still be listed in memory after a mount goes away.
+	c.mount = filepath.Dir(c.path) // the bare directory is on its parent's volume
+	report()
+	f.want(ref.SHA256, "legacy", "queue-host")
+	c.mount = ""
+
+	// A stale copy record for a file replaced on the same mount is no proof.
+	if err := os.Rename(path, path+".original"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, pattern(1<<20))
+	report()
+	f.want(ref.SHA256, "legacy", "queue-host")
+	if err := os.Rename(path+".original", path); err != nil {
+		t.Fatal(err)
+	}
+
+	// A cold-only queue cannot retire the worker's copy.
+	if err := s.removeStored(ref.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	report()
+	f.want(ref.SHA256, "legacy")
+	if err := s.Put(t.Context(), bytes.NewReader(pattern(1<<20)), ref); err != nil {
+		t.Fatal(err)
+	}
+
+	// After a restart, the same on-disk share must be checked again.
+	s.WithColdTier(c.path, "", 1, index, c.clock, nil)
+	report()
+	f.want(ref.SHA256, "legacy", "queue-host")
+	copyAll(t, s.cold)
+	report()
+	f.want(ref.SHA256, "queue-host")
+
+	// An old reporter still offers reservation space. Even a storage
+	// worker does not get a third copy while the mounted tier is in use.
+	f.join("storage", lent, true)
+	fresh := f.publish("storage", pattern(100))
+	copyAll(t, s.cold)
+	f.settle(nil)
+	f.want(fresh.SHA256, "queue-host")
+	if !s.cold.copies.get(ref.SHA256).coldGood() || !s.cold.copies.get(fresh.SHA256).coldGood() {
+		t.Fatal("the mounted store did not verify its copies")
 	}
 }
 
@@ -564,7 +670,7 @@ func TestALentDiskIsReachedThroughItsMachine(t *testing.T) {
 	}
 	t.Cleanup(func() { peers.Close() })
 	share := &fleetWorker{cache: disk, stager: NewStager(disk, "", tr, NewSweeper(lent)), peers: peers}
-	share.keeper = share.stager.Keep(lent)
+	share.keeper = share.stager.Keep(true)
 	share.r = &reporter{base: f.q.srv.URL, token: "secret-token", hc: f.q.srv.Client(), dir: filepath.Join(disk, "files"), moved: moved,
 		keeper: share.keeper, marker: filepath.Join(disk, diskMarker),
 		report: contract.Holdings{Machine: "a+storage", Via: "a", Session: randomName(), Storage: true, Peer: peers.Endpoint()}}
@@ -723,7 +829,7 @@ func TestALeavingMachineHandsOverItsCopies(t *testing.T) {
 	f.start("a")
 	f.start("b")
 	f.settle(nil)
-	if x.mayDrop(ref.SHA256, "b") {
+	if x.mayDrop(ref.SHA256, "b", nil) {
 		t.Fatal("b could drop the last copy against a leaving machine")
 	}
 	f.want(ref.SHA256, "a", "b")

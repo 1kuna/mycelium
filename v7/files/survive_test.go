@@ -1144,7 +1144,7 @@ func TestAFailingMachineIsGivenUpOn(t *testing.T) {
 					says.Failed = slices.Collect(maps.Keys(bad.keeping))
 				}
 				if bad.reported == f.now {
-					x.instruct("bad", bad, says)
+					x.instruct("bad", bad, says, nil)
 				}
 				x.mu.Unlock()
 				x.settle()

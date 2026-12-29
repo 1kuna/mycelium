@@ -65,6 +65,10 @@ func (h *holding) current(now time.Time) bool {
 // report applies one machine's report. host is the address the report came
 // from; a serving machine is reached there on its own port.
 func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply {
+	return x.reportWithShare(r, host, nil)
+}
+
+func (x *index) reportWithShare(r contract.Holdings, host string, shared func(string) bool) contract.HoldingsReply {
 	reply := contract.HoldingsReply{Period: contract.IdlePeriod}
 	var full map[string]int64
 	if r.Files != nil {
@@ -114,7 +118,7 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 		}
 	}
 	if reply.Known = !h.unlisted; reply.Known {
-		reply.Keep, reply.Drop = x.instruct(r.Machine, h, r)
+		reply.Keep, reply.Drop = x.instruct(r.Machine, h, r, shared)
 		for _, sha := range reply.Drop {
 			if _, gone := x.condemned[sha]; gone {
 				reply.Gone = append(reply.Gone, sha)
@@ -284,7 +288,47 @@ func (s *Store) serveHoldings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid holdings report")
 		return
 	}
-	writeJSON(w, s.index.report(report, host))
+	if s.cold == nil {
+		writeJSON(w, s.index.report(report, host))
+		return
+	}
+	// Check the mount and file identities outside the location-index lock.
+	// The report still has to match a current listing when it is applied.
+	proof := s.cold.releaseCopies(r.Context(), s.index.shareCandidates(report))
+	writeJSON(w, s.index.reportWithShare(report, host, func(sha string) bool {
+		copy := proof[sha]
+		if copy == nil {
+			return false
+		}
+		_, changing := s.cold.mutations.Load(sha)
+		return !changing && s.cold.copies.get(sha).cold == copy
+	}))
+}
+
+func (x *index) shareCandidates(r contract.Holdings) []string {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	if !x.active() {
+		return nil
+	}
+	var kept []string
+	h := x.machines[r.Machine]
+	add := func(sha string) {
+		_, local := x.own[sha]
+		if local || x.policy != nil && !x.policy.Stores(x.owners[sha], r.Machine) {
+			kept = append(kept, sha)
+		}
+	}
+	if r.Files != nil {
+		for _, sha := range r.Kept {
+			add(sha)
+		}
+	} else if h != nil && h.session == r.Session && h.version == r.Version {
+		for sha := range h.kept {
+			add(sha)
+		}
+	}
+	return kept
 }
 
 func (s *Store) serveHolders(w http.ResponseWriter, r *http.Request) {

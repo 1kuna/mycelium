@@ -10,6 +10,9 @@ For a known scratch minimum, set `advanced.disk.min_scratch_bytes` in the
 job file. On a worker sharing the queue's volume, a job waiting only for
 disk can automatically free space from files already verified on cold
 storage. The worker still leaves its disk floor free.
+For a shortage inside a worker's reservation, check its kept bytes with
+`myce file holdings`. The queue releases redundant kept copies after it
+verifies the copies that can stay. See the [storage reservation settings](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#v7-worker-storage-reservation).
 
 A job submitted with or attached to a [completion receiver](../t3-binding.md)
 sends it one wake; a job with pieces sends one after its pieces settle. Without

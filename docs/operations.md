@@ -1367,18 +1367,17 @@ value is how often and how recently this machine's attempts read it,
 times the seconds a fetch or build of it took, per byte. The worker keeps
 that history in `cache-value.json` in its state root.
 
-A worker with `storage_gb` that serves peers also keeps files for the queue
-inside the reservation ([two kept copies](files.md#two-kept-copies-with-or-without-a-nas)).
-Kept files are pinned until the queue releases them. To set a machine aside
-for them, install it with `--storage-role storage`; the queue then prefers
-it over other machines. To lend a spare disk or a NAS share instead, mount
+`storage_gb` sets the size of the reservation. To offer space for
+[kept copies](files.md#two-kept-copies-with-or-without-a-nas) on a fleet
+without a mounted queue file store, add `--storage-role storage`.
+Kept files are pinned until the queue releases them. To lend a spare disk
+or a NAS share instead, mount
 it, create the folder, and install the worker that mounts it with
 `--storage-disk PATH --storage-disk-gb N`. Install marks the folder with an
 ID; the worker lends it only while that mark is readable, so an unmounted
-share is never written to, and a share lent by two machines counts once. Set `storage_gb` only after the queue runs a
-release that keeps copies: an older queue refuses the report. Check
-protection with `myce file holdings` under `copies`: every referenced file
-is safe when `single_copy_files` and `no_copy_files` are both 0.
+share is never written to, and a share lent by two machines counts once.
+Check worker copy protection with `myce file holdings` under `copies`.
+With a mounted queue file store, `myce health` shows protection on the NAS.
 
 While a job waits, the plan names the machine it is fenced for or most
 likely to get. Each check-in names that machine's highest-ranked such job
