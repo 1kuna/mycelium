@@ -14,7 +14,7 @@ case "$tool" in
             case "$arg" in
                 -DVTSimulatorSetLocation=*) exec /usr/bin/xcodebuild "$@" ;;
             esac
-            if [[ $prev == -destination && ,$arg, == *",platform=iOS Simulator,"* ]]; then
+            if [[ $prev == -destination && ,${arg#generic/}, == *",platform=iOS Simulator,"* ]]; then
                 targets+=("$arg")
             fi
             prev=$arg
@@ -23,23 +23,10 @@ case "$tool" in
         ;;
 esac
 
-# The service needs a writable home, but simctl still uses the account
-# record for its default device set. Always give both tools the same set.
-domain=user/$UID
+# The launchd environment is ready before this script runs, but simctl still
+# uses the account record for its default set. Give both tools the same set.
 setdir=$dir/devices
-if [[ ! -f $dir/ready ]]; then
-    /bin/mkdir -p "$dir/Library/Logs" "$setdir"
-    /bin/launchctl bootstrap "$domain" "$dir/home.plist" ||
-        /bin/launchctl print "$domain/mycelium.simulator" >/dev/null
-    while status=$(/bin/launchctl print "$domain/mycelium.simulator"); do
-        case "$status" in
-            *"last exit code = 0"*) /usr/bin/touch "$dir/ready"; break ;;
-            *"last exit code = "[0-9]*|*"last terminating signal ="*) echo "$status" >&2; exit 1 ;;
-        esac
-        /bin/sleep 0.2
-    done
-    [[ -f $dir/ready ]] || exit 1
-fi
+/bin/mkdir -p "$setdir"
 if [[ $tool == xcrun ]]; then
     shift
     exec /usr/bin/xcrun simctl --set "$setdir" "$@"

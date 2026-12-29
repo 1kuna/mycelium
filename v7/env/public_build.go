@@ -724,7 +724,9 @@ func verifyRequirementPins(stage string, raw []byte, server *wheelServer, run fu
 		return cmp.Compare(len(wheels[b].wheel.source), len(wheels[a].wheel.source))
 	})
 	pins := string(raw)
-	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes"}
+	// The target and uv's unpacked cache are both disposable. Link them
+	// so checking the pins doesn't write another copy of the payload.
+	args := []string{"pip", "sync", "--python", python, "--no-index", "--no-build", "--require-hashes", "--link-mode", "hardlink"}
 	resolved := make(map[string]string)
 	for _, path := range paths {
 		entry := wheels[path]
