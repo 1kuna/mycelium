@@ -54,19 +54,17 @@ type compilerSDK struct {
 }
 
 type ToolActivation struct {
-	metalPath   string
-	customMetal bool
+	metalPath    string
+	requireMetal bool
 }
 
-func (a ToolActivation) MetalAvailable() bool {
-	if a.metalPath == "" {
+func (a ToolActivation) MetalUnavailable() bool {
+	if !a.requireMetal {
 		return false
 	}
 	_, err := exec.LookPath(a.metalPath)
-	return err == nil
+	return a.metalPath == "" || err != nil
 }
-
-func (a ToolActivation) CustomMetal() bool { return a.customMetal }
 
 // Native workers can use installed GPU SDKs even when the service starts
 // with a minimal PATH. A guest lane supplies its own execution environment.
@@ -177,25 +175,27 @@ func (p *ToolProbe) Activate(job map[string]string, tools []string) ToolActivati
 		return ToolActivation{}
 	}
 	developer := job["DEVELOPER_DIR"]
-	metal := p.metal(developer)
-	activation := ToolActivation{metalPath: metal.compiler}
-	if slices.Contains(tools, "metal") {
-		if developer != "" && defaultDeveloper == "" {
-			if filepath.Ext(developer) == ".app" {
-				developer = filepath.Join(developer, "Contents/Developer")
-			}
-			real, _ := filepath.EvalSymlinks(developer)
-			activation.customMetal = real != p.developer()
+	if developer != "" && defaultDeveloper == "" {
+		if filepath.Ext(developer) == ".app" {
+			developer = filepath.Join(developer, "Contents/Developer")
+		}
+		real, err := filepath.EvalSymlinks(developer)
+		if err != nil || real != p.developer() {
+			return ToolActivation{} // The job manages its own Xcode and Metal.
 		}
 	}
+	metal := p.metal(developer)
+	activation := ToolActivation{metalPath: metal.compiler, requireMetal: slices.Contains(tools, "metal")}
 	if metal.compiler == "" {
 		return activation
 	}
-	if slices.Contains(tools, "metal") {
+	if activation.requireMetal {
 		job["PATH"] = joinPath(job["PATH"], filepath.Dir(metal.compiler))
 	}
-	if metal.id != "" && job["TOOLCHAINS"] == "" {
-		job["TOOLCHAINS"] = metal.id
+	if metal.id != "" {
+		if job["TOOLCHAINS"] == "" {
+			job["TOOLCHAINS"] = metal.id
+		}
 		job["EXTERNAL_TOOLCHAINS_DIR"] = joinPath(job["EXTERNAL_TOOLCHAINS_DIR"], metal.search)
 		job["MYCE_METAL_COMPILER"] = metal.compiler
 		job["MYCE_METAL_TOOLCHAIN"] = metal.id
@@ -285,7 +285,7 @@ func (p *ToolProbe) PathConflict(path string, tools []string, activation *ToolAc
 }
 
 func (p *ToolProbe) verifiedPath(name string, activation *ToolActivation) string {
-	if name == "metal" && p.metal != nil && activation != nil && !activation.customMetal {
+	if name == "metal" && activation != nil && activation.requireMetal {
 		return activation.metalPath
 	}
 	path, _ := p.lookup(name)

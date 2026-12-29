@@ -66,8 +66,26 @@ func TestMetalToolchainTracksSharedMount(t *testing.T) {
 	if first == "" || !reflect.DeepEqual(job, want) {
 		t.Fatalf("advertised revision %q, activated %v, want %v", first, job, want)
 	}
-	if !activation.MetalAvailable() || activation.CustomMetal() {
+	if activation.MetalUnavailable() {
 		t.Fatalf("did not select the available default Metal compiler: %+v", activation)
+	}
+	for _, choice := range []string{id, "XcodeDefault"} {
+		explicit := map[string]string{"DEVELOPER_DIR": filepath.Join(developer, "../.."), "TOOLCHAINS": choice}
+		if active := probe.Activate(explicit, tools.Names); active.MetalUnavailable() ||
+			explicit["TOOLCHAINS"] != choice || explicit["MYCE_METAL_COMPILER"] != path ||
+			explicit["MYCE_METAL_TOOLCHAIN"] != id || explicit["EXTERNAL_TOOLCHAINS_DIR"] != mountDir {
+			t.Fatalf("explicit TOOLCHAINS=%q: %v, %+v", choice, explicit, active)
+		}
+	}
+	alternate := filepath.Join(root, "Alternate.app/Contents/Developer")
+	write(filepath.Join(alternate, "usr/bin/xcodebuild"), "tool")
+	explicit := map[string]string{"DEVELOPER_DIR": alternate, "TOOLCHAINS": id, "PATH": "/usr/bin"}
+	beforeAlternate := lookups
+	if active := probe.Activate(explicit, tools.Names); active.MetalUnavailable() ||
+		lookups != beforeAlternate || !reflect.DeepEqual(explicit, map[string]string{
+		"DEVELOPER_DIR": alternate, "TOOLCHAINS": id, "PATH": "/usr/bin",
+	}) {
+		t.Fatalf("alternate Xcode activation changed the job: %v, %+v", explicit, active)
 	}
 	before := lookups
 	verify := ToolCheck{Names: tools.Names, Verify: true}
@@ -83,7 +101,7 @@ func TestMetalToolchainTracksSharedMount(t *testing.T) {
 	if err := os.Rename(mountDir, filepath.Join(mounts, "com.apple.MobileAsset.MetalToolchain-v27.3.47.0.after")); err != nil {
 		t.Fatal(err)
 	}
-	if activation.MetalAvailable() {
+	if !activation.MetalUnavailable() {
 		t.Fatal("still allowed to start with the unmounted compiler")
 	}
 	if second := probe.Versions(t.Context(), tools)["metal"]; second == "" || second == first {

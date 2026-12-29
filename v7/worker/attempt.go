@@ -1152,7 +1152,6 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 // cancellation, including an explicit owner start deadline.
 func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.ProcessSpec, activation env.ToolActivation) (contract.Process, func(), error) {
 	l := &a.launch
-	needsMetal := runtime.GOOS == "darwin" && slices.Contains(l.Variant.Tools, "metal")
 	reported := false
 	for {
 		if err := context.Cause(ctx); err != nil {
@@ -1166,13 +1165,7 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 		}
 		// A compiler or interpreter can change during staging or a long
 		// process-capacity wait. Publish the new inventory before refusing.
-		if needsMetal && !activation.MetalAvailable() {
-			if activation.CustomMetal() {
-				return nil, nil, &contract.CauseError{Cause: contract.Cause{
-					Operation: "launch", Class: "job", Code: "tool_path_conflict",
-					Reason: "Metal Toolchain is unavailable for the job's DEVELOPER_DIR",
-				}}
-			}
+		if activation.MetalUnavailable() {
 			w.probeTools(ctx, env.ToolCheck{Names: []string{"metal"}})
 			return nil, nil, &contract.CauseError{Cause: contract.Cause{
 				Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
@@ -1194,13 +1187,9 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 				}}
 			}
 			if name := w.tools.PathConflict(spec.Env["PATH"], l.Variant.Tools, &activation); name != "" {
-				reason := "the job PATH hides the verified " + name + " executable, check run.env and the project lock"
-				if name == "metal" && activation.CustomMetal() {
-					reason = "the job's DEVELOPER_DIR selects a different Metal compiler from the one verified at placement"
-				}
 				return nil, nil, &contract.CauseError{Cause: contract.Cause{
 					Operation: "launch", Class: "job", Code: "tool_path_conflict",
-					Reason: reason,
+					Reason: "the job PATH hides the verified " + name + " executable, check run.env and the project lock",
 				}}
 			}
 		}

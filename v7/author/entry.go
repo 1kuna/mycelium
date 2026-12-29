@@ -409,7 +409,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 					// Command Line Tools also ship xcrun, but lack simctl.
 					requireTool(&e.Spec, "xcodebuild")
 				case "metal", "metallib":
-					requireTool(&e.Spec, "metal")
+					if e.Run.Env["DEVELOPER_DIR"] == "" {
+						requireTool(&e.Spec, "metal")
+					}
 				}
 			}
 		}

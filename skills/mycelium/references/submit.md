@@ -93,6 +93,8 @@ new `--key`.
   compiler before starting the build. `myce run --os macos -- xcrun metal ...`
   checks for it automatically. On Xcode 26 and later the Mac needs Apple's
   separate component, installed with `xcodebuild -downloadComponent MetalToolchain`.
+  Jobs that select another Xcode with `DEVELOPER_DIR` manage their own Metal toolchain.
+  The `metal` requirement checks the worker's default Xcode.
 - **Services.** Databases, containers and installed apps aren't supplied.
 
 ## Ways to submit

@@ -955,6 +955,14 @@ func TestPortableXcrunDeclaresToolRequirements(t *testing.T) {
 			t.Fatalf("xcrun %v requires %v, want %v", c.Args, got, want)
 		}
 	}
+	alternate := []string{"DEVELOPER_DIR=/Applications/Alternate.app", "xcrun", "--find", "metal"}
+	sub, _, err := Portable(t.Context(), PortableOptions{Command: alternate, OS: "macos", Project: "p", Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sub.Spec.Needs.Tools, []string{"xcrun"}) {
+		t.Fatalf("explicit Xcode incorrectly requires the host's Metal compiler: %v", sub.Spec.Needs.Tools)
+	}
 }
 
 func TestCommandNamedResultSurvivesSizeSelection(t *testing.T) {
