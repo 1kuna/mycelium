@@ -917,6 +917,24 @@ func TestHigherRankGetsThePlace(t *testing.T) {
 	}
 }
 
+func TestPlacementRefusalRespectsMinimumCores(t *testing.T) {
+	w := newWorld(box("a", 4, 16, "linux"))
+	first := work("first", time.Minute, 4, 1, "linux")
+	second := work("second", time.Minute, 4, 1, "linux")
+	first.v.Queued = t0.Add(-time.Second)
+	second.v.Work, second.v.MemoryWork = first.v.Work, first.v.MemoryWork
+	first.v.Variants[0].MinCPUCores = 8
+	second.v.Variants[0].MinCPUCores = 4
+	for _, j := range []*truth{first, second} {
+		j.v.Variants[0].FirstRunHost = gb
+	}
+	w.submit(first, second)
+	pl := New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Job != second.v.ID || !strings.Contains(pl.Reasons[first.v.ID].Detail, "at least 8 cores") {
+		t.Fatalf("starts %+v, reasons %+v", pl.Starts, pl.Reasons)
+	}
+}
+
 // Work runs somewhere slow rather than wait, and moves once somewhere faster
 // has room and the move pays for itself. It does not move back.
 func TestRunningWorkMovesOnlyWhenItPays(t *testing.T) {
