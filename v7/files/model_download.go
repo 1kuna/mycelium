@@ -181,6 +181,7 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 
 func (h hub) copyHub(ctx context.Context, raw string, file *os.File, sums modelHashes, progress *download, offset *int64, size int64) error {
 	var retry pace
+	empty := 0
 	for *offset < size {
 		before := *offset
 		res, err := h.getRange(ctx, raw, *offset, size)
@@ -209,12 +210,19 @@ func (h hub) copyHub(ctx context.Context, raw string, file *os.File, sums modelH
 		if !modelRetryable(err) {
 			return err
 		}
-		if *offset > before {
-			retry.failures = 0
+		// Short fragments still make progress, but retrying them immediately
+		// can issue thousands of requests and flushes for very little data.
+		switch n := *offset - before; {
+		case n >= 16<<10:
+			empty, retry.failures = 0, 0
 			continue
-		}
-		if retry.failures == 2 {
-			return err
+		case n > 0:
+			empty = 0
+		default:
+			empty++
+			if empty == 3 {
+				return err
+			}
 		}
 		if err := retry.wait(ctx, err); err != nil {
 			return err
