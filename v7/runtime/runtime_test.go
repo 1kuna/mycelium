@@ -600,28 +600,35 @@ func (s *slowLog) Write(p []byte) (int, error) {
 	return s.syncBuffer.Write(p)
 }
 
-// An adopted tree that already exited reports its exit only once its whole
-// log is written: the worker flushes and closes the spool on that exit.
-func TestAdoptedFastExitDeliversTheWholeLog(t *testing.T) {
-	s := spec(t, `i=0; while [ $i -lt 4000 ]; do echo "line $i of the tail"; i=$((i+1)); done; echo last-line`)
-	proc := start(t, New(Config{}), s)
+// An adopted tree reports exit after its own output has drained, even
+// when several installer steps used the same log file.
+func TestAdoptedFastExitDeliversOnlyItsOwnWholeLog(t *testing.T) {
+	const earlier = "first-step\n"
+	first := spec(t, `echo first-step`)
+	waitExitOf(t, start(t, New(Config{}), first))
+	second := spec(t, `i=0; while [ $i -lt 4000 ]; do echo "line $i of the tail"; i=$((i+1)); done; echo last-line`)
+	second.Dirs = first.Dirs
+	proc := start(t, New(Config{}), second)
 	waitExitOf(t, proc)
 	var logs slowLog
-	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
+	adopted, err := New(Config{}).Adopt(t.Context(), proc.Custody(), &logs, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitExitOf(t, adopted)
-	got := logs.String() // read at the exit, as the worker's final flush does
-	want, _ := os.ReadFile(logPath(s.Dirs.Root))
-	if got != string(want) || !strings.HasSuffix(got, "last-line\n") {
-		t.Fatalf("at exit the adopted log held %d of %d bytes", len(got), len(want))
+	body, err := os.ReadFile(logPath(second.Dirs.Root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, ok := strings.CutPrefix(string(body), earlier)
+	if !ok || !strings.HasSuffix(want, "last-line\n") {
+		t.Fatal("fixture must have both installer steps in its log")
+	}
+	if got := logs.String(); got != want {
+		t.Fatalf("at exit the adopted log held %d bytes, want its own %d bytes", len(got), len(want))
 	}
 }
 
-// Trees started one after another in one root (an environment build's
-// steps) share its log; adopting one replays its own output, not the
-// earlier trees'.
 // A replacement worker can adopt a tree after the go-ahead and before the
 // supervisor opens its log. The adoption's tail waits for the log, so the
 // tree's output still reaches the replacement.
@@ -644,24 +651,6 @@ func TestAdoptBeforeTheLogExistsForwardsItsOutput(t *testing.T) {
 			t.Fatalf("forwarded %q before exit, want %q", logs.String(), output)
 		}
 	})
-}
-
-func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
-	first := spec(t, `echo first-step`)
-	waitExitOf(t, start(t, New(Config{}), first))
-	second := spec(t, `echo second-step`)
-	second.Dirs = first.Dirs
-	proc := start(t, New(Config{}), second)
-	waitExitOf(t, proc)
-	var logs syncBuffer
-	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitExitOf(t, adopted)
-	if got := logs.String(); got != "second-step\n" {
-		t.Fatalf("adopted log %q", got)
-	}
 }
 
 // No job process runs until the caller has recorded the tree's custody, and
