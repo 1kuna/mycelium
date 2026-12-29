@@ -70,6 +70,26 @@ func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T)
 	t.Fatal("silent worker was omitted")
 }
 
+func TestWatchAndStatusHonorInventoryLending(t *testing.T) {
+	m := watchedMachineView("worker", 4, 4)
+	m.Inventory.Personal = true
+	m.Lending = false
+	v := contract.View{At: t0, Machines: []contract.MachineView{m}}
+	f := newFake()
+	f.view = v
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	body := serve(h, call{method: "GET", path: "/api/status?sections=machines,work"}).Body
+	var status statusDoc
+	if err := json.Unmarshal(body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	p := seePicture(t, &Watch{}, contract.Snapshot{Now: t0, Machines: v.Machines}, contract.Plan{}, nil)
+	if status.Machines[0].State != "not lending" || status.Rows[0].Lending || status.Counts["available"] != 0 ||
+		p.Machines[0].State != "resting" {
+		t.Fatalf("inventory-only personal worker: status %+v, Watch %+v", status, p.Machines[0])
+	}
+}
+
 // statusFixture: m1 runs production on cuda:0 and leaves cuda:1 idle beside
 // a ready job after a fresh check-in (a defect); m2 is silent with two
 // host-faulted jobs; m3 is off; one job waits on a NAS root; one is paused;
@@ -272,6 +292,35 @@ func TestStatusAfterResumeBeforeReplan(t *testing.T) {
 		if len(s.Jobs) != 1 || s.Jobs[0].Reason != "" || s.Jobs[0].Next != "" || strings.Contains(s.Detail, "myce resume") {
 			t.Errorf("status still shows %s after resume: %+v", code, s)
 		}
+	}
+}
+
+func TestCompactWaitAgeIgnoresPriorAttemptTimes(t *testing.T) {
+	for _, state := range []contract.JobState{contract.StateQueued, contract.StatePaused} {
+		t.Run(string(state), func(t *testing.T) {
+			j := contract.Job{ID: "job", State: state, Attempt: 1, Machine: "worker",
+				Queued: t0.Add(-time.Hour), AssignedAt: at(-40 * time.Minute),
+				StartedAt: at(-30 * time.Minute), WaitingSince: t0.Add(-time.Minute)}
+			f := newFake()
+			f.jobs[j.ID], f.view.Jobs = j, []contract.Job{j}
+			h := Handler(f, fakeBlobs{}, Options{Token: token})
+			get := func(path string, dst any) {
+				t.Helper()
+				body := serve(h, call{method: "GET", path: path}).Body
+				if err := json.Unmarshal(body.Bytes(), dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var detail contract.Job
+			var compact contract.CompactStatus
+			get("/api/jobs/job", &detail)
+			get("/api/status", &compact)
+			rows := append(compact.Jobs, compact.Paused...)
+			if len(rows) != 1 || detail.StartedAt == nil || !detail.StartedAt.Equal(*j.StartedAt) ||
+				rows[0].Since == nil || !rows[0].Since.Equal(detail.WaitingSince) {
+				t.Fatalf("compact rows %+v, detailed wait began %s with prior start %v", rows, detail.WaitingSince, detail.StartedAt)
+			}
+		})
 	}
 }
 

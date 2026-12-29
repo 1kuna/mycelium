@@ -567,6 +567,11 @@ type QueueProgress struct {
 	P99MS    float64 `json:"p99_ms"`
 }
 
+// DefaultPolicy is the effective policy when the stored YAML is empty.
+const DefaultPolicy = `version: 1
+projects: {}
+`
+
 // PolicyDocument is GET /api/policy and the reply of PUT /api/policy.
 type PolicyDocument struct {
 	Revision uint64 `json:"revision"`

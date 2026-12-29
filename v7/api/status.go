@@ -170,13 +170,16 @@ func compactJob(j *contract.Job, now time.Time) contract.CompactJob {
 	case j.State.Terminal():
 		c.Since, c.Reason, c.Next = j.FinishedAt, j.Reason, j.Next
 		return c
+	case j.State == contract.StateQueued || j.State == contract.StatePaused:
+		since := j.WaitingSince
+		if since.IsZero() {
+			since = j.Queued
+		}
+		c.Since = &since
 	case j.StartedAt != nil:
 		c.Since = j.StartedAt
 	case j.AssignedAt != nil:
 		c.Since = j.AssignedAt
-	case !j.WaitingSince.IsZero():
-		since := j.WaitingSince
-		c.Since = &since
 	default:
 		since := j.Queued
 		c.Since = &since
@@ -224,7 +227,7 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	case !m.Fresh:
 		c.State = "unknown"
 		detail = append(detail, "no report yet")
-	case m.Sample.Owner.Personal && !m.Lending:
+	case c.Personal && !m.Lending:
 		c.State = "not lending"
 	case len(m.Running) > 0:
 		c.State = "busy"
