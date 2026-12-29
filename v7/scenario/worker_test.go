@@ -536,6 +536,16 @@ func TestScenarioWorker(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		finish := sync.OnceFunc(func() {
+			if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(func() {
+			slow.Store(false)
+			finish()
+			l.eventually("original payload exits", func() bool { return processState(string(pid)) == "" })
+		})
 		l.stopWorker(on)
 		slow.Store(true)
 		l.startWorker(on)
@@ -544,9 +554,7 @@ func TestScenarioWorker(t *testing.T) {
 		if got, err := os.ReadFile(pidfile); err != nil || !bytes.Equal(got, pid) || processState(string(pid)) == "" {
 			t.Fatalf("original process %q did not survive the worker restart: %q, %v", pid, got, err)
 		}
-		if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
-			t.Fatal(err)
-		}
+		finish()
 		l.finishes(j.ID)
 		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "6" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)
