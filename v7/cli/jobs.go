@@ -19,6 +19,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
+	"github.com/dustin/go-humanize"
 
 	"mycelium/v7/author"
 	"mycelium/v7/client"
@@ -458,6 +461,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		return &exitError{2, err}
 	}
 	var succeeded []string
+	resultFiles := map[string]*contract.WaitResultFiles{}
 	var ended []outcome
 	var endStates []contract.WaitState
 	var overflow string
@@ -470,6 +474,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
+			if *outDir == "" && w.ResultFiles != nil {
+				resultFiles[w.ID] = w.ResultFiles
+			}
 		case contract.StateFailed, contract.StateCancelled:
 			endStates = append(endStates, w)
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
@@ -579,6 +586,23 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		ended, overflow = explainAll(ctx, c, ended, endStates, *summary)
 		if !*summary && *outDir == "" {
 			outcome = withOutput(ctx, c, s.err, outcome, succeeded, f.NArg() == 1)
+		}
+	}
+	if f.NArg() <= contract.WaitResultDetailsLimit {
+		for _, id := range succeeded {
+			if !sources[id].Returns {
+				showResultFiles(s.err, id, resultFiles[id])
+			}
+		}
+	} else if len(resultFiles) > 0 {
+		retained := false
+		for _, files := range resultFiles {
+			retained = retained || !files.Expired
+		}
+		if retained {
+			fmt.Fprintln(s.err, "To fetch retained files, repeat the wait with --out DIR.")
+		} else {
+			fmt.Fprintln(s.err, "The result files expired.")
 		}
 	}
 	failures := outcomeLines(ended)
@@ -819,6 +843,28 @@ type resultError struct {
 
 func (e *resultError) Error() string { return e.code + ": " + e.err.Error() }
 func (e *resultError) Unwrap() error { return e.err }
+
+func showResultFiles(notices io.Writer, id string, files *contract.WaitResultFiles) {
+	if files == nil || len(files.Names) == 0 {
+		return
+	}
+	var names []string
+	for _, name := range files.Names {
+		if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+			name = strconv.Quote(name)
+		}
+		names = append(names, name)
+	}
+	list := strings.Join(names, ", ")
+	if files.More > 0 {
+		list += fmt.Sprintf(" and %d more", files.More)
+	}
+	if files.Expired {
+		fmt.Fprintf(notices, "%s: Its files expired: %s.\n", id, list)
+		return
+	}
+	fmt.Fprintf(notices, "%s: Its files: %s (%s total). To get them: myce result %s --out DIR\n", id, list, humanize.Bytes(files.Bytes), id)
+}
 
 // fetchResult downloads a job's accepted outputs (a fan-out parent's as
 // KEY/NAME), or a failed attempt's kept files, verifying each file's size

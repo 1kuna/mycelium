@@ -26,7 +26,7 @@ import (
 
 // WrittenFiles holds the files returned by a project command,
 // whether it passed or failed.
-const WrittenFiles = ".mycelium-files.tar"
+const WrittenFiles = contract.WrittenFiles
 
 const leftFile = ".myce-left"
 

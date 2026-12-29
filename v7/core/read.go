@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
-
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -927,11 +927,17 @@ type waitSnapshot struct {
 	contract.WaitReply
 	// Defer attempt reads until after releasing q.mu.
 	diagnostics map[int]contract.AttemptRef
+	outputs     map[int]contract.FileManifest
 }
 
 func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, error) {
 	ports := q.portAdvice
 	q.mu.Unlock()
+	for i, files := range reply.outputs {
+		row := &reply.Jobs[i]
+		expired := row.ResultFiles.Expired
+		row.ResultFiles = waitResultFiles(files, expired, len(reply.Jobs) <= contract.WaitResultDetailsLimit)
+	}
 	if len(reply.diagnostics) > 0 {
 		err = q.db.Read(func(tx *store.Tx) error {
 			for i, ref := range reply.diagnostics {
@@ -953,6 +959,31 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 		}
 	}
 	return reply.WaitReply, err
+}
+
+func waitResultFiles(files contract.FileManifest, expired, details bool) *contract.WaitResultFiles {
+	var result contract.WaitResultFiles
+	result.Expired = expired
+	count := 0
+	for name, ref := range files {
+		if path.Base(name) == contract.WrittenFiles {
+			continue
+		}
+		if !details {
+			return &result
+		}
+		count++
+		result.Bytes = contract.AddBytes(result.Bytes, uint64(max(0, ref.SizeBytes)))
+		if at, _ := slices.BinarySearch(result.Names, name); at < contract.WaitResultDetailsLimit {
+			result.Names = slices.Insert(result.Names, at, name)
+			result.Names = result.Names[:min(len(result.Names), contract.WaitResultDetailsLimit)]
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	result.More = count - len(result.Names)
+	return &result
 }
 
 func (q *Queue) checkDiagnostics(j *store.Job) bool {
@@ -980,6 +1011,15 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 			return waitSnapshot{}, false, err
 		}
 		s := q.waitState(j)
+		if j.State == contract.StateSucceeded && len(j.Outputs) > 0 {
+			if reply.outputs == nil {
+				reply.outputs = make(map[int]contract.FileManifest)
+			}
+			// Accepted manifests are published whole and immutable. Summarize
+			// after releasing q.mu, without loading piece or file rows.
+			reply.outputs[len(reply.Jobs)] = j.Outputs
+			s.ResultFiles = &contract.WaitResultFiles{Expired: q.expired(j)}
+		}
 		if s.Next == "" && len(j.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(j) {
 			if reply.diagnostics == nil {
 				reply.diagnostics = make(map[int]contract.AttemptRef)

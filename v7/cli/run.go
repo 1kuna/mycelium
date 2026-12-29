@@ -680,6 +680,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	if author.JobReturns(id) {
 		return returned(ctx, s, c, id, last, summary, out, logsOff, limit)
 	}
+	if out == "" && last.State == contract.StateSucceeded {
+		showResultFiles(s.err, id, last.ResultFiles)
+	}
 	if summary && (out == "" || last.State != contract.StateSucceeded) {
 		j, err := c.Job(ctx, last.ID, "")
 		if err != nil {
