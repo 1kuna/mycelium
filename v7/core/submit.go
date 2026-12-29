@@ -30,7 +30,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		return q.readJob(j, err)
 	}
 	q.mu.Unlock()
-	if err := q.prepareSubmission(ctx, a); err != nil {
+	err := q.prepareSubmission(ctx, a)
+	defer q.endFileCheck(a.epoch)
+	if err != nil {
 		return contract.Job{}, err
 	}
 	if r.Replicas {
@@ -147,10 +149,10 @@ func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
 func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	r, submitted, foldErr, keyErr := a.request, a.submitted, a.foldErr, a.keyErr
 	spec, specErr := submitted.PrepareJob()
-	q.mu.RLock()
+	q.mu.Lock()
 	ext, extErr := q.resolveExtension(&spec)
-	epoch := q.epoch
-	q.mu.RUnlock()
+	a.epoch = q.beginFileCheck() // Submit holds this through admission.
+	q.mu.Unlock()
 
 	// The independent checks all run, and filesystem work stays outside q.mu.
 	var variants []contract.Variant
@@ -198,7 +200,7 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	} else if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
 		return preflight
 	}
-	a.spec, a.variants, a.files, a.epoch, a.preflight = spec, variants, files, epoch, preflight
+	a.spec, a.variants, a.files, a.preflight = spec, variants, files, preflight
 	return nil
 }
 
