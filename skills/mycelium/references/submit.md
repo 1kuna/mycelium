@@ -92,8 +92,8 @@ new `--key`.
 | A job file | `myce submit FILE`, after `myce spec check --resolve FILE`. Add `--files-from DIR` to both if it has local `inputs` |
 | Python code | `client.run_command([...])`, `run_entry(NAME)` or `submit(spec)`. [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md#run-a-portable-command) |
 
-A plain command's files come back by themselves. A saved entry's don't: add
-`--out DIR`. For a job file, or later, use `myce result JOB_ID --out DIR`.
+A plain command's files come back by themselves. For declared files still on
+the queue, the wait prints how to fetch them.
 [Wait for several jobs](waiting.md#wait), or [be woken](../t3-binding.md)
 
 Put requirements, class, command and files at the top level of an entry or

@@ -692,6 +692,40 @@ func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 	}
 }
 
+func TestWaitReportsResultFilesWithoutJobLookups(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/wait" {
+			t.Errorf("unexpected lookup %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var req contract.WaitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid wait", 400)
+			return
+		}
+		var reply contract.WaitReply
+		for _, id := range req.IDs {
+			files := &contract.WaitResultFiles{Names: []string{"a/report.txt", "b/report.txt"}, More: 5, Bytes: 12000}
+			if id == "expired" {
+				files = &contract.WaitResultFiles{Names: []string{"old.txt"}, Expired: true}
+			}
+			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: id, State: contract.StateSucceeded, ResultFiles: files})
+		}
+		send(w, reply)
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--summary", "ready", "expired")
+	if code != 0 || out != "2 succeeded, 0 failed or cancelled\n" || diagnostic != "expired: Its files expired: old.txt.\nready: Its files: a/report.txt, b/report.txt and 5 more (12 kB total). To get them: myce result ready --out DIR\n" {
+		t.Fatalf("wait exit %d: %q %q", code, out, diagnostic)
+	}
+	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "a", "b", "c", "d", "e", "f", "g", "h", "i")
+	if code != 0 || out != "9 succeeded, 0 failed or cancelled\n" || diagnostic != "To fetch retained files, repeat the wait with --out DIR.\n" {
+		t.Fatalf("batch wait exit %d: %q %q", code, out, diagnostic)
+	}
+}
+
 func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 	var readingOutput atomic.Bool
 	var available atomic.Bool

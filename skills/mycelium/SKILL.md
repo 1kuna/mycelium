@@ -58,7 +58,7 @@ If Mycelium was confusing, slow or wrong, say so with [`myce feedback`](referenc
 | Several different commands at once | Use `--id-only` in place of `--summary`, `--wait` or `--out DIR`, then `myce wait ID1 ID2 ...` |
 | Get the result of a job you have the ID of | `myce wait ID`. It prints the result or cause without repeated log checks |
 | See this project's jobs | `myce status` in its folder |
-| Run a saved project entry | `myce run --summary --entry NAME`, with `--out DIR` for its files. [Create one](setup-project.md) |
+| Run a saved project entry | `myce run --summary --entry NAME`. [Create one](setup-project.md) |
 | Require a GPU with at least 16 GiB | `--needs '{platform: [cuda, xpu], min_device_memory_gb: 16}'`. [GPU recipes](references/gpu.md) |
 | Urgent work, or work that can wait | `--priority urgent`, or `--priority low --preemptible` if starting over is fine. [Priority](references/waiting.md#set-priority) |
 | Save and resume a long run, private data | [Execution](references/execution.md) |

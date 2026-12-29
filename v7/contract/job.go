@@ -26,6 +26,9 @@ func (ref FileRef) SameBytes(other FileRef) bool {
 // FileManifest maps a clean relative name to its bytes.
 type FileManifest map[string]FileRef
 
+// WrittenFiles is the internal archive returned by a plain project command.
+const WrittenFiles = ".mycelium-files.tar"
+
 // FileCheckpoint is one accepted checkpoint generation.
 type FileCheckpoint struct {
 	Generation int64        `json:"generation"`
@@ -513,6 +516,9 @@ type SubmitRequest struct {
 // WaitBatchSize is the batch-v1 wire width. Waiters rotate through batches.
 const WaitBatchSize = 256
 
+// WaitResultDetailsLimit bounds both the jobs and the names listed in a wait.
+const WaitResultDetailsLimit = 5
+
 // WaitRequest is one POST /api/wait batch, long-polled up to Seconds.
 // After maps an ID to the revision the caller already saw.
 type WaitRequest struct {
@@ -543,6 +549,17 @@ type WaitState struct {
 	Spec            *WaitSpec   `json:"spec,omitempty"`
 	StartedAt       *time.Time  `json:"started_at,omitempty"`
 	Stall           *Stall      `json:"stall,omitempty"`
+
+	ResultFiles *WaitResultFiles `json:"result_files,omitempty"`
+}
+
+// WaitResultFiles summarizes accepted outputs without transferring any files.
+// For a large batch, only the presence of outputs and their expiry are reported.
+type WaitResultFiles struct {
+	Names   []string `json:"names,omitempty"`
+	More    int      `json:"more,omitempty"`
+	Bytes   uint64   `json:"bytes,omitempty"`
+	Expired bool     `json:"expired,omitempty"`
 }
 
 type WaitSpec struct {
