@@ -621,3 +621,74 @@ func TestPipelineRetiringResidentSettlesAfterReplacementFails(t *testing.T) {
 		t.Fatal("the retiring worker did not send the item's deletion receipt")
 	}
 }
+
+func TestPipelinePreparationRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		refusal    *contract.APIError
+	}{
+		{name: "missing original", refusal: &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy}},
+		{name: "changed original", data: "changed", refusal: &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy}},
+		{name: "hold refused", data: "original", refusal: &contract.APIError{Status: 401}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := makeHarness(t)
+			w := &worker{clock: contract.SystemClock{}, cfg: h.config()}
+			root, err := os.OpenRoot(h.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			ref := contract.AttemptRef{Job: "item", Attempt: 1}
+			item := pipelineDir + "/item-1"
+			path := item + "/outputs/report"
+			if err := root.MkdirAll(item+"/outputs", 0700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.data != "" {
+				if err := root.WriteFile(path, []byte(tc.data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out := h.xfer.ref("original")
+			delete(h.xfer.blobs, out.SHA256)
+			journal := pipelineItemJournal{Ref: ref, Settlement: &contract.PipelineSettlement{
+				Ref: ref, Outputs: contract.FileManifest{"report": out},
+			}}
+			if err := pipelineWrite(root, pipelineJournal+"item-1", journal); err != nil {
+				t.Fatal(err)
+			}
+			a := &attempt{dirs: contract.AttemptDirs{Root: h.root}, launch: contract.Launch{
+				Logs: "none", Pipeline: &contract.PipelineLaunch{Outputs: map[string]string{"report": "file"}},
+			}}
+			api := &pipelineReviewQueue{refusal: tc.refusal, received: make(chan contract.PipelineSettlement, 2)}
+			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			defer cancel()
+			done, _, err := w.finishPipelineItem(ctx, a, api, root, ref, true, false)
+			if tc.refusal.Status == 401 {
+				if done || !errors.Is(err, tc.refusal) {
+					t.Fatalf("hold refusal changed settlement: done=%t, err=%v", done, err)
+				}
+				if _, err := root.Stat(path); err != nil {
+					t.Fatal(err)
+				}
+				api.refusal = nil
+				done, _, err = w.finishPipelineItem(t.Context(), a, api, root, ref, true, false)
+			}
+			if err != nil || !done {
+				t.Fatalf("item held after recovery: done=%t, err=%v", done, err)
+			}
+			r := <-api.received
+			if tc.refusal.Status == 401 {
+				if r.Error != "" || r.Abandoned || !maps.Equal(r.Outputs, journal.Settlement.Outputs) {
+					t.Fatalf("lost good result: %+v", r)
+				}
+			} else if !r.Abandoned || len(r.Outputs) != 0 {
+				t.Fatalf("lost result should rerun: %+v", r)
+			}
+			if _, err := root.Stat(item); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("item tree survived: %v", err)
+			}
+		})
+	}
+}
