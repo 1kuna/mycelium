@@ -87,10 +87,6 @@ func (n *named) checkLoose(name, abs string) error {
 	if err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("nothing sent. Use a regular file for %q", name)
 	}
-	n.bytes += info.Size()
-	if n.bytes > ExtraMiB<<20 {
-		return fmt.Errorf("nothing sent. Named files exceed %d MiB. Use a smaller input", ExtraMiB)
-	}
 	err = git(n.ctx, n.root, "--git-dir="+filepath.Join(n.empty, ".git"), "--work-tree="+n.root, "check-ignore", "-q", "--", rel).Run()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
