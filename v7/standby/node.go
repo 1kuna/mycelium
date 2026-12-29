@@ -397,7 +397,7 @@ func (c *Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err err
 		return nil, nil, nil, err
 	}
 	f = &pageFile{queue: c.Queue}
-	starts = &baseStore{queue: c.Queue, live: f}
+	starts = &baseStore{queue: c.Queue, live: f, room: func() bool { return logHasRoom(c.Queue.Dir()) }}
 	if logs, err = openLog(c.Queue); err != nil {
 		return nil, nil, nil, damaged(err)
 	}
@@ -1198,7 +1198,11 @@ func (n *Node) follow(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		if n.file.due() {
+		b := n.logs.base
+		b.mu.Lock()
+		held := b.holding()
+		b.mu.Unlock()
+		if !held && n.file.due() {
 			if err := n.Raft.Snapshot().Error(); err != nil && !errors.Is(err, raft.ErrNothingNewToSnapshot) {
 				log.Printf("standby: %v", err)
 			}

@@ -515,12 +515,15 @@ type base struct {
 // machine is the live file. Pages in it may be newer than the recorded entry,
 // and the entries that follow bring the rest there.
 type baseStore struct {
-	queue *store.Claim
-	live  *pageFile
-	log   *raftLog
-	mu    sync.Mutex
-	fail  func(error)                       // ends the member
-	noted atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
+	queue      *store.Claim
+	live       *pageFile
+	log        *raftLog
+	mu         sync.Mutex
+	generation uint64 // changes when the starting point moves
+	catchup    catchup
+	room       func() bool
+	fail       func(error)                       // ends the member
+	noted      atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
 }
 
 var (
@@ -590,7 +593,11 @@ func (b *baseStore) save(at base) error {
 	for _, sum := range at.sums {
 		raw = binary.LittleEndian.AppendUint32(raw, sum)
 	}
-	return localfs.WriteDurable(filepath.Join(b.queue.Dir(), baseName), binary.LittleEndian.AppendUint32(raw, pageSum(raw)))
+	if err := localfs.WriteDurable(filepath.Join(b.queue.Dir(), baseName), binary.LittleEndian.AppendUint32(raw, pageSum(raw))); err != nil {
+		return err
+	}
+	b.generation++
+	return nil
 }
 
 // load returns nil before there is a starting point.
@@ -629,8 +636,16 @@ func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
 	return []*raft.SnapshotMeta{&at.SnapshotMeta}, nil
 }
 
+type snapshotStream struct {
+	io.Reader
+	io.Closer
+	generation uint64
+}
+
 // Open has raft send the live file, proven page by page.
 func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := b.live.missing(); err != nil {
 		return nil, nil, err
 	}
@@ -667,10 +682,7 @@ func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
 		w.CloseWithError(err)
 	}()
 	// The file can grow meanwhile. The entries that follow bring the rest.
-	return &at.SnapshotMeta, struct {
-		io.Reader
-		io.Closer
-	}{io.LimitReader(r, at.Size), r}, nil
+	return &at.SnapshotMeta, snapshotStream{io.LimitReader(r, at.Size), r, b.generation}, nil
 }
 
 func (b *baseStore) Create(v raft.SnapshotVersion, index, term uint64, c raft.Configuration, ci uint64, _ raft.Transport) (raft.SnapshotSink, error) {
@@ -710,6 +722,9 @@ func (s *baseSink) Close() (err error) {
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
+	if s.b.holding() {
+		return raft.ErrNothingNewToSnapshot
+	}
 	if err := s.b.newer(s.SnapshotMeta); err != nil {
 		return err
 	}
