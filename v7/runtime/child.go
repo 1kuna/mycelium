@@ -201,6 +201,37 @@ const (
 	faultCopy     = "image_copy_attach_failed"
 )
 
+// The launcher reports a step, never launchctl's output, which can include
+// the job's environment and paths.
+const (
+	detailDarwinServiceHome = "darwin_service_home"
+	detailDarwinHomeDirs    = "darwin_service_home_dirs"
+	detailDarwinBootstrap   = "darwin_service_home_bootstrap"
+	detailDarwinAgentStatus = "darwin_service_home_status"
+	detailDarwinAgentExit   = "darwin_service_home_agent_exit"
+)
+
+type darwinServiceHomeError struct{ error }
+
+func (e darwinServiceHomeError) status() launchStatus {
+	detail := detailDarwinServiceHome
+	var exited *exec.ExitError
+	if errors.As(e.error, &exited) {
+		switch exited.ExitCode() {
+		case 2:
+			detail = detailDarwinHomeDirs
+		case 3:
+			detail = detailDarwinBootstrap
+		case 4:
+			detail = detailDarwinAgentStatus
+		case 5:
+			detail = detailDarwinAgentExit
+		}
+	}
+	return launchStatus{Code: 125, Fault: faultLauncher, Detail: detail,
+		Resource: launchResource(e.error), Errno: launchErrno(e.error)}
+}
+
 // The worker may itself have inherited files without FD_CLOEXEC. Go's
 // ExtraFiles maps the requested files but doesn't close those other files.
 // Sweep only in the fresh supervisor, never in the shared worker. Files
@@ -752,6 +783,11 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	if jobUID {
 		status = os.Stderr
 		if err := prepareDarwinJobLaunch(p); err != nil {
+			var serviceHome darwinServiceHomeError
+			if errors.As(err, &serviceHome) {
+				st := serviceHome.status()
+				return st.Code, json.NewEncoder(status).Encode(st)
+			}
 			return 125, err
 		}
 	} else {

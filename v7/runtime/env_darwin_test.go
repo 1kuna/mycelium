@@ -233,3 +233,30 @@ func TestDarwinSimulatorHomeWithAbsoluteToolPath(t *testing.T) {
 		t.Fatalf("home %q or environment %q incorrect", dir, p.Members[0].Env)
 	}
 }
+
+func TestDarwinSimulatorHomeSlowSetup(t *testing.T) {
+	// The bootstrap reply can take longer than the old ten-second cutoff.
+	script := `launchctl() {
+    if [[ $1 == bootstrap ]]; then /bin/sleep 11; else echo 'last exit code = 0'; fi
+}
+` + strings.ReplaceAll(simulatorHome, "/bin/launchctl", "launchctl")
+	if err := runDarwinSimulatorHome(t.TempDir(), script); err != nil {
+		t.Fatalf("slow launchctl setup failed: %v", err)
+	}
+}
+
+func TestDarwinSimulatorHomeFailedSetup(t *testing.T) {
+	script := `launchctl() { echo '/private/setup diagnostic' >&2; return 1; }
+` + strings.ReplaceAll(simulatorHome, "/bin/launchctl", "launchctl")
+	err := runDarwinSimulatorHome(t.TempDir(), script)
+	if err == nil {
+		t.Fatal("failed launchctl bootstrap reported success")
+	}
+	st := darwinServiceHomeError{err}.status()
+	cause := (exitRecord{Code: st.Code, Fault: st.Fault, Detail: st.Detail, Cause: "/private/setup diagnostic"}).cause()
+	if st.Code != 125 || st.Ready || st.Started != nil || cause == nil ||
+		cause.Class != "host" || cause.Code != "launch_failed" ||
+		cause.Reason != "launchctl bootstrap could not load the macOS job service home agent" {
+		t.Fatalf("reported status %+v and cause %+v", st, cause)
+	}
+}

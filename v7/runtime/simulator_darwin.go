@@ -1,16 +1,13 @@
 package runtime
 
 import (
-	"context"
 	_ "embed"
-	"fmt"
 	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 )
 
 //go:embed simulator.sh
@@ -68,17 +65,15 @@ func installDarwinSimulatorTools(p *plan, prepareHome func(string) error) error 
 }
 
 func prepareDarwinSimulatorHome(dir string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/bash", "-c", simulatorHome, "mycelium.simulator", dir)
+	return runDarwinSimulatorHome(dir, simulatorHome)
+}
+
+func runDarwinSimulatorHome(dir, script string) error {
+	// The attempt supervisor already owns this command's lifetime, including
+	// cancellation and teardown of the disposable account during setup.
+	cmd := exec.Command("/bin/bash", "-c", script, "mycelium.simulator", dir)
 	cmd.Env = []string{"LC_ALL=C"}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		return fmt.Errorf("prepare macOS job service home: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return cmd.Run()
 }
 
 func writeSimulatorTools(dir, developer string) error {
