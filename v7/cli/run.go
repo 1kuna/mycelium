@@ -374,7 +374,6 @@ func run(ctx context.Context, s stdio, args []string) error {
 		terminalSubmission(s.err, job, "a new --key")
 	}
 	if !*idOnly && !*summary {
-		_ = printPortability(s.err, job.Portability)
 		printHostHold(s.err, job)
 	}
 	if *idOnly || *detach || *target != "" {
@@ -514,13 +513,11 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if err != nil {
 		return err
 	}
-	if p := job.Portability; !opts.summary || p != nil && p.EligibleMachines < p.FleetMachines {
-		_ = printPortability(s.err, p)
-	}
 	if !opts.summary {
 		printHostHold(s.err, job)
 	}
 	if !opts.waiting {
+		_ = printPortability(s.err, job.Portability)
 		if err := printJSON(s.out, r); err != nil {
 			return err
 		}
