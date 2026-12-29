@@ -101,7 +101,8 @@ type Queue struct {
 	openedAt                   time.Time
 	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
 	fence                      map[string]uint64 // file -> epoch of its last condemnation change
-	fileChecks                 map[uint64]int    // epoch -> in-flight checks, guarded by mu
+	fileCheckMu                sync.Mutex        // guards fileChecks, acquired after mu when both are needed
+	fileChecks                 map[uint64]int    // epoch -> in-flight checks
 	fileFenceHistory           []fileFenceBatch  // retained condemnation changes, guarded by sweep
 	epoch                      uint64            // rises with every CondemnFiles call
 	aged                       agedClock

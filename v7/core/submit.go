@@ -149,10 +149,10 @@ func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
 func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	r, submitted, foldErr, keyErr := a.request, a.submitted, a.foldErr, a.keyErr
 	spec, specErr := submitted.PrepareJob()
-	q.mu.Lock()
+	q.mu.RLock()
 	ext, extErr := q.resolveExtension(&spec)
 	a.epoch = q.beginFileCheck() // Submit holds this through admission.
-	q.mu.Unlock()
+	q.mu.RUnlock()
 
 	// The independent checks all run, and filesystem work stays outside q.mu.
 	var variants []contract.Variant

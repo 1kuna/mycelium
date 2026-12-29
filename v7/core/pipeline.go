@@ -458,7 +458,7 @@ func (q *Queue) receivePipeline(ctx context.Context, r contract.PipelineSettleme
 		q.mu.Unlock()
 		statErr := q.checkHeld(ctx, "outputs", spec, r.Outputs)
 		q.mu.Lock()
-		defer q.endFileCheckLocked(epoch)
+		defer q.endFileCheck(epoch)
 		verify, err = q.pipelineSettlementNeedsFiles(r)
 		if err != nil {
 			return err

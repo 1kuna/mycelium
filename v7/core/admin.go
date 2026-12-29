@@ -386,10 +386,10 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 		return contract.ExtensionRegistration{}, err
 	}
 	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
-	q.mu.Lock()
+	q.mu.RLock()
 	epoch := q.beginFileCheck()
 	_, known := q.exts[e.Digest]
-	q.mu.Unlock()
+	q.mu.RUnlock()
 	defer q.endFileCheck(epoch)
 	if !known {
 		// A sweep that finished before this epoch is only visible in the store.
@@ -732,19 +732,17 @@ type fileFenceBatch struct {
 }
 
 // beginFileCheck protects the epoch until the caller rechecks its files or
-// abandons the operation. The caller holds q.mu.
+// abandons the operation. The caller holds at least a read lock on q.mu.
 func (q *Queue) beginFileCheck() uint64 {
+	q.fileCheckMu.Lock()
+	defer q.fileCheckMu.Unlock()
 	q.fileChecks[q.epoch]++
 	return q.epoch
 }
 
 func (q *Queue) endFileCheck(epoch uint64) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.endFileCheckLocked(epoch)
-}
-
-func (q *Queue) endFileCheckLocked(epoch uint64) {
+	q.fileCheckMu.Lock()
+	defer q.fileCheckMu.Unlock()
 	q.fileChecks[epoch]--
 	if q.fileChecks[epoch] == 0 {
 		delete(q.fileChecks, epoch)
@@ -759,16 +757,18 @@ func (q *Queue) endFileCheckLocked(epoch uint64) {
 func (q *Queue) releaseCondemned() {
 	q.mu.Lock()
 	old, next := q.condemned, q.epoch+1
-	if len(q.fileChecks) == 0 {
+	q.fileCheckMu.Lock()
+	first := next
+	for epoch := range q.fileChecks {
+		first = min(first, epoch)
+	}
+	q.fileCheckMu.Unlock()
+	if first == next {
 		q.fence, q.condemned = map[string]uint64{}, map[string]bool{}
 		q.epoch = next
 		q.fileFenceHistory = nil
 		q.mu.Unlock()
 		return
-	}
-	first := q.epoch
-	for epoch := range q.fileChecks {
-		first = min(first, epoch)
 	}
 	q.mu.Unlock()
 	q.pruneFileFences(first)
@@ -1065,9 +1065,9 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if q.cfg.Blobs == nil {
 		return false, nil
 	}
-	q.mu.Lock()
+	q.mu.RLock()
 	epoch := q.beginFileCheck()
-	q.mu.Unlock()
+	q.mu.RUnlock()
 	defer q.endFileCheck(epoch)
 	ok, err := q.cfg.Blobs.Stat(ctx, ref)
 	if err != nil || !ok {
