@@ -38,7 +38,7 @@ func TestIdleUVDownloadsMakeRoomDuringAttemptRecovery(t *testing.T) {
 	root := t.TempDir()
 	sweep := files.NewSweeper(5 * mib)
 	files.SetDisk(sweep, func(string) (uint64, uint64, error) {
-		return 10 << 30, 20 << 30, nil
+		return 900 << 30, 1000 << 30, nil
 	})
 	c := New(root, sweep, &stepRunner{}).(*Cache)
 	cache := filepath.Join(root, uvDownloadsKey)
