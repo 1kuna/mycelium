@@ -77,8 +77,9 @@ new `--key`.
 - **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full
   Xcode. If a script calls `xcodebuild` or `xcrun simctl`, add
   `--needs '{tools: [xcodebuild]}'`. Builds are unsigned, so pass
-  `CODE_SIGNING_ALLOWED=NO`. Keep creating, booting and testing a simulator in
-  one job, because its devices go away with it.
+  `CODE_SIGNING_ALLOWED=NO`. A build and its simulator tests can run in the
+  same job. Keep creating, booting and testing a simulator in one job,
+  because its devices go away with it.
   [Simulator tests](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#ios-simulator-tests)
 - **Services.** Databases, containers and installed apps aren't supplied.
 

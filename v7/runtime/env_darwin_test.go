@@ -157,13 +157,20 @@ func TestDarwinSimulatorTools(t *testing.T) {
 		{Env: []string{"PATH=/project:/usr/bin:/bin", "DEVELOPER_DIR=/Xcode & SDK"}},
 		{Env: []string{"PATH=/usr/bin", "DEVELOPER_DIR=/Xcode & SDK"}},
 	}}
-	if err := installDarwinSimulatorTools(p); err != nil {
+	var prepared []string
+	if err := installDarwinSimulatorTools(p, func(dir string) error {
+		prepared = append(prepared, dir)
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	dir := strings.TrimSuffix(strings.TrimPrefix(p.Members[2].Env[0], "PATH="), ":/usr/bin")
 	if filepath.Dir(dir) != p.Dirs.Tmp || p.Members[0].Env[0] != "PATH=/usr/bin:/bin" ||
 		p.Members[1].Env[0] != "PATH=/project:"+dir+":/usr/bin:/bin" {
 		t.Fatalf("unexpected simulator path: %+v", p.Members)
+	}
+	if !slices.Equal(prepared, []string{dir}) {
+		t.Fatalf("service home prepared for %v, want %s once", prepared, dir)
 	}
 	if out, err := exec.Command("/usr/bin/plutil", "-lint", filepath.Join(dir, "home.plist")).CombinedOutput(); err != nil {
 		t.Fatalf("invalid launch agent: %v %s", err, out)
@@ -192,10 +199,37 @@ func TestDarwinSimulatorTools(t *testing.T) {
 	check("build build -destination platform=macOS", "xcodebuild", "build", "-destination", "platform=macOS")
 	check("run clang", "xcrun", "clang")
 	check("run simctl --set custom list", "xcrun", "simctl", "--set", "custom", "list")
-	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600); err != nil {
-		t.Fatal(err)
+	check("build test -DVTSimulatorSetLocation=custom -destination platform=iOS Simulator", "xcodebuild", "test", "-DVTSimulatorSetLocation=custom", "-destination", "platform=iOS Simulator")
+	if _, err := os.Stat(filepath.Join(dir, "devices")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected device set before simulator use: %v", err)
 	}
+	check("build build -destination generic/platform=iOS Simulator -DVTSimulatorSetLocation="+dir+"/devices", "xcodebuild", "build", "-destination", "generic/platform=iOS Simulator")
 	check("run simctl --set "+dir+"/devices boot Test", "xcrun", "simctl", "boot", "Test")
 	const destination = "platform=iOS Simulator,name=iPhone 17"
 	check("build test -destination "+destination+" -DVTSimulatorSetLocation="+dir+"/devices", "xcodebuild", "test", "-destination", destination)
+}
+
+func TestDarwinSimulatorHomeWithAbsoluteToolPath(t *testing.T) {
+	p := &plan{Dirs: contract.AttemptDirs{Tmp: t.TempDir()}, Members: []member{
+		{Env: []string{"PATH=/project"}},
+	}}
+	if err := installDarwinSimulatorTools(p, func(string) error {
+		t.Fatal("prepared a service home for a job without Xcode")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Absolute tool paths work even when the job's PATH omits /usr/bin.
+	p.Members[0].Env = append(p.Members[0].Env, "DEVELOPER_DIR=/Xcode")
+	var dir string
+	if err := installDarwinSimulatorTools(p, func(home string) error {
+		dir = home
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(dir) != p.Dirs.Tmp || p.Members[0].Env[0] != "PATH=/project" {
+		t.Fatalf("home %q or environment %q incorrect", dir, p.Members[0].Env)
+	}
 }

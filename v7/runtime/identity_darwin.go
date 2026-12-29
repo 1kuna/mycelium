@@ -530,7 +530,7 @@ func prepareDarwinJobLaunch(p *plan) error {
 		}
 	}
 	seedDarwinGoCache(p)
-	return installDarwinSimulatorTools(p)
+	return installDarwinSimulatorTools(p, prepareDarwinSimulatorHome)
 }
 
 // Clone as the job account so it owns its writes. Never update the
