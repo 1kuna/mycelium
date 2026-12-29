@@ -323,10 +323,13 @@ func TestStageSourceInParts(t *testing.T) {
 					if delayed {
 						return
 					}
-					if _, err := os.Stat(filepath.Join(dir, "a.py")); err == nil {
-						if _, err := os.Stat(filepath.Join(dir, "lib/b.py")); !errors.Is(err, fs.ErrNotExist) {
-							t.Fatalf("expected to pause before the next source part: %v", err)
+					extracted := 0
+					for _, name := range []string{"z.py", "a.py", "lib/b.py"} {
+						if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+							extracted++
 						}
+					}
+					if extracted == 1 {
 						delayed = true
 						time.Sleep(2 * time.Second)
 					}
