@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {createContext, runInContext} from 'node:vm';
 
-test('Watch marks unavailable alerts and clears the warning after recovery', async () => {
+test('Watch displays alert groups and recovers after failed refreshes', async () => {
   const page = readFileSync(new URL('./watch.html', import.meta.url), 'utf8');
   const polling = page.slice(page.indexOf('/* what the queue wants'), page.indexOf('/* ---- the words'));
   const box = {};
@@ -23,17 +23,28 @@ test('Watch marks unavailable alerts and clears the warning after recovery', asy
   assert.equal(box.hidden, false);
   assert.deepEqual(list.rows, ['Alerts could not be read.']);
 
-  response = {ok: true, json: async () => ({alert_groups: [{text: 'A worker is silent'}]})};
+  const since = '2026-11-01T06:30:00Z';
+  const alertGroups = [{text: 'Worker A is silent', since}, {text: 'Worker B is silent', since}];
+  response = {ok: true, json: async () => ({alert_groups: alertGroups})};
   await refresh();
-  assert.deepEqual(list.rows, ['1 alert. Show names to read it.']);
+  assert.equal(box.hidden, false);
+  assert.deepEqual(list.rows, ['2 alerts. Show names to read them.']);
+  runInContext('hide = false; alerts()', context);
+  assert.deepEqual(list.rows.map(row => row.split(' (since ')[0]), ['Worker A is silent', 'Worker B is silent']);
+  runInContext('hide = true; alerts()', context);
+
+  response = {ok: true, json: async () => ({alert_groups: alertGroups.slice(0, 1)})};
+  await refresh();
+  const summary = '1 alert. Show names to read it.';
+  assert.deepEqual(list.rows, [summary]);
 
   response = {ok: true, json: async () => { throw new SyntaxError('incomplete reply'); }};
   await refresh();
-  assert.deepEqual(list.rows, ['Alerts could not be read. Showing the last alerts.', '1 alert. Show names to read it.']);
+  assert.deepEqual(list.rows, ['Alerts could not be read. Showing the last alerts.', summary]);
 
   response = {ok: true, json: async () => ({alert_groups: [null]})};
   await refresh();
-  assert.deepEqual(list.rows, ['Alerts could not be read. Showing the last alerts.', '1 alert. Show names to read it.']);
+  assert.deepEqual(list.rows, ['Alerts could not be read. Showing the last alerts.', summary]);
 
   response = {ok: true, json: async () => ({})};
   await refresh();
