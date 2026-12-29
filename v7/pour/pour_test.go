@@ -5315,6 +5315,12 @@ func checkCheckoutMemoryLongWaitBesideService(t *testing.T, class string) {
 	}
 	job := work("waiting", time.Minute, 1, 1, "darwin")
 	w.submit(service, job)
+	for _, id := range []string{"recent-first", "recent-second"} {
+		recent := work(id, time.Minute, 1, 1, "darwin")
+		recent.ended = true
+		w.submit(recent)
+		w.seen[w.key(recent, 0, "a")] = contract.Estimate{Duration: time.Minute}
+	}
 	plan := func(wait time.Duration, minRAM uint64) contract.Plan {
 		w.now = t0.Add(wait)
 		s := w.snapshot()
@@ -5323,9 +5329,16 @@ func checkCheckoutMemoryLongWaitBesideService(t *testing.T, class string) {
 		j.Variants[0].MinHostBytes = minRAM
 		rk := contract.RouteKey{Machine: "a"}
 		e := j.Estimates[rk]
-		e.Duration, e.PeakHost, e.HostSource, e.CheckoutHost = time.Minute, 22*gb, contract.MemoryMedian, true
+		e.PeakHost, e.HostSource, e.CheckoutHost = 22*gb, contract.MemoryMedian, true
 		j.Estimates[rk] = e
-		return New().Plan(s)
+		p := newPass(&s)
+		waiting := p.jobs[j.ID]
+		p.place(waiting)
+		if class == "production" && wait >= time.Hour && p.out.Openings[j.ID] == nil {
+			t.Fatal("fixture needs the job's own claim on the production holder's future room")
+		}
+		p.makeDo(p.waiting)
+		return p.finish()
 	}
 	if p := plan(0, 0); len(p.Starts) != 0 || len(p.Stops) != 0 {
 		t.Fatalf("first pass must wait for the whole guess: starts=%+v stops=%+v", p.Starts, p.Stops)
@@ -5358,6 +5371,7 @@ func TestCheckoutMemoryWaitsForOrdinaryWorkToFinish(t *testing.T) {
 	}
 	first.ram, first.on.Expected["ram"] = peak, peak
 	w.submit(build, first, second)
+	second.v.Queued = t0.Add(-30 * time.Second)
 	w.now = t0.Add(20 * time.Second)
 	s := w.snapshot()
 	j := &s.Jobs[2]
@@ -5365,6 +5379,16 @@ func TestCheckoutMemoryWaitsForOrdinaryWorkToFinish(t *testing.T) {
 	e := j.Estimates[rk]
 	e.Duration, e.PeakHost, e.HostSource, e.CheckoutHost = 30*time.Second, peak, contract.MemoryMedian, true
 	j.Estimates[rk] = e
+	pass := newPass(&s)
+	waiting := pass.jobs[j.ID]
+	pass.place(waiting)
+	if !pass.long(waiting) {
+		t.Fatal("fixture must reach the planner's long-wait path")
+	}
+	r := pass.price(waiting, 0, pass.byID["a"])
+	if got := r.checkoutInRoom(); got != r {
+		t.Fatalf("must preserve the full checkout guess while only ordinary jobs are running: got %d, want %d", got.ram, r.ram)
+	}
 	p := New().Plan(s)
 	if len(p.Starts) != 0 || len(p.Stops) != 0 {
 		t.Fatalf("checkout guess must wait for the full room beside ordinary jobs: starts=%+v stops=%+v", p.Starts, p.Stops)
