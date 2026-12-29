@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"syscall"
@@ -315,6 +316,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	cmd.SysProcAttr = attr
+	clampJobSupervisor(cmd, "/usr/sbin/taskpolicy")
 	out, hold, exitR, diagnostics, err := startSupervisorCommand(cmd, mounts, leases, os.Pipe)
 	if err != nil {
 		g.close()
@@ -437,6 +439,24 @@ func relaySupervisorDiagnostics(diagnostics io.ReadCloser) {
 	sink := os.NewFile(uintptr(fd), "supervisor diagnostics")
 	defer sink.Close()
 	relay(diagnostics, sink)
+}
+
+var logSupervisorPolicyFailure sync.Once
+
+func clampJobSupervisor(cmd *exec.Cmd, taskpolicy string) {
+	if runtime.GOOS != "darwin" || os.Getenv("XPC_SERVICE_NAME") != "local.mycelium.worker" {
+		return
+	}
+	if info, err := os.Stat(taskpolicy); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		logSupervisorPolicyFailure.Do(func() {
+			log.Printf("runtime: %s unavailable, starting job supervisors without the macOS utility clamp", taskpolicy)
+		})
+		return
+	}
+	// taskpolicy execs in place. The worker and its other children keep
+	// their launchd priority, while the whole job tree inherits Utility.
+	cmd.Args = append([]string{taskpolicy, "-c", "utility"}, cmd.Args...)
+	cmd.Path = taskpolicy
 }
 
 // The supervisor receives the authorization on stdin and sends the exit on

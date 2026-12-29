@@ -391,12 +391,18 @@ func TestUnitsKeepAttemptsAndHonourLeave(t *testing.T) {
 	}
 	mac := Setup{Layout: Layout{Home: "/Users/u", OS: "darwin", Role: "worker"}, Node: contract.NodeConfig{Path: "/opt/homebrew/bin:/usr/bin"}}
 	if p := mac.UnitText(); !strings.Contains(p, "<key>SuccessfulExit</key><false/>") || !strings.Contains(p, "RunAtLoad") ||
-		!strings.Contains(p, "<key>PATH</key><string>/opt/homebrew/bin:/usr/bin</string>") {
+		!strings.Contains(p, "<key>PATH</key><string>/opt/homebrew/bin:/usr/bin</string>") ||
+		!strings.Contains(p, "<key>ProcessType</key><string>Interactive</string>") {
 		t.Errorf("dedicated plist:\n%s", p)
 	}
 	mac.Node.Personal = true
-	if p := mac.UnitText(); strings.Contains(p, "RunAtLoad") || !strings.Contains(p, "<key>Crashed</key><true/>") {
+	if p := mac.UnitText(); strings.Contains(p, "RunAtLoad") || !strings.Contains(p, "<key>Crashed</key><true/>") ||
+		!strings.Contains(p, "<key>ProcessType</key><string>Interactive</string>") {
 		t.Errorf("personal plist:\n%s", p)
+	}
+	mac.Role = "queue"
+	if p := mac.UnitText(); strings.Contains(p, "<key>ProcessType</key>") {
+		t.Errorf("queue plist:\n%s", p)
 	}
 }
 
