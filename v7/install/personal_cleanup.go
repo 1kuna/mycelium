@@ -4,6 +4,7 @@ package install
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
+	"mycelium/v7/localfs"
 )
 
 func (l Layout) personalDataRecord() string {
@@ -67,7 +69,27 @@ func (l Layout) recordPersonalData(path, previous string) error {
 		}
 	}
 	records[path] = id
-	return writeJSON(l.personalDataRecord(), records)
+	return l.writePersonalDataRecord(records)
+}
+
+func (l Layout) writePersonalDataRecord(records map[string]string) error {
+	data, err := json.Marshal(records)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(l.base(), 0o700); err != nil {
+		return err
+	}
+	return localfs.WriteDurable(l.personalDataRecord(), data)
+}
+
+func (l Layout) forgetPersonalData(path string) error {
+	records, err := readPersonalData(l)
+	if err != nil {
+		return err
+	}
+	delete(records, path)
+	return l.writePersonalDataRecord(records)
 }
 
 type personalFolder struct {
@@ -146,7 +168,52 @@ func (f *personalFolder) Close() {
 	f.parent.Close()
 }
 
+// Once idle, retire the custody directory in one rename before deleting job
+// plans. A retry still checks for live processes, and it never tries to
+// interpret custody records whose plans may already have been removed.
+func retireMacCustody(root *os.Root) error {
+	if err := root.Rename("custody", ".uninstall-custody-"+rand.Text()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("retire the stopped worker's custody records: %w", err)
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func removeMacWorkerState(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		parent, err := os.OpenRoot(filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		defer parent.Close()
+		root, opened, err := openPersonalChild(parent, filepath.Base(path))
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		if !os.SameFile(info, opened) {
+			return errors.New("the worker data directory changed while opening it")
+		}
+		return (&personalFolder{parent: parent, root: root, name: filepath.Base(path), info: opened}).remove(context.Background())
+	}
+	return os.Remove(path)
+}
+
 func (f *personalFolder) remove(ctx context.Context) error {
+	if err := retireMacCustody(f.root); err != nil {
+		return err
+	}
 	dev := f.info.Sys().(*syscall.Stat_t).Dev
 	if err := emptyPersonalFolder(ctx, f.root, uint64(dev)); err != nil {
 		return err
@@ -191,6 +258,40 @@ func unlinkPrivateEntry(dir *os.File, unlink func() error) error {
 	return unlink()
 }
 
+// A directory with no read access cannot be opened for descriptor-based
+// chmod on macOS. First rename it within its pinned parent, which also
+// refuses a mounted directory. Repair the moved entry without following
+// links, and verify it's the same directory before traversing it.
+func preparePrivateChild(root *os.Root, dir *os.File, name string, info os.FileInfo) (string, error) {
+	mode := info.Mode().Perm()
+	if mode&0o500 == 0o500 {
+		return name, nil
+	}
+	parentFD := int(dir.Fd())
+	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == nil {
+		child := os.NewFile(uintptr(fd), name)
+		defer child.Close()
+		opened, err := child.Stat()
+		if err != nil || !os.SameFile(info, opened) {
+			return "", errors.New("the worker data directory changed while opening it")
+		}
+		return name, child.Chmod(mode | 0o700)
+	}
+	if !errors.Is(err, os.ErrPermission) {
+		return "", err
+	}
+	moved := ".uninstall-dir-" + rand.Text()
+	if err := root.Rename(name, moved); err != nil {
+		return "", err
+	}
+	current, err := root.Lstat(moved)
+	if err != nil || !os.SameFile(info, current) {
+		return "", errors.New("the worker data directory changed during cleanup")
+	}
+	return moved, unix.Fchmodat(parentFD, moved, uint32(mode|0o700), unix.AT_SYMLINK_NOFOLLOW)
+}
+
 // Walk only the private tree. Remove links as entries and stop at mount
 // points so even a mounted directory inside worker storage stays intact.
 func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
@@ -216,13 +317,24 @@ func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 			}
 			continue
 		}
-		child, info, err := openPersonalChild(root, name)
+		info, err := root.Lstat(name)
 		if err != nil {
 			return err
 		}
-		if uint64(info.Sys().(*syscall.Stat_t).Dev) != dev {
+		if !info.IsDir() || uint64(info.Sys().(*syscall.Stat_t).Dev) != dev {
+			return fmt.Errorf("changed or mounted folder %q inside worker data", name)
+		}
+		name, err = preparePrivateChild(root, dir, name, info)
+		if err != nil {
+			return err
+		}
+		child, opened, err := openPersonalChild(root, name)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, opened) {
 			child.Close()
-			return fmt.Errorf("mounted folder %q inside worker data", name)
+			return errors.New("the worker data directory changed while opening it")
 		}
 		err = emptyPersonalFolder(ctx, child, dev)
 		child.Close()
@@ -238,10 +350,10 @@ func emptyPersonalFolder(ctx context.Context, root *os.Root, dev uint64) error {
 	return nil
 }
 
-func cleanPersonalData(ctx context.Context, path, id string, stderr io.Writer) error {
+func cleanPersonalData(ctx context.Context, path, id string, stderr io.Writer) (removed bool, err error) {
 	if id == "" {
 		reportLegacyPersonalData(ctx, path, stderr)
-		return nil
+		return false, nil
 	}
 	folder, err := openPersonalData(path, id)
 	if err != nil {
@@ -250,14 +362,14 @@ func cleanPersonalData(ctx context.Context, path, id string, stderr io.Writer) e
 		} else {
 			fmt.Fprintf(stderr, "Left worker data at %q: %v.\n", path, err)
 		}
-		return nil
+		return false, nil
 	}
 	defer folder.Close()
 	if err := folder.remove(ctx); err != nil {
-		return fmt.Errorf("could not finish cleaning worker data at %q: %w", path, err)
+		return false, fmt.Errorf("could not finish cleaning worker data at %q: %w", path, err)
 	}
 	fmt.Fprintf(stderr, "Removed private worker data at %q. Other files in %q were left in place.\n", path, filepath.Dir(path))
-	return nil
+	return true, nil
 }
 
 func reportLegacyPersonalData(ctx context.Context, path string, stderr io.Writer) {
@@ -322,7 +434,7 @@ func (l Layout) uninstallPersonalData(ctx context.Context, cfg contract.NodeConf
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(l.base(), path)
 	}
-	if err := cleanPersonalData(ctx, path, id, stderr); err != nil {
+	if _, err := cleanPersonalData(ctx, path, id, stderr); err != nil {
 		return err
 	}
 	// An interrupted move can leave a second private copy after switching
@@ -331,7 +443,7 @@ func (l Layout) uninstallPersonalData(ctx context.Context, cfg contract.NodeConf
 		if other == path {
 			continue
 		}
-		if err := cleanPersonalData(ctx, other, records[other], stderr); err != nil {
+		if _, err := cleanPersonalData(ctx, other, records[other], stderr); err != nil {
 			return err
 		}
 	}

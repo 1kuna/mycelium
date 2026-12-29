@@ -179,6 +179,14 @@ func (p workerProbe) macIdle(ctx context.Context, l Layout) error {
 			return errWorkerBusy
 		}
 	}
+	return p.macProcessesIdle(ctx, l)
+}
+
+func (s Setup) checkMacWorkerProcessesIdle(ctx context.Context) error {
+	return installProbe.macProcessesIdle(ctx, s.Layout)
+}
+
+func (p workerProbe) macProcessesIdle(ctx context.Context, l Layout) error {
 	if err := p.executableIdle(ctx, l, "comm"); err != nil {
 		return err
 	}
@@ -231,14 +239,20 @@ func (l Layout) requireMacWorkerOwner(uid, euid int) error {
 
 // A retry may find the service already unloaded. Check the same explicit
 // target bootout uses, then verify its GUI domain is accessible.
-func (l Layout) macWorkerUnloaded(ctx context.Context) bool {
+func (l Layout) macWorkerUnloaded(ctx context.Context) (unloaded, noSession bool) {
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	_, err := installProbe.output(ctx, "/bin/launchctl", "print", domain+"/local.mycelium.worker")
-	var exit interface{ ExitCode() int }
-	const serviceNotFound = 113 // launchctl's result for a missing service
-	if !errors.As(err, &exit) || exit.ExitCode() != serviceNotFound {
-		return false
+	const (
+		domainNotFound  = 112
+		serviceNotFound = 113
+	)
+	var serviceExit interface{ ExitCode() int }
+	if !errors.As(err, &serviceExit) {
+		return false, false
 	}
 	_, err = installProbe.output(ctx, "/bin/launchctl", "print", domain)
-	return err == nil
+	var domainExit interface{ ExitCode() int }
+	return serviceExit.ExitCode() == serviceNotFound && err == nil,
+		(serviceExit.ExitCode() == domainNotFound || serviceExit.ExitCode() == serviceNotFound) &&
+			errors.As(err, &domainExit) && domainExit.ExitCode() == domainNotFound
 }

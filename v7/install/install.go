@@ -780,11 +780,12 @@ var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker f
 // A computer lent only while a command ran never had a service.
 func (l Layout) end(ctx context.Context) error {
 	macWorker := l.OS == "darwin" && l.Role == "worker" && l.Root == ""
+	_, unitErr := os.Stat(l.Unit())
 	if macWorker {
 		if err := l.requireMacWorkerOwner(os.Getuid(), os.Geteuid()); err != nil {
 			return err
 		}
-	} else if _, err := os.Stat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+	} else if errors.Is(unitErr, os.ErrNotExist) {
 		return nil
 	}
 	if l.Role != "worker" {
@@ -794,18 +795,24 @@ func (l Layout) end(ctx context.Context) error {
 		return err
 	}
 	defer os.Remove(ending(l.Config()))
+	s := Setup{Layout: l}
+	checkIdle := s.checkWorkerIdle
 	if err := l.stop(ctx); err != nil {
 		if !macWorker {
 			return err
 		}
-		if !l.macWorkerUnloaded(ctx) {
-			return fmt.Errorf("could not confirm the worker stopped in its owner's launchd domain: %w", err)
+		unloaded, noSession := l.macWorkerUnloaded(ctx)
+		switch {
+		case unloaded:
+		case noSession && errors.Is(unitErr, os.ErrNotExist):
+			// A leftover foreground attachment has no LaunchAgent.
+			checkIdle = s.checkMacWorkerProcessesIdle
+		default:
+			return fmt.Errorf("could not confirm the worker stopped in its owner's launchd domain: %w. Log in as the worker account on this Mac's screen and retry", err)
 		}
 	}
-
-	s := Setup{Layout: l}
 	for started := time.Now(); ; {
-		err := s.checkWorkerIdle(ctx)
+		err := checkIdle(ctx)
 		if !errors.Is(err, errWorkerBusy) {
 			if err == nil && l.OS == "linux" && l.Root == "" {
 				// It isn't loaded when this worker never ran.
@@ -843,7 +850,14 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	if l.Role == "worker" {
 		installed = append(installed, filepath.Join(l.base(), enrolledMarker))
 	}
-	personalMac := l.OS == "darwin" && l.Role == "worker" && cfg.PersonalApp
+	macWorker := l.OS == "darwin" && l.Role == "worker"
+	personalMac := macWorker && cfg.PersonalApp
+	if macWorker && !personalMac {
+		// Keep the settings until a Mac can retry from a partial cleanup.
+		if err := removeMacWorkerState(cfg.StateRoot); err != nil {
+			return err
+		}
+	}
 	if personalMac {
 		if info, err := os.Lstat(l.State()); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			if err := os.Remove(l.State()); err != nil {
@@ -867,7 +881,7 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 			errs = append(errs, err)
 		}
 	}
-	if !personalMac {
+	if !macWorker {
 		errs = append(errs, os.RemoveAll(cfg.StateRoot))
 	}
 	if err := errors.Join(errs...); err != nil {

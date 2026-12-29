@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -110,12 +112,13 @@ func TestPersonalCleanupPreservesUnverifiedData(t *testing.T) {
 
 type interruptedCleanup struct {
 	context.Context
-	checks int
+	checks    int
+	stopAfter int
 }
 
 func (c *interruptedCleanup) Err() error {
 	c.checks++
-	if c.checks > 1 {
+	if c.checks > c.stopAfter {
 		return context.Canceled
 	}
 	return nil
@@ -138,7 +141,7 @@ func TestPersonalCleanupResumesAfterInterruption(t *testing.T) {
 	}
 	cfg := contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}
 	var stderr bytes.Buffer
-	ctx := &interruptedCleanup{Context: t.Context()}
+	ctx := &interruptedCleanup{Context: t.Context(), stopAfter: 1}
 	if err := l.uninstallPersonalData(ctx, cfg, &stderr); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cleanup did not stop after the first file: %v", err)
 	}
@@ -184,6 +187,9 @@ func TestPersonalDataMoveKeepsNewOwnership(t *testing.T) {
 	if _, err := os.Stat(old); !os.IsNotExist(err) {
 		t.Fatalf("move left the old private directory: %v\n%s", err, &stderr)
 	}
+	if records, err := readPersonalData(l); err != nil || len(records) != 1 || records[next] == "" {
+		t.Fatalf("move left the old path in the ownership record: %v, %v", records, err)
+	}
 	if err := l.uninstallPersonalData(t.Context(), contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}, &stderr); err != nil {
 		t.Fatal(err)
 	}
@@ -193,6 +199,13 @@ func TestPersonalDataMoveKeepsNewOwnership(t *testing.T) {
 }
 
 func TestPersonalCleanupReadOnlyDirectory(t *testing.T) {
+	for _, mode := range []os.FileMode{0o000, 0o300, 0o444, 0o555, 0o600} {
+		t.Run(fmt.Sprintf("%03o", mode), func(t *testing.T) { testPersonalCleanupRestrictedDirectory(t, mode) })
+	}
+}
+
+func testPersonalCleanupRestrictedDirectory(t *testing.T, mode os.FileMode) {
+	t.Helper()
 	l := Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}
 	if err := linkPersonalData(l, filepath.Join(t.TempDir(), "data")); err != nil {
 		t.Fatal(err)
@@ -201,7 +214,11 @@ func TestPersonalCleanupReadOnlyDirectory(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "package"), nil, 0o600); err != nil {
+	sub := filepath.Join(dir, "package")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "file"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	outside := t.TempDir()
@@ -212,7 +229,7 @@ func TestPersonalCleanupReadOnlyDirectory(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(dir, "outside")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o555); err != nil {
+	if err := os.Chmod(dir, mode); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
@@ -230,6 +247,13 @@ func TestPersonalCleanupReadOnlyDirectory(t *testing.T) {
 }
 
 func TestPersonalCleanupAfterInterruptedMove(t *testing.T) {
+	for _, switched := range []bool{false, true} {
+		t.Run(fmt.Sprintf("switched=%t", switched), func(t *testing.T) { testPersonalCleanupAfterInterruptedMove(t, switched) })
+	}
+}
+
+func testPersonalCleanupAfterInterruptedMove(t *testing.T, switched bool) {
+	t.Helper()
 	l := Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}
 	if err := linkPersonalData(l, filepath.Join(t.TempDir(), "data")); err != nil {
 		t.Fatal(err)
@@ -249,13 +273,18 @@ func TestPersonalCleanupAfterInterruptedMove(t *testing.T) {
 	if err := l.recordPersonalData(next, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(l.State()); err != nil {
+	if err := os.WriteFile(filepath.Join(next, "partial-cache"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(next, l.State()); err != nil {
-		t.Fatal(err)
+	if switched {
+		if err := os.Remove(l.State()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(next, l.State()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// A move interrupted just after switching the link leaves two paths.
+	// Either side of the atomic switch can leave two destinations.
 	cfg := contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}
 	var stderr bytes.Buffer
 	if err := l.uninstallPersonalData(t.Context(), cfg, &stderr); err != nil {
@@ -335,5 +364,105 @@ func TestMacUninstallRequiresInstallingAccount(t *testing.T) {
 		if err := l.requireMacWorkerOwner(ids[0], ids[1]); err == nil {
 			t.Fatalf("allowed a different account to uninstall: %v", ids)
 		}
+	}
+}
+
+func TestMacUninstallResumesWithRetiredCustody(t *testing.T) {
+	oldService, oldProbe := Service, installProbe
+	t.Cleanup(func() { Service, installProbe = oldService, oldProbe })
+	Service = func(context.Context, string, ...string) error { return nil }
+	installProbe.output = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+
+	for _, personal := range []bool{false, true} {
+		// In the tree below there are five entries at which cleanup checks
+		// cancellation, including the retired directory and the job plan.
+		for stopAfter := 0; stopAfter <= 5; stopAfter++ {
+			t.Run(fmt.Sprintf("personal=%t/step=%d", personal, stopAfter), func(t *testing.T) {
+				l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+				if personal {
+					if err := linkPersonalData(l, filepath.Join(t.TempDir(), "data")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeExitedAttempt(t, l.State())
+				if err := l.end(t.Context()); err != nil {
+					t.Fatalf("first stop could not prove the attempt exited: %v", err)
+				}
+				path, err := filepath.EvalSymlinks(l.State())
+				if err != nil {
+					t.Fatal(err)
+				}
+				folder, err := openPersonalFolder(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := &interruptedCleanup{Context: t.Context(), stopAfter: stopAfter}
+				err = folder.remove(ctx)
+				folder.Close()
+				if stopAfter < 5 && !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected interruption at step %d, got %v", stopAfter, err)
+				}
+				if stopAfter == 5 && err != nil {
+					t.Fatal(err)
+				}
+				retry, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if err := l.end(retry); err != nil {
+					t.Fatalf("retry could not prove the worker stopped: %v", err)
+				}
+				if personal {
+					cfg := contract.NodeConfig{PersonalApp: true, StateRoot: l.State()}
+					if err := l.uninstallPersonalData(retry, cfg, io.Discard); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := removeMacWorkerState(l.State()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("retry left worker data: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func writeExitedAttempt(t *testing.T, state string) {
+	t.Helper()
+	ref := contract.AttemptRef{Job: "fixture", Attempt: 1}
+	root := filepath.Join(state, "attempts", "fixture-1")
+	dirs := contract.AttemptDirs{
+		Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"),
+		Checkpoint: filepath.Join(root, "checkpoint"), Scratch: filepath.Join(root, "scratch"),
+	}
+	// No macOS process can have this PID.
+	const pid = 999999
+	custody := contract.Custody{Ref: ref, Dirs: dirs, Leader: pid, Birth: "exited", Group: fmt.Sprintf("session:%d", pid)}
+	if err := writeJSON(filepath.Join(root, ".myce-plan.json"), map[string]any{"ref": ref, "dirs": dirs}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(state, "custody", "fixture-1.json"), map[string]any{"ref": ref, "dirs": dirs, "custody": custody}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMacUninstallHeadlessAttachment(t *testing.T) {
+	oldService, oldProbe := Service, installProbe
+	t.Cleanup(func() { Service, installProbe = oldService, oldProbe })
+	Service = func(context.Context, string, ...string) error { return launchctlStatus(112) }
+	installProbe.output = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "/bin/launchctl" {
+			return nil, launchctlStatus(112)
+		}
+		return nil, nil
+	}
+	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+	if err := l.end(t.Context()); err != nil {
+		t.Fatalf("headless foreground attachment could not be stopped: %v", err)
+	}
+	if err := writeFile(l.Unit(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.end(t.Context()); err == nil || !strings.Contains(err.Error(), "Log in") {
+		t.Fatalf("headless LaunchAgent uninstall did not say how to retry: %v", err)
 	}
 }

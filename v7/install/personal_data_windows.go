@@ -21,3 +21,7 @@ func (Layout) uninstallPersonalData(context.Context, contract.NodeConfig, io.Wri
 }
 
 func (l Layout) personalDataRecord() string { return "" }
+
+func removeMacWorkerState(string) error {
+	return errors.New("use the Windows personal worker installer")
+}

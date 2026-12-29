@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/worker"
 )
 
@@ -170,20 +171,22 @@ func movePersonalData(ctx context.Context, l Layout, path string, stderr io.Writ
 			if err == nil {
 				defer folder.Close()
 				if os.SameFile(created, folder.info) {
-					_ = folder.remove(context.WithoutCancel(ctx))
+					if err := folder.remove(context.WithoutCancel(ctx)); err == nil {
+						_ = l.forgetPersonalData(dst)
+					}
 				}
 			}
 		}
 	}()
+	if err := l.recordPersonalData(dst, old); err != nil {
+		return err
+	}
 	if err := exec.CommandContext(ctx, "/usr/bin/ditto", old, dst).Run(); err != nil {
 		return fmt.Errorf("copy worker data: %w", err)
 	}
 	diff, err := exec.CommandContext(ctx, "/usr/bin/rsync", "-nrlc", "--delete", "--itemize-changes", old+"/", dst+"/").Output()
 	if err != nil || len(diff) != 0 {
 		return errors.New("the new location did not verify against the original data")
-	}
-	if err := l.recordPersonalData(dst, old); err != nil {
-		return err
 	}
 	next := l.State() + ".move-" + strconv.Itoa(os.Getpid())
 	if err := os.Symlink(dst, next); err != nil {
@@ -194,8 +197,15 @@ func movePersonalData(ctx context.Context, l Layout, path string, stderr io.Writ
 		return err
 	}
 	copied = true
-	if err := cleanPersonalData(ctx, old, id, stderr); err != nil {
+	if err := localfs.SyncParent(l.State()); err != nil {
+		return fmt.Errorf("could not persist the new worker data link; the old copy stays in place: %w", err)
+	}
+	removed, err := cleanPersonalData(ctx, old, id, stderr)
+	if err != nil {
 		return fmt.Errorf("worker data moved; the old copy could not be removed: %w", err)
+	}
+	if removed {
+		return l.forgetPersonalData(old)
 	}
 	return nil
 }
