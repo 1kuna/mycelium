@@ -11,7 +11,7 @@ import (
 
 func TestLegacyEvictionRequiresPrivateCurrentBinding(t *testing.T) {
 	h, _ := replicatedWorker(t)
-	reply := contract.CheckinReply{Binding: &contract.CheckinBinding{Round: 1}, Period: time.Second}
+	reply := contract.CheckinReply{Binding: &contract.CheckinBinding{Round: 1, Term: 1}, Period: time.Second}
 	pairs := []contract.DemandPair{{Key: "file/a"}}
 	h.w.noteEvictionBinding(reply, false)
 	if permit := h.w.guardEviction(h.ctx, pairs); permit != nil {
@@ -33,6 +33,14 @@ func TestLegacyEvictionRequiresPrivateCurrentBinding(t *testing.T) {
 	}
 	if err := permit(0, remove); err != nil || calls != 1 {
 		t.Fatalf("replayed eviction called %d times: %v", calls, err)
+	}
+
+	permit = h.w.guardEviction(h.ctx, pairs)
+	reply.Binding.Term++
+	reply.Binding.Round++
+	h.w.noteEvictionBinding(reply, true)
+	if err := permit(0, remove); err != nil || calls != 1 {
+		t.Fatalf("old term allowed eviction: %d calls, %v", calls, err)
 	}
 
 	permit = h.w.guardEviction(h.ctx, pairs)

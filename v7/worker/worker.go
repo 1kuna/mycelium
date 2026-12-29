@@ -2036,8 +2036,12 @@ func (w *worker) checkin() contract.Checkin {
 		ready = w.keptEnvironments(inv)
 	}
 	var buildStaging map[string]uint64
-	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
-		buildStaging = cache.IsolatedStaging()
+	// An ended cluster only needs a check-in to send the signed move.
+	// Do not make that round wait for a staging-size file read.
+	if w.cfg.Cluster == "" {
+		if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
+			buildStaging = cache.IsolatedStaging()
+		}
 	}
 	var unavailable []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface {

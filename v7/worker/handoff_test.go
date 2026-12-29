@@ -1840,6 +1840,7 @@ func TestFrozenLegacyEvidenceRound(t *testing.T) {
 		h.cycle()
 		c := api.last()
 		c.Evidence = &contract.WorkerVersion{Digest: strings.Repeat("a", 64), Bytes: 123}
+		c.Demand = &contract.DemandProof{Version: contract.DemandVersion{Root: "legacy"}, Digest: "legacy-index"}
 		c.Inventory = nil
 		raw, err := json.Marshal(c)
 		if err != nil {
@@ -1853,10 +1854,50 @@ func TestFrozenLegacyEvidenceRound(t *testing.T) {
 		h.bootQueue(api)
 		api.edit = func(reply *contract.CheckinReply) { reply.Binding.Replayed = true }
 		h.cycle()
-		if sent := api.last(); !sent.Retry || !bytes.Equal(raw, sent.Frozen) || sent.Evidence == nil {
-			t.Fatal("restart lost the pending evidence version")
+		if sent := api.last(); !sent.Retry || !bytes.Equal(raw, sent.Frozen) || sent.Evidence == nil ||
+			sent.Demand == nil || *sent.Demand != *c.Demand {
+			t.Fatal("restart lost the pending evidence version or demand proof")
 		}
 	})
+}
+
+type stalledStagingReads struct {
+	contract.Environments
+	t *testing.T
+}
+
+func (s stalledStagingReads) IsolatedStaging() map[string]uint64 {
+	s.t.Fatal("old-cluster check-in would wait for a staging-size read")
+	return nil
+}
+
+func TestOldClusterChecksInWithoutReadingStagingSizes(t *testing.T) {
+	h, api := replicatedWorker(t)
+	h.w.cfg.Envs = stalledStagingReads{h.w.cfg.Envs, t}
+	h.cycle()
+	if c := api.last(); c.Round == 0 || c.BuildStaging != nil {
+		t.Fatalf("did not send the old-cluster round without staging sizes: %+v", c)
+	}
+}
+
+func TestStartupDiscardsUnownedLaunchPins(t *testing.T) {
+	h, api := replicatedWorker(t)
+	h.crash()
+	pin, _ := pinPath(h.root, contract.LaunchVersion{Digest: strings.Repeat("a", 64), Bytes: 8})
+	if err := os.MkdirAll(filepath.Dir(pin), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{pin, pin + ".partial"} {
+		if err := os.WriteFile(path, []byte("unowned"), 0400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.bootQueue(api)
+	for _, path := range []string{pin, pin + ".partial"} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retained unowned launch at %s: %v", path, err)
+		}
+	}
 }
 
 func TestOversizedLegacyRoundCannotProveCustody(t *testing.T) {
