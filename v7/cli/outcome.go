@@ -198,6 +198,12 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 			head += fmt.Sprintf(" (%s/%s/%s)", t.OS, t.Arch, t.Platform)
 		}
 	}
+	for _, rebuilt := range j.RebuiltBy {
+		if strings.HasSuffix(rebuilt.Form, "/"+contract.FormCUDAOnMetal+"-from-cuda") {
+			head += " (CUDA translated to Metal)"
+			break
+		}
+	}
 	if j.Spec.Logs == "none" || limit <= 0 {
 		return head, "", ""
 	}

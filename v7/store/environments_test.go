@@ -262,3 +262,38 @@ func TestAFailedMoveTriesAgain(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredOptInTranslationSurvivesLegacyRewrite(t *testing.T) {
+	job := &Job{Spec: contract.Spec{Needs: contract.ResourceNeeds{
+		Platform: contract.Platform{Required: []string{"metal"}}, Translate: "cuda",
+	}}}
+	raw, err := json.Marshal(storedRow(job))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model an old queue rewriting the job after reading only the platform.
+	var old struct {
+		Spec struct {
+			Needs struct {
+				Platform contract.Platform `json:"platform"`
+			} `json:"needs"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	if got := old.Spec.Needs.Platform.Required; !reflect.DeepEqual(got, []string{contract.FormCUDAOnMetal}) {
+		t.Fatalf("the old queue would see platform %v", got)
+	}
+	raw, err = json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := DecodeSummary(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(restored.Spec.Needs, job.Spec.Needs) {
+		t.Fatalf("decoded needs = %+v, want %+v", restored.Spec.Needs, job.Spec.Needs)
+	}
+}

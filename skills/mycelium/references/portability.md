@@ -90,25 +90,35 @@ device = torch.device(os.environ.get("MYCE_DEVICE", "cpu"))
 
 `platform: any` accepts every accelerator. `advanced: {allow_cpu_fallback: true}` adds CPU to a GPU entry. `myce run --entry NAME --platform cuda` narrows one run, such as a benchmark, without changing the entry, and keeps it on that maker's GPUs. The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is one uv-locked PyTorch entry for CUDA, XPU and Metal.
 
-### GPUs you did not write for
+### Run a CUDA PyTorch script on a Mac
 
-A PyTorch job locked with `uv.lock` or `requirements.txt` for `cuda` or `xpu`
-also gets derived variants for the other GPU makers. You change nothing.
-When work of the same kind comes round again, Mycelium prepares the new form in idle time, repeats a job in it,
-compares the output files, and uses the form for real work only when they agree.
-`MYCE_PLATFORM`, `MYCE_DEVICE` and `torch.cuda` or `torch.xpu` still name the GPU you wrote for.
+If the change is a few lines, use PyTorch MPS directly and put the Metal
+path in the project. For an unchanged CUDA script, opt in on a plain entry:
 
-To let a form be shown, write the answer to output files as JSON, NumPy,
-safetensors, WAV, PNG or text; keep timings, paths and dates out of them; and
-make runs repeatable. `{"done": true}` proves nothing: the files need at least a few measured figures or a sentence of text. A job whose answer depends on random numbers drawn on the GPU stays on the GPU it was written for.
-Declare your own variant when you have one: it is used instead. Production jobs, and jobs compared against a `reference`, never use a derived variant.
-If a later check finds a form wrong, `myce status --project PROJECT` lists the finished jobs that `must not be used` and how to run each again as written.
+```yaml
+needs: {platform: metal, translate: cuda}
+environment: {lock_file: requirements.txt, python: "3.12"}
+run: {command: [python, evaluate.py]}
+```
 
-An extension's derived variants must pass its own `checks.qualification` and baseline on each card first. To make that possible:
+Use a lock with PyTorch packages for Apple silicon. The result records
+that CUDA was translated to Metal. Use public or synthetic inputs for
+experiments. Production jobs, private data and projects with data residency
+rules cannot use this route.
 
-- Declare every environment the program uses in `environments`. One built by hand on a machine can't be rebuilt elsewhere.
-- Bring models as declared inputs or public downloads, not a folder that must already exist on one machine.
-- Have the check write its numbers, with `measure: numeric` and a tolerance. An exact baseline, or a hash of times or confidences, passes only on the GPU it was recorded on.
+Before relying on translation, run one comparison against a known-good
+result using the same frozen input. For exact output, run the script with
+the same lock and requirements:
+
+```sh
+myce run --needs '{platform: metal, translate: cuda}' --lock requirements.txt \
+  --qualify --reference answer.json=../known-good.json --summary -- python evaluate.py
+```
+
+For a result that varies numerically, use the project's result check with
+tolerances based on its own runs. Compare again after changing the program,
+model, lock or backend. Training results were close but not identical, and
+one small training test ended noticeably different.
 
 ## A variant per backend
 

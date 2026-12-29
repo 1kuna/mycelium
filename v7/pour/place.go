@@ -282,7 +282,7 @@ func (p *pass) shape(j *job) string {
 func (j *job) shaped() string {
 	v := j.v
 	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" ||
-		v.Running != nil || v.Replica || v.ResidentStage || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" {
+		v.Running != nil || v.Replica || v.ResidentStage || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" || v.TranslationBlocker != "" {
 		return v.ID
 	}
 	var b strings.Builder

@@ -25,6 +25,9 @@ func gb(v float64) uint64 { return uint64(v * (1 << 30)) }
 // needs and checks that go with it. Hard facts only; which variant runs
 // where is the planner's cost. A contract.VariantCompiler.
 func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
+	if err := s.ValidateTranslation(); err != nil {
+		return nil, err
+	}
 	gpuErr := validateGPU(s.Needs.GPU)
 	if s.Extension != "" || s.ExtensionDigest != "" || e != nil {
 		vars, err := extensionVariants(s, e)
@@ -83,12 +86,29 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		}
 		recipe = &r
 	}
+	targets := targetsFor(s.Targets, platforms)
+	if s.Needs.Translate != "" {
+		if !usesTorch(recipe) {
+			return nil, invalid("job_translation_invalid", "CUDA translation requires a Mac-compatible PyTorch lock")
+		}
+		for _, t := range targets {
+			if t.OS != "" && t.OS != "darwin" || t.Arch != "" && t.Arch != "arm64" {
+				return nil, invalid("job_translation_invalid", "CUDA translation requires Apple silicon and Metal")
+			}
+		}
+		if len(targets) != 0 {
+			targets = []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "metal"}}
+		}
+	}
 	var out []contract.Variant
 	var nodeTargetOK bool
-	for _, t := range targetsFor(s.Targets, platforms) {
+	for _, t := range targets {
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
 			Isolation: s.Isolation, Tools: n.Tools, Sidecars: len(s.Run.Sidecars) != 0 || s.Execution != nil && len(s.Execution.Sidecars) != 0}
+		if s.Needs.Translate != "" {
+			v.Form = &contract.Form{Kind: contract.FormCUDAOnMetal, From: "cuda"}
+		}
 		if tools := s.Run.PlatformTools[t.Platform]; len(tools) > 0 {
 			v.Tools = slices.Clone(v.Tools)
 			for _, tool := range tools {
@@ -126,6 +146,9 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	}
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
+	}
+	if s.Needs.Translate != "" {
+		return out, nil
 	}
 	return append(out, gpuForms(s, nil, out)...), nil
 }

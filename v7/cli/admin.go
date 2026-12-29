@@ -486,6 +486,9 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body advice
 		if err := json.Unmarshal(raw, &report); err != nil || report == nil {
 			return errors.New("invalid resolve response")
 		}
+		if body.Spec != nil && body.Spec.Needs.Translate != "" && !report.TranslationChecked {
+			return errors.New("update the queue before checking opt-in CUDA translation")
+		}
 		if body.summary {
 			return printResolveSummary(s, report, body.Discovery)
 		}

@@ -805,6 +805,9 @@ func (i Inventory) ComparisonFingerprint(v Variant) string {
 		return ""
 	}
 	base := i.Fingerprint + "/" + i.BinarySHA256
+	if v.Form != nil && v.Form.Kind == FormCUDAOnMetal {
+		base += "/" + i.FormVersion
+	}
 	// The same lock can run as an isolated image or as a local
 	// installation. Worker capability selects the implementation.
 	// Eviction alone only changes the cost of preparing it again.
@@ -1466,6 +1469,8 @@ const (
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
 	CheckoutMemory WorkKey `json:"-"`
+
+	TranslationBlocker string `json:",omitempty"` // why current policy forbids this translation opt-in
 
 	ProductionHelper bool `json:"-"` // an upstream job that production needs
 

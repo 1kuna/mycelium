@@ -102,7 +102,7 @@ func (w *txn) setTrials(fn func(store.Trial) (store.Trial, bool)) {
 // runs again as written; if it fails there too, the job is at fault.
 func (q *Queue) formFault(a *store.Attempt, outcome contract.Outcome, cause *contract.Cause) string {
 	variants := q.variants[a.Ref.Job]
-	if a.Variant < 0 || a.Variant >= len(variants) || variants[a.Variant].Form == nil || cause == nil {
+	if a.Variant < 0 || a.Variant >= len(variants) || variants[a.Variant].Form == nil || variants[a.Variant].Form.Kind == contract.FormCUDAOnMetal || cause == nil {
 		return ""
 	}
 	if cause.Code == contract.CauseFormRefused {
@@ -420,7 +420,7 @@ func (q *Queue) forProduction() map[string]bool {
 // formWithdrawn reports a rebuilt run whose result may not be used: its form
 // was refused, or production came to wait for it.
 func (q *Queue) formWithdrawn(j *store.Job, a *store.Attempt) bool {
-	return j.Trial == nil && !contract.WrittenKey(a.VariantKey) &&
+	return j.Trial == nil && j.Spec.Needs.Translate == "" && !contract.WrittenKey(a.VariantKey) &&
 		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || takenBack(j, q.forProduction()) != "")
 }
 

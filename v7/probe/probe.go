@@ -116,6 +116,9 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	inv.Kind = kind(devices)
 	if len(devices) > 0 {
 		inv.Forms, inv.FormVersion = []string{contract.FormGPU}, anygpu.Version()
+		if inv.Kind.OS == "darwin" && inv.Kind.Arch == "arm64" && slices.Contains(inv.Kind.Platforms, "metal") {
+			inv.Forms = append(inv.Forms, contract.FormCUDAOnMetal)
+		}
 	}
 	inv.Fingerprint = keptFingerprint(p.cfg.StateRoot, inv, osVersion())
 	p.mu.Lock()
