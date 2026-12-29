@@ -1512,7 +1512,10 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	return reading, nil
 }
 
-const reportBuildStopAfter = 5 * time.Second
+const (
+	reportBuildStopAfter   = 5 * time.Second
+	escalateBuildStopAfter = 5 * time.Minute
+)
 
 func (c *Cache) stopOrdinaryBuild(ctx context.Context, ref contract.AttemptRef, p contract.Process, done <-chan contract.Exit) contract.Exit {
 	since := c.clock.Now()
@@ -1528,9 +1531,24 @@ func (c *Cache) stopOrdinaryBuild(ctx context.Context, ref contract.AttemptRef, 
 		Reason: "the ordinary installer stop has not returned"}
 	c.buildStops.set(pending, report)
 	defer c.buildStops.set(pending, Leftover{})
-	<-pending.KillReturned
+	if returned, _ := pending.StopResult(); !returned {
+		select {
+		case <-pending.KillReturned:
+		case <-c.clock.After(escalateBuildStopAfter - c.clock.Now().Sub(since)):
+			if returned, _ := pending.StopResult(); !returned {
+				report.NeedsOperator = true
+				report.Reason = "the ordinary installer stop has not returned after five minutes"
+				c.buildStops.set(pending, report)
+			}
+			<-pending.KillReturned
+		}
+	}
+	report.NeedsOperator = false
 	report.Reason = "the ordinary installer has not exited after its stop request"
-	if pending.stopErr != nil {
+	switch {
+	case pending.Stuck():
+		report.Reason = StuckInstaller
+	case pending.stopErr != nil:
 		report.NeedsOperator = true
 		report.Reason = "the ordinary installer stop did not clear the process tree"
 		var failure *contract.CauseError

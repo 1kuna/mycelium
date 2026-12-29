@@ -113,6 +113,11 @@ type computeMemory struct {
 	err   error
 }
 
+func (c computeMemory) omitsPID(pid int) bool {
+	_, seen := c.byPID[pid]
+	return c.err == nil && !seen
+}
+
 // readComputeMemory runs once per sample, including on unified CUDA hosts.
 func readComputeMemory(ctx context.Context) computeMemory {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // a wedged driver must not hang the sampler

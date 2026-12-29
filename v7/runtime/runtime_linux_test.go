@@ -935,7 +935,7 @@ func TestStoppedSubreaperWaitsForInFlightForks(t *testing.T) {
 	check := func(want bool) {
 		t.Helper()
 		previous := g.reaper
-		pids, err := g.matchMembers(table, func(int, string) (bool, error) { return true, nil }, false)
+		pids, err := g.matchMembers(table, func(int, string) (bool, error) { return true, nil }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1168,7 +1168,7 @@ func TestSharedHostNiceFallback(t *testing.T) {
 // parent number. No PID allocation or signalling is needed on the test host.
 func TestSessionRejectsAmbiguousParentNumber(t *testing.T) {
 	for _, parentReplacedBeforeRead := range []bool{false, true} {
-		for _, sampling := range []bool{false, true} {
+		for _, canOmit := range []func(int) bool{nil, omitAnyNewMember} {
 			g := newSessionGroup(10, nil)
 			g.birth = "100"
 			table := []procInfo{
@@ -1181,9 +1181,9 @@ func TestSessionRejectsAmbiguousParentNumber(t *testing.T) {
 					t.Fatalf("unexpected parent verification: %d %s", pid, birth)
 				}
 				return parentReplacedBeforeRead, nil
-			}, sampling)
+			}, canOmit)
 			if slices.Contains(pids, 12) || !errors.Is(err, errUnprovenMember) || g.known[12] != "" {
-				t.Fatalf("ambiguous parent authorized a process (sampling=%t): pids=%v known=%v err=%v", sampling, pids, g.known, err)
+				t.Fatalf("ambiguous parent authorized a process (sampling=%t): pids=%v known=%v err=%v", canOmit != nil, pids, g.known, err)
 			}
 		}
 	}
@@ -1276,27 +1276,70 @@ func TestSessionIgnoresYoungProcessOnlyWhileSampling(t *testing.T) {
 		{pid: 11, ppid: 10, sid: 10, birth: "200", recent: true},
 	}
 	alive := func(int, string) (bool, error) { return true, nil }
-	pids, err := g.matchMembers(table, alive, true)
+	pids, err := g.matchMembers(table, alive, omitAnyNewMember)
 	if err != nil || !slices.Equal(pids, []int{10}) || g.known[11] != "" {
 		t.Fatalf("sampling a young process: pids=%v known=%v err=%v", pids, g.known, err)
 	}
-	pids, err = g.matchMembers(table, alive, false)
+	pids, err = g.matchMembers(table, alive, nil)
 	if !errors.Is(err, errUnprovenMember) || !slices.Equal(pids, []int{10}) || g.known[11] != "" {
 		t.Fatalf("strict census forgot a young process: pids=%v known=%v err=%v", pids, g.known, err)
 	}
+	// Even a row with zero bytes can be a CUDA context. Omit only a PID
+	// absent from the compute snapshot, never an unproven GPU holder.
+	cuda := computeMemory{byPID: map[int]map[string]gpuReading{11: {"0000:01:00.0": {}}}}
+	pids, err = g.matchMembers(table, alive, cuda.omitsPID)
+	if !errors.Is(err, errUnprovenMember) || !slices.Equal(pids, []int{10}) || g.known[11] != "" {
+		t.Fatalf("sampling an unproven GPU holder: pids=%v known=%v err=%v", pids, g.known, err)
+	}
 	table[1].recent = false
-	pids, err = g.matchMembers(table, alive, true)
+	pids, err = g.matchMembers(table, alive, omitAnyNewMember)
 	if err != nil || !slices.Equal(pids, []int{10, 11}) || g.known[11] != "200" {
 		t.Fatalf("sampling a mature process: pids=%v known=%v err=%v", pids, g.known, err)
 	}
 }
 
+type procTaskReadFailure struct {
+	fs.FS
+	err error
+}
+
+func (p procTaskReadFailure) ReadDir(path string) ([]fs.DirEntry, error) {
+	return nil, &fs.PathError{Op: "readdir", Path: path, Err: p.err}
+}
+
+func TestProcTaskReadDisappeared(t *testing.T) {
+	for _, err := range []error{syscall.ENOENT, syscall.ESRCH, syscall.EACCES} {
+		t.Run(err.Error(), func(t *testing.T) {
+			want := err
+			if want == syscall.ENOENT {
+				want = syscall.ESRCH
+			}
+			if _, err := readProcTasks(procTaskReadFailure{err: err}); err != want && (want != syscall.EACCES || !errors.Is(err, want)) {
+				t.Fatalf("task directory read returned %v, want %v", err, want)
+			}
+		})
+	}
+}
+
+func TestSessionGPUReadingDuringForks(t *testing.T) {
+	for _, loops := range []int{8, 32} {
+		t.Run(strconv.Itoa(loops), func(t *testing.T) {
+			testSessionReadingDuringForks(t, loops, true)
+		})
+	}
+}
+
 func TestSessionReadingDuringForks(t *testing.T) {
+	testSessionReadingDuringForks(t, 16, false)
+}
+
+func testSessionReadingDuringForks(t *testing.T, loops int, gpu bool) {
+	t.Helper()
 	s := spec(t, `
 sleep 60 &
 echo "$!" > mature
 i=0
-while [ "$i" -lt 16 ]; do
+while [ "$i" -lt "$0" ]; do
 	(while :; do /bin/true; done) &
 	i=$((i + 1))
 done
@@ -1304,6 +1347,11 @@ done
 wait
 `)
 	s.Isolation = "unsandboxed"
+	s.Command = append(s.Command, strconv.Itoa(loops))
+	dev := contract.Device{ID: "fixture", Identity: "0000:01:00.0", Platform: "cuda"}
+	if gpu {
+		s.Devices = []contract.Device{dev}
+	}
 	p := start(t, New(Config{}), s).(*process)
 	g := p.g.(*sessionGroup)
 	waitFor(t, "fork loops", func() bool {
@@ -1324,10 +1372,27 @@ wait
 		defer g.mu.Unlock()
 		return g.used.live[mature].ram > 0
 	})
-	for i := range 100 {
-		r, err := p.Reading()
-		if err != nil || !r.Clean || r.Footprint["ram"] == 0 || r.HighWater["ram"] == 0 {
-			t.Fatalf("reading %d lost memory accounting: clean=%t ram=%d peak=%d: %v", i, r.Clean, r.Footprint["ram"], r.HighWater["ram"], err)
+	var cuda computeMemory
+	const deviceBytes = 64 << 20
+	if gpu {
+		cuda.byPID = map[int]map[string]gpuReading{mature: {dev.Identity: {bytes: deviceBytes}}}
+	}
+	failures := map[string]int{}
+	for range 100 {
+		r, err := p.reading(cuda)
+		switch {
+		case err != nil:
+			failures[err.Error()]++
+		case r.Footprint["ram"] == 0 || r.HighWater["ram"] == 0:
+			failures["missing RAM reading"]++
+		case gpu && r.Footprint[dev.ID] != deviceBytes:
+			failures["missing device reading for the mature member"]++
 		}
+	}
+	p.mu.Lock()
+	clean := p.clean
+	p.mu.Unlock()
+	if len(failures) != 0 || !clean {
+		t.Fatalf("accounting stayed clean=%t, failures in 100 samples: %v", clean, failures)
 	}
 }
