@@ -95,8 +95,9 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	}
 	statusText, _ := call("status", j.ID)
 	wait, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{j.ID}})
-	if err != nil || len(wait.Jobs) != 1 || !slices.Equal(wait.Jobs[0].VariantAdvice, got.VariantAdvice) {
-		t.Fatalf("wait differs from status: %+v %v", wait, err)
+	planAdvice := got.VariantAdvice[len(got.Portability.Comparisons):]
+	if err != nil || len(wait.Jobs) != 1 || !slices.Equal(wait.Jobs[0].VariantAdvice, planAdvice) {
+		t.Fatalf("wait advice differs from the plan's %v: %+v %v", planAdvice, wait, err)
 	}
 	if !strings.Contains(statusText, j.ID+" queued") || strings.Contains(statusText, "Portability:") ||
 		strings.Contains(statusText, impact) || !strings.Contains(strings.Join(got.VariantAdvice, " "), impact) {
@@ -131,8 +132,12 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	}
 	current := health()
 	check(current, true)
+	if len(planAdvice) == 0 || len(current.Waiting) != 1 || !slices.Equal(current.Waiting[0].VariantAdvice, planAdvice) {
+		t.Fatalf("health advice differs from the plan's %v: %+v", planAdvice, current.Waiting)
+	}
 	healthText, _ := call("health", "--project", "alpha")
-	if !strings.Contains(healthText, impact) || !strings.Contains(healthText, j.ID) || strings.Contains(healthText, beta) || !strings.Contains(healthText, "idle device or CPU pool hours these gaps kept you from") {
+	if !strings.Contains(healthText, planAdvice[0]) || strings.Contains(healthText, impact) || !strings.Contains(healthText, j.ID) ||
+		strings.Contains(healthText, beta) || !strings.Contains(healthText, "idle device or CPU pool hours these gaps kept you from") {
 		t.Fatalf("health: %s", healthText)
 	}
 	if _, err := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project); err != nil {

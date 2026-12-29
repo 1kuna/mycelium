@@ -322,8 +322,7 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	}
 	e.open()
 	q := e.q
-	// Check-ins should exercise custody without publishing a background
-	// plan that can replace the view's advice hook.
+	// Keep background planning out of the check-in during the view.
 	q.mu.Lock()
 	q.planning = true
 	q.mu.Unlock()
@@ -353,22 +352,17 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	})
 	t.Run("check-in during view", func(t *testing.T) {
 		e.checkin("m0", "s")
-		// Stop the view in advisory work, between live projection and
-		// the retained read. A check-in must already have the queue free.
-		entered, resume := make(chan struct{}), make(chan struct{})
-		q.mu.Lock()
-		q.portAdvice = func(id string, advice []string) []string {
-			if id == "fan000" {
-				close(entered)
-				<-resume
-			}
-			return advice
-		}
-		q.mu.Unlock()
-		done := make(chan struct{})
+		// Keep the view in its retained read while checking in. It must
+		// already have released the queue lock.
+		q.retained.mu.Lock()
+		entered, done := make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(done)
-			v, err := q.View(e.ctx)
+			q.mu.RLock()
+			v, err := q.view(e.clock.Now(), q.eventCursor(), func() {
+				q.mu.RUnlock()
+				close(entered)
+			})
 			if err != nil {
 				t.Error(err)
 				return
@@ -376,19 +370,13 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 			checkView(t, v)
 		}()
 		defer func() {
-			close(resume)
+			q.retained.mu.Unlock()
 			<-done
-			q.mu.Lock()
-			q.portAdvice = nil
-			q.mu.Unlock()
 		}()
-		select {
-		case <-entered:
-		case <-done:
-			t.Fatal("view did not reach fan-out advice")
-		}
+		<-entered
+
 		if !q.mu.TryLock() {
-			t.Fatal("view held the queue lock during fan-out advice")
+			t.Fatal("view held the queue lock during the retained read")
 		}
 		q.mu.Unlock()
 		reply, err := q.Checkin(e.ctx, contract.Checkin{Machine: "m0", Session: "s"})
