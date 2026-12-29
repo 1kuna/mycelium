@@ -38,13 +38,15 @@ func Register(in contract.Extension) (contract.Extension, error) {
 	}
 	d := yaml.NewDecoder(bytes.NewReader(in.Files["extension.yaml"]))
 	d.KnownFields(true)
-	if err := d.Decode(&x); err != nil {
+	var authored extensionYAML
+	if err := d.Decode(&authored); err != nil {
 		return x, fmt.Errorf("extension.yaml: %w", err)
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF {
 		return x, errors.New("expected one extension description")
 	}
+	x = authored.extension()
 	x.Files = in.Files
 	if err := validate(x); err != nil {
 		return x, err
@@ -78,11 +80,11 @@ func Register(in contract.Extension) (contract.Extension, error) {
 }
 
 func validate(x contract.Extension) error {
-	if err := contract.ValidateIsolation(x.Isolation, x.Reason); err != nil {
-		return err
+	if x.Isolation != "" && x.Isolation != "sandboxed" && x.Isolation != "ci" && x.Isolation != "unsandboxed" {
+		return errors.New("isolation must be sandboxed, ci or unsandboxed")
 	}
-	if x.Isolation == "" && x.Reason != "" {
-		return errors.New("reason requires an explicit isolation mode")
+	if x.Isolation == "unsandboxed" && strings.TrimSpace(x.Reason) == "" || x.Isolation == "" && x.Reason != "" {
+		return errors.New("isolation: unsandboxed requires a reason, and a reason requires an explicit isolation mode")
 	}
 	seen := map[string]bool{}
 	for _, o := range x.Outputs {

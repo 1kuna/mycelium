@@ -69,6 +69,12 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 	if err := strict(data, &a); err != nil {
 		return a, err
 	}
+	var fields struct {
+		Entries map[string]authoredFields `yaml:"entries"`
+	}
+	if err := yaml.Unmarshal(data, &fields); err != nil {
+		return a, err
+	}
 	if a.Schema == 0 {
 		a.Schema = 1
 	}
@@ -90,7 +96,7 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 		if !nameRule.MatchString(name) {
 			return a, fmt.Errorf("invalid entry name %q", name)
 		}
-		if err := foldAuthored(&e.Spec); err != nil {
+		if err := e.FoldAuthoredAdvanced(); err != nil {
 			return a, fmt.Errorf("entry %s: %w", name, err)
 		}
 		a.Entries[name] = e
@@ -139,13 +145,22 @@ func refuseFlatBesideVariants(data []byte) error {
 	return nil
 }
 
+func validIsolation(mode, reason string) error {
+	switch {
+	case mode != "" && mode != "sandboxed" && mode != "ci" && mode != "unsandboxed":
+		return errors.New("isolation must be sandboxed, ci or unsandboxed")
+	case mode == "unsandboxed" && strings.TrimSpace(reason) == "":
+		return errors.New("isolation: unsandboxed requires a nonempty reason")
+	case mode == "" && reason != "":
+		return errors.New("reason requires an explicit isolation mode")
+	}
+	return nil
+}
+
 func (e entry) validate() error {
 	s := e.Spec
-	if err := contract.ValidateIsolation(s.Isolation, s.Reason); err != nil {
+	if err := validIsolation(s.Isolation, s.Reason); err != nil {
 		return err
-	}
-	if s.Isolation == "" && s.Reason != "" {
-		return errors.New("reason requires an explicit isolation mode")
 	}
 	if e.Version != "" && !nameRule.MatchString(e.Version) {
 		return errors.New("version must be a native version label of at most 64 characters")
@@ -174,7 +189,7 @@ func (e entry) validate() error {
 		if len(command) == 0 || command[0] == "" {
 			return errors.New("declare application argv before result checks or appended arguments")
 		}
-		if len(s.Targets) == 0 && s.EffectiveClass() == "production" {
+		if len(s.Targets) == 0 && production(s) {
 			return errors.New(productionTargets)
 		}
 	}
@@ -245,6 +260,9 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 		e.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}}
 	}
 	p := selected{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass}
+	// A pipeline in an adapter contributes to the canonical key below.
+	// Only batch files submit pipeline jobs.
+	p.Pipeline = nil
 	p.Project = a.Project
 	if p.Name == "" {
 		p.Name = name
@@ -271,10 +289,13 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 		}
 	}
 	// The canonical selected authoring, apart from its frozen bytes.
-	value, err := keyOrder(e, specFields, "")
-	if err != nil {
+	value := &yaml.Node{}
+	if err := value.Encode(e); err != nil {
 		return p, err
 	}
+	orderJob(value)
+	orderVariants(value, "")
+	var err error
 	p.canonical, err = yaml.Marshal(struct {
 		Project string     `yaml:"project"`
 		Name    string     `yaml:"entry"`
@@ -308,13 +329,20 @@ func (p *selected) native(name string, e entry) error {
 			return fmt.Errorf("each variant requires its authored extension:%s baseline", x.Name)
 		}
 		run := v.Execution
+		run.Sidecars = nilIfEmpty(run.Sidecars)
 		environments := maps.Clone(v.Environments)
 		for name, r := range environments {
 			r.Platform = v.Target.Platform
 			environments[name] = r
 		}
 		run.Main.Command = checkedCommand(run.Main.Command, v.Checks.Result)
-		x.Variants = append(x.Variants, contract.ExtensionVariant{Quality: v.Quality, Target: v.Target, Needs: v.Needs, Environments: environments,
+		quality := maps.Clone(v.Quality)
+		for name, byPlatform := range quality {
+			if byPlatform == nil {
+				quality[name] = map[string]contract.QualityMeasurement{}
+			}
+		}
+		x.Variants = append(x.Variants, contract.ExtensionVariant{Quality: quality, Target: v.Target, Needs: v.Needs, Environments: environments,
 			Execution: run, Setup: v.Setup, Check: v.Checks.Qualification, Baselines: v.Baselines, References: v.References})
 		p.Targets = append(p.Targets, v.Target)
 	}

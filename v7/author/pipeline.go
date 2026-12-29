@@ -14,6 +14,7 @@ func lowerStages(p *contract.PipelineSpec, path string) error {
 	if p == nil {
 		return nil
 	}
+	p.Stages = nilIfEmpty(p.Stages)
 	for i := range p.Stages {
 		name, job := p.Stages[i].Name, &p.Stages[i].Job
 		if len(job.Inputs) != 0 {
@@ -25,13 +26,14 @@ func lowerStages(p *contract.PipelineSpec, path string) error {
 		if job.Pipeline != nil {
 			return fmt.Errorf("pipeline stage %q contains a pipeline", name)
 		}
-		if err := foldAuthored(job); err != nil {
+		if err := job.FoldAuthoredAdvanced(); err != nil {
 			return fmt.Errorf("pipeline stage %q: %w", name, err)
 		}
 		if err := attachLock(&job.Environment, filepath.Dir(path)); err != nil {
 			return fmt.Errorf("pipeline stage %q: %w", name, err)
 		}
 		normalizeRequirements(&job.Environment)
+		submittedJob(job)
 	}
 	return nil
 }

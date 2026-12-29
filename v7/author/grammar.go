@@ -5,7 +5,10 @@ package author
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
+
+	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
 )
@@ -67,12 +70,74 @@ type source struct {
 	Snapshot      string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`
 }
 
-// foldAuthored validates worker data before preview or submission can read inputs.
-func foldAuthored(s *contract.Spec) error {
-	if err := s.FoldAdvanced(nil); err != nil {
+// authoredFields checks the few places where the input grammar is narrower
+// than the queue type. The strict decode checks every other field and type.
+// Follow stage jobs, where the same rules apply. Pipeline task file references
+// and registered extension manifests already use the queue's full FileRef.
+type authoredFields struct {
+	Files  authoredManifest `yaml:"files"`
+	Assets authoredManifest `yaml:"assets"`
+	Shared map[string]struct {
+		Manifest authoredManifest `yaml:"manifest"`
+	} `yaml:"shared_inputs"`
+	Diagnostics *struct {
+		Reports []map[string]yaml.Node `yaml:"reports"`
+	} `yaml:"diagnostics"`
+	Pipeline *struct {
+		Stages []struct {
+			Job authoredFields `yaml:"job"`
+		} `yaml:"stages"`
+	} `yaml:"pipeline"`
+}
+
+type authoredManifest struct{}
+
+func (*authoredManifest) UnmarshalYAML(n *yaml.Node) error {
+	var files map[string]map[string]yaml.Node
+	if err := n.Decode(&files); err != nil {
 		return err
 	}
-	return contract.ValidateWorkerData(s.WorkerData)
+	for name, ref := range files {
+		if field, ok := ref["executable"]; ok {
+			return fmt.Errorf("line %d: field executable is not allowed in the file manifest for %q", field.Line, name)
+		}
+	}
+	return nil
+}
+
+func production(s contract.Spec) bool { return s.Class == "production" || s.Priority == "production" }
+
+// submittedJob preserves the empty values used when the authoring grammar
+// was lowered to a queued job. The key still sees the authored values.
+func submittedJob(s *contract.Spec) {
+	s.Targets = nilIfEmpty(s.Targets)
+	s.Run.Sidecars = nilIfEmpty(s.Run.Sidecars)
+	s.KeepOnFailure = nilIfEmpty(s.KeepOnFailure)
+	if s.Execution != nil {
+		e := *s.Execution
+		e.Sidecars = nilIfEmpty(e.Sidecars)
+		s.Execution = &e
+	}
+	if s.Diagnostics != nil {
+		s.Diagnostics = &contract.Diagnostics{Reports: nilIfEmpty(s.Diagnostics.Reports)}
+	}
+	if s.FanOut != nil {
+		f := *s.FanOut
+		f.Pieces = nilIfEmpty(f.Pieces)
+		s.FanOut = &f
+	}
+	if s.ResumeCompatibility != nil {
+		r := *s.ResumeCompatibility
+		r.Targets = nilIfEmpty(r.Targets)
+		s.ResumeCompatibility = &r
+	}
+}
+
+func nilIfEmpty[S ~[]E, E any](s S) S {
+	if len(s) == 0 {
+		return nil
+	}
+	return s
 }
 
 func zero(v any) bool { return reflect.ValueOf(v).IsZero() }

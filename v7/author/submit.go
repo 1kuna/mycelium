@@ -99,7 +99,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		}
 		p.Deadline = &d
 	}
-	if p.Native == nil && len(p.Targets) == 0 && p.EffectiveClass() == "production" {
+	if p.Native == nil && len(p.Targets) == 0 && production(p.Spec) {
 		return nil, refusal(64, "entry_invalid: "+productionTargets)
 	}
 	if o.OS != "" {
@@ -354,7 +354,7 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 	p, root := &pl.selected, pl.root
 	var err error
 	if p.Source.Git == "HEAD" {
-		if p.Source.Git, p.sent, err = worktree(ctx, root, p.Source, p.EffectiveClass() == "production"); err != nil {
+		if p.Source.Git, p.sent, err = worktree(ctx, root, p.Source, production(p.Spec)); err != nil {
 			var r *Refusal
 			if errors.As(err, &r) {
 				return "", refusal(r.Code, "entry_source_invalid: "+r.Message)
@@ -543,6 +543,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	}
 	s.SubmissionKey = key
 	normalizeRequirements(&s.Environment)
+	submittedJob(&s)
 	out.spec = s
 	return out, nil
 }

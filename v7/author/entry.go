@@ -285,7 +285,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if e.Targets, err = narrowTargets(suite.targets, cmd.OS); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	if err := foldAuthored(&e.Spec); err != nil {
+	if err := e.FoldAuthoredAdvanced(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
 	if !production && suite.supplies("go") {
@@ -898,23 +898,15 @@ func Batch(path string) (contract.Submission, error) {
 	return decodeBatch(data, path)
 }
 
-// admissible runs the queue's job checks for offline spec validation.
-func admissible(s contract.Spec) error {
-	var err error
-	if s.Pipeline != nil {
-		_, _, err = s.PreparePipeline()
-	} else {
-		_, err = s.PrepareJob()
-	}
-	return err
-}
-
 func decodeBatch(data []byte, path string) (contract.Submission, error) {
 	var s contract.Spec
 	if err := strict(data, &s); err != nil {
 		return contract.Submission{}, err
 	}
-	if err := foldAuthored(&s); err != nil {
+	if err := yaml.Unmarshal(data, &authoredFields{}); err != nil {
+		return contract.Submission{}, err
+	}
+	if err := s.FoldAuthoredAdvanced(); err != nil {
 		return contract.Submission{}, err
 	}
 	if s.Pipeline == nil {
@@ -926,7 +918,12 @@ func decodeBatch(data []byte, path string) (contract.Submission, error) {
 	}
 	normalizeRequirements(&s.Environment)
 	s.AuthoringOrigin = "job_spec"
-	return contract.Submission{Spec: s, LocalInputs: s.Inputs}, lowerStages(s.Pipeline, path)
+	submittedJob(&s)
+	err := lowerStages(s.Pipeline, path)
+	if err != nil {
+		s.Pipeline = nil
+	}
+	return contract.Submission{Spec: s, LocalInputs: s.Inputs}, err
 }
 
 // Command lowers `myce run -- CMD`: a CPU command unless gpu names an
@@ -1001,19 +998,20 @@ func Check(path, entry string) error {
 			return refusal(64, "adapter_invalid: "+err.Error())
 		}
 		if entry != "" {
-			p, err := a.selectEntry(entry, "")
-			if err == nil && p.Native == nil {
-				err = admissible(p.Spec)
-			}
-			if err != nil {
+			if _, err = a.selectEntry(entry, ""); err != nil {
 				return refusal(64, "adapter_invalid: "+err.Error())
 			}
 		}
 		return nil
 	}
 	sub, err := decodeBatch(data, path)
-	if err == nil {
-		err = admissible(sub.Spec)
+	if err != nil {
+		return err
+	}
+	if sub.Spec.Pipeline != nil {
+		_, _, err = sub.Spec.PreparePipeline()
+	} else {
+		_, err = sub.Spec.PrepareJob()
 	}
 	return err
 }

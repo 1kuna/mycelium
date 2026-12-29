@@ -19,7 +19,11 @@ const (
 		model_snapshots diagnostics keep_on_failure disk after targets require_target fan_out workload submission_key files
 		args size_hint memory_limit_gb inputs outputs name project priority job_priority class logs deadline run needs
 		execution extension extension_digest environment excluded_machines allowed_machines start_by start_window
-		give_up_at expected_minutes resumable resume_compatibility preemptible`
+		give_up_at expected_minutes resumable resume_compatibility preemptible advanced`
+	stageFields    = "queue_limit name job batch from idle_timeout"
+	advancedFields = `checkpoint worker_data allow_cpu_fallback exclusive exclusive_device resumable resume_compatibility
+		preemptible isolation reason wall_time checkpoint_grace give_up_at expected_minutes start_by start_window disk
+		size_hint memory_limit_gb pin allowed_machines excluded_machines requirement_reasons require_target logs keep_on_failure`
 	runFields       = "memory_gb command workdir env sidecars"
 	needsFields     = `tools network memory gpu cpu_cores memory_gb host_memory_gb min_host_memory_gb min_device_memory_gb min_cpu_cores platform`
 	gpuFields       = "count devices shardable"
@@ -29,19 +33,10 @@ const (
 	recipeFields  = "manifest environment backend python lock_file binary build"
 )
 
-// keyOrder encodes v with its fields, and those of the recipes in it, in the
-// order keys were always derived from. Unlisted fields follow in v's order.
-func keyOrder(v any, fields, variantFields string) (*yaml.Node, error) {
-	n := &yaml.Node{}
-	if err := n.Encode(v); err != nil {
-		return nil, err
-	}
-	reorder(n, fields)
-	reorder(child(n, "run"), runFields)
-	reorderNeeds(n)
+func orderVariants(n *yaml.Node, fields string) {
 	if variants := child(n, "variants"); variants != nil {
 		for _, variant := range variants.Content {
-			reorder(variant, variantFields)
+			reorder(variant, fields)
 			reorderNeeds(variant)
 			if environments := child(variant, "environments"); environments != nil {
 				for i := 1; i < len(environments.Content); i += 2 {
@@ -50,14 +45,39 @@ func keyOrder(v any, fields, variantFields string) (*yaml.Node, error) {
 			}
 		}
 	}
-	return n, nil
+}
+
+// orderJob preserves the identity of the authored entry, including any
+// stage job that was read as YAML but is ignored when submitting the entry.
+func orderJob(n *yaml.Node) {
+	reorder(n, specFields)
+	reorder(child(n, "run"), runFields)
+	reorder(child(n, "advanced"), advancedFields)
+	reorderNeeds(n)
+	if reports := child(child(n, "diagnostics"), "reports"); reports != nil {
+		for _, report := range reports.Content {
+			if child(report, "format") == nil {
+				report.Content = append(report.Content,
+					&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "format"},
+					&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str"})
+			}
+		}
+	}
+	if stages := child(child(n, "pipeline"), "stages"); stages != nil {
+		for _, stage := range stages.Content {
+			reorder(stage, stageFields)
+			orderJob(child(stage, "job"))
+		}
+	}
 }
 
 func extensionYAML(x contract.Extension) ([]byte, error) {
-	n, err := keyOrder(x, extensionFields, variantFields)
-	if err != nil {
+	n := &yaml.Node{}
+	if err := n.Encode(x); err != nil {
 		return nil, err
 	}
+	reorder(n, extensionFields)
+	orderVariants(n, variantFields)
 	return yaml.Marshal(n)
 }
 
