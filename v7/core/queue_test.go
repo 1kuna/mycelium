@@ -3649,9 +3649,10 @@ func TestSubmitValidationCodes(t *testing.T) {
 		}
 	}
 	s := spec("x")
-	s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "m1", Reason: "data_residency: only box with the dataset"}}
+	const pinReason = "reproduce a test failure on this machine"
+	s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "m1", Reason: pinReason}}
 	j := e.submit(s)
-	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] == "" || j.Spec.Advanced != nil {
+	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] != pinReason || j.Spec.Advanced != nil {
 		t.Fatalf("pin not folded: %+v", j.Spec)
 	}
 }

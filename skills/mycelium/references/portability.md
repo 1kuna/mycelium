@@ -139,14 +139,14 @@ from measured variation. See [install and qualify](https://github.com/1kuna/myce
 
 ## Pins
 
-Mycelium chooses the machine. Pin only for architecture or data residency, and say why:
+Mycelium chooses the machine. Pin a saved entry only when the work needs a specific host, device or target.
 
 ```yaml
 advanced:
-  pin: {target: linux/amd64/cuda, reason: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"}
+  pin: {target: linux/amd64/cuda, reason: "custom CUDA kernels with no XPU, Metal or CPU build yet"}
 ```
 
-A pin names one `host`, `device` or `target` (`os/arch/platform`); its reason starts with `architecture:` or `data_residency:`. Open an issue in your project to port the work, so the pin has an owner. Waiting, urgency or a familiar machine are not reasons.
+A pin names one `host`, `device` or `target` (`os/arch/platform`) and requires a reason.
 
 ## Smoke-test the frozen source
 
@@ -160,7 +160,7 @@ For a command such as `./measure`, use an executable script with `#!/usr/bin/env
 
 When repeating the command is safe, `myce run --qualify --reference result.txt=../expected.txt --summary --out ../accepted -- ./measure` tests unverified routes and runs once more on a verified route for the result. Omit `--out` for trials alone. In Python use `Client.from_installed().run_command(["./measure"], mode="qualify", references={"result.txt": "../expected.txt"}, out="../accepted")`. Use `mode="resolve"` to preview or omit the mode to run once.
 
-Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.
+Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant you changed on its own hardware and record justified exclusions.
 
 Use `myce run --resolve --summary -- COMMAND ARGS` or `myce run --entry NAME --resolve --summary -- ARGS` with the intended inputs and class. Check `targets[].reason` for blockers and `resource_wait` for current constraints on an eligible route. Omit `--summary` for individual worker reports and command discovery.
 
@@ -174,4 +174,4 @@ Results computed with NumPy or SciPy can differ in the last digits between machi
 
 For a registered extension, run `myce portability --extension NAME@VERSION --project PROJECT --summary`. Read each device's native check separately. Use `myce status --sections machines` to match HOST and DEVICE before running the suggested check with a fresh key. An unavailable device must wait. If automatic qualification fails after a pass, compare runtime paths in the job environment before rechecking. Ephemeral jobs have a private home directory. On no-retained-data workers a failed route stays blocked in memory until a successful recheck, fingerprint change or worker restart. `parity recorded` covers the project, extension name and machine kind. For missing parity, compare verified outputs before running the suggested `myce parity add` command.
 
-For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs. Use `advanced.pin` only for a hard architecture or data residency requirement and record why.
+For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs.

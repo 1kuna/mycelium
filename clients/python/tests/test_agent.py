@@ -409,6 +409,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             agent.configure(home, source, ["catalog"], "http://localhost", auth_file)
             model, = json.loads((home / "models.json").read_text())["models"]
             self.assertEqual((model["slug"], model["context_window"]), (agent.MODEL, agent.CONTEXT))
+            self.assertEqual(model["base_instructions"], "You are Codex running on the shared local model.")
             self.assertNotIn("default_reasoning_level", model)
             self.assertEqual([level["effort"] for level in model["supported_reasoning_levels"]], list(agent.EFFORTS))
             config = agent.tomllib.loads((home / "config.toml").read_text())

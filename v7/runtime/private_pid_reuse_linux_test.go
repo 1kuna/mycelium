@@ -107,7 +107,7 @@ func TestPrivateNamespacePIDReuse(t *testing.T) {
 			census = append(census, p)
 		}
 	}
-	pids, err := g.matchMembers(census, sameProcess, false)
+	pids, err := g.matchMembers(census, sameProcess, nil)
 	if !errors.Is(err, errUnprovenMember) || slices.Contains(pids, child) {
 		t.Fatalf("mixed-generation census accepted unrelated child %d: %v, %v", child, pids, err)
 	}

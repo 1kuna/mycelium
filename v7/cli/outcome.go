@@ -175,25 +175,6 @@ func reportLog(log string) string {
 	return text.String()
 }
 
-// What the worker says while it prepares the tools isn't the command's output.
-var setupLine = regexp.MustCompile(`(?m)^environment [0-9a-f]{12}: .*\n`)
-
-// jobLog reads the last attempt's whole log.
-func jobLog(ctx context.Context, c *client.Client, id string) (string, error) {
-	var text strings.Builder
-	var cursor int64
-	attempt := 0
-	err := drainLogs(ctx, c, id, &cursor, func(l contract.Log) error {
-		if l.Attempt != attempt {
-			attempt = l.Attempt
-			text.Reset()
-		}
-		text.WriteString(l.Text)
-		return nil
-	})
-	return setupLine.ReplaceAllString(text.String(), ""), err
-}
-
 // commandOutcome is the whole answer to an attached run: the result, where
 // it ran and how long it took, then the command's own output within limit
 // bytes, or what explains a failure.
@@ -220,15 +201,21 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	if j.Spec.Logs == "none" || limit <= 0 {
 		return head, "", ""
 	}
-	log, err := jobLog(ctx, c, j.ID)
+	log, counts, excerpted, err := jobLog(ctx, c, j.ID, limit, !ok)
 	if err != nil {
 		if ctx.Err() != nil {
 			return head, "", "log read interrupted; " + fullLog(j.ID)
 		}
 		return head, "", "log unavailable: " + oneLine(reportLog(err.Error())) + "; " + fullLog(j.ID)
 	}
-	log = reportLog(log)
-	counts, detail, shortened := outcomeText(log, !ok, limit)
+	detail, shortened := log, excerpted
+	if !excerpted {
+		_, detail, shortened = outcomeText(log, !ok, limit)
+	}
+	if ok && counts != "" {
+		detail, shortened, excerpted = "", false, false
+	}
+	shortened = shortened || excerpted
 	if shortened {
 		note = fullLog(j.ID)
 	}

@@ -13,7 +13,7 @@ Every command keeps the job's ID and key.
   released its machine; exit 75 means release was still pending at the
   deadline. Cancel a pieces job through its parent.
 
-Pause only for real stops; order work with `after:`.
+Order work with `after:`.
 
 `myce host off HOST --reason TEXT` holds a host for your agent session.
 `myce host on HOST` releases your hold and lists any that remain.
