@@ -1152,6 +1152,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	logBase := a.rec.LogBase
 	w.beginDeviceUse(a, true)
 	w.backgroundRule()
 	defer untrack()
@@ -1170,6 +1171,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		w.haltLocked(a, pending)
 	}
 	w.mu.Unlock()
+	a.spool.setLogProcess(proc, logBase)
 	w.poke()
 	return nil, nil
 }

@@ -687,10 +687,52 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
-	q.mu.Lock()
-	// Keep the retention cutoff at view entry even if Seq waits on a writer.
-	now := q.clock.Now()
-	return q.view(now, q.writerSeq())
+	for {
+		v, reopenVersion, err := q.readView(ctx)
+		// A resume between the live snapshot and the retained read can
+		// remove a job from history before that snapshot includes it.
+		// Finishing a job cannot lose it: its live copy takes precedence.
+		if err != nil || reopenVersion == q.reopenVersion.Load() {
+			return v, err
+		}
+		if err := ctx.Err(); err != nil {
+			return contract.View{}, err
+		}
+	}
+}
+
+func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
+	if q.cfg.Shipping != nil {
+		// A shipped commit is visible in SQLite before it reaches the log.
+		// Keep the writer barrier before sampling the retained projection.
+		q.mu.Lock()
+		now := q.clock.Now()
+		seq := q.writerSeq()
+		version := q.reopenVersion.Load()
+		v, err := q.view(now, seq, q.mu.Unlock)
+		return v, version, err
+	}
+	q.mu.RLock()
+	seq := q.eventCursor()
+	// A view must include events already published when it starts. Wait
+	// for their memory install, even if a later decision starts writing.
+	// An unpublished resume can also remove its row from the retained read.
+	for w := q.pending; w != nil && (w.baseSeq < seq || w.reopensJob); w = q.pending {
+		if w.installed == nil {
+			w.installed = make(chan struct{})
+		}
+		installed := w.installed
+		q.mu.RUnlock()
+		select {
+		case <-installed:
+		case <-ctx.Done():
+			return contract.View{}, 0, ctx.Err()
+		}
+		q.mu.RLock()
+	}
+	version := q.reopenVersion.Load()
+	v, err := q.view(q.clock.Now(), seq, q.mu.RUnlock)
+	return v, version, err
 }
 
 // liveView projects a stable queue image. The caller holds the lock or
@@ -707,7 +749,10 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 		v.CapacitySpells = append(v.CapacitySpells, slot.spell(since, q.plan.At))
 	}
 	v.Seq = seq
-	live := map[string]bool{}
+	live := make(map[string]bool, len(q.jobs))
+	if len(q.jobs) > 0 {
+		v.Jobs = make([]contract.Job, 0, len(q.jobs))
+	}
 	for _, j := range q.jobs {
 		v.Jobs = append(v.Jobs, q.project(j))
 		live[j.ID] = true
@@ -731,7 +776,7 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	return v, live
 }
 
-func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
+func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, error) {
 	v, live := q.liveView(now, seq)
 	ports := q.portAdvice
 	if len(q.attempts) > 0 {
@@ -754,7 +799,7 @@ func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
 			return held
 		})
 	}
-	q.mu.Unlock()
+	unlock()
 	if ports != nil {
 		for i := range v.Jobs {
 			j := &v.Jobs[i]
@@ -763,13 +808,7 @@ func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
 	}
 
 	v.ResultRetention = q.resultRetention()
-	err := q.retainedJobs(now.Add(-v.ResultRetention).UnixNano(), func(j *store.Job) error {
-		if !live[j.ID] {
-			v.Jobs = append(v.Jobs, q.record(j))
-			v.Retained++
-		}
-		return nil
-	})
+	err := q.appendRetainedJobs(&v, live)
 	for i := range v.Jobs {
 		markRefused(&v.Jobs[i], v.Estimator)
 	}
@@ -786,8 +825,9 @@ type retainedJobs struct {
 	rows   map[string]*store.Job
 }
 
-func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
+func (q *Queue) appendRetainedJobs(v *contract.View, live map[string]bool) error {
 	const where = "live=0 AND finished >= ?"
+	cutoff := v.At.Add(-v.ResultRetention).UnixNano()
 	cache := &q.retained
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -827,13 +867,15 @@ func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
 			return err
 		}
 	}
+	v.Jobs = slices.Grow(v.Jobs, len(cache.rows))
 	for id, j := range cache.rows {
 		if j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			delete(cache.rows, id)
 			continue
 		}
-		if err := visit(j); err != nil {
-			return err
+		if !live[id] {
+			v.Jobs = append(v.Jobs, q.record(j))
+			v.Retained++
 		}
 	}
 	return nil
@@ -906,9 +948,7 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	if err != nil || moved || r.Seconds <= 0 {
 		return q.finishWait(reply, err)
 	}
-	q.evmu.Lock()
-	seq := q.lastSeq
-	q.evmu.Unlock()
+	seq := q.eventCursor()
 	q.mu.Unlock()
 	ids, err := waitForJobs(ctx, q.clock, q.Events, seq, r, reply.WaitReply)
 	if err != nil {

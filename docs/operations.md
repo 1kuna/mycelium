@@ -399,17 +399,21 @@ Running attempts keep running. The command performs these steps in order.
    stops the deploy, and `prove.log` in the deploy ledger has the output. A Mac
    that is away is passed over if another one passes. `--outage` skips this
    step to restore service.
-4. Requires the `main-quick` results for the main push of this exact commit.
+4. Requires the `main-quick` release jobs for the main push of this exact
+   commit. If there is no main push run for the commit, a manual run of the
+   same workflow and commit in this repository can satisfy those checks.
+   If main skipped the commit, its cancelled push run still takes precedence
+   over a passing manual run.
    It doesn't contact the queue, so a fix can ship while the queue is down.
    The deploy itself runs only `v7/probe` and `v7/runtime` on this Mac: hosted
    macOS runners lack Metal and System Integrity Protection, which their tests
    check. The `release` job passes only after every other package's
    native macOS tests, every Linux-only test and the largest supported jobs
    pass. `windows-commands` runs the Windows command tests. The deploy waits up
-   to 30 minutes for the run to appear, then until it ends. A failed or missing
-   job, or a change of checkout, stops publication. Rerun a failed job on
-   GitHub, then rerun the deploy. If a newer commit replaced the run, deploy
-   that commit.
+   to 30 minutes for a run to appear and proceeds once both jobs pass. A
+   failed or missing job, or a change of checkout, stops publication. Rerun a
+   failed job on GitHub, then rerun the deploy. If a newer commit replaced the
+   run, deploy that commit.
 
    A commit that is not on main, such as a few fixes on top of the live
    version, needs a full run of its own with the same jobs passed. Start it
@@ -1541,8 +1545,9 @@ checking in as `DOWN`.
 
 ## Remove a worker for good
 
-Run `myce uninstall` on the worker. For a temporary departure, use `myce leave`
-and rejoin later.
+Run `myce uninstall` on the worker. On macOS, run it from the account that
+installed the worker. For a temporary departure, use `myce leave` and rejoin
+later.
 
 Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or
@@ -1551,8 +1556,16 @@ this machine holds without waiting for copies. Then uninstall stops the service 
 deletes the binary, configuration, credential copy, log and worker state. The
 [file cache helper](#let-the-worker-drop-file-cache) goes too, or uninstall
 prints the command that removes it where that needs a password.
-External data directories and NAS data stay in place. Keep the queue reachable
-until it finishes. If it stops partway through, run it again.
+On a Mac joined through the app, uninstall removes Mycelium's private data
+subfolder and leaves the chosen folder and any other files in it. You can
+choose the same folder when joining again. If the disk is disconnected or
+uninstall cannot verify that the data belongs to this installation, it reports
+the path it left behind. Older app installations used the chosen folder
+directly, so uninstall leaves its contents and reports their size when
+available. NAS data and other external storage stay in place. Keep the queue
+reachable until uninstall finishes. On macOS, uninstall stops the worker and
+removes its LaunchAgent before deleting worker data. If cleanup stops partway
+through, run uninstall again from the same account.
 
 `myce uninstall --role queue` stops the local queue and deletes its state,
 including its jobs and database. Follow the queue backup procedures first.
@@ -1670,11 +1683,13 @@ background allowance set by `nas_copy_bytes_per_second` in `file-store.json`.
 refusals. The queue's log gives the cause of a refusal.
 
 The queue publishes `queue-backup.db`. Each pass copies
-one committed state to a file beside `queue.db`, checks every page and row
-there, then copies it to the mount and checks that copy before replacing the
-previous backup. After a restart the next pass waits until the published backup
-is as old as the interval. Allow local space for one copy of the database, and space on
-the mount for the previous backup and the new one. A pass refuses to replace a
+one committed state to a private staging file beside `queue.db`, checks every
+page and row there, then copies it to the mount and checks that copy before
+replacing the previous backup. Later passes update only changed pages in a
+plain database's local staging file. The stage occupies local space for one
+complete copy between passes. A restart discards that stage and waits until
+the published backup is as old as the interval. Allow space on the mount for
+the previous backup and the new one. A pass refuses to replace a
 backup of another queue or a newer one. Start a new queue once before adding
 `queue-backup.json`: a new queue refuses a directory that already holds other
 files.

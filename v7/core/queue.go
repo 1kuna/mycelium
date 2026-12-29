@@ -133,10 +133,11 @@ type Queue struct {
 	closed   bool
 	wg       sync.WaitGroup
 
-	evmu     sync.Mutex
-	lastSeq  uint64
-	subs     map[*subscriber]bool // nil once the queue closes
-	retained retainedJobs
+	evmu          sync.Mutex
+	lastSeq       uint64
+	subs          map[*subscriber]bool // nil once the queue closes
+	retained      retainedJobs
+	reopenVersion atomic.Uint64 // advances before a decision can move a retained job to live
 }
 
 // A decision owns the writer from staging through publication.
@@ -332,6 +333,11 @@ func (q *Queue) StartServing() {
 // Backup copies one committed state to a new local file and checks it.
 func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
 	return q.db.Backup(ctx, path)
+}
+
+// RefreshBackup updates the private staging file from this run's previous pass.
+func (q *Queue) RefreshBackup(ctx context.Context, path string) (uint64, error) {
+	return q.db.RefreshBackup(ctx, path)
 }
 
 // resolveOpened decides every waiting consumer as the queue opens. A stage
@@ -636,6 +642,9 @@ type txn struct {
 	frontier        *[]jobTask
 	q               *Queue
 	now             time.Time
+	baseSeq         uint64        // event cursor before this decision can become visible
+	installed       chan struct{} // allocated only when a view awaits publication
+	reopensJob      bool
 	jobs            map[string]*store.Job
 	before          map[string]contract.JobState
 	attempts        map[string]*store.Attempt
@@ -696,9 +705,20 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 	if err != nil || w == nil {
 		return err
 	}
+	w.baseSeq = q.eventCursor()
+	for id, before := range w.before {
+		if before.Terminal() && !w.jobs[id].State.Terminal() {
+			w.reopensJob = true
+			q.reopenVersion.Add(1)
+			break
+		}
+	}
 	q.pending = w
 	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
 	q.pending = nil
+	if w.installed != nil {
+		defer close(w.installed)
+	}
 	if err != nil {
 		return err
 	}
@@ -1115,6 +1135,12 @@ func (q *Queue) publish(c store.Commit) {
 
 // EventSequence captures the current stream position without loading a view.
 func (q *Queue) EventSequence() uint64 { return q.db.Seq() }
+
+func (q *Queue) eventCursor() uint64 {
+	q.evmu.Lock()
+	defer q.evmu.Unlock()
+	return q.lastSeq
+}
 
 // Events delivers committed changes after seq, in order and without gaps.
 // A reader that falls behind continues from the change log, so a slow

@@ -93,6 +93,24 @@ func TestPersonalJoinAgain(t *testing.T) {
 		t.Fatalf("repeating a join changed the computer's name from %s to %s", first.Host, again.Host)
 	}
 
+	chosen := filepath.Join(disks, "a")
+	ownerFile, outsideFile := filepath.Join(chosen, "owner.txt"), filepath.Join(disks, "outside.txt")
+	var private string
+	if l.OS == "darwin" {
+		private, err = os.Readlink(l.State())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range []string{ownerFile, outsideFile, filepath.Join(private, "cache")} {
+			if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(disks, filepath.Join(private, "outside")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	var out, errOut bytes.Buffer
 	if Main([]string{"uninstall", "--root", root}, &out, &errOut) != 0 {
 		t.Fatal(errOut.String())
@@ -100,8 +118,21 @@ func TestPersonalJoinAgain(t *testing.T) {
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("uninstall left the joined marker: %v", err)
 	}
-	if err := enroll("b", code()); err != nil {
-		t.Fatalf("joining after an uninstall: %v", err)
+	if l.OS == "darwin" {
+		if _, err := os.Lstat(private); !os.IsNotExist(err) {
+			t.Fatalf("private data remains after uninstall: %v", err)
+		}
+		for _, file := range []string{ownerFile, outsideFile} {
+			if got, err := os.ReadFile(file); err != nil || string(got) != "fixture" {
+				t.Fatalf("owner's file changed: %s, %v", file, err)
+			}
+		}
+		if !strings.Contains(errOut.String(), "Other files") {
+			t.Fatalf("uninstall did not describe what stayed: %s", &errOut)
+		}
+	}
+	if err := enroll("a", code()); err != nil {
+		t.Fatalf("joining again in the same folder: %v", err)
 	}
 	inFleet("join after uninstall", 2)
 
@@ -110,7 +141,7 @@ func TestPersonalJoinAgain(t *testing.T) {
 	if err := os.Remove(l.Config()); err != nil {
 		t.Fatal(err)
 	}
-	if err := enroll("b", code()); err == nil || !strings.Contains(err.Error(), "restore the installed worker configuration") {
+	if err := enroll("a", code()); err == nil || !strings.Contains(err.Error(), "restore the installed worker configuration") {
 		t.Fatalf("joining over a worker's records without its settings: %v", err)
 	}
 

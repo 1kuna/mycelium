@@ -74,6 +74,9 @@ func identifyInput(ctx context.Context, root, dest, local string) (fileRef, erro
 }
 
 func newPlan(ctx context.Context, root string, p selected, o contract.Overrides) (*plan, error) {
+	if o.Project != nil && (*o.Project == "" || *o.Project != p.Project) {
+		return nil, refusal(64, fmt.Sprintf("--project must match the adapter project %q", p.Project))
+	}
 	if err := checkCredentialArgs(o.Args); err != nil {
 		return nil, refusal(64, "entry_invalid: "+err.Error())
 	}
@@ -104,6 +107,53 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if p.Native == nil && len(p.Targets) == 0 && p.production() {
 		return nil, refusal(64, "entry_invalid: "+productionTargets)
 	}
+	if o.OS != "" {
+		narrowed, err := narrowTargets(p.Targets, o.OS)
+		if errors.Is(err, errTargetSystem) {
+			var allowed []string
+			for _, t := range p.Targets {
+				system := t.OS
+				if system == "darwin" {
+					system = "macos"
+				}
+				if t.Arch != "" {
+					system += "/" + t.Arch
+				}
+				allowed = append(allowed, system)
+			}
+			slices.Sort(allowed)
+			return nil, refusal(64, fmt.Sprintf("entry does not declare %s; declared targets: %s", o.OS, strings.Join(slices.Compact(allowed), ", ")))
+		}
+		if err != nil {
+			return nil, refusal(64, err.Error())
+		}
+		p.Targets = narrowed
+	}
+	renamed := o.Name != nil && *o.Name != p.Name
+	if renamed {
+		if strings.TrimSpace(*o.Name) == "" {
+			return nil, refusal(64, "--name must not be empty")
+		}
+		p.Name = *o.Name
+	}
+	outputCount := len(p.Outputs)
+	if len(o.Outputs) > 0 {
+		if p.WorkerData == contract.WorkerDataEphemeral {
+			return nil, refusal(64, "--output is unavailable for ephemeral entries; the entry owner can declare the file in the adapter")
+		}
+		p.Outputs = maps.Clone(p.Outputs)
+		if p.Outputs == nil {
+			p.Outputs = map[string]string{}
+		}
+		for _, name := range o.Outputs {
+			if !outputDeclaration(name) {
+				return nil, refusal(64, "--output must be a valid relative file, folder or glob")
+			}
+			if _, declared := p.Outputs[name]; !declared {
+				p.Outputs[name] = "results"
+			}
+		}
+	}
 	args := o.Args
 	if args == nil {
 		args = []string{} // the CLI's parsed arguments: never null
@@ -127,6 +177,15 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		Profile string
 		Args    []string
 	}{string(p.canonical), args})
+	if o.OS != "" {
+		pl.intent = digest([]any{pl.intent, p.Targets})
+	}
+	if renamed {
+		pl.intent = digest([]string{pl.intent, "name", p.Name})
+	}
+	if len(p.Outputs) > outputCount {
+		pl.intent = digest([]any{pl.intent, p.Outputs})
+	}
 	if len(p.Reference) != 0 {
 		pl.intent = digest(struct {
 			Intent       string

@@ -2116,6 +2116,7 @@ type Start struct {
 	HostChoice    string    `json:"host_choice,omitempty"`
 	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
 	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
+	BuildRoom     int64     `json:",omitempty"` // RAM left for build claims already at their turn
 	AfterPrewarm  string    `json:",omitempty"` // recipe selected before this start on the same machine
 	Job           string
 	Machine       string

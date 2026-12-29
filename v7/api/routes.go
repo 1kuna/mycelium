@@ -373,11 +373,21 @@ func (s *server) answerJob(w http.ResponseWriter, j contract.Job, err error, id 
 
 func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cancel := s.q.Cancel
-	if r.Pattern == contract.RouteWithdrawReplica {
-		cancel = s.q.WithdrawReplica
+	query := r.URL.Query()
+	var c contract.Cancellation
+	var err error
+	switch {
+	case r.Pattern == contract.RouteWithdrawReplica:
+		c, err = s.q.WithdrawReplica(r.Context(), id)
+	case query.Has("project"):
+		if query.Get("project") == "" {
+			fail(w, refusal(http.StatusBadRequest, contract.CodeRequestInvalid))
+			return
+		}
+		c, err = s.q.CancelInProject(r.Context(), id, query.Get("project"))
+	default:
+		c, err = s.q.Cancel(r.Context(), id)
 	}
-	c, err := cancel(r.Context(), id)
 	if err != nil {
 		s.failJob(w, err, id)
 		return

@@ -29,8 +29,8 @@ new `--key`.
   choose its place. Mycelium stops if an import would be missing and notes
   other files that stay here. Production jobs take code only from commits.
 - **Git history doesn't go.** The job sees a fresh repository with one commit.
-- **Outside Git**, only named regular files and local Python imports go, up to
-  100 MiB total. Hidden files and symlinks stay here.
+- **Outside Git**, only named regular files and local Python imports go.
+  Hidden files and symlinks stay here.
 - **Credentials** stop the submission, even in a test fixture. For a harmless
   match such as `token.txt`, use `--input DEST=PATH`. A saved entry must also
   leave the file out of its source: add it to `.gitattributes` with

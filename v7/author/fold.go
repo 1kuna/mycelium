@@ -20,7 +20,7 @@ func (s *spec) fold() error {
 	a := s.Advanced
 	s.Advanced = nil
 	if a == nil {
-		return nil
+		return contract.ValidateWorkerData(s.WorkerData)
 	}
 	flat, nested := reflect.ValueOf(s).Elem(), reflect.ValueOf(a).Elem()
 	t := nested.Type()
@@ -51,7 +51,7 @@ func (s *spec) fold() error {
 			return &contract.APIError{Status: 400, Code: "job_placement_invalid", Message: err.Error()}
 		}
 	}
-	return nil
+	return contract.ValidateWorkerData(s.WorkerData)
 }
 
 // lowerPin applies one reasoned placement without a legacy selector of the same kind.

@@ -128,7 +128,7 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	if !strings.Contains(healthText, impact) || !strings.Contains(healthText, j.ID) || strings.Contains(healthText, beta) || !strings.Contains(healthText, "idle device or CPU pool hours these gaps kept you from") {
 		t.Fatalf("health: %s", healthText)
 	}
-	if _, err := f.c.Cancel(f.ctx, j.ID); err != nil {
+	if _, err := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project); err != nil {
 		t.Fatal(err)
 	}
 	f.tick()

@@ -38,6 +38,8 @@ Their temporary directories still use the volatile view.
 exit code and cause. Silence does not count toward stall warnings. The
 setting reaches pieces and resident stages of a logs-off pipeline. Use the
 job's file settings for any files it writes.
+A running attempt keeps up to 256 MiB of recent output. The log gives the
+number of older bytes removed and reports gaps when the worker skips a backlog.
 
 ## Checkpoints
 

@@ -32,13 +32,13 @@ mv "$MYCE_PROGRESS_FILE.tmp" "$MYCE_PROGRESS_FILE"
 sleep 60`
 	os.WriteFile("job.sh", []byte(job), 0o600)
 	script := `set -e
-id=$(myce run --detach -- sh -c "$(cat job.sh)")
+id=$(myce run --detach --project example -- sh -c "$(cat job.sh)")
 for i in $(seq 1 150); do
 	curl -sf -H "Authorization: Bearer $MYCE_TOKEN" "$MYCE_QUEUE/api/jobs/$id" > reply.json
 	grep -q application_progress reply.json && break
 	sleep 0.2
 done
-myce cancel --wait "$id" >/dev/null`
+myce cancel --wait "$id" --project example >/dev/null`
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	var out, errOut bytes.Buffer

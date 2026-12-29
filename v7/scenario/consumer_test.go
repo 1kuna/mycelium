@@ -446,11 +446,11 @@ func TestCancel(t *testing.T) {
 	t.Run("a queued job will not run and needs no release", func(t *testing.T) {
 		f := newFleet(t)
 		j := f.submit(command("c"))
-		c, err := f.c.Cancel(f.ctx, j.ID)
+		c, err := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project)
 		if err != nil || !c.WillNotRun || c.Release == nil || *c.Release != "not_applicable" {
 			t.Fatalf("cancel %+v %v", c, err)
 		}
-		if again, _ := f.c.Cancel(f.ctx, j.ID); !again.WillNotRun {
+		if again, _ := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project); !again.WillNotRun {
 			t.Fatal("a repeated cancel changed its answer")
 		}
 	})
@@ -476,7 +476,7 @@ func TestCancel(t *testing.T) {
 		m := f.machine("cpu-a")
 		j := f.submit(keyed(command("long"), "running"))
 		f.until("running", m.runsAny(j.ID))
-		c, err := f.c.Cancel(f.ctx, j.ID)
+		c, err := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project)
 		if err != nil || !c.WillNotRun || c.Release == nil || *c.Release != "pending" || c.State != string(contract.StateStopping) {
 			t.Fatalf("cancel %+v %v", c, err)
 		}
@@ -493,13 +493,16 @@ func TestCancel(t *testing.T) {
 		}
 		f.clock.Advance(time.Hour)
 		f.tick()
-		if c, _ := f.c.Cancel(f.ctx, j.ID); *c.Release != "pending" {
+		if c, _ := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project); *c.Release != "pending" {
 			t.Fatal("release confirmed by elapsed time")
 		}
 		if err := m.exit(j.ID, 143, nil); code(err) != contract.CodeRequestStale {
 			t.Fatalf("result after cancellation: %v", err)
 		}
-		f.until("release confirmed", func() bool { c, _ := f.c.Cancel(f.ctx, j.ID); return *c.Release == "confirmed" })
+		f.until("release confirmed", func() bool {
+			c, _ := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project)
+			return *c.Release == "confirmed"
+		})
 		if got := f.job(j.ID); got.State != contract.StateCancelled || got.Losses != 0 || got.InfrastructureRetries != 0 {
 			t.Fatalf("state %s, losses %d, retries %d", got.State, got.Losses, got.InfrastructureRetries)
 		}

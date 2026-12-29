@@ -316,7 +316,9 @@ Mappings and YAML strings must carry their own environment files.
 - Put a stable `submission_key` in the spec before the first request; the same
   spec and key return the same job, a changed spec raises `APIError` 409
   `submission_key_conflict`.
-- `client.cancel(id)` or `client.cancel_submission(project, key)`; for a pieces
+- `client.cancel(id, project=...)` verifies the owning project. Calling
+  `client.cancel(id)` skips that check. Use
+  `client.cancel_submission(project, key)` to cancel by submission key. For a pieces
   parent, read `get(id)["cancellation"]["release"]` until `confirmed` or
   `not_applicable`.
 - `client.pause(id, reason=...)`, `client.pause(id, project=..., reason=...,

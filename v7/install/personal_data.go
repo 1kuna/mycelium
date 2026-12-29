@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,10 +16,14 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/worker"
 )
 
-const personalDataMarker = ".mycelium-personal-data"
+const (
+	personalDataPrefix = ".mycelium-worker-"
+	personalDataMarker = ".mycelium-personal-data"
+)
 
 func dataDestination(l Layout, path string) (string, error) {
 	if l.OS != "darwin" || !filepath.IsAbs(path) {
@@ -41,32 +46,72 @@ func linkPersonalData(l Layout, path string) error {
 	if err != nil {
 		return err
 	}
-	if linked, err := os.Readlink(l.State()); err == nil && linked == dst {
-		_, err := os.Stat(filepath.Join(dst, personalDataMarker))
-		return err
+	if linked, err := os.Readlink(l.State()); err == nil {
+		records, err := readPersonalData(l)
+		if err != nil {
+			return err
+		}
+		if id, recorded := records[linked]; recorded && filepath.Dir(linked) == dst {
+			folder, err := openPersonalData(linked, id)
+			if err != nil {
+				return err
+			}
+			folder.Close()
+			return nil
+		}
+		if linked == dst && hasLegacyPersonalData(linked) {
+			return nil // A join started with an older installer.
+		}
 	}
 	if _, err := os.Lstat(l.State()); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("worker data already exists here")
 	}
-	if err := os.MkdirAll(l.base(), 0o700); err != nil {
+	dst, err = newPersonalData(dst)
+	if err != nil {
 		return err
 	}
-	if err := os.Mkdir(dst, 0o700); err != nil {
-		return fmt.Errorf("choose a new worker data directory: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(dst, personalDataMarker), []byte("Mycelium personal worker data\n"), 0o600); err != nil {
+	if err := l.recordPersonalData(dst, ""); err != nil {
 		_ = os.Remove(dst)
 		return err
 	}
 	if err := os.Symlink(dst, l.State()); err != nil {
-		_ = os.Remove(filepath.Join(dst, personalDataMarker))
 		_ = os.Remove(dst)
 		return err
 	}
 	return nil
 }
 
-func movePersonalData(ctx context.Context, l Layout, path string) error {
+// The selected folder can also contain the owner's files or data left by
+// an older installation. Only the private folder created here is ours.
+func newPersonalData(parent string) (string, error) {
+	if err := os.Mkdir(parent, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	info, err := os.Lstat(parent)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("choose a worker data folder, not a link or file: %s", parent)
+	}
+	return os.MkdirTemp(parent, personalDataPrefix)
+}
+
+func hasLegacyPersonalData(path string) bool {
+	folder, err := openPersonalFolder(path)
+	if err != nil {
+		return false
+	}
+	defer folder.Close()
+	return hasLegacyPersonalMarker(folder.root)
+}
+
+func hasLegacyPersonalMarker(root *os.Root) bool {
+	marker, err := root.Lstat(personalDataMarker)
+	return err == nil && marker.Mode().IsRegular()
+}
+
+func movePersonalData(ctx context.Context, l Layout, path string, stderr io.Writer) error {
 	dst, err := dataDestination(l, path)
 	if err != nil {
 		return err
@@ -84,33 +129,58 @@ func movePersonalData(ctx context.Context, l Layout, path string) error {
 	if err != nil {
 		return errors.New("worker data could not be located")
 	}
-	if dst == old {
+	records, err := readPersonalData(l)
+	if err != nil {
+		return err
+	}
+	id, recorded := records[old]
+	if dst == old || recorded && dst == filepath.Dir(old) {
 		return nil
 	}
 	if strings.HasPrefix(dst, old+"/") || strings.HasPrefix(old, dst+"/") {
 		return errors.New("choose a location outside the current worker data directory")
 	}
-	oldDir, err := os.Lstat(old)
-	if err != nil || !oldDir.IsDir() {
-		return errors.New("the current worker data drive is unavailable")
-	}
-	if _, err := os.Stat(filepath.Join(old, personalDataMarker)); err != nil {
+	if recorded {
+		folder, err := openPersonalData(old, id)
+		if err != nil {
+			return err
+		}
+		folder.Close()
+	} else if !hasLegacyPersonalData(old) {
 		return errors.New("the current location has no Mycelium data marker")
 	}
 	if err := checkMoveSpace(old, filepath.Dir(dst)); err != nil {
 		return err
 	}
-	if err := os.Mkdir(dst, 0o700); err != nil {
-		return fmt.Errorf("choose a new worker data directory: %w", err)
+	dst, err = newPersonalData(dst)
+	if err != nil {
+		return err
+	}
+	created, err := os.Lstat(dst)
+	if err != nil {
+		return err
 	}
 	// The original stays in place until the copy and checksum comparison
 	// succeed. The worker continues to use the same logical state path.
 	copied := false
 	defer func() {
 		if !copied {
-			_ = os.RemoveAll(dst)
+			// Only clean up the new private directory if it is still the
+			// same directory with which we started.
+			folder, err := openPersonalFolder(dst)
+			if err == nil {
+				defer folder.Close()
+				if os.SameFile(created, folder.info) {
+					if err := folder.remove(context.WithoutCancel(ctx)); err == nil {
+						_ = l.forgetPersonalData(dst)
+					}
+				}
+			}
 		}
 	}()
+	if err := l.recordPersonalData(dst, old); err != nil {
+		return err
+	}
 	if err := exec.CommandContext(ctx, "/usr/bin/ditto", old, dst).Run(); err != nil {
 		return fmt.Errorf("copy worker data: %w", err)
 	}
@@ -127,11 +197,15 @@ func movePersonalData(ctx context.Context, l Layout, path string) error {
 		return err
 	}
 	copied = true
-	if current, err := os.Lstat(old); err != nil || !os.SameFile(oldDir, current) {
-		return errors.New("worker data moved; the original location changed during the copy")
+	if err := localfs.SyncParent(l.State()); err != nil {
+		return fmt.Errorf("could not persist the new worker data link; the old copy stays in place: %w", err)
 	}
-	if err := os.RemoveAll(old); err != nil {
+	removed, err := cleanPersonalData(ctx, old, id, stderr)
+	if err != nil {
 		return fmt.Errorf("worker data moved; the old copy could not be removed: %w", err)
+	}
+	if removed {
+		return l.forgetPersonalData(old)
 	}
 	return nil
 }

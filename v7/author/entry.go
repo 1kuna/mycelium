@@ -121,6 +121,7 @@ type PortableOptions struct {
 	Resumable           bool
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
+	ReportNamed         func(total string, names []string)
 	CheckProject        func(string, []FileOwner) error
 	Command, Outputs    []string
 	Trials              []string // run Command once for each of these values
@@ -345,7 +346,10 @@ func portableCommand(ctx context.Context, cmd PortableOptions, o contract.Overri
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
 	sent.Homes = names.homes()
-	cmd.Discovery.Named = names.sent
+	var namedTotal string
+	if len(names.sent) > 0 {
+		cmd.Discovery.Named, namedTotal = names.reportNamed()
+	}
 	if len(pieces) > 0 {
 		cmd.Discovery.trial = pieces[0].Args
 	}
@@ -467,6 +471,9 @@ func portableCommand(ctx context.Context, cmd PortableOptions, o contract.Overri
 	if cmd.Resolve {
 		sub, err := preview(ctx, root, p, o)
 		return sub, nil, err
+	}
+	if cmd.ReportNamed != nil && len(cmd.Discovery.Named) > 0 {
+		cmd.ReportNamed(namedTotal, cmd.Discovery.Named)
 	}
 	if cmd.Qualify {
 		return trialInputs(ctx, root, p, o)

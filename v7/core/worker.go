@@ -293,8 +293,16 @@ func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 	now := q.clock.Now()
 	_, err := q.reconcileCheckin(stage, c, now, &reply)
 	if err != nil || staged != nil || reply.PrepareKey != "" ||
-		len(reply.Directives)+len(reply.Stale)+len(reply.ReleaseAcks)+len(reply.DeletionAcks) != 0 {
+		len(reply.Directives)+len(reply.ReleaseAcks)+len(reply.DeletionAcks) != 0 {
 		return contract.CheckinReply{}, false
+	}
+	// A missing attempt can be reported stale from the committed ledger.
+	// The pending decision above cannot add one on this machine. Leave
+	// refusals of still-tracked attempts to the ordinary reconciliation.
+	for _, ref := range reply.Stale {
+		if q.attempts[store.AttemptID(ref)] != nil {
+			return contract.CheckinReply{}, false
+		}
 	}
 	q.publishCheckin(c, now, false, &reply)
 	return reply, true
@@ -1328,7 +1336,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 }
 
 func deliveryStart(a *store.Attempt) contract.Start {
-	return contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, MemorySources: a.MemorySources, WholePeaks: a.WholePeaks}
+	return contract.Start{AfterOpenings: a.AfterOpenings, BuildRoom: a.BuildRoom, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, MemorySources: a.MemorySources, WholePeaks: a.WholePeaks}
 }
 
 // First offers and replays need the same permission and physical devices.
@@ -1900,6 +1908,7 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var kept []contract.LogChunk
+	live := make(map[contract.AttemptRef]bool)
 	for _, c := range b.Chunks {
 		a := q.attempts[store.AttemptID(c.Ref)]
 		if a == nil || a.Machine != b.Machine || a.Session != b.Session || a.ExpiredAt != nil && a.EndedAt != nil { // another took over, and writes that again
@@ -1916,6 +1925,7 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 			return fieldErr(contract.CodeRequestInvalid, "chunks", "log span is invalid")
 		}
 		kept = append(kept, c)
+		live[c.Ref] = a.Executable()
 	}
 	if len(kept) == 0 {
 		return nil
@@ -1923,7 +1933,7 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	return q.tx(func(w *txn) error {
 		w.extra = append(w.extra, func(tx *store.Tx) error {
 			for _, c := range kept {
-				if err := appendLog(tx, c, w.now); err != nil {
+				if err := appendLog(tx, c, w.now, live[c.Ref], contract.RunningLogBytes); err != nil {
 					return err
 				}
 			}
@@ -1933,12 +1943,23 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	})
 }
 
-func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
+func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time, live bool, limit int64) error {
 	row := store.LogRow{Job: c.Ref.Job, Attempt: c.Ref.Attempt, At: now, Text: c.Text}
-	if c.Span != nil {
-		last, err := lastLog(tx, c.Ref)
+	var last *store.LogRow
+	if c.Span != nil || live {
+		var err error
+		last, err = lastLog(tx, c.Ref)
 		if err != nil {
 			return err
+		}
+	}
+	if c.Span != nil {
+		span := c.Span
+		from := span.Offset
+		var notice string
+		if span.SkipFrom != nil {
+			from = *span.SkipFrom
+			notice = logGapNote(span.Offset - from)
 		}
 		// A row stored without an offset can't say where the stream stands.
 		if last == nil || last.End != 0 {
@@ -1946,14 +1967,23 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
 			if last != nil {
 				end = last.End
 			}
-			if c.Span.Offset != end {
+			if from != end {
 				return &contract.APIError{Status: 409, Code: contract.LogCursorConflict, Message: "log offset differs from the stored log", LogOffset: &end}
 			}
 		}
-		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
-		row.Apart, row.Tail = c.Span.Apart, c.Span.Tail
-		if !utf8.ValidString(row.Text) {
-			row.Text, row.Raw = "", c.Span.Data
+		row.End = span.Offset + span.Count
+		row.Apart, row.Tail = span.Apart, span.Tail
+		if utf8.Valid(span.Data) {
+			row.Text = notice + string(span.Data)
+		} else if notice != "" {
+			row.Raw = append([]byte(notice), span.Data...)
+		} else {
+			row.Raw = span.Data
+		}
+	}
+	if live && !row.Tail {
+		if err := keepRunningLog(tx, &row, last, limit); err != nil {
+			return err
 		}
 	}
 	_, err := tx.Append(store.Logs, row, row.Job, now.UnixNano())
