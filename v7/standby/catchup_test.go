@@ -142,6 +142,7 @@ func TestSnapshotCatchup(t *testing.T) {
 		}
 		return
 	}
+	nextSubmit := time.Now().Add(250 * time.Millisecond)
 	for deadline := time.Now().Add(2 * time.Minute); ; {
 		last, applied := lead.Raft.LastIndex(), next.Raft.AppliedIndex()
 		if lag := last - applied; lag == 0 {
@@ -156,8 +157,11 @@ func TestSnapshotCatchup(t *testing.T) {
 		select {
 		case <-transfers:
 			t.Fatal("recovering member needed another full copy")
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(nextSubmit) {
 			submit(1)
+			nextSubmit = time.Now().Add(250 * time.Millisecond)
 		}
 	}
 	// Abort a second stream before installation. Its partial file must go,
