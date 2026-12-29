@@ -74,8 +74,9 @@ func repairRemovalDir(parent *os.File, name string, expected unix.Stat_t) (*os.F
 	mode := uint32(current.Mode) & 0o7777
 	identity := fmt.Sprintf("/.vol/%d/%d", uint32(expected.Dev), expected.Ino)
 	// A locked directory needs a pathname chmod. Darwin translates /.vol
-	// back to a path, so a mount arriving during that lookup could affect
-	// its root mode. Only a verified descriptor can be read or traversed.
+	// back to a path, so a mount arriving during that lookup could have
+	// its root mode changed, potentially removing access for other accounts.
+	// Only a verified descriptor can be read or traversed.
 	const noFollowAny = 0x0800 // AT_SYMLINK_NOFOLLOW_ANY in Darwin's fcntl.h
 	if err := unix.Fchmodat(unix.AT_FDCWD, identity, mode|0o700, noFollowAny); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
