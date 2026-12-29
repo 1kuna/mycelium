@@ -1,6 +1,7 @@
 package env
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,14 +12,16 @@ import (
 func TestBundledBinaryPathSelectsCachedExecutable(t *testing.T) {
 	c, _, _ := newCache(t)
 	files := map[string][]byte{
+		"extension/tool":   []byte("root binary"),
 		"extension/a/tool": []byte("first binary"),
 		"extension/b/tool": []byte("second binary"),
 	}
 	// Old saved recipes used only the basename in the key.
-	legacyKey := RecipeKey(contract.EnvironmentRecipe{Binary: "tool", Files: files})
+	legacyKey := recipeKey(contract.EnvironmentRecipe{Binary: "tool", Files: files}, "")
 	for _, fixture := range []struct {
 		binary, content string
 	}{
+		{"tool", "root binary"},
 		{"a/tool", "first binary"},
 		{"b/tool", "second binary"},
 	} {
@@ -32,5 +35,36 @@ func TestBundledBinaryPathSelectsCachedExecutable(t *testing.T) {
 		if err != nil || string(data) != fixture.content {
 			t.Fatalf("prepared %s: got %q, want %q (read error: %v)", fixture.binary, data, fixture.content, err)
 		}
+	}
+}
+
+func TestOlderQueueCacheOnlyChecksAmbiguousBundledBinary(t *testing.T) {
+	c, _, _ := newCache(t)
+	bundle := map[string][]byte{
+		"extension/a/tool": []byte("first binary"),
+		"extension/b/tool": []byte("second binary"),
+	}
+	r := contract.EnvironmentRecipe{Binary: "a/tool", Files: bundle}
+	r.Key = recipeKey(r, "")
+	executable := filepath.Join(c.envDir(r.Key), "bin", "tool")
+	if err := os.MkdirAll(filepath.Dir(executable), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(executable, bundle["extension/a/tool"], 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(c.envDir(r.Key), markerFile), []byte(`{"key":"`+r.Key+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
+	if err != nil {
+		t.Fatalf("acquire matching legacy cache: %v", err)
+	}
+	c.Release(act.Key)
+	r.Binary = "b/tool"
+	_, err = c.Prepare(t.Context(), contract.EnvRequest{Recipe: r, CacheOnly: true})
+	var miss *CacheMiss
+	if !errors.As(err, &miss) || miss.Key != r.Key {
+		t.Fatalf("acquiring the wrong cached binary returned %v, want cache miss for %s", err, r.Key)
 	}
 }

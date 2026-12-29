@@ -33,16 +33,21 @@ const npmCachePrefix = "npm-v1-"
 // environments on one machine. Where the lock was read from is not
 // identity; its bytes are.
 func RecipeKey(r contract.EnvironmentRecipe) string {
-	binary := path.Base(r.Binary)
-	if nestedBundledBinary(r) {
-		binary = r.Binary
+	var bundledPath string
+	if ambiguousBundledBinary(r) {
+		bundledPath = r.Binary
 	}
+	return recipeKey(r, bundledPath)
+}
+
+func recipeKey(r contract.EnvironmentRecipe, bundledPath string) string {
 	key := hash(struct {
 		Backend, Environment, Python, Lock, Binary string
 		Build                                      []string
 		Files                                      map[string][]byte
 		Assets                                     contract.FileManifest
-	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), binary, r.Build, r.Files, r.Assets})
+		BundledPath                                string `json:",omitempty"`
+	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets, bundledPath})
 	if r.LockedNPM() {
 		// Rebuild legacy npm trees with the correct Node toolchain and
 		// read-only publication before linking to them from staged source.
@@ -58,9 +63,18 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 	return key
 }
 
-func nestedBundledBinary(r contract.EnvironmentRecipe) bool {
-	_, bundled := r.Files["extension/"+r.Binary]
-	return bundled && r.Binary != path.Base(r.Binary)
+func ambiguousBundledBinary(r contract.EnvironmentRecipe) bool {
+	selected := "extension/" + r.Binary
+	if _, bundled := r.Files[selected]; !bundled {
+		return false
+	}
+	base := path.Base(r.Binary)
+	for name := range r.Files {
+		if name != selected && strings.HasPrefix(name, "extension/") && path.Base(name) == base {
+			return true
+		}
+	}
+	return false
 }
 
 // BindExtensionRecipes restores the selected recipes from the single
