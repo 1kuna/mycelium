@@ -41,6 +41,9 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets})
 	if r.LockedNode() {
 		// All prepared Node trees use the same read-only publication format.
+		if !r.LockedNPM() {
+			key = hash("isolated-node-packages:" + key)
+		}
 		return npmCachePrefix + key
 	}
 	if r.PublicPackages {
@@ -115,10 +118,11 @@ func LockFiles(backend, lock string) ([]string, error) {
 }
 
 type buildStep struct {
-	argv     []string
-	activate map[string]string // paths this step makes available to later steps and jobs
-	python   string            // the interpreter this step installs requirements.txt for
-	pixi     string            // the Pixi environment this step installs; Pixi reports its activation
+	argv        []string
+	activate    map[string]string // paths this step makes available to later steps and jobs
+	prependPath bool              // this step selects the package manager even when Node ships a shim
+	python      string            // the interpreter this step installs requirements.txt for
+	pixi        string            // the Pixi environment this step installs; Pixi reports its activation
 }
 
 // plan gives each frozen install step the activation it produces.
@@ -153,11 +157,13 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([]buildStep, error) {
 		if err != nil {
 			return nil, err
 		}
-		add(map[string]string{"PATH": filepath.Join(nodeTools, "node_modules", ".bin")},
+		bin := filepath.Join(nodeTools, "node_modules", ".bin")
+		add(map[string]string{"PATH": bin},
 			"npm", "install", "--prefix", nodeTools, "--cache", npmCache, "--prefer-offline",
 			"--no-save", "--no-package-lock", "--no-audit", "--no-fund", "--ignore-scripts", "corepack@0.34.6")
-		add(nil, "corepack", "install", "--global", manager)
-		add(modules, append([]string{r.Backend}, args...)...)
+		steps[len(steps)-1].prependPath = true
+		add(nil, filepath.Join(dir, bin, "corepack"), "install", "--global", manager)
+		add(modules, append([]string{filepath.Join(dir, bin, r.Backend)}, args...)...)
 	case r.Backend == "" || r.Backend == "uv":
 		if r.Python == "" {
 			return nil, errors.New("a Python lock file requires a python version")

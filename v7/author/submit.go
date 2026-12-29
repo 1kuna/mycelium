@@ -204,6 +204,13 @@ func LockFiles(backend, lockFile string) ([]string, error) {
 // attachLock reads a relative inline lock and its companions from the
 // project root; an npm lock may bring its Pixi Node layer (both files).
 func attachLock(e *environment, root string) error {
+	if e.Files == nil && e.LockFile != "" && (e.Backend == "pnpm" || e.Backend == "yarn") {
+		return fmt.Errorf("%s locks are supported for plain commands. Run myce run -- %s test from the project instead", e.Backend, e.Backend)
+	}
+	return attachLockFiles(e, root)
+}
+
+func attachLockFiles(e *environment, root string) error {
 	if e.LockFile == "" || e.Files != nil {
 		return nil
 	}
@@ -277,9 +284,10 @@ func readLockFile(project *os.Root, name string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
-	if len(data) > maxDocument {
-		return nil, errors.New("exceeds 1 MiB")
+	limit := lockFileLimit(filepath.ToSlash(name))
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("exceeds %d MiB", limit>>20)
 	}
 	return data, err
 }

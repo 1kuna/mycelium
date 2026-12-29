@@ -3331,6 +3331,46 @@ func TestSourcePartsNeedAWorkerThatUnpacksThem(t *testing.T) {
 	}
 }
 
+func TestNodePackageLocksNeedAWorkerThatPreparesThem(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.cfg.Variants = buildenv.Variants
+	e.reopen()
+	old, able := inventory, inventory
+	old.Tools, able.Tools = []string{"node", "npm"}, []string{"node", "npm"}
+	able.NodePackageLocks = true
+	starts := func(session, previous string, inv *contract.Inventory) bool {
+		t.Helper()
+		var started bool
+		for range 2 {
+			reply, err := e.q.Checkin(e.ctx, contract.Checkin{
+				Machine: "m", Session: session, PreviousSession: previous, Inventory: inv,
+				Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+					Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: inventory.RAMBytes}}},
+			})
+			must(t, err)
+			started = started || find(reply, contract.ActStart) != nil
+			e.tick()
+		}
+		return started
+	}
+	starts("able", "", &able)
+	starts("replaced", "able", nil)
+	s := spec("pnpm", "test")
+	s.Environment = contract.Environment{Backend: "pnpm", LockFile: "pnpm-lock.yaml", Files: map[string][]byte{
+		"package.json":   []byte(`{"packageManager":"pnpm@10.33.0"}`),
+		"pnpm-lock.yaml": []byte("lockfileVersion: '9.0'\n"),
+	}}
+	e.submit(s)
+	if starts("replaced", "", nil) || starts("replaced", "", &old) {
+		t.Fatal("dispatched a pnpm job without support in the current worker session")
+	}
+	if !starts("updated", "replaced", &able) {
+		t.Fatal("worker that can prepare pnpm lockfiles received no job")
+	}
+}
+
 func TestIsolatedModelLoadUsesWorkerDiskEvidence(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30

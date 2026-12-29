@@ -58,7 +58,8 @@ new `--key`.
 - **Locks.** Python commands use `uv.lock` or `pixi.lock`, then `pylock.toml`,
   then `requirements.txt`. Node commands look for `package-lock.json`,
   `pnpm-lock.yaml` or `yarn.lock` from your folder up to the project root.
-  Yarn Berry requires `nodeLinker: node-modules` in `.yarnrc.yml`.
+  Locked preparation for pnpm and Yarn works with plain commands. For Yarn
+  Berry, set `nodeLinker: node-modules` in `.yarnrc.yml` to use it.
   For another file, or when Mycelium
   asks which one, put `--lock ci/requirements.txt` before `--`. `--lock none`
   uses the worker's own tools, for a command that needs none of the project's

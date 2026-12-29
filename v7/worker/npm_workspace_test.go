@@ -153,3 +153,56 @@ func TestNPMWorkspaceUsesStagedMembers(t *testing.T) {
 		})
 	}
 }
+
+func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
+	cache, root := t.TempDir(), t.TempDir()
+	work := filepath.Join(root, "work")
+	for _, dir := range []string{
+		filepath.Join(cache, "node_modules", ".pnpm", "dep@1", "node_modules", "dep"),
+		filepath.Join(cache, "packages", "value"),
+		filepath.Join(work, "packages", "value"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const manifest = `{"name":"value"}`
+	for _, dir := range []string{cache, work} {
+		if err := os.WriteFile(filepath.Join(dir, "packages", "value", "package.json"), []byte(manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modules := filepath.Join(cache, "node_modules")
+	if err := os.Symlink(filepath.Join("..", "packages", "value"), filepath.Join(modules, "value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(".pnpm", "dep@1", "node_modules", "dep"), filepath.Join(modules, "dep")); err != nil {
+		t.Fatal(err)
+	}
+	recipe := &contract.EnvironmentRecipe{Backend: "pnpm", LockFile: "pnpm-lock.yaml", Files: map[string][]byte{
+		"packages/value/package.json": []byte(manifest),
+	}}
+	view, err := npmWorkspaceView(t.Context(), fakeSweeper{}, contract.AttemptDirs{Root: root, Work: work}, recipe, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(filepath.Join(view, "node_modules", ".pnpm"))
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("virtual store was copied instead of linked: %v, %v", info, err)
+	}
+	link := filepath.Join(view, "node_modules", "value")
+	if dest, err := os.Readlink(link); err != nil || dest != filepath.Join(work, "packages", "value") {
+		t.Fatalf("direct workspace resolves to %q: %v", dest, err)
+	}
+
+	// pnpm may resolve a peer via a second link inside its virtual store.
+	internal := filepath.Join(modules, ".pnpm", "dep@1", "node_modules", "value")
+	if err := os.Symlink(filepath.Join("..", "..", "..", "value"), internal); err != nil {
+		t.Fatal(err)
+	}
+	copyNeeded, err := nestedNodeWorkspaceLinks(t.Context(), cache, []string{"node_modules"},
+		map[string]string{filepath.Join(cache, "packages", "value"): filepath.Join(work, "packages", "value")}, nil, false)
+	if err != nil || !copyNeeded {
+		t.Fatalf("cached registry package could resolve the old workspace: copy=%t, %v", copyNeeded, err)
+	}
+}

@@ -778,7 +778,7 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
 	w.ramProbeInventory(&inv)
-	inv.WheelImages, inv.SourceParts = false, true
+	inv.WheelImages, inv.SourceParts, inv.NodePackageLocks = false, true, true
 	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
@@ -2470,7 +2470,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
-	inv.WheelImages, inv.SourceParts = w.inventory.WheelImages, w.inventory.SourceParts
+	inv.WheelImages, inv.SourceParts, inv.NodePackageLocks = w.inventory.WheelImages, w.inventory.SourceParts, w.inventory.NodePackageLocks
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds

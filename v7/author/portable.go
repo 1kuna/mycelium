@@ -226,15 +226,9 @@ func commandLock(ctx context.Context, root, tree, dir, tool string) (lock string
 	node := ""
 	if family == "node" {
 		node, err = commandNodeLock(root, dir, path.Base(tool), exists)
-	} else if slices.Contains(launchers, path.Base(tool)) {
-		node, err = commandNodeLock(root, ".", "", has)
-	} else {
-		for _, name := range nodeLocks {
-			if has(name) {
-				node = name
-				break
-			}
-		}
+	} else if has("package-lock.json") {
+		// Keep the established lock choice for general-purpose launchers.
+		node = "package-lock.json"
 	}
 	if err != nil {
 		return "", nil, err
@@ -439,6 +433,7 @@ func credentialFile(name string) bool {
 var settingsFile = regexp.MustCompile(`(?i)(^|/)(\.npmrc|\.yarnrc(?:\.yml)?|pnpm-workspace\.yaml|\.pypirc|\.netrc|auth\.json|\.kube/config|\.docker/config\.json)$`)
 
 var secretValue = regexp.MustCompile(`(?i)(?:_auth|"auth"|"key"|"access"|"refresh"|auth_?token|npmAuthIdent|token|passw(?:or)?d|secret|api[-_]?key|key-data|private_?key)["']?[ \t]*[=:][ \t]*["']?([^\s"',}]+)|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
+var classicYarnSecret = regexp.MustCompile(`(?im)^[ \t]*["']?[^\s"']*(?:_authToken|_auth|_password|npmAuthIdent)["']?[ \t]+["']?([^\s"']+)`)
 var notSecret = regexp.MustCompile(`^(\$\{?\w+\??\}?|[{\[].*|true|false|null)$`)
 
 // secretSetting finds a password or token that is written out, not one taken
@@ -446,6 +441,11 @@ var notSecret = regexp.MustCompile(`^(\$\{?\w+\??\}?|[{\[].*|true|false|null)$`)
 func secretSetting(data []byte) bool {
 	for _, m := range secretValue.FindAllSubmatch(data, -1) {
 		if !notSecret.Match(bytes.Join(m[1:], nil)) {
+			return true
+		}
+	}
+	for _, m := range classicYarnSecret.FindAllSubmatch(data, -1) {
+		if !notSecret.Match(m[1]) {
 			return true
 		}
 	}
@@ -1005,7 +1005,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		if lock, ok := s.Environment.Files[file]; inside && ok && d.suite.generated[file] == nil {
 			data := settings
 			if data == nil {
-				data, err = io.ReadAll(io.LimitReader(tr, maxDocument+1))
+				data, err = io.ReadAll(io.LimitReader(tr, lockFileLimit(file)+1))
 			}
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)

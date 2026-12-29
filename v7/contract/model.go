@@ -119,8 +119,9 @@ type Inventory struct {
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
-	SourceParts               bool   `json:"source_parts,omitempty"`                // unpacks a source sent in parts, giving all its files one time
-	UnhashedImages            bool   `json:"unhashed_images,omitempty"`             // builds an image from a lock with pins without hashes
+	NodePackageLocks          bool   `json:"node_package_locks,omitempty"`
+	SourceParts               bool   `json:"source_parts,omitempty"`    // unpacks a source sent in parts, giving all its files one time
+	UnhashedImages            bool   `json:"unhashed_images,omitempty"` // builds an image from a lock with pins without hashes
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
@@ -933,6 +934,11 @@ func (v Variant) ProjectNPM() bool {
 
 func (v Variant) ProjectNode() bool {
 	return v.Extension == "" && v.Environment.LockedNode()
+}
+
+func (v Variant) NeedsNodePackageLocks() bool {
+	requires := func(r *EnvironmentRecipe) bool { return r.LockedNode() && !r.LockedNPM() }
+	return requires(v.Environment) || slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool { return requires(&r) })
 }
 
 func (v Variant) UsesLockedNode() bool {

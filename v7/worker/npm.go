@@ -24,9 +24,6 @@ import (
 func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract.AttemptDirs, r *contract.EnvironmentRecipe, cache string) (_ string, err error) {
 	members, copyModules := env.NPMWorkspaceLayout(r.Files)
 	if !r.LockedNPM() {
-		// Keep links within the native module layout, including pnpm's
-		// virtual store. Rebase only links that point back to workspaces.
-		copyModules = true
 		for name := range r.Files {
 			if name != "package.json" && path.Base(name) == "package.json" {
 				members = append(members, name)
@@ -77,6 +74,7 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 	}()
 	layout := []string{"node_modules"}
 	sources := make(map[string]string, len(members))
+	names := make(map[string]bool, len(members))
 	for _, manifest := range members {
 		member := filepath.FromSlash(path.Dir(manifest))
 		info, err := staged.Stat(filepath.FromSlash(manifest))
@@ -85,6 +83,16 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 		}
 		sources[filepath.Join(cache, member)] = filepath.Join(project, member)
 		layout = append(layout, filepath.Join(member, "node_modules"))
+		var pkg struct{ Name string }
+		if json.Unmarshal(r.Files[manifest], &pkg) == nil && pkg.Name != "" {
+			names[pkg.Name] = true
+		}
+	}
+	if !r.LockedNPM() {
+		copyModules, err = nestedNodeWorkspaceLinks(ctx, cache, layout, sources, names, r.Backend == "yarn")
+		if err != nil {
+			return "", err
+		}
 	}
 	for _, name := range layout {
 		source, dest := filepath.Join(cache, name), filepath.Join(view, name)
@@ -126,6 +134,82 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 		}
 	}
 	return view, nil
+}
+
+// Node resolves a linked package at its real location. A package that needs a
+// workspace from within the cached layout must move with the workspace links.
+func nestedNodeWorkspaceLinks(ctx context.Context, cache string, layout []string, sources map[string]string, names map[string]bool, hoisted bool) (bool, error) {
+	needsCopy := errors.New("package needs a staged workspace")
+	for _, modules := range layout {
+		root := filepath.Join(cache, modules)
+		err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+			if name == root && errors.Is(err, fs.ErrNotExist) {
+				return nil // a member may use its parent's modules
+			}
+			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			parent := filepath.Dir(name)
+			if entry.Type()&fs.ModeSymlink != 0 {
+				if parent == root || filepath.Dir(parent) == root &&
+					(filepath.Base(parent) == ".bin" || strings.HasPrefix(filepath.Base(parent), "@")) {
+					return nil // the linked view rebases these itself
+				}
+				target, err := os.Readlink(name)
+				if err != nil {
+					return err
+				}
+				if nodeWorkspaceTarget(name, target, sources) != "" {
+					return needsCopy
+				}
+			}
+			if hoisted && entry.Type().IsRegular() && entry.Name() == "package.json" &&
+				(filepath.Base(filepath.Dir(parent)) == "node_modules" ||
+					strings.HasPrefix(filepath.Base(filepath.Dir(parent)), "@") &&
+						filepath.Base(filepath.Dir(filepath.Dir(parent))) == "node_modules") {
+				// Yarn can resolve a peer (or a hoisted dep) at the root
+				// without leaving a symlink inside the registry package.
+				data, err := os.ReadFile(name)
+				if err != nil {
+					return err
+				}
+				var pkg struct{ Dependencies, PeerDependencies, OptionalDependencies map[string]string }
+				if json.Unmarshal(data, &pkg) == nil {
+					for _, deps := range []map[string]string{pkg.Dependencies, pkg.PeerDependencies, pkg.OptionalDependencies} {
+						for dependency := range deps {
+							if names[dependency] {
+								return needsCopy
+							}
+						}
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, needsCopy) {
+				return true, nil
+			}
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func nodeWorkspaceTarget(link, target string, members map[string]string) string {
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(link), target)
+	}
+	if staged := npmStagedTarget(target, members); staged != "" {
+		return staged
+	}
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		return npmStagedTarget(resolved, members)
+	}
+	return ""
 }
 
 // Berry can reconstruct the state from node_modules, but sharing the state
@@ -189,7 +273,7 @@ func linkNPMWorkspacePackages(ctx context.Context, cache *os.Root, modules, view
 				if !filepath.IsAbs(raw) {
 					resolved = filepath.Join(filepath.Dir(target), raw)
 				}
-				if staged := npmStagedTarget(resolved, members); staged != "" {
+				if staged := nodeWorkspaceTarget(target, raw, members); staged != "" {
 					target = staged
 				} else if dir == ".bin" {
 					// Keep npm's executable links through the view when
@@ -299,7 +383,7 @@ func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members ma
 			}
 			target = filepath.Join(cache, relative, target)
 		}
-		if staged := npmStagedTarget(target, members); staged != "" {
+		if staged := nodeWorkspaceTarget(filepath.Join(cache, filepath.Base(name)), target, members); staged != "" {
 			if err := os.Remove(name); err != nil {
 				return err
 			}

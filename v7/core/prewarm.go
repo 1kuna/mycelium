@@ -12,7 +12,7 @@ import (
 )
 
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
-	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) {
+	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) || v.NeedsNodePackageLocks() && !inv.NodePackageLocks {
 		return false
 	}
 	if !v.UsesLockedNode() {

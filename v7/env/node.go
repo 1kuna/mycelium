@@ -27,6 +27,17 @@ func NodeBackend(lock string) string {
 	return ""
 }
 
+func YarnClassic(lock []byte) bool {
+	return strings.Contains(string(lock), "# yarn lockfile v1")
+}
+
+func YarnNodeModules(config []byte) bool {
+	var settings struct {
+		NodeLinker string `yaml:"nodeLinker"`
+	}
+	return yaml.Unmarshal(config, &settings) == nil && settings.NodeLinker == "node-modules"
+}
+
 func nodeInstall(r contract.EnvironmentRecipe, root string) (string, []string, error) {
 	var manifest struct{ PackageManager string }
 	_ = json.Unmarshal(r.Files["package.json"], &manifest)
@@ -65,10 +76,10 @@ func nodeInstall(r contract.EnvironmentRecipe, root string) (string, []string, e
 				return "", nil, fmt.Errorf("set packageManager in package.json for pnpm lock format %s", lock.Version)
 			}
 		}
-		return descriptor(), []string{"install", "--frozen-lockfile", "--prefer-offline",
+		return descriptor(), []string{"install", "--frozen-lockfile", "--prefer-offline", "--package-import-method=copy",
 			"--store-dir", filepath.Join(root, "downloads", "pnpm")}, nil
 	case "yarn":
-		if strings.Contains(string(r.Files["yarn.lock"]), "# yarn lockfile v1") {
+		if YarnClassic(r.Files["yarn.lock"]) {
 			if version == "" {
 				version = "1.22.22"
 			}

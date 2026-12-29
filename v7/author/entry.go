@@ -244,7 +244,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if lock != "" && lock != "none" && (!inputName(lock) || filepath.ToSlash(filepath.Clean(lock)) != lock || names.link(lock) != lock) {
 		return contract.Submission{}, nil, refusal(64, "--lock needs a clean path inside the checkout without links")
 	}
-	if lock == "" {
+	if lock == "" && !installsNodePackages(command) {
 		if lock, unused, err = commandLock(ctx, root, tree, dir, tool); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}

@@ -403,6 +403,28 @@ func TestLockedNPMExtensionDerivesCurrentKey(t *testing.T) {
 	}
 }
 
+func TestPNPMBuildRunsPinnedCorepack(t *testing.T) {
+	dir := t.TempDir()
+	steps, err := plan(contract.EnvironmentRecipe{
+		Backend: "pnpm", LockFile: "pnpm-lock.yaml",
+		Files: map[string][]byte{
+			"pnpm-lock.yaml": []byte("lockfileVersion: '9.0'\n"),
+			"pixi.lock":      []byte("version: 6\n"),
+		},
+	}, dir, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, ".myce-node-tools", "node_modules", ".bin")
+	if len(steps) != 4 || steps[2].argv[0] != filepath.Join(bin, "corepack") ||
+		steps[3].argv[0] != filepath.Join(bin, "pnpm") {
+		t.Fatalf("a shim in the project's Pixi Node layer could take precedence: %+v", steps)
+	}
+	if !slices.Contains(steps[3].argv, "--package-import-method=copy") {
+		t.Fatal("pnpm can hard-link installed files from the shared store")
+	}
+}
+
 func TestLocklessNPMBuildRemainsReady(t *testing.T) {
 	c, _, _ := newCache(t)
 	recipe := contract.EnvironmentRecipe{Backend: "npm", Build: []string{"echo", "fixture"}}

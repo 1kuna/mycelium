@@ -16,6 +16,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {
+	case v.NeedsNodePackageLocks() && !inv.NodePackageLocks:
+		return "its Mycelium is too old to prepare pnpm or Yarn locks; update it there", ""
 	case j.SourceInParts && !inv.SourceParts:
 		return "its Mycelium is too old to unpack this project; update it there", ""
 	case !inv.CanRunForm(*v):
@@ -46,7 +48,7 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
 		return "its worker has no verified wheel images", ""
 	case v.ProjectNode() && !lane.SupportsReadOnlyCache():
-		return "it cannot protect a read-only npm cache", ""
+		return "it cannot protect a read-only Node package cache", ""
 	case !lane.Allows(*v):
 		return "this guest runs plain commands only", ""
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:

@@ -44,6 +44,9 @@ func Init(dir string, o InitOptions) error {
 	if err != nil {
 		return err
 	}
+	if e.Environment.Backend == "pnpm" || e.Environment.Backend == "yarn" {
+		return fmt.Errorf("%s locks are supported for plain commands. Run myce run -- %s test from the project instead", e.Environment.Backend, e.Environment.Backend)
+	}
 	type initRun struct {
 		Command []string `yaml:"command"`
 	}

@@ -1286,6 +1286,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 				}})
 		}
 		if err == nil && !installed {
+			// Berry's hardlinks-global mode would share writable inodes
+			// between a running installer and another project's cache.
+			if r.Backend == "yarn" && filepath.Base(tool) == "yarn" {
+				stepEnv["YARN_NM_MODE"] = "classic"
+			}
 			err = run(argv, stepEnv, lockRoot)
 		}
 		if err != nil {
@@ -1306,7 +1311,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			maps.Copy(m.Variables, vars)
 			m.PixiBuildVersion = pixiBuildVersion
 		}
-		activate(m.Activation, layer)
+		if step.prependPath {
+			m.Activation["PATH"] = joinPath(layer["PATH"], m.Activation["PATH"])
+		} else {
+			activate(m.Activation, layer)
+		}
 	}
 	if m.needsGoCache(runtime.GOOS) {
 		c.prepareGoCache(ctx, dir, req, &m)
