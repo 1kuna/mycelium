@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
@@ -225,11 +228,151 @@ func TestLegacyTranslatedFanOutPieces(t *testing.T) {
 		!strings.Contains(reply.Reason, "result of a") || !strings.Contains(reply.Reason, "legacy mismatch") {
 		t.Fatalf("the parent lost the later refusal for piece a: %+v", reply)
 	}
+	_, err = r.env.q.db.Write(func(tx *store.Tx) error {
+		parent, err := tx.Job(id)
+		if err != nil {
+			return err
+		}
+		parent.State, parent.Reason = contract.StateFailed, "piece b failed"
+		for _, child := range parent.Children {
+			j, err := tx.Job(child)
+			if err != nil {
+				return err
+			}
+			if j.Piece == "b" {
+				j.State, j.Outputs = contract.StateFailed, nil
+				if err := tx.PutJob(j); err != nil {
+					return err
+				}
+			}
+		}
+		delete(parent.Outputs, "b/out.json")
+		return tx.PutJob(parent)
+	})
+	must(t, err)
+	r.restart(t)
+	reply = r.read(t, id)
+	if !strings.Contains(reply.Reason, "piece b failed") || !strings.Contains(reply.Reason, "legacy mismatch") {
+		t.Fatalf("failed fan-out lost its failure or its piece's refusal: %s", reply.Reason)
+	}
+	view, err := r.View(t.Context())
+	must(t, err)
+	if !slices.ContainsFunc(view.Jobs, func(j contract.Job) bool {
+		reason, _ := j.RefusedResult()
+		return j.Piece == "a" && reason != ""
+	}) {
+		t.Fatal("the refused piece of the failed fan-out is missing from the queue view")
+	}
+}
 
+func TestLegacyFormSavesAreReleased(t *testing.T) {
+	for _, state := range []contract.JobState{contract.StateQueued, contract.StateSucceeded, contract.StateFailed, contract.StateCancelled} {
+		t.Run(string(state), func(t *testing.T) {
+			e := newEnv(t)
+			id := e.submit(spec("true")).ID
+			file, marker := ref(1), ref(2)
+			e.q.mu.Lock()
+			err := e.q.tx(func(w *txn) error {
+				j := w.job(id)
+				j.FormSaves = map[string]store.FormSave{"darwin/arm64/metal/gpu-from-cuda": {
+					Checkpoint: store.Checkpoint{Generation: 1, Files: contract.FileManifest{"state.pt": file}, Marker: marker},
+				}}
+				w.see = append(w.see, contract.OwnedFile{FileRef: file}, contract.OwnedFile{FileRef: marker})
+				if state.Terminal() {
+					e.q.finish(w, j, state, "", "")
+				}
+				return nil
+			})
+			e.q.mu.Unlock()
+			must(t, err)
+			e.reopen()
+			condemned := func() []contract.FileRef {
+				got, err := e.q.CondemnFiles(t.Context(), e.clock.Now().Add(-DefaultFileRetention))
+				must(t, err)
+				return got
+			}
+			if got := condemned(); len(got) != 0 {
+				t.Fatalf("still retained: condemned %v", got)
+			}
+			e.clock.Advance(DefaultFileRetention + time.Hour)
+			got := condemned()
+			for _, f := range []contract.FileRef{file, marker} {
+				if found := slices.Contains(got, f); found != state.Terminal() {
+					t.Fatalf("state %s, condemned %v", state, got)
+				}
+			}
+		})
+	}
 }
 
 func legacyFormOutput(r *rig) contract.FileManifest {
 	ref := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 7}
 	r.blobs.have[ref.SHA256] = true
 	return contract.FileManifest{"out.json": ref}
+}
+
+func TestLegacyTrialCompletionPreservesReport(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused=%t", refused), func(t *testing.T) {
+			r := liveRig(t)
+			s := r.station("m")
+			s.report(t)
+			id := r.queue(t, spec("true")).ID
+			r.plan(t)
+			ref := s.start(t)
+			s.report(t, running(ref))
+			const key = "linux/amd64/cuda/1/gpu-from-xpu"
+			trial := store.Trial{Job: id, Source: "source", Kind: contract.TrialNoise, Check: "prior", Noise: []string{"first"}, Variant: key}
+			other := store.Trial{Job: "other", NeedsNoise: true}
+			_, err := r.env.q.db.Write(func(tx *store.Tx) error {
+				j, err := tx.Job(id)
+				if err != nil {
+					return err
+				}
+				j.Trial = &trial
+				if err := tx.PutJob(j); err != nil {
+					return err
+				}
+				var a store.Attempt
+				if _, err := tx.Get(store.Attempts, store.AttemptID(ref), &a); err != nil {
+					return err
+				}
+				a.VariantKey = key
+				a.RebuiltBy = []contract.RebuiltBy{{Form: key, Version: "granted-version"}}
+				if err := tx.PutAttempt(&a); err != nil {
+					return err
+				}
+				return tx.Put(store.Settings, legacyTrialsSetting, []store.Trial{other, trial})
+			})
+			must(t, err)
+			r.restart(t)
+			s.report(t, running(ref))
+			report := contract.FormReport{Version: "worker-version", Mismatch: "wrong result", Random: true, Checked: 3}
+			res := contract.AttemptResult{Ref: ref, Success: true, ExitCode: new(int), Form: &report}
+			wantState := contract.StateSucceeded
+			if refused {
+				res.Success, res.Outcome = false, contract.OutcomeHostFault
+				res.Cause = &contract.Cause{Operation: "form", Code: contract.CauseFormRefused, Reason: "unsupported operation"}
+				wantState = contract.StateCancelled
+			}
+			s.finish(t, res)
+			if got := r.read(t, id).State; got != wantState {
+				t.Fatalf("trial state %s, want %s", got, wantState)
+			}
+			report.Version = "granted-version"
+			trial.Report = &report
+			if refused {
+				report.Refused = res.Cause.Reason
+				trial.Failed = report.Refused
+			}
+			must(t, r.env.q.db.Read(func(tx *store.Tx) error {
+				var got []store.Trial
+				_, err := tx.Get(store.Settings, legacyTrialsSetting, &got)
+				if err == nil && !reflect.DeepEqual(got, []store.Trial{other, trial}) {
+					t.Fatalf("saved trials: %+v", got)
+				}
+				return err
+			}))
+		})
+	}
 }

@@ -96,3 +96,41 @@ func TestOptInTranslationUsesRunMode(t *testing.T) {
 		t.Fatalf("an untranslated result was not refused: %+v", res)
 	}
 }
+
+func TestOptInReportsAcrossProcesses(t *testing.T) {
+	a := &attempt{dirs: contract.AttemptDirs{Scratch: t.TempDir()}}
+	a.launch.Variant.Form = &contract.Form{Kind: contract.FormCUDAOnMetal, From: "cuda"}
+	install, err := installForm(&a.launch, a.dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	install(env)
+	for name, body := range map[string]string{
+		"1.json": "{}",
+		"2.json": `{"refused":["compiled NVIDIA kernels"]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := contract.AttemptResult{Success: true, Outcome: contract.OutcomeAccepted}
+	(&worker{}).formResult(a, &result)
+	if result.Success || result.Outcome != contract.OutcomeJobFault || result.Form == nil || result.Form.Refused != "compiled NVIDIA kernels" {
+		t.Fatalf("expected child refusal to reach the worker, got %+v", result)
+	}
+}
+
+func TestReadReportRejectsNull(t *testing.T) {
+	dir := t.TempDir()
+	reports := filepath.Join(dir, "reports")
+	if err := os.Mkdir(reports, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reports, "1.json"), []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readFormReport(dir); err == nil || got.Loaded {
+		t.Fatalf("null report = %+v, %v; want an error and no loaded evidence", got, err)
+	}
+}

@@ -2396,6 +2396,28 @@ func TestRetiredTranslationCannotRestartOnWorkerUpgrade(t *testing.T) {
 	}
 }
 
+func TestOptInRunsUnderItsGrantedTranslation(t *testing.T) {
+	for version, runs := range map[string]bool{anygpu.Version(): true, "earlier": false} {
+		h := newHarness(t)
+		h.cycle()
+		l := *start(ref1).Launch
+		l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormCUDAOnMetal, From: "cuda"}, version
+		rec := record{Ref: ref1, Session: h.w.session, Launch: l, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
+		if err := writeRecord(h.root, rec); err != nil {
+			t.Fatal(err)
+		}
+		h.restart()
+		h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() || h.phase(ref1, contract.PhaseRefused)() }, false)
+		h.cycle()
+		if (h.runner.count() == 1) != runs {
+			t.Errorf("granted under %s: started %d times", version, h.runner.count())
+		}
+		if r, ok := h.report(ref1); !runs && (!ok || r.Cause == nil || r.Cause.Code != contract.CauseImplementationChanged) {
+			t.Errorf("handed back with %+v", r)
+		}
+	}
+}
+
 type liveQualification struct {
 	fakeEnvs
 	started chan contract.Custody
