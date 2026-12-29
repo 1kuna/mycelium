@@ -312,7 +312,11 @@ var requirementPin = regexp.MustCompile(`(?m)^([a-zA-Z0-9._-]+)(?:\[[^\]\n]*\])?
 func provided(e environment, tool string, on []target) bool {
 	family, _ := commandRuntime(tool)
 	file := path.Base(filepath.ToSlash(e.LockFile))
-	switch file {
+	kind := file
+	if (e.Backend == "" || e.Backend == "uv") && requirementsAlias(file) {
+		kind = "requirements.txt"
+	}
+	switch kind {
 	case "uv.lock":
 		return true
 	case "pixi.lock":
@@ -335,7 +339,7 @@ func provided(e environment, tool string, on []target) bool {
 	if pin == nil {
 		return false
 	}
-	if file == "requirements.txt" {
+	if kind == "requirements.txt" {
 		text := regexp.MustCompile(`\\\r?\n`).ReplaceAll(e.Files[file], []byte(" "))
 		return slices.ContainsFunc(requirementPin.FindAllSubmatch(text, -1), func(m [][]byte) bool {
 			return pin.MatchString(strings.ToLower(string(m[1])) + "==" + string(m[2]))

@@ -1719,6 +1719,34 @@ func TestMachineThatCannotMove(t *testing.T) {
 	}
 }
 
+func TestRAMProbeDeliveryKeepsServiceGrant(t *testing.T) {
+	const gib = 1 << 30
+	now := newEnv(t).clock.Now()
+	service := contract.AttemptRef{Job: "service", Attempt: 1}
+	m := contract.MachineView{ID: "worker", Fresh: true, Lending: true, SetupPermits: 3, Inventory: inventory,
+		Sample: contract.Sample{At: now, Relieves: true, FreeCPUs: 8,
+			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 32 * gib, FreeBytes: 31 * gib}},
+			Attempts: []contract.AttemptReading{{Ref: service, Footprint: map[string]uint64{"ram": gib}}}},
+		Running: []contract.RunningAttempt{{Ref: service, Class: "interactive", Guessed: true,
+			Expected: map[string]uint64{"ram": 28 * gib}, Known: map[string]uint64{"ram": gib}}},
+	}
+	a := &store.Attempt{Ref: contract.AttemptRef{Job: "probe", Attempt: 1}, Machine: m.ID, Cores: 1,
+		Expected: map[string]uint64{"ram": 5 * gib}, MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryRAMProbe}}
+	j := contract.JobView{ID: a.Ref.Job, Class: "test", Ready: true, Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}}}}
+	check := func() string {
+		d := pour.New().(contract.Deliverer).Delivery(now, contract.Policy{}, m, []contract.JobView{j})
+		why, _ := d.Check(deliveryStart(a))
+		return why
+	}
+	if why := check(); !strings.Contains(why, "needs 5.0 GiB of RAM") {
+		t.Errorf("the service's unused grant should keep the probe out, got %q", why)
+	}
+	m.Running[0].Expected["ram"] -= gib
+	if why := check(); why != "" {
+		t.Errorf("the probe fits beside the whole service grant: %s", why)
+	}
+}
+
 func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -3681,9 +3709,10 @@ func TestSubmitValidationCodes(t *testing.T) {
 		}
 	}
 	s := spec("x")
-	s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "m1", Reason: "data_residency: only box with the dataset"}}
+	const pinReason = "reproduce a test failure on this machine"
+	s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "m1", Reason: pinReason}}
 	j := e.submit(s)
-	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] == "" || j.Spec.Advanced != nil {
+	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] != pinReason || j.Spec.Advanced != nil {
 		t.Fatalf("pin not folded: %+v", j.Spec)
 	}
 }
@@ -4339,6 +4368,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	}
 	// A builder started before an upgrade still blocks profile changes
 	// through exact cleanup, even though it cannot receive a new offer.
+	clear := contract.HostOff{Machine: "mac", Action: "clear_profile"}
 	const grant = 3 << 30
 	req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {State: contract.EnvironmentBuilding, PrepareID: "prior"}}
 	req.BuildRAM = grant
@@ -4346,8 +4376,8 @@ func TestHostProfilePreparation(t *testing.T) {
 	if st, err := e.q.SetHostOff(e.ctx, off); err != nil || st.Quiescent {
 		t.Fatalf("outstanding offer counted as drained: %+v %v", st, err)
 	}
-	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
-		t.Fatalf("edited profile during builder cleanup: %v", err)
+	if _, err := e.q.SetHostOff(e.ctx, clear); code(err) != "host_not_drained" {
+		t.Fatalf("removed profile during builder cleanup: %v", err)
 	}
 	req.BuildCleanup = true
 	req.Environments = map[string]contract.EnvironmentPreparation{"isolated": {
@@ -4372,6 +4402,12 @@ func TestHostProfilePreparation(t *testing.T) {
 		h.Owner != contract.OwnerMycelium || h.By != nil || h.ReservedBytes != grant {
 		t.Fatalf("elapsed time changed installer custody or ownership: %+v", h)
 	}
+	check()
+	set.InteractiveReserveGB = 14
+	if st, err := e.q.SetHostOff(e.ctx, set); err != nil || st.InteractiveReserveGB != 14 || st.Quiescent ||
+		st.BuildCleanup == nil || st.BuildCleanup.ReservedBytes != grant {
+		t.Fatalf("reserve edit changed builder cleanup: %+v %v", st, err)
+	}
 	report := req.Environments["isolated"]
 	report.Cause = &contract.Cause{Code: contract.CauseBuildCleanup,
 		Class: "host", Operation: "environment", DetailCode: contract.BuildCleanupStopFailed}
@@ -4386,12 +4422,12 @@ func TestHostProfilePreparation(t *testing.T) {
 	}
 	req.Environments, req.BuildRAM = nil, 0
 	check()
-	if _, err := e.q.SetHostOff(e.ctx, set); code(err) != "host_not_drained" {
+	if _, err := e.q.SetHostOff(e.ctx, clear); code(err) != "host_not_drained" {
 		t.Fatalf("ignored outstanding installer cleanup: %v", err)
 	}
 	req.BuildCleanup = false
 	check()
-	if st, err := e.q.SetHostOff(e.ctx, set); err != nil || st.BuildCleanup != nil || !st.Quiescent {
+	if st, err := e.q.SetHostOff(e.ctx, clear); err != nil || st.InteractiveReserveGB != 0 || st.BuildCleanup != nil || !st.Quiescent {
 		t.Fatalf("drain after builder cleanup: %+v %v", st, err)
 	}
 }
@@ -4436,6 +4472,98 @@ func TestHostProfileAdmission(t *testing.T) {
 	}
 	if again := find(e.checkin("m1", "s1"), contract.ActStart); again == nil || again.Launch.InteractiveReserveGB != 8 {
 		t.Fatal("redelivery lost shared host priority")
+	}
+}
+
+func TestHostProfileReserveChangesWithWorkInFlight(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		v, err := cpuVariants(s, ext)
+		v[0].FirstRunHost = 2 << 30
+		return v, err
+	}
+	e.reopen()
+	c := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inventory, SupportsSharedHost: true,
+		Sample: contract.Sample{FreeCPUs: 8, Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30},
+		}}}
+	check := func() contract.CheckinReply {
+		t.Helper()
+		c.Sample.At = e.clock.Now()
+		c.Sample.Sequence++
+		r, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	check()
+	profile := contract.HostOff{Machine: c.Machine, Action: "profile", InteractiveReserveGB: 8}
+	for _, r := range []contract.HostOff{{Machine: c.Machine, Off: true}, profile, {Machine: c.Machine}} {
+		if _, err := e.q.SetHostOff(e.ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := e.submit(spec("running"))
+	e.tick()
+	active := find(check(), contract.ActStart)
+	if active == nil || active.Ref.Job != first.ID || active.Launch.InteractiveReserveGB != 8 {
+		t.Fatalf("missing original offer: %+v", active)
+	}
+	c.Attempts = []contract.AttemptReport{running(active.Ref)}
+	c.Sample.Attempts = []contract.AttemptReading{{Ref: active.Ref, Footprint: active.Launch.Expected}}
+	c.Sample.Pools[0].FreeBytes = 12 << 30
+	check()
+	second := e.submit(spec("lost-reply"))
+	e.tick()
+	lost := find(check(), contract.ActStart)
+	if lost == nil || lost.Ref.Job != second.ID || lost.Launch.InteractiveReserveGB != 8 {
+		t.Fatalf("missing offer to lose: %+v", lost)
+	}
+	profile.InteractiveReserveGB = 16
+	if st, err := e.q.SetHostOff(e.ctx, profile); err != nil || st.InteractiveReserveGB != 16 || st.Off != "" || st.Quiescent {
+		t.Fatalf("live reserve edit: %+v %v", st, err)
+	}
+	assertHeld := func() {
+		t.Helper()
+		r := check()
+		if find(r, contract.ActStart) != nil || find(r, contract.ActStop) != nil || find(r, contract.ActKill) != nil {
+			t.Fatalf("raised reserve started or stopped work: %+v", r)
+		}
+		if j := e.job(first.ID); j.Attempt != active.Ref.Attempt || j.State != contract.StateRunning {
+			t.Fatalf("lost the running attempt: %+v", j)
+		}
+		snap := e.snapshot()
+		for _, a := range snap.Machines[0].Running {
+			if a.Ref == active.Ref && maps.Equal(a.Expected, active.Launch.Expected) {
+				return
+			}
+		}
+		t.Fatalf("lost the running grant: %+v", snap.Machines[0].Running)
+	}
+	assertHeld()
+	third := e.submit(spec("new"))
+	e.tick()
+	assertHeld()
+	e.reopen()
+	e.tick()
+	assertHeld()
+	if st, err := e.q.HostState(e.ctx, c.Machine); err != nil || st.InteractiveReserveGB != 16 {
+		t.Fatalf("lost the reserve after queue restart: %+v %v", st, err)
+	}
+	if j := e.job(third.ID); j.State != contract.StateQueued || j.Attempt != 0 {
+		t.Fatalf("planned new work below the reserve: %+v", j)
+	}
+	c.Sample.Pools[0].FreeBytes = 24 << 30
+	if replay := find(check(), contract.ActStart); replay == nil || replay.Ref != lost.Ref || replay.Launch.InteractiveReserveGB != 16 {
+		t.Fatalf("lost offer was not replayed with the new reserve: %+v", replay)
+	}
+	c.Attempts = append(c.Attempts, running(lost.Ref))
+	e.tick()
+	if next := find(check(), contract.ActStart); next == nil || next.Ref.Job != third.ID || next.Launch.InteractiveReserveGB != 16 {
+		t.Fatalf("new work did not start when there was room again: %+v", next)
 	}
 }
 

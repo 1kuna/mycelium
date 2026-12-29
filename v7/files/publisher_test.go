@@ -207,6 +207,58 @@ func TestPublisherRejectsAGenerationWithOnlyTemporaryFiles(t *testing.T) {
 	}
 }
 
+func TestPublisherRetriesMissingCheckpointFileWhileRunning(t *testing.T) {
+	q := newQueueSide(t)
+	dir := t.TempDir()
+	ref := contract.AttemptRef{Job: "j", Attempt: 1}
+	api := &fakeWorkerAPI{b: q.store, current: ref}
+	pub := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
+	save := func(gen int64) (string, []byte) {
+		t.Helper()
+		name := contract.ProgramPart(gen, 0)
+		data := fmt.Appendf(nil, "checkpoint %d", gen)
+		var m marker
+		m.Protocol = contract.CheckpointProtocolFiles
+		m.Body.Generation = gen
+		m.Body.Files = map[string]contract.FileRef{name: refOf(data)}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, contract.CheckpointMarker), raw)
+		return filepath.Join(dir, name), data
+	}
+	late, data := save(1)
+	for range 3 {
+		if err := pub.publish(t.Context(), false); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("checkpoint with a missing file: %v, want a retryable missing file", err)
+		}
+	}
+	if api.sent != 1 {
+		t.Fatalf("sent %d queue updates while the same file was missing, want one", api.sent)
+	}
+	writeFile(t, late, data)
+	if err := pub.publish(t.Context(), false); err != nil || api.generation() != 1 {
+		t.Fatalf("checkpoint did not recover without a new marker: generation %d, err %v", api.generation(), err)
+	}
+	save(2)
+	if err := pub.publish(t.Context(), false); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("second checkpoint with a missing file: %v", err)
+	}
+	newer, data := save(3)
+	writeFile(t, newer, data)
+	if err := pub.publish(t.Context(), false); err != nil || api.generation() != 3 {
+		t.Fatalf("newer checkpoint did not replace the incomplete one: generation %d, err %v", api.generation(), err)
+	}
+	save(4)
+	if err := pub.publish(t.Context(), false); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("checkpoint with a missing file before exit: %v", err)
+	}
+	if err := pub.Final(t.Context()); !errors.Is(err, contract.ErrCheckpointInvalid) || api.generation() != 3 {
+		t.Fatalf("after exit, got generation %d and %v, want to fall back to generation 3", api.generation(), err)
+	}
+}
+
 // A poll whose save the queue accepted, on a disk too full for the record,
 // never sends that save again: not on the next poll, not after exit. Older
 // generations stay until a later poll has room to write the record.

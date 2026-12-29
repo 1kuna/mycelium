@@ -540,6 +540,9 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			w.reclaimPreserved(ctx)
 			all, asked = true, true
 		case <-w.diskWake:
+			if w.keptReportsForbidden() {
+				w.reclaimKeptReports(ctx)
+			}
 		}
 		w.lend()
 		w.mu.Lock()

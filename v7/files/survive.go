@@ -865,6 +865,7 @@ func (r *errands) end(e *errand, err error, tried bool, now time.Time) {
 	r.moving = slices.DeleteFunc(r.moving, func(o *errand) bool { return o == e })
 	var full *nasFloorError
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 	case err == nil:
 		e.there = trouble{}
 	case !tried, errors.As(err, &full):
@@ -877,7 +878,7 @@ func (r *errands) end(e *errand, err error, tried bool, now time.Time) {
 
 func (c *ColdTier) runErrands(ctx context.Context, paused func() bool) {
 	r := c.hot.errands
-	for {
+	for ctx.Err() == nil {
 		e := r.begin(c.clock.Now())
 		if e == nil {
 			select {
@@ -888,7 +889,8 @@ func (c *ColdTier) runErrands(ctx context.Context, paused func() bool) {
 			continue
 		}
 		tried, away, err := c.saveNow(ctx, e, paused)
-		if ctx.Err() != nil {
+		if canceled := ctx.Err(); canceled != nil {
+			r.end(e, canceled, tried, c.clock.Now())
 			return
 		}
 		c.heard(e.file, away, err)

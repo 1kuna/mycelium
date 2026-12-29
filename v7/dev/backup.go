@@ -54,23 +54,34 @@ func readBackupConfig(dir string) (backupConfig, error) {
 }
 
 type queueBackup struct {
-	queue   *core.Queue
-	stage   string // the local copy of the running pass
-	clock   contract.Clock
-	budget  *files.NASCopyBudget
-	dir     string
-	status  atomic.Pointer[contract.QueueBackupHealth]
-	written atomic.Int64
+	queue    *core.Queue
+	stage    string // the local copy of the running pass
+	clock    contract.Clock
+	budget   *files.NASCopyBudget
+	dir      string
+	status   atomic.Pointer[contract.QueueBackupHealth]
+	written  atomic.Int64
+	verifyBy atomic.Pointer[time.Time]
 }
 
 func (b *queueBackup) health() contract.QueueBackupHealth {
 	state := b.status.Load()
-	if state == nil {
-		return contract.QueueBackupHealth{State: "starting"}
+	out := contract.QueueBackupHealth{State: "starting"}
+	if state != nil {
+		out = *state
 	}
-	out := *state
 	if out.State == "copying" || out.State == "verifying" {
 		out.BytesWritten = b.written.Load()
+	}
+	if due := b.verifyBy.Load(); due != nil && !b.clock.Now().Before(*due) {
+		if out.State == "ready" || out.State == "starting" {
+			out.State = "overdue"
+		}
+		reason := "backup verification is overdue"
+		if out.Reason != "" {
+			reason += ", " + out.Reason
+		}
+		out.Reason = reason
 	}
 	return out
 }
@@ -94,12 +105,19 @@ func (b *queueBackup) run(ctx context.Context) {
 
 func (b *queueBackup) runPasses(ctx context.Context, cfg backupConfig) {
 	interval := time.Duration(cfg.IntervalSeconds) * time.Second
+	expectVerification := func() {
+		// Allow one interval to start the next pass and another to finish it.
+		due := b.clock.Now().Add(interval).Add(interval)
+		b.verifyBy.Store(&due)
+	}
+	expectVerification()
 	var wait time.Duration
 	if dir, _, err := files.OpenMountedRoot(cfg.Directory, cfg.Mount); err == nil {
 		wait = b.recent(ctx, dir, interval)
 		dir.Close()
 	}
 	if wait > 0 { // a restart does not repeat it
+		expectVerification()
 		select {
 		case <-ctx.Done():
 		case <-b.clock.After(wait):
@@ -108,7 +126,11 @@ func (b *queueBackup) runPasses(ctx context.Context, cfg backupConfig) {
 	retry := min(interval, time.Minute)
 	for ctx.Err() == nil {
 		delay := interval
-		if err := b.pass(ctx, cfg); err != nil && ctx.Err() == nil {
+		err := b.pass(ctx, cfg)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
 			state := b.health()
 			state.State = "refused"
 			state.Reason = "backup did not publish, see queue log"
@@ -118,6 +140,7 @@ func (b *queueBackup) runPasses(ctx context.Context, cfg backupConfig) {
 			delay = retry
 			retry += min(retry, interval-retry)
 		} else {
+			expectVerification()
 			retry = min(interval, time.Minute)
 		}
 		select {

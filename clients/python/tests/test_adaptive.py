@@ -11,8 +11,8 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
-from mycelium import Client, TransferStalledError
+from urllib.error import HTTPError, URLError
+from mycelium import APIError, Client, TransferStalledError
 from mycelium.adaptive import retry_after
 from mycelium.transfer import _Poll, _ProgressSocket
 
@@ -49,12 +49,12 @@ class AdaptiveTests(unittest.TestCase):
         finally:
             time.tzset()
 
-    def test_interrupted_download_resumes_or_exhausts_one_window(self):
+    def test_interrupted_download_retries_until_recovery_or_owner_timeout(self):
         body = b"accepted artifact"
         ref = {"sha256": hashlib.sha256(body).hexdigest(), "size_bytes": len(body)}
         for returns in (True, False):
             with self.subTest(returns=returns), tempfile.TemporaryDirectory() as folder:
-                client = Client(token="fixture")
+                client = Client(token="fixture", transfer_timeout=None if returns else 135)
                 clock = client._clock = Clock()
                 client._jitter = lambda: 0
                 requests = []
@@ -66,7 +66,7 @@ class AdaptiveTests(unittest.TestCase):
                         reply.status, reply.headers = 200, {"Content-Length": str(len(body))}
                     elif len(requests) == 2:
                         raise ConnectionRefusedError("listener down")
-                    elif len(requests) == 3 or not returns:
+                    elif clock.now < 130 or not returns:
                         raise HTTPError(request.full_url, 502, "queue restarting", {}, io.BytesIO())
                     else:
                         reply.status = 206
@@ -81,15 +81,46 @@ class AdaptiveTests(unittest.TestCase):
                     if returns:
                         client._download_ref(ref, dest)
                         self.assertEqual(dest.read_bytes(), body)
-                        self.assertEqual(clock.sleeps, [1, 2, 4])
+                        self.assertGreaterEqual(clock.now, 130)
                     else:
-                        with self.assertRaisesRegex(TransferStalledError, "queue still unavailable after 120s"):
+                        with self.assertRaisesRegex(TransferStalledError, "file transfer owner timeout"):
                             client._download_ref(ref, dest)
                         self.assertEqual(dest.read_bytes(), b"previous output")
-                        self.assertEqual(clock.now, 120)
+                        self.assertEqual(clock.now, 135)
                 self.assertTrue(all(request.get_header("Range") == "bytes=4-" for request in requests[1:]))
                 self.assertEqual(list(Path(folder).iterdir()), [dest])
                 self.assertEqual(notice.getvalue(), "myce: queue appears to be restarting; retrying\n")
+
+    def test_keyed_submission_survives_a_long_restart(self):
+        client = Client(token="fixture")
+        clock = client._clock = Clock()
+        client._jitter = lambda: 0
+        submitted = []
+
+        def respond(request, **kwargs):
+            submitted.append(request.data)
+            if clock.now < 130:
+                raise HTTPError(request.full_url, 503, "restarting", {}, io.BytesIO())
+            return Reply({"id": "job"})
+
+        client._urlopen = respond
+        with redirect_stderr(io.StringIO()):
+            result = client.submit({"project": "fixture", "submission_key": "key", "run": {"command": ["true"]}})
+        self.assertEqual(result["id"], "job")
+        self.assertGreaterEqual(clock.now, 130)
+        self.assertEqual(len(set(submitted)), 1)
+
+    def test_permanent_queue_error_does_not_retry(self):
+        for error in (APIError(401, ""), APIError(503, '{"code":"file_store_busy"}'),
+                      URLError("unknown url type")):
+            with self.subTest(error=error):
+                client = Client(token="fixture", timeout=5)
+                clock = client._clock = Clock()
+                with patch.object(client, "_urlopen", side_effect=error) as opener:
+                    with self.assertRaises(type(error)):
+                        client.get("job")
+                    opener.assert_called_once()
+                self.assertEqual(clock.sleeps, [])
 
     def test_unchanged_waits_at_different_installation_latencies(self):
         for latency in (.002, 2):
@@ -164,7 +195,11 @@ class AdaptiveTests(unittest.TestCase):
                                         io.BytesIO(b'{"code":"client_rate_limited"}'))
                     return Reply({"id": "job", "state": "succeeded"})
                 client._urlopen = respond
-                self.assertEqual(client.get("job")["state"], "succeeded")
+                notice = io.StringIO()
+                with redirect_stderr(notice):
+                    self.assertEqual(client.get("job")["state"], "succeeded")
+                if status == 429:
+                    self.assertEqual(notice.getvalue(), "myce: queue is rate limiting requests; retrying\n")
                 self.assertEqual(len(attempts), 5)
                 self.assertGreaterEqual(clock.sleeps[0], 7)
                 clock.now, attempts[:] = 0, []

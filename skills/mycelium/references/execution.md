@@ -119,9 +119,11 @@ For public wheels, specify a Python version and use `uv.lock` or hash-pinned
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
-`spec.worker_data` shows the setting. Every ended attempt gets a receipt,
-including ones lost or moved before a result; until then
-`worker_data_pending["ATTEMPT"]` names the host. Fail closed on pending.
+`spec.worker_data` shows the requested setting. For recorded private attempts,
+`worker_data_pending["ATTEMPT"]` names the host that still owes proof.
+Removing a machine waives its obligation. Older attempts made private only by
+host policy may have no recorded privacy mode. Treat a verified receipt as
+proof and fail closed on pending.
 `environment_view.method` identifies how a view was created. Job status
 shows `environment_view.reason` when preparation used a different path. On repeat
 attempts on the same worker, check for a view and the same

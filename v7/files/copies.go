@@ -1313,25 +1313,31 @@ func (s *Store) fetchesBack(ctx context.Context) {
 }
 
 // bringBack fetches one file the queue needs a copy of. Machines that may not
-// keep it drop it once the queue or the NAS has it. It reports whether it tried.
+// keep it drop it once the queue or the NAS has it. It reports whether to continue.
 func (s *Store) bringBack(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	ref, ok := s.index.nextBack()
-	if !ok || ctx.Err() != nil {
+	if !ok {
 		return false
 	}
 	err := s.fetchKept(ctx, ref)
-	if err != nil {
+	canceled := ctx.Err() != nil
+	if err != nil && !canceled {
 		log.Printf("queue: could not fetch %s back from the machines that keep it: %v", ref.SHA256, err)
 	}
 	s.index.mu.Lock()
 	defer s.index.mu.Unlock()
 	if f := s.index.back[ref.SHA256]; f != nil && err != nil {
 		f.busy = false
-		f.fail(ref.SHA256, time.Time{}, s.index.now(), maxRetry)
+		if !canceled {
+			f.fail(ref.SHA256, time.Time{}, s.index.now(), maxRetry)
+		}
 	} else {
 		delete(s.index.back, ref.SHA256)
 	}
-	return true
+	return !canceled
 }
 
 func (s *Store) fetchKept(ctx context.Context, ref contract.FileRef) error {
@@ -1362,7 +1368,7 @@ func (s *Store) shortfall(worker uint64) (uint64, error) {
 	if floor == 0 {
 		floor = Floor(total)
 	}
-	target := max(worker, min(total/5, 150*gib), floor+min(s.Demand(), ^uint64(0)-floor))
+	target := max(worker, cleanLine(total), floor+min(s.Demand(), ^uint64(0)-floor))
 	return target - min(target, free), nil
 }
 

@@ -73,6 +73,8 @@ type fakeAPI struct {
 	saves             []contract.CheckpointPublication
 	forgot            bool                    // the queue forgot this machine: it refuses check-ins until one carries the inventory
 	jobs              map[string]contract.Job // job status the queue reports; others are running
+
+	noRetainedData bool // current privacy policy, carried in every reply
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -100,6 +102,7 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 		r.Release = f.approved
 	}
 	r.CustodyProofs = r.CustodyProofs || f.custodyProofs
+	r.NoRetainedData = r.NoRetainedData || f.noRetainedData
 	if r.CustodyProofs {
 		for _, a := range c.Attempts {
 			if a.Phase == contract.PhaseReleased && a.Deletion == nil {

@@ -26,6 +26,9 @@ func (ref FileRef) SameBytes(other FileRef) bool {
 // FileManifest maps a clean relative name to its bytes.
 type FileManifest map[string]FileRef
 
+// WrittenFiles is the internal archive returned by a plain project command.
+const WrittenFiles = ".mycelium-files.tar"
+
 // FileCheckpoint is one accepted checkpoint generation.
 type FileCheckpoint struct {
 	Generation int64        `json:"generation"`
@@ -481,6 +484,7 @@ type PauseJobRequest struct {
 	Yield          bool       `json:"yield,omitempty"`
 	ConfirmRestart bool       `json:"confirm_restart,omitempty"`
 	IfAttempt      *int       `json:"if_attempt,omitempty"`
+	IfRevision     *uint64    `json:"if_revision,omitempty"`
 }
 
 type PriorityRequest struct {
@@ -513,6 +517,9 @@ type SubmitRequest struct {
 // WaitBatchSize is the batch-v1 wire width. Waiters rotate through batches.
 const WaitBatchSize = 256
 
+// WaitResultDetailsLimit bounds both the jobs and the names listed in a wait.
+const WaitResultDetailsLimit = 5
+
 // WaitRequest is one POST /api/wait batch, long-polled up to Seconds.
 // After maps an ID to the revision the caller already saw.
 type WaitRequest struct {
@@ -543,6 +550,17 @@ type WaitState struct {
 	Spec            *WaitSpec   `json:"spec,omitempty"`
 	StartedAt       *time.Time  `json:"started_at,omitempty"`
 	Stall           *Stall      `json:"stall,omitempty"`
+
+	ResultFiles *WaitResultFiles `json:"result_files,omitempty"`
+}
+
+// WaitResultFiles summarizes accepted outputs without transferring any files.
+// For a large batch, only the presence of outputs and their expiry are reported.
+type WaitResultFiles struct {
+	Names   []string `json:"names,omitempty"`
+	More    int      `json:"more,omitempty"`
+	Bytes   uint64   `json:"bytes,omitempty"`
+	Expired bool     `json:"expired,omitempty"`
 }
 
 type WaitSpec struct {
@@ -557,6 +575,19 @@ type Log struct {
 	Attempt int    `json:"attempt"`
 	Text    string `json:"text"`
 }
+
+// LogPage is the opt-in, byte-bounded log response. Next is zero when
+// there is nothing more to read now. A following reader can still poll
+// from the last displayed sequence.
+type LogPage struct {
+	Chunks []Log `json:"chunks"`
+	Next   int64 `json:"next,omitempty"`
+}
+
+const (
+	LogPageBytes = 2 << 20
+	LogPageRows  = 256 // the previous clients continue at this length
+)
 
 // QueueProgress is GET /api/ping's queue_progress, the r6.77 shape the
 // Python client's stall rule reads: Releases rises with every finished

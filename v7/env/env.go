@@ -82,6 +82,7 @@ type Cache struct {
 	recovered    int // adopted commands can still open paths from either cache layout
 	keyLock      map[string]chan struct{}
 	leftovers    map[string]*Leftover // build folders an unfinished installer still owns
+	buildStops   *buildStopReports    // shared by all build caches for this worker
 	buildTools   *Cache               // worker-owned pinned tools for scoped builds
 	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
@@ -178,6 +179,7 @@ func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runn
 	get func(context.Context, string, contract.FileRef, string) error, images ImageShare) contract.Environments {
 	c := newCacheWithClock(root, sweep, run, contract.SystemClock{})
 	c.project = newCacheAt(ProjectWheelCache(root), sweep, run, c.clock)
+	c.project.buildStops = c.buildStops
 	c.project.sharedWheels, c.project.getProjectWheel = c.public, get
 	c.public.buildTools, c.project.buildTools = c, c
 	c.project.publish = c.publish
@@ -259,6 +261,7 @@ func probeFailure(ctx context.Context, err error) *contract.Cause {
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
 	c := newCacheAt(root, sweep, run, clock)
 	c.public = newCacheAt(filepath.Join(root, publicCacheDir), sweep, run, clock)
+	c.public.buildStops = c.buildStops
 	if protection, ok := run.(interface {
 		PublishEnvironment(context.Context, string, func() error) error
 	}); ok {
@@ -275,8 +278,12 @@ func (c *Cache) publishEnvironment(ctx context.Context, dir string, publish func
 }
 
 func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
+	if clock == nil {
+		clock = contract.SystemClock{}
+	}
 	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree,
-		inUse: map[string]int{}, keyLock: map[string]chan struct{}{}}
+		inUse: map[string]int{}, keyLock: map[string]chan struct{}{},
+		buildStops: &buildStopReports{stops: make(map[*BuildCleanupPending]Leftover)}}
 	if sweep != nil {
 		sweep.Register(c)
 	}
@@ -343,6 +350,7 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 // their working trees to retention.
 func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
+	private.buildStops = c.buildStops
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
 	return private
 }
@@ -354,6 +362,7 @@ func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 func (c *Cache) attemptCache(root string) *Cache {
 	scoped := func(path string, parent *Cache) *Cache {
 		cache := newCacheAt(path, nil, c.run, c.clock)
+		cache.buildStops = c.buildStops
 		cache.sweep, cache.measurements = c.sweep, parent
 		return cache
 	}
@@ -1500,14 +1509,13 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
-		exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
-		if err != nil {
-			if spec.IsolatedBuild {
+		if spec.IsolatedBuild {
+			exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
+			if err != nil {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), err)
 			}
-			// Ordinary setup owns directories and reservations in its call
-			// stack. Keep them until the process exits, even if Kill failed.
-			exit = <-done
+		} else {
+			exit = c.stopOrdinaryBuild(context.WithoutCancel(ctx), spec.Ref, p, done)
 		}
 	}
 	if custody != "" {
@@ -1531,6 +1539,56 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	return reading, nil
 }
 
+const (
+	reportBuildStopAfter   = 5 * time.Second
+	escalateBuildStopAfter = 5 * time.Minute
+)
+
+func (c *Cache) stopOrdinaryBuild(ctx context.Context, ref contract.AttemptRef, p contract.Process, done <-chan contract.Exit) contract.Exit {
+	since := c.clock.Now()
+	reportBy, cancel := context.WithTimeout(ctx, reportBuildStopAfter)
+	exit, err := stopBuildStep(reportBy, p, done)
+	cancel()
+	if err == nil {
+		return exit
+	}
+	var pending *BuildCleanupPending
+	errors.As(err, &pending) // every error from stopBuildStep carries custody
+	report := Leftover{Name: ref.Job, Since: since,
+		Reason: "the ordinary installer stop has not returned"}
+	c.buildStops.set(pending, report)
+	defer c.buildStops.set(pending, Leftover{})
+	if returned, _ := pending.StopResult(); !returned {
+		select {
+		case <-pending.KillReturned:
+		case <-c.clock.After(escalateBuildStopAfter - c.clock.Now().Sub(since)):
+			if returned, _ := pending.StopResult(); !returned {
+				report.NeedsOperator = true
+				report.Reason = "the ordinary installer stop has not returned after five minutes"
+				c.buildStops.set(pending, report)
+			}
+			<-pending.KillReturned
+		}
+	}
+	report.NeedsOperator = false
+	report.Reason = "the ordinary installer has not exited after its stop request"
+	switch {
+	case pending.Stuck():
+		report.Reason = StuckInstaller
+	case pending.stopErr != nil:
+		report.NeedsOperator = true
+		report.Reason = "the ordinary installer stop did not clear the process tree"
+		var failure *contract.CauseError
+		if errors.As(pending.stopErr, &failure) && failure.Cause.Reason != "" {
+			report.Reason = failure.Cause.Reason
+		}
+	}
+	c.buildStops.set(pending, report)
+	// The reporting deadline does not release the stack's directories,
+	// reservation or build permit. Only a confirmed exit does.
+	return <-done
+}
+
 var errBuildStepStillRunning = errors.New("isolated build cleanup is still pending")
 
 // BuildCleanupPending preserves custody when a stop fails or its caller leaves.
@@ -1552,7 +1610,7 @@ func (p *BuildCleanupPending) Stuck() bool {
 
 func stuckReason(err error) string {
 	var failure *contract.CauseError
-	if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" {
+	if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" && failure.Cause.DetailCode == "" {
 		return failure.Cause.Reason
 	}
 	return ""

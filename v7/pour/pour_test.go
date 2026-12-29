@@ -917,6 +917,24 @@ func TestHigherRankGetsThePlace(t *testing.T) {
 	}
 }
 
+func TestPlacementRefusalRespectsMinimumCores(t *testing.T) {
+	w := newWorld(box("a", 4, 16, "linux"))
+	first := work("first", time.Minute, 4, 1, "linux")
+	second := work("second", time.Minute, 4, 1, "linux")
+	first.v.Queued = t0.Add(-time.Second)
+	second.v.Work, second.v.MemoryWork = first.v.Work, first.v.MemoryWork
+	first.v.Variants[0].MinCPUCores = 8
+	second.v.Variants[0].MinCPUCores = 4
+	for _, j := range []*truth{first, second} {
+		j.v.Variants[0].FirstRunHost = gb
+	}
+	w.submit(first, second)
+	pl := New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Job != second.v.ID || !strings.Contains(pl.Reasons[first.v.ID].Detail, "at least 8 cores") {
+		t.Fatalf("starts %+v, reasons %+v", pl.Starts, pl.Reasons)
+	}
+}
+
 // Work runs somewhere slow rather than wait, and moves once somewhere faster
 // has room and the move pays for itself. It does not move back.
 func TestRunningWorkMovesOnlyWhenItPays(t *testing.T) {
@@ -2922,6 +2940,73 @@ func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 	pl := New().Plan(w.snapshot())
 	if len(pl.Starts) != 1 || pl.Starts[0].Expected["ram"] != 11*gb || pl.Starts[0].MemorySources["ram"] != contract.MemoryRAMProbe {
 		t.Fatalf("want one 11 GiB capped start with 20 GiB available: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+}
+
+func TestRAMProbeStartsTogetherWithinAvailableMemory(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux"))
+	w.median = gb
+	m := &w.machines[0]
+	m.Inventory.Containment, m.Inventory.RAMProbes = "cgroup-v2", true
+	for range ramProbeSamples {
+		m.Unsized = append(m.Unsized, contract.UnsizedRun{CPU: true, Well: true, RAM: 5 * gb, Start: t0.Add(-3 * time.Hour), End: t0.Add(-2 * time.Hour)})
+	}
+	for range 12 {
+		m.Unsized = append(m.Unsized, contract.UnsizedRun{Well: true, RAM: gb, Start: t0.Add(-time.Hour), End: t0.Add(-time.Minute)})
+	}
+	// A new unbounded job is still in its reading window. It uses one
+	// GiB, and the service has another 20 GiB committed to it.
+	for _, x := range []struct {
+		id, class string
+		ram       uint64
+	}{{"first", "experiment", 1}, {"service", "interactive", 20}} {
+		j := work(x.id, time.Hour, 1, x.ram, "linux")
+		j.v.Class = x.class
+		j.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: x.id, Attempt: 1}, Machine: "a", Class: x.class, Cores: 1,
+			StartedAt: t0, Expected: map[string]uint64{"ram": x.ram * gb}, Guessed: x.id == "first",
+		}
+		w.submit(j)
+		j.v.Queued = t0.Add(-90 * time.Minute)
+	}
+	for _, id := range []string{"second", "third", "fourth"} {
+		j := work(id, 10*time.Second, 1, 1, "linux")
+		w.submit(j)
+		j.v.Queued = t0.Add(-90 * time.Minute)
+	}
+	s := w.snapshot()
+	pl := New().Plan(s)
+	if len(pl.Starts) != 2 {
+		t.Fatalf("want two capped starts with 11 GiB available: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+	delivery := planner{}.Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs)
+	for _, st := range pl.Starts {
+		if st.Expected["ram"] != 5*gb || st.MemorySources["ram"] != contract.MemoryRAMProbe {
+			t.Fatalf("expected a full 5 GiB cap: %+v", st)
+		}
+		if why, _ := delivery.Check(st); why != "" {
+			t.Fatalf("capped grant refused at delivery: %s", why)
+		}
+	}
+	extra := pl.Starts[0]
+	extra.Job = "third" // the remaining job behind the two starts
+	if why, _ := delivery.Check(extra); why == "" {
+		t.Fatal("capped grants exceeded available memory at delivery")
+	}
+	s.Machines[0].Inventory.RAMProbes = false
+	if pl := New().Plan(s); len(pl.Starts) != 0 || !strings.Contains(pl.Reasons["fourth"].Detail, "waiting for memory readings") {
+		t.Fatalf("uncapped work should wait for a reading: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+	s.Machines[0].Inventory.RAMProbes = true
+	service := w.jobs["service"].on
+	service.Guessed, service.Expected["ram"] = true, 28*gb
+	s = w.snapshot()
+	if actual := New().Plan(s); len(actual.Starts) != 0 {
+		t.Fatalf("capped starts borrowed the service's grant: %+v", actual.Starts)
+	}
+	delivery = planner{}.Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs)
+	if why, _ := delivery.Check(pl.Starts[0]); why == "" {
+		t.Fatal("delivery let a capped start borrow the service's grant")
 	}
 }
 

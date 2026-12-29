@@ -316,6 +316,10 @@ var timebase = sync.OnceValues(func() (uint64, error) { return unix.SysctlUint64
 
 // procUsage reads one process: phys_footprint (which counts Metal buffers
 // and compressed pages one for one), CPU seconds and disk bytes.
+const processCensusRetry = 0 // Darwin does not set procInfo.recent.
+
+func sessionUsage(pid int, _ string) (usage, error) { return procUsage(pid) }
+
 func procUsage(pid int) (usage, error) {
 	hz, err := timebase()
 	if err != nil {

@@ -110,11 +110,12 @@ worker journeys, including the pinned job reply schemas.
 
 ### Fleet gates
 
-Commit first. On a development machine that sends gates to the fleet, set
+On a development machine that sends gates to the fleet, set
 `git config --local mycelium.gate linux` once for the checkout and its
 worktrees. Both `scripts/gate.sh quick [BASE]` and `scripts/gate.sh full`
 then run on a Linux worker of either architecture. Quick computes its package
-selection locally. Commit adapter changes before running either gate.
+selection locally. Both gates use the files on disk, including uncommitted
+adapter edits.
 The command streams the run and requires the verified `gate-result.txt`
 for the requested mode. Expired or missing results fail the gate.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
@@ -157,7 +158,7 @@ the change and CI pass. Changes with irreversible effects also need an
 independent review of the final head. Just before
 merging, `scripts/gate-merge-check.sh` checks that the branch doesn't revert
 newer main changes (`--allow-reverts` for an intended revert) and that the
-would-be merge builds and vets.
+branch merges cleanly. Main CI builds and vets the merged result.
 
 ## Reusable fleet CI listener
 
@@ -227,9 +228,10 @@ and its ancestors from a bundle before running the suite.
 ## Native acceptance checklist
 
 Native behaviour (devices, service managers, memory, reboot) needs evidence
-from real hosts in an authorized maintenance window; keep host identities and
-paths private. Record binary hashes, config and rollback state first, preserve
-running work, and stop at the first failed check.
+from real hosts. Tests that can interrupt running work or restart a machine
+wait until it is idle. Keep host identities and paths private. Record binary
+hashes, config and rollback state first, preserve running work, and stop at
+the first failed check.
 
 | Case | Required evidence |
 | --- | --- |

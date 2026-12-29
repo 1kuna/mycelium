@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -110,7 +111,38 @@ func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 			os.Remove(filepath.Join(root, "tmp", e.Name()))
 		}
 	}
+	s.reclaimUploadLeftovers()
 	return s, nil
+}
+
+// reclaimUploadLeftovers runs before the store accepts writers. A payload
+// without a committed state has no resumable offset, and a staging file
+// was never published. Complete session pairs remain available to clients.
+func (s *Store) reclaimUploadLeftovers() {
+	dir := filepath.Join(s.root, "uploads")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		log.Printf("queue: scan interrupted upload staging: %v", err)
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(name, ".myce-") && strings.HasSuffix(name, ".tmp"):
+		case validSHA(name):
+			if _, err := os.Stat(s.statePath(name)); !missing(err) {
+				continue
+			}
+		default:
+			continue
+		}
+		if err := unlink(filepath.Join(dir, name)); err != nil {
+			log.Printf("queue: reclaim interrupted upload staging: %v", err)
+		}
+	}
 }
 
 func blobPath(root, sha string) string        { return filepath.Join(root, "blobs", sha[:2], sha) }
