@@ -22,10 +22,11 @@ func TestSubmitInputsWithDarwinMetadata(t *testing.T) {
 	t.Chdir(project(t, "synth", true))
 	dir := t.TempDir()
 	locked := filepath.Join(dir, "locked")
+	appendOnly := filepath.Join(dir, "append-only")
 	readOnly := filepath.Join(dir, "readonly")
 	acl := filepath.Join(dir, "acl")
-	for name, mode := range map[string]os.FileMode{locked: 0644, readOnly: 0400, acl: 0644} {
-		if err := os.WriteFile(name, []byte(filepath.Base(name)), mode); err != nil {
+	for _, name := range []string{locked, appendOnly, readOnly, acl} {
+		if err := os.WriteFile(name, []byte(filepath.Base(name)), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -33,13 +34,18 @@ func TestSubmitInputsWithDarwinMetadata(t *testing.T) {
 		t.Skipf("no copy-on-write clones: %v", err)
 	}
 	const attribute = "org.mycelium.test"
-	if err := unix.Setxattr(locked, attribute, []byte("metadata"), 0); err != nil {
+	for name, flags := range map[string]int{locked: unix.UF_IMMUTABLE, appendOnly: unix.UF_APPEND, readOnly: 0} {
+		if err := unix.Setxattr(name, attribute, []byte("metadata"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Chflags(name, flags); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Chflags(name, 0) })
+	}
+	if err := os.Chmod(readOnly, 0400); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(locked, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = unix.Chflags(locked, 0) })
 	if out, err := exec.Command("/bin/chmod", "+a", "everyone deny delete", acl).CombinedOutput(); err != nil {
 		t.Fatalf("set ACL: %s: %v", out, err)
 	}
@@ -48,7 +54,7 @@ func TestSubmitInputsWithDarwinMetadata(t *testing.T) {
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
-	inputs := map[string]string{"locked": locked, "readonly": readOnly, "acl": acl, "via-link": filepath.Join(link, "readonly")}
+	inputs := map[string]string{"locked": locked, "append-only": appendOnly, "readonly": readOnly, "acl": acl, "via-link": filepath.Join(link, "readonly")}
 	sub, release := freezeEntry(t, "", "", contract.Overrides{Inputs: inputs})
 	for name, original := range inputs {
 		staged := sub.LocalInputs[name]
@@ -56,15 +62,20 @@ func TestSubmitInputsWithDarwinMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Flags&unix.UF_IMMUTABLE != 0 {
+		if st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Flags&(unix.UF_IMMUTABLE|unix.UF_APPEND) != 0 {
 			t.Fatalf("%s: private clone has mode %v or is locked", name, st.Mode())
 		}
 		if data, err := os.ReadFile(staged); err != nil || string(data) != filepath.Base(original) {
 			t.Fatalf("%s: staged input bytes: %q, %v", name, data, err)
 		}
 	}
-	if _, err := unix.Getxattr(sub.LocalInputs["locked"], attribute, nil); err != nil {
-		t.Fatalf("the locked input did not take the clone path: %v", err)
+	for _, name := range []string{"locked", "append-only"} {
+		if _, err := unix.Getxattr(sub.LocalInputs[name], attribute, nil); !errors.Is(err, unix.ENOATTR) {
+			t.Fatalf("%s did not take the copy path: %v", name, err)
+		}
+	}
+	if _, err := unix.Getxattr(sub.LocalInputs["readonly"], attribute, nil); err != nil {
+		t.Fatalf("the read-only input did not take the clone path: %v", err)
 	}
 	var st unix.Stat_t
 	if err := unix.Lstat(locked, &st); err != nil || st.Flags&unix.UF_IMMUTABLE == 0 {
@@ -81,8 +92,8 @@ func TestSubmitInputsWithDarwinMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := c.PutPath(t.Context(), sub.LocalInputs["locked"])
-	if err != nil || ref != sub.Spec.Files["locked"] {
+	ref, err := c.PutPath(t.Context(), sub.LocalInputs["readonly"])
+	if err != nil || ref != sub.Spec.Files["readonly"] {
 		t.Fatalf("upload: %v, %v", ref, err)
 	}
 	blob := filepath.Join(storeDir, "blobs", ref.SHA256[:2], ref.SHA256)
@@ -100,6 +111,58 @@ func TestSubmitInputsWithDarwinMetadata(t *testing.T) {
 	}
 	if stages, err := filepath.Glob(filepath.Join(filepath.Dir(filepath.Dir(sub.Receipt)), ".freeze-*")); err != nil || len(stages) != 0 {
 		t.Fatalf("private stage survived: %v, %v", stages, err)
+	}
+}
+
+func TestSourceCacheRebuildsAfterCorruptSlotDirectory(t *testing.T) {
+	cache, stage, publisher := t.TempDir(), t.TempDir(), t.TempDir()
+	first, second := filepath.Join(cache, "000000"), filepath.Join(cache, "000001")
+	if err := os.WriteFile(first, []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := localfs.Clone(first, filepath.Join(publisher, "probe")); err != nil {
+		t.Skipf("no copy-on-write clones: %v", err)
+	}
+	if err := os.Mkdir(second, 0700); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := newParts(stage, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.out.Close() })
+	if !reader.matching {
+		t.Fatal("reader did not clone the first part")
+	}
+	if err := os.WriteFile(filepath.Join(publisher, stagedSource), []byte("second"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rememberSource(publisher, cache, 2, []int{1})
+	if _, err := os.Stat(cache); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed publication kept the corrupt cache: %v", err)
+	}
+
+	if _, err := reader.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.cut(); err != nil {
+		t.Fatal(err)
+	}
+	if reader.matching {
+		t.Fatal("reader did not miss the evicted part")
+	}
+	if _, err := reader.Write([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.close(); err != nil {
+		t.Fatal(err)
+	}
+	// The next publisher rebuilds both absent slots from its private parts.
+	rememberSource(stage, cache, 2, []int{0, 1})
+	for path, want := range map[string]string{first: "first", second: "second"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("rebuilt cache part: %q, %v; want %q", got, err, want)
+		}
 	}
 }
 

@@ -78,6 +78,7 @@ func rememberSource(stage, cache string, count int, changed []int) {
 			file += "." + slot
 		}
 		if localfs.Clone(filepath.Join(stage, file), tmp) != nil || os.Rename(tmp, filepath.Join(cache, slot)) != nil {
+			_ = os.RemoveAll(cache)
 			return
 		}
 	}
