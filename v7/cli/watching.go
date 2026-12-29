@@ -7,12 +7,54 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 )
+
+var sessionUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+// A child can inherit any of these IDs. Keep all of them in the identity
+// while showing just one session label.
+func maintenanceOwner() string {
+	var identity strings.Builder
+	var display string
+	count := 0
+	for _, candidate := range []struct{ env, label string }{
+		{"T3CODE_THREAD_ID", "T3"},
+		{"CODEX_THREAD_ID", "Codex"},
+		{"CLAUDE_CODE_SESSION_ID", "Claude"},
+		{"CODEX_SESSION_ID", "Codex"},
+	} {
+		id := os.Getenv(candidate.env)
+		if id == "" {
+			continue
+		}
+		uuid := sessionUUID.MatchString(id)
+		if uuid {
+			id = strings.ToLower(id)
+		}
+		fmt.Fprintf(&identity, "%s=%q\n", candidate.env, id)
+		count++
+		if display == "" {
+			if uuid {
+				display = candidate.label + " " + id
+			} else {
+				// Launcher IDs can include task names or paths.
+				digest := sha256.Sum256([]byte(id))
+				display = fmt.Sprintf("%s session %x", candidate.label, digest[:8])
+			}
+		}
+	}
+	if count > 1 {
+		digest := sha256.Sum256([]byte(identity.String()))
+		return fmt.Sprintf("%s (%x)", display, digest[:8])
+	}
+	return display
+}
 
 // An agent that has a command waiting for a job hears how it ends, so another
 // look tells it nothing. Each wait holds a shared lock on a file named for the
@@ -23,10 +65,18 @@ func watchFile(id string) string {
 	if err != nil {
 		return ""
 	}
-	// Only the harness knows what a session is. A person has none.
+	if session := agentSession(); session != "" {
+		return filepath.Join(cache, "mycelium", "waits", id+"-"+session)
+	}
+	return ""
+}
+
+// Only the harness knows what a session is. A person has none.
+func agentSession() string {
 	for _, name := range []string{"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "T3CODE_THREAD_ID"} {
 		if session := os.Getenv(name); session != "" {
-			return filepath.Join(cache, "mycelium", "waits", fmt.Sprintf("%s-%x", id, sha256.Sum256([]byte(session)))[:len(id)+17])
+			digest := sha256.Sum256([]byte(session))
+			return fmt.Sprintf("%x", digest[:8])
 		}
 	}
 	return ""

@@ -372,9 +372,7 @@ def catalog_entry(model, context, levels):
         support_verbosity=False, truncation_policy=dict(mode="tokens", limit=10000),
         experimental_supported_tools=[], supports_search_tool=True,
         include_skills_usage_instructions=True,
-        base_instructions="You are Codex running on the shared local model. "
-        "Use the available tools and instructions to complete tasks and verify results. "
-        "Check deferred tools before declaring a capability unavailable.",
+        base_instructions="You are Codex running on the shared local model.",
     )
 
 

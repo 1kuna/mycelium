@@ -529,15 +529,28 @@ func (s *suite) addLaunchers(ctx context.Context, root string, locked environmen
 	}
 }
 
-// CheckoutProject is the project that work sent from the current folder is
-// filed under. It is empty outside a checkout.
+// CheckoutProject reports the project submission would use in this checkout.
 func CheckoutProject(ctx context.Context) string {
-	top, err := git(ctx, ".", "rev-parse", "--show-toplevel").Output()
-	if err != nil {
+	root := checkoutRoot(ctx)
+	if root == "" {
 		return ""
 	}
-	root := strings.TrimRight(string(top), "\r\n")
 	name, _ := projectName(root)
+	return name
+}
+
+// KnownCheckoutProject uses submission's lookup and requires project evidence
+// before a command can change a job. The submission default supplies no evidence.
+func KnownCheckoutProject(ctx context.Context) string {
+	root := checkoutRoot(ctx)
+	loose := root == ""
+	if loose {
+		root, _ = os.Getwd()
+		if root == "" || adapterAncestor(root) == "" {
+			return ""
+		}
+	}
+	name, _, _ := knownProject(root, loose)
 	return name
 }
 
@@ -694,6 +707,8 @@ func leadingVariables(command []string) (map[string]string, []string, error) {
 	return values, command, nil
 }
 
+var errTargetSystem = errors.New("the project's tools aren't locked for")
+
 // narrowTargets keeps the machine kinds that match a requested system.
 func narrowTargets(targets []target, system string) ([]target, error) {
 	if system == "" {
@@ -714,7 +729,7 @@ func narrowTargets(targets []target, system string) ([]target, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("the project's tools aren't locked for %s", system)
+		return nil, fmt.Errorf("%w %s", errTargetSystem, system)
 	}
 	return out, nil
 }

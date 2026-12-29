@@ -40,18 +40,28 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 // pour gives every waiting job its place, or its reason to wait.
 func (p *pass) pour() {
 	p.forestall()
+	var setupProbes []*machine
+	for _, m := range p.machines {
+		if b := m.brokenMachine; b != nil && !b.trying && !p.now.Before(b.last.Add(contract.EnvironmentRetryDelay)) {
+			setupProbes = append(setupProbes, m)
+		}
+	}
 	for i := 0; i < len(p.waiting); {
 		tier := p.waiting[i:]
 		if n := slices.IndexFunc(tier, func(j *job) bool { return j.tier != tier[0].tier }); n > 0 {
 			tier = tier[:n]
 		}
 		i += len(tier)
-		for _, j := range tier {
+		tried := map[*machine]bool{}
+		for k, j := range tier {
 			// Work that made room for another job lets it have that room first.
 			if u := p.jobs[j.v.YieldTo]; u != nil && u.pos > j.pos && u.tier == j.tier && !u.placed && u.waits() {
 				p.place(u)
 			}
 			if !j.placed {
+				if len(setupProbes) > 0 {
+					p.preferFreshSetup(j, tier[k+1:], setupProbes, tried)
+				}
 				p.place(j)
 			}
 		}
@@ -67,7 +77,6 @@ type pass struct {
 	byID     map[string]*machine
 	jobs     map[string]*job
 	waiting  []*job // in rank order
-	running  map[string]int
 	group    map[string]int
 	typical  typical
 	ended    map[string]bool  // jobs whose processes have just gone, with the result about to be accepted
@@ -106,7 +115,7 @@ type typical struct {
 }
 
 func newPass(s *contract.Snapshot) *pass {
-	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
+	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, group: map[string]int{},
 		ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Machines {
@@ -202,7 +211,6 @@ func compareDeadline(a, b *time.Time) int {
 }
 
 func (p *pass) count(v *contract.JobView, n int) {
-	p.running[v.Project] += n
 	if v.Group != "" {
 		p.group[v.Group] += n
 	}

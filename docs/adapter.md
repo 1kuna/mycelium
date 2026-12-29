@@ -66,7 +66,8 @@ succeeded is a **coverage finding**: the queue skips that type for the entry
 and requeues elsewhere, and `entry_coverage.findings` in status names the type
 and fix. Any recipe change clears the skips. Each target names an OS and architecture, for example
 `targets: [{os: linux, arch: arm64, platform: cpu}]`. Use `darwin` for macOS.
-The `myce run --os` flag applies to project commands; entries use their own targets. Production entries keep explicit targets until each machine kind has accepted
+`myce run --os` restricts a run to one OS and optionally one architecture.
+Production entries keep explicit targets until each machine kind has accepted
 output parity.
 
 Before submitting, run `myce portability --entry NAME` for coverage and

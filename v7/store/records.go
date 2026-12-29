@@ -26,19 +26,20 @@ type Job struct {
 	// RebuiltBy is what rebuilt programs made its result, whole or in part.
 	RebuiltBy []contract.RebuiltBy `json:"rebuilt_by,omitempty"`
 
-	ID           string            `json:"id"`
-	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
-	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
-	Program      contract.WorkKey  `json:"-"`    // cached kind of work
-	MemoryRecipe contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
-	State        contract.JobState `json:"state"`
-	Revision     uint64            `json:"revision"`
-	Queued       time.Time         `json:"queued"`
-	WaitingSince time.Time         `json:"waiting_since"`
-	Priority     string            `json:"priority,omitempty"`
-	Front        int               `json:"front,omitempty"`
-	Fingerprint  string            `json:"fingerprint,omitempty"`
-	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
+	ID                   string            `json:"id"`
+	Spec                 contract.Spec     `json:"spec"` // folded and validated; no Advanced
+	WorkRecipe           contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
+	Program              contract.WorkKey  `json:"-"`    // cached kind of work
+	CheckoutMemoryRecipe contract.WorkKey  `json:"-"`    // cached admission hint across staged source edits
+	MemoryRecipe         contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
+	State                contract.JobState `json:"state"`
+	Revision             uint64            `json:"revision"`
+	Queued               time.Time         `json:"queued"`
+	WaitingSince         time.Time         `json:"waiting_since"`
+	Priority             string            `json:"priority,omitempty"`
+	Front                int               `json:"front,omitempty"`
+	Fingerprint          string            `json:"fingerprint,omitempty"`
+	Notify               string            `json:"notify,omitempty"` // completion target (--notify)
 
 	Attempt         int       `json:"attempt"`                // current attempt
 	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
@@ -114,10 +115,11 @@ type Job struct {
 // PipelineMember links a stage's ordinary resident jobs and logical item jobs.
 type PipelineMember struct {
 	contract.PipelineJob
-	Index  int                      `json:"index"`
-	Units  int                      `json:"units,omitempty"`
-	Inputs []string                 `json:"inputs,omitempty"`
-	Launch *contract.PipelineLaunch `json:"launch,omitempty"`
+	Index    int                          `json:"index"`
+	Units    int                          `json:"units,omitempty"`
+	Inputs   []string                     `json:"inputs,omitempty"`
+	Launch   *contract.PipelineLaunch     `json:"launch,omitempty"`
+	Prepared *contract.PipelineSettlement `json:"prepared,omitempty"` // verified outputs held until the scoped deletion receipt
 }
 
 // PieceHold is the pause a piece of fan-out p holds while p is paused: p's
@@ -197,6 +199,9 @@ func (j *Job) SaveFor(variant string) *Checkpoint {
 
 // NewestSave is the job's furthest save, whichever form wrote it.
 func (j *Job) NewestSave() *Checkpoint {
+	if len(j.FormSaves) == 0 {
+		return j.Checkpoint
+	}
 	newest := j.Checkpoint
 	for _, form := range slices.Sorted(maps.Keys(j.FormSaves)) {
 		if s := j.FormSaves[form]; newest == nil || s.Generation > newest.Generation {
@@ -265,6 +270,7 @@ type Attempt struct {
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
 	AfterOpenings []string                         `json:"after_openings,omitempty"`
+	BuildRoom     int64                            `json:"build_room,omitempty"`
 	AfterPrewarm  string                           `json:"after_prewarm,omitempty"`
 	GrantOrder    int                              `json:"grant_order,omitempty"` // rank order among grants from one plan
 	Backfill      bool                             `json:"backfill,omitempty"`    // admitted as movable backfill behind a fence
@@ -459,21 +465,22 @@ type Machine struct {
 	CachedResults        []CachedResult `json:"cached_results,omitempty"` // transfer hints until the next inventory
 	InteractiveReserveGB uint64         `json:"interactive_reserve_gb,omitempty"`
 
-	ID             string             `json:"id"`
-	Session        string             `json:"session,omitempty"`
-	Ledger         string             `json:"ledger,omitempty"`
-	Previous       []string           `json:"previous_sessions,omitempty"` // sessions Session took over that custody may still name; see core.Checkin
-	Version        string             `json:"version,omitempty"`
-	Inventory      contract.Inventory `json:"inventory"`
-	Role           string             `json:"role,omitempty"`
-	Off            string             `json:"off,omitempty"`
-	ExpectedReturn *time.Time         `json:"expected_return,omitempty"`
-	DevicesOff     map[string]string  `json:"devices_off,omitempty"`
-	Leaving        bool               `json:"leaving,omitempty"`
-	FirstSeen      time.Time          `json:"first_seen"`
-	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
-	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
-	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
+	ID             string                     `json:"id"`
+	Session        string                     `json:"session,omitempty"`
+	Ledger         string                     `json:"ledger,omitempty"`
+	Previous       []string                   `json:"previous_sessions,omitempty"` // sessions Session took over that custody may still name; see core.Checkin
+	Version        string                     `json:"version,omitempty"`
+	Inventory      contract.Inventory         `json:"inventory"`
+	Role           string                     `json:"role,omitempty"`
+	Off            string                     `json:"off,omitempty"`
+	ExpectedReturn *time.Time                 `json:"expected_return,omitempty"`
+	DevicesOff     map[string]string          `json:"devices_off,omitempty"`
+	Maintenance    []contract.MaintenanceHold `json:"maintenance,omitempty"`
+	Leaving        bool                       `json:"leaving,omitempty"`
+	FirstSeen      time.Time                  `json:"first_seen"`
+	Preparations   []*Preparation             `json:"preparations,omitempty"`  // one per build, each replaced and never edited
+	MemoryStopAt   time.Time                  `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
+	RAMFloor       uint64                     `json:"ram_floor,omitempty"`     // superseded reservation in this session
 
 	RAMFault RAMReadingFault `json:"ram_fault,omitzero"`
 
@@ -591,14 +598,21 @@ type Use struct {
 
 // LogRow is one chunk of an attempt's output.
 type LogRow struct {
-	Job     string    `json:"job"`
-	Attempt int       `json:"attempt"`
-	At      time.Time `json:"at"`
-	Text    string    `json:"text"`
-	Raw     []byte    `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
-	End     int64     `json:"end,omitempty"`   // worker's stream offset after this chunk
-	Apart   int64     `json:"apart,omitempty"` // LogSpan.Apart
-	Tail    bool      `json:"tail,omitempty"`  // LogSpan.Tail
+	Job       string        `json:"job"`
+	Attempt   int           `json:"attempt"`
+	At        time.Time     `json:"at"`
+	Text      string        `json:"text"`
+	Raw       []byte        `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
+	End       int64         `json:"end,omitempty"`   // worker's stream offset after this chunk
+	Apart     int64         `json:"apart,omitempty"` // LogSpan.Apart
+	Tail      bool          `json:"tail,omitempty"`  // LogSpan.Tail
+	Retention *LogRetention `json:"retention,omitempty"`
+}
+
+type LogRetention struct {
+	Bytes   int64 `json:"bytes"`
+	Removed int64 `json:"removed,omitempty"`
+	Through int64 `json:"through,omitempty"` // sequence of the cumulative notice
 }
 
 func (r LogRow) Contents() string {

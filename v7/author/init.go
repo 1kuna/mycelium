@@ -22,6 +22,7 @@ type InitOptions struct {
 	Resumable           bool
 	Outputs             []string
 	Command             []string
+	Note                func(string)
 }
 
 // Init writes the smallest adapter into dir/.mycelium/adapter.yaml: one
@@ -80,7 +81,10 @@ func Init(dir string, o InitOptions) error {
 		return fmt.Errorf("init: cannot create .mycelium/adapter.yaml (an existing adapter is preserved): %w", err)
 	}
 	_, err = f.Write(buf.Bytes())
-	return errors.Join(err, f.Close())
+	if err = errors.Join(err, f.Close()); err == nil && e.Environment.pythonDefault && o.Note != nil {
+		o.Note(defaultPythonNote)
+	}
+	return err
 }
 
 // discoverCommand is shared by the editable adapter and the in-memory run.
@@ -127,7 +131,8 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 	return e, project, nil
 }
 
-var errPythonVersion = errors.New("init: cannot tell the Python version from .python-version or requires-python; pass --python 3.X")
+const defaultPython = "3.12"
+const defaultPythonNote = "Using Python 3.12 because the project does not specify a version. Set .python-version or requires-python in pyproject.toml to choose another."
 
 // inferredProject names a project after the repository it was cloned from, or
 // else its folder.
@@ -166,6 +171,9 @@ func detectLock(root, lock, python string) (*environment, error) {
 	}
 	base, dir := path.Base(lock), path.Dir(lock)
 	near := func(name string) string { return path.Join(dir, name) }
+	if requirementsAlias(base) {
+		base = "requirements.txt"
+	}
 	switch base {
 	case "package-lock.json":
 		if !has(lock) || !has(near("package.json")) {
@@ -191,12 +199,21 @@ func detectLock(root, lock, python string) (*environment, error) {
 				return nil, err
 			}
 		}
-		if python == "" {
-			return nil, errPythonVersion
+		if python == "" && base == "uv.lock" {
+			project, err := os.OpenRoot(root)
+			if err != nil {
+				return nil, err
+			}
+			defer project.Close()
+			data, err := readLockFile(project, filepath.FromSlash(lock))
+			if err != nil {
+				return nil, err
+			}
+			python = pythonLowerBound(data)
 		}
-		return &environment{LockFile: lock, Python: python}, nil
+		return &environment{LockFile: lock, Python: cmp.Or(python, defaultPython), pythonDefault: python == ""}, nil
 	}
-	return nil, errors.New("init: --lock must be pixi.lock, uv.lock, pylock.toml, requirements.txt, package-lock.json or none")
+	return nil, errors.New("init: --lock must be pixi.lock, uv.lock, pylock.toml, a Python requirements file, package-lock.json or none")
 }
 
 var pythonMinor = regexp.MustCompile(`(\d+\.\d+)`)
@@ -232,8 +249,14 @@ func projectPython(root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if m := regexp.MustCompile(`(?m)^\s*requires-python\s*=\s*["'][^"']*>=\s*(\d+\.\d+)`).FindSubmatch(b); m != nil {
-		return string(m[1]), nil
+	return pythonLowerBound(b), nil
+}
+
+var requiresPythonLower = regexp.MustCompile(`(?m)^\s*requires-python\s*=\s*["'][^"']*>=\s*(\d+\.\d+)`)
+
+func pythonLowerBound(data []byte) string {
+	if m := requiresPythonLower.FindSubmatch(data); m != nil {
+		return string(m[1])
 	}
-	return "", nil
+	return ""
 }

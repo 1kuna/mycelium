@@ -38,13 +38,14 @@ type Queue interface {
 	SubmissionJob(ctx context.Context, lookup SubmissionLookup) (Job, error)
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
+	CancelInProject(ctx context.Context, id, project string) (Cancellation, error)
 	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)
 	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
 	AttachNotify(ctx context.Context, id string, r AttachNotifyRequest) (string, error)
 	Reprioritize(ctx context.Context, id string, r PriorityRequest) (Job, error)
 	Pause(ctx context.Context, id string, r PauseJobRequest) (Job, error)
 	Resume(ctx context.Context, id string, r ResumeJobRequest) (Job, error)
-	Logs(ctx context.Context, id string, after int64) ([]Log, error)
+	LogPage(ctx context.Context, id string, after int64, rows int) (LogPage, error)
 	Ledger(ctx context.Context, id string, after, highWater, limit int) (LedgerPage, error)
 
 	// Reads for status, resolve and portability (package api projects them).
@@ -304,15 +305,29 @@ type HostOff struct {
 
 	Machine        string     `json:"machine"`
 	Device         string     `json:"device,omitempty"` // one device; "" = whole host
+	Owner          string     `json:"owner,omitempty"`  // operator identity for plain maintenance
 	Off            bool       `json:"off"`
 	Reason         string     `json:"reason,omitempty"`
 	ExpectedReturn *time.Time `json:"expected_return,omitempty"`
 	Stop           bool       `json:"stop,omitempty"` // stop current work through the move path
 }
 
+// MaintenanceHold blocks all new work on a host or device until lifted.
+type MaintenanceHold struct {
+	ID             string     `json:"id"`
+	Owner          string     `json:"owner,omitempty"` // empty for an older client
+	Device         string     `json:"device,omitempty"`
+	Reason         string     `json:"reason"`
+	Since          time.Time  `json:"since,omitzero"`
+	ExpectedReturn *time.Time `json:"expected_return,omitempty"`
+}
+
 type HostState struct {
 	AgentHost            bool              `json:"agent_host,omitempty"`
 	Holds                HostHolds         `json:"holds,omitempty"`
+	Maintenance          []MaintenanceHold `json:"maintenance,omitempty"`
+	MaintenanceReleased  bool              `json:"-"`
+	LiftedMaintenance    *MaintenanceHold  `json:"lifted_maintenance,omitempty"`
 	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
 	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
 
@@ -461,6 +476,10 @@ type EvalInputs struct {
 }
 
 type ProcessSpec struct {
+	// ManageSidecarStop gives the caller responsibility for stopping a command
+	// after a sidecar fails, using the caller's normal checkpoint allowance.
+	ManageSidecarStop bool
+
 	Target          ExecutionTarget
 	Ref             AttemptRef
 	Dirs            AttemptDirs
@@ -677,6 +696,11 @@ type Prober interface {
 	DropCache(ctx context.Context) error
 }
 
+// ExitCPUProber takes a CPU-only interval separately from the full sample.
+type ExitCPUProber interface {
+	CPUAfterExit(context.Context) (CPUInterval, error)
+}
+
 type HostSignal string
 
 const (
@@ -692,7 +716,7 @@ const (
 // Environments builds and verifies locked environments per machine and
 // runs derived qualification. Shared GPU recipes build before a grant.
 type Environments interface {
-	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
+	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // caller releases Activation.HeldKeys, including on error
 	Release(keys ...string)
 	RecoverBuilds(ctx context.Context)         // clear unfinished image builds in the background
 	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
@@ -767,21 +791,13 @@ type Activation struct {
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
 	Lent            bool          // Dir is on the machine the lane borrows from
-	Loan            string        // release this hold by name when lent
+	Loan            string        // donor loan for the launched process
 	Build           time.Duration // measured; feeds the setup estimate
+	HeldKeys        []string      // shared cache or donor holds acquired by this Prepare, one key per hold
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
-	Command     []string
-	Sidecars    []Sidecar
-	SidecarKeys []string // cache holds acquired for this Prepare
-}
-
-// ReleaseKey is the hold acquired by Prepare.
-func (a Activation) ReleaseKey() string {
-	if a.Loan != "" {
-		return a.Loan
-	}
-	return a.Key
+	Command  []string
+	Sidecars []Sidecar
 }
 
 // CloseViews releases unused attachments once launch has taken its own.
@@ -817,6 +833,10 @@ type Submission struct {
 
 type Overrides struct {
 	Platform    *string
+	OS          string
+	Project     *string
+	Name        *string
+	Outputs     []string
 	JobPriority string
 	Preemptible bool
 	Class       *string
@@ -831,7 +851,6 @@ type Overrides struct {
 type WorkerTransfer interface {
 	PublishEvidence(context.Context, []byte) (WorkerVersion, error)
 	FetchLaunch(context.Context, LaunchRequest, io.Writer) error
-	FetchDetails(context.Context, WorkerVersion, io.Writer) error
 	FetchDemand(context.Context, DemandVersion, int64) (DemandReply, error)
 	ConfirmDemand(context.Context, DemandRequest) (DemandAnswer, error)
 }

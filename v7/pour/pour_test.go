@@ -15,10 +15,93 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
 	"mycelium/v7/room"
 )
 
 const gb = uint64(1) << 30
+
+func TestWaitNamesTheHostSharingLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		exclusive bool
+		width     int
+	}{
+		{"shared", false, 1},
+		{"exclusive", true, 1},
+		{"multiple cards", false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := gpu("cuda:0", "cuda", 16)
+			card.Fingerprint = "gpu-fp"
+			w := newWorld(box("a", 8, 32, "linux", card, gpu("cuda:1", "cuda", 16)))
+			running := onGPU(work("resident", time.Hour, 1, 2, "linux"), "cuda", 8)
+			running.v.Variants[0].FirstRunHost, running.v.Variants[0].FirstRunDevice = running.ram, running.card
+			running.v.Variants[0].Exclusive = true
+			running.v.PinDevice = card.ID
+			running.v.Class, running.v.Replica, running.v.Preemptible, running.v.Group = "interactive", true, true, "residents"
+			running.v.PlacementCost = &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{
+				Machine: "a", Inventory: "fp", Device: card.ID, Fingerprint: card.Fingerprint, LowUS: 10, HighUS: 20,
+			}}}
+			running.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: running.v.ID}, Machine: "a", Cores: 1,
+				Devices: []string{card.ID}, Whole: true, Class: running.v.Class,
+				Expected: map[string]uint64{"ram": running.ram, "cuda:0": running.card}, StartedAt: t0,
+			}
+			waiting := onGPU(work("waiting", time.Minute, 1, 2, "linux"), "cuda", 8)
+			waiting.v.Variants[0].FirstRunHost, waiting.v.Variants[0].FirstRunDevice = waiting.ram, waiting.card
+			waiting.v.Variants[0].Exclusive, waiting.v.Variants[0].Cards = tc.exclusive, tc.width
+			w.submit(running, waiting)
+			pl := w.step(t, 0)
+			if got := pl.Reasons[waiting.v.ID]; got.Code != contract.ReasonWaitingForRoom ||
+				got.Detail != "job resident limits concurrency on this machine to 1" {
+				t.Fatalf("reason: %+v, starts: %+v", got, pl.Starts)
+			}
+		})
+	}
+}
+
+func TestSpareReplicaReportsCardMemory(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	live := onGPU(work("live", time.Hour, 1, 2, "linux"), "cuda", 12)
+	live.v.Class = "interactive" // A service has no forecast end, so gather records the spare in wanted.
+	live.v.Variants[0].FirstRunHost, live.v.Variants[0].FirstRunDevice = live.ram, live.card
+	live.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: live.v.ID}, Machine: "a", Cores: 1, Devices: []string{"cuda:0"}, Class: live.v.Class,
+		Expected: map[string]uint64{"ram": live.ram, "cuda:0": live.card}, StartedAt: t0,
+	}
+	spare := onGPU(work("spare", time.Minute, 1, 2, "linux"), "cuda", 8)
+	spare.v.Variants[0].FirstRunHost, spare.v.Variants[0].FirstRunDevice = spare.ram, spare.card
+	spare.v.Spare, spare.v.Replica, spare.v.ReplicaDrain, spare.v.Group = true, true, time.Minute, "replicas"
+	w.submit(live, spare)
+	snapshot := w.snapshot()
+	planner := newPass(&snapshot)
+	planner.pour()
+	if got := planner.byID["a"].wanted[true]; got != spare.v.ID {
+		t.Fatalf("wanted job: %q, want %q", got, spare.v.ID)
+	}
+	pl := planner.finish()
+	where := contract.ReplicaLocation{Parent: spare.v.Group, Machine: "a", Device: "cuda:0"}
+	if got := pl.ReplicaReasons[where]; got != "needs 8.0 GiB of cuda memory: usable device memory remains too low, held by live" {
+		t.Fatalf("replica reason: %q, waits: %+v", got, pl.Reasons)
+	}
+}
+
+func TestReplicaStatusNamesItsOwnReservation(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	first := onGPU(work("first", time.Minute, 1, 2, "linux"), "cuda", 8)
+	first.v.Replica, first.v.Group = true, "replicas"
+	w.submit(first)
+	snapshot := w.snapshot()
+	p := newPass(&snapshot)
+	j, m := p.jobs[first.v.ID], p.machines[0]
+	m.claims = []*claim{{j: j, soon: true}}
+	p.replicas()
+	where := contract.ReplicaLocation{Parent: first.v.Group, Machine: m.v.ID, Device: "cuda:0"}
+	if got := p.out.ReplicaReasons[where]; got != "the room is reserved for this set's own replica" {
+		t.Fatalf("replica status: %q", got)
+	}
+}
 
 func TestUnconfirmedCustodyKeepsItsCardWithoutFencingRelease(t *testing.T) {
 	m := box("a", 32, 128, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32))
@@ -2394,7 +2477,19 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	unknown := onGPU(work("unknown", 6*time.Second, 1, 1, "linux"), "cuda", 0)
 	unknown.v.Variants[0].FirstRunHost = gb
 	w.submit(unknown)
-	w.step(t, time.Minute)
+	snapshot := w.snapshot()
+	p := newPass(&snapshot)
+	p.place(p.jobs[big.v.ID])
+	longRoute := p.route(p.jobs[long.v.ID], 0, p.machines[0])
+	if got := p.lacks(longRoute); got != "the room is promised to job big" {
+		t.Errorf("reservation detail: %q", got)
+	}
+	pl := w.step(t, time.Minute)
+	for _, j := range []*truth{long, unknown} {
+		if got := pl.Reasons[j.v.ID]; got.Code != contract.ReasonBehindHigher || got.Detail != "behind big" {
+			t.Errorf("%s: reason %+v, want the job holding the room", j.v.ID, got)
+		}
+	}
 	if short.begun.IsZero() || !long.begun.IsZero() || !unknown.begun.IsZero() {
 		t.Fatalf("started: short %t, long %t, unknown %t; want only the short one", !short.begun.IsZero(), !long.begun.IsZero(), !unknown.begun.IsZero())
 	}
@@ -2410,6 +2505,143 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	}
 	if late := big.begun.Sub(t0); big.begun.IsZero() || late > 63*time.Minute {
 		t.Errorf("the big job started after %v, want as soon as the first ends", late)
+	}
+}
+
+func TestSetupFailuresStayWithTheirRecipe(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "darwin"))
+	add := func(id, recipe string, failed bool) {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost, v.Environment = gb, &contract.EnvironmentRecipe{Key: recipe}
+		if failed {
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Kind: contract.RefusedSetup,
+				Reason: "installer exited unsuccessfully", At: w.now, After: time.Minute, Times: 1,
+				Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
+		}
+		w.submit(j)
+	}
+	add("a1", "one", true)
+	add("a2", "one", true)
+	add("b1", "two", true)
+	add("b2", "two", true)
+	add("same-one", "one", false)
+	add("same-two", "two", false)
+	add("unrelated", "other", false)
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "unrelated" {
+		t.Fatalf("want only the unrelated recipe to start: %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+	other := w.jobs["unrelated"]
+	other.v.PrivateDisk.ScratchBytes = gb
+	volume := &w.machines[0].Sample.Disk[0]
+	free, room := volume.FreeBytes, volume.RoomBytes
+	volume.FreeBytes, volume.RoomBytes = 0, 0
+	if p = New().Plan(w.snapshot()); len(p.Starts) != 0 || !strings.Contains(p.Reasons[other.v.ID].Detail, "disk") {
+		t.Fatalf("full disk must hold the unrelated recipe too: %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+	volume.FreeBytes, volume.RoomBytes = free, room
+	other.v.Variants[0].Tools = []string{"compiler"}
+	w.machines[0].Inventory.ToolsAsked = []string{"compiler"}
+	if p = New().Plan(w.snapshot()); len(p.Starts) != 0 || !strings.Contains(p.Reasons[other.v.ID].Detail, "missing tool compiler") {
+		t.Fatalf("missing tool must hold the unrelated recipe too: %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+}
+
+func TestSidecarSetupFailureDoesNotHoldMainRecipe(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "darwin"))
+	for _, id := range []string{"failed-1", "failed-2", "failed-3", "sidecar", "main"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost = gb
+		v.Environment = &contract.EnvironmentRecipe{Key: "main"}
+		if id != "main" {
+			v.SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "sidecar"}}
+		}
+		if strings.HasPrefix(id, "failed") {
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: "sidecar",
+				Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now, After: time.Minute,
+				Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
+		}
+		w.submit(j)
+	}
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "main" ||
+		!strings.Contains(p.Reasons["sidecar"].Detail, "3 jobs needing this environment") {
+		t.Fatalf("want only the main recipe to start: starts %+v, sidecar reason %+v", p.Starts, p.Reasons["sidecar"])
+	}
+	for _, id := range []string{"failed-1", "failed-2", "failed-3"} {
+		w.jobs[id].v.Refusals[0].Recipe = ""
+	}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 2 {
+		t.Fatalf("ambiguous failures of one recipe set should only hold those jobs: starts %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+}
+
+func TestSuccessfulSetupClearsMachineHold(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "darwin"))
+	for _, id := range []string{"failed-1", "failed-2", "failed-3", "new"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost, v.Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		if id != "new" {
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: id,
+				Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now, After: time.Minute,
+				Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
+		}
+		w.submit(j)
+	}
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 0 || !strings.Contains(p.Reasons["new"].Detail, "different environments") {
+		t.Fatalf("want a machine-wide hold: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+	peer := box("b", 16, 64, "darwin")
+	w.machines = append(w.machines, peer)
+	w.jobs["new"].v.PinHost = "a"
+	for _, id := range []string{"failed-1", "failed-2", "failed-3"} {
+		job := w.jobs[id]
+		refusal := job.v.Refusals[0]
+		refusal.Machine, refusal.Worker = "b", peer.Worker()
+		job.v.Refusals = job.v.Refusals.With(refusal)
+	}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "new" {
+		t.Fatalf("matching failures on a peer should not implicate this machine: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+	w.machines = w.machines[:1]
+	w.now = w.now.Add(time.Second)
+	w.machines[0].SetUp = map[string]time.Time{"repaired": w.now}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "new" {
+		t.Fatalf("a new recipe should start after setup worked: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+}
+
+func TestSetupProbeGoesToFreshRecipeBesideUnrelatedBuild(t *testing.T) {
+	m := box("a", 16, 64, "darwin")
+	m.Environments = map[string]contract.EnvironmentPreparation{"unrelated": {State: contract.EnvironmentBuilding}}
+	w := newWorld(m)
+	for i := range 3 {
+		id := fmt.Sprint("retry-", i)
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost, v.Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: id,
+			Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now.Add(-2 * time.Minute), After: time.Minute,
+			Worker: m.Worker()}}
+		w.submit(j)
+	}
+	for _, id := range []string{"fresh", "next"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		j.v.Project = "less-senior"
+		j.v.Variants[0].FirstRunHost, j.v.Variants[0].Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		w.submit(j)
+	}
+	w.usage["less-senior"] = 1000
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "fresh" {
+		t.Fatalf("want one probe using the first untried recipe: starts %+v, reasons %+v", p.Starts, p.Reasons)
 	}
 }
 
@@ -2940,6 +3172,73 @@ func TestSmallUnknownCPUJobBesideModels(t *testing.T) {
 	pl := New().Plan(w.snapshot())
 	if len(pl.Starts) != 1 || pl.Starts[0].Expected["ram"] != 11*gb || pl.Starts[0].MemorySources["ram"] != contract.MemoryRAMProbe {
 		t.Fatalf("want one 11 GiB capped start with 20 GiB available: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+}
+
+func TestRAMProbeStartsTogetherWithinAvailableMemory(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux"))
+	w.median = gb
+	m := &w.machines[0]
+	m.Inventory.Containment, m.Inventory.RAMProbes = "cgroup-v2", true
+	for range ramProbeSamples {
+		m.Unsized = append(m.Unsized, contract.UnsizedRun{CPU: true, Well: true, RAM: 5 * gb, Start: t0.Add(-3 * time.Hour), End: t0.Add(-2 * time.Hour)})
+	}
+	for range 12 {
+		m.Unsized = append(m.Unsized, contract.UnsizedRun{Well: true, RAM: gb, Start: t0.Add(-time.Hour), End: t0.Add(-time.Minute)})
+	}
+	// A new unbounded job is still in its reading window. It uses one
+	// GiB, and the service has another 20 GiB committed to it.
+	for _, x := range []struct {
+		id, class string
+		ram       uint64
+	}{{"first", "experiment", 1}, {"service", "interactive", 20}} {
+		j := work(x.id, time.Hour, 1, x.ram, "linux")
+		j.v.Class = x.class
+		j.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: x.id, Attempt: 1}, Machine: "a", Class: x.class, Cores: 1,
+			StartedAt: t0, Expected: map[string]uint64{"ram": x.ram * gb}, Guessed: x.id == "first",
+		}
+		w.submit(j)
+		j.v.Queued = t0.Add(-90 * time.Minute)
+	}
+	for _, id := range []string{"second", "third", "fourth"} {
+		j := work(id, 10*time.Second, 1, 1, "linux")
+		w.submit(j)
+		j.v.Queued = t0.Add(-90 * time.Minute)
+	}
+	s := w.snapshot()
+	pl := New().Plan(s)
+	if len(pl.Starts) != 2 {
+		t.Fatalf("want two capped starts with 11 GiB available: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+	delivery := planner{}.Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs)
+	for _, st := range pl.Starts {
+		if st.Expected["ram"] != 5*gb || st.MemorySources["ram"] != contract.MemoryRAMProbe {
+			t.Fatalf("expected a full 5 GiB cap: %+v", st)
+		}
+		if why, _ := delivery.Check(st); why != "" {
+			t.Fatalf("capped grant refused at delivery: %s", why)
+		}
+	}
+	extra := pl.Starts[0]
+	extra.Job = "third" // the remaining job behind the two starts
+	if why, _ := delivery.Check(extra); why == "" {
+		t.Fatal("capped grants exceeded available memory at delivery")
+	}
+	s.Machines[0].Inventory.RAMProbes = false
+	if pl := New().Plan(s); len(pl.Starts) != 0 || !strings.Contains(pl.Reasons["fourth"].Detail, "waiting for memory readings") {
+		t.Fatalf("uncapped work should wait for a reading: %+v, %+v", pl.Starts, pl.Reasons)
+	}
+	s.Machines[0].Inventory.RAMProbes = true
+	service := w.jobs["service"].on
+	service.Guessed, service.Expected["ram"] = true, 28*gb
+	s = w.snapshot()
+	if actual := New().Plan(s); len(actual.Starts) != 0 {
+		t.Fatalf("capped starts borrowed the service's grant: %+v", actual.Starts)
+	}
+	delivery = planner{}.Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs)
+	if why, _ := delivery.Check(pl.Starts[0]); why == "" {
+		t.Fatal("delivery let a capped start borrow the service's grant")
 	}
 }
 
@@ -4842,7 +5141,7 @@ func TestPortAdviceReranksSharedSlots(t *testing.T) {
 }
 
 // Replay saved grants after a restart. A busier CPU alone must not undo
-// a grant, while maintenance and a tighter project limit still apply.
+// a grant, while maintenance and a tighter fan-out limit still apply.
 func TestSavedGrantDelivery(t *testing.T) {
 	for _, n := range []int{2, 4, 8} {
 		w := newWorld(box("m", 16, 64, "linux"))
@@ -4861,16 +5160,18 @@ func TestSavedGrantDelivery(t *testing.T) {
 			t.Fatalf("recovered %d of %d: %v", len(starts), n, err)
 		}
 		for _, mode := range []string{"busy", "off", "limited"} {
-			m, policy := s.Machines[0], s.Policy
+			m, jobs := s.Machines[0], slices.Clone(s.Jobs)
 			switch mode {
 			case "busy":
 				m.Sample.FreeCPUs = 0
 			case "off":
 				m.Off = "maintenance"
 			case "limited":
-				policy.Limits = map[string]int{"p": 1}
+				for i := range jobs {
+					jobs[i].Group, jobs[i].GroupLimit = "fan-out", 1
+				}
 			}
-			d := New().(contract.Deliverer).Delivery(s.Now, policy, m, slices.Clone(s.Jobs))
+			d := New().(contract.Deliverer).Delivery(s.Now, s.Policy, m, jobs)
 			for i, st := range starts {
 				lacks, _ := d.Check(st)
 				want := mode == "busy" || mode == "limited" && i == 0
@@ -4916,5 +5217,189 @@ func TestYieldFencePassCost(t *testing.T) {
 		if one, many := allocs(14), allocs(7); many > 2*one {
 			t.Errorf("%s: %.0f allocations with one set, %.0f with 3432", tc.name, one, many)
 		}
+	}
+}
+
+func TestCheckoutMemoryUsesGuessAdmission(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 10, 24, "darwin"))
+	w.median = gb
+	for _, id := range []string{"first", "second", "third", "fourth"} {
+		w.submit(work(id, time.Minute, 1, 11, "darwin"))
+	}
+	s := w.snapshot()
+	rk := contract.RouteKey{Machine: "a"}
+	for i := range s.Jobs {
+		e := s.Jobs[i].Estimates[rk]
+		e.PeakHost, e.HostSource, e.CheckoutHost = gb, contract.MemoryMedian, true
+		s.Jobs[i].Estimates[rk] = e
+	}
+	p := New().Plan(s)
+	if len(p.Starts) != 1 || p.Starts[0].MemorySources["ram"] != contract.MemoryGuess {
+		t.Fatalf("Only one unsized Mac start can proceed: starts=%+v, waits=%+v", p.Starts, p.Reasons)
+	}
+
+	// Same-source evidence can raise the opening. Earlier-source history
+	// should also prevent a smaller generic kind from shrinking the guess.
+	s.Jobs = s.Jobs[:1]
+	job := &s.Jobs[0]
+	e := job.Estimates[rk]
+	e.KindHost = 6 * gb
+	for _, tc := range []struct{ peak, want uint64 }{{gb, 6 * gb}, {11 * gb, 11 * gb}} {
+		e.PeakHost = tc.peak
+		job.Estimates[rk] = e
+		p = New().Plan(s)
+		if len(p.Starts) != 1 || p.Starts[0].Expected["ram"] != tc.want {
+			t.Fatalf("checkout peak %d, want charge %d: %+v, %+v", tc.peak, tc.want, p.Starts, p.Reasons)
+		}
+	}
+}
+
+func TestCheckoutMemoryLeavesServiceStartsAlone(t *testing.T) {
+	for _, class := range []string{"production", "interactive"} {
+		t.Run(class, func(t *testing.T) {
+			w := newWorld(box("a", 10, 24, "darwin"))
+			ordinary := work("running", time.Hour, 1, 16, "darwin")
+			ordinary.v.Preemptible = true
+			ordinary.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: ordinary.v.ID, Attempt: 1}, Machine: "a",
+				StartedAt: w.now.Add(-time.Minute), Cores: 1, Expected: map[string]uint64{"ram": 16 * gb},
+			}
+			service := work("waiting", time.Hour, 1, 0, "darwin")
+			service.v.Class = class
+			w.submit(ordinary, service)
+			s := w.snapshot()
+			vm, v := s.Machines[0], &s.Jobs[1]
+			variant := v.Variants[0]
+			v.CheckoutMemory = "same invocation"
+			history := contract.Observation{
+				At: w.now.Add(-time.Hour), Variant: contract.VariantKey(variant), Platform: vm.Inventory.Kind,
+				Machine: vm.ID, Outcome: contract.OutcomeAccepted, Work: "previous revision", MemoryWork: "previous revision",
+				Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 20 * gb, Clean: true}}, CheckoutMemory: v.CheckoutMemory,
+			}
+			typical := history
+			typical.Work, typical.MemoryWork, typical.CheckoutMemory = "typical job", "typical job", ""
+			typical.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: gb, Clean: true}}
+			second := typical
+			second.Work, second.MemoryWork = "another job", "another job"
+			est := learn.Build(nil, []contract.Observation{history, typical, second}, w.now)
+			input := v.EstimateInput(nil)
+			rk := contract.RouteKey{Machine: vm.ID}
+			estWithHistory := est.Estimate(input, variant, vm)
+			if estWithHistory.CheckoutHost {
+				t.Fatal("ordinary run sized a service")
+			}
+			v.Estimates[rk] = estWithHistory
+			plan := New().Plan(s)
+			if len(plan.Stops) != 0 || len(plan.Starts) != 1 || plan.Starts[0].Job != v.ID {
+				t.Fatalf("service must start without stopping the holder: starts=%+v stops=%+v waits=%+v", plan.Starts, plan.Stops, plan.Reasons)
+			}
+		})
+	}
+}
+
+func TestCheckoutMemoryLongWaitBesideService(t *testing.T) {
+	for _, class := range []string{"interactive", "production"} {
+		t.Run(class, func(t *testing.T) { checkCheckoutMemoryLongWaitBesideService(t, class) })
+	}
+}
+
+func checkCheckoutMemoryLongWaitBesideService(t *testing.T, class string) {
+	t.Helper()
+	w := newWorld(box("a", 10, 24, "darwin"))
+	service := work("service", time.Hour, 1, 4, "darwin")
+	service.v.Class = class
+	service.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: service.v.ID, Attempt: 1}, Machine: "a", Class: class,
+		StartedAt: w.now.Add(-time.Minute), Cores: 1, Expected: map[string]uint64{"ram": 4 * gb},
+	}
+	job := work("waiting", time.Minute, 1, 1, "darwin")
+	w.submit(service, job)
+	for _, id := range []string{"recent-first", "recent-second"} {
+		recent := work(id, time.Minute, 1, 1, "darwin")
+		recent.ended = true
+		w.submit(recent)
+		w.seen[w.key(recent, 0, "a")] = contract.Estimate{Duration: time.Minute}
+	}
+	plan := func(wait time.Duration, minRAM uint64) contract.Plan {
+		w.now = t0.Add(wait)
+		s := w.snapshot()
+		j := &s.Jobs[1]
+		j.Variants = slices.Clone(j.Variants)
+		j.Variants[0].MinHostBytes = minRAM
+		rk := contract.RouteKey{Machine: "a"}
+		e := j.Estimates[rk]
+		e.PeakHost, e.HostSource, e.CheckoutHost = 22*gb, contract.MemoryMedian, true
+		j.Estimates[rk] = e
+		p := newPass(&s)
+		waiting := p.jobs[j.ID]
+		p.place(waiting)
+		if class == "production" && wait >= time.Hour && p.out.Openings[j.ID] == nil {
+			t.Fatal("fixture needs the job's own claim on the production holder's future room")
+		}
+		p.makeDo(p.waiting)
+		return p.finish()
+	}
+	if p := plan(0, 0); len(p.Starts) != 0 || len(p.Stops) != 0 {
+		t.Fatalf("first pass must wait for the whole guess: starts=%+v stops=%+v", p.Starts, p.Stops)
+	}
+	wait := 4 * time.Hour
+	if class == "production" {
+		wait = time.Hour
+	}
+	if p := plan(wait, 0); len(p.Starts) != 1 || len(p.Stops) != 0 ||
+		p.Starts[0].Job != job.v.ID || p.Starts[0].MemorySources["ram"] != contract.MemoryGuess ||
+		p.Starts[0].Expected["ram"] < gb || p.Starts[0].Expected["ram"] > 20*gb {
+		t.Fatalf("long wait should allow a smaller guess beside the service: starts=%+v stops=%+v waits=%+v", p.Starts, p.Stops, p.Reasons)
+	}
+	if p := plan(4*time.Hour, 21*gb); len(p.Starts) != 0 || len(p.Stops) != 0 {
+		t.Fatalf("trial must honor the declared minimum: starts=%+v stops=%+v", p.Starts, p.Stops)
+	}
+}
+
+func TestCheckoutMemoryWaitsForOrdinaryWorkToFinish(t *testing.T) {
+	w := newWorld(box("a", 10, 24, "darwin"))
+	peak := 11*gb + 35*gb/100
+	build := work("build", 8*time.Minute, 1, 6, "darwin")
+	first := work("first", 8*time.Minute, 1, 11, "darwin")
+	second := work("second", 8*time.Minute, 1, 11, "darwin")
+	for _, j := range []*truth{build, first} {
+		j.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: j.v.Class,
+			StartedAt: t0, Cores: 1, Expected: map[string]uint64{"ram": j.ram},
+		}
+	}
+	first.ram, first.on.Expected["ram"] = peak, peak
+	w.submit(build, first, second)
+	second.v.Queued = t0.Add(-30 * time.Second)
+	w.now = t0.Add(20 * time.Second)
+	s := w.snapshot()
+	j := &s.Jobs[2]
+	rk := contract.RouteKey{Machine: "a"}
+	e := j.Estimates[rk]
+	e.Duration, e.PeakHost, e.HostSource, e.CheckoutHost = 30*time.Second, peak, contract.MemoryMedian, true
+	j.Estimates[rk] = e
+	pass := newPass(&s)
+	waiting := pass.jobs[j.ID]
+	pass.place(waiting)
+	if !pass.long(waiting) {
+		t.Fatal("fixture must reach the planner's long-wait path")
+	}
+	r := pass.price(waiting, 0, pass.byID["a"])
+	if got := r.checkoutInRoom(); got != r {
+		t.Fatalf("must preserve the full checkout guess while only ordinary jobs are running: got %d, want %d", got.ram, r.ram)
+	}
+	p := New().Plan(s)
+	if len(p.Starts) != 0 || len(p.Stops) != 0 {
+		t.Fatalf("checkout guess must wait for the full room beside ordinary jobs: starts=%+v stops=%+v", p.Starts, p.Stops)
+	}
+	first.on = nil
+	first.ended = true
+	w.now = t0.Add(7*time.Minute + 50*time.Second)
+	s = w.snapshot()
+	s.Jobs[2].Estimates[rk] = e
+	p = New().Plan(s)
+	if len(p.Starts) != 1 || p.Starts[0].Job != second.v.ID || p.Starts[0].Expected["ram"] != peak || len(p.Stops) != 0 {
+		t.Fatalf("checkout start must use its guess once full room opens: starts=%+v stops=%+v waits=%+v", p.Starts, p.Stops, p.Reasons)
 	}
 }

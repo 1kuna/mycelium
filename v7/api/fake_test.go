@@ -144,12 +144,19 @@ func (f *fakeQueue) Wait(ctx context.Context, r contract.WaitRequest) (contract.
 }
 
 func (f *fakeQueue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
+	return f.CancelInProject(ctx, id, "")
+}
+
+func (f *fakeQueue) CancelInProject(ctx context.Context, id, project string) (contract.Cancellation, error) {
 	if err := f.enter("Cancel"); err != nil {
 		return contract.Cancellation{}, err
 	}
 	j, err := f.find(id)
 	if err != nil {
 		return contract.Cancellation{}, err
+	}
+	if project != "" && j.Spec.Project != project {
+		return contract.Cancellation{}, refusal(http.StatusForbidden, "job_project_mismatch")
 	}
 	release, at := "not_applicable", ackAt
 	return contract.Cancellation{JobID: &j.ID, Project: j.Spec.Project, SubmissionKey: &j.Spec.SubmissionKey, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at}, nil
@@ -188,12 +195,12 @@ func (f *fakeQueue) Resume(ctx context.Context, id string, r contract.ResumeJobR
 	return f.find(id)
 }
 
-func (f *fakeQueue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
+func (f *fakeQueue) LogPage(ctx context.Context, id string, after int64, rows int) (contract.LogPage, error) {
 	if err := f.enter("Logs"); err != nil {
-		return nil, err
+		return contract.LogPage{}, err
 	}
 	_, err := f.find(id)
-	return nil, err
+	return contract.LogPage{Chunks: []contract.Log{}}, err
 }
 
 func (f *fakeQueue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {

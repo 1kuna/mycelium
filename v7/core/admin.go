@@ -31,12 +31,13 @@ type policyDoc struct {
 		Classes             map[string]struct {
 			AllowedMachines []string `yaml:"allowed_machines"`
 		} `yaml:"classes,omitempty"`
-		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
-		StoredOn                 []string `yaml:"stored_on,omitempty"`
-		MaxConcurrent            int      `yaml:"max_concurrent,omitempty"`
-		Weight                   float64  `yaml:"weight"`
-		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
-		MaxMemoryShare           float64  `yaml:"max_memory_share"`
+		AllowedMachines []string `yaml:"allowed_machines,omitempty"`
+		StoredOn        []string `yaml:"stored_on,omitempty"`
+		Weight          float64  `yaml:"weight"`
+		// Read old policy files, including those retained for rollback.
+		LegacyConcurrent            int     `yaml:"max_concurrent,omitempty"`
+		LegacyConcurrentExperiments int     `yaml:"max_concurrent_experiments,omitempty"`
+		LegacyMemoryShare           float64 `yaml:"max_memory_share,omitempty"`
 	} `yaml:"projects"`
 	Queue struct {
 		Never []string `yaml:"never,omitempty"` // machines that hold no copy of the queue
@@ -69,7 +70,7 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 	if d.Version != 1 {
 		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1")
 	}
-	p := contract.Policy{Allow: map[string][]string{}, Limits: map[string]int{}}
+	p := contract.Policy{Allow: map[string][]string{}}
 	for _, h := range d.ExtensionDeviceHolds {
 		if !contract.ValidSHA(h.Digest) || h.Machine == "" || h.Identity == "" || strings.TrimSpace(h.Machine) != h.Machine || strings.TrimSpace(h.Identity) != h.Identity {
 			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
@@ -103,9 +104,6 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 				p.ClassAllow[name] = map[string][]string{}
 			}
 			p.ClassAllow[name][class] = machines
-		}
-		if pp.MaxConcurrent > 0 {
-			p.Limits[name] = pp.MaxConcurrent
 		}
 	}
 	for machine, rule := range d.Machines {
@@ -876,6 +874,9 @@ func (q *Queue) held() map[string]bool {
 			hold(refs(stored(j.Spec)))
 		}
 		hold(refs(j.Outputs))
+		if j.Pipeline != nil && j.Pipeline.Prepared != nil {
+			hold(refs(j.Pipeline.Prepared.Outputs))
+		}
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))
 		}

@@ -34,10 +34,9 @@ func SubmissionFingerprint(s Spec) string {
 }
 
 // FoldAdvanced moves the advanced section onto the flat fields and
-// lowers advanced.pin, with r6.77's rules: a field set in both places with
+// lowers advanced.pin. A field set in both places with
 // different values, a second pin kind, a pin beside a legacy selector of the
-// same kind, or a pin reason that is not "architecture: WHY" or
-// "data_residency: WHY" is refused. beside holds requirement reasons a
+// same kind, or a missing pin reason is refused. beside holds requirement reasons a
 // read-only request sends next to the spec. Folding twice is harmless.
 func (s *Spec) FoldAdvanced(beside map[string]string) error {
 	a := s.Advanced
@@ -80,15 +79,14 @@ func (s *Spec) FoldAdvanced(beside map[string]string) error {
 		}
 		key, value = kv[0], kv[1]
 	}
-	category, detail, _ := strings.Cut(strings.TrimSpace(p.Reason), ":")
 	listed := key == "host" && len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 ||
 		key == "device" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 ||
 		key == "target" && len(s.Targets) > 0
 	switch {
 	case key == "" || key == "several":
 		return foldErr("job_placement_invalid", "pin", "advanced.pin names exactly one of host, device or target")
-	case strings.TrimSpace(detail) == "" || category != "architecture" && category != "data_residency":
-		return foldErr("job_placement_invalid", "pin", `advanced.pin.reason starts with "architecture:" or "data_residency:" and says why`)
+	case strings.TrimSpace(p.Reason) == "":
+		return foldErr("job_placement_invalid", "pin", "advanced.pin.reason is required")
 	case s.RequirementReasons[key] != "" || beside[key] != "" || listed:
 		return foldErr("job_placement_invalid", "pin", "advanced.pin."+key+" cannot be combined with a legacy selector or requirement_reasons."+key+"; keep only the pin")
 	}
@@ -190,6 +188,14 @@ func (s *Spec) ValidateReferences() error {
 	return ValidationErrors(findings...)
 }
 
+// ValidateWorkerData checks the mode shared by authoring and admission.
+func ValidateWorkerData(mode string) error {
+	if mode != "" && mode != WorkerDataEphemeral {
+		return foldErr("job_worker_data_unsupported", "worker_data", "worker_data must be empty (the default) or ephemeral")
+	}
+	return nil
+}
+
 // ValidateRecovery checks whether the job can keep checkpoints under its data policy.
 func (s *Spec) ValidateRecovery() error {
 	var findings []error
@@ -198,14 +204,10 @@ func (s *Spec) ValidateRecovery() error {
 	if !(individual && s.CheckpointPolicy == "local_files" || !individual && s.CheckpointPolicy == "") {
 		findings = append(findings, foldErr(CodeCheckpointPolicy, "checkpoint", "a resumable individual plain command declares advanced.checkpoint: local_files; other jobs declare no checkpoint"))
 	}
-	switch s.WorkerData {
-	case "":
-	case WorkerDataEphemeral:
-		if s.Resumable {
-			findings = append(findings, foldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work"))
-		}
-	default:
-		findings = append(findings, foldErr("job_worker_data_unsupported", "worker_data", "worker_data must be ephemeral"))
+	if err := ValidateWorkerData(s.WorkerData); err != nil {
+		findings = append(findings, err)
+	} else if s.WorkerData == WorkerDataEphemeral && s.Resumable {
+		findings = append(findings, foldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work"))
 	}
 	return ValidationErrors(findings...)
 }

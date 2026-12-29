@@ -1173,7 +1173,7 @@ func (s *Stager) PruneStaging() error {
 		return err
 	}
 	for _, entry := range entries {
-		// Older workers clean all of tmp on rollback.
+		// The partial directory is shared with adjacent releases.
 		if entry.IsDir() && entry.Name() == "partial" {
 			continue
 		}

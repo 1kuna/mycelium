@@ -133,10 +133,11 @@ type Queue struct {
 	closed   bool
 	wg       sync.WaitGroup
 
-	evmu     sync.Mutex
-	lastSeq  uint64
-	subs     map[*subscriber]bool // nil once the queue closes
-	retained retainedJobs
+	evmu          sync.Mutex
+	lastSeq       uint64
+	subs          map[*subscriber]bool // nil once the queue closes
+	retained      retainedJobs
+	reopenVersion atomic.Uint64 // advances before a decision can move a retained job to live
 }
 
 // A decision owns the writer from staging through publication.
@@ -334,6 +335,11 @@ func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
 	return q.db.Backup(ctx, path)
 }
 
+// RefreshBackup updates the private staging file from this run's previous pass.
+func (q *Queue) RefreshBackup(ctx context.Context, path string) (uint64, error) {
+	return q.db.RefreshBackup(ctx, path)
+}
+
 // resolveOpened decides every waiting consumer as the queue opens. A stage
 // imported, or written by an earlier build, whose producer has already
 // finished settles now instead of waiting on it for good.
@@ -406,6 +412,7 @@ func claimStateRoot(dir, dbName string) error {
 func (q *Queue) load(tx *store.Tx) error {
 	if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
 		j.MemoryRecipe = j.Spec.MemoryRecipe()
+		j.CheckoutMemoryRecipe = checkoutMemoryRecipe(j)
 		q.jobs[j.ID] = j
 		return nil
 	}); err != nil {
@@ -602,11 +609,15 @@ func (q *Queue) Close() error {
 	q.mu.Unlock()
 	q.wg.Wait()
 	q.evmu.Lock()
-	for s := range q.subs {
-		close(s.live)
-	}
+	subs := q.subs
 	q.subs = nil
 	q.evmu.Unlock()
+	for s := range subs {
+		s.stop()
+	}
+	for s := range subs {
+		<-s.done
+	}
 	return q.db.Close()
 }
 
@@ -636,6 +647,9 @@ type txn struct {
 	frontier        *[]jobTask
 	q               *Queue
 	now             time.Time
+	baseSeq         uint64        // event cursor before this decision can become visible
+	installed       chan struct{} // allocated only when a view awaits publication
+	reopensJob      bool
 	jobs            map[string]*store.Job
 	before          map[string]contract.JobState
 	attempts        map[string]*store.Attempt
@@ -696,9 +710,20 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 	if err != nil || w == nil {
 		return err
 	}
+	w.baseSeq = q.eventCursor()
+	for id, before := range w.before {
+		if before.Terminal() && !w.jobs[id].State.Terminal() {
+			w.reopensJob = true
+			q.reopenVersion.Add(1)
+			break
+		}
+	}
 	q.pending = w
 	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
 	q.pending = nil
+	if w.installed != nil {
+		defer close(w.installed)
+	}
 	if err != nil {
 		return err
 	}
@@ -1032,17 +1057,17 @@ func unsizedRun(a *store.Attempt) (contract.UnsizedRun, bool) {
 	return run, true
 }
 
-// noteSetUp remembers that a command began in the environment of v, set up here
-// for it. That shows this machine can set it up, and a short job ends before any
-// plan sees it. An environment that was ready already would show nothing.
-func (m *machine) noteSetUp(v *contract.Variant, now time.Time) {
-	if v.Environment == nil {
+// noteSetUp remembers a successful build, including setup for a short job
+// that may already have ended when the next plan sees it. A cached recipe
+// does not count as a successful build.
+func (m *machine) noteSetUp(recipe string, now time.Time) {
+	if recipe == "" {
 		return
 	}
 	// A new map each time: a plan may still read the old one.
-	kept := map[string]time.Time{v.Environment.Key: now}
+	kept := map[string]time.Time{recipe: now}
 	for key, at := range m.setUp {
-		if key != v.Environment.Key && now.Sub(at) < contract.SetupDisproves {
+		if key != recipe && now.Sub(at) < contract.SetupDisproves {
 			kept[key] = at
 		}
 	}
@@ -1079,6 +1104,8 @@ type subscriber struct {
 	live    chan store.Commit
 	behind  chan struct{} // capacity 1
 	lagging bool          // guarded by evmu: the publisher skips this reader
+	stop    context.CancelFunc
+	done    chan struct{}
 }
 
 // publish runs on the writer after each commit. It never blocks: a reader
@@ -1116,23 +1143,32 @@ func (q *Queue) publish(c store.Commit) {
 // EventSequence captures the current stream position without loading a view.
 func (q *Queue) EventSequence() uint64 { return q.db.Seq() }
 
+func (q *Queue) eventCursor() uint64 {
+	q.evmu.Lock()
+	defer q.evmu.Unlock()
+	return q.lastSeq
+}
+
 // Events delivers committed changes after seq, in order and without gaps.
 // A reader that falls behind continues from the change log, so a slow
 // reader never loses its stream. The channel closes when ctx ends or the
 // queue closes.
 func (q *Queue) Events(ctx context.Context, after uint64) (contract.EventStream, error) {
-	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1)}
 	q.evmu.Lock()
 	if q.subs == nil {
 		q.evmu.Unlock()
 		return contract.EventStream{}, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
 	}
+	ctx, stop := context.WithCancel(ctx)
+	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1), stop: stop, done: make(chan struct{})}
 	upTo := q.lastSeq
 	q.subs[s] = true
 	q.evmu.Unlock()
 	out := make(chan contract.Event, 64)
 	ended := make(chan error, 1)
 	go func() {
+		defer close(s.done)
+		defer stop()
 		defer close(out)
 		defer close(ended)
 		defer func() {
@@ -1163,10 +1199,7 @@ func (q *Queue) Events(ctx context.Context, after uint64) (contract.EventStream,
 				after = upTo
 			}
 			select {
-			case c, ok := <-s.live:
-				if !ok {
-					return
-				}
+			case c := <-s.live:
 				if c.Seq > after && !send(c) {
 					return
 				}

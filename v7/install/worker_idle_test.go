@@ -12,8 +12,53 @@ import (
 	"strings"
 	"testing"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
 )
+
+func TestMacUninstallKeepsMarkerAfterCanceledStop(t *testing.T) {
+	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+	cfg := contract.NodeConfig{PersonalApp: true}
+	if err := writeJSON(l.Config(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(l.Unit(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldService, oldProbe := Service, installProbe
+	t.Cleanup(func() { Service, installProbe = oldService, oldProbe })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	Service = func(context.Context, string, ...string) error {
+		cancel() // launchd completed bootout as the uninstall was interrupted
+		return nil
+	}
+	installProbe.output = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		return nil, ctx.Err()
+	}
+
+	if err := l.end(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("uninstall did not stop at cancellation: %v", err)
+	}
+	if _, err := os.Stat(l.Unit()); err != nil {
+		t.Fatalf("expected the LaunchAgent to remain after interruption: %v", err)
+	}
+	if !Ending(l.Config()) {
+		t.Fatal("uninstall cleared its marker after stopping the worker")
+	}
+	if err := l.end(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !Ending(l.Config()) {
+		t.Fatal("uninstall cleared its marker before removing the installation")
+	}
+	if err := l.remove(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if Ending(l.Config()) {
+		t.Fatal("successful uninstall left its marker behind")
+	}
+}
 
 func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
 	for _, tc := range []struct {

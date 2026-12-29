@@ -731,12 +731,8 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 			m.arm(queuedIdle, startedOn(e, "m2"), func() error { _, err := e.q.Checkin(e.ctx, inv("sox")); return err })
 			e.submit(x)
 		}},
-		{"project limit opens", func(e *env, rp *rankPlanner, m *midPass) {
-			rp.limit = true
-			doc := []byte("version: 1\ntiers:\n  - name: prod\n    selectors: [\"prod/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\nprojects:\n  prod: {max_concurrent: 1}\n")
-			if _, err := e.q.SetPolicy(e.ctx, doc, 0); err != nil {
-				t.Fatal(err)
-			}
+		{"fan-out slot opens", func(e *env, rp *rankPlanner, m *midPass) {
+			rp.fanOut = "prod"
 			e.checkin("m1", "s1")
 			e.checkin("m2", "s2")
 			a := spec("a")

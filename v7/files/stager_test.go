@@ -648,13 +648,14 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rev := strings.Repeat("ab", 20)
 				downloading := make(chan struct{})
+				started := sync.OnceFunc(func() { close(downloading) })
 				hc := &http.Client{Transport: rivalTransport(func(req *http.Request) (*http.Response, error) {
 					if strings.HasPrefix(req.URL.Path, "/api/") {
 						listing := fmt.Sprintf(`{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
 						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(listing))}, nil
 					}
 					if stage == "headers" {
-						close(downloading)
+						started()
 						<-req.Context().Done()
 						return nil, context.Cause(req.Context())
 					}
@@ -664,7 +665,7 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 							writer.CloseWithError(err)
 							return
 						}
-						close(downloading)
+						started()
 						<-req.Context().Done()
 						writer.CloseWithError(context.Cause(req.Context()))
 					}()
@@ -1309,10 +1310,14 @@ func TestModelResume(t *testing.T) {
 					w.Write(weights)
 					return
 				}
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", prefix, len(weights)-1, len(weights)))
-				w.WriteHeader(http.StatusPartialContent)
-				data := bytes.Clone(weights[prefix:])
+				data := weights
+				if r.Header.Get("Range") != "" {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", prefix, len(weights)-1, len(weights)))
+					w.WriteHeader(http.StatusPartialContent)
+					data = data[prefix:]
+				}
 				if mode == "corrupt" {
+					data = bytes.Clone(data)
 					data[0] ^= 1
 				}
 				w.Write(data)
@@ -1371,6 +1376,11 @@ func TestModelResume(t *testing.T) {
 			if mode == "corrupt" {
 				if err := <-done; !errors.Is(err, ErrIntegrity) || len(s.Cached()) != 0 {
 					t.Fatalf("wrong digest: %v %v", err, s.Cached())
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if !slices.Equal(ranges, []string{"", fmt.Sprintf("bytes=%d-", prefix), ""}) {
+					t.Fatalf("expected one clean retry after digest mismatch, got %q", ranges)
 				}
 				return
 			}

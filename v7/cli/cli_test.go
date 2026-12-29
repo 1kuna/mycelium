@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -222,10 +223,13 @@ func TestCLIGolden(t *testing.T) {
 				}
 			}
 		}, stdout: "12 passed\n[attempt 2]\nagain\n"},
-		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, stdout: `~"route":"pause"`},
+		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, setup: func(f *fakeAPI) {
+			f.jobs[queued.ID].Spec.Project = "example"
+		}, stdout: `~"route":"pause"`},
 		{name: "pause yield needs confirm only with yield", args: []string{"pause", "job3", "--reason", "x", "--confirm-restart"}, stderr: "requires --yield", code: 1},
 		{name: "resume", args: []string{"resume", "job3"}, stdout: `~"if_revision":0`},
 		{name: "cancel", args: []string{"cancel", "job2"}, setup: func(f *fakeAPI) {
+			f.jobs[running.ID].Spec.Project = "example"
 			f.cancel = contract.Cancellation{JobID: ptr("job2aaaa"), State: "cancelled", WillNotRun: true, Release: ptr("confirmed")}
 		}, stdout: `~"will_not_run":true`},
 		{name: "cancel wait pending", args: []string{"cancel", "--wait", "--timeout", "100ms", "--project", "p", "--key", "k"}, setup: func(f *fakeAPI) {
@@ -300,6 +304,39 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	var out, errOut bytes.Buffer
 	code := Main(args, strings.NewReader(stdin), &out, &errOut)
 	return out.String(), errOut.String(), code
+}
+
+func TestHostMaintenanceOnOlderQueue(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "11111111-1111-4111-8111-111111111111")
+	for _, action := range []string{"off", "on"} {
+		t.Run(action, func(t *testing.T) {
+			var rejected, accepted atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request contract.HostOff
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Off != (action == "off") {
+					t.Errorf("unexpected maintenance request: %+v %v", request, err)
+					http.Error(w, "bad maintenance request", http.StatusBadRequest)
+					return
+				}
+				if request.Owner != "" {
+					rejected.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+					send(w, contract.APIError{Code: contract.CodeRequestInvalid, Field: "owner"})
+					return
+				}
+				accepted.Add(1)
+				send(w, contract.HostState{Machine: "fixture", Holds: []contract.HostHold{{ID: "timer", Reason: "timed fixture"}}})
+			}))
+			defer srv.Close()
+			out, diagnostic, code := runCLI(t, srv.URL, "", "host", action, "fixture")
+			if code != 0 || !strings.Contains(out, `"machine":"fixture"`) || rejected.Load() != 1 || accepted.Load() != 1 {
+				t.Fatalf("exit %d: %q %q (%d rejected, %d accepted)", code, out, diagnostic, rejected.Load(), accepted.Load())
+			}
+			if action == "on" && !strings.Contains(diagnostic, "timed fixture") {
+				t.Fatalf("timed hold missing from advice: %q", diagnostic)
+			}
+		})
+	}
 }
 
 func TestHostWaitTimeout(t *testing.T) {
@@ -387,7 +424,7 @@ func TestConcurrentReceipts(t *testing.T) {
 		_, a := newFlags(s, "run")
 		a.queue, a.token, a.joining = srv.URL, token, ""
 		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
-		var r receipt
+		var r entryRunReply
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
 		}
@@ -1151,12 +1188,16 @@ func TestHealthSaysWhatIsWrongWithAWorker(t *testing.T) {
 		{ID: "away", Down: true, LastSeen: now.Add(-200 * time.Second)},
 		{ID: "clearing", Leftover: &contract.BuildCleanupHold{Cause: contract.Cause{Reason: "an installer is waiting for the kernel"}}},
 		{ID: "watched", OOMD: "user@1000.service"},
+		{ID: "held", UnconfirmedReleases: []contract.UnconfirmedRelease{{
+			Ref: contract.AttemptRef{Job: "original", Attempt: 2}, Devices: []string{"xpu:0"}, Since: now.Add(-2 * time.Minute),
+		}}},
 	}}
 	if err := printHealth(&out, report, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"dedicated\n  Machine care: restart pending", "away\n  DOWN: its worker has not checked in for 3m20s.",
 		"clearing\n  Clearing a stopped environment setup: an installer is waiting for the kernel. It keeps only its own folder and memory",
+		"held\n  Release unconfirmed for attempt original/2 on xpu:0 after 2m0s.",
 		"watched\n  systemd-oomd watches user@1000.service", "sudo systemctl set-property user@1000.service ManagedOOMMemoryPressure=auto"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in %q", want, out.String())
@@ -1193,7 +1234,7 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	}})
 	t.Chdir(project(t))
 	stdout, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--key", "portability")
-	var r receipt
+	var r entryRunReply
 	if err := json.Unmarshal([]byte(stdout), &r); code != 0 || err != nil || r.Portability == nil ||
 		r.Portability.EligibleMachines != 1 || !strings.Contains(stderr, "darwin/arm64/metal") {
 		t.Fatalf("exit %d stdout %q stderr %q decode %v", code, stdout, stderr, err)
@@ -1258,6 +1299,233 @@ func commitProject(t *testing.T, dir string) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
+	}
+}
+
+func TestRunNarrowsSavedEntryOS(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  report:
+    run: {command: [echo, report]}
+    targets: [{os: linux, arch: amd64}, {os: darwin, arch: arm64}]
+  portable:
+    run: {command: [echo, portable]}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	f.resolveEligible = true
+	for _, tc := range []struct {
+		entry, system, diagnostic string
+	}{
+		{"report", "macos/arm64", ""},
+		{"report", "linux/arm64", "linux/amd64, macos/arm64"},
+		{"portable", "macos/arm64", ""},
+	} {
+		t.Run(tc.entry+"/"+tc.system, func(t *testing.T) {
+			_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", tc.entry, "--os", tc.system)
+			if tc.diagnostic != "" {
+				if code != 64 || !strings.Contains(diagnostic, tc.diagnostic) {
+					t.Fatalf("exit %d, diagnostic %q", code, diagnostic)
+				}
+				return
+			}
+			var req adviceRequest
+			if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
+				!slices.Equal(req.Spec.Targets, []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}) {
+				t.Fatalf("exit %d, diagnostic %q, request %+v", code, diagnostic, req)
+			}
+		})
+	}
+	keys := map[string]string{}
+	for _, system := range []string{"macos", "linux", "macos/arm64"} {
+		var spec contract.Spec
+		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", system)
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.SubmissionKey == "" {
+			t.Fatalf("submit %s: exit %d, diagnostic %q, spec %+v", system, code, diagnostic, spec)
+		}
+		want := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
+		if system == "linux" {
+			want = contract.ExecutionTarget{OS: "linux", Arch: "amd64"}
+		}
+		if !slices.Equal(spec.Targets, []contract.ExecutionTarget{want}) {
+			t.Errorf("submit %s: targets %+v, want %+v", system, spec.Targets, want)
+		}
+		keys[system] = spec.SubmissionKey
+	}
+	if keys["macos"] != keys["macos/arm64"] || keys["macos"] == keys["linux"] {
+		t.Fatalf("submission keys don't reflect narrowed targets: %v", keys)
+	}
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", "portable", "--os", "macos/arm64", "--class", "production"); code != 64 ||
+		!strings.Contains(diagnostic, "production") || !strings.Contains(diagnostic, "targets") {
+		t.Fatalf("production without declared targets: exit %d, diagnostic %q", code, diagnostic)
+	}
+}
+
+func TestInvalidWorkerDataRefusedBeforeUpload(t *testing.T) {
+	t.Chdir(project(t))
+	files := map[string]string{
+		".mycelium/adapter.yaml": `
+project: example
+entries:
+  report:
+    advanced: {worker_data: Ephemeral}
+    run: {command: [cat, payload.txt]}
+`,
+		"job.yaml": `
+name: report
+project: example
+advanced: {worker_data: Ephemeral}
+run: {command: [cat, payload.txt]}
+inputs: {payload.txt: payload.txt}
+`,
+		"payload.txt": "fixture payload",
+	}
+	for name, data := range files {
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"run", "--id-only", "--entry", "report"}, {"submit", "job.yaml"}} {
+		f, url := newFake(t)
+		out, diag, code := runCLI(t, url, "", args...)
+		f.mu.Lock()
+		requests := slices.Clone(f.requests)
+		f.mu.Unlock()
+		if code == 0 || out != "" || !strings.Contains(diag, "worker_data must be empty (the default) or ephemeral") || len(requests) != 0 {
+			t.Errorf("%v: exit %d, stdout %q, diagnostic %q, requests %v", args, code, out, diag, requests)
+		}
+	}
+}
+
+func TestRunSavedEntryOverrides(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  report:
+    run: {command: [echo, report]}
+    outputs: {original.txt: reports}
+  private:
+    advanced: {worker_data: ephemeral}
+    run: {command: [echo, private]}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	for _, mode := range []string{"--resolve", "--detach"} {
+		for _, project := range []string{"other", "Example", " example", "example ", ""} {
+			_, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "report", "--project="+project)
+			if code != 64 || !strings.Contains(diagnostic, "must match the adapter project") || len(f.requests) != 0 {
+				t.Fatalf("%s project %q: exit %d, diagnostic %q, requests %v", mode, project, code, diagnostic, f.requests)
+			}
+		}
+	}
+	for _, mode := range []string{"--resolve", "--detach"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "private", "--output", "extra.txt")
+		if code != 64 || !strings.Contains(diagnostic, "the entry owner can declare the file") || len(f.requests) != 0 {
+			t.Fatalf("%s ephemeral output: exit %d, diagnostic %q, requests %v", mode, code, diagnostic, f.requests)
+		}
+	}
+	for _, mode := range []string{"--detach", "--id-only"} {
+		out, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "report", "--project", "example",
+			"--name", "one run", "--output", "original.txt", "--output", "extra.txt")
+		var spec contract.Spec
+		if code != 0 || out != jobID+"\n" || diagnostic != "" ||
+			json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.Project != "example" || spec.Name != "one run" ||
+			!maps.Equal(spec.Outputs, map[string]string{"original.txt": "reports", "extra.txt": "results"}) {
+			t.Fatalf("%s: exit %d, stdout %q, diagnostic %q, spec %+v", mode, code, out, diagnostic, spec)
+		}
+	}
+}
+
+func TestRunSavedEntryDetachNotifies(t *testing.T) {
+	for _, tc := range []struct {
+		label, env string
+		flags      []string
+	}{
+		{"inherited receiver", "agent", nil},
+		{"explicit receiver", "inherited", []string{"--notify", "agent"}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			t.Chdir(project(t))
+			f, _ := newFake(t)
+			var target string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/jobs/notify" {
+					f.mu.Lock()
+					target = r.Header.Get(contract.HeaderCompletionTarget)
+					f.mu.Unlock()
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			t.Setenv(contract.EnvQueue, srv.URL)
+			t.Setenv(contract.EnvToken, token)
+			t.Setenv("MYCE_NOTIFY", tc.env)
+			var out, diag bytes.Buffer
+			args := append([]string{"run", "--detach", "--entry", "report"}, tc.flags...)
+			code := Main(args, strings.NewReader(""), &out, &diag)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if code != 0 || out.String() != jobID+"\n" || target != "agent" || slices.Contains(f.requests, "POST /api/jobs") {
+				t.Fatalf("exit %d, output %q, diagnostic %q, receiver %q, requests %v", code, &out, &diag, target, f.requests)
+			}
+		})
+	}
+}
+
+type diagnosticWriter func([]byte) (int, error)
+
+func (w diagnosticWriter) Write(p []byte) (int, error) { return w(p) }
+
+func TestRunAnnouncesLargestNamedInputsBeforeUpload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	write := func(name, contents string, size int64) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(name, size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("main.py", "import helper\n", int64(len("import helper\n")))
+	write("helper.py", "# keep this comment\n", 2_000_000)
+	args := []string{"run", "--id-only"}
+	for i := range 6 {
+		name := fmt.Sprintf("f%d.txt", i)
+		write(name, "", 1)
+		args = append(args, "--input", name)
+	}
+	write("large.bin", "", 3_000_000)
+	args = append(args, "--input", "large.bin", "--", "python3", "main.py")
+	const notice = "Also sending 5.0 MB total: large.bin (3.0 MB), helper.py (2.0 MB)"
+	f, _ := newFake(t)
+	var diag bytes.Buffer
+	var announced, sawUpload atomic.Bool
+	w := diagnosticWriter(func(p []byte) (int, error) {
+		if strings.Contains(string(p), notice) {
+			announced.Store(true)
+		}
+		return diag.Write(p)
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/" && !sawUpload.Swap(true) {
+			if !announced.Load() {
+				t.Error("largest inputs and total were not announced before the first upload")
+			}
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv(contract.EnvQueue, srv.URL)
+	t.Setenv(contract.EnvToken, token)
+	t.Setenv("MYCE_NOTIFY", "")
+	if code := Main(args, strings.NewReader(""), io.Discard, w); code != 0 || !sawUpload.Load() {
+		t.Fatalf("exit %d, upload %t, diagnostic %q", code, sawUpload.Load(), &diag)
 	}
 }
 
@@ -1845,7 +2113,7 @@ func TestPortableQualification(t *testing.T) {
 	}
 	// A caller that waits through the SDK needs the verified job receipt
 	// without a second freeze, download, or a trial's machine pin.
-	var adopted receipt
+	var adopted entryRunReply
 	if data := run(0, 7, "--verified", "--key", "one-command"); json.Unmarshal([]byte(data), &adopted) != nil ||
 		adopted.JobID != final.ID || !adopted.Spec.VerifiedOnly || len(adopted.Spec.AllowedMachines) != 0 {
 		t.Fatalf("expected the original verified receipt: %s", data)
@@ -2367,6 +2635,7 @@ func TestPortableLockSelection(t *testing.T) {
 		tools   string // required from the worker
 		unused  string
 		refuse  string
+		python  string
 	}{
 		{name: "nested Python", files: []string{"ci/requirements.txt", "ci/.python-version"}, command: "--lock ci/requirements.txt python3 run.py", lock: "ci/requirements.txt"},
 		{name: "nested Pixi", files: []string{"ci/pixi.toml", "ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", lock: "ci/pixi.lock"},
@@ -2412,8 +2681,8 @@ func TestPortableLockSelection(t *testing.T) {
 		{name: "unversioned Python beside a shell", files: py[:1], command: "bash run.sh", tools: "bash", unused: reqs},
 		{name: "unversioned Python beside Rust", files: py[:1], command: "rustc --version", lock: "pixi.lock", unused: reqs},
 		{name: "unversioned Python beside Node", files: py[:1], command: "node app.js", lock: "pixi.lock"},
-		{name: "no Python version", files: py[:1], command: "python3 run.py", refuse: "--lock none"},
-		{name: "explicit Python needs version", files: py[:1], command: "--lock requirements.txt sh run.sh", refuse: "--lock none"},
+		{name: "default Python version", files: py[:1], command: "python3 run.py", lock: reqs, python: "3.12"},
+		{name: "explicit lock gets default Python", files: py[:1], command: "--lock requirements.txt sh run.sh", lock: reqs, tools: "sh", python: "3.12"},
 		{name: "versioned command", files: py[:1], command: "python3.11 run.py", lock: reqs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2454,7 +2723,13 @@ func TestPortableLockSelection(t *testing.T) {
 				strings.Join(report.Discovery.Observed.UnusedLocks, " ") != tc.unused {
 				t.Fatalf("lock %q, tools %v, unused %v", got.Environment.LockFile, got.Needs.Tools, report.Discovery.Observed.UnusedLocks)
 			}
+			if tc.python != "" && req.Spec.Environment.Python != tc.python {
+				t.Fatalf("Python %q, want %q", req.Spec.Environment.Python, tc.python)
+			}
 			_, diagnostic, code = runCLI(t, url, "", append([]string{"run", "--detach"}, args...)...)
+			if tc.python != "" && strings.Count(diagnostic, "Using Python "+tc.python) != 1 {
+				t.Fatalf("expected one default version notice: %s", diagnostic)
+			}
 			if code != 0 || strings.Contains(diagnostic, "does not install") != (tc.unused != "") {
 				t.Fatalf("submission: %d %s", code, diagnostic)
 			}
@@ -2847,7 +3122,11 @@ func TestEntryRunIDOnlyWritesReceiptWithoutInheritedReceiver(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Name() != "receipt.json" {
 		t.Fatalf("receipt contents %v: %v", entries, err)
 	}
-	var got receipt
+	var got struct {
+		JobID  string            `json:"job_id"`
+		Status contract.JobState `json:"status"`
+		Spec   contract.Spec     `json:"spec"`
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

@@ -456,6 +456,21 @@ func (f *InputFetch) Refusal(id string) string {
 	return f.Refused[id]
 }
 
+// CPUReading separates measured idle cores from the credit for a process
+// that exited after the measured interval began.
+type CPUReading struct {
+	At         time.Time    `json:"at"`
+	Idle       float64      `json:"idle"`
+	ExitCredit float64      `json:"exit_credit,omitempty"`
+	AfterExit  *CPUInterval `json:"after_exit,omitempty"`
+}
+
+// CPUInterval is a short reading of host idle time taken after an exit.
+type CPUInterval struct {
+	At           time.Time `json:"at"`
+	IdleFraction float64   `json:"idle_fraction"`
+}
+
 // Sample is one live reading, taken together.
 type Sample struct {
 	InputFetch     *InputFetch     `json:"input_fetch,omitempty"`
@@ -467,6 +482,7 @@ type Sample struct {
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
 	Relieves       bool            `json:"relieves,omitempty"`              // the worker makes room by itself once memory runs short, so work there may count for less than its grant
+	CPU            *CPUReading     `json:"cpu,omitempty"`                   // nil on older workers
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
 	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
@@ -486,6 +502,21 @@ type Sample struct {
 	Stall   StallSense    `json:"stall,omitzero"`
 	Devices []DeviceSense `json:"devices,omitempty"`
 	Fill    Fill          `json:"fill,omitzero"`
+}
+
+// MeasuredCPUs supplies ordinary placement with observed room. Older workers
+// report only FreeCPUs, which already includes their exit estimates.
+func (s Sample) MeasuredCPUs(cores int) float64 {
+	if s.CPU == nil {
+		return s.FreeCPUs
+	}
+	if after := s.CPU.AfterExit; after != nil && after.At.After(s.CPU.At) {
+		// The regular path lends CPU used by environment setup. Retain that
+		// allowance without lending CPU that came from speculative exit credit.
+		build := max(0, s.FreeCPUs-s.CPU.ExitCredit-s.CPU.Idle)
+		return min(s.FreeCPUs, after.IdleFraction*float64(cores)+build)
+	}
+	return s.FreeCPUs - s.CPU.ExitCredit
 }
 
 // PendingWrite is one live reservation on a worker volume. IDs are
@@ -695,6 +726,16 @@ type Observation struct {
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
 	Name        string              `json:"name,omitempty"`  // project/name: what its runs are compared by for stalls
 	Quiet       time.Duration       `json:"quiet,omitempty"` // longest stretch without a sign of work (AttemptReading.Quiet)
+
+	CheckoutMemory WorkKey `json:"-"` // derived from retained checkout jobs for RAM admission
+}
+
+// MemoryShort reports a proven shortage above the admission estimate, or a
+// kernel kill attributed to the job. A host fault within its grant is not one.
+func (o Observation) MemoryShort(pk PoolPeak) bool {
+	return (o.Outcome == OutcomeJobFault || o.Outcome == OutcomeHostFault) &&
+		(pk.Killed || o.Outcome == OutcomeJobFault && pk.OverE) &&
+		!(pk.Killed && o.Outcome == OutcomeHostFault && pk.Expected > 0 && pk.Bytes <= pk.Expected)
 }
 
 // A failed command consumes a trial key but gives no output verdict.
@@ -1146,6 +1187,7 @@ type Estimate struct {
 	Success            float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
 	Samples            float64       `json:"samples"`                 // effective sample count
 	PeakHost           uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
+	CheckoutHost       bool          `json:"-"`                       // RAM was guessed from earlier source
 	HostSource         MemorySource  `json:"-"`
 	CardSource         MemorySource  `json:"-"`
 	KindHost, KindCard uint64        `json:"-"`         // the most its kind of work has needed in this form; 0 = not seen
@@ -1193,6 +1235,7 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 type EstimateInput struct {
 	Job                       string
 	Work, MemoryWork          WorkKey
+	CheckoutMemory            WorkKey
 	Program                   WorkKey // the kind of work; empty: Work
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
@@ -1218,6 +1261,9 @@ func (m *MachineView) TransferHints() map[string]bool {
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.Ephemeral}
+	if j.Class != "production" && j.Class != "interactive" && !j.Replica && !j.ResidentStage && !j.ProductionHelper && j.RAMLimit == 0 {
+		input.CheckoutMemory = j.CheckoutMemory
+	}
 	d := j.SetupDisk
 	if !j.PriceInputs {
 		return input
@@ -1390,6 +1436,7 @@ type RunningAttempt struct {
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
 	UnconfirmedCustody bool      `json:",omitempty"` // the bound worker cannot reconcile this reservation by omission
+	CustodyInactiveAt  time.Time `json:"-"`          // when an unconfirmed reservation lost execution authority
 	Resumable          bool      // stopping it keeps what it has done, by its own saves or as CanMove says
 	Backfill           bool      // started as movable backfill behind a higher-ranked fence
 	LetInBy            string    `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
@@ -1418,6 +1465,8 @@ const (
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
+	CheckoutMemory WorkKey `json:"-"`
+
 	ProductionHelper bool `json:"-"` // an upstream job that production needs
 
 	PlacementCost *PlacementCost `json:",omitempty"`
@@ -1704,12 +1753,11 @@ func (p Policy) DeviceHeld(machine string, d Device, j *JobView, v *Variant) boo
 	return false
 }
 
-// Policy restricts eligibility and concurrency independently of job order.
+// Policy restricts eligibility independently of job order.
 type Policy struct {
 	ExtensionDeviceHolds []ExtensionDeviceHold `json:"extension_device_holds,omitempty"`
 	Revision             uint64
 	Allow                map[string][]string
-	Limits               map[string]int
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
 	MachineClasses       map[string][]string            `json:",omitempty"` // the only job classes a machine takes, for every project
 	StoredOn             map[string][]string            `json:",omitempty"` // the only machines that keep a project's files
@@ -2102,6 +2150,7 @@ type Start struct {
 	HostChoice    string    `json:"host_choice,omitempty"`
 	ForecastStart time.Time `json:"-"`          // passed directly to the grant writer
 	AfterOpenings []string  `json:",omitempty"` // preceding protected heads on this machine
+	BuildRoom     int64     `json:",omitempty"` // RAM left for build claims already at their turn
 	AfterPrewarm  string    `json:",omitempty"` // recipe selected before this start on the same machine
 	Job           string
 	Machine       string
@@ -2135,6 +2184,7 @@ const (
 	StopCancel   StopCause = "cancel"
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
+	StopSidecar  StopCause = "sidecar_failed"
 	StopPause    StopCause = "pause" // myce pause --yield
 	StopForm     StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
 	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving

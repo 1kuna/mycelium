@@ -231,7 +231,7 @@ func testPipeline(t *testing.T, r *rig, failures bool) {
 	if reissued.Ref.Job != leases[0].Ref.Job || reissued.Ref.Attempt != leases[0].Ref.Attempt+1 {
 		t.Fatalf("abandoned lease did not return as the same task with a newer attempt: %+v", reissued)
 	}
-	cancel, err := r.Cancel(ctx, reissued.Ref.Job)
+	cancel, err := r.CancelInProject(ctx, reissued.Ref.Job, project)
 	must(t, err)
 	if cancel.Release == nil || *cancel.Release != "pending" {
 		t.Fatalf("logical cancellation lost its held lease: %+v", cancel)

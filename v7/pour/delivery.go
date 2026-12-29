@@ -50,6 +50,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 		pin = ""
 	}
 	r.ram, r.cores, r.width, r.whole = clamp(st.Expected["ram"]), st.Cores, len(st.Devices), st.Whole
+	r.est.HostSource = st.MemorySources["ram"]
 	for _, c := range m.cards {
 		if slices.Contains(st.Devices, c.d.ID) && lane.DeviceFor(*r.v, *c.d, pin) {
 			r.cards = append(r.cards, c)
@@ -90,6 +91,11 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	}
 	if !m.holdsBeside(r) {
 		return p.lacks(r), false
+	}
+	// Match the planner's build accounting. holdsBeside already checked
+	// that a RAM probe leaves the service's full grant available.
+	if st.BuildRoom > 0 && ordinary(j.v) && !j.v.ProductionHelper && m.free("ram", nil)-r.ram < st.BuildRoom {
+		return "the environment build is using its retry room", false
 	}
 	j.start = m.add(r, st.Devices, p.now)
 	m.setups--

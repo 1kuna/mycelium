@@ -380,11 +380,51 @@ func Build(prior *State, obs []contract.Observation, now time.Time) contract.Est
 	})
 	for _, o := range sorted {
 		e.fold(o)
+		if o.CheckoutMemory != "" {
+			e.noteCheckoutRAM(o)
+		}
 	}
 	return e
 }
 
-type estimator struct{ *State }
+type estimator struct {
+	*State
+	checkoutRAM map[string]checkoutRAMHistory
+}
+
+type checkoutRAMHistory struct {
+	clean []uint64
+	raise uint64
+}
+
+// Five recent clean runs protect against one fast or cached result. A
+// successful run clears a stop's provisional raise, just as for exact RAM.
+const checkoutRAMRuns = 5
+
+func (e *estimator) noteCheckoutRAM(o *contract.Observation) {
+	pk := o.Peaks["ram"]
+	clean := o.Outcome == contract.OutcomeAccepted && pk.Clean && pk.Bytes > 0
+	if !clean && !o.MemoryShort(pk) {
+		return
+	}
+	if e.checkoutRAM == nil {
+		e.checkoutRAM = map[string]checkoutRAMHistory{}
+	}
+	key := windowKey(o.CheckoutMemory, family(o.Variant, o.Platform.MemoryLayout), "ram")
+	recent := e.checkoutRAM[key]
+	if clean {
+		if len(recent.clean) == checkoutRAMRuns {
+			copy(recent.clean, recent.clean[1:])
+			recent.clean = recent.clean[:len(recent.clean)-1]
+		}
+		recent.clean = append(recent.clean, pk.Bytes)
+		recent.raise = 0
+	} else {
+		past := max(pk.Bytes, pk.Expected)
+		recent.raise = max(recent.raise, contract.AddBytes(past, past))
+	}
+	e.checkoutRAM[key] = recent
+}
 
 func (s *State) route(k string) *route {
 	r := s.Routes[k]
@@ -581,10 +621,7 @@ func (s *State) fold(o *contract.Observation) {
 		}
 	}
 	for pool, pk := range o.Peaks {
-		short := !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE) // it was stopped for wanting more
-		if pk.Killed && o.Outcome == contract.OutcomeHostFault && pk.Expected > 0 && pk.Bytes <= pk.Expected {
-			short = false // it kept to its size, and the machine ran out all the same
-		}
+		short := o.MemoryShort(pk)
 		past, raised := pk.Outgrew(), contract.AddBytes(max(pk.Bytes, pk.Expected), max(pk.Bytes, pk.Expected))
 		if kind != nil {
 			w := windowOf(s.Kinds, o.Program, fam, pool)
@@ -794,9 +831,25 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	fam := family(vk, layout)
 	host, device := v.DeclaredMemory(layout)
-	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), host, true)
+	ceiling, reach := poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes)
+	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", ceiling, reach, host, true)
+	if !input.Ephemeral && input.CheckoutMemory != "" && v.Target.Platform == "cpu" && v.Form == nil &&
+		(out.HostSource == contract.MemoryMedian || out.HostSource == contract.MemoryCapacity) {
+		recent := e.checkoutRAM[windowKey(input.CheckoutMemory, fam, "ram")]
+		peak := recent.raise
+		if len(recent.clean) > 0 {
+			peak = max(peak, slices.Max(recent.clean))
+		}
+		if peak > 0 && ceiling > 0 {
+			out.PeakHost = min(peak, ceiling, cmp.Or(reach, ceiling))
+			out.HostSource, out.CheckoutHost = contract.MemoryMedian, true
+		}
+	}
 	if out.PeakHost < v.MinHostBytes {
-		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
+		out.PeakHost = v.MinHostBytes
+		if !out.CheckoutHost {
+			out.HostSource = contract.MemoryMinimum
+		}
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
 	if input.Program != "" && len(e.Kinds) > 0 {

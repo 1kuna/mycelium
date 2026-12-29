@@ -453,7 +453,7 @@ func TestBuildsBeginOnABusyMachine(t *testing.T) {
 	if want := contract.Share("production", "normal"); m.reply.BuildShares[first] != want {
 		t.Fatalf("the build kept the low priority: %v, want %d", m.reply.BuildShares, want)
 	}
-	f.c.Cancel(f.ctx, b.ID)
+	f.c.CancelInProject(f.ctx, b.ID, b.Spec.Project)
 
 	normal, _ := gpuLock("normal priority")
 	normal.Environment.Files["uv.lock"] = []byte("version = 1\n# another\n")
@@ -1010,7 +1010,7 @@ variants:
 		m.checkin()
 		f.tick()
 	}
-	if got := status(); !strings.Contains(got, "its check silent for 2h0m0s. ") || !strings.HasSuffix(got, "run myce cancel "+job.ID+" and resubmit") {
+	if got := status(); !strings.HasSuffix(got, ", its check silent for 2h0m0s") {
 		t.Fatalf("a silent check: %q", got)
 	}
 	if a.stop != nil {

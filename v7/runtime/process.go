@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // host is one platform's runner: how attempts are grouped and confined.
@@ -151,7 +153,10 @@ type process struct {
 	read       usage         // the last reading, taken then
 	waited     time.Duration // for a processor, up to then
 	started    time.Time
-	serverLost bool // its GPU server ended while its supervisor lived
+	logPunched int64 // accessed under the attempt's spool lock
+	serverLost bool  // its GPU server ended while its supervisor lived
+
+	sidecarFailure string // early failure delivered on the supervisor pipe
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -167,6 +172,35 @@ func (p *process) Ref() contract.AttemptRef { return p.plan.Ref }
 func (p *process) Custody() contract.Custody {
 	return contract.Custody{Ref: p.plan.Ref, Leader: p.leader, Birth: p.birth, Group: p.g.id(),
 		Dirs: p.plan.Dirs, Eval: p.plan.Eval != nil}
+}
+
+// ReclaimLog releases the supervisor copy of an acknowledged worker
+// prefix. Preserve absolute positions so adoption can still seek directly.
+func (p *process) ReclaimLog(through int64) error {
+	const block = 64 << 10
+	first := max(p.logPunched, (p.plan.LogStart+block-1)/block*block)
+	end := (p.plan.LogStart + through) / block * block
+	if end <= first {
+		return nil
+	}
+	f, err := os.OpenFile(logPath(p.plan.Dirs.Root), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	end = min(end, info.Size()/block*block)
+	if end <= first {
+		return nil
+	}
+	if err := localfs.PunchHole(f, first, end-first); err != nil {
+		return err
+	}
+	p.logPunched = end
+	return nil
 }
 
 // LiveTree verifies the supervisor identity for this exact process group.
@@ -216,6 +250,40 @@ func (p *process) Terminate() error {
 		return custodyError(signalMember(p.g, p.leader, p.birth, syscall.SIGTERM))
 	}
 	return custodyError(signalProcess(p.leader, p.birth, syscall.SIGTERM))
+}
+
+// SidecarFailure reports the early helper failure and whether the caller owns
+// the stop. An adopted attempt resumes this protocol from the reserved record.
+func (p *process) SidecarFailure() (reason string, managed bool) {
+	if !p.plan.ManageSidecarStop || len(p.plan.Members) < 2 {
+		return "", false
+	}
+	if p.exits != nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.sidecarFailure, true
+	}
+	f, err := os.OpenFile(exitPath(p.plan.Dirs.Root), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", true
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return "", true
+	}
+	data, err := io.ReadAll(io.LimitReader(f, recordRoom+1))
+	if err != nil || len(data) > recordRoom {
+		return "", true
+	}
+	return pendingSidecarFailure(data), true
+}
+
+func pendingSidecarFailure(data []byte) string {
+	var rec exitRecord
+	if json.Unmarshal(data, &rec) == nil && rec.Pending && rec.Fault == faultSidecar {
+		return rec.Cause
+	}
+	return ""
 }
 
 // Started is when the main command began, as the supervisor recorded it
@@ -310,7 +378,18 @@ type deviceUsage struct {
 
 func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	use, err := p.g.usage()
-	pids, perr := p.g.members()
+	members := p.g.members
+	if g, ok := p.g.(*sessionGroup); ok && !p.plan.hasDevice("xpu") {
+		canOmit := omitAnyNewMember
+		if p.plan.readsCUDAProcesses() {
+			// The CUDA snapshot already tells us which PIDs held compute
+			// memory. A PID it lists still needs proof before we can count
+			// it. Intel usage is read later from live descriptors.
+			canOmit = cuda.omitsPID
+		}
+		members = func() ([]int, error) { return g.readingMembers(canOmit) }
+	}
+	pids, perr := members()
 	own, baseRAM := len(pids), use.ram
 	containers, incomplete := p.addContainers(&use, &pids)
 	var held map[string]uint64
@@ -462,6 +541,10 @@ func custodyError(err error) error {
 		return err
 	}
 	cause := contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved"}
+	if errors.Is(err, errUnprovenMember) {
+		cause.DetailCode = "process_membership_unproven"
+		cause.Reason = errUnprovenMember.Error()
+	}
 	if errors.Is(err, errDrainBlocked) {
 		cause.Reason = "attempt threads remain in uninterruptible kernel sleep after the stop request"
 	}
@@ -503,9 +586,20 @@ func (p *process) watch(wait func() error) {
 		// diagnostic larger than the pipe's buffer needs a concurrent reader.
 		records = make(chan []byte, 1)
 		go func() {
-			data, _ := io.ReadAll(io.LimitReader(p.exits, 1<<20))
-			p.exits.Close()
-			records <- data
+			defer p.exits.Close()
+			lines := bufio.NewScanner(io.LimitReader(p.exits, 1<<20))
+			lines.Buffer(nil, 1<<20)
+			var final []byte
+			for lines.Scan() {
+				if reason := pendingSidecarFailure(lines.Bytes()); p.plan.ManageSidecarStop && reason != "" {
+					p.mu.Lock()
+					p.sidecarFailure = reason
+					p.mu.Unlock()
+				} else {
+					final = append(final[:0], lines.Bytes()...)
+				}
+			}
+			records <- final
 		}()
 	}
 	var exited *exec.ExitError
@@ -541,7 +635,7 @@ func (p *process) watch(wait func() error) {
 		// A launcher can still be exiting on EOF when its supervisor
 		// dies. While membership is unproven, scans send no signals.
 		// Only an empty scan, a finished drain or a settled lease lets go.
-		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, errDrainBlocked) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
+		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, errUnprovenMember) || errors.Is(err, errDrainBlocked) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
 			time.Sleep(capPeriod)
 			err = cleanup()
 		}
@@ -582,6 +676,17 @@ func (p *process) watch(wait func() error) {
 func waitForDeviceExit(g group) error {
 	sent := map[int]string{}
 	for {
+		if session, ok := g.(*sessionGroup); ok && runtime.GOOS == "linux" {
+			empty, err := session.terminateMembers(sent)
+			if err != nil && !errors.Is(err, errUnprovenMember) {
+				return err
+			}
+			if empty {
+				return nil
+			}
+			time.Sleep(capPeriod)
+			continue
+		}
 		pids, err := g.members()
 		if err != nil {
 			return custodyError(err)

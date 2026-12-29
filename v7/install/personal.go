@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -28,8 +29,13 @@ func joined(marker string, n contract.NodeConfig) bool {
 }
 
 func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	const usage = "usage: myce personal join|move|discover"
 	if len(args) == 0 {
-		return errors.New("usage: myce personal join|move")
+		return errors.New(usage)
+	}
+	if args[0] == "--help" || args[0] == "-h" {
+		_, err := fmt.Fprintln(stdout, usage)
+		return err
 	}
 	f := flag.NewFlagSet("personal "+args[0], flag.ContinueOnError)
 	f.SetOutput(stderr)
@@ -44,6 +50,14 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	l, err := localLayout(*root, "worker")
 	if err != nil {
 		return err
+	}
+	locked := l.OS == "darwin" && (args[0] == "join" || args[0] == "move")
+	if locked {
+		unlock, err := (Setup{Layout: l}).lockWorkerInstall()
+		if err != nil {
+			return err
+		}
+		defer unlock()
 	}
 	marker := filepath.Join(l.base(), enrolledMarker)
 	n, readErr := client.ReadInstalled(l.Config())
@@ -60,9 +74,19 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		if !joined(marker, n) {
 			return errors.New("join the fleet first")
 		}
-		return movePersonalData(ctx, l, *data)
+		return movePersonalData(ctx, l, *data, stderr)
 	case "join":
 		if joined(marker, n) {
+			if l.OS == "darwin" {
+				if Ending(l.Config()) {
+					return errors.New("this Mac has an unfinished uninstall. Run myce uninstall again before joining")
+				}
+				if _, err := os.Lstat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+					return errors.New("this Mac has an unfinished uninstall. Run myce uninstall again before joining")
+				} else if err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		step := stepWriter(stdout)
@@ -93,6 +117,9 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			}
 			if err := runStep(step, "install", "Installing the worker", func() error {
 				s.Authorize(addr, token, pin)
+				if locked {
+					return s.apply(ctx, false)
+				}
 				return s.Apply(ctx)
 			}); err != nil {
 				return err
@@ -120,5 +147,5 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		}
 		return writeFile(marker, []byte("joined\n"), 0o600)
 	}
-	return errors.New("usage: myce personal join|move")
+	return errors.New(usage)
 }

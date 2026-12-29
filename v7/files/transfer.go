@@ -138,8 +138,7 @@ func retryable(err error) bool {
 // watchProgress includes the wait for headers. Callers renew the window
 // when the transfer meets their progress requirement.
 func watchProgress(ctx context.Context, window time.Duration) (context.Context, func(), func()) {
-	ctx, cancel := context.WithCancelCause(ctx)
-	timer := time.AfterFunc(window, func() { cancel(errStalled) })
+	ctx, cancel, timer := progressTimer(ctx, window)
 	tick := func() { timer.Reset(window) }
 	stop := func() {
 		timer.Stop()
@@ -148,15 +147,25 @@ func watchProgress(ctx context.Context, window time.Duration) (context.Context, 
 	return ctx, tick, stop
 }
 
-// do runs one request under a progress watchdog. The watchdog cancels the
-// request when neither body moves for the window; tick, called on every
-// body read, restarts it.
+func progressTimer(ctx context.Context, window time.Duration) (context.Context, context.CancelCauseFunc, *time.Timer) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	return ctx, cancel, time.AfterFunc(window, func() { cancel(errStalled) })
+}
+
+// do runs one request under a progress watchdog. GETs time the wait for
+// headers and each read. Uploads renew their timer when either body moves.
 func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
 	return t.doAt(ctx, t.queue(), p, method, path, body, size, headers)
 }
 
 func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
-	ctx, tick, stop := watchProgress(ctx, p.window())
+	window := p.window()
+	ctx, cancel, timer := progressTimer(ctx, window)
+	tick := func() { timer.Reset(window) }
+	stop := func() {
+		timer.Stop()
+		cancel(nil)
+	}
 	if body != nil {
 		if t.gentle {
 			body = &quietReader{ctx: ctx, r: body, say: t.slowed}
@@ -195,8 +204,18 @@ func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path s
 	if body == nil {
 		p.service = max(p.service, time.Since(started))
 	}
-	tick()
-	res.Body = &tickReadCloser{ReadCloser: res.Body, tick: tick}
+	if method == http.MethodGet {
+		if !timer.Stop() {
+			cancel(errStalled)
+			res.Body.Close()
+			p.abandoned++
+			return nil, nil, context.Cause(ctx)
+		}
+		res.Body = &timedReadCloser{ReadCloser: res.Body, ctx: ctx, cancel: cancel, timer: timer, window: window}
+	} else {
+		tick()
+		res.Body = &tickReadCloser{ReadCloser: res.Body, tick: tick}
+	}
 	done := func() {
 		res.Body.Close()
 		stop()
@@ -279,6 +298,28 @@ func (t *tickReadCloser) Read(b []byte) (int, error) {
 	n, err := t.ReadCloser.Read(b)
 	if n > 0 {
 		t.tick()
+	}
+	return n, err
+}
+
+type timedReadCloser struct {
+	io.ReadCloser
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	timer  *time.Timer
+	window time.Duration
+}
+
+func (r *timedReadCloser) Read(b []byte) (int, error) {
+	if err := context.Cause(r.ctx); err != nil {
+		return 0, err
+	}
+	// A download can do local disk work between reads.
+	r.timer.Reset(r.window)
+	n, err := r.ReadCloser.Read(b)
+	if !r.timer.Stop() {
+		r.cancel(errStalled)
+		return n, context.Cause(r.ctx)
 	}
 	return n, err
 }
@@ -719,7 +760,11 @@ func (t *transfer) confirms(ctx context.Context, src source, ref contract.FileRe
 // holders asks the queue who holds ref. A queue that cannot say leaves the
 // queue as the only source.
 func (t *transfer) holders(ctx context.Context, ref contract.FileRef) []contract.FileHolder {
-	res, done, err := t.do(ctx, &pace{}, http.MethodGet, holdersPath+ref.SHA256, nil, 0, nil)
+	return t.lookupHolders(ctx, holdersPath+ref.SHA256)
+}
+
+func (t *transfer) lookupHolders(ctx context.Context, path string) []contract.FileHolder {
+	res, done, err := t.do(ctx, &pace{}, http.MethodGet, path, nil, 0, nil)
 	if err != nil {
 		return nil
 	}

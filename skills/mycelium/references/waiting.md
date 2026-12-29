@@ -49,6 +49,11 @@ share a cause share a line. Other running jobs keep the wait open. The
 stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
 wait through. Read `myce logs ID` to see the last output.
 
+`myce run` returns the command's own exit code, or 1 for another failed or
+cancelled job. 125 means starting, waiting or downloading failed, which can
+happen after the command succeeded. 126 means it stopped waiting and the job is
+still there. Both print how to continue.
+
 ### Stalled or slow
 
 `stall` in `myce status ID --json` and wait replies means a running command
@@ -103,8 +108,8 @@ after an unconfirmed submit.
 
 ## Holds
 
-A waiting job has exactly one reason from the queue's current plan, shown as
-`hold` in `myce status JOB_ID --json`. `hold.owner` says who clears it and
+For why a job hasn't started, use `myce status JOB_ID`. Add `--json` for
+placement details. `hold.owner` says who clears the hold and
 `hold.next` is their next action. When Mycelium owns the wait, let it continue.
 Scheduled machine returns are shown when there is one.
 `hold.detail` can name the measured requirement or the job it waits behind.
@@ -144,7 +149,7 @@ observed by the planner.
 | `extension_device_hold` | operator | The operator excluded this extension digest from the fitting card. It clears when another eligible device opens or the operator removes the hold. |
 | `custody_unconfirmed` | operator | An earlier attempt's reservation lacks exact release evidence. Send the operator the machine and attempt IDs from the hold. |
 | `owner_busy` | operator | The owner's machine is switched Off, or the owner's use leaves no room. |
-| `project_limit` | operator | The project's limit or the fan-out's `max_concurrency` is reached. |
+| `project_limit` | operator | The fan-out has reached its `max_concurrency`. A slot opens when a running piece finishes. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
 Holds clear themselves or by their owner's action, and send no completion.
@@ -320,6 +325,9 @@ the loss in its history. A command failure still ends the job.
     `pools` (`gib` and `source` per pool).
   - `stop`: `kind` (such as `memory`, `preempt`, `owner`), `outcome`,
     `cause`, and `readings` (the pool sample behind the stop).
+
+For a command with new checkout contents, a RAM `guess` can use retained
+runs of the same command. The room wait explains when it does.
 
 Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
 in `advanced.disk`. The machine keeps the declared disk for the job until its

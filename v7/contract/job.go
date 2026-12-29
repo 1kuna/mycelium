@@ -484,6 +484,7 @@ type PauseJobRequest struct {
 	Yield          bool       `json:"yield,omitempty"`
 	ConfirmRestart bool       `json:"confirm_restart,omitempty"`
 	IfAttempt      *int       `json:"if_attempt,omitempty"`
+	IfRevision     *uint64    `json:"if_revision,omitempty"`
 }
 
 type PriorityRequest struct {
@@ -574,6 +575,19 @@ type Log struct {
 	Attempt int    `json:"attempt"`
 	Text    string `json:"text"`
 }
+
+// LogPage is the opt-in, byte-bounded log response. Next is zero when
+// there is nothing more to read now. A following reader can still poll
+// from the last displayed sequence.
+type LogPage struct {
+	Chunks []Log `json:"chunks"`
+	Next   int64 `json:"next,omitempty"`
+}
+
+const (
+	LogPageBytes = 2 << 20
+	LogPageRows  = 256 // the previous clients continue at this length
+)
 
 // QueueProgress is GET /api/ping's queue_progress, the r6.77 shape the
 // Python client's stall rule reads: Releases rises with every finished

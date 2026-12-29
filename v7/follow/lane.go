@@ -461,7 +461,8 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 	l.holds(func(all map[string]held) {
 		all[p.Loan] = held{d.Body, p.Dir, Loan{p.Loan, p.Key}}
 	})
-	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Loan: p.Loan, Env: p.Env, Build: time.Since(began)}, nil
+	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Loan: p.Loan, HeldKeys: []string{p.Loan},
+		Env: p.Env, Build: time.Since(began)}, nil
 }
 
 func (e *Environments) Release(keys ...string) {
