@@ -25,11 +25,9 @@ again.
 
 ## Owner availability
 
-Personal machines lend when idle, on power and cool. Idle must exceed the
-pauses learned from the owner's own sessions; returning input withdraws the
-machine at once. Thermal recovery needs normal readings spanning the host's
-measured cooling time. A sampling gap or clock change needs fresh evidence
-before lending again. No fixed idle or cooling duration is configured.
+Personal machines can lend whenever the owner switches lending to On.
+Owner input can move work to background priority while lending stays on.
+Waiting for the owner to be idle applies only to automatic lending.
 
 Shared interactive hosts sample memory pressure and normal-priority timer wake
 lateness. macOS yields at 20 ms of wake lateness, beyond a 60 Hz interaction

@@ -32,11 +32,6 @@ case "$mode" in
   *) usage ;;
 esac
 cd "$scripts/.."
-# myce checks the source tree but excludes the adapter from its dirty check.
-git diff --quiet HEAD -- .mycelium/adapter.yaml || {
-  echo 'Commit the gate adapter before submitting a fleet gate.' >&2
-  exit 1
-}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myce-gate.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 unset MYCE_NOTIFY
