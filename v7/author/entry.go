@@ -404,15 +404,24 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
+		var workerTools []string
 		e.Needs.Tools = slices.DeleteFunc(e.Needs.Tools, func(tool string) bool {
 			if suite.supplies(tool) || lockedTool(locked, tool, e.Targets) {
 				return true
 			}
-			if locked.LockFile != "" && packages[tool] != "" {
-				cmd.Discovery.Notes = append(cmd.Discovery.Notes, fmt.Sprintf("%s does not supply %s, so the job needs it on the worker", locked.LockFile, tool))
+			if packages[tool] != "" {
+				workerTools = append(workerTools, tool)
 			}
 			return false
 		})
+		if len(workerTools) != 0 {
+			missing := strings.Join(workerTools, ", ")
+			note := "could not supply " + missing
+			if locked.LockFile != "" && suite.generated == nil {
+				note = locked.LockFile + " does not supply " + missing
+			}
+			cmd.Discovery.Notes = append(cmd.Discovery.Notes, note+", so the job needs these tools on the worker")
+		}
 		if bareCommand && !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
 			requireTool(&e.Spec, command[0])
 			// Command Line Tools also ship xcrun, but lack simctl.

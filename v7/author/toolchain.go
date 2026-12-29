@@ -500,13 +500,22 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 	}
 	if s.lock == "" {
 		if s.lock = toolLock(files, command); s.lock == "" {
-			for _, tool := range declared {
-				if packages[tool] != "" {
-					tools[tool] = true
+			if slices.ContainsFunc(declared, func(tool string) bool { return packages[tool] != "" }) {
+				withDeclared := maps.Clone(tools)
+				for _, tool := range declared {
+					if packages[tool] != "" {
+						withDeclared[tool] = true
+					}
+				}
+				// Supplying declared tools must not break the original command or
+				// narrow its targets. Retry without them if the combined solve fails.
+				augmented := s
+				if err := augmented.generate(ctx, root, withDeclared, dirs, declared...); err == nil && augmented.targets == nil && augmented.note == "" {
+					return augmented, nil
 				}
 			}
 			// The worker may have the tools, or the command may do without.
-			if err := s.generate(ctx, root, tools, dirs, declared...); err != nil {
+			if err := s.generate(ctx, root, tools, dirs); err != nil {
 				var refused *Refusal
 				if errors.As(err, &refused) {
 					return s, err
