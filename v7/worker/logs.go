@@ -248,7 +248,7 @@ func (s *spool) length() int64 {
 
 // Only a fixed hint may enter the job receipt. A command's output is
 // untrusted and never establishes eligibility, retry policy or evidence.
-func (s *spool) commandHint(start int64, unhashedRequirements bool) string {
+func (s *spool) commandHint(start int64) string {
 	if s == nil || start < s.base {
 		return ""
 	}
@@ -269,10 +269,7 @@ func (s *spool) commandHint(start int64, unhashedRequirements bool) string {
 	has := func(marker string) bool { return bytes.Contains(tail, []byte(marker)) }
 	switch {
 	case has("ModuleNotFoundError: No module named "):
-		if unhashedRequirements {
-			return "check whether requirements.txt omits a dependency. From the project root, run uv pip compile --universal requirements.txt -o requirements.lock && mv requirements.lock requirements.txt, then retry"
-		}
-		return "check that the missing Python module is committed or installed by the project lock"
+		return "commit the missing Python module or add its package to the lock the job used. Only packages the lock lists are installed, so include indirect dependencies"
 	case has("Error [ERR_MODULE_NOT_FOUND]:"), has("Error: Cannot find module '"):
 		return "check the Node import path and commit the dependency in package.json and package-lock.json"
 	case has("error while loading shared libraries:"), has("cannot open shared object file:"), has("Library not loaded:"):

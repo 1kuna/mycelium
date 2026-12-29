@@ -67,21 +67,6 @@ func requirementLines(raw string) iter.Seq[string] {
 	}
 }
 
-// UnhashedRequirements reports whether the recipe uses requirements without
-// authored hashes. It is used for diagnostics, independently of installation.
-func UnhashedRequirements(r *contract.EnvironmentRecipe) bool {
-	if r == nil || path.Base(r.LockFile) != "requirements.txt" {
-		return false
-	}
-	raw := r.Files["requirements.txt"]
-	for line := range requirementLines(string(raw)) {
-		if strings.Contains(line, "--hash") || strings.Contains(line, "--require-hashes") || strings.Contains(line, "#sha256=") {
-			return false
-		}
-	}
-	return len(raw) != 0
-}
-
 func publicRequirements(requirements string) bool { return registryRequirements(requirements, true) }
 
 // registryRequirements accepts exact pins from public registries and no

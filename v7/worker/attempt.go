@@ -1874,8 +1874,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 			res.Cause.Reason = fmt.Sprintf("the command was ended by signal %d (%v)", signal, signal)
 		}
 		if !exit.Signaled && a.launch.Logs != "none" {
-			unhashed := a.launch.Extension == nil && env.UnhashedRequirements(a.launch.Variant.Environment)
-			if hint := a.spool.commandHint(a.rec.LogBase, unhashed); hint != "" {
+			if hint := a.spool.commandHint(a.rec.LogBase); hint != "" {
 				res.Cause.Code = "command_failed"
 				res.Cause.Reason = fmt.Sprintf("the command exited with code %d. The log suggests you %s", exit.Code, hint)
 			}
