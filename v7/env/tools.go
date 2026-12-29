@@ -357,22 +357,22 @@ func (p *ToolProbe) digest(ctx context.Context, path string, verify bool) string
 type toolRelease struct{ name, version, url, sha256 string }
 
 const (
-	pinnedUVVersion   = "0.9.27"
+	pinnedUVVersion   = "0.14.0"
 	pinnedPixiVersion = "0.81.0"
 )
 
 // toolChecksums are the archive digests of the pinned uv and Pixi releases.
 var toolChecksums = map[string][2]string{
-	"darwin/arm64": {"1359538ed8664d172692cf4719ee0933a4a3bfb22fc91b0be1e19e7bdd8f5ef3", "f4e32ea91970d4e11739488817979a5f2c6ebbb9cedb0d6dea74b2b790b272dc"},
-	"linux/arm64":  {"a58b3b77a25620ae15ff3587049b755c7cbf3eaa7df187620b3e6c3dbf71daa0", "9f8d2113fe9dc01788a65f5c2acec34fa56b1193461a5c3e9a775d6d2d621bcb"},
-	"linux/amd64":  {"8636e693ea0e05f5f4294b161f816c4d8df065267fdb0405cfb84c8e326991fa", "7aa3ec39aecceff9062fa2ed4d42cbaa0bdc25ddea727d048e061cf188d434f6"},
+	"darwin/arm64": {"9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1", "f4e32ea91970d4e11739488817979a5f2c6ebbb9cedb0d6dea74b2b790b272dc"},
+	"linux/arm64":  {"8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef", "9f8d2113fe9dc01788a65f5c2acec34fa56b1193461a5c3e9a775d6d2d621bcb"},
+	"linux/amd64":  {"5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9", "7aa3ec39aecceff9062fa2ed4d42cbaa0bdc25ddea727d048e061cf188d434f6"},
 }
 
 // Digests of the uv executables extracted from the verified vendor archives.
 var isolatedUVChecksums = map[string]string{
-	"darwin/arm64": "3147f4612d9eb6958c1b26990622899c58169c9f7bd56b2bd75e91dad8459d22",
-	"linux/arm64":  "878eb4d6f290161c5639afe0a7b515bc70a240ebe156355111c1db55f294d0f0",
-	"linux/amd64":  "13b335cfb84d5ec0a649ce071d6eb7c1e81496412caf9646f75434049da9d85c",
+	"darwin/arm64": "3442c0f9e86bdf9bbbe8f8d4cabf52162716644c322886ef75235bc216882f6a",
+	"linux/arm64":  "1c81ecede7d5ccfe2fe9bb7d1b768582f25d02090fe56ac93e519828d1710c04",
+	"linux/amd64":  "e930174cfb1365088be3adfe0c11fc34bf7416696210a38d696fc028c9b0d001",
 }
 
 func pinnedTool(name, goos, arch string) (toolRelease, bool) {
