@@ -43,6 +43,10 @@ func statFields(pid int) ([]string, error) {
 // before its file is opened (ENOENT) or between the open and the read (ESRCH).
 func readStat(path string) ([]string, error) {
 	data, err := os.ReadFile(path)
+	return parseStat(data, err, path)
+}
+
+func parseStat(data []byte, err error, path string) ([]string, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			return nil, syscall.ESRCH
@@ -67,6 +71,11 @@ func deadThreadGroup(f []string) bool {
 }
 
 func procTable() ([]procInfo, error) {
+	var boot unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &boot); err != nil {
+		return nil, err
+	}
+	firstTick := boot.Sec*clockTicks + boot.Nsec/(int64(time.Second)/clockTicks)
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
@@ -87,8 +96,12 @@ func procTable() ([]procInfo, error) {
 		}
 		ppid, _ := strconv.Atoi(f[1])
 		sid, _ := strconv.Atoi(f[3])
+		tick, err := strconv.ParseInt(f[19], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("process %d start time: %w", pid, err)
+		}
 		out = append(out, procInfo{pid: pid, ppid: ppid, sid: sid, birth: f[19],
-			zombie: deadThreadGroup(f), stopped: f[0] == "T"})
+			zombie: deadThreadGroup(f), stopped: f[0] == "T", recent: tick >= firstTick})
 	}
 	return out, nil
 }
@@ -337,12 +350,29 @@ func setBackground(pid int, background bool) error {
 // procUsage reads one process: anonymous and shared memory (the counting
 // rule's anon+shmem; per-process kernel memory has no counter), CPU
 // seconds, and disk bytes where the kernel lets this user see them.
-func procUsage(pid int) (usage, error) {
-	f, err := statFields(pid)
+func sessionUsage(pid int, birth string) (usage, error) {
+	root, err := os.OpenRoot(fmt.Sprintf("/proc/%d", pid))
+	if errors.Is(err, os.ErrNotExist) {
+		return usage{}, syscall.ESRCH
+	}
 	if err != nil {
 		return usage{}, err
 	}
-	bytes, err := groupRSS(pid)
+	defer root.Close()
+	return readProcUsage(root, pid, birth)
+}
+
+// An open proc directory names this incarnation even if its PID is reused.
+func readProcUsage(root *os.Root, pid int, birth string) (usage, error) {
+	data, err := root.ReadFile("stat")
+	f, err := parseStat(data, err, root.Name()+"/stat")
+	if err != nil {
+		return usage{}, err
+	}
+	if f[19] != birth || deadThreadGroup(f) {
+		return usage{}, syscall.ESRCH
+	}
+	bytes, err := groupRSS(root, pid)
 	if err != nil {
 		return usage{}, err
 	}
@@ -352,7 +382,7 @@ func procUsage(pid int) (usage, error) {
 		ticks += n
 	}
 	u := usage{ram: bytes, cpu: ticks / clockTicks}
-	if counts, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", pid)); err == nil {
+	if counts, err := root.ReadFile("io"); err == nil {
 		u.disk = &contract.DiskUse{}
 		for line := range strings.Lines(string(counts)) {
 			k, v, _ := strings.Cut(strings.TrimSpace(line), ": ")
@@ -370,16 +400,20 @@ func procUsage(pid int) (usage, error) {
 
 // All live threads share one address space. After pthread_exit the leader
 // still supplies group CPU ticks, but only a live sibling exposes the RSS.
-func groupRSS(pid int) (uint64, error) {
-	root := fmt.Sprintf("/proc/%d", pid)
-	rss, err := taskRSS(root + "/status")
+func groupRSS(root *os.Root, pid int) (uint64, error) {
+	rss, err := taskRSS(root.Open("status"))
 	if !errors.Is(err, syscall.ESRCH) {
 		return rss, err
 	}
-	tasks, err := os.ReadDir(root + "/task")
-	if os.IsNotExist(err) {
-		return 0, syscall.ESRCH
+	dir, err := root.Open("task")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return 0, syscall.ESRCH
+		}
+		return 0, err
 	}
+	defer dir.Close()
+	tasks, err := dir.ReadDir(-1)
 	if err != nil {
 		return 0, err
 	}
@@ -389,7 +423,7 @@ func groupRSS(pid int) (uint64, error) {
 		if task.Name() == leader {
 			continue
 		}
-		rss, err := taskRSS(root + "/task/" + task.Name() + "/status")
+		rss, err := taskRSS(root.Open("task/" + task.Name() + "/status"))
 		if err == nil {
 			return rss, nil
 		}
@@ -397,13 +431,25 @@ func groupRSS(pid int) (uint64, error) {
 			failed = err
 		}
 	}
-	return 0, failed
+	if failed != nil {
+		return 0, failed
+	}
+	// Every listed task lost its address space. A sibling can have forked
+	// another thread after the listing. Never interpret this as zero RAM.
+	data, err := root.ReadFile("stat")
+	f, err := parseStat(data, err, root.Name()+"/stat")
+	if err == nil && deadThreadGroup(f) {
+		err = syscall.ESRCH
+	}
+	if err == nil {
+		err = syscall.EAGAIN
+	}
+	return 0, err
 }
 
-func taskRSS(path string) (uint64, error) {
-	file, err := os.Open(path)
+func taskRSS(file *os.File, err error) (uint64, error) {
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			return 0, syscall.ESRCH
 		}
 		return 0, err
@@ -434,7 +480,9 @@ func taskRSS(path string) (uint64, error) {
 			complete = true
 		}
 	}
-	if err := sc.Err(); err != nil {
+	if err := sc.Err(); errors.Is(err, syscall.ESRCH) {
+		return 0, syscall.ESRCH
+	} else if err != nil {
 		return 0, err
 	}
 	// Linux drops the address space before reporting an exiting task as a
@@ -443,7 +491,7 @@ func taskRSS(path string) (uint64, error) {
 		return 0, syscall.ESRCH
 	}
 	if seen != 2 {
-		return 0, fmt.Errorf("%s lacks RssAnon or RssShmem", path)
+		return 0, fmt.Errorf("%s lacks RssAnon or RssShmem", file.Name())
 	}
 	return bytes, nil
 }
@@ -451,6 +499,8 @@ func taskRSS(path string) (uint64, error) {
 // clockTicks is USER_HZ, fixed at 100 by the kernel ABI on every
 // architecture Linux reports through /proc.
 const clockTicks = 100
+
+const processCensusRetry = time.Second / clockTicks
 
 // processWaited is how long the process's first thread has been ready to run
 // while other work had the processors; 0 where that can't be read.

@@ -21,7 +21,7 @@ func TestDarwinSessionCensusRetainsUnreadableProcess(t *testing.T) {
 			)
 			g := newSessionGroup(41, nil)
 			g.birth = "2"
-			pids, err := g.liveMembers(table)
+			pids, err := g.matchMembers(table, func(int, string) (bool, error) { return true, nil })
 			if err != nil || len(pids) != 0 || g.unsure != 1 {
 				t.Fatalf("unreadable process must keep custody unresolved: pids=%v unsure=%d err=%v", pids, g.unsure, err)
 			}
@@ -59,7 +59,7 @@ func TestDarwinUnreadableUnrelatedProcessDoesNotHoldEverySession(t *testing.T) {
 				g.known[other] = "3"
 			}
 			for range 4 {
-				pids, err := g.liveMembers(table)
+				pids, err := g.matchMembers(table, func(int, string) (bool, error) { return true, nil })
 				if err != nil || len(pids) != 0 || g.unsure != tc.wantUnsure {
 					t.Fatalf("pids = %v, unresolved = %d, err = %v, want unresolved = %d", pids, g.unsure, err, tc.wantUnsure)
 				}

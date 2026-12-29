@@ -435,6 +435,10 @@ func custodyError(err error) error {
 		return err
 	}
 	cause := contract.Cause{Operation: "cleanup", Class: "host", Code: "custody_unresolved"}
+	if errors.Is(err, errUnprovenMember) {
+		cause.DetailCode = "process_membership_unproven"
+		cause.Reason = errUnprovenMember.Error()
+	}
 	if errors.Is(err, errDrainBlocked) {
 		cause.Reason = "attempt threads remain in uninterruptible kernel sleep after the stop request"
 	}
@@ -514,7 +518,7 @@ func (p *process) watch(wait func() error) {
 		// A launcher can still be exiting on EOF when its supervisor
 		// dies. While membership is unproven, scans send no signals.
 		// Only an empty scan, a finished drain or a settled lease lets go.
-		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, errDrainBlocked) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
+		for err != nil && (errors.Is(err, errUnprovenSession) || errors.Is(err, errUnprovenMember) || errors.Is(err, errDrainBlocked) || errors.Is(err, context.DeadlineExceeded) || p.plan.Policy.JobUser != "") {
 			time.Sleep(capPeriod)
 			err = cleanup()
 		}
@@ -555,6 +559,17 @@ func (p *process) watch(wait func() error) {
 func waitForDeviceExit(g group) error {
 	sent := map[int]string{}
 	for {
+		if session, ok := g.(*sessionGroup); ok && runtime.GOOS == "linux" {
+			empty, err := session.terminateMembers(sent)
+			if err != nil && !errors.Is(err, errUnprovenMember) {
+				return err
+			}
+			if empty {
+				return nil
+			}
+			time.Sleep(capPeriod)
+			continue
+		}
 		pids, err := g.members()
 		if err != nil {
 			return custodyError(err)
