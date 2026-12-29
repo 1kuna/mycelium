@@ -1920,15 +1920,21 @@ tag and follow its
 After the move the old records stay in `member-ended`, with the cluster's
 private keys. The queue doesn't use that folder.
 
-### No release rollback
+### Roll back one v7 release
 
-v7 has no rollback to an earlier release. Recover with a
-[v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
-state. r6.77 can't read v7 state, and the cutover's
-[finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
-state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). The installer
-refuses an existing pre-v7 configuration before writing any files. Restore a
-backup only as one complete generation, below.
+The supported rollback is to the immediately preceding v7 release on the
+plain queue database, when the release instructions confirm compatibility.
+Stop the current queue before opening that same database with the previous
+binary. Keep its configuration, file stores and worker caches in place.
+Workers from either of the two releases can report to the queue during the
+change. A saved prefix for a pinned model can be resumed and verified by
+the previous worker.
+
+For other release pairs or an incompatible state change, follow the
+[v7 hotfix](#deploy-a-v7-hotfix) or restore a complete generation as described
+below. The pre-v7 queue format is outside this rollback path. r6.77 cannot
+read v7 state, and [finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover)
+retired its rollback state ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
 
 ### Preserve one complete generation
 

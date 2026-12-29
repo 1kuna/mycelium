@@ -39,10 +39,9 @@ type Holdings struct {
 // need no secret in common, and none sends another the key it uses at the
 // queue. The address is the one the queue saw the report come from.
 type PeerEndpoint struct {
-	PublicModelKey string `json:"public_model_key,omitempty"` // authorizes reads of public model snapshots only
-	Port           int    `json:"port"`
-	Pin            string `json:"pin"` // Fingerprint of the certificate
-	Key            string `json:"key"` // the bearer key it answers to
+	Port int    `json:"port"`
+	Pin  string `json:"pin"` // Fingerprint of the certificate
+	Key  string `json:"key"` // the bearer key it answers to
 }
 
 // HoldingsReply tells the worker whether the queue holds its Version, when
