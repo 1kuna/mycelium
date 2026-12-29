@@ -228,6 +228,9 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 			err = commit()
 		}
 		if err != nil {
+			if errors.Is(err, errStartupCheck) {
+				status = http.StatusConflict
+			}
 			apiError(w, status, code, reason+err.Error())
 			return
 		}

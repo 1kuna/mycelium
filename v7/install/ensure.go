@@ -24,7 +24,10 @@ type Build struct {
 	Check           func(ctx context.Context, path string) error // checks startup without changing the installation
 }
 
-var errNewerInstalled = errors.New("a newer release is installed")
+var (
+	errNewerInstalled = errors.New("a newer release is installed")
+	errStartupCheck   = errors.New("release did not pass its startup check")
+)
 
 // Ensure makes the myce at exe build b. Every role on a machine and its CLI
 // share that file, so this is the only code that replaces it: one caller at a
@@ -78,7 +81,7 @@ func Ensure(ctx context.Context, exe string, b Build, commit func() error) error
 	}
 	if b.Check != nil {
 		if err := b.Check(ctx, next); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errStartupCheck, err)
 		}
 	}
 	if commit != nil {

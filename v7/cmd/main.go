@@ -219,14 +219,16 @@ func checkStart(role string, args []string) func(context.Context, string) error 
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, candidate, append([]string{"__check-start", role}, args...)...)
+		cmd.WaitDelay = time.Second
 		out, err := cmd.Output()
 		if err != nil {
 			if ctx.Err() != nil {
 				return fmt.Errorf("%s startup check: %w", role, ctx.Err())
 			}
 			var exit *exec.ExitError
-			if errors.As(err, &exit) && len(exit.Stderr) != 0 {
-				return fmt.Errorf("%s startup check: %s: %w", role, strings.TrimSpace(string(exit.Stderr)), worker.ErrReleaseRefused)
+			if errors.As(err, &exit) {
+				detail := cmp.Or(strings.TrimSpace(string(exit.Stderr)), exit.Error())
+				return fmt.Errorf("%s startup check: %s: %w", role, detail, worker.ErrReleaseRefused)
 			}
 			return fmt.Errorf("%s startup check: %w", role, err)
 		}

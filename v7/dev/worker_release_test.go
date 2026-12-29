@@ -552,7 +552,10 @@ func main() {
 	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "queue"}
 	before, err := os.Stat(l.Binary())
 	f.check(err)
-	if out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput(); err == nil ||
+	checkCtx, stopCheck := context.WithTimeout(ctx, 20*time.Second)
+	out, err := f.approvalCmd(checkCtx, f.queue, "release.json").CombinedOutput()
+	stopCheck()
+	if err == nil ||
 		!strings.Contains(string(out), "queue startup check: fixture failed at startup") {
 		t.Fatalf("approval did not report the startup failure: %v %s", err, out)
 	}
@@ -578,7 +581,9 @@ func main() {
 	workerConfig, err := os.ReadFile(l.Config())
 	f.check(err)
 	f.write(l.Config(), []byte("{"), 0600)
-	out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput()
+	checkCtx, stopCheck = context.WithTimeout(ctx, 20*time.Second)
+	out, err = f.approvalCmd(checkCtx, f.queue, "release.json").CombinedOutput()
+	stopCheck()
 	f.write(l.Config(), workerConfig, 0600)
 	if err == nil || !strings.Contains(string(out), "join startup check") {
 		t.Fatalf("approval accepted a broken config on the shared worker: %v %s", err, out)
