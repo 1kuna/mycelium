@@ -12,12 +12,9 @@ import (
 
 func TestSubmissionHeadsUseReceiverClassAndExactUTCExpiry(t *testing.T) {
 	cutoff := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	db, err := Open(filepath.Join(t.TempDir(), "queue.db"), contract.NewFakeClock(cutoff))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openTest(t, filepath.Join(t.TempDir(), "queue.db"))
 	defer db.Close()
-	_, err = db.Write(func(tx *Tx) error {
+	write(t, db, func(tx *Tx) error {
 		// The older obligation has a class the receiver no longer accepts.
 		// Different timestamp offsets used to be possible on disk.
 		legacy := contract.SubmissionDelivery{
@@ -37,9 +34,6 @@ func TestSubmissionHeadsUseReceiverClassAndExactUTCExpiry(t *testing.T) {
 		}
 		return tx.Put(Receivers, "p/watch", contract.Receiver{Event: contract.EventSubmitted, Class: "production"})
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := db.Read(func(tx *Tx) error {
 		heads, oldest, _, err := tx.SubmissionHeads(cutoff.Add(contract.WebhookRetention))
 		if err != nil {
@@ -84,10 +78,7 @@ func TestWebhookSelectionSeeksAcrossBacklog(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	finished := now.Add(-time.Hour)
 	future := now.Add(time.Minute)
-	db, err := Open(filepath.Join(t.TempDir(), "queue.db"), contract.NewFakeClock(now))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openTest(t, filepath.Join(t.TempDir(), "queue.db"))
 	defer db.Close()
 	sub := contract.Receiver{Event: contract.EventSubmitted, Class: "production", URL: "https://example.test"}
 	all := sub
@@ -161,7 +152,7 @@ func TestWebhookSelectionSeeksAcrossBacklog(t *testing.T) {
 		return &Job{ID: id, State: contract.StateSucceeded, Notify: "complete",
 			Spec: contract.Spec{Project: "p"}, FinishedAt: &finished}
 	}
-	if _, err := db.Write(func(tx *Tx) error {
+	write(t, db, func(tx *Tx) error {
 		if err := tx.Put(Receivers, "p/watch", sub); err != nil {
 			return err
 		}
@@ -172,15 +163,13 @@ func TestWebhookSelectionSeeksAcrossBacklog(t *testing.T) {
 			return err
 		}
 		return tx.PutJob(job("pending"))
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	populate := func(from, to int) {
 		t.Helper()
 		// Seed rows directly so this scale check measures selection without
 		// generating a change-log entry for every setup write.
 		series := "WITH RECURSIVE numbers(n) AS (VALUES (?) UNION ALL SELECT n+1 FROM numbers WHERE n+1 < ?) "
-		if _, err := db.Write(func(tx *Tx) error {
+		write(t, db, func(tx *Tx) error {
 			if _, err := tx.tx.Exec(series+`INSERT INTO jobs(id, data, project, live, finished)
 				SELECT printf('ack-%05d', n), json_object('id', printf('ack-%05d', n),
 					'state', 'succeeded', 'spec', json_object('project', 'p'), 'notify', 'complete', 'finished_at', ?),
@@ -200,9 +189,7 @@ func TestWebhookSelectionSeeksAcrossBacklog(t *testing.T) {
 				FROM numbers CROSS JOIN (SELECT 'watch' AS target UNION ALL SELECT 'all')`,
 				from, to, sub.Class, finished.Format(time.RFC3339Nano), sub.Digest(), future.Format(time.RFC3339Nano))
 			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
 	}
 	populate(0, 100)
 	check(100)
@@ -253,11 +240,9 @@ func TestCompletionsKeepReceiptsAndRetryDeadline(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Write(func(tx *Tx) error {
+	write(t, db, func(tx *Tx) error {
 		return tx.RecordCompletion("owed", contract.WebhookOutcome{Delivered: true})
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	if err := db.Read(func(tx *Tx) error {
 		heads, retry, err := tx.CompletionHeads(now, contract.WebhookRetention)
 		if err != nil || len(heads) != 0 || !retry.Equal(future) {
