@@ -261,6 +261,9 @@ func (r *route) checkoutInRoom() *route {
 		return r
 	}
 	m := r.m
+	if !slices.ContainsFunc(m.holds, func(h *hold) bool { return h.a != nil && !h.a.Exited && !h.leaves && h.serves() }) {
+		return r // ordinarily the earlier-source guess can wait for running work to finish
+	}
 	room := m.freeFor(r, "ram", nil)
 	least := max(1, clamp(r.v.MinHostBytes), clamp(r.j.v.RAMProbeFloor), clamp(r.est.KindHost), m.like(r.j).usual)
 	if room < least || room >= r.ram {

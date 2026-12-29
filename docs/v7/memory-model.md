@@ -77,8 +77,9 @@ platform family.
 Checkout history gives ordinary CPU work a starting guess and follows the
 same admission safeguards as the RAM family median. It matches the project,
 invocation, inputs and execution family. A proven memory stop raises that
-guess until the next clean success. After a long wait, the planner may try
-a smaller opening when only checkout history would keep the job waiting.
+guess until the next clean success. After a long wait beside an active
+production or interactive job, the planner may try a smaller opening when
+only checkout history would keep the job waiting.
 Production, interactive work, private attempts and jobs in the fallback
 project do not supply this history.
 Checkout contents still identify exact runs and their timing and result

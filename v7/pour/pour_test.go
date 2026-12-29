@@ -5160,11 +5160,18 @@ func TestCheckoutMemoryLeavesServiceStartsAlone(t *testing.T) {
 }
 
 func TestCheckoutMemoryLongWaitBesideService(t *testing.T) {
+	for _, class := range []string{"interactive", "production"} {
+		t.Run(class, func(t *testing.T) { checkCheckoutMemoryLongWaitBesideService(t, class) })
+	}
+}
+
+func checkCheckoutMemoryLongWaitBesideService(t *testing.T, class string) {
+	t.Helper()
 	w := newWorld(box("a", 10, 24, "darwin"))
 	service := work("service", time.Hour, 1, 4, "darwin")
-	service.v.Class = "interactive"
+	service.v.Class = class
 	service.on = &contract.RunningAttempt{
-		Ref: contract.AttemptRef{Job: service.v.ID, Attempt: 1}, Machine: "a",
+		Ref: contract.AttemptRef{Job: service.v.ID, Attempt: 1}, Machine: "a", Class: class,
 		StartedAt: w.now.Add(-time.Minute), Cores: 1, Expected: map[string]uint64{"ram": 4 * gb},
 	}
 	job := work("waiting", time.Minute, 1, 1, "darwin")
@@ -5184,12 +5191,52 @@ func TestCheckoutMemoryLongWaitBesideService(t *testing.T) {
 	if p := plan(0, 0); len(p.Starts) != 0 || len(p.Stops) != 0 {
 		t.Fatalf("first pass must wait for the whole guess: starts=%+v stops=%+v", p.Starts, p.Stops)
 	}
-	if p := plan(4*time.Hour, 0); len(p.Starts) != 1 || len(p.Stops) != 0 ||
+	wait := 4 * time.Hour
+	if class == "production" {
+		wait = time.Hour
+	}
+	if p := plan(wait, 0); len(p.Starts) != 1 || len(p.Stops) != 0 ||
 		p.Starts[0].Job != job.v.ID || p.Starts[0].MemorySources["ram"] != contract.MemoryGuess ||
 		p.Starts[0].Expected["ram"] < gb || p.Starts[0].Expected["ram"] > 20*gb {
 		t.Fatalf("long wait should allow a smaller guess beside the service: starts=%+v stops=%+v waits=%+v", p.Starts, p.Stops, p.Reasons)
 	}
 	if p := plan(4*time.Hour, 21*gb); len(p.Starts) != 0 || len(p.Stops) != 0 {
 		t.Fatalf("trial must honor the declared minimum: starts=%+v stops=%+v", p.Starts, p.Stops)
+	}
+}
+
+func TestCheckoutMemoryWaitsForOrdinaryWorkToFinish(t *testing.T) {
+	w := newWorld(box("a", 10, 24, "darwin"))
+	peak := 11*gb + 35*gb/100
+	build := work("build", 8*time.Minute, 1, 6, "darwin")
+	first := work("first", 8*time.Minute, 1, 11, "darwin")
+	second := work("second", 8*time.Minute, 1, 11, "darwin")
+	for _, j := range []*truth{build, first} {
+		j.on = &contract.RunningAttempt{
+			Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: j.v.Class,
+			StartedAt: t0, Cores: 1, Expected: map[string]uint64{"ram": j.ram},
+		}
+	}
+	first.ram, first.on.Expected["ram"] = peak, peak
+	w.submit(build, first, second)
+	w.now = t0.Add(20 * time.Second)
+	s := w.snapshot()
+	j := &s.Jobs[2]
+	rk := contract.RouteKey{Machine: "a"}
+	e := j.Estimates[rk]
+	e.Duration, e.PeakHost, e.HostSource, e.CheckoutHost = 30*time.Second, peak, contract.MemoryMedian, true
+	j.Estimates[rk] = e
+	p := New().Plan(s)
+	if len(p.Starts) != 0 || len(p.Stops) != 0 {
+		t.Fatalf("checkout guess must wait for the full room beside ordinary jobs: starts=%+v stops=%+v", p.Starts, p.Stops)
+	}
+	first.on = nil
+	first.ended = true
+	w.now = t0.Add(7*time.Minute + 50*time.Second)
+	s = w.snapshot()
+	s.Jobs[2].Estimates[rk] = e
+	p = New().Plan(s)
+	if len(p.Starts) != 1 || p.Starts[0].Job != second.v.ID || p.Starts[0].Expected["ram"] != peak || len(p.Stops) != 0 {
+		t.Fatalf("checkout start must use its guess once full room opens: starts=%+v stops=%+v waits=%+v", p.Starts, p.Stops, p.Reasons)
 	}
 }
