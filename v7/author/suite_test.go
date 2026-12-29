@@ -335,6 +335,7 @@ func TestPortableTrackedOnlyAdapterSettings(t *testing.T) {
 		{name: "absent"},
 		{name: "off", settings: "tracked_only: false\n"},
 		{name: "on", settings: "tracked_only: true\n", omits: true},
+		{name: "first document only", settings: "tracked_only: true\n---\ntracked_only: false\n", omits: true},
 		{name: "legacy yes", settings: "tracked_only: yes\n", omits: true},
 		{name: "legacy on", settings: "tracked_only: on\n", omits: true},
 		{name: "empty", settings: "tracked_only:\n"},

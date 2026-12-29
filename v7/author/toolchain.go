@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -635,7 +636,7 @@ func readProjectSettings(root string) (*projectSettings, error) {
 		return nil, refusal(64, "adapter_invalid: cannot read .mycelium/adapter.yaml")
 	}
 	var a projectSettings
-	if err := decodeYAML(data, &a, false); err != nil {
+	if err := yaml.Unmarshal(data, &a); err != nil {
 		return nil, refusal(64, "adapter_invalid: cannot parse .mycelium/adapter.yaml: "+err.Error())
 	}
 	return &a, nil

@@ -46,15 +46,11 @@ func readDocument(path string) ([]byte, error) {
 // strict decodes exactly one YAML document of at most 1 MiB with unknown
 // fields refused.
 func strict(data []byte, v any) error {
-	return decodeYAML(data, v, true)
-}
-
-func decodeYAML(data []byte, v any, knownFields bool) error {
 	if len(data) > maxDocument {
 		return errDocumentTooLarge
 	}
 	d := yaml.NewDecoder(bytes.NewReader(data))
-	d.KnownFields(knownFields)
+	d.KnownFields(true)
 	if err := d.Decode(v); err != nil {
 		if err == io.EOF {
 			return errOneDocument

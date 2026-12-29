@@ -299,7 +299,7 @@ grep -Fx 'explicit source file' "$received"
 printf 'tracked_only: [\n' >.mycelium/adapter.yaml
 reject 'cannot parse .mycelium/adapter.yaml' sh probe.sh
 printf 'project: fixture\ntracked_only: "true"\n' >.mycelium/adapter.yaml
-reject 'tracked_only must be true or false' sh probe.sh
+reject 'cannot unmarshal !!str' sh probe.sh
 rm .mycelium/adapter.yaml
 mkdir .mycelium/adapter.yaml
 reject 'cannot read .mycelium/adapter.yaml' sh probe.sh
