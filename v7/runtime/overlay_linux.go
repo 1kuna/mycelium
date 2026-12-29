@@ -358,14 +358,14 @@ func attachTemporary(first int, paths []string) error {
 
 // Executed only inside bubblewrap. Preserve the published path so absolute
 // venv launchers and package paths reach the same overlay for every member.
-func mountEnvironment(args []string, attach bool) error {
+func attachEnvironment(args []string) error {
 	if len(args) < 3 {
-		return errors.New("runtime: overlay needs an image, an attempt directory and a command")
+		return errors.New("runtime: environment attachment needs an image and a command")
 	}
 	// Capabilities are per thread. Exec from the same thread that drops them.
 	goruntime.LockOSThread()
 	for fd := 4; len(args) > 1 && args[0] != "--"; fd++ {
-		if attach && args[0] == "--temporary" {
+		if args[0] == "--temporary" {
 			end := slices.Index(args, "--")
 			if end < 2 {
 				return errors.New("runtime: missing temporary overlay paths or command")
@@ -376,27 +376,16 @@ func mountEnvironment(args []string, attach bool) error {
 			args = args[end:]
 			break
 		}
-		image := args[0]
-		if attach {
-			if err := unix.MoveMount(fd, "", unix.AT_FDCWD, image, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
-				err := fmt.Errorf("attach environment overlay: %w", err)
-				status, _ := json.Marshal(launchStatus{Code: 125, Cause: err.Error(), Fault: faultOverlay, Resource: contract.HeadroomCode(err)})
-				// Launches have a status pipe. The disposable proof instead
-				// reads stderr and ignores status.
-				_, _ = unix.Write(3, append(status, '\n'))
-				return err
-			}
-			unix.Close(fd)
-			args = args[1:]
-		} else {
-			if len(args) < 3 {
-				break
-			}
-			if err := mountOverlay(image, args[1], false); err != nil {
-				return err
-			}
-			args = args[2:]
+		if err := unix.MoveMount(fd, "", unix.AT_FDCWD, args[0], unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+			err := fmt.Errorf("attach environment overlay: %w", err)
+			status, _ := json.Marshal(launchStatus{Code: 125, Cause: err.Error(), Fault: faultOverlay, Resource: contract.HeadroomCode(err)})
+			// Launches have a status pipe. The disposable proof instead
+			// reads stderr and ignores status.
+			_, _ = unix.Write(3, append(status, '\n'))
+			return err
 		}
+		unix.Close(fd)
+		args = args[1:]
 	}
 
 	if len(args) < 2 || args[0] != "--" {
