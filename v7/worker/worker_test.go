@@ -6930,7 +6930,7 @@ type lentTestEnvs struct {
 }
 
 func (e lentTestEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
-	return contract.Activation{Key: "recipe", Lent: true, Loan: "loan"}, nil
+	return contract.Activation{Key: "recipe", Lent: true, Loan: "loan", HeldKeys: []string{"loan"}}, nil
 }
 
 func (e lentTestEnvs) Release(keys ...string) { e.released <- keys }

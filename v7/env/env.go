@@ -380,8 +380,8 @@ func (c *Cache) attemptCache(root string) *Cache {
 
 // Prepare makes the recipe's environment present (building it from the
 // exact lock when missing) and verifies the selected variant's qualification
-// for req.Target on req.Devices. The environment is held until Release,
-// including on a view attachment error so the caller can retry from that image.
+// for req.Target on req.Devices. HeldKeys names the shared holds the caller
+// owns, including on view attachment failure so it can retry from the image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	if r.Recipe.Retarget {
 		r.ViewRoot = "" // a shared wheel image is keyed by the author's lock
@@ -498,9 +498,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 			act.CloseViews()
 			if viewStartFailed {
 				return contract.Activation{View: act.View, ViewReason: act.ViewReason,
-					ViewStartFailed: true, Key: act.Key, SidecarKeys: act.SidecarKeys}, err
+					ViewStartFailed: true, Key: act.Key, HeldKeys: act.HeldKeys}, err
 			}
-			c.Release(append(act.SidecarKeys, act.Key)...)
+			c.Release(act.HeldKeys...)
 			return contract.Activation{View: act.View, ViewReason: act.ViewReason}, err
 		}
 	}
@@ -606,7 +606,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		}
 		req := r
 		if r.ViewRoot != "" {
-			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarKeys))
+			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarRoots))
 		}
 		sa, err := c.prepareRecipe(ctx, recipe, req, logs)
 		if isImageRecipe(recipe) {
@@ -615,7 +615,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		if err != nil {
 			return err
 		}
-		act.SidecarKeys = append(act.SidecarKeys, sa.Key)
+		act.HeldKeys = append(act.HeldKeys, sa.HeldKeys...)
 		act.SidecarRoots = append(act.SidecarRoots, sa.Dir)
 		act.ImageCopies = append(act.ImageCopies, sa.ImageCopies...)
 		if sa.Overlay != nil {
@@ -876,7 +876,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			c.touch(r.Key)
 			act := activation(dir, m)
 			act.ViewReason = viewReason
-			return act, nil
+			return c.withSharedHold(act), nil
 		}
 		return contract.Activation{}, cacheMiss(r.Key)
 	}
@@ -913,7 +913,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 		act := activation(dir, m)
 		act.ViewReason = viewReason
-		return act, nil
+		return c.withSharedHold(act), nil
 	}
 	// A stale published build is replaced from scratch, so wait like an
 	// eviction until no attempt can still be running from it.
@@ -962,7 +962,16 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}
 	act := activation(dir, m)
 	act.ViewReason = viewReason
-	return act, nil
+	return c.withSharedHold(act), nil
+}
+
+func (c *Cache) withSharedHold(act contract.Activation) contract.Activation {
+	// A scoped cache belongs to the attempt. Its measurements can reach
+	// the shared cache, but its own holds never do.
+	if c.measurements == nil && act.Key != "" {
+		act.HeldKeys = []string{act.Key}
+	}
+	return act
 }
 
 func (c *Cache) hold(key string) {
