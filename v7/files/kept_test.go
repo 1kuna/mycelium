@@ -627,6 +627,46 @@ func TestUnavailableNASLetsApprovedWorkerReplaceBarredCopy(t *testing.T) {
 	f.want(ref.SHA256, "approved", "queue-host")
 }
 
+func TestBarredKeeperWaitsForTheOnlyShareCopyToBeReadBack(t *testing.T) {
+	f := newFleet(t)
+	w := f.join("legacy", lent, false)
+	data := []byte("no longer allowed here")
+	ref := f.publish("legacy", data)
+	f.settle(nil)
+	f.want(ref.SHA256, "legacy", "queue-host")
+	s := f.q.store
+	index := &coldInventory{}
+	if err := index.store(ref); err != nil {
+		t.Fatal(err)
+	}
+	clock := contract.NewFakeClock(f.now)
+	c := s.WithColdTier(t.TempDir(), "", 1, index, clock, nil)
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	forceCold(s)
+	runCold(t, c, 1)
+	f.want(ref.SHA256, "legacy")
+
+	c.heard(storedFile{}, true, errShareGone)
+	s.UsePolicy(contract.Policy{StoredOn: map[string][]string{"open": {"elsewhere"}}})
+	report := func() {
+		t.Helper()
+		s.index.settle()
+		if _, err := w.r.once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report()
+	f.want(ref.SHA256, "legacy")
+	clock.Advance(errandGap + time.Second)
+	report()
+	f.want(ref.SHA256, "legacy")
+	copyAll(t, c)
+	report()
+	f.want(ref.SHA256)
+	f.read(ref, data)
+}
+
 // Time the worker report and release after the background process has
 // verified the NAS copies. The fixture writes the three locations directly.
 func BenchmarkRelease34000LegacyKeeps(b *testing.B) {

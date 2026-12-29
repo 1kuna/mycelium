@@ -781,9 +781,17 @@ func (x *index) mayDrop(sha, machine string) bool {
 		}
 	}
 	if slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine == machine && h.Barred }) && !condemned {
-		return slices.ContainsFunc(hs, func(h CopyHolder) bool {
+		if slices.ContainsFunc(hs, func(h CopyHolder) bool {
 			return h.counts() && (h.Machine != storeName || x.onShare == nil || x.localAndShare(sha))
-		})
+		}) {
+			return true
+		}
+		if x.onShare != nil {
+			// If only the share can take custody, require a fresh readback.
+			good, _ := x.onShare(sha, true)
+			return good
+		}
+		return false
 	}
 	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine)
 }
