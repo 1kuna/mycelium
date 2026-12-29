@@ -27,6 +27,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"

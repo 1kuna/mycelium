@@ -228,6 +228,7 @@ func TestLegacyTranslatedFanOutPieces(t *testing.T) {
 		!strings.Contains(reply.Reason, "result of a") || !strings.Contains(reply.Reason, "legacy mismatch") {
 		t.Fatalf("the parent lost the later refusal for piece a: %+v", reply)
 	}
+	var pieceID string
 	_, err = r.env.q.db.Write(func(tx *store.Tx) error {
 		parent, err := tx.Job(id)
 		if err != nil {
@@ -244,6 +245,8 @@ func TestLegacyTranslatedFanOutPieces(t *testing.T) {
 				if err := tx.PutJob(j); err != nil {
 					return err
 				}
+			} else {
+				pieceID = j.ID
 			}
 		}
 		delete(parent.Outputs, "b/out.json")
@@ -259,7 +262,7 @@ func TestLegacyTranslatedFanOutPieces(t *testing.T) {
 	must(t, err)
 	if !slices.ContainsFunc(view.Jobs, func(j contract.Job) bool {
 		reason, _ := j.RefusedResult()
-		return j.Piece == "a" && reason != ""
+		return j.ID == pieceID && reason != ""
 	}) {
 		t.Fatal("the refused piece of the failed fan-out is missing from the queue view")
 	}
