@@ -49,25 +49,18 @@ func meterOf(t contract.Transfer) *meter {
 // TLS with a certificate and a key made for this process, which fetchers get
 // from the queue, and reports what the cache holds.
 type Peers struct {
-	models      *Stager
-	publicModel atomic.Pointer[modelVisibility]
-	modelKey    string
-	cache       string // the stager's cache root; files/SHA256 are served
-	key         string
-	moved       *meter
-	ln          net.Listener
-	pin         string
-	server      *http.Server
+	cache  string // the stager's cache root; files/SHA256 are served
+	key    string
+	moved  *meter
+	ln     net.Listener
+	pin    string
+	server *http.Server
 }
 
 // ServePeers listens on every interface, on a port the system picks, and
 // serves GET and HEAD /api/files/blobs/SHA256, and its chunk list, from
 // cacheRoot/files and the kept files beside it.
 func ServePeers(cacheRoot string, moved *meter) (*Peers, error) {
-	return servePeers(cacheRoot, moved, nil)
-}
-
-func servePeers(cacheRoot string, moved *meter, models *Stager) (*Peers, error) {
 	cert, pin, err := sessionCertificate()
 	if err != nil {
 		return nil, err
@@ -76,15 +69,11 @@ func servePeers(cacheRoot string, moved *meter, models *Stager) (*Peers, error) 
 	if err != nil {
 		return nil, err
 	}
-	p := &Peers{models: models, cache: cacheRoot, key: rand.Text(), pin: pin, moved: moved}
+	p := &Peers{cache: cacheRoot, key: rand.Text(), pin: pin, moved: moved}
 	p.ln = tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
 	mux := http.NewServeMux()
 	mux.HandleFunc(contract.RouteBlob, p.serveBlob)
 	mux.HandleFunc(contract.RouteBlobChunks, p.serveBlob)
-	if models != nil {
-		p.modelKey = rand.Text()
-		mux.HandleFunc("GET "+peerModelsPath+"{id}", p.serveModel)
-	}
 	p.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(discard{}, "", 0)}
 	go func() { _ = p.server.Serve(p.ln) }()
 	return p, nil
@@ -96,7 +85,7 @@ func (discard) Write(b []byte) (int, error) { return len(b), nil }
 
 // Endpoint is what the queue hands fetchers.
 func (p *Peers) Endpoint() *contract.PeerEndpoint {
-	return &contract.PeerEndpoint{Port: p.ln.Addr().(*net.TCPAddr).Port, Pin: p.pin, Key: p.key, PublicModelKey: p.modelKey}
+	return &contract.PeerEndpoint{Port: p.ln.Addr().(*net.TCPAddr).Port, Pin: p.pin, Key: p.key}
 }
 
 func (p *Peers) Close() error { return p.server.Close() }
@@ -163,7 +152,6 @@ func sessionCertificate() (tls.Certificate, string, error) {
 
 // Sharing is how one machine takes part in the content location index.
 type Sharing struct {
-	Models    *Stager // nil serves no public snapshots
 	Machine   string
 	CacheRoot string  // the stager's cache; files/ and kept/ are reported
 	Serve     bool    // serve them to other machines
@@ -336,7 +324,7 @@ func (t *transfer) Share(ctx context.Context, share Sharing) {
 	var peers *Peers
 	if share.Serve {
 		var err error
-		if peers, err = servePeers(share.CacheRoot, &t.moved, share.Models); err != nil {
+		if peers, err = ServePeers(share.CacheRoot, &t.moved); err != nil {
 			log.Printf("files: not serving peers: %v", err)
 		} else {
 			context.AfterFunc(ctx, func() { peers.Close() })

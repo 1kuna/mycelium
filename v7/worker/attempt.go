@@ -608,11 +608,12 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
 			if act.View == nil || !ownsView {
 				act.CloseViews()
-				w.cfg.Envs.Release(act.ReleaseKey())
+				w.cfg.Envs.Release(act.HeldKeys...)
 				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
 			}
 			return act, nil
 		}
+		w.cfg.Envs.Release(act.HeldKeys...)
 		if a.launchCtx.Err() != nil {
 			return contract.Activation{}, a.launchCtx.Err()
 		}
@@ -859,13 +860,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
-		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
-		if err == nil && act.Loan != "" {
-			a.envKeys = append(a.envKeys, act.Loan)
-		} else if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
-			a.envKeys = append(a.envKeys, act.SidecarKeys...)
-			a.envKeys = append(a.envKeys, act.ReleaseKey())
-		}
+		a.envKeys = append(a.envKeys, act.HeldKeys...)
 		if res, stopped := w.interrupted(a); stopped {
 			return res, nil
 		}
@@ -1767,6 +1762,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
 	w.freeCoresLocked(a, end)
+	w.checkExitCPULocked()
 	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()

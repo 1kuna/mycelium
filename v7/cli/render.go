@@ -62,10 +62,10 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
-	return statusLineWithStart(j, j.NoStartRecorded())
+	return statusLineWithStart(j, j.NoStartRecorded(), elapsed(j))
 }
 
-func statusLineWithStart(j contract.Job, noStartRecorded bool) string {
+func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) string {
 	reason, next := jobReason(j)
 	if noStartRecorded {
 		reason = clauses(". ", reason, "No command start recorded")
@@ -74,7 +74,7 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool) string {
 	if j.Attempt > 0 {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
-	head := clauses(" on ", clauses(" · ", clauses(" ", displayState(j.State), elapsed(j)), attempt), j.Machine)
+	head := clauses(" on ", clauses(" · ", clauses(" ", displayState(j.State), duration), attempt), j.Machine)
 	if j.State == contract.StateRunning && j.StartedAt != nil && reason == idleWords[j.State] {
 		reason = ""
 	}
@@ -134,11 +134,16 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool) string {
 		}
 		parts = append(parts, fmt.Sprintf("%d %s: %s", group.Count, plural(group.Count, "piece"), detail))
 	}
-	return clauses(". ", append(parts, environment, strings.Join(j.VariantAdvice, " "))...)
+	return clauses(". ", append(parts, environment)...)
 }
 
+func detailedWait(s contract.WaitState) string {
+	return clauses(". ", waitLine(s), strings.Join(s.VariantAdvice, " "))
+}
+
+// Compare the reason and next step, without a ticking clock or placement suggestions.
 func waitLine(s contract.WaitState) string {
-	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall}, s.NoStartRecorded)
+	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, Stall: s.Stall}, s.NoStartRecorded, "")
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 

@@ -86,7 +86,8 @@ type Cache struct {
 	buildTools   *Cache               // worker-owned pinned tools for scoped builds
 	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
-	downloadSizes sync.Map // download cache folder -> measuredDownloads
+	downloadSizes        sync.Map // download cache folder -> measuredDownloads
+	evictedDownloadSizes sync.Map // detached path -> charged bytes until removed
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
@@ -379,8 +380,8 @@ func (c *Cache) attemptCache(root string) *Cache {
 
 // Prepare makes the recipe's environment present (building it from the
 // exact lock when missing) and verifies the selected variant's qualification
-// for req.Target on req.Devices. The environment is held until Release,
-// including on a view attachment error so the caller can retry from that image.
+// for req.Target on req.Devices. HeldKeys names the shared holds the caller
+// owns, including on view attachment failure so it can retry from the image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	if r.Recipe.Retarget {
 		r.ViewRoot = "" // a shared wheel image is keyed by the author's lock
@@ -497,9 +498,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 			act.CloseViews()
 			if viewStartFailed {
 				return contract.Activation{View: act.View, ViewReason: act.ViewReason,
-					ViewStartFailed: true, Key: act.Key, SidecarKeys: act.SidecarKeys}, err
+					ViewStartFailed: true, Key: act.Key, HeldKeys: act.HeldKeys}, err
 			}
-			c.Release(append(act.SidecarKeys, act.Key)...)
+			c.Release(act.HeldKeys...)
 			return contract.Activation{View: act.View, ViewReason: act.ViewReason}, err
 		}
 	}
@@ -521,9 +522,10 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		}
 		recipe.Key = hash([]string{"native", r.Extension.Digest, contract.VariantKey(contract.Variant{Target: r.Target})})
 		r.CacheOnly, r.ViewRoot = false, "" // image requirements still apply to the sidecars
-	} else if recipe.Key == "" || recipe.LockedNPM() {
-		// A recovered launch may carry a pre-upgrade npm key. Keep running
-		// attempts' holds on their original paths, derive new ones at setup.
+	} else if recipe.Key == "" || recipe.LockedNPM() || ambiguousBundledBinary(recipe) {
+		// A saved recipe may carry an old npm key or a key that only
+		// identified the bundled binary by its basename. Running attempts
+		// keep their original cache holds.
 		recipe.Key = RecipeKey(recipe)
 	}
 	r.Recipe = recipe
@@ -605,7 +607,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		}
 		req := r
 		if r.ViewRoot != "" {
-			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarKeys))
+			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarRoots))
 		}
 		sa, err := c.prepareRecipe(ctx, recipe, req, logs)
 		if isImageRecipe(recipe) {
@@ -614,7 +616,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		if err != nil {
 			return err
 		}
-		act.SidecarKeys = append(act.SidecarKeys, sa.Key)
+		act.HeldKeys = append(act.HeldKeys, sa.HeldKeys...)
 		act.SidecarRoots = append(act.SidecarRoots, sa.Dir)
 		act.ImageCopies = append(act.ImageCopies, sa.ImageCopies...)
 		if sa.Overlay != nil {
@@ -875,7 +877,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			c.touch(r.Key)
 			act := activation(dir, m)
 			act.ViewReason = viewReason
-			return act, nil
+			return c.withSharedHold(act), nil
 		}
 		return contract.Activation{}, cacheMiss(r.Key)
 	}
@@ -912,7 +914,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 		act := activation(dir, m)
 		act.ViewReason = viewReason
-		return act, nil
+		return c.withSharedHold(act), nil
 	}
 	// A stale published build is replaced from scratch, so wait like an
 	// eviction until no attempt can still be running from it.
@@ -961,7 +963,16 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}
 	act := activation(dir, m)
 	act.ViewReason = viewReason
-	return act, nil
+	return c.withSharedHold(act), nil
+}
+
+func (c *Cache) withSharedHold(act contract.Activation) contract.Activation {
+	// A scoped cache belongs to the attempt. Its measurements can reach
+	// the shared cache, but its own holds never do.
+	if c.measurements == nil && act.Key != "" {
+		act.HeldKeys = []string{act.Key}
+	}
+	return act
 }
 
 func (c *Cache) hold(key string) {
@@ -2202,11 +2213,6 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			}
 		}
 	}
-	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey, retiredPublicUVDownloadsKey} {
-		if downloads, ok := c.uvDownloads(key); ok {
-			out = append(out, downloads)
-		}
-	}
 	out = append(out, c.packageDownloads()...)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
@@ -2235,11 +2241,18 @@ func (c *Cache) Entries() []contract.CacheEntry {
 		out = append(out, contract.CacheEntry{Key: pythonDir, Volume: c.root, Bytes: c.downloadBytes(dir, false), InUse: true, Environment: true})
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for i := range out {
 		out[i].InUse = out[i].InUse || c.recovered > 0 || c.inUse[out[i].Key] > 0
 	}
-	return out
+	c.mu.Unlock()
+	// Recovered commands can read the installed environments. uv copies
+	// packages into them, and removeUVDownloads checks the installer's lock.
+	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey, retiredPublicUVDownloadsKey} {
+		if downloads, ok := c.uvDownloads(key); ok {
+			out = append(out, downloads)
+		}
+	}
+	return append(out, c.evictedDownloadEntries()...)
 }
 
 // Remove evicts one environment that nothing holds. An image's card checks

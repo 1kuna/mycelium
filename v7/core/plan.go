@@ -419,6 +419,14 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
 		Resumable:          a.Resumable && a.StaysWhy == "", Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy, CutOff: a.CutOff,
 	}
+	if v.UnconfirmedCustody {
+		if a.EndedAt != nil {
+			v.CustodyInactiveAt = *a.EndedAt
+		}
+		if a.ExpiredAt != nil && a.ExpiredAt.After(v.CustodyInactiveAt) {
+			v.CustodyInactiveAt = *a.ExpiredAt
+		}
+	}
 	if j := q.jobs[a.Ref.Job]; j != nil {
 		v.Trial = j.Trial != nil
 	}

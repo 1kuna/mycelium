@@ -1173,12 +1173,8 @@ func (s *Stager) PruneStaging() error {
 		return err
 	}
 	for _, entry := range entries {
-		// Older workers clean all of tmp on rollback.
+		// The partial directory is shared with adjacent releases.
 		if entry.IsDir() && entry.Name() == "partial" {
-			continue
-		}
-		if entry.IsDir() && entry.Name() == "public-models" {
-			s.pruneModelReceipts()
 			continue
 		}
 		err = errors.Join(err, os.RemoveAll(filepath.Join(root, entry.Name())))
@@ -1314,11 +1310,8 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
 		return false, err
 	}
-	switch {
-	case kind == "files" && !s.private:
+	if kind == "files" && !s.private {
 		s.chunks.remove(name)
-	case kind == "trees" && !s.private:
-		_ = os.Remove(modelReceipt(s.root, name))
 	}
 	s.evictions.Add(1)
 	return true, os.RemoveAll(s.usesDir(key))

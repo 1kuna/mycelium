@@ -409,6 +409,15 @@ type MachineHealth struct {
 	LastSeen time.Time         `json:"last_seen,omitzero"`
 	Leftover *BuildCleanupHold `json:"leftover,omitempty"` // a stopped setup it is still clearing
 	OOMD     string            `json:"oomd,omitempty"`     // see Inventory
+
+	UnconfirmedReleases []UnconfirmedRelease `json:"unconfirmed_releases,omitempty"`
+}
+
+// UnconfirmedRelease is an inactive attempt that still holds its devices.
+type UnconfirmedRelease struct {
+	Ref     AttemptRef `json:"ref"`
+	Devices []string   `json:"devices"`
+	Since   time.Time  `json:"since"`
 }
 
 // IdleReason is how long a CPU pool with a whole core free, or an unused

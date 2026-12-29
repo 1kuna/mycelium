@@ -98,6 +98,7 @@ holds before enabling lending.
   distro's default `python3`). Mycelium's uv and requirements environments
   supply their own Python headers.
 - **Hub only:** Git and Go 1.26.7 or newer (`go version`) to build `myce`.
+  On macOS, also install the Xcode Command Line Tools (`xcode-select --install`).
 
 ### 2. Install the hub
 
@@ -139,9 +140,10 @@ Install takes only what it can't measure:
 | `--personal` (worker) | The owner's own machine. On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Use the [app](#4-add-each-other-machine) instead where it runs. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 
-Use [rolling fleet upgrades](#rolling-fleet-upgrades) to update installed
-binaries while jobs run. If an initial install fails partway, fix the cause
-and rerun it. Existing installations keep their saved settings.
+Use [the source upgrade steps](#update-a-single-hub-built-from-source) for a
+single computer built from source or [rolling fleet upgrades](#rolling-fleet-upgrades)
+for signed releases. If an initial install fails partway, fix the cause and
+rerun it. Existing installations keep their saved settings.
 
 ### 3. Make the hub a worker too
 
@@ -267,14 +269,14 @@ releases your maintenance hold. See [status fields](status.md).
 ### 6. Run a first job
 
 ```sh
-./myce run --portable=false -- echo hello
-./myce run --gpu cuda -- nvidia-smi
+./myce run --portable=false --wait -- echo hello
+./myce run --portable=false --wait --gpu cuda -- nvidia-smi
 ```
 
 The first command runs on any free machine and prints `hello`. The second needs
 an Nvidia GPU. Use `--gpu xpu` for Intel or `--gpu metal` for Apple, with a
-command that exists there. `run` waits and streams the output. Add `--detach` to
-get a job ID instead, then use `myce wait ID` and `myce logs ID`.
+command that exists there. `--wait` streams the output. Replace `--wait` with
+`--detach` to get a job ID, then use `myce wait ID` and `myce logs ID`.
 Use `myce logs ID --after SEQ` to resume from a recorded sequence. For
 verified inline outputs, put `--out DIR --output NAME` before the command's
 `--` separator.
@@ -683,10 +685,12 @@ checks login, group and secure-token state before publishing the roster.
 Membership in the job group activates the new slot. Recovery discards a
 partially created staging account and repeats validation.
 
-Refresh the verified root helper before upgrading the worker. Its `reset`,
-`bootout`, and `maintain` operations use the existing root helper rule in
-sudoers. The worker runs the ordinary lease repair at startup and in disk
-maintenance. Drain before manually changing the roster.
+On a Mac without `myce dedicate`, refresh the verified root helper before
+upgrading the worker. The machine daemon on a dedicated Mac updates its helper
+after the worker binary changes. The helper's `reset`, `bootout`, and
+`maintain` operations use the existing root helper rule in sudoers. The worker
+runs the ordinary lease repair at startup and in disk maintenance. Drain
+before manually changing the roster.
 
 `darwin_job_repair` gives the next hourly repair time. If the same repair
 step fails again for the same withheld accounts, `darwin_job_cleanup`
@@ -1441,6 +1445,33 @@ or a new PID in `launchctl list`), then run
 `myce status --sections machines --json`. Confirm `queue_release` is the
 expected release and every online worker is `fresh`.
 
+## Update a single hub built from source
+
+If the queue and its only worker were installed from a checkout, update the
+source in that checkout and build it:
+
+```sh
+go build -o myce ./v7/cmd
+```
+
+Find the worker's ID with `myce status --sections machines`. Run
+`myce host off HOST --wait --timeout 30m` with that ID. Wait for
+`"quiescent": true` before stopping the worker. If the wait times out, check
+`myce host status HOST`.
+
+Stop the drained worker with `systemctl --user stop myce-worker.service` on
+Linux or `launchctl bootout "gui/$(id -u)/local.mycelium.worker"` on macOS.
+Then reinstall both roles:
+
+```sh
+./myce install queue
+./myce install worker
+```
+
+The queue restarts briefly and keeps its jobs and saved settings. Check
+`myce status --sections machines` for a fresh worker check-in after the
+restart, then run `myce host on HOST` to accept work again.
+
 ## Rolling fleet upgrades
 
 [The deploy command](#deploy-a-v7-hotfix) approves the release.
@@ -1920,15 +1951,21 @@ tag and follow its
 After the move the old records stay in `member-ended`, with the cluster's
 private keys. The queue doesn't use that folder.
 
-### No release rollback
+### Roll back one v7 release
 
-v7 has no rollback to an earlier release. Recover with a
-[v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
-state. r6.77 can't read v7 state, and the cutover's
-[finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
-state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). The installer
-refuses an existing pre-v7 configuration before writing any files. Restore a
-backup only as one complete generation, below.
+The supported rollback is to the immediately preceding v7 release on the
+plain queue database, when the release instructions confirm compatibility.
+Stop the current queue before opening that same database with the previous
+binary. Keep its configuration, file stores and worker caches in place.
+Workers from either of the two releases can report to the queue during the
+change. A saved prefix for a pinned model can be resumed and verified by
+the previous worker.
+
+For other release pairs or an incompatible state change, follow the
+[v7 hotfix](#deploy-a-v7-hotfix) or restore a complete generation as described
+below. The pre-v7 queue format is outside this rollback path. r6.77 cannot
+read v7 state, and [finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover)
+retired its rollback state ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
 
 ### Preserve one complete generation
 
