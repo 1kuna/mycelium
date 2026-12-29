@@ -220,6 +220,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
+	if checkoutPeak(o, a) {
+		o.CheckoutMemory = j.CheckoutMemoryRecipe
+	}
 	// A memory stop recast as planned above is still no evidence of need.
 	o.Stopped = a.StartedAt != nil && o.Outcome == outcome &&
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
@@ -1148,6 +1151,9 @@ func (q *Queue) follow(w *txn, j *store.Job, dep *contract.DependencyState) {
 	d := *dep
 	d.Files = maps.Clone(dep.Files)
 	j.Dependency, j.WaitingSince = &d, w.now
+	if key := j.CheckoutMemoryRecipe; key != "" {
+		j.CheckoutMemoryRecipe = key.WithDependencies(d.Files)
+	}
 	w.note(j.ID, "upstream ready")
 	q.markReady(w, j)
 }
