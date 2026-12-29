@@ -803,7 +803,11 @@ func (l Layout) end(ctx context.Context) error {
 	if err := writeFile(ending(l.Config()), nil, 0o600); err != nil {
 		return err
 	}
-	defer os.Remove(ending(l.Config()))
+	if !macWorker {
+		defer os.Remove(ending(l.Config()))
+	}
+	// On a Mac, an interrupted bootout can stop the worker before its plist
+	// is removed. Keep the marker until removal finishes or the worker starts.
 	unitMissing := errors.Is(unitErr, os.ErrNotExist)
 	if err := l.stopWorkerForRemoval(ctx, macWorker, unitMissing); err != nil {
 		return err
@@ -920,6 +924,11 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err
+	}
+	if macWorker && l.Root == "" {
+		if err := os.Remove(ending(l.Config())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	for _, dir := range []string{filepath.Dir(l.keepRunningFile()), filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
 		os.Remove(dir) // only when nothing else is left in it
