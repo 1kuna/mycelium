@@ -1462,12 +1462,13 @@ Reinstall both roles from the new build:
 ```sh
 ./myce install queue
 ./myce install worker
-myce status --sections machines
 ```
 
-This briefly restarts the queue and preserves its jobs and saved settings.
-Once the worker reports a fresh check-in, run `myce host on HOST` to accept
-work again.
+On Linux, restart the already-running worker with
+`systemctl --user restart myce-worker.service`. On macOS, the installer reloads
+the worker service. The queue restarts briefly and keeps its jobs and saved
+settings. Check `myce status --sections machines` for a fresh worker check-in
+after the restart, then run `myce host on HOST` to accept work again.
 
 ## Rolling fleet upgrades
 
