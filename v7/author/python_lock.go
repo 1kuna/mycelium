@@ -95,8 +95,10 @@ func compileRequirements(ctx context.Context, stage, python string, raw []byte) 
 		return nil
 	}
 	// Keep already complete lists of plain pins on their existing cache keys.
-	if len(bytes.TrimSpace(requirementPin.ReplaceAll(raw, nil))) == 0 {
-		original, resolved := requirementPin.FindAllString(string(raw), -1), requirementPin.FindAllString(string(out), -1)
+	defaultIndex := bytes.TrimPrefix(out, []byte("--index-url https://pypi.org/simple\n"))
+	if len(bytes.TrimSpace(requirementPin.ReplaceAll(raw, nil))) == 0 &&
+		len(bytes.TrimSpace(requirementPin.ReplaceAll(defaultIndex, nil))) == 0 {
+		original, resolved := requirementPin.FindAllString(string(raw), -1), requirementPin.FindAllString(string(defaultIndex), -1)
 		slices.Sort(original)
 		slices.Sort(resolved)
 		if slices.Equal(original, resolved) {

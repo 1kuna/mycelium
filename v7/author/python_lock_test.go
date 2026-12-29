@@ -13,7 +13,7 @@ import (
 
 func TestPortableRequirementsResolveOrKeepOriginal(t *testing.T) {
 	const raw = "pytest==8.4.2\n"
-	const pins = "pluggy==1.6.0\n" + raw
+	const pins = "colorama==0.4.6 ; sys_platform == 'win32'\n" + raw
 	dir, _ := checkout(t, map[string]string{"requirements.txt": raw})
 	t.Chdir(dir)
 	bin := t.TempDir()
@@ -36,7 +36,7 @@ func TestPortableRequirementsResolveOrKeepOriginal(t *testing.T) {
 		defer done()
 		return sub, d.Notes
 	}
-	writeResolver("test -z \"${MYCE_TOKEN-}\"\ntest \"$(cat)\" = 'pytest==8.4.2'\nprintf '%s' '" + pins + "'\n")
+	writeResolver("test -z \"${MYCE_TOKEN-}\"\ntest \"$(cat)\" = 'pytest==8.4.2'\ncat <<'PINS'\n" + pins + "PINS\n")
 	first, _ := submit("resolve")
 	if got := first.Spec.Environment.Files["requirements.txt"]; string(got) != pins {
 		t.Fatalf("resolved lock = %q", got)
