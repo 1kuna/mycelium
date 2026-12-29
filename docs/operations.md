@@ -683,9 +683,10 @@ checks login, group and secure-token state before publishing the roster.
 Membership in the job group activates the new slot. Recovery discards a
 partially created staging account and repeats validation.
 
-Refresh the verified root helper before upgrading the worker. Its `reset`,
-`bootout`, and `maintain` operations use the existing root helper rule in
-sudoers. The worker runs the ordinary lease repair at startup and in disk
+On a Mac without `myce dedicate`, refresh the verified root helper before
+upgrading the worker. The machine daemon on a dedicated Mac updates its helper
+after the worker binary changes. The helper's `reset`, `bootout`, and
+`maintain` operations use the existing root helper rule in sudoers. The worker runs the ordinary lease repair at startup and in disk
 maintenance. Drain before manually changing the roster.
 
 `darwin_job_repair` gives the next hourly repair time. If the same repair
