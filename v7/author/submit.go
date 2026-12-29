@@ -434,18 +434,18 @@ type frozen struct {
 	extension *contract.Extension
 }
 
-// Only the source snapshot uses the shared lock. Input copies, extension
-// builds and uploads remain independent across worktrees.
+// The shared source lock grants permission to refresh the cache.
 func (pl *plan) checkedSource(ctx context.Context, stage string, s *contract.Spec) (contract.FileManifest, error) {
 	p, root := pl.selected, pl.root
 	var cache string
+	var release func()
 	if pl.cacheSource && p.Source.Git != "" {
-		if dir, release := pl.lockSource(ctx, stage); release != nil {
+		cache, release = pl.lockSource(ctx, stage)
+		if release != nil {
 			defer release()
-			cache = dir
 		}
 	}
-	source, names, err := pl.writeSource(ctx, stage, cache)
+	source, names, changed, err := pl.writeSource(ctx, stage, cache)
 	if errors.Is(err, errMyceConfig) {
 		return nil, refusal(64, "entry_source_invalid: "+err.Error())
 	}
@@ -469,8 +469,8 @@ func (pl *plan) checkedSource(ctx context.Context, stage string, s *contract.Spe
 	} else if err := pl.checkSource(stage, source); err != nil {
 		return nil, err
 	}
-	if cache != "" {
-		rememberSource(stage, cache, len(source))
+	if release != nil {
+		rememberSource(stage, cache, len(source), changed)
 	}
 	return source, nil
 }

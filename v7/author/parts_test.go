@@ -318,7 +318,7 @@ func TestRetryChecksFrozenSource(t *testing.T) {
 	if err := os.Remove(sub.Source); err != nil {
 		t.Fatal(err)
 	}
-	parts, _, err := pl.writeSource(t.Context(), filepath.Dir(sub.Source), "")
+	parts, _, _, err := pl.writeSource(t.Context(), filepath.Dir(sub.Source), "")
 	if err != nil {
 		t.Fatal(err)
 	}

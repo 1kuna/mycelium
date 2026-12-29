@@ -77,3 +77,56 @@ func TestReadOnlySourceCloneFallsBack(t *testing.T) {
 		}
 	}
 }
+
+func TestBusySourceCacheRepairsCorruptionPrivately(t *testing.T) {
+	t.Chdir(project(t, "synth", true))
+	if err := localfs.Clone("uv.lock", "probe"); err != nil {
+		t.Skipf("no copy-on-write clones: %v", err)
+	}
+	if err := os.Remove("probe"); err != nil {
+		t.Fatal(err)
+	}
+
+	warm, release := freezeEntry(t, "", "", contract.Overrides{Key: "warm"})
+	release()
+	cache := filepath.Join(".git", "myce-source")
+	slot := filepath.Join(cache, "000000")
+	original, err := os.Stat(slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, release := freezeEntry(t, "", "", contract.Overrides{Key: "match"}); release != nil {
+		release()
+	}
+	if current, err := os.Stat(slot); err != nil || !os.SameFile(original, current) {
+		t.Fatalf("unchanged freeze replaced a cache part: %v", err)
+	}
+
+	unlock, err := lockCheckout(t.Context(), filepath.Join(".git", "myce-source.lock"), nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := os.WriteFile(slot, []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stage := t.TempDir()
+	pl := plan{root: "."}
+	dir, release := pl.lockSource(t.Context(), stage)
+	if release != nil {
+		release()
+		t.Fatal("acquired the busy source lock")
+	}
+	if filepath.Base(dir) != filepath.Base(cache) {
+		t.Fatalf("busy reader lost its cache")
+	}
+	sub, release := freezeEntry(t, "", "", contract.Overrides{Key: "repair"})
+	release()
+	want := warm.Spec.Files[contract.SourceBundle]
+	if got, err := identifyFile(t.Context(), sub.Source); err != nil || got != want {
+		t.Fatalf("corruption reached the frozen tar: %v, %v", got, err)
+	}
+	if b, err := os.ReadFile(slot); err != nil || string(b) != "corrupt" {
+		t.Fatalf("busy reader changed the shared cache: %q, %v", b, err)
+	}
+}
