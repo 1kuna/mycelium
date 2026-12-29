@@ -1407,8 +1407,9 @@ keeps the attempt files for operator recovery. Its worker state root holds
 the path, time and reason in `preserved/ATTEMPT.json`. Check custody and
 retrieve any unique files before releasing one of these directories.
 If file storage refuses a failed job's report, the job's failure names the
-file. A worker whose policy allows retained data keeps its local copy in
-the attempt directory for recovery until the job record expires.
+file. A worker whose policy allows retained data saves just the refused
+report in `preserved/ATTEMPT.reports/` when it can. A successful re-upload,
+a switch to no retained data, or expiry of the job record removes the copy.
 
 ### Publisher trust
 

@@ -2062,21 +2062,25 @@ func collects(l *contract.Launch) []string {
 func (w *worker) uploadKept(a *attempt, res *contract.AttemptResult, paths []string) bool {
 	kept := contract.FileManifest{}
 	var warnings []string
-	keepLocal := false
 	for _, path := range paths {
 		f, err := confine.Open(a.dirs.Work, filepath.ToSlash(path))
 		if err != nil && errors.Is(err, fs.ErrNotExist) && res.Kept[path].SHA256 == "" {
 			continue // the command never produced this optional file
 		}
+		var local string
 		if err == nil {
 			var ref contract.FileRef
 			ref, _, err = w.putFile(a, f, false)
+			if err == nil {
+				w.clearKeptReport(a.ref, path)
+			} else if a.ctx.Err() == nil && !requestStale(err) {
+				local = w.saveKeptReport(a, path, f)
+			}
 			f.Close()
 			if err == nil {
 				kept[path] = ref
 				continue
 			}
-			keepLocal = true
 		}
 		if a.ctx.Err() != nil || requestStale(err) {
 			return false
@@ -2097,13 +2101,7 @@ func (w *worker) uploadKept(a *attempt, res *contract.AttemptResult, paths []str
 		case errors.Is(err, fs.ErrNotExist):
 			reason = "the file disappeared before it could be kept"
 		}
-		warnings = append(warnings, fmt.Sprintf("could not keep %q: %s", path, reason))
-	}
-	if keepLocal && !a.rec.PrivateData && !a.launch.NoRetainedData {
-		if !w.retryCustody(a, func() error { return w.preserveAttempt(a.dirs.Root, keptReportRecovery) }) {
-			return false
-		}
-		warnings = append(warnings, "the worker kept the local attempt files for recovery")
+		warnings = append(warnings, fmt.Sprintf("could not keep %q: %s%s", path, reason, local))
 	}
 	if len(warnings) > 0 && res.Cause != nil {
 		cause := *res.Cause
@@ -2396,13 +2394,6 @@ func (w *worker) end(a *attempt) {
 		keep = false
 	}
 	w.mu.Unlock()
-	if !private && !a.launch.NoRetainedData && a.dirs.Root != "" {
-		// A recovery receipt may have been written before this process
-		// adopted the attempt or delivered its result.
-		if _, err := os.Stat(w.preservedAttemptPath(a.dirs.Root)); !errors.Is(err, fs.ErrNotExist) {
-			keep = true
-		}
-	}
 	defer w.cfg.Envs.Release(a.envKeys...)
 	if private && noProcess && !w.settlePrivateInstall(a) {
 		return
