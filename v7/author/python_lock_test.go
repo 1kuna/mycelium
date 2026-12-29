@@ -24,6 +24,9 @@ func TestPythonLockVersion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{"run.py": "print(1)\n", tc.lock: ""}
+			if tc.lock == "requirements.txt" {
+				files[tc.lock] = "# no dependencies\n"
+			}
 			if tc.lock == "uv.lock" {
 				files[tc.lock] = "requires-python = '" + tc.locked + "'\n"
 				files["pyproject.toml"] = "[project]\nname = 'sample'\nversion = '0.0.0'\n"
