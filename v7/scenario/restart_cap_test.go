@@ -1,8 +1,11 @@
 package scenario
 
 import (
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -12,6 +15,26 @@ func TestWorkerEnforcesAttemptMemoryCapAfterRestart(t *testing.T) {
 	t.Parallel()
 	l := newLive(t)
 	control := t.TempDir()
+	const machine = "fake-1"
+	l.stopWorker(machine)
+	node, err := json.Marshal(l.workers[machine].node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(control, "worker.json")
+	if err := os.WriteFile(config, node, 0600); err != nil {
+		t.Fatal(err)
+	}
+	worker := exec.Command(os.Args[0], "worker", config)
+	worker.Stdout, worker.Stderr = os.Stdout, os.Stderr
+	if err := worker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	crash := sync.OnceFunc(func() {
+		_ = worker.Process.Kill()
+		_ = worker.Wait()
+	})
+	t.Cleanup(crash)
 	s := command("python3", "-I", "-c", `
 from pathlib import Path
 import os, sys, time
@@ -29,7 +52,7 @@ for i in range(0, len(data), 4096):
 time.sleep(15)
 `, control, l.marker)
 	s.Name = "memory-cap-after-restart"
-	s.AllowedMachines = []string{"fake-1"}
+	s.AllowedMachines = []string{machine}
 	s.Needs.HostMemoryGB = 1
 	limit := 0.125
 	s.MemoryLimitGB = &limit
@@ -47,9 +70,9 @@ time.sleep(15)
 		_ = os.WriteFile(filepath.Join(control, "grow"), nil, 0600)
 		l.eventually("fixture process exits", func() bool { return processState(string(pid)) == "" })
 	})
-	l.stopWorker("fake-1")
-	l.startWorker("fake-1")
-	l.awaitBound("fake-1")
+	crash()
+	l.startWorker(machine)
+	l.awaitBound(machine)
 	if processState(string(pid)) == "" {
 		t.Fatal("the original process did not survive the worker restart")
 	}
