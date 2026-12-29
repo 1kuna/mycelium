@@ -9,9 +9,6 @@ import (
 )
 
 func TestLayerReachesChildren(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("the CUDA-to-Metal layer loads on macOS")
-	}
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("no python3")
@@ -30,7 +27,11 @@ for env in (None, {"PYTHONPATH": "/own"}, dict(os.environ)):
 		c.Env = append(c.Env, k+"="+v)
 	}
 	out, err := c.CombinedOutput()
-	if want := strings.Repeat("True cuda True\n", 3); err != nil || string(out) != want {
+	want := "False cuda True\nFalse None True\nFalse cuda True\n"
+	if runtime.GOOS == "darwin" {
+		want = strings.Repeat("True cuda True\n", 3)
+	}
+	if err != nil || string(out) != want {
 		t.Errorf("children = %q, %v; want %q", out, err, want)
 	}
 }

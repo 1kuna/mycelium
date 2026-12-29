@@ -81,9 +81,6 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 	updated := *p
 	updated.Fault = fault
 	w.machine(m.ID).SetBuild(&updated)
-	if p.Form != nil {
-		w.legacyBuildFailed(m.ID, *p.Form, failure, formsOf(m.Inventory))
-	}
 }
 
 // settleBuilds clears each ended or failed receipt and applies a recorded

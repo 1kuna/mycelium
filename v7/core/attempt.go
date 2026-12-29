@@ -81,10 +81,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
-	legacyFault, asReported := legacyFormFault(a, outcome, cause), outcome
-	if legacyFault != "" {
-		outcome = contract.OutcomePlanned
-	}
 	ended := w.now
 	expired := a.ExpiredAt != nil
 	if expired {
@@ -102,6 +98,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j = w.job(a.Ref.Job)
 	}
 	if j == nil {
+		return
+	}
+	if j.Trial != nil {
+		a.Outcome, a.Cause = contract.OutcomeCancelled, nil
+		if j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
+			q.finish(w, j, contract.StateCancelled, "", "automatic GPU checks were removed")
+		}
 		return
 	}
 	if outcome == contract.OutcomeHostFault && cause != nil && cause.Code == contract.CauseGPUServerLost {
@@ -155,10 +158,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if outcome == contract.OutcomeAccepted {
 		o.Name = workName(j) // stalls are judged against these runs only
-		if j.Trial == nil && j.Spec.Extension == "" && legacyGPUAttempt(a) {
-			o.Form = &contract.FormResult{Program: q.program(j), Version: formVersion(a)}
-			w.updateLegacyTrials(func(t store.Trial) (store.Trial, bool) { return t, t.Source != j.ID })
-		}
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -207,9 +206,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		// A refused allocation alone says nothing about this job's peak.
 		o.Outcome = contract.OutcomeHostFault
 	}
-	if legacyFault != "" && legacyFormShortOfRoom(a, cause) {
-		o.Outcome = asReported // what it used is still evidence of what it needs
-	}
 	if c := j.SaveFor(a.VariantKey); c != nil && c.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = c.SaveSeconds
 	}
@@ -228,9 +224,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
-	if j.Trial == nil { // the queue's own checks cost their project nothing
-		q.chargeUsage(w, j.Spec.Project, a, o.Run)
-	}
+	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
 		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
 			recordLoss(j)
@@ -262,26 +256,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		a.StartedAt == nil && a.Phase == contract.PhaseRefused && cause != nil && cause.Code != contract.CauseIsolatedBuildUnavailable {
 		lastLaunchStep = "received the launch grant"
 	}
-	if j.Trial != nil {
-		w.legacyTrialEnded(j, a, outcome, cause, res, legacyFault)
-	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
-	case j.Trial != nil && outcome != contract.OutcomeAccepted:
-		j.Cause = cause
-		q.finish(w, j, contract.StateCancelled, "", "check ended without a result: "+cmp.Or(legacyFault, causeText(cause)))
-	case legacyFault != "":
-		j.Cause, j.FormFailed, j.FormWhy, j.FormBy = cause, a.VariantKey, legacyFault, formVersion(a)
-		switch {
-		case legacyBuildFault(cause):
-			j.FormWhy = ""
-			w.legacyBuildFailed(a.Machine, contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause, j.FormBy)
-		case legacyFormShortOfRoom(a, cause):
-			j.FormWhy = ""
-			w.legacyVerdict(j.ID, a.Machine, q.work(j), a.VariantKey, contract.FormResult{Program: q.program(j), Version: j.FormBy, Unsettled: legacyFault})
-		}
-		q.requeue(w, j, "runs as written after a legacy translated attempt ended")
 	case j.Spec.Needs.Translate == "" && !contract.WrittenKey(a.VariantKey) && outcome != contract.OutcomeAccepted:
 		j.Cause = cause
 		q.requeue(w, j, "runs as written after a legacy translated attempt ended")
@@ -297,9 +274,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			})
 		}
 		j.ExitCode, j.Cause, j.Outputs, j.RebuiltBy = res.ExitCode, nil, res.Outputs, a.RebuiltBy
-		if j.FormFailed != "" && j.FormWhy != "" && contract.WrittenKey(a.VariantKey) {
-			w.legacyVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
-		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case unsuited:
 		j.Cause, j.NoGuest = cause, cmp.Or(cause.Reason, causeText(cause))
