@@ -56,7 +56,7 @@ func (f sibling) identity() (int64, string) {
 
 // Only verified files are linked into the fresh tree. Even complete parts
 // are hashed again after a restart. The tree lock serializes all writers.
-func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, dest string, sharing *modelSharing, peer source) (contract.FileRef, error) {
+func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, dest string, sharing *modelSharing, peer *source) (contract.FileRef, error) {
 	size, digest := f.identity()
 	path := f.part
 	if path == "" {
@@ -89,70 +89,74 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 	if p, _ := ctx.Value(progressKey{}).(*ModelProgress); p != nil {
 		progress = p.current.Load()
 	}
+	raw := h.url(m.Repo, "resolve", m.Revision, f.Name)
+	before := landingOf(ctx).at()
+	reset := func() error {
+		if err := file.Truncate(0); err != nil {
+			return err
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		landingOf(ctx).to(before)
+		if progress != nil {
+			progress.received.Add(-uint64(f.offset))
+		}
+		f.offset, sums = 0, newModelHashes(f)
+		return nil
+	}
+	peerPrefix := false
 	if peer.peer != nil && f.offset == 0 && size > 0 {
-		if res, ref, done, err := sharing.get(ctx, peer, f); err == nil {
-			before := landingOf(ctx).at()
-			n, err := copyModel(ctx, res, file, sums, progress, 0, size)
-			done()
-			h.moved.peer.Add(n)
-			if isModelWriteError(err) {
-				return discard(err)
-			}
-			if err != nil || sums.digest() != digest || sums.sha256() != ref.SHA256 {
-				if err := file.Truncate(0); err != nil {
+		n, ref, err := h.copyPeer(ctx, raw, size, sharing, *peer, f, file, sums, progress)
+		f.offset = n
+		if isModelWriteError(err) {
+			return discard(err)
+		}
+		if n == size && (sums.digest() != digest || sums.sha256() != ref.SHA256) {
+			err = mismatch(ErrIntegrity)
+		}
+		if err != nil {
+			*peer = source{} // don't pay for the same failed peer on each file
+			if errors.Is(err, ErrIntegrity) {
+				if err := reset(); err != nil {
 					return discard(err)
 				}
-				if _, err := file.Seek(0, io.SeekStart); err != nil {
+			} else if n > 0 {
+				if err := file.Sync(); err != nil {
 					return discard(err)
 				}
-				landingOf(ctx).to(before)
-				if progress != nil {
-					progress.received.Add(-uint64(n))
-				}
-				sums = newModelHashes(f)
-			} else {
-				f.offset = size
+				peerPrefix = true
 			}
 		}
 	}
-
-	raw := h.url(m.Repo, "resolve", m.Revision, f.Name)
-	var retry pace
-	for tries := 0; f.offset < size; tries++ {
-		res, err := h.getRange(ctx, raw, f.offset, size)
-		n := int64(0)
-		if err == nil {
-			n, err = copyModel(ctx, res, file, sums, progress, f.offset, size)
-			res.Body.Close()
-			f.offset += n
+	if err := ctx.Err(); err != nil {
+		return contract.FileRef{}, err
+	}
+	finish := func() error {
+		if err := h.copyHub(ctx, raw, file, sums, progress, &f.offset, size); err != nil {
+			return err
 		}
-		h.moved.hub.Add(n)
-		if err == nil {
-			break
+		if sums.digest() != digest {
+			return mismatch(ErrIntegrity)
 		}
+		return nil
+	}
+	err = finish()
+	if errors.Is(err, ErrIntegrity) && peerPrefix {
+		// An interrupted peer might have sent a bad prefix. Try a clean
+		// origin download once if the resulting whole file proves wrong.
+		if err := reset(); err != nil {
+			return discard(err)
+		}
+		err = finish()
+	}
+	if err != nil {
 		if errors.Is(err, ErrIntegrity) || isModelWriteError(err) {
 			return discard(err)
 		}
-		if n > 0 {
-			// Keep the prefix on a dropped connection, even across runs.
-			if err := file.Sync(); err != nil {
-				return discard(err)
-			}
-		}
-		if ctx.Err() != nil {
-			return contract.FileRef{}, ctx.Err()
-		}
-		if tries == 2 || !modelRetryable(err) {
-			return contract.FileRef{}, err
-		}
-		if err := retry.wait(ctx, err); err != nil {
-			return contract.FileRef{}, err
-		}
+		return contract.FileRef{}, err
 	}
 	ref := contract.FileRef{SHA256: sums.sha256(), SizeBytes: size}
-	if sums.digest() != digest {
-		return discard(mismatch(ErrIntegrity))
-	}
 	if flags&os.O_RDWR != 0 {
 		if err := file.Sync(); err != nil {
 			return discard(err)
@@ -170,6 +174,42 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 		}
 	}
 	return ref, nil
+}
+
+func (h hub) copyHub(ctx context.Context, raw string, file *os.File, sums modelHashes, progress *download, offset *int64, size int64) error {
+	var retry pace
+	for tries := 0; *offset < size; tries++ {
+		res, err := h.getRange(ctx, raw, *offset, size)
+		if err == nil {
+			n, copyErr := copyModel(ctx, res, file, sums, progress, *offset, size)
+			res.Body.Close()
+			h.moved.hub.Add(n)
+			*offset += n
+			err = copyErr
+			if n > 0 && err != nil && !errors.Is(err, ErrIntegrity) && !isModelWriteError(err) {
+				// Keep a prefix with known writeback status across attempts.
+				if err := file.Sync(); err != nil {
+					return modelWriteError{err}
+				}
+			}
+		}
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, ErrIntegrity) || isModelWriteError(err) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if tries == 2 || !modelRetryable(err) {
+			return err
+		}
+		if err := retry.wait(ctx, err); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func removeModelPart(path string) error {
@@ -239,6 +279,12 @@ func (w modelWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// A response can break with any transport error, including net/http's
+// unexported HTTP/2 stream reset. Local writes and bad content are separate.
+type modelReadError struct{ error }
+
+func (e modelReadError) Unwrap() error { return e.error }
+
 func copyModel(ctx context.Context, res *http.Response, file *os.File, sums modelHashes, progress *download, offset, size int64) (int64, error) {
 	body := contextReader{ctx, res.Body}
 	whole := res.StatusCode == http.StatusOK
@@ -248,7 +294,7 @@ func copyModel(ctx context.Context, res *http.Response, file *os.File, sums mode
 		// the bytes on disk, without rewriting those bytes.
 		prefix := sha256.New()
 		if _, err := io.CopyN(prefix, body, offset); err != nil {
-			return 0, fail("input_staging", "io_error", "", err)
+			return 0, fail("input_staging", "io_error", "", modelReadError{err})
 		}
 		if hex.EncodeToString(prefix.Sum(nil)) != sums.sha256() {
 			return 0, mismatch(ErrIntegrity)
@@ -259,6 +305,9 @@ func copyModel(ctx context.Context, res *http.Response, file *os.File, sums mode
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
+		}
+		if !isModelWriteError(err) {
+			err = modelReadError{err}
 		}
 		return n, fail("input_staging", "io_error", "", err)
 	}
@@ -279,6 +328,10 @@ func copyModel(ctx context.Context, res *http.Response, file *os.File, sums mode
 func modelRetryable(err error) bool {
 	var response *contract.APIError
 	var netErr net.Error
+	var read modelReadError
+	if errors.Is(err, errStalled) || isModelWriteError(err) || errors.Is(err, ErrIntegrity) {
+		return false
+	}
 	return errors.As(err, &response) && retryable(response) ||
-		errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF)
+		errors.As(err, &netErr) || errors.As(err, &read) || errors.Is(err, io.ErrUnexpectedEOF)
 }

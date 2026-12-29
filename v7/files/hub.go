@@ -263,7 +263,7 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest, parti
 		refs = make(map[string]contract.FileRef, len(picked))
 	}
 	for _, f := range picked {
-		ref, err := h.fetch(ctx, m, f, filepath.Join(dest, filepath.FromSlash(f.Name)), share, peer)
+		ref, err := h.fetch(ctx, m, f, filepath.Join(dest, filepath.FromSlash(f.Name)), share, &peer)
 		if err != nil {
 			return 0, err
 		}
@@ -341,6 +341,12 @@ func (h hub) get(ctx context.Context, raw string) (*http.Response, error) {
 }
 
 func (h hub) getRange(ctx context.Context, raw string, offset, size int64) (*http.Response, error) {
+	return h.getSpan(ctx, raw, offset, size, size, offset > 0)
+}
+
+// getSpan asks the hub for [start, end) when ranged is set. A comparison
+// uses a bounded range, while a download asks for the whole suffix.
+func (h hub) getSpan(ctx context.Context, raw string, start, end, size int64, ranged bool) (*http.Response, error) {
 	u, err := url.Parse(h.endpoint)
 	if err != nil || u.User != nil || !(u.Scheme == "https" || u.Scheme == "http" && loopback(u.Hostname())) {
 		return nil, fail("input_staging", "storage_unavailable", "", errors.New("the model hub endpoint is HTTPS"))
@@ -349,9 +355,13 @@ func (h hub) getRange(ctx context.Context, raw string, offset, size int64) (*htt
 	if err != nil {
 		return nil, err
 	}
-	if offset > 0 {
+	if ranged {
 		req.Header.Set("Accept-Encoding", "identity")
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		if end == size {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
+		} else {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end-1))
+		}
 	}
 	if h.tokenFile != "" {
 		if token, err := os.ReadFile(h.tokenFile); err == nil && len(strings.TrimSpace(string(token))) > 0 {
@@ -367,7 +377,7 @@ func (h hub) getRange(ctx context.Context, raw string, offset, size int64) (*htt
 		done()
 		return nil, fail("input_staging", "connection_refused", "", err)
 	}
-	if res.StatusCode == http.StatusOK || offset > 0 && res.StatusCode == http.StatusPartialContent && res.Header.Get("Content-Range") == fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size) {
+	if res.StatusCode == http.StatusOK || ranged && res.StatusCode == http.StatusPartialContent && res.Header.Get("Content-Range") == fmt.Sprintf("bytes %d-%d/%d", start, end-1, size) {
 		tick()
 		res.Body = &hubBody{ReadCloser: res.Body, ctx: ctx, tick: tick, done: done}
 		return res, nil

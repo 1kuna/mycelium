@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -89,11 +91,84 @@ func (m *modelSharing) get(ctx context.Context, src source, f sibling) (*http.Re
 	}
 	size, digest := f.identity()
 	ref := contract.FileRef{SHA256: strings.Trim(res.Header.Get("ETag"), `"`), SizeBytes: res.ContentLength}
-	if res.StatusCode != http.StatusOK || !validRef(ref) || ref.SizeBytes != size || f.LFS != nil && ref.SHA256 != digest {
+	if res.Header.Get(quietHeader) != "" || res.StatusCode != http.StatusOK || !validRef(ref) || ref.SizeBytes != size || f.LFS != nil && ref.SHA256 != digest {
 		done()
 		return nil, contract.FileRef{}, nil, ErrIntegrity
 	}
 	return res, ref, done, nil
+}
+
+type modelPeerBody struct {
+	io.ReadCloser
+	bytes *atomic.Int64
+}
+
+func (b modelPeerBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.bytes.Add(int64(n))
+	return n, err
+}
+
+func (h hub) copyPeer(ctx context.Context, raw string, size int64, sharing *modelSharing, peer source, f sibling, file *os.File, sums modelHashes, progress *download) (int64, contract.FileRef, error) {
+	ctx, stop := context.WithCancel(ctx)
+	var read atomic.Int64
+	checked := make(chan struct{})
+	go func() {
+		defer close(checked)
+		h.compareModelSources(ctx, stop, raw, size, &read)
+	}()
+	defer func() {
+		stop()
+		<-checked
+	}()
+	res, ref, done, err := sharing.get(ctx, peer, f)
+	if err != nil {
+		return 0, ref, err
+	}
+	defer done()
+	res.Body = modelPeerBody{res.Body, &read}
+	n, err := copyModel(ctx, res, file, sums, progress, 0, size)
+	h.moved.peer.Add(n)
+	return n, ref, err
+}
+
+// Give the peer a head start. If the transfer is still running, compare how
+// much the two sources deliver over the same time using a small hub range.
+// A healthy short copy never asks the hub for data. Later samples catch a
+// peer that slows down mid-file without requiring a fixed bandwidth floor.
+func (h hub) compareModelSources(ctx context.Context, stopPeer context.CancelFunc, raw string, size int64, peer *atomic.Int64) {
+	const sample = 64 << 10
+	timer := time.NewTimer(recoveryPeriod)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		start := peer.Load()
+		if start >= size {
+			return
+		}
+		end := min(start+sample, size)
+		res, err := h.getSpan(ctx, raw, start, end, size, true)
+		if err == nil {
+			n, _ := io.CopyN(io.Discard, res.Body, end-start)
+			res.Body.Close()
+			h.moved.hub.Add(n)
+			// If Range was ignored, switching means reading the prefix
+			// again. Discount the sample by that extra work.
+			equivalent := float64(n)
+			if res.StatusCode == http.StatusOK {
+				equivalent *= float64(size-start) / float64(size)
+			}
+			if after := peer.Load(); after < size && equivalent > float64(after-start) {
+				stopPeer()
+				return
+			}
+		}
+		timer.Reset(5 * recoveryPeriod)
+	}
 }
 
 func (p *Peers) serveModel(w http.ResponseWriter, r *http.Request) {

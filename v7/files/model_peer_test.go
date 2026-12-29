@@ -2,6 +2,9 @@ package files
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -22,11 +26,21 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 	offset := len(data) * 9 / 10
 	ref := refOf(data)
 	m := contract.ModelSnapshot{Repo: "org/model", Revision: strings.Repeat("a", 40)}
-	for _, changed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("changed=%v", changed), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		h2, changed bool
+	}{
+		{"HTTP1", false, false},
+		{"HTTP2", true, false},
+		{"changed suffix", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
 			var ranges []string
-			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hub := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if (r.ProtoMajor == 2) != tc.h2 {
+					t.Errorf("unexpected protocol %s", r.Proto)
+				}
 				if strings.HasPrefix(r.URL.Path, "/api/") {
 					fmt.Fprintf(w, `{"sha":%q,"siblings":[{"rfilename":"weights","lfs":{"size":%d,"sha256":%q}}]}`, m.Revision, ref.SizeBytes, ref.SHA256)
 					return
@@ -44,15 +58,21 @@ func TestModelRetriesDroppedConnection(t *testing.T) {
 				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, len(data)-1, len(data)))
 				w.WriteHeader(http.StatusPartialContent)
 				suffix := bytes.Clone(data[offset:])
-				if changed {
+				if tc.changed {
 					suffix[0] ^= 1
 				}
 				w.Write(suffix)
 			}))
+			if tc.h2 {
+				hub.EnableHTTP2 = true
+				hub.StartTLS()
+			} else {
+				hub.Start()
+			}
 			defer hub.Close()
 			s := NewStager(t.TempDir(), "", nil, nil, WithHub(hub.URL, "", hub.Client()))
 			path, _, err := s.model(t.Context(), m, t.TempDir(), false)
-			if changed {
+			if tc.changed {
 				if cause, _ := CauseOf(err); cause.Code != "model_snapshot_mismatch" || len(s.Cached()) != 0 {
 					t.Fatalf("changed response published or unexpected error: %v, %v", s.Cached(), err)
 				}
@@ -142,7 +162,7 @@ func TestPublicModelPeer(t *testing.T) {
 		{"public", 1, total, 0},
 		{"gated", 2, 0, total},
 		{"anonymous metadata unavailable", 3, 0, total},
-		{"corrupt peer file", 0, total, int64(len(config))},
+		{"corrupt peer file", 0, int64(len(config)), total},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode.Store(tc.mode)
@@ -183,6 +203,132 @@ func TestPublicModelPeer(t *testing.T) {
 		}
 	})
 
+}
+
+func TestModelSlowOrInterruptedPeer(t *testing.T) {
+	data := pattern(100_000)
+	ref := refOf(data)
+	const cut = 90_000
+	model := contract.ModelSnapshot{Repo: "org/model", Revision: strings.Repeat("a", 40)}
+	for _, tc := range []string{"slow", "drop", "cancel", "bad prefix"} {
+		t.Run(tc, func(t *testing.T) {
+			var mu sync.Mutex
+			var ranges []string
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					fmt.Fprintf(w, `{"sha":%q,"private":false,"gated":false,"siblings":[{"rfilename":"weights","lfs":{"size":%d,"sha256":%q}}]}`, model.Revision, ref.SizeBytes, ref.SHA256)
+					return
+				}
+				mu.Lock()
+				ranges = append(ranges, r.Header.Get("Range"))
+				mu.Unlock()
+				http.ServeContent(w, r, "weights", time.Time{}, bytes.NewReader(data))
+			}))
+			defer hub.Close()
+			cert, pin, err := sessionCertificate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.Header().Set("ETag", `"`+ref.SHA256+`"`)
+				flush := w.(http.Flusher)
+				if tc == "slow" {
+					tick := time.NewTicker(100 * time.Millisecond)
+					defer tick.Stop()
+					for _, b := range data {
+						select {
+						case <-r.Context().Done():
+							return
+						case <-tick.C:
+						}
+						if _, err := w.Write([]byte{b}); err != nil {
+							return
+						}
+						flush.Flush()
+					}
+				}
+				prefix := bytes.Clone(data[:cut])
+				if strings.Contains(tc, "bad prefix") {
+					prefix[0] ^= 1
+				}
+				w.Write(prefix)
+				flush.Flush()
+				if strings.HasPrefix(tc, "cancel") {
+					<-r.Context().Done()
+					return
+				}
+				panic(http.ErrAbortHandler)
+			}))
+			peer.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+			peer.StartTLS()
+			defer peer.Close()
+
+			q := newQueueSide(t)
+			q.store.index.report(contract.Holdings{Machine: "peer", Session: "fixture", Version: emptyHoldings,
+				Peer: &contract.PeerEndpoint{Port: portOf(t, peer.URL), Pin: pin, PublicModelKey: "fixture"}}, "127.0.0.1")
+			s := NewStager(t.TempDir(), "", q.t, nil, WithHub(hub.URL, "", hub.Client()))
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			work := t.TempDir()
+			if strings.HasPrefix(tc, "cancel") {
+				var progress ModelProgress
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := s.model(progress.Track(ctx), model, work, false)
+					done <- err
+				}()
+				tick := time.NewTicker(5 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					var report contract.InputFetch
+					progress.Report(&report)
+					if report.Done == cut {
+						break
+					}
+					select {
+					case err := <-done:
+						t.Fatalf("staging stopped before cancellation: %v", err)
+					case <-ctx.Done():
+						t.Fatal("the peer did not deliver the prefix")
+					case <-tick.C:
+					}
+				}
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled copy returned %v", err)
+				}
+				ctx = t.Context()
+			}
+			path, _, err := s.model(ctx, model, work, false)
+			if err != nil {
+				t.Fatalf("origin didn't finish the copy: %v", err)
+			}
+			if got, err := hashFile(filepath.Join(path, "weights")); err != nil || got != ref {
+				t.Fatalf("wrong result: %+v, %v", got, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			switch tc {
+			case "slow":
+				got := s.moved.peer.Load()
+				if got <= 0 || len(ranges) != 2 || ranges[1] != fmt.Sprintf("bytes=%d-", got) {
+					t.Fatalf("peer landed %d bytes, origin ranges %q", got, ranges)
+				}
+			case "bad prefix":
+				if !slices.Equal(ranges, []string{"bytes=90000-", ""}) {
+					t.Fatalf("wrong recovery ranges %q", ranges)
+				}
+			default:
+				if !slices.Equal(ranges, []string{"bytes=90000-"}) {
+					t.Fatalf("origin should only fetch the suffix: %q", ranges)
+				}
+			}
+		})
+	}
 }
 
 // The ordinary suite uses local servers. Run this separately to verify
