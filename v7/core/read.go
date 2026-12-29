@@ -687,8 +687,12 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
+	return q.consistentView(ctx, q.view)
+}
+
+func (q *Queue) consistentView(ctx context.Context, project func(time.Time, uint64, func()) (contract.View, error)) (contract.View, error) {
 	for {
-		v, reopenVersion, err := q.readView(ctx)
+		v, reopenVersion, err := q.readView(ctx, project)
 		// A resume between the live snapshot and the retained read can
 		// remove a job from history before that snapshot includes it.
 		// Finishing a job cannot lose it: its live copy takes precedence.
@@ -701,7 +705,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	}
 }
 
-func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
+func (q *Queue) readView(ctx context.Context, project func(time.Time, uint64, func()) (contract.View, error)) (contract.View, uint64, error) {
 	if q.cfg.Shipping != nil {
 		// A shipped commit is visible in SQLite before it reaches the log.
 		// Keep the writer barrier before sampling the retained projection.
@@ -709,7 +713,7 @@ func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
 		now := q.clock.Now()
 		seq := q.writerSeq()
 		version := q.reopenVersion.Load()
-		v, err := q.view(now, seq, q.mu.Unlock)
+		v, err := project(now, seq, q.mu.Unlock)
 		return v, version, err
 	}
 	q.mu.RLock()
@@ -731,7 +735,7 @@ func (q *Queue) readView(ctx context.Context) (contract.View, uint64, error) {
 		q.mu.RLock()
 	}
 	version := q.reopenVersion.Load()
-	v, err := q.view(q.clock.Now(), seq, q.mu.RUnlock)
+	v, err := project(q.clock.Now(), seq, q.mu.RUnlock)
 	return v, version, err
 }
 
