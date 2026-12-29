@@ -484,6 +484,7 @@ type PauseJobRequest struct {
 	Yield          bool       `json:"yield,omitempty"`
 	ConfirmRestart bool       `json:"confirm_restart,omitempty"`
 	IfAttempt      *int       `json:"if_attempt,omitempty"`
+	IfRevision     *uint64    `json:"if_revision,omitempty"`
 }
 
 type PriorityRequest struct {

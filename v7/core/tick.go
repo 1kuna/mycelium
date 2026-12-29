@@ -170,6 +170,9 @@ func (q *Queue) tickJobs(w *txn) {
 		j := w.jobOr(id)
 		switch {
 		case j == nil || j.CancelledAt != nil:
+		case j.State == contract.StateQueued && store.PieceHold(w.jobOr(j.Parent)) != nil:
+			// An older queue could have resumed a piece's own pause while its parent was paused.
+			q.pause(w, w.job(id), *store.PieceHold(w.jobOr(j.Parent)))
 		case j.State == contract.StatePaused && j.Pause != nil && j.Pause.Until != nil && !w.now.Before(*j.Pause.Until) && j.Pause.Parent == "" && j.NeedsYou == "":
 			// A fan-out's pause is its parent's: the parent's timer resumes
 			// its pieces with it.

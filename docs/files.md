@@ -40,6 +40,12 @@ attempt folders; no shared mount is required. The store is **not a backup**.
 - **Model snapshots:** `model_snapshots` names a hub `repo` and full
   40-character `revision`. The assigned worker downloads, verifies and caches
   it, shared between jobs on that host; hosts that hold it are preferred.
+  A short interruption is retried within staging. The worker resumes at its
+  locally saved offset when the hub supports ranges. A worker with a cold
+  cache checks the pinned revision anonymously and can fetch the selected
+  public files from another worker. If the hub delivers bytes faster in a
+  small comparison or the peer disconnects, the worker continues from its
+  saved offset at the hub.
   Gated repositories need the worker-local secret `hf_token`. Errors:
   `model_snapshot_revision`, `model_snapshot_access`, `model_snapshot_mismatch`.
 

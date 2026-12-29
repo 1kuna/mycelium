@@ -72,7 +72,7 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 	if _, err := parseWheelPlan([]byte("incomplete output"), false, false); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
 		t.Fatalf("malformed tool output should allow retry: %v", err)
 	}
-	const header = "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
+	const header = "lock-version = '1.0'\ncreated-by = 'pip'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
 	digest := strings.Repeat("a", 64)
 	for _, tt := range []struct {
 		name, artifact string
@@ -87,7 +87,7 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 		{"unhashed wheel", "archive = {url = 'https://files.pythonhosted.org/fixture.whl'}", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := parseWheelPlan([]byte(header+tt.artifact), false, false)
+			_, err := parseWheelPlan([]byte(header+tt.artifact), true, false)
 			if (err == nil) != tt.allowed || !tt.allowed && !errors.Is(err, contract.ErrPublicEnvironment) {
 				t.Fatalf("wheel admission: %v", err)
 			}
@@ -95,15 +95,24 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 	}
 }
 
-func TestAuthoredWheelLockNamesTheRefusedCreator(t *testing.T) {
-	lock := "lock-version = '1.0'\ncreated-by = 'hand'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n" +
-		"archive = {url = 'https://files.pythonhosted.org/fixture.whl', hashes = {sha256 = '" + strings.Repeat("a", 64) + "'}}\n"
-	_, err := ProjectWheelFiles("pylock.toml", map[string][]byte{"pylock.toml": []byte(lock)})
-	if err == nil || !strings.Contains(err.Error(), `created-by = "hand", write created-by = "uv"`) {
-		t.Fatalf("a lock made by hand: %v", err)
-	}
-	if _, err = ProjectWheelFiles("pylock.toml", map[string][]byte{"pylock.toml": []byte(strings.Replace(lock, "hand", "uv", 1))}); err != nil {
-		t.Fatalf("the suggested fix: %v", err)
+func TestAuthoredWheelLockAcceptsPip(t *testing.T) {
+	// pip 25.3 lock --only-binary=:all: idna==3.10
+	const lock = `lock-version = "1.0"
+created-by = "pip"
+
+[[packages]]
+name = "idna"
+version = "3.10"
+
+[[packages.wheels]]
+name = "idna-3.10-py3-none-any.whl"
+url = "https://files.pythonhosted.org/packages/76/c6/c88e154df9c4e1a2a66ccf0005a88dfb2650c1dffb6f5ce603dfbd452ce3/idna-3.10-py3-none-any.whl"
+
+[packages.wheels.hashes]
+sha256 = "946d195a0d259cbba61165e88e65941f16e9b36ea6ddb97f00452bae8b1287d3"
+`
+	if _, err := ProjectWheelFiles(wheelPlanFile, map[string][]byte{wheelPlanFile: []byte(lock)}); err != nil {
+		t.Fatalf("a lock made by pip: %v", err)
 	}
 }
 

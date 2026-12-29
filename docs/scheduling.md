@@ -7,7 +7,8 @@ what users can rely on.
 ## Declare requirements, let Mycelium place
 
 State the work, the platforms it supports, its environment and any hard
-minimum, never a host. The queue ranks jobs by class band, job priority and recent
+minimum. Use a reasoned pin when work needs a specific host, device or target.
+The queue ranks jobs by class band, job priority and recent
 fair share. Within a project, ready downstream stages precede new roots,
 then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and

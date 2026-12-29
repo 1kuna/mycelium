@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -17,24 +18,31 @@ import (
 
 type stalledBuildStep struct {
 	contract.Process
-	done    chan contract.Exit
-	stopErr error
+	done     chan contract.Exit
+	stopErr  error
+	stopGate <-chan struct{}
 }
 
 func (p stalledBuildStep) Done() <-chan contract.Exit { return p.done }
-func (p stalledBuildStep) Kill() error                { return p.stopErr }
+func (p stalledBuildStep) Kill() error {
+	if p.stopGate != nil {
+		<-p.stopGate
+	}
+	return p.stopErr
+}
 
 type stalledBuildRunner struct {
 	contract.Runner
-	done    chan contract.Exit
-	stopErr error
+	done     chan contract.Exit
+	stopErr  error
+	stopGate <-chan struct{}
 }
 
 func (r stalledBuildRunner) Start(_ context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if err := spec.Record(contract.Custody{Dirs: spec.Dirs}); err != nil {
 		return nil, err
 	}
-	return stalledBuildStep{done: r.done, stopErr: r.stopErr}, nil
+	return stalledBuildStep{done: r.done, stopErr: r.stopErr, stopGate: r.stopGate}, nil
 }
 
 func TestWorkerBuildCancellationReportsFailedStop(t *testing.T) {
@@ -679,5 +687,94 @@ func TestIsolatedImageKeyUsesProjectAndFrozenRecipe(t *testing.T) {
 	r.Files["requirements.txt"] = []byte("example @ https://example.invalid/example-2.tar.gz#sha256=" + digest + "\n")
 	if next := isolatedImageKey(r, "project-a"); next == "" || next == key {
 		t.Fatal("changing a frozen lock must change its image digest")
+	}
+}
+
+func TestOrdinaryBuildReportsUnconfirmedStop(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		stopErr      error
+		blocked      bool
+	}{
+		{name: "failed", reason: "did not clear", stopErr: errors.New("installer stop failed")},
+		{name: "missing exit", reason: "has not exited"},
+		{name: "blocked", reason: "has not returned", blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var gate chan struct{}
+				var release func()
+				if tc.blocked {
+					gate = make(chan struct{})
+					release = sync.OnceFunc(func() { close(gate) })
+				}
+				done := make(chan contract.Exit, 1)
+				defer func() {
+					if release != nil {
+						release()
+					}
+					select {
+					case done <- contract.Exit{Signaled: true}:
+					default:
+					}
+				}()
+				cache := newCacheWithClock(t.TempDir(), nil, stalledBuildRunner{
+					done: done, stopErr: tc.stopErr, stopGate: gate,
+				}, contract.SystemClock{})
+				build := cache.attemptCache(t.TempDir()).public
+				custody := filepath.Join(build.root, stepFile)
+				if err := os.MkdirAll(build.root, 0700); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				finished := make(chan error, 1)
+				go func() {
+					_, err := build.runStep(ctx, contract.ProcessSpec{
+						Ref: contract.AttemptRef{Job: "env-test"}, Dirs: contract.AttemptDirs{Root: build.root},
+					}, custody)
+					finished <- err
+				}()
+				if tc.stopErr == nil {
+					synctest.Wait()
+					if reports := cache.Leftovers(); len(reports) != 0 {
+						t.Fatalf("a prompt stop is still possible: %+v", reports)
+					}
+					time.Sleep(reportBuildStopAfter)
+				}
+				synctest.Wait()
+				reports := cache.Leftovers()
+				if len(reports) != 1 || reports[0].NeedsOperator != (tc.stopErr != nil) || reports[0].Name != "env-test" || !strings.Contains(reports[0].Reason, tc.reason) {
+					t.Fatalf("build custody hold missing: %+v", reports)
+				}
+				select {
+				case err := <-finished:
+					t.Fatalf("reported stop released the build early: %v", err)
+				default:
+				}
+				if _, err := os.Stat(custody); err != nil {
+					t.Fatalf("reported stop removed custody: %v", err)
+				}
+				done <- contract.Exit{Signaled: true}
+				if gate != nil {
+					synctest.Wait()
+					select {
+					case err := <-finished:
+						t.Fatalf("exit raced a stop still in progress: %v", err)
+					default:
+					}
+					release()
+				}
+				if err := <-finished; !errors.Is(err, context.Canceled) {
+					t.Fatalf("settled build lost cancellation: %v", err)
+				}
+				if reports := cache.Leftovers(); len(reports) != 0 {
+					t.Fatalf("confirmed exit left a cleanup report: %+v", reports)
+				}
+				if _, err := os.Stat(custody); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("confirmed exit left a custody file: %v", err)
+				}
+			})
+		})
 	}
 }
