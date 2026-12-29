@@ -148,8 +148,8 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	p.takes(r)
-	r.block = p.blocked(r, lane, pending)
 	r.missing = v.MissingBeforeGrant(isPrivate(j.v, v), m.v, m.v.Ready)
+	r.block = p.blocked(r, lane, pending)
 	if r.missing != nil {
 		if broke := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); broke != "" {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)

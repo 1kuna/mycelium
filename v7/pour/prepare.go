@@ -352,6 +352,7 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	}
 	state := v.Environments[r.missing.Key]
 	_, yields := p.out.Yields[v.ID]
+	hold := m.breaks(r)
 	again := state.ShortRAM > 0 && state.RetryRAM != nil
 	room := p.unclaimed(m) > 0 && !state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil)))
 	if again {
@@ -364,6 +365,8 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 		return cmp.Or(m.block.Detail, "the machine takes no work now")
 	case state.Cause.BuildRepairDetail() != "":
 		return state.Cause.BuildRepairDetail()
+	case hold != nil && hold.trying:
+		return "another setup is trying the machine"
 	case !again && state.WaitingToRetry(p.now, v.Sample):
 		return cmp.Or(state.Detail, "waiting to try the build again")
 	case state.State == contract.EnvironmentBuilding:

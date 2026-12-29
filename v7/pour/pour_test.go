@@ -2455,7 +2455,7 @@ func TestSetupFailuresStayWithTheirRecipe(t *testing.T) {
 
 func TestSidecarSetupFailureDoesNotHoldMainRecipe(t *testing.T) {
 	w := newWorld(box("a", 16, 64, "darwin"))
-	for _, id := range []string{"failed-1", "failed-2", "sidecar", "main"} {
+	for _, id := range []string{"failed-1", "failed-2", "failed-3", "sidecar", "main"} {
 		j := work(id, time.Minute, 1, 1, "darwin")
 		v := &j.v.Variants[0]
 		v.FirstRunHost = gb
@@ -2472,8 +2472,15 @@ func TestSidecarSetupFailureDoesNotHoldMainRecipe(t *testing.T) {
 	}
 	p := New().Plan(w.snapshot())
 	if len(p.Starts) != 1 || p.Starts[0].Job != "main" ||
-		!strings.Contains(p.Reasons["sidecar"].Detail, "2 jobs needing this environment") {
+		!strings.Contains(p.Reasons["sidecar"].Detail, "3 jobs needing this environment") {
 		t.Fatalf("want only the main recipe to start: starts %+v, sidecar reason %+v", p.Starts, p.Reasons["sidecar"])
+	}
+	for _, id := range []string{"failed-1", "failed-2", "failed-3"} {
+		w.jobs[id].v.Refusals[0].Recipe = ""
+	}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 2 {
+		t.Fatalf("ambiguous failures of one recipe set should only hold those jobs: starts %+v, reasons %+v", p.Starts, p.Reasons)
 	}
 }
 
@@ -2513,6 +2520,33 @@ func TestSuccessfulSetupClearsMachineHold(t *testing.T) {
 	p = New().Plan(w.snapshot())
 	if len(p.Starts) != 1 || p.Starts[0].Job != "new" {
 		t.Fatalf("a new recipe should start after setup worked: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+}
+
+func TestSetupProbeGoesToFreshRecipeBesideUnrelatedBuild(t *testing.T) {
+	m := box("a", 16, 64, "darwin")
+	m.Environments = map[string]contract.EnvironmentPreparation{"unrelated": {State: contract.EnvironmentBuilding}}
+	w := newWorld(m)
+	for i := range 3 {
+		id := fmt.Sprint("retry-", i)
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost, v.Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: id,
+			Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now.Add(-2 * time.Minute), After: time.Minute,
+			Worker: m.Worker()}}
+		w.submit(j)
+	}
+	for _, id := range []string{"fresh", "next"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		j.v.Project = "less-senior"
+		j.v.Variants[0].FirstRunHost, j.v.Variants[0].Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		w.submit(j)
+	}
+	w.usage["less-senior"] = 1000
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "fresh" {
+		t.Fatalf("want one probe using the first untried recipe: starts %+v, reasons %+v", p.Starts, p.Reasons)
 	}
 }
 

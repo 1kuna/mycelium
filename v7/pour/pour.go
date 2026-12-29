@@ -40,18 +40,28 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 // pour gives every waiting job its place, or its reason to wait.
 func (p *pass) pour() {
 	p.forestall()
+	var setupProbes []*machine
+	for _, m := range p.machines {
+		if b := m.brokenMachine; b != nil && !b.trying && !p.now.Before(b.last.Add(contract.EnvironmentRetryDelay)) {
+			setupProbes = append(setupProbes, m)
+		}
+	}
 	for i := 0; i < len(p.waiting); {
 		tier := p.waiting[i:]
 		if n := slices.IndexFunc(tier, func(j *job) bool { return j.tier != tier[0].tier }); n > 0 {
 			tier = tier[:n]
 		}
 		i += len(tier)
-		for _, j := range tier {
+		tried := map[*machine]bool{}
+		for k, j := range tier {
 			// Work that made room for another job lets it have that room first.
 			if u := p.jobs[j.v.YieldTo]; u != nil && u.pos > j.pos && u.tier == j.tier && !u.placed && u.waits() {
 				p.place(u)
 			}
 			if !j.placed {
+				if len(setupProbes) > 0 {
+					p.preferFreshSetup(j, tier[k+1:], setupProbes, tried)
+				}
 				p.place(j)
 			}
 		}

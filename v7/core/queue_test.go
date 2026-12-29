@@ -2917,6 +2917,66 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 	}
 }
 
+func TestQueuedJobsKeepTheirActiveBuildDuringSetupHold(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	const recipe = "shared-recipe"
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{
+			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
+			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30, Extension: "fixture-extension",
+			Environment: &contract.EnvironmentRecipe{Key: recipe, Backend: "npm", LockFile: "package-lock.json"},
+		}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
+	check := func(report contract.EnvironmentPreparation) contract.CheckinReply {
+		t.Helper()
+		environments := map[string]contract.EnvironmentPreparation{}
+		if report.State != "" {
+			environments[recipe] = report
+		}
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{
+			Machine: "m1", Session: "s1", Inventory: &inv, Prewarm: true, PrewarmReceipts: true, Environments: environments,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
+				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
+			}},
+		})
+		must(t, err)
+		return reply
+	}
+	empty := contract.EnvironmentPreparation{}
+	check(empty)
+	first, second := e.submit(spec("one")), e.submit(spec("two"))
+	for attempt := 1; attempt <= 2; attempt++ {
+		e.tick()
+		offer := check(empty)
+		if offer.PrepareKey != recipe || offer.PrepareID == "" {
+			t.Fatalf("build %d not offered: %+v", attempt, offer)
+		}
+		e.clock.Advance(time.Second)
+		check(contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: offer.PrepareID})
+		e.tick()
+		check(contract.EnvironmentPreparation{
+			State: contract.EnvironmentFailed, PrepareID: offer.PrepareID,
+			Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+				DetailCode: contract.BuildDiagnosticNetwork, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticNetwork)},
+		})
+		e.tick()
+		for _, id := range []string{first.ID, second.ID} {
+			if losses := e.job(id).Losses; losses != attempt {
+				t.Errorf("job %s has %d losses after build %d", id, losses, attempt)
+			}
+		}
+		e.clock.Advance(contract.EnvironmentRetryDelay + time.Second)
+		check(empty)
+	}
+}
+
 func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

@@ -2,6 +2,7 @@ package pour
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -9,10 +10,11 @@ import (
 
 // broken paces repeated setup failures for one recipe or a machine.
 type broken struct {
-	detail string
-	last   time.Time // the latest failure
-	jobs   int
-	trying bool // a job is finding out now whether it works again
+	detail  string
+	last    time.Time // the latest failure
+	jobs    int
+	trying  bool            // a job is finding out now whether it works again
+	recipes map[string]bool // recipes implicated in a machine-wide hold
 }
 
 // soloRecipe lets an older refusal identify the recipe only when the
@@ -28,11 +30,11 @@ func soloRecipe(v contract.Variant) string {
 }
 
 func (p *pass) brokenSetups(m *machine) {
-	type failure struct{ recipe, reason string }
+	type failure struct{ recipe, reason, candidates string }
 	type across struct {
 		broken
-		recipes map[string]bool
-		lastJob int
+		lastJob   int
+		ambiguous map[string]bool
 	}
 	ways := map[failure]*broken{}
 	wide := map[string]*across{}
@@ -59,34 +61,53 @@ func (p *pass) brokenSetups(m *machine) {
 			if f.Kind != contract.RefusedSetup || !f.Recent(m.v.Worker(), p.now) {
 				continue
 			}
-			recipe := f.Recipe
+			recipe, candidates := f.Recipe, ""
 			if recipe == "" {
-				recipe = soloRecipe(x.ForInventory(m.v.Inventory))
+				v := x.ForInventory(m.v.Inventory)
+				if !v.HasEnvironment() {
+					continue
+				}
+				recipe = soloRecipe(v)
+				if recipe == "" {
+					var keys []string
+					eachRecipe(&v, func(r *contract.EnvironmentRecipe) { keys = append(keys, r.Key) })
+					slices.Sort(keys)
+					candidates = strings.Join(slices.Compact(keys), "\x00")
+				}
 			}
-			if recipe == "" || m.v.SetUp[recipe].After(f.At) {
+			if m.v.SetUp[recipe].After(f.At) {
 				continue
 			}
-			key := failure{recipe, f.Reason}
+			key := failure{recipe, f.Reason, candidates}
 			if slices.Contains(counted, key) {
 				continue
 			}
 			counted = append(counted, key)
-			b := ways[key]
-			if b == nil {
-				b = &broken{detail: f.Reason}
-				ways[key] = b
+			if recipe != "" {
+				b := ways[key]
+				if b == nil {
+					b = &broken{detail: f.Reason}
+					ways[key] = b
+				}
+				b.jobs++
+				b.last = later(b.last, f.At)
 			}
-			b.jobs++
-			b.last = later(b.last, f.At)
-			if lastSuccess.After(f.At) || p.setupFailedElsewhere(v, x, f, recipe) {
+			if lastSuccess.After(f.At) || recipe != "" && p.setupFailedElsewhere(v, x, f, recipe) {
 				continue
 			}
 			w := wide[f.Reason]
 			if w == nil {
-				w = &across{broken: broken{detail: f.Reason}, recipes: map[string]bool{}, lastJob: -1}
+				w = &across{broken: broken{detail: f.Reason, recipes: map[string]bool{}}, lastJob: -1}
 				wide[f.Reason] = w
 			}
-			w.recipes[recipe] = true
+			if recipe != "" {
+				w.recipes[recipe] = true
+			} else {
+				if w.ambiguous == nil {
+					w.ambiguous = map[string]bool{}
+				}
+				w.ambiguous[candidates] = true
+			}
 			w.last = later(w.last, f.At)
 			if w.lastJob != i {
 				w.jobs++
@@ -107,7 +128,8 @@ func (p *pass) brokenSetups(m *machine) {
 	}
 	for _, w := range wide {
 		// One broken recipe or a pair of them is weak evidence about the machine.
-		if w.jobs >= 3 && len(w.recipes) >= 3 && w.stronger(m.brokenMachine) {
+		// An ambiguous launch failure can pace the machine but cannot name a recipe.
+		if w.jobs >= 3 && len(w.recipes)+len(w.ambiguous) >= 3 && w.stronger(m.brokenMachine) {
 			m.brokenMachine = &w.broken
 		}
 	}
@@ -118,9 +140,9 @@ func (p *pass) brokenSetups(m *machine) {
 		if b := m.broken[key]; b != nil {
 			b.trying = true
 		}
-	}
-	if b := m.brokenMachine; b != nil {
-		b.trying = len(m.build.active) > 0
+		if b := m.brokenMachine; b != nil && b.recipes[key] {
+			b.trying = true
+		}
 	}
 	for i := range m.v.Running {
 		a := &m.v.Running[i]
@@ -183,16 +205,23 @@ func eachRecipe(v *contract.Variant, visit func(*contract.EnvironmentRecipe)) {
 	}
 }
 
+func (r *route) needsRecipe(recipe *contract.EnvironmentRecipe) bool {
+	return recipe.Key != "" && (!slices.Contains(r.m.v.Ready, recipe.Key) ||
+		!r.v.ReusesRecipe(recipe, isPrivate(r.j.v, r.v), r.m.v))
+}
+
 // breaks is what keeps r from being set up, or nil. Work someone waits on
 // can try regardless, and a recipe that's already ready needs no probe.
 func (m *machine) breaks(r *route) *broken {
 	if urgent(r.j) || m.brokenMachine == nil && len(m.broken) == 0 {
 		return nil
 	}
-	private := isPrivate(r.j.v, r.v)
+	if r.missing != nil && slices.Contains(m.build.active, r.missing.Key) {
+		return nil // joining a build already under way is not another attempt
+	}
 	var hold *broken
 	eachRecipe(r.v, func(recipe *contract.EnvironmentRecipe) {
-		if recipe.Key == "" || slices.Contains(m.v.Ready, recipe.Key) && r.v.ReusesRecipe(recipe, private, m.v) {
+		if !r.needsRecipe(recipe) {
 			return
 		}
 		b := m.broken[recipe.Key]
@@ -204,4 +233,55 @@ func (m *machine) breaks(r *route) *broken {
 		}
 	})
 	return hold
+}
+
+// Give an unused machine-wide probe to an untried recipe before a retry
+// in the same tier. Ordinary placement still chooses where the job goes.
+func (p *pass) preferFreshSetup(j *job, later []*job, machines []*machine, tried map[*machine]bool) {
+	if len(later) == 0 || !j.v.Ready || j.v.Reason != nil || j.owed || urgent(j) || p.limit(j.v) != "" {
+		return
+	}
+	for _, m := range machines {
+		if m.brokenMachine.trying || tried[m] {
+			continue
+		}
+		if !p.setupProbe(j, m, true) {
+			continue
+		}
+		tried[m] = true
+		for _, next := range later {
+			if !next.placed && next.v.Ready && next.v.Reason == nil && !urgent(next) && p.limit(next.v) == "" && p.setupProbe(next, m, false) {
+				p.place(next)
+				break
+			}
+		}
+	}
+}
+
+func (p *pass) setupProbe(j *job, m *machine, retry bool) bool {
+	for vi := range j.v.Variants {
+		r := p.route(j, vi, m)
+		if r.never != "" || r.block != nil || r.trial || r.worse || m.breaks(r) != m.brokenMachine {
+			continue
+		}
+		f := j.v.Refusals.Launch(m.v.ID, contract.VariantKeyOn(*r.v, m.v.Inventory.KindFor(r.v.Target)))
+		recent := f.Kind == contract.RefusedSetup && f.Recent(m.v.Worker(), p.now)
+		failed := recent && f.Recipe == ""
+		eachRecipe(r.v, func(recipe *contract.EnvironmentRecipe) {
+			if (r.missing == nil || r.missing.Key == recipe.Key) && r.needsRecipe(recipe) {
+				failed = failed || m.brokenMachine.recipes[recipe.Key] || recent && f.Recipe == recipe.Key
+			}
+		})
+		if failed != retry {
+			continue
+		}
+		if r.missing != nil {
+			if (len(m.disk.vols) == 0 || m.disk.fits(r.writes, false)) && p.canBuild(j, r) {
+				return true
+			}
+		} else if _, ok := p.canStart(r); ok {
+			return true
+		}
+	}
+	return false
 }
