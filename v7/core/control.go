@@ -437,15 +437,26 @@ func (q *Queue) leave(machine string, now bool) (bool, error) {
 		return false, apiErr(404, contract.CodeMachineUnknown, "machine is unknown")
 	}
 	if q.departed(machine) {
-		// Forget the inventory only. Any surviving reservation still
-		// belongs to this ID and needs exact release if it ever returns.
+		// Any surviving reservation still belongs to this ID and needs
+		// exact release if it ever returns.
+		var waived []string
 		err := q.tx(func(w *txn) error {
 			w.reportFence = machine
-			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
+			w.extra = append(w.extra, func(tx *store.Tx) (err error) {
+				waived, err = tx.DeleteMachine(machine)
+				return err
+			})
 			w.kick = true
 			return nil
 		})
 		if err == nil {
+			for _, id := range waived {
+				if current := q.attempts[id]; current != nil {
+					a := *current
+					a.DeletionWaived = true
+					q.attempts[id] = &a
+				}
+			}
 			delete(q.machines, machine)
 			q.contactMu.Lock()
 			delete(q.contacts, machine)

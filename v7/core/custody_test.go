@@ -808,11 +808,34 @@ func TestEphemeralGrantLostBeforeStaging(t *testing.T) {
 				if got.WorkerDataPending[1] != c.Machine || got.WorkerDataDeletions[1].Verified {
 					t.Fatalf("staged attempt lost its deletion obligation: %+v", got.WorkerDataDeletions)
 				}
-				return
+			} else {
+				receipt := got.WorkerDataDeletions[1]
+				if !receipt.Verified || !receipt.NothingHeld || receipt.Machine != c.Machine || len(receipt.Removed) != 0 || len(got.WorkerDataPending) != 0 {
+					t.Fatalf("receipt %+v, pending %v", receipt, got.WorkerDataPending)
+				}
 			}
-			receipt := got.WorkerDataDeletions[1]
-			if !receipt.Verified || !receipt.NothingHeld || receipt.Machine != c.Machine || len(receipt.Removed) != 0 || len(got.WorkerDataPending) != 0 {
-				t.Fatalf("receipt %+v, pending %v", receipt, got.WorkerDataPending)
+			_, err := e.q.Cancel(e.ctx, j.ID)
+			must(t, err)
+			e.clock.Advance(RecordRetention + time.Second)
+			must(t, e.q.PruneRecords(e.ctx))
+			e.reopen()
+			if _, err := e.q.Job(e.ctx, j.ID); code(err) != contract.CodeJobUnknown {
+				t.Fatalf("expired withdrawn job lookup: %v", err)
+			}
+			must(t, e.q.db.Read(func(tx *store.Tx) error {
+				d, ok, err := tx.ExpiredDeletion(ref)
+				if ok != (delivery == "reported staging") || ok && d.Machine != c.Machine {
+					t.Fatalf("expired staging obligation: %+v present=%v", d, ok)
+				}
+				return err
+			}))
+			if delivery == "reported staging" {
+				c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseReleased, PrivateData: true,
+					Deletion: &contract.DeletionReceipt{Machine: c.Machine, At: e.clock.Now(), Verified: true,
+						Removed: []string{"attempt_tree", "custody_payload"}}}}
+				if reply := send(); !slices.Contains(reply.DeletionAcks, ref) {
+					t.Fatalf("withdrawn staged attempt's receipt: %+v", reply)
+				}
 			}
 		})
 	}
