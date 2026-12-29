@@ -2453,10 +2453,73 @@ func TestSetupFailuresStayWithTheirRecipe(t *testing.T) {
 	}
 }
 
+func TestSidecarSetupFailureDoesNotHoldMainRecipe(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "darwin"))
+	for _, id := range []string{"failed-1", "failed-2", "sidecar", "main"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost = gb
+		v.Environment = &contract.EnvironmentRecipe{Key: "main"}
+		if id != "main" {
+			v.SidecarEnvironments = []contract.EnvironmentRecipe{{Key: "sidecar"}}
+		}
+		if strings.HasPrefix(id, "failed") {
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: "sidecar",
+				Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now, After: time.Minute,
+				Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
+		}
+		w.submit(j)
+	}
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "main" ||
+		!strings.Contains(p.Reasons["sidecar"].Detail, "2 jobs needing this environment") {
+		t.Fatalf("want only the main recipe to start: starts %+v, sidecar reason %+v", p.Starts, p.Reasons["sidecar"])
+	}
+}
+
+func TestSuccessfulSetupClearsMachineHold(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "darwin"))
+	for _, id := range []string{"failed-1", "failed-2", "failed-3", "new"} {
+		j := work(id, time.Minute, 1, 1, "darwin")
+		v := &j.v.Variants[0]
+		v.FirstRunHost, v.Environment = gb, &contract.EnvironmentRecipe{Key: id}
+		if id != "new" {
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(*v), Recipe: id,
+				Kind: contract.RefusedSetup, Reason: "installer failed", At: w.now, After: time.Minute,
+				Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
+		}
+		w.submit(j)
+	}
+	p := New().Plan(w.snapshot())
+	if len(p.Starts) != 0 || !strings.Contains(p.Reasons["new"].Detail, "different environments") {
+		t.Fatalf("want a machine-wide hold: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+	peer := box("b", 16, 64, "darwin")
+	w.machines = append(w.machines, peer)
+	w.jobs["new"].v.PinHost = "a"
+	for _, id := range []string{"failed-1", "failed-2", "failed-3"} {
+		job := w.jobs[id]
+		refusal := job.v.Refusals[0]
+		refusal.Machine, refusal.Worker = "b", peer.Worker()
+		job.v.Refusals = job.v.Refusals.With(refusal)
+	}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "new" {
+		t.Fatalf("matching failures on a peer should not implicate this machine: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+	w.machines = w.machines[:1]
+	w.now = w.now.Add(time.Second)
+	w.machines[0].SetUp = map[string]time.Time{"repaired": w.now}
+	p = New().Plan(w.snapshot())
+	if len(p.Starts) != 1 || p.Starts[0].Job != "new" {
+		t.Fatalf("a new recipe should start after setup worked: starts %+v, reason %+v", p.Starts, p.Reasons["new"])
+	}
+}
+
 // A machine that cannot set up one job after another is asked with one at a
 // time until that works. The rest go where there is room for them, and
 // production is not held up by what happened to others.
-func TestABrokenRecipeIsTriedWithOneJob(t *testing.T) {
+func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
 	t.Parallel()
 	a, b := box("a", 16, 64, "darwin"), box("b", 16, 64, "darwin")
 	w := newWorld(a, b)
@@ -2464,15 +2527,15 @@ func TestABrokenRecipeIsTriedWithOneJob(t *testing.T) {
 	full.v.Variants[0].FirstRunHost, full.v.PinHost = 60*gb, "b"
 	w.submit(full)
 	w.step(t, time.Second)
-	set := func(id string) *truth {
+	set := func(id string, i int) *truth {
 		j := work(id, 20*time.Minute, 1, 1, "darwin")
 		j.v.Variants[0].FirstRunHost = gb
-		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: fmt.Sprint("env", i%3)}
 		w.submit(j)
 		return j
 	}
 	for i := range 12 {
-		set(fmt.Sprintf("j%02d", i))
+		set(fmt.Sprintf("j%02d", i), i)
 	}
 	failed, elsewhere := 0, 0
 	step := func(broken bool) {
@@ -2500,7 +2563,7 @@ func TestABrokenRecipeIsTriedWithOneJob(t *testing.T) {
 	if failed > 13 {
 		t.Errorf("%d more tries in 80 s, want one a minute", failed-12)
 	}
-	prod := set("prod")
+	prod := set("prod", 0)
 	prod.v.Class, prod.v.PinHost = "production", "a"
 	step(false)
 	if prod.on == nil {
@@ -2533,7 +2596,7 @@ func TestReadyEnvironmentsDoNotShowThatSetupsWork(t *testing.T) {
 			w.submit(j)
 		}
 		for i := range 12 {
-			add(fmt.Sprintf("j%02d", i), "env", 20*time.Minute)
+			add(fmt.Sprintf("j%02d", i), fmt.Sprint("env", i%3), 20*time.Minute)
 		}
 		failed, ran := 0, 0
 		for i := range 120 {
@@ -2571,7 +2634,7 @@ func TestShortJobsShowThatSetupsWork(t *testing.T) {
 	for i := range 100 {
 		j := work(fmt.Sprintf("j%02d", i), 3*time.Second, 1, 1, "darwin")
 		j.v.Variants[0].FirstRunHost = gb
-		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: fmt.Sprint("env", i)}
 		if i < 12 {
 			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(j.v.Variants[0]), Kind: contract.RefusedSetup, Reason: "the installer could not start",
 				At: until.Add(-time.Minute), After: time.Minute, Times: 1, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}

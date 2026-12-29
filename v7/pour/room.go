@@ -46,6 +46,8 @@ type machine struct {
 	took    []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
 	likes   map[*job]sizes
 	cpuPeak int64 // largest recent measured CPU peak for an enforced trial
+
+	brokenMachine *broken
 }
 
 type card struct {
@@ -171,7 +173,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
 	m.block, m.refresh = p.blockOf(m)
-	m.broken = p.brokenSetups(m)
+	p.brokenSetups(m)
 	m.tally()
 	return m
 }

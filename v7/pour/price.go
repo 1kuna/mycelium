@@ -524,7 +524,11 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if b := m.breaks(r); b != nil {
 		if until := b.last.Add(contract.EnvironmentRetryDelay); b.trying || until.After(p.now) {
 			until = later(until, soon)
-			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d jobs in a row could not be set up here, so one is tried at a time. %s", b.jobs, b.detail))
+			scope := "jobs needing this environment could not be set up"
+			if b == m.brokenMachine {
+				scope = "jobs needing different environments could not be set up on this machine"
+			}
+			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d %s, so one is tried at a time. %s", b.jobs, scope, b.detail))
 		}
 	}
 	for _, f := range j.RefusedBy(m.v, contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))) {

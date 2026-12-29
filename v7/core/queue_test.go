@@ -2925,8 +2925,9 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 		return []contract.Variant{{
 			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
 			CPUCores: 1, Cards: 1, MinDeviceBytes: 1 << 30,
-			Extension:   "fixture-extension",
-			Environment: &contract.EnvironmentRecipe{Key: "locked-recipe", Backend: "npm", LockFile: "package-lock.json"},
+			Extension:           "fixture-extension",
+			Environment:         &contract.EnvironmentRecipe{Key: "main-recipe"},
+			SidecarEnvironments: []contract.EnvironmentRecipe{{Key: "locked-recipe", Backend: "npm", LockFile: "package-lock.json"}},
 		}}, nil
 	}
 	e.reopen()
@@ -2939,7 +2940,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	var staleFor string
 	check := func(host string) contract.CheckinReply {
 		t.Helper()
-		req := contract.Checkin{Machine: host, Session: "session-" + host, Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
+		req := contract.Checkin{Machine: host, Session: "session-" + host, Inventory: &inv, Prewarm: true, PrewarmReceipts: true, Ready: []string{"main-recipe"},
 			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
 				{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30},
 				{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30},
@@ -3036,6 +3037,13 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 		t.Fatalf("replayed background failure charged a retry after restart: %+v", got)
 	} else if c := got.ExecutionCause; c == nil || c.BuildSeconds == nil || *c.BuildSeconds != 1.5 {
 		t.Fatalf("lost failed build time after restart: %+v", c)
+	}
+	for _, view := range e.snapshot().Jobs {
+		if view.ID == j.ID && !slices.ContainsFunc(view.Refusals, func(r contract.Refusal) bool {
+			return r.Kind == contract.RefusedSetup && r.Recipe == "locked-recipe"
+		}) {
+			t.Fatalf("failed sidecar recipe was lost after restart: %+v", view.Refusals)
+		}
 	}
 	if got := e.job(later.ID); got.Losses != 0 {
 		t.Fatalf("a later job inherited an unrelated failure: %+v", got)

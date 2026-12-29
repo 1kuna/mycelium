@@ -108,6 +108,7 @@ func (q *Queue) settleBuilds(w *txn) {
 
 func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 	if p.BuildElapsed > 0 {
+		q.machines[id].noteSetUp(p.Key, w.now)
 		// The plan retires this receipt once, even when several jobs
 		// share it or the successful check-in was delivered twice.
 		w.obs = append(w.obs, contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
@@ -159,7 +160,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 				w.job(jid).Cause = failure
 				w.note(jid, detail+failure.BuildTiming())
 			} else {
-				q.retryEnvironmentBuild(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
+				q.retryEnvironmentBuild(w, w.job(jid), id, p.Key, q.variantsUsing(jid, id, p.Key), failure)
 			}
 		}
 	}

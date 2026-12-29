@@ -7,8 +7,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// broken is a recipe that failed to set up the same way for several jobs
-// on a machine, with no successful setup since.
+// broken paces repeated setup failures for one recipe or a machine.
 type broken struct {
 	detail string
 	last   time.Time // the latest failure
@@ -16,27 +15,55 @@ type broken struct {
 	trying bool // a job is finding out now whether it works again
 }
 
-func environment(v *contract.Variant) string {
-	if v.Environment == nil {
-		return ""
+// soloRecipe lets an older refusal identify the recipe only when the
+// variant has exactly one. A legacy refusal with sidecars can be ambiguous.
+func soloRecipe(v contract.Variant) string {
+	if v.Environment == nil && len(v.SidecarEnvironments) == 1 {
+		return v.SidecarEnvironments[0].Key
 	}
-	return v.Environment.Key
+	if v.Environment != nil && len(v.SidecarEnvironments) == 0 {
+		return v.Environment.Key
+	}
+	return ""
 }
 
-func (p *pass) brokenSetups(m *machine) map[string]*broken {
+func (p *pass) brokenSetups(m *machine) {
 	type failure struct{ recipe, reason string }
+	type across struct {
+		broken
+		recipes map[string]bool
+		lastJob int
+	}
 	ways := map[failure]*broken{}
+	wide := map[string]*across{}
+	var lastSuccess time.Time
+	for _, at := range m.v.SetUp {
+		lastSuccess = later(lastSuccess, at)
+	}
+	for i := range m.v.Running {
+		a := &m.v.Running[i]
+		j := p.jobs[a.Ref.Job]
+		if a.Prepare && !a.Launching && j != nil && a.Variant >= 0 && a.Variant < len(j.v.Variants) && j.v.Variants[a.Variant].HasEnvironment() {
+			lastSuccess = later(lastSuccess, a.StartedAt.Add(-a.RunBeforeReport))
+		}
+	}
 	for i := range p.s.Jobs {
 		v := &p.s.Jobs[i]
+		if len(v.Refusals) == 0 {
+			continue
+		}
 		var counted []failure
 		for k := range v.Variants {
-			x := &v.Variants[k]
-			recipe := environment(x)
-			if recipe == "" {
+			x := v.Variants[k]
+			f := v.Refusals.Launch(m.v.ID, contract.VariantKeyOn(x, m.v.Inventory.KindFor(x.Target)))
+			if f.Kind != contract.RefusedSetup || !f.Recent(m.v.Worker(), p.now) {
 				continue
 			}
-			f := v.Refusals.Launch(m.v.ID, contract.VariantKeyOn(*x, m.v.Inventory.KindFor(x.Target)))
-			if f.Kind != contract.RefusedSetup || !f.Recent(m.v.Worker(), p.now) || m.v.SetUp[recipe].After(f.At) {
+			recipe := f.Recipe
+			if recipe == "" {
+				recipe = soloRecipe(x.ForInventory(m.v.Inventory))
+			}
+			if recipe == "" || m.v.SetUp[recipe].After(f.At) {
 				continue
 			}
 			key := failure{recipe, f.Reason}
@@ -51,23 +78,49 @@ func (p *pass) brokenSetups(m *machine) map[string]*broken {
 			}
 			b.jobs++
 			b.last = later(b.last, f.At)
+			if lastSuccess.After(f.At) || p.setupFailedElsewhere(v, x, f, recipe) {
+				continue
+			}
+			w := wide[f.Reason]
+			if w == nil {
+				w = &across{broken: broken{detail: f.Reason}, recipes: map[string]bool{}, lastJob: -1}
+				wide[f.Reason] = w
+			}
+			w.recipes[recipe] = true
+			w.last = later(w.last, f.At)
+			if w.lastJob != i {
+				w.jobs++
+				w.lastJob = i
+			}
 		}
 	}
-	var byRecipe map[string]*broken
 	for key, b := range ways {
 		if b.jobs < 2 {
 			continue
 		}
-		if byRecipe == nil {
-			byRecipe = map[string]*broken{}
+		if m.broken == nil {
+			m.broken = map[string]*broken{}
 		}
-		if old := byRecipe[key.recipe]; old == nil || b.jobs > old.jobs ||
-			b.jobs == old.jobs && (b.last.After(old.last) || b.last.Equal(old.last) && b.detail < old.detail) {
-			byRecipe[key.recipe] = b
+		if b.stronger(m.broken[key.recipe]) {
+			m.broken[key.recipe] = b
 		}
 	}
-	if len(byRecipe) == 0 {
-		return nil
+	for _, w := range wide {
+		// One broken recipe or a pair of them is weak evidence about the machine.
+		if w.jobs >= 3 && len(w.recipes) >= 3 && w.stronger(m.brokenMachine) {
+			m.brokenMachine = &w.broken
+		}
+	}
+	if m.brokenMachine == nil && len(m.broken) == 0 {
+		return
+	}
+	for _, key := range m.build.active {
+		if b := m.broken[key]; b != nil {
+			b.trying = true
+		}
+	}
+	if b := m.brokenMachine; b != nil {
+		b.trying = len(m.build.active) > 0
 	}
 	for i := range m.v.Running {
 		a := &m.v.Running[i]
@@ -75,25 +128,80 @@ func (p *pass) brokenSetups(m *machine) map[string]*broken {
 		if j == nil || !a.Prepare || a.Variant < 0 || a.Variant >= len(j.v.Variants) {
 			continue
 		}
-		recipe := environment(&j.v.Variants[a.Variant])
-		b := byRecipe[recipe]
-		if b == nil {
-			continue
-		}
+		v := j.v.Variants[a.Variant].ForInventory(m.v.Inventory)
+		recipe := soloRecipe(v)
 		if a.Launching {
-			b.trying = b.trying || !a.Exited
-		} else if a.StartedAt.Add(-a.RunBeforeReport).After(b.last) {
-			delete(byRecipe, recipe) // a setup worked, though the queue restarted since
+			if !a.Exited && v.HasEnvironment() {
+				if b := m.brokenMachine; b != nil {
+					b.trying = true
+				}
+				eachRecipe(&v, func(r *contract.EnvironmentRecipe) {
+					if b := m.broken[r.Key]; b != nil {
+						b.trying = true
+					}
+				})
+			}
+		} else if b := m.broken[recipe]; b != nil && a.StartedAt.Add(-a.RunBeforeReport).After(b.last) {
+			delete(m.broken, recipe) // a setup worked, though the queue restarted since
 		}
 	}
-	return byRecipe
 }
 
-// breaks is what keeps r's job from being set up on m, or nil. Work someone
-// waits on is not held up by what happened to other jobs.
-func (m *machine) breaks(r *route) *broken {
-	if b := m.broken[environment(r.v)]; b != nil && !urgent(r.j) && !r.v.Prepared(isPrivate(r.j.v, r.v), m.v) {
-		return b
+// The same recipe failing the same way on a peer is evidence about the
+// recipe or a shared dependency. It cannot establish a machine-wide hold.
+func (p *pass) setupFailedElsewhere(j *contract.JobView, v contract.Variant, local contract.Refusal, recipe string) bool {
+	for _, refusal := range j.Refusals {
+		if refusal.Machine == local.Machine || refusal.Kind != contract.RefusedSetup || refusal.Reason != local.Reason ||
+			refusal.Recipe != "" && refusal.Recipe != recipe {
+			continue
+		}
+		for i := range p.s.Machines {
+			peer := &p.s.Machines[i]
+			if peer.ID != refusal.Machine || !refusal.Recent(peer.Worker(), p.now) || peer.SetUp[recipe].After(refusal.At) {
+				continue
+			}
+			if refusal.Recipe == recipe || refusal.Variant == contract.VariantKeyOn(v, peer.Inventory.KindFor(v.Target)) &&
+				soloRecipe(v.ForInventory(peer.Inventory)) == recipe {
+				return true
+			}
+		}
 	}
-	return nil
+	return false
+}
+
+func (b *broken) stronger(old *broken) bool {
+	return old == nil || b.jobs > old.jobs ||
+		b.jobs == old.jobs && (b.last.After(old.last) || b.last.Equal(old.last) && b.detail < old.detail)
+}
+
+func eachRecipe(v *contract.Variant, visit func(*contract.EnvironmentRecipe)) {
+	if v.Environment != nil {
+		visit(v.Environment)
+	}
+	for i := range v.SidecarEnvironments {
+		visit(&v.SidecarEnvironments[i])
+	}
+}
+
+// breaks is what keeps r from being set up, or nil. Work someone waits on
+// can try regardless, and a recipe that's already ready needs no probe.
+func (m *machine) breaks(r *route) *broken {
+	if urgent(r.j) || m.brokenMachine == nil && len(m.broken) == 0 {
+		return nil
+	}
+	private := isPrivate(r.j.v, r.v)
+	var hold *broken
+	eachRecipe(r.v, func(recipe *contract.EnvironmentRecipe) {
+		if recipe.Key == "" || slices.Contains(m.v.Ready, recipe.Key) && r.v.ReusesRecipe(recipe, private, m.v) {
+			return
+		}
+		b := m.broken[recipe.Key]
+		if m.brokenMachine != nil {
+			b = m.brokenMachine
+		}
+		if b != nil && (hold == nil || b.trying && !hold.trying || b.trying == hold.trying && b.last.After(hold.last)) {
+			hold = b
+		}
+	})
+	return hold
 }

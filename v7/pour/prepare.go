@@ -290,6 +290,9 @@ func (p *pass) claimToBuild(c *claim) {
 func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation, lost []contract.LostBuilder) {
 	m, v, trial := best.m, best.m.v, j.tier == contract.TrialTier
 	replaces := p.replaces(j, best)
+	if b := m.breaks(best); b != nil {
+		b.trying = true
+	}
 	if p.out.Build(v.ID, best.missing.Key) == nil {
 		if !trial {
 			m.build.key = best.missing.Key

@@ -685,7 +685,7 @@ var plainReasons = map[string]string{
 	contract.ReasonMachineOff:          "the computer it needs is switched off for work",
 	contract.ReasonCustodyUnconfirmed:  "making sure its last run has really stopped",
 	contract.ReasonOwnerBusy:           "someone is using the computer it needs",
-	contract.ReasonProjectLimit:        "its project is at its own limit",
+	contract.ReasonProjectLimit:        "its fan-out is at its concurrency limit",
 	contract.ReasonLaunchFailure:       "it couldn't start on the computer it needs",
 	contract.ReasonStorageDown:         "the storage it needs can't be reached",
 }
