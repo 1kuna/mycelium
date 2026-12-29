@@ -109,7 +109,7 @@ func TestProductionDelivery(t *testing.T) {
 	}
 }
 
-func TestProductionLinger(t *testing.T) {
+func TestProductionHandoffExceptions(t *testing.T) {
 	w := newWorld(box("a", 8, 32, "linux"))
 	w.submit(work("local", time.Minute, 1, 1, "linux"))
 	s := w.snapshot()
@@ -119,7 +119,7 @@ func TestProductionLinger(t *testing.T) {
 		t.Fatal("started during upload")
 	}
 	m.Running = nil
-	m.LastProductionEnd = s.Now
+	m.PendingProduction = true
 	v := &s.Jobs[0]
 	v.Queued = s.Now.Add(-2 * time.Hour)
 	v.WaitingSince = s.Now
@@ -145,9 +145,54 @@ func TestProductionLinger(t *testing.T) {
 	}
 	v.Running = nil
 	v.WaitingSince = s.Now
-	s.Now = limit
+	m.PendingProduction = false
+	m.LastProductionEnd = s.Now // a persisted end from an older queue does not reserve capacity
 	if len(New().Plan(s).Starts) != 1 {
-		t.Fatal("failed to reopen")
+		t.Fatal("a completed production job still held ordinary work")
+	}
+}
+
+func TestProductionHandoffReopensWhenItClears(t *testing.T) {
+	w := newWorld(box("a", 8, 32, "linux"))
+	cpu := work("ordinary", time.Minute, 1, 1, "linux")
+	cpu.v.Variants[0].FirstRunHost = gb
+	w.submit(cpu)
+	s := w.snapshot()
+	ordinaryGrant := New().Plan(s).Starts[0]
+	next := work("next", time.Minute, 1, 1, "linux").v
+	next.Class, next.Ready, next.Upstream = "production", false, "producer"
+	next.Variants[0].FirstRunHost = gb
+	s.Jobs = append(s.Jobs, next)
+	m := &s.Machines[0]
+	m.Running = []contract.RunningAttempt{{
+		Ref: contract.AttemptRef{Job: "producer"}, Machine: "a", Class: "production",
+		Exited: true, Inactive: true, ExitedAt: s.Now,
+	}}
+	handoff := New().Plan(s)
+	if len(handoff.Starts) != 0 || handoff.Reasons[cpu.v.ID].Detail != productionWait ||
+		!slices.Equal(handoff.ProductionReservations[m.ID], []string{next.ID}) {
+		t.Fatalf("handoff lost its room: %+v", handoff)
+	}
+	checkin := *m
+	checkin.PendingProduction = true
+	if why, _ := (planner{}).Delivery(s.Now, s.Policy, checkin, s.Jobs).Check(ordinaryGrant); why != "waiting for production work" {
+		t.Fatalf("stale ordinary grant during handoff: %q", why)
+	}
+
+	m.Running = nil
+	m.LastProductionEnd = s.Now
+	s.Jobs[1].Ready = true
+	if pl := New().Plan(s); len(pl.Starts) != 1 || pl.Starts[0].Job != next.ID {
+		t.Fatalf("production did not start in the first ready pass: %+v", pl)
+	}
+	for _, state := range []contract.JobState{contract.StateSucceeded, contract.StateFailed} {
+		s.Jobs[1].State = state
+		if pl := New().Plan(s); len(pl.Starts) != 1 || pl.Starts[0].Job != cpu.v.ID || len(pl.ProductionReservations) != 0 {
+			t.Fatalf("after production %s: starts %+v, reservations %+v", state, pl.Starts, pl.ProductionReservations)
+		}
+		if why, _ := (planner{}).Delivery(s.Now, s.Policy, *m, s.Jobs).Check(ordinaryGrant); why != "" {
+			t.Fatalf("delivery still held ordinary work after production %s: %q", state, why)
+		}
 	}
 }
 

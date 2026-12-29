@@ -51,6 +51,9 @@ func (p *pass) place(j *job) {
 				h := c.r.m.add(c.r, c.devs, p.now.Add(c.r.ready))
 				h.end, h.sure = p.endOf(h), p.hardEnd(h)
 				p.count(v, 1)
+				if v.Class == "production" {
+					p.reserveProduction(c.r.m, j)
+				}
 			}
 		}
 		return
