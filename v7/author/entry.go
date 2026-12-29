@@ -446,6 +446,11 @@ func xcrunTool(args []string) string {
 		switch arg {
 		case "--sdk", "-sdk", "--toolchain", "-toolchain":
 			i++
+		case "--":
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
 		case "--find", "-find", "-f", "--run", "-run", "-r", "--no-cache", "-no-cache", "-n",
 			"--kill-cache", "-kill-cache", "-k", "--verbose", "-verbose", "-v", "--log", "-log", "-l":
 		default:

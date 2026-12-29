@@ -38,9 +38,13 @@ func TestMetalToolchainTracksSharedMount(t *testing.T) {
 	version := filepath.Join(developer, "../version.plist")
 	write(version, plist("ProductBuildVersion", "27C48a"))
 	mount("27.2.47.0.other")
+	lookups := 0
 	probe := ToolProbe{
 		developer: func() string { return developer },
-		metal:     func(dir string) metalToolchain { return findMetalToolchain(dir, mounts) },
+		metal: func(dir string) metalToolchain {
+			lookups++
+			return findMetalToolchain(dir, mounts)
+		},
 	}
 	tools := ToolCheck{Names: []string{"metal"}}
 	if got := probe.Versions(t.Context(), tools); len(got) != 0 {
@@ -65,8 +69,16 @@ func TestMetalToolchainTracksSharedMount(t *testing.T) {
 	if !activation.MetalAvailable() || activation.CustomMetal() {
 		t.Fatalf("did not select the available default Metal compiler: %+v", activation)
 	}
+	before := lookups
+	verify := ToolCheck{Names: tools.Names, Verify: true}
+	if got := probe.Versions(t.Context(), verify.WithActivation(&activation))["metal"]; got != first {
+		t.Fatalf("verified activation revision %q, want %q", got, first)
+	}
 	if conflict := probe.PathConflict(job["PATH"], tools.Names, &activation); conflict != "" {
 		t.Fatalf("verified path conflict: %s", conflict)
+	}
+	if lookups != before {
+		t.Fatalf("verified activation looked up Metal again: %d -> %d", before, lookups)
 	}
 	if err := os.Rename(mountDir, filepath.Join(mounts, "com.apple.MobileAsset.MetalToolchain-v27.3.47.0.after")); err != nil {
 		t.Fatal(err)

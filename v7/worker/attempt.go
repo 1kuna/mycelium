@@ -1184,7 +1184,8 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			inv := w.inventory
 			w.mu.Unlock()
 			if len(l.Variant.Tools) != 0 {
-				inv = w.probeTools(ctx, env.ToolCheck{Names: l.Variant.Tools, Verify: true, Activation: &activation})
+				req := env.ToolCheck{Names: l.Variant.Tools, Verify: true}
+				inv = w.probeTools(ctx, req.WithActivation(&activation))
 			}
 			if inv.ComparisonFingerprint(l.Variant) != l.ComparisonFingerprint {
 				return nil, nil, &contract.CauseError{Cause: contract.Cause{

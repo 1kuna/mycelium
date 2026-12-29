@@ -18,15 +18,21 @@ run_metal() {
                 selected=${!index-}
                 ;;
             --find|-find|-f|--run|-run|-r|--no-cache|-no-cache|-n|--kill-cache|-kill-cache|-k|--verbose|-verbose|-v|--log|-log|-l) ;;
-            metal|metallib)
-                [[ $selected == "$MYCE_METAL_TOOLCHAIN" ]] || return 0
-                binary=${MYCE_METAL_COMPILER%/*}/${!index}
-                [[ -x $binary ]] || return 0
-                exec /usr/bin/xcrun "${@:1:index-1}" "$binary" "${@:index+1}"
+            --)
+                index=$((index + 1))
+                break
                 ;;
-            *) return 0 ;;
+            *) break ;;
         esac
     done
+    case ${!index-} in
+        metal|metallib)
+            [[ $selected == "$MYCE_METAL_TOOLCHAIN" ]] || return 0
+            binary=${MYCE_METAL_COMPILER%/*}/${!index}
+            [[ -x $binary ]] || return 0
+            exec /usr/bin/xcrun "${@:1:index-1}" "$binary" "${@:index+1}"
+            ;;
+    esac
 }
 
 case "$tool" in

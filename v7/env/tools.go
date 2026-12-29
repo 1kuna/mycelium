@@ -32,9 +32,13 @@ import (
 type ToolCheck struct {
 	Names  []string
 	Verify bool
-	// Activation is the worker's own selection for a launch. Reuse it
-	// only when it came from the same Xcode as the host inventory.
-	Activation *ToolActivation
+
+	activation *ToolActivation // local to the worker, never sent to a guest
+}
+
+func (r ToolCheck) WithActivation(activation *ToolActivation) ToolCheck {
+	r.activation = activation
+	return r
 }
 
 type ToolProbe struct {
@@ -309,7 +313,7 @@ func (p *ToolProbe) Versions(ctx context.Context, req ToolCheck) map[string]stri
 		if name == "" || name != filepath.Base(name) || filepath.VolumeName(name) != "" {
 			continue
 		}
-		path := p.verifiedPath(name, req.Activation)
+		path := p.verifiedPath(name, req.activation)
 		if path == "" {
 			continue
 		}
