@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -96,6 +99,63 @@ func TestDownloadMovesOnlyMissingChunks(t *testing.T) {
 	next(tr, s, fifth, 3)
 	if !cut.cut || len(cut.ranges) < 2 {
 		t.Fatalf("ranges %v: want a resumed download", cut.ranges)
+	}
+}
+
+func TestChunkDownloadKeepsRequestWhileCopyingCachedBytes(t *testing.T) {
+	q := newQueueSide(t)
+	base := pattern(8 * mib)
+	cache := t.TempDir()
+	s := NewStager(cache, "", q.t, NewSweeper(0))
+	stageInput(t, s, q.storeBytes(t, base))
+
+	// The queue can deliver both missing chunks while the worker is still
+	// writing the first cached chunk to its own disk.
+	asked := &cutTransport{base: q.srv.Client().Transport, cut: true}
+	tr := newTransfer(q.srv.URL, "secret-token", &http.Client{Transport: asked})
+	var delayed bool
+	tr.writePart = func(f *os.File, p []byte) (int, error) {
+		if !delayed {
+			delayed = true
+			time.Sleep(recoveryPeriod + 100*time.Millisecond)
+		}
+		return f.Write(p)
+	}
+	stageInput(t, NewStager(cache, "", tr, NewSweeper(0)), q.storeBytes(t,
+		slices.Concat(base[:3*mib], []byte("first insertion"), base[3*mib:6*mib], []byte("second insertion"), base[6*mib:])))
+	if len(asked.ranges) != 1 || strings.Count(asked.ranges[0], ",") != 1 {
+		t.Fatalf("asked for %v: want both gaps in one request", asked.ranges)
+	}
+}
+
+func TestFileDownloadTimesOnlyNetworkWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		bytes    int64
+		err      error
+	}{
+		{"slow progress", recoveryPeriod / 2, 4, nil},
+		{"stalled body", 2 * recoveryPeriod, 0, errStalled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stream := pacedHub{interval: tc.interval, chunk: 1, count: 4}
+				tr := newTransfer("http://queue.example", "", &http.Client{Transport: stream})
+				res, done, err := tr.do(t.Context(), &pace{}, http.MethodGet, "/blob", nil, 0, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer done()
+				if tc.err == nil {
+					time.Sleep(3 * recoveryPeriod)
+				}
+				n, err := io.Copy(io.Discard, res.Body)
+				if n != tc.bytes || err != tc.err {
+					t.Fatalf("got %d bytes, error %v; want %d bytes, error %v", n, err, tc.bytes, tc.err)
+				}
+			})
+		})
 	}
 }
 
