@@ -765,12 +765,20 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 	}
 	if err := l.uninstallPersonalData(ctx, cfg, stderr); err != nil {
-		return err
+		return macUninstallError(l, err)
 	}
 	if err := l.remove(cfg, true); err != nil {
-		return err
+		return macUninstallError(l, err)
 	}
 	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
+	return err
+}
+
+func macUninstallError(l Layout, err error) error {
+	var mount *localfs.MountBoundaryError
+	if l.OS == "darwin" && errors.As(err, &mount) {
+		return fmt.Errorf("%w. Eject the disk at %q or restart this Mac, then run uninstall again", err, mount.Path)
+	}
 	return err
 }
 

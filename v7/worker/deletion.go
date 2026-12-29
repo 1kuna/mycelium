@@ -147,11 +147,11 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 			return
 		}
 		w.reclaiming[ref] = true
-		defer func() {
+		releaseFence := func() {
 			w.mu.Lock()
 			delete(w.reclaiming, ref)
 			w.mu.Unlock()
-		}()
+		}
 		if job.Spec.WorkerData == contract.WorkerDataEphemeral {
 			// An ephemeral attempt's folder ends with a receipt like any
 			// other: the queue shows it pending until one arrives.
@@ -159,16 +159,22 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 			a.phase, a.cleaning, a.settled = contract.PhaseExited, true, true
 			w.attempts[ref] = a
 			w.mu.Unlock()
-			w.finishDeletion(a)
-			w.mu.Lock()
-			deleted := a.phase == contract.PhaseReleased
-			w.mu.Unlock()
-			if deleted {
-				os.Remove(receipt)
-			}
+			// A leftover mount can keep a deletion pending for days.
+			// Keep disk maintenance and other preserved releases moving.
+			w.preservedCleanup.Go(func() {
+				defer releaseFence()
+				w.finishDeletionWhile(ctx, a)
+				w.mu.Lock()
+				deleted := a.phase == contract.PhaseReleased
+				w.mu.Unlock()
+				if deleted {
+					os.Remove(receipt)
+				}
+			})
 			return
 		}
 		w.mu.Unlock()
+		defer releaseFence()
 		if err := w.removeReleasedTree(kept.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("worker: reclaim preserved %s: %v", kept.Path, err)
 			return
@@ -184,6 +190,10 @@ func (w *worker) reclaimPreserved(ctx context.Context) {
 // custody record before removing the tree. The queue's acknowledgement
 // retires the remaining metadata.
 func (w *worker) finishDeletion(a *attempt) {
+	w.finishDeletionWhile(w.ctx, a)
+}
+
+func (w *worker) finishDeletionWhile(ctx context.Context, a *attempt) {
 	w.mu.Lock()
 	rec := a.rec
 	w.mu.Unlock()
@@ -205,16 +215,16 @@ func (w *worker) finishDeletion(a *attempt) {
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true, Pin: rec.Pin,
 			PublicEnvironment: rec.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews),
 			Deletion: receipt}
-		if !w.retryCustody(a, func() error { return w.writeRecord(rec) }) {
+		if !w.retryCustodyWhile(ctx, a, func() error { return w.writeRecord(rec) }) {
 			return
 		}
 	}
 	if !rec.Deletion.Verified {
-		if !w.retryCustody(a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
+		if !w.retryCustodyWhile(ctx, a, func() error { return w.removeReleasedTree(a.dirs.Root) }) {
 			return
 		}
 		var retained, artifacts, isolated []string
-		if !w.retryCustody(a, func() error {
+		if !w.retryCustodyWhile(ctx, a, func() error {
 			retained, artifacts, isolated = nil, nil, nil
 			root := filepath.Join(w.cfg.Node.CacheRoot, "environments")
 			for _, key := range appendUnique(slices.Clone(rec.RetainedImages), []string{rec.PublicEnvironment}) {
@@ -241,7 +251,7 @@ func (w *worker) finishDeletion(a *attempt) {
 		rec.Pin = nil
 		rec.PublicEnvironment = ""
 		rec.RetainedImages = nil
-		if !w.retryCustody(a, func() error { return w.writeRecord(rec) }) {
+		if !w.retryCustodyWhile(ctx, a, func() error { return w.writeRecord(rec) }) {
 			return
 		}
 	}
@@ -263,24 +273,37 @@ func appendUnique(dst, src []string) []string {
 // A temporary local filesystem error leaves the journal in place. Try at
 // the normal contact period and preserve it if this process shuts down.
 func (w *worker) retryCustody(a *attempt, op func() error) bool {
+	return w.retryCustodyWhile(w.ctx, a, op)
+}
+
+func (w *worker) retryCustodyWhile(ctx context.Context, a *attempt, op func() error) bool {
 	for failed := false; ; failed = true {
 		err := op()
+		var mount *localfs.MountBoundaryError
+		atMount := errors.As(err, &mount)
 		w.mu.Lock()
-		a.filesStay = err != nil && failed // once can be a file still in use
+		previous := a.held
+		a.filesStay = atMount || err != nil && failed // once can be a file still in use
 		if a.held = ""; a.filesStay {
 			a.held = err.Error()
 		}
+		changed := a.held != previous
 		w.mu.Unlock()
 		if err == nil {
 			return true
 		}
-		if w.cfg.Cluster == "" {
+		if atMount {
+			if changed {
+				log.Printf("worker: %v: deletion pending: %v", a.ref, err)
+				w.poke()
+			}
+		} else if w.cfg.Cluster == "" {
 			log.Printf("worker: %v: deletion pending: %v", a.ref, err)
 		} else {
 			log.Printf("worker: %v: custody update pending: %v", a.ref, err)
 		}
 		select {
-		case <-w.ctx.Done():
+		case <-ctx.Done():
 			return false
 		case <-w.clock.After(w.currentPeriod()):
 		}

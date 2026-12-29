@@ -136,6 +136,9 @@ const firstPeriod = time.Second
 // once the machine has left the fleet (myce leave) and holds nothing: the
 // service stays down until it is started again, which rejoins.
 func Run(ctx context.Context, cfg Config) error {
+	if err := localfs.CheckRemoveTree(); err != nil {
+		return err
+	}
 	w, err := newWorker(cfg)
 	if err != nil {
 		return err
@@ -191,6 +194,7 @@ type worker struct {
 	mu                sync.Mutex
 	attempts          map[contract.AttemptRef]*attempt
 	reclaiming        map[contract.AttemptRef]bool // prevents a delayed offer from opening a tree being removed
+	preservedCleanup  sync.WaitGroup
 	inventory         contract.Inventory
 	tools             env.ToolProbe
 	toolMu            sync.Mutex
@@ -495,6 +499,7 @@ func (w *worker) repairDarwinAccounts() time.Duration {
 // The startup and hourly passes prune abandoned data and bring the store
 // back inside its reservation. A local operator can request an immediate trim of all idle cache.
 func (w *worker) maintainDisk(ctx context.Context) {
+	defer w.preservedCleanup.Wait()
 	if !w.awaitBound(ctx) {
 		return
 	}

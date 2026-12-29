@@ -71,6 +71,16 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return movePersonalData(ctx, l, *data, stderr)
 	case "join":
 		if joined(marker, n) {
+			if l.OS == "darwin" {
+				if Ending(l.Config()) {
+					return errors.New("this Mac has an unfinished uninstall. Run myce uninstall again before joining")
+				}
+				if _, err := os.Lstat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+					return errors.New("this Mac has an unfinished uninstall. Run myce uninstall again before joining")
+				} else if err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		step := stepWriter(stdout)
