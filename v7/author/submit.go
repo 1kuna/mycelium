@@ -28,12 +28,15 @@ import (
 type Refusal struct {
 	Code    int
 	Message string
+	cause   error
 }
 
 func (r *Refusal) Error() string { return r.Message }
 func (r *Refusal) ExitCode() int { return r.Code }
 
-func refusal(code int, msg string) error { return &Refusal{code, msg} }
+func (r *Refusal) Unwrap() error { return r.cause }
+
+func refusal(code int, msg string) error { return &Refusal{Code: code, Message: msg} }
 
 // digest is the identity hash of every authored part: SHA-256 of its JSON.
 func digest(v any) string {
@@ -407,7 +410,7 @@ func (pl *plan) checkedSource(ctx context.Context, stage string, s *spec) (manif
 
 	if p.discovery != nil {
 		if err := pl.inspect(ctx, s, stage, source, names); err != nil {
-			return nil, refusal(64, "portable command: "+err.Error())
+			return nil, &Refusal{Code: 64, Message: "portable command: " + err.Error(), cause: err}
 		}
 	} else if err := pl.checkSource(stage, source); err != nil {
 		return nil, err

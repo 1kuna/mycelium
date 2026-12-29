@@ -474,7 +474,7 @@ func TestSecretSetting(t *testing.T) {
 		`{"tokens":{"access_token":"abc"}}`:                                       true,
 		"users:\n- user:\n    client-key-data: YWJj\n":                            true,
 	} {
-		if got := secretSetting([]byte(text)); got != want {
+		if got := secretSetting([]byte(text), ""); got != want {
 			t.Errorf("%v for %q", got, text)
 		}
 	}

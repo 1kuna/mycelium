@@ -138,6 +138,40 @@ type PortableOptions struct {
 // Portable freezes an ordinary command as an in-memory project entry.
 // Never widen a project's declared source or ignore its placement policy.
 func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (contract.Submission, func(), error) {
+	var original Discovery
+	if cmd.Discovery != nil {
+		original = *cmd.Discovery
+	}
+	var published bool
+	if before := cmd.BeforePublish; before != nil {
+		cmd.BeforePublish = func(sub contract.Submission) error {
+			published = true
+			return before(sub)
+		}
+	}
+	var automatic string
+	sub, release, err := portableCommand(ctx, cmd, o, &automatic)
+	if err == nil || automatic == "" || published || ctx.Err() != nil || errors.Is(err, errEnvironmentCredentials) {
+		return sub, release, err
+	}
+	var blocked *BlockedRetry
+	if errors.As(err, &blocked) {
+		return sub, release, err
+	}
+	if cmd.Discovery != nil {
+		*cmd.Discovery = original
+	}
+	reason := strings.TrimPrefix(err.Error(), "portable command: ")
+	sub, release, err = portableCommand(ctx, cmd, o, nil)
+	if err == nil && cmd.Discovery != nil {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, automatic+" packages were not installed: "+reason)
+	}
+	return sub, release, err
+}
+
+// automatic records the optional lock. A nil pointer selects the previous
+// project-lock behavior when the optional lock cannot be prepared.
+func portableCommand(ctx context.Context, cmd PortableOptions, o contract.Overrides, automatic *string) (contract.Submission, func(), error) {
 	command := cmd.Command
 	variables, command, err := leadingVariables(command)
 	if err != nil {
@@ -244,8 +278,16 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if lock != "" && lock != "none" && (!inputName(lock) || filepath.ToSlash(filepath.Clean(lock)) != lock || names.link(lock) != lock) {
 		return contract.Submission{}, nil, refusal(64, "--lock needs a clean path inside the checkout without links")
 	}
-	if lock == "" && !installsNodePackages(command) {
-		if lock, unused, err = commandLock(ctx, root, tree, dir, tool); err != nil {
+	installer := installsNodePackages(command)
+	if installer && (env.NodeBackend(lock) == "pnpm" || env.NodeBackend(lock) == "yarn") {
+		return contract.Submission{}, nil, refusal(64, "the package manager needs writable node_modules for this command; use --lock none before --")
+	}
+	if lock == "" && !installer {
+		lock, unused, err = commandLockMode(ctx, root, tree, dir, tool, automatic == nil)
+		if manager := env.NodeBackend(lock); automatic != nil && manager != "npm" && manager != "" && nodeCommandManager(tool) == "" {
+			*automatic = manager
+		}
+		if err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
@@ -387,6 +429,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 	}
 	if e.Environment.Backend == "pnpm" || e.Environment.Backend == "yarn" {
+		e.Environment.OptionalNode = automatic != nil && *automatic != ""
 		if err := attachNodeWorkspace(ctx, &e.Environment, root, tree); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}

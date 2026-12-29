@@ -10,7 +10,7 @@ func (s spec) contract() contract.Spec {
 		Name: s.Name, Project: s.Project, Priority: s.Priority, JobPriority: s.JobPriority, Class: s.Class, SubmissionKey: s.SubmissionKey, Supersedes: s.Supersedes,
 		Run: s.Run.contract(), Needs: s.Needs.contract(), Args: s.Args,
 		Environment: contract.Environment{Backend: s.Environment.Backend, Name: s.Environment.Name, LockFile: s.Environment.LockFile,
-			Python: s.Environment.Python, Platforms: s.Environment.Platforms, Files: s.Environment.Files},
+			Python: s.Environment.Python, Platforms: s.Environment.Platforms, Files: s.Environment.Files, OptionalNode: s.Environment.OptionalNode},
 		Targets: targets(s.Targets), Extension: s.Extension, ExtensionDigest: s.ExtensionDigest,
 		Files: s.Files.contract(), Inputs: s.Inputs, Outputs: s.Outputs, Deadline: s.Deadline, Logs: s.Logs,
 		Reference: s.Reference.contract(), VerifiedOnly: s.VerifiedOnly,

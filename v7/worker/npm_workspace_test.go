@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -232,5 +233,79 @@ func TestPNPMWorkspaceReusesRegistryPackages(t *testing.T) {
 	link = filepath.Join(view, "node_modules", ".pnpm", "node_modules", "value")
 	if dest, err := os.Readlink(link); err != nil || dest != filepath.Join(work, "packages", "value") {
 		t.Fatalf("hoisted workspace peer resolves to %q: %v", dest, err)
+	}
+}
+
+func TestNodeMemberHasWritablePackageView(t *testing.T) {
+	root, cache := t.TempDir(), t.TempDir()
+	work := filepath.Join(root, "work")
+	const member = "apps/test"
+	for _, dir := range []string{
+		filepath.Join(cache, "node_modules"),
+		filepath.Join(cache, member, "node_modules", "dep"),
+		filepath.Join(work, member),
+	} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(work, member, "package.json"), []byte(`{"name":"test"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	r := &contract.EnvironmentRecipe{Backend: "pnpm", LockFile: "pnpm-lock.yaml", Files: map[string][]byte{
+		"package.json": []byte(`{"private":true}`), member + "/package.json": []byte(`{"name":"test"}`),
+	}}
+	if _, err := npmWorkspaceView(t.Context(), nil, contract.AttemptDirs{Root: root, Work: work}, r, cache); err != nil {
+		t.Fatal(err)
+	}
+	modules := filepath.Join(work, member, "node_modules")
+	info, err := os.Lstat(modules)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected a private member directory: %v, %v", info, err)
+	}
+	if err := os.WriteFile(filepath.Join(modules, ".vite-temp"), []byte("fixture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cache, member, "node_modules", ".vite-temp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("attempt wrote to the cache: %v", err)
+	}
+}
+
+type unavailablePNPM struct{ fakeEnvs }
+
+func (e unavailablePNPM) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.Recipe.Backend == "pnpm" {
+		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{
+			Operation: "environment", Class: "job", Code: contract.CauseEnvironmentBuildFailed,
+			DetailCode: contract.BuildDiagnosticUnsolvable,
+		}}
+	}
+	return e.fakeEnvs.Prepare(ctx, req)
+}
+
+func TestOptionalNodeLockFailureRunsCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		optional bool
+	}{
+		{"automatic", true},
+		{"requested", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Envs = unavailablePNPM{}
+			entry := start(ref1, func(l *contract.Launch) {
+				l.Variant.Environment = &contract.EnvironmentRecipe{
+					Backend: "pnpm", LockFile: "pnpm-lock.yaml", OptionalNode: tc.optional,
+				}
+				l.Command = []string{"node", "--version"}
+			})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
+			h.cycle()
+			h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
+			if ran := h.runner.count() == 1; ran != tc.optional {
+				t.Fatalf("ran the command: %v, want %v", ran, tc.optional)
+			}
+		})
 	}
 }

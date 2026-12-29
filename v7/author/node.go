@@ -1,7 +1,6 @@
 package author
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,30 +30,6 @@ func yarnReleaseFile(name string) bool {
 	return strings.HasPrefix(name, ".yarn/releases/") || strings.Contains(name, "/.yarn/releases/")
 }
 
-func environmentFileCredentials(name string, data []byte) bool {
-	if !yarnReleaseFile(name) {
-		return credentialArg.Match(data)
-	}
-	for _, match := range credentialArg.FindAllIndex(data, -1) {
-		found := data[match[0]:match[1]]
-		if bytes.HasPrefix(found, []byte("://")) {
-			// JavaScript builds URLs with string concatenation and templates.
-			if bytes.Contains(found, []byte(`"+`)) || bytes.Contains(found, []byte(`'+`)) ||
-				bytes.Contains(found, []byte("${")) && bytes.Contains(found, []byte("`")) {
-				continue
-			}
-			// The bundled dotenv library includes this literal example in a
-			// diagnostic. Permit only the complete example, at its own host.
-			if bytes.HasSuffix(data[:match[0]], []byte("valid uri format like dotenv")) &&
-				bytes.HasPrefix(data[match[0]:], []byte("://:key_1234@dotenv.org/vault/.env.vault?")) {
-				continue
-			}
-		}
-		return true
-	}
-	return false
-}
-
 var nodeLocks = []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
 
 // Search from the command's directory so a lock in a nested project wins
@@ -72,7 +47,7 @@ func commandNodeLock(root, dir, tool string, has func(string) bool) (string, err
 		var locks []string
 		for _, name := range nodeLocks {
 			lock := path.Join(dir, name)
-			if has(lock) && (name != "yarn.lock" || autoYarnLock(root, lock)) {
+			if manager := nodeCommandManager(tool); has(lock) && (manager == "" || env.NodeBackend(lock) == manager) {
 				locks = append(locks, lock)
 			}
 		}
@@ -100,7 +75,7 @@ func commandNodeLock(root, dir, tool string, has func(string) bool) (string, err
 					return lock, nil
 				}
 			}
-			return "", fmt.Errorf("found %s; choose one with --lock before --", strings.Join(locks, ", "))
+			return locks[0], fmt.Errorf("found %s; choose one with --lock before --", strings.Join(locks, ", "))
 		}
 		if dir == "." {
 			return "", nil
@@ -112,26 +87,22 @@ func commandNodeLock(root, dir, tool string, has func(string) bool) (string, err
 func installsNodePackages(command []string) bool {
 	switch command[0] {
 	case "pnpm":
-		return len(command) > 1 && (command[1] == "install" || command[1] == "i")
+		return len(command) > 1 && slices.Contains([]string{"install", "i", "add", "remove", "update", "up"}, command[1])
 	case "yarn", "yarnpkg":
-		return len(command) == 1 || command[1] == "install"
+		return len(command) == 1 || slices.Contains([]string{"install", "add", "remove", "up", "upgrade"}, command[1])
 	}
 	return false
 }
 
-// An unsupported linker keeps the pre-existing plain-command behavior.
-func autoYarnLock(root, lock string) bool {
-	project, err := os.OpenRoot(root)
-	if err != nil {
-		return true
+func nodeCommandManager(tool string) string {
+	switch path.Base(tool) {
+	case "pnpm", "pnpx":
+		return "pnpm"
+	case "yarn", "yarnpkg":
+		return "yarn"
+	default:
+		return ""
 	}
-	defer project.Close()
-	data, err := readLockFile(project, filepath.FromSlash(lock))
-	if err != nil || env.YarnClassic(data) {
-		return true
-	}
-	config, err := readLockFile(project, filepath.FromSlash(path.Join(path.Dir(lock), ".yarnrc.yml")))
-	return err != nil && !os.IsNotExist(err) || env.YarnNodeModules(config)
 }
 
 // Freeze manager settings and workspace manifests from the same Git source
@@ -189,7 +160,7 @@ func attachNodeWorkspace(ctx context.Context, e *environment, root, tree string)
 			if err != nil {
 				return fmt.Errorf("freeze %s: %w", file, err)
 			}
-			if settingsFile.MatchString(name) && secretSetting(data) {
+			if settingsFile.MatchString(name) && secretSetting(data, name) {
 				return fmt.Errorf("%s holds a password or token; keep credentials outside the staged source", file)
 			}
 			e.Files[name] = data

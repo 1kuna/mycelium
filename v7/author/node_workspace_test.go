@@ -32,8 +32,8 @@ func TestPlainCommandNodeLockFallbacks(t *testing.T) {
 		"yarn.lock":    "__metadata: {version: 8}\n",
 		".yarnrc.yml":  "nodeLinker: pnp\n",
 	})
-	if lock, _, err := commandLock(t.Context(), pnp, "HEAD", ".", "node"); err != nil || lock != "" {
-		t.Fatalf("plain Node command in a PnP project: lock = %q, error = %v", lock, err)
+	if lock, _, err := commandLock(t.Context(), pnp, "HEAD", ".", "node"); err != nil || lock != "yarn.lock" {
+		t.Fatalf("PnP project should discover its lock before checking its linker: lock = %q, error = %v", lock, err)
 	}
 	python, _ := checkout(t, map[string]string{
 		"uv.lock":        "version = 1\n",
@@ -76,10 +76,10 @@ func TestLockedNodeDefersOversizedEntryMetadata(t *testing.T) {
 }
 
 func TestYarnClassicTokenIsDetected(t *testing.T) {
-	if !secretSetting([]byte(`"//registry.example.invalid/:_authToken" "fixture-token"`)) {
+	if !secretSetting([]byte(`"//registry.example.invalid/:_authToken" "fixture-token"`), ".yarnrc") {
 		t.Fatal("a literal token in a classic Yarn setting was accepted")
 	}
-	if secretSetting([]byte(`"//registry.example.invalid/:_authToken" "${YARN_TOKEN}"`)) {
+	if secretSetting([]byte(`"//registry.example.invalid/:_authToken" "${YARN_TOKEN}"`), ".yarnrc") {
 		t.Fatal("a variable reference in a classic Yarn setting was rejected")
 	}
 }
@@ -108,7 +108,7 @@ func TestYarnReleaseFitsFrozenSource(t *testing.T) {
 	if got := sub.Spec.Environment.Files[".yarn/releases/test.cjs"]; string(got) != data {
 		t.Fatalf("froze %d bytes of a %d-byte release", len(got), len(data))
 	}
-	if !environmentFileCredentials(".yarn/releases/test.cjs", []byte(`const registry = "https://fixture-user:fixture-token@registry.example.invalid";`)) {
+	if !credentialArg.Match([]byte(`const registry = "https://fixture-user:fixture-token@registry.example.invalid";`)) {
 		t.Fatal("a literal credential in a Yarn release file was accepted")
 	}
 }
@@ -175,6 +175,68 @@ func TestPortableLockedNodeWorkspaceFromMember(t *testing.T) {
 				}, contract.Overrides{})
 				if err == nil || !strings.Contains(err.Error(), "holds a password or token") || strings.Contains(err.Error(), "example:secret") {
 					t.Fatalf("expected a credential refusal, got %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestNodeSettingsWithoutSecrets(t *testing.T) {
+	for name, body := range map[string]string{
+		"pnpm-workspace.yaml": "catalog:\n  jsonwebtoken: ^9.0.2\n",
+		".yarnrc.yml":         "npmAuthToken: \"${NPM_TOKEN-}\"\n",
+		"nested/.yarnrc.yml":  "npmAuthToken: \"${NPM_TOKEN:-}\"\n",
+		".npmrc":              "//registry.example.invalid/:_authToken = ${NPM_TOKEN}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, _ := checkout(t, map[string]string{name: body, "run.sh": "true\n"})
+			t.Chdir(dir)
+			if _, _, err := Portable(t.Context(), PortableOptions{Command: []string{"bash", "run.sh"}, Resolve: true}, contract.Overrides{}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNodeEnvironmentAllowsUsernameOnlyURLs(t *testing.T) {
+	for _, name := range []string{"package.json", ".yarn/releases/test.cjs"} {
+		if credentialArg.Match([]byte(`"ssh://git@github.com/sample/example"`)) {
+			t.Errorf("%s: a username alone is not a credential", name)
+		}
+		if !credentialArg.Match([]byte(`"https://user:password@registry.example.invalid"`)) {
+			t.Errorf("%s: a password went undetected", name)
+		}
+	}
+}
+
+func TestAutomaticNodeLockUsesPreviousBehaviorWhenUnavailable(t *testing.T) {
+	for _, tc := range []struct{ name, lock, manifest string }{
+		{"oversized", "lockfileVersion: '9.0'\n#" + strings.Repeat("a", 2<<20), `{"private":true}`},
+		{"file dependency", "lockfileVersion: '9.0'\n", `{"dependencies":{"fixture":"file:../fixture"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := checkout(t, map[string]string{
+				"package.json": tc.manifest, "pnpm-lock.yaml": tc.lock, "run.js": "console.log('ok')",
+				"pixi.toml": "[workspace]\n", "pixi.lock": "version: 6\nenvironments: {}\npackages: []\n",
+			})
+			t.Chdir(dir)
+			d := &Discovery{}
+			sub, release, err := Portable(t.Context(), PortableOptions{Command: []string{"node", "run.js"}, Discovery: d, Resolve: true}, contract.Overrides{})
+			if release != nil {
+				defer release()
+			}
+			if err != nil || sub.Spec.Environment.Backend == "pnpm" || !slices.ContainsFunc(d.Notes, func(note string) bool {
+				return strings.Contains(note, "pnpm packages were not installed")
+			}) {
+				t.Fatalf("portable command: recipe %s, notes %v, error %v", sub.Spec.Environment.Backend, d.Notes, err)
+			}
+			for _, opts := range []PortableOptions{
+				{Lock: "pnpm-lock.yaml", Command: []string{"node", "run.js"}},
+				{Command: []string{"pnpm", "test"}},
+			} {
+				opts.Resolve = true
+				if _, _, err := Portable(t.Context(), opts, contract.Overrides{}); err == nil {
+					t.Fatalf("expected refusal for %v", opts.Command)
 				}
 			}
 		})

@@ -305,12 +305,13 @@ func (g *gpuSelection) UnmarshalYAML(n *yaml.Node) error {
 }
 
 type environment struct {
-	Backend   string            `json:"backend,omitempty" yaml:"backend,omitempty"`
-	Name      string            `json:"name,omitempty" yaml:"name,omitempty"`
-	LockFile  string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
-	Python    string            `json:"python,omitempty" yaml:"python,omitempty"`
-	Platforms []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
-	Files     map[string][]byte `json:"files,omitempty" yaml:"-"`
+	Backend      string            `json:"backend,omitempty" yaml:"backend,omitempty"`
+	Name         string            `json:"name,omitempty" yaml:"name,omitempty"`
+	LockFile     string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
+	Python       string            `json:"python,omitempty" yaml:"python,omitempty"`
+	Platforms    []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
+	Files        map[string][]byte `json:"files,omitempty" yaml:"-"`
+	OptionalNode bool              `json:"optional_node,omitempty" yaml:"-"`
 }
 
 // UnmarshalYAML takes a catalog name as a scalar, or the five fields.

@@ -372,12 +372,13 @@ func (g *GPUSelection) Invalid() (field, message string) {
 }
 
 type Environment struct {
-	Backend   string            `json:"backend,omitempty" yaml:"backend,omitempty"`
-	Name      string            `json:"name,omitempty" yaml:"name,omitempty"`
-	LockFile  string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
-	Python    string            `json:"python,omitempty" yaml:"python,omitempty"`
-	Platforms []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
-	Files     map[string][]byte `json:"files,omitempty" yaml:"-"`
+	Backend      string            `json:"backend,omitempty" yaml:"backend,omitempty"`
+	Name         string            `json:"name,omitempty" yaml:"name,omitempty"`
+	LockFile     string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
+	Python       string            `json:"python,omitempty" yaml:"python,omitempty"`
+	Platforms    []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
+	Files        map[string][]byte `json:"files,omitempty" yaml:"-"`
+	OptionalNode bool              `json:"optional_node,omitempty" yaml:"-"`
 }
 
 // UnmarshalJSON treats an authored environment string as its name. The
@@ -649,6 +650,7 @@ type EnvironmentRecipe struct {
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
 	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
 	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
+	OptionalNode     bool              `json:"optional_node,omitempty" yaml:"-"`
 
 	TargetStaging              map[ExecutionTarget]uint64 `json:"-" yaml:"-"`                                       // derived estimates keyed by OS and architecture
 	StagingHint                *TargetStagingEstimate     `json:"staging_hint,omitempty" yaml:"-"`                  // worker-specific estimate in a persisted prewarm plan

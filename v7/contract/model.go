@@ -1088,6 +1088,9 @@ func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
 }
 
 func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
+	if v.ProjectNode() && v.Environment.OptionalNode && v.Environment.NeedsNodePackageLocks() {
+		return false // the attempt can run without packages if the install fails
+	}
 	if !m.Inventory.RetainsData(0) {
 		return false
 	}

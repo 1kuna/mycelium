@@ -116,7 +116,7 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 			if err := env.CopyNPMModules(ctx, sweep, source, dest); err != nil {
 				return "", err
 			}
-			if err := rebaseNPMWorkspaceLinks(ctx, dest, source, sources); err != nil {
+			if err := rebaseNPMWorkspaceLinks(ctx, dest, source, sources, !r.LockedNPM() && name != "node_modules"); err != nil {
 				return "", err
 			}
 		} else if err := linkNPMWorkspacePackages(ctx, prepared, name, dest, sources); err != nil {
@@ -124,8 +124,20 @@ func npmWorkspaceView(ctx context.Context, sweep contract.Sweeper, dirs contract
 		}
 		if name != "node_modules" {
 			if _, err := staged.Lstat(name); errors.Is(err, fs.ErrNotExist) {
-				if err := staged.Symlink(dest, name); err != nil {
-					return "", err
+				if r.LockedNPM() {
+					if err := staged.Symlink(dest, name); err != nil {
+						return "", err
+					}
+				} else {
+					// The job owns this directory and can write Vite's cache
+					// files. Package symlinks still reference protected copies.
+					member := filepath.Join(project, name)
+					if err := os.Rename(dest, member); err != nil {
+						return "", err
+					}
+					if err := os.Symlink(member, dest); err != nil {
+						return "", err
+					}
 				}
 			} else if err != nil {
 				return "", err
@@ -374,7 +386,7 @@ func linkNPMWorkspaceBins(staged *os.Root, view, member string, manifest []byte)
 	return nil
 }
 
-func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members map[string]string) error {
+func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members map[string]string, relocate bool) error {
 	return filepath.WalkDir(view, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -389,7 +401,8 @@ func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members ma
 		if err != nil {
 			return err
 		}
-		if !filepath.IsAbs(target) {
+		relativeLink := !filepath.IsAbs(target)
+		if relativeLink {
 			relative, err := filepath.Rel(view, filepath.Dir(name))
 			if err != nil {
 				return err
@@ -401,6 +414,18 @@ func rebaseNPMWorkspaceLinks(ctx context.Context, view, cache string, members ma
 				return err
 			}
 			return os.Symlink(staged, name)
+		}
+		if relocate && relativeLink {
+			relative, err := filepath.Rel(cache, target)
+			if err != nil {
+				return err
+			}
+			if !filepath.IsLocal(relative) {
+				if err := os.Remove(name); err != nil {
+					return err
+				}
+				return os.Symlink(filepath.Join(view, relative), name)
+			}
 		}
 		return nil
 	})
