@@ -566,19 +566,53 @@ func TestScenarioWorker(t *testing.T) {
 			return j.State == contract.StateFailed && j.DiagnosticCode == "workdir_invalid"
 		})
 	})
-	t.Run("a restarted worker keeps custody of its running job", func(t *testing.T) {
+	t.Run("a restarted worker keeps custody through slow check-ins", func(t *testing.T) {
 		t.Parallel()
-		l := newLive(t)
+		var slow atomic.Bool
+		l := newLive(t, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if slow.Load() && r.URL.Path == "/api/workers/checkin" {
+					// The worker starts with a one-second contact period.
+					select {
+					case <-time.After(1500 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
 		s, pidfile := l.counter("kept", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", l.saved(j.ID, 3))
 		on := l.job(j.ID).Machine
-		l.stopWorker(on)
-		l.startWorker(on)
-		l.awaitBound(on)
-		if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
+		l.eventually("the original job records its PID", func() bool {
+			_, err := os.Stat(pidfile)
+			return err == nil
+		})
+		pid, err := os.ReadFile(pidfile)
+		if err != nil {
 			t.Fatal(err)
 		}
+		finish := sync.OnceFunc(func() {
+			if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(func() {
+			slow.Store(false)
+			finish()
+			l.eventually("original payload exits", func() bool { return processState(string(pid)) == "" })
+		})
+		l.stopWorker(on)
+		slow.Store(true)
+		l.startWorker(on)
+		l.awaitBound(on)
+		slow.Store(false)
+		if got, err := os.ReadFile(pidfile); err != nil || !bytes.Equal(got, pid) || processState(string(pid)) == "" {
+			t.Fatalf("original process %q did not survive the worker restart: %q, %v", pid, got, err)
+		}
+		finish()
 		l.finishes(j.ID)
 		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "6" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)
