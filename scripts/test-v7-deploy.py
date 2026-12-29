@@ -368,6 +368,15 @@ esac
         sleep.assert_called_once()
         self.assertIn("run 7", out.getvalue())
 
+    def test_missing_push_after_it_started_does_not_enable_dispatch(self):
+        out = io.StringIO()
+        push = dict(id=7, event="push", status="in_progress", conclusion=None)
+        with patch.object(deploy, "latest_ci_run", side_effect=[push, None]) as lookup, \
+                patch.object(deploy.time, "sleep"), self.assertRaisesRegex(ValueError, "no longer listed"):
+            deploy.check_ci("commit", out, 0)
+        self.assertEqual([call.args for call in lookup.call_args_list], [("commit", "push")] * 2)
+        self.assertEqual(out.getvalue(), "")
+
     def test_push_appearing_during_dispatch_job_lookup_takes_precedence(self):
         out = io.StringIO()
         dispatch = dict(id=9, event="workflow_dispatch", status="completed", conclusion="success", run_attempt=1)

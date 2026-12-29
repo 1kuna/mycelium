@@ -164,8 +164,11 @@ def latest_ci_run(commit, event):
 
 def check_ci(commit, out, deadline):
     """Require the latest main push, or the latest dispatch if no main push exists."""
+    saw_push = False
     while True:
-        evidence = latest_ci_run(commit, 'push') or latest_ci_run(commit, 'workflow_dispatch')
+        push = latest_ci_run(commit, 'push')
+        saw_push = saw_push or push is not None
+        evidence = push if saw_push else latest_ci_run(commit, 'workflow_dispatch')
         if evidence:
             number = evidence['id']
             if evidence['status'] == 'completed':
@@ -184,10 +187,13 @@ def check_ci(commit, out, deadline):
                     raise ValueError(f'no passing {", ".join(missing)} check for {commit} in main-quick run {number}')
                 # A push may have appeared while we read the dispatch jobs.
                 if evidence['event'] == 'workflow_dispatch' and latest_ci_run(commit, 'push'):
+                    saw_push = True
                     continue
                 print(f'ci: {", ".join(RELEASE_JOBS)} passed in main-quick run {number}', file=out, flush=True)
                 return
         elif time.monotonic() > deadline:
+            if saw_push:
+                raise ValueError(f'main-quick push run for {commit} is no longer listed')
             raise ValueError(f'main-quick never started for {commit}')
         time.sleep(CI_POLL)
 
