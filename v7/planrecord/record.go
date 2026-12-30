@@ -2,6 +2,7 @@
 package planrecord
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"errors"
@@ -22,12 +23,17 @@ import (
 )
 
 const (
-	dayLimit   = 2 << 30
-	totalLimit = 6 << 30
-	frameLimit = 4 << 20
-	quietEvery = 5 * time.Second
-	format     = "mycelium-replay-1"
-	suffix     = ".replay.mpk.gz"
+	dayLimit      = 2 << 30
+	totalLimit    = 6 << 30
+	frameLimit    = 4 << 20
+	rawFrameLimit = 8 * frameLimit
+	maxFrameJobs  = 2048
+	maxFrameHosts = 128
+	maxFramePairs = 32768
+	closeLimit    = time.Second
+	quietEvery    = 5 * time.Second
+	format        = "mycelium-replay-2"
+	suffix        = ".replay.mpk.gz"
 )
 
 var handle = func() *codec.MsgpackHandle {
@@ -42,38 +48,85 @@ var handle = func() *codec.MsgpackHandle {
 // Frame pairs the input with the plan committed by the queue. The queue can
 // add standby and prefetch bookkeeping after the planner returns.
 type Frame struct {
-	Release string
 	Input   contract.Snapshot
 	Plan    contract.Plan
 	Skipped uint64 // passes intentionally sampled out before this frame
 	Dropped uint64 // other missing passes before this frame
 }
 
-// Read opens a gzip stream of MessagePack frames for sequential decoding.
-// Call Decode with a fresh Frame each time. An interrupted segment can end
-// with an incomplete frame after its otherwise usable prefix.
+// Read opens one independently checksummed gzip member per frame. An
+// interrupted final member is ignored; a corrupt complete member is an error.
 func Read(in io.Reader) (*Decoder, io.Closer, error) {
-	stream, err := gzip.NewReader(in)
+	reader := bufio.NewReader(in)
+	stream, err := gzip.NewReader(reader)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		d := &Decoder{ended: true}
+		return d, d, nil
+	}
 	if err != nil {
 		return nil, nil, err
 	}
+	stream.Multistream(false)
 	if string(stream.Extra) != format {
 		_ = stream.Close()
 		return nil, nil, errors.New("unsupported plan recording format")
 	}
-	return &Decoder{codec.NewDecoder(stream, handle)}, stream, nil
+	d := &Decoder{reader: reader, stream: stream, first: true}
+	return d, d, nil
 }
 
 type Decoder struct {
-	codec *codec.Decoder
+	reader *bufio.Reader
+	stream *gzip.Reader
+	first  bool
+	ended  bool
 }
 
 func (d *Decoder) Decode(frame *Frame) error {
-	if err := d.codec.Decode(frame); err != nil {
-		return err
+	if d.ended {
+		return io.EOF
+	}
+	if !d.first {
+		if err := d.stream.Reset(d.reader); err != nil {
+			return d.end(err)
+		}
+		d.stream.Multistream(false)
+		if string(d.stream.Extra) != format {
+			return errors.New("unsupported plan recording format")
+		}
+	}
+	d.first = false
+	data, err := io.ReadAll(io.LimitReader(d.stream, rawFrameLimit+1))
+	if err != nil {
+		return d.end(err)
+	}
+	if len(data) > rawFrameLimit {
+		return errFrameLimit
+	}
+	if err := codec.NewDecoderBytes(data, handle).Decode(frame); err != nil {
+		return fmt.Errorf("invalid encoded plan recording frame: %v", err)
 	}
 	restoreLocks(frame)
 	return nil
+}
+
+func (d *Decoder) Close() error {
+	if d.stream == nil {
+		return nil
+	}
+	err := d.stream.Close()
+	if d.ended && errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil
+	}
+	return err
+}
+
+func (d *Decoder) end(err error) error {
+	d.ended = true
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return io.EOF
+	}
+	return err
 }
 
 // SameActions compares ordered starts and stops and decisions to yield a build.
@@ -135,21 +188,16 @@ type Recorder struct {
 	written   uint64 // published when the writer exits
 }
 
-// Open records in an existing private local directory.
-func Open(dir, release string) (*Recorder, error) {
-	root, lock, err := openLocal(dir)
-	if err != nil {
-		return nil, err
-	}
-	w := &writer{root: root, days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
-	if err := w.measure(lock); err != nil {
-		_ = lock.Close()
-		_ = root.Close()
-		return nil, err
-	}
+// Open starts a writer for an existing private local directory. Filesystem
+// checks, locking and measurement run on the writer, outside queue startup.
+func Open(dir string) *Recorder {
+	return startRecorder(dir, openLocal)
+}
+
+func startRecorder(dir string, open func(string) (*os.Root, *os.File, error)) *Recorder {
 	r := &Recorder{queue: make(chan pairing, 1), done: make(chan struct{})}
-	go r.run(w, lock, release)
-	return r, nil
+	go r.run(dir, open)
+	return r
 }
 
 // Offer runs under the queue lock. Offer starts and stops at every pass
@@ -186,28 +234,51 @@ func (r *Recorder) Close() {
 		close(r.queue)
 	}
 	r.mu.Unlock()
-	<-r.done
-	log.Printf("queue: plan recording closed: %d frames, %d skips, %d drops", r.written, r.skipped, r.seen-r.skipped-r.written)
+	timer := time.NewTimer(closeLimit)
+	defer timer.Stop()
+	select {
+	case <-r.done:
+		log.Printf("queue: plan recording closed: %d frames, %d skips, %d drops", r.written, r.skipped, r.seen-r.skipped-r.written)
+	case <-timer.C:
+		r.disabled.Store(true)
+		log.Print("queue: plan recording did not close within 1s")
+	}
 }
 
-func (r *Recorder) run(w *writer, lock *os.File, release string) {
+func (r *Recorder) run(dir string, open func(string) (*os.Root, *os.File, error)) {
 	defer close(r.done)
-	defer w.root.Close()
+	defer r.disabled.Store(true)
+	root, lock, err := open(dir)
+	if err != nil {
+		log.Printf("queue: plan recording is off: %v", err)
+		return
+	}
+	defer root.Close()
 	defer lock.Close()
+	if r.disabled.Load() {
+		return
+	}
+	w := &writer{root: root, days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+	if err := w.measure(lock); err != nil {
+		log.Printf("queue: plan recording is off: %v", err)
+		return
+	}
 	defer func() {
 		if recover() != nil {
 			// A codec panic may contain planner data. Leave it out of logs.
 			log.Print("queue: plan recording stopped after an encoder panic")
 		}
-		r.disabled.Store(true)
 		r.written = uint64(w.frames)
 		if w.file != nil {
 			_ = w.file.Close()
 		}
 	}()
 	for pair := range r.queue {
+		if r.disabled.Load() {
+			return
+		}
 		at := time.Now().UTC() // disk budgets follow the host day, not the planner clock
-		frame := Frame{Release: release, Input: pair.input, Plan: pair.plan,
+		frame := Frame{Input: pair.input, Plan: pair.plan,
 			Skipped: pair.skipped, Dropped: pair.seen - pair.skipped - uint64(w.frames) - 1}
 		size, err := w.write(at, frame)
 		if err != nil {
@@ -263,7 +334,8 @@ func (w *writer) measure(dir *os.File) error {
 func (w *writer) write(at time.Time, frame Frame) (int, error) {
 	day := at.Format(time.DateOnly)
 	budget := min(frameLimit, w.dayLimit-w.days[day], w.totalLimit-w.total)
-	if budget <= 0 {
+	jobs, hosts := len(frame.Input.Jobs), len(frame.Input.Machines)
+	if budget <= 0 || jobs > maxFrameJobs || hosts > maxFrameHosts || jobs*hosts > maxFramePairs {
 		return 0, nil
 	}
 	w.buf.Reset()
@@ -282,8 +354,8 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 		w.projector = newProjector()
 	}
 	frame = w.projector.frame(frame)
-	// A large input is cheap to discard, even if it compresses well.
-	raw := &boundedWriter{out: w.stream, left: 8 * frameLimit}
+	// The raw limit also bounds decoding a highly compressible frame.
+	raw := &boundedWriter{out: w.stream, left: rawFrameLimit}
 	if err := errors.Join(codec.NewEncoder(raw, handle).Encode(&frame), w.stream.Close()); err != nil {
 		if raw.exceeded || compressed.exceeded {
 			return 0, nil
