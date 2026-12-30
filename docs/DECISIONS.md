@@ -13,6 +13,7 @@ The maintainer’s words are in quotes. The [design](design-proposal.md) describ
 
 ## Jobs and placement
 
+- 2026-12-29 · Agents don't choose computers. “the recurring problem here is that AGENTS ARE DECLARING WHICH MACHINES TO USE AT ALL. MYCELIUM IS SUPPOSED TO JUST GET THE JOB AND FIGURE OUT THE REST.”
 - 2026-12-27 · Give just the command. “And mycelium figures it out unless they need to specifically specify something.”
 - 2026-11-12 · Jobs and production approvals name requirements. “something like just naming what it needs. mac, cuda, arm, x86, whatever. … definitely not naming specific boxes absolutely not.”
 - 2026-12-19 · “portable execution is a core feature i'd want.”
