@@ -716,6 +716,16 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if err := os.Remove(filepath.Join(stage, "prepare.lock")); err != nil {
 		return "", receipt{}, nil, err
 	}
+	if current.JobID != "" && cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec)) == r.Fingerprint {
+		// Rebuilding identical upload bytes does not make this a newer request.
+		info, err := os.Stat(filepath.Join(dir, "receipt.json"))
+		if err != nil {
+			return "", receipt{}, nil, err
+		}
+		if err := writeJSONAt(filepath.Join(stage, "receipt.json"), r, info.ModTime()); err != nil {
+			return "", receipt{}, nil, err
+		}
+	}
 	if err := publishStage(stage, dir, current.Key != ""); err != nil {
 		return "", receipt{}, nil, err
 	}
