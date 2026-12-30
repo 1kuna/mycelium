@@ -17,6 +17,52 @@ import (
 
 const memoryGiB = 1 << 30
 
+func TestCheckinWaitsForQuickMemoryReading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		defer h.stop()
+		h.w.observe(h.ctx, true)
+		before := h.w.sample.Sequence
+		gate, entered := make(chan struct{}), make(chan struct{}, 1)
+		h.prober.gate, h.prober.entered = gate, entered
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools[0].FreeBytes = 1
+		})
+		go h.w.observe(h.ctx, false)
+		<-entered
+		go h.w.cycle(h.ctx)
+		synctest.Wait()
+		close(gate)
+		synctest.Wait()
+		got := h.api.last().Sample
+		if got.MemoryStale || got.Sequence <= before || got.Pools[0].FreeBytes != 1 {
+			t.Fatalf("check-in missed the new RAM reading: sequence=%d (was %d), stale=%t, pools=%+v", got.Sequence, before, got.MemoryStale, got.Pools)
+		}
+	})
+}
+
+func TestCheckinKeepsRAMStaleWhenProbeDoesNotFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		defer h.stop()
+		h.w.observe(h.ctx, true)
+		before := h.w.sample.Sequence
+		gate, entered := make(chan struct{}), make(chan struct{}, 1)
+		h.prober.gate, h.prober.entered = gate, entered
+		go h.w.observe(h.ctx, false)
+		<-entered
+		go h.w.cycle(h.ctx)
+		synctest.Wait()
+		h.clock.Advance(contract.MemoryPeriod / 10)
+		synctest.Wait()
+		got := h.api.last().Sample
+		if !got.MemoryStale || got.Sequence != before {
+			t.Fatalf("check-in offered old RAM: sequence=%d (was %d), stale=%t", got.Sequence, before, got.MemoryStale)
+		}
+		close(gate)
+	})
+}
+
 func ramReading(ref contract.AttemptRef, bytes uint64) contract.AttemptReading {
 	ram := map[string]uint64{"ram": bytes}
 	return contract.AttemptReading{Ref: ref, Footprint: ram, HighWater: ram, Clean: true}

@@ -234,7 +234,7 @@ type worker struct {
 	// memoryRead is held from a memory reading to its application. Reading
 	// consumes the pressure event, so readings apply once and in order.
 	memoryRead        sync.Mutex
-	memoryProbes      int           // a read in progress can supersede the last sample
+	memoryProbe       chan struct{} // closed when the current reading is applied or fails
 	retryMemory       chan struct{} // missing RAM at check-in, no probe in progress
 	ramFalling        chan struct{} // the next reading has to come before its period
 	ramFree           uint64        // free RAM in the last reading, at ramAt
@@ -1638,7 +1638,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	inv, retain := w.inventory, !w.noRetainedData
 	recoverBuilds := !w.saved && w.prevSession != ""
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
-	w.memoryProbes++
+	w.memoryProbe = make(chan struct{})
 	w.memoryWait = contract.MemoryPeriod // sooner only if this reading says so, not if it fails
 	if full {
 		w.hostProbes++
@@ -1679,7 +1679,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		applied = true
-		w.memoryProbes--
 		if steps != nil {
 			s.Attempts = slices.Clone(s.Attempts)
 			for i, r := range s.Attempts {
@@ -1707,6 +1706,8 @@ func (w *worker) observe(ctx context.Context, full bool) {
 			}
 		}
 		w.applyLocked(s, back)
+		close(w.memoryProbe)
+		w.memoryProbe = nil
 	}
 	buildCPUs := w.readBuilds(w.clock.Now())
 	var s contract.Sample
@@ -1719,8 +1720,9 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	if err != nil {
 		w.mu.Lock()
 		if !applied {
-			w.memoryProbes--
 			w.memoryFailed = true
+			close(w.memoryProbe)
+			w.memoryProbe = nil
 		}
 		if full {
 			w.hostProbes--
@@ -2223,7 +2225,7 @@ func (w *worker) checkin() contract.Checkin {
 	// An idle worker has no memory ticks. Repair a failed or absent
 	// reading alongside this check-in. A launch and a probe in progress
 	// already arrange their own replacement. Only recovery wakes a report.
-	if w.reportFreshMemory && !w.awaitingHost && w.unpaired == 0 && w.memoryProbes == 0 {
+	if w.reportFreshMemory && !w.awaitingHost && w.unpaired == 0 && w.memoryProbe == nil {
 		select {
 		case w.retryMemory <- struct{}{}:
 		default:
@@ -2271,7 +2273,7 @@ func hasRAM(s contract.Sample) bool {
 }
 
 func (w *worker) memoryStaleLocked() bool {
-	return w.awaitingHost || w.refreshRAM || w.memoryFailed || w.memoryProbes != 0 || w.memoryGeneration != w.probeGeneration || w.unpaired != 0
+	return w.awaitingHost || w.refreshRAM || w.memoryFailed || w.memoryProbe != nil || w.memoryGeneration != w.probeGeneration || w.unpaired != 0
 }
 
 // Probe only tools named by jobs. Keep watching those names after a trial

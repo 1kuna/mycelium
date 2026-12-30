@@ -199,7 +199,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		// Recheck the receipt after the sampler completes a paired reading.
 		// A delayed reply can arrive while the worker replaces its evidence.
 		w.refreshRAM = true
-		if w.memoryProbes == 0 {
+		if w.memoryProbe == nil {
 			w.requestSample()
 		}
 		return

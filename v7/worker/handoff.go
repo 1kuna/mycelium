@@ -168,6 +168,21 @@ func (w *worker) initLedger(dir string) (string, error) {
 func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 	var c contract.Checkin
 	if w.rounds.pending == nil {
+		// Let a routine memory read finish if it is already underway.
+		// A slow read must still leave enough time to report custody.
+		w.mu.Lock()
+		probe := w.memoryProbe
+		wait := probe != nil && !w.awaitingHost && !w.refreshRAM && !w.memoryFailed &&
+			w.memoryGeneration == w.probeGeneration && w.unpaired == 0 &&
+			w.clock.Now().Sub(w.sample.At) < contract.MemoryPeriod && hasRAM(w.sample)
+		w.mu.Unlock()
+		if wait {
+			select {
+			case <-probe:
+			case <-ctx.Done():
+			case <-w.clock.After(contract.MemoryPeriod / 10):
+			}
+		}
 		c = w.checkin()
 	}
 	c.LedgerComplete = w.ledgerComplete()

@@ -764,8 +764,8 @@ func TestMemoryReadingsApplyInOrder(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if probe.overlaps.Load() != 0 || w.sample.Sequence != 800 || w.memoryProbes != 0 || w.hostProbes != 0 {
-		t.Fatalf("overlaps=%d sequence=%d memory=%d host=%d", probe.overlaps.Load(), w.sample.Sequence, w.memoryProbes, w.hostProbes)
+	if probe.overlaps.Load() != 0 || w.sample.Sequence != 800 || w.memoryProbe != nil || w.hostProbes != 0 {
+		t.Fatalf("overlaps=%d sequence=%d memory in progress=%t host=%d", probe.overlaps.Load(), w.sample.Sequence, w.memoryProbe != nil, w.hostProbes)
 	}
 }
 
