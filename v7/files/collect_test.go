@@ -74,6 +74,16 @@ func TestCollectOutputContract(t *testing.T) {
 	}
 }
 
+func TestCollectExplainsMissingOutputDirectorySlash(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir+"/reports/summary.txt", []byte("summary"))
+	_, err := Collect(dir, contract.Launch{Outputs: map[string]string{"reports": ""}})
+	cause := causeCode(t, err)
+	if cause.Class != "not_regular" || !strings.Contains(cause.Reason, `"reports/"`) {
+		t.Fatalf("directory output error should name the declaration to use: %+v", cause)
+	}
+}
+
 // Ordinary jobs, on every machine: a glob passes over what is not a folder it
 // can look into. None of these is a fault of the machine.
 func TestAGlobPassesOverWhatIsNoFolder(t *testing.T) {
