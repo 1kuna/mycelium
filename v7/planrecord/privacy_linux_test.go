@@ -257,3 +257,18 @@ func TestPlanRecordingTokensJoinCacheAndRefusal(t *testing.T) {
 		t.Fatal("tokenization lost a fetch or trial reference")
 	}
 }
+
+func TestPlanRecordingDetectsDifferentBuildToYield(t *testing.T) {
+	plan := func(replaces, yields string) contract.Plan {
+		return contract.Plan{
+			Builds: map[string][]*contract.Build{"worker": {{Replaces: replaces}}},
+			Yields: map[string]string{"worker": yields},
+		}
+	}
+	want := plan("first", "second")
+	if !SameActions(want, plan("first", "second")) ||
+		SameActions(want, plan("second", "second")) ||
+		SameActions(want, plan("first", "first")) {
+		t.Fatal("replay comparison missed a different build to yield")
+	}
+}

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,7 +76,8 @@ func (d *Decoder) Decode(frame *Frame) error {
 	return nil
 }
 
-// SameActions compares ordered starts and stops, ignoring explanatory text.
+// SameActions compares ordered starts and stops and decisions to yield a build.
+// It ignores explanatory text.
 func SameActions(a, b contract.Plan) bool {
 	if len(a.Starts) != len(b.Starts) || len(a.Stops) != len(b.Stops) {
 		return false
@@ -89,6 +92,20 @@ func SameActions(a, b contract.Plan) bool {
 	}
 	for i, stop := range a.Stops {
 		if stop != b.Stops[i] {
+			return false
+		}
+	}
+	if !maps.Equal(a.Yields, b.Yields) || len(a.Builds) != len(b.Builds) {
+		return false
+	}
+	for machine, builds := range a.Builds {
+		others, ok := b.Builds[machine]
+		if !ok || !slices.EqualFunc(builds, others, func(a, b *contract.Build) bool {
+			if a == nil || b == nil {
+				return a == b
+			}
+			return a.Replaces == b.Replaces
+		}) {
 			return false
 		}
 	}
