@@ -62,6 +62,14 @@ func seed(t *testing.T, c Config) string {
 	return seal.Key()
 }
 
+func startSeededQueue(t *testing.T, c Config) *queue {
+	t.Helper()
+	seed(t, c)
+	n, err := Start(c)
+	must(t, err)
+	return &queue{Node: n}
+}
+
 // end makes the queue a plain one again.
 func end(t *testing.T, q *store.Claim) {
 	t.Helper()
@@ -146,10 +154,7 @@ func freezeOnce(t *testing.T, q *store.Claim) string {
 func TestAloneAndBack(t *testing.T) {
 	t.Parallel()
 	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	q := &queue{Node: n}
+	q := startSeededQueue(t, c)
 	q.lead(t)
 	raw := make([]byte, 35<<20)
 	rand.Read(raw)
@@ -167,7 +172,7 @@ func TestAloneAndBack(t *testing.T) {
 	}
 
 	// The machine that lost power brings its database back from the log.
-	n, err = Start(c)
+	n, err := Start(c)
 	must(t, err)
 	q = &queue{Node: n}
 	q.lead(t)
@@ -527,13 +532,10 @@ func TestHalfCommit(t *testing.T) {
 func TestConfirmCoversWhatAReaderSees(t *testing.T) {
 	t.Parallel()
 	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	q := &queue{Node: n}
+	q := startSeededQueue(t, c)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	s, err := n.Lead(ctx)
+	s, err := q.Lead(ctx)
 	must(t, err)
 	begin := s.Begin
 	s.Begin = func() (func(store.Pages, error) error, error) {
@@ -621,10 +623,7 @@ func TestAnOlderStartingPointNeverReplacesANewer(t *testing.T) {
 func TestALateCopyTakesNothingAway(t *testing.T) {
 	t.Parallel()
 	c := Config{ID: "0", Listen: address(t), Queue: take(t, t.TempDir())}
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	leader := &queue{Node: n}
+	leader := startSeededQueue(t, c)
 	leader.lead(t)
 	other := Config{ID: "1", Listen: address(t), Queue: take(t, t.TempDir()), Joins: true}
 	standby, err := Start(other)
@@ -824,14 +823,11 @@ func TestReadersChangeNothing(t *testing.T) {
 func TestDamagedFilesStopTheStart(t *testing.T) {
 	t.Parallel()
 	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	q := &queue{Node: n}
+	q := startSeededQueue(t, c)
 	q.lead(t)
 	put(t, q.db, "old", bytes.Repeat([]byte("x"), 100_000))
 	must(t, q.Confirm())
-	must(t, n.Raft.Snapshot().Error())
+	must(t, q.Raft.Snapshot().Error())
 	put(t, q.db, "then", "kept")
 	put(t, q.db, "last", "kept")
 	must(t, q.db.Close())
@@ -1020,14 +1016,11 @@ func TestLookingIntoTheQueue(t *testing.T) {
 	see(db, "plain", false)
 
 	c.Queue = take(t, filepath.Dir(db))
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	q := &queue{Node: n}
+	q := startSeededQueue(t, c)
 	q.lead(t)
 	put(t, q.db, "last", "one")
 	must(t, q.Confirm())
-	must(t, n.Raft.Snapshot().Error())
+	must(t, q.Raft.Snapshot().Error())
 	put(t, q.db, "big", bytes.Repeat([]byte("x"), 9<<20)) // several entries
 	put(t, q.db, "last", "two")
 	must(t, q.Confirm())
