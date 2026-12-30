@@ -173,6 +173,11 @@ func TestR677ExampleReplies(t *testing.T) {
 	if again.ID != rid || again.State != contract.StateSucceeded || cpu.starts != starts+1 {
 		t.Fatalf("repeat %s %s, starts %d (before %d)", again.ID, again.State, cpu.starts, starts)
 	}
+	changed := run
+	changed.Run.Command = []string{"changed"}
+	if _, err := f.c.Submit(f.ctx, changed, ""); code(err) != contract.CodeSubmissionConflict {
+		t.Fatalf("a changed command under the same key: %v", err)
+	}
 	if want := (contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}); again.ExecutionTarget == nil || *again.ExecutionTarget != want {
 		t.Fatalf("the finished job names target %+v, want %+v", again.ExecutionTarget, want)
 	}
