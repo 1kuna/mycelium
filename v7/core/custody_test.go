@@ -412,7 +412,16 @@ func TestAttemptCustody(t *testing.T) {
 			t.Fatalf("result returned before output verification: %v", err)
 		}
 		e.clock.Advance(machineLossGrace)
-		e.checkin("m2", "t1")
+		checked := make(chan struct{})
+		go func() {
+			defer close(checked)
+			e.checkin("m2", "t1")
+		}()
+		select {
+		case <-checked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a check-in waited behind a blocked Stat")
+		}
 		e.tick()
 		next := find(e.checkin("m2", "t1"), contract.ActStart)
 		if next == nil {
