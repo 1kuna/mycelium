@@ -748,11 +748,32 @@ func args0(args []string) string {
 // account that doesn't own the staged folder, and tests that commit. Inputs stay
 // untracked, as they are in the caller's checkout.
 func gitCheckout(command, inputs []string) []string {
+	script, _ := gitCheckoutParts(inputs)
+	return append([]string{"sh", "-c", script, "myce-git"}, command...)
+}
+
+const gitPathspecName = ".myce-inputs"
+const gitInlinePathspec = "-- . ':(exclude).myce-*'%s"
+
+func gitCheckoutParts(inputs []string) (script, pathspec string) {
 	var untracked strings.Builder
 	for _, name := range inputs {
 		untracked.WriteString(" ':(exclude,literal)" + strings.ReplaceAll(name, "'", `'\''`) + "'")
 	}
-	return append([]string{"sh", "-c", fmt.Sprintf(gitCheckoutScript, untracked.String()), "myce-git"}, command...)
+	script = fmt.Sprintf(gitCheckoutScript, untracked.String())
+	// Linux limits a single exec argument to 32 pages, including its NUL.
+	// Keep the existing command and submission identity below that limit.
+	if len(script) < 128<<10 {
+		return script, ""
+	}
+	untracked.Reset()
+	untracked.WriteString(".\x00:(exclude).myce-*\x00")
+	for _, name := range inputs {
+		untracked.WriteString(":(exclude,literal)" + name + "\x00")
+	}
+	const fromFile = "--pathspec-from-file=" + gitPathspecName + " --pathspec-file-nul"
+	script = strings.Replace(gitCheckoutScript, gitInlinePathspec, fromFile, 1)
+	return script, untracked.String()
 }
 
 // /usr/bin/git on a Mac is a launcher that takes seconds to find the real one,
@@ -765,7 +786,7 @@ done
 
 const gitCheckoutScript = findGit + `export GIT_CONFIG_GLOBAL="${TMPDIR:-/tmp}/myce-gitconfig"
 printf '[safe]\n\tdirectory = *\n[user]\n\tname = mycelium\n\temail = mycelium@localhost\n[init]\n\tdefaultBranch = main\n' > "$GIT_CONFIG_GLOBAL" &&
-"$myce_git" init -q . && "$myce_git" add -A -f -- . ':(exclude).myce-*'%s && "$myce_git" commit -q --allow-empty -m 'Submitted working tree' && exec "$@"`
+"$myce_git" init -q . && "$myce_git" add -A -f ` + gitInlinePathspec + ` && "$myce_git" commit -q --allow-empty -m 'Submitted working tree' && exec "$@"`
 
 var variable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 var credentialVariable = regexp.MustCompile(`(?i)(token|secret|passw|api_?key|credential)[^=]*=.`)

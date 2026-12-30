@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 func checkout(t *testing.T, files map[string]string) (string, func(...string) string) {
@@ -751,6 +753,39 @@ func TestGitCheckout(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if cmd.ProcessState.ExitCode() != 7 || string(out) != ".gitignore\n.mycelium/adapter.yaml\na b.py\nSubmitted working tree\ntwo words\n" {
 		t.Fatalf("%v %q", err, out)
+	}
+}
+
+func TestGitCheckoutWithThousandsOfInputs(t *testing.T) {
+	dir, run := checkout(t, map[string]string{"source.txt": "source"})
+	inputs := make([]string, 4000)
+	for i := range inputs {
+		inputs[i] = fmt.Sprintf("inputs/one-of-many-small-files-with-a-long-name-%04d.txt", i)
+	}
+	inputs[0] = "inputs/a file's [name].txt"
+	plan := plan{root: dir, selected: selected{
+		Source:    source{Git: strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))},
+		discovery: &Discovery{suite: suite{git: true}},
+		Spec:      contract.Spec{Inputs: make(map[string]string, len(inputs))},
+	}}
+	for _, name := range inputs {
+		plan.Inputs[name] = name
+	}
+	stage, work := t.TempDir(), t.TempDir()
+	manifest, _, _, err := plan.writeSource(t.Context(), stage, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := files.UntarFile(t.Context(), filepath.Join(stage, stagedSource), work, false, manifest[contract.SourceBundle].SizeBytes); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, work, map[string]string{inputs[0]: "input"})
+	argv := gitCheckout([]string{"git", "ls-files"}, inputs)
+	cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...)
+	cmd.Dir = work
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "TMPDIR=" + t.TempDir()}
+	if out, err := cmd.CombinedOutput(); err != nil || string(out) != "source.txt\n" {
+		t.Fatalf("git checkout tracked %q: %v", out, err)
 	}
 }
 
