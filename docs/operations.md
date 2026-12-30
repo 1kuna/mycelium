@@ -711,9 +711,9 @@ with the tools, prepared environments and system files of an ARM Linux worker
 donor and for each Mac with `myce install --linux-guests` (`"linux_guests": true`
 in its configuration), and off again with `--linux-guests=false`.
 
-Give the donor the guest kernel once, then restart its worker. Build it from
-Linux 6.12.123 with [this patch](../deploy/guest-kernel.patch),
-[this configuration](../deploy/guest-kernel.config) and `make Image`:
+Give the donor the guest kernel once, then restart its worker. Follow the
+[guest kernel build steps](../deploy/README.md#gpl-files) for Linux 6.12.123,
+then install the resulting image:
 
 ```sh
 install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64

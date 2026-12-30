@@ -20,7 +20,8 @@ in the small guest a Linux job gets.
 
 - `guest-freezer-track.c` and the changes in `guest-freezer.sh`: an addition to
   CRIU 4.3.1, which copies and wakes a job inside its guest.
-- `guest-kernel.patch`: a change to Linux 6.12.123, the guest's kernel.
+- `guest-kernel.patch` and `guest-kernel.defconfig`: the patch and build
+  configuration for Linux 6.12.123, the guest's kernel.
 
 A built `criu.cpio` or `kernel-arm64` may only be passed on with its source, or
 with where to get it. For these two that is:
@@ -30,10 +31,12 @@ with where to get it. For these two that is:
   it; its first lines say how to run it. The archive also holds the Debian 13
   libraries CRIU uses, whose source is at https://sources.debian.org.
 - `kernel-arm64`: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.xz.
-  On ARM Linux, in its folder:
+  On ARM Linux with Debian GCC 14.2.0-19 and GNU binutils 2.44, run in
+  the unpacked kernel source:
 
   ```sh
   patch -p1 < DEPLOY/guest-kernel.patch
-  cp DEPLOY/guest-kernel.config .config
-  make olddefconfig && make Image   # arch/arm64/boot/Image
+  cp DEPLOY/guest-kernel.defconfig arch/arm64/configs/mycelium_defconfig
+  make ARCH=arm64 mycelium_defconfig
+  make ARCH=arm64 Image   # arch/arm64/boot/Image
   ```
