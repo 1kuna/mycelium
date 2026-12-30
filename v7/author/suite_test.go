@@ -1394,33 +1394,3 @@ var myCaller int
 		}
 	}
 }
-
-func TestSavedPixiEntryUsesWorkspaceTargets(t *testing.T) {
-	for _, platforms := range []string{`["osx-arm64", "win-64"]`, `[{name = "mac-13", platform = "osx-arm64", macos = "13.3"}, "win-64"]`} {
-		t.Run(platforms, func(t *testing.T) {
-			dir, _ := checkout(t, map[string]string{
-				".mycelium/adapter.yaml": `project: example
-default: demo
-entries:
-  demo:
-    run: {command: [echo, ready]}
-    environment: {backend: pixi, lock_file: tools/pixi.lock}
-`,
-				"tools/pixi.toml": "[workspace]\nname = 'test'\nplatforms = " + platforms + "\n",
-				"tools/pixi.lock": "version: 7\n",
-			})
-			t.Chdir(dir)
-			sub, err := PreviewEntry(t.Context(), "", "", contract.Overrides{})
-			want := []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}, {OS: "windows", Arch: "amd64"}}
-			if err != nil || !slices.Equal(sub.Spec.Targets, want) {
-				t.Errorf("targets = %v, err = %v, want %v", sub.Spec.Targets, err, want)
-			}
-			if got := lockTargets([]byte("[workspace]\nplatforms = " + platforms)); !slices.Equal(got, want) {
-				t.Errorf("lockTargets = %v, want %v", got, want)
-			}
-			if _, err := PreviewEntry(t.Context(), "", "", contract.Overrides{OS: "linux"}); err == nil || !strings.Contains(err.Error(), "does not declare linux") {
-				t.Errorf("Linux override: %v", err)
-			}
-		})
-	}
-}

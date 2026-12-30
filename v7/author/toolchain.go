@@ -404,24 +404,19 @@ func lockTools(ctx context.Context, manifest, base []byte) ([]byte, error) {
 }
 
 var pixiPlatforms = map[string]contract.ExecutionTarget{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
-	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"},
-	"win-64": {OS: "windows", Arch: "amd64"}, "win-arm64": {OS: "windows", Arch: "arm64"}}
+	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}
 
 // lockTargets are the machine kinds a Pixi manifest was solved for.
 func lockTargets(manifest []byte) []contract.ExecutionTarget {
 	var m struct {
-		Workspace, Project struct{ Platforms []any }
+		Workspace, Project struct{ Platforms []string }
 	}
 	if toml.Unmarshal(manifest, &m) != nil {
 		return nil
 	}
 	var out []contract.ExecutionTarget
 	for _, p := range append(m.Workspace.Platforms, m.Project.Platforms...) {
-		name, _ := p.(string)
-		if custom, ok := p.(map[string]any); ok {
-			name, _ = custom["platform"].(string)
-		}
-		if t, ok := pixiPlatforms[name]; ok && !slices.Contains(out, t) {
+		if t, ok := pixiPlatforms[p]; ok {
 			out = append(out, t)
 		}
 	}
