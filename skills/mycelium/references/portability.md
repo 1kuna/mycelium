@@ -25,9 +25,9 @@ the other entries on stdout, then repeat `myce portability --all --summary`.
 
 These checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to `myce portability` or `myce run --resolve`. Preview freezes a temporary local copy and removes it when the check finishes.
 
-Fix variant and lock gaps on machines the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
+Keep existing data and production restrictions. Fix variant and lock gaps where the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
 
-An eligible route meets the machine requirements. Check `targets[].resource_wait` for current limits on RAM, cores, cards or storage. For example, owner usage can leave less allocatable RAM than the operating system reports free. Resolve takes no reservation. A build, native check or higher-priority job can still delay launch. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
+An eligible route meets the machine requirements. Check `targets[].resource_wait` for current limits on RAM, cores, cards or storage. For example, owner usage can leave less allocatable RAM than the operating system reports free. Resolve takes no reservation. A build, native check or higher-priority job can still delay launch. For a safe test input, run `myce run --entry NAME --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
 
 A pending build can be the main environment or a sidecar. For a registered
 extension, use the reported native check command with a fresh key and an
@@ -88,7 +88,7 @@ import os, torch
 device = torch.device(os.environ.get("MYCE_DEVICE", "cpu"))
 ```
 
-`platform: any` accepts every accelerator. `advanced: {allow_cpu_fallback: true}` adds CPU to a GPU entry. `myce run --entry NAME --platform cuda` narrows one run, such as a benchmark, without changing the entry, and keeps it on that maker's GPUs. The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is one uv-locked PyTorch entry for CUDA, XPU and Metal.
+`platform: any` accepts every accelerator. `advanced: {allow_cpu_fallback: true}` adds CPU to a GPU entry. For a CUDA test, use `myce run --entry NAME --platform cuda`. The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is one uv-locked PyTorch entry for CUDA, XPU and Metal.
 
 ### Run a CUDA PyTorch script on a Mac
 
@@ -147,17 +147,6 @@ for bytes or `numeric` for equal-length, nonempty JSON arrays of finite
 numbers. A missing or quoted value fails the numeric check. Set tolerances
 from measured variation. See [install and qualify](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#install-and-qualify).
 
-## Pins
-
-Mycelium chooses the machine. Pin a saved entry only when the work needs a specific host, device or target.
-
-```yaml
-advanced:
-  pin: {target: linux/amd64/cuda, reason: "custom CUDA kernels with no XPU, Metal or CPU build yet"}
-```
-
-A pin names one `host`, `device` or `target` (`os/arch/platform`) and requires a reason.
-
 ## Smoke-test the frozen source
 
 `myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- CMD` stages the worker's source and inputs in a temporary folder and runs one command offline, to catch files missing from the source scope. For locked dependencies, pass `--package-cache DIR` before the adapter path and fill `DIR/npm`, `DIR/uv`, `DIR/pixi` (and uv-managed Pythons in `DIR/python`) with the tool first. Smoke fails on a cache miss and needs no queue.
@@ -170,7 +159,7 @@ For a command such as `./measure`, use an executable script with `#!/usr/bin/env
 
 When repeating the command is safe, `myce run --qualify --reference result.txt=../expected.txt --summary --out ../accepted -- ./measure` tests unverified routes and runs once more on a verified route for the result. Omit `--out` for trials alone. In Python use `Client.from_installed().run_command(["./measure"], mode="qualify", references={"result.txt": "../expected.txt"}, out="../accepted")`. Use `mode="resolve"` to preview or omit the mode to run once.
 
-Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant you changed on its own hardware and record justified exclusions.
+Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each changed variant.
 
 Use `myce run --resolve --summary -- COMMAND ARGS` or `myce run --entry NAME --resolve --summary -- ARGS` with the intended inputs and class. Check `targets[].reason` for blockers and `resource_wait` for current constraints on an eligible route. Omit `--summary` for individual worker reports and command discovery.
 

@@ -387,7 +387,7 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	inspectNAS := f.Bool("inspect-nas", false, "ask workers to check shared NAS inputs exist")
 	filesFrom := f.String("files-from", "", "local folder the job's inputs are submitted from")
 	entry := f.String("entry", "", "adapter entry (default: adapter default)")
-	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform (requires --resolve)")
+	platform := f.String("platform", "", "check one supported entry platform (requires --resolve)")
 	asJSON := f.Bool("json", false, "structured resolve report")
 	if err := f.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

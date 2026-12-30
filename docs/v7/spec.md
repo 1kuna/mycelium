@@ -624,7 +624,7 @@ status codes and error codes. Specifics a writer can miss:
 - Validation refusals keep their r6.77 codes for the cases the skill and docs
   name: `checkpoint_policy_unsupported`, `job_worker_data_unsupported`,
   `job_platform_invalid`, `job_placement_invalid`, `job_execution_invalid`,
-  and `no_qualified_target` (with `require_target`). Shard-capable commands
+  and `no_qualified_target`. Shard-capable commands
   opt in with `needs.gpu.shardable`.
 
 ### 3.4 Results and file retrieval
