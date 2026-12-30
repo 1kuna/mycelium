@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -63,7 +62,7 @@ func TestAttachedRunInterruptedAfterCompletion(t *testing.T) {
 			}
 			var stdout, stderr bytes.Buffer
 			out := filepath.Join(t.TempDir(), "output folder")
-			err = (&authority{queue: server.URL}).follow(ctx, stdio{out: &stdout, err: &stderr}, c, contract.Job{ID: jobID}, contract.Spec{Project: "fixture", SubmissionKey: "same"}, true, false, out)
+			err = follow(ctx, stdio{out: &stdout, err: &stderr}, c, contract.Job{ID: jobID}, contract.Spec{Project: "fixture", SubmissionKey: "same"}, true, false, out)
 			var exit *exitError
 			if !errors.As(err, &exit) || exit.code != exitDetached || !strings.Contains(err.Error(), jobID+" succeeded") ||
 				!strings.Contains(err.Error(), "myce wait "+jobID+" '--out="+out+"'") {
@@ -72,30 +71,58 @@ func TestAttachedRunInterruptedAfterCompletion(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(out, "answer.txt")); !os.IsNotExist(err) {
 				t.Fatalf("interrupted retrieval published an output: %v", err)
 			}
-			t.Setenv(contract.EnvQueue, "")
-			t.Setenv(contract.EnvJoin, "")
-			for _, line := range strings.Split(err.Error(), "\n") {
-				for _, prefix := range []string{"Resume with: ", "For logs: "} {
-					command, ok := strings.CutPrefix(line, prefix)
-					if !ok {
-						continue
-					}
-					// Parse the actual shell command, then invoke the CLI in-process.
-					encoded, err := exec.CommandContext(t.Context(), "sh", "-c", `myce() { printf '%s\0' "$@"; }; `+command).Output()
-					if err != nil {
-						t.Fatal(err)
-					}
-					args := strings.Split(strings.TrimSuffix(string(encoded), "\x00"), "\x00")
-					stdout.Reset()
-					stderr.Reset()
-					if code := Main(args, strings.NewReader(""), &stdout, &stderr); code != 0 {
-						t.Fatalf("%s exited %d: %s", command, code, &stderr)
-					}
-				}
+			if _, stderr, code := runCLI(t, server.URL, "", "wait", jobID, "--out", out); code != 0 {
+				t.Fatalf("retry wait exited %d: %s", code, stderr)
 			}
 			if got, err := os.ReadFile(filepath.Join(out, "answer.txt")); err != nil || string(got) != payload {
 				t.Fatalf("recovered result %q: %v", got, err)
 			}
 		})
+	}
+}
+
+func TestInterruptedRunWithQueue(t *testing.T) {
+	t.Setenv(contract.EnvQueue, "")
+	t.Setenv(contract.EnvJoin, "")
+	t.Setenv(contract.EnvToken, token)
+	t.Setenv("MYCE_NOTIFY", "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f, _ := newFake(t)
+	var waiting atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/wait" && waiting.CompareAndSwap(false, true) {
+			cancel()
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	s := stdio{out: &stdout, err: &stderr}
+	err := run(ctx, s, []string{"--queue", server.URL, "--portable=false", "--wait", "--key", "resume", "--", "true"})
+	if exitCode(err) != exitDetached || !waiting.Load() {
+		t.Fatalf("run did not detach while waiting: %v", err)
+	}
+	message := err.Error()
+	if strings.Contains(message, server.URL) || !strings.Contains(message, "To stop it: myce cancel ") ||
+		strings.Count(message, "Reuse the same Mycelium environment and any --queue, --config, --joining-file or --token options you ran with.") != 1 {
+		t.Fatalf("unexpected recovery advice: %q", message)
+	}
+	_, command, ok := strings.Cut(message, "Resume with: myce ")
+	if !ok {
+		t.Fatalf("no resume command: %q", message)
+	}
+	command, _, _ = strings.Cut(command, "\n")
+
+	f.mu.Lock()
+	f.finish = succeed(f, nil)
+	f.mu.Unlock()
+	args := append(strings.Fields(command), "--queue", server.URL)
+	stdout.Reset()
+	stderr.Reset()
+	if code := Main(args, strings.NewReader(""), &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "succeeded") {
+		t.Fatalf("following recovery advice exited %d: %s%s", code, &stdout, &stderr)
 	}
 }
