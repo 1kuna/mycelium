@@ -415,7 +415,7 @@ func (r *receipt) replaces(ctx context.Context, name, home, target string, writt
 	if len(blob) == 0 {
 		return false, false, nil // the job never had it
 	}
-	now, err := git(ctx, r.root, "hash-object", "--", target).Output()
+	now, err := git(ctx, ".", "hash-object", "--", target).Output()
 	return string(now) == string(blob), false, err
 }
 

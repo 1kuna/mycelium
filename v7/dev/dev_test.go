@@ -196,19 +196,23 @@ func TestDevReturnPreservesCallerDeletion(t *testing.T) {
 git init -q
 printf 'original\n' > answer.txt
 printf 'original\n' > edited.txt
-git add answer.txt edited.txt
+printf 'original\n' > unchanged.txt
+git add answer.txt edited.txt unchanged.txt
 git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
 job=$(myce run --lock none --id-only -- sh -ec '
   grep -Fx original answer.txt
   echo remote > answer.txt
   echo remote > edited.txt
+  echo remote > unchanged.txt
   echo new > new.txt
 ')
 echo "submitted $job"
 rm answer.txt
 echo local > edited.txt
-myce wait "$job" --timeout 30s
+mkdir nested
+(cd nested; myce wait "$job" --timeout 30s)
 test "$(cat edited.txt)" = local
+test "$(cat unchanged.txt)" = remote
 test "$(cat new.txt)" = new
 aside=".mycelium/results/$job"
 test "$(cat "$aside/edited.txt")" = remote
