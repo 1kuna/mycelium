@@ -71,7 +71,6 @@ type Cache struct {
 	shareSlot       chan struct{} // one image upload at a time per machine
 	cloneTree       func(context.Context, string, string) string
 	publish         func(context.Context, string, func() error) error
-	stagingRevision atomic.Uint64
 	fixedStaging    uint64 // tests: build volume size instead of the recipe's
 
 	packages     sync.RWMutex // shared prepares exclude retirement of auxiliary package trees
@@ -1031,42 +1030,21 @@ func (c *Cache) measuredBytes(key string) uint64 {
 	return c.measuredSizes()[key]
 }
 
-// StagingRevision is local to this cache lifetime. A new process always
-// publishes a fresh tree before advertising a complete inventory.
-func (c *Cache) StagingRevision() [3]uint64 {
-	var rev [3]uint64
-	for i, cache := range []*Cache{c, c.public, c.project} {
-		if cache != nil {
-			rev[i] = cache.stagingRevision.Load()
-		}
-	}
-	return rev
-}
-
 // IsolatedStaging reports measured sizes even after eviction. Only the
 // planner knows which recipes are needed when it considers a route.
 func (c *Cache) IsolatedStaging() map[string]uint64 {
-	out, _ := c.StagingSnapshot()
-	return out
-}
-
-// StagingSnapshot distinguishes an empty cache from a failed read.
-// A partial snapshot cannot replace a previously acknowledged inventory.
-func (c *Cache) StagingSnapshot() (map[string]uint64, error) {
 	out := map[string]uint64{}
-	var failed error
 	for _, cache := range []*Cache{c, c.public, c.project} {
 		if cache == nil {
 			continue
 		}
 		sizes, err := cache.readSizes()
 		if err != nil {
-			failed = errors.Join(failed, err)
 			continue
 		}
 		maps.Copy(out, sizes)
 	}
-	return out, failed
+	return out
 }
 
 // Sizes survive eviction. Ordinary builds record installed bytes and
@@ -1140,11 +1118,7 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(c.root, "sizes.json"), b); err != nil {
-		return err
-	}
-	c.stagingRevision.Add(1)
-	return nil
+	return writeFile(filepath.Join(c.root, "sizes.json"), b)
 }
 
 func writeFile(p string, b []byte) error {

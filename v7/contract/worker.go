@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -104,11 +103,6 @@ type WorkerVersion struct {
 	Bytes  int64  `json:"bytes"`
 }
 
-func VersionOf(data []byte) WorkerVersion {
-	digest := sha256.Sum256(data)
-	return WorkerVersion{Digest: hex.EncodeToString(digest[:]), Bytes: int64(len(data))}
-}
-
 // WorkerEvidence deliberately has neither a round nor a sample. The queue
 // can use it only through a check-in from the same machine and ledger.
 type WorkerEvidence struct {
@@ -165,16 +159,6 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 	c.Inventory, c.Ready, c.Cached, c.Attempts = nil, nil, nil, nil
 	c.Environments, c.PreparationLog, c.BuildStaging = nil, nil, nil
 	return bulk
-}
-
-// CarryEvidence gives a round whose evidence is still in flight the bound
-// evidence of its session's last complete round. It serves placement only:
-// the round still cannot prove an omission, so custody ignores it.
-func (c *Checkin) CarryEvidence(prev Checkin) {
-	c.Evidence, c.LedgerComplete, c.Staged = prev.Evidence, prev.LedgerComplete, prev.Staged
-	c.BuildTimes, c.Progress = prev.BuildTimes, prev.Progress
-	c.Inventory, c.Ready, c.Cached, c.Attempts = prev.Inventory, prev.Ready, prev.Cached, prev.Attempts
-	c.Environments, c.BuildStaging = prev.Environments, prev.BuildStaging
 }
 
 func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
