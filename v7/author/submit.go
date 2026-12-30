@@ -124,6 +124,13 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		}
 		p.Targets = narrowed
 	}
+	if o.OSReason != "" {
+		p.RequirementReasons = maps.Clone(p.RequirementReasons)
+		if p.RequirementReasons == nil {
+			p.RequirementReasons = map[string]string{}
+		}
+		p.RequirementReasons["os"] = o.OSReason
+	}
 	renamed := o.Name != nil && *o.Name != p.Name
 	if renamed {
 		if strings.TrimSpace(*o.Name) == "" {
@@ -174,6 +181,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	}{string(p.canonical), args})
 	if o.OS != "" {
 		pl.intent = digest([]any{pl.intent, p.Targets})
+	}
+	if o.OSReason != "" {
+		pl.intent = digest([]string{pl.intent, "os reason", o.OSReason})
 	}
 	if renamed {
 		pl.intent = digest([]string{pl.intent, "name", p.Name})

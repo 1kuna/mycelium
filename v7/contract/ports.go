@@ -836,6 +836,7 @@ type Submission struct {
 type Overrides struct {
 	Platform    *string
 	OS          string
+	OSReason    string
 	Project     *string
 	Name        *string
 	Outputs     []string

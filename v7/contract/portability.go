@@ -39,7 +39,7 @@ func (s Spec) HasPlacementReason(field string) bool {
 	case "allowed_machines", "excluded_machines":
 		return strings.TrimSpace(s.RequirementReasons["host"]) != ""
 	case "targets":
-		return strings.TrimSpace(s.RequirementReasons["target"]) != ""
+		return strings.TrimSpace(s.RequirementReasons["target"]) != "" || strings.TrimSpace(s.RequirementReasons["os"]) != ""
 	default:
 		return false
 	}

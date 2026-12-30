@@ -63,7 +63,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	resumable := f.Bool("resumable", false, "save and restore local file checkpoints on restart")
 	needs := f.String("needs", "", "requirements, e.g. '{tools: [xcodebuild]}'")
 	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
-	system := f.String("os", "", "required OS or test coverage: macos or linux, optionally /arm64 or /amd64")
+	osFlag := f.String("os", "", "required OS or test coverage, e.g. 'linux: tests Linux file locking'")
 	resolve := f.Bool("resolve", false, "check placement without submitting")
 	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command against --reference; --verified or --out adds a final verified run")
@@ -215,9 +215,11 @@ Options:`)
 		}
 		*portable = true
 	}
+	system, osReason, reasoned := strings.Cut(*osFlag, ":")
+	osReason = strings.TrimSpace(osReason)
 	if isSet(f, "os") {
-		if *system == "" {
-			return fail(exitUsage, "--os needs a target, such as macos or linux/arm64")
+		if system == "" || reasoned && (osReason == "" || strings.ContainsAny(*osFlag, "\r\n")) {
+			return fail(exitUsage, "--os needs a target and reason, e.g. 'linux: tests Linux file locking'")
 		}
 		if !useEntry {
 			*portable = true
@@ -240,14 +242,22 @@ Options:`)
 	}
 	// Resolve locally before writing the arguments into a receipt. Preserve
 	// local usage errors when there is no queue configured yet.
-	if f.NArg() > 0 {
-		if c, err := a.client(); err == nil && slices.ContainsFunc(f.Args(), func(arg string) bool { return c.Redact(arg) != arg }) {
+	credentialClient, clientErr := a.client()
+	if clientErr == nil {
+		if slices.ContainsFunc(f.Args(), func(arg string) bool { return credentialClient.Redact(arg) != arg }) {
 			return fail(exitUsage, "keep the queue credential out of command arguments")
 		}
+		if credentialClient.Redact(osReason) != osReason {
+			return fail(exitUsage, "keep the queue credential out of the --os reason")
+		}
 	}
+	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
+	if system != "" && !reasoned && !*resolve {
+		opts.unreasonedOS = osRefusal(f, args, credentialClient)
+	}
 	if useEntry {
-		o.OS, o.Project, o.Name, o.Outputs = *system, explicit(f, "project", project), explicit(f, "name", name), outputs
+		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
 		for _, opt := range []string{"gpu", "cpu"} {
 			if isSet(f, opt) {
 				return fmt.Errorf("--%s is not supported with an adapter entry", opt)
@@ -291,7 +301,7 @@ Options:`)
 		verifiedRun := *verified || *qualify && *outDir != ""
 		cmd := author.PortableOptions{Name: *name, Command: command, Trials: trials, Files: files, Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
+			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
 		cmd.ReportNamed = func(total string, names []string) {
@@ -313,6 +323,9 @@ Options:`)
 		var checked contract.WorkKey
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
+				if opts.needsOSReason(sub.Spec) {
+					return nil // recovery looks up the final job without submitting trials
+				}
 				c, err := a.client()
 				if err != nil {
 					return err
@@ -347,7 +360,7 @@ Options:`)
 			}
 			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery, *summary)
 		}
-		if *qualify {
+		if *qualify && !opts.needsOSReason(sub.Spec) {
 			// Standalone trials and retries using an existing upload pin
 			// don't publish a new stage. Qualify those exact bytes too.
 			if checked == "" {
@@ -430,6 +443,41 @@ type entryOptions struct {
 	target, out              string
 	waiting, idOnly, summary bool
 	uploads                  map[string]string
+	unreasonedOS             error
+}
+
+func (o entryOptions) needsOSReason(spec contract.Spec) bool {
+	return o.unreasonedOS != nil && spec.WorkerData != contract.WorkerDataEphemeral &&
+		spec.Class != "production" && spec.Class != "deadline" &&
+		spec.Priority != "production" && spec.Priority != "deadline"
+}
+
+func osRefusal(f *flag.FlagSet, args []string, c *client.Client) error {
+	retry := []string{"myce", "run"}
+	flags := args[:len(args)-f.NArg()]
+	for i := 0; i < len(flags) && flags[i] != "--"; i++ {
+		arg := flags[i]
+		key, _, joined := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		start := i
+		opt := f.Lookup(key)
+		toggle, boolean := opt.Value.(interface{ IsBoolFlag() bool })
+		if !joined && !(boolean && toggle.IsBoolFlag()) {
+			i++
+		}
+		if key != "os" && key != "token" {
+			retry = append(retry, flags[start:i+1]...)
+		}
+	}
+	if f.NArg() > 0 {
+		retry = append(append(retry, "--"), f.Args()...)
+	}
+	try := shellWords(retry)
+	if try == "" || isSet(f, "token") || c != nil && c.Redact(try) != try {
+		try = "Repeat the command without --os if the job can run on any compatible worker."
+	} else {
+		try = "If the job can run on any compatible worker: " + try
+	}
+	return fail(exitUsage, "Mycelium already avoids busy and held computers.\n%s\nIf the job requires an OS, say what breaks elsewhere, e.g. --os 'linux: tests Linux file locking'.", try)
 }
 
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
@@ -452,6 +500,18 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	c, err := getClient()
 	if err != nil {
 		return err
+	}
+	if opts.needsOSReason(sub.Spec) {
+		job, err := c.SubmissionJob(ctx, contract.SubmissionLookup{Project: sub.Spec.Project, Key: sub.Spec.SubmissionKey,
+			Fingerprint: contract.SubmissionFingerprint(sub.Spec)})
+		var api *contract.APIError
+		if errors.As(err, &api) && api.Code == contract.CodeJobUnknown {
+			return opts.unreasonedOS
+		}
+		if err != nil {
+			return fmt.Errorf("cannot verify the original submission without uploading. Retry with the same key: %w", err)
+		}
+		return finishEntry(ctx, s, c, sub, unlock, opts, nil, job)
 	}
 	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
 		if note := sourceNote(sent); note != "" {

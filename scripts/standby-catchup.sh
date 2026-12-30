@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run from the repository root on a Linux Mycelium worker:
-# myce run --os linux --cpu 2 --priority low --preemptible \
+# myce run --os 'linux: exercises Linux standby catch-up' --cpu 2 --priority low --preemptible \
 #   --needs '{host_memory_gb: 24, network: true, disk: {min_scratch_bytes: 23622320128}}' \
 #   -- sh scripts/standby-catchup.sh
 set -eu

@@ -1342,7 +1342,7 @@ entries:
 	keys := map[string]string{}
 	for _, system := range []string{"macos", "linux", "macos/arm64"} {
 		var spec contract.Spec
-		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", system)
+		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", system+": native filesystem coverage")
 		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.SubmissionKey == "" {
 			t.Fatalf("submit %s: exit %d, diagnostic %q, spec %+v", system, code, diagnostic, spec)
 		}
@@ -1353,6 +1353,9 @@ entries:
 		if !slices.Equal(spec.Targets, []contract.ExecutionTarget{want}) {
 			t.Errorf("submit %s: targets %+v, want %+v", system, spec.Targets, want)
 		}
+		if spec.RequirementReasons["os"] != "native filesystem coverage" {
+			t.Errorf("submit %s: missing OS reason", system)
+		}
 		keys[system] = spec.SubmissionKey
 	}
 	if keys["macos"] != keys["macos/arm64"] || keys["macos"] == keys["linux"] {
@@ -1361,6 +1364,84 @@ entries:
 	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", "portable", "--os", "macos/arm64", "--class", "production"); code != 64 ||
 		!strings.Contains(diagnostic, "production") || !strings.Contains(diagnostic, "targets") {
 		t.Fatalf("production without declared targets: exit %d, diagnostic %q", code, diagnostic)
+	}
+}
+
+func TestRunBareOSRecoversExactSubmissionWithoutUpload(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	f.resolveEligible = true
+	base := []string{"--portable", "--lock=none", "--os=linux", "--", "echo", "an argument"}
+	_, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, base...)...)
+	var preview adviceRequest
+	if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &preview) != nil || preview.Spec == nil {
+		t.Fatalf("preview exited %d: %s", code, diagnostic)
+	}
+	spec := *preview.Spec
+	for _, key := range []string{spec.SubmissionKey, "previous-submit"} {
+		opts := []string{"run", "--id-only"}
+		if key != spec.SubmissionKey {
+			opts = append(opts, "--key", key)
+		}
+		args := append(opts, base...)
+		f.requests = nil
+		out, diagnostic, code := runCLI(t, url, "", args...)
+		if code != 64 || out != "" || !strings.Contains(diagnostic, "'--lock=none' -- echo 'an argument'") {
+			t.Fatalf("fresh run exited %d with %q, %q", code, out, diagnostic)
+		}
+		if slices.ContainsFunc(f.requests, func(route string) bool {
+			return route != "GET /api/ping" && route != "GET /api/policy" && route != "POST /api/submissions"
+		}) {
+			t.Fatalf("fresh run called %+v", f.requests)
+		}
+		// The old client committed these exact bytes, but this checkout has no acknowledgement.
+		const accepted = "1111111111111111"
+		acceptedSpec := spec
+		acceptedSpec.SubmissionKey = key
+		f.keys[key] = accepted
+		f.add(contract.Job{ID: accepted, State: contract.StateQueued, Spec: acceptedSpec})
+		out, diagnostic, code = runCLI(t, url, "", args...)
+		if code != 0 || strings.TrimSpace(out) != accepted {
+			t.Fatalf("retry exited %d with %q, %q", code, out, diagnostic)
+		}
+		if slices.Contains(f.requests, "POST /api/jobs") {
+			t.Fatalf("retry wrote to queue: %+v", f.requests)
+		}
+	}
+}
+
+func TestRunBareOSPreservesProtectedSpec(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  production:
+    class: production
+    targets: [{os: linux, arch: amd64}, {os: darwin, arch: arm64}]
+    run: {command: ["true"]}
+  deadline:
+    run: {command: ["true"]}
+  ephemeral:
+    advanced: {worker_data: ephemeral}
+    run: {command: ["true"]}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	for _, entry := range []string{"production", "deadline", "ephemeral"} {
+		args := []string{"run", "--id-only", "--entry", entry, "--os", "macos/arm64"}
+		if entry == "deadline" {
+			args = append(args, "--class", "deadline", "--deadline", "2099-01-01T00:00:00Z")
+		}
+		_, diagnostic, code := runCLI(t, url, "", args...)
+		var spec contract.Spec
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil ||
+			!slices.Equal(spec.Targets, []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}) || len(spec.RequirementReasons) != 0 {
+			t.Fatalf("%s: exited %d, %q, spec targets %+v, reasons %+v", entry, code, diagnostic, spec.Targets, spec.RequirementReasons)
+		}
+	}
+	if slices.Contains(f.requests, "POST /api/submissions") {
+		t.Fatalf("a protected submission required recovery: %+v", f.requests)
 	}
 }
 
