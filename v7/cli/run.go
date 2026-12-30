@@ -253,10 +253,9 @@ Options:`)
 	}
 	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
+	var checkNew func(contract.Spec) error
 	if system != "" && !reasoned && !*resolve {
-		opts.unreasonedOS = fail(exitUsage, "Mycelium picks the computer and avoids busy or held workers.\n"+
-			"Remove --os if the same checks run on every system. A filtered test can pass without running anything.\n"+
-			"If the checks need one system, say why with --os 'linux: tests Linux file locking'.")
+		checkNew = checkOSReason
 	}
 	if useEntry {
 		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
@@ -274,7 +273,7 @@ Options:`)
 			applyPriority(&sub.Spec, o)
 			return resolveSubmission(ctx, s, a, sub, false, "project entry", nil, *summary)
 		}
-		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, opts)
+		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, opts, checkNew)
 	}
 	switch {
 	case isSet(f, "platform"):
@@ -288,10 +287,13 @@ Options:`)
 	case *gpu != "" && !slices.Contains([]string{"cuda", "xpu", "metal"}, *gpu):
 		return errors.New("gpu must be cuda, xpu or metal")
 	}
+	var deadlineAt *time.Time
 	if *deadline != "" {
-		if _, err := time.Parse(time.RFC3339, *deadline); err != nil {
+		at, err := time.Parse(time.RFC3339, *deadline)
+		if err != nil {
 			return errors.New("deadline must be RFC3339")
 		}
+		deadlineAt = &at
 	}
 	if *portable {
 		o.Inputs = inputs
@@ -306,6 +308,9 @@ Options:`)
 			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
+		if checkNew != nil {
+			cmd.RefuseNew = checkNew(contract.Spec{Class: *class, Deadline: deadlineAt})
+		}
 		cmd.ReportNamed = func(total string, names []string) {
 			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
 		}
@@ -323,14 +328,8 @@ Options:`)
 			})
 		}
 		var checked contract.WorkKey
-		if opts.unreasonedOS != nil {
-			cmd.BeforePublish = opts.checkOSRetry
-		}
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
-				if err := opts.checkOSRetry(sub); err != nil {
-					return err
-				}
 				c, err := a.client()
 				if err != nil {
 					return err
@@ -342,7 +341,7 @@ Options:`)
 		}
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
-			return recoverEntry(ctx, s, a.client, o, opts, err)
+			return recoverEntry(ctx, s, a, o, opts, err)
 		}
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
@@ -365,11 +364,7 @@ Options:`)
 			}
 			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery, *summary)
 		}
-		if cmd.Qualify && opts.needsOSReason(sub.Spec) {
-			unlock()
-			return opts.unreasonedOS
-		}
-		if *qualify && !opts.needsOSReason(sub.Spec) {
+		if *qualify {
 			// Standalone trials and retries using an existing upload pin
 			// don't publish a new stage. Qualify those exact bytes too.
 			if checked == "" {
@@ -452,30 +447,22 @@ type entryOptions struct {
 	target, out              string
 	waiting, idOnly, summary bool
 	uploads                  map[string]string
-	unreasonedOS             error
 }
 
-func (o entryOptions) needsOSReason(spec contract.Spec) bool {
+func checkOSReason(spec contract.Spec) error {
 	class := spec.EffectiveClass()
-	return o.unreasonedOS != nil && spec.WorkerData != contract.WorkerDataEphemeral &&
-		class != "production" && (class != "deadline" || spec.Deadline == nil)
+	if spec.WorkerData == contract.WorkerDataEphemeral || class == "production" || class == "deadline" && spec.Deadline != nil {
+		return nil
+	}
+	return fail(exitUsage, "Mycelium picks the computer and avoids busy or held workers.\n"+
+		"Remove --os if the same checks run on every system. A filtered test can pass without running anything.\n"+
+		"If the checks need one system, say why with --os 'linux: tests Linux file locking'.")
 }
 
-func (o entryOptions) checkOSRetry(sub contract.Submission) error {
-	if o.needsOSReason(sub.Spec) {
-		return author.CheckRetry(contract.Submission{Spec: sub.Spec}, o.unreasonedOS)
-	}
-	return nil
-}
-
-func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
-	var check func(contract.Submission) error
-	if opts.unreasonedOS != nil {
-		check = opts.checkOSRetry
-	}
-	sub, unlock, err := author.CheckAndLockEntry(ctx, adapter, entry, o, check)
+func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions, checkNew func(contract.Spec) error) error {
+	sub, unlock, err := author.CheckAndLockEntry(ctx, adapter, entry, o, checkNew)
 	if err != nil {
-		return recoverEntry(ctx, s, a.client, o, opts, err)
+		return recoverEntry(ctx, s, a, o, opts, err)
 	}
 	if sub.LeftUntracked {
 		fmt.Fprintln(s.err, "note: "+author.UnstagedNote)
@@ -488,10 +475,6 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	applyPriority(&sub.Spec, o)
 	if err := sub.Spec.ValidateTranslation(); err != nil {
 		return err
-	}
-	if opts.needsOSReason(sub.Spec) {
-		unlock()
-		return recoverEntry(ctx, s, getClient, o, opts, author.CheckRetry(sub, opts.unreasonedOS))
 	}
 	c, err := getClient()
 	if err != nil {
@@ -539,13 +522,13 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	return finishEntry(ctx, s, c, sub, unlock, opts, uploads, job)
 }
 
-func recoverEntry(ctx context.Context, s stdio, getClient func() (*client.Client, error), o contract.Overrides, opts entryOptions, cause error) error {
+func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrides, opts entryOptions, cause error) error {
 	var blocked *author.BlockedRetry
 	if !errors.As(cause, &blocked) {
 		return cause
 	}
 	applyPriority(&blocked.Spec, o)
-	c, err := getClient()
+	c, err := a.client()
 	var job contract.Job
 	if err == nil {
 		job, err = c.SubmissionJob(ctx, contract.SubmissionLookup{Project: blocked.Spec.Project, Key: blocked.Spec.SubmissionKey, Fingerprint: blocked.Fingerprint})

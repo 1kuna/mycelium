@@ -87,18 +87,6 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case route == contract.RouteHealth:
 		send(w, f.health)
-	case route == "POST /api/submissions":
-		var lookup contract.SubmissionLookup
-		json.Unmarshal(body, &lookup)
-		j := f.jobs[f.keys[lookup.Key]]
-		switch {
-		case j == nil || j.Spec.Project != lookup.Project:
-			refuse(w, http.StatusNotFound, contract.CodeJobUnknown)
-		case contract.SubmissionFingerprint(j.Spec) != lookup.Fingerprint:
-			refuse(w, http.StatusConflict, "submission_key_conflict")
-		default:
-			send(w, j)
-		}
 	case route == "POST /api/jobs" || route == "POST /api/jobs/notify":
 		var spec contract.Spec
 		json.Unmarshal(body, &spec)

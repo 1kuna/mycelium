@@ -423,7 +423,7 @@ func TestConcurrentReceipts(t *testing.T) {
 		s := stdio{strings.NewReader(""), &out, &stderr}
 		_, a := newFlags(s, "run")
 		a.queue, a.token, a.joining = srv.URL, token, ""
-		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
+		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{}, nil)
 		var r entryRunReply
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
@@ -1368,74 +1368,57 @@ entries:
 	}
 }
 
-func TestRunBareOSRecoversExactSubmissionWithoutUpload(t *testing.T) {
+func TestRunBareOSReusesLocalReceipt(t *testing.T) {
 	t.Chdir(project(t))
 	f, url := newFake(t)
-	f.resolveEligible = true
-	base := []string{"--portable", "--lock=none", "--os=linux", "--", "echo", "an argument"}
-	_, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, base...)...)
-	var preview adviceRequest
-	if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &preview) != nil || preview.Spec == nil {
-		t.Fatalf("preview exited %d: %s", code, diagnostic)
+	sub, unlock, err := author.LockEntry(t.Context(), "", "report", contract.Overrides{OS: "linux"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	spec := *preview.Spec
-	for _, key := range []string{spec.SubmissionKey, "previous-submit"} {
-		opts := []string{"run", "--id-only"}
-		if key != spec.SubmissionKey {
-			opts = append(opts, "--key", key)
+	unlock()
+	job := contract.Job{ID: "1111111111111111", State: contract.StateSucceeded, Spec: sub.Spec}
+	f.keys[sub.Spec.SubmissionKey] = job.ID
+	f.add(job)
+	for _, acknowledged := range []bool{false, true} {
+		if acknowledged {
+			if err := author.RecordJob(sub.Receipt, job); err != nil {
+				t.Fatal(err)
+			}
 		}
-		args := append(opts, base...)
-		f.requests = nil
-		out, diagnostic, code := runCLI(t, url, "", args...)
-		if code != 64 || out != "" || !strings.Contains(diagnostic, "A filtered test can pass without running anything") {
-			t.Fatalf("fresh run exited %d with %q, %q", code, out, diagnostic)
-		}
-		if slices.ContainsFunc(f.requests, func(route string) bool {
-			return route != "GET /api/ping" && route != "GET /api/policy" && route != "POST /api/submissions"
-		}) {
-			t.Fatalf("fresh run called %+v", f.requests)
-		}
-		// The old client committed these exact bytes, but this checkout has no acknowledgement.
-		const accepted = "1111111111111111"
-		acceptedSpec := spec
-		acceptedSpec.SubmissionKey = key
-		f.keys[key] = accepted
-		f.add(contract.Job{ID: accepted, State: contract.StateQueued, Spec: acceptedSpec})
-		out, diagnostic, code = runCLI(t, url, "", args...)
-		if code != 0 || strings.TrimSpace(out) != accepted {
-			t.Fatalf("retry exited %d with %q, %q", code, out, diagnostic)
-		}
-		if slices.Contains(f.requests, "POST /api/jobs") {
-			t.Fatalf("retry wrote to queue: %+v", f.requests)
+		out, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", "linux")
+		if code != 0 || strings.TrimSpace(out) != job.ID {
+			t.Fatalf("acknowledged=%v: retry exited %d with %q, %q", acknowledged, code, out, diagnostic)
 		}
 	}
 }
 
 func TestRunBareOSLeavesKeyAvailable(t *testing.T) {
-	t.Chdir(project(t))
-	f, url := newFake(t)
 	for _, fix := range []string{"remove", "explain"} {
-		args := []string{"run", "--id-only", "--key", fix, "--queue", strings.Replace(url, "//", "//test-user:test-password@", 1)}
-		opts := []string{"--entry", "report"}
-		if fix == "explain" {
-			opts = []string{"--", "echo", "test-command"}
-		}
-		before, _ := filepath.Glob(".mycelium/receipts/*/*")
-		out, diagnostic, code := runCLI(t, url, "", slices.Concat(args, []string{"--os", "linux"}, opts)...)
-		if code != 64 || out != "" || strings.Contains(diagnostic, "test-password") || strings.Contains(diagnostic, "test-command") {
-			t.Fatalf("refusal exited %d with %q, %q", code, out, diagnostic)
-		}
-		staged, err := filepath.Glob(".mycelium/receipts/*/*")
-		if err != nil || !slices.Equal(before, staged) {
-			t.Fatalf("refusal left staged files: before %v, after %v, %v", before, staged, err)
-		}
-		if fix == "explain" {
-			args = append(args, "--os", "linux: coverage")
-		}
-		out, diagnostic, code = runCLI(t, url, "", append(args, opts...)...)
-		if code != 0 || f.keys[fix] == "" || f.keys[fix] != strings.TrimSpace(out) {
-			t.Fatalf("corrected run exited %d with %q, %q", code, out, diagnostic)
-		}
+		t.Run(fix, func(t *testing.T) {
+			t.Chdir(project(t))
+			f, url := newFake(t)
+			args := []string{"run", "--id-only", "--queue", strings.Replace(url, "//", "//test-user:test-password@", 1)}
+			opts := []string{"--", "echo", "test-command"}
+			if fix == "remove" {
+				args = append(args, "--key", fix)
+				opts = []string{"--entry", "report"}
+			}
+			out, diagnostic, code := runCLI(t, url, "", slices.Concat(args, []string{"--os", "linux"}, opts)...)
+			if code != 64 || out != "" || strings.Contains(diagnostic, "test-password") || strings.Contains(diagnostic, "test-command") ||
+				!strings.Contains(diagnostic, "A filtered test can pass without running anything") {
+				t.Fatalf("refusal exited %d with %q, %q", code, out, diagnostic)
+			}
+			if _, err := os.Stat(".mycelium/receipts"); !os.IsNotExist(err) || len(f.requests) != 0 {
+				t.Fatalf("refusal staged work or queried the queue: %v, %v", err, f.requests)
+			}
+			if fix == "explain" {
+				args = append(args, "--os", "linux: coverage")
+			}
+			out, diagnostic, code = runCLI(t, url, "", append(args, opts...)...)
+			if code != 0 || f.jobs[strings.TrimSpace(out)] == nil {
+				t.Fatalf("corrected run exited %d with %q, %q", code, out, diagnostic)
+			}
+		})
 	}
 }
 

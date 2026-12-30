@@ -90,11 +90,6 @@ type BlockedRetry struct {
 
 func (e *BlockedRetry) Unwrap() error { return e.error }
 
-// CheckRetry asks the caller to recover a matching job without uploading.
-func CheckRetry(sub contract.Submission, cause error) error {
-	return &BlockedRetry{cause, sub.Spec, sub.Receipt, contract.SubmissionFingerprint(sub.Spec)}
-}
-
 // LockEntry freezes source and inputs privately, then adopts or publishes
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
@@ -102,8 +97,8 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	return CheckAndLockEntry(ctx, adapterPath, entry, o, nil)
 }
 
-// CheckAndLockEntry can check a new frozen submission before saving its receipt.
-func CheckAndLockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides, beforePublish func(contract.Submission) error) (contract.Submission, func(), error) {
+// CheckAndLockEntry checks a new submission before freezing its source and inputs.
+func CheckAndLockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides, checkNew func(contract.Spec) error) (contract.Submission, func(), error) {
 	p, root, err := readEntry(ctx, adapterPath, entry, o.Platform)
 	if err != nil {
 		return contract.Submission{}, nil, err
@@ -111,7 +106,7 @@ func CheckAndLockEntry(ctx context.Context, adapterPath, entry string, o contrac
 	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	return lockSelected(ctx, root, p, o, beforePublish)
+	return lockSelected(ctx, root, p, o, checkNew, nil)
 }
 
 // PreviewEntry applies the same per-run arguments and inputs without
@@ -137,6 +132,7 @@ type PortableOptions struct {
 	VerifiedOnly        bool
 	Resumable           bool
 	Qualify             bool
+	RefuseNew           error // refuse new work while allowing exact local receipts
 	BeforePublish       func(contract.Submission) error
 	ReportNamed         func(total string, names []string)
 	CheckProject        func(string, []FileOwner) error
@@ -176,6 +172,11 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, err
 	}
 	root, dir, empty := checkoutRoot(ctx), "", ""
+	if cmd.RefuseNew != nil {
+		if _, err := os.Stat(filepath.Join(root, ".mycelium", "receipts")); cmd.Qualify || os.IsNotExist(err) {
+			return contract.Submission{}, nil, cmd.RefuseNew
+		}
+	}
 	if root == "" {
 		if o.Class != nil && *o.Class == "production" || !slices.ContainsFunc(command, LocalFile) {
 			return contract.Submission{}, nil, refusal(64, "a project command needs a Git checkout or a local script. For an empty folder use myce run --portable=false -- COMMAND")
@@ -486,7 +487,11 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if cmd.Qualify {
 		return trialInputs(ctx, root, p, o)
 	}
-	return lockSelected(ctx, root, p, o, cmd.BeforePublish)
+	var checkNew func(contract.Spec) error
+	if cmd.RefuseNew != nil {
+		checkNew = func(contract.Spec) error { return cmd.RefuseNew }
+	}
+	return lockSelected(ctx, root, p, o, checkNew, cmd.BeforePublish)
 }
 
 // Match the options before the tool in runtime/simulator.sh. Property and
@@ -550,7 +555,7 @@ func trialInputs(ctx context.Context, root string, p selected, o contract.Overri
 	return sub, release, nil
 }
 
-func lockSelected(ctx context.Context, root string, p selected, o contract.Overrides, beforePublish func(contract.Submission) error) (contract.Submission, func(), error) {
+func lockSelected(ctx context.Context, root string, p selected, o contract.Overrides, checkNew func(contract.Spec) error, beforePublish func(contract.Submission) error) (contract.Submission, func(), error) {
 	pl, err := newPlan(ctx, root, p, o)
 	if err != nil {
 		return contract.Submission{}, nil, err
@@ -563,12 +568,19 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		root = "."
 	}
 	receipts := filepath.Join(root, ".mycelium", "receipts")
+	if checkNew != nil {
+		if _, err := os.Stat(receipts); os.IsNotExist(err) {
+			if err := checkNew(pl.Spec); err != nil {
+				return contract.Submission{}, nil, err
+			}
+		}
+	}
 	if err = ownFolder(receipts); err != nil {
 		return contract.Submission{}, nil, err
 	}
 	// Unlike priority, --preemptible participates in the queue fingerprint.
 	pl.Preemptible = pl.Preemptible || o.Preemptible
-	dir, r, release, err := pl.stageEntry(ctx, receipts, key, beforePublish)
+	dir, r, release, err := pl.stageEntry(ctx, receipts, key, checkNew, beforePublish)
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
@@ -635,7 +647,7 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 	return r, r.JobID == "" || uploading(dir), nil
 }
 
-func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePublish func(contract.Submission) error) (string, receipt, func(), error) {
+func (pl *plan) stageEntry(ctx context.Context, receipts, key string, checkNew func(contract.Spec) error, beforePublish func(contract.Submission) error) (string, receipt, func(), error) {
 	lockPath := filepath.Join(receipts, "submit.lock")
 	lock := func() (func(), error) { return lockCheckout(ctx, lockPath, pl.Deadline, pl.Name, key) }
 	dirFor := func(key string) string { return filepath.Join(receipts, digest([]string{pl.Project, key})) }
@@ -675,6 +687,12 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		}
 		return pinSubmission(lockPath, dir, r)
 	}
+	if r.Key == "" && checkNew != nil {
+		if err := checkNew(pl.Spec); err != nil {
+			unlock()
+			return "", receipt{}, nil, err
+		}
+	}
 	// An acknowledged receipt may need its canonical source rebuilt. Keep
 	// accepting a legacy zero-byte snapshot only when it rebuilds the same tar.
 	if r.JobID != "" {
@@ -695,8 +713,8 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
-	// Check the private freeze outside the checkout lock. A refused check
-	// leaves any prior receipt intact.
+	// Run trials from the guarded private freeze, outside the checkout
+	// lock. A failed comparison leaves any prior receipt intact.
 	if beforePublish != nil {
 		sub, err := stagedSubmission(stage, r)
 		if err != nil {
@@ -705,9 +723,6 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		if err := beforePublish(sub); err != nil {
 			return "", receipt{}, nil, err
 		}
-	}
-	if err := writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
-		return "", receipt{}, nil, err
 	}
 
 	unlock, err = lock()
@@ -895,6 +910,9 @@ func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (rec
 	}
 	r := receipt{Key: f.spec.SubmissionKey, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec, Uploads: f.uploads}
 	r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
+	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
+		return receipt{}, err
+	}
 	return r, nil
 }
 
