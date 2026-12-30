@@ -203,9 +203,10 @@ func TestStandbyClosesAfterInFlightHeartbeat(t *testing.T) {
 		n.Admit(1)
 		trans := transport{n: n}
 		entered, release := make(chan struct{}), make(chan struct{})
+		replies := make(chan raft.RPCResponse, 1)
 		ask := raft.RPC{
 			Command:  &raft.AppendEntriesRequest{Term: 1},
-			RespChan: make(chan raft.RPCResponse, 1),
+			RespChan: replies,
 		}
 		go trans.heartbeat(ask, func(ask raft.RPC) {
 			close(entered)
@@ -222,12 +223,12 @@ func TestStandbyClosesAfterInFlightHeartbeat(t *testing.T) {
 		<-n.Failed()
 		synctest.Wait()
 		close(release)
-		if reply := <-ask.RespChan; reply.Error != nil {
+		if reply := <-replies; reply.Error != nil {
 			t.Errorf("heartbeat lost the log proof during shutdown: %v", reply.Error)
 		}
 		must(t, <-closed)
 		trans.heartbeat(ask, func(raft.RPC) { t.Fatal("heartbeat entered after shutdown") })
-		if reply := <-ask.RespChan; !errors.Is(reply.Error, raft.ErrRaftShutdown) {
+		if reply := <-replies; !errors.Is(reply.Error, raft.ErrRaftShutdown) {
 			t.Fatalf("heartbeat after shutdown: %v", reply.Error)
 		}
 	})
