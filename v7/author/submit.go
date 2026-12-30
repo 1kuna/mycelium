@@ -692,13 +692,25 @@ func readJSON(p string, v any) error {
 
 // writeJSON replaces p atomically and durably.
 func writeJSON(p string, v any) error {
+	return writeJSONAt(p, v, time.Time{})
+}
+
+// writeJSONAt keeps an existing file's ordering timestamp when it is rewritten.
+func writeJSONAt(p string, v any, modified time.Time) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
 	return localfs.PublishTemp(p, ".receipt-", func(f *os.File) error {
-		_, err := f.Write(append(b, '\n'))
-		return errors.Join(err, f.Sync())
+		if _, err := f.Write(append(b, '\n')); err != nil {
+			return err
+		}
+		if !modified.IsZero() {
+			if err := os.Chtimes(f.Name(), modified, modified); err != nil {
+				return err
+			}
+		}
+		return f.Sync()
 	}, localfs.RenameDurable)
 }
 
@@ -727,7 +739,13 @@ func RecordJob(receiptPath string, job contract.Job) error {
 	r.Hold = job.Hold
 	r.PieceHolds = job.PieceHolds
 	r.SubmitUnconfirmed, r.RefusalCode, r.RefusalReason = "", "", ""
-	if err := writeJSON(receiptPath, r); err != nil {
+	info, err := os.Stat(receiptPath)
+	if err != nil {
+		return err
+	}
+	// Landing orders requests by this timestamp. Acknowledging a request
+	// must not make it newer than a request prepared after it.
+	if err := writeJSONAt(receiptPath, r, info.ModTime()); err != nil {
 		return err
 	}
 	return removeStagedFiles(filepath.Dir(receiptPath), r.Uploads)
