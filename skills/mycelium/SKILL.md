@@ -9,7 +9,7 @@ Put `myce run --` in front of the project's own command, in the folder you'd run
 
 `myce run -- ./scripts/test.sh`
 
-Mycelium picks the computer, sends your files including uncommitted edits, prints the output and brings changed files back. Run it in the background and let it finish. Options go before the `--`.
+Mycelium picks a computer, sends uncommitted files, and returns output and changed files. Let it finish in the background. Put options before `--`.
 
 - **Saved job:** if `.mycelium/adapter.yaml` names one, use `myce run --summary --entry NAME`.
 - **One run per value:** `myce run -- python3 try.py --seed {} ::: 1 2 3`

@@ -66,6 +66,9 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 		spec.AllowedMachines = []string{route.Machine}
 		spec.Targets = []contract.ExecutionTarget{route.Target}
 		spec.RequirementReasons = map[string]string{"host": "architecture: compare this native implementation with the project reference"}
+		if reason := base.RequirementReasons["target"]; reason != "" {
+			spec.RequirementReasons["target"] = reason
+		}
 		if len(route.Devices) == 1 {
 			spec.Needs.GPU = &contract.GPUSelection{Devices: route.Devices}
 			spec.RequirementReasons["device"] = "architecture: compare this device with the project reference"

@@ -63,7 +63,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	resumable := f.Bool("resumable", false, "save and restore local file checkpoints on restart")
 	needs := f.String("needs", "", "requirements, e.g. '{tools: [xcodebuild]}'")
 	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
-	system := f.String("os", "", "required OS or test coverage: macos or linux, optionally /arm64 or /amd64")
+	osFlag := f.String("os", "", "required OS or test coverage, e.g. 'linux: tests Linux file locking'")
 	resolve := f.Bool("resolve", false, "check placement without submitting")
 	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command against --reference; --verified or --out adds a final verified run")
@@ -215,9 +215,11 @@ Options:`)
 		}
 		*portable = true
 	}
+	system, osReason, reasoned := strings.Cut(*osFlag, ":")
+	osReason = strings.TrimSpace(osReason)
 	if isSet(f, "os") {
-		if *system == "" {
-			return fail(exitUsage, "--os needs a target, such as macos or linux/arm64")
+		if system == "" || reasoned && (osReason == "" || strings.ContainsAny(*osFlag, "\r\n")) {
+			return fail(exitUsage, "--os needs a target and reason, e.g. 'linux: tests Linux file locking'")
 		}
 		if !useEntry {
 			*portable = true
@@ -240,14 +242,21 @@ Options:`)
 	}
 	// Resolve locally before writing the arguments into a receipt. Preserve
 	// local usage errors when there is no queue configured yet.
-	if f.NArg() > 0 {
-		if c, err := a.client(); err == nil && slices.ContainsFunc(f.Args(), func(arg string) bool { return c.Redact(arg) != arg }) {
+	credentialClient, clientErr := a.client()
+	if clientErr == nil {
+		if slices.ContainsFunc(f.Args(), func(arg string) bool { return credentialClient.Redact(arg) != arg }) {
 			return fail(exitUsage, "keep the queue credential out of command arguments")
 		}
+		if credentialClient.Redact(osReason) != osReason {
+			return fail(exitUsage, "keep the queue credential out of the --os reason")
+		}
 	}
+	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
+	bareOS := system != "" && !reasoned && !*resolve
 	if useEntry {
-		o.OS, o.Project, o.Name, o.Outputs = *system, explicit(f, "project", project), explicit(f, "name", name), outputs
+		o.RequireOSReason = bareOS
+		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
 		for _, opt := range []string{"gpu", "cpu"} {
 			if isSet(f, opt) {
 				return fmt.Errorf("--%s is not supported with an adapter entry", opt)
@@ -281,6 +290,11 @@ Options:`)
 			return errors.New("deadline must be RFC3339")
 		}
 	}
+	if bareOS {
+		if err := author.CheckOSReason(*class, *deadline != "", ""); err != nil {
+			return err
+		}
+	}
 	if *portable {
 		o.Inputs = inputs
 		if !isSet(f, "project") {
@@ -291,7 +305,7 @@ Options:`)
 		verifiedRun := *verified || *qualify && *outDir != ""
 		cmd := author.PortableOptions{Name: *name, Command: command, Trials: trials, Files: files, Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
+			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
 		cmd.ReportNamed = func(total string, names []string) {
