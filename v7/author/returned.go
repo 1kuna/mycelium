@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -273,6 +274,17 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 	if err := os.RemoveAll(l.Dir); err != nil { // what an earlier call unpacked
 		return l, err
 	}
+	frozenNames := sync.OnceValue(func() map[string]bool {
+		names, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", r.Source.Tree).Output()
+		if err != nil {
+			return nil
+		}
+		files := make(map[string]bool)
+		for name := range strings.SplitSeq(string(names), "\x00") {
+			files[name] = true
+		}
+		return files
+	})
 	writers := map[string][]string{} // name -> trials
 	for _, key := range slices.Sorted(maps.Keys(archives)) {
 		names, left, err := Unpack(archives[key], filepath.Join(l.Dir, key))
@@ -330,10 +342,13 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 			prior, e := os.Lstat(target)
 			if errors.Is(e, fs.ErrNotExist) {
 				e = nil
-				// A path the job received may have been deleted here
-				// while it ran. Keep the result alongside other edits.
-				_, named := r.Spec.Files[name]
-				agree = !named && len(r.sentBlob(ctx, name, home)) == 0
+				// Preserve caller deletions, unless explicitly restoring
+				// a file this job already returned.
+				if !again || done[name] != ref.SHA256 {
+					_, named := r.Spec.Files[name]
+					sent := r.Source.Tree != "" && home == filepath.FromSlash(name) && frozenNames()[name]
+					agree = !named && !sent
+				}
 			} else if e == nil {
 				agree, same, e = r.replaces(ctx, name, home, target, ref, last, prior)
 			}

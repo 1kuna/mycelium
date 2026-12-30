@@ -197,13 +197,17 @@ git init -q
 printf 'original\n' > answer.txt
 printf 'original\n' > edited.txt
 printf 'original\n' > unchanged.txt
-git add answer.txt edited.txt unchanged.txt
+printf 'original\n' > missing.txt
+git add answer.txt edited.txt unchanged.txt missing.txt
 git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+rm missing.txt
 job=$(myce run --lock none --id-only -- sh -ec '
   grep -Fx original answer.txt
+  test ! -e missing.txt
   echo remote > answer.txt
   echo remote > edited.txt
   echo remote > unchanged.txt
+  echo remote > missing.txt
   echo new > new.txt
 ')
 echo "submitted $job"
@@ -213,6 +217,7 @@ mkdir nested
 (cd nested; myce wait "$job" --timeout 30s)
 test "$(cat edited.txt)" = local
 test "$(cat unchanged.txt)" = remote
+test "$(cat missing.txt)" = remote
 test "$(cat new.txt)" = new
 aside=".mycelium/results/$job"
 test "$(cat "$aside/edited.txt")" = remote

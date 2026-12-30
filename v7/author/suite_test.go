@@ -995,6 +995,15 @@ func TestReturnFiles(t *testing.T) {
 	if string(mine) != "edited since" || string(edit) != "new\n" {
 		t.Fatalf("mine %q edit %q", mine, edit)
 	}
+	if err := os.Remove("edit.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Land(ctx, "job-1", map[string]string{"a": one, "b": two}, true); err != nil {
+		t.Fatal(err)
+	}
+	if edit, err := os.ReadFile("edit.txt"); err != nil || string(edit) != "new\n" {
+		t.Fatalf("explicit return after deletion: %q, %v", edit, err)
+	}
 	if out, err := exec.Command("git", "status", "--porcelain").Output(); err != nil || strings.Contains(string(out), ".mycelium") {
 		t.Fatalf("%s %v", out, err)
 	}
