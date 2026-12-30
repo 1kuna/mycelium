@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -17,6 +18,8 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+
+	"gopkg.in/yaml.v3"
 )
 
 func checkout(t *testing.T, files map[string]string) (string, func(...string) string) {
@@ -1391,6 +1394,33 @@ var myCaller int
 		e.defaultGoFlags(ctx, dir, snapshot, inputs)
 		if e.Run.Env["GOFLAGS"] != "-count=1" {
 			t.Errorf("%s: %v", snapshot, e.Run.Env)
+		}
+	}
+}
+
+func TestRunSpecKeepsArgumentsThatStartWithALineBreak(t *testing.T) {
+	for _, command := range [][]string{
+		{"python3", "-c", "\nimport os\nif True:\n    print(\"a: b\")\n"},
+		{"sh", "-c", "\n  echo a: b\n\n", "\n", "\\n", "\t\u00e9'\""},
+		{"echo", "one\ntwo"},
+	} {
+		run := contract.RunSpec{Command: command, Env: map[string]string{"A": "1"}, MemoryGB: 2}
+		var node yaml.Node
+		if err := node.Encode(struct {
+			Run contract.RunSpec `yaml:"run"`
+		}{run}); err != nil {
+			t.Errorf("%q: %v", command, err)
+			continue
+		}
+		data, err := yaml.Marshal(&node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back struct {
+			Run contract.RunSpec `yaml:"run"`
+		}
+		if err := yaml.Unmarshal(data, &back); err != nil || !reflect.DeepEqual(back.Run, run) {
+			t.Errorf("%q came back as %q: %v", command, back.Run.Command, err)
 		}
 	}
 }

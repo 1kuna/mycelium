@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -119,6 +120,30 @@ func (g *GPUSelection) UnmarshalYAML(n *yaml.Node) error {
 	}
 	*g = v
 	return nil
+}
+
+// MarshalYAML quotes command arguments that begin with a line break, such as an
+// inline script. yaml.v3 writes those as blocks that it can't read back.
+func (r RunSpec) MarshalYAML() (any, error) {
+	type plain RunSpec
+	if !slices.ContainsFunc(r.Command, func(arg string) bool { return strings.HasPrefix(arg, "\n") }) {
+		return plain(r), nil
+	}
+	command := r.Command
+	r.Command = make([]string, len(command)) // placeholders keep the other fields as they are
+	n := &yaml.Node{}
+	if err := n.Encode(plain(r)); err != nil {
+		return nil, err
+	}
+	for i := 0; i < len(n.Content); i += 2 {
+		if n.Content[i].Value != "command" {
+			continue
+		}
+		for j, arg := range command {
+			n.Content[i+1].Content[j] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: arg, Style: yaml.DoubleQuotedStyle}
+		}
+	}
+	return n, nil
 }
 
 // UnmarshalYAML takes a catalog name as a scalar, or the five fields.
