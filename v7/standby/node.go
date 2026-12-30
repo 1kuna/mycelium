@@ -96,6 +96,8 @@ type Node struct {
 	logs   *raftLog
 	stop   context.CancelFunc
 	disk   sync.WaitGroup
+	beatMu sync.Mutex // orders heartbeat registration with shutdown
+	beats  sync.WaitGroup
 
 	queue chan store.Pages // committed, not yet in the log
 	mu    sync.Mutex
@@ -277,12 +279,28 @@ func (t transport) Consumer() <-chan raft.RPC { return t.asked }
 
 func (t transport) SetHeartbeatHandler(do func(raft.RPC)) {
 	t.NetworkTransport.SetHeartbeatHandler(func(ask raft.RPC) {
-		if err := t.n.refuses(ask.Command); err != nil {
-			ask.Respond(nil, err)
-			return
-		}
-		do(ask)
+		t.heartbeat(ask, do)
 	})
+}
+
+func (t transport) heartbeat(ask raft.RPC, do func(raft.RPC)) {
+	n := t.n
+	n.beatMu.Lock()
+	select {
+	case <-n.failed:
+		n.beatMu.Unlock()
+		ask.Respond(nil, raft.ErrRaftShutdown)
+		return
+	default:
+		n.beats.Add(1)
+		n.beatMu.Unlock()
+	}
+	defer n.beats.Done()
+	if err := n.refuses(ask.Command); err != nil {
+		ask.Respond(nil, err)
+		return
+	}
+	do(ask)
 }
 
 func (t transport) hear(ctx context.Context) {
@@ -1362,6 +1380,11 @@ func (n *Node) end() (bool, error) {
 	n.fail(errors.New("closed"))
 	ended := make(chan error, 1)
 	go func() {
+		// Raft does not join transport heartbeats, which can write the term.
+		// Closing failed prevents new callbacks from reaching Raft.
+		n.beatMu.Lock()
+		n.beatMu.Unlock()
+		n.beats.Wait()
 		err := n.Raft.Shutdown().Error()
 		n.disk.Wait()
 		ended <- err

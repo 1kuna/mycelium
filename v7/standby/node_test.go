@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -192,6 +193,44 @@ func TestAloneAndBack(t *testing.T) {
 		t.Fatal("a plain queue lacks what the log held")
 	}
 	must(t, db.Verify(t.Context()))
+}
+
+func TestStandbyClosesAfterInFlightHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := Config{Queue: take(t, t.TempDir()), Joins: true}
+		n, err := Start(cfg)
+		must(t, err)
+		n.Admit(1)
+		trans := transport{n: n}
+		entered, release := make(chan struct{}), make(chan struct{})
+		ask := raft.RPC{
+			Command:  &raft.AppendEntriesRequest{Term: 1},
+			RespChan: make(chan raft.RPCResponse, 1),
+		}
+		go trans.heartbeat(ask, func(ask raft.RPC) {
+			close(entered)
+			<-release
+			_, err := n.logs.proof.f.Stat()
+			if err == nil {
+				err = n.logs.SetUint64([]byte("CurrentTerm"), 1)
+			}
+			ask.Respond(nil, err)
+		})
+		<-entered
+		closed := make(chan error, 1)
+		go func() { closed <- n.Close() }()
+		<-n.Failed()
+		synctest.Wait()
+		close(release)
+		if reply := <-ask.RespChan; reply.Error != nil {
+			t.Errorf("heartbeat lost the log proof during shutdown: %v", reply.Error)
+		}
+		must(t, <-closed)
+		trans.heartbeat(ask, func(raft.RPC) { t.Fatal("heartbeat entered after shutdown") })
+		if reply := <-ask.RespChan; !errors.Is(reply.Error, raft.ErrRaftShutdown) {
+			t.Fatalf("heartbeat after shutdown: %v", reply.Error)
+		}
+	})
 }
 
 func address(t *testing.T) string {
