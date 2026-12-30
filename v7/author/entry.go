@@ -514,6 +514,9 @@ func trialInputs(ctx context.Context, root string, p selected, o contract.Overri
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
+	if err := checkNewFanOutOutputs(pl.Spec); err != nil {
+		return contract.Submission{}, nil, err
+	}
 	key, err := pl.identify(ctx, "")
 	if err != nil {
 		return contract.Submission{}, nil, err
@@ -667,6 +670,9 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if r.JobID != "" {
 		saved := r.Spec.Files[contract.SourceBundle]
 		pl.retrySource = contract.FileRef{SHA256: saved.SHA256, SizeBytes: saved.SizeBytes}
+	} else if err := checkNewFanOutOutputs(pl.Spec); err != nil {
+		unlock()
+		return "", receipt{}, nil, err
 	}
 	stage, guard, err := beginFreeze(receipts)
 	unlock()
@@ -967,7 +973,23 @@ func Batch(path string) (contract.Submission, error) {
 	if err != nil {
 		return contract.Submission{}, err
 	}
-	return decodeBatch(data, path)
+	sub, err := decodeBatch(data, path)
+	if err != nil {
+		return contract.Submission{}, err
+	}
+	return sub, checkNewFanOutOutputs(sub.Spec)
+}
+
+func checkNewFanOutOutputs(spec contract.Spec) error {
+	if spec.FanOut == nil || len(spec.FanOut.Pieces) < 2 {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(spec.Outputs)) {
+		if strings.Contains(name, "{}") {
+			return refusal(64, fmt.Sprintf("nothing sent: output %q uses {}. Give each piece's file the same basename or declare an output folder with a trailing slash", name))
+		}
+	}
+	return nil
 }
 
 func decodeBatch(data []byte, path string) (contract.Submission, error) {
