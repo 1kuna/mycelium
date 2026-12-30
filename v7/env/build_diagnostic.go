@@ -51,6 +51,19 @@ func buildFailure(code, detail string, err error) *contract.CauseError {
 	}
 }
 
+func environmentBuildFailure(detail string, err error) error {
+	var cause *contract.CauseError
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		preparationHeadroom(err) != nil || errors.As(err, &cause) {
+		return err
+	}
+	failure := buildFailure(contract.CauseEnvironmentBuildFailed, detail, err)
+	// The old generic setup diagnostic already requested build repair.
+	// Preserve it even when the queue predates the diagnostic codes.
+	failure.Cause.BuildRepair = true
+	return failure
+}
+
 func isolationSetupFailure(detail string, err error) *contract.CauseError {
 	if pressure := preparationHeadroom(err); pressure != nil {
 		return &contract.CauseError{Cause: *pressure, Err: err}
@@ -116,8 +129,13 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		detail = contract.BuildDiagnosticMissingTool
-	} else if detail == contract.BuildDiagnosticInstaller && !IsInstallerExit(err) {
-		detail = contract.BuildDiagnosticSetup
+	} else if detail == contract.BuildDiagnosticInstaller {
+		switch {
+		case !errors.As(err, &exit):
+			return environmentBuildFailure(contract.BuildDiagnosticStart, err)
+		case !IsInstallerExit(err):
+			detail = contract.BuildDiagnosticSetup
+		}
 	}
 	return buildFailure(contract.CauseEnvironmentBuildFailed, detail, err)
 }

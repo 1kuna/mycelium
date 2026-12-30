@@ -1170,7 +1170,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 	}
 	if err := c.settle(ctx, dir, custom, logs); err != nil {
-		return marker{}, err
+		return marker{}, environmentBuildFailure(contract.BuildDiagnosticPriorStep, err)
 	}
 	if req.BackgroundRAM > 0 {
 		defer func() {
@@ -1186,11 +1186,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	// to extend, so a rebuild starts clean like an unpublished uv install.
 	if custom || uv || npm || exists(filepath.Join(dir, markerFile)) {
 		if err := os.RemoveAll(dir); err != nil {
-			return marker{}, err
+			return marker{}, environmentBuildFailure(contract.BuildDiagnosticBuildDir, err)
 		}
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return marker{}, err
+		return marker{}, environmentBuildFailure(contract.BuildDiagnosticBuildDir, err)
 	}
 	if r.Backend == "pixi" && c.pixiArchives != nil && req.RecordPublicEnvironment != nil && !req.AttemptOnly {
 		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment, c.pixiFallback)
@@ -1209,12 +1209,12 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			err = os.WriteFile(p, b, 0700)
 		}
 		if err != nil {
-			return marker{}, err
+			return marker{}, environmentBuildFailure(contract.BuildDiagnosticBuildDir, err)
 		}
 	}
 	if r.Binary != "" {
 		if err = installBinary(r, dir); err != nil {
-			return marker{}, err
+			return marker{}, environmentBuildFailure(contract.BuildDiagnosticBuildDir, err)
 		}
 	}
 	start := time.Now()
@@ -1339,7 +1339,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err = c.publishEnvironment(ctx, dir, func() error {
 		return writeFile(filepath.Join(dir, markerFile), b)
 	}); err != nil {
-		return marker{}, err
+		return marker{}, environmentBuildFailure(contract.BuildDiagnosticPublish, err)
 	}
 	c.recordBytes(r.Key, m.Bytes)
 	return m, nil

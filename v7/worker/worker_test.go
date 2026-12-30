@@ -314,6 +314,28 @@ func TestRefusedBuildSendsOnlyPublicFindingFirst(t *testing.T) {
 	}
 }
 
+func TestRefusedBuildExplainsInstallerStartup(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Envs = env.New(t.TempDir(), nil, failedInstaller{
+		err: &os.PathError{Op: "start", Path: "private installer path", Err: syscall.EACCES},
+	})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Logs = "none"
+		l.Variant.Environment = &contract.EnvironmentRecipe{Build: []string{"/fixture-installer"}}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	report, _ := h.report(ref1)
+	if report.Cause == nil || report.Cause.Code != contract.CauseEnvironmentBuildFailed ||
+		report.Cause.Reason != "the worker could not start the environment installer" {
+		t.Fatalf("refusal did not explain installer startup: %+v", report.Cause)
+	}
+	if got := report.Cause.WithoutBuildOutput().Reason; got != report.Cause.Reason {
+		t.Fatalf("safe finding was dropped: %q", got)
+	}
+}
+
 func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
 	const output = "Hash mismatch: private installer output\n"
 	for _, mode := range []string{"", "none"} {

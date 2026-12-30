@@ -793,6 +793,10 @@ const (
 	BuildDiagnosticLockTimeout  = "build_lock_timeout"
 	BuildDiagnosticInstaller    = "installer_exit"
 	BuildDiagnosticSetup        = "build_setup_failed"
+	BuildDiagnosticBuildDir     = "build_folder_unavailable"
+	BuildDiagnosticPriorStep    = "build_previous_step_unresolved"
+	BuildDiagnosticStart        = "build_installer_start_failed"
+	BuildDiagnosticPublish      = "build_publish_failed"
 	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
 	BuildDiagnosticTimeout      = "build_timed_out"
 	BuildDiagnosticPlatform     = "package_platform_unsupported"
@@ -818,6 +822,14 @@ func BuildDiagnosticReason(code string) string {
 		return "the installer timed out waiting for a cache lock"
 	case BuildDiagnosticInstaller:
 		return "the environment installer exited unsuccessfully"
+	case BuildDiagnosticBuildDir:
+		return "the worker could not prepare the environment build folder and its files"
+	case BuildDiagnosticPriorStep:
+		return "the worker could not settle a previous environment build step"
+	case BuildDiagnosticStart:
+		return "the worker could not start the environment installer"
+	case BuildDiagnosticPublish:
+		return "the worker could not publish the built environment to its cache"
 	case BuildDiagnosticSandbox:
 		return "the worker could not start the isolated build sandbox"
 	case BuildDiagnosticStaging:
