@@ -59,16 +59,16 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 
 func run(ctx context.Context, s stdio, args []string) (err error) {
 	f, a := newFlags(s, "run")
-	portable := f.Bool("portable", false, "run the project as it is on disk with its own tools and lock (default inside a checkout; --portable=false runs the command in an empty directory)")
-	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
-	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
-	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
-	system := f.String("os", "", "restrict a project command or saved entry to macos or linux[/arm64|/amd64]")
-	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
-	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
-	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
+	portable := f.Bool("portable", false, "send the checkout, keep declared outputs, and return a JSON receipt by default; --portable=false runs in an empty directory")
+	resumable := f.Bool("resumable", false, "save and restore local file checkpoints on restart")
+	needs := f.String("needs", "", "project requirements, e.g. '{platform: [cuda, xpu], host_memory_gb: 8}'")
+	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
+	system := f.String("os", "", "target macos or linux, optionally with /arm64 or /amd64")
+	resolve := f.Bool("resolve", false, "check placement without submitting")
+	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
+	qualify := f.Bool("qualify", false, "repeat a safe command against --reference; --verified or --out adds a final verified run")
 	references := map[string]string{}
-	f.Func("reference", "require exact result against a local OUTPUT=FILE (repeatable, implies --portable and --output)", func(value string) error {
+	f.Func("reference", "match local OUTPUT=FILE (repeatable; implies --portable and --output)", func(value string) error {
 		dest, local, ok := strings.Cut(value, "=")
 		if !ok || !cleanName(dest) || local == "" || references[dest] != "" {
 			return errors.New("expected a unique OUTPUT=FILE")
@@ -77,18 +77,18 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 		return nil
 	})
 	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
-	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
-	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
-	project := f.String("project", "default", "project for a command, or the saved entry's declared project")
+	gpu := f.String("gpu", "", "cuda, xpu or metal (default: CPU only)")
+	cpu := f.Int("cpu", 0, "runtime thread hint")
+	project := f.String("project", "default", "job project (saved entries use their declared project)")
 	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
-	preemptible := f.Bool("preemptible", false, "allow restart from scratch when higher-priority work needs room")
+	preemptible := f.Bool("preemptible", false, "allow restart from scratch to make room for higher-priority work")
 	class := f.String("class", "", "job class (default: experiment)")
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline class)")
 	name := f.String("name", "", "job label")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
-	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
+	idOnly := f.Bool("id-only", false, "return only the accepted job ID; ignore MYCE_NOTIFY")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
-	summary := f.Bool("summary", false, "wait for a compact outcome, or group placement decisions with --resolve")
+	summary := f.Bool("summary", false, "wait for a compact outcome; group decisions with --resolve")
 	outDir := f.String("out", "", "wait and download verified outputs into DIR after success")
 	var outputs []string
 	f.Func("output", "output NAME to keep for myce result or --out (repeatable)", func(v string) error {
@@ -97,14 +97,25 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	})
 	adapter := f.String("adapter", "", "project adapter YAML (default: .mycelium/adapter.yaml)")
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
-	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
-	key := f.String("key", "", "same key and spec recover even an ended job; use a new key for a fresh run")
+	supersedes := f.String("supersedes", "", "replace a same-project job for notification only")
+	key := f.String("key", "", "reuse a submission with the same spec; change the key to rerun")
 	target := notifyFlag(f)
 	var inputArgs []string
-	f.Func("input", "also send this local file or folder: PATH, or DEST=PATH to rename it (repeatable; an adapter entry takes DEST=PATH files)", func(v string) error {
+	f.Func("input", "send PATH or rename with DEST=PATH (repeatable; entries need DEST=PATH files)", func(v string) error {
 		inputArgs = append(inputArgs, v)
 		return nil
 	})
+	f.Usage = func() {
+		fmt.Fprintln(s.err, `Usage: myce run [options] -- COMMAND [ARGS...]
+       myce run --summary --entry NAME [--out DIR]
+
+In a checkout, leave out --portable to wait and bring back changed files.
+Use --os to choose a system, --resolve to check placement, and
+--priority low --preemptible for work that can restart.
+
+Options:`)
+		f.PrintDefaults()
+	}
 	if err := f.Parse(args); err != nil {
 		return err
 	}

@@ -78,6 +78,23 @@ func TestWaitFailureIncludesReasonAndLastLines(t *testing.T) {
 	}
 }
 
+func TestRunHelpShowsAttachedCommandsFirst(t *testing.T) {
+	f, url := newFake(t)
+	out, help, code := runCLI(t, url, "", "run", "--help")
+	options := strings.Index(help, "\nOptions:\n")
+	if code != 0 || out != "" || options < 0 || len(f.requests) != 0 {
+		t.Fatalf("help exit %d: stdout %q, stderr %q, requests %v", code, out, help, f.requests)
+	}
+	for _, want := range []string{"myce run [options] -- COMMAND", "myce run --summary --entry NAME", "bring back changed files"} {
+		if !strings.Contains(help[:options], want) {
+			t.Errorf("missing %q before options: %s", want, help)
+		}
+	}
+	if !strings.Contains(help[options:], "return a JSON receipt by default") || !strings.Contains(help[options:], "--portable=false") {
+		t.Errorf("help omits explicit portable behavior: %s", help)
+	}
+}
+
 func TestSingleWaitProgressAndSavedRun(t *testing.T) {
 	for _, mode := range []string{"run", "wait"} {
 		t.Run(mode, func(t *testing.T) {
