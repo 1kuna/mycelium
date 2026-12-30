@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -62,7 +63,7 @@ func TestAttachedRunInterruptedAfterCompletion(t *testing.T) {
 			}
 			var stdout, stderr bytes.Buffer
 			out := filepath.Join(t.TempDir(), "output folder")
-			err = follow(ctx, stdio{out: &stdout, err: &stderr}, c, contract.Job{ID: jobID}, contract.Spec{Project: "fixture", SubmissionKey: "same"}, true, false, out)
+			err = (&authority{queue: server.URL}).follow(ctx, stdio{out: &stdout, err: &stderr}, c, contract.Job{ID: jobID}, contract.Spec{Project: "fixture", SubmissionKey: "same"}, true, false, out)
 			var exit *exitError
 			if !errors.As(err, &exit) || exit.code != exitDetached || !strings.Contains(err.Error(), jobID+" succeeded") ||
 				!strings.Contains(err.Error(), "myce wait "+jobID+" '--out="+out+"'") {
@@ -71,8 +72,26 @@ func TestAttachedRunInterruptedAfterCompletion(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(out, "answer.txt")); !os.IsNotExist(err) {
 				t.Fatalf("interrupted retrieval published an output: %v", err)
 			}
-			if _, stderr, code := runCLI(t, server.URL, "", "wait", jobID, "--out", out); code != 0 {
-				t.Fatalf("retry wait exited %d: %s", code, stderr)
+			t.Setenv(contract.EnvQueue, "")
+			t.Setenv(contract.EnvJoin, "")
+			for _, line := range strings.Split(err.Error(), "\n") {
+				for _, prefix := range []string{"Resume with: ", "For logs: "} {
+					command, ok := strings.CutPrefix(line, prefix)
+					if !ok {
+						continue
+					}
+					// Parse the actual shell command, then invoke the CLI in-process.
+					encoded, err := exec.CommandContext(t.Context(), "sh", "-c", `myce() { printf '%s\0' "$@"; }; `+command).Output()
+					if err != nil {
+						t.Fatal(err)
+					}
+					args := strings.Split(strings.TrimSuffix(string(encoded), "\x00"), "\x00")
+					stdout.Reset()
+					stderr.Reset()
+					if code := Main(args, strings.NewReader(""), &stdout, &stderr); code != 0 {
+						t.Fatalf("%s exited %d: %s", command, code, &stderr)
+					}
+				}
 			}
 			if got, err := os.ReadFile(filepath.Join(out, "answer.txt")); err != nil || string(got) != payload {
 				t.Fatalf("recovered result %q: %v", got, err)

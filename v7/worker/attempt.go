@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"archive/tar"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -2105,6 +2106,13 @@ func (w *worker) uploadKept(a *attempt, res *contract.AttemptResult, paths []str
 		}
 		var local string
 		if err == nil {
+			// Older clients can fall back to the last retained attempt.
+			// Keep the marker after retries so it masks any earlier archive.
+			if a.ref.Attempt == 1 && path == contract.WrittenFiles && a.launch.Outputs[path] != "" &&
+				res.Kept[path].SHA256 == "" && emptyReturnedFiles(f) {
+				f.Close()
+				continue
+			}
 			var ref contract.FileRef
 			ref, _, err = w.putFile(a, f, false)
 			if err == nil {
@@ -2156,6 +2164,23 @@ func (w *worker) uploadKept(a *attempt, res *contract.AttemptResult, paths []str
 		res.Kept = kept
 	}
 	return true
+}
+
+// The return wrapper writes a tar even when it found no files. Its empty
+// marker carries no diagnostics. Inspect the already-open file without moving
+// the offset or touching successful outputs and other keep_on_failure files.
+func emptyReturnedFiles(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil || info.Size() > 10*1024 { // GNU tar pads its last record to 10 KiB.
+		return false
+	}
+	tr := tar.NewReader(io.NewSectionReader(f, 0, info.Size()))
+	marker, err := tr.Next()
+	if err != nil || marker.Typeflag != tar.TypeReg || marker.Name != ".myce-left" || marker.Size != 0 {
+		return false
+	}
+	_, err = tr.Next()
+	return err == io.EOF
 }
 
 // putIn uploads the job's file rel beneath dir from one confined handle,
