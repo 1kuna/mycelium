@@ -270,3 +270,41 @@ func TestPlanRecordingReplaysPrewarmWithLendingOff(t *testing.T) {
 		t.Fatal("round trip changed the prewarm offer")
 	}
 }
+
+// The committing queue can only produce some move and standby fields after
+// a running attempt has saved data. Exercise those references in a synthetic
+// frame so the real worker test need not execute and checkpoint a payload.
+func TestPlanRecordingMasksMoveAndStandbyReferences(t *testing.T) {
+	s := fixture(1)
+	const unknown = "host:730166672345"
+	job, machine := &s.Jobs[0], s.Machines[0].ID
+	job.Copy = &contract.JobCopy{Missing: map[string]int64{machine: 10, unknown: 20}, Standby: machine}
+	job.Running = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: job.ID, Attempt: 1}, Machine: machine, StopTo: unknown}
+	plan := contract.Plan{
+		Stops:   []contract.Stop{{Ref: job.Running.Ref, To: unknown, Cause: contract.StopMove}},
+		Standby: map[string]string{job.ID: machine},
+	}
+	got, payload := writeAndRead(t, Frame{Input: s, Plan: plan})
+	if bytes.Contains(payload, []byte("730166672345")) {
+		t.Fatal("recording exposed unknown move or standby text")
+	}
+	j, m := got.Input.Jobs[0], got.Input.Machines[0].ID
+	if j.Copy.Standby != m || j.Copy.Missing[m] != 10 || got.Plan.Standby[j.ID] != m ||
+		got.Plan.Stops[0].To != j.Running.StopTo || j.Copy.Missing[j.Running.StopTo] != 20 {
+		t.Fatal("move and standby references no longer join")
+	}
+}
+
+func TestPlanRecordingRejectsUnapprovedOutput(t *testing.T) {
+	s := fixture(1)
+	s.Machines[0].Inventory.Devices = []contract.Device{{ID: "cuda:731947612345", Platform: "cuda"}}
+	field := rules[reflect.TypeFor[contract.Device]()]["ID"]
+	unsafe := field
+	unsafe.value = func(_ projector, s string) string { return s }
+	rules[reflect.TypeFor[contract.Device]()]["ID"] = unsafe
+	t.Cleanup(func() { rules[reflect.TypeFor[contract.Device]()]["ID"] = field })
+	w := &writer{days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+	if n, err := w.write(s.Now, Frame{Input: s}); n != 0 || err != nil || w.rejected != 1 || w.file != nil {
+		t.Fatalf("unapproved frame reached disk: bytes=%d err=%v rejected=%d", n, err, w.rejected)
+	}
+}

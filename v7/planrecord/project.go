@@ -10,7 +10,6 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +37,8 @@ type projector struct {
 	projects map[string]int
 	tokens   map[string]string
 	slots    map[string]int
+	variants map[string]string
+	made     map[string]bool
 }
 
 func newProjector() projector { return projector{key: rand.Text()} }
@@ -69,7 +70,7 @@ func rankedID(p projector, s, prefix string, ranks map[string]int) string {
 	if rank, ok := ranks[s]; ok {
 		// Preserve name ordering in this frame. The keyed suffix is stable
 		// over the lifetime of the writer even if the rank changes.
-		return fmt.Sprintf("%s%016x-%s", prefix, rank, token)
+		return p.remember(fmt.Sprintf("%s%016x-%s", prefix, rank, token))
 	}
 	return token
 }
@@ -80,7 +81,7 @@ func holdSelector(p projector, s string) string {
 		name = projectID(p, name)
 	}
 	if scoped {
-		return name + "/" + jobClass(p, class)
+		return p.remember(name + "/" + jobClass(p, class))
 	}
 	return name
 }
@@ -103,10 +104,13 @@ func opaque(p projector, s string) string {
 	h.Write([]byte(s))
 	token := hex.EncodeToString(h.Sum(nil))
 	p.tokens[s] = token
-	return token
+	return p.remember(token)
 }
 
 func oneOf(allowed ...string) stringRule {
+	for _, s := range allowed {
+		fixedLabels[s] = true
+	}
 	return func(p projector, s string) string {
 		if slices.Contains(allowed, s) {
 			return s
@@ -118,7 +122,7 @@ func oneOf(allowed ...string) stringRule {
 func identity(p projector, s string) string {
 	for _, prefix := range []string{"files/", "trees/", "npm-v1-", "sha256:"} {
 		if rest, ok := strings.CutPrefix(s, prefix); ok {
-			return prefix + opaque(p, rest)
+			return p.remember(prefix + opaque(p, rest))
 		}
 	}
 	return opaque(p, s)
@@ -129,14 +133,14 @@ func recipeID(p projector, s string) string {
 	if rank, ok := p.recipes[s]; ok {
 		// Equal-tier active builds yield in original key order. Retain
 		// just the relative rank, followed by the stable keyed token.
-		return fmt.Sprintf("r%016x-%s", rank, token)
+		return p.remember(fmt.Sprintf("r%016x-%s", rank, token))
 	}
 	return token
 }
 
 func content(p projector, s string) string {
 	if key, ok := strings.CutPrefix(s, "env/"); ok {
-		return "env/" + recipeID(p, key)
+		return p.remember("env/" + recipeID(p, key))
 	}
 	return identity(p, s)
 }
@@ -149,23 +153,26 @@ var (
 )
 
 func variantID(p projector, s string) string {
-	parts := strings.Split(s, "/")
-	if len(parts) != 4 && len(parts) != 5 {
-		return opaque(p, s)
+	if key, ok := p.variants[s]; ok {
+		return key
 	}
-	n, err := strconv.Atoi(parts[3])
-	if err != nil || strconv.Itoa(n) != parts[3] {
-		return opaque(p, s)
+	return opaque(p, s)
+}
+
+func (p projector) recordVariant(v contract.Variant) {
+	raw := contract.VariantKey(v)
+	if _, exists := p.variants[raw]; exists {
+		return
 	}
-	parts[0], parts[1], parts[2] = system(p, parts[0]), arch(p, parts[1]), platform(p, parts[2])
-	if len(parts) == 5 {
-		kind, from, hasFrom := strings.Cut(parts[4], "-from-")
-		parts[4] = formKind(p, kind)
-		if hasFrom {
-			parts[4] += "-from-" + platform(p, from)
-		}
+	v.Target.OS = system(p, v.Target.OS)
+	v.Target.Arch = arch(p, v.Target.Arch)
+	v.Target.Platform = platform(p, v.Target.Platform)
+	if v.Form != nil {
+		f := *v.Form
+		f.Kind, f.From = formKind(p, f.Kind), platform(p, f.From)
+		v.Form = &f
 	}
-	return strings.Join(parts, "/")
+	p.variants[raw] = p.remember(contract.VariantKey(v))
 }
 
 func readyID(p projector, s string) string {
@@ -173,17 +180,19 @@ func readyID(p projector, s string) string {
 		if rest, ok := strings.CutPrefix(s, prefix); ok {
 			parts := strings.Split(rest, "/")
 			if len(parts) < 5 {
-				break
+				return opaque(p, s)
 			}
-			result := prefix + identity(p, parts[0]) + "/" + variantID(p, strings.Join(parts[1:5], "/"))
+			v, ok := p.variants[strings.Join(parts[1:5], "/")]
 			tail := parts[5:]
 			if len(tail) > 0 {
-				kind, _, _ := strings.Cut(tail[0], "-from-")
-				if formKind(p, kind) == kind && kind != "" {
-					result = prefix + identity(p, parts[0]) + "/" + variantID(p, strings.Join(parts[1:6], "/"))
-					tail = tail[1:]
+				if form, exists := p.variants[strings.Join(parts[1:6], "/")]; exists {
+					v, ok, tail = form, true, tail[1:]
 				}
 			}
+			if !ok {
+				return opaque(p, s)
+			}
+			result := prefix + identity(p, parts[0]) + "/" + v
 			if len(tail) > 0 {
 				slots := strings.Join(tail, "/")
 				var ids []string
@@ -196,19 +205,10 @@ func readyID(p projector, s string) string {
 					result += "/" + resource(p, slots)
 				}
 			}
-			return result
+			return p.remember(result)
 		}
 	}
 	return recipeID(p, s)
-}
-
-func numberedDevice(p projector, s string) bool {
-	kind, n, ok := strings.Cut(s, ":")
-	if !ok || kind == "" || platform(p, kind) != kind {
-		return false
-	}
-	index, err := strconv.Atoi(n)
-	return err == nil && index >= 0 && strconv.Itoa(index) == n
 }
 
 func resource(p projector, s string) string {
@@ -216,13 +216,7 @@ func resource(p projector, s string) string {
 	case "", "cpu", "ram", "card":
 		return s
 	}
-	if _, ok := p.slots[s]; ok {
-		return rankedID(p, s, "d", p.slots)
-	}
-	if numberedDevice(p, s) {
-		return s
-	}
-	return opaque(p, s)
+	return rankedID(p, s, "d", p.slots)
 }
 
 func parity(p projector, s string) string {
@@ -234,7 +228,7 @@ func parity(p projector, s string) string {
 				parts[i] = rules[i](p, part)
 			}
 		}
-		return strings.Join(parts, "/")
+		return p.remember(strings.Join(parts, "/"))
 	}
 	parts = strings.Split(s, ",")
 	for i, part := range parts {
@@ -252,7 +246,7 @@ func parity(p projector, s string) string {
 			}
 		}
 	}
-	return strings.Join(parts, ",")
+	return p.remember(strings.Join(parts, ","))
 }
 
 func reasonCode(p projector, s string) string {
@@ -481,8 +475,10 @@ var (
 	}
 )
 
-func (p projector) frame(frame Frame) Frame {
+func (p projector) frame(frame Frame) (Frame, string) {
 	p.tokens = map[string]string{}
+	p.made = map[string]bool{}
+	p.variants = map[string]string{}
 	ids, projects := map[string]bool{}, map[string]bool{}
 	p.rawJobs = true
 	for _, job := range frame.Input.Jobs {
@@ -505,7 +501,7 @@ func (p projector) frame(frame Frame) Frame {
 	machines := map[string]bool{}
 	p.machines = make(map[string]int, len(frame.Input.Machines))
 	allRecipes := map[string]bool{}
-	slots, numbered := map[string]bool{}, true
+	slots := map[string]bool{}
 	for _, machine := range frame.Input.Machines {
 		if machine.ID != "" {
 			machines[machine.ID] = true
@@ -513,7 +509,6 @@ func (p projector) frame(frame Frame) Frame {
 		for _, d := range machine.Inventory.Devices {
 			if d.ID != "" {
 				slots[d.ID] = true
-				numbered = numbered && numberedDevice(p, d.ID)
 			}
 		}
 		for _, key := range machine.ActiveBuilds() {
@@ -523,12 +518,22 @@ func (p projector) frame(frame Frame) Frame {
 	for i, machine := range slices.Sorted(maps.Keys(machines)) {
 		p.machines[machine] = i
 	}
-	if !numbered {
-		// Cards are tried in slot-name order. With any custom label, rank
-		// all slots together so masking one cannot reorder the choices.
-		p.slots = make(map[string]int, len(slots))
-		for i, slot := range slices.Sorted(maps.Keys(slots)) {
-			p.slots[slot] = i
+	// Card order is part of allocation order, even with custom worker labels.
+	p.slots = make(map[string]int, len(slots))
+	for i, slot := range slices.Sorted(maps.Keys(slots)) {
+		p.slots[slot] = i
+	}
+	for _, j := range frame.Input.Jobs {
+		for _, v := range j.Variants {
+			p.recordVariant(v)
+			if v.Target.OS != "" && v.Target.Arch != "" {
+				continue
+			}
+			for _, m := range frame.Input.Machines {
+				on := v
+				on.Target = v.Target.On(m.Inventory.KindFor(v.Target))
+				p.recordVariant(on)
+			}
 		}
 	}
 	p.recipes = make(map[string]int, len(allRecipes))
@@ -537,7 +542,11 @@ func (p projector) frame(frame Frame) Frame {
 	}
 	var safe Frame
 	p.project(reflect.ValueOf(&safe).Elem(), reflect.ValueOf(frame), stringsPolicy{})
-	return safe
+	field, bad := p.unapproved(reflect.ValueOf(safe))
+	if bad && field == "" {
+		field = "Frame"
+	}
+	return safe, field
 }
 
 func (p projector) project(dst, src reflect.Value, policy stringsPolicy) {

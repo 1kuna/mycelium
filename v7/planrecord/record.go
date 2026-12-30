@@ -301,6 +301,7 @@ type writer struct {
 	day                  string
 	days                 map[string]int64
 	total, frames        int64
+	rejected             uint64
 	dayLimit, totalLimit int64
 }
 
@@ -338,6 +339,17 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 	if budget <= 0 || jobs > maxFrameJobs || hosts > maxFrameHosts || jobs*hosts > maxFramePairs {
 		return 0, nil
 	}
+	if w.projector.key == "" {
+		w.projector = newProjector()
+	}
+	safe, field := w.projector.frame(frame)
+	if field != "" {
+		w.rejected++
+		if w.rejected == 1 || w.rejected%1024 == 0 {
+			log.Printf("queue: plan recording rejected %d frames, unapproved field %s", w.rejected, field)
+		}
+		return 0, nil
+	}
 	w.buf.Reset()
 	compressed := &boundedWriter{out: &w.buf, left: budget}
 	if w.stream == nil {
@@ -350,13 +362,10 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 		w.stream.Reset(compressed)
 	}
 	w.stream.Extra = []byte(format)
-	if w.projector.key == "" {
-		w.projector = newProjector()
-	}
-	frame = w.projector.frame(frame)
+
 	// The raw limit also bounds decoding a highly compressible frame.
 	raw := &boundedWriter{out: w.stream, left: rawFrameLimit}
-	if err := errors.Join(codec.NewEncoder(raw, handle).Encode(&frame), w.stream.Close()); err != nil {
+	if err := errors.Join(codec.NewEncoder(raw, handle).Encode(&safe), w.stream.Close()); err != nil {
 		if raw.exceeded || compressed.exceeded {
 			return 0, nil
 		}
