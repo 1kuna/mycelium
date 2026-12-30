@@ -5,11 +5,86 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
+
+func TestWorkerResumesItsFinalCheckpoint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("checkpoint moves require a confined Unix rename")
+	}
+	t.Parallel()
+	for _, damaged := range []bool{false, true} {
+		name := "intact"
+		if damaged {
+			name = "damaged"
+		}
+		t.Run(name, func(t *testing.T) {
+			var blob atomic.Pointer[string]
+			var downloads atomic.Int64
+			l := newLive(t, func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if hash := blob.Load(); hash != nil && r.Method == http.MethodGet &&
+						strings.HasPrefix(r.URL.Path, "/api/files/blobs/"+*hash) {
+						downloads.Add(1)
+					}
+					next.ServeHTTP(w, r)
+				})
+			})
+			s, _ := l.counter("save-and-resume", 6)
+			s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "fake-1", Reason: "exercise resume on the writer"}}
+			j := l.submit(s)
+			l.eventually("third save is accepted", l.saved(j.ID, 3))
+			j = l.job(j.ID)
+			var paused contract.Job
+			if err := l.c.Call(l.ctx, http.MethodPost, client.JobPath(j.ID, "/pause"),
+				contract.PauseJobRequest{Yield: true, Reason: "check resume", Project: s.Project, IfAttempt: &j.Attempt}, &paused); err != nil {
+				t.Fatal(err)
+			}
+			l.eventually("paused after final save", func() bool {
+				paused = l.job(j.ID)
+				return paused.State == contract.StatePaused && paused.ResumeFiles != nil && paused.ResumeFiles.Generation == 4
+			})
+			ref := paused.ResumeFiles.Files["generation-4/state.json"]
+			root := l.workers["fake-1"].node
+			cache := filepath.Join(root.CacheRoot, "inputs", contract.FileKey(ref))
+			l.eventually("original attempt released", func() bool {
+				_, err := os.Stat(filepath.Join(root.StateRoot, "attempts", j.ID+"-1"))
+				return os.IsNotExist(err)
+			})
+			if data, err := os.ReadFile(cache); err != nil || string(data) != `{"step": 4}` {
+				t.Fatalf("cached final checkpoint = %q, err = %v", data, err)
+			}
+			if damaged {
+				if err := os.WriteFile(cache+".damaged", []byte(`{"step": 9}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(cache+".damaged", cache); err != nil {
+					t.Fatal(err)
+				}
+			}
+			blob.Store(&ref.SHA256)
+			var resumed contract.Job
+			if err := l.c.Call(l.ctx, http.MethodPost, client.JobPath(j.ID, "/resume"),
+				contract.ResumeJobRequest{IfRevision: paused.PauseRevision}, &resumed); err != nil {
+				t.Fatal(err)
+			}
+			l.finishes(j.ID)
+			if got := l.job(j.ID); got.State != contract.StateSucceeded || got.Starts != 2 || l.result(got) != "6" {
+				t.Fatalf("resume finished in state %s after %d starts", got.State, got.Starts)
+			}
+			if got := downloads.Load(); damaged != (got > 0) {
+				t.Fatalf("damaged cache = %t, checkpoint downloads = %d", damaged, got)
+			}
+			t.Logf("checkpoint download requests = %d", downloads.Load())
+		})
+	}
+}
 
 func TestWorkerRefusesSameSizeDamagedCheckpoint(t *testing.T) {
 	t.Parallel()

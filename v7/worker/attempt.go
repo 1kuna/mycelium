@@ -1991,6 +1991,12 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Dur
 			}
 			continue
 		}
+		if requeues && a.launch.Resumable && !a.rec.PrivateData && !a.launch.NoRetainedData &&
+			a.launch.WorkerData != contract.WorkerDataEphemeral {
+			if keeper, ok := a.pub.(interface{ Retain(context.Context) }); ok {
+				keeper.Retain(a.ctx)
+			}
+		}
 		w.mu.Lock()
 		a.cause = nil
 		w.mu.Unlock()

@@ -5,6 +5,7 @@ package confine
 import (
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -25,22 +26,9 @@ func Open(dir, rel string) (*os.File, error) {
 	if !clean(rel) {
 		return nil, &fs.PathError{Op: "open", Path: full, Err: fs.ErrInvalid}
 	}
-	fd, err := openat(unix.AT_FDCWD, dir, unix.O_DIRECTORY)
+	fd, err := openRelative(dir, rel, unix.O_NONBLOCK)
 	if err != nil {
-		return nil, &fs.PathError{Op: "open", Path: dir, Err: refusal(err)}
-	}
-	parts := strings.Split(rel, "/")
-	for i, part := range parts {
-		flags := unix.O_DIRECTORY
-		if i == len(parts)-1 {
-			flags = unix.O_NONBLOCK // a FIFO the job made never blocks the open
-		}
-		next, err := openat(fd, part, flags)
-		unix.Close(fd)
-		if err != nil {
-			return nil, &fs.PathError{Op: "open", Path: full, Err: refusal(err)}
-		}
-		fd = next
+		return nil, &fs.PathError{Op: "open", Path: full, Err: refusal(err)}
 	}
 	f := os.NewFile(uintptr(fd), full)
 	info, err := f.Stat()
@@ -52,6 +40,41 @@ func Open(dir, rel string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+func openRelative(dir, rel string, lastFlags int) (int, error) {
+	fd, err := openat(unix.AT_FDCWD, dir, unix.O_DIRECTORY)
+	if err != nil || rel == "." {
+		return fd, err
+	}
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		flags := unix.O_DIRECTORY
+		if i == len(parts)-1 {
+			flags = lastFlags // O_NONBLOCK when a FIFO must not block Open
+		}
+		next, err := openat(fd, part, flags)
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+// Move takes the name rel beneath dir into the caller's private staging
+// directory. The caller must verify the staged entry before publishing it.
+func Move(dir, rel, dest string) error {
+	if !clean(rel) {
+		return fs.ErrInvalid
+	}
+	fd, err := openRelative(dir, path.Dir(rel), unix.O_DIRECTORY)
+	if err != nil {
+		return refusal(err)
+	}
+	defer unix.Close(fd)
+	return unix.Renameat(fd, path.Base(rel), unix.AT_FDCWD, dest)
 }
 
 func openat(dirfd int, name string, flags int) (int, error) {

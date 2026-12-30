@@ -1047,6 +1047,50 @@ type cachedTransfer struct {
 	s *Stager
 }
 
+// retainCheckpoint admits the accepted file as ordinary cache content.
+// Move into private staging before hashing so the attempt no longer names
+// the file. Failed verification or a crash can only lose a local copy.
+func (s *Stager) retainCheckpoint(ctx context.Context, dir, name string, ref contract.FileRef) {
+	s.staging.RLock()
+	defer s.staging.RUnlock()
+	key := contract.FileKey(ref)
+	lock := s.keyLock(key)
+	if !lock.TryAcquire(1) {
+		return
+	}
+	defer lock.Release(1)
+	dest := filepath.Join(s.root, key)
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		return // leave an existing entry to normal cache verification
+	}
+	_ = s.installFile(WithBackground(ctx), ref, dest, func(ctx context.Context, tmp string) error {
+		if err := confine.Move(dir, name, tmp); err != nil {
+			return err
+		}
+		f, err := confine.Open(filepath.Dir(tmp), filepath.Base(tmp))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Size() != ref.SizeBytes || localfs.LinkedInode(info) != nil {
+			return ErrIntegrity
+		}
+		got, err := hashContent(contextReader{ctx, f})
+		if err != nil {
+			return err
+		}
+		if got.SHA256 != ref.SHA256 {
+			return ErrIntegrity
+		}
+		touch(tmp)
+		return nil
+	})
+}
+
 // place gives dest its own copy of ref: from the cache if that has it, otherwise
 // straight from the queue. What isn't there yet doesn't go in, as the job has
 // room for its own copy only.
@@ -1072,16 +1116,38 @@ func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest stri
 		return false
 	}
 	defer os.RemoveAll(reader)
+	shared := s.inUse(key)
 	if s.use(key, reader) != nil {
 		return false
 	}
-	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(ctx, path, dest, 0o600) != nil {
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok {
 		return false
 	}
-	touch(path)
+	if !shared && runtime.GOOS != "windows" && moveCached(path, dest) {
+		s.chunks.remove(ref.SHA256)
+		s.evictions.Add(1)
+		if os.Chmod(dest, 0o600) != nil {
+			_ = os.Remove(dest)
+			return false
+		}
+	} else if placeCopy(ctx, path, dest, 0o600) == nil {
+		touch(path)
+	} else {
+		return false
+	}
 	s.moved.hits.Add(1)
 	s.read(ctx, key, 0, uint64(ref.SizeBytes))
 	return true
+}
+
+// moveCached consumes a cache entry nobody is using. Kept or otherwise
+// linked files must leave the cache and the attempt with independent data.
+func moveCached(path, dest string) bool {
+	info, err := os.Stat(path)
+	if err != nil || localfs.LinkedInode(info) != nil {
+		return false
+	}
+	return os.MkdirAll(filepath.Dir(dest), 0o755) == nil && os.Rename(path, dest) == nil
 }
 
 // tree returns the cached tree for key, building it on a miss. bytes is

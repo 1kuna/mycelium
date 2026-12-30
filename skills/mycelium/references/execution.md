@@ -58,6 +58,8 @@ environment or its source):
 - `checkpoint.due()` says when to save, from measured save time and how often
   this machine is interrupted. `StopSignal` sets a flag on SIGTERM: save and
   exit promptly. The worker uploads the final save after the command exits.
+  An accepted save may stay in the worker's ordinary cache for a same-worker
+  resume. Private attempts leave no checkpoint files in that cache.
 - Close every child that writes into the save before leaving the block.
 
 Claim `resumable: true` only with a real restore. A checkpoint is kept 72
