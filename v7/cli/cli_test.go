@@ -2639,6 +2639,8 @@ func TestPortableLockSelection(t *testing.T) {
 	}{
 		{name: "nested Python", files: []string{"ci/requirements.txt", "ci/.python-version"}, command: "--lock ci/requirements.txt python3 run.py", lock: "ci/requirements.txt"},
 		{name: "nested Pixi", files: []string{"ci/pixi.toml", "ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", lock: "ci/pixi.lock"},
+		{name: "nested Pixi without manifest", files: []string{"ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", refuse: "restore ci/pixi.toml beside ci/pixi.lock"},
+		{name: "root Pixi without manifest", files: []string{"pixi.lock"}, command: "--lock pixi.lock sh run.sh", refuse: "restore pixi.toml beside pixi.lock"},
 		{name: "nested uv", files: []string{"ci/pyproject.toml", "ci/uv.lock", "ci/.python-version"}, command: "--lock ci/uv.lock python3 run.py", lock: "ci/uv.lock"},
 		{name: "escaping lock", files: py, command: "--lock ../requirements.txt python3 run.py", refuse: "inside the checkout"},
 		{name: "shell installs requirements", files: py, command: "bash run.sh", lock: reqs, tools: "bash"},
@@ -2704,13 +2706,20 @@ func TestPortableLockSelection(t *testing.T) {
 				flags, command = command[:2], command[2:]
 			}
 			args := slices.Concat(flags, []string{"--"}, command)
-			out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, args...)...)
 			if tc.refuse != "" {
+				_, diagnostic, code := runCLI(t, url, "", append([]string{"run"}, args...)...)
 				if code == 0 || !strings.Contains(diagnostic, tc.refuse) || strings.Contains(diagnostic, "--python") || strings.Contains(diagnostic, "myce init") {
 					t.Fatalf("refusal: %d %s", code, diagnostic)
 				}
+				f.mu.Lock()
+				submitted := len(f.jobs)
+				f.mu.Unlock()
+				if submitted != 0 {
+					t.Fatalf("refused command submitted %d jobs", submitted)
+				}
 				return
 			}
+			out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, args...)...)
 			f.mu.Lock()
 			body := f.bodies["POST /api/resolve"]
 			f.mu.Unlock()
