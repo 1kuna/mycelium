@@ -101,7 +101,7 @@ outputs: {'result-{}.txt': reports}
 		args   []string
 		reject bool
 	}{
-		{"saved adapter loads", []string{"spec", "check", "--entry", "report", adapter}, false},
+		{"saved adapter loads", []string{"spec", "check", adapter}, false},
 		{"saved job loads", []string{"spec", "check", "job.yaml"}, false},
 		{"new adapter submission", []string{"run", "--id-only", "--entry", "report"}, true},
 		{"new batch submission", []string{"submit", "job.yaml"}, true},
