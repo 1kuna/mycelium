@@ -201,7 +201,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		pl.intent = digest([]string{pl.intent, inDirectory, p.discovery.dir})
 	}
 	if p.discovery != nil && p.discovery.suite.git {
-		pl.intent = digest([]string{pl.intent, gitCheckoutIntent})
+		pl.intent = digest([]string{pl.intent, gitCheckoutScript})
 	}
 	if p.discovery != nil && p.discovery.returns {
 		d := p.discovery
@@ -413,17 +413,11 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 		return key, nil
 	}
 	pl.defaultKey = true
-	intent := pl.intent
-	if p.discovery != nil && p.discovery.suite.git && len(p.Inputs) != 0 {
-		// New submissions use the new wrapper. An explicit retry can still
-		// adopt the original wrapper and archive from its saved receipt.
-		intent = digest([]string{intent, gitCheckoutWithInputs})
-	}
 	// "profile-" is historical; existing default keys depend on it.
 	key = "profile-" + digest(struct {
 		Intent, Source string
 		Inputs         contract.FileManifest
-	}{intent, pl.sourceID, pl.inputRefs})
+	}{pl.intent, pl.sourceID, pl.inputRefs})
 	if len(p.SharedInputs) > 0 {
 		key = "profile-" + digest(struct {
 			Base   string
