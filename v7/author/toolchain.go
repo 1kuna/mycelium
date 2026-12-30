@@ -404,7 +404,8 @@ func lockTools(ctx context.Context, manifest, base []byte) ([]byte, error) {
 }
 
 var pixiPlatforms = map[string]contract.ExecutionTarget{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
-	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}
+	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"},
+	"win-64": {OS: "windows", Arch: "amd64"}, "win-arm64": {OS: "windows", Arch: "arm64"}}
 
 // lockTargets are the machine kinds a Pixi manifest was solved for.
 func lockTargets(manifest []byte) []contract.ExecutionTarget {

@@ -1352,7 +1352,7 @@ var myCaller int
 }
 
 func TestSavedPixiEntryUsesWorkspaceTargets(t *testing.T) {
-	for _, platforms := range []string{`["osx-arm64"]`, `[{name = "mac-13", platform = "osx-arm64", macos = "13.3"}]`} {
+	for _, platforms := range []string{`["osx-arm64", "win-64"]`, `[{name = "mac-13", platform = "osx-arm64", macos = "13.3"}, "win-64"]`} {
 		t.Run(platforms, func(t *testing.T) {
 			dir, _ := checkout(t, map[string]string{
 				".mycelium/adapter.yaml": `project: example
@@ -1367,7 +1367,7 @@ entries:
 			})
 			t.Chdir(dir)
 			sub, err := PreviewEntry(t.Context(), "", "", contract.Overrides{})
-			want := []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}
+			want := []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}, {OS: "windows", Arch: "amd64"}}
 			if err != nil || !slices.Equal(sub.Spec.Targets, want) {
 				t.Errorf("targets = %v, err = %v, want %v", sub.Spec.Targets, err, want)
 			}
