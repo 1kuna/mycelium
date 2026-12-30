@@ -362,11 +362,9 @@ func (pl *plan) writeSource(ctx context.Context, stage, cache string) (contract.
 		}
 		err = validNames(b.names, b.links, inputs)
 		if err == nil && len(inputs) != 0 && pl.discovery.suite.git {
-			names := slices.Sorted(maps.Keys(inputs))
-			if _, pathspec := gitCheckoutParts(names); pathspec != "" {
-				// This reserved entry is generated after checking all caller paths.
-				err = b.writeFile(gitPathspecName, 0600, int64(len(pathspec)), strings.NewReader(pathspec))
-			}
+			pathspec := gitInputPathspec(slices.Sorted(maps.Keys(inputs)))
+			// This reserved entry is generated after checking all caller paths.
+			err = b.writeFile(gitPathspecName, 0600, int64(len(pathspec)), strings.NewReader(pathspec))
 		}
 	}
 	ref, ferr := out.finish(b.tw)

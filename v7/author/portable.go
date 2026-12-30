@@ -1107,7 +1107,7 @@ func (pl *plan) inspect(ctx context.Context, s *contract.Spec, stage string, sou
 		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes, d.outputs)
 	}
 	if d.suite.git {
-		s.Run.Command = gitCheckout(s.Run.Command, slices.Sorted(maps.Keys(s.Inputs)))
+		s.Run.Command = gitCheckout(s.Run.Command, len(s.Inputs) != 0)
 	}
 	return nil
 }
