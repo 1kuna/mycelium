@@ -76,8 +76,7 @@ from the same seed. Each seeded time includes 0.5 s to clone and verify the
    include additional build and test space when needed. The wrapper
    checks the size before copying. `myce run --entry` uploads the file and refuses a
    file whose digest differs. A seed on the NAS uses `nas: PATH` in place of
-   `local`. Make one entry per target, since each seed serves one OS and
-   architecture. With a local archive, [smoke](portability.md#smoke-test-the-frozen-source)
+   `local`. Each seed requires its exact OS and architecture. With a local archive, [smoke](portability.md#smoke-test-the-frozen-source)
    unpacks the seed under the same byte limit as a worker.
 
 ## What it guarantees

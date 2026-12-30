@@ -61,9 +61,9 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	f, a := newFlags(s, "run")
 	portable := f.Bool("portable", false, "send the checkout, keep declared outputs, and return a JSON receipt by default; --portable=false runs in an empty directory")
 	resumable := f.Bool("resumable", false, "save and restore local file checkpoints on restart")
-	needs := f.String("needs", "", "project requirements, e.g. '{platform: [cuda, xpu], host_memory_gb: 8}'")
+	needs := f.String("needs", "", "requirements, e.g. '{tools: [xcodebuild]}'")
 	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
-	system := f.String("os", "", "target macos or linux, optionally with /arm64 or /amd64")
+	system := f.String("os", "", "required OS or test coverage: macos or linux, optionally /arm64 or /amd64")
 	resolve := f.Bool("resolve", false, "check placement without submitting")
 	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command against --reference; --verified or --out adds a final verified run")
@@ -76,7 +76,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 		references[dest] = local
 		return nil
 	})
-	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
+	platform := f.String("platform", "", "require one supported entry platform for this run")
 	gpu := f.String("gpu", "", "cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint")
 	project := f.String("project", "default", "job project (saved entries use their declared project)")
@@ -110,8 +110,8 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
        myce run --summary --entry NAME [--out DIR]
 
 In a checkout, leave out --portable to wait and bring back changed files.
-Use --os to choose a system, --resolve to check placement, and
---priority low --preemptible for work that can restart.
+Use --resolve to check placement.
+Use --priority low --preemptible for work that can restart.
 
 Options:`)
 		f.PrintDefaults()

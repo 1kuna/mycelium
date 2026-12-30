@@ -8,7 +8,6 @@ here. In a checkout, Mycelium sends the project and runs in your subfolder.
 ```sh
 myce run -- ./scripts/test-all.sh
 myce run -- uv run pytest
-myce run --os macos -- swift test
 myce run --input local-only/frames -- python local-only/try.py
 myce run -- python local-only/try.py --seed {} --out out/{}.json ::: 1 2 3
 ```
@@ -82,8 +81,8 @@ finished command with the same files returns its saved result. Add a new
   from `uv.lock` and first checks it with the `uv` on your `PATH`.
   `uv run --frozen` skips that check.
 - **Settings** go first: `myce run -- PYTHONPATH=src pytest`.
-- **System.** Use `--os macos` or `--os linux` only if the command needs it.
-- **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full
+- **OS coverage.** For a Linux regression test, use `--os linux`. Otherwise let the tools and lock decide.
+- **Xcode.** `myce run -- xcodebuild ...` goes to a Mac with a full
   Xcode. If a script calls `xcodebuild` or `xcrun simctl`, add
   `--needs '{tools: [xcodebuild]}'`. Builds are unsigned, so pass
   `CODE_SIGNING_ALLOWED=NO`. A build and its simulator tests can run in the
@@ -92,7 +91,7 @@ finished command with the same files returns its saved result. Add a new
   [Simulator tests](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#ios-simulator-tests)
 - **Metal shaders.** For a project that compiles shaders, use
   `--needs '{tools: [xcodebuild, metal]}'` so Mycelium can check for the
-  compiler before starting the build. `myce run --os macos -- xcrun metal ...`
+  compiler before starting the build. `myce run -- xcrun metal ...`
   checks for it automatically. On Xcode 26 and later the Mac needs Apple's
   separate component, installed with `xcodebuild -downloadComponent MetalToolchain`.
   Jobs that select another Xcode with `DEVELOPER_DIR` manage their own Metal toolchain.

@@ -132,7 +132,7 @@ advanced:
 | `memory_limit_gb` | None | Hard host RAM cap |
 | `start_window` / `start_by` | None | Production must start within this window, or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |
-| `require_target` | `false` | Refuse submission unless a qualified target could ever fit it |
+| `require_target` | `false` | Retained for submission identity. Does not control placement. |
 | `pin` | None | `{host \| device \| target: X, reason: "reproduce a test failure"}` |
 | `requirement_reasons` | None | Why a resource minimum or required backend exists |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |

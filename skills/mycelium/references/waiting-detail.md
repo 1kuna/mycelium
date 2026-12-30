@@ -309,10 +309,8 @@ The fleet summary shows
 only the first action and may be reporting a different job or host.
 
 - `missing_variant` — Run `myce portability --all --summary` from the project
-  root. Add the missing target, lock its dependencies and test on that kind
-  of machine. Check output parity before production use.
-- `restrictive_pin` — Relax a job selector only when the work is portable
-  and its data can run there. Project policy still applies.
+  root. Check the tools and lock, then test any new variant. Verify parity before production use.
+- `restrictive_pin` — Check the entry and owner policy with `--resolve`. Keep data and production restrictions.
 - A declared RAM peak above the available budget calls for measurement.
   Lower the declaration only if a representative peak fits. This advice
   alone does not establish usable room or count as an idle opportunity.

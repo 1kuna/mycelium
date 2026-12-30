@@ -417,7 +417,7 @@ func (p *pass) aboutJob(j *job, m *machine) []change {
 			e[contract.RouteKey{Machine: m.v.ID}] = was
 		}
 		if slots := p.opens(as(v, e)); len(slots) > 0 && len(p.opens(p.price(j, vi, m))) == 0 {
-			out = append(out, change{cause: contract.CapacityPin, action: "Relax the job's host or device pin if the " + v.Target.Platform + " route is portable", slots: slots, platform: v.Target.Platform})
+			out = append(out, change{cause: contract.CapacityPin, action: "Review the entry and owner policy for the " + v.Target.Platform + " route", slots: slots, platform: v.Target.Platform})
 		}
 	}
 	kind := m.v.Inventory.Kind
@@ -436,7 +436,7 @@ func (p *pass) aboutJob(j *job, m *machine) []change {
 			c := change{cause: contract.CapacityVariant, action: "Add and test a variant targeting " + platform, slots: slots, platform: platform,
 				pinned: host || j.v.PinDevice != "" && platform != "cpu"}
 			if c.pinned {
-				c.action += " and relax its pin"
+				c.action += " and check placement policy"
 			}
 			for _, k := range m.cards {
 				if slices.Contains(slots, k.d.ID) && m.peers(k, nil) == 0 {
