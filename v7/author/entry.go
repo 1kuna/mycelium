@@ -79,7 +79,7 @@ func decodeEntry(ctx context.Context, data []byte, adapterPath, name string, nar
 	return p, root, nil
 }
 
-// BlockedRetry carries the identity of a frozen submission but no paths
+// BlockedRetry carries the identity of a pending submission but no paths
 // to upload. Its original reply may have been lost.
 type BlockedRetry struct {
 	error
@@ -610,6 +610,9 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		return receipt{}, false, errors.New("submission receipt identifies a different project or key")
 	}
 	if r.Intent != pl.intent {
+		if r.JobID != "" {
+			return receipt{}, false, refusal(65, fmt.Sprintf("submission_key_conflict: key already names job %s with different requirements; use a new --key", r.JobID))
+		}
 		msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
 		if r.Spec.Supersedes != "" {
 			msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)
@@ -635,7 +638,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		}
 		dir := dirFor(key)
 		r, ready, err := pl.existingStage(dir, key)
-		if err != nil || ready {
+		if err != nil || (ready && r.JobID == "") {
 			defer unlock()
 			if err != nil {
 				return "", receipt{}, nil, err
@@ -655,7 +658,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		return "", receipt{}, nil, err
 	}
 	r, ready, err := pl.existingStage(dir, key)
-	if err != nil || ready {
+	if err != nil || (ready && r.JobID == "") {
 		defer unlock()
 		if err != nil {
 			return "", receipt{}, nil, err
@@ -701,15 +704,11 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
+	if current.JobID != "" && cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec)) != r.Fingerprint {
+		return "", receipt{}, nil, refusal(65, fmt.Sprintf("submission_key_conflict: key already names job %s with different inputs or requirements; use a new --key", current.JobID))
+	}
 	if ready {
 		return pinSubmission(lockPath, dir, current)
-	}
-	if current.JobID != "" {
-		fp := cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec))
-		if fp != r.Fingerprint {
-			err := refusal(65, "submission_key_conflict: this key already names a job with different inputs or requirements. Use a new --key")
-			return "", receipt{}, nil, &BlockedRetry{err, current.Spec, filepath.Join(dir, "receipt.json"), fp}
-		}
 	}
 	if err := guard.Close(); err != nil {
 		return "", receipt{}, nil, err

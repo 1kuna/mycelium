@@ -2820,6 +2820,15 @@ func TestPortableLockSelection(t *testing.T) {
 		if code != 0 || len(f.jobs) != 1 || f.jobs[f.keys["retry"]].Spec.Environment.LockFile != reqs {
 			t.Fatalf("retry: %d %s", code, first)
 		}
+		if out, code := run(reqs, "retry"); code != 65 || !strings.Contains(out, "submission_key_conflict") || !strings.Contains(out, strings.TrimSpace(first)) {
+			t.Fatalf("retry of acknowledged key with changed checkout: %d %s", code, out)
+		}
+		if out, code := run("none", "retry"); code != 65 || !strings.Contains(out, "submission_key_conflict") || !strings.Contains(out, strings.TrimSpace(first)) {
+			t.Fatalf("retry of acknowledged key with changed lock: %d %s", code, out)
+		}
+		if out, err := exec.Command("git", "checkout", "-q", "--detach", "HEAD^").CombinedOutput(); err != nil {
+			t.Fatalf("restore original checkout: %v %s", err, out)
+		}
 		if again, code := run(reqs, "retry"); code != 0 || again != first || len(f.jobs) != 1 {
 			t.Fatalf("repeated retry: %d %s", code, again)
 		}

@@ -23,14 +23,15 @@ run() {
 }
 job=$(run)
 echo "first submission $job"
+cp .mycelium/receipts/*/receipt.json ../accepted.json
 echo different > input.txt
-if replay=$(run); then
-  test "$replay" = "$job"
-else
-  myce result "$job" --out recovered >&2
-  echo "could not recover the accepted job: $(cat recovered/answer.txt)" >&2
+if run > ../replay 2> ../refusal; then
+  echo "changing inputs returned success: $(cat ../replay)" >&2
   exit 1
 fi
+test ! -s ../replay
+grep -F submission_key_conflict ../refusal | grep -F "$job" | grep -F 'use a new --key'
+cmp ../accepted.json .mycelium/receipts/*/receipt.json
 myce wait "$job" --timeout 30s
 if [ ! -f answer.txt ]; then
   myce result "$job" --out recovered >&2
