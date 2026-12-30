@@ -129,7 +129,15 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		if p.RequirementReasons == nil {
 			p.RequirementReasons = map[string]string{}
 		}
-		p.RequirementReasons["os"] = o.OSReason
+		field := "target"
+		if p.RequirementReasons["targets"] != "" {
+			field = "targets"
+		}
+		if reason := p.RequirementReasons[field]; reason != "" {
+			p.RequirementReasons[field] = reason + "; " + o.OSReason
+		} else {
+			p.RequirementReasons[field] = o.OSReason
+		}
 	}
 	renamed := o.Name != nil && *o.Name != p.Name
 	if renamed {

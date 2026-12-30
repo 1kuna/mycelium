@@ -254,7 +254,9 @@ Options:`)
 	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
 	if system != "" && !reasoned && !*resolve {
-		opts.unreasonedOS = osRefusal(f, args, credentialClient)
+		opts.unreasonedOS = fail(exitUsage, "Mycelium picks the computer and avoids busy or held workers.\n"+
+			"Remove --os if the same checks run on every system. A filtered test can pass without running anything.\n"+
+			"If the checks need one system, say why with --os 'linux: tests Linux file locking'.")
 	}
 	if useEntry {
 		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
@@ -321,10 +323,13 @@ Options:`)
 			})
 		}
 		var checked contract.WorkKey
+		if opts.unreasonedOS != nil {
+			cmd.BeforePublish = opts.checkOSRetry
+		}
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
-				if opts.needsOSReason(sub.Spec) {
-					return nil // recovery looks up the final job without submitting trials
+				if err := opts.checkOSRetry(sub); err != nil {
+					return err
 				}
 				c, err := a.client()
 				if err != nil {
@@ -337,7 +342,7 @@ Options:`)
 		}
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
-			return recoverEntry(ctx, s, a, o, opts, err)
+			return recoverEntry(ctx, s, a.client, o, opts, err)
 		}
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
@@ -359,6 +364,10 @@ Options:`)
 				label += " (" + t.OS + "/" + t.Arch + ")"
 			}
 			return resolveSubmission(ctx, s, a, sub, false, label, cmd.Discovery, *summary)
+		}
+		if cmd.Qualify && opts.needsOSReason(sub.Spec) {
+			unlock()
+			return opts.unreasonedOS
 		}
 		if *qualify && !opts.needsOSReason(sub.Spec) {
 			// Standalone trials and retries using an existing upload pin
@@ -447,43 +456,26 @@ type entryOptions struct {
 }
 
 func (o entryOptions) needsOSReason(spec contract.Spec) bool {
+	class := spec.EffectiveClass()
 	return o.unreasonedOS != nil && spec.WorkerData != contract.WorkerDataEphemeral &&
-		spec.Class != "production" && spec.Class != "deadline" &&
-		spec.Priority != "production" && spec.Priority != "deadline"
+		class != "production" && (class != "deadline" || spec.Deadline == nil)
 }
 
-func osRefusal(f *flag.FlagSet, args []string, c *client.Client) error {
-	retry := []string{"myce", "run"}
-	flags := args[:len(args)-f.NArg()]
-	for i := 0; i < len(flags) && flags[i] != "--"; i++ {
-		arg := flags[i]
-		key, _, joined := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		start := i
-		opt := f.Lookup(key)
-		toggle, boolean := opt.Value.(interface{ IsBoolFlag() bool })
-		if !joined && !(boolean && toggle.IsBoolFlag()) {
-			i++
-		}
-		if key != "os" && key != "token" {
-			retry = append(retry, flags[start:i+1]...)
-		}
+func (o entryOptions) checkOSRetry(sub contract.Submission) error {
+	if o.needsOSReason(sub.Spec) {
+		return author.CheckRetry(contract.Submission{Spec: sub.Spec}, o.unreasonedOS)
 	}
-	if f.NArg() > 0 {
-		retry = append(append(retry, "--"), f.Args()...)
-	}
-	try := shellWords(retry)
-	if try == "" || isSet(f, "token") || c != nil && c.Redact(try) != try {
-		try = "Repeat the command without --os if the job can run on any compatible worker."
-	} else {
-		try = "If the job can run on any compatible worker: " + try
-	}
-	return fail(exitUsage, "Mycelium already avoids busy and held computers.\n%s\nIf the job requires an OS, say what breaks elsewhere, e.g. --os 'linux: tests Linux file locking'.", try)
+	return nil
 }
 
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
-	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
+	var check func(contract.Submission) error
+	if opts.unreasonedOS != nil {
+		check = opts.checkOSRetry
+	}
+	sub, unlock, err := author.CheckAndLockEntry(ctx, adapter, entry, o, check)
 	if err != nil {
-		return recoverEntry(ctx, s, a, o, opts, err)
+		return recoverEntry(ctx, s, a.client, o, opts, err)
 	}
 	if sub.LeftUntracked {
 		fmt.Fprintln(s.err, "note: "+author.UnstagedNote)
@@ -497,21 +489,13 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err := sub.Spec.ValidateTranslation(); err != nil {
 		return err
 	}
+	if opts.needsOSReason(sub.Spec) {
+		unlock()
+		return recoverEntry(ctx, s, getClient, o, opts, author.CheckRetry(sub, opts.unreasonedOS))
+	}
 	c, err := getClient()
 	if err != nil {
 		return err
-	}
-	if opts.needsOSReason(sub.Spec) {
-		job, err := c.SubmissionJob(ctx, contract.SubmissionLookup{Project: sub.Spec.Project, Key: sub.Spec.SubmissionKey,
-			Fingerprint: contract.SubmissionFingerprint(sub.Spec)})
-		var api *contract.APIError
-		if errors.As(err, &api) && api.Code == contract.CodeJobUnknown {
-			return opts.unreasonedOS
-		}
-		if err != nil {
-			return fmt.Errorf("cannot verify the original submission without uploading. Retry with the same key: %w", err)
-		}
-		return finishEntry(ctx, s, c, sub, unlock, opts, nil, job)
 	}
 	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
 		if note := sourceNote(sent); note != "" {
@@ -555,13 +539,13 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	return finishEntry(ctx, s, c, sub, unlock, opts, uploads, job)
 }
 
-func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrides, opts entryOptions, cause error) error {
+func recoverEntry(ctx context.Context, s stdio, getClient func() (*client.Client, error), o contract.Overrides, opts entryOptions, cause error) error {
 	var blocked *author.BlockedRetry
 	if !errors.As(cause, &blocked) {
 		return cause
 	}
 	applyPriority(&blocked.Spec, o)
-	c, err := a.client()
+	c, err := getClient()
 	var job contract.Job
 	if err == nil {
 		job, err = c.SubmissionJob(ctx, contract.SubmissionLookup{Project: blocked.Spec.Project, Key: blocked.Spec.SubmissionKey, Fingerprint: blocked.Fingerprint})

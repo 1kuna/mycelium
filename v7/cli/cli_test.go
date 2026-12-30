@@ -1310,6 +1310,7 @@ entries:
   report:
     run: {command: [echo, report]}
     targets: [{os: linux, arch: amd64}, {os: darwin, arch: arm64}]
+    requirement_reasons: {target: verify both system families}
   portable:
     run: {command: [echo, portable]}
 `), 0600); err != nil {
@@ -1353,8 +1354,8 @@ entries:
 		if !slices.Equal(spec.Targets, []contract.ExecutionTarget{want}) {
 			t.Errorf("submit %s: targets %+v, want %+v", system, spec.Targets, want)
 		}
-		if spec.RequirementReasons["os"] != "native filesystem coverage" {
-			t.Errorf("submit %s: missing OS reason", system)
+		if spec.RequirementReasons["target"] != "verify both system families; native filesystem coverage" {
+			t.Errorf("submit %s: target reasons %v", system, spec.RequirementReasons)
 		}
 		keys[system] = spec.SubmissionKey
 	}
@@ -1386,7 +1387,7 @@ func TestRunBareOSRecoversExactSubmissionWithoutUpload(t *testing.T) {
 		args := append(opts, base...)
 		f.requests = nil
 		out, diagnostic, code := runCLI(t, url, "", args...)
-		if code != 64 || out != "" || !strings.Contains(diagnostic, "'--lock=none' -- echo 'an argument'") {
+		if code != 64 || out != "" || !strings.Contains(diagnostic, "A filtered test can pass without running anything") {
 			t.Fatalf("fresh run exited %d with %q, %q", code, out, diagnostic)
 		}
 		if slices.ContainsFunc(f.requests, func(route string) bool {
@@ -1410,6 +1411,34 @@ func TestRunBareOSRecoversExactSubmissionWithoutUpload(t *testing.T) {
 	}
 }
 
+func TestRunBareOSLeavesKeyAvailable(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	for _, fix := range []string{"remove", "explain"} {
+		args := []string{"run", "--id-only", "--key", fix, "--queue", strings.Replace(url, "//", "//test-user:test-password@", 1)}
+		opts := []string{"--entry", "report"}
+		if fix == "explain" {
+			opts = []string{"--", "echo", "test-command"}
+		}
+		before, _ := filepath.Glob(".mycelium/receipts/*/*")
+		out, diagnostic, code := runCLI(t, url, "", slices.Concat(args, []string{"--os", "linux"}, opts)...)
+		if code != 64 || out != "" || strings.Contains(diagnostic, "test-password") || strings.Contains(diagnostic, "test-command") {
+			t.Fatalf("refusal exited %d with %q, %q", code, out, diagnostic)
+		}
+		staged, err := filepath.Glob(".mycelium/receipts/*/*")
+		if err != nil || !slices.Equal(before, staged) {
+			t.Fatalf("refusal left staged files: before %v, after %v, %v", before, staged, err)
+		}
+		if fix == "explain" {
+			args = append(args, "--os", "linux: coverage")
+		}
+		out, diagnostic, code = runCLI(t, url, "", append(args, opts...)...)
+		if code != 0 || f.keys[fix] == "" || f.keys[fix] != strings.TrimSpace(out) {
+			t.Fatalf("corrected run exited %d with %q, %q", code, out, diagnostic)
+		}
+	}
+}
+
 func TestRunBareOSPreservesProtectedSpec(t *testing.T) {
 	t.Chdir(project(t))
 	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
@@ -1421,6 +1450,10 @@ entries:
     run: {command: ["true"]}
   deadline:
     run: {command: ["true"]}
+  saved-deadline:
+    priority: deadline
+    deadline: "2099-01-01T00:00:00Z"
+    run: {command: ["true"]}
   ephemeral:
     advanced: {worker_data: ephemeral}
     run: {command: ["true"]}
@@ -1428,7 +1461,7 @@ entries:
 		t.Fatal(err)
 	}
 	f, url := newFake(t)
-	for _, entry := range []string{"production", "deadline", "ephemeral"} {
+	for _, entry := range []string{"production", "deadline", "saved-deadline", "ephemeral"} {
 		args := []string{"run", "--id-only", "--entry", entry, "--os", "macos/arm64"}
 		if entry == "deadline" {
 			args = append(args, "--class", "deadline", "--deadline", "2099-01-01T00:00:00Z")
@@ -1442,6 +1475,10 @@ entries:
 	}
 	if slices.Contains(f.requests, "POST /api/submissions") {
 		t.Fatalf("a protected submission required recovery: %+v", f.requests)
+	}
+	_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "deadline", "--class", "deadline", "--os", "macos")
+	if code != 64 || !strings.Contains(diagnostic, "Remove --os") {
+		t.Fatalf("deadline without date: exited %d, %q", code, diagnostic)
 	}
 }
 
@@ -2095,6 +2132,10 @@ func TestPortableQualification(t *testing.T) {
 		}
 		return out
 	}
+	run(64, 0, "--os", "linux", "--key", "standalone")
+	if slices.Contains(f.requests, "POST /api/submissions") {
+		t.Fatal("standalone qualification looked up an ordinary submission")
+	}
 	f.waitFailure = http.StatusInternalServerError
 	phase.Store(-1) // A worker-only revision cannot recover individual tool repairs.
 	run(1, 0)
@@ -2234,6 +2275,12 @@ func TestPortableQualification(t *testing.T) {
 				t.Fatalf("trial %s on wrong route or missing diagnosis: %+v", id, failure)
 			}
 		}
+	}
+	run(1, 13, "--os", "linux: native reference coverage", "--key", "os-coverage")
+	var trial contract.Spec
+	if err := json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &trial); err != nil ||
+		trial.Trial == nil || trial.RequirementReasons["target"] != "native reference coverage" {
+		t.Fatalf("qualification trial lost its target reason: %v, %v", trial.RequirementReasons, err)
 	}
 }
 

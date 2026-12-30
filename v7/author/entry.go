@@ -90,10 +90,20 @@ type BlockedRetry struct {
 
 func (e *BlockedRetry) Unwrap() error { return e.error }
 
+// CheckRetry asks the caller to recover a matching job without uploading.
+func CheckRetry(sub contract.Submission, cause error) error {
+	return &BlockedRetry{cause, sub.Spec, sub.Receipt, contract.SubmissionFingerprint(sub.Spec)}
+}
+
 // LockEntry freezes source and inputs privately, then adopts or publishes
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
 func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, func(), error) {
+	return CheckAndLockEntry(ctx, adapterPath, entry, o, nil)
+}
+
+// CheckAndLockEntry can check a new frozen submission before saving its receipt.
+func CheckAndLockEntry(ctx context.Context, adapterPath, entry string, o contract.Overrides, beforePublish func(contract.Submission) error) (contract.Submission, func(), error) {
 	p, root, err := readEntry(ctx, adapterPath, entry, o.Platform)
 	if err != nil {
 		return contract.Submission{}, nil, err
@@ -101,7 +111,7 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
-	return lockSelected(ctx, root, p, o, nil)
+	return lockSelected(ctx, root, p, o, beforePublish)
 }
 
 // PreviewEntry applies the same per-run arguments and inputs without
@@ -685,8 +695,8 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
-	// Run trials from the guarded private freeze, outside the checkout
-	// lock. A failed comparison leaves any prior receipt intact.
+	// Check the private freeze outside the checkout lock. A refused check
+	// leaves any prior receipt intact.
 	if beforePublish != nil {
 		sub, err := stagedSubmission(stage, r)
 		if err != nil {
@@ -695,6 +705,9 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		if err := beforePublish(sub); err != nil {
 			return "", receipt{}, nil, err
 		}
+	}
+	if err := writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
+		return "", receipt{}, nil, err
 	}
 
 	unlock, err = lock()
@@ -882,9 +895,6 @@ func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (rec
 	}
 	r := receipt{Key: f.spec.SubmissionKey, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec, Uploads: f.uploads}
 	r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
-	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
-		return receipt{}, err
-	}
 	return r, nil
 }
 
