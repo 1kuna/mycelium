@@ -272,7 +272,8 @@ func queueRole(args []string) error {
 	}
 	replaced := binaryReplaced(exe)
 	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, NASRoot: n.NASRoot, Hook: hook,
-		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
+		PlanRecordingDir: os.Getenv("MYCE_RECORD_PLANS_DIR"),
+		API:              api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
 	// Opening can check or rebuild the database first, and can wait for its
 	// disk or for another machine that runs the queue. A crash at any point of
 	// that is safe, so a stop does not wait.

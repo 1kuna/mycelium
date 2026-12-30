@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/planrecord"
 )
 
 // Watch is what the watch page draws from. The queue leaves each finished
@@ -23,6 +24,8 @@ import (
 // the queue's lock and read without it. A picture is built only when someone
 // asks for it, once per plan however many people are watching.
 type Watch struct {
+	Recorder *planrecord.Recorder // optional, set before the queue opens
+
 	last  atomic.Pointer[seen]
 	noted atomic.Int64 // when the notebook last looked, in Unix nanoseconds
 
@@ -59,6 +62,9 @@ const (
 // See keeps the newest plan. It runs under the queue's lock, so it only
 // stores a pointer, and at most once a second starts the notebook beside it.
 func (w *Watch) See(snap contract.Snapshot, plan contract.Plan, runs []contract.Observation) {
+	if w.Recorder != nil {
+		w.Recorder.Offer(snap, plan)
+	}
 	w.last.Store(&seen{snap, plan, slices.Clip(runs)})
 	now, before := snap.Now.UnixNano(), w.noted.Load()
 	if (now < before || now-before >= int64(time.Second)) && w.noted.CompareAndSwap(before, now) {
