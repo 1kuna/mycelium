@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -25,9 +27,29 @@ type stringsPolicy struct {
 
 type stringRule func(projector, string) string
 
-type projector string // random process-local HMAC key, never recorded
+type projector struct {
+	key string // random writer-local HMAC key, never recorded
 
-func newProjector() projector { return projector(rand.Text()) }
+	jobs     map[string]bool
+	machines map[string]bool
+	recipes  map[string]int
+}
+
+func newProjector() projector { return projector{key: rand.Text()} }
+
+func jobID(p projector, s string) string {
+	if p.jobs[s] {
+		return s
+	}
+	return opaque(p, s)
+}
+
+func machineID(p projector, s string) string {
+	if p.machines[s] {
+		return s
+	}
+	return opaque(p, s)
+}
 
 func keep(_ projector, s string) string { return s }
 
@@ -42,7 +64,7 @@ func opaque(p projector, s string) string {
 	if s == "" {
 		return ""
 	}
-	h := hmac.New(sha256.New, []byte(p))
+	h := hmac.New(sha256.New, []byte(p.key))
 	h.Write([]byte(s))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -56,24 +78,28 @@ func oneOf(allowed ...string) stringRule {
 	}
 }
 
-func isDigest(s string) bool {
-	return len(s) == 64 && strings.IndexFunc(s, func(r rune) bool {
-		return (r < '0' || r > '9') && (r < 'a' || r > 'f')
-	}) == -1
-}
-
 func identity(p projector, s string) string {
-	for _, prefix := range []string{"", "files/", "trees/", "npm-v1-", "sha256:"} {
-		if rest, ok := strings.CutPrefix(s, prefix); ok && isDigest(rest) {
-			return s
+	for _, prefix := range []string{"files/", "trees/", "npm-v1-", "sha256:"} {
+		if rest, ok := strings.CutPrefix(s, prefix); ok {
+			return prefix + opaque(p, rest)
 		}
 	}
 	return opaque(p, s)
 }
 
+func recipeID(p projector, s string) string {
+	token := identity(p, s)
+	if rank, ok := p.recipes[s]; ok {
+		// Equal-tier active builds yield in original key order. Retain
+		// just the relative rank, followed by the stable keyed token.
+		return fmt.Sprintf("r%016x-%s", rank, token)
+	}
+	return token
+}
+
 func content(p projector, s string) string {
 	if key, ok := strings.CutPrefix(s, "env/"); ok {
-		return "env/" + identity(p, key)
+		return "env/" + recipeID(p, key)
 	}
 	return identity(p, s)
 }
@@ -136,7 +162,7 @@ func readyID(p projector, s string) string {
 			return result
 		}
 	}
-	return identity(p, s)
+	return recipeID(p, s)
 }
 
 func resource(p projector, s string) string {
@@ -211,10 +237,11 @@ func allowMap[T any](fields string, key, value stringRule) {
 func init() {
 	// Queue-assigned job and machine IDs and project names can be retained.
 	allow[Frame]("Release", keep)
-	allow[contract.Snapshot]("StoreHost AdmitReplicas Usage", keep)
+	allow[contract.Snapshot]("StoreHost Usage", keep)
+	allow[contract.Snapshot]("AdmitReplicas", jobID)
 	allow[contract.Snapshot]("StoreVolume", resource)
-	allow[contract.Snapshot]("BuildTiers", identity)
-	allow[contract.AttemptRef]("Job", keep)
+	allow[contract.Snapshot]("BuildTiers", recipeID)
+	allow[contract.AttemptRef]("Job", jobID)
 	allow[contract.HostHold]("Only", keep) // project/class exceptions
 	allow[contract.MachineView]("ID", keep)
 	allow[contract.MachineView]("Session Version", opaque)
@@ -222,13 +249,14 @@ func init() {
 	allow[contract.MachineView]("Off", present)
 	allowMap[contract.MachineView]("DevicesOff", resource, present)
 	allow[contract.MachineView]("Cached RecentInputs", content)
-	allow[contract.MachineView]("Preparing SetUp Environments BuildStaging Refusals", identity)
+	allow[contract.MachineView]("Preparing SetUp Environments BuildStaging", recipeID)
+	allow[contract.MachineView]("Refusals", identity)
 	allow[contract.MachineView]("Ready", readyID)
 	allow[contract.WorkerID]("Session Version", opaque)
 	allow[contract.WorkerID]("Fingerprint", identity)
 	allow[contract.Refusal]("Machine", keep)
 	allow[contract.Refusal]("Variant", variantID)
-	allow[contract.Refusal]("Recipe", identity)
+	allow[contract.Refusal]("Recipe", recipeID)
 	allow[contract.Refusal]("Content", content)
 	allow[contract.Refusal]("Kind", oneOf(contract.RefusedLaunch, contract.RefusedSetup, contract.RefusedPlatform, contract.RefusedCache, contract.RefusedOnce, contract.RefusedDisk, contract.RefusedRAM))
 	allow[contract.Refusal]("Room Tried Need", resource)
@@ -250,7 +278,7 @@ func init() {
 	allow[contract.Inventory]("FormVersion", opaque)
 	allow[contract.Inventory]("IsolatedEnvironmentBuilds", oneOf("ready", contract.IsolatedBuildProbePending, contract.IsolatedViewsPending))
 	allow[contract.Inventory]("WheelImageViewFailure", present)
-	allow[contract.ExecutionLane]("From", keep)
+	allow[contract.ExecutionLane]("From", machineID)
 	allow[contract.ExecutionLane]("RAMPool", resource)
 	allow[contract.ExecutionLane]("Tools ToolsAsked ToolVersions Features", opaque)
 	allow[contract.ExecutionLane]("Sandbox", sandbox)
@@ -261,22 +289,23 @@ func init() {
 	allow[contract.DarwinJobRetirement]("Fault", present)
 	allow[contract.DarwinRepair]("Operation", present)
 	allow[contract.DeviceSense]("ID", resource)
-	allow[contract.InputFetch]("Job Failed", keep)
+	allow[contract.InputFetch]("Job Failed", jobID)
 	allow[contract.InputFetch]("Failure", present)
-	allowMap[contract.InputFetch]("Refused", keep, present)
+	allowMap[contract.InputFetch]("Refused", jobID, present)
 	allow[contract.Pool]("Name", resource)
 	allow[contract.DiskVolume]("ID", resource)
 	allow[contract.PendingWrite]("Content", content)
 	allow[contract.AttemptReading]("ContainerUse Footprint HighWater Growth", resource)
 	allow[contract.Fill]("Verdict", oneOf(contract.FillHold, contract.FillLess, contract.FillMore))
 	allow[contract.Fill]("Limit Room", resource)
-	allow[contract.RunningAttempt]("Machine StopFor StopTo LetInBy", keep)
+	allow[contract.RunningAttempt]("Machine StopTo", keep)
+	allow[contract.RunningAttempt]("StopFor LetInBy", jobID)
 	allow[contract.RunningAttempt]("Class", jobClass)
 	allow[contract.RunningAttempt]("Devices Expected Known Stated", resource)
 	allow[contract.RunningAttempt]("CanMove", oneOf(contract.MoveProgram, contract.MoveSaves))
 	allow[contract.UnsizedRun]("Work", identity)
 	allow[contract.BuildCleanupHold]("Owner", oneOf(string(contract.OwnerOperator), string(contract.OwnerMycelium), string(contract.OwnerYou)))
-	allow[contract.EnvironmentPreparation]("Machine", keep)
+	allow[contract.EnvironmentPreparation]("Machine", machineID)
 	allow[contract.EnvironmentPreparation]("State", oneOf(string(contract.EnvironmentBuilding), string(contract.EnvironmentReady), string(contract.EnvironmentPending), "failed", "retrying"))
 	allow[contract.EnvironmentPreparation]("Detail", present)
 	allow[contract.Cause]("Class", oneOf("host", "job", "planned", "cancelled"))
@@ -286,7 +315,7 @@ func init() {
 	allow[contract.PlacementTime]("Machine", keep)
 	allow[contract.PlacementTime]("Device", resource)
 	allow[contract.PlacementTime]("Inventory Fingerprint", identity)
-	allow[contract.EnvironmentRecipe]("Key ImageKey", identity)
+	allow[contract.EnvironmentRecipe]("Key ImageKey", recipeID)
 	allow[contract.EnvironmentRecipe]("WheelProject", keep)
 	allow[contract.EnvironmentRecipe]("Platform", platform)
 	allow[contract.EnvironmentRecipe]("Backend", oneOf("uv", "pixi", "npm"))
@@ -297,9 +326,9 @@ func init() {
 	allow[contract.Variant]("Isolation", oneOf("sandboxed", "ci", "unsandboxed"))
 	allow[contract.RouteKey]("Machine", keep)
 	allow[contract.FailedTrial]("Fingerprint Revision", identity)
-	allow[contract.FailedTrial]("Job", keep)
+	allow[contract.FailedTrial]("Job", jobID)
 	allow[contract.Comparison]("Fingerprint", identity)
-	allow[contract.Comparison]("Trial", keep)
+	allow[contract.Comparison]("Trial", jobID)
 	allow[contract.Comparison]("Devices", resource)
 	allow[contract.Estimate]("HostSource CardSource", memorySource)
 	allow[contract.Estimate]("Refused", present)
@@ -308,7 +337,8 @@ func init() {
 	allow[contract.Reason]("Owner", oneOf(string(contract.OwnerYou), string(contract.OwnerOperator), string(contract.OwnerMycelium)))
 	allow[contract.SetupDisk]("Restore ArchiveBytes Cache", content)
 	allow[contract.JobCopy]("Missing Standby", keep)
-	allow[contract.JobView]("ID Project Upstream Allowed Excluded PinHost YieldTo CarryTo Group", keep)
+	allow[contract.JobView]("ID Project Allowed Excluded PinHost CarryTo", keep)
+	allow[contract.JobView]("Upstream YieldTo Group", jobID)
 	allow[contract.JobView]("Class", jobClass)
 	allow[contract.JobView]("Priority", oneOf("low", "normal", "high", "urgent"))
 	allow[contract.JobView]("State", oneOf("queued", "starting", "running", "succeeded", "failed", "cancelled", "paused", "stopping", "lost", "releasing", "needs_you"))
@@ -325,41 +355,51 @@ func init() {
 	allow[contract.Policy]("Allow StoredOn QueueNever", keep)
 	allowMap[contract.Policy]("MachineClasses", keep, jobClass)
 	allow[contract.Policy]("ClassAllow", keep) // project -> class -> machine
-	allow[contract.ReplicaLocation]("Parent Machine", keep)
+	allow[contract.ReplicaLocation]("Machine", keep)
+	allow[contract.ReplicaLocation]("Parent", jobID)
 	allow[contract.ReplicaLocation]("Device", resource)
 	allow[contract.Opening]("Machine", keep)
 	allow[contract.Opening]("Devices Expected", resource)
 	allow[contract.Opening]("CardSource", memorySource)
 	allow[contract.Sized]("Need", resource)
-	allow[contract.Start]("Job Machine LetInBy AfterOpenings", keep)
-	allow[contract.Start]("AfterPrewarm", identity)
+	allow[contract.Start]("Machine", keep)
+	allow[contract.Start]("Job LetInBy AfterOpenings", jobID)
+	allow[contract.Start]("AfterPrewarm", recipeID)
 	allow[contract.Start]("Devices Expected WholePeaks", resource)
 	allowMap[contract.Start]("MemorySources", resource, memorySource)
-	allow[contract.Stop]("For To", keep)
+	allow[contract.Stop]("To", keep)
+	allow[contract.Stop]("For", jobID)
 	allow[contract.Stop]("Cause", oneOf("preempt", "rank", "scarce_yield", "memory", "owner", "leave", "maintenance", "upgrade", "cancel", "split", "resident_retire", "sidecar_failed", "pause", "form", "move"))
-	allow[contract.Fence]("Machine Head", keep)
+	allow[contract.Fence]("Machine", keep)
+	allow[contract.Fence]("Head", jobID)
 	allow[contract.Fence]("Pool", resource)
-	allow[contract.IdleSlot]("Machine Job", keep)
+	allow[contract.IdleSlot]("Machine", keep)
+	allow[contract.IdleSlot]("Job", jobID)
 	allow[contract.IdleSlot]("Slot", resource)
 	allow[contract.IdleSlot]("Code", idleCode)
-	allow[contract.DeviceObstacle]("Job", keep)
+	allow[contract.DeviceObstacle]("Job", jobID)
 	allow[contract.DeviceObstacle]("Kind", oneOf(contract.DeviceBackend, contract.DeviceShortage, contract.DeviceDependency, contract.DeviceProtected, contract.DeviceDefect, contract.DeviceConstraint))
 	allow[contract.DeviceObstacle]("Code", idleCode)
-	allow[contract.DeviceFit]("Machine Job", keep)
+	allow[contract.DeviceFit]("Machine", keep)
+	allow[contract.DeviceFit]("Job", jobID)
 	allow[contract.DeviceFit]("Slot", resource)
-	allow[contract.CapacityAction]("Machine Job Project", keep)
+	allow[contract.CapacityAction]("Machine Project", keep)
+	allow[contract.CapacityAction]("Job", jobID)
 	allow[contract.CapacityAction]("Slots", resource)
 	allow[contract.CapacityAction]("Cause", idleCode)
 	allow[contract.LostBuilder]("Machine", keep)
-	allow[contract.LostBuilder]("Key", identity)
-	allow[contract.FormBuild]("Job", keep)
+	allow[contract.LostBuilder]("Key", recipeID)
+	allow[contract.FormBuild]("Job", jobID)
 	allow[contract.FormBuild]("Work Program", identity)
 	allow[contract.FormBuild]("Variant", variantID)
-	allow[contract.Build]("Jobs Lead", keep)
-	allow[contract.Build]("Replaces", identity)
-	allow[contract.Plan]("ProductionReservations ColdJob Openings Reasons Ranked DiskNeed PublicModelsOnly Prefetch PrewarmTargets Builds Environments Standby Paused", keep)
+	allow[contract.Build]("Jobs Lead", jobID)
+	allow[contract.Build]("Replaces", recipeID)
+	allow[contract.Plan]("DiskNeed Builds", keep)
+	allow[contract.Plan]("ColdJob Openings Reasons Ranked PublicModelsOnly PrewarmTargets Environments", jobID)
+	allowMap[contract.Plan]("ProductionReservations Prefetch Paused", keep, jobID)
+	allowMap[contract.Plan]("Standby", jobID, keep)
 	allowMap[contract.Plan]("VolumeNeed ProductionNeed", keep, resource)
-	allowMap[contract.Plan]("Yields", keep, identity)
+	allowMap[contract.Plan]("Yields", keep, recipeID)
 	allow[contract.Plan]("Tools", opaque)
 }
 
@@ -379,6 +419,22 @@ var (
 )
 
 func (p projector) frame(frame Frame) Frame {
+	p.jobs = make(map[string]bool, len(frame.Input.Jobs))
+	for _, job := range frame.Input.Jobs {
+		p.jobs[job.ID] = true
+	}
+	p.machines = make(map[string]bool, len(frame.Input.Machines))
+	allRecipes := map[string]bool{}
+	for _, machine := range frame.Input.Machines {
+		p.machines[machine.ID] = true
+		for _, key := range machine.ActiveBuilds() {
+			allRecipes[key] = true
+		}
+	}
+	p.recipes = make(map[string]int, len(allRecipes))
+	for i, key := range slices.Sorted(maps.Keys(allRecipes)) {
+		p.recipes[key] = i
+	}
 	var safe Frame
 	p.project(reflect.ValueOf(&safe).Elem(), reflect.ValueOf(frame), stringsPolicy{})
 	return safe

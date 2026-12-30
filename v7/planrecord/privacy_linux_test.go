@@ -29,24 +29,18 @@ func TestPlanRecordingAllowsOnlyNamedText(t *testing.T) {
 	// release metadata, project names, job IDs, and machine IDs.
 	public := strings.Fields(`
 		Frame.Release
-		AttemptRef.Job Build.Jobs Build.Lead CapacityAction.Job CapacityAction.Machine CapacityAction.Project
-		Comparison.Trial DeviceFit.Job DeviceFit.Machine DeviceObstacle.Job EnvironmentPreparation.Machine
-		ExecutionLane.From ExtensionDeviceHold.Machine FailedTrial.Job Fence.Head Fence.Machine FormBuild.Job
-		HostHold.Only IdleSlot.Job IdleSlot.Machine InputFetch.Failed InputFetch.Job InputFetch.Refused.key
-		JobCopy.Missing.key JobCopy.Standby
-		JobView.Allowed JobView.CarryTo JobView.Closed.key JobView.Excluded JobView.Group JobView.ID
-		JobView.PinHost JobView.Project JobView.Upstream JobView.YieldTo
+		CapacityAction.Machine CapacityAction.Project DeviceFit.Machine
+		ExtensionDeviceHold.Machine Fence.Machine HostHold.Only IdleSlot.Machine
+		JobCopy.Missing.key JobCopy.Standby JobView.Allowed JobView.CarryTo JobView.Closed.key
+		JobView.Excluded JobView.ID JobView.PinHost JobView.Project
 		LostBuilder.Machine MachineView.ID Opening.Machine PlacementTime.Machine
-		Plan.Builds.key Plan.ColdJob Plan.DiskNeed.key Plan.Environments.key Plan.Openings.key Plan.Paused.value
-		Plan.Prefetch.key Plan.Prefetch.value Plan.PrewarmTargets.key Plan.ProductionNeed.key
-		Plan.ProductionReservations.key Plan.ProductionReservations.value Plan.PublicModelsOnly.key Plan.Ranked
-		Plan.Reasons.key Plan.Standby.key Plan.Standby.value Plan.VolumeNeed.key Plan.Yields.key
+		Plan.Builds.key Plan.DiskNeed.key Plan.Prefetch.key Plan.ProductionNeed.key
+		Plan.ProductionReservations.key Plan.Standby.value Plan.VolumeNeed.key Plan.Yields.key
 		Policy.Allow.key Policy.Allow.value Policy.ClassAllow.key Policy.ClassAllow.value.key
 		Policy.ClassAllow.value.value Policy.MachineClasses.key Policy.QueueNever Policy.StoredOn.key Policy.StoredOn.value
-		Reason.Machine Refusal.Machine ReplicaLocation.Machine ReplicaLocation.Parent RouteKey.Machine
-		RunningAttempt.LetInBy RunningAttempt.Machine RunningAttempt.StopFor RunningAttempt.StopTo
-		Snapshot.AdmitReplicas Snapshot.StoreHost Snapshot.Usage.key
-		Start.AfterOpenings Start.Job Start.LetInBy Start.Machine Stop.For Stop.To EnvironmentRecipe.WheelProject
+		Reason.Machine Refusal.Machine ReplicaLocation.Machine RouteKey.Machine
+		RunningAttempt.Machine RunningAttempt.StopTo Snapshot.StoreHost Snapshot.Usage.key
+		Start.Machine Stop.To EnvironmentRecipe.WheelProject
 	`)
 	for _, mark := range marks {
 		name := strings.Trim(mark, "@")
@@ -213,5 +207,53 @@ func TestPlanRecordingReaderRejectsRawFormat(t *testing.T) {
 	if _, stream, err := Read(&encoded); err == nil {
 		stream.Close()
 		t.Fatal("reader accepted a raw recording")
+	}
+}
+
+func TestPlanRecordingTokensJoinCacheAndRefusal(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	file, tree, build := "files/"+digest, "trees/"+digest, "env/"+digest
+	s := fixture(1)
+	j, m := &s.Jobs[0], &s.Machines[0]
+	j.Inputs = []string{file, tree}
+	j.ModelInputs = []string{tree}
+	j.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{file: 10, tree: 20}}
+	j.Refusals = contract.Refusals{{Machine: m.ID, Content: file}, {Machine: m.ID, Content: build}}
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: digest}
+	j.Estimates[contract.RouteKey{Machine: m.ID}] = contract.Estimate{
+		Comparisons: contract.Comparisons{{Trial: "/private/trial"}},
+	}
+	m.Cached, m.Ready = []string{file, tree}, []string{digest}
+	m.RecentInputs = map[string]bool{file: true}
+	m.Sample.Disk = []contract.DiskVolume{{Writes: []contract.PendingWrite{{Content: file}, {Content: build}}}}
+	m.Sample.InputFetch = &contract.InputFetch{Job: j.ID, Failed: "/private/path", Refused: map[string]string{"/private/path": "free text"}}
+	m.Environments = map[string]contract.EnvironmentPreparation{
+		digest: {State: contract.EnvironmentBuilding}, strings.Repeat("b", 64): {State: contract.EnvironmentBuilding},
+	}
+
+	got, payload := writeAndRead(t, Frame{Input: s})
+	if bytes.Contains(payload, []byte(digest)) || bytes.Contains(payload, []byte("/private/")) {
+		t.Fatal("capture exposed a digest or unverified job reference")
+	}
+	replayed, machine := got.Input.Jobs[0], got.Input.Machines[0]
+	f, tr := replayed.Inputs[0], replayed.Inputs[1]
+	env := replayed.Variants[0].Environment.Key
+	if !strings.HasPrefix(f, "files/") || !strings.HasPrefix(tr, "trees/") || replayed.ModelInputs[0] != tr ||
+		replayed.SetupDisk.Cache[f] != 10 || replayed.SetupDisk.Cache[tr] != 20 ||
+		!slices.Equal(machine.Cached, replayed.Inputs) || !machine.RecentInputs[f] ||
+		machine.Sample.Disk[0].Writes[0].Content != f || replayed.Refusals[0].Content != f {
+		t.Fatal("cache and refusal tokens did not join")
+	}
+	if machine.Ready[0] != env || machine.Sample.Disk[0].Writes[1].Content != "env/"+env || replayed.Refusals[1].Content != "env/"+env {
+		t.Fatal("environment tokens did not join")
+	}
+	active := contract.ActiveBuilds(machine.Environments)
+	if len(active) != 2 || contract.ReplaceableBuild(0, nil, active) != env {
+		t.Fatal("tokenization changed the equal-tier build selected to yield")
+	}
+	fetch := machine.Sample.InputFetch
+	if fetch.Job != j.ID || fetch.Failed == "" || fetch.Refused[fetch.Failed] == "" ||
+		replayed.Estimates[contract.RouteKey{Machine: m.ID}].Comparisons[0].Trial == "" {
+		t.Fatal("tokenization lost a fetch or trial reference")
 	}
 }

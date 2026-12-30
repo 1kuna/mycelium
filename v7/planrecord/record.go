@@ -261,7 +261,7 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 		w.stream.Reset(compressed)
 	}
 	w.stream.Extra = []byte(format)
-	if w.projector == "" {
+	if w.projector.key == "" {
 		w.projector = newProjector()
 	}
 	frame = w.projector.frame(frame)
