@@ -3,6 +3,8 @@ package cli
 import (
 	"archive/tar"
 	"bytes"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -68,5 +70,60 @@ func TestProjectSizeWarningOnce(t *testing.T) {
 		if code != 0 || strings.Count(note, "100 MiB") != tc.want {
 			t.Errorf("%v: exit %d, %s", tc.args, code, note)
 		}
+	}
+}
+
+func TestNewFanOutRejectsBraceOutputs(t *testing.T) {
+	t.Chdir(project(t))
+	const adapter = ".mycelium/adapter.yaml"
+	for name, contents := range map[string]string{
+		adapter: `project: example
+entries:
+  report:
+    run: {command: [echo, report]}
+    pieces: [{key: first}, {key: second}]
+    outputs: {'result-{}.txt': reports}
+`,
+		"job.yaml": `name: report
+project: example
+run: {command: [echo, report]}
+fan_out:
+  pieces: [{key: first}, {key: second}]
+outputs: {'result-{}.txt': reports}
+`,
+	} {
+		if err := os.WriteFile(name, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		reject bool
+	}{
+		{"saved adapter loads", []string{"spec", "check", "--entry", "report", adapter}, false},
+		{"saved job loads", []string{"spec", "check", "job.yaml"}, false},
+		{"new adapter submission", []string{"run", "--id-only", "--entry", "report"}, true},
+		{"new batch submission", []string{"submit", "job.yaml"}, true},
+		{"new trial submission", []string{"run", "--id-only", "--output", "result-{}.txt", "--", "echo", "{}", ":::", "first", "second"}, true},
+		{"fixed name for each trial", []string{"run", "--id-only", "--output", "result.txt", "--", "echo", "{}", ":::", "first", "second"}, false},
+		{"literal name in one trial", []string{"run", "--id-only", "--output", "result-{}.txt", "--", "echo", "{}", ":::", "first"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, url := newFake(t)
+			f.resolveEligible = true
+			_, diagnostic, code := runCLI(t, url, "", tc.args...)
+			f.mu.Lock()
+			sent := slices.Contains(f.requests, "POST /api/jobs")
+			f.mu.Unlock()
+			if tc.reject {
+				if code != 64 || sent || !strings.Contains(diagnostic, `output "result-{}.txt" uses {}`) ||
+					!strings.Contains(diagnostic, "same basename or declare an output folder with a trailing slash") {
+					t.Fatalf("exit %d, sent %t, diagnostic %q", code, sent, diagnostic)
+				}
+			} else if code != 0 || sent != (tc.args[0] == "run") {
+				t.Fatalf("exit %d, sent %t, diagnostic %q", code, sent, diagnostic)
+			}
+		})
 	}
 }
