@@ -2584,6 +2584,52 @@ await import('https://example.org/private')`,
 	}
 }
 
+func TestPortableNeedsOS(t *testing.T) {
+	f, url := newFake(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("load.sh", []byte("echo done\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	for _, tc := range []struct {
+		needs, osFlag, want string
+	}{
+		{"{platform: cpu, cpu_cores: 4, host_memory_gb: 4, os: linux, arch: amd64}", "", "use --os linux/amd64 before --"},
+		{"{os: darwin, cpu_cores: 2}", "", "use --os macos before --"},
+		{"{os: [darwin], arch: [arm64], tools: [swift]}", "", "use --os macos/arm64 before --"},
+		{"{os: [darwin, linux]}", "", "--needs: yaml"},
+		{"{os: plan9}", "", "--needs: yaml"},
+		{"{os: linux, arch: arm64}", "macos", "--needs: yaml"},
+	} {
+		flags := []string{"run", "--portable", "--id-only", "--needs", tc.needs}
+		if tc.osFlag != "" {
+			flags = append(flags, "--os", tc.osFlag)
+		}
+		_, diagnostic, code := runCLI(t, url, "", append(flags, "--", "bash", "load.sh")...)
+		if code != 64 || !strings.Contains(diagnostic, tc.want) ||
+			tc.want == "--needs: yaml" && strings.Contains(diagnostic, "use --os") {
+			t.Errorf("requirements %s and --os %q: %d %s", tc.needs, tc.osFlag, code, diagnostic)
+		}
+	}
+	f.mu.Lock()
+	submitted := len(f.jobs)
+	f.mu.Unlock()
+	if submitted != 0 {
+		t.Fatalf("refused commands submitted %d jobs", submitted)
+	}
+	_, diagnostic, code := runCLI(t, url, "", "run", "--portable", "--id-only",
+		"--needs", "{platform: cpu, cpu_cores: 4, host_memory_gb: 4}", "--os", "linux/amd64", "--", "bash", "load.sh")
+	f.mu.Lock()
+	body := f.bodies["POST /api/jobs"]
+	f.mu.Unlock()
+	var spec contract.Spec
+	if code != 0 || json.Unmarshal([]byte(body), &spec) != nil ||
+		len(spec.Targets) != 1 || spec.Targets[0].OS != "linux" || spec.Targets[0].Arch != "amd64" || spec.Needs.CPUCores != 4 {
+		t.Fatalf("corrected command: %d %s, targets %v, CPU cores %d", code, diagnostic, spec.Targets, spec.Needs.CPUCores)
+	}
+}
+
 func TestPortableLockSelection(t *testing.T) {
 	standInPixi(t)
 	files := map[string]string{

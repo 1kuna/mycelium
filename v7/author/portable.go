@@ -37,6 +37,9 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 		}
 		var resources *requirements
 		if err := strict([]byte(cmd.Needs), &resources); err != nil {
+			if system := cmd.needsSystem(err); system != "" {
+				return fmt.Errorf("--needs: use --os %s before -- and remove os and arch from --needs: %w", system, err)
+			}
 			return fmt.Errorf("--needs: %w", err)
 		}
 		if resources == nil {
@@ -63,6 +66,39 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 	*cmd.Discovery = Discovery{platformDeclared: !zero(n.Platform), preview: cmd.Resolve}
 	cmd.Discovery.Observed.Tools = slices.Clone(n.Tools)
 	return nil
+}
+
+// Preserve the strict resource map and point misplaced target fields at --os.
+func (cmd PortableOptions) needsSystem(err error) string {
+	var types *yaml.TypeError
+	if !errors.As(err, &types) || cmd.OS != "" {
+		return ""
+	}
+	var fields map[string]yaml.Node
+	if strict([]byte(cmd.Needs), &fields) != nil {
+		return ""
+	}
+	single := func(n yaml.Node) yaml.Node {
+		if n.Kind == yaml.SequenceNode && len(n.Content) == 1 {
+			return *n.Content[0]
+		}
+		return n
+	}
+	system, arch := single(fields["os"]), single(fields["arch"])
+	if system.Tag != "!!str" || strings.Contains(system.Value, "/") || (arch.Kind != 0 && arch.Tag != "!!str") {
+		return ""
+	}
+	target := system.Value
+	if target == "darwin" {
+		target = "macos"
+	}
+	if arch.Value != "" {
+		target += "/" + arch.Value
+	}
+	if _, err := narrowTargets(nil, target); target == "" || err != nil {
+		return ""
+	}
+	return target
 }
 
 // Discovery stays on the submitter. Report names from the approved snapshot,
