@@ -1037,8 +1037,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		now := w.clock.Now()
 		w.lockRecord(a)
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
-		if !act.Lent && act.Loan == "" && !slices.Contains(a.envKeys, "") {
-			a.rec.EnvironmentHolds = append([]string{}, a.envKeys...)
+		if (!act.Lent || act.Loan != "") && !slices.Contains(a.envKeys, "") {
+			keys := append([]string{}, a.envKeys...)
+			if i := slices.Index(keys, act.Loan); i >= 0 {
+				keys = slices.Delete(keys, i, i+1)
+			}
+			a.rec.EnvironmentHolds = keys
 		}
 		a.rec.LaunchProofSHA256 = launchDigest
 		a.rec.ShieldsWheelCache = w.shieldsWheelCache

@@ -2331,7 +2331,7 @@ func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
 				main := recipe("main")
 				l.Variant.Environment = &main
 			}
-			refs := []contract.AttemptRef{ref1, ref2}
+			refs := []contract.AttemptRef{ref1, {Job: "job-2", Attempt: 1}}
 			for i, ref := range refs {
 				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, launch)}})
 				h.cycle()
@@ -7116,6 +7116,10 @@ func TestEphemeralAttemptReturnsEnvironmentLoan(t *testing.T) {
 	})}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	recs, err := readRecords(h.root)
+	if err != nil || len(recs) != 1 || recs[0].EnvironmentHolds == nil || len(recs[0].EnvironmentHolds) != 0 {
+		t.Fatalf("custody did not record an empty local set for a loan: %v, %v", recs, err)
+	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: true}}})
 	h.cycle()
 	select {
