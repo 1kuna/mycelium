@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -227,13 +228,17 @@ func (b *bundle) file(n string, mode, size int64, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	if err = b.parts.next(b.tw, n, size); err != nil {
+	return b.writeFile(n, mode, size, r)
+}
+
+func (b *bundle) writeFile(n string, mode, size int64, r io.Reader) error {
+	if err := b.parts.next(b.tw, n, size); err != nil {
 		return err
 	}
-	if err = b.tw.WriteHeader(&tar.Header{Name: n, Mode: mode & 0777, Size: size, Typeflag: tar.TypeReg}); err != nil {
+	if err := b.tw.WriteHeader(&tar.Header{Name: n, Mode: mode & 0777, Size: size, Typeflag: tar.TypeReg}); err != nil {
 		return err
 	}
-	_, err = io.CopyN(b.tw, r, size)
+	_, err := io.CopyN(b.tw, r, size)
 	return err
 }
 
@@ -356,6 +361,13 @@ func (pl *plan) writeSource(ctx context.Context, stage, cache string) (contract.
 			inputs = pl.Inputs
 		}
 		err = validNames(b.names, b.links, inputs)
+		if err == nil && len(inputs) != 0 && pl.discovery.suite.git {
+			names := slices.Sorted(maps.Keys(inputs))
+			if _, pathspec := gitCheckoutParts(names); pathspec != "" {
+				// This reserved entry is generated after checking all caller paths.
+				err = b.writeFile(gitPathspecName, 0600, int64(len(pathspec)), strings.NewReader(pathspec))
+			}
+		}
 	}
 	ref, ferr := out.finish(b.tw)
 	if err = errors.Join(err, ferr); err != nil {
