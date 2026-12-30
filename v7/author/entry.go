@@ -704,6 +704,9 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if ready {
 		return pinSubmission(lockPath, dir, current)
 	}
+	if current.JobID != "" && cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec)) != r.Fingerprint {
+		return "", receipt{}, nil, refusal(65, "submission_key_conflict: this key already names a job with different inputs or requirements. Use a new --key")
+	}
 	if err := guard.Close(); err != nil {
 		return "", receipt{}, nil, err
 	}
