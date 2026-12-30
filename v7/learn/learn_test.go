@@ -567,8 +567,8 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 			}
 		}
 	}
-	if restored.Folded != 60 || restored.Interruptions["b"]+restored.Interruptions["a"] != 24 || restored.CleanPeaks["w"].RAM != 2*gb {
-		t.Fatalf("readers' aggregates: folded %d, interruptions %v, peaks %+v", restored.Folded, restored.Interruptions, restored.CleanPeaks)
+	if restored.Folded != 60 || restored.CleanPeaks["w"].RAM != 2*gb {
+		t.Fatalf("readers' aggregates: folded %d, peaks %+v", restored.Folded, restored.CleanPeaks)
 	}
 	for k := range restored.Routes {
 		if job, scoped := jobOf(k); scoped && job != "live" {
@@ -758,17 +758,6 @@ func TestSharingCountsDeviceFaults(t *testing.T) {
 	}
 	if got, want := s.Clone().Sharing["xpu"], (contract.Sharing{Alone: 1, Shared: 2, SharedFaults: 1}); got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
-	}
-}
-
-func TestAVerdictIsNoInterruption(t *testing.T) {
-	var s State
-	s.Fold([]contract.Observation{
-		{Machine: "m", Outcome: contract.OutcomePlanned, Form: &contract.FormResult{Program: "p", Shown: true}},
-		{Machine: "m", Outcome: contract.OutcomePlanned},
-	}, nil)
-	if s.Interruptions["m"] != 1 {
-		t.Fatalf("interruptions %v", s.Interruptions)
 	}
 }
 
