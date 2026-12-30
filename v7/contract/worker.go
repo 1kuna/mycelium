@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -102,11 +101,6 @@ func (c Checkin) CheckinWire() ([]byte, error) {
 type WorkerVersion struct {
 	Digest string `json:"digest"`
 	Bytes  int64  `json:"bytes"`
-}
-
-func VersionOf(data []byte) WorkerVersion {
-	digest := sha256.Sum256(data)
-	return WorkerVersion{Digest: hex.EncodeToString(digest[:]), Bytes: int64(len(data))}
 }
 
 // WorkerEvidence deliberately has neither a round nor a sample. The queue
