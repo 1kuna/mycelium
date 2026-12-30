@@ -164,7 +164,7 @@ func (p *publisher) Retain(ctx context.Context) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for name, ref := range p.acceptedFiles {
-		cached.s.retainCheckpoint(ctx, p.dir, name, ref)
+		cached.s.retainCheckpoint(ctx, p.dir, name, ref, os.Geteuid())
 	}
 }
 

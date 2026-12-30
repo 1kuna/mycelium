@@ -439,11 +439,41 @@ func TestCheckpointCacheRespectsStorageLimit(t *testing.T) {
 	writeFile(t, source, data)
 	sweep := NewSweeper(uint64(len(data) - 1))
 	cache := NewStager(t.TempDir(), "", nil, sweep)
-	cache.retainCheckpoint(t.Context(), dir, name, refOf(data))
+	cache.retainCheckpoint(t.Context(), dir, name, refOf(data), os.Geteuid())
 	if len(cache.Entries()) != 0 {
 		t.Fatal("the checkpoint exceeded the worker's storage limit")
 	}
 	if _, err := os.Stat(source); err != nil {
 		t.Fatalf("checkpoint missing before attempt cleanup: %v", err)
+	}
+}
+
+func TestCheckpointOwnedByAnotherUIDUsesQueue(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix file ownership")
+	}
+	q := newQueueSide(t)
+	dir := t.TempDir()
+	name, data := "generation-1/state", []byte("training state")
+	ref := q.storeBytes(t, data)
+	source := filepath.Join(dir, name)
+	writeFile(t, source, data)
+	cache := NewStager(t.TempDir(), "", q.t, NewSweeper(32<<20))
+	// Model a worker and pooled job UID without provisioning accounts.
+	cache.retainCheckpoint(t.Context(), dir, name, ref, os.Geteuid()+1)
+	if len(cache.Entries()) != 0 {
+		t.Fatal("another UID's file entered the worker cache")
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("the uncached attempt lost its source: %v", err)
+	}
+	next := t.TempDir()
+	restore := NewPublisher(cache.WithCache(), nil, "m", "s", next, contract.AttemptRef{Job: "j", Attempt: 2})
+	launch := contract.Launch{Resume: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{name: ref}}}
+	if err := restore.Restore(t.Context(), launch); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(next, name)); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("queue restore = %q, err = %v", got, err)
 	}
 }

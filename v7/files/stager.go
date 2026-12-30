@@ -1050,7 +1050,18 @@ type cachedTransfer struct {
 // retainCheckpoint admits the accepted file as ordinary cache content.
 // Move into private staging before hashing so the attempt no longer names
 // the file. Failed verification or a crash can only lose a local copy.
-func (s *Stager) retainCheckpoint(ctx context.Context, dir, name string, ref contract.FileRef) {
+func (s *Stager) retainCheckpoint(ctx context.Context, dir, name string, ref contract.FileRef, uid int) {
+	src, err := confine.Open(dir, name)
+	if err != nil {
+		return
+	}
+	defer src.Close()
+	before, err := src.Stat()
+	// Renaming into the cache cannot apply the destination directory's
+	// inherited ACL. In particular, never retain a pooled job UID's file.
+	if err != nil || !localfs.OwnedBy(before, uid) || localfs.LinkedInode(before) != nil {
+		return
+	}
 	s.staging.RLock()
 	defer s.staging.RUnlock()
 	key := contract.FileKey(ref)
@@ -1076,7 +1087,8 @@ func (s *Stager) retainCheckpoint(ctx context.Context, dir, name string, ref con
 		if err != nil {
 			return err
 		}
-		if info.Size() != ref.SizeBytes || localfs.LinkedInode(info) != nil {
+		if !os.SameFile(before, info) || !localfs.OwnedBy(info, uid) ||
+			info.Size() != ref.SizeBytes || localfs.LinkedInode(info) != nil {
 			return ErrIntegrity
 		}
 		got, err := hashContent(contextReader{ctx, f})

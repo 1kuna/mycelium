@@ -19,16 +19,22 @@ func TestWorkerResumesItsFinalCheckpoint(t *testing.T) {
 		t.Skip("checkpoint moves require a confined Unix rename")
 	}
 	t.Parallel()
-	for _, damaged := range []bool{false, true} {
-		name := "intact"
-		if damaged {
-			name = "damaged"
-		}
+	for _, name := range []string{"intact", "damaged", "restart before Complete"} {
 		t.Run(name, func(t *testing.T) {
 			var blob atomic.Pointer[string]
 			var downloads atomic.Int64
+			var blockResult, replaying atomic.Bool
+			var replayedSaves atomic.Int64
+			blockResult.Store(name == "restart before Complete")
 			l := newLive(t, func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if blockResult.Load() && r.Method+" "+r.URL.Path == contract.RouteComplete {
+						http.Error(w, "wait for worker restart", http.StatusServiceUnavailable)
+						return
+					}
+					if replaying.Load() && r.Method+" "+r.URL.Path == contract.RouteCheckpoint {
+						replayedSaves.Add(1)
+					}
 					if hash := blob.Load(); hash != nil && r.Method == http.MethodGet &&
 						strings.HasPrefix(r.URL.Path, "/api/files/blobs/"+*hash) {
 						downloads.Add(1)
@@ -46,12 +52,29 @@ func TestWorkerResumesItsFinalCheckpoint(t *testing.T) {
 				contract.PauseJobRequest{Yield: true, Reason: "check resume", Project: s.Project, IfAttempt: &j.Attempt}, &paused); err != nil {
 				t.Fatal(err)
 			}
+			root := l.workers["fake-1"].node
+			if blockResult.Load() {
+				l.eventually("fourth save accepted", l.saved(j.ID, 4))
+				cp := l.job(j.ID).ResumeFiles
+				cache := filepath.Join(root.CacheRoot, "inputs", contract.FileKey(cp.Files["generation-4/state.json"]))
+				l.eventually("save moved before result delivery", func() bool {
+					_, err := os.Stat(cache)
+					return err == nil
+				})
+				source := filepath.Join(root.StateRoot, "attempts", j.ID+"-1", "checkpoint", "generation-4", "state.json")
+				if _, err := os.Stat(source); !os.IsNotExist(err) {
+					t.Fatalf("the first attempt still has the moved file: %v", err)
+				}
+				l.stopWorker("fake-1")
+				replaying.Store(true)
+				blockResult.Store(false)
+				l.startWorker("fake-1")
+			}
 			l.eventually("paused after final save", func() bool {
 				paused = l.job(j.ID)
 				return paused.State == contract.StatePaused && paused.ResumeFiles != nil && paused.ResumeFiles.Generation == 4
 			})
 			ref := paused.ResumeFiles.Files["generation-4/state.json"]
-			root := l.workers["fake-1"].node
 			cache := filepath.Join(root.CacheRoot, "inputs", contract.FileKey(ref))
 			l.eventually("original attempt released", func() bool {
 				_, err := os.Stat(filepath.Join(root.StateRoot, "attempts", j.ID+"-1"))
@@ -60,6 +83,11 @@ func TestWorkerResumesItsFinalCheckpoint(t *testing.T) {
 			if data, err := os.ReadFile(cache); err != nil || string(data) != `{"step": 4}` {
 				t.Fatalf("cached final checkpoint = %q, err = %v", data, err)
 			}
+			if got := replayedSaves.Load(); got != 0 {
+				t.Fatalf("worker replayed %d checkpoint publications after recovering its result", got)
+			}
+			replaying.Store(false)
+			damaged := name == "damaged"
 			if damaged {
 				if err := os.WriteFile(cache+".damaged", []byte(`{"step": 9}`), 0600); err != nil {
 					t.Fatal(err)
