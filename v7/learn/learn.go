@@ -212,23 +212,20 @@ type PoolPeaks struct {
 // record retention) without changing any estimate. Build starts from a
 // State and folds the observations still retained after it.
 type State struct {
-	Builds   setupTimes                     `json:"builds,omitempty"`
-	Routes   map[string]*route              `json:"routes,omitempty"`
-	Windows  map[string]*window             `json:"windows,omitempty"`
-	Siblings map[string]*window             `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
-	Kinds    map[string]*window             `json:"kinds,omitempty"`    // program|family|pool -> clean peaks across a kind of work
-	Firsts   map[string][]uint64            `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
-	Seen     map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
-	Rate     map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
-	Staged   map[contract.WorkKey]*moments  `json:"staged,omitempty"`
-	Forms    map[string]contract.FormResult `json:"forms,omitempty"`    // formKey -> the newest verdict
-	NoGuest  map[string]string              `json:"no_guest,omitempty"` // guestKey -> why a guest couldn't run it
-	Sharing  map[string]contract.Sharing    `json:"sharing,omitempty"`  // GPU platform -> device faults alone and shared
-	// Readers outside the estimator: the portability report's clean peaks
-	// and each machine's interruption count (host faults and planned ends).
-	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
-	Interruptions map[string]int                 `json:"interruptions,omitempty"`
-	Folded        int64                          `json:"folded"` // observations folded so far
+	Builds     setupTimes                     `json:"builds,omitempty"`
+	Routes     map[string]*route              `json:"routes,omitempty"`
+	Windows    map[string]*window             `json:"windows,omitempty"`
+	Siblings   map[string]*window             `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
+	Kinds      map[string]*window             `json:"kinds,omitempty"`    // program|family|pool -> clean peaks across a kind of work
+	Firsts     map[string][]uint64            `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
+	Seen       map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
+	Rate       map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
+	Staged     map[contract.WorkKey]*moments  `json:"staged,omitempty"`
+	Forms      map[string]contract.FormResult `json:"forms,omitempty"`       // formKey -> the newest verdict
+	NoGuest    map[string]string              `json:"no_guest,omitempty"`    // guestKey -> why a guest couldn't run it
+	Sharing    map[string]contract.Sharing    `json:"sharing,omitempty"`     // GPU platform -> device faults alone and shared
+	CleanPeaks map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"` // the portability report's clean peaks
+	Folded     int64                          `json:"folded"`                // observations folded so far
 }
 
 func (s *State) init() {
@@ -264,9 +261,6 @@ func (s *State) init() {
 	}
 	if s.CleanPeaks == nil {
 		s.CleanPeaks = map[contract.WorkKey]PoolPeaks{}
-	}
-	if s.Interruptions == nil {
-		s.Interruptions = map[string]int{}
 	}
 }
 
@@ -318,7 +312,6 @@ func (s *State) Clone() *State {
 		out.Forms = maps.Clone(s.Forms)
 		out.NoGuest = maps.Clone(s.NoGuest)
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
-		out.Interruptions = maps.Clone(s.Interruptions)
 	}
 	out.init()
 	return out
@@ -337,9 +330,6 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 	for _, o := range sorted {
 		s.fold(o)
 		s.Folded++
-		if o.Form == nil && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
-			s.Interruptions[o.Machine]++
-		}
 		if o.Outcome == contract.OutcomeAccepted && o.Work != "" {
 			p := s.CleanPeaks[o.Work]
 			if pk := o.Peaks["ram"]; pk.Clean {

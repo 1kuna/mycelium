@@ -334,6 +334,19 @@ func (l *live) finishes(id string) {
 	}
 }
 
+func TestWorkerReceivesCheckpointInterval(t *testing.T) {
+	t.Parallel()
+	l := newLive(t)
+	s, _ := l.counter("checkpoint-interval", 1)
+	s.Run.Command = []string{"sh", "-c", `printf '%s' "$MYCE_CHECKPOINT_INTERRUPTION_SECONDS" > result.txt`}
+	j := l.submit(s)
+	l.finishes(j.ID)
+	got := l.result(l.job(j.ID))
+	if seconds, err := strconv.ParseFloat(got, 64); err != nil || seconds != 7200 {
+		t.Fatalf("checkpoint interval input = %q, want 7200 seconds", got)
+	}
+}
+
 // counter is a resumable helper job counting to total.
 func (l *live) counter(name string, total int) (contract.Spec, string) {
 	repo, _ := filepath.Abs("../..")
