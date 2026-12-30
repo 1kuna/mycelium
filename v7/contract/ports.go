@@ -848,6 +848,8 @@ type Overrides struct {
 	Key         string
 	Args        []string
 	Inputs      map[string]string
+
+	RequireOSReason bool
 }
 
 // FileSweep is the two-stage retention interface for a single writer.

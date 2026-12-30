@@ -33,6 +33,17 @@ func (r *Refusal) ExitCode() int { return r.Code }
 
 func refusal(code int, msg string) error { return &Refusal{code, msg} }
 
+// CheckOSReason refuses a bare OS selector outside protected work.
+func CheckOSReason(class string, hasDeadline bool, workerData string) error {
+	if workerData == contract.WorkerDataEphemeral || class == "production" || class == "deadline" && hasDeadline {
+		return nil
+	}
+	return refusal(64, "Mycelium picks the computer and avoids busy or held workers.\n"+
+		"Remove --os if the same checks run on every system. A filtered test can pass without running anything.\n"+
+		"If the checks need one system, say why with --os 'linux: tests Linux file locking'.\n"+
+		"Already submitted? Use myce wait ID --out DIR to fetch its results.")
+}
+
 // digest is the identity hash of every authored part: SHA-256 of its JSON.
 func digest(v any) string {
 	b, _ := json.Marshal(v)
@@ -98,6 +109,11 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 			return nil, refusal(64, "deadline must be RFC3339")
 		}
 		p.Deadline = &d
+	}
+	if o.RequireOSReason {
+		if err := CheckOSReason(p.EffectiveClass(), p.Deadline != nil, p.WorkerData); err != nil {
+			return nil, err
+		}
 	}
 	if p.Native == nil && len(p.Targets) == 0 && production(p.Spec) {
 		return nil, refusal(64, "entry_invalid: "+productionTargets)

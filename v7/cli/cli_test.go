@@ -423,7 +423,7 @@ func TestConcurrentReceipts(t *testing.T) {
 		s := stdio{strings.NewReader(""), &out, &stderr}
 		_, a := newFlags(s, "run")
 		a.queue, a.token, a.joining = srv.URL, token, ""
-		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{}, nil)
+		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
 		var r entryRunReply
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
@@ -1368,7 +1368,7 @@ entries:
 	}
 }
 
-func TestRunBareOSReusesLocalReceipt(t *testing.T) {
+func TestRunBareOSRefusesWithoutChangingLocalReceipt(t *testing.T) {
 	t.Chdir(project(t))
 	f, url := newFake(t)
 	sub, unlock, err := author.LockEntry(t.Context(), "", "report", contract.Overrides{OS: "linux"})
@@ -1376,19 +1376,19 @@ func TestRunBareOSReusesLocalReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock()
-	job := contract.Job{ID: "1111111111111111", State: contract.StateSucceeded, Spec: sub.Spec}
-	f.keys[sub.Spec.SubmissionKey] = job.ID
-	f.add(job)
-	for _, acknowledged := range []bool{false, true} {
-		if acknowledged {
-			if err := author.RecordJob(sub.Receipt, job); err != nil {
-				t.Fatal(err)
-			}
-		}
-		out, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", "linux")
-		if code != 0 || strings.TrimSpace(out) != job.ID {
-			t.Fatalf("acknowledged=%v: retry exited %d with %q, %q", acknowledged, code, out, diagnostic)
-		}
+	if err := author.RecordJob(sub.Receipt, contract.Job{ID: "1111111111111111", State: contract.StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(sub.Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", "linux")
+	if code != 64 || out != "" || !strings.Contains(diagnostic, "myce wait ID --out DIR") || len(f.requests) != 0 {
+		t.Fatalf("retry exited %d with %q, %q, requests %v", code, out, diagnostic, f.requests)
+	}
+	if after, err := os.ReadFile(sub.Receipt); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("retry changed the existing receipt: %v", err)
 	}
 }
 
@@ -1449,11 +1449,16 @@ entries:
 		if entry == "deadline" {
 			args = append(args, "--class", "deadline", "--deadline", "2099-01-01T00:00:00Z")
 		}
-		_, diagnostic, code := runCLI(t, url, "", args...)
+		id, diagnostic, code := runCLI(t, url, "", args...)
 		var spec contract.Spec
 		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil ||
 			!slices.Equal(spec.Targets, []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}) || len(spec.RequirementReasons) != 0 {
 			t.Fatalf("%s: exited %d, %q, spec targets %+v, reasons %+v", entry, code, diagnostic, spec.Targets, spec.RequirementReasons)
+		}
+		wire := f.bodies["POST /api/jobs"]
+		retry, diagnostic, code := runCLI(t, url, "", args...)
+		if code != 0 || retry != id || f.bodies["POST /api/jobs"] != wire {
+			t.Fatalf("%s retry: exited %d, %q, job %q (was %q)", entry, code, diagnostic, retry, id)
 		}
 	}
 	if slices.Contains(f.requests, "POST /api/submissions") {

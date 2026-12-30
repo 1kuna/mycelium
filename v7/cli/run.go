@@ -253,11 +253,9 @@ Options:`)
 	}
 	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
-	var checkNew func(contract.Spec) error
-	if system != "" && !reasoned && !*resolve {
-		checkNew = checkOSReason
-	}
+	bareOS := system != "" && !reasoned && !*resolve
 	if useEntry {
+		o.RequireOSReason = bareOS
 		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
 		for _, opt := range []string{"gpu", "cpu"} {
 			if isSet(f, opt) {
@@ -273,7 +271,7 @@ Options:`)
 			applyPriority(&sub.Spec, o)
 			return resolveSubmission(ctx, s, a, sub, false, "project entry", nil, *summary)
 		}
-		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, opts, checkNew)
+		return runEntry(ctx, s, a, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o, opts)
 	}
 	switch {
 	case isSet(f, "platform"):
@@ -287,13 +285,15 @@ Options:`)
 	case *gpu != "" && !slices.Contains([]string{"cuda", "xpu", "metal"}, *gpu):
 		return errors.New("gpu must be cuda, xpu or metal")
 	}
-	var deadlineAt *time.Time
 	if *deadline != "" {
-		at, err := time.Parse(time.RFC3339, *deadline)
-		if err != nil {
+		if _, err := time.Parse(time.RFC3339, *deadline); err != nil {
 			return errors.New("deadline must be RFC3339")
 		}
-		deadlineAt = &at
+	}
+	if bareOS {
+		if err := author.CheckOSReason(*class, *deadline != "", ""); err != nil {
+			return err
+		}
 	}
 	if *portable {
 		o.Inputs = inputs
@@ -308,9 +308,6 @@ Options:`)
 			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
-		if checkNew != nil {
-			cmd.RefuseNew = checkNew(contract.Spec{Class: *class, Deadline: deadlineAt})
-		}
 		cmd.ReportNamed = func(total string, names []string) {
 			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
 		}
@@ -449,18 +446,8 @@ type entryOptions struct {
 	uploads                  map[string]string
 }
 
-func checkOSReason(spec contract.Spec) error {
-	class := spec.EffectiveClass()
-	if spec.WorkerData == contract.WorkerDataEphemeral || class == "production" || class == "deadline" && spec.Deadline != nil {
-		return nil
-	}
-	return fail(exitUsage, "Mycelium picks the computer and avoids busy or held workers.\n"+
-		"Remove --os if the same checks run on every system. A filtered test can pass without running anything.\n"+
-		"If the checks need one system, say why with --os 'linux: tests Linux file locking'.")
-}
-
-func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions, checkNew func(contract.Spec) error) error {
-	sub, unlock, err := author.CheckAndLockEntry(ctx, adapter, entry, o, checkNew)
+func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
+	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {
 		return recoverEntry(ctx, s, a, o, opts, err)
 	}
