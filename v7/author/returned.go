@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -273,6 +274,17 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 	if err := os.RemoveAll(l.Dir); err != nil { // what an earlier call unpacked
 		return l, err
 	}
+	frozenNames := sync.OnceValue(func() map[string]bool {
+		names, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", r.Source.Tree).Output()
+		if err != nil {
+			return nil
+		}
+		files := make(map[string]bool)
+		for name := range strings.SplitSeq(string(names), "\x00") {
+			files[name] = true
+		}
+		return files
+	})
 	writers := map[string][]string{} // name -> trials
 	for _, key := range slices.Sorted(maps.Keys(archives)) {
 		names, left, err := Unpack(archives[key], filepath.Join(l.Dir, key))
@@ -330,6 +342,13 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 			prior, e := os.Lstat(target)
 			if errors.Is(e, fs.ErrNotExist) {
 				e = nil
+				// Preserve caller deletions, unless explicitly restoring
+				// a file this job already returned.
+				if !again || done[name] != ref.SHA256 {
+					_, named := r.Spec.Files[name]
+					sent := r.Source.Tree != "" && home == filepath.FromSlash(name) && frozenNames()[name]
+					agree = !named && !sent
+				}
 			} else if e == nil {
 				agree, same, e = r.replaces(ctx, name, home, target, ref, last, prior)
 			}
@@ -407,15 +426,23 @@ func (r *receipt) replaces(ctx context.Context, name, home, target string, writt
 	if sent, ok := r.Spec.Files[name]; ok {
 		return sent.SHA256 == local.SHA256, false, nil
 	}
-	if home != filepath.FromSlash(name) {
-		return false, false, nil
-	}
-	blob, err := git(ctx, ".", "rev-parse", "--verify", "-q", r.Source.Tree+":"+name).Output()
-	if err != nil {
+	blob := r.sentBlob(ctx, name, home)
+	if len(blob) == 0 {
 		return false, false, nil // the job never had it
 	}
 	now, err := git(ctx, ".", "hash-object", "--", target).Output()
 	return string(now) == string(blob), false, err
+}
+
+func (r *receipt) sentBlob(ctx context.Context, name, home string) []byte {
+	if r.Source.Tree == "" || home != filepath.FromSlash(name) {
+		return nil
+	}
+	blob, err := git(ctx, r.root, "rev-parse", "--verify", "-q", r.Source.Tree+":"+name).Output()
+	if err != nil {
+		return nil
+	}
+	return blob
 }
 
 // Use an exclusive rename where supported. Older filesystems may reject
