@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,14 +51,15 @@ type publisher struct {
 	ref              contract.AttemptRef
 	poll             time.Duration
 
-	mu          sync.Mutex                // one publication at a time: Run's and Final's
-	accepted    int64                     // newest generation the queue accepted
-	unrecorded  []byte                    // accepted's record while the disk can't take it; written on a later poll
-	holds       map[contract.FileRef]bool // accepted's files, which the queue has
-	pruneBefore int64                     // durable local acknowledgement; retry incomplete retirement
-	refused     int64                     // newest generation found invalid; never retried
-	seen        os.FileInfo
-	missingFile string // a running save waits here before sending anything else
+	mu            sync.Mutex                // one publication at a time: Run's and Final's
+	accepted      int64                     // newest generation the queue accepted
+	acceptedFiles contract.FileManifest     // paths to that generation after exit
+	unrecorded    []byte                    // accepted's record while the disk can't take it; written on a later poll
+	holds         map[contract.FileRef]bool // accepted's files, which the queue has
+	pruneBefore   int64                     // durable local acknowledgement; retry incomplete retirement
+	refused       int64                     // newest generation found invalid; never retried
+	seen          os.FileInfo
+	missingFile   string // a running save waits here before sending anything else
 }
 
 // NewPublisher returns the publisher for attempt ref's checkpoint folder
@@ -146,6 +148,24 @@ func (p *publisher) Final(ctx context.Context) error {
 	p.seen = nil
 	p.mu.Unlock()
 	return p.publish(ctx, true)
+}
+
+// Retain moves accepted files into the ordinary cache before the attempt is
+// removed. The caller has reaped the tree and checked the worker-data policy.
+func (p *publisher) Retain(ctx context.Context) {
+	cached, ok := p.t.(cachedTransfer)
+	if !ok || runtime.GOOS == "windows" {
+		return
+	}
+	volume, err := localfs.Volume(p.dir)
+	if cacheVolume, cacheErr := localfs.Volume(cached.s.root); err != nil || cacheErr != nil || volume != cacheVolume {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for name, ref := range p.acceptedFiles {
+		cached.s.retainCheckpoint(ctx, p.dir, name, ref, os.Geteuid())
+	}
 }
 
 // publish sends the newest generation if it is newer than the accepted one.
@@ -267,6 +287,10 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	// for the record keeps only a running helper waiting: the next poll
 	// writes it, and after exit nobody needs it.
 	p.seen = info
+	p.acceptedFiles = nil
+	if ack.Accepted {
+		p.acceptedFiles = m.Body.Files
+	}
 	p.acknowledge(gen, markerRef, m.Body.Files)
 	return nil
 }
@@ -419,7 +443,7 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 			}
 		}
 		get := p.t.Get
-		if cached, ok := p.t.(cachedTransfer); ok && l.WorkerData != contract.WorkerDataEphemeral {
+		if cached, ok := p.t.(cachedTransfer); ok && !l.NoRetainedData && l.WorkerData != contract.WorkerDataEphemeral {
 			get = cached.place
 		}
 		if err := get(ctx, ref, dest); err != nil {
@@ -437,5 +461,6 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	if err := writeAtomic(filepath.Join(dir, contract.CheckpointMarker), data); err != nil {
 		return err
 	}
+	p.acceptedFiles = cp.Files
 	return p.acknowledge(cp.Generation, markerRef, cp.Files)
 }

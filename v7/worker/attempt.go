@@ -430,6 +430,7 @@ func (w *worker) life(a *attempt) {
 func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 	if res != nil {
 		var receipt string
+		var recorded bool
 		if p, ok := a.proc.(interface{ ExitReceipt() string }); ok {
 			receipt = p.ExitReceipt()
 		}
@@ -446,11 +447,23 @@ func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 					return err
 				}
 				log.Printf("worker: %v: custody record: %v", a.ref, err)
+			} else {
+				recorded = true
 			}
 			a.rec.Result, a.rec.ExitReceipt = res, receipt
 			return nil
 		}) {
 			return
+		}
+		// PhaseExited and the fresh sample free compute independently of
+		// Complete. Keep the files before this job can resume, once recovery
+		// can deliver the recorded result without publishing the save again.
+		requeues := res.Outcome == contract.OutcomePlanned || res.Outcome == contract.OutcomeHostFault
+		if recorded && requeues && a.launch.Resumable && !a.rec.PrivateData && !a.launch.NoRetainedData &&
+			a.launch.WorkerData != contract.WorkerDataEphemeral {
+			if keeper, ok := a.pub.(interface{ Retain(context.Context) }); ok {
+				keeper.Retain(a.ctx)
+			}
 		}
 		w.deliver(a, *res)
 		w.mu.Lock()
