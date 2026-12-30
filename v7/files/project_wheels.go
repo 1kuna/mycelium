@@ -116,7 +116,7 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 	case !missing(err):
 		return err
 	}
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	release, err := s.reserve(uint64(ref.SizeBytes), "upload", false)
 	if err != nil {
 		return err
 	}

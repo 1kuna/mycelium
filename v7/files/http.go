@@ -25,8 +25,19 @@ const (
 	tusContent   = "application/offset+octet-stream"
 	verifiedHead = "X-Myce-Verified-Upload" // a final PATCH names the digest it placed
 	joinUpload   = "X-Myce-Join-Upload"     // wait for a live writer before reading a competing body
+	resultUpload = "X-Myce-Result-Upload"   // attempt that produced these bytes
 	jsonLimit    = 8 * mib
 )
+
+type resultOwner struct {
+	contract.AttemptRef
+	contract.WorkerSession
+}
+
+// ForResult marks the worker's upload of an exited attempt's files.
+func ForResult(ctx context.Context, ref contract.AttemptRef, session contract.WorkerSession) context.Context {
+	return context.WithValue(ctx, resultOwner{}, resultOwner{ref, session})
+}
 
 // Handler serves every /api/files/ route: tus uploads, blob reads, the
 // capacity preflight and input claims. Package api
@@ -423,7 +434,12 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	st, err := s.createUpload(ref)
+	result := false
+	if claim := r.Header.Get(resultUpload); claim != "" && s.result != nil {
+		var owner resultOwner
+		result = json.Unmarshal([]byte(claim), &owner) == nil && s.result(owner.AttemptRef, owner.WorkerSession)
+	}
+	st, err := s.createUpload(ref, result)
 	if err != nil {
 		writeFailure(w, err)
 		return

@@ -419,9 +419,14 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return ref.SizeBytes, nil
 	}
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
-	res, done, err := t.do(ctx, p, http.MethodPost, uploadsPath, nil, 0, map[string]string{
+	headers := map[string]string{
 		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta, joinUpload: "1",
-	})
+	}
+	if owner, ok := ctx.Value(resultOwner{}).(resultOwner); ok {
+		body, _ := json.Marshal(owner)
+		headers[resultUpload] = string(body)
+	}
+	res, done, err := t.do(ctx, p, http.MethodPost, uploadsPath, nil, 0, headers)
 	if err != nil {
 		return -1, err
 	}

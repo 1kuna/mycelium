@@ -614,6 +614,54 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 	}
 }
 
+func TestExitedResultUploadUsesReservedSpace(t *testing.T) {
+	ref := contract.AttemptRef{Job: "job", Attempt: 1}
+	session := contract.WorkerSession{Machine: "worker", Session: "session"}
+	q := newQueueSide(t, AllowResultUpload(func(r contract.AttemptRef, s contract.WorkerSession) bool {
+		return r == ref && s == session
+	}))
+	q.store.floor = 512 * mib
+	var free atomic.Uint64
+	free.Store(q.store.floor + mib)
+	q.store.disk = func(string) (uint64, uint64, error) { return free.Load(), 1 << 30, nil }
+	// An earlier upload keeps its reservation when free space falls.
+	pending := refOf([]byte("pending upload"))
+	if res := create(t, q, pending); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	free.Store(256*mib + uint64(pending.SizeBytes) + 8)
+
+	file := filepath.Join(t.TempDir(), "result")
+	data := []byte("finished")
+	writeFile(t, file, data)
+	refuse := func(data []byte, owner *resultOwner) {
+		t.Helper()
+		f := refOf(data)
+		headers := map[string]string{
+			"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(f.SizeBytes, 10),
+			"Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(f.SHA256)),
+		}
+		if owner != nil {
+			b, _ := json.Marshal(owner)
+			headers[resultUpload] = string(b)
+		}
+		if res := rawRequest(t, q, http.MethodPost, uploadsPath, nil, headers); res.StatusCode != http.StatusInsufficientStorage ||
+			errorCode(t, res) != contract.CodeFileStoreCapacity {
+			t.Fatalf("capacity refusal for %q: %s", data, res.Status)
+		}
+	}
+	refuse(data, nil)
+	refuse(data, &resultOwner{contract.AttemptRef{Job: ref.Job, Attempt: 2}, session})
+	refuse([]byte("one extra"), &resultOwner{ref, session})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	got, err := putPath(ForResult(ctx, ref, session), q.t, file)
+	if err != nil || got != refOf(data) {
+		t.Fatalf("upload: %v, %v", got, err)
+	}
+	readBlob(t, q.store, got, string(data))
+}
+
 func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 	// The callback can report a missing index file after the payload rename
 	// succeeds. That error must not be mistaken for a missing upload.
@@ -624,7 +672,7 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 	}
 	const body = "accepted after the index commit"
 	ref := refOf([]byte(body))
-	st, err := store.createUpload(ref)
+	st, err := store.createUpload(ref, false)
 	if err != nil {
 		t.Fatal(err)
 	}

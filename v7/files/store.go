@@ -42,6 +42,7 @@ type Store struct {
 	stored     func(contract.FileRef) error
 	refused    func(stage, remedy string, bytes uint64)
 	reused     func(context.Context, contract.FileRef) (bool, error)
+	result     func(contract.AttemptRef, contract.WorkerSession) bool
 	disk       func(string) (free, total uint64, err error)
 	need       atomic.Uint64 // most recent attainable admission demand
 	pressure   chan struct{}
@@ -78,6 +79,11 @@ func WithPeerToken(token string) StoreOption { return func(s *Store) { s.peerTok
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside the placement lock and serializes with expiry of that digest.
 func OnStored(fn func(contract.FileRef) error) StoreOption { return func(st *Store) { st.stored = fn } }
+
+// AllowResultUpload checks whether an upload belongs to an exited attempt.
+func AllowResultUpload(fn func(contract.AttemptRef, contract.WorkerSession) bool) StoreOption {
+	return func(s *Store) { s.result = fn }
+}
 
 // OnCapacityRefused records requests rejected at the file-store floor.
 func OnCapacityRefused(fn func(stage, remedy string, bytes uint64)) StoreOption {
@@ -347,7 +353,7 @@ const (
 )
 
 func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, mode publication) error {
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	release, err := s.reserve(uint64(ref.SizeBytes), "upload", false)
 	if err != nil {
 		return err
 	}
@@ -521,15 +527,9 @@ func (s *Store) syncHotName(path string) error {
 
 // ---- Capacity -------------------------------------------------------------
 
-// admit refuses a write that would take the volume below its floor.
+// admitLocked refuses a write that would take the volume below its floor.
 // Open uploads count for the bytes they have yet to write.
-func (s *Store) admit(size uint64) (string, uint64, error) {
-	s.admitMu.Lock()
-	defer s.admitMu.Unlock()
-	return s.admitLocked(size)
-}
-
-func (s *Store) admitLocked(size uint64) (string, uint64, error) {
+func (s *Store) admitLocked(size uint64, result bool) (string, uint64, error) {
 	pending, err := s.reserved()
 	if err != nil {
 		return "", 0, err
@@ -540,13 +540,19 @@ func (s *Store) admitLocked(size uint64) (string, uint64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	floor := s.floor
-	if floor == 0 {
-		floor = Floor(total)
+	normalFloor := s.floor
+	if normalFloor == 0 {
+		normalFloor = Floor(total)
+	}
+	floor := normalFloor
+	if result {
+		// Leave room for the queue database and filesystem metadata. All
+		// ordinary and result uploads still share the same reservations.
+		floor = min(floor, 256*mib)
 	}
 	above := free - min(free, floor)
 	if free >= floor && above >= need {
-		if want := s.need.Load(); want <= above {
+		if want := s.need.Load(); free >= normalFloor && want <= free-normalFloor {
 			s.need.Store(0)
 		}
 		return "", 0, nil
@@ -560,8 +566,14 @@ func (s *Store) admitLocked(size uint64) (string, uint64, error) {
 	case need > ceiling:
 		return "Wait for active uploads to release their reservations", 0, refusal
 	}
-	if need > s.need.Load() {
-		s.need.Store(need)
+	demand := need
+	if result && need > 0 {
+		// Reclaim measures demand above the ordinary floor. A positive
+		// signal still wakes it when simply reaching that floor suffices.
+		demand = max(1, need-min(need, normalFloor-floor))
+	}
+	if demand > s.need.Load() {
+		s.need.Store(demand)
 		select {
 		case s.pressure <- struct{}{}:
 		default:
@@ -571,7 +583,9 @@ func (s *Store) admitLocked(size uint64) (string, uint64, error) {
 }
 
 func (s *Store) admitRequest(size uint64, stage string) error {
-	remedy, bytes, err := s.admit(size)
+	s.admitMu.Lock()
+	remedy, bytes, err := s.admitLocked(size, false)
+	s.admitMu.Unlock()
 	if s.refused != nil && remedy != "" {
 		s.refused(stage, remedy, bytes)
 	}
@@ -579,9 +593,9 @@ func (s *Store) admitRequest(size uint64, stage string) error {
 }
 
 // reserve counts unpublished writes against the same volume as tus.
-func (s *Store) reserve(size uint64, stage string) (func(), error) {
+func (s *Store) reserve(size uint64, stage string, result bool) (func(), error) {
 	s.admitMu.Lock()
-	remedy, bytes, err := s.admitLocked(size)
+	remedy, bytes, err := s.admitLocked(size, result)
 	if err == nil {
 		s.inflight += size
 	}
@@ -698,7 +712,7 @@ func (s *Store) clearUpload(sha string) {
 
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
-func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
+func (s *Store) createUpload(ref contract.FileRef, result bool) (uploadState, error) {
 	if st, err := s.readUpload(ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
 			return uploadState{}, errUploadConflict
@@ -715,7 +729,7 @@ func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
 	} else if !missing(err) {
 		return uploadState{}, err
 	}
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	release, err := s.reserve(uint64(ref.SizeBytes), "upload", result)
 	if err != nil {
 		return uploadState{}, err
 	}

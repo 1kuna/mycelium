@@ -1962,7 +1962,7 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Dur
 	for {
 		err := w.retry(a, func() error {
 			if a.launch.Resumable {
-				return a.pub.Final(a.ctx)
+				return a.pub.Final(w.resultContext(a.ctx, a.ref))
 			}
 			return w.finalWithin(a, max(ran/2, w.currentPeriod()))
 		})
@@ -2018,7 +2018,7 @@ func (w *worker) finalWithin(a *attempt, limit time.Duration) error {
 			}
 		}
 	}()
-	err := a.pub.Final(ctx)
+	err := a.pub.Final(w.resultContext(ctx, a.ref))
 	if err != nil && errors.Is(context.Cause(ctx), errNotWorthSending) {
 		return errNotWorthSending
 	}
@@ -2177,12 +2177,17 @@ func (w *worker) putFile(a *attempt, f *os.File, wanted bool) (contract.FileRef,
 		// The producer's cache is the cheapest place for a second copy.
 		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
-	err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
+	ctx := w.resultContext(a.ctx, a.ref)
+	err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(ctx, f); return err })
 	cached := adopted.SHA256 != "" && adopted == ref
 	if info, statErr := f.Stat(); statErr == nil {
 		ref.Executable = info.Mode()&0o100 != 0
 	}
 	return ref, cached, err
+}
+
+func (w *worker) resultContext(ctx context.Context, ref contract.AttemptRef) context.Context {
+	return files.ForResult(ctx, ref, contract.WorkerSession{Machine: w.cfg.Node.Host, Session: w.session})
 }
 
 // jobsFile: the job left no regular file there (missing, a symlink on the

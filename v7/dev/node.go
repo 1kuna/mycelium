@@ -127,6 +127,8 @@ func (n *QueueNode) open() error {
 		}
 	}), files.OnStored(func(ref contract.FileRef) error {
 		return n.Queue.FileStored(ctx, ref)
+	}), files.AllowResultUpload(func(ref contract.AttemptRef, session contract.WorkerSession) bool {
+		return n.Queue.ResultUploadAllowed(ref, session)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
 		return n.Queue.FileReused(ctx, ref)
 	}))

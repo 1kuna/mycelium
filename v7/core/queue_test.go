@@ -2854,6 +2854,10 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 		t.Fatalf("first plain job was not placed: %v", start)
 	}
 	checkin(nil, running(start.Ref))
+	owner := contract.WorkerSession{Machine: "mac", Session: "s1"}
+	if e.q.ResultUploadAllowed(start.Ref, owner) {
+		t.Fatal("a running attempt can use the result reserve")
+	}
 	second := e.submit(spec("second"))
 	e.tick()
 	if got := find(checkin(nil, running(start.Ref)), contract.ActStart); got != nil {
@@ -2862,6 +2866,10 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 	exit := contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseExited, Started: true, StartedAt: &t0}
 	quarantine := []contract.AttemptRef{start.Ref}
 	checkin(quarantine, exit)
+	if !e.q.ResultUploadAllowed(start.Ref, owner) ||
+		e.q.ResultUploadAllowed(start.Ref, contract.WorkerSession{Machine: "mac", Session: "old"}) {
+		t.Fatal("only the exited attempt's current session can use the result reserve")
+	}
 	e.tick()
 	if got := find(checkin(quarantine, exit), contract.ActStart); got != nil {
 		t.Fatalf("second job was offered a quarantined account: %+v", got)

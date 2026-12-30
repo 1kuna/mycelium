@@ -1578,6 +1578,15 @@ func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store
 	return a
 }
 
+// ResultUploadAllowed lets the file store use its result reserve after
+// check-in has reported that this exact attempt exited.
+func (q *Queue) ResultUploadAllowed(ref contract.AttemptRef, session contract.WorkerSession) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	a := q.current(ref, session.Machine, session.Session)
+	return a != nil && a.Phase == contract.PhaseExited
+}
+
 // publicationFence distinguishes a suspended original from a settled one.
 // An overdue settlement must commit before returning stale to the worker.
 func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session string) error {
