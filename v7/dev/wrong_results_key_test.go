@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestDevConflictingReplayKeepsAcceptedReceipt(t *testing.T) {
+func TestDevReplayWithChangedInputsKeepsAcceptedReceipt(t *testing.T) {
 	useDevCLI(t)
 	t.Chdir(t.TempDir())
 	var out, notices bytes.Buffer
@@ -24,11 +24,13 @@ run() {
 job=$(run)
 echo "first submission $job"
 echo different > input.txt
-if run > ../second 2> ../rejected; then
-  echo "changed source was accepted under the same key" >&2
+if replay=$(run); then
+  test "$replay" = "$job"
+else
+  myce result "$job" --out recovered >&2
+  echo "could not recover the accepted job: $(cat recovered/answer.txt)" >&2
   exit 1
 fi
-grep -F submission_key_conflict ../rejected
 myce wait "$job" --timeout 30s
 if [ ! -f answer.txt ]; then
   myce result "$job" --out recovered >&2

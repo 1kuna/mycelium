@@ -79,7 +79,7 @@ func decodeEntry(ctx context.Context, data []byte, adapterPath, name string, nar
 	return p, root, nil
 }
 
-// BlockedRetry carries the identity of a pending submission but no paths
+// BlockedRetry carries the identity of a frozen submission but no paths
 // to upload. Its original reply may have been lost.
 type BlockedRetry struct {
 	error
@@ -704,8 +704,12 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	if ready {
 		return pinSubmission(lockPath, dir, current)
 	}
-	if current.JobID != "" && cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec)) != r.Fingerprint {
-		return "", receipt{}, nil, refusal(65, "submission_key_conflict: this key already names a job with different inputs or requirements. Use a new --key")
+	if current.JobID != "" {
+		fp := cmp.Or(current.Fingerprint, contract.SubmissionFingerprint(current.Spec))
+		if fp != r.Fingerprint {
+			err := refusal(65, "submission_key_conflict: this key already names a job with different inputs or requirements. Use a new --key")
+			return "", receipt{}, nil, &BlockedRetry{err, current.Spec, filepath.Join(dir, "receipt.json"), fp}
+		}
 	}
 	if err := guard.Close(); err != nil {
 		return "", receipt{}, nil, err
