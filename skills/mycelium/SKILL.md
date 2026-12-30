@@ -17,5 +17,6 @@ It sends your files, uncommitted edits included, picks a computer, waits, prints
 - **Keep here:** a check of a few seconds, such as one small test file, or work that needs this computer's hardware, a signed-in app, a running database or Git history. Send whole test suites, even for a quick check.
 - **The same command and files** return the saved result. Add `--key NEW` to run it again.
 - **If it's refused or stops,** follow the message. If it's only waiting, leave it.
+- **Already have a job ID?** Run `myce wait ID` once in the background.
 
 More: [files, tools and options](references/submit.md) · [waiting and errors](references/waiting.md) · [pause or cancel](references/control.md) · [results](references/results.md) · [GPU](references/gpu.md) · [shared local models](references/models.md) · [saves and private data](references/execution.md) · [set up a project](setup-project.md). Tell us what was confusing with [`myce feedback`](references/feedback.md).

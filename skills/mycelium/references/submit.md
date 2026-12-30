@@ -14,12 +14,11 @@ myce run -- python local-only/try.py --seed {} --out out/{}.json ::: 1 2 3
 ```
 
 It waits, then prints the command's output, or a test suite's totals, on
-stdout. The exit code, time and machine go to stderr. A failure adds what
-failed and `myce logs JOB_ID` for the rest. Use `--wait` to stream the log
-instead, or `--detach` for only the job ID. If the wait is interrupted, repeat
-the command to rejoin the same job. Repeating a finished command with the same
-files returns its saved result. To run it again, for example to time it, add a
-new `--key`.
+stdout. The verdict goes to stderr. Use `--wait` for streaming logs,
+`myce logs JOB_ID > run.log` to save retained logs, or `--detach` for only
+the job ID. If interrupted, use the printed resume command. Repeating a
+finished command with the same files returns its saved result. Add a new
+`--key` to run it again.
 
 - **Files that go.** Every tracked file goes with its edits, and so does every
   new file Git doesn't ignore. So does a file the command names, even if Git
@@ -52,8 +51,7 @@ new `--key`.
   earlier run's result. Your own edits stay: if you changed the file after
   sending it, the returned copy goes to `.mycelium/results/JOB_ID`. Files the
   command deletes, and links it creates, aren't changed here. Use `--out DIR`
-  to collect everything in one folder. After `--detach`, `myce wait JOB_ID`
-  puts the files in place, once. [Results](results.md)
+  to wait and collect them in one folder. [Results](results.md)
 - **Trials.** Each value after `:::` is one run. `{}` marks where it goes,
   otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold
   several arguments. The runs share one upload, can use several machines at

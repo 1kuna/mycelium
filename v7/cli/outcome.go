@@ -333,7 +333,7 @@ func explain(ctx context.Context, c *client.Client, j contract.Job, limit int) s
 // explainAll gives each failed command's own explanation, so its reader need
 // not ask status and then logs. Reading back is a courtesy: a job that can't
 // be read keeps the wait's reason.
-func explainAll(ctx context.Context, c *client.Client, ended []outcome, states []contract.WaitState, summary bool) ([]outcome, string) {
+func explainAll(ctx context.Context, c *client.Client, ended []outcome, states []contract.WaitState) ([]outcome, string) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	n := min(len(ended), readBack)
@@ -357,7 +357,7 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, states [
 		}
 		budget := limit / n
 		if j.FanOut != nil {
-			pieces, codes := pieceFailures(ctx, c, j, budget, summary, false)
+			pieces, codes := pieceFailures(ctx, c, j, budget, true, false)
 			text := strings.Replace(out[i].text, oneLine(j.Reason), oneLine(pieceReason(j, codes)), 1)
 			out[i].text = clauses("\n", text, pieces)
 			continue
@@ -365,10 +365,7 @@ func explainAll(ctx context.Context, c *client.Client, ended []outcome, states [
 		if reportedExit(j) == nil && j.StartedAt == nil && j.Starts == 0 && j.ExecutionCause == nil && j.Attempt == 0 {
 			continue
 		}
-		if summary {
-			budget = summaryLogLimit(j.Spec, budget)
-		}
-		head, detail := failedCommandOutcome(ctx, c, j, budget, len(out) == 1)
+		head, detail := failedCommandOutcome(ctx, c, j, summaryLogLimit(j.Spec, budget), len(out) == 1)
 		out[i].text = clauses("\n", strings.TrimPrefix(head, j.ID+" "), detail)
 	}
 	return out, overflow.report("", overflowBytes)
@@ -421,7 +418,7 @@ func pieceFailures(ctx context.Context, c *client.Client, parent contract.Job, l
 		}
 		budget := limit / n
 		if summary {
-			budget = summaryLogLimit(j.Spec, budget)
+			budget = summaryLogLimit(parent.Spec, summaryLogLimit(j.Spec, budget))
 		}
 		if filesReturned {
 			j = afterFileReturn(j)
@@ -552,7 +549,7 @@ func withOutput(ctx context.Context, c *client.Client, diagnostic io.Writer, out
 		if err != nil || j.FanOut != nil || j.State != contract.StateSucceeded {
 			continue
 		}
-		head, detail, note := commandOutcome(ctx, c, j, outcomeBytes/len(ids))
+		head, detail, note := commandOutcome(ctx, c, j, summaryLogLimit(j.Spec, outcomeBytes/len(ids)))
 		if note != "" {
 			fmt.Fprintln(diagnostic, note)
 		}

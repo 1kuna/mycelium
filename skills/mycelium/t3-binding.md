@@ -23,7 +23,7 @@ myce notify set ORCHESTRATOR_TARGET --project PROJECT < receiver-url-file
 Registration stores the URL without sending a test wake. Use public HTTPS.
 Private receivers need the operator's `--notify-allow`. Repeat registration
 to rotate the URL and retry outstanding notifications. If a wake is missing,
-use `myce wait --summary JOB_ID` for the result. Fleet operators can run
+use `myce wait JOB_ID` for the result. Fleet operators can run
 `myce health --summary` for retry counts by event and last failure code.
 The queue retries automatically with the original delivery ID.
 
@@ -88,5 +88,5 @@ Duplicates and out-of-order delivery are possible, so deduplicate by
 For `receiver_http_409`, check the receiver's durable record for the same
 `delivery_id`. If it already accepted that event, return 2xx on replay
 without triggering another wake. Otherwise resolve the conflict and let
-the queue retry. Use `myce wait --summary JOB_ID` to get the result while
+the queue retry. Use `myce wait JOB_ID` to get the result while
 the receiver recovers.

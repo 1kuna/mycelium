@@ -419,7 +419,7 @@ const waitNotice = "Waiting. " + waitPromise + "\n"
 func wait(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "wait")
 	timeout := f.Duration("timeout", 0, "maximum wait, including downloads (default: no time limit)")
-	summary := f.Bool("summary", false, "print compact outcomes with details only for failures")
+	summary := f.Bool("summary", false, "for several job IDs, print totals with details only for failures")
 	verbose := f.Bool("verbose", false, "show state and retry notices; keep waiting through holds")
 	outDir := f.String("out", "", "fetch verified results from succeeded jobs into DIR")
 	f.Usage = func() {
@@ -440,6 +440,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if *summary && *verbose {
 		return fail(2, "--summary and --verbose cannot be combined")
 	}
+	compact := *summary && f.NArg() > 1
 	if *timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeoutCause(ctx, *timeout, errWaitTimeout)
@@ -474,7 +475,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
 		}
 		if !*verbose {
-			if !*summary && f.NArg() == 1 {
+			if f.NArg() == 1 {
 				progress.show(s.err, w)
 			} else if !progress.announced && !w.State.Terminal() && w.Stall == nil && len(waitActions(w)) == 0 {
 				progress.announced = true
@@ -500,7 +501,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
 		}
-		details, overflow := explainAll(ctx, c, ended, endStates, *summary)
+		details, overflow := explainAll(ctx, c, ended, endStates)
 		failures := append(outcomeLines(details), overflow)
 		stalled := ""
 		if action.stalled > 0 {
@@ -513,7 +514,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 
 	verdict := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
-	if !*summary && len(succeeded) == 1 && !failed && f.NArg() == 1 {
+	if len(succeeded) == 1 && !failed && f.NArg() == 1 {
 		verdict = succeeded[0] + " succeeded"
 	}
 	outcome := verdict
@@ -536,7 +537,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 				break
 			}
 		}
-		if f.NArg() > 1 && !*summary && !*verbose && !failed && len(downloadErrors) == 0 {
+		if f.NArg() > 1 && !compact && !*verbose && !failed && len(downloadErrors) == 0 {
 			outcome = fmt.Sprintf("%d succeeded. Verified %d %s.", len(succeeded), files, plural(files, "file"))
 		} else {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
@@ -575,8 +576,8 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	// Once the jobs and file transfers settle, log readback is best effort.
 	if !*verbose && ctx.Err() == nil {
-		ended, overflow = explainAll(ctx, c, ended, endStates, *summary)
-		if !*summary && *outDir == "" {
+		ended, overflow = explainAll(ctx, c, ended, endStates)
+		if !compact && *outDir == "" {
 			outcome = withOutput(ctx, c, s.err, outcome, succeeded, f.NArg() == 1)
 		}
 	}
@@ -609,7 +610,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			return fail(1, "%s", strings.Join(failures, "\n"))
 		}
 		return nil
-	case *summary && failed: // preserve the existing summary's stdout counts
+	case compact && failed: // preserve batch summary's stdout counts
 		if _, err := fmt.Fprintln(s.out, outcome); err != nil {
 			return &exitError{2, err}
 		}

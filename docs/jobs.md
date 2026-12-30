@@ -332,7 +332,7 @@ ran more than once, an `[attempt N]` line comes where the next attempt begins.
 It sends queue requests of up to 256 IDs each. It exits 0 on success, 1 on failure
 or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
 interruption and 5 for a hold you need to fix or when only
-[stalled jobs](../skills/mycelium/references/waiting.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
+[stalled jobs](../skills/mycelium/references/waiting-detail.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
 wait with the same IDs. `myce status JOB --history` prints retained execution
 history as JSON.
 

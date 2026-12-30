@@ -171,7 +171,7 @@ func commandProject(root string, loose bool) (string, string, []string, error) {
 	}
 	var note string
 	if name == "" {
-		name, note = "default", "no project found. Using default. For project data run from its checkout"
+		name, note = "default", "using project default"
 	}
 	return name, note, append(hints, name), nil
 }

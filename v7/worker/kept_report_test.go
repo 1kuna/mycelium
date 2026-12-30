@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -12,6 +14,59 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 )
+
+func TestFailedCommandSkipsOnlyEmptyReturnedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name, marker, edit string
+		attempt            int
+		wantArchive        bool
+	}{
+		{name: "nothing to return", attempt: 1},
+		{name: "ignored output notice", attempt: 1, marker: "ignored/\n", wantArchive: true},
+		{name: "empty edited file", attempt: 1, edit: "edited.txt", wantArchive: true},
+		{name: "empty retry masks earlier archive", attempt: 2, wantArchive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			ref := contract.AttemptRef{Job: ref1.Job, Attempt: tc.attempt}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, func(l *contract.Launch) {
+				l.Outputs = map[string]string{contract.WrittenFiles: "results"}
+				l.KeepOnFailure = []contract.KeepFile{{Path: contract.WrittenFiles}, {Path: "report.txt"}}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref, contract.PhaseRunning), false)
+			dir := h.runner.spec(0).Dirs.Work
+			var archive bytes.Buffer
+			tw := tar.NewWriter(&archive)
+			if tc.edit != "" {
+				if err := tw.WriteHeader(&tar.Header{Name: tc.edit, Mode: 0600}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tw.WriteHeader(&tar.Header{Name: ".myce-left", Mode: 0600, Size: int64(len(tc.marker))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write([]byte(tc.marker)); err != nil {
+				t.Fatal(err)
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for name, data := range map[string][]byte{contract.WrittenFiles: archive.Bytes(), "report.txt": nil} {
+				if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.runner.proc(0).exit(contract.Exit{Code: 7})
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			res, _ := h.api.result()
+			_, keptArchive := res.Kept[contract.WrittenFiles]
+			if keptArchive != tc.wantArchive || res.Kept["report.txt"].SHA256 == "" || res.ExitCode == nil || *res.ExitCode != 7 {
+				t.Fatalf("unexpected failed attempt: %+v", res)
+			}
+		})
+	}
+}
 
 func TestFailedCommandReportsUnkeptFile(t *testing.T) {
 	for _, tc := range []struct {
