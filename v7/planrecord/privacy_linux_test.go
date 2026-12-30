@@ -308,3 +308,27 @@ func TestPlanRecordingRejectsUnapprovedOutput(t *testing.T) {
 		t.Fatalf("unapproved frame reached disk: bytes=%d err=%v rejected=%d", n, err, w.rejected)
 	}
 }
+
+func TestPlanRecordingRejectsPoolNameCollisions(t *testing.T) {
+	for _, name := range []string{"cpu", "ram", "card"} {
+		for _, field := range []string{"Device.ID", "DiskVolume.ID"} {
+			t.Run(field+"/"+name, func(t *testing.T) {
+				s := fixture(1)
+				m := &s.Machines[0]
+				if field == "Device.ID" {
+					m.Inventory.Devices = []contract.Device{{ID: name, Platform: "cuda"}}
+				} else {
+					m.Sample.Disk = []contract.DiskVolume{{ID: name}}
+				}
+				raw := Frame{Input: s}
+				if _, got := newProjector().frame(raw); got != field {
+					t.Fatalf("rejection field = %q, want %q", got, field)
+				}
+				w := &writer{days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+				if n, err := w.write(s.Now, raw); n != 0 || err != nil || w.rejected != 1 || w.file != nil {
+					t.Fatalf("collision reached disk: bytes=%d err=%v rejected=%d", n, err, w.rejected)
+				}
+			})
+		}
+	}
+}

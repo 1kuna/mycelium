@@ -212,11 +212,14 @@ func readyID(p projector, s string) string {
 }
 
 func resource(p projector, s string) string {
-	switch s {
-	case "", "cpu", "ram", "card":
+	if s == "" || fixedPoolName(s) {
 		return s
 	}
 	return rankedID(p, s, "d", p.slots)
+}
+
+func fixedPoolName(s string) bool {
+	return s == "cpu" || s == "ram" || s == "card"
 }
 
 func parity(p projector, s string) string {
@@ -507,8 +510,16 @@ func (p projector) frame(frame Frame) (Frame, string) {
 			machines[machine.ID] = true
 		}
 		for _, d := range machine.Inventory.Devices {
+			if fixedPoolName(d.ID) {
+				return Frame{}, "Device.ID"
+			}
 			if d.ID != "" {
 				slots[d.ID] = true
+			}
+		}
+		for _, volume := range machine.Sample.Disk {
+			if fixedPoolName(volume.ID) {
+				return Frame{}, "DiskVolume.ID"
 			}
 		}
 		for _, key := range machine.ActiveBuilds() {
