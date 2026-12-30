@@ -28,6 +28,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/internal/startup"
 	"mycelium/v7/learn"
+	"mycelium/v7/planrecord"
 	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
@@ -41,18 +42,19 @@ import (
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB          string         // the queue database
-	Standby     *StandbyConfig // send every commit through a log that other machines can hold; nil keeps the queue to itself
-	Leaves      *StandbyConfig // how those machines are reached when Standby is turned off
-	FileStore   FileStoreConfig
-	Clock       contract.Clock
-	Retention   time.Duration // file retention, 72 h by default; 0 keeps everything
-	NASRoot     string        // shared inputs, when set
-	Hook        string        // health hook executable
-	Planner     string        // ignored legacy setting
-	Shadow      string        // ignored legacy setting
-	NotifyAllow []string      // receivers besides public HTTPS
-	API         api.Options
+	DB               string         // the queue database
+	Standby          *StandbyConfig // send every commit through a log that other machines can hold; nil keeps the queue to itself
+	Leaves           *StandbyConfig // how those machines are reached when Standby is turned off
+	FileStore        FileStoreConfig
+	Clock            contract.Clock
+	Retention        time.Duration // file retention, 72 h by default; 0 keeps everything
+	NASRoot          string        // shared inputs, when set
+	Hook             string        // health hook executable
+	Planner          string        // ignored legacy setting
+	Shadow           string        // ignored legacy setting
+	PlanRecordingDir string        // optional private directory for replay inputs
+	NotifyAllow      []string      // receivers besides public HTTPS
+	API              api.Options
 }
 
 // QueueNode is a running queue authority and its HTTP surface.
@@ -87,7 +89,15 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // Open opens the queue where this machine runs it. It takes s over.
 func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}, standing: s, standby: s.node}
+	if cfg.PlanRecordingDir != "" {
+		recorder, err := planrecord.Open(cfg.PlanRecordingDir, cfg.API.Release)
+		if err != nil {
+			log.Printf("queue: plan recording is off: %v", err)
+		}
+		n.pictures.Recorder = recorder
+	}
 	if err := n.open(); err != nil {
+		n.closePlanRecorder()
 		return nil, errors.Join(err, s.Release())
 	}
 	return n, nil
@@ -462,7 +472,18 @@ func (n *QueueNode) Serving() {
 	}
 }
 
-func (n *QueueNode) Close() error { return errors.Join(n.Queue.Close(), n.standing.Release()) }
+func (n *QueueNode) Close() error {
+	err := n.Queue.Close()
+	n.closePlanRecorder()
+	return errors.Join(err, n.standing.Release())
+}
+
+func (n *QueueNode) closePlanRecorder() {
+	if r := n.pictures.Recorder; r != nil {
+		r.Close()
+		n.pictures.Recorder = nil
+	}
+}
 
 // HandOver lets another machine run the queue at once, where one can, instead
 // of once it notices that this one stopped.

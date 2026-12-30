@@ -1,0 +1,236 @@
+// Package planrecord captures committed planning passes for offline replay.
+package planrecord
+
+import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/ugorji/go/codec"
+	"mycelium/v7/contract"
+)
+
+const (
+	dayLimit   = 2 << 30
+	totalLimit = 6 << 30
+	frameLimit = 4 << 20
+)
+
+var handle = func() *codec.MsgpackHandle {
+	h := new(codec.MsgpackHandle)
+	// Snapshot fields hidden from API JSON still affect decisions.
+	h.TypeInfos = codec.NewTypeInfos([]string{"codec"})
+	h.Canonical = true
+	h.WriteExt = true
+	return h
+}()
+
+// Frame pairs the input with the plan committed by the queue. The queue can
+// add standby and prefetch bookkeeping after the planner returns.
+type Frame struct {
+	Release string
+	Input   contract.Snapshot
+	Plan    contract.Plan
+}
+
+// Read opens a gzip stream of MessagePack frames for sequential decoding.
+// Call Decode with a fresh Frame each time. An interrupted segment can end
+// with an incomplete frame after its otherwise usable prefix.
+func Read(in io.Reader) (*codec.Decoder, io.Closer, error) {
+	stream, err := gzip.NewReader(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	return codec.NewDecoder(stream, handle), stream, nil
+}
+
+type pairing struct {
+	input contract.Snapshot
+	plan  contract.Plan
+}
+
+// Recorder owns one asynchronous writer and one pending slot. The queue's
+// Watch hook supplies immutable views, just as it does for the watch page.
+type Recorder struct {
+	queue    chan pairing
+	done     chan struct{}
+	dropped  atomic.Uint64
+	disabled atomic.Bool
+}
+
+// Open records in an existing private local directory. The caller owns the
+// recorder until the queue has stopped invoking the watch hook.
+func Open(dir, release string) (*Recorder, error) {
+	root, lock, err := openLocal(dir)
+	if err != nil {
+		return nil, err
+	}
+	w := &writer{root: root, days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+	if err := w.measure(lock); err != nil {
+		_ = lock.Close()
+		_ = root.Close()
+		return nil, err
+	}
+	r := &Recorder{queue: make(chan pairing, 1), done: make(chan struct{})}
+	go r.run(w, lock, release)
+	return r, nil
+}
+
+// Offer runs under the queue lock. A busy writer loses the next capture.
+func (r *Recorder) Offer(input contract.Snapshot, plan contract.Plan) {
+	if r.disabled.Load() {
+		return
+	}
+	select {
+	case r.queue <- pairing{input, plan}:
+	default:
+		r.dropped.Add(1)
+	}
+}
+
+func (r *Recorder) Close() {
+	close(r.queue)
+	<-r.done
+}
+
+func (r *Recorder) run(w *writer, lock *os.File, release string) {
+	defer close(r.done)
+	defer w.root.Close()
+	defer lock.Close()
+	defer func() {
+		if recover() != nil {
+			// A codec panic may contain planner data. Leave it out of logs.
+			log.Print("queue: plan recording stopped after an encoder panic")
+		}
+		r.disabled.Store(true)
+		if w.file != nil {
+			_ = w.file.Close()
+		}
+		log.Printf("queue: plan recording closed: %d frames, %d bytes, %d drops", w.frames, w.total, r.dropped.Load())
+	}()
+	for pair := range r.queue {
+		at := time.Now().UTC() // disk budgets follow the host day, not the planner clock
+		size, err := w.write(at, Frame{release, pair.input, pair.plan})
+		if err != nil {
+			log.Printf("queue: plan recording stopped: %v", err)
+			return
+		}
+		if size == 0 {
+			r.dropped.Add(1)
+		}
+		if size > 0 && (w.frames == 1 || w.frames%1024 == 0) {
+			log.Printf("queue: plan recording: %d frames, %d bytes in latest frame, %d bytes today, %d drops",
+				w.frames, size, w.days[w.day], r.dropped.Load())
+		}
+	}
+}
+
+type writer struct {
+	root                 *os.Root
+	file                 *os.File
+	buf                  bytes.Buffer
+	stream               *gzip.Writer
+	day                  string
+	days                 map[string]int64
+	total, frames        int64
+	dayLimit, totalLimit int64
+}
+
+func (w *writer) measure(dir *os.File) error {
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		day, _, valid := strings.Cut(name, "_")
+		if !valid || !strings.HasSuffix(name, ".mpk.gz") {
+			return errors.New("plan recording requires its own directory")
+		}
+		if _, err := time.Parse(time.DateOnly, day); err != nil {
+			return errors.New("invalid plan recording segment name")
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+			return errors.New("plan recording segment is not private")
+		}
+		w.days[day] += info.Size()
+		w.total += info.Size()
+	}
+	return nil
+}
+
+func (w *writer) write(at time.Time, frame Frame) (int, error) {
+	day := at.Format(time.DateOnly)
+	budget := min(frameLimit, w.dayLimit-w.days[day], w.totalLimit-w.total)
+	if budget <= 0 {
+		return 0, nil
+	}
+	w.buf.Reset()
+	compressed := &boundedWriter{out: &w.buf, left: budget}
+	if w.stream == nil {
+		stream, err := gzip.NewWriterLevel(compressed, gzip.BestSpeed)
+		if err != nil {
+			return 0, err
+		}
+		w.stream = stream
+	} else {
+		w.stream.Reset(compressed)
+	}
+	// A large input is cheap to discard, even if it compresses well.
+	raw := &boundedWriter{out: w.stream, left: 8 * frameLimit}
+	if err := errors.Join(codec.NewEncoder(raw, handle).Encode(&frame), w.stream.Close()); err != nil {
+		if raw.exceeded || compressed.exceeded {
+			return 0, nil
+		}
+		return 0, errors.New("could not encode plan recording frame")
+	}
+	if w.day != day {
+		if w.file != nil {
+			if err := w.file.Close(); err != nil {
+				return 0, err
+			}
+		}
+		name := fmt.Sprintf("%s_%d.mpk.gz", day, at.UnixNano())
+		file, err := w.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		w.file, w.day = file, day
+	}
+	n, err := w.file.Write(w.buf.Bytes())
+	w.days[day] += int64(n)
+	w.total += int64(n)
+	if err == nil {
+		w.frames++
+	}
+	return n, err
+}
+
+var errFrameLimit = errors.New("plan recording frame exceeds its budget")
+
+type boundedWriter struct {
+	out      io.Writer
+	left     int64
+	exceeded bool
+}
+
+func (w *boundedWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.left {
+		w.exceeded = true
+		return 0, errFrameLimit
+	}
+	n, err := w.out.Write(p)
+	w.left -= int64(n)
+	return n, err
+}
