@@ -560,12 +560,8 @@ computer's name, then the login password, once. It opens the right settings
 page for anything only a person can do and moves on when macOS reports it
 done. Run it again at any time; it changes only what differs.
 
-If the Mac will move to another network, include that network in the setup.
-Use DHCP Ethernet or save the destination Wi-Fi while the existing connection
-still works. Keep the old Wi-Fi saved until a test over the new Wi-Fi proves
-remote SSH and access to the queue and any required storage. For a Wi-Fi-only
-change, arrange for the Mac itself to revert the new network if it can't
-reach those services. An SSH session may drop before it can restore access.
+Before moving the Mac, save the destination Wi-Fi while the current
+connection still works, or arrange for Ethernet at the destination.
 
 After that the root helper checks the Mac at every start, every five minutes
 and after each worker update. It keeps:
@@ -588,25 +584,11 @@ and why, and what a person must do. When a repair needs a restart, the helper
 stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
 restarts and lends again. It never replaces a hold somebody else placed.
 
-Remote Login provides SSH on reachable networks. Before moving a Mac away
-from its queue, configure private routes for SSH, the queue and storage.
-Use a system service for any VPN needed before login, and keep a separate
-recovery path. From a different network, check SSH with `sudo -n id -u`,
-then have the worker run a job that uses its usual storage after it restarts.
-
-On a Mac that lists both settings in `pmset -g cap`, `autorestart` is for a
-power loss while it was running. `autorestartatconnect` is for connecting
-power. macOS can switch one off when the other is enabled, so dedicated mode
-keeps the power-loss setting. Test a clean shutdown and reconnect separately
-before relying on a Mac to start when plugged in after a move.
-
-Root access covers system administration. Privacy approvals are per app.
-An administrator can approve Full Disk Access during setup, or use
-[user-approved device management][mac-pppc] to grant it to a specific binary
-using its code requirement. Apple reserves permissions such as screen
-capture, camera and microphone for user approval.
-
-[mac-pppc]: https://support.apple.com/guide/deployment/privacy-preferences-policy-control-payload-dep38df53c2a/web
+On a Mac that lists both settings in `pmset -g cap`, the installed manual
+describes `autorestart` as power-loss recovery and `autorestartatconnect` as
+starting when power is connected. Dedicated mode keeps `autorestart` enabled.
+A clean shutdown followed by reconnection is a separate test. Check it on the
+Mac before relying on automatic startup after a move.
 
 The login password is stored once, in the root-only file macOS itself uses for
 automatic login. Jobs run under other accounts, or under Seatbelt, which can't
