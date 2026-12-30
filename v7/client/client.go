@@ -435,9 +435,16 @@ func (r request) queueUnavailable(err error) bool {
 
 func (c *Client) watchedAttempt(ctx context.Context, r request, read func(*http.Response) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	if r.path != "/api/ping" {
+	if r.path == "/api/ping" {
+		defer cancel(nil)
+	} else {
+		done := make(chan struct{})
+		defer func() {
+			cancel(nil)
+			<-done
+		}()
 		go func() {
+			defer close(done)
 			if err := c.watch(ctx, r); err != nil {
 				cancel(err)
 			}

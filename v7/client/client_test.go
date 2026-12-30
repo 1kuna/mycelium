@@ -311,6 +311,43 @@ func TestWaitRecoversAfterStall(t *testing.T) {
 	}
 }
 
+func TestCallWaitsForItsProgressWatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		probing, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		send := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/ping" {
+				close(probing)
+				<-r.Context().Done()
+				close(cancelled)
+				<-release
+				return nil, r.Context().Err()
+			}
+			<-probing
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+		c, err := New(Config{Queue: "http://127.0.0.1", HTTP: &http.Client{Transport: send}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			if err := c.Call(t.Context(), http.MethodGet, "/api/test", nil, nil); err != nil {
+				t.Error(err)
+			}
+		}()
+		<-cancelled
+		synctest.Wait()
+		select {
+		case <-returned:
+			t.Error("request returned before its progress watch stopped")
+		default:
+		}
+		close(release)
+		<-returned
+	})
+}
+
 func TestWaitHTTPFailures(t *testing.T) {
 	for _, status := range []int{401, 404, 408, 429, 500, 501, 502, 503, 504} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
