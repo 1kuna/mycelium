@@ -546,9 +546,9 @@ func (s *Store) admitLocked(size uint64, result bool) (string, uint64, error) {
 	}
 	floor := normalFloor
 	if result {
-		// Leave room for the queue database and filesystem metadata. All
+		// Keep half for the queue database and other programs. All
 		// ordinary and result uploads still share the same reservations.
-		floor = min(floor, 256*mib)
+		floor /= 2
 	}
 	above := free - min(free, floor)
 	if free >= floor && above >= need {

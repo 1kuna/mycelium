@@ -2262,9 +2262,8 @@ rule back if it is gone.
 Each worker's storage reservation governs its admission (see
 [the worker storage reservation](#v7-worker-storage-reservation)). New file
 uploads to the queue must fit above its disk floor. Once a worker reports
-that an attempt has exited, its result uploads can use space below that
-floor while leaving at least 256 MiB free for the queue and filesystem,
-or the configured floor if it is smaller.
+that an attempt has exited, its result uploads can use up to half of that
+floor. The other half stays free for the queue and other programs.
 
 Inspect checkpoint evidence with `myce status JOB_ID --history`.
 
