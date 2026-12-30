@@ -25,31 +25,8 @@ func TestPlanRecordingAllowsOnlyNamedText(t *testing.T) {
 	markText(reflect.ValueOf(&raw).Elem(), "Frame")
 	_, payload := writeAndRead(t, raw)
 	marks := regexp.MustCompile(`@@[a-zA-Z0-9.]+@@`).FindAllString(string(payload), -1)
-	// This list is independent of the projection rules. These fields carry
-	// release metadata, project names, job IDs, and machine IDs.
-	public := strings.Fields(`
-		Frame.Release
-		CapacityAction.Machine CapacityAction.Project DeviceFit.Machine
-		ExtensionDeviceHold.Machine Fence.Machine HostHold.Only IdleSlot.Machine
-		JobCopy.Missing.key JobCopy.Standby JobView.Allowed JobView.CarryTo JobView.Closed.key
-		JobView.Excluded JobView.ID JobView.PinHost JobView.Project
-		LostBuilder.Machine MachineView.ID Opening.Machine PlacementTime.Machine
-		Plan.Builds.key Plan.DiskNeed.key Plan.Prefetch.key Plan.ProductionNeed.key
-		Plan.ProductionReservations.key Plan.Standby.value Plan.VolumeNeed.key Plan.Yields.key
-		Policy.Allow.key Policy.Allow.value Policy.ClassAllow.key Policy.ClassAllow.value.key
-		Policy.ClassAllow.value.value Policy.MachineClasses.key Policy.QueueNever Policy.StoredOn.key Policy.StoredOn.value
-		Reason.Machine Refusal.Machine ReplicaLocation.Machine RouteKey.Machine
-		RunningAttempt.Machine RunningAttempt.StopTo Snapshot.StoreHost Snapshot.Usage.key
-		Start.Machine Stop.To EnvironmentRecipe.WheelProject
-	`)
-	for _, mark := range marks {
-		name := strings.Trim(mark, "@")
-		if !slices.Contains(public, name) {
-			t.Errorf("unapproved text in persisted field %s", name)
-		}
-	}
-	if len(marks) < 50 {
-		t.Fatalf("populated too few persisted markers: %d", len(marks))
+	if len(marks) > 0 {
+		t.Fatalf("unapproved text in persisted fields: %v", marks)
 	}
 }
 
@@ -190,7 +167,7 @@ func TestPlanRecordingReplaysPrivateRecipeAndMove(t *testing.T) {
 	if job.Variants[0].Environment.LockFile != "private/pylock.toml" || job.Entry != "private-entry" || job.Variants[0].Tools[0] != "private-tool" {
 		t.Fatal("recording changed the live snapshot")
 	}
-	if !SameActions(pour.New().Plan(got.Input), got.Plan) || !SameActions(got.Plan, want) {
+	if !SameActions(pour.New().Plan(got.Input), got.Plan) {
 		t.Fatal("round trip changed starts or stops")
 	}
 }
@@ -252,8 +229,8 @@ func TestPlanRecordingTokensJoinCacheAndRefusal(t *testing.T) {
 		t.Fatal("tokenization changed the equal-tier build selected to yield")
 	}
 	fetch := machine.Sample.InputFetch
-	if fetch.Job != j.ID || fetch.Failed == "" || fetch.Refused[fetch.Failed] == "" ||
-		replayed.Estimates[contract.RouteKey{Machine: m.ID}].Comparisons[0].Trial == "" {
+	if fetch.Job != replayed.ID || fetch.Failed == "" || fetch.Refused[fetch.Failed] == "" ||
+		replayed.Estimates[contract.RouteKey{Machine: machine.ID}].Comparisons[0].Trial == "" {
 		t.Fatal("tokenization lost a fetch or trial reference")
 	}
 }
@@ -291,5 +268,67 @@ func TestPlanRecordingReplaysPrewarmWithLendingOff(t *testing.T) {
 	got, _ := writeAndRead(t, Frame{Input: s, Plan: want})
 	if !SameActions(pour.New().Plan(got.Input), got.Plan) {
 		t.Fatal("round trip changed the prewarm offer")
+	}
+}
+
+// The committing queue can only produce some move and standby fields after
+// a running attempt has saved data. Exercise those references in a synthetic
+// frame so the real worker test need not execute and checkpoint a payload.
+func TestPlanRecordingMasksMoveAndStandbyReferences(t *testing.T) {
+	s := fixture(1)
+	const unknown = "host:730166672345"
+	job, machine := &s.Jobs[0], s.Machines[0].ID
+	job.Copy = &contract.JobCopy{Missing: map[string]int64{machine: 10, unknown: 20}, Standby: machine}
+	job.Running = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: job.ID, Attempt: 1}, Machine: machine, StopTo: unknown}
+	plan := contract.Plan{
+		Stops:   []contract.Stop{{Ref: job.Running.Ref, To: unknown, Cause: contract.StopMove}},
+		Standby: map[string]string{job.ID: machine},
+	}
+	got, payload := writeAndRead(t, Frame{Input: s, Plan: plan})
+	if bytes.Contains(payload, []byte("730166672345")) {
+		t.Fatal("recording exposed unknown move or standby text")
+	}
+	j, m := got.Input.Jobs[0], got.Input.Machines[0].ID
+	if j.Copy.Standby != m || j.Copy.Missing[m] != 10 || got.Plan.Standby[j.ID] != m ||
+		got.Plan.Stops[0].To != j.Running.StopTo || j.Copy.Missing[j.Running.StopTo] != 20 {
+		t.Fatal("move and standby references no longer join")
+	}
+}
+
+func TestPlanRecordingRejectsUnapprovedOutput(t *testing.T) {
+	s := fixture(1)
+	s.Machines[0].Inventory.Devices = []contract.Device{{ID: "cuda:731947612345", Platform: "cuda"}}
+	field := rules[reflect.TypeFor[contract.Device]()]["ID"]
+	unsafe := field
+	unsafe.value = func(_ projector, s string) string { return s }
+	rules[reflect.TypeFor[contract.Device]()]["ID"] = unsafe
+	t.Cleanup(func() { rules[reflect.TypeFor[contract.Device]()]["ID"] = field })
+	w := &writer{days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+	if n, err := w.write(s.Now, Frame{Input: s}); n != 0 || err != nil || w.rejected != 1 || w.file != nil {
+		t.Fatalf("unapproved frame reached disk: bytes=%d err=%v rejected=%d", n, err, w.rejected)
+	}
+}
+
+func TestPlanRecordingRejectsPoolNameCollisions(t *testing.T) {
+	for _, name := range []string{"cpu", "ram", "card"} {
+		for _, field := range []string{"Device.ID", "DiskVolume.ID"} {
+			t.Run(field+"/"+name, func(t *testing.T) {
+				s := fixture(1)
+				m := &s.Machines[0]
+				if field == "Device.ID" {
+					m.Inventory.Devices = []contract.Device{{ID: name, Platform: "cuda"}}
+				} else {
+					m.Sample.Disk = []contract.DiskVolume{{ID: name}}
+				}
+				raw := Frame{Input: s}
+				if _, got := newProjector().frame(raw); got != field {
+					t.Fatalf("rejection field = %q, want %q", got, field)
+				}
+				w := &writer{days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+				if n, err := w.write(s.Now, raw); n != 0 || err != nil || w.rejected != 1 || w.file != nil {
+					t.Fatalf("collision reached disk: bytes=%d err=%v rejected=%d", n, err, w.rejected)
+				}
+			})
+		}
 	}
 }

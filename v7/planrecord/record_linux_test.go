@@ -1,6 +1,7 @@
 package planrecord
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -51,10 +52,7 @@ func privateDir(t *testing.T) string {
 
 func TestPlanRecordingReplaysLearnedPricesAndDenyAll(t *testing.T) {
 	dir := privateDir(t)
-	r, err := Open(dir, "test-release")
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := Open(dir)
 	snap := fixture(500)
 	want := pour.New().Plan(snap)
 	if !slices.ContainsFunc(want.Starts, func(st contract.Start) bool {
@@ -88,13 +86,13 @@ func TestPlanRecordingReplaysLearnedPricesAndDenyAll(t *testing.T) {
 	if err := decode.Decode(&frame); err != nil {
 		t.Fatal(err)
 	}
-	if frame.Release != "test-release" || frame.Input.StoreHost != snap.StoreHost || !frame.Input.Now.Equal(snap.Now) || frame.Input.Jobs[1].Allowed == nil {
+	if frame.Input.StoreHost == snap.StoreHost || frame.Input.StoreHost != frame.Input.Machines[0].ID || !frame.Input.Now.Equal(snap.Now) || frame.Input.Jobs[1].Allowed == nil {
 		t.Fatal("recorded frame lost planner inputs")
 	}
-	if got := pour.New().Plan(frame.Input); !SameActions(got, want) {
+	if got := pour.New().Plan(frame.Input); !SameActions(got, frame.Plan) {
 		t.Fatalf("replayed plan changed: %d starts versus %d, %d reasons versus %d", len(got.Starts), len(want.Starts), len(got.Reasons), len(want.Reasons))
 	}
-	if !SameActions(frame.Plan, want) {
+	if len(frame.Plan.Starts) != len(want.Starts) || frame.Plan.Starts[0].Machine != frame.Input.Machines[1].ID {
 		t.Fatal("recording changed the committed plan")
 	}
 	if err := decode.Decode(new(Frame)); !errors.Is(err, io.EOF) {
@@ -116,7 +114,7 @@ func TestPlanRecordingCapsIncludePriorSegments(t *testing.T) {
 		t.Fatal("two writers opened the same recording directory")
 	}
 	s := fixture(2)
-	frame := Frame{Release: "fixture", Input: s, Plan: pour.New().Plan(s)}
+	frame := Frame{Input: s, Plan: pour.New().Plan(s)}
 	w := &writer{root: root, days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	size, err := w.write(at, frame)
@@ -146,10 +144,7 @@ func TestPlanRecordingCapsIncludePriorSegments(t *testing.T) {
 
 func TestPlanRecordingSamplesQuietPassesAndDropsWhenBusy(t *testing.T) {
 	dir := privateDir(t)
-	r, err := Open(dir, "test-release")
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := Open(dir)
 	s := fixture(2)
 	r.Offer(s, contract.Plan{})
 	s.Now = s.Now.Add(time.Second)
@@ -175,10 +170,7 @@ func TestPlanRecordingSamplesQuietPassesAndDropsWhenBusy(t *testing.T) {
 }
 
 func TestPlanRecordingClosesDuringOffers(t *testing.T) {
-	r, err := Open(privateDir(t), "test-release")
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := Open(privateDir(t))
 	started, done := make(chan struct{}), make(chan struct{})
 	s := fixture(2)
 	plan := pour.New().Plan(s)
@@ -196,4 +188,154 @@ func TestPlanRecordingClosesDuringOffers(t *testing.T) {
 	if r.written == 0 {
 		t.Fatal("close did not drain the recorder")
 	}
+}
+
+func TestPlanRecordingStartupAndCloseWithBlockedDisk(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	opened := make(chan *Recorder, 1)
+	go func() {
+		opened <- startRecorder("unused", func(string) (*os.Root, *os.File, error) {
+			close(entered)
+			<-release
+			return nil, nil, errors.New("blocked disk fixture")
+		})
+	}()
+	var r *Recorder
+	select {
+	case r = <-opened:
+	case <-time.After(closeLimit):
+		t.Fatal("recorder startup waited for the filesystem")
+	}
+	<-entered
+	r.Offer(fixture(1), contract.Plan{})
+	start := time.Now()
+	r.Close()
+	if elapsed := time.Since(start); elapsed > closeLimit+500*time.Millisecond || !r.disabled.Load() {
+		t.Fatalf("recorder shutdown did not abandon blocked disk after %v", elapsed)
+	}
+}
+
+func TestPlanRecordingDropsIncompleteMember(t *testing.T) {
+	dir := privateDir(t)
+	root, lock, err := openLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	defer lock.Close()
+	w := &writer{root: root, days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+	s := fixture(1)
+	frame := Frame{Input: s, Plan: pour.New().Plan(s)}
+	first, err := w.write(s.Now, frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := w.write(s.Now.Add(time.Second), frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := os.ReadFile(w.file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tail := range []int{1, next / 2, next - 1, next} {
+		decode, stream, err := Read(bytes.NewReader(payload[:first+tail]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Frame
+		if err := decode.Decode(&got); err != nil || !SameActions(pour.New().Plan(got.Input), got.Plan) {
+			t.Fatalf("lost intact frame before %d trailing bytes: %v", tail, err)
+		}
+		if tail == next {
+			if err := decode.Decode(new(Frame)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := decode.Decode(new(Frame)); !errors.Is(err, io.EOF) {
+			t.Fatalf("%d trailing bytes: want EOF, got %v", tail, err)
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPlanRecordingRejectsLargeFrameBeforeProjection(t *testing.T) {
+	w := &writer{days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, sizes := range [][2]int{{maxFrameJobs + 1, 1}, {1, maxFrameHosts + 1}, {maxFrameJobs, maxFrameHosts}} {
+		frame := Frame{Input: contract.Snapshot{
+			Jobs: make([]contract.JobView, sizes[0]), Machines: make([]contract.MachineView, sizes[1]),
+		}}
+		if size, err := w.write(now, frame); size != 0 || err != nil || w.projector.key != "" || w.stream != nil {
+			t.Fatalf("oversize frame reached setup: size=%d err=%v", size, err)
+		}
+	}
+}
+
+func BenchmarkPlanRecording450Jobs(b *testing.B) {
+	dir := b.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		b.Fatal(err)
+	}
+	root, lock, err := openLocal(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer root.Close()
+	defer lock.Close()
+	s := fixture(450)
+	for i := range 3 {
+		m := s.Machines[0]
+		m.ID = fmt.Sprintf("extra-%d", i)
+		s.Machines = append(s.Machines, m)
+		for j := range s.Jobs {
+			s.Jobs[j].Estimates[contract.RouteKey{Machine: m.ID}] = s.Jobs[j].Estimates[contract.RouteKey{Machine: "first"}]
+		}
+	}
+	f := Frame{Input: s, Plan: pour.New().Plan(s)}
+	w := &writer{root: root, days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
+	b.ReportAllocs()
+	var size int
+	for b.Loop() {
+		size, err = w.write(s.Now, f)
+		if err != nil || size == 0 {
+			b.Fatalf("write returned %d bytes: %v", size, err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(size), "encoded-B/frame")
+	if err := w.file.Close(); err != nil {
+		b.Fatal(err)
+	}
+}
+
+func TestPlanRecordingStartsWithFullDirectory(t *testing.T) {
+	dir := privateDir(t)
+	const segments = 48
+	for i := range segments {
+		file, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("2026-01-01_%d%s", i, suffix)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Logical sizes only; populate the directory without writing 6 GiB.
+		if err := errors.Join(file.Truncate(totalLimit/segments), file.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	r := Open(dir)
+	opened := time.Since(start)
+	r.Offer(fixture(1), contract.Plan{})
+	r.Close()
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != segments {
+		t.Fatalf("full recording directory grew: %d entries, %v", len(entries), err)
+	}
+	t.Logf("open with %d sparse segments totaling 6 GiB: %v; open through close: %v", segments, opened, time.Since(start))
 }

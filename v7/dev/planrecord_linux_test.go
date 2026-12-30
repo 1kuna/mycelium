@@ -1,10 +1,16 @@
 package dev
 
 import (
+	"bytes"
+	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,5 +111,198 @@ func TestPlanRecordingLeavesQueueGrantsUnchanged(t *testing.T) {
 	t.Logf("%d committed queue passes, %d starts, %d compressed bytes", passes, starts, info.Size())
 	if starts == 0 {
 		t.Fatal("recording missed the grant")
+	}
+}
+
+func TestPlanRecordingMasksAuthoredSelectors(t *testing.T) {
+	const (
+		marker   = "private_fixture_"
+		host     = marker + "registered"
+		project  = marker + "project"
+		selector = "https://example.invalid/" + marker + "unregistered"
+	)
+	dir := filepath.Join(t.TempDir(), "recording")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clock := contract.NewFakeClock(time.Date(2026, 1, 2, 10, 20, 30, 0, time.UTC))
+	n, err := NewQueue(QueueConfig{
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, PlanRecordingDir: dir,
+		API: api.Options{Release: marker + "release", Local: &contract.CompactLocal{Host: host}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeNode := sync.OnceValue(n.Close)
+	defer func() { _ = closeNode() }()
+
+	policy := fmt.Sprintf(`version: 1
+extension_device_holds:
+  - machine: %q
+    identity: %q
+    digest: %q
+projects:
+  %q:
+    allowed_machines: [%q, %q]
+    stored_on: [%q]
+    classes: {experiment: {allowed_machines: [%q, %q]}}
+machines:
+  %q: {classes: [experiment]}
+  %q: {classes: [production]}
+queue: {never: [%q]}
+`, selector, marker+"held_device", strings.Repeat("a", 64), project, host, selector, selector, host, selector, host, selector, selector)
+	if _, err := n.Queue.SetPolicy(t.Context(), []byte(policy), 0); err != nil {
+		t.Fatal(err)
+	}
+	inv := contract.Inventory{
+		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}},
+		LogicalCPUs: 8, RAMBytes: 32 << 30, Fingerprint: marker + "fingerprint",
+		Tools:   []string{marker + "worker_tool"},
+		Devices: []contract.Device{{ID: marker + "device", Platform: marker + "device_type"}},
+	}
+	report := func(seq uint64) {
+		t.Helper()
+		clock.Advance(5 * time.Second)
+		_, err := n.Queue.Checkin(t.Context(), contract.Checkin{
+			Machine: host, Session: marker + "session", Version: marker + "worker_version",
+			Ledger: marker + "ledger", LedgerComplete: true, Inventory: &inv,
+			Ready: []string{
+				marker + "recipe",
+				"qualified:" + strings.Repeat("b", 64) + "/linux/amd64/cpu/-731947612345",
+				"check_failed:" + strings.Repeat("c", 64) + "/linux/amd64/cpu/731947612346",
+				"qualified:" + strings.Repeat("d", 64) + "/os_segment_marker/arch_segment_marker/platform_segment_marker/731947612347",
+				"qualified:" + strings.Repeat("e", 64) + "/linux/amd64/cpu/0/cuda:731947612348",
+			}, Cached: []string{marker + "cache", "files/" + strings.Repeat("f", 64)},
+			Sample: contract.Sample{
+				At: clock.Now(), Sequence: seq, FreeCPUs: 8,
+				Owner: contract.OwnerPresence{OwnerHere: true, OnExternal: true},
+				Disk:  []contract.DiskVolume{{ID: "cuda:731947612349", TotalBytes: 32 << 30, FreeBytes: 32 << 30, RoomBytes: 32 << 30}},
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 32 << 30}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Queue.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report(1)
+	if _, err := n.Queue.SetHostOff(t.Context(), contract.HostOff{Machine: host, Action: "hold", Hold: &contract.HostHold{
+		Reason: marker + "hold", Until: clock.Now().Add(time.Hour),
+		Only: []string{project + "/experiment", marker + "hold_project", "*/interactive"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := n.Queue.Submit(t.Context(), contract.SubmitRequest{Spec: contract.Spec{
+		Name: marker + "job", Project: project, SubmissionKey: marker + "submission",
+		Run:              contract.RunSpec{Command: []string{"true", marker + "argument"}},
+		Needs:            contract.ResourceNeeds{CPUCores: 1, MemoryGB: 1},
+		AllowedMachines:  []string{host, selector},
+		ExcludedMachines: []string{selector},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := n.Queue.Submit(t.Context(), contract.SubmitRequest{Spec: contract.Spec{
+		Name: marker + "pinned", Project: project, SubmissionKey: marker + "pinned",
+		Run:      contract.RunSpec{Command: []string{"true"}},
+		Needs:    contract.ResourceNeeds{CPUCores: 1, MemoryGB: 1},
+		Advanced: &contract.Advanced{Pin: &contract.Pin{Host: host, Reason: marker + "pin"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seq := uint64(2); seq <= 8; seq++ {
+		report(seq)
+	}
+	got, err := n.Queue.Job(t.Context(), job.ID)
+	if err != nil || got.Machine != host {
+		t.Fatalf("authored selectors prevented the real grant: machine=%q err=%v", got.Machine, err)
+	}
+	if err := closeNode(); err != nil {
+		t.Fatal(err)
+	}
+	segments, err := filepath.Glob(filepath.Join(dir, "*.mpk.gz"))
+	if err != nil || len(segments) != 1 {
+		t.Fatalf("got %d segments: %v", len(segments), err)
+	}
+	file, err := os.Open(segments[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	plain, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := io.ReadAll(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Search the pieces as well. A parser that copies only an index,
+	// digest, or one variant segment must still fail this test.
+	for _, piece := range []string{
+		marker, "_segment_marker", "73194761234",
+		strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64),
+		strings.Repeat("d", 64), strings.Repeat("e", 64), strings.Repeat("f", 64),
+	} {
+		if bytes.Contains(payload, []byte(piece)) {
+			t.Fatal("recording contains authored text or one segment of it")
+		}
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	reader, stream, err := planrecord.Read(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	var tested, testedPin bool
+	for {
+		var frame planrecord.Frame
+		if err := reader.Decode(&frame); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if !planrecord.SameActions(pour.New().Plan(frame.Input), frame.Plan) {
+			t.Fatal("masked real queue pass chose different actions")
+		}
+		for _, j := range frame.Input.Jobs {
+			if len(frame.Input.Machines) != 1 {
+				continue
+			}
+			m := frame.Input.Machines[0]
+			if j.ID == pinned.ID {
+				if j.PinHost != m.ID || !slices.Equal(j.Allowed, []string{m.ID}) {
+					t.Fatal("masking broke the host pin")
+				}
+				testedPin = true
+			}
+			if j.ID != job.ID {
+				continue
+			}
+			p := frame.Input.Policy
+			if frame.Input.StoreHost != m.ID ||
+				len(j.Excluded) != 1 || len(j.Allowed) != 1 || j.Allowed[0] != m.ID ||
+				len(p.ExtensionDeviceHolds) != 1 || p.ExtensionDeviceHolds[0].Machine != j.Excluded[0] ||
+				!slices.Contains(p.Allow[j.Project], j.Excluded[0]) ||
+				!slices.Contains(p.StoredOn[j.Project], j.Excluded[0]) ||
+				!slices.Contains(p.ClassAllow[j.Project][j.Class], m.ID) ||
+				!slices.Contains(p.QueueNever, j.Excluded[0]) || j.Closed[j.Excluded[0]] == "" ||
+				m.Holds.Blocking(j.Project, j.Class) != nil || m.Holds.Blocking(j.Project, "ci") == nil ||
+				m.Sample.Owner.OwnerHere || m.Sample.Owner.OnExternal {
+				t.Fatal("masking broke selector joins or retained owner data")
+			}
+			tested = true
+		}
+	}
+	if !tested || !testedPin {
+		t.Fatal("recording missed the submitted selector or pin fixture")
 	}
 }

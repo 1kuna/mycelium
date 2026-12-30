@@ -2,6 +2,7 @@ package planrecord
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 
@@ -41,5 +42,8 @@ func openLocal(dir string) (root *os.Root, lock *os.File, err error) {
 	default:
 		return root, lock, errors.New("plan recording requires a supported local filesystem")
 	}
-	return root, lock, unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return root, lock, fmt.Errorf("cannot lock recording directory: %w", err)
+	}
+	return root, lock, nil
 }

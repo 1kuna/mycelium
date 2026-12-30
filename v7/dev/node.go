@@ -90,11 +90,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}, standing: s, standby: s.node}
 	if cfg.PlanRecordingDir != "" {
-		recorder, err := planrecord.Open(cfg.PlanRecordingDir, cfg.API.Release)
-		if err != nil {
-			log.Printf("queue: plan recording is off: %v", err)
-		}
-		n.pictures.Recorder = recorder
+		n.pictures.Recorder = planrecord.Open(cfg.PlanRecordingDir)
 	}
 	if err := n.open(); err != nil {
 		n.closePlanRecorder()
