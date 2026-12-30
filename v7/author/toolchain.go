@@ -409,14 +409,18 @@ var pixiPlatforms = map[string]contract.ExecutionTarget{"linux-64": {OS: "linux"
 // lockTargets are the machine kinds a Pixi manifest was solved for.
 func lockTargets(manifest []byte) []contract.ExecutionTarget {
 	var m struct {
-		Workspace, Project struct{ Platforms []string }
+		Workspace, Project struct{ Platforms []any }
 	}
 	if toml.Unmarshal(manifest, &m) != nil {
 		return nil
 	}
 	var out []contract.ExecutionTarget
 	for _, p := range append(m.Workspace.Platforms, m.Project.Platforms...) {
-		if t, ok := pixiPlatforms[p]; ok {
+		name, _ := p.(string)
+		if custom, ok := p.(map[string]any); ok {
+			name, _ = custom["platform"].(string)
+		}
+		if t, ok := pixiPlatforms[name]; ok && !slices.Contains(out, t) {
 			out = append(out, t)
 		}
 	}

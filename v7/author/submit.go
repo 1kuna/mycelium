@@ -102,6 +102,13 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if p.Native == nil && len(p.Targets) == 0 && production(p.Spec) {
 		return nil, refusal(64, "entry_invalid: "+productionTargets)
 	}
+	lockErr := attachLock(&p.Environment, root)
+	var inferredTargets []contract.ExecutionTarget
+	if lockErr == nil && p.discovery == nil && p.Native == nil && p.Extension == "" && p.ExtensionDigest == "" &&
+		len(p.Targets) == 0 && p.Environment.Backend == "pixi" {
+		inferredTargets = lockTargets(p.Environment.Files["pixi.toml"])
+		p.Targets = inferredTargets
+	}
 	if o.OS != "" {
 		narrowed, err := narrowTargets(p.Targets, o.OS)
 		if errors.Is(err, errTargetSystem) {
@@ -172,7 +179,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		Profile string
 		Args    []string
 	}{string(p.canonical), args})
-	if o.OS != "" {
+	if o.OS != "" || len(inferredTargets) != 0 {
 		pl.intent = digest([]any{pl.intent, p.Targets})
 	}
 	if renamed {
@@ -208,7 +215,6 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		pl.intent = digest([]any{pl.intent, returnScript, returnSizes, ExtraMiB, ShortListLength, d.keep, d.makes, d.outputs})
 	}
 	// Uploaded lock bytes are intent: an edited lock is a new submission.
-	lockErr := attachLock(&p.Environment, root)
 	if e := p.Environment; e.Backend == "npm" && e.LockFile != "" && e.Files != nil {
 		var validationErr error
 		if p.Native == nil && p.Extension == "" && p.ExtensionDigest == "" {
