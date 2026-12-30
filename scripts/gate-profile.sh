@@ -22,6 +22,10 @@ failed() {
       printf 'gate %s %s: exit %s\n' "$mode" "$phase" "$status" >> "$GATE_FAILURE_REPORT"
     fi
   fi
+  if [[ $status != 0 ]]; then
+    printf '\nWhat failed:\n' >&2
+    cat "$GATE_FAILURE_REPORT" >&2
+  fi
 }
 trap failed EXIT
 for tool in go git python3 uv; do
