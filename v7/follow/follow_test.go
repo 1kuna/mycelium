@@ -477,6 +477,46 @@ func TestARestartedDonorKeepsItsLoans(t *testing.T) {
 	}
 }
 
+func TestDonorRestartKeepsEnvironmentUntilRenewal(t *testing.T) {
+	root := t.TempDir()
+	recipe := contract.EnvironmentRecipe{Binary: "tool", Files: map[string][]byte{"extension/tool": []byte("borrowed tool")}}
+	state := filepath.Join(root, "donor")
+	cache := func() *env.Cache { return env.New(filepath.Join(root, "cache"), nil, nil).(*env.Cache) }
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	before := serveFor(ctx, Lend{State: state, Envs: cache()}, unsaid)
+	var p prepared
+	if err := before.call(ctx, routePrepare, prepareAsk{Recipe: recipe}, &p); err != nil || p.Loan == "" {
+		t.Fatalf("prepare loan: %+v, %v", p, err)
+	}
+	tool := filepath.Join(p.Dir, "bin", "tool")
+	if _, err := os.ReadFile(tool); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	restarted := cache()
+	endGrace := ProtectPreviousLoans(t.Context(), state, restarted)
+	defer endGrace()
+	after := serve(t, Lend{State: state, Envs: restarted})
+	_ = restarted.Remove(t.Context(), p.Key)
+	if got, err := os.ReadFile(tool); err != nil || string(got) != "borrowed tool" {
+		t.Fatalf("borrower lost its tool before it could renew: %q, %v", got, err)
+	}
+	loans := []Loan{{p.Loan, p.Key}}
+	if err := after.renew(t.Context(), loans); err != nil {
+		t.Fatal(err)
+	}
+	endGrace()
+	if err := restarted.Remove(t.Context(), p.Key); err == nil {
+		t.Fatal("the renewed loan did not keep the environment")
+	}
+	giveBack(after, loans)
+	if err := restarted.Remove(t.Context(), p.Key); err != nil {
+		t.Fatalf("returning the loan did not allow eviction: %v", err)
+	}
+}
+
 // A donor that is gone for good ends the job as lost, never as an answer.
 func TestLostDonorEndsTheJob(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)

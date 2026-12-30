@@ -51,7 +51,7 @@ func TestIdleUVDownloadsMakeRoomDuringAttemptRecovery(t *testing.T) {
 	model := &shelf{entry: contract.CacheEntry{Key: "model", Volume: root, Bytes: mib}}
 	sweep.Register(model)
 	files.Read(sweep, "model", time.Minute, mib)
-	release := c.HoldRecovered()
+	release := c.HoldRecovered(nil)
 	defer release()
 
 	// The recovered command holds its installed packages. An installer may
@@ -153,7 +153,7 @@ func TestInterruptedUVDownloadEviction(t *testing.T) {
 			}
 			c, _, _ := newCache(t)
 			c.root = root
-			release := c.HoldRecovered()
+			release := c.HoldRecovered(nil)
 			defer release()
 			detached := c.evictedDownloadEntries()
 			if want := min(step, 2*buckets-step); len(detached) != want {
@@ -311,7 +311,7 @@ func TestPruneRemovesOnlyUnownedPartialDownloads(t *testing.T) {
 		}
 	}
 
-	release := c.HoldRecovered()
+	release := c.HoldRecovered(nil)
 	prune(t.Context())
 	check("recovered attempt", true)
 	release()

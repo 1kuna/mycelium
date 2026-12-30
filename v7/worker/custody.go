@@ -46,6 +46,7 @@ type record struct {
 	DeleteTree           bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
 	PrivateData          bool                      `json:"private_data,omitempty"`
 	EnvironmentView      *contract.EnvironmentView `json:"environment_view,omitempty"`
+	EnvironmentHolds     []string                  `json:"environment_holds,omitzero"` // nil when local holds are unknown
 	PublicEnvironment    string                    `json:"public_environment,omitempty"`
 	RetainedImages       []string                  `json:"retained_images,omitempty"`
 	ImageViews           []string                  `json:"image_views,omitempty"`
@@ -474,7 +475,11 @@ func (w *worker) recover(ctx context.Context) error {
 			if rec.EnvironmentView != nil && rec.EnvironmentView.Method != "" && rec.PublicEnvironment != "" {
 				images = append(images, rec.PublicEnvironment)
 			}
-			holds[rec.Ref] = w.cfg.Envs.HoldRecovered(images...)
+			keys := rec.EnvironmentHolds
+			if rec.Custody == nil || slices.Contains(keys, "") {
+				keys = nil
+			}
+			holds[rec.Ref] = w.cfg.Envs.HoldRecovered(keys, images...)
 		}
 	}
 	w.mu.Lock()

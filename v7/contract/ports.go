@@ -718,8 +718,8 @@ const (
 type Environments interface {
 	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // caller releases Activation.HeldKeys, including on error
 	Release(keys ...string)
-	RecoverBuilds(ctx context.Context)         // clear unfinished image builds in the background
-	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
+	RecoverBuilds(ctx context.Context)                       // clear unfinished image builds in the background
+	HoldRecovered(keys []string, imageKeys ...string) func() // nil keys keep all legacy environments
 	PruneRetired(ctx context.Context) error
 	Ready(inv Inventory) []string           // keys present and current check verdicts
 	AttemptFailures(inv Inventory) []string // in-memory negative verdicts only, no disk access

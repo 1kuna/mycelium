@@ -73,6 +73,23 @@ type lends struct {
 // machine by then, and its jobs have what they need of the environment.
 const unsaid = 75 * time.Second
 
+const donorIdentityFile = "donor.json"
+
+// ProtectPreviousLoans must run before a restarted donor's cache can be swept.
+// Borrowers have one ordinary loan lifetime to renew their individual holds.
+func ProtectPreviousLoans(ctx context.Context, state string, cache *env.Cache) func() {
+	if _, err := os.Stat(filepath.Join(state, donorIdentityFile)); errors.Is(err, os.ErrNotExist) {
+		return func() {}
+	}
+	ctx, cancel := context.WithTimeout(ctx, unsaid)
+	release := sync.OnceFunc(cache.HoldLoans())
+	context.AfterFunc(ctx, release)
+	return func() {
+		cancel()
+		release()
+	}
+}
+
 type file struct {
 	path, sha string
 }
@@ -102,7 +119,7 @@ func Serve(ctx context.Context, l Lend) error {
 }
 
 func serveWithLoanDuration(ctx context.Context, l Lend, loanDuration time.Duration) error {
-	id, err := body.LoadIdentity(filepath.Join(l.State, "donor.json"))
+	id, err := body.LoadIdentity(filepath.Join(l.State, donorIdentityFile))
 	if err != nil {
 		return err
 	}

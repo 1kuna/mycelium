@@ -38,38 +38,49 @@ func (c *Cache) publishedEnvironments() ([]string, error) {
 	return published, nil
 }
 
-// HoldRecovered protects legacy environments and the recorded public images
-// until custody settles. The legacy record lacks a list of individual keys.
-// The worker takes these holds before enabling its sweep or accepting grants.
-func (c *Cache) HoldRecovered(publicKeys ...string) func() {
-	c.mu.Lock()
-	c.recovered++
-	c.mu.Unlock()
-	if c.public != nil {
-		c.public.mu.Lock()
-		for _, key := range publicKeys {
-			c.public.inUse[key]++
-		}
-		c.public.mu.Unlock()
-	}
-	if c.project != nil {
-		c.project.mu.Lock()
-		for _, key := range publicKeys {
-			c.project.inUse[key]++
-		}
-		c.project.mu.Unlock()
-	}
+// HoldRecovered restores preparation holds before the worker starts sweeping.
+// Older records protect the whole ordinary cache and their recorded images.
+func (c *Cache) HoldRecovered(keys []string, imageKeys ...string) func() {
+	images := append(append([]string{}, keys...), imageKeys...)
+	return releaseTogether(c.holdRecovered(keys), c.public.holdRecovered(images), c.project.holdRecovered(images))
+}
+
+// HoldLoans protects installed environments until borrowers can renew after
+// the donor restarts. Renewed loans take their own individual holds.
+func (c *Cache) HoldLoans() func() {
+	return releaseTogether(c.holdRecovered(nil), c.public.holdRecovered(nil), c.project.holdRecovered(nil))
+}
+
+func releaseTogether(holds ...func()) func() {
 	return func() {
-		if c.public != nil {
-			c.public.Release(publicKeys...)
+		for _, release := range holds {
+			release()
 		}
-		if c.project != nil {
-			c.project.Release(publicKeys...)
-		}
+	}
+}
+
+func (c *Cache) holdRecovered(keys []string) func() {
+	if c == nil {
+		return func() {}
+	}
+	c.mu.Lock()
+	if keys == nil {
+		c.recovered++
+	}
+	for _, key := range keys {
+		c.inUse[key]++
+	}
+	c.mu.Unlock()
+	return func() {
 		c.mu.Lock()
-		c.recovered--
-		c.notifyUsersChanged()
-		c.mu.Unlock()
+		defer c.mu.Unlock()
+		if keys == nil {
+			c.recovered--
+			c.notifyUsersChanged()
+		}
+		for _, key := range keys {
+			c.release(key)
+		}
 	}
 }
 

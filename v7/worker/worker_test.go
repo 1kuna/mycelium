@@ -2223,10 +2223,10 @@ func TestRestartHoldsAdoptedPublicImage(t *testing.T) {
 	h.stop()
 	h.w.wg.Wait()
 
-	key, idle := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	key, idle, projectKey := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
 	cache := filepath.Join(h.root, "cache", "environments")
-	for _, k := range []string{key, idle} {
-		image := filepath.Join(cache, "public", "envs-v2", k)
+	for k, scope := range map[string]string{key: "public", idle: "public", projectKey: "project-wheels"} {
+		image := filepath.Join(cache, scope, "envs-v2", k)
 		if err := os.MkdirAll(image, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -2243,6 +2243,10 @@ func TestRestartHoldsAdoptedPublicImage(t *testing.T) {
 		t.Fatalf("attempt custody: %+v, %v", recs, err)
 	}
 	rec := recs[0]
+	if rec.EnvironmentHolds == nil || len(rec.EnvironmentHolds) != 0 {
+		t.Fatalf("launch without an environment did not record an empty set: %v", rec.EnvironmentHolds)
+	}
+	rec.EnvironmentHolds = []string{projectKey}
 	rec.PublicEnvironment = key
 	rec.EnvironmentView = &contract.EnvironmentView{Method: "overlayfs"}
 	if err := writeRecord(h.root, rec); err != nil {
@@ -2250,19 +2254,22 @@ func TestRestartHoldsAdoptedPublicImage(t *testing.T) {
 	}
 	h.runner.adopt[ref1] = live
 	sweep := &registeredCaches{}
-	h.envs = env.New(cache, sweep, h.runner)
+	h.envs = env.NewWithProjectWheels(cache, sweep, h.runner, nil, nil)
 	h.boot()
 	if !h.phase(ref1, contract.PhaseRunning)() {
 		t.Fatal("attempt was not adopted")
 	}
-	var public contract.Evictable
+	var public, project contract.Evictable
 	for _, owner := range sweep.owners {
 		if slices.ContainsFunc(owner.Entries(), func(e contract.CacheEntry) bool { return e.Key == key }) {
 			public = owner
 		}
+		if slices.ContainsFunc(owner.Entries(), func(e contract.CacheEntry) bool { return e.Key == projectKey }) {
+			project = owner
+		}
 	}
-	if public == nil {
-		t.Fatal("the public cache was not registered for eviction")
+	if public == nil || project == nil {
+		t.Fatal("the image caches were not registered for eviction")
 	}
 	if err := public.Remove(t.Context(), key); err == nil {
 		t.Fatal("the adopted attempt's public image was evicted")
@@ -2270,17 +2277,128 @@ func TestRestartHoldsAdoptedPublicImage(t *testing.T) {
 	if err := public.Remove(t.Context(), idle); err != nil {
 		t.Fatalf("unrelated public image was held: %v", err)
 	}
+	if err := project.Remove(t.Context(), projectKey); err == nil {
+		t.Fatal("the adopted attempt's project image was evicted")
+	}
 
 	h.cycle()
 	live.exit(contract.Exit{})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
-	h.until(func() bool {
-		return slices.ContainsFunc(public.Entries(), func(e contract.CacheEntry) bool { return e.Key == key && !e.InUse })
-	}, false)
-	if err := public.Remove(t.Context(), key); err != nil {
-		t.Fatalf("adopted attempt's image hold survived release: %v", err)
+	for k, owner := range map[string]contract.Evictable{key: public, projectKey: project} {
+		h.until(func() bool {
+			return slices.ContainsFunc(owner.Entries(), func(e contract.CacheEntry) bool { return e.Key == k && !e.InUse })
+		}, false)
+		if err := owner.Remove(t.Context(), k); err != nil {
+			t.Fatalf("adopted attempt's image hold survived release: %v", err)
+		}
+	}
+}
+
+type sharedSidecarCache struct{ contract.Environments }
+
+func (e sharedSidecarCache) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	act, err := e.Environments.Prepare(ctx, req)
+	if err != nil {
+		return act, err
+	}
+	req.Recipe = contract.EnvironmentRecipe{Binary: "helper",
+		Files: map[string][]byte{"extension/helper": []byte("helper")}}
+	sidecar, err := e.Environments.Prepare(ctx, req)
+	act.HeldKeys = append(act.HeldKeys, sidecar.HeldKeys...)
+	return act, err
+}
+
+func TestRestartRestoresSharedEnvironmentHolds(t *testing.T) {
+	for _, kind := range []string{"current", "legacy", "incomplete"} {
+		t.Run(kind, func(t *testing.T) {
+			h := makeHarness(t)
+			root := filepath.Join(h.root, "cache")
+			before := env.New(root, nil, h.runner)
+			h.envs = sharedSidecarCache{before}
+			h.boot()
+			recipe := func(name string) contract.EnvironmentRecipe {
+				return contract.EnvironmentRecipe{Binary: name,
+					Files: map[string][]byte{"extension/" + name: []byte(name)}}
+			}
+			idle, err := before.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe("idle")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before.Release(idle.HeldKeys...)
+			launch := func(l *contract.Launch) {
+				main := recipe("main")
+				l.Variant.Environment = &main
+			}
+			refs := []contract.AttemptRef{ref1, ref2}
+			for i, ref := range refs {
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, launch)}})
+				h.cycle()
+				h.until(h.phase(ref, contract.PhaseRunning), false)
+				h.runner.adopt[ref] = h.runner.proc(i)
+			}
+			h.stop()
+			h.w.wg.Wait()
+			recs, err := readRecords(h.root)
+			if err != nil || len(recs) != len(refs) {
+				t.Fatalf("read custody: %d records, %v", len(recs), err)
+			}
+			keys := []string{env.RecipeKey(recipe("main")), env.RecipeKey(recipe("helper"))}
+			for _, rec := range recs {
+				if !slices.Equal(rec.EnvironmentHolds, keys) {
+					t.Fatalf("custody recorded holds %v, want %v", rec.EnvironmentHolds, keys)
+				}
+				switch kind {
+				case "legacy":
+					rec.EnvironmentHolds = nil
+				case "incomplete":
+					rec.EnvironmentHolds = []string{keys[0], ""}
+				}
+				if err := writeRecord(h.root, rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sweep := files.NewSweeper(0)
+			h.envs = env.New(root, sweep, h.runner)
+			h.boot()
+			for _, ref := range refs {
+				if !h.phase(ref, contract.PhaseRunning)() {
+					t.Fatalf("%v was not adopted", ref)
+				}
+			}
+			trim := func(held bool) {
+				t.Helper()
+				if err := sweep.Trim(t.Context(), root, true); err != nil {
+					t.Fatal(err)
+				}
+				for name, key := range map[string]string{"main": keys[0], "helper": keys[1], "idle": idle.Key} {
+					path := filepath.Join(root, "envs-v2", key, "bin", name)
+					got, err := os.ReadFile(path)
+					if held && (name != "idle" || kind != "current") {
+						if err != nil || string(got) != name {
+							t.Fatalf("reader lost %s: %q, %v", name, got, err)
+						}
+					} else if !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("idle %s survived eviction: %v", name, err)
+					}
+				}
+			}
+			trim(true)
+			for i, ref := range refs {
+				h.runner.adopt[ref].exit(contract.Exit{})
+				h.until(func() bool { res, ok := h.api.result(); return ok && res.Ref == ref }, false)
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref, Action: contract.ActRelease}}})
+				h.cycle()
+				h.untilReleased(ref, false)
+				h.until(func() bool {
+					return slices.ContainsFunc(h.envs.Entries(), func(e contract.CacheEntry) bool {
+						return e.Key == keys[0] && e.InUse == (i == 0)
+					})
+				}, false)
+				trim(i == 0)
+			}
+		})
 	}
 }
 

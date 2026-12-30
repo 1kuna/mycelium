@@ -141,8 +141,8 @@ func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
 		recipe := contract.EnvironmentRecipe{Key: "shared", Build: []string{exe}}
 		old := filepath.Join(cache.envDir(recipe.Key), markerFile)
 		mustWrite(t, old, []byte(`{"key":"shared","backend":"pixi"}`), 0600)
-		first := sync.OnceFunc(cache.HoldRecovered())
-		last := sync.OnceFunc(cache.HoldRecovered())
+		first := sync.OnceFunc(cache.HoldRecovered(nil))
+		last := sync.OnceFunc(cache.HoldRecovered(nil))
 		defer first()
 		defer last()
 

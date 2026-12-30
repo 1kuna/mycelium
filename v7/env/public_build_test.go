@@ -1296,6 +1296,13 @@ func TestPrivateExtensionKeepsSharedMainHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	input := filepath.Join(shared.Dir, "extension", "input")
+	checkReader := func() {
+		t.Helper()
+		if got, err := os.ReadFile(input); err != nil || string(got) != "fixture" {
+			t.Fatalf("running shared job lost its input: %q, %v", got, err)
+		}
+	}
 	target := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
 	x := &contract.Extension{Digest: "fixture", Variants: []contract.ExtensionVariant{{
 		Target: target, Setup: []string{"setup"}, Environments: map[string]contract.EnvironmentRecipe{"helper": sidecar},
@@ -1309,9 +1316,8 @@ func TestPrivateExtensionKeepsSharedMainHold(t *testing.T) {
 	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, setupErr) {
 		t.Fatalf("extension setup error = %v, want %v", err, setupErr)
 	}
-	if err := c.Remove(t.Context(), shared.Key); err == nil {
-		t.Fatal("failed private setup released the shared main environment")
-	}
+	_ = c.Remove(t.Context(), shared.Key)
+	checkReader()
 	for _, entry := range c.public.Entries() {
 		if entry.Key == sidecarKey && entry.InUse {
 			t.Fatal("failed private setup leaked its sidecar hold")
@@ -1329,15 +1335,17 @@ func TestPrivateExtensionKeepsSharedMainHold(t *testing.T) {
 		t.Fatal("evicted the image still held by the private extension's sidecar")
 	}
 	c.Release(private.HeldKeys...)
-	if err := c.Remove(t.Context(), shared.Key); err == nil {
-		t.Fatal("releasing the private extension evicted the shared main environment")
-	}
+	_ = c.Remove(t.Context(), shared.Key)
+	checkReader()
 	if err := c.public.Remove(t.Context(), sidecarKey); err != nil {
 		t.Fatalf("releasing the private extension leaked its sidecar hold: %v", err)
 	}
 	c.Release(shared.HeldKeys...)
 	if err := c.Remove(t.Context(), shared.Key); err != nil {
 		t.Fatalf("releasing the shared activation did not enable eviction: %v", err)
+	}
+	if _, err := os.Stat(input); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("released shared input still exists: %v", err)
 	}
 }
 

@@ -54,7 +54,9 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 			p = &follow.Lacks{Prober: p, Why: why}
 		}
 		open := append(append([]string{tree}, n.ReadRoots...), n.ExecRoots...)
+		forgetPreviousLoans := follow.ProtectPreviousLoans(ctx, state, environments)
 		go func() {
+			defer forgetPreviousLoans()
 			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: environments, Version: cfg.Version,
 				Tree: tree, Hidden: append(credentials, outside(hidden, tree)...),
 				Report: func(ctx context.Context, b contract.Body) error {
