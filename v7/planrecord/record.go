@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,15 +68,17 @@ type Recorder struct {
 	done     chan struct{}
 	disabled atomic.Bool
 
-	// Only Offer touches these until Close has stopped all offers.
+	// Close excludes sends before it closes the channel. An offer never
+	// waits for this lock.
+	mu        sync.Mutex
+	closed    bool
 	seen      uint64
 	skipped   uint64
 	lastQuiet time.Time
 	written   uint64 // published when the writer exits
 }
 
-// Open records in an existing private local directory. The caller owns the
-// recorder until the queue has stopped invoking the watch hook.
+// Open records in an existing private local directory.
 func Open(dir, release string) (*Recorder, error) {
 	root, lock, err := openLocal(dir)
 	if err != nil {
@@ -95,6 +98,13 @@ func Open(dir, release string) (*Recorder, error) {
 // Offer runs under the queue lock. Offer starts and stops at every pass
 // and sample quieter passes. A busy writer loses the next capture.
 func (r *Recorder) Offer(input contract.Snapshot, plan contract.Plan) {
+	if !r.mu.TryLock() {
+		return
+	}
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
 	r.seen++
 	if r.disabled.Load() {
 		return
@@ -113,7 +123,12 @@ func (r *Recorder) Offer(input contract.Snapshot, plan contract.Plan) {
 }
 
 func (r *Recorder) Close() {
-	close(r.queue)
+	r.mu.Lock()
+	if !r.closed {
+		r.closed = true
+		close(r.queue)
+	}
+	r.mu.Unlock()
 	<-r.done
 	log.Printf("queue: plan recording closed: %d frames, %d skips, %d drops", r.written, r.skipped, r.seen-r.skipped-r.written)
 }

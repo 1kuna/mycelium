@@ -481,7 +481,6 @@ func (n *QueueNode) Close() error {
 func (n *QueueNode) closePlanRecorder() {
 	if r := n.pictures.Recorder; r != nil {
 		r.Close()
-		n.pictures.Recorder = nil
 	}
 }
 

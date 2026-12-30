@@ -174,3 +174,27 @@ func TestPlanRecordingSamplesQuietPassesAndDropsWhenBusy(t *testing.T) {
 		t.Fatalf("start passes did not bypass sampling: %+v", next)
 	}
 }
+
+func TestPlanRecordingClosesDuringOffers(t *testing.T) {
+	r, err := Open(privateDir(t), "test-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, done := make(chan struct{}), make(chan struct{})
+	s := fixture(2)
+	plan := pour.New().Plan(s)
+	go func() {
+		defer close(done)
+		r.Offer(s, plan)
+		close(started)
+		for range 100 {
+			r.Offer(s, plan)
+		}
+	}()
+	<-started
+	r.Close()
+	<-done
+	if r.written == 0 {
+		t.Fatal("close did not drain the recorder")
+	}
+}
