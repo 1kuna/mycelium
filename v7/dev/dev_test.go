@@ -188,6 +188,42 @@ func useDevCLI(t *testing.T) {
 	t.Setenv("V7DEV_AS_MYCE", "1")
 }
 
+func TestDevReturnPreservesCallerDeletion(t *testing.T) {
+	useDevCLI(t)
+	t.Chdir(t.TempDir())
+	var out, notices bytes.Buffer
+	code := Session(t.Context(), []string{"--workers", "1", "--", "sh", "-ec", `
+git init -q
+printf 'original\n' > answer.txt
+printf 'original\n' > edited.txt
+git add answer.txt edited.txt
+git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+job=$(myce run --lock none --id-only -- sh -ec '
+  grep -Fx original answer.txt
+  echo remote > answer.txt
+  echo remote > edited.txt
+  echo new > new.txt
+')
+echo "submitted $job"
+rm answer.txt
+echo local > edited.txt
+myce wait "$job" --timeout 30s
+test "$(cat edited.txt)" = local
+test "$(cat new.txt)" = new
+aside=".mycelium/results/$job"
+test "$(cat "$aside/edited.txt")" = remote
+if [ -e answer.txt ]; then
+  echo "deleted path recreated with: $(cat answer.txt)" >&2
+  exit 1
+fi
+test "$(cat "$aside/answer.txt")" = remote
+`}, nil, &out, &notices)
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, &out, &notices)
+	}
+	t.Log(out.String())
+}
+
 func TestDevPortableTrackedOnly(t *testing.T) {
 	useDevCLI(t)
 	t.Chdir(t.TempDir())

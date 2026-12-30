@@ -330,6 +330,10 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 			prior, e := os.Lstat(target)
 			if errors.Is(e, fs.ErrNotExist) {
 				e = nil
+				// A path the job received may have been deleted here
+				// while it ran. Keep the result alongside other edits.
+				_, named := r.Spec.Files[name]
+				agree = !named && len(r.sentBlob(ctx, name, home)) == 0
 			} else if e == nil {
 				agree, same, e = r.replaces(ctx, name, home, target, ref, last, prior)
 			}
@@ -407,15 +411,23 @@ func (r *receipt) replaces(ctx context.Context, name, home, target string, writt
 	if sent, ok := r.Spec.Files[name]; ok {
 		return sent.SHA256 == local.SHA256, false, nil
 	}
-	if home != filepath.FromSlash(name) {
-		return false, false, nil
-	}
-	blob, err := git(ctx, ".", "rev-parse", "--verify", "-q", r.Source.Tree+":"+name).Output()
-	if err != nil {
+	blob := r.sentBlob(ctx, name, home)
+	if len(blob) == 0 {
 		return false, false, nil // the job never had it
 	}
-	now, err := git(ctx, ".", "hash-object", "--", target).Output()
+	now, err := git(ctx, r.root, "hash-object", "--", target).Output()
 	return string(now) == string(blob), false, err
+}
+
+func (r *receipt) sentBlob(ctx context.Context, name, home string) []byte {
+	if r.Source.Tree == "" || home != filepath.FromSlash(name) {
+		return nil
+	}
+	blob, err := git(ctx, r.root, "rev-parse", "--verify", "-q", r.Source.Tree+":"+name).Output()
+	if err != nil {
+		return nil
+	}
+	return blob
 }
 
 // Use an exclusive rename where supported. Older filesystems may reject
