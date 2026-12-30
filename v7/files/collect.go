@@ -157,6 +157,8 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 			return fail("output_contract", "missing", "", err)
 		case info.Mode()&fs.ModeSymlink != 0:
 			return fail("output_contract", "symlink", "", errors.New("an output is a symlink"))
+		case info.IsDir():
+			return fail("output_contract", "not_regular", "", fmt.Errorf("to keep this directory, declare %q with its trailing slash", base+"/"))
 		case !info.Mode().IsRegular():
 			return fail("output_contract", "not_regular", "", errors.New("an output file is not a regular file"))
 		}
