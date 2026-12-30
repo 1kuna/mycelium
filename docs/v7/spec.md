@@ -657,7 +657,9 @@ The job side is the Python helper
   generation, restored before launch. `MYCE_CHECKPOINT_PROTOCOL` is
   `checkpoint-local-files-v1` for `checkpoint: local_files` jobs.
   `MYCE_CHECKPOINT_INTERRUPTION_SECONDS` is the host's measured mean time
-  between interruptions (the helper's save interval uses it).
+  between unexpected host faults for one running attempt. The queue uses
+  recent attempt run time, including time before planned stops, and starts
+  from the helper's two-hour default. Planned stops do not count as losses.
 - A generation is `generation-N/` (N strictly rising) plus `generation.json`
   written last, atomically:
   `{"protocol":"checkpoint-local-files-v1","myce_checkpoint":{"generation":N,"save_seconds":S,"files":{"generation-N/PATH":{"sha256":..,"size_bytes":..}}}}`,

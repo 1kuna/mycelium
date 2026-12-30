@@ -2221,19 +2221,23 @@ func (q *Queue) shownSince(from contract.AttemptRef, before int) (n int64) {
 	return n
 }
 
-// interruption is the machine's measured mean time between interruptions:
-// its lifetime over the attempts it lost or moved, plus one.
+// interruption estimates the running time of one attempt between unexpected
+// host failures. Concurrent attempts each contribute their own run time.
 func (q *Queue) interruption(m *machine) time.Duration {
-	n := 1
-	if q.learned != nil {
-		n += q.learned.Interruptions[m.rec.ID]
-	}
+	// Start with the checkpoint helper's two-hour default as one observation.
+	const prior = 2 * time.Hour
+	run, losses := prior, 1
+	cutoff := q.clock.Now().Add(-RecordRetention)
 	for _, o := range q.obs {
-		if o.Machine == m.rec.ID && o.Form == nil && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
-			n++
+		if o.Machine != m.rec.ID || o.Form != nil || o.Run <= 0 || o.At.Before(cutoff) {
+			continue
+		}
+		run += o.Run
+		if o.Outcome == contract.OutcomeHostFault {
+			losses++
 		}
 	}
-	return q.clock.Now().Sub(m.rec.FirstSeen) / time.Duration(n)
+	return run / time.Duration(losses)
 }
 
 // Placement can use a host sample that has already changed when a grant
