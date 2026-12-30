@@ -3813,7 +3813,16 @@ func TestHostOffWaitUsesMaintenanceAcknowledgement(t *testing.T) {
 }
 
 func TestHostHoldLocalTime(t *testing.T) {
-	loc, err := time.LoadLocation("America/New_York")
+	const zone = "America/New_York"
+	if os.Getenv(hostHoldTZ) == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHostHoldLocalTime$")
+		cmd.Env = append(os.Environ(), hostHoldTZ+"="+zone)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("local time check: %v\n%s", err, out)
+		}
+		return
+	}
+	loc, err := time.LoadLocation(zone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3824,9 +3833,8 @@ func TestHostHoldLocalTime(t *testing.T) {
 	if got, err := holdUntil("2026-11-01T01:30:00-05:00", end.In(loc)); err != nil || !got.Equal(end) {
 		t.Errorf("explicit offset: %v %v", got, err)
 	}
-	deadline := end.In(time.FixedZone("fixture", 0))
-	h := contract.Hold{Code: contract.ReasonMachineOff, Deadline: &deadline}
-	if got := h.SummaryAt(end.Add(-time.Hour)); !strings.Contains(got, end.Local().Format("15:04:05 MST -07:00")) {
+	h := contract.Hold{Code: contract.ReasonMachineOff, Deadline: &end}
+	if got := h.SummaryAt(end.Add(-time.Hour)); !strings.Contains(got, end.In(loc).Format("15:04:05 MST -07:00")) {
 		t.Errorf("missing local zone: %s", got)
 	}
 }
