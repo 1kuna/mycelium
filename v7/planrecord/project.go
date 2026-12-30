@@ -269,6 +269,12 @@ func init() {
 	allow[contract.ExecutionTarget]("Arch", arch)
 	allow[contract.ExecutionTarget]("Platform", platform)
 	allow[contract.Inventory]("Fingerprint", identity)
+	allow[contract.Inventory]("Chassis", func(_ projector, s string) string {
+		if s == "laptop" {
+			return s
+		}
+		return ""
+	})
 	allow[contract.Inventory]("Tools ToolsAsked ToolVersions Features", opaque)
 	allow[contract.Inventory]("Sandbox", sandbox)
 	allow[contract.Inventory]("Role", role)

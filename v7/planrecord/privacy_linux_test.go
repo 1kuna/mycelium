@@ -272,3 +272,24 @@ func TestPlanRecordingDetectsDifferentBuildToYield(t *testing.T) {
 		t.Fatal("replay comparison missed a different build to yield")
 	}
 }
+
+func TestPlanRecordingReplaysPrewarmWithLendingOff(t *testing.T) {
+	s := fixture(1)
+	for i := range s.Machines {
+		s.Machines[i].Prewarm = true
+		s.Machines[i].Inventory.WheelImages = true
+	}
+	s.Machines[0].Inventory.Chassis, s.Machines[0].Lending = "laptop", false
+	s.Machines[0].Environments = map[string]contract.EnvironmentPreparation{
+		"recipe": {State: contract.EnvironmentBuilding},
+	}
+	s.Jobs[0].Variants[0].Environment = &contract.EnvironmentRecipe{Key: "recipe", LockFile: "pylock.toml"}
+	want := pour.New().Plan(s)
+	if len(want.Builds[s.Machines[1].ID]) != 1 {
+		t.Fatal("fixture did not offer prewarm on the second machine")
+	}
+	got, _ := writeAndRead(t, Frame{Input: s, Plan: want})
+	if !SameActions(pour.New().Plan(got.Input), got.Plan) {
+		t.Fatal("round trip changed the prewarm offer")
+	}
+}
