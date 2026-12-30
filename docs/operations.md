@@ -560,6 +560,9 @@ computer's name, then the login password, once. It opens the right settings
 page for anything only a person can do and moves on when macOS reports it
 done. Run it again at any time; it changes only what differs.
 
+Before moving the Mac, save the destination Wi-Fi while the current
+connection still works, or arrange for Ethernet at the destination.
+
 After that the root helper checks the Mac at every start, every five minutes
 and after each worker update. It keeps:
 
@@ -580,6 +583,12 @@ It also checks that the worker's NAS share is mounted; the
 and why, and what a person must do. When a repair needs a restart, the helper
 stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
 restarts and lends again. It never replaces a hold somebody else placed.
+
+On a Mac that lists both settings in `pmset -g cap`, the installed manual
+describes `autorestart` as power-loss recovery and `autorestartatconnect` as
+starting when power is connected. Dedicated mode keeps `autorestart` enabled.
+A clean shutdown followed by reconnection is a separate test. Check it on the
+Mac before relying on automatic startup after a move.
 
 The login password is stored once, in the root-only file macOS itself uses for
 automatic login. Jobs run under other accounts, or under Seatbelt, which can't
