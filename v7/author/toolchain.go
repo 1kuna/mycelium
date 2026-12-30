@@ -534,16 +534,6 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		manifestFile := path.Join(path.Dir(lockFile), "pixi.toml")
 		manifest, err := os.ReadFile(filepath.Join(root, manifestFile))
 		if errors.Is(err, os.ErrNotExist) {
-			// Named inputs are staged after environment discovery. If both
-			// aliases point at a pair in the snapshot, name that pair directly.
-			source, relErr := filepath.Rel(root, inputs[lockFile])
-			source = filepath.ToSlash(source)
-			if relErr == nil && path.Base(source) == "pixi.lock" && slices.Contains(files, source) &&
-				inputs[manifestFile] == filepath.Join(root, path.Dir(source), "pixi.toml") &&
-				slices.Contains(files, path.Join(path.Dir(source), "pixi.toml")) {
-				quoted := "'" + strings.ReplaceAll(source, "'", `'\''`) + "'"
-				return s, fmt.Errorf("nothing sent: use --lock %s to select the Pixi pair. If the command only uses the pair to prepare its environment, remove the two Pixi --input options", quoted)
-			}
 			return s, fmt.Errorf("nothing sent: restore %s beside %s from the same Pixi project, then rerun", manifestFile, lockFile)
 		}
 		if err != nil {

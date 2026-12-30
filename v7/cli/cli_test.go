@@ -2631,7 +2631,6 @@ func TestPortableLockSelection(t *testing.T) {
 		name    string
 		files   []string
 		command string // may start with --lock
-		inputs  []string
 		lock    string // "" for installed tools
 		tools   string // required from the worker
 		unused  string
@@ -2642,8 +2641,6 @@ func TestPortableLockSelection(t *testing.T) {
 		{name: "nested Pixi", files: []string{"ci/pixi.toml", "ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", lock: "ci/pixi.lock"},
 		{name: "nested Pixi without manifest", files: []string{"ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", refuse: "restore ci/pixi.toml beside ci/pixi.lock"},
 		{name: "root Pixi without manifest", files: []string{"pixi.lock"}, command: "--lock pixi.lock sh run.sh", refuse: "restore pixi.toml beside pixi.lock"},
-		{name: "Pixi pair passed as inputs", files: []string{"ci/pixi.toml", "ci/pixi.lock"}, command: "--lock pixi.lock sh run.sh",
-			inputs: []string{"pixi.lock=ci/pixi.lock", "pixi.toml=ci/pixi.toml"}, refuse: "use --lock 'ci/pixi.lock' to select the Pixi pair"},
 		{name: "nested uv", files: []string{"ci/pyproject.toml", "ci/uv.lock", "ci/.python-version"}, command: "--lock ci/uv.lock python3 run.py", lock: "ci/uv.lock"},
 		{name: "escaping lock", files: py, command: "--lock ../requirements.txt python3 run.py", refuse: "inside the checkout"},
 		{name: "shell installs requirements", files: py, command: "bash run.sh", lock: reqs, tools: "bash"},
@@ -2706,10 +2703,7 @@ func TestPortableLockSelection(t *testing.T) {
 			command := strings.Fields(tc.command)
 			var flags []string
 			if command[0] == "--lock" {
-				flags, command = command[:2:2], command[2:]
-			}
-			for _, input := range tc.inputs {
-				flags = append(flags, "--input", input)
+				flags, command = command[:2], command[2:]
 			}
 			args := slices.Concat(flags, []string{"--"}, command)
 			if tc.refuse != "" {
