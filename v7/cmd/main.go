@@ -271,8 +271,9 @@ func queueRole(args []string) error {
 		return err
 	}
 	replaced := binaryReplaced(exe)
+	// Earlier releases ignore the replay opt-in, including the raw recorder.
 	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, NASRoot: n.NASRoot, Hook: hook,
-		PlanRecordingDir: os.Getenv("MYCE_RECORD_PLANS_DIR"),
+		PlanRecordingDir: os.Getenv("MYCE_RECORD_REPLAY_DIR"),
 		API:              api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
 	// Opening can check or rebuild the database first, and can wait for its
 	// disk or for another machine that runs the queue. A crash at any point of

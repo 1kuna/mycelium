@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 	"time"
 
@@ -97,7 +96,7 @@ func TestPlanRecordingLeavesQueueGrantsUnchanged(t *testing.T) {
 			t.Fatal(err)
 		}
 		replay := pour.New().Plan(frame.Input)
-		if !reflect.DeepEqual(replay.Starts, frame.Plan.Starts) || !reflect.DeepEqual(replay.Stops, frame.Plan.Stops) {
+		if !planrecord.SameActions(replay, frame.Plan) {
 			t.Fatalf("replayed pass %d changed starts or stops", passes)
 		}
 		starts += len(frame.Plan.Starts)

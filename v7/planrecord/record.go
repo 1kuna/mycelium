@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,8 @@ const (
 	totalLimit = 6 << 30
 	frameLimit = 4 << 20
 	quietEvery = 5 * time.Second
+	format     = "mycelium-replay-1"
+	suffix     = ".replay.mpk.gz"
 )
 
 var handle = func() *codec.MsgpackHandle {
@@ -47,12 +50,49 @@ type Frame struct {
 // Read opens a gzip stream of MessagePack frames for sequential decoding.
 // Call Decode with a fresh Frame each time. An interrupted segment can end
 // with an incomplete frame after its otherwise usable prefix.
-func Read(in io.Reader) (*codec.Decoder, io.Closer, error) {
+func Read(in io.Reader) (*Decoder, io.Closer, error) {
 	stream, err := gzip.NewReader(in)
 	if err != nil {
 		return nil, nil, err
 	}
-	return codec.NewDecoder(stream, handle), stream, nil
+	if string(stream.Extra) != format {
+		_ = stream.Close()
+		return nil, nil, errors.New("unsupported plan recording format")
+	}
+	return &Decoder{codec.NewDecoder(stream, handle)}, stream, nil
+}
+
+type Decoder struct {
+	codec *codec.Decoder
+}
+
+func (d *Decoder) Decode(frame *Frame) error {
+	if err := d.codec.Decode(frame); err != nil {
+		return err
+	}
+	restoreLocks(frame)
+	return nil
+}
+
+// SameActions compares ordered starts and stops, ignoring explanatory text.
+func SameActions(a, b contract.Plan) bool {
+	if len(a.Starts) != len(b.Starts) || len(a.Stops) != len(b.Stops) {
+		return false
+	}
+	for i, start := range a.Starts {
+		other := b.Starts[i]
+		start.Why, start.HostChoice = "", ""
+		other.Why, other.HostChoice = "", ""
+		if !reflect.DeepEqual(start, other) {
+			return false
+		}
+	}
+	for i, stop := range a.Stops {
+		if stop != b.Stops[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type pairing struct {
@@ -165,6 +205,7 @@ func (r *Recorder) run(w *writer, lock *os.File, release string) {
 }
 
 type writer struct {
+	projector            projector
 	root                 *os.Root
 	file                 *os.File
 	buf                  bytes.Buffer
@@ -183,7 +224,7 @@ func (w *writer) measure(dir *os.File) error {
 	for _, entry := range entries {
 		name := entry.Name()
 		day, _, valid := strings.Cut(name, "_")
-		if !valid || !strings.HasSuffix(name, ".mpk.gz") {
+		if !valid || !strings.HasSuffix(name, suffix) {
 			return errors.New("plan recording requires its own directory")
 		}
 		if _, err := time.Parse(time.DateOnly, day); err != nil {
@@ -219,6 +260,11 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 	} else {
 		w.stream.Reset(compressed)
 	}
+	w.stream.Extra = []byte(format)
+	if w.projector == "" {
+		w.projector = newProjector()
+	}
+	frame = w.projector.frame(frame)
 	// A large input is cheap to discard, even if it compresses well.
 	raw := &boundedWriter{out: w.stream, left: 8 * frameLimit}
 	if err := errors.Join(codec.NewEncoder(raw, handle).Encode(&frame), w.stream.Close()); err != nil {
@@ -233,7 +279,7 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 				return 0, err
 			}
 		}
-		name := fmt.Sprintf("%s_%d.mpk.gz", day, at.UnixNano())
+		name := fmt.Sprintf("%s_%d%s", day, at.UnixNano(), suffix)
 		file, err := w.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			return 0, err

@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -92,10 +91,10 @@ func TestPlanRecordingReplaysLearnedPricesAndDenyAll(t *testing.T) {
 	if frame.Release != "test-release" || frame.Input.StoreHost != snap.StoreHost || !frame.Input.Now.Equal(snap.Now) || frame.Input.Jobs[1].Allowed == nil {
 		t.Fatal("recorded frame lost planner inputs")
 	}
-	if got := pour.New().Plan(frame.Input); !reflect.DeepEqual(got, want) {
+	if got := pour.New().Plan(frame.Input); !SameActions(got, want) {
 		t.Fatalf("replayed plan changed: %d starts versus %d, %d reasons versus %d", len(got.Starts), len(want.Starts), len(got.Reasons), len(want.Reasons))
 	}
-	if !reflect.DeepEqual(frame.Plan, want) {
+	if !SameActions(frame.Plan, want) {
 		t.Fatal("recording changed the committed plan")
 	}
 	if err := decode.Decode(new(Frame)); !errors.Is(err, io.EOF) {
@@ -129,7 +128,7 @@ func TestPlanRecordingCapsIncludePriorSegments(t *testing.T) {
 	}
 	// Simulate a restarted writer with a tiny daily budget and a total
 	// budget that can fit one more frame, but only on a later day.
-	restarted := &writer{root: root, days: map[string]int64{}, dayLimit: int64(size), totalLimit: 2 * int64(size)}
+	restarted := &writer{root: root, projector: w.projector, days: map[string]int64{}, dayLimit: int64(size), totalLimit: 2 * int64(size)}
 	if err := restarted.measure(lock); err != nil {
 		t.Fatal(err)
 	}
