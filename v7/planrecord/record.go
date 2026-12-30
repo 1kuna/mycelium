@@ -21,6 +21,7 @@ const (
 	dayLimit   = 2 << 30
 	totalLimit = 6 << 30
 	frameLimit = 4 << 20
+	quietEvery = 5 * time.Second
 )
 
 var handle = func() *codec.MsgpackHandle {
@@ -38,6 +39,8 @@ type Frame struct {
 	Release string
 	Input   contract.Snapshot
 	Plan    contract.Plan
+	Skipped uint64 // passes intentionally sampled out before this frame
+	Dropped uint64 // other missing passes before this frame
 }
 
 // Read opens a gzip stream of MessagePack frames for sequential decoding.
@@ -52,8 +55,9 @@ func Read(in io.Reader) (*codec.Decoder, io.Closer, error) {
 }
 
 type pairing struct {
-	input contract.Snapshot
-	plan  contract.Plan
+	input         contract.Snapshot
+	plan          contract.Plan
+	seen, skipped uint64
 }
 
 // Recorder owns one asynchronous writer and one pending slot. The queue's
@@ -61,8 +65,13 @@ type pairing struct {
 type Recorder struct {
 	queue    chan pairing
 	done     chan struct{}
-	dropped  atomic.Uint64
 	disabled atomic.Bool
+
+	// Only Offer touches these until Close has stopped all offers.
+	seen      uint64
+	skipped   uint64
+	lastQuiet time.Time
+	written   uint64 // published when the writer exits
 }
 
 // Open records in an existing private local directory. The caller owns the
@@ -83,21 +92,30 @@ func Open(dir, release string) (*Recorder, error) {
 	return r, nil
 }
 
-// Offer runs under the queue lock. A busy writer loses the next capture.
+// Offer runs under the queue lock. Offer starts and stops at every pass
+// and sample quieter passes. A busy writer loses the next capture.
 func (r *Recorder) Offer(input contract.Snapshot, plan contract.Plan) {
+	r.seen++
 	if r.disabled.Load() {
 		return
 	}
+	if len(plan.Starts) == 0 && len(plan.Stops) == 0 {
+		if !r.lastQuiet.IsZero() && !input.Now.Before(r.lastQuiet) && input.Now.Sub(r.lastQuiet) < quietEvery {
+			r.skipped++
+			return
+		}
+		r.lastQuiet = input.Now
+	}
 	select {
-	case r.queue <- pairing{input, plan}:
+	case r.queue <- pairing{input, plan, r.seen, r.skipped}:
 	default:
-		r.dropped.Add(1)
 	}
 }
 
 func (r *Recorder) Close() {
 	close(r.queue)
 	<-r.done
+	log.Printf("queue: plan recording closed: %d frames, %d skips, %d drops", r.written, r.skipped, r.seen-r.skipped-r.written)
 }
 
 func (r *Recorder) run(w *writer, lock *os.File, release string) {
@@ -110,24 +128,23 @@ func (r *Recorder) run(w *writer, lock *os.File, release string) {
 			log.Print("queue: plan recording stopped after an encoder panic")
 		}
 		r.disabled.Store(true)
+		r.written = uint64(w.frames)
 		if w.file != nil {
 			_ = w.file.Close()
 		}
-		log.Printf("queue: plan recording closed: %d frames, %d bytes, %d drops", w.frames, w.total, r.dropped.Load())
 	}()
 	for pair := range r.queue {
 		at := time.Now().UTC() // disk budgets follow the host day, not the planner clock
-		size, err := w.write(at, Frame{release, pair.input, pair.plan})
+		frame := Frame{Release: release, Input: pair.input, Plan: pair.plan,
+			Skipped: pair.skipped, Dropped: pair.seen - pair.skipped - uint64(w.frames) - 1}
+		size, err := w.write(at, frame)
 		if err != nil {
 			log.Printf("queue: plan recording stopped: %v", err)
 			return
 		}
-		if size == 0 {
-			r.dropped.Add(1)
-		}
 		if size > 0 && (w.frames == 1 || w.frames%1024 == 0) {
-			log.Printf("queue: plan recording: %d frames, %d bytes in latest frame, %d bytes today, %d drops",
-				w.frames, size, w.days[w.day], r.dropped.Load())
+			log.Printf("queue: plan recording: %d frames, %d bytes in latest frame, %d bytes today, %d skips, %d drops",
+				w.frames, size, w.days[w.day], frame.Skipped, frame.Dropped)
 		}
 	}
 }

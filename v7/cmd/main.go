@@ -221,11 +221,10 @@ func binaryReplaced(exe string) func() bool {
 // the approved release first: it returns errUpgraded, before serving or
 // after an approval, once that release's binary is in place.
 func queueRole(args []string) error {
-	var hook, debug, recordPlans string
+	var hook, debug string
 	var allow []string
 	n, token, pin, err := node(args, "queue", func(f *flag.FlagSet) {
 		f.StringVar(&debug, "debug-listen", "", "loopback address that serves unauthenticated pprof (default: off)")
-		f.StringVar(&recordPlans, "record-plans", "", "private local directory for temporary planner replay captures (default: off)")
 		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start; default: the installed health_hook)")
 		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the installed notify_allow)", func(v string) error {
 			allow = append(allow, v)
@@ -273,7 +272,7 @@ func queueRole(args []string) error {
 	}
 	replaced := binaryReplaced(exe)
 	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, NASRoot: n.NASRoot, Hook: hook,
-		PlanRecordingDir: recordPlans,
+		PlanRecordingDir: os.Getenv("MYCE_RECORD_PLANS_DIR"),
 		API:              api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
 	// Opening can check or rebuild the database first, and can wait for its
 	// disk or for another machine that runs the queue. A crash at any point of

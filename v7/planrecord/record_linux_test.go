@@ -117,7 +117,7 @@ func TestPlanRecordingCapsIncludePriorSegments(t *testing.T) {
 		t.Fatal("two writers opened the same recording directory")
 	}
 	s := fixture(2)
-	frame := Frame{"fixture", s, pour.New().Plan(s)}
+	frame := Frame{Release: "fixture", Input: s, Plan: pour.New().Plan(s)}
 	w := &writer{root: root, days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	size, err := w.write(at, frame)
@@ -145,11 +145,32 @@ func TestPlanRecordingCapsIncludePriorSegments(t *testing.T) {
 	}
 }
 
-func TestPlanRecordingDropsWhenSlotIsBusy(t *testing.T) {
-	r := &Recorder{queue: make(chan pairing, 1)}
-	r.Offer(contract.Snapshot{}, contract.Plan{})
-	r.Offer(contract.Snapshot{}, contract.Plan{})
-	if len(r.queue) != 1 || r.dropped.Load() != 1 {
-		t.Fatal("busy recorder did not drop the second frame")
+func TestPlanRecordingSamplesQuietPassesAndDropsWhenBusy(t *testing.T) {
+	dir := privateDir(t)
+	r, err := Open(dir, "test-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := fixture(2)
+	r.Offer(s, contract.Plan{})
+	s.Now = s.Now.Add(time.Second)
+	r.Offer(s, contract.Plan{})
+	r.Close()
+	if r.seen != 2 || r.skipped != 1 || r.written != 1 {
+		t.Fatalf("quiet sample counts: %d, %d, %d", r.seen, r.skipped, r.written)
+	}
+	// Hold the writer still while offering two passes with a start.
+	r = &Recorder{queue: make(chan pairing, 1)}
+	plan := pour.New().Plan(s)
+	if len(plan.Starts) == 0 {
+		t.Fatal("fixture did not start a job")
+	}
+	r.Offer(s, plan)
+	r.Offer(s, plan)
+	<-r.queue
+	r.Offer(s, plan)
+	next := <-r.queue
+	if next.seen != 3 || next.skipped != 0 {
+		t.Fatalf("start passes did not bypass sampling: %+v", next)
 	}
 }
