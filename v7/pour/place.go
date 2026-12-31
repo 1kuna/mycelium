@@ -480,7 +480,6 @@ func prefer(a, b *choice) int {
 	return cmp.Or(
 		falseFirst(a.back, b.back),
 		falseFirst(x.m.v.Role == "interactive", y.m.v.Role == "interactive"), // someone may be using it
-		falseFirst(x.squeezed, y.squeezed),
 		falseFirst(x.away, y.away),
 		falseFirst(x.j.v.CarryTo != "" && x.j.v.CarryTo != x.m.v.ID, y.j.v.CarryTo != "" && y.j.v.CarryTo != y.m.v.ID),
 		falseFirst(!x.est.Comparisons.For(a.devs).Matched, !y.est.Comparisons.For(b.devs).Matched),
@@ -491,8 +490,7 @@ func prefer(a, b *choice) int {
 		cmp.Compare(a.crowd(), b.crowd()),
 		cmp.Compare(busy(a), busy(b)),
 		cmp.Compare(a.finish, b.finish),
-		strings.Compare(x.m.v.ID, y.m.v.ID),
-		cmp.Compare(x.vi, y.vi))
+		cmp.Or(strings.Compare(x.m.v.ID, y.m.v.ID), cmp.Compare(x.vi, y.vi)))
 }
 
 // crowd counts the other work on the cards it would get.

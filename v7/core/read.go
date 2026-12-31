@@ -886,7 +886,8 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Queued: j.Queued, WaitingSince: j.WaitingSince, Front: j.Front,
 		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
 		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
-		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
+		CheckpointNotices: j.CheckpointNotices,
+		Pause:             j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
 	if j.Trial == nil { // nobody uses what a trial makes

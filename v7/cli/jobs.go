@@ -165,6 +165,11 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
 			}
+			for _, notice := range j.CheckpointNotices {
+				if _, err := fmt.Fprintln(s.out, notice); err != nil {
+					return err
+				}
+			}
 			if j.State == contract.StateFailed && j.ExitCode != nil && *j.ExitCode > 0 && j.Next == "" {
 				if _, err := fmt.Fprintln(s.out, explain(ctx, c, j, statusBytes/len(ids))); err != nil {
 					return err

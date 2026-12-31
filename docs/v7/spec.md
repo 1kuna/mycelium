@@ -557,7 +557,8 @@ status codes and error codes. Specifics a writer can miss:
 - Completion webhooks POST `{delivery_id, event: "completed", job_id,
   status, finished_at, result_reference}`. `finished_at` is the RFC 3339
   job finish time. Failed jobs also carry `diagnostic_code`, `reason`
-  and `next`. Delivery uses the retry window in §2.8.
+  and `next`. An optional `checkpoint_notices` array describes unfinished
+  checkpoint uploads. Delivery uses the retry window in §2.8.
 - `PUT /api/notify/receivers/{project}/{name}` with
   `{"url":"https://receiver.example/hook","event":"submitted","class":"production"}`
   registers a project-wide subscription after the receiver accepts the

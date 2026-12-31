@@ -91,6 +91,8 @@ type Job struct {
 	LastHold    *contract.Hold       `json:"last_hold,omitempty"`
 	PieceHolds  []contract.PieceHold `json:"piece_holds,omitempty"`
 
+	CheckpointNotices []string `json:"checkpoint_notices,omitempty"`
+
 	Outputs    contract.FileManifest     `json:"outputs,omitempty"`
 	Checkpoint *Checkpoint               `json:"checkpoint,omitempty"` // newest accepted generation of the job as written
 	FormSaves  map[string]FormSave       `json:"form_saves,omitempty"` // each rebuilt form's own by variant key, ahead of Checkpoint
