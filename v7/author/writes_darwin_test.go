@@ -285,3 +285,28 @@ func TestBusySourceCacheRepairsCorruptionPrivately(t *testing.T) {
 		t.Fatalf("busy reader changed the shared cache: %q, %v", b, err)
 	}
 }
+
+func TestObservedEntryKeepsSourceCache(t *testing.T) {
+	dir := project(t, "synth", true)
+	t.Chdir(dir)
+	if err := localfs.Clone(filepath.Join(dir, ".git", "HEAD"), filepath.Join(t.TempDir(), "probe")); err != nil {
+		t.Skipf("no copy-on-write clones: %v", err)
+	}
+	called := false
+	_, release, err := LockEntryObserved(t.Context(), "", "", contract.Overrides{}, func(string, string, []byte) func(contract.Submission) error {
+		return func(contract.Submission) error {
+			called = true
+			return nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if !called {
+		t.Fatal("the observer did not see the frozen source")
+	}
+	if _, err := os.Stat(filepath.Join(".git", "myce-source", "000000")); err != nil {
+		t.Fatalf("the observer prevented caching source: %v", err)
+	}
+}

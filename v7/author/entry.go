@@ -722,7 +722,7 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 	}
 	defer os.RemoveAll(stage)
 	defer guard.Close()
-	r, err = pl.prepare(ctx, stage, key, beforePublish == nil)
+	r, err = pl.prepare(ctx, stage, key)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -910,8 +910,8 @@ func beginFreeze(receipts string) (string, *os.File, error) {
 	return "", nil, err
 }
 
-func (pl *plan) prepare(ctx context.Context, stage, key string, cache bool) (receipt, error) {
-	pl.cacheSource = cache
+func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error) {
+	pl.cacheSource = true
 	f, err := pl.freeze(ctx, stage, key)
 	if err != nil {
 		return receipt{}, err

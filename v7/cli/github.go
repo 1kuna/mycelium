@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -21,14 +20,14 @@ import (
 // GitHub reporting stays on the submitting computer.
 type githubReport struct {
 	out                            io.Writer
-	explicit                       bool
+	explicit, modified             bool
 	name                           string
 	redact                         func(string) string
 	gh, repo, commit, tree, frozen string
 }
 
 var githubOrigin = regexp.MustCompile(`^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-zA-Z0-9-]+/[a-zA-Z0-9_][a-zA-Z0-9._-]*)/?$`)
-var githubName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$`)
+var githubName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 func (g *githubReport) skip(reason string) {
 	if g.explicit {
@@ -37,14 +36,20 @@ func (g *githubReport) skip(reason string) {
 	}
 }
 
-func (g *githubReport) prepare(ctx context.Context, name, adapter string, data []byte) func(contract.Submission) error {
+func (g *githubReport) prepare(ctx context.Context, declared, adapter string, data []byte) func(contract.Submission) error {
+	name := declared
 	if g.explicit {
 		name = g.name
 	} else if name == "" {
 		return nil
 	}
-	if !githubName.MatchString(name) || g.redact != nil && g.redact(name) != name {
+	if !githubName.MatchString(name) || author.CheckCredentialArgs([]string{name}) != nil ||
+		g.redact != nil && g.redact(name) != name {
 		g.skip("use a short, public suite name")
+		return nil
+	}
+	if name == declared && g.modified {
+		g.skip("a declared suite name is reserved for the saved entry without overrides")
 		return nil
 	}
 	gh, err := exec.LookPath("gh")
@@ -52,70 +57,129 @@ func (g *githubReport) prepare(ctx context.Context, name, adapter string, data [
 		g.skip("install the GitHub CLI (gh)")
 		return nil
 	}
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	skip := func(reason string) {
+		if probe.Err() == context.DeadlineExceeded {
+			reason = "checking the Git checkout timed out"
+		}
+		g.skip(reason)
+	}
 	git := func(args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "git", args...).Output()
+		return exec.CommandContext(probe, "git", args...).Output()
 	}
 	origin, err := git("remote", "get-url", "origin")
 	match := githubOrigin.FindStringSubmatch(strings.TrimSpace(string(origin)))
 	if err != nil || match == nil {
-		g.skip("origin must point to github.com")
+		skip("origin must point to github.com")
 		return nil
 	}
-	if !standardGitSource(ctx) {
-		g.skip("local Git replacements or archive attributes can change the snapshot")
+	if !noGitReplacements(probe) {
+		skip("local Git replacements can change the snapshot")
 		return nil
 	}
 	head, err := git("rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
-		g.skip("commit the checkout first")
+		skip("commit the checkout first")
 		return nil
 	}
 	commit := strings.TrimSpace(string(head))
 	status, err := git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil || len(status) != 0 {
-		g.skip("the checkout must be clean")
+		skip("the checkout must be clean")
 		return nil
 	}
 	tree, err := git("rev-parse", "--verify", commit+"^{tree}")
 	if err != nil {
-		g.skip("could not read the commit tree")
+		skip("could not read the commit tree")
 		return nil
 	}
+	top, err := git("rev-parse", "--show-toplevel")
+	if err != nil {
+		skip("could not find the checkout root")
+		return nil
+	}
+	root, err := filepath.EvalSymlinks(strings.TrimRight(string(top), "\r\n"))
+	if err != nil {
+		skip("could not find the checkout root")
+		return nil
+	}
+	var recipe string
 	if adapter != "" {
-		blob, err := git("cat-file", "blob", commit+":./"+filepath.ToSlash(adapter))
-		if err != nil || !bytes.Equal(blob, data) {
-			g.skip("the adapter must match the committed file")
+		abs, err := filepath.Abs(adapter)
+		if err != nil {
+			skip("could not locate the adapter")
 			return nil
 		}
+		path, err := filepath.EvalSymlinks(abs)
+		rel, relErr := filepath.Rel(root, path)
+		if err != nil || relErr != nil || !filepath.IsLocal(rel) {
+			skip("the adapter must be inside the checkout")
+			return nil
+		}
+		recipe = filepath.ToSlash(rel)
+		blob, err := git("cat-file", "blob", commit+":"+recipe)
+		if err != nil || !bytes.Equal(blob, data) {
+			skip("the adapter must match the committed file")
+			return nil
+		}
+	}
+	if reservedGitHubName(probe, name, declared, root, recipe, data, commit) {
+		skip("a declared suite name is reserved for its saved entry")
+		return nil
 	}
 	g.gh, g.repo, g.name = gh, strings.TrimSuffix(match[1], ".git"), name
 	g.commit, g.tree = commit, strings.TrimSpace(string(tree))
 	return func(sub contract.Submission) error {
-		if g.matchesSnapshot(ctx, sub, adapter != "") {
+		check, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if g.matchesSnapshot(check, sub, adapter != "") {
 			g.frozen = contract.SubmissionFingerprint(sub.Spec)
+		} else if check.Err() == context.DeadlineExceeded {
+			g.skip("verifying the frozen source timed out")
 		}
 		return nil
 	}
 }
 
-func standardGitSource(ctx context.Context) bool {
-	refs, err := exec.CommandContext(ctx, "git", "replace", "-l").Output()
-	if err != nil || len(refs) != 0 {
+func reservedGitHubName(ctx context.Context, name, declared, root, adapter string, data []byte, commit string) bool {
+	if name != declared {
+		reserved, err := author.GitHubStatusReserved(data, name)
+		if err != nil || reserved {
+			return true
+		}
+	}
+	// The checkout's default adapter also reserves its names for inline
+	// commands and for runs using another adapter file.
+	const defaultAdapter = ".mycelium/adapter.yaml"
+	if adapter == defaultAdapter {
 		return false
 	}
-	attrs, err := exec.CommandContext(ctx, "git", "rev-parse", "--git-path", "info/attributes").Output()
+	git := func(args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, "git", append([]string{"-C", root, "--no-replace-objects"}, args...)...).Output()
+	}
+	list, err := git("ls-tree", "--name-only", commit, "--", defaultAdapter)
+	if err != nil || len(list) == 0 {
+		return err != nil
+	}
+	blob, err := git("cat-file", "blob", commit+":"+defaultAdapter)
 	if err != nil {
-		return false
+		return true
 	}
-	_, err = os.Lstat(strings.TrimSpace(string(attrs)))
-	return os.IsNotExist(err)
+	reserved, err := author.GitHubStatusReserved(blob, name)
+	return reserved || err != nil
+}
+
+func noGitReplacements(ctx context.Context) bool {
+	refs, err := exec.CommandContext(ctx, "git", "replace", "-l").Output()
+	return err == nil && len(refs) == 0
 }
 
 func (g *githubReport) matchesSnapshot(ctx context.Context, sub contract.Submission, entry bool) bool {
 	sent := author.ReceiptSource(sub.Receipt)
 	s := sub.Spec
 	if sent == nil || sent.Base != g.commit || sent.Tree != g.tree || sent.Uncommitted() ||
-		!standardGitSource(ctx) || len(s.SharedInputs) != 0 || s.Extension != "" || s.After != nil {
+		!noGitReplacements(ctx) || len(s.SharedInputs) != 0 || s.Extension != "" || s.After != nil {
 		return false
 	}
 	for name, ref := range s.Files {

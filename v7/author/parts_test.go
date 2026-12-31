@@ -409,3 +409,51 @@ func TestBusySourceCacheFallsBackToPrivateFreeze(t *testing.T) {
 		t.Fatalf("published despite lock: %v", err)
 	}
 }
+
+func TestSourceArchiveUsesTrackedAttributes(t *testing.T) {
+	dir := project(t, "synth", true)
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		".gitattributes": "tracked.txt export-ignore\n",
+		"tracked.txt":    "ignored by the project",
+		"system.txt":     "keep",
+		"configured.txt": "keep",
+		"local.txt":      "keep",
+	})
+	gitRun := func(args ...string) {
+		t.Helper()
+		if out, err := git(t.Context(), dir, args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	gitRun("add", "-A")
+	gitRun("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "attributes")
+	attrs := t.TempDir()
+	writeFiles(t, attrs, map[string]string{"system": "system.txt export-ignore\n", "configured": "configured.txt export-ignore\n"})
+	t.Setenv("GIT_ATTR_SYSTEM", filepath.Join(attrs, "system"))
+	gitRun("config", "core.attributesFile", filepath.Join(attrs, "configured"))
+	writeFiles(t, dir, map[string]string{".git/info/attributes": "local.txt export-ignore\ntracked.txt -export-ignore\n"})
+
+	sub, release := freezeEntry(t, "", "", contract.Overrides{})
+	defer release()
+	archive, closeArchive, err := openSource(filepath.Dir(sub.Source), sub.Spec.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeArchive()
+	seen := map[string]bool{}
+	r := tar.NewReader(archive)
+	for {
+		h, err := r.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[h.Name] = true
+	}
+	if seen["tracked.txt"] || !seen["system.txt"] || !seen["configured.txt"] || !seen["local.txt"] {
+		t.Fatalf("archive did not use only the tracked attributes: %v", seen)
+	}
+}

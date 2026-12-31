@@ -336,18 +336,7 @@ func (pl *plan) writeSource(ctx context.Context, stage, cache string) (contract.
 			return b.file(name, int64(info.Mode().Perm()), info.Size(), f)
 		})
 	case s.Git != "":
-		cmd := git(ctx, root, "archive", "--format=tar", s.Git)
-		var pipe io.ReadCloser
-		if pipe, err = cmd.StdoutPipe(); err == nil {
-			if err = cmd.Start(); err == nil {
-				err = copyTar(pipe, s, b)
-				if err != nil {
-					// Git may still be writing when the tar reader stops.
-					pipe.Close()
-				}
-				err = errors.Join(err, cmd.Wait())
-			}
-		}
+		err = archiveTree(ctx, root, stage, s, b)
 	default:
 		var f *os.File
 		if f, err = os.Open(under(root, s.Snapshot)); err == nil {
@@ -375,6 +364,41 @@ func (pl *plan) writeSource(ctx context.Context, stage, cache string) (contract.
 	}
 	out.refs[contract.SourceBundle] = ref
 	return out.refs, b.names, out.changed, nil
+}
+
+// Archive from a bare Git directory that shares only the object database.
+// Its attributes come from the archived tree, without checkout or user overrides.
+func archiveTree(ctx context.Context, root, stage string, s source, b *bundle) error {
+	info, err := git(ctx, root, "rev-parse", "--show-object-format", "--path-format=absolute", "--git-path", "objects").Output()
+	format, objects, ok := strings.Cut(strings.TrimRight(string(info), "\r\n"), "\n")
+	if err != nil || !ok || !filepath.IsAbs(objects) {
+		return errors.New("cannot locate Git objects for the archive")
+	}
+	repo := filepath.Join(stage, "archive.git")
+	env := slices.DeleteFunc(git(ctx, root).Environ(), func(v string) bool {
+		key, _, _ := strings.Cut(v, "=")
+		return slices.Contains([]string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE"}, strings.ToUpper(key))
+	})
+	init := git(ctx, stage, "init", "--quiet", "--bare", "--template=", "--object-format="+strings.TrimSpace(format), repo)
+	init.Env = env
+	if err := init.Run(); err != nil {
+		return err
+	}
+	defer os.RemoveAll(repo)
+	cmd := git(ctx, stage, "--no-replace-objects", "--git-dir="+repo, "-c", "core.attributesFile="+os.DevNull, "archive", "--format=tar", s.Git)
+	cmd.Env = append(env, "GIT_OBJECT_DIRECTORY="+objects, "GIT_ATTR_NOSYSTEM=1")
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	err = copyTar(pipe, s, b)
+	if err != nil {
+		pipe.Close()
+	}
+	return errors.Join(err, cmd.Wait())
 }
 
 func copyTar(in io.Reader, s source, b *bundle) error {

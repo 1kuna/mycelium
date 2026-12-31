@@ -320,4 +320,4 @@ To put many items through one loaded model, use a
 
 ## GitHub test results
 
-Add `--github-status SUITE` to an attached test run, or set `github_status: SUITE` once on its saved entry after updating Mycelium. Use a public suite name. Mycelium uses local `gh` to report completed results for clean snapshots of the exact head of an open PR from the same repository. Keep these statuses advisory.
+Use `--github-status SUITE` on attached runs, or declare `github_status: SUITE` on a saved entry to report its unmodified runs. Add the field only after updating the Mycelium clients that read the adapter. Mycelium uses local `gh` to report completed results for clean snapshots of the exact head of an open PR from the same repository. Keep these statuses advisory.

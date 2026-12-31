@@ -292,7 +292,7 @@ Options:`)
 		github.redact = credentialClient.Redact
 	}
 	if waiting && !*resolve && !*qualify && (useEntry || *portable) {
-		if github.explicit || useEntry && f.NArg() == 0 && len(inputArgs) == 0 && len(outputs) == 0 {
+		if github.explicit || useEntry {
 			opts.github = github
 		}
 	} else {
@@ -495,6 +495,8 @@ type entryOptions struct {
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
 	var observe func(string, string, []byte) func(contract.Submission) error
 	if opts.github != nil {
+		opts.github.modified = len(o.Args)+len(o.Inputs)+len(o.Outputs) > 0 || o.OS != "" ||
+			o.Platform != nil || o.Project != nil || o.Name != nil || o.Class != nil
 		observe = func(name, path string, data []byte) func(contract.Submission) error {
 			return opts.github.prepare(ctx, name, path, data)
 		}

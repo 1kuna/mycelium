@@ -30,7 +30,7 @@ func TestGitHubStatus(t *testing.T) {
 		{"archive", "", "fresh snapshot"},
 		{"ignored-adapter", "", "adapter must match"},
 		{"replacement", "", "local Git replacements"},
-		{"local-attributes", "", "archive attributes"},
+		{"local-attributes", "success", ""},
 		{"ignored-lock", "", "fresh snapshot"},
 		{"detached", "", "attached checkout"},
 		{"no-opt-in", "", ""},
@@ -38,6 +38,13 @@ func TestGitHubStatus(t *testing.T) {
 		{"automatic-dirty", "", ""},
 		{"automatic-outage", "success", ""},
 		{"automatic-args", "", ""},
+		{"declared-explicit", "success", ""},
+		{"declared-override", "", "reserved for the saved entry"},
+		{"declared-other-entry", "", "reserved for its saved entry"},
+		{"declared-command", "", "reserved for its saved entry"},
+		{"duplicate-status", "", ""},
+		{"invalid-name", "", "short, public suite name"},
+		{"credential", "", "short, public suite name"},
 		{"command", "success", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,10 +113,21 @@ fi
 				write("job.yaml", "edit")
 			case "no-opt-in":
 				args = args[:1]
+			case "invalid-name":
+				args[2] = "Suite_private"
+			case "credential":
+				args[2] = token
 			}
-			if strings.HasPrefix(tc.name, "automatic") {
-				args = args[:1]
-				write(".mycelium/adapter.yaml", "project: example\nentries:\n  report:\n    github_status: unit\n    inputs: {job.yaml: job.yaml}\n    run: {command: [echo, report]}\n")
+			automatic := strings.HasPrefix(tc.name, "automatic")
+			if automatic || strings.HasPrefix(tc.name, "declared-") || tc.name == "duplicate-status" {
+				if automatic {
+					args = args[:1]
+				}
+				other := ""
+				if tc.name == "duplicate-status" {
+					other = "    github_status: unit\n"
+				}
+				write(".mycelium/adapter.yaml", "project: example\nentries:\n  report:\n    github_status: unit\n    inputs: {job.yaml: job.yaml}\n    run: {command: [echo, report]}\n  other:\n"+other+"    run: {command: [echo, other]}\n")
 				commitProject(t, ".")
 				if tc.name == "automatic-dirty" {
 					write("untracked", "edit")
@@ -132,14 +150,16 @@ fi
 				}
 			}
 			switch tc.name {
-			case "command":
+			case "command", "declared-command":
 				args = append(args, "--portable", "--wait", "--", "echo", "ok")
 			case "detached":
 				args = append(args, "--detach", "--entry", "report")
+			case "declared-other-entry":
+				args = append(args, "--summary", "--entry", "other")
 			default:
 				args = append(args, "--summary", "--entry", "report")
 			}
-			if tc.name == "automatic-args" {
+			if tc.name == "automatic-args" || tc.name == "declared-override" {
 				args = append(args, "--", "different")
 			}
 			if tc.name == "reused" {
@@ -154,11 +174,16 @@ fi
 				wantCode = 17
 			case "cancel":
 				wantCode = 1
+			case "duplicate-status":
+				wantCode = exitUsage
+				if !strings.Contains(diag, "different GitHub status names") {
+					t.Fatalf("diagnostic: %s", diag)
+				}
 			}
 			if code != wantCode {
 				t.Fatalf("exit %d, want %d: %s %s", code, wantCode, out, diag)
 			}
-			if strings.Contains(out+diag, "private-diagnostic") {
+			if strings.Contains(out+diag, "private-diagnostic") || strings.Contains(out+diag, token) {
 				t.Fatal("private output leaked")
 			}
 			if tc.skip == "" && strings.Contains(diag, "GitHub status skipped:") ||
