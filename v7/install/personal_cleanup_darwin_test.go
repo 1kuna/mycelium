@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/worker"
 )
 
 func TestPersonalCleanupPreservesUnverifiedData(t *testing.T) {
@@ -145,8 +146,17 @@ func TestPersonalCleanupResumesAfterInterruption(t *testing.T) {
 	if err := l.uninstallPersonalData(ctx, cfg, &stderr); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cleanup did not stop after the first file: %v", err)
 	}
-	if entries, err := os.ReadDir(path); err != nil || len(entries) != 1 {
-		t.Fatalf("cleanup did not leave exactly one file: %v, %v", entries, err)
+	if entries, err := os.ReadDir(path); err != nil || len(entries) != 2 || entries[0].Name() != worker.CustodyLockName {
+		t.Fatalf("cleanup did not leave the custody lock and one data file: %v, %v", entries, err)
+	}
+	lock, err := worker.TakeCustody(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = l.uninstallPersonalData(t.Context(), cfg, &stderr)
+	lock.Close()
+	if !errors.Is(err, errWorkerBusy) {
+		t.Fatalf("cleanup did not refuse a worker holding custody: %v", err)
 	}
 	if err := l.uninstallPersonalData(t.Context(), cfg, &stderr); err != nil {
 		t.Fatal(err)
