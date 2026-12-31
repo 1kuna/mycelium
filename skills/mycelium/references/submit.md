@@ -44,9 +44,8 @@ finished command with the same files returns its saved result. Add a new
   selector here, then send the tests it names.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. That covers ignored folders the command or its script
-  names, such as `out/`. Others are listed, and `--output PATH` brings them
-  back. With `--output`, name each large result you need, because other new
-  files then share 100 MiB and the largest stay behind. A rerun replaces an
+  names, such as `out/`. After the run, Mycelium lists files it left behind.
+  Use `--output PATH` for each large result you need. A rerun replaces an
   earlier run's result. Your own edits stay: if you changed the file after
   sending it, the returned copy goes to `.mycelium/results/JOB_ID`. Files the
   command deletes, and links it creates, aren't changed here. Use `--out DIR`

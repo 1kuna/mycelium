@@ -1910,6 +1910,10 @@ fs.readFile('a' + name, cb)
 	if _, diagnostic, code := runCLI(t, url, "", "run", "--portable=false", "--os", "macos", "--", "true"); code != 64 || !strings.Contains(diagnostic, "--portable=false") {
 		t.Fatalf("project option without the project: %d %q", code, diagnostic)
 	}
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--portable=false", "--resolve", "--needs", "{tools: [git]}", "--", "git", "--version"); code != 64 ||
+		!strings.Contains(diagnostic, "myce run --resolve --needs '{tools: [git]}' -- git --version") {
+		t.Fatalf("project preview without the project: %d %q", code, diagnostic)
+	}
 	t.Run("bounded local hints", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Chdir(dir)
