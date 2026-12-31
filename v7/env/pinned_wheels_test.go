@@ -45,13 +45,18 @@ version = "2.0"
 sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
 `
 	for _, tc := range []struct {
-		name, plan string
-		build      bool
-		duplicate  bool
+		name, plan  string
+		syncAllowed bool
+		fallback    bool
+		duplicate   bool
+		marker      string
 	}{
-		{"mixed", plan, true, false},
-		{"ambiguous source result", plan, true, true},
-		{"marker alternatives", plan + "\n[[packages]]\nname = \"registry-wheel\"\nversion = \"2.0\"\n", false, false},
+		{"mixed", plan, true, false, false, ""},
+		{"ambiguous source result", plan, true, true, true, ""},
+		{"marker alternatives", plan + "\n[[packages]]\nname = \"registry-wheel\"\nversion = \"2.0\"\n", false, true, false, ""},
+		// The source sync on Linux can build this version for another
+		// package even though the source pin itself is only for macOS.
+		{"platform-specific source", plan + "marker = \"sys_platform == 'darwin'\"\n", true, false, false, "sys_platform == 'darwin'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			work, scratch := t.TempDir(), t.TempDir()
@@ -64,7 +69,7 @@ sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
 					case "export":
 						return os.WriteFile(filepath.Join(work, wheelPlanFile), []byte(tc.plan), 0600)
 					case "sync":
-						if !tc.build || !slices.Equal(args[len(args)-2:], []string{"--no-install-package", "registry-wheel"}) {
+						if !tc.syncAllowed || !slices.Equal(args[len(args)-2:], []string{"--no-install-package", "registry-wheel"}) {
 							t.Fatalf("unexpected source install: %v", args)
 						}
 						if err := os.MkdirAll(built, 0700); err != nil {
@@ -85,7 +90,7 @@ sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !tc.build || tc.duplicate {
+			if tc.fallback {
 				if got != nil {
 					t.Fatalf("ambiguous lock or build should use the regular installer: %+v", got)
 				}
@@ -95,7 +100,65 @@ sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
 				string(got.plan) != tc.plan {
 				t.Fatalf("lost the frozen plan or picked a different version: %+v", got)
 			}
+			final := wheelPlan{document: make(map[string]any)}
+			final.add(got.wheels)
+			marker, _ := final.packages[0]["marker"].(string)
+			if marker != tc.marker {
+				t.Fatalf("wheel plan marker = %q, want %q", marker, tc.marker)
+			}
 		})
+	}
+}
+
+func TestSourceWheelCopyNeedsRoomForLogicalSize(t *testing.T) {
+	cache, scratch := t.TempDir(), t.TempDir()
+	const name = "fixture-1.0-py3-none-any.whl"
+	const logical = 1 << 20
+	wheel := filepath.Join(cache, "sdists-v9", name)
+	mustWrite(t, wheel, nil, 0600)
+	if err := os.Truncate(wheel, logical); err != nil {
+		t.Fatal(err)
+	}
+	var requested uint64
+	in := pinnedInstall{
+		scratch: scratch, logs: io.Discard, env: map[string]string{"UV_CACHE_DIR": cache},
+		reserveSource: func(_ string, size uint64) (func(), error) {
+			requested = size
+			return nil, files.ErrNoRoom
+		},
+	}
+	got, err := collectSourceWheels(t.Context(), in, &sourceWheels{}, map[string]string{"fixture": "1.0"})
+	if requested != allocationBytes(logical) || got != nil || err != nil {
+		t.Fatalf("wheel copy did not fall back before writing: requested %d, result %+v, error %v", requested, got, err)
+	}
+	if _, err := os.Stat(filepath.Join(scratch, "source-wheels", name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused wheel copy left a file: %v", err)
+	}
+}
+
+func TestWheelBudgetAllowsUVToCopyUnpackedFiles(t *testing.T) {
+	wheel := fixtureWheel(t, "sample")
+	path := filepath.Join(t.TempDir(), "sample.whl")
+	mustWrite(t, path, wheel, 0600)
+	archive, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	reader, err := zip.NewReader(archive, int64(len(wheel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unpacked uint64
+	for _, file := range reader.File {
+		unpacked += allocationBytes(file.UncompressedSize64)
+	}
+	budget := &wheelBudget{}
+	if err := budget.admit(archive, int64(len(wheel))); err != nil {
+		t.Fatal(err)
+	}
+	if want := uint64(len(wheel)) + 2*unpacked; budget.total != want {
+		t.Fatalf("uv wheel budget = %d, want %d with a cache and an installed copy", budget.total, want)
 	}
 }
 

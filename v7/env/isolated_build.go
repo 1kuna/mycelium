@@ -787,6 +787,15 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, err
 		}
 		in := pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ, logs: logs, run: run}
+		if c.sweep != nil {
+			in.reserveSource = func(path string, bytes uint64) (func(), error) {
+				hold, err := c.sweep.Reserve(write, contract.DiskWrite{Path: path, Bytes: bytes, NoEvict: true})
+				if err != nil {
+					return nil, err
+				}
+				return hold.Release, nil
+			}
+		}
 		build := buildSourceWheels
 		if mixedLock {
 			build = buildLockedSourceWheels

@@ -151,7 +151,13 @@ func hasWheel(pkg map[string]any) bool {
 func (p *wheelPlan) add(wheels []namedWheel) {
 	for _, b := range wheels {
 		artifact := map[string]any{"hashes": map[string]any{"sha256": b.wheel.digest}}
-		p.packages = append(p.packages, map[string]any{"name": b.name, "version": b.version, "wheels": []any{artifact}})
+		pkg := map[string]any{"name": b.name, "version": b.version, "wheels": []any{artifact}}
+		// A cached source wheel can be a build dependency even when the
+		// locked runtime pin does not apply here. uv must keep that choice.
+		if b.marker != "" {
+			pkg["marker"] = b.marker
+		}
+		p.packages = append(p.packages, pkg)
 		p.wheels = append(p.wheels, plannedWheel{artifact, b.wheel})
 	}
 	p.document["packages"] = p.packages
