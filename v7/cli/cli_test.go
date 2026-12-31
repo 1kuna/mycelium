@@ -1547,6 +1547,50 @@ entries:
 	}
 }
 
+func TestRunSavedEntryChecksScriptInputDestination(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  report:
+    run: {command: [python3, inputs/report.py], workdir: work}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(t.TempDir(), "report.py")
+	if err := os.WriteFile(script, []byte("print('hello')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	for _, mode := range []string{"--resolve", "--id-only"} {
+		out, diag, code := runCLI(t, url, "", "run", mode, "--entry", "report", "--input", "report.py="+script)
+		if code != 64 || out != "" || !strings.Contains(diag, `Use "work/inputs/report.py" as the --input destination`) || len(f.requests) != 0 {
+			t.Fatalf("%s: exit %d, stdout %q, diagnostic %q, requests %v", mode, code, out, diag, f.requests)
+		}
+	}
+	for _, inputs := range [][]string{
+		{"--input", "work/inputs/report.py=" + script},
+		{"--input", "report.py=" + script, "--input", "other/report.py=" + script},
+	} {
+		_, url := newFake(t)
+		out, diag, code := runCLI(t, url, "", append([]string{"run", "--id-only", "--entry", "report"}, inputs...)...)
+		if code != 0 || out != jobID+"\n" {
+			t.Fatalf("%v: exit %d, stdout %q, diagnostic %q", inputs, code, out, diag)
+		}
+	}
+	if err := os.MkdirAll("work/inputs", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("work/inputs/report.py", []byte("print('source')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, url = newFake(t)
+	out, diag, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--input", "report.py="+script)
+	if code != 0 || out != jobID+"\n" {
+		t.Fatalf("source script: exit %d, stdout %q, diagnostic %q", code, out, diag)
+	}
+}
+
 func TestRunSavedEntryDetachNotifies(t *testing.T) {
 	for _, tc := range []struct {
 		label, env string

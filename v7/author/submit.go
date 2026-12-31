@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -502,11 +503,59 @@ func (pl *plan) checkedSource(ctx context.Context, stage string, s *contract.Spe
 		}
 	} else if err := pl.checkSource(stage, source); err != nil {
 		return nil, err
+	} else if err := pl.checkScriptInput(names); err != nil {
+		return nil, err
 	}
 	if release != nil {
 		rememberSource(stage, cache, len(source), changed)
 	}
 	return source, nil
+}
+
+// A saved entry uses worker paths as written. Check a direct Python launch
+// when a caller supplied the script under a different destination.
+func (pl *plan) checkScriptInput(files map[string]bool) error {
+	s := pl.selected.Spec
+	cmd := s.Run.Command
+	if len(pl.items) == 0 || len(cmd) < 2 || pl.Native != nil ||
+		s.Execution != nil || len(s.Run.Sidecars) != 0 || s.After != nil || s.FanOut != nil ||
+		s.Resumable || s.WorkerData != "" || len(s.SharedInputs) != 0 || len(s.ModelSnapshots) != 0 {
+		return nil
+	}
+	family, _ := commandRuntime(cmd[0])
+	if family != "python" || strings.HasPrefix(cmd[1], "-") || !strings.HasSuffix(cmd[1], ".py") || path.IsAbs(cmd[1]) {
+		return nil
+	}
+	script := path.Join(s.Run.Workdir, cmd[1])
+	if !inputName(script) {
+		return nil
+	}
+	base := path.Base(script)
+	var dest string
+	for name := range pl.items {
+		if path.Base(name) == base {
+			if dest != "" {
+				return nil // more than one supplied script could match
+			}
+			dest = name
+		}
+	}
+	if dest == "" {
+		return nil
+	}
+	for name := range s.Inputs {
+		if strings.EqualFold(name, script) {
+			return nil
+		}
+	}
+	scriptFold := strings.ToLower(script)
+	for name := range files {
+		if strings.EqualFold(name, script) || strings.HasPrefix(scriptFold, strings.ToLower(name)+"/") {
+			return nil // a file or source link may already supply the script
+		}
+	}
+	return refusal(64, fmt.Sprintf("entry_input_invalid: the command reads %q, but --input stages the script at %q. Use %q as the --input destination",
+		script, dest, script))
 }
 
 // freeze writes the verified upload bytes into stage and lowers the wire spec.
