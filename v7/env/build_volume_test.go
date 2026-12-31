@@ -236,7 +236,6 @@ func TestIsolatedBuildVolumeWaitsForBusyDetach(t *testing.T) {
 			if ctx.Err() != nil {
 				t.Fatalf("detach retried with a canceled context: %v", ctx.Err())
 			}
-			time.Sleep(31 * time.Second)
 			return unmountBuildVolume(ctx, path)
 		}); err != nil {
 			t.Fatal(err)
