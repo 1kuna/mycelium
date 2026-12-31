@@ -5134,3 +5134,26 @@ func TestCheckoutMemoryWaitsForOrdinaryWorkToFinish(t *testing.T) {
 		t.Fatalf("checkout start must use its guess once full room opens: starts=%+v stops=%+v waits=%+v", p.Starts, p.Stops, p.Reasons)
 	}
 }
+
+func TestDarwinPlainJobStorageFailureBlocksOffers(t *testing.T) {
+	mac := box("a", 8, 32, "darwin")
+	mac.Inventory.DarwinJobSlots = 2
+	const failure = "make worker/service.log owner-only"
+	on := func(ms ...contract.MachineView) contract.Plan {
+		w := newWorld(ms...)
+		w.submit(work("j", time.Hour, 1, 1, "darwin"))
+		return New().Plan(w.snapshot())
+	}
+	mac.Inventory.DarwinPlainJobFailure = failure
+	if plan := on(mac); len(plan.Starts) != 0 || plan.Reasons["j"].Code != contract.ReasonLaunchFailure || plan.Reasons["j"].Detail != failure {
+		t.Fatalf("unsafe layout: starts %+v, reason %+v", plan.Starts, plan.Reasons["j"])
+	}
+	other := box("b", 4, 32, "darwin")
+	if plan := on(mac, other); len(plan.Starts) != 1 || plan.Starts[0].Machine != "b" {
+		t.Fatalf("wanted a healthy worker, got %+v", plan.Starts)
+	}
+	mac.Inventory.DarwinPlainJobFailure = ""
+	if plan := on(mac); len(plan.Starts) != 1 || plan.Starts[0].Machine != "a" {
+		t.Fatalf("worker did not resume after repair: %+v", plan.Starts)
+	}
+}

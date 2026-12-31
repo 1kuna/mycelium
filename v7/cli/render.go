@@ -250,6 +250,9 @@ func machineLines(machines []contract.CompactMachine) string {
 			}
 			groups[text] = append(groups[text], m.ID)
 		}
+		if reason := oneLine(m.DarwinPlainJobFailure); reason != "" {
+			fmt.Fprintf(&out, "%s plain macOS jobs unavailable: %s\n", m.ID, reason)
+		}
 		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
 			fmt.Fprintf(&out, "%s wheel images unavailable: %s\n", m.ID, reason)
 		}

@@ -499,6 +499,12 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if m.block != nil {
 		return m.block
 	}
+	if failure := m.v.Inventory.DarwinPlainJobFailure; r.slot && failure != "" {
+		x := say(contract.ReasonLaunchFailure, nil, failure)
+		x.Clears = "the worker confirms its macOS job storage is private"
+		x.Next = "repair the worker storage permissions in the reported path"
+		return x
+	}
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
 		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")
 	}

@@ -238,8 +238,8 @@ func darwinCheckSearchGrants(grants []darwinSearchGrant, hidden []string) error 
 			if err != nil {
 				return err
 			}
-			if slices.ContainsFunc(grants, func(g darwinSearchGrant) bool { return os.SameFile(g.info, info) }) {
-				return darwinJobLayoutRefusal("plain macOS job search grant could expose protected worker storage")
+			if i := slices.IndexFunc(grants, func(g darwinSearchGrant) bool { return os.SameFile(g.info, info) }); i >= 0 {
+				return darwinJobLayoutRefusal(fmt.Sprintf("plain macOS job search grant could expose protected worker storage %q through %q. Make the protected path owner-only and remove ACLs that grant access, or move it to a private directory", protected, grants[i].path))
 			}
 			if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid < 1<<30 && darwinACLCannotGrant(path, info) {
 				break
@@ -253,7 +253,7 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 	for _, path := range append(slices.Concat(p.Policy.Write, read, p.Policy.ReadOnly), canonical(planPath(p.Dirs.Root))) {
 		for _, hidden := range p.Policy.Hide {
 			if darwinContains(path, hidden) || darwinContains(hidden, path) {
-				return darwinJobLayoutRefusal("plain macOS job grant overlaps protected worker storage")
+				return darwinJobLayoutRefusal(fmt.Sprintf("plain macOS job grant %q overlaps protected worker storage %q. Move one of the paths so they no longer overlap", path, hidden))
 			}
 		}
 	}
@@ -266,9 +266,9 @@ func darwinCheckJobGrants(p *plan, read []string) error {
 }
 
 func darwinJobLayoutRefusal(reason string) error {
-	return &contract.CauseError{Cause: contract.Cause{
+	return fmt.Errorf("%s: %w", reason, &contract.CauseError{Cause: contract.Cause{
 		Operation: "launch", Class: "host", Code: contract.CauseDarwinPlainJobIsolation, Reason: reason,
-	}, Err: errors.New(reason)}
+	}})
 }
 
 func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
@@ -285,6 +285,9 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	}
 	search, err := darwinSearchGrants(append(slices.Clone(readPaths), canonical(planPath(p.Dirs.Root))))
 	if err != nil {
+		return err
+	}
+	if err := h.protectWorkerFiles(); err != nil {
 		return err
 	}
 	if err := darwinCheckSearchGrants(search, p.Policy.Hide); err != nil {
@@ -525,9 +528,9 @@ func prepareDarwinJobLaunch(p *plan, before *time.Duration) error {
 		switch err := unix.Access(path, unix.R_OK); err {
 		case syscall.EACCES, syscall.EPERM, syscall.ENOENT:
 		case nil:
-			return errors.New("plain macOS job identity can read protected worker storage")
+			return fmt.Errorf("plain macOS job identity can read protected worker storage %q. Remove its read permission", path)
 		default:
-			return fmt.Errorf("cannot check plain macOS credential access: %w", err)
+			return fmt.Errorf("cannot check plain macOS credential access at %q: %w", path, err)
 		}
 	}
 	seedDarwinGoCache(p)
