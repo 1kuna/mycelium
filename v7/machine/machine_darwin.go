@@ -54,15 +54,16 @@ const (
 // Record says this Mac was dedicated on purpose. It names the hardware, so
 // a copy restored onto another Mac does nothing there.
 type Record struct {
-	Hardware      string            `json:"hardware"`
-	User          string            `json:"user"`
-	Host          string            `json:"host"`
-	Binary        string            `json:"binary"`              // the installed worker
-	Preparing     bool              `json:"preparing,omitempty"` // local setup has not confirmed a fleet connection
-	Releasing     bool              `json:"releasing,omitempty"`
-	Slots         int               `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
-	StartupBefore string            `json:"startup_before,omitempty"`
-	IdleBefore    map[string]string `json:"idle_before,omitempty"`
+	Hardware       string            `json:"hardware"`
+	User           string            `json:"user"`
+	Host           string            `json:"host"`
+	Binary         string            `json:"binary"`              // the installed worker
+	Preparing      bool              `json:"preparing,omitempty"` // local setup has not confirmed a fleet connection
+	Releasing      bool              `json:"releasing,omitempty"`
+	Slots          int               `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
+	StartupBefore  string            `json:"startup_before,omitempty"`
+	IdleBefore     map[string]string `json:"idle_before,omitempty"`
+	SettingsBefore map[string]string `json:"settings_before"` // nil for setups before settings were recorded
 }
 
 func (record Record) save() error {
@@ -76,6 +77,18 @@ func (record Record) save() error {
 func (record Record) checkInstallUser(user string) error {
 	if record.User != user {
 		return errors.New("this Mac is dedicated to another account; run myce dedicate --undo before changing accounts")
+	}
+	return nil
+}
+
+func (m *mac) rememberSetting(key, before string) error {
+	if _, saved := m.SettingsBefore[key]; saved || m.SettingsBefore == nil {
+		return nil
+	}
+	m.SettingsBefore[key] = before
+	if err := m.Record.save(); err != nil {
+		delete(m.SettingsBefore, key)
+		return err
 	}
 	return nil
 }
@@ -225,6 +238,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	// Preserve the old setup record's ownership of network preferences on a re-run.
 	r.Slots = 0
 	r.Preparing = true
+	r.SettingsBefore = map[string]string{}
 	u, err := user.Lookup(r.User)
 	if err != nil {
 		return err
@@ -250,6 +264,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		}
 		r.Slots = previous.Slots
 		r.StartupBefore, r.IdleBefore = previous.StartupBefore, previous.IdleBefore
+		r.SettingsBefore = previous.SettingsBefore
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -427,6 +442,19 @@ func (m *mac) items(ctx context.Context) []Item {
 			}
 			return nil
 		}, Repair: func(ctx context.Context) error {
+			if m.SettingsBefore != nil {
+				const key = "AutomaticallyInstallMacOSUpdates"
+				before, err := run(ctx, "/usr/bin/defaults", "read", updates, key)
+				if err != nil {
+					if !missingIdlePreference(before) {
+						return err
+					}
+					before = ""
+				}
+				if err := m.rememberSetting(key, before); err != nil {
+					return err
+				}
+			}
 			_, err := run(ctx, "/usr/bin/defaults", "write", updates, "AutomaticallyInstallMacOSUpdates", "-bool", "false")
 			return err
 		}},
@@ -437,6 +465,9 @@ func (m *mac) items(ctx context.Context) []Item {
 			}
 			return err
 		}, Repair: func(ctx context.Context) error {
+			if err := m.rememberSetting("spotlight", "on"); err != nil {
+				return err
+			}
 			_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "off")
 			return err
 		}},
@@ -902,11 +933,26 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	}
 	attempt("restore startup after power loss", m.restoreStartupPower(ctx))
 	attempt("restore idle login settings", m.restoreIdle(ctx))
-	attempt("restore macOS update settings", deletePreference(ctx, updates, "AutomaticallyInstallMacOSUpdates"))
-	_, err := run(ctx, "/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
-	attempt("restore sleep settings", err)
-	_, err = run(ctx, "/usr/bin/mdutil", "-a", "-i", "on")
-	attempt("restore Spotlight indexing", err)
+	const updatesKey = "AutomaticallyInstallMacOSUpdates"
+	if before, changed := m.SettingsBefore[updatesKey]; changed || m.SettingsBefore == nil {
+		if before == "" {
+			attempt("restore macOS update settings", deletePreference(ctx, updates, updatesKey))
+		} else {
+			_, err := run(ctx, "/usr/bin/defaults", "write", updates, updatesKey, "-bool", before)
+			attempt("restore macOS update settings", err)
+		}
+	}
+	for _, fallback := range []powerSetting{{"sleep", "1"}, {"displaysleep", "10"}} {
+		if m.SettingsBefore == nil {
+			attempt("restore "+fallback.key, fallback.apply(ctx))
+		} else if before, changed := m.SettingsBefore[fallback.key]; changed {
+			attempt("restore "+fallback.key, (powerSetting{fallback.key, before}).apply(ctx))
+		}
+	}
+	if _, changed := m.SettingsBefore["spotlight"]; changed || m.SettingsBefore == nil {
+		_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "on")
+		attempt("restore Spotlight indexing", err)
+	}
 	changed, err := removeLegacyNetworkExemptions(ctx, localNetwork)
 	attempt("restore Local Network privacy", err)
 	if changed {

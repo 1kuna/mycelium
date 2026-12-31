@@ -87,6 +87,11 @@ func (m *mac) repairPower(ctx context.Context) error {
 		return err
 	}
 	for _, change := range changes {
+		if change.key == "sleep" || change.key == "displaysleep" {
+			if err := m.rememberSetting(change.key, values[change.key]); err != nil {
+				return err
+			}
+		}
 		if m.StartupBefore == "" && (change.key == startOnConnect || change.key == startAfterLoss) {
 			// Save before applying. A failed write or interrupted repair keeps
 			// the same undo value on the next check.
