@@ -1777,7 +1777,7 @@ func verifiedDeletion(d *contract.DeletionReceipt, machine string) bool {
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,
-// above the accepted generation, after every file is in the store.
+// above the accepted generation, after every file is safe to restore.
 func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
 	var epoch uint64
 	check := func() (contract.CheckpointAck, bool, error) {
@@ -1798,6 +1798,13 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	}
 	files := checkpointFiles(p)
 	statErr := q.checkHeld(ctx, "checkpoint", spec, files)
+	if statErr == nil {
+		var release func()
+		release, statErr = q.holdLocal(ctx, spec, files)
+		if release != nil {
+			defer release()
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {

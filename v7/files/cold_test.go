@@ -1055,3 +1055,33 @@ func BenchmarkColdTierDemotion(b *testing.B) {
 		}
 	}
 }
+
+func TestColdPressureKeepsFilesBeingAcceptedAndInUse(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	active := putHot(t, s, index, "checkpoint being accepted")
+	idle := putHot(t, s, index, "unused result")
+	if _, err := c.pass(t.Context(), noPause); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(coldMinAge)
+
+	release, err := s.HoldLocal(t.Context(), nil, []contract.FileRef{active})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := sync.OnceFunc(release)
+	defer unlock()
+	forceCold(s)
+	runCold(t, c, 1)
+	assertHot(t, s, idle, false)
+	assertHot(t, s, active, true)
+
+	s.liveFile = func(sha string) bool { return sha == active.SHA256 }
+	unlock()
+	runCold(t, c, 0)
+	assertHot(t, s, active, true)
+
+	s.liveFile = nil // the job released the checkpoint
+	runCold(t, c, 1)
+	assertHot(t, s, active, false)
+}

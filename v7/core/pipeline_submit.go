@@ -62,6 +62,12 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 		return contract.Job{}, preflight
 	}
 
+	release, err := q.holdLocal(ctx, holder, safe)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	defer release()
+
 	q.mu.Lock()
 	if j, err := q.replay(a); j != nil || err != nil {
 		return q.readJob(j, err)

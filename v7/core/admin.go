@@ -948,6 +948,43 @@ func (q *Queue) HeldFiles() map[string]bool {
 	return q.held()
 }
 
+// NeedsLocalFile reports inputs and saves needed to run an unfinished job
+// during a share outage. Other held files may still move under pressure.
+func (q *Queue) NeedsLocalFile(sha string) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	for _, j := range q.jobs {
+		if j.State.Terminal() {
+			continue
+		}
+		inputs := j.Spec.Files
+		if inputsHeld(j, q.jobs[j.Parent]) {
+			inputs = j.OwnInputs
+		}
+		if namesFile(inputs, sha) || slices.ContainsFunc(j.SavedFiles(), func(ref contract.FileRef) bool { return ref.SHA256 == sha }) {
+			return true
+		}
+		for _, in := range j.Spec.SharedInputs {
+			if in.NAS == "" && in.SHA256 == sha {
+				return true
+			}
+		}
+		if j.Dependency != nil && namesFile(j.Dependency.Files, sha) {
+			return true
+		}
+	}
+	return false
+}
+
+func namesFile(files contract.FileManifest, sha string) bool {
+	for _, ref := range files {
+		if ref.SHA256 == sha {
+			return true
+		}
+	}
+	return false
+}
+
 // held is every file a live job, attempt or extension holds, and the outputs
 // of every live fan-out parent's finished pieces. Caller holds q.mu.
 func (q *Queue) held() map[string]bool {

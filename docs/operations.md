@@ -1275,13 +1275,14 @@ process outside the queue.
 Between transfers, routine cleanup removes the largest eligible local files
 first, regardless of free space. A file qualifies when its NAS copy has been
 checked and aged for 30 minutes, nothing holds it, and at least 30 minutes
-have passed since it was last named or uploaded. A later job can still use
-the NAS copy within its retention window. A checkpoint restore waits and
-reports the file-store outage if it needs a demoted copy while the share is
-unavailable. When local space falls
-below 100 GB or a quarter of a smaller disk, or a job or upload needs more
-room, the queue uses its pressure pass in age order and can demote held
-files or prepare new copies for later. The queue keeps local files for at least 30 minutes after
+have passed since it was last named or uploaded. Before accepting uploaded
+job inputs or a checkpoint, the queue fetches any demoted parts back and keeps
+the local copies for the job. If a part is unavailable, the queue refuses the
+new save and keeps the previous generation. A visiting queue follows the
+owners' storage rules. When local space falls below 100 GB or a quarter of a
+smaller disk, or a job or upload needs more room, the pressure pass can also
+demote held files outside the live inputs and saves, or prepare new copies
+for later. The queue keeps local files for at least 30 minutes after
 making or first finding each NAS copy. Before unlinking, it flushes the cold
 file by its final name, reopens it with direct I/O, and checks size and SHA-256
 against the queue index. The hash catches damaged bytes even when the file's

@@ -131,6 +131,8 @@ func (n *QueueNode) open() error {
 		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
+	}), files.KeepLiveFiles(func(sha string) bool {
+		return n.Queue.NeedsLocalFile(sha)
 	}), files.OnStored(func(ref contract.FileRef) error {
 		return n.Queue.FileStored(ctx, ref)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {

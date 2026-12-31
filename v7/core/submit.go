@@ -43,6 +43,11 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if err := q.prepareSubmission(ctx, a); err != nil {
 		return contract.Job{}, err
 	}
+	release, err := q.holdLocal(ctx, a.spec, a.files)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	defer release()
 	if r.Replicas {
 		q.planMu.Lock()
 		defer q.planMu.Unlock()
@@ -544,6 +549,17 @@ func (q *Queue) checkHeld(ctx context.Context, field string, s contract.Spec, fi
 		err = q.protect(ctx, s, files)
 	}
 	return err
+}
+
+// holdLocal keeps durable local copies through the decision that names them.
+func (q *Queue) holdLocal(ctx context.Context, s contract.Spec, files contract.FileManifest) (func(), error) {
+	b, ok := q.cfg.Blobs.(interface {
+		HoldLocal(context.Context, map[string]int, []contract.FileRef) (func(), error)
+	})
+	if !ok || len(files) == 0 {
+		return func() {}, nil
+	}
+	return b.HoldLocal(ctx, s.FileOwners(), refs(files))
 }
 
 // specOf is a live job's spec. Caller holds q.mu.

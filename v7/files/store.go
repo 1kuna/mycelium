@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,10 +37,11 @@ type Store struct {
 	cold       *ColdTier
 	placements [256]sync.Mutex
 	states     [256]sync.Mutex // state-file commits and reads, never upload bodies
-	publishing sync.Map        // per-digest publication and hot expiry
+	publishing sync.Map        // per-digest publication, local acceptance and hot expiry
 	unsynced   sync.Map        // hot names whose directory sync reported an error
 	floor      uint64          // 0 = the volume's measured Floor
 	stored     func(contract.FileRef) error
+	liveFile   func(string) bool
 	refused    func(stage, remedy string, bytes uint64)
 	reused     func(context.Context, contract.FileRef) (bool, error)
 	disk       func(string) (free, total uint64, err error)
@@ -78,6 +80,11 @@ func WithPeerToken(token string) StoreOption { return func(s *Store) { s.peerTok
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside the placement lock and serializes with expiry of that digest.
 func OnStored(fn func(contract.FileRef) error) StoreOption { return func(st *Store) { st.stored = fn } }
+
+// KeepLiveFiles reports files the queue needs locally until a job releases them.
+func KeepLiveFiles(needed func(string) bool) StoreOption {
+	return func(s *Store) { s.liveFile = needed }
+}
 
 // OnCapacityRefused records requests rejected at the file-store floor.
 func OnCapacityRefused(fn func(stage, remedy string, bytes uint64)) StoreOption {
@@ -358,6 +365,113 @@ func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileR
 		return err
 	}
 	return s.place(ctx, ref, tmp, mode)
+}
+
+// HoldLocal brings back any missing file and holds its publication lock
+// until the queue records the job or checkpoint. Already local bytes take
+// only a metadata check. Visiting owners who cannot keep files here depend
+// on their authorized storage.
+func (s *Store) HoldLocal(ctx context.Context, owners map[string]int, refs []contract.FileRef) (func(), error) {
+	if s.cold == nil && s.liveFile == nil || s.mayStay != nil && !s.mayStay(owners) {
+		return func() {}, nil
+	}
+	slices.SortFunc(refs, func(a, b contract.FileRef) int { return strings.Compare(a.SHA256, b.SHA256) })
+	releases := make([]func(), 0, len(refs))
+	release := func() {
+		for _, unlock := range releases {
+			unlock()
+		}
+	}
+	for i, ref := range refs {
+		if i > 0 && refs[i-1].SHA256 == ref.SHA256 {
+			if refs[i-1] != ref {
+				release()
+				return nil, ErrIntegrity
+			}
+			continue
+		}
+		if s.mayStay != nil && s.whose != nil {
+			previous, err := s.whose(ref.SHA256, "")
+			if err != nil {
+				release()
+				return nil, err
+			}
+			if !s.mayStay(previous) {
+				continue
+			}
+		}
+		unlock, err := s.holdLocal(ctx, ref)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		releases = append(releases, unlock)
+	}
+	return release, nil
+}
+
+func (s *Store) holdLocal(ctx context.Context, ref contract.FileRef) (func(), error) {
+	if !validRef(ref) {
+		return nil, ErrIntegrity
+	}
+	unlock, err := s.lockPublication(ctx, ref.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	f, _, gone, err := s.openLocal(ref.SHA256, ref.SizeBytes)
+	if f != nil {
+		if err := f.Close(); err != nil {
+			unlock()
+			return nil, err
+		}
+		return unlock, nil
+	}
+	unlock()
+	if err != nil {
+		return nil, err
+	}
+	if gone {
+		return nil, unavailable()
+	}
+	if err := s.restoreLocal(ctx, ref); err != nil {
+		return nil, err
+	}
+	unlock, err = s.lockPublication(ctx, ref.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	f, _, _, err = s.openLocal(ref.SHA256, ref.SizeBytes)
+	if f == nil {
+		unlock()
+		if err != nil {
+			return nil, err
+		}
+		return nil, unavailable()
+	}
+	if err := f.Close(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func (s *Store) restoreLocal(ctx context.Context, ref contract.FileRef) error {
+	if s.cold != nil {
+		f, _, err := s.cold.find(ref.SHA256, ref.SizeBytes)
+		if err == nil && f != nil {
+			defer f.Close()
+			return s.putVerified(ctx, contextReader{ctx: ctx, r: f}, ref, returnBlob)
+		}
+	}
+	return s.fetchKept(ctx, ref)
+}
+
+// locallyHeld runs under the placement lock, which orders the final unlink
+// against the local check in HoldLocal. After the publication lock is
+// released, the live job owns the hold.
+func (s *Store) locallyHeld(sha string, visiting bool) bool {
+	_, publishing := s.publishing.Load(sha)
+	return publishing || !visiting && s.liveFile != nil && s.liveFile(sha)
 }
 
 // Remove removes bytes for the retention sweep. The tombstone is written
