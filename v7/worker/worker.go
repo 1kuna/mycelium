@@ -1971,7 +1971,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 		// Ordinary installers can outgrow their estimate. An isolated one can't
 		// write past what was reserved above the floor, nor reserve more below
 		// it, so something else took this space.
-		w.interruptPreparation(p, w.sample, "disk", errPreparationPressure)
+		w.interruptPreparation(p, w.sample, "disk", "", errPreparationPressure)
 	}
 	if publish {
 		last := w.sample

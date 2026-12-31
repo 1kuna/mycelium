@@ -1011,7 +1011,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}}) // the queue names it until it is gone
 				log.SetOutput(previous)
 				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=0 reclaimable_bytes=0 releasable_bytes=0 reserve_bytes=0 room_bytes=0 pressure=true", reserved)
-				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
+				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "ram_trigger=physical_reserve cleanup_pending=true") {
 					t.Fatalf("initial stop lost during cleanup: %s", logged.String())
 				}
 			}
@@ -1186,7 +1186,15 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 		}
 		w.checkPreparations(tight)
 		w.checkPreparations(tight) // the first has yet to give its room back
+	evidence := w.preparations[tc.stops].stopEvidence
 		w.mu.Unlock()
+	trigger := "physical_reserve"
+	if tc.growing {
+		trigger = "forecast"
+	}
+	if !strings.HasSuffix(evidence, " ram_trigger="+trigger) {
+		t.Fatalf("installer stop did not record its RAM trigger: %s", evidence)
+	}
 		select {
 		case <-stopped:
 		case <-time.After(time.Second):
