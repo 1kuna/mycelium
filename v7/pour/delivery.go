@@ -94,8 +94,8 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	}
 	// Match the planner's build accounting. holdsBeside already checked
 	// that a RAM probe leaves the service's full grant available.
-	if st.BuildRoom > 0 && ordinary(j.v) && !j.v.ProductionHelper && m.free("ram", nil)-r.ram < st.BuildRoom {
-		return "the environment build is using its retry room", false
+	if reserved := max(st.BuildRoom, m.build.offeredRAM); reserved > 0 && ordinary(j.v) && !j.v.ProductionHelper && m.free("ram", nil)-r.ram < reserved {
+		return "the environment build is using its reserved RAM", false
 	}
 	j.start = m.add(r, st.Devices, p.now)
 	m.setups--
@@ -150,21 +150,30 @@ func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
 
 // AdmitPreparation charges a build of recipe if there is room for it now. One
 // that replaces another takes over its permit.
-func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, replaces string) bool {
+func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes, ram uint64, replaces string) bool {
 	m := d.m
 	need := writes{shared: map[string]uint64{"env/" + recipe: bytes}}
 	building := m.v.Environments[recipe].State == contract.EnvironmentBuilding
-	switch room := m.free("ram", nil); {
+	left := m.free("ram", nil) - m.build.offeredRAM
+	for key, e := range m.v.Environments {
+		if key != recipe && e.State == contract.EnvironmentBuilding {
+			left -= clamp(e.RAMRemaining)
+		}
+	}
+	switch {
 	case m.block != nil || replaces == "" && !slices.Contains(m.build.active, recipe) && m.setups <= len(m.build.active):
 		return false
 	case len(m.disk.vols) > 0 && !m.disk.fits(need, false):
 		return false
 	case building || replaces != "":
-	case m.v.BuildRAM > 0 || m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
+	case m.v.BuildRAM > 0 || m.tight || left < max(1, clamp(ram)) || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(left)):
 		return false
 	}
 	if replaces == "" && !slices.Contains(m.build.active, recipe) {
 		m.build.active = append(m.build.active, recipe)
+	}
+	if !building && replaces == "" {
+		m.build.offeredRAM += clamp(ram)
 	}
 	m.disk = m.disk.spend(need)
 	return true

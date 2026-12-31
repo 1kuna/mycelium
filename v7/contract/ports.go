@@ -795,6 +795,7 @@ type Activation struct {
 	Lent            bool          // Dir is on the machine the lane borrows from
 	Loan            string        // donor loan for the launched process
 	Build           time.Duration // measured; feeds the setup estimate
+	BuildPeakRAM    uint64        // measured installer peak, when available
 	HeldKeys        []string      // shared cache or donor holds acquired by this Prepare, one key per hold
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.

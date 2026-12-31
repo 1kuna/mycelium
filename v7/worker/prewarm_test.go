@@ -1532,6 +1532,42 @@ func TestPreparationResumesWhenPressureClears(t *testing.T) {
 	}
 }
 
+func TestPreparationRechecksAndReservesLearnedRAM(t *testing.T) {
+	h := newHarness(t)
+	w := h.w
+	entered := make(chan struct{}, 2)
+	w.cfg.Envs = stalledEnvs{entered: entered}
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 2,
+		Pools: []contract.Pool{{Name: "ram", FreeBytes: 1 << 30, CapacityBytes: 8 << 30}}}
+	recipe := &contract.EnvironmentRecipe{Key: "env"}
+	reply := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request", PrepareRAM: 2 << 30}
+	t.Cleanup(w.stopPreparations)
+
+	w.applyPreparation(reply)
+	if w.checkin().Environments[recipe.Key].State == contract.EnvironmentBuilding {
+		t.Fatal("worker started a build below its reservation")
+	}
+
+	w.mu.Lock()
+	w.sample.Pools[0].FreeBytes = 3 << 30
+	w.mu.Unlock()
+	w.applyPreparation(reply)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start the build when its reservation fit")
+	}
+	if r := w.checkin().Environments[recipe.Key]; r.State != contract.EnvironmentBuilding || r.RAMRemaining != reply.PrepareRAM {
+		t.Fatalf("worker failed to report the build's unconsumed reservation: %+v", r)
+	}
+
+	other := &contract.EnvironmentRecipe{Key: "other"}
+	w.applyPreparation(contract.CheckinReply{Recipe: other, PrepareKey: other.Key, PrepareID: "another", PrepareRAM: reply.PrepareRAM})
+	if w.checkin().Environments[other.Key].State == contract.EnvironmentBuilding {
+		t.Fatal("worker used the same RAM reservation twice")
+	}
+}
+
 func TestDelayedPreparationRefreshesMemoryAndKeepsReceipt(t *testing.T) {
 	h := newHarness(t)
 	w := h.w

@@ -555,6 +555,7 @@ type CheckinReply struct {
 	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
 	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
+	PrepareRAM          uint64             `json:"prepare_ram,omitempty"`         // learned reservation, zero without evidence
 	BuildShares         map[string]int     `json:"build_shares,omitempty"`        // builds under way whose lead job now has another Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
 }
@@ -587,9 +588,12 @@ type EnvironmentPreparation struct {
 	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
-	ShortRAM       uint64         `json:"short_ram,omitempty"` // room this build needs more than. Of one under way, the most it ran short with
-	HeldRAM        uint64         `json:"held_ram,omitempty"`  // by a build under way
-	Share          int            `json:"share,omitempty"`     // of a build under way
+	ShortRAM       uint64         `json:"short_ram,omitempty"`     // room this build needs more than. Of one under way, the most it ran short with
+	HeldRAM        uint64         `json:"held_ram,omitempty"`      // by a build under way
+	RAMReserved    uint64         `json:"ram_reserved,omitempty"`  // learned reservation of a build under way
+	RAMRemaining   uint64         `json:"ram_remaining,omitempty"` // reserved RAM outside the paired host reading
+	PeakRAM        uint64         `json:"peak_ram,omitempty"`      // peak on a finished receipt, a floor after a RAM interruption
+	Share          int            `json:"share,omitempty"`         // of a build under way
 }
 
 // BuildDiskWait records the cache-volume reading at an allocation refusal.

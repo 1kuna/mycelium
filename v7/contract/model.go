@@ -724,8 +724,8 @@ func (l ExecutionLane) HasMacTools(tools []string) bool {
 	})
 }
 
-// Observation records one ended attempt or one completed background build.
-// A build has no job or outcome and teaches only setup time.
+// Observation records one ended attempt or background build. Build observations
+// feed the setup time and RAM estimates for that recipe.
 type Observation struct {
 	BuildRecipe      string      `json:"build_recipe,omitempty"`
 	Form             *FormResult `json:"form,omitempty"` // a verdict on the variant's form
@@ -1221,6 +1221,7 @@ type Estimate struct {
 	Duration           time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread             time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
 	Setup              time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
+	BuildRAM           uint64        `json:"build_ram,omitempty"`     // RAM for the first missing background recipe
 	Success            float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
 	Samples            float64       `json:"samples"`                 // effective sample count
 	PeakHost           uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
@@ -2075,6 +2076,7 @@ type Build struct {
 	Replaces   string   `json:",omitempty"` // lower-priority build this one needs the room of
 	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
+	RAM        uint64   `json:",omitempty"` // the learned reservation for this recipe
 	DiskWeight int      `json:",omitempty"` // the lead job's Share
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
@@ -2272,7 +2274,7 @@ type Delivery interface {
 	Check(Start) (lacks string, disk bool)
 	ResendFits(expected map[string]uint64, whole bool, devices []string) bool
 	CanStage(j JobView, recipe string) bool
-	AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) bool
+	AdmitPreparation(openings []string, recipe string, disk, ram uint64, replaces string) bool
 }
 
 func itoa(n int) string {

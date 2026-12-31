@@ -49,6 +49,8 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 				(!p.Recovering || c.Inventory != nil && c.LedgerComplete) &&
 				p.Fingerprint != "" && p.Fingerprint == m.Inventory.Fingerprint {
 				ended.BuildElapsed = *report.BuildElapsed
+				ended.PeakRAM = report.PeakRAM
+				ended.Platform = m.Inventory.Kind
 			}
 			w.machine(m.ID).SetBuild(ended)
 		}
@@ -56,7 +58,12 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 	}
 	failure := report.Cause
 	if failure == nil {
-		w.machine(m.ID).SetBuild(p.End())
+		ended := p.End()
+		if report.RetryRAM != nil && p.Fingerprint != "" && p.Fingerprint == m.Inventory.Fingerprint {
+			ended.PeakRAM = report.PeakRAM
+			ended.Platform = m.Inventory.Kind
+		}
+		w.machine(m.ID).SetBuild(ended)
 		return // resource and cache waits carry a receipt but spend no retry
 	}
 	if report.BuildElapsed != nil && *report.BuildElapsed >= 0 {
@@ -106,10 +113,16 @@ func (q *Queue) settleBuilds(w *txn) {
 func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 	if p.BuildElapsed > 0 {
 		q.machines[id].noteSetUp(p.Key, w.now)
+	}
+	if p.BuildElapsed > 0 || p.PeakRAM > 0 {
 		// The plan retires this receipt once, even when several jobs
 		// share it or the successful check-in was delivered twice.
-		w.obs = append(w.obs, contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
-			BuildRecipe: p.Key, Setup: p.BuildElapsed})
+		o := contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
+			BuildRecipe: p.Key, Setup: p.BuildElapsed, Platform: p.Platform, Stopped: p.BuildElapsed <= 0}
+		if p.PeakRAM > 0 {
+			o.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: p.PeakRAM, Clean: !o.Stopped}}
+		}
+		w.obs = append(w.obs, o)
 	}
 	build := q.plan.Build(id, p.Key)
 	if p.Fault == nil || p.Form != nil || build == nil {
@@ -267,6 +280,7 @@ func (q *Queue) yields(key string, c contract.Checkin) bool {
 func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b *contract.Build, reply *contract.CheckinReply) {
 	r := b.Recipe
 	reply.PrepareDiskWeight = b.DiskWeight
+	reply.PrepareRAM = b.RAM
 	// Queue-first upgrades still offer unchanged recipes to older workers.
 	// Their failure reports do not identify a request or distinguish resource
 	// waits, so only receipt-capable workers can debit the retry budget.

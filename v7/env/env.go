@@ -820,7 +820,7 @@ func activation(dir string, m marker) contract.Activation {
 		}
 		env["LD_LIBRARY_PATH"] = joinPath(append(dirs, env["LD_LIBRARY_PATH"], host)...)
 	}
-	return contract.Activation{Key: m.Key, Dir: dir, Env: env, Build: m.Build}
+	return contract.Activation{Key: m.Key, Dir: dir, Env: env, Build: m.Build, BuildPeakRAM: m.PeakBytes}
 }
 
 func (m marker) matches(r contract.EnvironmentRecipe) bool {
@@ -2069,7 +2069,7 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 		}
 		if builds != nil && m.PrepareID != "" && m.Build > 0 {
 			elapsed := m.Build
-			builds[m.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: m.PrepareID, BuildElapsed: &elapsed}
+			builds[m.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: m.PrepareID, BuildElapsed: &elapsed, PeakRAM: m.PeakBytes}
 		}
 		out = append(out, d.Name())
 		files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))

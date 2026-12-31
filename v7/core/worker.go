@@ -752,6 +752,7 @@ func sameEnvironments(a, b map[string]contract.EnvironmentPreparation, previous,
 			return false
 		}
 		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID &&
+			x.RAMRemaining == y.RAMRemaining &&
 			reflect.DeepEqual(x.RetryAt, y.RetryAt) && reflect.DeepEqual(x.BuildElapsed, y.BuildElapsed) &&
 			(x.RetryDisk == nil || x.RetryDisk.Waiting(previous) == x.RetryDisk.Waiting(current))
 	})
@@ -1447,9 +1448,9 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				disk = b.Recipe.BuildDisk(c.BuildStaging)
 			}
 			if (c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0) &&
-				delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, "") {
+				delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.RAM, "") {
 				q.offerPreparation(w, rec, c, b, reply)
-			} else if q.canReplace(b, c) && delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.Replaces) {
+			} else if q.canReplace(b, c) && delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.RAM, b.Replaces) {
 				reply.PrepareKey, reply.PrepareInstead = b.Recipe.Key, b.Replaces
 			}
 		}

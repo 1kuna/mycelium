@@ -29,6 +29,9 @@ type preparation struct {
 	started      time.Time
 	ramAt        time.Time // evidence paired with the installer memory limit
 	admittedRAM  uint64
+	reservedRAM  uint64
+	footprintRAM uint64
+	footprintAt  time.Time
 	phase        string
 	stopEvidence string
 	yielded      string // why it was stopped for other work
@@ -38,6 +41,7 @@ type preparation struct {
 	treeShare    int                   // the share that step was started with, or last given
 	sharing      sync.Mutex            // held while it is given another
 	usedRAM      uint64                // the most its steps were seen to hold
+	peakRAM      uint64                // includes each step's reported high-water mark
 	shortRAM     uint64                // the ShortRAM its last try ended with
 	lastShort    contract.BuildRAMWait // of its last try
 	stoppedAt    uint64                // the probeGeneration when it was stopped
@@ -205,12 +209,12 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || report.WaitingForBuildRAM(w.sample, ram) {
+	if ram == 0 || ram < reply.PrepareRAM || report.WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, share: reply.PrepareDiskWeight,
-		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, shortRAM: report.ShortRAM, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
+		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, reservedRAM: reply.PrepareRAM, shortRAM: report.ShortRAM, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	// A repeated offer can hit the cache before the next disk sample.
 	if report.State != contract.EnvironmentReady || report.PrepareID != p.id {
@@ -248,13 +252,23 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			// Where the kernel shares by no weight, only a band sets work apart.
 			spec.Background = w.ownerHere || share < contract.Share("production", "low")
 			w.mu.Unlock()
+			var current contract.Process
 			spec.Observe = func(tree contract.Process) {
 				w.mu.Lock()
+				current = tree
 				p.tree, p.treeShare = tree, share
+				p.footprintAt = time.Time{}
 				w.mu.Unlock()
 				w.shareBuild(p)
 			}
-			return func() {}
+			return func() {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				if p.tree == current {
+					p.tree = nil
+					p.footprintAt = time.Time{}
+				}
+			}
 		},
 		BuildPhase: func(phase string) {
 			w.mu.Lock()
@@ -299,7 +313,8 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	// it only when this receipt actually ran the installer.
 	if err == nil && receipt() != "" && act.Key == p.key && act.Build > 0 {
 		elapsed := act.Build
-		w.recordPreparation(p.key, contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: p.id, BuildElapsed: &elapsed})
+		w.recordPreparation(p.key, contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: p.id, BuildElapsed: &elapsed,
+			PeakRAM: max(act.BuildPeakRAM, p.peakRAM)})
 		w.requestSample()
 	} else if cancellation := context.Cause(ctx); err != nil && (pending == nil || errors.Is(cancellation, errBuildRAM)) && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
@@ -326,9 +341,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			// A footprint is no proof of what fits, so the next try can have all
 			// this one began with. checkPreparations has the proof.
 			shortOfRAM(&report, p, max(p.shortRAM, min(p.usedRAM, p.admittedRAM/2)))
+			report.PeakRAM = p.peakRAM
 			report.Detail = "waiting for more RAM to retry the build: " + p.yielded
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseMemoryHeadroom:
 			shortOfRAM(&report, p, ram)
+			report.PeakRAM = max(p.peakRAM, ram)
 			report.Detail = "waiting for more RAM for the environment build"
 			w.requestSample()
 		case failure.LaunchFaultCode() != "":
@@ -488,14 +505,25 @@ func (w *worker) leaveAfter(what string, done ...<-chan struct{}) {
 	}
 }
 
-// preparationRAM is the room a new build could take beside those under way,
-// whose use is already in the reading. The builder's tree is limited to it. The caller holds w.mu.
+// preparationRAM is what a new build could take beside the growth already
+// promised to active builds. The caller holds w.mu.
 func (w *worker) preparationRAM(s contract.Sample) uint64 {
 	if slices.ContainsFunc(s.Pools, contract.Pool.BlocksStart) {
 		return 0
 	}
 	mv := w.memoryViewLocked(s)
-	return room.RAM(&mv, w.clock.Now())
+	free := room.RAM(&mv, w.clock.Now())
+	for _, p := range w.preparations {
+		free -= min(free, p.remainingRAM(s.At))
+	}
+	return free
+}
+
+func (p *preparation) remainingRAM(at time.Time) uint64 {
+	if !at.IsZero() && p.footprintAt.Equal(at) {
+		return p.reservedRAM - min(p.reservedRAM, p.footprintRAM)
+	}
+	return p.reservedRAM
 }
 
 // shortOfRAM has p's build wait for more room than it ran short with.
@@ -523,7 +551,7 @@ func (w *worker) shareBuild(p *preparation) {
 
 // readBuilds is the cores the builds used since their last reading. It notes the
 // RAM they hold. A build keeps no core from a job, so what it uses counts as free.
-func (w *worker) readBuilds(now time.Time) (cores float64) {
+func (w *worker) readBuilds(now time.Time) (cores float64, footprints map[*preparation]buildFootprint) {
 	w.mu.Lock()
 	trees := map[*preparation]contract.Process{}
 	for _, p := range w.preparations {
@@ -539,6 +567,13 @@ func (w *worker) readBuilds(now time.Time) (cores float64) {
 		}
 		w.mu.Lock()
 		p.usedRAM = max(p.usedRAM, r.Footprint["ram"])
+		p.peakRAM = max(p.peakRAM, p.usedRAM, r.HighWater["ram"])
+		if p.reservedRAM > 0 && !r.Incomplete {
+			if footprints == nil {
+				footprints = make(map[*preparation]buildFootprint)
+			}
+			footprints[p] = buildFootprint{tree, r.Footprint["ram"]}
+		}
 		if dt := now.Sub(p.cpuAt).Seconds(); p.cpuTree != tree {
 			p.cpuTree, p.cpuAt, p.cpuSeconds, p.cores = tree, now, r.CPUSeconds, 0
 		} else if dt >= 0.5 { // too short a time measures noise
@@ -548,7 +583,12 @@ func (w *worker) readBuilds(now time.Time) (cores float64) {
 		cores += p.cores
 		w.mu.Unlock()
 	}
-	return cores
+	return cores, footprints
+}
+
+type buildFootprint struct {
+	tree contract.Process
+	ram  uint64
 }
 
 // checkPreparations has a build give up its room when resources get tight,

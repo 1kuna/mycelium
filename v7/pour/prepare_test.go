@@ -9,8 +9,74 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/learn"
 	"mycelium/v7/room"
 )
+
+func TestLearnedBuildWaitsForRAMAlreadyPromisedToJobs(t *testing.T) {
+	m := box("worker", 16, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Prewarm = true
+	build := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
+	build.v.Variants[0].FirstRunHost = gb
+	build.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+	ready := work("ready", time.Minute, 1, 6, "linux")
+	ready.v.Variants[0].FirstRunHost = 6 * gb
+	ready.v.Priority = "low"
+	w := newWorld(m)
+	w.submit(build, ready)
+	s := w.snapshot()
+	m = s.Machines[0]
+	m.Sample.Pools[0].FreeBytes = 48*gb + gb/2
+	for i := range 4 {
+		m.Running = append(m.Running, contract.RunningAttempt{Ref: contract.AttemptRef{Job: fmt.Sprint("running-", i)},
+			Expected: map[string]uint64{"ram": 12 * gb}})
+	}
+
+	est := learn.Build(nil, []contract.Observation{
+		{BuildRecipe: "env", Machine: "another-worker", Platform: m.Inventory.Kind, Setup: time.Minute,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: gb, Clean: true}}},
+		{BuildRecipe: "env", Machine: "another-worker", Platform: m.Inventory.Kind, Stopped: true,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 2 * gb}}},
+	}, s.Now)
+	route := contract.RouteKey{Machine: m.ID, Variant: 0}
+	s.Jobs[0].Estimates = map[contract.RouteKey]contract.Estimate{
+		route: est.Estimate(s.Jobs[0].EstimateInput(nil), s.Jobs[0].Variants[0], m),
+	}
+	reservation := s.Jobs[0].Estimates[route].BuildRAM
+	if reservation <= 2*gb {
+		t.Fatalf("RAM interruption did not establish a floor: %d", reservation)
+	}
+	s.Machines[0] = m
+	p := New().Plan(s)
+	if p.Build(m.ID, "env") != nil {
+		t.Fatal("planner offered a build with ample physical RAM already promised to jobs")
+	}
+	if d := (planner{}).Delivery(s.Now, s.Policy, m, slices.Clone(s.Jobs)); d.AdmitPreparation(nil, "env", 0, reservation, "") {
+		t.Fatal("delivery offered a build with ample physical RAM already promised to jobs")
+	}
+
+	m.Running[0].Expected = map[string]uint64{"ram": 6 * gb}
+	s.Machines[0] = m
+	p = New().Plan(s)
+	if b := p.Build(m.ID, "env"); b == nil || b.RAM != reservation || len(p.Starts) != 0 {
+		t.Fatalf("expected the build alone to fit: builds %+v, starts %+v", p.Builds, p.Starts)
+	}
+	d := planner{}.Delivery(s.Now, s.Policy, m, slices.Clone(s.Jobs))
+	if !d.AdmitPreparation(nil, "env", 0, reservation, "") {
+		t.Fatal("delivery refused the build after an earlier job released its RAM")
+	}
+	if why, _ := d.Check(contract.Start{Job: "ready", Machine: m.ID, Expected: map[string]uint64{"ram": 6 * gb}, Cores: 1}); !strings.Contains(why, "reserved RAM") {
+		t.Fatalf("a later grant took the build's reservation: %q", why)
+	}
+	s.Jobs[1].Class = "production"
+	d = planner{}.Delivery(s.Now, s.Policy, m, slices.Clone(s.Jobs))
+	if !d.AdmitPreparation(nil, "env", 0, reservation, "") {
+		t.Fatal("build did not fit before the production grant was checked")
+	}
+	if why, _ := d.Check(contract.Start{Job: "ready", Machine: m.ID, Expected: map[string]uint64{"ram": 6 * gb}, Cores: 1}); why != "" {
+		t.Fatalf("the build withheld a production grant: %s", why)
+	}
+}
 
 // Different environments are set up at once while each has a permit and disk,
 // however busy the cores are. Jobs that need the same one share its build.
@@ -175,7 +241,7 @@ func TestDeliveryRechecksBuildRetryAfterRAMCommitmentsChange(t *testing.T) {
 			}
 			m.Running[0].Expected = map[string]uint64{"ram": committed}
 			d := planner{}.Delivery(s.Now, s.Policy, m, s.Jobs)
-			if why, _ := d.Check(p.Starts[0]); why != "the environment build is using its retry room" {
+			if why, _ := d.Check(p.Starts[0]); why != "the environment build is using its reserved RAM" {
 				t.Errorf("delivery after commitments changed: %q", why)
 			}
 			if remaining := room.RAM(&m, s.Now); remaining < uint64(tc.want) {

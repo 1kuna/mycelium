@@ -1702,6 +1702,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		return false
 	}
+	buildCPUs, buildFootprints := w.readBuilds(w.clock.Now())
 	applied := false
 	apply := func(s contract.Sample) {
 		defer unlock()
@@ -1722,6 +1723,13 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if !pairedLocked() {
 			s.MemoryStale = true
 		}
+		if !s.MemoryStale {
+			for p, r := range buildFootprints {
+				if w.preparations[p.key] == p && p.tree == r.tree {
+					p.footprintAt, p.footprintRAM = s.At, r.ram
+				}
+			}
+		}
 		// What ended meanwhile has given its memory back, and this reading
 		// can't show that yet.
 		back := uint64(0)
@@ -1737,7 +1745,6 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		w.applyLocked(s, back)
 	}
-	buildCPUs := w.readBuilds(w.clock.Now())
 	var s contract.Sample
 	var err error
 	if full {
@@ -2225,7 +2232,8 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM, ShortRAM: max(prep.shortRAM, prep.lastShort.Once, prep.lastShort.Most)}
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM,
+			RAMReserved: prep.reservedRAM, RAMRemaining: prep.remainingRAM(w.sample.At), ShortRAM: max(prep.shortRAM, prep.lastShort.Once, prep.lastShort.Most)}
 		report.RegistryWait = prep.registryWait
 		if report.RegistryWait {
 			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"

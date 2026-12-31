@@ -247,8 +247,8 @@ func (m *simMachine) offer(v contract.Snapshot, mv contract.MachineView) {
 	w := m.h.w
 	for _, b := range m.sim.plan.Builds[m.id] {
 		key := b.Recipe.Key
-		if r := mv.Environments[key]; mv.BuildRAM == 0 && b.Lead != "" && r.State != contract.EnvironmentBuilding && !r.WaitingToRetry(v.Now, mv.Sample) && admits.AdmitPreparation(nil, key, 0, "") {
-			w.applyPreparation(contract.CheckinReply{Recipe: b.Recipe, PrepareKey: key, PrepareID: fmt.Sprint(key, v.Now.UnixNano()), PrepareDiskWeight: b.DiskWeight})
+		if r := mv.Environments[key]; mv.BuildRAM == 0 && b.Lead != "" && r.State != contract.EnvironmentBuilding && !r.WaitingToRetry(v.Now, mv.Sample) && admits.AdmitPreparation(nil, key, 0, b.RAM, "") {
+			w.applyPreparation(contract.CheckinReply{Recipe: b.Recipe, PrepareKey: key, PrepareID: fmt.Sprint(key, v.Now.UnixNano()), PrepareDiskWeight: b.DiskWeight, PrepareRAM: b.RAM})
 			w.mu.Lock()
 			began := w.preparations[key] != nil
 			w.mu.Unlock()
