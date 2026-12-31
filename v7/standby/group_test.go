@@ -45,6 +45,7 @@ type fleet struct {
 	leader   string
 	line     string
 	group    *Group
+	give     map[string]func() string // the key, for a machine that has it
 	full     bool                     // no machine has room to run the queue
 	off      map[string]time.Duration // how far a machine's clock is off
 }
@@ -59,7 +60,7 @@ func newFleet(t *testing.T, machines ...string) *fleet {
 
 func (f *fleet) start(machine string, seeds bool) {
 	f.t.Helper()
-	c := Config{Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
+	c := Config{Key: f.give[machine], Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
 	if seeds {
 		seed(f.t, c)
 	}
@@ -687,6 +688,8 @@ func TestAMemberWithoutTheKeySaysSo(t *testing.T) {
 		c, err := home.link.dial(keyProtocol, raft.ServerAddress(b.cfg.Listen), 5*time.Second)
 		must(t, err)
 		defer c.Close()
+		_, err = io.WriteString(c, "key "+string(home.ID())+"\n")
+		must(t, err)
 		must(t, c.SetDeadline(time.Now().Add(10*time.Second)))
 		if said, err := io.ReadAll(c); len(said) != 0 || err != nil { // the other side closed it
 			t.Fatalf("it says %q, %v", said, err)

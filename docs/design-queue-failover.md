@@ -323,8 +323,16 @@ it from the queue over TLS while they belong to the group, and keep it in memory
 If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
 from the NAS or the home is back. A home that is up but can't run the queue still
-gives the key to the members, over the link that only they can open. That needs
-its list of them, from its log or `base`. Without a NAS, lose the home, or both of
+gives the key to a member, over the link that only they can open. That needs
+its list of them, from its log or `base`. All members show the same identity
+there, and one that was removed still has it. So the one that asks says which
+member it is and must ask from that member's address. Home, which may have been
+away when a machine was removed, then asks the others who has a vote. The newest
+list must name the one that asks, and most of the voters in it must have that
+list, one of them another machine. This stops a removed machine that runs this
+program. It doesn't stop one whose owner makes it lie about its ID from a
+member's address, or together with another removed one: that takes an identity
+per member. Without a NAS, lose the home, or both of
 those files there, and restart both others, and they wait for the owner, who has
 the key at home or kept a copy.
 
