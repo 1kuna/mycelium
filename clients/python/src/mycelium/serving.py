@@ -22,7 +22,7 @@ from aiohttp import web, WSMsgType
 from .checkpoint import _atomic_local
 from .gguf import Refusal
 from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, _queue_timestamp, environment_files
-from .relay import timeout
+from .relay import invalid_media, timeout
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
@@ -1579,6 +1579,9 @@ async def serve(request, body, pools, lock, load):
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
     if any(pool.closing for pool in pools):
         return unavailable(waiting=not pins)
+    if media_error := invalid_media(body):
+        code, message = media_error
+        return error(400, message, code=code)
     workflows = request.headers.getall(WORKFLOW_HEADER, [])
     if len(workflows) > 1:
         return error(400, "supply one workflow ID", code="invalid_workflow")

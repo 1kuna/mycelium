@@ -12,6 +12,7 @@ from yarl import URL
 
 from .installed import _private
 from .serving import ADMISSION_HEADER, REQUEST_SECONDS, WORKFLOW_HEADER
+from .relay import BROKEN_IMAGE, IMAGE_UNSUPPORTED, INLINE_IMAGES
 
 
 def _gateway_url(value, *, api=False):
@@ -277,6 +278,13 @@ async def complete(client, payload, workflow=None, *, lease=None):
                         raise ValueError("Another workflow holds the required capacity. Retry after it closes.")
                     raise ValueError("Workflow or qualification changed. Start a fresh batch.")
                 raise ValueError("Allocation changed. Retry to refresh readiness.")
+            if reply.status in (400, 422) and reply.content_type == "application/json":
+                error = (await reply.json()).get("error", {})
+                code = error.get("code")
+                if code == "image_unsupported":
+                    raise ValueError(IMAGE_UNSUPPORTED)
+                if code == "invalid_image":
+                    raise ValueError(BROKEN_IMAGE if error.get("message") == BROKEN_IMAGE else INLINE_IMAGES)
             if reply.status == 422:
                 code = (await reply.json())["error"]["code"]
                 if code == "vision_unavailable":

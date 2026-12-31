@@ -12,7 +12,8 @@ import tempfile
 from aiohttp import web
 
 from .client import ModelNotLoadedError, environment_files
-from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
+from .relay import IMAGE_UNSUPPORTED, has_image
+from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project, projector_args
 from .serving import (Capacity, DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize, checking_offers,
                       drain_engines, growing, handle_errors, maintain, reconcile_status, residency, restore, serve, stage,
                       targets, workflow_control, workflow_routes)
@@ -43,6 +44,12 @@ class Deployment(Capacity):
             status.update(recipe=primary.state.recipe, job_ids=sorted(
                 child for pool in self.pools for child in pool.published))
             status["class"] = primary.job["class"]
+        if self.args is not None:
+            status["input_modalities"] = primary.state.deployment.get("input_modalities", ["text"])
+        elif all(any(sidecar.get("name") == "engine" and
+                     any(flag in sidecar.get("command", ()) for flag in ("--mmproj", "-mm"))
+                     for sidecar in pool.job.get("run", {}).get("sidecars", ())) for pool in self.pools):
+            status["input_modalities"] = ["text", "image"]
         status.update(self.report())
         return status
 
@@ -155,7 +162,8 @@ async def measure(client, args, state, targets, slots, deadline):
         ref = await asyncio.to_thread(client.upload_file, source, project=job["project"], class_="interactive")
         filename = spec["snapshot"]["files"][0]
         job.update(files={"llama.py": ref}, outputs={"fit.json": "results"},
-                   run={"command": ["python3", "llama.py", "fit", filename, str(spec["context"]), str(slots)]})
+                   run={"command": ["python3", "llama.py", "fit", filename, str(spec["context"]), str(slots),
+                                    *projector_args(spec["snapshot"])]})
         result = await probe(client, state, job, deadline)
         with tempfile.TemporaryDirectory() as tmp:
             path = await asyncio.to_thread(client.download_result, result["id"], "fit.json", Path(tmp, "fit.json"))
@@ -174,6 +182,11 @@ async def measure(client, args, state, targets, slots, deadline):
         job = await engine_job(client, args, state, targets, batch, relay=False)
         result = await probe(client, state, job, deadline)
         peak = measured(result)
+        if "modalities.json" in job.get("outputs", {}):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = await asyncio.to_thread(client.download_result, result["id"], "modalities.json",
+                                               Path(tmp, "modalities.json"))
+                spec["input_modalities"] = json.loads(path.read_bytes())
         spec["peaks"].append(peak)
         spec.update(batch=project(profile[index], profile[index], peak), last_probe=result["id"])
         state.save()
@@ -185,6 +198,7 @@ async def engine_job(client, args, state, targets, batch, *, relay=True):
     spec = state.deployment
     width, device, host = batch
     alias, context = spec["model"], str(spec["context"])
+    projector = projector_args(spec["snapshot"])
     job = worker_job(args, state.owner[1], spec["snapshot"], targets)
     job["needs"].update(memory_gb=device / 1024, host_memory_gb=host / 1024)
     job["inputs"] = {"llama.py": Path(__file__).with_name("llama.py")}
@@ -192,9 +206,12 @@ async def engine_job(client, args, state, targets, batch, *, relay=True):
         "command": ["python3", "llama.py", "verify", alias, context, str(width)],
         "sidecars": [{"name": "engine", "port": 0, "memory_gb": device / 1024,
                       "command": ["python3", "llama.py", "serve", spec["snapshot"]["files"][0],
-                                  context, str(width), alias, str(device), str(host)],
+                                  context, str(width), alias, str(device), str(host), *projector],
                       "readiness": {"path": "/health", "timeout": "15m"}}],
     }
+    if projector and not relay:
+        job["run"]["env"] = {"ENGINE_VERIFY_PROJECTOR": "1"}
+        job["outputs"] = {"modalities.json": "results"}
     if all(t["platform"] == "cuda" for t in targets):
         job["advanced"] = {"memory_limit_gb": (device + host) / 1024}
     return await asyncio.to_thread(stage, client, job, args.job.parent, args.origin, args.cert, state.relay_key,
@@ -346,6 +363,9 @@ class Deployments:
         if context > group.context:
             raise Refusal(422, "context_too_large", "requested context exceeds the verified window",
                           max_context=group.context)
+        if group.args is not None and has_image(body):
+            if "image" not in group.pools[0].state.deployment.get("input_modalities", []):
+                raise Refusal(422, "image_unsupported", IMAGE_UNSUPPORTED)
         return await serve(request, body, group.pools, self.lock, group.reserve)
 
 

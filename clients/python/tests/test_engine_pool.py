@@ -2,7 +2,9 @@ import asyncio
 from contextlib import redirect_stderr
 import io
 import importlib.util
+import json
 import unittest
+from unittest.mock import AsyncMock
 
 if not importlib.util.find_spec("aiohttp"):
     raise unittest.SkipTest("install the serving extra")
@@ -112,6 +114,85 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         pool.release(first)
         await asyncio.gather(second, third)
         self.assertIn(limited, pool.turns)
+
+
+class VisionRelayTests(unittest.IsolatedAsyncioTestCase):
+    def test_inline_image_checks_the_entire_base64_value(self):
+        picture = dict(type="image_url", image_url={})
+        body = dict(messages=[dict(role="user", content=[picture])])
+        for suffix in ("AA==junk", "AAAA!", "AAAA====", "AA", "AA=é"):
+            with self.subTest(suffix=suffix):
+                picture["image_url"]["url"] = "data:image/png;base64," + suffix
+                self.assertEqual(relay.invalid_media(body), ("invalid_image", relay.INLINE_IMAGES))
+        picture["image_url"]["url"] = "data:image/png;base64,AA=="
+        self.assertIsNone(relay.invalid_media(body))
+
+    async def test_image_turn_admission_uses_native_count(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        picture = dict(type="image_url", image_url=dict(url="data:image/png;base64,AA=="))
+        body = dict(messages=[dict(role="user", content=[picture])])
+        seen = []
+
+        async def props(request):
+            return web.json_response({"modalities": {"vision": True}})
+
+        async def count(request):
+            seen.append(await request.json())
+            return web.json_response({"object": "response.input_tokens", "input_tokens": 576})
+
+        app = web.Application()
+        app.router.add_get("/props", props)
+        app.router.add_post("/v1/chat/completions/input_tokens", count)
+        async with TestClient(TestServer(app)) as client:
+            url = str(client.make_url("/")).rstrip("/")
+            self.assertEqual(await relay.count_image(client.session, url, {}, body, object()), (200, 576))
+        self.assertEqual(seen, [body])
+        picture["image_url"]["url"] = "https://example.invalid/image.png"
+        self.assertEqual(relay.invalid_media(body)[0], "invalid_image")
+
+    async def test_native_decode_errors_are_client_errors_with_or_without_a_pool(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        picture = dict(type="image_url", image_url=dict(url="data:image/png;base64,AA=="))
+        body = dict(messages=[dict(role="user", content=[picture])])
+        seen = []
+        failure = "Failed to load image or audio file"
+
+        async def props(request):
+            return web.json_response({"modalities": {"vision": True}})
+
+        async def reject(request):
+            seen.append(request.path)
+            return web.json_response({"error": {"code": 500, "type": "server_error",
+                                                "message": failure}}, status=500)
+
+        app = web.Application()
+        app.router.add_get("/props", props)
+        chat_path = "/v1/chat/completions"
+        count_path = chat_path + "/input_tokens"
+        app.router.add_post(chat_path, reject)
+        app.router.add_post(count_path, reject)
+        async with TestClient(TestServer(app)) as client:
+            engine_url = str(client.make_url("/")).rstrip("/")
+            for pool, path in ((None, chat_path), (object(), count_path)):
+                with self.subTest(path=path):
+                    ws = AsyncMock(closed=False)
+                    await relay.complete(client.session, ws, engine_url, {}, {"id": 1, "body": body}, pool)
+                    self.assertEqual(seen[-1], path)
+                    ws.send_json.assert_any_await({"id": 1, "status": 400, "stream": False})
+                    ws.send_json.assert_awaited_with({"id": 1, "done": True})
+                    payload = ws.send_bytes.await_args.args[0][8:]
+                    self.assertEqual(json.loads(payload)["error"],
+                                     {"code": "invalid_image", "message": relay.BROKEN_IMAGE})
+
+            failure = "Engine failed unexpectedly"
+            ws = AsyncMock(closed=False)
+            await relay.complete(client.session, ws, engine_url, {}, {"id": 1, "body": body}, None)
+            ws.send_json.assert_awaited_once_with({"id": 1, "error": True})
+
 
 
 class UsageTests(unittest.TestCase):
