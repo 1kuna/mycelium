@@ -2484,7 +2484,7 @@ func refused(err error) bool {
 // change by asking again, nor will a local file error or an invalid
 // checkpoint; a lost connection or a 5xx will.
 func retryable(err error) bool {
-	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errSpool) {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errSpool) || errors.Is(err, errNotWorthSending) {
 		return false
 	}
 	var api *contract.APIError
