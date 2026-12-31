@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -84,7 +85,7 @@ func hubServer(t *testing.T, identity string) (*attachQueue, *httptest.Server, *
 	mux := http.NewServeMux()
 	srv := httptest.NewUnstartedServer(mux)
 	mux.Handle("/", AttachHandler(q, pin, nil, nil))
-	line := LineHandler(q, Door{Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe, identity)
+	line := LineHandler(q, Door{Host: "192.0.2.8", Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe, identity)
 	for _, route := range []string{RouteLine, RouteProgram, RouteDoor} {
 		mux.Handle(route, line)
 	}
@@ -120,7 +121,7 @@ func TestAttachFromOneLine(t *testing.T) {
 			var owner, shown screen
 			answer, press := io.Pipe()
 			done, joined := make(chan error, 1), make(chan error, 1)
-			go func() { done <- attachAnother(ctx, client, false, answer, &owner) }()
+			go func() { done <- attachAnother(ctx, client, "", false, answer, &owner) }()
 			code := printedLine.FindStringSubmatch(owner.wait(t, "| sh -s "))[1]
 			go func() {
 				_, _, err := pairAnywhere(ctx, srv.URL, code, testKnock, &shown, &shown)
@@ -152,7 +153,7 @@ func TestLineRunsMyceFromTheQueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var owner screen
-	go attachAnother(ctx, c, false, strings.NewReader(""), &owner)
+	go attachAnother(ctx, c, "", false, strings.NewReader(""), &owner)
 	found := printedLine.FindStringSubmatch(owner.wait(t, "| sh -s "))
 	line, code := found[0], found[1]
 	host := regexp.MustCompile(`https://[^/]+`).FindString(line)
@@ -252,7 +253,7 @@ func TestAttachOnAnOlderHub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := attachAnother(t.Context(), c, false, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "Update the hub") {
+	if err := attachAnother(t.Context(), c, "", false, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "Update the hub") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -263,12 +264,49 @@ func TestLineNamesAnAddressThatWorks(t *testing.T) {
 	for queue, want := range map[string]string{
 		"https://192.0.2.7:36547": "192.0.2.7:36547", "http://192.0.2.7:7331": "192.0.2.7:7332",
 	} {
-		if got, err := hubAddress(queue, 7332); err != nil || got != want {
+		if got, err := hubAddress(queue, Door{Port: 7332}, ""); err != nil || got != want {
 			t.Errorf("%s: %q, %v, want %q", queue, got, err, want)
 		}
 	}
-	if got, err := hubAddress("http://127.0.0.1:7331", 7332); err == nil && (!strings.HasSuffix(got, ":7332") || strings.HasPrefix(got, "127.")) {
-		t.Errorf("on the hub: %q", got)
+	const local = "http://127.0.0.1:7331"
+	if got, err := hubAddress(local, Door{Port: 7332, Host: "192.0.2.8"}, ""); err != nil || got != "192.0.2.8:7332" {
+		t.Errorf("bound interface: %q, %v", got, err)
+	}
+	door := Door{Port: 7332, Host: "192.0.2.8"}
+	for queue, want := range map[string]string{
+		"http://192.0.2.7:7331":  "192.0.2.8:7332",
+		"https://192.0.2.7:8443": "192.0.2.7:8443",
+	} {
+		if got, err := hubAddress(queue, door, ""); err != nil || got != want {
+			t.Errorf("split listener with %s: %q, %v, want %q", queue, got, err, want)
+		}
+	}
+	if got, err := hubAddress(local, Door{Port: 7332}, "2001:db8::1"); err != nil || got != "[2001:db8::1]:7332" {
+		t.Errorf("explicit IPv6 address: %q, %v", got, err)
+	}
+	if _, err := hubAddress(local, Door{Port: 7332, Host: "::1"}, ""); err == nil || !strings.Contains(err.Error(), "only listens on this computer") {
+		t.Errorf("loopback listener: %v", err)
+	}
+}
+
+func TestJoiningInterfacePrefersIPv4AndFallsBackToIPv6(t *testing.T) {
+	var addrs []net.Addr
+	for _, cidr := range []string{"2001:db8::1/64", "192.0.2.8/24", "2001:db8::2/64"} {
+		ip, prefix, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix.IP = ip
+		addrs = append(addrs, prefix)
+	}
+	if got := interfaceAddresses(addrs, false); !slices.Equal(got, []string{"192.0.2.8"}) {
+		t.Errorf("dual stack: %v", got)
+	}
+	if got := interfaceAddresses(addrs[:1], false); !slices.Equal(got, []string{"2001:db8::1"}) {
+		t.Errorf("IPv6 fallback: %v", got)
+	}
+	if got := interfaceAddresses(addrs[:1], true); len(got) != 0 {
+		t.Errorf("IPv4-only listener advertised IPv6: %v", got)
 	}
 }
 
