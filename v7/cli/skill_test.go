@@ -99,19 +99,27 @@ func TestSkillDefaultCodexMigration(t *testing.T) {
 				custom := filepath.Join(home, "custom")
 				customSkill := filepath.Join(custom, "skills", "mycelium")
 				t.Setenv("CODEX_HOME", custom)
-				if err := os.Mkdir(custom, 0o755); err != nil {
+				if err := writeSkill(customSkill, bundled()); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Mkdir(filepath.Dir(filepath.Dir(shared)), 0o755); err != nil {
+				if err := writeSkill(shared, map[string][]byte{"SKILL.md": []byte("outdated shared copy")}); err != nil {
 					t.Fatal(err)
 				}
+				writeTestSkillFile(t, custom, "config.toml", "# custom settings")
 				if err := install(); err != nil {
 					t.Fatal(err)
 				}
-				checkSkillFile(t, customSkill, "SKILL.md", expected)
-				checkSkillFile(t, legacy, "SKILL.md", expected)
-				if _, err := os.Stat(shared); !os.IsNotExist(err) {
-					t.Fatalf("created a duplicate for custom CODEX_HOME: %v", err)
+				checkSkillFile(t, shared, "SKILL.md", expected)
+				checkSkillFile(t, custom, "config.toml", "# custom settings")
+				for _, dir := range []string{legacy, customSkill} {
+					if _, err := os.Stat(dir); !os.IsNotExist(err) {
+						t.Fatalf("legacy copy in %s still active: %v", dir, err)
+					}
+					saved := skillBackups(t, dir, "retired-")
+					if len(saved) != 1 {
+						t.Fatalf("retired copies of %s: %v", dir, saved)
+					}
+					checkSkillFile(t, saved[0], "SKILL.md", expected)
 				}
 				return
 			case "shared blocked":

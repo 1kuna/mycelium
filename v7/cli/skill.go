@@ -24,8 +24,7 @@ const skillUsage = `usage: myce skill install [--replace] [--dry-run] [DIR...]
        myce skill status [--json] [DIR...]
        myce skill show [FILE]
 DIR is a skill folder such as ~/.claude/skills/mycelium. Without DIR, myce uses
-~/.claude/skills for Claude and ~/.agents/skills for Codex and other agents.
-A custom CODEX_HOME uses $CODEX_HOME/skills.`
+~/.claude/skills for Claude and ~/.agents/skills for Codex and other agents.`
 
 // skillMarker records which release installed a skill copy and each file's
 // digest, so an edited copy is never overwritten silently.
@@ -95,8 +94,10 @@ func skill(ctx context.Context, s stdio, args []string) error {
 		dir := target.dir
 		if args[0] == "install" {
 			err := installSkill(ctx, s.out, dir, want, replace, dry, os.Rename)
-			if err == nil && target.retire != "" {
-				err = retireSkill(ctx, s.out, target.retire, dir, dry)
+			if err == nil {
+				for _, legacy := range target.retire {
+					err = errors.Join(err, retireSkill(ctx, s.out, legacy, dir, dry))
+				}
 			}
 			installErr = errors.Join(installErr, err)
 			continue
@@ -121,7 +122,7 @@ func skill(ctx context.Context, s stdio, args []string) error {
 
 type skillTarget struct {
 	dir    string
-	retire string
+	retire []string
 }
 
 func skillTargets() []skillTarget {
@@ -138,15 +139,17 @@ func skillTargets() []skillTarget {
 		targets = append(targets, skillTarget{dir: skillDir(claude)})
 	}
 	codex := filepath.Join(home, ".codex")
-	if custom := os.Getenv("CODEX_HOME"); custom != "" && filepath.Clean(custom) != codex {
-		if skillHomeExists(custom) {
-			targets = append(targets, skillTarget{dir: skillDir(custom)})
+	legacy := []string{skillDir(codex)}
+	codexExists := skillHomeExists(codex)
+	if custom := os.Getenv("CODEX_HOME"); custom != "" {
+		if custom, err := filepath.Abs(custom); err == nil && custom != codex && skillHomeExists(custom) {
+			legacy = append(legacy, skillDir(custom))
+			codexExists = true
 		}
-		return targets
 	}
 	shared := filepath.Join(home, ".agents")
-	if skillHomeExists(shared) || skillHomeExists(codex) {
-		targets = append(targets, skillTarget{dir: skillDir(shared), retire: skillDir(codex)})
+	if skillHomeExists(shared) || codexExists {
+		targets = append(targets, skillTarget{dir: skillDir(shared), retire: legacy})
 	}
 	return targets
 }
