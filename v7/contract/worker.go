@@ -935,8 +935,10 @@ type Launch struct {
 // for the current attempt on its bound session (else ErrStale), verifies
 // every output ref exists in the store outside its lock, then commits.
 type AttemptResult struct {
-	Form          *FormReport `json:"form,omitempty"`
-	OutputsCached bool        `json:"outputs_cached,omitempty"` // all published outputs were also cached locally
+	Restore       time.Duration `json:"restore,omitempty"`
+	RestoreBytes  uint64        `json:"restore_bytes,omitempty"`
+	Form          *FormReport   `json:"form,omitempty"`
+	OutputsCached bool          `json:"outputs_cached,omitempty"` // all published outputs were also cached locally
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`

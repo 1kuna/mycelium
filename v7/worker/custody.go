@@ -26,6 +26,8 @@ import (
 // start directive arrives and kept until the attempt is cleaned. It is what
 // a restarted worker adopts from (spec §4.4 step 5).
 type record struct {
+	Restore              time.Duration             `json:"restore,omitempty"`
+	RestoreBytes         uint64                    `json:"restore_bytes,omitempty"`
 	Pin                  *contract.LaunchVersion   `json:"pin,omitempty"`
 	Ref                  contract.AttemptRef       `json:"ref"`
 	Session              string                    `json:"session"` // the worker session the queue holds it under

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -358,12 +359,25 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 // is never modified.
 func Build(prior *State, obs []contract.Observation, now time.Time) contract.Estimator {
 	e := &estimator{State: prior.Clone()}
+	// The shadow history uses the existing seven-day receipt retention.
+	// The regular planner does not need to build it.
+	var timings []contract.Observation
 	sorted := make([]*contract.Observation, 0, len(obs))
 	for i := range obs {
 		if !obs[i].At.After(now) {
 			sorted = append(sorted, &obs[i])
+			if obs[i].Timing != nil {
+				timings = append(timings, obs[i])
+			}
 		}
 	}
+	e.timing = sync.OnceValue(func() TimingHistory {
+		h := make(TimingHistory)
+		for _, o := range timings {
+			h.Add(o)
+		}
+		return h
+	})
 	slices.SortStableFunc(sorted, func(a, b *contract.Observation) int {
 		return a.At.Compare(b.At) // equal timestamps keep commit order
 	})
@@ -378,6 +392,7 @@ func Build(prior *State, obs []contract.Observation, now time.Time) contract.Est
 
 type estimator struct {
 	*State
+	timing      func() TimingHistory
 	checkoutRAM map[string]checkoutRAMHistory
 }
 
@@ -518,6 +533,9 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
+	if o.Timing != nil && o.Outcome == "" {
+		return // a release measurement does not change incumbent learning
+	}
 	if f := o.Form; f != nil {
 		key := formKey(f.Program, o.Variant, f.From, f.Version)
 		s.Forms[key] = s.Forms[key].Then(*f, o.At)

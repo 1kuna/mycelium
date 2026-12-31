@@ -222,6 +222,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	// A memory stop recast as planned above is still no evidence of need.
 	o.Stopped = a.StartedAt != nil && o.Outcome == outcome &&
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
+	q.recordRunTiming(&o, j, a, res)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)

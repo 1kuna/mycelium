@@ -692,10 +692,11 @@ type Variant struct {
 // Observation records one ended attempt or one completed background build.
 // A build has no job or outcome and teaches only setup time.
 type Observation struct {
-	BuildRecipe      string      `json:"build_recipe,omitempty"`
-	Form             *FormResult `json:"form,omitempty"` // a verdict on the variant's form
-	Comparison       Comparison  `json:"comparison,omitzero"`
-	ReadyEnvironment bool        `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
+	Timing           *AttemptTiming `json:"timing,omitempty"`
+	BuildRecipe      string         `json:"build_recipe,omitempty"`
+	Form             *FormResult    `json:"form,omitempty"` // a verdict on the variant's form
+	Comparison       Comparison     `json:"comparison,omitzero"`
+	ReadyEnvironment bool           `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -1233,6 +1234,10 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 // EstimateInput keeps the identity used for learning separate from this
 // placement's download. Incomplete sizes rely on history for the remainder.
 type EstimateInput struct {
+	TimingWork                TimingWork
+	InputBytes, RestoreBytes  uint64
+	RestoreMissingBytes       uint64
+	Resuming                  bool
 	Job                       string
 	Work, MemoryWork          WorkKey
 	CheckoutMemory            WorkKey
@@ -1260,11 +1265,12 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.Ephemeral}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.Ephemeral, TimingWork: j.TimingWork, Resuming: len(j.ResumeTargets) > 0 || len(j.FormSaves) > 0}
 	if j.Class != "production" && j.Class != "interactive" && !j.Replica && !j.ResidentStage && !j.ProductionHelper && j.RAMLimit == 0 {
 		input.CheckoutMemory = j.CheckoutMemory
 	}
 	d := j.SetupDisk
+	input.InputBytes = j.PrivateDisk.InputBytes
 	if !j.PriceInputs {
 		return input
 	}
@@ -1273,12 +1279,15 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 	}
 	// A restore contributes one download, not its writable copy.
 	restore := d.RestoreBytes
+	input.RestoreBytes = restore
+	input.InputBytes -= min(input.InputBytes, restore)
 	for key, size := range d.Restore {
 		if !j.Ephemeral && cached[key] {
 			restore -= min(restore, size)
 			input.CachedBytes = AddBytes(input.CachedBytes, size)
 		}
 	}
+	input.RestoreMissingBytes = restore
 	input.MissingBytes = AddBytes(restore, d.UnkeyedCache-d.modelBytes)
 	var hit, miss bool
 	for _, key := range j.Inputs {
@@ -1460,7 +1469,8 @@ const (
 
 // JobView is one schedulable job as the planner sees it.
 type JobView struct {
-	CheckoutMemory WorkKey `json:"-"`
+	TimingWork     TimingWork `json:"timing_work,omitzero"`
+	CheckoutMemory WorkKey    `json:"-"`
 
 	TranslationBlocker string `json:",omitempty"` // why current policy forbids this translation opt-in
 

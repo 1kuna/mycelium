@@ -927,6 +927,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			return nil, false // the worker cannot yet signal the tree
 		case contract.PhaseReleased, contract.PhaseRefused:
 			wa := w.attempt(id)
+			if r.Phase == contract.PhaseReleased {
+				q.recordReleaseTiming(w, wa)
+			}
 			q.releaseAttempt(w, wa, nil)
 			if r.Phase == contract.PhaseReleased {
 				return nil, false
@@ -1044,7 +1047,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		d := releaseDirective(refusedPrivate(wa, r))
 		return &d, false
 	case contract.PhaseReleased:
-		q.releaseAttempt(w, w.attempt(id), r.Cause)
+		wa := w.attempt(id)
+		q.recordReleaseTiming(w, wa)
+		q.releaseAttempt(w, wa, r.Cause)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseExited:
 		if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt {
@@ -1644,6 +1649,7 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 			a.EnvironmentView = r.EnvironmentView
 		}
 		if r.Released {
+			q.recordReleaseTiming(w, a)
 			a.Released = true
 		}
 		if r.StartedAt != nil {

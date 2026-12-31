@@ -738,6 +738,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.StartBy = q.startBy(j, q.clock.Now())
 	v.Work = q.work(j)
 	v.Program = q.program(j)
+	v.TimingWork = timingWork(j)
 	v.Resumable, v.Preemptible = s.Resumable, s.Preemptible
 	v.Thrown = j.Thrown
 	v.Logs = s.Logs != "none"
@@ -958,6 +959,10 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	}
 	if len(wj.Spec.Reference) > 0 {
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
+	}
+	if timingWork(wj).Project != "" {
+		a.TimingFingerprint = m.rec.Inventory.Fingerprint
+		a.TimingResuming = wj.SaveFor(a.VariantKey) != nil
 	}
 	a.ReadyEnvironment = !st.Prepare && v.HasEnvironment()
 	a.ForecastStart = st.ForecastStart

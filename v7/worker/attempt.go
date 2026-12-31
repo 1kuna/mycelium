@@ -735,7 +735,13 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	var findings []error
 	if a.savesSomething() {
 		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+		began := w.clock.Now()
 		n, err := w.restore(a)
+		if l.Resume != nil && err == nil {
+			w.mu.Lock()
+			a.rec.Restore, a.rec.RestoreBytes = w.clock.Now().Sub(began), n
+			w.mu.Unlock()
+		}
 		if err != nil {
 			findings = append(findings, err)
 		}
@@ -2051,6 +2057,8 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 		Session:         w.session,
 		Released:        true, // the tree is gone: exit was observed, or it never started
 		Setup:           a.rec.Setup,
+		Restore:         a.rec.Restore,
+		RestoreBytes:    a.rec.RestoreBytes,
 		Staging:         a.rec.Staging,
 		StagedBytes:     a.rec.Staged,
 		Quiet:           a.quiet.longest,

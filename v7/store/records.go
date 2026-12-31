@@ -242,6 +242,8 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	TimingResuming        bool              `json:"timing_resuming,omitempty"`
+	TimingFingerprint     string            `json:"timing_fingerprint,omitempty"`
 	HostChoice            string            `json:"host_choice,omitempty"`
 	ReadyEnvironment      bool              `json:"ready_environment,omitempty"`
 	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
