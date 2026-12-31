@@ -194,7 +194,11 @@ func TestPrivatePublicEnvironmentWithUV(t *testing.T) {
 	req := contract.EnvRequest{Recipe: fixturePublicLock(pythonVersion, source, wheel), Logs: &bytes.Buffer{}}
 	runner := &execRunner{}
 	clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
-	cache := newCacheWithClock(filepath.Join(home, "cache-root"), nil, runner, clock)
+	cacheRoot := filepath.Join(home, "cache-root")
+	if err := os.Symlink(t.TempDir(), cacheRoot); err != nil {
+		t.Fatal(err)
+	}
+	cache := newCacheWithClock(cacheRoot, nil, runner, clock)
 	cache.public.cloneTree = testCopyView(t)
 	req.Recipe.Key = publicRecipeKey(req.Recipe)
 
