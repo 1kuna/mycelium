@@ -26,6 +26,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/probe"
 )
 
@@ -38,7 +39,7 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 	}
 	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			ctx, cancel := testhost.Context(t)
 			defer cancel()
 			must := func(err error) {
 				t.Helper()
@@ -135,15 +136,7 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			var attempts, uploads atomic.Int32
 			var answered, unanswered atomic.Int32
 			retryPublish := make(chan struct{})
-			var detached, makeCopies sync.Once
-			copyDone := make(chan struct{})
-			copyCtx, stopCopies := context.WithCancel(ctx)
-			defer func() {
-				stopCopies()
-				if mode == "second copy" && attempts.Load() > 0 {
-					<-copyDone
-				}
-			}()
+			var detached sync.Once
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if restarting.Load() {
 					switch {
@@ -214,18 +207,6 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 						case <-ctx.Done():
 						}
 						return
-					}
-					if mode == "second copy" {
-						makeCopies.Do(func() {
-							go func() {
-								defer close(copyDone)
-								select {
-								case <-copyCtx.Done():
-								case <-time.After(12 * time.Second):
-									cold.Run(copyCtx, func() bool { return false })
-								}
-							}()
-						})
 					}
 					if mode == "outage" {
 						detached.Do(func() {
@@ -350,6 +331,7 @@ while true; do sleep 1; done
 			if mode == "local offline" {
 				must(os.Rename(share, offline))
 			}
+			var finishCopies func()
 			if mode == "second copy" {
 				n.store.RequireSecondCopies()
 			}
@@ -386,6 +368,20 @@ while true; do sleep 1; done
 				}
 				close(retryPublish)
 			}
+			if mode == "second copy" {
+				wait("the first final publication", func() bool { return attempts.Load() > 0 })
+				before := answered.Load()
+				clock.Advance(12 * time.Second)
+				wait("answered check-ins while the copy is held", func() bool { return answered.Load() >= before+2 })
+				if held := readJob(); held.Progress != 1 || held.ReleaseConfirmed {
+					t.Fatalf("without its second copy, the job reached generation %d (released: %t)", held.Progress, held.ReleaseConfirmed)
+				}
+				copyCtx, stopCopies := context.WithCancel(ctx)
+				copyDone := make(chan struct{})
+				go func() { defer close(copyDone); cold.Run(copyCtx, func() bool { return false }) }()
+				finishCopies = func() { stopCopies(); <-copyDone }
+				defer finishCopies()
+			}
 			wait("the paused attempt to release", func() bool {
 				job = readJob()
 				return job.State == contract.StatePaused && job.ReleaseConfirmed
@@ -404,12 +400,11 @@ while true; do sleep 1; done
 					t.Fatalf("paused job should explain the capacity refusal: %+v", job.ExecutionCause)
 				}
 			}
-			if (mode == "slow upload" || mode == "second copy") && time.Since(start) < 4*time.Second {
+			if mode == "slow upload" && time.Since(start) < 4*time.Second {
 				t.Fatal("the test did not exercise the delayed save")
 			}
 			if mode == "second copy" {
-				stopCopies()
-				<-copyDone
+				finishCopies()
 				markerRef := fileRef(marker(2, payload))
 				_, err := os.Stat(filepath.Join(share, "blobs", markerRef.SHA256[:2], markerRef.SHA256))
 				must(err)
