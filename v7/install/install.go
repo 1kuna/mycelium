@@ -175,7 +175,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New(usage)
 	}
 	role := args[0]
-	var root, queue string
+	var root, queue, attachPrograms string
 	var dry, serviceOnly, foreground bool
 	// Settings the operator leaves out keep the value in n: the installed
 	// configuration on a reinstall, else the default.
@@ -199,6 +199,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 		f.StringVar(&n.NASRoot, "nas", n.NASRoot, "the fleet NAS root, when this machine mounts one")
 		if role == "queue" {
+			f.StringVar(&attachPrograms, "attach-programs", "", "folder of worker programs and checksums from scripts/build-hub.sh")
 			f.StringVar(&n.Listen, "listen", cmpOr(n.Listen, "127.0.0.1:7331"), "address the queue serves on")
 			f.StringVar(&n.JoiningListen, "joining-listen", cmpOr(n.JoiningListen, ":7332"), "pinned TLS address other machines join and work through")
 			f.StringVar(&n.DB, "db", n.DB, "the queue database (default: the installed database or the role's state root)")
@@ -347,6 +348,11 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	s.Authorize(queue, token, pin)
 	if role == "queue" {
 		s.Identity = prev.identity()
+	}
+	if attachPrograms != "" {
+		if err := s.installAttachPrograms(attachPrograms, dry); err != nil {
+			return err
+		}
 	}
 	if foreground && !isSet(f, "cgroup-slice") {
 		s.Node.Slice = ""

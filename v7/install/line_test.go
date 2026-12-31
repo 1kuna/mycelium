@@ -38,7 +38,7 @@ func TestAttachLineReportsUnreadableRelease(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("generated program"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	h := LineHandler(unreadableRelease{}, Door{}, exe, "")
+	h := LineHandler(unreadableRelease{}, Door{}, exe, "", "")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://queue.example"+RouteLine, nil))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "could not read its release") ||
@@ -85,7 +85,7 @@ func hubServer(t *testing.T, identity string) (*attachQueue, *httptest.Server, *
 	mux := http.NewServeMux()
 	srv := httptest.NewUnstartedServer(mux)
 	mux.Handle("/", AttachHandler(q, pin, nil, nil))
-	line := LineHandler(q, Door{Host: "192.0.2.8", Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe, identity)
+	line := LineHandler(q, Door{Host: "192.0.2.8", Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe, identity, filepath.Dir(filepath.Dir(identity)))
 	for _, route := range []string{RouteLine, RouteProgram, RouteDoor} {
 		mux.Handle(route, line)
 	}
@@ -183,7 +183,7 @@ func TestLineRunsMyceFromTheQueue(t *testing.T) {
 		t.Fatalf("after a restart: %v\n%s", err, out)
 	}
 	t.Setenv("BROKEN", "1")
-	if out, err := run(line); err == nil || strings.Contains(out, "ran:") || !strings.Contains(out, "./myce attach --queue "+srv.URL+" --code "+code) {
+	if out, err := run(line); err == nil || strings.Contains(out, "ran:") || !strings.Contains(out, "couldn't run") {
 		t.Fatalf("a program that can't run here: %v\n%s", err, out)
 	}
 	t.Setenv("BROKEN", "0")
@@ -197,16 +197,77 @@ func TestLineRunsMyceFromTheQueue(t *testing.T) {
 // A computer the queue has no program for is told what to do.
 func TestLineForAnotherKindOfComputer(t *testing.T) {
 	for kind, want := range map[string]string{
-		"Linux aarch64": "go build", "Linux x86_64": "go build", "Darwin arm64": "go build",
+		"Linux aarch64": "Your hub needs", "Linux x86_64": "Your hub needs", "Darwin arm64": "Your hub needs",
 		"Darwin x86_64": "Intel Macs can't attach", "FreeBSD amd64": "needs Linux or a Mac",
 	} {
 		system, machine, _ := strings.Cut(kind, " ")
 		script := "uname() { case $1 in -s) echo " + system + " ;; *) echo " + machine + " ;; esac; }\n" + attachScript("https://192.0.2.1:7332", nil, false)
 		cmd := exec.Command("sh", "-s", "12345678")
+		home := t.TempDir()
+		cmd.Env = append(os.Environ(), "HOME="+home)
 		cmd.Stdin = strings.NewReader(script)
-		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), want) {
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), want) ||
+			strings.Count(string(out), "\n") != 1 {
 			t.Errorf("%s: %v\n%s", kind, err, out)
 		}
+		if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+			t.Errorf("%s: left files in the newcomer's home: %v, %v", kind, entries, err)
+		}
+	}
+}
+
+func TestAttachSourceProgramsFollowHubBuild(t *testing.T) {
+	_, srv, _, pin, identity := hubServer(t, "")
+	exe := hubProgram(identity)
+	native, _, err := fileSum(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := "linux/arm64"
+	if runtime.GOOS+"/"+runtime.GOARCH == other {
+		other = "linux/amd64"
+	}
+	dir := attachProgramsDir(filepath.Dir(exe))
+	program := []byte("the program for the other kind")
+	otherSum := digest(program)
+	manifest := native + " " + programName(runtime.GOOS+"/"+runtime.GOARCH) + "\n" +
+		otherSum + " " + programName(other) + "\n"
+	if err := writeFile(filepath.Join(dir, attachChecksums), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(dir, programName(other)), program, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hc := &http.Client{Transport: contract.PinnedTransport(pin)}
+	get := func(path string) (int, string) {
+		t.Helper()
+		resp, err := hc.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(b)
+	}
+	goos, arch, _ := strings.Cut(other, "/")
+	path := RouteProgram + "?os=" + goos + "&arch=" + arch
+	if _, script := get(RouteLine); !strings.Contains(script, other+") sum="+otherSum) {
+		t.Fatal("the source program was missing from the attach script")
+	}
+	if code, got := get(path); code != http.StatusOK || got != string(program) {
+		t.Fatalf("source program: HTTP %d, %q", code, got)
+	}
+	if err := writeFile(exe, []byte("the replacement hub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, script := get(RouteLine); strings.Contains(script, other+") sum=") {
+		t.Fatal("the new hub advertised an old source program")
+	}
+	if code, _ := get(path); code != http.StatusNotFound {
+		t.Fatalf("old program served: HTTP %d", code)
 	}
 }
 
@@ -315,7 +376,7 @@ func TestSameKindAttachSurvivesUnreadableRelease(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n[ \"$1\" = version ] && exit 0\necho attached\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewTLSServer(LineHandler(unreadableRelease{}, Door{}, exe, ""))
+	srv := httptest.NewTLSServer(LineHandler(unreadableRelease{}, Door{}, exe, "", ""))
 	defer srv.Close()
 	cmd := exec.CommandContext(t.Context(), "sh", "-c", `curl -fsSk "$1" | sh -s 12345678`, "attach", srv.URL+RouteLine)
 	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())

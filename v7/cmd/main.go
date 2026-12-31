@@ -351,7 +351,7 @@ func queueRole(args []string) error {
 		if joiningTLS, door.Key, err = install.ServeIdentity(cert); err != nil {
 			return err
 		}
-		o.Line = install.LineHandler(q.Queue, door, exe, install.IdentityPath(root))
+		o.Line = install.LineHandler(q.Queue, door, exe, install.IdentityPath(root), n.StateRoot)
 	}
 	handler := q.HandlerWith(o)
 

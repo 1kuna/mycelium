@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -110,8 +111,19 @@ func curlKey(public []byte) string {
 // LineHandler serves the script and the program. exe is this queue's own
 // binary: a computer of the same kind gets that, others the approved release.
 // Installing can replace exe while this runs, so its sum isn't remembered.
-func LineHandler(q contract.Queue, door Door, exe, identity string) http.Handler {
+func LineHandler(q contract.Queue, door Door, exe, identity, state string) http.Handler {
 	here := runtime.GOOS + "/" + runtime.GOARCH
+	dir := attachProgramsDir(state)
+	local := func(nativeSum string) map[string]string {
+		if state != "" {
+			sums, _, err := attachChecksumsFor(dir)
+			if err == nil && sums[here] == nativeSum {
+				return sums
+			}
+		}
+		return map[string]string{here: nativeSum}
+	}
+
 	release := func(ctx context.Context) (r Release, err error) {
 		raw, err := q.Setting(ctx, contract.SettingRelease)
 		if err != nil || len(raw) == 0 {
@@ -138,7 +150,7 @@ func LineHandler(q contract.Queue, door Door, exe, identity string) http.Handler
 			apiError(w, 500, "request_failed", "the queue cannot read its own program")
 			return
 		}
-		programs := map[string]string{here: sum}
+		programs := local(sum)
 		rel, err := release(r.Context())
 		if err == nil && len(rel.Targets) > 0 {
 			for _, a := range rel.Manifest.Artifacts {
@@ -161,15 +173,19 @@ func LineHandler(q contract.Queue, door Door, exe, identity string) http.Handler
 			return
 		}
 		rel, err := release(r.Context())
-		if err != nil {
-			apiError(w, 500, "request_failed", "the queue could not read its release")
-			return
-		}
-		if len(rel.Targets) > 0 {
+		if err == nil && len(rel.Targets) > 0 {
 			if a, ok := rel.Manifest.Artifact(goos, arch); ok {
 				serveArtifact(w, r, rel, a)
 				return
 			}
+		}
+		if sum, _, sumErr := fileSum(exe); sumErr == nil && local(sum)[goos+"/"+arch] != "" {
+			http.ServeFile(w, r, filepath.Join(dir, programName(goos+"/"+arch)))
+			return
+		}
+		if err != nil {
+			apiError(w, 500, "request_failed", "the queue could not read its release")
+			return
 		}
 		apiError(w, 404, contract.CodeArtifactUnknown, "this queue has no myce for that computer")
 	})
@@ -181,9 +197,9 @@ var plainHost = regexp.MustCompile(`^[A-Za-z0-9.:\[\]-]{1,255}$`)
 // attachScript gets the right myce for the computer it runs on and starts
 // attaching. It is one function, so a cut-off download runs nothing.
 func attachScript(origin string, programs map[string]string, releaseUnreadable bool) string {
-	unavailable := "Your hub has no program for this kind of computer ($os/$arch)."
+	unavailable := "Your hub needs the Mycelium program for $os/$arch before this computer can attach."
 	if releaseUnreadable {
-		unavailable = "Your hub could not read its release. Try the attach line again or build Mycelium here."
+		unavailable = "Your hub could not read its release. Check the release on the hub and run the attach line again."
 	}
 	cases := ""
 	kinds := make([]string, 0, len(programs))
@@ -196,20 +212,12 @@ func attachScript(origin string, programs map[string]string, releaseUnreadable b
 	}
 	return `# Attaches this computer to the Mycelium at ` + origin + `
 set -eu
-build() {
-cat >&2 <<X
-Build it here instead (needs Git and Go):
-  git clone https://github.com/1kuna/mycelium.git && cd mycelium && go build -o myce ./v7/cmd
-  ./myce attach --queue ` + origin + ` ${1:+--code $1}
-X
-exit 1
-}
 main() {
 os=$(uname -s | tr A-Z a-z); arch=$(uname -m)
 case $arch in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
 case $os/$arch in
 ` + cases + `  darwin/amd64) echo "Intel Macs can't attach. It needs a Mac with Apple silicon, or a Linux computer." >&2; exit 1 ;;
-  linux/amd64|linux/arm64|darwin/arm64) echo "` + unavailable + `" >&2; build "$@" ;;
+  linux/amd64|linux/arm64|darwin/arm64) echo "` + unavailable + `" >&2; exit 1 ;;
   *) echo "Mycelium doesn't run on $os/$arch. It needs Linux or a Mac with Apple silicon." >&2; exit 1 ;;
 esac
 dir=$(mktemp -d "$HOME/.myce.XXXXXX"); trap 'rm -rf "$dir"' EXIT; trap 'exit 130' INT TERM
@@ -219,7 +227,7 @@ curl -fSk --progress-bar -o "$dir/myce" "` + origin + RouteProgram + `?os=$os&ar
 got=$( (sha256sum "$dir/myce" 2>/dev/null || shasum -a 256 "$dir/myce") | cut -d ' ' -f 1)
 [ "$got" = "$sum" ] || { echo "The download didn't arrive whole. Run the line again." >&2; exit 1; }
 chmod 700 "$dir/myce"
-"$dir/myce" version >/dev/null 2>&1 || { echo "Your hub's program doesn't run on this system, which may be older." >&2; build "$@"; }
+"$dir/myce" version >/dev/null 2>&1 || { echo "Your hub's Mycelium program couldn't run. Check that the hub build supports this computer's OS version." >&2; exit 1; }
 case ${1-} in [0-9]*) set -- --code "$@" ;; esac
 "$dir/myce" attach --queue ` + origin + ` "$@"
 }
