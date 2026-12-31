@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -24,7 +25,7 @@ func TestBuildStageDetachesImageWithoutMountedVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		devices, err := attachedBuildDevices(ctx, image)
+		devices, err := attachedBuildDevices(ctx, image, "")
 		if err != nil {
 			t.Error(err)
 		}
@@ -34,7 +35,7 @@ func TestBuildStageDetachesImageWithoutMountedVolume(t *testing.T) {
 			}
 		}
 	})
-	if devices, err := attachedBuildDevices(ctx, image); err != nil || len(devices) != 1 {
+	if devices, err := attachedBuildDevices(ctx, image, ""); err != nil || len(devices) != 1 {
 		t.Fatalf("expected an attached image, got %v, %v", devices, err)
 	}
 	if mounted, err := mountedBuildVolume(stage, work); err != nil || mounted {
@@ -45,7 +46,7 @@ func TestBuildStageDetachesImageWithoutMountedVolume(t *testing.T) {
 	if err := removeBuildStage(canceled, stage); err != nil {
 		t.Fatal(err)
 	}
-	if devices, err := attachedBuildDevices(ctx, image); err != nil || len(devices) != 0 {
+	if devices, err := attachedBuildDevices(ctx, image, ""); err != nil || len(devices) != 0 {
 		t.Fatalf("cleanup left the image attached: %v, %v", devices, err)
 	}
 }
@@ -85,5 +86,19 @@ func TestDetachStoppedMacBuildVolumes(t *testing.T) {
 	}
 	if mounted, err := mountedBuildVolume(otherStage, other); err != nil || !mounted {
 		t.Fatalf("unrelated image was disturbed: mounted=%t, %v", mounted, err)
+	}
+	elsewhere := filepath.Join(t.TempDir(), "other-mount")
+	if err := os.Mkdir(elsewhere, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Reattach the same backing file outside the stage's work directory.
+	if err := runHdiutil(t.Context(), "attach", "-nobrowse", "-mountpoint", elsewhere, filepath.Join(ownedStage, buildVolumeBacking)); err != nil {
+		t.Fatal(err)
+	}
+	if err := DetachStoppedMacBuildVolumes(t.Context(), state); err == nil || !strings.Contains(err.Error(), "mounted outside") {
+		t.Fatalf("expected uninstall to leave the relocated mount: %v", err)
+	}
+	if devices, err := attachedBuildDevices(t.Context(), filepath.Join(ownedStage, buildVolumeBacking), elsewhere); err != nil || len(devices) != 1 {
+		t.Fatalf("relocated image was disturbed: %v, %v", devices, err)
 	}
 }

@@ -129,3 +129,5 @@ func abortBuildVolume(stage string) error {
 	}
 	return nil
 }
+
+func DetachStoppedMacBuildVolumes(context.Context, string) error { return nil }

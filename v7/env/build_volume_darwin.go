@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -101,8 +103,9 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 }
 
 // Look up whole disk devices by backing path. An image can remain
-// attached even when none of its volumes has a reachable mount point.
-func attachedBuildDevices(ctx context.Context, image string) ([]string, error) {
+// attached even when none of its volumes has a reachable mount point. For
+// uninstall, mount requires proof that the image is serving this build stage.
+func attachedBuildDevices(ctx context.Context, image, mount string) ([]string, error) {
 	plist, err := procenv.CommandContext(ctx, hdiutil, "info", "-plist").Output()
 	if err != nil {
 		return nil, err
@@ -119,6 +122,7 @@ func attachedBuildDevices(ctx context.Context, image string) ([]string, error) {
 			Entities []struct {
 				Device string `json:"dev-entry"`
 				Hint   string `json:"content-hint"`
+				Mount  string `json:"mount-point"`
 			} `json:"system-entities"`
 		} `json:"images"`
 	}
@@ -134,6 +138,22 @@ func attachedBuildDevices(ctx context.Context, image string) ([]string, error) {
 	for _, entry := range inventory.Images {
 		if entry.Path != image && entry.Path != resolved {
 			continue
+		}
+		if mount != "" {
+			resolvedMount := filepath.Join(filepath.Dir(resolved), filepath.Base(mount))
+			matched := false
+			for _, entity := range entry.Entities {
+				switch entity.Mount {
+				case mount, resolvedMount:
+					matched = true
+				case "":
+				default:
+					return nil, fmt.Errorf("build image is mounted outside its staging folder at %q", entity.Mount)
+				}
+			}
+			if !matched {
+				return nil, errors.New("build image is attached without its staging mount")
+			}
 		}
 		found := false
 		for _, entity := range entry.Entities {
@@ -153,8 +173,16 @@ func attachedBuildDevices(ctx context.Context, image string) ([]string, error) {
 }
 
 func unmountBuildVolume(ctx context.Context, work string) error {
+	return detachBuildDevices(ctx, work, "")
+}
+
+func unmountOwnedBuildVolume(ctx context.Context, work string) error {
+	return detachBuildDevices(ctx, work, work)
+}
+
+func detachBuildDevices(ctx context.Context, work, mount string) error {
 	image := filepath.Join(filepath.Dir(work), buildVolumeBacking)
-	devices, err := attachedBuildDevices(ctx, image)
+	devices, err := attachedBuildDevices(ctx, image, mount)
 	if err != nil {
 		return buildVolumeError("find attached backing file", err)
 	}
@@ -168,3 +196,68 @@ func unmountBuildVolume(ctx context.Context, work string) error {
 
 // The kernel serves a disk image itself, with no helper to stall.
 func abortBuildVolume(string) error { return nil }
+
+// DetachStoppedMacBuildVolumes releases the installed worker's shared build
+// images before uninstall removes its state. The caller has stopped the
+// worker and its job trees. Leave other mounts to the state removal guard.
+func DetachStoppedMacBuildVolumes(ctx context.Context, state string) error {
+	info, err := os.Lstat(state)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	resolvedState, err := filepath.EvalSymlinks(state)
+	if err != nil {
+		return err
+	}
+	device, err := localfs.Device(state)
+	if err != nil {
+		return err
+	}
+	root := filepath.Join("cache", "environments")
+	for _, cache := range []string{filepath.Join(root, publicCacheDir), ProjectWheelCache(root)} {
+		relative := filepath.Join(cache, publicBuilds)
+		parent := filepath.Join(state, relative)
+		resolved, err := filepath.EvalSymlinks(parent)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if resolved != filepath.Join(resolvedState, relative) { // a redirected cache
+			continue
+		}
+		stages, err := os.ReadDir(parent)
+		if err != nil {
+			return err
+		}
+		for _, entry := range stages {
+			key, _, _ := strings.Cut(entry.Name(), "-")
+			if !entry.IsDir() || !wheelDigest.MatchString(key) {
+				continue
+			}
+			stage := filepath.Join(parent, entry.Name())
+			stageDevice, err := localfs.Device(stage)
+			if err != nil {
+				return err
+			}
+			if stageDevice != device {
+				continue
+			}
+			image, err := os.Lstat(filepath.Join(stage, buildVolumeBacking))
+			if errors.Is(err, fs.ErrNotExist) || err == nil && !image.Mode().IsRegular() {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := detachBuildVolume(ctx, stage, unmountOwnedBuildVolume); err != nil {
+				return fmt.Errorf("release the stopped worker's build volume: %w", err)
+			}
+		}
+	}
+	return nil
+}
