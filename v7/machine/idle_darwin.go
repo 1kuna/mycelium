@@ -154,21 +154,19 @@ func rememberIdle(saved map[string]string, changes []idleChange) map[string]stri
 }
 
 func (m *mac) restoreIdle(ctx context.Context) error {
+	var errs []error
 	for _, p := range idlePreferences {
 		before, changed := m.IdleBefore[p.key]
 		if !changed {
 			continue
 		}
 		current, err := p.read(ctx, m)
+		if err == nil && current != before {
+			err = p.set(ctx, m, before)
+		}
 		if err != nil {
-			return err
-		}
-		if current == before {
-			continue
-		}
-		if err := p.set(ctx, m, before); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("%s: %w", p.name, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

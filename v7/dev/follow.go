@@ -14,6 +14,7 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/follow"
 	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
 )
 
 // lend makes this worker part of package follow, if its machine was told to:
@@ -45,7 +46,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 			return r, cache, p
 		}
 		home, _ := os.UserHomeDir()
-		hidden, credentials := hiddenPaths(home, n)
+		hidden, credentials := worker.HiddenPaths(home, n)
 		tree := filepath.Join(n.CacheRoot, "environments")
 		exe, err := os.Executable()
 		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Moves: n.MovesJobs, Call: api.Call}

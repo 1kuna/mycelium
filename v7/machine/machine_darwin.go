@@ -57,7 +57,9 @@ type Record struct {
 	Hardware      string            `json:"hardware"`
 	User          string            `json:"user"`
 	Host          string            `json:"host"`
-	Binary        string            `json:"binary"`          // the installed worker
+	Binary        string            `json:"binary"`              // the installed worker
+	Preparing     bool              `json:"preparing,omitempty"` // local setup has not confirmed a fleet connection
+	Releasing     bool              `json:"releasing,omitempty"`
 	Slots         int               `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
 	StartupBefore string            `json:"startup_before,omitempty"`
 	IdleBefore    map[string]string `json:"idle_before,omitempty"`
@@ -142,13 +144,32 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	switch args[0] {
 	case "reconcile":
 		return m.reconcile(ctx, version)
-	case "restart":
-		return m.restart(ctx)
-	case "release":
-		m.uid, err = run(ctx, "/usr/bin/id", "-u", m.User)
+	case "connected":
+		if err := m.readInstalledHost(); err != nil {
+			return err
+		}
+		if !m.Preparing {
+			return nil
+		}
+		// Stop a reconciliation that could still save its preparing record.
+		if err := stopHelper(ctx); err != nil {
+			return err
+		}
+		host := m.Host
+		m, err = load(ctx)
 		if err != nil {
 			return err
 		}
+		m.Host = host
+		m.Preparing = false
+		if err := m.Record.save(); err != nil {
+			return err
+		}
+		_, err = run(ctx, "/bin/launchctl", "bootstrap", "system", daemonPlist)
+		return err
+	case "restart":
+		return m.restart(ctx)
+	case "release":
 		return m.release(ctx, stdout)
 	}
 	return fmt.Errorf("unknown machine action %q", args[0])
@@ -203,6 +224,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	}
 	// Preserve the old setup record's ownership of network preferences on a re-run.
 	r.Slots = 0
+	r.Preparing = true
 	u, err := user.Lookup(r.User)
 	if err != nil {
 		return err
@@ -211,24 +233,31 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		return errors.New("the worker runs as an ordinary user")
 	}
 	if previous, err := load(ctx); err == nil {
+		if err := previous.checkInstallUser(r.User); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := stopHelper(ctx); err != nil {
+		return err
+	}
+	if previous, err := load(ctx); err == nil {
 		// Undo restores the first account's screen lock and preferences
 		// before a different account can take ownership of this Mac.
 		if err := previous.checkInstallUser(r.User); err != nil {
 			return err
 		}
 		r.Slots = previous.Slots
-	}
-	m := mac{Record: r.Record, uid: u.Uid}
-	m.StartupBefore = ""
-	m.IdleBefore = nil
-	// This both proves the password and turns the lock off.
-	if err := m.unlockScreen(ctx, r.Password); err != nil {
+		r.StartupBefore, r.IdleBefore = previous.StartupBefore, previous.IdleBefore
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	m := mac{Record: r.Record, uid: u.Uid}
 	if err := os.MkdirAll(support, 0o755); err != nil {
 		return err
 	}
-	if err := publish(loginSecret, encodeLogin(r.Password), 0o600); err != nil {
+	if err := os.Remove(statusPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	self, err := os.Executable()
@@ -241,17 +270,14 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if err := saveSound(ctx); err != nil {
 		return err
 	}
-	if err := stopHelper(ctx); err != nil {
-		return err
-	}
-	if previous, err := load(ctx); err == nil {
-		m.StartupBefore = previous.StartupBefore
-		m.IdleBefore = previous.IdleBefore
-	}
 	if err := m.Record.save(); err != nil {
 		return err
 	}
-	if err := os.Remove(statusPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	// Undo needs the password if setup stops after unlocking the screen.
+	if err := publish(loginSecret, encodeLogin(r.Password), 0o600); err != nil {
+		return err
+	}
+	if err := m.unlockScreen(ctx, r.Password); err != nil {
 		return err
 	}
 	if err := publish(daemonPlist, []byte(m.daemon()), 0o644); err != nil {
@@ -290,6 +316,9 @@ func escape(v string) string {
 }
 
 func (m *mac) reconcile(ctx context.Context, version string) error {
+	if m.Releasing {
+		return nil
+	}
 	// Restore remote access before touching the worker or its login session.
 	findings := Reconcile(ctx, connectivityItems())
 	// An update replaced the worker: let its helper run the remaining checks.
@@ -317,7 +346,7 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 			Detail: "Mycelium no longer needs Full Disk Access for jobs. You can turn off any grants you added for myce or job-helper."})
 	}
 	findings, err = checkAndReport(ctx, statusPath, version, findings, m.items(ctx))
-	if err != nil {
+	if err != nil || m.Preparing {
 		return err
 	}
 	return m.restartWhenIdle(ctx, findings)
@@ -428,8 +457,8 @@ func (m *mac) items(ctx context.Context) []Item {
 	}
 	// Directory Services and CoreAudio can block inside the helper. Keep
 	// them behind the checks that use deadline-aware commands.
-	return append(list,
-		Item{Name: "worker service", Limit: 20 * time.Second, Check: func(ctx context.Context) error {
+	if !m.Preparing {
+		list = append(list, Item{Name: "worker service", Limit: 20 * time.Second, Check: func(ctx context.Context) error {
 			_, err := run(ctx, "/bin/launchctl", "print", "gui/"+m.uid+"/local.mycelium.worker")
 			return err
 		}, Repair: func(ctx context.Context) error {
@@ -439,9 +468,25 @@ func (m *mac) items(ctx context.Context) []Item {
 			}
 			_, err = run(ctx, "/bin/launchctl", "bootstrap", "gui/"+m.uid, filepath.Join(u.HomeDir, "Library/LaunchAgents/local.mycelium.worker.plist"))
 			return err
-		}},
-		Item{Name: "silence", Check: checkSound, Repair: repairSound, Limit: 20 * time.Second},
-	)
+		}})
+	}
+	return append(list, Item{Name: "silence", Check: checkSound, Repair: repairSound, Limit: 20 * time.Second})
+}
+
+func (m *mac) readInstalledHost() error {
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(m.Binary), "config.json"))
+	if err != nil {
+		return err
+	}
+	var cfg contract.NodeConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return err
+	}
+	if cfg.Host == "" || cfg.Queue == "" {
+		return errors.New("the worker has not joined a queue")
+	}
+	m.Host = cfg.Host
+	return nil
 }
 
 // CheckJobAccounts keeps dedication from falling back to the ordinary Mac
@@ -619,9 +664,9 @@ func decodeLogin(data []byte) string {
 func savedLogin() (string, error) {
 	info, err := os.Lstat(loginSecret)
 	if err != nil {
-		return "", errors.New("no saved login password")
+		return "", fmt.Errorf("read saved login password: %w", err)
 	}
-	if info.Mode().Perm() != 0o600 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Sys().(*syscall.Stat_t).Uid != 0 {
 		return "", errors.New("the saved login password is readable by others")
 	}
 	data, err := os.ReadFile(loginSecret)
@@ -798,58 +843,101 @@ func (m *mac) restart(ctx context.Context) error {
 	return err
 }
 
-// release puts the Mac back to one that asks for its password. The worker
-// keeps running, with Seatbelt instead of separate job accounts.
+// release puts the Mac back to one that asks for its password. Once the
+// worker is drained it returns to Seatbelt.
 func (m *mac) release(ctx context.Context, stdout io.Writer) error {
-	// Idle alone isn't enough: a job could start before the helper is gone.
-	if st, err := m.lending(ctx, "status"); err != nil || st.Off == "" || !st.Quiescent {
-		return errors.Join(errors.New("turn this Mac off for new work first: myce host off --wait --reason \"Ending dedication\" "+m.Host), err)
+	var errs []error
+	attempt := func(action string, err error) {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", action, err))
+		}
 	}
-	// First, so a check can't put back what follows. Reload after stopping
-	// because the last check may have just saved the undo value.
-	if err := stopHelper(ctx); err != nil {
-		return err
+	remove := func(path string) error {
+		if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
 	}
-	current, err := load(ctx)
-	if err != nil {
-		return err
+	// Stop the reconciler first so it cannot put back settings we remove.
+	stop, cancel := context.WithTimeout(ctx, 15*time.Second)
+	attempt("stop the machine helper", stopHelper(stop))
+	cancel()
+	if current, err := load(ctx); err == nil {
+		m.Record = current.Record
+	} else {
+		attempt("reload the undo record", err)
 	}
-	if err := current.restoreStartupPower(ctx); err != nil {
-		return err
+	m.Releasing = true
+	attempt("record that dedication is ending", m.Record.save())
+	// Keep the password only in memory long enough to restore the screen lock.
+	password, passwordErr := savedLogin()
+	attempt("disable automatic login", deletePreference(ctx, loginWindow, "autoLoginUser"))
+	attempt("remove the saved login password", remove(loginSecret))
+	uid, uidErr := run(ctx, "/usr/bin/id", "-u", m.User)
+	m.uid = uid
+	attempt("find the dedicated account", uidErr)
+	if passwordErr == nil {
+		if err := m.screenLock(ctx, "immediate", password); err != nil {
+			attempt("restore the screen lock in System Settings", err)
+		}
+	} else if !errors.Is(passwordErr, os.ErrNotExist) {
+		attempt("read the screen lock password", passwordErr)
 	}
-	current.uid = m.uid
-	if err := current.restoreIdle(ctx); err != nil {
-		return err
+	if m.Host == "" {
+		if err := m.readInstalledHost(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			attempt("find the worker's queue", err)
+		}
 	}
+	drained := m.Host == ""
+	if m.Host != "" {
+		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+		st, err := m.lending(wait, "status")
+		cancel()
+		if err == nil && (st.Off == "" || !st.Quiescent) {
+			err = errors.New("turn this Mac off and wait for its jobs: myce host off --wait --reason \"Ending dedication\" " + m.Host)
+		}
+		drained = err == nil
+		attempt("check the worker is stopped for new work", err)
+	}
+	attempt("restore startup after power loss", m.restoreStartupPower(ctx))
+	attempt("restore idle login settings", m.restoreIdle(ctx))
+	attempt("restore macOS update settings", deletePreference(ctx, updates, "AutomaticallyInstallMacOSUpdates"))
+	_, err := run(ctx, "/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
+	attempt("restore sleep settings", err)
+	_, err = run(ctx, "/usr/bin/mdutil", "-a", "-i", "on")
+	attempt("restore Spotlight indexing", err)
 	changed, err := removeLegacyNetworkExemptions(ctx, localNetwork)
-	if err != nil {
-		return err
-	}
+	attempt("restore Local Network privacy", err)
 	if changed {
 		fmt.Fprintln(stdout, "Restart to apply the original Local Network privacy settings.")
 	}
-	password, err := savedLogin()
-	if err == nil {
-		err = m.screenLock(ctx, "immediate", password)
+	attempt("restore sound", restoreSound(ctx))
+	for _, path := range []string{statusPath, restartPath, daemonPlist} {
+		attempt("remove "+filepath.Base(path), remove(path))
 	}
-	errs := []error{err}
-	do := func(name string, args ...string) {
-		_, err := run(ctx, name, args...)
-		errs = append(errs, err)
+	if drained {
+		attempt("return the worker to Seatbelt", remove(Helper))
+		attempt("remove the dedicated sudo rule", remove(sudoRule))
 	}
-	do("/usr/bin/defaults", "delete", loginWindow, "autoLoginUser")
-	do("/usr/bin/defaults", "delete", updates, "AutomaticallyInstallMacOSUpdates")
-	do("/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
-	do("/usr/bin/mdutil", "-a", "-i", "on")
-	for _, path := range []string{loginSecret, sudoRule, Helper, statusPath, restartPath, recordPath, daemonPlist} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-		}
+	if err := errors.Join(errs...); err != nil {
+		return err
 	}
-	// Last: without the record, the worker leaves the sound alone.
-	errs = append(errs, restoreSound(ctx))
-	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login and Screen Sharing stay on. It takes no new work until you run: myce host on "+m.Host)
-	return errors.Join(errs...)
+	if err := remove(recordPath); err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, "Automatic login is off. Remote Login and Screen Sharing stay on.")
+	if m.Host != "" {
+		fmt.Fprintln(stdout, "To take work again, run: myce host on "+m.Host)
+	}
+	return nil
+}
+
+func deletePreference(ctx context.Context, domain, key string) error {
+	out, err := run(ctx, "/usr/bin/defaults", "delete", domain, key)
+	if err != nil && missingIdlePreference(out) {
+		return nil
+	}
+	return err
 }
 
 // Recognize the exact legacy Mycelium exemptions even when rollback and a

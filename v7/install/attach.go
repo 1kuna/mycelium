@@ -769,7 +769,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 				ended <- c.Wait()
 				stop()
 			}()
-			checkErr := s.checkSetupJob(runCtx, stdout)
+			checkErr := s.waitForWorker(runCtx, stdout)
 			if checkErr != nil {
 				stop()
 			}
@@ -810,7 +810,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 			fmt.Fprintf(stderr, "Until you set up bubblewrap here, jobs that bring their own Python packages go to other computers, and files that jobs leave in /dev/shm keep holding memory: %s\n", bubblewrapHelp)
 		}
 	}
-	if err := s.checkSetupJob(ctx, stdout); err != nil {
+	if err := s.waitForWorker(ctx, stdout); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "To take it out again: %s uninstall\n", commandHere())

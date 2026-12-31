@@ -13,6 +13,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/install"
+	"mycelium/v7/worker"
 )
 
 // A reinstall keeps the previous worker credential hidden from jobs after
@@ -38,13 +39,13 @@ func TestHiddenCoversPreviousWorkerAndQueueCredentials(t *testing.T) {
 	write(queueEnv, client.CredentialsText("fleet-secret-token-abc", "http://127.0.0.1:1"))
 	write(filepath.Join(secrets, "hf_token"), []byte("hf-secret"))
 	write(password, []byte("pg-secret"))
-	worker, err := json.Marshal(contract.NodeConfig{
+	workerConfig, err := json.Marshal(contract.NodeConfig{
 		Host: "h1", Queue: "http://127.0.0.1:1", Credentials: fleetEnv,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(filepath.Join(base, "worker", "config.json"), worker)
+	write(filepath.Join(base, "worker", "config.json"), workerConfig)
 	queue, err := json.Marshal(map[string]string{
 		"environment_file": queueEnv, "secret_root": secrets, "shared_authority_password_file": password,
 	})
@@ -64,7 +65,7 @@ func TestHiddenCoversPreviousWorkerAndQueueCredentials(t *testing.T) {
 	if !slices.Contains(cfg.Hidden, fleetEnv) {
 		t.Fatalf("the reinstall dropped the previous credential: %v", cfg.Hidden)
 	}
-	roots, protected := hiddenPaths(filepath.Join(root, home), cfg)
+	roots, protected := worker.HiddenPaths(filepath.Join(root, home), cfg)
 	for _, want := range []string{fleetEnv, queueEnv, secrets, password, cfg.Credentials} {
 		if !slices.Contains(protected, want) {
 			t.Errorf("%s is missing from protected credentials: %v", want, protected)

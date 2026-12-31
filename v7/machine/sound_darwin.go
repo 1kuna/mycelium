@@ -392,7 +392,10 @@ func restoreSound(ctx context.Context) error {
 	} else {
 		_, err = run(ctx, "/usr/sbin/nvram", chime+"="+was.Chime)
 	}
-	return errors.Join(err, restoreOutputs(was), os.Remove(soundPath))
+	if err := errors.Join(err, restoreOutputs(was)); err != nil {
+		return err
+	}
+	return os.Remove(soundPath)
 }
 
 func restoreOutputs(was soundBefore) error {

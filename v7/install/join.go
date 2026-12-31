@@ -475,7 +475,7 @@ func (j workerJoin) run(ctx context.Context, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprint(stderr, s.Describe())
-	if err := s.checkSetupJob(ctx, stdout); err != nil {
+	if err := s.waitForWorker(ctx, stdout); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "joined: %s is in the fleet\n", s.Node.Host)

@@ -576,8 +576,12 @@ myce dedicate --queue QUEUE --pin PIN --ticket TICKET   # from `myce invite`
 A Mac that has already joined needs only `myce dedicate`. Approve Mycelium
 if macOS asks for Local Network access while joining. Dedication asks for the
 computer's name and login password and guides you through any remaining
-settings before a restart, if one is needed. Setup verifies the worker with
-a small job before reporting it ready. Provision the [locked job account pool](#enable-plain-macos-jobs)
+settings before a restart, if one is needed. Setup runs a local job under a
+locked account before redeeming the invite, then waits for the queue to see
+the worker connect. If the invite has expired, the local setup stays in place.
+Run the same command with a new invite. If the invite was used and the
+worker was already installed, retry with `myce dedicate`.
+Provision the [locked job account pool](#enable-plain-macos-jobs)
 before dedicating a Mac. That one-time administrator step needs access to the
 macOS scheduler policy files. An ordinary Mac worker can run jobs without
 Full Disk Access. Run setup again at any time to apply settings that differ.
@@ -629,7 +633,8 @@ Mac can use it, and its disk isn't encrypted.
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
 `myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
-also restores the sound settings and any screen saver or inactivity logout
+disables automatic login and deletes the saved password before trying the
+remaining settings. It restores the sound settings and any screen saver or inactivity logout
 preferences the helper changed. If a changed preference was originally
 unset, undo removes the value the helper wrote. Run undo before dedicating
 the same Mac under a different account.

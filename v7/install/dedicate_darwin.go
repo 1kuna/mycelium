@@ -15,7 +15,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -23,8 +22,11 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
+	"mycelium/v7/files"
 	"mycelium/v7/machine"
 	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
 )
 
 const dedicateUsage = "usage: myce dedicate [--queue URL --pin PIN --ticket CODE] | --status | --undo"
@@ -56,8 +58,12 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 	defer tty.Close()
 	in := bufio.NewReader(tty)
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
 	if undo {
-		return elevate(ctx, stdout, stderr, machine.Helper, "release")
+		return elevate(ctx, stdout, stderr, self, "release")
 	}
 	l, err := localLayout("", "worker")
 	if err != nil {
@@ -76,15 +82,17 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		if err != nil {
 			return err
 		}
+		if join.setup.Root != "" {
+			return errors.New("dedication uses the Mac's normal worker installation")
+		}
 	} else if len(args) != 0 {
 		return errors.New("this Mac has already joined: run myce dedicate without join options")
 	}
 	if err := machine.CheckJobAccounts(os.Getuid()); err != nil {
 		return err
 	}
-	accounts, err := runtime.DarwinJobAccountUIDs()
-	if err != nil {
-		return fmt.Errorf("read the locked job account roster: %w", err)
+	if _, err := fileVaultOn(ctx); err != nil {
+		return err
 	}
 	// The queue can mark a machine as shared after it joined, which its own
 	// configuration doesn't show. Without an answer, don't guess.
@@ -95,11 +103,17 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			return err
 		}
 		st, err := hostState(ctx, c, prev.Host)
-		if err != nil {
+		var api *contract.APIError
+		// Redeeming a ticket can leave a local install that has never
+		// checked in. The queue has no role or reservation for it yet.
+		switch {
+		case errors.As(err, &api) && api.Code == "machine_unknown":
+		case err != nil:
 			return fmt.Errorf("could not ask the queue whether somebody uses this Mac: %w", err)
-		}
-		if reason := sharedHost(st); reason != "" {
-			return errors.New(reason)
+		default:
+			if reason := sharedHost(st); reason != "" {
+				return errors.New(reason)
+			}
 		}
 	}
 	if out, err := exec.Command("/usr/bin/plutil", "-extract", "Accounts", "raw", "-o", "-",
@@ -128,57 +142,166 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 	if answer, err := in.ReadString('\n'); err != nil || !sameName(answer, computer) {
 		return errors.New("the name did not match; nothing was changed")
 	}
-	if prev.Host == "" {
-		fmt.Fprintln(tty, "Joining the fleet...")
-		if err := join.run(ctx, stdout, stderr); err != nil {
-			return err
-		}
-	}
-	if err := waitForFileVaultOff(ctx, tty); err != nil {
-		return err
-	}
-	n, err := client.ReadInstalled(l.Config())
-	if err != nil {
-		return err
-	}
 	fmt.Fprintf(tty, "\nPassword for %s: ", u.Username)
 	password, err := hidden(tty, in)
 	if err != nil {
 		return err
 	}
+	admin := exec.CommandContext(ctx, "/usr/bin/sudo", "-k", "-S", "-p", "", "-v")
+	admin.Stdin = strings.NewReader(password + "\n")
+	if err := admin.Run(); err != nil {
+		return errors.New("dedication needs this Mac's administrator password")
+	}
+	if err := waitForFileVaultOff(ctx, tty); err != nil {
+		return err
+	}
 	request, err := json.Marshal(machine.Request{Password: password,
-		Record: machine.Record{User: u.Username, Host: n.Host, Binary: l.Binary()}})
+		Record: machine.Record{User: u.Username, Host: prev.Host, Binary: l.Binary()}})
 	if err != nil {
 		return err
 	}
-	self, err := os.Executable()
+	n := prev.NodeConfig
+	if prev.Host == "" {
+		n = join.setup.Node
+	}
+	err = finishLocalSetup(ctx, func(ctx context.Context) error {
+		if err := ensureSelf(ctx, l.Binary()); err != nil {
+			return err
+		}
+		if err := elevateWith(ctx, password, request, stdout, stderr, self, "install"); err != nil {
+			return err
+		}
+		return walk(ctx, tty)
+	}, func(ctx context.Context) error {
+		return checkLockedPayload(ctx, l, n, tty)
+	}, func(ctx context.Context) error {
+		if prev.Host == "" {
+			fmt.Fprintln(tty, "Joining the fleet...")
+			if err := join.run(ctx, stdout, stderr); err != nil {
+				fmt.Fprintln(tty, "Local setup is complete. Run myce dedicate again to finish joining, with a new invite if needed.")
+				return err
+			}
+		} else {
+			s := Setup{Layout: l, Node: n}
+			// A previous join can have written the identity before launchd
+			// accepted the service. Repair the service using that identity.
+			if unloaded, _ := l.macServiceUnloaded(ctx); unloaded {
+				unlock, err := s.lockWorkerInstall()
+				if err != nil {
+					return err
+				}
+				defer unlock()
+				if err := s.checkWorkerIdle(ctx); err != nil {
+					return err
+				}
+				if err := s.applyUnit(ctx); err != nil {
+					return err
+				}
+			}
+			if err := s.waitForWorker(ctx, tty); err != nil {
+				return err
+			}
+		}
+		return elevateWith(ctx, password, nil, stdout, stderr, machine.Helper, "connected")
+	})
 	if err != nil {
-		return err
-	}
-	if err := elevateWith(ctx, password, request, stdout, stderr, self, "install"); err != nil {
-		return err
-	}
-	if err := walk(ctx, tty); err != nil {
-		return err
-	}
-	if err := (Setup{Layout: l, Node: n}).checkSetupCommand(ctx, tty, lockedAccountCheck(accounts), true); err != nil {
 		return err
 	}
 	return finish(ctx, tty, n, stdout, stderr)
 }
 
+func finishLocalSetup(ctx context.Context, apply, check, join func(context.Context) error) error {
+	for _, step := range []func(context.Context) error{apply, check, join} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := step(ctx); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+const setupJobWrongAccount = 78
+
+func checkLockedPayload(ctx context.Context, l Layout, n contract.NodeConfig, out io.Writer) error {
+	ctx, stop := context.WithTimeout(ctx, 2*time.Minute)
+	defer stop()
+	cfg := worker.NativeRuntimeConfig(l.Home, n, true, true)
+	cfg.Executable = l.Binary()
+	runner := runtime.New(cfg).(*runtime.Runner)
+	if err := errors.Join(os.MkdirAll(cfg.PrivateWheelCache, 0o700), os.MkdirAll(env.PublicArchiveRoot(cfg.EnvironmentCache), 0o700)); err != nil {
+		return err
+	}
+	cache := env.NewWithProjectWheels(cfg.EnvironmentCache, files.NewSweeper(files.LentBytes(n.StorageGB)), runner, nil, nil).(*env.Cache)
+	if err := cache.PrepareEnvironmentCache(ctx); err != nil {
+		return fmt.Errorf("protect the worker's environment cache: %w", err)
+	}
+	// An interrupted earlier check can leave a lease. Use the same repair
+	// the worker runs before advertising its locked accounts.
+	repairErr := runner.RepairDarwinJobSlots()
+	attempts := filepath.Join(n.StateRoot, "attempts")
+	if err := os.MkdirAll(attempts, 0o700); err != nil {
+		return err
+	}
+	root, err := os.MkdirTemp(attempts, "setup-")
+	if err != nil {
+		return err
+	}
+	remove := true
+	defer func() {
+		if remove {
+			_ = os.RemoveAll(root)
+		}
+	}()
+	roster, err := runtime.DarwinJobAccountRoster()
+	if err != nil {
+		return fmt.Errorf("read the locked job account roster: %w", err)
+	}
+	proc, err := runner.Start(ctx, contract.ProcessSpec{
+		Ref:     contract.AttemptRef{Job: filepath.Base(root), Attempt: 1},
+		Dirs:    contract.AttemptDirs{Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"), Scratch: filepath.Join(root, "scratch")},
+		Command: lockedAccountCheck(roster), PlainPayload: true, Cores: 1,
+	})
+	if err != nil {
+		return fmt.Errorf("launch the local setup job: %w", errors.Join(err, repairErr))
+	}
+	select {
+	case exit := <-proc.Done():
+		if exit.Code == setupJobWrongAccount {
+			return errors.New("the local setup job ran outside the locked job account pool. Check the protected environment cache and job accounts with myce dedicate --status")
+		}
+		if exit.Cause != nil {
+			return errors.New(exit.Cause.Reason)
+		}
+		if exit.Code != 0 || exit.Signaled {
+			return fmt.Errorf("the local setup job exited with code %d", exit.Code)
+		}
+		_, err = fmt.Fprintln(out, "This computer ran its local setup job using a locked job account.")
+		return err
+	case <-ctx.Done():
+		remove = false
+		if err := proc.Kill(); err != nil {
+			return errors.Join(ctx.Err(), err)
+		}
+		select {
+		case <-proc.Done():
+			remove = true
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+			return errors.Join(ctx.Err(), errors.New("the local setup job has not confirmed cleanup"))
+		}
+	}
+}
+
 // A setup job under Seatbelt retains the worker's UID. Prove that the actual
 // payload switched to one of the administrator's locked accounts.
-func lockedAccountCheck(accounts []uint32) []string {
-	command := []string{"/bin/sh", "-ec", `uid=$(/usr/bin/id -u)
-for expected do
-	if [ "$uid" = "$expected" ]; then echo hello; exit 0; fi
-done
-exit ` + strconv.Itoa(setupJobWrongAccount), "myce-setup"}
-	for _, uid := range accounts {
-		command = append(command, strconv.FormatUint(uint64(uid), 10))
-	}
-	return command
+func lockedAccountCheck(roster string) []string {
+	// Read the roster while the payload holds its account lease, so a
+	// rotation before the launch cannot make the observed UID look wrong.
+	return []string{"/bin/sh", "-ec", `uid=$(/usr/bin/id -u)
+if /usr/bin/grep -Fxq "$uid" "$1"; then echo hello; exit 0; fi
+exit ` + fmt.Sprint(setupJobWrongAccount), "myce-setup", roster}
 }
 
 // FileVault has to be off before setting up an unattended login. Keep the
@@ -186,24 +309,36 @@ exit ` + strconv.Itoa(setupJobWrongAccount), "myce-setup"}
 func waitForFileVaultOff(ctx context.Context, status io.Writer) error {
 	for shown := false; ; {
 		// fdesetup exits nonzero when FileVault is off, so read its answer.
-		out, err := exec.CommandContext(ctx, "/usr/bin/fdesetup", "isactive").Output()
-		switch strings.TrimSpace(string(out)) {
-		case "false":
+		on, err := fileVaultOn(ctx)
+		switch {
+		case err != nil:
+			return err
+		case !on:
 			return nil
-		case "true":
+		default:
 			if !shown {
 				fmt.Fprintln(status, "Turn FileVault off in System Settings > Privacy & Security > FileVault. Setup will continue here when macOS reports it off.")
 				_ = exec.CommandContext(ctx, "/usr/bin/open", privacySettings).Run()
 				shown = true
 			}
-		default:
-			return fmt.Errorf("could not check whether FileVault is off: %v", err)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
+	}
+}
+
+func fileVaultOn(ctx context.Context) (bool, error) {
+	out, err := exec.CommandContext(ctx, "/usr/bin/fdesetup", "isactive").Output()
+	switch strings.TrimSpace(string(out)) {
+	case "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("could not check whether FileVault is off: %v", err)
 	}
 }
 

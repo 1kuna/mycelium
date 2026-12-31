@@ -68,9 +68,11 @@ func darwinPool() (*darwinJobPool, error) {
 	return &darwinJobPool{dir: darwinLeases, uids: uids}, nil
 }
 
-// DarwinJobAccountUIDs reads the administrator's locked job account roster.
-func DarwinJobAccountUIDs() ([]uint32, error) {
-	return readDarwinRoster(darwinRoster)
+// DarwinJobAccountRoster verifies the administrator's roster and returns its
+// path so a local setup payload can check its UID against the live roster.
+func DarwinJobAccountRoster() (string, error) {
+	_, err := readDarwinRoster(darwinRoster)
+	return darwinRoster, err
 }
 
 func readDarwinRoster(path string) ([]uint32, error) {

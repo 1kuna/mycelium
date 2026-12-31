@@ -1,9 +1,14 @@
 package install
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,8 +16,12 @@ import (
 )
 
 func TestLockedAccountCheckUsesPayloadUID(t *testing.T) {
+	roster := filepath.Join(t.TempDir(), "job-pool")
+	command := lockedAccountCheck(roster)
 	for _, uid := range []uint32{uint32(os.Geteuid()), uint32(os.Geteuid() + 1)} {
-		command := lockedAccountCheck([]uint32{uid})
+		if err := os.WriteFile(roster, fmt.Appendf(nil, "%d\n", uid), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		out, err := exec.CommandContext(t.Context(), command[0], command[1:]...).CombinedOutput()
 		if uid == uint32(os.Geteuid()) {
 			if err != nil || strings.TrimSpace(string(out)) != "hello" {
@@ -21,6 +30,61 @@ func TestLockedAccountCheckUsesPayloadUID(t *testing.T) {
 		} else if e := (*exec.ExitError)(nil); !errors.As(err, &e) || e.ExitCode() != setupJobWrongAccount {
 			t.Fatalf("unexpected UID did not fail setup: %v, %q", err, out)
 		}
+	}
+}
+
+func TestLocalSetupStopsBeforeNextStepAndCanRetry(t *testing.T) {
+	steps := []string{"prepare", "check", "join"}
+	for i := range len(steps) + 1 {
+		t.Run(fmt.Sprintf("interrupt-after-%d", i), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var history []string
+			step := func(name string) func(context.Context) error {
+				return func(context.Context) error {
+					history = append(history, name)
+					if len(history) == i {
+						cancel()
+					}
+					return nil
+				}
+			}
+			if i == 0 {
+				cancel()
+			}
+			run := func(ctx context.Context) error {
+				return finishLocalSetup(ctx, step("prepare"), step("check"), step("join"))
+			}
+			if err := run(ctx); !errors.Is(err, context.Canceled) || !slices.Equal(history, steps[:i]) {
+				t.Fatalf("interrupted setup ran %v: %v", history, err)
+			}
+			if err := run(t.Context()); err != nil || !slices.Equal(history[i:], steps) {
+				t.Fatalf("retry ran %v: %v", history[i:], err)
+			}
+		})
+	}
+}
+
+// This runs with the real launcher and root-owned pool on a disposable Mac.
+func TestLocalSetupRunsWithLockedAccount(t *testing.T) {
+	if os.Getenv("MYCE_DISPOSABLE_SETUP_POOL") != "1" {
+		t.Skip("needs the disposable hosted runner's job pool")
+	}
+	l, err := localLayout("", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := contract.NodeConfig{StateRoot: l.State(), CacheRoot: filepath.Join(l.State(), "cache")}
+	var report bytes.Buffer
+	if err := checkLockedPayload(t.Context(), l, n, &report); err != nil {
+		t.Fatal(err)
+	}
+	t.Log(strings.TrimSpace(report.String()))
+	if _, err := os.Lstat(l.Config()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("local check wrote a fleet config: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(n.StateRoot, "attempts")); err != nil || len(entries) != 0 {
+		t.Fatalf("local check left attempt files: %v, %v", entries, err)
 	}
 }
 

@@ -475,12 +475,9 @@ func TestInviteRedeemJoin(t *testing.T) {
 	mux.Handle("/api/invites", join)
 	mux.Handle("/api/invites/redeem", join)
 	mux.Handle("/api/fleet/", fleet)
-	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, _ *http.Request) {
-		reply(w, contract.PolicyDocument{YAML: contract.DefaultPolicy})
-	})
-	mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+fleetToken {
-			w.WriteHeader(401)
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		cfg, err := client.ReadInstalled(l.Config())
@@ -488,26 +485,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		var spec contract.Spec
-		if err := json.NewDecoder(r.Body).Decode(&spec); err != nil ||
-			!slices.Equal(spec.AllowedMachines, []string{cfg.Host}) || !slices.Equal(spec.Run.Command, []string{"echo", "hello"}) {
-			t.Errorf("join setup submitted the wrong job: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		reply(w, contract.Job{ID: "setup", State: contract.StateQueued})
-	})
-	mux.HandleFunc("GET /api/jobs/setup", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+fleetToken {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		cfg, err := client.ReadInstalled(l.Config())
-		if err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		reply(w, contract.Job{ID: "setup", State: contract.StateSucceeded, Machine: cfg.Host})
+		reply(w, contract.CompactStatus{Machines: []contract.CompactMachine{{ID: cfg.Host, State: "idle", Version: Version}}})
 	})
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
@@ -522,11 +500,28 @@ func TestInviteRedeemJoin(t *testing.T) {
 	if _, _, err := redeem(context.Background(), srv.URL, "wrong-pin", inv.Ticket, "machine"); err == nil {
 		t.Fatal("redeemed against an unpinned identity")
 	}
+	const expired = "expired-test-invite"
+	body, err := json.Marshal(InviteRecord{Expires: time.Now().Add(-time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.SetSetting(t.Context(), InviteKey(expired), body); err != nil {
+		t.Fatal(err)
+	}
+	var rejected bytes.Buffer
+	if code := Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", expired, "--root", root}, io.Discard, &rejected); code == 0 || !strings.Contains(rejected.String(), "expired") {
+		t.Fatalf("expired invite exit %d: %s", code, rejected.String())
+	}
+	for _, path := range []string{l.Config(), l.JoiningFile(), l.Unit()} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired invite left %s: %v", filepath.Base(path), err)
+		}
+	}
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", inv.Ticket, "--root", root, "--storage-gb", "500"}, &out, &errOut); code != 0 {
 		t.Fatalf("join exit %d: %s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "finished its setup job") || !strings.Contains(out.String(), "is in the fleet") || strings.Contains(out.String()+errOut.String(), fleetToken) {
+	if !strings.Contains(out.String(), "connected and current") || !strings.Contains(out.String(), "is in the fleet") || strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatalf("join output %q %q", out.String(), errOut.String())
 	}
 	cfg, err := client.ReadInstalled(l.Config())

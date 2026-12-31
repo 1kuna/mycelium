@@ -73,19 +73,24 @@ func (c *Cache) HoldRecovered(publicKeys ...string) func() {
 	}
 }
 
+// PrepareEnvironmentCache protects the cache before using locked job accounts.
+func (c *Cache) PrepareEnvironmentCache(ctx context.Context) error {
+	if protection, ok := c.run.(interface {
+		MigrateEnvironmentCache(context.Context, func() ([]string, error)) error
+	}); ok && c.public != nil {
+		return protection.MigrateEnvironmentCache(ctx, c.publishedEnvironments)
+	}
+	return nil
+}
+
 // PruneRetired removes builds and partial downloads the current cache can
 // never reuse. It also checks Python caches published by workers that
 // resumed partial installs.
 func (c *Cache) PruneRetired(ctx context.Context) error {
 	checked := c.checkCachedEnvironments(ctx, log.Writer())
-	if protection, ok := c.run.(interface {
-		MigrateEnvironmentCache(context.Context, func() ([]string, error)) error
-	}); ok && c.public != nil {
-		// Maintenance starts after custody is rebound. An old installer
-		// can still change the cache, so retry a failed pass here while
-		// the worker continues checking in and uses Seatbelt for new jobs.
-		checked = errors.Join(checked, protection.MigrateEnvironmentCache(ctx, c.publishedEnvironments))
-	}
+	// An old installer can still change the cache after custody is rebound.
+	// Retry while the worker continues checking in and uses Seatbelt.
+	checked = errors.Join(checked, c.PrepareEnvironmentCache(ctx))
 	c.mu.Lock()
 	held := c.recovered > 0
 	c.mu.Unlock()

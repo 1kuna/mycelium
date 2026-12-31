@@ -40,7 +40,7 @@ jobs:
           go build -o "$myce" ./v7/cmd
           trap '"$myce" uninstall >/dev/null 2>&1 || :; "$myce" uninstall --role queue >/dev/null 2>&1 || :' EXIT
           "$myce" install queue >/dev/null
-          "$myce" install worker | grep -Fx 'This computer finished its setup job.'
+          "$myce" install worker | grep -Fx 'The queue sees this computer connected and current.'
           cnt=0
           until "$myce" status | grep -q '1 of 1 hyphae available'; do
             cnt=$((cnt + 1))
@@ -73,6 +73,19 @@ jobs:
           test ! -e "$HOME/Library/LaunchAgents/local.mycelium.worker.plist"
           test ! -e "$HOME/Library/LaunchAgents/local.mycelium.queue.plist"
           trap - EXIT
+      - name: Run the pre-join payload under a locked account
+        shell: bash
+        run: |
+          set -euo pipefail
+          launcher="$HOME/.local/share/mycelium/worker/myce"
+          install -d -m 700 "$(dirname "$launcher")"
+          install -m 755 "$RUNNER_TEMP/myce" "$launcher"
+          codesign --force --sign - "$launcher"
+          # Only this disposable runner uses an ad hoc signature. Exercise
+          # the production provisioning steps against the source build.
+          sed 's/--strict "-R=\$requirement"/--strict/' v7/machine/macos-job-pool.sh > "$RUNNER_TEMP/job-pool.sh"
+          sudo -n /bin/bash "$RUNNER_TEMP/job-pool.sh" "$launcher" "$(id -un)" 2
+          MYCE_DISPOSABLE_SETUP_POOL=1 go test -v -count=1 -run '^TestLocalSetup' ./v7/install
   private-view:
     runs-on: macos-26
     timeout-minutes: 10

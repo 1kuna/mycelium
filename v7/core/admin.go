@@ -123,30 +123,6 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 	return p, nil
 }
 
-// SetupJobProject selects a declared project that lets the worker run a
-// setup experiment. It tries the default project first.
-func SetupJobProject(doc []byte, host string) (string, error) {
-	p, err := parsePolicy(doc)
-	if err != nil {
-		return "", err
-	}
-	const class = "experiment"
-	why := p.MachineRestriction("default", class, host)
-	if why == "" {
-		return "default", nil
-	}
-	var d policyDoc
-	if err := yaml.Unmarshal(doc, &d); err != nil {
-		return "", err
-	}
-	for _, project := range slices.Sorted(maps.Keys(d.Projects)) {
-		if project != "" && p.MachineRestriction(project, class, host) == "" {
-			return project, nil
-		}
-	}
-	return "", fmt.Errorf("the job policy prevents a setup job on %s: %s. Allow an experiment job for this computer in one project, then repeat setup", host, why)
-}
-
 func (q *Queue) usePolicy(p contract.Policy) {
 	q.policy = p
 	if b, ok := q.cfg.Blobs.(copyKeeper); ok {

@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -419,51 +418,6 @@ func (n *QueueNode) pruneRecords(ctx context.Context) {
 	}
 }
 
-// Hidden is what attempts never read: what every installed role keeps (its
-// config, credentials, joining file and identity, a co-installed queue's
-// database), the operator's fleet secrets, and every credential file
-// an installed role names, wherever it lives: this worker's, a co-installed
-// role's, and those an earlier install of either used (r6.77's fleet
-// environment file, credentials, joining file, secret root and shared
-// authority password). This worker's own state root stays theirs.
-func hiddenPaths(home string, n contract.NodeConfig) (roots, credentials []string) {
-	root := filepath.Join(home, ".local", "share", "mycelium")
-	roots = []string{root, filepath.Join(home, ".config", "myce")}
-	credentials = append([]string{n.Credentials, n.JoiningFile}, n.Hidden...)
-	configs, _ := filepath.Glob(filepath.Join(root, "*", "config.json"))
-	for _, path := range configs {
-		var c struct { // v7's keys and r6.77's
-			Credentials string   `json:"credentials"`
-			JoiningFile string   `json:"joining_file"`
-			Environment string   `json:"environment_file"`
-			SecretRoot  string   `json:"secret_root"`
-			SharedPass  string   `json:"shared_authority_password_file"`
-			Hidden      []string `json:"hidden_credentials"`
-		}
-		if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &c) == nil {
-			credentials = append(append(credentials, c.Credentials, c.JoiningFile, c.Environment, c.SecretRoot, c.SharedPass), c.Hidden...)
-		}
-	}
-	return roots, slices.Compact(slices.Sorted(slices.Values(slices.DeleteFunc(credentials, func(p string) bool { return p == "" }))))
-}
-
-// enclosingJob is the folder of the Mycelium job this process runs in, when a
-// hidden root holds it: myce dev in a job, whose project and temporary files
-// its own jobs use.
-func enclosingJob(hidden []string) string {
-	scratch := os.Getenv(contract.EnvScratch)
-	if scratch == "" {
-		return ""
-	}
-	job := filepath.Dir(scratch)
-	for _, root := range hidden {
-		if rel, err := filepath.Rel(root, job); err == nil && rel != "." && filepath.IsLocal(rel) {
-			return job
-		}
-	}
-	return ""
-}
-
 // Close closes the queue database.
 // Serving says that the queue answers at its addresses now.
 func (n *QueueNode) Serving() {
@@ -553,12 +507,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	var native runtime.Config
 	var checkLaunch func(context.Context) error
 	if runner == nil {
-		hidden, credentials := hiddenPaths(home, n)
-		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
-		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
-			Slice: n.Slice, Hide: hidden, Credentials: credentials, WorkerDir: filepath.Join(hidden[0], "worker"),
-			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
-			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
+		native = worker.NativeRuntimeConfig(home, n, cfg.Installed, cfg.disposable)
 		runner = runtime.New(native)
 		if cfg.Installed {
 			if checker, ok := runner.(interface{ CheckLaunch(context.Context) error }); ok {
