@@ -269,49 +269,102 @@ func ownCgroup() (string, error) {
 	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
 }
 
-// JobCgroups lists visible cgroup v2 ancestors, starting where jobs launch.
-// A missing jobs unit can be recreated at launch, so its visible parents still
-// apply while the separate worker unit's own cap does not.
-func JobCgroups(slice string) ([]string, string) {
-	const unavailable = "cgroup v2 limits unavailable; using host readings"
+// JobScope lists the visible launch cgroups, with the jobs unit first when
+// one is configured. That entry is kept even while its directory is absent.
+type JobScope struct {
+	Groups      []string
+	Unit        string
+	UnitMissing bool
+	Note        string
+}
+
+func JobCgroups(slice string) JobScope {
+	unavailable := JobScope{Note: "cgroup v2 limits unavailable; using host readings"}
 	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); err != nil {
-		return nil, unavailable
+		return unavailable
 	}
 	group := filepath.Join(cgroupRoot, slice)
-	var note string
+	var scope JobScope
 	switch {
 	case slice == "" || isUnit(slice):
 		self, err := ownCgroup()
 		if err != nil {
-			return nil, unavailable
+			return unavailable
 		}
 		group = self
 		if isUnit(slice) {
-			note = "jobs cgroup unresolved; using visible launch ancestors"
+			scope.Unit = contract.JobsUnit(slice)
 			for part := self; part != cgroupRoot && within(cgroupRoot, part); part = filepath.Dir(part) {
 				if filepath.Base(part) == slice {
-					group = filepath.Join(filepath.Dir(part), contract.JobsUnit(slice))
+					group = filepath.Join(filepath.Dir(part), scope.Unit)
 					break
 				}
+			}
+			if group == self {
+				// Pre-install inventory has no jobs unit in its launch context yet.
+				scope.Groups = []string{""}
+				scope.UnitMissing = true
 			}
 		}
 	case filepath.IsAbs(slice) && within(cgroupRoot, slice):
 		group = filepath.Clean(slice)
 	}
 	if !within(cgroupRoot, group) {
-		return nil, unavailable
+		return unavailable
 	}
-	var groups []string
-	for group != cgroupRoot {
-		if _, err := os.Stat(group); errors.Is(err, fs.ErrNotExist) {
-			note = "jobs cgroup unavailable; using visible launch ancestors"
-		} else {
-			groups = append(groups, group)
+	if strings.HasSuffix(group, contract.JobsUnit("")) {
+		scope.Unit = filepath.Base(group)
+	}
+	for path := group; path != cgroupRoot; path = filepath.Dir(path) {
+		_, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			if path == group && scope.Unit != "" && !scope.UnitMissing {
+				scope.Groups = append(scope.Groups, path)
+				scope.UnitMissing = true
+			}
+			scope.Note = "jobs cgroup unavailable; using visible launch ancestors"
+			continue
 		}
-		group = filepath.Dir(group)
+		scope.Groups = append(scope.Groups, path)
+	}
+	if scope.UnitMissing {
+		scope.Note = "jobs cgroup unavailable; using known limits and visible launch ancestors"
 	}
 	// With a private cgroup namespace, the mount root can itself be limited.
-	return append(groups, cgroupRoot), note
+	scope.Groups = append(scope.Groups, cgroupRoot)
+	return scope
+}
+
+// JobUnitLimits asks the user manager for the settings that apply when a
+// missing jobs unit is started. It also accounts for the unit's drop-ins.
+func JobUnitLimits(unit string) map[string]string {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "--user", "show",
+		"--property=MemoryMax,CPUQuotaPerSecUSec,AllowedCPUs", "--", unit).Output()
+	if err != nil {
+		return nil
+	}
+	limits := make(map[string]string)
+	for line := range strings.Lines(string(out)) {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch name {
+		case "MemoryMax":
+			if value == "infinity" {
+				value = "max"
+			}
+			limits["memory.max"] = value
+		case "CPUQuotaPerSecUSec":
+			if value == "infinity" {
+				limits["cpu.max"] = "max 1000000"
+			} else if duration, err := time.ParseDuration(strings.ReplaceAll(strings.Join(strings.Fields(value), ""), "min", "m")); err == nil {
+				limits["cpu.max"] = strconv.FormatInt(duration.Microseconds(), 10) + " 1000000"
+			}
+		case "AllowedCPUs":
+			limits["cpuset.cpus.effective"] = strings.Join(strings.Fields(value), ",")
+		}
+	}
+	return limits
 }
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)

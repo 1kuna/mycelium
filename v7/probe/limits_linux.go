@@ -17,35 +17,59 @@ import (
 )
 
 type resourceLimits struct {
-	mu   sync.Mutex
-	last map[string]string
+	mu          sync.Mutex
+	last        map[string]string
+	missingUnit string
 }
 
 func (l *resourceLimits) read(slice string, ram contract.Pool, live bool) resources {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	groups, note := runtime.JobCgroups(slice)
-	return l.measure(ram, goruntime.NumCPU(), groups, note, live)
+	return l.measure(ram, goruntime.NumCPU(), runtime.JobCgroups(slice), live, runtime.JobUnitLimits)
 }
 
-func (l *resourceLimits) measure(ram contract.Pool, cores int, groups []string, note string, live bool) resources {
+func (l *resourceLimits) measure(ram contract.Pool, cores int, scope runtime.JobScope, live bool, configured func(string) map[string]string) resources {
 	r := resources{ram: ram, cores: cores}
 	hostRawFree := ram.FreeBytes - min(ram.FreeBytes, ram.ReclaimableBytes)
 	rawFree := hostRawFree
 	if l.last == nil {
 		l.last = make(map[string]string)
 	}
+	var settings map[string]string
+	if !scope.UnitMissing {
+		l.missingUnit = ""
+	} else if l.missingUnit != scope.Unit {
+		l.missingUnit = scope.Unit
+		settings = configured(scope.Unit)
+	}
 	var missing []string
-	for _, group := range groups {
+	for i, group := range scope.Groups {
+		key := group
+		unitMissing := i == 0 && scope.UnitMissing
+		if i == 0 && scope.Unit != "" {
+			key = scope.Unit
+		}
 		read := func(name string, valid func(string) bool) (string, bool) {
+			cacheKey := filepath.Join(key, name)
+			if unitMissing {
+				if value, exists := l.last[cacheKey]; exists {
+					return value, true
+				}
+				value := settings[name]
+				if valid(value) {
+					l.last[cacheKey] = value
+					return value, true
+				}
+				return "", false
+			}
 			path := filepath.Join(group, name)
 			value, err := os.ReadFile(path)
 			text := strings.TrimSpace(string(value))
 			if err == nil && valid(text) {
-				l.last[path] = text
+				l.last[cacheKey] = text
 				return text, true
 			}
-			last, known := l.last[path]
+			last, known := l.last[cacheKey]
 			if known || !errors.Is(err, os.ErrNotExist) {
 				missing = append(missing, name)
 			}
@@ -67,6 +91,12 @@ func (l *resourceLimits) measure(ram contract.Pool, cores int, groups []string, 
 		limit, _ := strconv.ParseUint(maximum, 10, 64)
 		r.ram.CapacityBytes = min(r.ram.CapacityBytes, limit)
 		if !live {
+			continue
+		}
+		if unitMissing {
+			// No processes can be charged to a group that doesn't exist.
+			r.ram.FreeBytes = min(r.ram.FreeBytes, limit)
+			rawFree = min(rawFree, limit)
 			continue
 		}
 		if !fresh {
@@ -101,6 +131,7 @@ func (l *resourceLimits) measure(ram contract.Pool, cores int, groups []string, 
 		r.ram.ReclaimableBytes = r.ram.FreeBytes - min(r.ram.FreeBytes, rawFree)
 		r.ram.ReleasableBytes = min(ram.ReleasableBytes, r.ram.ReclaimableBytes)
 	}
+	note := scope.Note
 	if len(missing) != 0 {
 		slices.Sort(missing)
 		if note != "" {
