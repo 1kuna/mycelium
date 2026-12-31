@@ -84,10 +84,10 @@ to SHA-256 of the encoded GGUF values including their types, excluding
 `tokenizer.chat_template`. Hash the raw template string separately.
 Each encoding runs the full suite on the same device. The sealed
 alternative links to the passing reference record. Replaying a complete
-trial and serving require no Hub access. Keep both records. Omit
+trial requires no Hub access. Keep both records. Omit
 `weight_sources` for a private or single-encoding model.
 
-For image input, install the `vision` extra on the operator and gateway.
+For image measurements, install the `vision` extra on the operator.
 Put the SHA-256 of one compatible GGUF projector in `target.processors`
 and its file in the artifact map. The adapter supplies `--mmproj`.
 Pin any `image-min-tokens` and `image-max-tokens` in the candidate flags.
@@ -104,9 +104,7 @@ list if no screening was done. Pin `digest(screening)` in `policy.screening`.
 The runner checks for overlapping prompts, decoded images and OCR answers
 before staging. Only the digest goes into the recorded policy. Text-only
 plans can use the same split. The native chat input counter, prefill
-and reported usage must match the declared prompt length. The gateway
-accepts one [inline image](../../docs/services.md#qualified-image-input)
-within the measured pixel count.
+and reported usage must match the declared prompt length.
 
 The plan supplies the following inputs.
 
@@ -293,7 +291,7 @@ Mappings and YAML strings must carry their own environment files.
 - For [shared chat](../../docs/services.md#shared-inference-for-a-workflow),
   use `async with Workflow.open(base_url, api_key, model) as scope` and
   `async with scope.chat(messages) as reply` for each turn. The gateway
-  chooses a qualified window. Add `context=262144` to require that window.
+  uses the model's configured window. Add `context=262144` to require that window.
   The client renews the lease and waits for admission. On direct HTTP
   requests, retry a 503 after `Retry-After` only when the gateway returns
   `X-Mycelium-Admission: waiting`.

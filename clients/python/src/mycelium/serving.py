@@ -9,7 +9,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import secrets
 import ssl
 import sys
@@ -23,14 +22,14 @@ from aiohttp import web, WSMsgType
 from .checkpoint import _atomic_local
 from .gguf import Refusal
 from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, _queue_timestamp, environment_files
-from .relay import MODEL_MISMATCH_CLOSE, QUALIFIED_TURN_PROTOCOL, TURN_REFUSALS, TurnDeadline, timeout
+from .relay import timeout
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
 # An agent between turns is still using its engine: tool calls and review
 # leave gaps of minutes. Queue handoff waits at least this long after a turn.
 ACTIVE_SECONDS = 10 * 60
-# Legacy request budget and worker stop grace. Qualified turns use measured timings.
+# Request budget and worker stop grace.
 REQUEST_SECONDS = 1800
 WORKFLOW_LEASE_SECONDS = 120
 GROWTH_SECONDS = 30  # how often waiting turns look for a card that opened
@@ -38,7 +37,6 @@ OFFER_SECONDS = 600  # how often to look for lent machines no recipe covers
 TUNING_SECONDS = 30  # how often to look for a finished trial
 WORKFLOW_HEADER = "X-Mycelium-Workflow"
 ADMISSION_HEADER = "X-Mycelium-Admission"
-COMPLETION_TOKENS = web.ResponseKey("completion_tokens", int) if hasattr(web, "ResponseKey") else "completion_tokens"
 
 
 def unavailable(code="not_ready"):
@@ -251,24 +249,20 @@ def current_job(client, job):
         return None
 
 
-def check_cutover(base, client, project, *, qualified):
-    """Under the origin lock, leave the other launcher's journals intact for rollback."""
-    previous = "legacy" if qualified else "qualified"
-    directory = Path(str(base) + (".models" if qualified else ".qualified"))
+def check_cutover(base, client, project):
+    """Under the origin lock, protect journals left by the retired gateway."""
+    directory = Path(str(base) + ".qualified")
     try:
         paths = [p for p in directory.iterdir() if p.suffix == ".json"]
     except FileNotFoundError:
         paths = []
-    if qualified:
-        paths.extend(p for p in base.parent.iterdir()
-                     if p == base or re.fullmatch(re.escape(base.name) + r"\.extra[0-9]*", p.name))
     now = time.time()
     for path in paths:
         state = PoolState(path, client, project)
         if (state.keys or state.retiring or outstanding(client, state.pending_releases)
                 or any(lease["until"] > now for lease in state.workflow_leases.values())
                 or (state.deployment or {}).get("handoff", {}).get("until", 0) > now):
-            raise ValueError(f"drain the {previous} gateway and finish pending releases and leases before switching")
+            raise ValueError("drain the qualified gateway and finish pending releases and leases before switching")
 
 
 class WorkflowDemand:
@@ -403,80 +397,6 @@ def public_events(buffer, engine, alias):
 
 
 REASONING_BUDGETS = ("reasoning_budget_tokens", "thinking_budget_tokens")
-EVENT_END = re.compile(rb"\r?\n\r?\n")
-
-
-class InvalidEngineResponse(ValueError):
-    pass
-
-
-def unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise InvalidEngineResponse()
-    return fields
-
-
-class QualifiedEvents:
-    def __init__(self, model):
-        self.model = model
-        self.buffer = bytearray()
-        self.identified = False
-        self.generated = False
-        self.done = False
-        self.stopped = False
-        self.tokens = None
-
-    def observe(self, payload):
-        try:
-            value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
-        except (ValueError, RecursionError):
-            raise InvalidEngineResponse() from None
-        if (not isinstance(value, dict) or "error" in value
-                or ((not self.identified or "model" in value) and value.get("model") != self.model)):
-            raise InvalidEngineResponse()
-        self.identified = True
-        # Streaming engines can send usage separately after the final choice.
-        choices = value.get("choices")
-        if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
-            self.stopped = choices[0].get("finish_reason") in ("stop", "tool_calls")
-            delta = choices[0].get("delta")
-            if isinstance(delta, dict):
-                self.generated |= any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls"))
-        usage = value.get("usage")
-        if isinstance(usage, dict):
-            self.tokens = usage.get("completion_tokens")
-
-    def feed(self, chunk):
-        self.buffer.extend(chunk)
-        while end := EVENT_END.search(self.buffer):
-            event = bytes(self.buffer[:end.start()])
-            del self.buffer[:end.end()]
-            lines = event.split(b"\n")
-            data = []
-            for line in lines:
-                line = line.removesuffix(b"\r")
-                if line.startswith(b"data:"):
-                    data.append(line[5:].removeprefix(b" "))
-                elif line and not line.startswith(b":"):
-                    raise InvalidEngineResponse()
-            if not data:
-                continue
-            if self.done:
-                raise InvalidEngineResponse()
-            payload = b"\n".join(data).strip()
-            if payload == b"[DONE]":
-                if not self.identified:
-                    raise InvalidEngineResponse()
-                self.done = True
-                continue
-            self.observe(payload)
-            yield b"\n".join(b"data: " + line for line in data) + b"\n\n"
-
-    def finish(self):
-        if self.buffer or not self.done:
-            raise InvalidEngineResponse()
-        return b"data: [DONE]\n\n"
 
 
 class Replica:
@@ -493,7 +413,6 @@ class Replica:
         self.idle = asyncio.Event()
         self.idle.set()
         self.pending = {}
-        self.cancelling = {}
         self.drain_started = asyncio.Event()
         self.load = None  # the relay's admitted and queued turns, when it sizes them
         self.load_changed = lambda: None
@@ -531,41 +450,17 @@ class Replica:
                         self.load_changed()
                         continue
                     key = data["id"]
-                    if data.get("cancelled"):
-                        if confirmed := self.cancelling.pop(key, None):
-                            confirmed.set()
-                        continue
                 else:
                     break
                 self.deliver(key, data)
         finally:
             self.drain_started.set()
-            for confirmed in self.cancelling.values():
-                confirmed.set()
             for key in list(self.pending):
                 self.deliver(key, {"error": True})
 
-    async def cancel_turn(self, key, qualified):
-        if not qualified:
-            await self.ws.send_json({"id": key, "cancel": True})
-            return
-        confirmed = self.cancelling[key] = asyncio.Event()
-        try:
-            async with timeout(REQUEST_SECONDS):
-                await self.ws.send_json({"id": key, "cancel": True})
-                await confirmed.wait()
-        finally:
-            # A failed send or a lost acknowledgement leaves occupancy
-            # uncertain. Let sibling turns finish before reconnecting.
-            if self.cancelling.pop(key, None):
-                self.drain_started.set()
-
-    async def answer(self, request, body, *, context=None, budget=None, response_headers=None):
+    async def answer(self, request, body):
         alias = body.get("model")
-        qualified = context is not None
-        if qualified and not self.available:
-            raise ConnectionError("engine lost")
-        translate = not qualified and self.engine_model and alias and alias != self.engine_model
+        translate = self.engine_model and alias and alias != self.engine_model
         self.idle.clear()
         task = asyncio.current_task()
         self.clients[task] = request.transport
@@ -578,37 +473,17 @@ class Replica:
         status = None
         streaming = False
         finished = False
-        limit = None
         try:
-            relay_request = {"id": key, "body": body}
-            if qualified:
-                deadline = TurnDeadline(budget)
-                relay_request.update(context=context, budget=budget)
-            else:
-                # Legacy engines ignore explicit reasoning budgets.
-                relay_request["body"] = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
-                if translate:
-                    relay_request["body"]["model"] = self.engine_model
-            async with timeout(deadline.remaining() if qualified else None):
-                await self.ws.send_json(relay_request)
+            # Job-file engines ignore explicit reasoning budgets.
+            relay_body = {name: value for name, value in body.items() if name not in REASONING_BUDGETS}
+            if translate:
+                relay_body["model"] = self.engine_model
+            await self.ws.send_json({"id": key, "body": relay_body})
             chunks = bytearray()
-            events = QualifiedEvents(alias) if qualified else None
             while True:
-                async with timeout(deadline.remaining() if qualified else REQUEST_SECONDS):
+                async with timeout(REQUEST_SECONDS):
                     frame = await queue.get()
                 if isinstance(frame, bytes):
-                    if qualified and streaming:
-                        for event in events.feed(frame):
-                            if limit is not None and events.generated:
-                                deadline.allow_output(limit, streaming=True)
-                                limit = None
-                            async with timeout(deadline.remaining()):
-                                if stream is None:
-                                    stream = web.StreamResponse(status=status, headers={
-                                        **(response_headers or {}), "Content-Type": "text/event-stream"})
-                                    await stream.prepare(request)
-                                await stream.write(event)
-                        continue
                     if streaming and stream is None:
                         stream = web.StreamResponse(status=status, headers={"Content-Type": "text/event-stream"})
                         await stream.prepare(request)
@@ -625,78 +500,27 @@ class Replica:
                     continue
                 elif frame.get("error"):
                     raise ConnectionError("engine lost")
-                elif qualified and "limit" in frame:
-                    if (status is not None or limit is not None or type(frame["limit"]) is not int
-                            or not 0 < frame["limit"] < context):
-                        raise InvalidEngineResponse()
-                    limit = frame["limit"]
-                    if not is_stream:
-                        deadline.allow_output(limit)
-                elif qualified and "refusal" in frame:
-                    if stream is not None:
-                        raise ConnectionError("engine rejected the request")
-                    refusal = frame["refusal"]
-                    if not isinstance(refusal, str) or refusal not in TURN_REFUSALS:
-                        raise ConnectionError("unknown engine refusal")
-                    code, message = TURN_REFUSALS[refusal]
-                    finished = True
-                    details = {"max_context": context} if code == "context_overflow" else {}
-                    return error(422, message, code=code, **details)
                 elif frame.get("done"):
                     if status is None:
                         raise ConnectionError("missing response headers")
                     finished = True
                     if stream is not None:
-                        async with timeout(deadline.remaining() if qualified else None):
-                            if qualified:
-                                await stream.write(events.finish())
-                            elif translate and chunks:
-                                for line in public_events(chunks + b"\n", self.engine_model, alias):
-                                    await stream.write(line)
-                            await stream.write_eof()
-                    elif qualified:
-                        if streaming:
-                            raise InvalidEngineResponse()
-                        events.observe(chunks)
+                        if translate and chunks:
+                            for line in public_events(chunks + b"\n", self.engine_model, alias):
+                                await stream.write(line)
+                        await stream.write_eof()
                     elif translate and status == 200:
                         chunks = public_model(chunks, self.engine_model, alias)
                     if stream is None:
-                        stream = web.Response(body=bytes(chunks), status=status, content_type="application/json",
-                                              headers=response_headers)
-                    if qualified and events.stopped and type(events.tokens) is int and 0 < events.tokens < context:
-                        stream[COMPLETION_TOKENS] = events.tokens
+                        stream = web.Response(body=bytes(chunks), status=status, content_type="application/json")
                     return stream
                 else:
                     status = frame["status"]
                     streaming = frame["stream"]
-                    if qualified and status != 200:
-                        raise ConnectionError("engine rejected the request")
-                    if qualified and (limit is None or streaming is not is_stream):
-                        raise InvalidEngineResponse()
                     if streaming and not is_stream:
                         is_stream = True
                         self.streams += 1
-        except InvalidEngineResponse:
-            # Stop admitting turns before closing the multiplexed connection.
-            self.drain_started.set()
-            if stream is not None and request.transport:
-                request.transport.abort()
-            with contextlib.suppress(asyncio.TimeoutError):
-                async with timeout(deadline.grace):
-                    await self.ws.close(code=MODEL_MISMATCH_CLOSE)
-            if stream is None:
-                raise ConnectionError("qualified engine response contract failed") from None
-            return stream
-        except (ConnectionError, asyncio.TimeoutError) as exc:
-            if qualified and not finished and isinstance(exc, asyncio.TimeoutError):
-                # The caller's clock has expired. Fence the uncertain engine
-                # immediately and let its relay finish any sibling requests.
-                self.drain_started.set()
-                finished = True
-                if not self.ws.closed:
-                    with contextlib.suppress(ConnectionError, asyncio.TimeoutError):
-                        async with timeout(deadline.grace):
-                            await self.ws.send_json({"id": key, "cancel": True, "expired": True})
+        except (ConnectionError, asyncio.TimeoutError):
             if stream is None:
                 raise
             # A visible stream cannot switch generations. Signal truncation.
@@ -708,17 +532,13 @@ class Replica:
                 self.pending.pop(key, None)
                 if not finished and not self.ws.closed:
                     with contextlib.suppress(ConnectionError, asyncio.TimeoutError):
-                        await self.cancel_turn(key, qualified)
+                        await self.ws.send_json({"id": key, "cancel": True})
             finally:
                 del self.clients[task]
                 self.streams -= int(is_stream)
                 self.load_changed()
                 if not self.active:
                     self.idle.set()
-                    if qualified and self.draining and not self.ws.closed:
-                        with contextlib.suppress(asyncio.TimeoutError):
-                            async with timeout(deadline.grace):
-                                await self.ws.close()
 
     @property
     def active(self):
@@ -826,7 +646,7 @@ class Gateway:
         self.changed.set()
         self.capacity.note_load()
 
-    async def connect(self, request, *, verify=None):
+    async def connect(self, request):
         authorize(request, self.state.relay_key)
         job = request.match_info["job"]
         attempt = int(request.match_info["attempt"])
@@ -843,23 +663,11 @@ class Gateway:
             if (current["id"] != job or spec["class"] != "interactive"
                     or spec["name"] != self.job["name"] or not current.get("machine")):
                 raise web.HTTPConflict()
-        confirm = await verify(job, attempt, current) if verify else None
-        protocols = (QUALIFIED_TURN_PROTOCOL,) if verify else ()
-        ws = web.WebSocketResponse(heartbeat=15, protocols=protocols)
-        if verify and ws.can_prepare(request).protocol != QUALIFIED_TURN_PROTOCOL:
-            # An already staged relay must prove it will enforce the budget
-            # before this gateway can send it a qualified turn.
-            raise web.HTTPGone()
+        ws = web.WebSocketResponse(heartbeat=15)
         await ws.prepare(request)
         if not any(job in children for children in self.sets.values()):
             await ws.close()
             return ws
-        if confirm:
-            try:
-                confirm()
-            except Refusal:
-                await ws.close()
-                return ws
         previous = self.connected.get(job)
         if previous and (previous.attempt > attempt or previous.active):
             await ws.close()
@@ -1803,7 +1611,7 @@ async def serve(request, body, pools, lock, load):
     return unavailable()
 
 
-async def answer_turn(request, body, pool, child, replica, workflow, *, context=None):
+async def answer_turn(request, body, pool, child, replica, workflow):
     demand = pool.workflows
     if pool.tuner:
         # The next journal write saves it. Losing a few counts is harmless.
@@ -1813,15 +1621,7 @@ async def answer_turn(request, body, pool, child, replica, workflow, *, context=
     else:
         pool.begin_chat(child)
     try:
-        if context is None:
-            return await replica.answer(request, body)
-        headers = {
-            "X-Mycelium-Context": str(context),
-            "X-Mycelium-Target": pool.route["target"],
-            "X-Mycelium-Recipe": pool.route["recipe"],
-        }
-        return await replica.answer(request, body, context=context, budget=pool.route["cost"]["turn_budget"],
-                                    response_headers=headers)
+        return await replica.answer(request, body)
     finally:
         if workflow is not None:
             # Another workflow can still need the same model on a peer.
@@ -1887,7 +1687,7 @@ def prepare(client, path, origin, cert, relay_key):
     return stage(client, job, path.parent, origin, cert, relay_key)
 
 
-def stage(client, job, directory, origin, cert, relay_key, *, relay=True, qualified=False):
+def stage(client, job, directory, origin, cert, relay_key, *, relay=True):
     if b"PRIVATE KEY" in cert.read_bytes():
         raise ValueError("supply the public certificate chain separately from the key")
     run = job["run"]
@@ -1901,30 +1701,20 @@ def stage(client, job, directory, origin, cert, relay_key, *, relay=True, qualif
         secret.write_text(relay_key)
         inputs["relay.key"] = secret
         if relay:
-            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert})
-            if not qualified:
-                inputs["engine_pool.py"] = Path(__file__).with_name("engine_pool.py")
+            inputs.update({"relay.py": Path(__file__).with_name("relay.py"), "relay.crt": cert,
+                           "engine_pool.py": Path(__file__).with_name("engine_pool.py")})
         for name, source in inputs.items():
             files[name] = client.upload_file(source, project=job["project"], class_="interactive")
     job["class"] = "interactive"
     job["preemptible"] = True
     job.setdefault("needs", {})["network"] = True
     if relay:
-        configure_relay(job, origin, qualified)
+        run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
+        if "memory_gb" in job["needs"]:
+            # engine_pool.py sizes the shared KV pool to the engine's device grant.
+            engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
+            engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
     return job
-
-
-def configure_relay(job, origin, qualified):
-    run = job["run"]
-    run["command"] = [*run.get("command", ["python3"]), "relay.py", origin]
-    engine = next(sidecar for sidecar in run["sidecars"] if sidecar["name"] == "engine")
-    if qualified:
-        run.setdefault("env", {})["MYCE_ATTEMPT_PROOF"] = "required"
-        engine["command"] = [*run["command"], "launch", *engine["command"]]
-        run["command"].append("qualified")
-    elif "memory_gb" in job["needs"]:
-        # engine_pool.py sizes the shared KV pool to the engine's device grant.
-        engine.setdefault("env", {})["ENGINE_MEMORY_GB"] = str(job["needs"]["memory_gb"])
 
 
 def recipe(job, model, slots):
@@ -1991,12 +1781,8 @@ def gateway_state(url, job, requested):
                 raise ValueError("use the same --state-file previously registered for this origin")
         elif requested:
             path = requested.resolve()
-        elif job:
-            # Preserve the exact legacy default. A qualified config alone
-            # cannot identify a pre-upgrade job file or its outstanding keys.
-            path = root / (hashlib.sha256(os.fsencode(job.resolve())).hexdigest() + ".json")
         else:
-            raise ValueError("supply --state-file on first qualified startup, using the prior gateway's recovery path")
+            path = root / (hashlib.sha256(os.fsencode(job.resolve())).hexdigest() + ".json")
         with locked(path):
             if not binding.exists():
                 _atomic_local(binding, os.fsencode(path))
@@ -2008,16 +1794,14 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent-clients", type=Path, required=True, help="private agent interpreter inventory")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--job", type=Path)
-    mode.add_argument("--qualified-config", type=Path, help="private approved-serving configuration")
-    parser.add_argument("--model")
+    parser.add_argument("--job", type=Path, required=True)
+    parser.add_argument("--model", required=True)
     parser.add_argument("--deploy-context", type=int, help="enable GGUF deployments alongside this alias and context")
-    parser.add_argument("--extra-job", type=Path, action="append", help="additional qualified backend for the same alias")
+    parser.add_argument("--extra-job", type=Path, action="append", help="additional backend for the same alias")
     parser.add_argument("--idle-seconds", type=int, default=DEFAULT_IDLE_SECONDS,
                         help="release each idle engine after this many seconds (default 7200)")
     parser.add_argument("--startup-timeout", type=int, default=600,
-                        help="time limit in seconds for engine replacement, model deployment, and qualified admission waits")
+                        help="time limit in seconds for engine replacement and model deployment")
     parser.add_argument("--origin", required=True)
     parser.add_argument("--cert", type=Path, required=True)
     parser.add_argument("--key", type=Path, required=True)
@@ -2027,12 +1811,6 @@ def main():
                         help="benchmark and apply faster engine settings with low-priority jobs")
     parser.add_argument("--engine-model", help="native name for the configured model alias")
     args = parser.parse_args()
-    if args.job and not args.model:
-        parser.error("use --model with --job")
-    if args.qualified_config and (args.model or args.deploy_context or args.extra_job or args.engine_model):
-        parser.error("qualified serving uses its own configuration and requires no static model options")
-    if args.tune and args.qualified_config:
-        parser.error("--tune needs --job; qualified serving already chooses among measured recipes")
     if args.engine_model and not args.deploy_context:
         parser.error("use --engine-model with --deploy-context")
     if args.extra_job and not args.deploy_context:
@@ -2060,16 +1838,12 @@ def main():
             args.state_file = locks.enter_context(gateway_state(url, args.job, args.state_file))
         except ValueError as exc:
             parser.error(str(exc))
-        if args.qualified_config:
-            from .qualified_gateway import QualifiedGateway
-            gateway = QualifiedGateway(client, args, token)
+        check_cutover(args.state_file, client, json.loads(args.job.read_bytes())["project"])
+        if args.deploy_context:
+            from .deployments import restore_deployments
+            gateway = asyncio.run(restore_deployments(client, args, token))
         else:
-            check_cutover(args.state_file, client, json.loads(args.job.read_bytes())["project"], qualified=False)
-            if args.deploy_context:
-                from .deployments import restore_deployments
-                gateway = asyncio.run(restore_deployments(client, args, token))
-            else:
-                gateway = asyncio.run(restore(client, args, token))
+            gateway = asyncio.run(restore(client, args, token))
         app = gateway.app()
         if args.tune:
             tune(app, gateway, args, client, token)

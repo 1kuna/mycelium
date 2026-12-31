@@ -38,234 +38,6 @@ measured limits. It reserves no resources and leaves the gateway running
 its configured jobs. Recheck generation, placement and queue admission
 before using a result.
 
-## Serve approved models on demand
-
-Run a gateway with `--qualified-config` to serve exact model names from a
-qualification scope. Existing `--job` gateways keep their configured models
-and launch behavior. A qualified origin serves the project and scope in its
-private config. Give its caller bearer only to clients authorized for both.
-Use a queue client with file staging, status, and interactive job access
-for that project.
-
-Example private configuration, with paths relative to this file unless absolute.
-
-```json
-{
-  "project": "example-project",
-  "scope": "team",
-  "store": "records",
-  "probes": ["probe-a.json", "probe-b.json"],
-  "artifacts": "artifacts.json"
-}
-```
-
-- Use the operator's existing qualification store for this queue. Approve
-  each candidate in the configured scope on every card that may serve it.
-  The gateway supports witnessed single-card GGUF recipes with independently
-  qualified windows and parallelism. Approving another model makes its exact
-  name available through `GET /v1/models`.
-- Supply current execution probes with the same `inventory`, `devices`,
-  and `hardware` fields used by the qualification plan. The gateway rereads
-  the probes and checks their fingerprints against fresh queue inventory.
-  Update probes after execution class changes and qualify changed cards
-  before using them. An optional `allowed_machines` array restricts both
-  placement and advertised coverage to recipes proved on those machines.
-- Keep `artifacts.json` private. It maps each pinned SHA-256 to a local
-  path, relative to that map unless absolute. Include the frozen source
-  bundle, engine archive, and every target and draft shard referenced by
-  the approved recipes. The gateway checks each local file against its
-  pin before claiming or sending it. It checks the queue's receipt and
-  rechecks approval after each file before starting another upload.
-
-```sh
-python -m mycelium.serving --qualified-config gateway.json \
-  --agent-clients agent-interpreters.json --origin https://gateway.example \
-  --cert gateway-chain.pem --key gateway-key.pem --token-file caller.token \
-  --state-file gateway.state
-```
-
-Keep one owner and the same `--state-file` across restarts, upgrades
-and rollback. Keep its adjacent `.qualified` directory. On the first
-qualified launch supply the original gateway's recovery path, or a new
-private path for a new origin. Both launchers remember that path under
-`~/.local/state/mycelium/serving/origins` and lock the origin and file.
-Changing the configuration filename keeps the same recovery path. Before
-switching between job files and a qualified config, drain the previous
-gateway, finish releases and let outstanding leases end.
-Rehearse on private copies offline. Preserve the old journals for rollback.
-Legacy jobs lack the qualified launch evidence and must be replaced.
-The gateway refuses a switch with outstanding work in the other journals.
-
-On restart the qualified gateway checks the original project, scope,
-card, staged job and submission key. It matches the parent and child with
-the queue before resuming an engine or retrying a child release. A submit
-with no recorded reply is cancelled by its original key. If an older
-journal lacks these records, drain using the version that created it.
-An acknowledged cancellation can still have `release: pending`. Keep its
-journal until the queue confirms physical release.
-
-For rollback to a binary predating these checks, **first** stop new
-requests, drain all engines with the current launcher, and verify each
-cancelled job's `cancellation.release` is `confirmed` or `not_applicable`.
-Let leases expire, stop the current launcher, and explicitly
-pass the same absolute `--state-file` to the older binary. Older launchers
-know only the file lock and cannot enforce the origin check.
-
-The worker needs HTTPS access to the gateway
-using its supplied certificate. It prepares the relay in a Python 3.12
-environment with pinned dependencies. Restage older qualified relays for
-turn protocol v4. On caller disconnect the relay drops work before dispatch.
-Once generation has started it discards the response and holds the slot
-through engine completion. A missing acknowledgement closes admission
-on that connection while other active turns finish. The relay must reconnect
-before it can take new requests. Qualified serving requires a queue that
-enforces version 2 placement tables and workers that support launch proofs.
-Drain older qualified replicas before switching gateway versions. The worker
-issues a fresh proof for each launch and reports its SHA-256 digest with
-the grant. The gateway verifies the proof before engine startup and on
-every relay connection, along with the approval, job, attempt, machine,
-exclusive device and worker session. Withdrawing a route's recipe or a
-missing execution proof closes admission against that route. New trials and
-approvals leave other recipes' engines serving.
-Previously accepted turns can finish while the engine drains. A later
-request can load from the current approvals.
-
-Send the exact approved `model` and minimum `context` in tokens to
-the normal authenticated chat endpoint. Check `GET /v1/models` for the
-model's target digest and `coverage`. Each entry gives a tested feature
-combination and maximum context. For example, a request using both tools
-and high reasoning needs one entry covering both features.
-
-```json
-{
-  "model": "example-model",
-  "context": 262144,
-  "messages": [{"role": "user", "content": "Summarize the attached notes."}]
-}
-```
-
-The relay uses the qualified engine's template and tokenizer to count the
-prompt, including tools. An explicit output limit must fit the remaining
-window. With no limit, generation can use the remainder. The gateway checks
-the model ID in each buffered reply or model-bearing stream event and
-disconnects a relay that substitutes an ID.
-
-The gateway compares resident engines with new loads on spare cards.
-When every compatible slot is busy, it estimates the time left on active
-turns and assigns earlier callers to the next compatible slots in arrival
-order. It prices the next turn at the expected occupancy after those
-assignments. Once a turn exceeds its measured range, that slot has an
-unknown release time. Only completion or confirmed cancellation frees a slot.
-Estimates start with qualification measurements. As replies finish,
-the gateway averages reported output lengths by model, features and
-input size. It keeps only token totals and counts in memory. Interrupted
-and length-limited replies contribute no samples. Estimates respect the
-output limit and occupancy including this turn. Input size uses UTF-8
-bytes of the messages, tools and response format. Older measurements
-estimate four bytes per prompt token. When feature probes cover only
-shorter prompts, the gateway adds the extra prefill time measured for
-longer prompts on the same recipe at the same occupancy and load. The
-requested features still need a joint passing probe. Only the selected
-engine receives the prompt. When the elapsed ranges overlap, the faster first token wins,
-then an existing slot and its workflow binding break ties. A spare card
-can win when faster decoding pays for startup. An unknown start time
-favors the resident. If the spare loses admission, the gateway rechecks
-the resident before sending the turn.
-
-Callers share a pending load. Before uploading a new engine, the
-gateway previews the alternatives against one queue snapshot. It compares
-queue wait, preparation, load and service times. The queue checks the grant
-again against current demand, rank, resource reserves and exclusive card use.
-An exclusive production job keeps its opening clear of new resident
-engines while its worker prepares the environment. Other work can still
-use the card during preparation. Each engine holds its card exclusively.
-A solo qualification requires an otherwise idle host. Passing the
-competing compute trial permits **one**
-other job on that host, including a job on a different card. The limit
-also applies to jobs that arrive later. Job replies expose the total
-`replica_host_limit`, including the engine, and omit the timing table.
-A draining attempt keeps its place until release. The gateway rechecks
-sharing before launch and each turn and uses the corresponding measured
-speed. Send independent
-conversations as separate requests. [Workflow scopes](#shared-inference-for-a-workflow),
-[readiness](#readiness), and [resident-only turns](#resident-only-turns)
-use the same endpoints and headers. While callers wait, the gateway
-rechecks capacity during maintenance. An unstarted load can move to a
-newly available card once the queue confirms the new grant and withdraws
-the old one. If every suitable card is occupied, a different model
-can reclaim an idle chat engine. A workflow can upgrade its own idle engine
-for a larger window. Active turns and other workflow leases protect a load.
-When production reclaims a card, the current turn can finish there while
-new unpinned turns use another qualified device under the same model name.
-Repeat resident preflight if the previous allocation returns HTTP 409.
-Clients that omit `context` use the largest ready window qualified for
-the turn's features. If none is ready or the reply limit alone would fill
-that window, an unpinned turn can request the largest approved match.
-Only the selected engine knows the exact prompt length. Set `context`
-up front when a long prompt needs a larger engine.
-
-An unknown exact model returns HTTP 404 `model_not_found`. HTTP 422
-`unsupported_feature` can mean the requested combination lacks a tested
-recipe. Qualify a workload that exercises those features together. A context
-above the model's native window returns HTTP 409 `context_capacity` with
-`native_context`. A window the model supports but no approved recipe covers
-returns HTTP 409 `no_qualified_recipe`. Both give the largest approved
-`max_context`. A prompt or output limit that exceeds the requested context
-returns HTTP 422 `context_overflow`. Unavailable proof or placement returns an error without
-substituting another model.
-
-### Qualified image input
-
-In a chat request, send one inline PNG or JPEG as a user content part.
-Check that one model `coverage` entry lists `image-png` or `image-jpeg`
-together with the other requested features, and that the width times height
-fits `max_image_pixels`. The whole request must fit the 8 MiB body limit.
-Use the same endpoint, model ID and total context as for text.
-
-Install the Python `vision` extra on both the gateway and the qualification
-runner. A gateway without an image decoder omits image coverage from
-`GET /v1/models` and returns HTTP 422 `vision_unavailable` before loading
-an engine for an image request. Text requests still work.
-
-```python
-import base64
-
-data = base64.b64encode(png_bytes).decode("ascii")
-messages = [{"role": "user", "content": [
-    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}},
-    {"type": "text", "text": "Transcribe the printed label."},
-]}]
-async with scope.chat(messages, context=4096) as response:
-    result = await response.json()
-```
-
-The relay uses the engine's native image token count before generation.
-It refuses the turn if the count is unavailable. Remote URLs, local paths,
-multiple images and unmeasured formats are unsupported.
-
-### Waiting for admission
-
-Send `Prefer: wait=5` to let the gateway wait up to five seconds for
-admission. The agent requests its remaining time budget so it keeps its
-place behind long generations. The gateway caps
-the wait at its startup timeout and keeps up to 8 MiB of waiting request
-bodies in memory across callers. The first compatible waiter gets the
-next free slot. Resident-only requests skip the wait. The wait ends at
-dispatch, so generation can take longer. Retry the complete turn after
-`Retry-After` only on a 503 with `X-Mycelium-Admission: waiting`.
-Other failures can happen after dispatch.
-
-For client timeouts, add the deployment's `max_turn_seconds` to your
-admission wait and allow for network latency. The agent applies the
-generation allowance automatically. The gateway uses measured prefill
-and decode times, including variation under load. The relay counts the
-prompt and caps the time for generation at the allowed output length.
-Stream keepalives never restart either clock. A timeout before a reply
-returns 503. An interrupted stream ends without `[DONE]`.
-
-<a id="immediate-replica-admission"></a>
-<a id="queued-replica-admission"></a>
-
 ## Placement
 
 The gateway submits an interactive job when a model is needed. With
@@ -302,12 +74,10 @@ Send an authenticated `POST /v1/chat/completions` with a body like this:
 The interactive pool serves Qwen4-35B-A3B with DFlash 2. To require a
 minimum window, include `context` in tokens. With a job-file gateway, a
 window above the verified limit returns HTTP 422 with `error.max_context`.
-For a qualified gateway, see [its context errors](#serve-approved-models-on-demand).
 
 - **Context:** each request has 256K usable context (262,144 tokens). Keep
   the rendered prompt, reasoning and output within 272,000 tokens total.
-- **Time:** use the qualified deployment's `max_turn_seconds` plus admission
-  and transport time. The legacy gateway allows 1,800 seconds.
+- **Time:** the gateway allows 1,800 seconds per request.
 - **Reasoning:** set `reasoning_effort` to `none` to disable reasoning, or
   to `low`, `high` or `xhigh`.
 
@@ -321,10 +91,9 @@ requests never start an engine.
 
 Authenticate `GET /v1/deployments?resident_only=1` and select the row whose
 `model` matches the requested alias. Check `context` where advertised.
-When `on_demand` is true, `context` is the approved maximum and
-`resident_context` is the largest window ready now, or zero. The qualified
-gateway includes the same approved feature combinations in `coverage` as
-`GET /v1/models`. Send a normal turn to allow a load or expansion.
+When `on_demand` is true, `context` is the configured maximum and
+`resident_context` is the largest window ready now, or zero. Send a normal
+turn to allow a load or expansion.
 The row’s `state` is `not_loaded`, `loading`, `loaded` or `draining`.
 `requests_serving` and `requests_waiting` describe active turns and
 overflow at the engine. Clients that received a retry response still
@@ -384,10 +153,7 @@ async def run_workflow(model, prompts):
 
 The example returns one reply or exception per prompt, in input order.
 Use `scope.chat(messages, context=262144)` to require a specific total
-window for a turn. Read `X-Mycelium-Context` for the granted window.
-`scope.chat` waits for admission and retries a 503 only when the gateway
-confirms the turn is still waiting. It uses the gateway's measured turn
-budget. For streaming, pass `stream=True` and read `reply.content` through
+window for a turn. For streaming, pass `stream=True` and read `reply.content` through
 `[DONE]` inside the request scope. Finish all turns before leaving the
 workflow. The client uses a separate connection pool for lease renewal.
 To supply access explicitly, use `Workflow.open(base_url, api_key, model)`
@@ -476,9 +242,7 @@ You don't need to drain an engine to make room for a job. Submit the job
 and let the queue decide. The gateway releases an idle engine when a waiting
 job would start without it and would otherwise wait longer than the engine
 takes to load again. Other engines keep serving. The job's reason names the
-card it expects first, and an engine that would make room sooner. The
-qualified gateway also pauses new loads on that card, or on that host if the
-job needs host memory too, until the job starts or leaves the queue.
+card it expects first, and an engine that would make room sooner.
 
 ### Resident-only turns
 
@@ -490,8 +254,7 @@ relay. A change in pool membership or relay connections invalidates the pin.
 ### Errors
 
 - HTTP 400: the template rejects `reasoning_effort` `medium`.
-- HTTP 404 `unknown_model` on a job-file gateway or `model_not_found` on a
-  qualified gateway: the requested chat model is unavailable.
+- HTTP 404 `unknown_model` means the requested chat model is unavailable.
 - HTTP 409 `resident_unavailable`: the allocation changed or has no ready
   relay. Repeat the readiness check before trying again, and keep the header
   on resident-only retries.
@@ -526,7 +289,7 @@ To undo, remove only that entry and stop the picker.
 `--setup` snapshots the gateway's streaming tool profiles for Codex's
 `model/list`. Repeat it after a catalog change and refresh the provider.
 Authenticated `GET /v1/models` reads the current list without loading.
-Legacy deployments supply one context and use engine defaults for
+Deployments supply one context and use engine defaults for
 reasoning. The picker checks the selected alias on every turn.
 
 During loading Codex shows a waiting message. Every five seconds, the
@@ -535,10 +298,8 @@ stream active. SSE comments alone do not reset Codex's five-minute
 idle timer. The provider also sets that timer to the existing 30-minute
 admission budget. Progress never extends the gateway's deadlines.
 
-Only [confirmed admission waits](#waiting-for-admission) can retry a
-prompt. A legacy gateway can return the same 503 before and after
-dispatch, so the picker requests a load with a separate one-token
-probe and checks readiness before sending user input. Discovery can
+The picker requests a load with a separate one-token probe and checks
+readiness before sending user input. Discovery can
 recover from a gateway restart. Losing a dispatched stream ends the
 turn with an error. Both Codex retry counts are zero. Check any tool
 effects before starting another turn.
@@ -561,13 +322,9 @@ project. The launcher keeps the bearer in the HTTPS client. A temporary
 loopback provider translates Codex Responses requests to Chat Completions.
 The default is `qwen4-35b-a3b` at 262144 tokens. Use `--model NAME` for
 another approved alias. On startup the launcher reads the gateway's
-published limits without loading a model. For another alias it selects
-the largest streaming tool window that works across the qualified
-reasoning efforts. Pass an effort with `-c` to size the session for that
-effort alone. A legacy gateway supplies a single window.
+published limits without loading a model. Each deployment supplies a single window.
 Set `--context TOKENS` to request a specific size. Codex keeps that
-session window across turns. The gateway checks the actual tools and
-effort on every request and can load a larger engine on demand.
+session window across turns. The gateway can load the engine on demand.
 The adapter waits through cold starts and busy periods when the gateway
 returns 503 with `X-Mycelium-Admission: waiting`, confirming the turn has
 yet to reach a replica. Other 503 responses go back to the caller.
