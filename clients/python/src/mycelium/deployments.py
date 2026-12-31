@@ -44,9 +44,6 @@ class Deployment(Capacity):
                 child for pool in self.pools for child in pool.published))
             status["class"] = primary.job["class"]
         status.update(self.report())
-        changes = [pool.replacement for pool in self.pools if pool.replacement]
-        if changes:
-            status["replacement"] = "failed" if "failed" in changes else "starting"
         return status
 
     async def size_engine(self):
