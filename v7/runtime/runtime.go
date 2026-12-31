@@ -322,9 +322,6 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		g.close()
 		return nil, err
 	}
-	if s.Production {
-		preferWholeCores(cmd.Process.Pid)
-	}
 	for _, mount := range mounts {
 		_ = mount.Close()
 	}
