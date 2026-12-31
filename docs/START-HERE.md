@@ -36,22 +36,75 @@ to On to take work even while you use it.
 
 ## 3. Run a first real job
 
-From either machine, in the folder where you want the result:
+Use your configured `myce`, or start a temporary cluster with
+`myce dev -- sh`.
+
+### Run one command
 
 ```sh
-"$HOME/.local/bin/myce" run --portable=false --out accepted --output report.txt -- sh -c 'uname -sm > report.txt'
-cat accepted/report.txt
+myce run --wait -- sh -c 'echo "hello from $(uname -sm)"'
 ```
 
-Use [job commands](jobs.md) to follow a detached job, fetch results or
-confirm a cancelled attempt has released its machine.
+With `--wait`, the CLI streams logs and returns the command's exit code.
+See [Jobs](jobs.md#one-line-commands) for running outside Git and following
+multiple jobs.
+
+### Fetch a verified file
+
+```sh
+myce run --out accepted --output result.txt -- sh -c "printf 'mycelium-ease-audit-ok\n' > result.txt"
+cat accepted/result.txt
+```
+
+`--out` waits, downloads each declared output and verifies its size and SHA-256.
 
 ## 4. Make work reusable
 
-Use [the runnable entry example](../skills/mycelium/references/quickstart.md#create-and-run-a-reusable-entry)
-for your first committed adapter. Use a [checkpoint](files.md#resumable-jobs)
-for work that should survive departure or preemption. For repeatable
-submissions, keep the [job key](jobs.md#keyed-submission-and-cancellation).
+### Create and run a reusable entry
+
+Use a disposable Git project with no environment lock. Run `git init` in a new
+directory if needed and configure a Git commit identity.
+
+```sh
+myce init --entry hello --output result.txt -- sh -c "printf 'mycelium-ease-audit-ok\n' > result.txt"
+```
+
+This writes `.mycelium/adapter.yaml` with the following entry. The `project`
+field takes its name from your directory.
+
+```yaml
+project: example
+entries:
+  hello:
+    run: {command: [sh, -c, printf 'mycelium-ease-audit-ok\n' > result.txt]}
+    outputs: {result.txt: results}
+```
+
+The entry sends the files on disk. Ignore the fetched files and local receipts
+before running it.
+
+```sh
+printf 'accepted/\n.mycelium/receipts/\n' >> .gitignore
+git add .gitignore .mycelium/adapter.yaml && git commit -qm "Run hello on Mycelium"
+myce run --out accepted
+```
+
+### Run the same entry from Python
+
+With the [Python client](../clients/python/README.md)
+installed, run this from the same project with an OpenSSL build of Python.
+It reuses the job when the frozen inputs and key match.
+
+```python
+from pathlib import Path
+from mycelium import Client
+
+client = Client.from_installed()
+client.run_entry("hello", out="accepted")
+assert Path("accepted/result.txt").read_bytes() == b"mycelium-ease-audit-ok\n"
+```
+For longer work, see [checkpoints](files.md#resumable-jobs) and
+[repeatable submissions](jobs.md#keyed-submission-and-cancellation).
 
 ## Where to go next
 
@@ -62,7 +115,7 @@ submissions, keep the [job key](jobs.md#keyed-submission-and-cancellation).
 | One reusable instruction file per project | [Adapter](adapter.md) |
 | Software environments prepared on each machine | [Environments](environments.md) |
 | Input and output files, [checkpoints](files.md#resumable-jobs) and how long they stay | [Files](files.md) |
-| Reuse compiled Go packages across jobs | [Warm Go build cache](../skills/mycelium/references/go-cache.md) |
+| Reuse compiled Go packages across jobs | [Warm Go build cache](environments.md#warm-go-build-cache) |
 | Model servers and helper processes | [Services](services.md) |
 | Priority, fairness and placement | [Scheduling](scheduling.md) |
 | Install as services, add machines, upgrade, recover | [Operations](operations.md) |

@@ -271,6 +271,11 @@ PATH}`, `class_`, `root`, `adapter`, `wait=False`.
 
 ## Submit, wait and read
 
+Batch existing jobs with `client.wait_many(job_ids)`; it returns them in
+the order given. Pass `stop_on_intervention=True` when the caller can
+handle a submitter repair hold. Catch `WaitIntervention` to inspect
+`jobs` and reattach with the original `job_ids` after fixing the hold.
+
 ```python
 from pathlib import Path
 from mycelium import Client

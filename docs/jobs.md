@@ -1,9 +1,9 @@
 # Jobs
 
 Run `myce run -- CMD` from your usual folder in a Git checkout. The job gets
-the project from the root, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
-Outside Git, [named files and local Python imports](../skills/mycelium/references/submit.md#run-a-project-command)
-can go along. With no local files, the command runs in an empty directory.
+the project from the root, including uncommitted edits to tracked files and
+untracked files Git does not ignore. Outside Git, named files and local
+Python imports can go along. With no local files, the command runs in an empty directory.
 For reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
 fields, pieces, stages and control.
 
@@ -40,6 +40,24 @@ Installed machines read their own credentials. `--config` picks another
 installation; `MYCE_QUEUE` plus `MYCE_TOKEN` select a queue directly (as in
 `myce dev`). Two submissions from one checkout run one at a time; the second
 waits up to 30 minutes, then exits 75 with `submission_busy`.
+
+### Check a command on other platforms
+
+`myce run --resolve -- ./program` checks an existing binary against worker
+OS and architecture. To build on each target, supply matching native source
+such as `program.c`, `program.cu`, `program.sycl.cpp` or `program.metal.mm`
+and preview the same command to see the inferred build and required tools.
+For interpreted scripts, use an executable file with a shebang such as
+`#!/usr/bin/env python3` to run with the project's locked interpreter.
+
+When it is safe to repeat the command on multiple targets, qualify against
+known-good output:
+
+```sh
+myce run --qualify --reference result.txt=../expected.txt --summary --out ../accepted -- ./program
+```
+
+Omit `--out` for trials alone. See the [Python equivalent](../clients/python/README.md#run-a-portable-command).
 
 ## Batch YAML
 
@@ -288,7 +306,8 @@ release; non-resumable work needs `--confirm-restart`. Run `myce pause` again
 to change the reason or end time without resuming. A piece that resumes under
 a paused parent still waits and shows the parent's hold. For
 `POST /api/jobs/JOB/pause` or `/resume`, use the job's `pause_revision` as
-`if_revision` to guard against changes since you read it. Python:
+`if_revision` to guard against changes since you read it. If the reply is
+lost, reread the job before sending another request. Python:
 `client.pause(job_id, project=..., reason=..., yield_=True)` and
 `client.resume(job_id)`.
 
@@ -332,7 +351,7 @@ ran more than once, an `[attempt N]` line comes where the next attempt begins.
 It sends queue requests of up to 256 IDs each. It exits 0 on success, 1 on failure
 or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
 interruption and 5 for a hold you need to fix or when only
-[stalled jobs](../skills/mycelium/references/waiting-detail.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
+[stalled jobs](status.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
 wait with the same IDs. `myce status JOB --history` prints retained execution
 history as JSON.
 
