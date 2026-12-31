@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,8 @@ const (
 	undoNetwork    = "legacy Local Network exemptions"
 	updatesKey     = "AutomaticallyInstallMacOSUpdates"
 )
+
+var undoCleanup = []string{statusPath, restartPath, daemonPlist, Helper, sudoRule}
 
 // importUndo translates the old records once. Old releases did not record
 // per-volume Spotlight settings, so their global setting cannot be restored.
@@ -43,6 +46,11 @@ func (r *Record) importUndo() {
 	}
 	if r.StartupBefore != "" {
 		r.Undo[undoStartup] = r.StartupBefore
+	}
+	if r.Releasing {
+		for _, path := range undoCleanup {
+			r.Undo[filepath.Base(path)] = ""
+		}
 	}
 	r.StartupBefore, r.IdleBefore, r.SettingsBefore = "", nil, nil
 }
@@ -176,10 +184,10 @@ func (m *mac) requireDrained(ctx context.Context) error {
 }
 
 func removeIfPresent(path string) error {
-	if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return nil
+	return localfs.SyncParent(path)
 }
 
 func (m *mac) release(ctx context.Context, stdout io.Writer) error {
@@ -197,7 +205,12 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if err := m.requireDrained(ctx); err != nil {
 		return err
 	}
-	m.Releasing = true
+	if !m.Releasing {
+		for _, path := range undoCleanup {
+			m.Undo[filepath.Base(path)] = ""
+		}
+		m.Releasing = true
+	}
 	if err := m.Record.save(); err != nil {
 		return err
 	}
@@ -229,12 +242,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	// The automatic login password is the only copy. Keep it until screen
 	// lock restoration is durably recorded so power loss cannot strand undo.
 	if _, pending := m.Undo[undoScreenLock]; !pending {
-		restore(undoPassword, func(string) error {
-			if err := removeIfPresent(loginSecret); err != nil {
-				return err
-			}
-			return localfs.SyncParent(loginSecret)
-		})
+		restore(undoPassword, func(string) error { return removeIfPresent(loginSecret) })
 	}
 	restore(undoStartup, func(before string) error { return restoreStartupPower(ctx, before) })
 	for _, p := range idlePreferences {
@@ -303,16 +311,17 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		return err
 	})
 	restore(undoSound, func(before string) error { return restoreSound(ctx, before) })
+	for _, path := range undoCleanup {
+		restore(filepath.Base(path), func(string) error { return removeIfPresent(path) })
+	}
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
 	if len(m.Undo) != 0 {
 		return errors.New("the Mac still has settings to restore")
 	}
-	for _, path := range []string{statusPath, restartPath, daemonPlist, Helper, sudoRule, recordPath} {
-		if err := removeIfPresent(path); err != nil {
-			return err
-		}
+	if err := removeIfPresent(recordPath); err != nil {
+		return err
 	}
 	fmt.Fprintln(stdout, "Automatic login is off. Remote Login and Screen Sharing stay on.")
 	if m.Host != "" {
