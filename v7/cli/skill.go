@@ -140,6 +140,7 @@ func bundled() map[string][]byte {
 func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 
 func installSkill(out io.Writer, dir string, want map[string][]byte, replace, dry bool) error {
+	dir = filepath.Clean(dir)
 	state, rec, err := skillState(dir, want)
 	if err != nil || state == "current" {
 		return err
@@ -171,6 +172,7 @@ func installSkill(out io.Writer, dir string, want map[string][]byte, replace, dr
 // Only paths the new release needs can block a refresh.
 func skillState(dir string, want map[string][]byte) (string, skillRecord, error) {
 	var rec skillRecord
+	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "missing", rec, nil

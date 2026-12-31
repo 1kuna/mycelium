@@ -142,6 +142,10 @@ func TestSkillPruneIgnoresAliasedPaths(t *testing.T) {
 	if _, err := pruneSkill(io.Discard, alias, rec, nil, false); err == nil {
 		t.Fatal("pruned through a symlinked skill directory")
 	}
+	aliasWithSlash := alias + string(filepath.Separator)
+	if err := installSkill(io.Discard, aliasWithSlash, nil, false, false); err == nil {
+		t.Fatal("installed through a symlinked skill directory with a trailing slash")
+	}
 	for _, name := range []string{target, filepath.Join(dir, "link.md")} {
 		if data, err := os.ReadFile(name); err != nil || string(data) != "same bytes" {
 			t.Fatalf("untouched path %s: %q (%v)", name, data, err)
