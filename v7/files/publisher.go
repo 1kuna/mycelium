@@ -63,10 +63,10 @@ type publisher struct {
 	seen          os.FileInfo
 	missingFile   string // a running save waits here before sending anything else
 
-	kept               int64             // newest save confirmed kept, or -1 after adoption without confirmation
-	unconfirmedThrough int64             // a newer save may have been kept if this is greater than kept
-	pending            *checkpointUpload // current upload, across retries of the same marker
-	abandoned          *checkpointUpload // pending at exit, replaced by the final save
+	kept          int64             // newest save confirmed kept, or -1 if unknown
+	keptUncertain bool              // the queue may have kept a newer save
+	pending       *checkpointUpload // current upload, across retries of the same marker
+	abandoned     *checkpointUpload // pending at exit, replaced by the final save
 }
 
 type checkpointUpload struct {
@@ -86,14 +86,13 @@ func (p *publisher) CheckpointNotices() []string {
 	if p.abandoned == nil && p.pending == nil {
 		return nil
 	}
-	uncertain := p.unconfirmedThrough > p.kept
 	var kept string
 	switch {
 	case p.kept < 0:
 		kept = "The worker could not confirm which save was kept."
-	case uncertain && p.kept == 0:
+	case p.keptUncertain && p.kept == 0:
 		kept = "No earlier save was confirmed kept."
-	case uncertain:
+	case p.keptUncertain:
 		kept = fmt.Sprintf("Save %d was the last save confirmed kept.", p.kept)
 	case p.kept == 0:
 		kept = "No complete save was kept."
@@ -124,8 +123,6 @@ func (p *publisher) CheckpointNotices() []string {
 			humanize.Bytes(confirmed), humanize.Bytes(total))
 		var notice string
 		switch {
-		case upload.confirmed == nil:
-			notice = fmt.Sprintf("After a worker restart, Mycelium could not verify whether save %d was kept or how much reached storage.", upload.generation)
 		case upload.unconfirmed:
 			notice = fmt.Sprintf("The worker could not confirm whether save %d was kept (%s).", upload.generation, progress)
 		case upload == p.abandoned:
@@ -202,7 +199,7 @@ func broken(err error) bool {
 // Run publishes each newer generation until ctx ends or the queue says the
 // attempt is no longer current (contract.ErrStale), which it returns.
 func (p *publisher) Run(ctx context.Context) error {
-	for ctx.Err() == nil {
+	for {
 		if err := p.publish(ctx, false); errors.Is(err, contract.ErrStale) {
 			return err
 		}
@@ -212,7 +209,6 @@ func (p *publisher) Run(ctx context.Context) error {
 		case <-time.After(p.poll):
 		}
 	}
-	return nil
 }
 
 // Final publishes the newest generation once more after the process exited:
@@ -302,9 +298,6 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	p.missingFile = ""
 	want := contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
 	if p.pending == nil || p.pending.marker != want {
-		if final && p.pending == nil && p.kept < 0 {
-			p.abandoned = p.interruptedUpload(gen)
-		}
 		// A replacement picked up by Run is routine. Only the handoff
 		// to Final can leave a still-pending older upload worth reporting.
 		if final && p.pending != nil && p.pending.generation < gen {
@@ -371,15 +364,15 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	}
 	if err != nil {
 		p.pending.unconfirmed = true
-		p.unconfirmedThrough = max(p.unconfirmedThrough, gen)
+		p.keptUncertain = p.keptUncertain || gen > p.kept
 		return err
 	}
 	p.pending.unconfirmed = false
 	if !ack.Accepted && ack.Generation == gen {
 		// The queue can also return this reply when it withdraws a form.
-		p.unconfirmedThrough = max(p.unconfirmedThrough, gen)
+		p.keptUncertain = p.keptUncertain || gen > p.kept
 	} else {
-		p.kept, p.unconfirmedThrough = ack.Generation, 0
+		p.kept, p.keptUncertain = ack.Generation, false
 	}
 	if !ack.Accepted && ack.Generation < gen {
 		return errors.New("the queue did not accept the checkpoint")
@@ -395,40 +388,6 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	p.acknowledge(gen, markerRef, m.Body.Files)
 	p.pending = nil
 	return nil
-}
-
-// interruptedUpload recognizes an older save in a folder adopted after
-// exit. The sending record identifies it, but cannot prove any upload or
-// rule out an acceptance whose acknowledgement did not reach the disk.
-func (p *publisher) interruptedUpload(finalGeneration int64) *checkpointUpload {
-	raw, err := p.checkpointRecord(contract.CheckpointSending)
-	if err != nil {
-		return nil
-	}
-	sending, err := parseMarker(raw)
-	gen := sending.Body.Generation
-	if err != nil || gen >= finalGeneration {
-		return nil
-	}
-	raw, err = p.checkpointRecord(contract.CheckpointAccepted)
-	if !errors.Is(err, os.ErrNotExist) {
-		var ack acceptedRecord
-		if err != nil || len(raw) > markerLimit || json.Unmarshal(raw, &ack) != nil ||
-			ack.Protocol != contract.CheckpointProtocolFiles || ack.Generation <= 0 || ack.Generation >= gen {
-			return nil
-		}
-	}
-	p.unconfirmedThrough = max(p.unconfirmedThrough, gen)
-	return &checkpointUpload{generation: gen, files: sending.Body.Files, unconfirmed: true}
-}
-
-func (p *publisher) checkpointRecord(name string) ([]byte, error) {
-	f, err := confine.Open(p.dir, name)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, markerLimit+1))
 }
 
 // put uploads the checkpoint file name, opened beneath the folder.
