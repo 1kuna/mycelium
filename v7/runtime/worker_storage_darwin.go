@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+	"mycelium/v7/contract"
 )
 
 // Repair files in the installed worker's control directory. Do not walk into
