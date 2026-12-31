@@ -308,9 +308,14 @@ func TestReceipts(t *testing.T) {
 		t.Fatalf("changed intent under a used key: %v", err)
 	}
 	// A late acknowledgement can arrive after the uploader has exited.
+	const job = "abcdef0123456789"
 	release()
-	if err := RecordJob(sub.Receipt, contract.Job{ID: "j-1", State: contract.StateQueued}); err != nil {
+	if err := RecordJob(sub.Receipt, contract.Job{ID: job, State: contract.StateQueued}); err != nil {
 		t.Fatal(err)
+	}
+	_, _, err = LockEntry(t.Context(), "", "", contract.Overrides{Key: "fixed", Args: []string{"changed"}})
+	if !errors.As(err, &r) || r.ExitCode() != 65 || !strings.Contains(err.Error(), "\nmyce wait "+job) {
+		t.Fatalf("changed intent under an acknowledged key: %v", err)
 	}
 	if _, err := os.Stat(sub.Source); !os.IsNotExist(err) {
 		t.Fatal("staged source kept after acceptance")
@@ -334,7 +339,7 @@ func TestReceipts(t *testing.T) {
 	if frozen, err := os.Stat(retry.Source); err != nil || !os.SameFile(staged, frozen) {
 		t.Fatalf("interrupted replay lost its staged source: %s %v", retry.Source, err)
 	}
-	if err := RecordJob(retry.Receipt, contract.Job{ID: "j-1", State: contract.StateQueued}); err != nil {
+	if err := RecordJob(retry.Receipt, contract.Job{ID: job, State: contract.StateQueued}); err != nil {
 		t.Fatal(err)
 	}
 	done()

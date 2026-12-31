@@ -143,10 +143,9 @@ does. `source: {git: HEAD, paths: [scripts/]}` sends selected paths, and
 `source: {directory: DIR}` sends a folder. A production entry needs its files
 committed.
 
-The default key comes from the entry, source and arguments, so the same run
-twice is one job. Pass `--key NAME` for an intentional repeat. If a submission
-was interrupted, or its receipt shows `submission_unconfirmed`, rerun the same
-command with the same key. Uploads resume where they stopped.
+The same entry, source and arguments share a key. Use `--key NEW` to rerun.
+After an interruption, repeat the same command and key to resume uploads.
+If a key conflict names a job, `myce wait JOB_ID` gets the original result.
 
 A bad job is refused with `job_spec_invalid`, which lists every problem. Fix
 all of them before submitting again.
