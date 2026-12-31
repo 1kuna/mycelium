@@ -33,12 +33,22 @@ case "$mode" in
 esac
 cd "$scripts/.."
 unset MYCE_NOTIFY
-if [[ $mode == full ]]; then
-  # Each piece checks its own receipt. The parent waits for every piece.
-  exec myce run --summary --entry mycelium-gate-full-linux
-fi
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myce-gate.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
+if [[ $mode == full ]]; then
+  myce run --summary --entry mycelium-gate-full-linux --out "$scratch"
+  shopt -s nullglob
+  receipts=("$scratch"/*/gate-result.txt)
+  if (( ${#receipts[@]} == 0 )); then
+    echo 'full gate returned no piece receipts' >&2
+    exit 1
+  fi
+  for receipt in "${receipts[@]}"; do
+    printf 'gate full: exit=0\n' | cmp - "$receipt"
+    [[ -s ${receipt%/*}/gate-packages.json ]]
+  done
+  exit 0
+fi
 if [[ -z $selection ]]; then
   selection="$scratch/gate-selection.tsv"
   GOOS=linux GOCACHE="$scratch/go-build" GOTMPDIR="$scratch" \

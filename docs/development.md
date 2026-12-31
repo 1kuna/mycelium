@@ -115,7 +115,7 @@ On a development machine that sends gates to the fleet, set
 worktrees. Both `scripts/gate.sh quick [BASE]` and `scripts/gate.sh full`
 then run on Linux workers of either architecture. Quick computes its package
 selection locally. Both gates use the files on disk, including uncommitted
-adapter edits. Quick downloads its verified `gate-result.txt`. Full reports
+adapter edits. Both require verified `gate-result.txt` receipts. Full reports
 one outcome for the pieces and waits for all of them to finish.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
 `native` to restore local checks. Worker jobs always run their gates in place.

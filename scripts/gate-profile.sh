@@ -51,4 +51,8 @@ PYTHON
 go mod download
 phase=execution
 ./scripts/gate.sh "${gate[@]}"
+if [[ $mode == full-piece && ! -s $GATE_PACKAGE_REPORT ]]; then
+  echo 'full gate piece returned no package report' >&2
+  exit 1
+fi
 printf 'gate %s: exit=0\n' "${mode%-piece}" > gate-result.txt

@@ -54,9 +54,15 @@ class GoTestProfileTests(unittest.TestCase):
         myce = root / 'myce'
         myce.write_text("""#!/bin/sh
 [ -z "$MYCE_NOTIFY" ] || exit 6
-echo "$1 $2 $3"
-[ "$4" = --out ] || exit 0
-if [ "$6" = --input ]; then
+if [ "$2" = --summary ]; then
+    echo "$1 $2 $3 $4"
+    out="$6/first"
+    mkdir "$out"
+else
+    echo "$1 $2 $3"
+    out=$5
+fi
+if [ "$2" != --summary ] && [ "$6" = --input ]; then
     path=${7#gate-selection.tsv=}
     cat "$path"
     echo "$path"
@@ -65,7 +71,8 @@ case "$RESULT" in
     failed) exit 7 ;;
     expired) exit 125 ;;
     missing) exit 0 ;;
-    *) echo "gate $RESULT: exit=0" > "$5/gate-result.txt" ;;
+    *) echo "gate $RESULT: exit=0" > "$out/gate-result.txt"
+       echo '{}' > "$out/gate-packages.json" ;;
 esac
 """)
         myce.chmod(0o755)
@@ -96,7 +103,7 @@ esac
         self.assertTrue((root / 'input.tsv').exists())
         full = run('full', result='full')
         self.assertEqual(full.returncode, 0, full.stderr)
-        self.assertEqual(full.stdout.strip(), 'run --entry mycelium-gate-full-linux')
+        self.assertEqual(full.stdout.strip(), 'run --summary --entry mycelium-gate-full-linux')
         for settings in ({'MYCE_JOB_ID': 'job'}, {'MYCE_GATE': 'native'}):
             self.assertEqual(run('full', **settings).returncode, 12)
 
@@ -118,7 +125,8 @@ esac
             with self.subTest(mode=mode):
                 gate = run(mode, result=mode)
                 self.assertEqual(gate.returncode, 0, gate.stderr)
-                self.assertEqual(gate.stdout.splitlines()[0], f'run --entry {entry}')
+                summary = '--summary ' if mode == 'full' else ''
+                self.assertEqual(gate.stdout.splitlines()[0], f'run {summary}--entry {entry}')
 
     def test_gate_wrapper(self):
         script = Path(__file__).resolve().with_name('gate-profile.sh')
