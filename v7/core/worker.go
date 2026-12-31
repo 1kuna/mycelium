@@ -662,10 +662,13 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	if reading := completedRAMReading(c); reading.After(m.ramReading) {
 		m.ramReading = reading
 	}
-	m.held = map[contract.AttemptRef]string{}
+	clear(m.attemptNotes)
 	for _, r := range c.Attempts {
-		if r.Held != "" {
-			m.held[r.Ref] = r.Held
+		if r.Held != "" || r.Uploading == contract.UploadCheckpoint || r.Uploading == contract.UploadResult {
+			if m.attemptNotes == nil {
+				m.attemptNotes = make(map[contract.AttemptRef]attemptNote)
+			}
+			m.attemptNotes[r.Ref] = attemptNote{held: r.Held, uploading: r.Uploading}
 		}
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)

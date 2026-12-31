@@ -204,6 +204,13 @@ func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 // AttemptPhase is where a held attempt is.
 type AttemptPhase string
 
+type UploadKind string
+
+const (
+	UploadCheckpoint UploadKind = "checkpoint"
+	UploadResult     UploadKind = "result"
+)
+
 const (
 	PhaseStaging    AttemptPhase = "staging"
 	PhasePreparing  AttemptPhase = "preparing"  // environment build or qualification check
@@ -255,6 +262,7 @@ type AttemptReport struct {
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`
+	Uploading       UploadKind         `json:"uploading,omitempty"`
 	SaveProgress    SaveProgress       `json:"save_progress,omitzero"` // advancing checkpoint observations on this stop
 	StopKind        StopCause          `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading `json:"memory_at_stop,omitempty"`

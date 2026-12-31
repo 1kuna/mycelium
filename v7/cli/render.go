@@ -106,6 +106,7 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	parts = append(parts, uploadStatus(j.Uploading))
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
 		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(seconds(p.AgeSeconds))))
 	}
@@ -135,6 +136,16 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 		parts = append(parts, fmt.Sprintf("%d %s: %s", group.Count, plural(group.Count, "piece"), detail))
 	}
 	return clauses(". ", append(parts, environment)...)
+}
+
+func uploadStatus(kind contract.UploadKind) string {
+	switch kind {
+	case contract.UploadCheckpoint:
+		return "Uploading a save"
+	case contract.UploadResult:
+		return "Uploading result files"
+	}
+	return ""
 }
 
 func detailedWait(s contract.WaitState) string {
@@ -214,12 +225,13 @@ func projectLines(project string, jobs []contract.CompactJob) string {
 			continue // its fan-out stands for it
 		}
 		counts[j.State]++
-		if j.State == contract.StateRunning {
-			line := clauses(" ", j.ID, j.Name) + clauses(" on ", " running", j.Machine)
+		upload := uploadStatus(j.Uploading)
+		if j.State == contract.StateRunning || upload != "" {
+			line := clauses(" ", j.ID, j.Name) + clauses(" on ", " "+displayState(j.State), j.Machine)
 			if j.Stall != nil {
 				line = clauses(" ", j.ID, j.Name) + " " + j.Stall.String() + "; next: " + j.Stall.Action(j.ID)
 			}
-			running = append(running, line)
+			running = append(running, clauses(". ", line, upload))
 		}
 	}
 	var parts []string
@@ -229,7 +241,7 @@ func projectLines(project string, jobs []contract.CompactJob) string {
 		}
 	}
 	if len(running) > named {
-		running = append(running[:named], fmt.Sprintf("%d more running", len(running)-named))
+		running = append(running[:named], fmt.Sprintf("%d more active", len(running)-named))
 	}
 	head := project + ": " + cmpOr(strings.Join(parts, ", "), "no active jobs")
 	if others > 0 {

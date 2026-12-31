@@ -377,6 +377,10 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.Pipeline.ReadyAt = cur.PipelineReadyAt
 		}
 		current(&out, j.NewestSave(), cur)
+		if m := q.machines[cur.Machine]; !j.State.Terminal() && cur.Live() && m != nil &&
+			m.rec.Session == cur.Session && !m.lost && q.clock.Now().Sub(m.lastSeen) <= m.allowance() {
+			out.Uploading = m.attemptNotes[cur.Ref].uploading
+		}
 		if out.Reason == "" {
 			out.Reason = q.setupStatus(j, cur)
 		}
@@ -648,7 +652,7 @@ func (q *Queue) late(a *store.Attempt) *contract.Reason {
 	}
 	var held string
 	if m := q.machines[a.Machine]; m != nil {
-		held = m.held[a.Ref]
+		held = m.attemptNotes[a.Ref].held
 	}
 	now, due := q.clock.Now(), a.ReleaseBy
 	if due.IsZero() && held != "" && !a.ExitedAt.IsZero() { // without an error it may be sending large outputs

@@ -119,6 +119,7 @@ type Job struct {
 	StartLatencySeconds float64              `json:"start_latency_seconds"`
 	Progress            int64                `json:"progress"` // newest accepted checkpoint generation (r6.77's meaning); 0 before one
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
+	Uploading           UploadKind           `json:"uploading,omitempty"`
 	ReleaseConfirmed    bool                 `json:"release_confirmed,omitempty"`
 	Extension           *ExtensionSelection  `json:"extension,omitempty"` // the registered extension the job's attempts run, once one was granted
 
@@ -699,6 +700,7 @@ type CompactJob struct {
 	SubmissionKey string      `json:"submission_key,omitempty"`
 	Class         string      `json:"class,omitempty"`
 	State         JobState    `json:"state"`
+	Uploading     UploadKind  `json:"uploading,omitempty"`
 	Attempt       int         `json:"attempt,omitempty"`
 	Machine       string      `json:"machine,omitempty"`
 	Since         *time.Time  `json:"since,omitempty"`

@@ -34,6 +34,7 @@ import (
 // the launch path, the process wait and the finish; the loop changes it only
 // through haltLocked, releaseLocked and abandonLocked.
 type attempt struct {
+	uploading     contract.UploadKind
 	pipelineFault *contract.Cause // protected by worker.mu
 	ref           contract.AttemptRef
 	launch        contract.Launch
@@ -121,7 +122,13 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		phase:    contract.PhaseStaging,
 		mayMove:  w.cfg.Node.MovesJobs,
 	}
-	a.ctx, a.cancel = context.WithCancel(w.ctx)
+	a.ctx, a.cancel = context.WithCancel(files.ObserveCheckpointUpload(w.ctx, func(active bool) {
+		var kind contract.UploadKind
+		if active {
+			kind = contract.UploadCheckpoint
+		}
+		w.setUploading(a, kind)
+	}))
 	launchCtx := files.WithWriteOwner(a.ctx, a.ref)
 	if l.Class != "production" {
 		launchCtx = files.WithSpare(launchCtx)
@@ -133,7 +140,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
-		Refused: a.refused, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+		Refused: a.refused, RefusalLog: a.refusalLog, ApplicationProgress: a.progress, Uploading: a.uploading}
 	r.CanMove, r.StaysWhy = a.leaving()
 	if a.live() && a.stop == nil {
 		r.Priority = cmp.Or(a.priority, "normal")
@@ -2225,7 +2232,12 @@ func (w *worker) putFile(a *attempt, f *os.File, wanted bool) (contract.FileRef,
 		// The producer's cache is the cheapest place for a second copy.
 		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
-	err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
+	err := w.retry(a, func() (err error) {
+		w.setUploading(a, contract.UploadResult)
+		defer w.setUploading(a, "")
+		ref, err = w.cfg.Transfer.Put(a.ctx, f)
+		return err
+	})
 	cached := adopted.SHA256 != "" && adopted == ref
 	if info, statErr := f.Stat(); statErr == nil {
 		ref.Executable = info.Mode()&0o100 != 0
@@ -2532,6 +2544,13 @@ func (w *worker) end(a *attempt) {
 func (w *worker) setPhase(a *attempt, p contract.AttemptPhase) {
 	w.mu.Lock()
 	a.phase = p
+	w.mu.Unlock()
+	w.poke()
+}
+
+func (w *worker) setUploading(a *attempt, kind contract.UploadKind) {
+	w.mu.Lock()
+	a.uploading = kind
 	w.mu.Unlock()
 	w.poke()
 }

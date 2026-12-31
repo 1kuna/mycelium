@@ -142,7 +142,7 @@ func compactJob(j *contract.Job, now time.Time) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
 		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine,
-		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds, Stall: j.Stall, RebuiltBy: j.RebuiltBy,
+		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds, Stall: j.Stall, RebuiltBy: j.RebuiltBy, Uploading: j.Uploading,
 	}
 	if j.Batch != nil {
 		c.Parent = j.Batch.Parent

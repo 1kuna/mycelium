@@ -36,6 +36,13 @@ type Publisher interface {
 	Final(ctx context.Context) error // after exit: publish the newest generation
 }
 
+type checkpointUploadObserver struct{}
+
+// ObserveCheckpointUpload reports when a publisher starts and stops sending a save.
+func ObserveCheckpointUpload(ctx context.Context, observe func(bool)) context.Context {
+	return context.WithValue(ctx, checkpointUploadObserver{}, observe)
+}
+
 // The worker notices a new generation within one poll. Save intervals are
 // minutes (the helper's Young's rule over measured save time and the host's
 // interruption rate), so a one-second look at one marker's metadata costs
@@ -317,6 +324,10 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 			Checkpoint: contract.FileCheckpoint{Generation: gen}, Sending: sending}); err != nil {
 			return err
 		}
+	}
+	if observe, ok := ctx.Value(checkpointUploadObserver{}).(func(bool)); ok {
+		observe(true)
+		defer observe(false)
 	}
 	markerRef, err := p.t.Put(ctx, mf)
 	if err != nil {

@@ -224,10 +224,10 @@ type machine struct {
 
 	ramReading store.RAMReading // latest completed reading, even between writes of the fault record
 
-	unsized []contract.UnsizedRun // see contract.MachineView
-	setUp   map[string]time.Time  // the same
-	written map[contract.AttemptRef]written
-	held    map[contract.AttemptRef]string // see contract.AttemptReport
+	unsized      []contract.UnsizedRun // see contract.MachineView
+	setUp        map[string]time.Time  // the same
+	written      map[contract.AttemptRef]written
+	attemptNotes map[contract.AttemptRef]attemptNote
 
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 	inFlight          bool // the last round planned from carried evidence while its own was in flight
@@ -241,6 +241,11 @@ type machine struct {
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
 	buildStaging       map[string]uint64
+}
+
+type attemptNote struct {
+	held      string
+	uploading contract.UploadKind
 }
 
 func newQueue(cfg Config) (*Queue, error) {
