@@ -218,10 +218,11 @@ func (d disk) lendingShort(w writes, volumes []contract.DiskVolume) string {
 	for _, volume := range volumes {
 		needed, lent := d.added(w, volume.ID), d.vols[volume.ID].most
 		if needed > lent {
-			if volume.ReserveBytes == 0 {
-				return fmt.Sprintf("its files need %d bytes of disk, with %d bytes lent by this machine and %d bytes free", needed, lent, volume.FreeBytes)
+			detail := fmt.Sprintf("%s needed, %s lent by this machine, %s free", contract.DiskSize(needed), contract.DiskSize(lent), contract.DiskSize(volume.FreeBytes))
+			if volume.ReserveBytes != 0 {
+				detail += fmt.Sprintf(", %s held back for the system", contract.DiskSize(volume.ReserveBytes))
 			}
-			return fmt.Sprintf("its files need %d bytes of disk, with %d bytes lent by this machine, %d bytes free, and %d bytes reserved for the system", needed, lent, volume.FreeBytes, volume.ReserveBytes)
+			return detail
 		}
 	}
 	return "its files need more disk than this machine lends"

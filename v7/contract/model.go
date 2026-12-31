@@ -2380,22 +2380,35 @@ func (v DiskVolume) Short(bytes uint64, production bool) string {
 	if bytes <= reach {
 		return ""
 	}
-	return fmt.Sprintf("%s. This machine can free only %.1f GiB for jobs now", v.WriteSpace(bytes), float64(reach)/(1<<30))
+	return fmt.Sprintf("%s. This machine can free only %s for jobs now", v.WriteSpace(bytes), DiskSize(reach))
+}
+
+// DiskSize formats a human-facing disk measurement. The wire format uses bytes.
+func DiskSize(bytes uint64) string {
+	const mib, gib = 1 << 20, 1 << 30
+	switch {
+	case bytes >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(bytes)/gib)
+	case bytes > 0 && bytes < mib:
+		return "<1 MiB"
+	default:
+		return fmt.Sprintf("%.0f MiB", float64(bytes)/mib)
+	}
 }
 
 // WriteSpace describes a requested write against the worker's disk reading.
 // Older workers report free bytes without a measured reserve.
 func (v DiskVolume) WriteSpace(requested uint64) string {
-	text := fmt.Sprintf("disk write needs %d bytes, with %d bytes free", requested, v.FreeBytes)
+	text := fmt.Sprintf("disk write needs %s, with %s free", DiskSize(requested), DiskSize(v.FreeBytes))
 	if v.ReserveBytes != 0 {
-		text += fmt.Sprintf(" and %d bytes reserved for the system", v.ReserveBytes)
+		text += fmt.Sprintf(" and %s held back for the system", DiskSize(v.ReserveBytes))
 	}
 	var held uint64
 	for _, write := range v.Writes {
 		held = AddBytes(held, write.Remaining)
 	}
 	if held != 0 {
-		text += fmt.Sprintf(" and %d bytes held for pending writes", held)
+		text += fmt.Sprintf(" and %s held for pending writes", DiskSize(held))
 	}
 	return text
 }

@@ -4211,7 +4211,7 @@ func TestDiskLendingLimit(t *testing.T) {
 		}
 	})
 	t.Run("detail", func(t *testing.T) {
-		want := fmt.Sprintf("its files need %d bytes of disk, with %d bytes lent by this machine, %d bytes free, and %d bytes reserved for the system", need, 50*gb, 90*gb, 20*gb)
+		const want = "60.0 GiB needed, 50.0 GiB lent by this machine, 90.0 GiB free, 20.0 GiB held back for the system"
 		if why.Detail != want {
 			t.Fatalf("disk lending refusal = %q, want %q", why.Detail, want)
 		}
