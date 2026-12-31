@@ -32,14 +32,8 @@ func deviceNodes(devices []contract.Device) []string {
 				continue
 			}
 			cuda = true
-			data, err := os.ReadFile(filepath.Join("/proc/driver/nvidia/gpus", pci, "information"))
-			if err != nil {
-				continue
-			}
-			for _, line := range strings.Split(string(data), "\n") {
-				if v, ok := strings.CutPrefix(line, "Device Minor:"); ok {
-					out = append(out, "/dev/nvidia"+strings.TrimSpace(v))
-				}
+			if path := NVIDIADeviceNode(pci); path != "" {
+				out = append(out, path)
 			}
 		case "xpu":
 			nodes, _ := filepath.Glob(filepath.Join("/sys/bus/pci/devices", pci, "drm", "*"))
@@ -54,6 +48,22 @@ func deviceNodes(devices []contract.Device) []string {
 		out = append(out, "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset")
 	}
 	return out
+}
+
+// NVIDIADeviceNode maps a PCI function to its Linux device node.
+func NVIDIADeviceNode(pci string) string {
+	data, err := os.ReadFile(filepath.Join("/proc/driver/nvidia/gpus", pci, "information"))
+	if err != nil {
+		return ""
+	}
+	for line := range strings.Lines(string(data)) {
+		if v, ok := strings.CutPrefix(line, "Device Minor:"); ok {
+			if minor, err := strconv.ParseUint(strings.TrimSpace(v), 10, 32); err == nil {
+				return "/dev/nvidia" + strconv.FormatUint(minor, 10)
+			}
+		}
+	}
+	return ""
 }
 
 // deviceUse sums device memory belonging to the members of one attempt and

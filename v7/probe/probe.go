@@ -31,7 +31,8 @@ func Local(cfg contract.NodeConfig) *local {
 	ctx, stop := context.WithCancel(context.Background())
 	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pressure: openPressure(),
 		stop: stop, done: make(chan struct{})}
-	p.cpu.base.busy, p.cpu.base.total, _ = readCPU() // the first sample's base
+	p.cpu.source = localCPU()
+	p.cpu.base.busy, p.cpu.base.total, _ = p.cpu.source.ticks() // the first sample's base
 	go p.watch(ctx)
 	return p
 }
@@ -96,7 +97,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		return contract.Inventory{}, err
 	}
 	inv := contract.Inventory{
-		LogicalCPUs: goruntime.NumCPU(),
+		LogicalCPUs: localCPU().cores,
 		RAMBytes:    ram,
 		Devices:     devices,
 		Chassis:     chassis(),
@@ -196,10 +197,11 @@ func fingerprint(inv contract.Inventory, osVer string) string {
 
 // Sample takes one live reading of the machine and its attempts.
 func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
-	return p.sample(ctx, attempts, memory, readCPU)
+	source := localCPU()
+	return p.sample(ctx, attempts, memory, source, source.ticks)
 }
 
-func (p *local) sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample), cpu func() (uint64, uint64, error)) (contract.Sample, error) {
+func (p *local) sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample), source cpuSource, cpu func() (uint64, uint64, error)) (contract.Sample, error) {
 	s, err := p.Memory(ctx, attempts)
 	if err != nil {
 		return s, err
@@ -212,6 +214,9 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	p.mu.Lock()
 	inv := *p.inv // Memory read it
 	p.mu.Unlock()
+	if source.cores != 0 && source.cores != inv.LogicalCPUs {
+		p.emit(contract.SignalInventory)
+	}
 	pres := presence(p.cfg, inv.Chassis)
 	if pres.Personal {
 		s.LocalProcesses = ownerProcesses(ctx, attempts)
@@ -223,11 +228,18 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 		interval = 0
 	}
 	p.lastAt = s.At
+	if source != p.cpu.source {
+		p.cpu = cpuMeter{source: source}
+	}
 	idle := p.cpu.last
 	if cpuErr == nil {
 		idle = p.cpu.idle(cpuTicks{busy, all}, s.At)
 	}
-	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
+	cores := inv.LogicalCPUs
+	if source.cores > 0 {
+		cores = min(cores, source.cores)
+	}
+	s.FreeCPUs = source.room(cores) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	if !s.CPUTo.IsZero() {
 		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs}
@@ -253,14 +265,28 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 
 const exitCPUInterval = 200 * time.Millisecond
 
-// CPUAfterExit reads only host ticks. Its baseline is taken after the
+// CPUAfterExit reads only CPU counters. Its baseline is taken after the
 // exit, so disk, memory and older busy intervals cannot delay this reading.
 
 func (p *local) CPUAfterExit(ctx context.Context) (contract.CPUInterval, error) {
-	return cpuAfterExit(ctx, readCPU, contract.SystemClock{})
+	source := localCPU()
+	reading, err := cpuAfterExit(ctx, source.ticks, contract.SystemClock{}, source.group != "")
+	if err != nil || reading.At.IsZero() {
+		return reading, err
+	}
+	if source != localCPU() {
+		return contract.CPUInterval{}, nil // the interval straddled a capacity change
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inv != nil && p.inv.LogicalCPUs > 0 {
+		cores := p.inv.LogicalCPUs
+		reading.IdleFraction *= source.room(min(cores, source.cores)) / float64(cores)
+	}
+	return reading, err
 }
 
-func cpuAfterExit(ctx context.Context, read func() (uint64, uint64, error), clock contract.Clock) (contract.CPUInterval, error) {
+func cpuAfterExit(ctx context.Context, read func() (uint64, uint64, error), clock contract.Clock, scoped bool) (contract.CPUInterval, error) {
 	busy, total, err := read()
 	if err != nil {
 		return contract.CPUInterval{}, err
@@ -274,10 +300,10 @@ func cpuAfterExit(ctx context.Context, read func() (uint64, uint64, error), cloc
 	if err != nil {
 		return contract.CPUInterval{}, err
 	}
-	if nextTotal <= total || nextBusy < busy || nextBusy-busy > nextTotal-total {
+	if nextTotal <= total || nextBusy < busy || !scoped && nextBusy-busy > nextTotal-total {
 		return contract.CPUInterval{}, nil
 	}
-	return contract.CPUInterval{At: clock.Now(), IdleFraction: 1 - float64(nextBusy-busy)/float64(nextTotal-total)}, nil
+	return contract.CPUInterval{At: clock.Now(), IdleFraction: 1 - float64(min(nextBusy-busy, nextTotal-total))/float64(nextTotal-total)}, nil
 }
 
 // Memory reads the attempts' paired footprints and the raw pool readings.
@@ -294,7 +320,10 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	}
 	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
 	s.At = time.Now() // no later than the reading, which what ended before it must show in
-	if ram, err := hostMemory(); err == nil {
+	if ram, scope, err := scopedMemory(); err == nil {
+		if (ram.CapacityBytes != 0 || scope != "") && ram.CapacityBytes != inv.RAMBytes {
+			p.emit(contract.SignalInventory)
+		}
 		ram.Name = "ram"
 		ram.ReserveBytes = uint64(p.cfg.ReserveGB * (1 << 30))
 		if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
@@ -305,6 +334,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 			ram.ReclaimableBytes, ram.ReleasableBytes, ram.CacheAdvice = 0, 0, ""
 		}
 		p.mu.Lock()
+		p.pressure.use(scope)
 		ram.OSWarning = p.pressure.read(s.At)
 		p.mu.Unlock()
 		// A Linux stall means a task waited for memory, often to reclaim file
@@ -315,7 +345,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		// Installed memory does not change while the worker runs. When this
 		// reading lost the total, the inventory's still applies, so measured
 		// low memory keeps protecting the machine.
-		if ram.CapacityBytes == 0 {
+		if ram.CapacityBytes == 0 && scope == "" {
 			ram.CapacityBytes = inv.RAMBytes
 		}
 		s.Pools = append(s.Pools, ram)
@@ -342,6 +372,19 @@ func presence(cfg contract.NodeConfig, chassis string) contract.OwnerPresence {
 	return contract.OwnerPresence{Personal: cfg.Personal || chassis == "laptop", LendingOn: true}
 }
 
+type cpuSource struct {
+	cores     int
+	group     string
+	bandwidth float64
+}
+
+func (s cpuSource) room(cores int) float64 {
+	if s.bandwidth > 0 {
+		return min(float64(cores), s.bandwidth)
+	}
+	return float64(cores)
+}
+
 type cpuTicks struct{ busy, total uint64 }
 
 // cpuInterval is the shortest stretch a reading of the processors may cover.
@@ -356,9 +399,10 @@ const cpuInterval = 500 * time.Millisecond
 // cpuMeter turns cumulative tick counters into the idle fraction of the
 // latest measured interval.
 type cpuMeter struct {
-	base cpuTicks  // the reading the next interval is measured from
-	at   time.Time // when base was read
-	last float64   // idle fraction of the last measured interval
+	source cpuSource
+	base   cpuTicks  // the reading the next interval is measured from
+	at     time.Time // when base was read
+	last   float64   // idle fraction of the last measured interval
 
 	from, to time.Time // that interval
 }
@@ -372,6 +416,9 @@ func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 		m.base, m.at = now, at
 	case now.total > m.base.total && (at.Sub(m.at) >= cpuInterval || at.Before(m.at)):
 		m.last = 1 - float64(now.busy-m.base.busy)/float64(now.total-m.base.total)
+		if m.source.group != "" {
+			m.last = max(0, m.last) // a group can spend several periods' quota early
+		}
 		m.from, m.to = m.at, at
 		m.base, m.at = now, at
 	}

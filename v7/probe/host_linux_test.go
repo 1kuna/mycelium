@@ -95,7 +95,7 @@ func TestBadCPUTicksDoNotDiscardDiskReading(t *testing.T) {
 	bad := func() (uint64, uint64, error) {
 		return readCPUTicks([]byte("cpu 10 2 invalid 20 5 3 2 0\n"))
 	}
-	s, err := p.sample(t.Context(), nil, func(contract.Sample) {}, bad)
+	s, err := p.sample(t.Context(), nil, func(contract.Sample) {}, cpuSource{}, bad)
 	if err != nil || s.DiskStale || len(s.Disk) == 0 || s.FreeCPUs != 4 {
 		t.Fatalf("CPU error discarded usable host data: %+v, %v", s, err)
 	}

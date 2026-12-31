@@ -269,6 +269,20 @@ func ownCgroup() (string, error) {
 	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
 }
 
+// WorkerCgroups lists the worker's visible cgroup v2 hierarchy, leaf first.
+func WorkerCgroups() []string {
+	group, err := ownCgroup()
+	if err != nil || !within(cgroupRoot, group) {
+		return nil
+	}
+	var groups []string
+	for ; group != cgroupRoot; group = filepath.Dir(group) {
+		groups = append(groups, group)
+	}
+	// A private cgroup namespace may mount a limited group at the root.
+	return append(groups, cgroupRoot)
+}
+
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 // newCgroups makes launches take turns: the first may have to make the jobs
@@ -621,7 +635,12 @@ func (g *cgroupGroup) write(file, value string) error {
 }
 
 func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
-	f, err := os.Open(filepath.Join(g.path, file))
+	return CgroupCounters(g.path, file)
+}
+
+// CgroupCounters reads the named counters in a cgroup v2 stat or events file.
+func CgroupCounters(group, file string) (map[string]uint64, error) {
+	f, err := os.Open(filepath.Join(group, file))
 	if err != nil {
 		return nil, err
 	}

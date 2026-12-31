@@ -63,16 +63,29 @@ func totalRAM() (uint64, error) {
 		return 0, err
 	}
 	if total := m["MemTotal"]; total != 0 {
-		return total, nil
+		return limitedRAM(total, runtime.WorkerCgroups()), nil
 	}
 	return 0, errors.New("probe: /proc/meminfo has no usable MemTotal")
 }
 
 func hostMemory() (contract.Pool, error) {
+	p, _, err := scopedMemory()
+	return p, err
+}
+
+func scopedMemory() (contract.Pool, string, error) {
 	m, err := meminfo()
 	if err != nil {
-		return contract.Pool{}, err
+		return contract.Pool{}, "", err
 	}
+	if p, scope, err := limitedMemory(m["MemTotal"], runtime.WorkerCgroups()); scope != "" {
+		return p, scope, err
+	}
+	p, err := procMemory(m)
+	return p, "", err
+}
+
+func procMemory(m map[string]uint64) (contract.Pool, error) {
 	avail, ok := m["MemAvailable"]
 	if !ok {
 		return contract.Pool{}, errors.New("probe: /proc/meminfo has no MemAvailable")
@@ -221,12 +234,19 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 			}
 		}
 	}
+	private := (len(nvidia) > 0 || len(intel) > 0) && privateDevices()
 	if len(nvidia) > 0 {
 		info, err := nvidiaQuery(ctx, "pci.bus_id,uuid,name,memory.total,driver_version")
 		ram, _ := totalRAM()
+		nodes, _ := filepath.Glob("/dev/nvidia[0-9]*")
+		visible := 0
 		for i, g := range nvidia {
-			d := contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Selector: strconv.Itoa(i), Identity: g.addr}
 			row, ok := info[g.addr]
+			if !ok && !cudaDevicePresent(runtime.NVIDIADeviceNode(g.addr), private, len(nodes) != 0) {
+				continue
+			}
+			d := contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Selector: strconv.Itoa(visible), Identity: g.addr}
+			visible++
 			switch {
 			case err != nil:
 				d.Fault = "driver_unavailable"
@@ -243,15 +263,22 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 			out = append(out, d)
 		}
 	}
+	visible := 0
 	for i, g := range intel {
 		if g.driver != "xe" {
+			visible++ // i915 cards can still have a Level Zero ordinal
 			continue
 		}
 		total, _, err := xeMemory(g.addr)
+		if private && errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.EPERM) {
+			continue
+		}
+		selector := strconv.Itoa(visible)
+		visible++
 		if err == nil && total == 0 {
 			continue // integrated: no VRAM, not an XPU card
 		}
-		d := contract.Device{ID: "xpu:" + strconv.Itoa(i), Platform: "xpu", Selector: strconv.Itoa(i), Identity: g.addr, MemoryBytes: total,
+		d := contract.Device{ID: "xpu:" + strconv.Itoa(i), Platform: "xpu", Selector: selector, Identity: g.addr, MemoryBytes: total,
 			Fingerprint: readTrim(filepath.Join("/sys/bus/pci/devices", g.addr, "device")) + " xe " + osVersion()}
 		if err != nil {
 			d.Fault = "memory_unreadable"
@@ -259,6 +286,33 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 		out = append(out, d)
 	}
 	return out, nil
+}
+
+// A PCI function can be visible in sysfs while its device nodes are
+// withheld by the container or service. Keep other driver failures visible.
+func cudaDevicePresent(path string, private, anyNodes bool) bool {
+	if path == "" {
+		return !private || anyNodes // with no minor from the driver, use the device view
+	}
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err == nil {
+		unix.Close(fd)
+	}
+	return !(private && errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.EPERM))
+}
+
+// devtmpfs is the kernel's device view. Docker and systemd PrivateDevices
+// supply a separate tmpfs; an absent node there is evidence of isolation.
+func privateDevices() bool {
+	b, _ := os.ReadFile("/proc/self/mountinfo")
+	for line := range strings.Lines(string(b)) {
+		pre, post, _ := strings.Cut(line, " - ")
+		f := strings.Fields(pre)
+		if len(f) > 4 && f[4] == "/dev" {
+			return strings.HasPrefix(post, "tmpfs ")
+		}
+	}
+	return false
 }
 
 // nvidiaQuery returns nvidia-smi --query-gpu rows keyed by sysfs PCI address.
@@ -336,8 +390,11 @@ func deviceFree(ctx context.Context, devs []contract.Device) (map[string]uint64,
 // DRM_XE_DEVICE_QUERY_MEM_REGIONS) through the card's render node.
 func xeMemory(pci string) (total, used uint64, err error) {
 	nodes, _ := filepath.Glob(filepath.Join("/sys/bus/pci/devices", pci, "drm", "renderD*"))
-	if len(nodes) != 1 {
-		return 0, 0, errors.New("probe: xe render node unavailable")
+	if len(nodes) == 0 {
+		return 0, 0, fmt.Errorf("probe: xe render node unavailable: %w", os.ErrNotExist)
+	}
+	if len(nodes) > 1 {
+		return 0, 0, errors.New("probe: multiple xe render nodes")
 	}
 	fd, err := unix.Open("/dev/dri/"+filepath.Base(nodes[0]), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -395,6 +452,7 @@ func ownerSignals(ctx context.Context) owner {
 type pressureReading struct {
 	file  *os.File
 	until time.Time
+	scope string
 }
 
 func (p *pressureReading) close() {
@@ -415,16 +473,31 @@ const (
 // full-stall threshold illustrated in the PSI documentation, in its shortest
 // unprivileged window (2 s). The average and total also count brief stalls
 // that occur with ample RAM.
-func openPressure() pressureReading {
-	f, err := os.OpenFile("/proc/pressure/memory", os.O_RDWR|unix.O_NONBLOCK, 0)
+func openPressure() pressureReading { return openPressureAt("") }
+
+func openPressureAt(scope string) pressureReading {
+	path := "/proc/pressure/memory"
+	if scope != "" {
+		path = filepath.Join(scope, "memory.pressure")
+	}
+	p := pressureReading{scope: scope}
+	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return pressureReading{}
+		return p
 	}
 	if _, err := fmt.Fprintf(f, "full %d %d\n", pressureStall.Microseconds(), pressureWindow.Microseconds()); err != nil {
 		f.Close()
-		return pressureReading{}
+		return p
 	}
-	return pressureReading{file: f}
+	p.file = f
+	return p
+}
+
+func (p *pressureReading) use(scope string) {
+	if scope != p.scope {
+		p.close()
+		*p = openPressureAt(scope)
+	}
 }
 
 func (p *pressureReading) read(now time.Time) bool {

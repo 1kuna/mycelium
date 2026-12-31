@@ -48,6 +48,12 @@ measure of room: they include idle applications' memory and miss active file
 cache. The macOS pressure level compares compressed memory with the rest of
 RAM, so unlike a Linux stall event it does describe a shortage.
 
+For a Linux worker under a visible cgroup v2 memory limit, capacity is
+bounded by the tightest hard limit in the worker's hierarchy. Free memory
+uses the smallest headroom across those limits, each paired with that
+group's usage and inactive file cache. The worker's configured reserve
+applies to the resulting pool.
+
 Before sending a start, the queue rechecks the pools named in the grant
 against the worker's current sample and the commitments ahead of it.
 When the reading is stale, the queue waits for a fresh sample before
