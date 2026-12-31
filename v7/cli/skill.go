@@ -24,8 +24,8 @@ const skillUsage = `usage: myce skill install [--replace] [--dry-run] [DIR...]
        myce skill status [--json] [DIR...]
        myce skill show [FILE]
 DIR is a skill folder such as ~/.claude/skills/mycelium. Without DIR, myce uses
-the mycelium folder under each agent home that exists: ~/.claude/skills,
-~/.agents/skills and $CODEX_HOME/skills (default ~/.codex/skills).`
+~/.claude/skills for Claude and ~/.agents/skills for Codex and other agents.
+A custom CODEX_HOME uses $CODEX_HOME/skills.`
 
 // skillMarker records which release installed a skill copy and each file's
 // digest, so an edited copy is never overwritten silently.
@@ -78,19 +78,27 @@ func skill(ctx context.Context, s stdio, args []string) error {
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
-	dirs := f.Args()
-	if len(dirs) == 0 {
-		dirs = skillDirs()
+	var targets []skillTarget
+	for _, dir := range f.Args() {
+		targets = append(targets, skillTarget{dir: dir})
 	}
-	if len(dirs) == 0 {
+	if len(targets) == 0 {
+		targets = skillTargets()
+	}
+	if len(targets) == 0 {
 		return errors.New("no agent home found (~/.claude, ~/.agents, ~/.codex); pass the skill folder, e.g. myce skill install ~/.claude/skills/mycelium")
 	}
 	want := bundled()
 	report := map[string]string{}
 	var installErr error
-	for _, dir := range dirs {
+	for _, target := range targets {
+		dir := target.dir
 		if args[0] == "install" {
-			installErr = errors.Join(installErr, installSkill(ctx, s.out, dir, want, replace, dry, os.Rename))
+			err := installSkill(ctx, s.out, dir, want, replace, dry, os.Rename)
+			if err == nil && target.retire != "" {
+				err = retireSkill(ctx, s.out, target.retire, dir, dry)
+			}
+			installErr = errors.Join(installErr, err)
 			continue
 		}
 		state, err := skillState(dir, want)
@@ -111,16 +119,96 @@ func skill(ctx context.Context, s stdio, args []string) error {
 	return nil
 }
 
-func skillDirs() []string {
-	home, _ := os.UserHomeDir()
-	codex := cmpOr(os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex"))
-	var dirs []string
-	for _, agent := range []string{filepath.Join(home, ".claude"), filepath.Join(home, ".agents"), codex} {
-		if info, err := os.Stat(agent); err == nil && info.IsDir() {
-			dirs = append(dirs, filepath.Join(agent, "skills", "mycelium"))
+type skillTarget struct {
+	dir    string
+	retire string
+}
+
+func skillTargets() []skillTarget {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	skillDir := func(agentHome string) string {
+		return filepath.Join(agentHome, "skills", "mycelium")
+	}
+	var targets []skillTarget
+	claude := filepath.Join(home, ".claude")
+	if skillHomeExists(claude) {
+		targets = append(targets, skillTarget{dir: skillDir(claude)})
+	}
+	codex := filepath.Join(home, ".codex")
+	if custom := os.Getenv("CODEX_HOME"); custom != "" && filepath.Clean(custom) != codex {
+		if skillHomeExists(custom) {
+			targets = append(targets, skillTarget{dir: skillDir(custom)})
+		}
+		return targets
+	}
+	shared := filepath.Join(home, ".agents")
+	if skillHomeExists(shared) || skillHomeExists(codex) {
+		targets = append(targets, skillTarget{dir: skillDir(shared), retire: skillDir(codex)})
+	}
+	return targets
+}
+
+func skillHomeExists(dir string) bool {
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+func retireSkill(ctx context.Context, out io.Writer, dir, preferred string, dry bool) error {
+	parent, err := os.Stat(filepath.Dir(dir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	preferredParent, err := os.Stat(filepath.Dir(preferred))
+	if err != nil && (!dry || !errors.Is(err, fs.ErrNotExist)) {
+		return err
+	}
+	if preferredParent != nil && os.SameFile(parent, preferredParent) {
+		return nil
+	}
+
+	var backups string
+	if !dry {
+		backups, err = skillBackupDir(dir)
+		if err != nil {
+			return err
+		}
+		lock, err := lockSkillRefresh(ctx, backups)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err := migrateSkillBackups(out, dir, backups, os.Rename); err != nil {
+			return err
 		}
 	}
-	return dirs
+	state, extra, err := inspectSkill(dir, nil)
+	if err != nil || state == "missing" {
+		return err
+	}
+	if state == "edited" || state == "unmanaged" {
+		fmt.Fprintf(out, "%s: kept legacy Codex skill because it is %s\n", dir, state)
+		return nil
+	}
+	if extra {
+		fmt.Fprintf(out, "%s: kept legacy Codex skill because it contains extra files\n", dir)
+		return nil
+	}
+	if dry {
+		fmt.Fprintf(out, "%s: move legacy Codex skill to a backup\n", dir)
+		return nil
+	}
+	backup := filepath.Join(backups, "retired-"+time.Now().UTC().Format("20060102T150405.000000000Z"))
+	if err := os.Rename(dir, backup); err != nil {
+		return fmt.Errorf("move legacy Codex skill %s to backup: %w", dir, err)
+	}
+	fmt.Fprintf(out, "%s: moved legacy Codex skill to %s\n", dir, backup)
+	return nil
 }
 
 func bundled() map[string][]byte {
