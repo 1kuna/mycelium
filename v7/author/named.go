@@ -559,14 +559,12 @@ func (n *named) arguments(command []string, start int) error {
 	return nil
 }
 
-// Only recognize output positions with a simple, balanced prefix. In
-// particular, a redirect inside a quoted script or here document is not
-// an output of the outer shell.
-const simpleShellWord = `(?:[^ \t\r\n'"\x60\\#;|&<>()]+|'[^'\n]*'|"(?:[^"\\\n]|\\.)*")`
-
-var inlineOutput = regexp.MustCompile(`^(?:(?:` + simpleShellWord + `|[ \t]+|\|)*(?:>>?|>\|)[ \t]*|(?:(?:` + simpleShellWord + `|[ \t]+|\|)*\|)?[ \t]*tee[ \t]+(?:-[a-zA-Z]+[ \t]+)*)['"]?$`)
-
 func (n *named) inlinePaths(text string, shell bool) (string, error) {
+	var outputs map[int]bool
+	var bodies [][2]int
+	if shell {
+		outputs, bodies = inlineOutputs(text)
+	}
 	var out strings.Builder
 	end := 0
 	for _, at := range shellWord.FindAllStringIndex(text, -1) {
@@ -574,6 +572,13 @@ func (n *named) inlinePaths(text string, shell bool) (string, error) {
 		word := text[start:stop]
 		out.WriteString(text[end:start])
 		end = stop
+		for len(bodies) > 0 && start >= bodies[0][1] {
+			bodies = bodies[1:]
+		}
+		if len(bodies) > 0 && start >= bodies[0][0] {
+			out.WriteString(word)
+			continue
+		}
 		whole := word == text && filepath.IsLocal(word)
 		output := false
 		if filepath.IsAbs(word) || strings.HasPrefix(filepath.ToSlash(word), "../") {
@@ -581,7 +586,7 @@ func (n *named) inlinePaths(text string, shell bool) (string, error) {
 			if !inside {
 				// The matcher may only have found a fragment of a quoted,
 				// escaped, or expanded path. Never stage that fragment.
-				before, after := text[:start], text[stop:]
+				after := text[stop:]
 				quote := byte(0)
 				if start > 0 && strings.ContainsRune("'\"", rune(text[start-1])) {
 					quote = text[start-1]
@@ -591,7 +596,7 @@ func (n *named) inlinePaths(text string, shell bool) (string, error) {
 					out.WriteString(word)
 					continue
 				}
-				output = shell && inlineOutput.MatchString(before)
+				output = outputs[start]
 			}
 		}
 		name, err := n.path(word, whole, output)

@@ -811,10 +811,11 @@ func TestInlinePathCompatibility(t *testing.T) {
 		inputs string
 		home   bool
 	}
-	for _, tc := range []struct {
+	type testCase struct {
 		name, program, script string
 		main, fixed           result
-	}{
+	}
+	cases := []testCase{
 		{"missing container path", "sh", "container-tool --workdir OUT/project",
 			result{"container-tool --workdir outside-logs/project", "", true},
 			result{"container-tool --workdir OUT/project", "", false}},
@@ -844,6 +845,9 @@ func TestInlinePathCompatibility(t *testing.T) {
 		{"here document", "sh", "cat <<'EOF'\nprintf ok > OUT/worker.log\nEOF\n",
 			result{"cat <<'EOF'\nprintf ok > outside-logs/worker.log\nEOF\n", "", true},
 			result{"cat <<'EOF'\nprintf ok > OUT/worker.log\nEOF\n", "", false}},
+		{"existing path in here document", "sh", "cat <<'EOF'\nOUT/data.json\nEOF\n",
+			result{"cat <<'EOF'\ndata.json\nEOF\n", "data.json", false},
+			result{"cat <<'EOF'\nOUT/data.json\nEOF\n", "", false}},
 		{"dynamic redirection", "sh", `printf ok > "OUT/$file"`,
 			result{"", "", false}, result{`printf ok > "OUT/$file"`, "", false}},
 		{"escaped file name", "sh", `cat OUT/private\ notes.txt`,
@@ -869,7 +873,27 @@ func TestInlinePathCompatibility(t *testing.T) {
 			result{"print(open('README').read())", "", false}, result{"print(open('README').read())", "", false}},
 		{"unsupported shell syntax", "fish", "for f in ROOT/README; cat $f; end",
 			result{"for f in README; cat $f; end", "", false}, result{"for f in README; cat $f; end", "", false}},
+	}
+	for _, redirect := range []struct{ name, program, script string }{
+		{"and", "sh", "true && printf hi > OUT/worker.log"},
+		{"semicolon", "sh", "printf setup; printf hi > OUT/worker.log"},
+		{"or", "sh", "false || printf hi > OUT/worker.log"},
+		{"pipeline", "sh", "printf hi | cat > OUT/worker.log"},
+		{"background", "sh", "true & printf hi > OUT/worker.log; wait"},
+		{"newline", "sh", "true\nprintf hi > OUT/worker.log"},
+		{"then", "sh", "if true; then printf hi > OUT/worker.log; fi"},
+		{"do", "sh", "for item in one; do printf hi > OUT/worker.log; done"},
+		{"subshell", "sh", "(printf hi > OUT/worker.log)"},
+		{"group", "sh", "{ printf hi > OUT/worker.log; }"},
+		{"append", "sh", "printf hi >> OUT/worker.log"},
+		{"stderr", "sh", "sh -c 'printf hi >&2' 2> OUT/worker.log"},
+		{"combined", "bash", "printf hi &> OUT/worker.log"},
+		{"after here document", "sh", "cat <<-'EOF' >/dev/null\n\tprintf \"body > /literal\n\tEOF\nprintf \"hi\" > OUT/worker.log"},
 	} {
+		want := result{strings.ReplaceAll(redirect.script, "OUT/worker.log", "outside-logs/worker.log"), "", true}
+		cases = append(cases, testCase{"redirect " + redirect.name, redirect.program, redirect.script, want, want})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			spell := strings.NewReplacer("ROOT", dir, "OUT", outside)
 			commands := [][]string{{tc.program, "-c", spell.Replace(tc.script)}}
@@ -898,6 +922,16 @@ func TestInlinePathCompatibility(t *testing.T) {
 				"nested shell checkout": "checkout", "checkout glob": "one", "checkout variable": "checkout",
 				"python inline checkout": "checkout\n",
 			}[tc.name]
+			wantLog := ""
+			if strings.HasPrefix(tc.name, "redirect ") {
+				run, wantLog = true, "hi"
+				if tc.name == "redirect semicolon" {
+					output = "setup"
+				}
+			}
+			if tc.name == "outer redirect" {
+				wantLog = "log"
+			}
 			if !run || t.Failed() {
 				return
 			}
@@ -927,8 +961,8 @@ func TestInlinePathCompatibility(t *testing.T) {
 			if got, err := cmd.CombinedOutput(); err != nil || string(got) != output {
 				t.Fatalf("worker output = %q, error = %v; want %q", got, err, output)
 			}
-			if tc.name == "outer redirect" {
-				if got, err := os.ReadFile(filepath.Join(worker, "outside-logs", "worker.log")); err != nil || string(got) != "log" {
+			if wantLog != "" {
+				if got, err := os.ReadFile(filepath.Join(worker, "outside-logs", "worker.log")); err != nil || string(got) != wantLog {
 					t.Fatalf("worker log = %q, error = %v", got, err)
 				}
 			}
