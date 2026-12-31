@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -45,53 +46,64 @@ func TestAMachineThatStopsAskingIsAway(t *testing.T) {
 	away(true, "it is later than ever")
 }
 
-func TestQueueDelayExcusesAwayButDoesNotRefreshPlacement(t *testing.T) {
-	e := newEnv(t)
-	e.cfg.Planner = pour.New()
-	e.reopen()
-	var job contract.Job
-	var start time.Time
-	func() {
-		e.q.planMu.Lock()
-		defer e.q.planMu.Unlock()
-		e.checkin("worker", "s1")
-		job = e.submit(spec("true"))
-		_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "worker", Session: "s1"})
-		gone()
-		start = e.clock.Now()
-		e.q.mu.Lock()
-		e.q.machines["worker"].period = busyPeriod
-		e.q.mu.Unlock()
-		e.clock.Advance(awayAfter + time.Second)
-	}()
-
-	must(t, e.q.TickAt(e.ctx, start))
-	waitState := func() contract.WaitState {
-		reply, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{job.ID}})
-		must(t, err)
-		if len(reply.Jobs) != 1 {
-			t.Fatalf("wait returned %d jobs", len(reply.Jobs))
+func TestQueueDelayChangesOnlyTheDisplayedReason(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		name, period := "missed sample", busyPeriod
+		if offline {
+			name, period = "offline idle worker", idlePeriod
 		}
-		return reply.Jobs[0]
-	}
-	e.q.mu.RLock()
-	m := e.q.machines["worker"]
-	away := m.away
-	view := e.q.machineView(m, e.clock.Now(), nil)
-	e.q.mu.RUnlock()
-	if away || e.q.checkinHints.away("worker", "s1", e.clock.Now()) || !view.QueueDelayed || view.Fresh || !view.Silent {
-		t.Fatalf("late queue treated old evidence as away or fresh: away=%t view=%+v", away, view)
-	}
-	if got := waitState(); got.State != contract.StateQueued || got.Reason != contract.ReasonQueueDelayed {
-		t.Fatalf("job did not wait for fresh evidence: state=%s reason=%s", got.State, got.Reason)
-	}
-	e.clock.Advance(awayAfter + time.Second)
-	e.tick()
-	if !e.q.checkinHints.away("worker", "s1", e.clock.Now()) {
-		t.Fatal("the worker's own absence did not count")
-	}
-	if got := waitState(); got.Reason != contract.ReasonMachineSilent {
-		t.Fatalf("a later absence was excused: %s", got.Reason)
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = pour.New()
+			e.reopen()
+			var job contract.Job
+			var scheduled time.Time
+			func() {
+				e.q.planMu.Lock()
+				defer e.q.planMu.Unlock()
+				_, err := e.q.SetPolicy(e.ctx, []byte("version: 1\nprojects: {p: {allowed_machines: [worker]}}\n"), 0)
+				must(t, err)
+				e.checkin("worker", "s1")
+				e.checkin("peer", "s1")
+				e.checkin("other", "s1")
+				if offline {
+					_, disconnect := e.q.WatchCheckin(contract.WorkerSession{Machine: "worker", Session: "s1"})
+					disconnect()
+				}
+				job = e.submit(spec("true"))
+				e.q.mu.Lock()
+				e.q.machines["worker"].period = period
+				e.q.mu.Unlock()
+				e.clock.Advance(time.Second)
+				scheduled = e.clock.Now()
+				e.clock.Advance(awayAfter + time.Second)
+			}()
+
+			must(t, e.q.TickAt(e.ctx, scheduled))
+			e.q.mu.RLock()
+			m := e.q.machines["worker"]
+			away, allowance := m.away, m.allowance()
+			fresh := e.q.machineView(m, e.clock.Now(), nil).Fresh
+			planned := e.q.plan.Reasons[job.ID].Code
+			e.q.mu.RUnlock()
+			if offline && (allowance <= 7*time.Second || !away) || fresh || planned != contract.ReasonMachineSilent {
+				t.Fatalf("placement changed: away=%t allowance=%s fresh=%t reason=%s", away, allowance, fresh, planned)
+			}
+			want := contract.ReasonQueueDelayed
+			if offline {
+				want = contract.ReasonMachineSilent
+			}
+			reply, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{job.ID}})
+			must(t, err)
+			if len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateQueued || reply.Jobs[0].Reason != want {
+				t.Fatalf("waiting for %s: %+v", want, reply.Jobs)
+			}
+			view, err := e.q.View(e.ctx)
+			must(t, err)
+			if got := view.Plan.Reasons[job.ID].Code; got != want {
+				t.Fatalf("displayed reason = %s, want %s", got, want)
+			}
+		})
 	}
 }
 
@@ -229,6 +241,9 @@ func standbyWithCopy(t *testing.T, newGeneration bool) {
 		t.Fatal(err)
 	}
 	e.tick()
+	if _, err := e.q.FetchPrefetch(e.ctx, contract.PrefetchRequest{Machine: "b", Session: "s1", Ledger: "l", Job: id + "@1"}); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("old hint after standby reassignment: %v", err)
+	}
 	if b, c := in("b", nil).Prefetch, in("c", have).Prefetch; b != "" || c != "" {
 		t.Fatalf("one has it all, yet b fetches %q, c %q", b, c)
 	}

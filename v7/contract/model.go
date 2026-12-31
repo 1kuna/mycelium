@@ -1409,7 +1409,6 @@ type MachineView struct {
 	Role         string            // node | services | interactive
 	Fresh        bool              // an accepted report from this queue session is still on time
 	Silent       bool              // past the check-in deadline or declared lost
-	QueueDelayed bool              `json:",omitempty"` // a queue delay overlapped this machine's missed deadline
 	Lost         bool              // the queue has declared the machine lost, beyond a late check-in
 	Allowance    time.Duration     // measured check-in allowance: bounds waits on this machine's next report
 	Off          string            // non-empty: operator maintenance reason (whole host)

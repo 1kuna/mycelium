@@ -21,11 +21,10 @@ import (
 // Only an outstanding wait holds memory. Missing a hint costs at most
 // the usual check-in interval. A late disconnect cannot remove a new wait.
 type checkinHints struct {
-	waits          sync.Map
-	mu             sync.Mutex
-	present        map[string]*presence // by machine
-	now            func() time.Time     // the system's when nil
-	delayedThrough time.Time
+	waits   sync.Map
+	mu      sync.Mutex
+	present map[string]*presence // by machine
+	now     func() time.Time     // the system's when nil
 }
 
 func (h *checkinHints) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
@@ -2124,6 +2123,12 @@ func (q *Queue) prefetchable(j *store.Job, machine string) bool {
 // FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
 func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
 	q.mu.RLock()
+	// An event can expose the commit before its changes are installed.
+	// A reader after that event must not see the previous authorization.
+	if w := q.pending; w != nil && w.baseSeq < q.eventCursor() {
+		q.mu.RUnlock()
+		return contract.PrefetchInputs{}, contract.ErrStale
+	}
 	id, standing := standbyJob(r.Job)
 	m, j := q.machines[r.Machine], q.jobs[id]
 	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) ||

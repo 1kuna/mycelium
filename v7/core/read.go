@@ -646,7 +646,25 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if q.planPolicyRevision != q.policy.Revision {
 		r.VariantAdvice = nil
 	}
+	q.displayPlacementReason(r, q.clock.Now())
 	return r
+}
+
+// displayPlacementReason labels only a machine that missed its sample deadline
+// during a queue delay. The planner and worker loss logic use the original facts.
+func (q *Queue) displayPlacementReason(r *contract.Reason, now time.Time) {
+	m := q.machines[r.Machine]
+	if r.Code != contract.ReasonMachineSilent || m == nil || m.lost || m.away || m.lastSeen.IsZero() {
+		return
+	}
+	allowance := m.allowance()
+	deadline := m.lastSeen.Add(allowance)
+	if now.After(deadline) && !deadline.Before(q.mu.lateFrom) && !deadline.After(q.mu.lateTo) && now.Sub(q.mu.lateTo) <= allowance {
+		r.Code = contract.ReasonQueueDelayed
+		r.Clears = "the queue receives a fresh worker check-in"
+		r.Next = "wait for the queue to catch up"
+		r.Detail = "the queue was late and needs a fresh worker check-in"
+	}
 }
 
 // late says what holds up an attempt that ended, or was told to, and should
@@ -752,6 +770,22 @@ func (q *Queue) readView(ctx context.Context, project func(time.Time, uint64, fu
 // owns an immutable reconstruction at the named command base.
 func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]bool) {
 	v := contract.View{OpenedAt: q.openedAt, At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
+	var reasons map[string]contract.Reason
+	for id, reason := range q.plan.Reasons {
+		if reason.Code != contract.ReasonMachineSilent {
+			continue
+		}
+		q.displayPlacementReason(&reason, now)
+		if reason.Code == contract.ReasonQueueDelayed {
+			if reasons == nil {
+				reasons = maps.Clone(q.plan.Reasons)
+			}
+			reasons[id] = reason
+		}
+	}
+	if reasons != nil {
+		v.Plan.Reasons = reasons
+	}
 	// Look up kinds after unlock without exposing the evidence IDs or
 	// reading a newer policy. Writers replace the whole slice.
 	rows := q.approvals

@@ -208,6 +208,8 @@ func (m *queueLock) wait(line *[]chan struct{}) {
 	m.state.Lock()
 }
 
+var slowDecisions slowlog.Logger
+
 func (m *queueLock) Unlock() {
 	ended := m.now()
 	if _, real := m.clock.(contract.SystemClock); real {
@@ -236,7 +238,7 @@ func (m *queueLock) Unlock() {
 		} else if wrote {
 			outcome = "committed"
 		}
-		slowlog.Printf("queue: slow decision operation=%s total=%s turn_wait=%s writer_wait=%s commit=%s outcome=%s",
+		slowDecisions.Printf("queue: slow decision operation=%s total=%s turn_wait=%s writer_wait=%s commit=%s outcome=%s",
 			decisionOperation(), total.Round(time.Millisecond), wait.Round(time.Millisecond), timing.WriterWait.Round(time.Millisecond), timing.Commit.Round(time.Millisecond), outcome)
 	}
 }

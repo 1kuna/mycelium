@@ -608,9 +608,6 @@ func (p *pass) blockOf(m *machine) (*contract.Reason, bool) {
 	switch {
 	case v.Off != "":
 		r = v.MaintenanceReason(nil, v.Off)
-	case v.QueueDelayed && !v.Fresh && !v.Lost:
-		refreshing = true
-		r = p.reason(contract.ReasonQueueDelayed, v.ID, &soon, "the queue was late and needs a fresh worker check-in")
 	case v.Silent || !v.Fresh:
 		refreshing = true
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")

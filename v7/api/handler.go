@@ -109,12 +109,14 @@ type failure struct {
 
 func (f *failure) Unwrap() http.ResponseWriter { return f.ResponseWriter }
 
+var slowPings slowlog.Logger
+
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/api/ping" {
 		started := time.Now()
 		defer func() {
 			if took := time.Since(started); took >= slowlog.Threshold {
-				slowlog.Printf("api: slow %s elapsed=%s waiting=%d releases=%d", contract.RoutePing,
+				slowPings.Printf("api: slow %s elapsed=%s waiting=%d releases=%d", contract.RoutePing,
 					took.Round(time.Millisecond), s.prog.waiting.Load(), s.prog.releases.Load())
 			}
 		}()
