@@ -1608,10 +1608,12 @@ need attention. The installer stages the complete new bundle before moving
 the old folder into the agent's backup directory under
 `~/.local/share/mycelium/skill-backups/`, outside the skill search path.
 Legacy replacement folders with a valid Mycelium marker move there on
-refresh. Retired pages leave the active copy with the backup. A managed copy with
-edits or extra files requires an explicit `--replace`. The installer keeps
-the newest automatic backup and preserves any older backup with local
-changes. Backups from explicit replacements stay until you remove them.
+refresh. Retired pages leave the active copy with the backup. Changed or
+missing bundled files require an explicit `--replace`. Extra files move
+with the old copy to a permanent backup, and the installer prints its path.
+Finder's `.DS_Store` files and Python's `__pycache__` directories do not
+affect refresh or backup retention. The installer keeps the newest automatic
+backup, and backups from explicit replacements stay until you remove them.
 
 Worker updates run under service accounts and leave agent folders alone.
 Check other accounts, computers and custom folders separately.

@@ -48,6 +48,19 @@ func TestSkillStatusReportsUnreadablePath(t *testing.T) {
 	}
 }
 
+func TestSkillStatusAndDryRunDoNotWrite(t *testing.T) {
+	home := useSkillTestHome(t)
+	dir := filepath.Join(home, ".agents", "skills", "mycelium")
+	for _, args := range [][]string{{"status", "--json", dir}, {"install", "--replace", "--dry-run", dir}} {
+		if err := skill(t.Context(), stdio{out: io.Discard, err: io.Discard}, args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+		t.Fatalf("status or dry run wrote to home: %v (%v)", entries, err)
+	}
+}
+
 func TestSkillRefreshBacksUpWholeFolder(t *testing.T) {
 	useSkillTestHome(t)
 	dir := filepath.Join(t.TempDir(), "skills", "mycelium")
@@ -132,6 +145,47 @@ func TestSkillRefreshKeepsLateEdits(t *testing.T) {
 	checkSkillFile(t, saved[0], "SKILL.md", "edited during refresh")
 }
 
+func TestSkillRefreshWithExtraFiles(t *testing.T) {
+	useSkillTestHome(t)
+	for _, personal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("personal files %t", personal), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "mycelium")
+			old := map[string][]byte{"SKILL.md": []byte("old"), "scripts/helper.py": []byte("old helper")}
+			next := map[string][]byte{"SKILL.md": []byte("next")}
+			if err := installSkill(t.Context(), io.Discard, dir, old, false, false, os.Rename); err != nil {
+				t.Fatal(err)
+			}
+			writeTestSkillFile(t, dir, ".DS_Store", "Finder metadata")
+			if err := os.Mkdir(filepath.Join(dir, "scripts", "__pycache__"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeTestSkillFile(t, dir, "scripts/__pycache__/helper.pyc", "Python bytecode")
+			if personal {
+				writeTestSkillFile(t, dir, "scripts/personal.md", "my notes")
+			}
+			var out bytes.Buffer
+			if err := installSkill(t.Context(), &out, dir, next, false, false, os.Rename); err != nil {
+				t.Fatal(err)
+			}
+			checkSkillFile(t, dir, "SKILL.md", "next")
+			if err := installSkill(t.Context(), io.Discard, dir, old, false, false, os.Rename); err != nil {
+				t.Fatal(err)
+			}
+			saved := skillBackups(t, dir, "saved-")
+			if !personal {
+				if len(saved) != 0 || strings.Contains(out.String(), "extra files") {
+					t.Fatalf("ignorable extras triggered retention: %v, %q", saved, out.String())
+				}
+				return
+			}
+			if len(saved) != 1 || !strings.Contains(out.String(), "saved previous copy with extra files in "+saved[0]) {
+				t.Fatalf("personal file backup: %v, %q", saved, out.String())
+			}
+			checkSkillFile(t, saved[0], "scripts/personal.md", "my notes")
+		})
+	}
+}
+
 func TestSkillRefreshCanRetryAfterEachRename(t *testing.T) {
 	useSkillTestHome(t)
 	t.Run("while staging", func(t *testing.T) {
@@ -171,17 +225,14 @@ func TestSkillRefreshCanRetryAfterEachRename(t *testing.T) {
 				}
 			}
 			interrupted := errors.New("interrupted")
+			restoreFailed := errors.New("restore failed")
 			moves := 0
 			rename := func(from, to string) error {
 				moves++
 				switch {
-				case moves == step:
-					return interrupted
-				case step == 3 && moves == 2:
-					// Both moves finished, but backup housekeeping did not.
-					if err := os.Rename(from, to); err != nil {
-						return err
-					}
+				case step == 3 && moves == 3:
+					return restoreFailed
+				case moves == step || moves == 2 && step == 3:
 					return interrupted
 				}
 				return os.Rename(from, to)
@@ -190,10 +241,15 @@ func TestSkillRefreshCanRetryAfterEachRename(t *testing.T) {
 				t.Fatalf("interrupt: %v", err)
 			} else if step == 1 && !strings.Contains(err.Error(), "move existing skill") {
 				t.Fatalf("failed rename was not identified: %v", err)
+			} else if step == 3 && !errors.Is(err, restoreFailed) {
+				t.Fatalf("failed restore was not reported: %v", err)
 			}
 			state, err := skillState(dir, last)
-			if expected := []string{"outdated", "missing", "current"}[step-1]; err != nil || state != expected {
+			if expected := []string{"outdated", "outdated", "missing"}[step-1]; err != nil || state != expected {
 				t.Fatalf("after interruption got %q (%v), expected %q", state, err, expected)
+			}
+			if step == 2 {
+				checkSkillFile(t, dir, "SKILL.md", "next")
 			}
 			if err := installSkill(t.Context(), io.Discard, dir, last, false, false, os.Rename); err != nil {
 				t.Fatal(err)
@@ -310,6 +366,12 @@ func TestSkillRefreshMigratesOnlyVerifiedSiblingBackups(t *testing.T) {
 	wrongName := dir + ".replaced-manual"
 	if err := writeSkill(wrongName, want); err != nil {
 		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"status", dir}, {"install", "--dry-run", dir}} {
+		if err := skill(t.Context(), stdio{out: io.Discard, err: io.Discard}, args); err != nil {
+			t.Fatal(err)
+		}
+		checkSkillFile(t, legacy, "SKILL.md", "user edit")
 	}
 	if err := installSkill(t.Context(), io.Discard, dir, want, false, false, os.Rename); err != nil {
 		t.Fatal(err)

@@ -158,7 +158,7 @@ func installSkill(ctx context.Context, out io.Writer, dir string, want map[strin
 			return err
 		}
 	}
-	state, err := skillState(dir, want)
+	state, extra, err := inspectSkill(dir, want)
 	if err != nil {
 		return err
 	}
@@ -184,19 +184,34 @@ func installSkill(ctx context.Context, out io.Writer, dir string, want map[strin
 		if err := os.Chmod(stage, 0o755); err != nil {
 			return err
 		}
+		var backup string
 		if state != "missing" {
 			prefix := "auto-"
 			if replace {
 				prefix = "replaced-"
+			} else if extra {
+				prefix = "saved-"
 			}
-			backup := filepath.Join(backups, prefix+time.Now().UTC().Format("20060102T150405.000000000Z"))
+			backup = filepath.Join(backups, prefix+time.Now().UTC().Format("20060102T150405.000000000Z"))
 			if err := rename(dir, backup); err != nil {
 				return fmt.Errorf("move existing skill %s to backup: %w", dir, err)
 			}
-			fmt.Fprintf(out, "%s: saved previous copy in %s\n", dir, backup)
 		}
 		if err := rename(stage, dir); err != nil {
-			return fmt.Errorf("publish staged skill %s: %w", dir, err)
+			publishErr := fmt.Errorf("publish staged skill %s: %w", dir, err)
+			if backup != "" {
+				if err := rename(backup, dir); err != nil {
+					return errors.Join(publishErr, fmt.Errorf("restore previous skill from %s: %w", backup, err))
+				}
+			}
+			return publishErr
+		}
+		if backup != "" {
+			if extra && !replace {
+				fmt.Fprintf(out, "%s: saved previous copy with extra files in %s\n", dir, backup)
+			} else {
+				fmt.Fprintf(out, "%s: saved previous copy in %s\n", dir, backup)
+			}
 		}
 	}
 	return trimSkillBackups(backups)
@@ -267,7 +282,7 @@ func migrateSkillBackups(out io.Writer, dir, backups string, rename func(string,
 		}
 		rec, err := readSkillRecord(root)
 		root.Close()
-		if err != nil || !legacySkillRecord(rec) {
+		if err != nil || !validSkillRecord(rec) {
 			continue
 		}
 		to := filepath.Join(backups, "replaced-legacy-"+stamp)
@@ -282,7 +297,7 @@ func migrateSkillBackups(out io.Writer, dir, backups string, rename func(string,
 	return nil
 }
 
-func legacySkillRecord(rec skillRecord) bool {
+func validSkillRecord(rec skillRecord) bool {
 	if rec.Version == "" || rec.Files["SKILL.md"] == "" {
 		return false
 	}
@@ -349,11 +364,11 @@ func trimSkillBackups(dir string) error {
 			newest = false
 			continue
 		}
-		state, err := skillState(filepath.Join(dir, name), nil)
+		state, extra, err := inspectSkill(filepath.Join(dir, name), nil)
 		if err != nil {
 			return err
 		}
-		if state == "edited" || state == "unmanaged" {
+		if state == "edited" || state == "unmanaged" || extra {
 			if err := root.Rename(name, "saved-"+strings.TrimPrefix(name, "auto-")); err != nil {
 				return err
 			}
@@ -366,41 +381,42 @@ func trimSkillBackups(dir string) error {
 	return nil
 }
 
-// A folder is eligible for automatic replacement only if it still contains
-// exactly the files the marker describes. Unknown files, missing files and
-// symlinks all require an explicit replacement.
 func skillState(dir string, want map[string][]byte) (string, error) {
+	state, _, err := inspectSkill(dir, want)
+	return state, err
+}
+
+// A folder is eligible for automatic replacement if the files in its marker
+// are intact. A second result flags extra files that need a permanent backup.
+func inspectSkill(dir string, want map[string][]byte) (string, bool, error) {
 	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "missing", nil
+		return "missing", false, nil
 	}
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !info.IsDir() {
-		return "unmanaged", nil
+		return "unmanaged", false, nil
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer root.Close()
 	rec, err := readSkillRecord(root)
-	if err != nil {
-		return "unmanaged", nil
+	if err != nil || !validSkillRecord(rec) {
+		return "unmanaged", false, nil
 	}
 	dirs := map[string]bool{".": true}
 	for name := range rec.Files {
-		if !fs.ValidPath(name) || name == "." || name == skillMarker {
-			return "unmanaged", nil
-		}
 		for parent := path.Dir(name); !dirs[parent]; parent = path.Dir(parent) {
 			dirs[parent] = true
 		}
 	}
 	count := 0
-	edited := false
+	edited, extra := false, false
 	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -409,31 +425,44 @@ func skillState(dir string, want map[string][]byte) (string, error) {
 			return nil
 		}
 		sum, managed := rec.Files[name]
-		if managed && entry.Type().IsRegular() {
-			data, err := root.ReadFile(name)
-			if err == nil && digest(data) == sum {
-				count++
-				return nil
+		if managed {
+			if entry.Type().IsRegular() {
+				data, err := root.ReadFile(name)
+				if err == nil && digest(data) == sum {
+					count++
+					return nil
+				}
 			}
+			edited = true
+			return fs.SkipAll
 		}
-		edited = true
-		return fs.SkipAll
+		if entry.IsDir() && entry.Name() == "__pycache__" {
+			return fs.SkipDir
+		}
+		if entry.Name() == ".DS_Store" && entry.Type().IsRegular() {
+			return nil
+		}
+		extra = true
+		if entry.IsDir() {
+			return fs.SkipDir
+		}
+		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if edited || count != len(rec.Files) {
-		return "edited", nil
+		return "edited", extra, nil
 	}
 	if len(rec.Files) == len(want) {
 		for name, data := range want {
 			if rec.Files[name] != digest(data) {
-				return "outdated", nil
+				return "outdated", extra, nil
 			}
 		}
-		return "current", nil
+		return "current", extra, nil
 	}
-	return "outdated", nil
+	return "outdated", extra, nil
 }
 
 func readSkillRecord(root *os.Root) (skillRecord, error) {
