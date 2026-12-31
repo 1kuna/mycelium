@@ -22,10 +22,32 @@ entries:
             platform: cpu
         outputs:
             gate-result.txt: results
+            gate-packages.json: results
+            gate-piece.json: results
+        pieces:
+            - key: dev
+              args: [dev]
+            - key: files
+              args: [files]
+            - key: core
+              args: [core]
+            - key: runtime
+              args: [runtime]
+            - key: worker
+              args: [worker]
+            - key: scenario
+              args: [scenario]
+            - key: standby
+              args: [standby]
+            - key: other
+              args: [other]
+            - key: checks
+              args: [checks]
         run:
             command:
                 - bash
                 - scripts/gate-profile.sh
+                - full-piece
             env:
                 GOMAXPROCS: "2"
             memory_gb: 6

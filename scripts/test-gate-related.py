@@ -49,6 +49,9 @@ class SelectorTests(unittest.TestCase):
         for path, suite in (("scripts/dev.py", "@dev"),
                             ("skills/mycelium/scripts/go-cache-seed.py", "@go-cache-seed"),
                             ("examples/quickstart.yaml", "@python-client"),
+                            ("docs/START-HERE.md", "@python-client"),
+                            ("docs/environments.md", "@python-client"),
+                            ("docs/environments.md", "@go-cache-seed"),
                             ("docs/v7/pipelines.md", "v7/author")):
             with self.subTest(path=path):
                 self.assertIn(suite, self.selection([path]))
@@ -125,8 +128,8 @@ class PullRequestSelectorTests(unittest.TestCase):
     def test_embedded_skill_reaches_go_consumers_and_executable_guides_reach_python(self):
         self.assertEqual(self.selection("skills/mycelium/SKILL.md"),
                          ["skills", "v7/cli", "v7/cmd", "v7/dev", "v7/scenario"])
-        self.assertEqual(self.selection("skills/mycelium/references/quickstart.md"),
-                         ["@python-client", "skills", "v7/cli", "v7/cmd", "v7/dev", "v7/scenario"])
+        self.assertEqual(self.selection("docs/START-HERE.md"), ["@python-client"])
+        self.assertEqual(self.selection("docs/environments.md"), ["@python-client"])
         self.assertEqual(self.selection("v7/cli/cli_test.go"), ["v7/cli"])
 
     def test_schemas_follow_imports_and_direct_fixture_readers(self):

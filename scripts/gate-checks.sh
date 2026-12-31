@@ -20,6 +20,7 @@ case "$mode" in
     fi
     ;;
   full) [[ $# == 1 ]] || usage ;;
+  full-piece) shift; [[ $# -ge 1 && -n ${GATE_PACKAGE_REPORT:-} ]] || usage ;;
   release) shift; [[ $# -gt 0 ]] || usage ;;
   release-real-mac) [[ $# == 1 && $(uname -s) == Darwin ]] || usage ;;
   release-linux) [[ $(uname -s) == Linux ]] || usage ;;
@@ -127,6 +128,13 @@ go_deadcode() {
 go_tests() {
   go test -race -count=1 -timeout=1h -p=1 -json ${test_io[@]+"${test_io[@]}"} "$@" | python3 "$repo/scripts/gate-test-output.py"
 }
+go_piece_tests() {
+  go test -race -count=1 -timeout=1h -p=1 -json ${test_io[@]+"${test_io[@]}"} -vet=off "$@" |
+    python3 "$repo/scripts/gate-test-output.py" --package-report "$GATE_PACKAGE_REPORT" --plan gate-full-plan.json "$@"
+}
+full_plan() {
+  python3 scripts/gate_full_plan.py packages gate-full-plan.json "$1" > "$scratch/full-packages"
+}
 python_tests() {
   PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest discover -s clients/python/tests
 }
@@ -142,6 +150,24 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 ' "$repo/scripts/test-myce-ci.py" --dev "$scratch/myce"
 }
 
+if [[ $mode == full-piece ]]; then
+  step full-plan full_plan "$@"
+  [[ $status == 0 ]] || exit "$status"
+  if [[ $1 != checks ]]; then
+    packages=()
+    while IFS= read -r package; do
+      packages+=("$package")
+    done < "$scratch/full-packages"
+    if [[ ${#packages[@]} == 0 ]]; then
+      printf '{}\n' > "$GATE_PACKAGE_REPORT"
+    else
+      step go-tests go_piece_tests "${packages[@]}"
+    fi
+    exit "$status"
+  fi
+  printf '{}\n' > "$GATE_PACKAGE_REPORT"
+fi
+
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
 step agent-usage-regressions python3 scripts/test-agent-usage.py
@@ -154,10 +180,12 @@ if [[ -x $scratch/myce ]]; then
 fi
 step vet go vet ./...
 step deadcode go_deadcode
-if [[ $mode == full ]]; then
+if [[ $mode == full || $mode == full-piece ]]; then
   step dev-regressions python3 scripts/test-dev.py
   step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
-  step go-tests go_tests -vet=off ./...
+  if [[ $mode == full ]]; then
+    step go-tests go_tests -vet=off ./...
+  fi
   step python-client python_tests
   step ci-listener-regressions ci_listener_tests
 else
