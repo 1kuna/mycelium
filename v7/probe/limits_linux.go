@@ -3,86 +3,96 @@ package probe
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
 )
 
-func resourcesFor(slice string, ram contract.Pool, live bool) resources {
-	groups, note := runtime.JobCgroups(slice)
-	return limitResources(ram, goruntime.NumCPU(), groups, note, live)
+type resourceLimits struct {
+	mu   sync.Mutex
+	last map[string]string
 }
 
-// Start with the host readings. An unreadable controller can't prevent the
-// worker from registering or reporting what it can still measure.
-func limitResources(ram contract.Pool, cores int, groups []string, note string, live bool) resources {
+func (l *resourceLimits) read(slice string, ram contract.Pool, live bool) resources {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	groups, note := runtime.JobCgroups(slice)
+	return l.measure(ram, goruntime.NumCPU(), groups, note, live)
+}
+
+func (l *resourceLimits) measure(ram contract.Pool, cores int, groups []string, note string, live bool) resources {
 	r := resources{ram: ram, cores: cores}
 	hostRawFree := ram.FreeBytes - min(ram.FreeBytes, ram.ReclaimableBytes)
 	rawFree := hostRawFree
-	var missing []string
-	read := func(group, name string) string {
-		value, err := os.ReadFile(filepath.Join(group, name))
-		text := strings.TrimSpace(string(value))
-		if err == nil && text == "" || err != nil && !errors.Is(err, os.ErrNotExist) {
-			missing = append(missing, name)
-		}
-		return text
+	if l.last == nil {
+		l.last = make(map[string]string)
 	}
+	var missing []string
 	for _, group := range groups {
-		if value := read(group, "cpuset.cpus.effective"); value != "" {
-			if count := cpuCount(value); count > 0 {
-				r.cores = min(r.cores, count)
+		read := func(name string, valid func(string) bool) (string, bool) {
+			path := filepath.Join(group, name)
+			value, err := os.ReadFile(path)
+			text := strings.TrimSpace(string(value))
+			if err == nil && valid(text) {
+				l.last[path] = text
+				return text, true
 			}
-		}
-		if value := read(group, "cpu.max"); value != "" {
-			q, period, ok := strings.Cut(value, " ")
-			quota, qe := strconv.ParseUint(q, 10, 64)
-			p, pe := strconv.ParseUint(strings.TrimSpace(period), 10, 64)
-			switch {
-			case ok && q == "max":
-			case !ok || qe != nil || pe != nil || quota == 0 || p == 0:
-				missing = append(missing, "cpu.max")
-			default:
-				cap := float64(quota) / float64(p)
-				if cap < float64(cores) && (r.quota == 0 || cap < r.quota) {
-					r.quota = cap
-					r.cores = min(r.cores, int(cap))
-				}
+			last, known := l.last[path]
+			if known || !errors.Is(err, os.ErrNotExist) {
+				missing = append(missing, name)
 			}
+			return last, false
 		}
-		value := read(group, "memory.max")
-		if value == "" || value == "max" {
+		cpus, _ := read("cpuset.cpus.effective", func(value string) bool { return cpuCount(value) > 0 })
+		if count := cpuCount(cpus); count > 0 {
+			r.cores = min(r.cores, count)
+		}
+		quota, _ := read("cpu.max", func(value string) bool { return cpuQuota(value) >= 0 })
+		if cap := cpuQuota(quota); cap > 0 && cap < float64(cores) && (r.quota == 0 || cap < r.quota) {
+			r.quota = cap
+			r.cores = min(r.cores, int(cap))
+		}
+		maximum, fresh := read("memory.max", func(value string) bool { return value == "max" || byteCount(value) })
+		if maximum == "" || maximum == "max" {
 			continue
 		}
-		limit, err := strconv.ParseUint(value, 10, 64)
-		if err != nil {
-			missing = append(missing, "memory.max")
-			continue
-		}
+		limit, _ := strconv.ParseUint(maximum, 10, 64)
 		r.ram.CapacityBytes = min(r.ram.CapacityBytes, limit)
 		if !live {
 			continue
 		}
-		used, err := strconv.ParseUint(read(group, "memory.current"), 10, 64)
-		if err != nil {
-			missing = append(missing, "memory.current")
+		if !fresh {
+			r.ram.FreeBytes, rawFree = 0, 0
 			continue
 		}
+		current, fresh := read("memory.current", byteCount)
+		if !fresh {
+			missing = append(missing, "memory.current")
+			r.ram.FreeBytes, rawFree = 0, 0
+			continue
+		}
+		used, _ := strconv.ParseUint(current, 10, 64)
+		minimum, _ := read("memory.min", byteCount)
+		protected, _ := strconv.ParseUint(minimum, 10, 64)
 		stats, err := runtime.CgroupCounters(group, "memory.stat")
+		var clean uint64
 		if err != nil {
 			missing = append(missing, "memory.stat")
-			continue
+		} else {
+			// File LRUs exclude shmem and unevictable pages. Dirty, writeback,
+			// and protected pages cannot be counted as available for jobs.
+			file := contract.AddBytes(stats["active_file"], stats["inactive_file"])
+			unavailable := contract.AddBytes(protected, contract.AddBytes(stats["file_dirty"], stats["file_writeback"]))
+			clean = file - min(file, unavailable)
 		}
-		// File LRUs exclude shmem and unevictable pages. Dirty and writeback
-		// pages cannot be reclaimed at once. Don't credit those as headroom.
-		file := contract.AddBytes(stats["active_file"], stats["inactive_file"])
-		clean := file - min(file, contract.AddBytes(stats["file_dirty"], stats["file_writeback"]))
 		usedWithoutCache := used - min(used, clean)
 		r.ram.FreeBytes = min(r.ram.FreeBytes, limit-min(limit, usedWithoutCache))
 		rawFree = min(rawFree, limit-min(limit, used))
@@ -96,7 +106,7 @@ func limitResources(ram contract.Pool, cores int, groups []string, note string, 
 		if note != "" {
 			note += "; "
 		}
-		note += "could not read cgroup " + strings.Join(slices.Compact(missing), ", ") + "; using readable limits and host readings"
+		note += "could not read cgroup " + strings.Join(slices.Compact(missing), ", ")
 	}
 	if r.quota > 0 && r.quota < 1 {
 		if note != "" {
@@ -106,6 +116,27 @@ func limitResources(ram contract.Pool, cores int, groups []string, note string, 
 	}
 	r.warning = note
 	return r
+}
+
+func byteCount(value string) bool {
+	_, err := strconv.ParseUint(value, 10, 64)
+	return err == nil
+}
+
+func cpuQuota(value string) float64 {
+	q, period, ok := strings.Cut(value, " ")
+	p, err := strconv.ParseUint(strings.TrimSpace(period), 10, 64)
+	if !ok || err != nil || p == 0 {
+		return -1
+	}
+	if q == "max" {
+		return 0
+	}
+	quota, err := strconv.ParseUint(q, 10, 64)
+	if err != nil || quota == 0 {
+		return -1
+	}
+	return float64(quota) / float64(p)
 }
 
 func cpuCount(list string) int {
@@ -122,6 +153,9 @@ func cpuCount(list string) int {
 			if err != nil || b < a {
 				return 0
 			}
+		}
+		if b-a >= math.MaxInt-count {
+			return 0
 		}
 		count += b - a + 1
 	}

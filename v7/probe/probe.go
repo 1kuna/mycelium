@@ -50,6 +50,7 @@ type local struct {
 	owner    pauses
 	here     bool
 	pressure pressureReading
+	limits   resourceLimits
 }
 
 func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
@@ -95,7 +96,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	if err != nil {
 		return contract.Inventory{}, err
 	}
-	limits := resourcesFor(p.cfg.Slice, contract.Pool{CapacityBytes: ram}, false)
+	limits := p.limits.read(p.cfg.Slice, contract.Pool{CapacityBytes: ram}, false)
 	inv := contract.Inventory{
 		LogicalCPUs: limits.cores,
 		CPUQuota:    limits.quota,
@@ -230,9 +231,6 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 		idle = p.cpu.idle(cpuTicks{busy, all}, s.At)
 	}
 	s.FreeCPUs = float64(min(inv.LogicalCPUs, limits.cores)) * idle
-	if limits.quota > 0 && limits.quota < 1 {
-		s.FreeCPUs = 0 // the queue requires a whole processor for placement
-	}
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	if !s.CPUTo.IsZero() {
 		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs}
@@ -305,7 +303,7 @@ func (p *local) memory(ctx context.Context, attempts []contract.Process) (contra
 	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
 	s.At = time.Now() // no later than the reading, which what ended before it must show in
 	host, err := hostMemory()
-	limits := resourcesFor(p.cfg.Slice, host, true)
+	limits := p.limits.read(p.cfg.Slice, host, true)
 	s.ResourceWarning = limits.warning
 	if limits.cores != inv.LogicalCPUs || limits.quota != inv.CPUQuota ||
 		limits.ram.CapacityBytes != 0 && limits.ram.CapacityBytes != inv.RAMBytes {

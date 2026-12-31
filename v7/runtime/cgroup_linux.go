@@ -269,31 +269,45 @@ func ownCgroup() (string, error) {
 	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
 }
 
-// JobCgroups lists visible cgroup v2 ancestors, starting at the jobs slice
-// if it exists. Before installation or while the holder is absent, jobs
-// resource reporting can still use the worker's cgroup.
+// JobCgroups lists visible cgroup v2 ancestors, starting where jobs launch.
+// A missing jobs unit can be recreated at launch, so its visible parents still
+// apply while the separate worker unit's own cap does not.
 func JobCgroups(slice string) ([]string, string) {
-	var note string
+	const unavailable = "cgroup v2 limits unavailable; using host readings"
+	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); err != nil {
+		return nil, unavailable
+	}
 	group := filepath.Join(cgroupRoot, slice)
-	if filepath.IsAbs(slice) && within(cgroupRoot, slice) {
+	var note string
+	switch {
+	case slice == "" || isUnit(slice):
+		self, err := ownCgroup()
+		if err != nil {
+			return nil, unavailable
+		}
+		group = self
+		if isUnit(slice) {
+			note = "jobs cgroup unresolved; using visible launch ancestors"
+			for part := self; part != cgroupRoot && within(cgroupRoot, part); part = filepath.Dir(part) {
+				if filepath.Base(part) == slice {
+					group = filepath.Join(filepath.Dir(part), contract.JobsUnit(slice))
+					break
+				}
+			}
+		}
+	case filepath.IsAbs(slice) && within(cgroupRoot, slice):
 		group = filepath.Clean(slice)
 	}
-	if _, err := os.Stat(filepath.Join(group, "cgroup.controllers")); slice == "" || err != nil || isUnit(slice) {
-		if slice != "" {
-			note = "jobs cgroup unavailable; using the worker cgroup"
-		}
-		var err error
-		group, err = ownCgroup()
-		if err != nil {
-			return nil, "cgroup v2 limits unavailable; using host readings"
-		}
-	}
-	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); err != nil || !within(cgroupRoot, group) {
-		return nil, "cgroup v2 limits unavailable; using host readings"
+	if !within(cgroupRoot, group) {
+		return nil, unavailable
 	}
 	var groups []string
 	for group != cgroupRoot {
-		groups = append(groups, group)
+		if _, err := os.Stat(group); errors.Is(err, fs.ErrNotExist) {
+			note = "jobs cgroup unavailable; using visible launch ancestors"
+		} else {
+			groups = append(groups, group)
+		}
 		group = filepath.Dir(group)
 	}
 	// With a private cgroup namespace, the mount root can itself be limited.

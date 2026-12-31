@@ -51,8 +51,9 @@ RAM, so unlike a Linux stall event it does describe a shortage.
 On Linux, readable cgroup v2 limits can reduce the host RAM offer. Free
 memory is bounded by host availability and by the jobs group's headroom
 at each visible ancestor. Headroom credits clean active and inactive file
-cache. The probe uses the worker's group while the jobs group is absent
-and reports unreadable measurements in status.
+cache after subtracting memory protected by the group. If a separate jobs
+unit disappears, its parents still apply. A previously read limit stays in
+force through a read failure, which the worker reports in status.
 
 Before sending a start, the queue rechecks the pools named in the grant
 against the worker's current sample and the commitments ahead of it.

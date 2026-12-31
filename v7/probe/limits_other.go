@@ -8,6 +8,8 @@ import (
 	"mycelium/v7/contract"
 )
 
-func resourcesFor(_ string, ram contract.Pool, _ bool) resources {
+type resourceLimits struct{}
+
+func (*resourceLimits) read(_ string, ram contract.Pool, _ bool) resources {
 	return resources{ram: ram, cores: runtime.NumCPU()}
 }

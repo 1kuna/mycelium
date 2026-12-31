@@ -223,10 +223,6 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 	}
 	if len(nvidia) > 0 {
 		info, err := nvidiaQuery(ctx, "pci.bus_id,uuid,name,memory.total,driver_version")
-		nodes, _ := filepath.Glob("/dev/nvidia[0-9]*")
-		if err != nil && len(nodes) == 0 && privateDevices() {
-			nvidia = nil // the host's PCI listing can survive a private /dev
-		}
 		ram, _ := totalRAM()
 		for i, g := range nvidia {
 			d := contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Selector: strconv.Itoa(i), Identity: g.addr}
@@ -263,19 +259,6 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 		out = append(out, d)
 	}
 	return out, nil
-}
-
-// A separate tmpfs at /dev is how containers and PrivateDevices hide host nodes.
-func privateDevices() bool {
-	data, _ := os.ReadFile("/proc/self/mountinfo")
-	for line := range strings.Lines(string(data)) {
-		mount, kind, _ := strings.Cut(line, " - ")
-		fields := strings.Fields(mount)
-		if len(fields) > 4 && fields[4] == "/dev" {
-			return strings.HasPrefix(kind, "tmpfs ")
-		}
-	}
-	return false
 }
 
 // nvidiaQuery returns nvidia-smi --query-gpu rows keyed by sysfs PCI address.
