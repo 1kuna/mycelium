@@ -148,13 +148,29 @@ func TestTrialOutcomes(t *testing.T) {
 
 func TestModuleRetry(t *testing.T) {
 	for module, pkg := range map[string]string{"numpy": "numpy", "yaml": "PyYAML", "cv2": "opencv-python-headless", "PIL": "Pillow", "private_name": ""} {
-		next := moduleRetry("ModuleNotFoundError: No module named '"+module+"'\n", []string{"sh", "-c", "collect", "myce-files", "sh", "-c", "cd", "myce-cd", "./sub", "python3", "my script.py", "a'b"}, "")
+		next := moduleRetry(nil, "ModuleNotFoundError: No module named '"+module+"'\n", []string{"sh", "-c", "collect", "myce-files", "sh", "-c", "cd", "myce-cd", "./sub", "python3", "my script.py", "a'b"}, "")
 		if pkg == "" {
 			if strings.Contains(next, "--with") || !strings.Contains(next, "packages_distributions") {
 				t.Fatal(next)
 			}
 		} else if !strings.HasSuffix(next, `myce run -- uv run --with `+pkg+` python3 'my script.py' 'a'\''b'`) {
 			t.Fatal(next)
+		}
+	}
+}
+
+func TestModuleRetryKeepsCredentialsOutOfAdvice(t *testing.T) {
+	c, err := client.New(client.Config{Queue: "https://example.test", Token: "fixture'fleet-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, argv := range [][]string{
+		{"python3", "script.py", "--token", "fixture-token"},
+		{"python3", "script.py", "fixture'fleet-token"},
+		{"python3", "script.py", "--url=https://tester:fixture-password@example.test"},
+	} {
+		if got := moduleRetry(c, "ModuleNotFoundError: No module named 'numpy'\n", argv, ""); strings.Contains(got, "fixture-") {
+			t.Fatalf("credential in outcome advice: %s", got)
 		}
 	}
 }

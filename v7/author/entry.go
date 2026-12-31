@@ -200,7 +200,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		filed = ""
 	}
 	o.Inputs = maps.Clone(o.Inputs)
-	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
+	if err := CheckCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
 	production := o.Class != nil && *o.Class == "production"
