@@ -113,17 +113,22 @@ worker journeys, including the pinned job reply schemas.
 On a development machine that sends gates to the fleet, set
 `git config --local mycelium.gate linux` once for the checkout and its
 worktrees. Both `scripts/gate.sh quick [BASE]` and `scripts/gate.sh full`
-then run on a Linux worker of either architecture. Quick computes its package
+then run on Linux workers of either architecture. Quick computes its package
 selection locally. Both gates use the files on disk, including uncommitted
-adapter edits.
-The command streams the run and requires the verified `gate-result.txt`
-for the requested mode. Expired or missing results fail the gate.
+adapter edits. Quick downloads its verified `gate-result.txt`. Full reports
+one outcome for the pieces and waits for all of them to finish.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
 `native` to restore local checks. Worker jobs always run their gates in place.
 
-Run full explicitly with `myce run --entry mycelium-gate-full-linux --out DIR`
-or `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`. On failure,
-`myce result JOB --attempt N --out DIR` returns `kept/gate-failures.txt`.
+Run full explicitly with `myce run --summary --entry mycelium-gate-full-linux`.
+Its pieces run whole packages under the race detector and check their
+assignments against `go list -race ./...`. Assign new packages to one piece
+in [the adapter](../.mycelium/adapter.yaml). Add `--out DIR` to collect verified
+per-piece `gate-packages.json` files with package outcomes, test names and
+Linux write counts. The `checks` piece runs the build, vet and script and client
+checks. For a failed piece, `myce result JOB --attempt N --out DIR` returns
+`kept/gate-failures.txt`. Use `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`
+for the single-worker Mac gate.
 For ad-hoc tests, use
 `myce run --entry mycelium-go-test -- -race ./v7/scenario -run '^TestRestart$'`.
 `mycelium-core-darwin` and `mycelium-core-linux` split the whole core suite

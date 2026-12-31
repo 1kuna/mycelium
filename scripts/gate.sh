@@ -32,17 +32,17 @@ case "$mode" in
   *) usage ;;
 esac
 cd "$scripts/.."
+unset MYCE_NOTIFY
+if [[ $mode == full ]]; then
+  # Each piece checks its own receipt. The parent waits for every piece.
+  exec myce run --summary --entry mycelium-gate-full-linux
+fi
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myce-gate.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-unset MYCE_NOTIFY
-if [[ $mode == quick ]]; then
-  if [[ -z $selection ]]; then
-    selection="$scratch/gate-selection.tsv"
-    GOOS=linux GOCACHE="$scratch/go-build" GOTMPDIR="$scratch" \
-      python3 scripts/gate-related.py "${2:-origin/main}" > "$selection"
-  fi
-  myce run --entry mycelium-gate-quick --out "$scratch" --input "gate-selection.tsv=$selection"
-else
-  myce run --entry mycelium-gate-full-linux --out "$scratch"
+if [[ -z $selection ]]; then
+  selection="$scratch/gate-selection.tsv"
+  GOOS=linux GOCACHE="$scratch/go-build" GOTMPDIR="$scratch" \
+    python3 scripts/gate-related.py "${2:-origin/main}" > "$selection"
 fi
+myce run --entry mycelium-gate-quick --out "$scratch" --input "gate-selection.tsv=$selection"
 printf 'gate %s: exit=0\n' "$mode" | cmp - "$scratch/gate-result.txt"

@@ -5,14 +5,19 @@ set -euo pipefail
 mode=${1:-full}
 case "$mode:$#" in
   full:0|full:1) gate=(full) ;;
+  full-piece:*) shift; gate=(full-piece "$@") ;;
   release:*) shift; gate=(release "$@") ;;
   quick:1) gate=(quick --selection gate-selection.tsv) ;;
-  *) echo 'usage: scripts/gate-profile.sh [full|quick|release PACKAGE...]' >&2; exit 2 ;;
+  *) echo 'usage: scripts/gate-profile.sh [full|full-piece KEY [PACKAGE...]|quick|release PACKAGE...]' >&2; exit 2 ;;
 esac
 export GATE_FAILURE_REPORT="$PWD/gate-failures.txt"
 : > "$GATE_FAILURE_REPORT"
 phase=setup
 rm -f gate-result.txt
+if [[ $mode == full-piece ]]; then
+  export GATE_PACKAGE_REPORT="$PWD/gate-packages.json"
+  rm -f "$GATE_PACKAGE_REPORT"
+fi
 failed() {
   status=$?
   if [[ $status != 0 && ! -s $GATE_FAILURE_REPORT ]]; then
@@ -46,4 +51,4 @@ PYTHON
 go mod download
 phase=execution
 ./scripts/gate.sh "${gate[@]}"
-printf 'gate %s: exit=0\n' "$mode" > gate-result.txt
+printf 'gate %s: exit=0\n' "${mode%-piece}" > gate-result.txt

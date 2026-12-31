@@ -2,6 +2,7 @@
 """Stream Go output, retain compact, named failures for fleet results and
 end with the slowest tests and each package's disk writes (gate-test-io.py)."""
 import argparse
+from collections import Counter, defaultdict
 import json
 import os
 import re
@@ -12,6 +13,7 @@ parser.add_argument("packages", nargs="*")
 parser.add_argument("--linux-tests", nargs=2, metavar=("FILES", "NAMES"),
                     help="Linux-only source files and the pipe-separated test names selected from them")
 parser.add_argument("--expected-skips", help="fail on a skipped test this file does not list for this system")
+parser.add_argument("--package-report", help="require exactly one Go result per named package and record the tests")
 args = parser.parse_args()
 linux_files = linux_tests = None
 if args.linux_tests is not None:
@@ -23,12 +25,24 @@ failures = {}
 test_seconds, package_seconds, writes = {}, {}, {}
 required = {"mycelium/" + path.removeprefix("./") for path in args.packages}
 tested, passed, skipped = set(), set(), set()
+finished = defaultdict(list)
+started = Counter()
+test_results = defaultdict(dict)
 for line in sys.stdin:
     try:
         event = json.loads(line)
     except ValueError:
         print(line, end="", flush=True)
         continue
+    if args.package_report and (package := event.get("Package")):
+        action = event.get("Action")
+        if test := event.get("Test"):
+            if action in ("pass", "fail", "skip"):
+                test_results[package][test] = action
+        elif action == "start":
+            started[package] += 1
+        elif action in ("pass", "fail", "skip"):
+            finished[package].append(action)
     if output := event.get("Output"):
         if not event.get("Test") and output.startswith("gate-test-io: "):
             match = re.fullmatch(r"gate-test-io: write_bytes=(\d+) cancelled_write_bytes=(\d+)\s*", output)
@@ -81,13 +95,22 @@ if summary:
         except OSError as error:
             print(f"could not write the step summary: {error}", file=sys.stderr)
 
-missing = required - (tested & passed)
+missing = required - (tested & passed) if not args.package_report else set()
+package_errors = []
+if args.package_report:
+    for package in sorted(required | started.keys() | finished.keys()):
+        endings = finished[package]
+        if package not in required or started[package] != 1 or len(endings) != 1:
+            package_errors.append(f"{package}: expected one package run; "
+                                  f"expected={package in required}, starts={started[package]}, results={endings}")
 for package in sorted(missing):
     source = f" from Linux-only files {linux_files}" if linux_tests is not None else ""
     print(f"{package}: release requires a passing package and at least one passing test{source}", file=sys.stderr)
 
 if report := os.environ.get("GATE_FAILURE_REPORT"):
     with open(report, "a") as receipt:
+        for error in package_errors:
+            print(error, file=receipt)
         for package, tests in sorted(failures.items()):
             names = f" ({', '.join(sorted(tests))})" if tests else ""
             receipt.write(f"{package}: failed{names}\n")
@@ -100,5 +123,14 @@ if args.expected_skips:
     for test in sorted(unexpected):
         print(f"{test}: skipped in CI; install what it needs or list it in {args.expected_skips}", file=sys.stderr)
 
-if missing or failures or unexpected:
+for error in package_errors:
+    print(error, file=sys.stderr)
+if missing or failures or unexpected or package_errors:
     sys.exit(1)
+if args.package_report:
+    with open(args.package_report, "w") as receipt:
+        json.dump({package: {"result": finished[package][0],
+                             "tests": test_results[package],
+                             "write_bytes": writes.get(package, (None, None))[0]}
+                   for package in sorted(required)}, receipt, sort_keys=True)
+        receipt.write("\n")

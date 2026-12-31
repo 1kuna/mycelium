@@ -22,10 +22,37 @@ entries:
             platform: cpu
         outputs:
             gate-result.txt: results
+            gate-packages.json: results
+        pieces:
+            - key: dev
+              args: [dev, ./v7/dev]
+            - key: files
+              args: [files, ./v7/files]
+            - key: core
+              args: [core, ./v7/core]
+            - key: runtime
+              args: [runtime, ./v7/runtime]
+            - key: worker
+              args: [worker, ./v7/worker, ./v7/author]
+            - key: scenario
+              args: [scenario, ./v7/scenario, ./v7/store]
+            - key: standby
+              args: [standby, ./v7/standby, ./v7/pour]
+            - key: other
+              args: [other, ./docs/schemas, ./skills, ./v7/anygpu, ./v7/api, ./v7/body,
+                     ./v7/cli, ./v7/client, ./v7/cmd, ./v7/confine, ./v7/contract,
+                     ./v7/contract/pinned, ./v7/env, ./v7/feedback, ./v7/feedback/state,
+                     ./v7/follow, ./v7/install, ./v7/internal/launch, ./v7/internal/memberfs,
+                     ./v7/internal/quietsql, ./v7/internal/smoketest, ./v7/internal/startup, ./v7/internal/testhost,
+                     ./v7/learn, ./v7/localfs, ./v7/machine, ./v7/planrecord,
+                     ./v7/probe, ./v7/procenv, ./v7/room, ./v7/standby/lab, ./v7/winaccount, ./v7/wsl]
+            - key: checks
+              args: [checks]
         run:
             command:
                 - bash
                 - scripts/gate-profile.sh
+                - full-piece
             env:
                 GOMAXPROCS: "2"
             memory_gb: 6
