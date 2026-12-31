@@ -18,18 +18,20 @@ import (
 // ramSim is some machines with the real worker, and the real planner. Their
 // builds and jobs only take time and RAM.
 type ramSim struct {
-	timed     bool
-	busy      bool
-	buildRAM  uint64 // measured target supplied to the planner, in bytes
-	machines  []*simMachine
-	items     []*simItem
-	plan      contract.Plan
-	stops     int
-	ramStops  int
-	now       time.Time
-	open      time.Time
-	preparing time.Duration
-	held      map[string]bool
+	timed       bool
+	busy        bool
+	buildRAM    uint64 // measured target supplied to the planner, in bytes
+	machines    []*simMachine
+	items       []*simItem
+	plan        contract.Plan
+	stops       int
+	ramStops    int
+	now         time.Time
+	open        time.Time
+	preparing   time.Duration
+	jobWasted   time.Duration
+	buildWasted time.Duration
+	held        map[string]bool
 }
 
 type simMachine struct {
@@ -45,6 +47,7 @@ type simMachine struct {
 	mu    sync.Mutex
 	began chan struct{} // a build is under way
 	trees map[string]*simTree
+	ready []string
 	last  contract.MachineView
 	live  map[string]*attempt
 }
@@ -63,17 +66,26 @@ type simItem struct {
 	stops, cuts         int         // of its builds, and of its job
 	on                  *simMachine // of a job
 	begun, ended        time.Time
+	built               time.Time
 	room, roomy         time.Duration // how long a machine has had room for it as the first in line, now and at most
 }
 
 func (it *simItem) tier() int { return contract.BuildTier(false, it.class, it.priority) }
 
+func (it *simItem) jobRAM() uint64 {
+	if it.build {
+		return 32
+	}
+	return it.ram
+}
+
 func (it *simItem) footprint(now time.Time) uint64 {
 	if it.grows == 0 {
-		return it.ram
+		return it.jobRAM()
 	}
 	age := max(0, now.Sub(it.begun))
-	return min(it.ram, it.ram/16+uint64(float64(it.ram)*float64(age)/float64(it.grows)))
+	ram := it.jobRAM()
+	return min(ram, ram/16+uint64(float64(ram)*float64(age)/float64(it.grows)))
 }
 
 type simTree struct {
@@ -184,12 +196,13 @@ func (s *ramSim) run(t *testing.T, limit time.Duration, these []*simItem) bool {
 			}
 			for _, stop := range s.plan.Stops { // it starts over later
 				it := s.item(stop.Ref.Job)
+				s.jobWasted += s.now.Sub(it.begun)
 				it.cuts++
 				it.on.jobsChange()
 				it.begun, it.on = time.Time{}, nil
 			}
 			for _, start := range s.plan.Starts {
-				if it := s.item(start.Job); !it.build && it.begun.IsZero() {
+				if it := s.item(start.Job); (!it.build || s.busy && !it.built.IsZero()) && it.begun.IsZero() {
 					it.begun, it.on = s.now, s.machines[slices.IndexFunc(s.machines, func(m *simMachine) bool { return m.id == start.Machine })]
 					it.on.jobsChange()
 				}
@@ -211,7 +224,9 @@ func (s *ramSim) measureWaits(v contract.Snapshot) {
 		}
 		if why.Code == contract.ReasonBehindHigher && strings.HasPrefix(why.Detail, "behind ") {
 			key := strings.TrimPrefix(why.Detail, "behind ")
-			if slices.ContainsFunc(s.items, func(other *simItem) bool { return other.id == key && other.build }) {
+			if slices.ContainsFunc(s.items, func(other *simItem) bool {
+				return other.id == key && other.build && other.built.IsZero()
+			}) {
 				s.held[it.id] = true
 			}
 		}
@@ -223,7 +238,8 @@ func (s *ramSim) measureWaits(v contract.Snapshot) {
 		m.Environments, m.Preparing, m.BuildRAM = nil, nil, 0
 	}
 	v.Jobs = slices.DeleteFunc(slices.Clone(v.Jobs), func(j contract.JobView) bool {
-		return j.Variants[0].Environment != nil
+		it := s.item(j.ID)
+		return it.build && it.built.IsZero()
 	})
 	for _, start := range pour.New().Plan(v).Starts {
 		if !slices.ContainsFunc(s.plan.Starts, func(other contract.Start) bool { return other.Job == start.Job }) {
@@ -266,26 +282,29 @@ func simLearnedBuildRAM(e *contract.Estimate, estimate uint64) { e.BuildRAM = es
 
 func TestBusyBuildDay(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		estimate uint64
+		name       string
+		estimate   uint64
+		workingMiB uint64
 	}{
-		{"exact", 700 << 20},
-		{"typical", 1 << 30},
-		{"cold", 0},
+		{"exact", 700 << 20, 700},
+		{"typical", 1 << 30, 700},
+		{"cold", 0, 700},
+		{"measured_working_set", 188 << 20, 188},
 	} {
-		t.Run(tc.name, func(t *testing.T) { busyBuildDay(t, tc.estimate) })
+		t.Run(tc.name, func(t *testing.T) { busyBuildDay(t, tc.estimate, tc.workingMiB) })
 	}
 }
 
-func busyBuildDay(t *testing.T, estimate uint64) {
+func busyBuildDay(t *testing.T, estimate, workingMiB uint64) {
 	const minute = time.Minute
-	var preparing time.Duration
+	var preparing, jobWasted, buildWasted time.Duration
 	var stopped, ramStops, held, completed int
 	var productionWaits []time.Duration
+	finish := map[string][]time.Duration{}
 	for i := range 12 {
 		// Two hours apart, a busy burst repeats with slightly different
 		// production arrivals. The rest of each interval has no new work.
-		builds := simBuilds(2, "experiment", "normal", 700, 40*time.Second, 10*time.Second, 5*time.Second)
+		builds := simBuilds(2, "experiment", "normal", workingMiB, 40*time.Second, 10*time.Second, 5*time.Second)
 		items := append(slices.Clone(builds),
 			&simItem{id: "service", class: "production", ram: 36 << 10, grows: 6 * minute, takes: 9 * minute},
 			&simItem{id: "neighbour-1", class: "test", ram: 3 << 10, grows: 3 * minute, at: 24 * time.Second, takes: 2 * minute},
@@ -301,6 +320,8 @@ func busyBuildDay(t *testing.T, estimate uint64) {
 		stopped += s.stops
 		ramStops += s.ramStops
 		preparing += s.preparing
+		jobWasted += s.jobWasted
+		buildWasted += s.buildWasted
 		held += len(s.held)
 		batch := s.item("batch")
 		if batch.begun.IsZero() {
@@ -308,16 +329,40 @@ func busyBuildDay(t *testing.T, estimate uint64) {
 		}
 		productionWaits = append(productionWaits, batch.begun.Sub(s.open)-batch.at)
 		for _, it := range builds {
-			if !it.ended.IsZero() {
+			if !it.built.IsZero() {
 				completed++
 			}
+		}
+		for _, it := range items {
+			group := "ordinary"
+			switch {
+			case it.build:
+				group = "requires build"
+			case it.class == "production":
+				group = "production"
+			}
+			if it.ended.IsZero() {
+				t.Errorf("%s did not finish in the observation window", group)
+				continue
+			}
+			finish[group] = append(finish[group], it.ended.Sub(s.open)-it.at)
 		}
 	}
 	t.Logf("12 bursts across 24 simulated hours: %d/24 builds completed, %d build stops (%d RAM), %s cumulative preparing, %d job instances held by a build, production waits %v",
 		completed, stopped, ramStops, preparing, held, productionWaits)
+	t.Logf("submission to finish (p50, p90, worst): needs build %s, ordinary %s, production %s; production start %s; installer work discarded %s, job work discarded %s",
+		simWaits(finish["requires build"]), simWaits(finish["ordinary"]), simWaits(finish["production"]), simWaits(productionWaits), buildWasted, jobWasted)
 	if ramStops != 0 {
 		t.Errorf("%d installers stopped for RAM even though job growth fit the physical reserve", ramStops)
 	}
+}
+
+func simWaits(waits []time.Duration) string {
+	if len(waits) == 0 {
+		return "no completed jobs"
+	}
+	slices.Sort(waits)
+	return fmt.Sprintf("%v, %v, %v", waits[(len(waits)-1)/2], waits[(9*len(waits)+9)/10-1], waits[len(waits)-1])
 }
 
 // step has what ended or was stopped go, and the rest take its RAM. It returns
@@ -333,9 +378,15 @@ func (m *simMachine) step(t *testing.T, tick int) uint64 {
 			var over chan struct{}
 			switch cut := p.ctx.Err() != nil; {
 			case !cut && s.now.Sub(tr.began) >= it.takes:
-				it.ended, over = s.now, tr.done
+				it.built, over = s.now, tr.done
+				if s.busy {
+					m.ready = append(m.ready, it.id)
+				} else {
+					it.ended = s.now
+				}
 			case cut && tr.cut.IsZero():
 				tr.cut, it.stops, s.stops = s.now, it.stops+1, s.stops+1
+				s.buildWasted += tr.cut.Sub(tr.began)
 				if strings.HasPrefix(p.stopEvidence, "reason=ram ") {
 					s.ramStops++
 				}
@@ -385,7 +436,7 @@ func (m *simMachine) step(t *testing.T, tick int) uint64 {
 			}
 			if a == nil {
 				ref := contract.AttemptRef{Job: it.id, Attempt: it.cuts + 1}
-				a = w.newAttempt(contract.Launch{Ref: ref, Class: it.class, Expected: map[string]uint64{"ram": it.ram << 20}}, record{})
+				a = w.newAttempt(contract.Launch{Ref: ref, Class: it.class, Expected: map[string]uint64{"ram": it.jobRAM() << 20}}, record{})
 				a.phase = contract.PhaseRunning
 				m.live[it.id], w.attempts[ref] = a, a
 			}
@@ -411,7 +462,7 @@ func (m *simMachine) offer(v contract.Snapshot, mv contract.MachineView) {
 	w := m.h.w
 	for _, b := range m.sim.plan.Builds[m.id] {
 		key := b.Recipe.Key
-		if r := mv.Environments[key]; mv.BuildRAM == 0 && b.Lead != "" && r.State != contract.EnvironmentBuilding && !r.WaitingToRetry(v.Now, mv.Sample) && admitSimBuild(admits, b) {
+		if r := mv.Environments[key]; mv.BuildRAM == 0 && b.Lead != "" && !slices.Contains(m.ready, key) && r.State != contract.EnvironmentBuilding && !r.WaitingToRetry(v.Now, mv.Sample) && admitSimBuild(admits, b) {
 			w.applyPreparation(simBuildOffer(b, v.Now))
 			w.mu.Lock()
 			began := w.preparations[key] != nil
@@ -434,7 +485,7 @@ func (s *ramSim) snapshot() contract.Snapshot {
 		} else {
 			c := m.h.w.checkin()
 			mv = contract.MachineView{ID: m.id, Session: m.id, Role: "node", Fresh: true, Lending: true, Allowance: 5 * time.Second, SetupPermits: c.SetupPermits, Prewarm: true,
-				Environments: c.Environments, BuildRAM: c.BuildRAM, Sample: c.Sample,
+				Environments: c.Environments, BuildRAM: c.BuildRAM, Sample: c.Sample, Ready: slices.Clone(m.ready),
 				Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "discrete"},
 					LogicalCPUs: 10, RAMBytes: (m.ram + m.reserve) << 20, Chassis: "server", Fingerprint: "fp", Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 2000 * gb}}}}
 			mv.Sample.Pools = append(slices.Clone(mv.Sample.Pools), contract.Pool{Name: "cuda:0", CapacityBytes: 2000 * gb, FreeBytes: 2000 * gb})
@@ -460,8 +511,9 @@ func (s *ramSim) snapshot() contract.Snapshot {
 			x.Target.Platform, x.Cards, x.FirstRunHost, x.FirstRunDevice, run = "cuda", 1, 32<<20, gb, time.Minute
 			x.Environment = &contract.EnvironmentRecipe{Key: it.id, StagingEstimate: gb}
 			v.BuildTiers[it.id] = it.tier()
-		} else if it.on != nil {
-			ram, ref := map[string]uint64{"ram": it.ram << 20}, contract.AttemptRef{Job: it.id, Attempt: it.cuts + 1}
+		}
+		if it.on != nil {
+			ram, ref := map[string]uint64{"ram": it.jobRAM() << 20}, contract.AttemptRef{Job: it.id, Attempt: it.cuts + 1}
 			j.State, j.Running = contract.StateRunning, &contract.RunningAttempt{Ref: ref, Machine: it.on.id, Class: it.class, StartedAt: it.begun, Cores: 1, Threads: 1, Expected: ram}
 			mv := &v.Machines[slices.Index(s.machines, it.on)]
 			mv.Running = append(mv.Running, *j.Running)
