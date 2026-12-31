@@ -760,7 +760,9 @@ func (g *cgroupGroup) usage() (usage, error) {
 	if err != nil {
 		return usage{}, err
 	}
-	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path),
+	// A memory-limit leaf has no I/O controller. The attempt group records
+	// I/O for the whole subtree, including stalls.
+	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.attemptPath()),
 		// The time in which every task that could run waited for a processor.
 		waited: groupPressure(g.path, "cpu", "full")}
 	g.delays(&u)
