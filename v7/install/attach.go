@@ -751,7 +751,9 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		if err := s.apply(ctx, true); err != nil {
 			return err
 		}
-		c := exec.CommandContext(ctx, s.Binary(), "join", "--config", s.Config())
+		runCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		c := exec.CommandContext(runCtx, s.Binary(), "join", "--config", s.Config())
 		c.Cancel = func() error { return c.Process.Signal(os.Interrupt) }
 		c.WaitDelay = 20 * time.Second
 		log, err := os.Create(filepath.Join(filepath.Dir(s.Config()), "service.log")) // where the service would write
@@ -761,9 +763,20 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		defer log.Close()
 		c.Stdout, c.Stderr = log, log
 		if err = c.Start(); err == nil {
-			go func() { _ = s.firstWork(ctx, stdout) }() // only tells the person here
-			if err = c.Wait(); ctx.Err() != nil {
+			ended := make(chan error, 1)
+			go func() {
+				ended <- c.Wait()
+				stop()
+			}()
+			checkErr := s.checkSetupJob(runCtx, stdout)
+			if checkErr != nil {
+				stop()
+			}
+			err = <-ended
+			if ctx.Err() != nil {
 				err = nil // Ctrl-C is how a computer lent for a while leaves
+			} else if checkErr != nil && (err == nil || !errors.Is(checkErr, context.Canceled)) {
+				err = checkErr
 			}
 		}
 		if err != nil { // the log goes with the rest, so show why
@@ -797,7 +810,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 			fmt.Fprintf(stderr, "Until you set up bubblewrap here, jobs that bring their own Python packages go to other computers, and files that jobs leave in /dev/shm keep holding memory: %s\n", bubblewrapHelp)
 		}
 	}
-	if err := s.firstWork(ctx, stdout); err != nil {
+	if err := s.checkSetupJob(ctx, stdout); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "To take it out again: %s uninstall\n", commandHere())
@@ -885,9 +898,6 @@ type AttachedSelf struct {
 	Finished int  `json:"finished"`
 }
 
-// unseenHint is several check-in periods: a service that works is seen in one.
-const unseenHint = 10 * time.Second
-
 // explainLocalNetwork runs before launchd starts the worker and can show its prompt.
 func (s Setup) explainLocalNetwork(out io.Writer) {
 	if s.OS == "darwin" {
@@ -903,44 +913,6 @@ func (s Setup) joinStatusClient() (*client.Client, error) {
 		cfg.RetryOutput = io.Discard
 	}
 	return client.Resolve(s.Config(), cfg)
-}
-
-// firstWork waits until this computer has finished its first piece of work,
-// or the queue has seen it and has nothing for it.
-func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
-	c, err := s.joinStatusClient()
-	if err != nil {
-		return err
-	}
-	said, idle := false, 0
-	for started, hinted := time.Now(), s.OS == "darwin"; ; {
-		var me AttachedSelf
-		if err := c.Call(ctx, http.MethodGet, RouteAttachSelf, nil, &me); err != nil {
-			return err
-		}
-		if me.Seen && !said {
-			said = true
-			fmt.Fprintln(stdout, "Attached.")
-		}
-		if !me.Seen && !hinted && time.Since(started) > unseenHint {
-			hinted = true
-			fmt.Fprintf(stdout, "Approved, but the service here hasn't reached the queue yet. To see why: journalctl --user -u %s\nStill waiting...\n", filepath.Base(s.Unit()))
-		}
-		if me.Finished > 0 {
-			fmt.Fprintln(stdout, "First piece of work finished. You can walk away.")
-			return nil
-		}
-		if idle++; me.Running > 0 || !me.Seen {
-			idle = 0
-		}
-		if idle > 5 {
-			fmt.Fprintln(stdout, "Nothing is waiting right now. It takes the next work that fits. You can walk away.")
-			return nil
-		}
-		if err := pause(ctx); err != nil {
-			return err
-		}
-	}
 }
 
 // pairAnywhere knocks at every queue the network announces, each with its

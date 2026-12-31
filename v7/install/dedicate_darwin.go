@@ -145,6 +145,9 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 	if err := walk(ctx, tty); err != nil {
 		return err
 	}
+	if err := (Setup{Layout: l, Node: n}).checkSetupJob(ctx, tty); err != nil {
+		return err
+	}
 	return finish(ctx, tty, n, stdout, stderr)
 }
 

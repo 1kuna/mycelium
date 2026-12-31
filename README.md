@@ -7,7 +7,8 @@ job and it runs on whichever of your machines is free and has the right hardware
   Apple Silicon Macs. One of them is the hub and keeps the list of jobs. There is
   no account and no cloud service.
 - **Adding a computer:** run `myce attach` on one you have, paste the line it
-  prints on the new one, and say yes. It then takes jobs by itself.
+  prints on the new one, and say yes. Setup runs a small job on that computer
+  before reporting it ready.
 - **What it isn't:** it doesn't make one program use several computers at once
   unless you split the work into jobs. Jobs run as your user, so run only code
   you trust.

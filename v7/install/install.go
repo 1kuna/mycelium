@@ -377,6 +377,11 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if role == "worker" {
 			adviseOOMD(ctx, stderr)
 			adviseCache(ctx, stderr)
+			if !s.Node.PersonalApp {
+				if err := s.checkSetupJob(ctx, stdout); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	_, err = fmt.Fprint(stdout, description)

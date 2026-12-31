@@ -449,8 +449,7 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	fmt.Fprint(stderr, s.Describe())
-	fmt.Fprintf(stderr, "waiting until the fleet sees %s\n", s.Node.Host)
-	if err := s.waitSeen(ctx); err != nil {
+	if err := s.checkSetupJob(ctx, stdout); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "joined: %s is in the fleet\n", s.Node.Host)
@@ -495,30 +494,6 @@ func redeemAt(ctx context.Context, addr, pin, ticket, host string) (string, erro
 	}
 	err = c.Call(ctx, http.MethodPost, "/api/invites/redeem", map[string]string{"ticket": ticket, "host": host}, &r)
 	return r.Token, err
-}
-
-// waitSeen reads status until the queue lists this machine.
-func (s Setup) waitSeen(ctx context.Context) error {
-	c, err := s.joinStatusClient()
-	if err != nil {
-		return err
-	}
-	for {
-		var st contract.CompactStatus
-		if err := c.Call(ctx, http.MethodGet, "/api/status?sections=machines", nil, &st); err != nil {
-			return err
-		}
-		for _, m := range st.Machines {
-			if m.ID == s.Node.Host {
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
 }
 
 const mdnsService = "_mycelium._tcp"
