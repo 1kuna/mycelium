@@ -829,8 +829,19 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := l.uninstallPersonalData(ctx, cfg, stderr); err != nil {
 		return macUninstallError(l, err)
 	}
-	if err := l.remove(cfg, true); err != nil {
-		return macUninstallError(l, err)
+	deadline := time.Now().Add(goodbye)
+	for {
+		err := l.remove(cfg, true)
+		if err == nil {
+			break
+		}
+		// launchctl bootout can return before the queue closes its store.
+		if l.OS != "darwin" || l.Role != "queue" || !errors.Is(err, store.ErrInUse) || !time.Now().Before(deadline) {
+			return macUninstallError(l, err)
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
 	}
 	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
 	return err
