@@ -336,10 +336,14 @@ away when a machine was removed, then asks the others who has a vote. The newest
 list must name the one that asks, and most of the voters in it must have that
 list. Another machine must have it too, which can be home itself, with or without
 a vote. A home that can't take part has no list to compare and does without that.
-This stops a removed machine that runs this program. It doesn't stop one whose
-owner makes it lie: about its ID from a member's address, about its list while
-home's is outdated or gone, or together with another removed one. That takes an
-identity per member. Without a NAS, lose the home, or both of
+This stops a removed machine that runs this program on an intact disk. It doesn't
+stop one whose owner makes it lie: about its ID from a member's address, about its
+list while home's is outdated or gone, or together with another removed one. When
+home's log is gone, one such machine is enough, even if honest members disagree.
+That takes an identity per member
+([#4776](https://github.com/1kuna/mycelium/issues/4776)). Nor does it stop an
+honest machine whose disk was put back to an earlier state, if home's list is as
+old and home doesn't know the newer members. Without a NAS, lose the home, or both of
 those files there, and restart both others, and they wait for the owner, who has
 the key at home or kept a copy.
 
