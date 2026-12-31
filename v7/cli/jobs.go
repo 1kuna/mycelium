@@ -678,7 +678,13 @@ func waitActions(w contract.WaitState) []string {
 	var details []string
 	add := func(h contract.Hold, scope string) {
 		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
-			line := w.ID + scope + ": " + clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			detail := clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			if h.Code == contract.ReasonCantRunAnywhere {
+				if tool := unavailableJobTool(h.Detail); tool != "" {
+					detail = "No available worker can run this job with " + tool + "."
+				}
+			}
+			line := w.ID + scope + ": " + detail
 			if !slices.Contains(details, line) {
 				details = append(details, line)
 			}
@@ -691,6 +697,22 @@ func waitActions(w contract.WaitState) []string {
 		add(piece.Hold, fmt.Sprintf(" (%d %s)", piece.Count, plural(piece.Count, "piece")))
 	}
 	return details
+}
+
+func unavailableJobTool(detail string) string {
+	var tool string
+	for reason := range strings.SplitSeq(detail, "; ") {
+		missing, ok := strings.CutPrefix(reason, "missing tool ")
+		if !ok {
+			continue
+		}
+		name, _, hasWorkers := strings.Cut(missing, " on ")
+		if !hasWorkers || name == "" || tool != "" && name != tool {
+			return ""
+		}
+		tool = name
+	}
+	return tool
 }
 
 func resultRecovery(id string, err error) string {

@@ -253,7 +253,30 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 		}
 		report.Hold = &contract.Hold{Kind: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Reason: "no machine in the fleet can run this spec now",
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
+		for _, tool := range s.Needs.Tools {
+			if fleetLacksTool(v.Machines, tool) {
+				report.Notes = append(report.Notes, "No available worker has "+tool+".")
+			}
+		}
 	}
+}
+
+// An unprobed online lane may still have the tool. Keep the normal per-route
+// advice until inventory confirms an absence.
+func fleetLacksTool(machines []contract.MachineView, tool string) bool {
+	checked := false
+	for _, machine := range machines {
+		if !machine.Fresh || machine.Off != "" || machine.Silent {
+			continue
+		}
+		for _, lane := range machine.Inventory.ExecutionLanes() {
+			if slices.Contains(lane.Tools, tool) || !slices.Contains(lane.ToolsAsked, tool) {
+				return false
+			}
+			checked = true
+		}
+	}
+	return checked
 }
 
 // No worker runs the pipeline parent. A different worker may be needed for

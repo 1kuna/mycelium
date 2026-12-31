@@ -377,7 +377,7 @@ func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := func(eligible bool, reason string) {
+	check := func(eligible bool, reason string, notes ...string) {
 		t.Helper()
 		out, err := Resolve(t.Context(), body, v)
 		if err != nil {
@@ -388,14 +388,17 @@ func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
 			(r.Hold == nil) != eligible || (len(r.Resolved) == 1) != eligible {
 			t.Fatalf("want eligible=%v and reason containing %q, got %+v", eligible, reason, r)
 		}
+		if !slices.Equal(r.Notes, notes) {
+			t.Fatalf("got notes %v, want %v", r.Notes, notes)
+		}
 	}
 	check(true, "tools verified after submission: tar, zip")
 	inv.ToolsAsked = []string{"zip"}
-	check(false, "zip missing from")
+	check(false, "zip missing from", "No available worker has zip.")
 	inv.Tools = []string{"zip"}
 	check(true, "tools verified after submission: tar")
 	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, ToolsAsked: []string{"tar"}, Tools: []string{"zip"}}}
-	check(false, "tar missing from")
+	check(false, "tar missing from", "No available worker has tar.")
 	inv.Lanes[0].Tools = []string{"tar", "zip"}
 	check(true, "eligible")
 }
