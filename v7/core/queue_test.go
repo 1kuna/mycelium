@@ -3125,6 +3125,83 @@ func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
 	}
 }
 
+func TestEnvironmentCoverageAcrossPlacement(t *testing.T) {
+	t.Parallel()
+	linux := inventory
+	mac := inventory
+	mac.Kind.OS, mac.Kind.Arch, mac.Sandbox = "darwin", "arm64", []string{"seatbelt"}
+	for _, tc := range []struct {
+		name           string
+		backend, lock  string
+		files          map[string][]byte
+		linuxOK, macOK bool
+	}{
+		{"uv", "uv", "uv.lock", map[string][]byte{
+			"uv.lock":        []byte("version = 1\nsupported-markers = [\"sys_platform == 'darwin' and platform_machine == 'arm64'\"]"),
+			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1.0'"),
+		}, false, true},
+		{"unknown uv", "uv", "uv.lock", map[string][]byte{
+			"uv.lock":        []byte("version = 1\nsupported-markers = [\"python_version >= '3.12'\"]"),
+			"pyproject.toml": []byte("[project]\nname = 'fixture'\nversion = '1.0'"),
+		}, true, true},
+		{"pixi", "pixi", "pixi.lock", map[string][]byte{
+			"pixi.toml": []byte("[workspace]\nplatforms = ['linux-64']"),
+			"pixi.lock": []byte("version: 7\nenvironments: {}\npackages: []"),
+		}, true, false},
+		{"node", "npm", "package-lock.json", map[string][]byte{
+			"package.json":      []byte("{}"),
+			"package-lock.json": []byte(`{"lockfileVersion":3,"packages":{}}`),
+			"pixi.toml":         []byte("[workspace]"),
+			"pixi.lock":         []byte("version: 7\nenvironments: {default: {packages: {linux-64: []}}}\npackages: []"),
+		}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := spec("true")
+			s.Environment = contract.Environment{Backend: tc.backend, LockFile: tc.lock, Files: tc.files}
+			if tc.backend == "uv" {
+				s.Environment.Python = "3.12"
+			}
+			variants, err := buildenv.Variants(s, nil)
+			must(t, err)
+			buildenv.ApplyLockTargets(variants, buildenv.FrozenLockTargets(s))
+			j := contract.JobView{ID: "job", Project: s.Project, Class: s.EffectiveClass(), State: contract.StateQueued,
+				Ready: true, Queued: t0, Variants: variants, Work: "fixture"}
+			for _, laptop := range []struct {
+				inv  contract.Inventory
+				want bool
+			}{{linux, tc.linuxOK}, {mac, tc.macOK}} {
+				t.Run(laptop.inv.Kind.OS, func(t *testing.T) {
+					m := contract.MachineView{ID: "laptop", Inventory: laptop.inv, Fresh: true, Lending: true, Role: "node",
+						Sample: contract.Sample{At: t0, FreeCPUs: 8,
+							Pools: []contract.Pool{{Name: "ram", CapacityBytes: laptop.inv.RAMBytes, FreeBytes: 30 << 30}}}}
+					snapshot := contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}}
+					preview := previewSpec(t, contract.View{At: t0, Machines: snapshot.Machines}, s)
+					if len(preview.Targets) != 1 || preview.Targets[0].Eligible != laptop.want {
+						t.Fatalf("preview: %+v", preview)
+					}
+					planner := pour.New()
+					plan := planner.Plan(snapshot)
+					if (len(plan.Starts) == 1) != laptop.want {
+						t.Fatalf("plan starts: %+v, reasons: %+v", plan.Starts, plan.Reasons)
+					}
+					if got := allowsEnvironment(&m.Inventory, variants[0]); got != laptop.want {
+						t.Fatalf("environment admission = %v, want %v", got, laptop.want)
+					}
+					start := contract.Start{Job: j.ID, Variant: 0, Machine: m.ID}
+					if laptop.want {
+						start = plan.Starts[0]
+					}
+					delivery := planner.(contract.Deliverer).Delivery(t0, snapshot.Policy, m, snapshot.Jobs)
+					if reason, _ := delivery.Check(start); (reason == "") != laptop.want ||
+						!laptop.want && reason != preview.Targets[0].Reason {
+						t.Fatalf("delivery %q disagreed with preview %q", reason, preview.Targets[0].Reason)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestFrozenLockCoveragePersistsForNewFanOutOnly(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -3150,12 +3227,12 @@ func TestFrozenLockCoveragePersistsForNewFanOutOnly(t *testing.T) {
 		defer e.q.mu.RUnlock()
 		for _, id := range append([]string{job.ID}, e.q.jobs[job.ID].Children...) {
 			vs := e.q.variants[id]
-			if len(vs) != 1 || vs[0].AllowsLockTarget(linux) || !vs[0].AllowsLockTarget(mac) {
+			if len(vs) != 1 || vs[0].EnvironmentBlocker(linux) == "" || vs[0].EnvironmentBlocker(mac) != "" {
 				t.Fatalf("wrong frozen coverage for %s: %+v", id, vs)
 			}
 		}
 		vs := e.q.variants[old.ID]
-		if len(vs) != 1 || !vs[0].AllowsLockTarget(linux) || !vs[0].AllowsLockTarget(mac) {
+		if len(vs) != 1 || vs[0].EnvironmentBlocker(linux) != "" || vs[0].EnvironmentBlocker(mac) != "" {
 			t.Fatalf("legacy job eligibility changed: %+v", vs)
 		}
 	}

@@ -1022,8 +1022,18 @@ func (v Variant) AllowsNodeTarget(t ExecutionTarget) bool {
 	})
 }
 
-func (v Variant) AllowsLockTarget(t ExecutionTarget) bool {
-	return v.Environment == nil || allowsLockedTarget(v.Environment.LockTargets, t)
+// EnvironmentBlocker explains known lock coverage limits on an execution lane.
+func (v Variant) EnvironmentBlocker(t ExecutionTarget) string {
+	switch {
+	case !v.AllowsNodeTarget(t):
+		return "its locked Pixi Node layer does not cover this system"
+	case v.Environment == nil || allowsLockedTarget(v.Environment.LockTargets, t):
+		return ""
+	case v.Environment.Backend == "pixi":
+		return "its frozen Pixi workspace does not cover " + t.OS + "/" + t.Arch + "; add the platform to pixi.toml and run pixi lock"
+	default:
+		return "its frozen uv lock does not cover " + t.OS + "/" + t.Arch + "; add the platform to tool.uv.environments in pyproject.toml and run uv lock"
+	}
 }
 
 func (v Variant) SharedGPUEnvironment() bool {
