@@ -64,6 +64,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	needs := f.String("needs", "", "requirements, e.g. '{tools: [xcodebuild]}'")
 	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
 	osFlag := f.String("os", "", "required OS or test coverage, e.g. 'linux: tests Linux file locking'")
+	reason := f.String("reason", "", "why the required OS is needed (also accepted after a colon in --os)")
 	resolve := f.Bool("resolve", false, "check placement without submitting")
 	noToolHints := f.Bool("no-tool-hints", false, "ignore tools inferred from project files")
 	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
@@ -117,8 +118,16 @@ Use --priority low --preemptible for work that can restart.
 Options:`)
 		f.PrintDefaults()
 	}
+	usage := f.Usage
+	f.Usage = func() {}
+	f.SetOutput(io.Discard)
 	if err := f.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			f.SetOutput(s.err)
+			usage()
+			return err
+		}
+		return fail(exitUsage, "%s. See myce run --help.", err)
 	}
 	if a.queue != "" || a.joining != "" || slices.ContainsFunc([]string{"queue", "config", "joining-file", "token"}, func(name string) bool { return isSet(f, name) }) {
 		defer func() {
@@ -204,10 +213,8 @@ Options:`)
 	}
 	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
 		Supersedes: explicit(f, "supersedes", supersedes), Key: *key, NoToolHints: *noToolHints}
+	var resources author.RunNeeds
 	if isSet(f, "needs") {
-		if strings.TrimSpace(*needs) == "" {
-			return fail(exitUsage, "--needs requires a resource map")
-		}
 		*portable = true
 	}
 	if isSet(f, "lock") {
@@ -216,15 +223,8 @@ Options:`)
 		}
 		*portable = true
 	}
-	system, osReason, reasoned := strings.Cut(*osFlag, ":")
-	osReason = strings.TrimSpace(osReason)
-	if isSet(f, "os") {
-		if system == "" || reasoned && (osReason == "" || strings.ContainsAny(*osFlag, "\r\n")) {
-			return fail(exitUsage, "--os needs a target and reason, e.g. 'linux: tests Linux file locking'")
-		}
-		if !useEntry {
-			*portable = true
-		}
+	if isSet(f, "os") && !useEntry {
+		*portable = true
 	}
 	if len(references) != 0 || *verified {
 		*portable = true
@@ -237,6 +237,31 @@ Options:`)
 	}
 	if *portable && useEntry {
 		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter or --entry")
+	}
+	selector, selected := *osFlag, isSet(f, "os")
+	if isSet(f, "needs") {
+		resources, err = author.ParseRunNeeds(*needs)
+		if err != nil {
+			return fail(exitUsage, "%s", err)
+		}
+		if resources.OS != nil {
+			if selected {
+				return fail(exitUsage, "put the OS in either --os or --needs")
+			}
+			selector, selected = *resources.OS, true
+		}
+	}
+	system, osReason, inlineReason := strings.Cut(selector, ":")
+	system, osReason = strings.TrimSpace(system), strings.TrimSpace(osReason)
+	if isSet(f, "reason") {
+		if !selected || inlineReason {
+			return fail(exitUsage, "use --reason with an OS and give the reason once")
+		}
+		osReason = strings.TrimSpace(*reason)
+	}
+	if selected && (system == "" || ((inlineReason || isSet(f, "reason")) && osReason == "") ||
+		strings.ContainsAny(selector+*reason, "\r\n")) {
+		return fail(exitUsage, "give an OS and a reason, e.g. --os 'linux: tests Linux file locking'")
 	}
 	if isSet(f, "priority") {
 		o.JobPriority = *priority
@@ -254,7 +279,7 @@ Options:`)
 	}
 	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
-	bareOS := system != "" && !reasoned && !*resolve
+	bareOS := selected && osReason == "" && !*resolve
 	if useEntry {
 		o.RequireOSReason = bareOS
 		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
@@ -292,7 +317,7 @@ Options:`)
 		}
 	}
 	if bareOS {
-		if err := author.CheckOSReason(*class, *deadline != "", ""); err != nil {
+		if err := author.CheckOSReason(system, *class, *deadline != "", ""); err != nil {
 			return err
 		}
 	}
@@ -306,7 +331,7 @@ Options:`)
 		verifiedRun := *verified || *qualify && *outDir != ""
 		cmd := author.PortableOptions{Name: *name, Command: command, Trials: trials, Files: files, Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
+			GPU: *gpu, CPU: *cpu, Needs: resources, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
 		cmd.ReportNamed = func(total string, names []string) {

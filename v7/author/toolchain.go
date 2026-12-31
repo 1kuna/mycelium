@@ -812,7 +812,7 @@ func narrowTargets(targets []contract.ExecutionTarget, system string) ([]contrac
 		return targets, nil
 	}
 	name, arch, _ := strings.Cut(system, "/")
-	goos := map[string]string{"macos": "darwin", "linux": "linux"}[name]
+	goos := map[string]string{"macos": "darwin", "darwin": "darwin", "mac": "darwin", "osx": "darwin", "linux": "linux"}[strings.ToLower(name)]
 	if goos == "" || arch != "" && arch != "arm64" && arch != "amd64" {
 		return nil, errors.New("--os must be macos or linux, optionally with /arm64 or /amd64")
 	}

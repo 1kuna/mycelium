@@ -28,22 +28,29 @@ import (
 	"mycelium/v7/env"
 )
 
-// Use the same resource grammar and placement rules as a project entry.
-func (cmd PortableOptions) applyNeeds(e *entry) error {
-	if cmd.Needs != "" {
-		type requirements struct {
-			Needs contract.ResourceNeeds `yaml:",inline"`
-			Disk  *contract.DiskNeeds    `yaml:"disk"`
-		}
-		var resources *requirements
-		if err := strict([]byte(cmd.Needs), &resources); err != nil {
-			return fmt.Errorf("--needs: %w", err)
-		}
-		if resources == nil {
-			return errors.New("--needs requires a resource map")
-		}
-		e.Needs, e.Disk = resources.Needs, resources.Disk
+// RunNeeds uses the resource grammar of a project entry plus an OS shorthand.
+type RunNeeds struct {
+	Resources contract.ResourceNeeds `yaml:",inline"`
+	Disk      *contract.DiskNeeds    `yaml:"disk"`
+	OS        *string                `yaml:"os"`
+}
+
+func ParseRunNeeds(value string) (RunNeeds, error) {
+	if strings.TrimSpace(value) == "" {
+		return RunNeeds{}, errors.New("--needs requires a resource map")
 	}
+	var needs *RunNeeds
+	if err := strict([]byte(value), &needs); err != nil {
+		return RunNeeds{}, fmt.Errorf("--needs: %w", err)
+	}
+	if needs == nil {
+		return RunNeeds{}, errors.New("--needs requires a resource map")
+	}
+	return *needs, nil
+}
+
+func (cmd PortableOptions) applyNeeds(e *entry) error {
+	e.Needs, e.Disk = cmd.Needs.Resources, cmd.Needs.Disk
 	n := &e.Needs
 	if cmd.CPU != 0 {
 		if n.CPUCores != 0 && n.CPUCores != cmd.CPU {
