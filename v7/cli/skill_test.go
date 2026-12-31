@@ -49,6 +49,7 @@ func TestSkillStatusReportsUnreadablePath(t *testing.T) {
 }
 
 func TestSkillRefreshBacksUpWholeFolder(t *testing.T) {
+	useSkillTestHome(t)
 	dir := filepath.Join(t.TempDir(), "skills", "mycelium")
 	old := map[string][]byte{"SKILL.md": []byte("old"), "references/retired.md": []byte("retired")}
 	next := map[string][]byte{"SKILL.md": []byte("next")}
@@ -97,6 +98,7 @@ func TestSkillRefreshBacksUpWholeFolder(t *testing.T) {
 }
 
 func TestSkillRefreshKeepsLateEdits(t *testing.T) {
+	useSkillTestHome(t)
 	dir := filepath.Join(t.TempDir(), "mycelium")
 	const retired = "references/retired.md"
 	old := map[string][]byte{"SKILL.md": []byte("old"), retired: []byte("retired")}
@@ -131,6 +133,7 @@ func TestSkillRefreshKeepsLateEdits(t *testing.T) {
 }
 
 func TestSkillRefreshCanRetryAfterEachRename(t *testing.T) {
+	useSkillTestHome(t)
 	t.Run("while staging", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "mycelium")
 		old := map[string][]byte{"SKILL.md": []byte("old")}
@@ -204,6 +207,7 @@ func TestSkillRefreshCanRetryAfterEachRename(t *testing.T) {
 }
 
 func TestSkillRefreshSerializesConcurrentInstalls(t *testing.T) {
+	useSkillTestHome(t)
 	dir := filepath.Join(t.TempDir(), "mycelium")
 	old := map[string][]byte{"SKILL.md": []byte("old")}
 	next := map[string][]byte{"SKILL.md": []byte("next")}
@@ -255,6 +259,7 @@ func TestSkillRefreshSerializesConcurrentInstalls(t *testing.T) {
 }
 
 func TestSkillRefreshThroughLinkedParent(t *testing.T) {
+	useSkillTestHome(t)
 	parent := t.TempDir()
 	target := filepath.Join(t.TempDir(), "dotfiles")
 	if err := os.Mkdir(target, 0o755); err != nil {
@@ -284,9 +289,62 @@ func TestSkillRefreshThroughLinkedParent(t *testing.T) {
 	checkSkillFile(t, dir, "SKILL.md", "second")
 }
 
+func TestSkillRefreshMigratesOnlyVerifiedSiblingBackups(t *testing.T) {
+	home := useSkillTestHome(t)
+	dir := filepath.Join(home, ".agents", "skills", "mycelium")
+	want := map[string][]byte{"SKILL.md": []byte("active")}
+	if err := installSkill(t.Context(), io.Discard, dir, want, false, false, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	const stamp = "20261231T010203Z"
+	legacy := dir + ".replaced-" + stamp
+	if err := writeSkill(legacy, want); err != nil {
+		t.Fatal(err)
+	}
+	writeTestSkillFile(t, legacy, "SKILL.md", "user edit")
+	unmarked := dir + ".replaced-20261231T010204Z"
+	if err := os.Mkdir(unmarked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestSkillFile(t, unmarked, "SKILL.md", "user folder")
+	wrongName := dir + ".replaced-manual"
+	if err := writeSkill(wrongName, want); err != nil {
+		t.Fatal(err)
+	}
+	if err := installSkill(t.Context(), io.Discard, dir, want, false, false, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("managed sibling survived migration: %v", err)
+	}
+	saved := skillBackups(t, dir, "replaced-legacy-")
+	if len(saved) != 1 || filepath.Base(saved[0]) != "replaced-legacy-"+stamp {
+		t.Fatalf("migrated backups: %v", saved)
+	}
+	state := filepath.Join(home, ".local", "share", "mycelium", "skill-backups", ".agents")
+	if relative, err := filepath.Rel(state, saved[0]); err != nil || !filepath.IsLocal(relative) || strings.HasPrefix(relative, "..") {
+		t.Fatalf("backup %q outside agent state %q", saved[0], state)
+	}
+	checkSkillFile(t, saved[0], "SKILL.md", "user edit")
+	checkSkillFile(t, unmarked, "SKILL.md", "user folder")
+	checkSkillFile(t, wrongName, "SKILL.md", "active")
+	checkSkillFile(t, dir, "SKILL.md", "active")
+}
+
+func useSkillTestHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	return home
+}
+
 func skillBackups(t *testing.T, dir, prefix string) []string {
 	t.Helper()
-	root := filepath.Join(filepath.Dir(dir), ".myce-skill-backups", filepath.Base(dir))
+	root, err := skillBackupDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		t.Fatal(err)

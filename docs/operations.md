@@ -1605,8 +1605,10 @@ the release account's default agent folders, including `CODEX_HOME`.
 A warning and `skill_refresh: failed` in the receipt mean the release still
 succeeded. The installer tries every default folder, and reports any that
 need attention. The installer stages the complete new bundle before moving
-the old folder into `.myce-skill-backups` beside the active skill folder.
-Retired pages leave the active copy with the backup. A managed copy with
+the old folder into the agent's backup directory under
+`~/.local/share/mycelium/skill-backups/`, outside the skill search path.
+Legacy replacement folders with a valid Mycelium marker move there on
+refresh. Retired pages leave the active copy with the backup. A managed copy with
 edits or extra files requires an explicit `--replace`. The installer keeps
 the newest automatic backup and preserves any older backup with local
 changes. Backups from explicit replacements stay until you remove them.

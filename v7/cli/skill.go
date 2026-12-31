@@ -136,8 +136,8 @@ func bundled() map[string][]byte {
 
 func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 
-// Work beside the destination on the same filesystem. The active folder is
-// either complete or absent, so a rerun can always install a missing copy.
+// Stage outside the agent's skill search tree. The active folder is either
+// complete or absent, so a rerun can always install a missing copy.
 func installSkill(ctx context.Context, out io.Writer, dir string, want map[string][]byte, replace, dry bool, rename func(string, string) error) error {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
@@ -154,6 +154,9 @@ func installSkill(ctx context.Context, out io.Writer, dir string, want map[strin
 			return err
 		}
 		defer lock.Close()
+		if err := migrateSkillBackups(out, dir, backups, rename); err != nil {
+			return err
+		}
 	}
 	state, err := skillState(dir, want)
 	if err != nil {
@@ -199,16 +202,29 @@ func installSkill(ctx context.Context, out io.Writer, dir string, want map[strin
 	return trimSkillBackups(backups)
 }
 
-// Follow the configured skill parent (including a dotfiles symlink), but do
-// not follow aliases in the installer-owned backup path. The hidden directory
-// keeps old copies out of the agent's skill list.
+// Key the shared lock and backups by the physical skill parent so two paths
+// through a symlink still refer to the same install.
 func skillBackupDir(dir string) (string, error) {
 	parent := filepath.Dir(dir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return "", err
 	}
-	backup := parent
-	for _, part := range []string{".myce-skill-backups", filepath.Base(dir)} {
+	parent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return "", err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	backup := filepath.Join(home, ".local", "share", "mycelium")
+	if err := os.MkdirAll(backup, 0o700); err != nil {
+		return "", err
+	}
+	agent := filepath.Base(filepath.Dir(parent))
+	name := filepath.Base(dir)
+	key := digest([]byte(filepath.Join(parent, name)))[:16]
+	for _, part := range []string{"skill-backups", agent, name + "-" + key} {
 		backup = filepath.Join(backup, part)
 		if err := os.Mkdir(backup, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 			return "", err
@@ -222,6 +238,61 @@ func skillBackupDir(dir string) (string, error) {
 		}
 	}
 	return backup, nil
+}
+
+// Earlier installers made verbatim sibling backups. Migrate only names with
+// the old timestamp format and a valid install record. Edits inside the
+// backup are expected, so move the whole folder and keep it permanently.
+func migrateSkillBackups(out io.Writer, dir, backups string, rename func(string, string) error) error {
+	parent := filepath.Dir(dir)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return err
+	}
+	prefix := filepath.Base(dir) + ".replaced-"
+	const layout = "20060102T150405Z"
+	for _, entry := range entries {
+		stamp, candidate := strings.CutPrefix(entry.Name(), prefix)
+		if !candidate || !entry.IsDir() {
+			continue
+		}
+		when, err := time.Parse(layout, stamp)
+		if err != nil || when.Format(layout) != stamp {
+			continue
+		}
+		from := filepath.Join(parent, entry.Name())
+		root, err := os.OpenRoot(from)
+		if err != nil {
+			continue
+		}
+		rec, err := readSkillRecord(root)
+		root.Close()
+		if err != nil || !legacySkillRecord(rec) {
+			continue
+		}
+		to := filepath.Join(backups, "replaced-legacy-"+stamp)
+		if _, err := os.Lstat(to); !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("move legacy skill backup %s: destination %s is not available", from, to)
+		}
+		if err := rename(from, to); err != nil {
+			return fmt.Errorf("move legacy skill backup %s outside the skill search path: %w", from, err)
+		}
+		fmt.Fprintf(out, "%s: moved previous skill backup to %s\n", from, to)
+	}
+	return nil
+}
+
+func legacySkillRecord(rec skillRecord) bool {
+	if rec.Version == "" || rec.Files["SKILL.md"] == "" {
+		return false
+	}
+	for name, sum := range rec.Files {
+		_, err := hex.DecodeString(sum)
+		if !fs.ValidPath(name) || name == "." || name == skillMarker || len(sum) != sha256.Size*2 || err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func lockSkillRefresh(ctx context.Context, backups string) (*localfs.HeldLock, error) {
@@ -315,13 +386,8 @@ func skillState(dir string, want map[string][]byte) (string, error) {
 		return "", err
 	}
 	defer root.Close()
-	marker, err := root.Lstat(skillMarker)
-	if err != nil || !marker.Mode().IsRegular() {
-		return "unmanaged", nil
-	}
-	var rec skillRecord
-	data, err := root.ReadFile(skillMarker)
-	if err != nil || json.Unmarshal(data, &rec) != nil || rec.Files == nil {
+	rec, err := readSkillRecord(root)
+	if err != nil {
 		return "unmanaged", nil
 	}
 	dirs := map[string]bool{".": true}
@@ -368,6 +434,28 @@ func skillState(dir string, want map[string][]byte) (string, error) {
 		return "current", nil
 	}
 	return "outdated", nil
+}
+
+func readSkillRecord(root *os.Root) (skillRecord, error) {
+	var rec skillRecord
+	marker, err := root.Lstat(skillMarker)
+	if err != nil {
+		return rec, err
+	}
+	if !marker.Mode().IsRegular() {
+		return rec, fs.ErrInvalid
+	}
+	data, err := root.ReadFile(skillMarker)
+	if err != nil {
+		return rec, err
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return rec, err
+	}
+	if rec.Files == nil {
+		return rec, fs.ErrInvalid
+	}
+	return rec, nil
 }
 
 // writeSkill writes only inside an unpublished staging directory.
