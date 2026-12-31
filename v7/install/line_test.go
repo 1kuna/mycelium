@@ -171,6 +171,12 @@ func TestLineRunsMyceFromTheQueue(t *testing.T) {
 	if out, err := run(line); err != nil || !strings.Contains(out, "ran: attach --queue "+srv.URL+" --code "+code) {
 		t.Fatalf("%v\n%s", err, out)
 	}
+	// A download that differs from the authenticated script's checksum cannot run.
+	kind := runtime.GOOS + "/" + runtime.GOARCH
+	stale := attachScript(srv.URL, map[string]string{kind: strings.Repeat("0", 64)}, false)
+	if out, err := run(stale); err == nil || strings.Contains(out, "ran:") || !strings.Contains(out, "didn't arrive whole") {
+		t.Fatalf("mismatched program checksum: %v\n%s", err, out)
+	}
 	// The hub installs a new build of itself, or restarts: the same line works.
 	if err := os.WriteFile(hubProgram(identity), []byte("#!/bin/sh\necho \"ran: new $*\"\n"), 0o755); err != nil {
 		t.Fatal(err)
