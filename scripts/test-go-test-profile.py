@@ -141,7 +141,8 @@ esac
             (root / 'go').chmod(0o755)
             (root / 'scripts').mkdir()
             (root / 'scripts/gate.sh').write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$@" > gate-args\nexit 0\n')
+                '#!/bin/sh\nprintf "%s\\n" "$@" > gate-args\n'
+                'if [ -n "$GATE_PACKAGE_REPORT" ]; then echo "{}" > "$GATE_PACKAGE_REPORT"; fi\n')
             (root / 'scripts/gate.sh').chmod(0o755)
             run = subprocess.run(['bash', str(script), 'full'], cwd=root,
                                  env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
@@ -156,6 +157,14 @@ esac
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual((root / 'gate-args').read_text(), 'quick\n--selection\ngate-selection.tsv\n')
             self.assertEqual((root / 'gate-result.txt').read_text(), 'gate quick: exit=0\n')
+            (root / 'go-args').unlink()
+            run = subprocess.run(['bash', str(script), 'full-piece', 'dev', './v7/dev'], cwd=root,
+                                 env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertFalse((root / 'go-args').exists())
+            self.assertEqual((root / 'gate-args').read_text(), 'full-piece\ndev\n./v7/dev\n')
+            self.assertEqual((root / 'gate-result.txt').read_text(), 'gate full: exit=0\n')
             (root / 'scripts/gate.sh').write_text('#!/bin/sh\nexit 7\n')
             (root / 'gate-result.txt').unlink()
             run = subprocess.run(['bash', str(script)], cwd=root,

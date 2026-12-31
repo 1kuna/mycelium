@@ -48,7 +48,11 @@ if version is None or tuple(int(part or 0) for part in version.groups()) < (1, 2
     raise SystemExit("Go 1.26.7 or newer is required")
 PYTHON
 
-go mod download
+# The build and client checks download the full dependency set once.
+# Package pieces let Go fetch just the modules their commands need.
+if [[ $mode != full-piece || ${gate[1]:-} == checks ]]; then
+  go mod download
+fi
 phase=execution
 ./scripts/gate.sh "${gate[@]}"
 if [[ $mode == full-piece && ! -s $GATE_PACKAGE_REPORT ]]; then
