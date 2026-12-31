@@ -47,28 +47,17 @@ func TestSkillStatusReportsUnreadablePath(t *testing.T) {
 
 func TestSkillUpgradePrunesOnlyUnchangedRetiredFiles(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "mycelium")
-	// Install the actual bundle using the normal CLI and its existing marker format.
-	if out, diagnostic, code := runCLI(t, "", "", "skill", "install", dir); code != 0 {
-		t.Fatalf("install: %d %s %s", code, out, diagnostic)
-	}
-	// Use the current bundle's pages while they still ship. Afterwards keep
-	// exercising the same old marker format with a simulated legacy bundle.
-	const removed = "references/portability.md"
-	const edited = "references/results.md"
-	const gone = "references/quickstart.md"
+	const removed = "references/retired.md"
+	const edited = "references/edited.md"
+	const gone = "references/gone.md"
 	const personal = "references/personal.md"
 	want := bundled()
 	old := bundled()
 	for _, name := range []string{removed, edited, gone} {
-		if _, ok := old[name]; !ok {
-			old[name] = []byte("retired guide")
-		}
-		delete(want, name)
+		old[name] = []byte("former documentation")
 	}
-	if len(old) != len(bundled()) {
-		if err := writeSkill(dir, old); err != nil {
-			t.Fatal(err)
-		}
+	if err := writeSkill(dir, old); err != nil {
+		t.Fatal(err)
 	}
 	for name, data := range map[string]string{edited: "my notes", personal: "mine"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {

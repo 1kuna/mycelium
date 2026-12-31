@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"mycelium/skills"
+	"mycelium/v7/localfs"
 )
 
 const skillUsage = `usage: myce skill install [--replace] [--dry-run] [DIR...]
@@ -279,18 +280,11 @@ func writeSkill(dir string, want map[string][]byte) error {
 }
 
 func writeSkillFile(path string, data []byte, mode fs.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".myce-skill-*")
-	if err != nil {
+	return localfs.PublishTemp(path, ".myce-skill-*", func(f *os.File) error {
+		if err := f.Chmod(mode); err != nil {
+			return err
+		}
+		_, err := f.Write(data)
 		return err
-	}
-	defer os.Remove(f.Name())
-	if err := f.Chmod(mode); err != nil {
-		f.Close()
-		return err
-	}
-	_, err = f.Write(data)
-	if err := errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	}, os.Rename)
 }
