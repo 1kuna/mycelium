@@ -34,6 +34,7 @@ const (
 	ReasonPreparing       = "preparing"           // staging, environment build or check. By: measured setup.
 	ReasonReleasing       = "releasing"           // a stop is in progress; waiting for exact release. By: save grace + check-in.
 	ReasonMachineSilent   = "machine_silent"      // the only fitting machines missed check-ins. By: loss allowance.
+	ReasonQueueDelayed    = "queue_delayed"       // the queue was late and still needs a fresh check-in.
 	ReasonRetrying        = "retrying"            // requeued after an attempt ended; next pass places it. By: next pass.
 	ReasonUpstream        = "waiting_on_upstream" // `after:` producer not accepted yet. By: producer's expected end.
 
@@ -61,7 +62,7 @@ var reasonOwners = map[string]Owner{
 	ReasonDarwinRepair: OwnerMycelium, ReasonDarwinJobCleanup: OwnerOperator, ReasonDiskHeadroom: OwnerOperator, ReasonMemoryHeadroom: OwnerOperator,
 	ReasonStarting: OwnerMycelium, ReasonWaitingForRoom: OwnerMycelium, ReasonBehindHigher: OwnerMycelium,
 	ReasonFasterElsewhere: OwnerMycelium, ReasonPreparing: OwnerMycelium, ReasonReleasing: OwnerMycelium,
-	ReasonMachineSilent: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
+	ReasonMachineSilent: OwnerMycelium, ReasonQueueDelayed: OwnerMycelium, ReasonMemoryReading: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
 	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou, ReasonParityRequired: OwnerYou,
 	ReasonExtensionDeviceHold: OwnerOperator, ReasonMachineOff: OwnerOperator, ReasonCustodyUnconfirmed: OwnerOperator, ReasonOwnerBusy: OwnerOperator,
 	ReasonProjectLimit: OwnerOperator, ReasonStorageDown: OwnerOperator, ReasonLaunchFailure: OwnerOperator,

@@ -76,6 +76,26 @@ func (h *checkinHints) away(machine, session string, now time.Time) bool {
 
 func (p *presence) allowance() time.Duration { return max(awayAfter, 2*p.late) }
 
+// Exclude only the portion of queue delay when each request was missing.
+// The watermark prevents the following tick counting the same delay again.
+func (h *checkinHints) excuseDelay(from, to time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.delayedThrough.After(from) {
+		from = h.delayedThrough
+	}
+	if !to.After(from) {
+		return
+	}
+	for _, p := range h.present {
+		if p.waiting == 0 && !p.left.IsZero() && p.left.Before(to) {
+			start := maxTime(p.left, from, time.Time{})
+			p.left = p.left.Add(to.Sub(start))
+		}
+	}
+	h.delayedThrough = to
+}
+
 // notices is how long the loss of a machine takes to show.
 func (h *checkinHints) notices(machine string) time.Duration {
 	h.mu.Lock()
@@ -89,6 +109,7 @@ func (h *checkinHints) notices(machine string) time.Duration {
 // markAway notes which machines are away. When most are, the trouble is
 // likelier this machine's own, and none is.
 func (q *Queue) markAway(now time.Time) {
+	q.checkinHints.excuseDelay(q.mu.lateFrom, q.mu.lateTo)
 	var away, all int
 	for id, m := range q.machines {
 		if m.away = !m.lost && q.checkinHints.away(id, m.rec.Session, now); m.away {

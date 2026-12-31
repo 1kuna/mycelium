@@ -1389,7 +1389,7 @@ func (p *pass) forestall() {
 // them. Its memory stays, so it loses nothing.
 func (p *pass) pause() {
 	for _, m := range p.machines {
-		if len(m.holds) == 0 || m.block != nil && m.block.Code == contract.ReasonMachineSilent {
+		if len(m.holds) == 0 || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonQueueDelayed) {
 			continue
 		}
 		used, top := 0.0, contract.TrialTier+1

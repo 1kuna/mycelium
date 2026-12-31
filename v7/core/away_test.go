@@ -45,6 +45,56 @@ func TestAMachineThatStopsAskingIsAway(t *testing.T) {
 	away(true, "it is later than ever")
 }
 
+func TestQueueDelayExcusesAwayButDoesNotRefreshPlacement(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.reopen()
+	var job contract.Job
+	var start time.Time
+	func() {
+		e.q.planMu.Lock()
+		defer e.q.planMu.Unlock()
+		e.checkin("worker", "s1")
+		job = e.submit(spec("true"))
+		_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "worker", Session: "s1"})
+		gone()
+		start = e.clock.Now()
+		e.q.mu.Lock()
+		e.q.machines["worker"].period = busyPeriod
+		e.q.mu.Unlock()
+		e.clock.Advance(awayAfter + time.Second)
+	}()
+
+	must(t, e.q.TickAt(e.ctx, start))
+	waitState := func() contract.WaitState {
+		reply, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{job.ID}})
+		must(t, err)
+		if len(reply.Jobs) != 1 {
+			t.Fatalf("wait returned %d jobs", len(reply.Jobs))
+		}
+		return reply.Jobs[0]
+	}
+	e.q.mu.RLock()
+	m := e.q.machines["worker"]
+	away := m.away
+	view := e.q.machineView(m, e.clock.Now(), nil)
+	e.q.mu.RUnlock()
+	if away || e.q.checkinHints.away("worker", "s1", e.clock.Now()) || !view.QueueDelayed || view.Fresh || !view.Silent {
+		t.Fatalf("late queue treated old evidence as away or fresh: away=%t view=%+v", away, view)
+	}
+	if got := waitState(); got.State != contract.StateQueued || got.Reason != contract.ReasonQueueDelayed {
+		t.Fatalf("job did not wait for fresh evidence: state=%s reason=%s", got.State, got.Reason)
+	}
+	e.clock.Advance(awayAfter + time.Second)
+	e.tick()
+	if !e.q.checkinHints.away("worker", "s1", e.clock.Now()) {
+		t.Fatal("the worker's own absence did not count")
+	}
+	if got := waitState(); got.Reason != contract.ReasonMachineSilent {
+		t.Fatalf("a later absence was excused: %s", got.Reason)
+	}
+}
+
 // A job with a fresh copy goes on elsewhere seconds after its machine falls
 // silent. What the old machine still sends, once it is back, is refused.
 func TestACopiedJobGoesOnElsewhereAtOnce(t *testing.T) {

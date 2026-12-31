@@ -19,6 +19,7 @@ var says = map[string][2]string{
 	contract.ReasonPreparing:           {"its environment and files are ready", "nothing: Mycelium prepares it"},
 	contract.ReasonReleasing:           {"the stopped work has left", "nothing: Mycelium waits for its exact release"},
 	contract.ReasonMachineSilent:       {"the machine checks in again or is declared lost", "nothing: Mycelium runs it elsewhere or waits"},
+	contract.ReasonQueueDelayed:        {"the queue receives a fresh worker check-in", "wait for the queue to catch up"},
 	contract.ReasonMemoryReading:       {"the worker reports a current memory reading", "wait for the next memory reading"},
 	contract.ReasonUpstream:            {"its producer's result is accepted", "nothing: it starts when the producer is accepted"},
 	contract.ReasonCantRunAnywhere:     {"a machine that can run it joins, or the job changes", "attach such a machine or change what the job needs"},
@@ -50,7 +51,7 @@ func (p *pass) reason(code, machine string, by *time.Time, detail string) contra
 func nearer(a, b contract.Reason) bool {
 	rank := func(r contract.Reason) (int, time.Time) {
 		switch {
-		case r.Code == contract.ReasonMachineSilent:
+		case r.Code == contract.ReasonMachineSilent || r.Code == contract.ReasonQueueDelayed:
 			return 2, time.Time{}
 		case r.By != nil && r.Owner == contract.OwnerMycelium:
 			return 0, *r.By

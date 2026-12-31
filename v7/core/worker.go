@@ -21,10 +21,11 @@ import (
 // Only an outstanding wait holds memory. Missing a hint costs at most
 // the usual check-in interval. A late disconnect cannot remove a new wait.
 type checkinHints struct {
-	waits   sync.Map
-	mu      sync.Mutex
-	present map[string]*presence // by machine
-	now     func() time.Time     // the system's when nil
+	waits          sync.Map
+	mu             sync.Mutex
+	present        map[string]*presence // by machine
+	now            func() time.Time     // the system's when nil
+	delayedThrough time.Time
 }
 
 func (h *checkinHints) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
@@ -222,6 +223,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if c.Round != 0 && q.moved != nil {
 		return q.answerMoved(c)
 	}
+	waiting := q.clock.Now()
 	q.mu.state.Lock()
 	if q.overtaken(c) {
 		q.mu.state.Unlock()
@@ -240,6 +242,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		// rolls back. Never send a directive from the speculative pass.
 		q.mu.wait(&q.mu.checkins)
 	}
+	q.mu.begin(waiting)
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
@@ -2120,21 +2123,21 @@ func (q *Queue) prefetchable(j *store.Job, machine string) bool {
 
 // FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
 func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
-	q.mu.Lock()
+	q.mu.RLock()
 	id, standing := standbyJob(r.Job)
 	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
-		q.mu.Unlock()
+	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) ||
+		standing && (j == nil || !j.Checkpoint.Whole() || j.Checkpoint != q.standbySaves[id]) ||
+		!standing && !q.prefetchable(j, r.Machine) {
+		q.mu.RUnlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
-	spec, dep := j.Spec, j.Dependency
-	if standing {
-		inputs := standbyInputs(j)
-		q.mu.Unlock()
-		return inputs, nil
-	}
+	spec, dep, save := j.Spec, j.Dependency, j.Checkpoint
 	publicOnly := q.plan.PublicModelsOnly[r.Machine]
-	q.mu.Unlock()
+	q.mu.RUnlock()
+	if standing {
+		return standbyInputs(spec, dep, save), nil
+	}
 	inputs := launchInputs(spec, dep)
 	inputs.AllowGatedModels = !publicOnly
 	return inputs, nil
