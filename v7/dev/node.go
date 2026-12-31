@@ -565,6 +565,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 				checkLaunch = checker.CheckLaunch
 			}
 			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
+		} else {
+			runtime.AwaitSandbox()
 		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))

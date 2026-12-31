@@ -54,7 +54,8 @@ func Serve() error {
 	if !ok || !strings.HasSuffix(group, "/mycelium-bridge.service") {
 		return errors.New("WSL runtime requires a delegated mycelium-bridge systemd service")
 	}
-	if !runtime.Sandboxed() {
+	runtime.AwaitSandbox()
+	if len(runtime.Sandboxes()) == 0 {
 		return errors.New("WSL runtime requires Linux confinement")
 	}
 	b := &Server{runner: runtime.New(runtime.Config{StateRoot: Mount, Slice: runtime.WorkerSlice(group)}),

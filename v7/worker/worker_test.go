@@ -7264,3 +7264,58 @@ func TestOldQueueCannotPrefetchPrivateModel(t *testing.T) {
 		}
 	})
 }
+
+// lateSandboxProbe is a machine whose sandbox check answers after its worker
+// has checked in, and whose next inventory read fails once.
+type lateSandboxProbe struct {
+	contract.Prober
+	calls atomic.Int32
+}
+
+func (p *lateSandboxProbe) Inventory(ctx context.Context) (contract.Inventory, error) {
+	call := p.calls.Add(1)
+	if call == 2 {
+		return contract.Inventory{}, errors.New("temporary inventory read failure")
+	}
+	inv, err := p.Prober.Inventory(ctx)
+	if call > 2 {
+		inv.Sandbox = []string{"bwrap"}
+	}
+	return inv, err
+}
+
+// The queue turns away work a machine can't confine, so it must never see a
+// ready launcher beside an inventory from before the sandbox check.
+func TestLauncherIsReadyOnlyWithItsSandbox(t *testing.T) {
+	h := newHarness(t)
+	h.stop()
+	h.w.wg.Wait()
+	first := len(h.api.all())
+	cfg := h.config()
+	checked := make(chan struct{})
+	cfg.CheckLaunch = func(ctx context.Context) error {
+		select {
+		case <-checked:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	cfg.Prober = &lateSandboxProbe{Prober: h.prober}
+	h.bootWith(cfg)
+	h.cycle()
+	if c := h.api.last(); !c.Sample.LauncherPending || c.Inventory == nil || len(c.Inventory.Sandbox) != 0 {
+		t.Fatalf("first check-in: launcher pending=%t, inventory=%+v", c.Sample.LauncherPending, c.Inventory)
+	}
+	close(checked)
+	h.until(func() bool { return !h.api.last().Sample.LauncherPending }, true)
+	var known []string
+	for _, c := range h.api.all()[first:] {
+		if c.Inventory != nil {
+			known = c.Inventory.Sandbox
+		}
+		if !c.Sample.LauncherPending && !slices.Equal(known, []string{"bwrap"}) {
+			t.Fatalf("the launcher was ready with sandbox %v", known)
+		}
+	}
+}

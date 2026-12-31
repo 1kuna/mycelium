@@ -253,6 +253,12 @@ func (f *fakeAPI) setOffline(v bool) {
 	f.mu.Unlock()
 }
 
+func (f *fakeAPI) all() []contract.Checkin {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.checkins)
+}
+
 func (f *fakeAPI) last() contract.Checkin {
 	f.mu.Lock()
 	defer f.mu.Unlock()

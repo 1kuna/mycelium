@@ -48,6 +48,7 @@ type Runner struct{ config Config }
 
 func New(config Config) contract.Runner { return &Runner{config: config} }
 func Sandboxes() []string               { return nil }
+func AwaitSandbox()                     {}
 func WorkerSlice(string) string         { return "" }
 func ReapInheritedChildren() error      { return nil }
 

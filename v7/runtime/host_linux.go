@@ -126,8 +126,9 @@ func knownSandbox() mode {
 	}
 }
 
-// Sandboxed waits for the check and reports whether jobs can be confined.
-func Sandboxed() bool { return sandboxMode().enforcer != "" }
+// AwaitSandbox waits for the check, for a process that has no custody to report
+// and reads its sandbox only once.
+func AwaitSandbox() { <-detectSandbox() }
 
 func probeSandbox() mode {
 	if bwrap, err := exec.LookPath("bwrap"); err == nil && probeBubblewrap(bwrap) == nil {
