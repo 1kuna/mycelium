@@ -791,7 +791,7 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fmt.Errorf("nothing installed at %s: %w", l.Config(), err)
 	}
-	if *role == "worker" {
+	if *role == "worker" && !(l.OS == "darwin" && Ending(l.Config())) {
 		c, err := client.FromInstalled(l.Config())
 		if err == nil {
 			err = drain(ctx, c, cfg, *now, stdout)
@@ -802,11 +802,6 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if err := l.end(ctx); err != nil {
 		return err
-	}
-	if l.OS == "darwin" && l.Role == "worker" && !cfg.PersonalApp && cfg.StateRoot == l.State() {
-		if err := env.DetachStoppedMacBuildVolumes(ctx, cfg.StateRoot); err != nil {
-			return macUninstallError(l, err)
-		}
 	}
 	if *role == "worker" { // nobody is left here to end this computer's copy of the queue
 		q := l
@@ -826,22 +821,8 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			fmt.Fprintln(stderr, detachHint(cfg.Host, err))
 		}
 	}
-	if err := l.uninstallPersonalData(ctx, cfg, stderr); err != nil {
+	if err := l.remove(ctx, cfg, true, stderr); err != nil {
 		return macUninstallError(l, err)
-	}
-	deadline := time.Now().Add(goodbye)
-	for {
-		err := l.remove(cfg, true)
-		if err == nil {
-			break
-		}
-		// launchctl bootout can return before the queue closes its store.
-		if l.OS != "darwin" || l.Role != "queue" || !errors.Is(err, store.ErrInUse) || !time.Now().Before(deadline) {
-			return macUninstallError(l, err)
-		}
-		if err := pause(ctx); err != nil {
-			return err
-		}
 	}
 	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
 	return err
@@ -871,7 +852,14 @@ func (l Layout) end(ctx context.Context) error {
 		return nil
 	}
 	if l.Role != "worker" {
-		return l.stop(ctx)
+		err := l.stop(ctx)
+		if err != nil && l.OS == "darwin" {
+			unloaded, noSession := l.macServiceUnloaded(ctx)
+			if unloaded || noSession {
+				return nil
+			}
+		}
+		return err
 	}
 	if err := writeFile(ending(l.Config()), nil, 0o600); err != nil {
 		return err
@@ -911,7 +899,7 @@ func (l Layout) stopWorkerForRemoval(ctx context.Context, macWorker, unitMissing
 		if !macWorker {
 			return err
 		}
-		unloaded, noSession := l.macWorkerUnloaded(ctx)
+		unloaded, noSession := l.macServiceUnloaded(ctx)
 		switch {
 		case unloaded:
 		case noSession && unitMissing:
@@ -955,14 +943,24 @@ func Started(config string) { os.Remove(ending(config)) }
 // remove deletes what install wrote, never r6.77's state beside it (its
 // database stays for rollback). binary: the shared myce goes too,
 // unless the other role uses it.
-func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
+func (l Layout) remove(ctx context.Context, cfg contract.NodeConfig, binary bool, personalReport io.Writer) error {
 	var stateLock io.Closer
 	var err error
+	macWorker := l.OS == "darwin" && l.Role == "worker"
+	personalMac := macWorker && cfg.PersonalApp
 	switch {
 	case l.Role == "queue" && cfg.DB != "":
-		stateLock, err = store.Take(cfg.DB)
+		stateLock, err = l.takeQueueForRemoval(ctx, cfg.DB)
 	case l.Role == "worker" && l.OS == "linux" && cfg.StateRoot != "":
 		stateLock, err = worker.TakeCustody(cfg.StateRoot)
+	case macWorker && !personalMac && cfg.StateRoot != "":
+		// A legacy state symlink is removed as a link. Only take custody
+		// when removal will enter the directory.
+		if info, statErr := os.Lstat(cfg.StateRoot); statErr != nil {
+			err = statErr
+		} else if info.IsDir() {
+			stateLock, err = worker.TakeCustody(cfg.StateRoot)
+		}
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		if errors.Is(err, store.ErrInUse) {
@@ -989,19 +987,27 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 		}
 	}
 	var errs []error
-	installed := []string{l.keepRunningFile(), l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
+	installed := []string{l.keepRunningFile(), l.Unit(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
 	if l.Role == "worker" {
 		installed = append(installed, filepath.Join(l.base(), enrolledMarker))
 	}
-	macWorker := l.OS == "darwin" && l.Role == "worker"
-	personalMac := macWorker && cfg.PersonalApp
 	if macWorker && !personalMac {
+		if cfg.StateRoot == l.State() {
+			if err := env.DetachStoppedMacBuildVolumes(ctx, cfg.StateRoot); err != nil {
+				return err
+			}
+		}
 		// Keep the settings until a Mac can retry from a partial cleanup.
 		if err := removeMacWorkerState(cfg.StateRoot); err != nil {
 			return err
 		}
 	}
 	if personalMac {
+		if personalReport != nil {
+			if err := l.uninstallPersonalData(ctx, cfg, personalReport); err != nil {
+				return err
+			}
+		}
 		if info, err := os.Lstat(l.State()); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			if err := os.Remove(l.State()); err != nil {
 				return err
@@ -1011,10 +1017,17 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 		}
 		installed = append(installed, l.personalDataRecord())
 	}
+	if !macWorker {
+		if err := removeStoppedState(cfg.StateRoot); err != nil {
+			return err
+		}
+	}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
-	if _, err := os.Stat(other.Config()); binary && errors.Is(err, os.ErrNotExist) {
-		installed = append(installed, l.Binary(), l.Binary()+".lock", filepath.Join(filepath.Dir(l.Binary()), "install.lock"))
+	_, otherErr := os.Stat(other.Config())
+	removeBinary := binary && errors.Is(otherErr, os.ErrNotExist)
+	if removeBinary {
+		installed = append(installed, l.Binary(), l.Binary()+".lock")
 		if dest, err := os.Readlink(l.Command()); err == nil && dest == l.Binary() {
 			installed = append(installed, l.Command())
 		}
@@ -1024,10 +1037,10 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 			errs = append(errs, err)
 		}
 	}
-	if !macWorker {
-		errs = append(errs, removeStoppedState(cfg.StateRoot))
-	}
 	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if err := os.Remove(l.Config()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if macWorker && l.Root == "" {
@@ -1035,10 +1048,27 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 			return err
 		}
 	}
+	if removeBinary {
+		_ = os.Remove(filepath.Join(filepath.Dir(l.Binary()), "install.lock"))
+	}
 	for _, dir := range []string{filepath.Dir(l.keepRunningFile()), filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
 		os.Remove(dir) // only when nothing else is left in it
 	}
 	return nil
+}
+
+func (l Layout) takeQueueForRemoval(ctx context.Context, db string) (*store.Claim, error) {
+	deadline := time.Now().Add(goodbye)
+	for {
+		claim, err := store.Take(db)
+		// launchctl bootout can return before the queue closes its store.
+		if l.OS != "darwin" || !errors.Is(err, store.ErrInUse) || !time.Now().Before(deadline) {
+			return claim, err
+		}
+		if err := pause(ctx); err != nil {
+			return nil, err
+		}
+	}
 }
 
 // Retire the whole state directory before unlinking the ownership lock

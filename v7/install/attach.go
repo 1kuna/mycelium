@@ -701,7 +701,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		if err := l.end(ctx); err != nil {
 			return err
 		}
-		if err := l.remove(prev.NodeConfig, true); err != nil {
+		if err := l.remove(ctx, prev.NodeConfig, true, nil); err != nil {
 			return err
 		}
 		prev = previous{}

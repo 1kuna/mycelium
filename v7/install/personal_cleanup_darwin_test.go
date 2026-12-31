@@ -88,7 +88,7 @@ func TestPersonalCleanupPreservesUnverifiedData(t *testing.T) {
 			if err := l.uninstallPersonalData(t.Context(), cfg, &stderr); err != nil {
 				t.Fatal(err)
 			}
-			if err := l.remove(cfg, true); err != nil {
+			if err := l.remove(t.Context(), cfg, true, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got, err := os.ReadFile(file); err != nil || string(got) != "fixture" {
@@ -429,7 +429,7 @@ func TestMacUninstallStopsHelperReloadBeforeStateCleanup(t *testing.T) {
 			t.Fatalf("retry data was removed before cleanup: %v", err)
 		}
 	}
-	if err := l.remove(cfg, true); err != nil {
+	if err := l.remove(t.Context(), cfg, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(l.State()); !errors.Is(err, os.ErrNotExist) {

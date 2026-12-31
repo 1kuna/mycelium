@@ -14,6 +14,8 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
+	"mycelium/v7/store"
+	"mycelium/v7/worker"
 )
 
 func TestMacUninstallKeepsMarkerAfterCanceledStop(t *testing.T) {
@@ -52,11 +54,97 @@ func TestMacUninstallKeepsMarkerAfterCanceledStop(t *testing.T) {
 	if !Ending(l.Config()) {
 		t.Fatal("uninstall cleared its marker before removing the installation")
 	}
-	if err := l.remove(cfg, false); err != nil {
+	if err := l.remove(t.Context(), cfg, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if Ending(l.Config()) {
 		t.Fatal("successful uninstall left its marker behind")
+	}
+}
+
+func TestMacWorkerRemovalTakesCustodyBeforeDeletingState(t *testing.T) {
+	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
+	cfg := contract.NodeConfig{StateRoot: l.State()}
+	if err := writeFile(filepath.Join(l.State(), "keep"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := worker.TakeCustody(l.State())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = l.remove(t.Context(), cfg, false, nil)
+	lock.Close()
+	if !errors.Is(err, errWorkerBusy) {
+		t.Fatalf("removal did not refuse a worker holding custody: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(l.State(), "keep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.remove(t.Context(), cfg, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(l.State()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry left state: %v", err)
+	}
+}
+
+type launchctlServiceNotFound struct{}
+
+func (launchctlServiceNotFound) Error() string { return "service not found" }
+func (launchctlServiceNotFound) ExitCode() int { return 113 }
+
+func TestMacMemberQueueRemovalRetriesAfterBootout(t *testing.T) {
+	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "queue"}
+	cfg := contract.NodeConfig{DB: filepath.Join(l.State(), "queue.db"), StateRoot: l.State()}
+	if err := os.MkdirAll(l.State(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(l.Config(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(l.Unit(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.Take(cfg.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claim.Close()
+	oldService, oldProbe := Service, installProbe
+	t.Cleanup(func() { Service, installProbe = oldService, oldProbe })
+	first := true
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	Service = func(context.Context, string, ...string) error {
+		if first {
+			first = false
+			cancel()
+			return nil
+		}
+		return launchctlServiceNotFound{}
+	}
+	installProbe.output = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if strings.HasSuffix(args[1], "/local.mycelium.queue") {
+			return nil, launchctlServiceNotFound{}
+		}
+		return nil, nil
+	}
+	if err := l.dropQueue(ctx, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("removal did not wait on the busy queue: %v", err)
+	}
+	if _, err := os.Stat(l.Config()); err != nil {
+		t.Fatalf("interrupted removal lost retry settings: %v", err)
+	}
+	if err := claim.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.dropQueue(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{l.Config(), l.Unit(), l.State()} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retry left %s: %v", path, err)
+		}
 	}
 }
 

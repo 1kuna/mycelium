@@ -107,5 +107,5 @@ func (l Layout) dropQueue(ctx context.Context, n contract.NodeConfig) error {
 	if err := l.end(ctx); err != nil {
 		return err
 	}
-	return l.remove(n, true)
+	return l.remove(ctx, n, true, nil)
 }
