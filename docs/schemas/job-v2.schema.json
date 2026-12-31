@@ -2816,6 +2816,11 @@
           "$ref": "#/$defs/ApplicationProgress",
           "x-contract": "diagnostic"
         },
+        "uploading": {
+          "description": "The current attempt is sending a save or result files, as of its latest fresh report.",
+          "enum": ["checkpoint", "result"],
+          "x-contract": "diagnostic"
+        },
         "assigned_at": {
           "format": "date-time",
           "type": "string",
