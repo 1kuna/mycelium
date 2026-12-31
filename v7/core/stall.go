@@ -1,6 +1,7 @@
 package core
 
 import (
+	"path"
 	"strings"
 	"time"
 
@@ -53,17 +54,21 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 	if r.Quiet == 0 && r.Waited == 0 {
 		return nil
 	}
-	switch j.Spec.Name {
-	case "", "command", "sh":
-		return nil // shared default names group unrelated workloads
+	name := q.stallWorkName(j)
+	if name == "" {
+		return nil
 	}
 	var longest time.Duration
 	runs := 0
-	name := workName(j)
 	for _, o := range q.obs {
-		if o.Name == name && o.Outcome == contract.OutcomeAccepted && o.Run > 0 {
-			longest, runs = max(longest, o.Run), runs+1
+		if o.Name != name || o.Outcome != contract.OutcomeAccepted || o.Run <= 0 {
+			continue
 		}
+		// Older observations also recorded runs with default names.
+		if previous := q.jobs[o.Job]; previous != nil && q.stallWorkName(previous) == "" {
+			continue
+		}
+		longest, runs = max(longest, o.Run), runs+1
 	}
 	if runs == 0 {
 		return nil
@@ -120,7 +125,29 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 	return contract.AttemptReading{}
 }
 
-func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
+func (q *Queue) stallWorkName(j *store.Job) string {
+	if parent := q.jobs[j.Parent]; parent != nil {
+		j = parent
+	}
+	s := j.Spec
+	if s.Name == "" {
+		return ""
+	}
+	switch s.AuthoringOrigin {
+	case "command":
+		// Direct commands run without a checkout wrapper.
+		if len(s.Run.Command) > 0 && s.Name == path.Base(strings.ReplaceAll(s.Run.Command[0], `\`, "/")) {
+			return ""
+		}
+	case "adapter":
+		// Portable commands use a synthetic entry named "command" by
+		// default, even if staging rewrites their argv.
+		if s.Name == "command" && s.Extension == "" {
+			return ""
+		}
+	}
+	return s.Project + "/" + s.Name
+}
 
 // setupOf names what an attempt sets up before its command, and where.
 func (q *Queue) setupOf(a *store.Attempt) string {

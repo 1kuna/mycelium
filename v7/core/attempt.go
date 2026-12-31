@@ -157,7 +157,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.fenceMemoryStop(w, a, stoppedAt)
 	}
 	if outcome == contract.OutcomeAccepted {
-		o.Name = workName(j) // stalls are judged against these runs only
+		o.Name = q.stallWorkName(j) // stalls are judged against these runs only
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet

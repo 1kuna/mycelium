@@ -34,9 +34,10 @@ pieces have.
 
 A job is never called stalled without a finished run to compare with, in the
 `interactive` class, or on a GPU whose activity the worker can't
-read (Metal, and CUDA through WSL). The shared names `sh`, `command`, and
-an empty name are skipped. Give different workloads different `--name`
-values and keep each name across revisions to reuse its history.
+read (Metal, and CUDA through WSL). Inline commands named after their
+executable and portable runs with the default `command` name skip stall
+history. Use an entry or give different workloads different `--name` values.
+Keep each name across revisions to reuse its history.
 `quiet_seconds` in job status still says
 how long a measured command has been silent. A hung job that keeps printing or
 computing isn't detected; put a time limit in the command if you know one.

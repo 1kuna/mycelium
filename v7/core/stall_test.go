@@ -104,7 +104,7 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 
 	e.blobs.add(ref(1), ref(2), ref(3))
 	short := spec("sh", "-c", "exec sh ./task.sh", "myce-git", "ignored")
-	short.Name, short.Class = "task", work.Class
+	short.Name, short.Class, short.AuthoringOrigin = "sh", work.Class, "adapter"
 	short.Files = contract.FileManifest{contract.SourceBundle: ref(3), "task.sh": ref(1)}
 	for range 10 {
 		j := submit(short)
@@ -126,18 +126,28 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	}
 	finish(refs[0], time.Minute)
 
-	for _, name := range []string{"", "command", "sh"} {
+	for _, tc := range []struct {
+		name, origin string
+		command      []string
+	}{
+		{"", "", []string{"sh", "./task.sh"}},
+		{"command", "adapter", []string{"sh", "-c", "exec \"$@\"", "myce-git", "python3", "a.py"}},
+		{"sh", "command", []string{"sh", "./task.sh"}},
+		{"python3", "command", []string{"/usr/bin/python3", "a.py"}},
+		{"bash", "command", []string{"bash", "./task.sh"}},
+	} {
 		generic := short
-		generic.Name = name
+		generic.Name, generic.AuthoringOrigin, generic.Run.Command = tc.name, tc.origin, tc.command
 		submit(generic)
 		finish(start()[0], time.Second)
 
-		generic.Run.Command = []string{"sh", "-c", "sleep 60"}
+		generic.Run.Command = slices.Clone(tc.command)
+		generic.Run.Command[len(tc.command)-1] = "other-task"
 		job := submit(generic)
 		refs = start()
 		quiet(time.Minute, refs...)
 		if got := stalls(job.ID)[0]; got != nil {
-			t.Fatalf("shared name %q supplied stall history: %+v", name, got)
+			t.Fatalf("shared name %q supplied stall history: %+v", tc.name, got)
 		}
 		finish(refs[0], time.Minute)
 	}
