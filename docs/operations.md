@@ -1285,14 +1285,17 @@ the jobs read from the share when they need the files. When local space falls
 below 100 GB or a quarter of a smaller disk, or a job or upload needs more
 room, the queue uses its pressure pass in age order and can prepare new
 copies for later. The queue keeps local files for at least 30 minutes after
-making or first finding each NAS copy. Before unlinking, it flushes the cold file by its final
-name, reopens it with direct I/O, and checks size and SHA-256 against the
-queue index. Routine cleanup reads with the background pacing above. The hash catches damaged
-bytes even when the file's identity, size and mtime are unchanged. A fresh
-upload or live save can wait for the routine read already in progress.
+making or first finding each NAS copy. Before unlinking, it flushes the cold
+file by its final name, reopens it with direct I/O, and checks size and SHA-256
+against the queue index. The hash catches damaged bytes even when the file's
+identity, size and mtime are unchanged.
+
+Replication and routine cleanup take one-minute turns. They finish the
+file they start, then let scans and retries run before the next turn.
+Routine cleanup reads with the background pacing above. A fresh upload
+or live save can wait for the current routine turn and its last read.
 New disk pressure interrupts that read so the pressure pass can take over.
-A queue
-restart or a lost cold copy restarts the waiting period. A missing or
+A queue restart or a lost cold copy restarts the waiting period. A missing or
 read-only share defers local removal. The share's free-space floor holds
 new copies while already verified copies can still make room locally.
 If verification is slow, the local file stays until it completes. Hot reads and

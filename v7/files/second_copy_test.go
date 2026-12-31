@@ -1403,9 +1403,47 @@ func TestComfortCopyMakesRoomForRefusedUpload(t *testing.T) {
 		}
 		return flush(root, path)
 	}
-	runCold(t, c, 1)
+	copyAll(t, c)
 	if !sawSave {
 		t.Fatal("comfort verification did not start checkpoint replication")
+	}
+}
+
+func TestComfortYieldsToNASRetryAndScan(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	first := store(t, s, strings.Repeat("x", 2*mib))
+	next := store(t, s, "second duplicate")
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.copies.nextScan = clock.Now().Add(30 * time.Second)
+	scanDue := c.copies.nextScan
+	s.disk = func(string) (uint64, uint64, error) { return 200e9, 1800e9, nil }
+	save := store(t, s, "new live checkpoint")
+	index.live = []contract.FileRef{save}
+	c.disk = func(*os.Root) (uint64, uint64, error) { return 0, 1800e9, nil }
+	verify := c.verify
+	sawNext := false
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		switch ref {
+		case first:
+			if c.copies.floor == nil || c.copies.get(save.SHA256).coldGood() {
+				t.Fatal("first replication attempt did not hit the NAS floor")
+			}
+			c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+			clock.Advance(75 * time.Second)
+		case next:
+			if !c.copies.nextScan.After(scanDue) || !c.copies.get(save.SHA256).coldGood() {
+				t.Fatal("routine cleanup started another read before the scan and checkpoint retry")
+			}
+			sawNext = true
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	copyAll(t, c)
+	if !sawNext {
+		t.Fatal("comfort cleanup did not resume after the retry and scan")
 	}
 }
 
@@ -1469,7 +1507,7 @@ func TestPressureInterruptsComfortRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer root.Close()
-			if err := c.makeRoom(t.Context(), root, noPause, time.Time{}, true); err != nil {
+			if _, err := c.makeRoom(t.Context(), root, noPause, time.Time{}, true); err != nil {
 				t.Fatal(err)
 			}
 			if !readForPressure {

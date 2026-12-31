@@ -371,7 +371,7 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 		return false, err
 	}
 	defer root.Close()
-	if err := c.eachMinute(ctx, root, paused, true); err != nil {
+	if err := c.eachMinute(ctx, root, paused); err != nil {
 		return false, err
 	}
 	if !c.clock.Now().Before(l.nextScan) {
@@ -387,17 +387,40 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 			l.nextScan = now.Add(time.Minute)
 		}
 	}
-	if err := c.copyMissing(ctx, root, paused, true); err != nil {
+	moreCopies, err := c.copyMissing(ctx, root, paused, c.clock.Now().Add(time.Minute))
+	if err != nil {
 		return false, err
 	}
 	if !c.clock.Now().Before(l.nextScan) {
 		return true, nil
 	}
-	if len(l.unindexed) > 0 && !l.indexBusy {
-		return true, c.adoptNext(ctx, root, paused)
+	var checked bool
+	if !moreCopies {
+		if len(l.unindexed) > 0 && !l.indexBusy {
+			checked, err = true, c.adoptNext(ctx, root, paused)
+		} else if file, found := c.nextUnchecked(); found {
+			checked, err = true, c.checkCopy(ctx, root, file, paused)
+		}
 	}
-	if file, found := c.nextUnchecked(); found {
-		return true, c.checkCopy(ctx, root, file, paused)
+	if err != nil {
+		return false, err
+	}
+	// Give replication and routine cleanup a minute each, finishing the
+	// file already in progress. Between turns, run the normal driver.
+	now := c.clock.Now()
+	if !now.Before(l.nextScan) {
+		return true, nil
+	}
+	until := now.Add(time.Minute)
+	if l.nextScan.Before(until) {
+		until = l.nextScan
+	}
+	moreRoom, err := c.makeRoom(ctx, root, paused, until, true)
+	if err != nil {
+		return false, err
+	}
+	if moreCopies || checked || moreRoom {
+		return true, nil
 	}
 	l.mu.Lock()
 	held := len(l.held)
@@ -426,7 +449,7 @@ func (c *ColdTier) openShare() (*os.Root, error) {
 }
 
 // eachMinute lines up what was put off and makes local room.
-func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() bool, betweenCopies bool) error {
+func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
 	now := c.clock.Now()
 	if now.Before(l.nextMinute) {
@@ -447,14 +470,13 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	l.backlog, l.held = append(l.held, l.backlog...), nil
 	l.unindexed, l.rowless = append(l.unindexed, ready...), rowless
 	l.mu.Unlock()
-	return c.makeRoom(ctx, root, paused, time.Time{}, betweenCopies)
+	_, err := c.makeRoom(ctx, root, paused, time.Time{}, false)
+	return err
 }
 
-// Only mid-transfer checks have a deadline. Between copies the driver
-// makes room and prepares new copies without a time budget.
-func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time, betweenCopies bool) error {
+func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time, comfort bool) (bool, error) {
 	l := &c.copies
-	count, bytes, err := c.demote(ctx, paused, until, betweenCopies)
+	count, bytes, err := c.demote(ctx, paused, until, comfort)
 	if errors.Is(err, errColdPressure) {
 		// The routine read has closed its local file before we get here.
 		n, more, pressureErr := c.demote(ctx, paused, time.Time{}, false)
@@ -464,64 +486,57 @@ func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bo
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}
 	if c.ends(ctx, root, err) {
-		return err
+		return false, err
 	}
 	if l.roomTrouble = err; err != nil {
 		log.Printf("queue: could not make local room, trying again in a minute: %v", err)
 	}
-	return nil
+	return comfort && err == nil && (count > 0 || !c.clock.Now().Before(until)), nil
 }
 
 // copyMissing gives every file without a copy one, making room even
 // during a copy: room for uploads comes before a backlog that can take hours.
-// It returns only errors that end the pass.
-func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool, betweenCopies bool) error {
+// It reports when the driver should give copying another turn.
+func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool, until time.Time) (bool, error) {
 	l := &c.copies
 	for copied := false; ; copied = true {
-		if err := c.eachMinute(ctx, root, paused, betweenCopies); err != nil {
-			return err
+		if err := c.eachMinute(ctx, root, paused); err != nil {
+			return false, err
 		}
 		if l.floor != nil && l.floor.atFloor() {
-			return nil // no file fits
+			return false, nil // no file fits
 		}
-		if copied && !c.clock.Now().Before(l.nextScan) {
-			return nil // new files may never stop coming, and the scan is due
+		now := c.clock.Now()
+		if copied && (!now.Before(l.nextScan) || !until.IsZero() && !now.Before(until)) {
+			return true, nil
 		}
-		file, ok := c.nextMissing(false)
+		file, ok := c.nextMissing()
 		if !ok {
-			return nil
+			return false, nil
 		}
-		if err := c.copyOne(ctx, root, file, paused, c.background(ctx, root, paused, always)); err != nil {
-			return err
+		l.report("copying", nil)
+		if err := ctx.Err(); err != nil || paused() {
+			l.hold(file)
+			return false, cmp.Or(err, errColdPaused)
+		}
+		prepared, err := c.saveOne(ctx, root, file, paused, c.background(ctx, root, paused, always))
+		var floor *nasFloorError
+		switch {
+		case prepared:
+			c.heard(file, false, nil)
+		case c.ends(ctx, root, err):
+			l.hold(file)
+			return false, err
+		case errors.As(err, &floor):
+			l.floor = floor
+			c.heard(file, false, err)
+			l.hold(file) // a smaller file may still fit
+		case err != nil:
+			c.refuse(file, err)
+		default:
+			l.hold(file) // it expired or changed, which next minute settles
 		}
 	}
-}
-
-func (c *ColdTier) copyOne(ctx context.Context, root *os.Root, file storedFile, paused func() bool, at speed) error {
-	l := &c.copies
-	l.report("copying", nil)
-	if err := ctx.Err(); err != nil || paused() {
-		l.hold(file)
-		return cmp.Or(err, errColdPaused)
-	}
-	prepared, err := c.saveOne(ctx, root, file, paused, at)
-	var floor *nasFloorError
-	switch {
-	case prepared:
-		c.heard(file, false, nil)
-	case c.ends(ctx, root, err):
-		l.hold(file)
-		return err
-	case errors.As(err, &floor):
-		l.floor = floor
-		c.heard(file, false, err)
-		l.hold(file) // a smaller file may still fit
-	case err != nil:
-		c.refuse(file, err)
-	default:
-		l.hold(file) // it expired or changed, which next minute settles
-	}
-	return nil
 }
 
 func (c *ColdTier) saveOne(ctx context.Context, root *os.Root, file storedFile, paused func() bool, at speed) (prepared bool, err error) {
@@ -583,7 +598,7 @@ func (l *copyList) hold(file storedFile) {
 
 // nextMissing picks the next file to copy: what an unfinished job would
 // resume from, then new files, then the backlog.
-func (c *ColdTier) nextMissing(freshOnly bool) (storedFile, bool) {
+func (c *ColdTier) nextMissing() (storedFile, bool) {
 	l := &c.copies
 	l.mu.Lock()
 	refresh := l.landings
@@ -602,10 +617,6 @@ func (c *ColdTier) nextMissing(freshOnly bool) (storedFile, bool) {
 			l.mu.Unlock()
 		}
 	}
-	lists := []*[]storedFile{&l.urgent, &l.fresh}
-	if !freshOnly {
-		lists = append(lists, &l.backlog)
-	}
 	return l.next(func(f *fileCopies) bool {
 		if !f.hot || f.tries >= 2 || f.cold != nil {
 			return false
@@ -615,7 +626,7 @@ func (c *ColdTier) nextMissing(freshOnly bool) (storedFile, bool) {
 			return false
 		}
 		return true
-	}, lists...)
+	}, &l.urgent, &l.fresh, &l.backlog)
 }
 
 // nextUnchecked picks a copy that was found rather than made here, one that
@@ -662,7 +673,7 @@ func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile,
 		if paused() {
 			return interruption{errColdPaused}
 		}
-		if err := c.copyMissing(ctx, root, paused, false); err != nil {
+		if _, err := c.copyMissing(ctx, root, paused, time.Time{}); err != nil {
 			return interruption{err}
 		}
 		return nil
@@ -1283,7 +1294,7 @@ func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() 
 		if copied < time.Minute {
 			return nil
 		}
-		err := c.makeRoom(ctx, root, paused, now.Add(copied), false)
+		_, err := c.makeRoom(ctx, root, paused, now.Add(copied), false)
 		since = c.clock.Now()
 		return err
 	}

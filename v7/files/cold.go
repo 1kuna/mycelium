@@ -292,7 +292,7 @@ func (c *ColdTier) visiting() (map[string]bool, error) {
 
 // demote handles existing pressure first. Between copies it can clean up
 // toward a quarter free, using only checked, aged copies.
-func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time, betweenCopies bool) (int, int64, error) {
+func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time, allowComfort bool) (int, int64, error) {
 	worker := c.workerTarget()
 	shortfall := func() (uint64, error) { return c.shortfall(worker) }
 	need, err := shortfall()
@@ -303,7 +303,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	if err != nil {
 		return 0, 0, err
 	}
-	comfort := need == 0 && len(leave) == 0 && until.IsZero() && betweenCopies
+	comfort := need == 0 && len(leave) == 0 && allowComfort
 	if comfort {
 		shortfall = c.comfortShortfall
 		need, err = shortfall()
@@ -390,22 +390,6 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		}
 		if pending >= need && !leave[ref.SHA256] {
 			continue
-		}
-		if comfort {
-			// Drain fresh copies between reads. Ordinary copying can
-			// make room under pressure here because no blob is open.
-			for {
-				if err := checkPressure(); err != nil {
-					return count, reclaimed, err
-				}
-				file, ok := c.nextMissing(true)
-				if !ok {
-					break
-				}
-				if err := c.copyOne(ctx, root, file, paused, c.background(ctx, root, paused, always)); err != nil {
-					return count, reclaimed, err
-				}
-			}
 		}
 		f := c.copies.get(ref.SHA256)
 		if c.hot.bad(ref.SHA256) || f.tries > 0 && (f.cold == nil || f.cold.checked) {
