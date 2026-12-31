@@ -602,11 +602,18 @@ and why, and what a person must do. When a repair needs a restart, the helper
 stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
 restarts and lends again. It never replaces a hold somebody else placed.
 
-On a Mac that lists both settings in `pmset -g cap`, the installed manual
-describes `autorestart` as power-loss recovery and `autorestartatconnect` as
-starting when power is connected. Dedicated mode keeps `autorestart` enabled.
-A clean shutdown followed by reconnection is a separate test. Check it on the
-Mac before relying on automatic startup after a move.
+On Macs that list `autorestartatconnect` in `pmset -g cap`, dedicated mode
+sets **Start up when power is connected → Always**. Apple describes this as
+starting when power is reconnected, including after an outage. Macs without
+that option keep **Start up automatically after a power failure**
+(`autorestart`). Before relying on startup after a move, test reconnection
+after a clean shutdown on that Mac.
+[Apple Energy settings](https://support.apple.com/guide/mac-help/change-energy-settings-mchlp1168/mac)
+
+If the helper changes the startup setting, `myce dedicate --undo` restores the
+setting it recorded before the first change. On an existing dedicated Mac
+that switches from power-failure recovery to Always, that first reading is
+the setting in effect just before the switch.
 
 The login password is stored once, in the root-only file macOS itself uses for
 automatic login. Jobs run under other accounts, or under Seatbelt, which can't

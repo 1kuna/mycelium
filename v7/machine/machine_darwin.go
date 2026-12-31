@@ -67,11 +67,12 @@ var jobPool []byte
 // Record says this Mac was dedicated on purpose. It names the hardware, so
 // a copy restored onto another Mac does nothing there.
 type Record struct {
-	Hardware string `json:"hardware"`
-	User     string `json:"user"`
-	Host     string `json:"host"`
-	Binary   string `json:"binary"` // the installed worker
-	Slots    int    `json:"slots"`
+	Hardware      string `json:"hardware"`
+	User          string `json:"user"`
+	Host          string `json:"host"`
+	Binary        string `json:"binary"` // the installed worker
+	Slots         int    `json:"slots"`
+	StartupBefore string `json:"startup_before,omitempty"`
 }
 
 type Status struct {
@@ -215,6 +216,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		return errors.New("the worker runs as an ordinary user")
 	}
 	m := mac{Record: r.Record, uid: u.Uid}
+	m.StartupBefore = ""
 	// This both proves the password and turns the lock off.
 	if err := m.unlockScreen(ctx, r.Password); err != nil {
 		return err
@@ -232,10 +234,16 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if err := installSigned(ctx, self); err != nil {
 		return err
 	}
-	record, _ := json.Marshal(m.Record)
 	if err := saveSound(ctx); err != nil {
 		return err
 	}
+	if err := stopHelper(ctx); err != nil {
+		return err
+	}
+	if previous, err := load(ctx); err == nil {
+		m.StartupBefore = previous.StartupBefore
+	}
+	record, _ := json.Marshal(m.Record)
 	if err := publish(recordPath, record, 0o644); err != nil {
 		return err
 	}
@@ -245,18 +253,20 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if err := publish(daemonPlist, []byte(m.daemon()), 0o644); err != nil {
 		return err
 	}
-	_, _ = run(ctx, "/bin/launchctl", "bootout", "system/"+label) // not loaded is fine
-	// bootout returns while a running check is still stopping.
-	if err := eventually(ctx, func() error {
-		if _, err := run(ctx, "/bin/launchctl", "print", "system/"+label); err == nil {
-			return errors.New("the previous machine check is still stopping")
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
 	_, err = run(ctx, "/bin/launchctl", "bootstrap", "system", daemonPlist)
 	return err
+}
+
+func stopHelper(ctx context.Context) error {
+	_, stopErr := run(ctx, "/bin/launchctl", "bootout", "system/"+label)
+	// bootout returns while a running check is still stopping.
+	return eventually(ctx, func() error {
+		out, err := run(ctx, "/bin/launchctl", "print", "system/"+label)
+		if err != nil && strings.Contains(out, "Could not find service") {
+			return nil
+		}
+		return errors.Join(errors.New("could not confirm the dedicated machine helper has stopped"), stopErr, err)
+	})
 }
 
 // daemon runs one check when the Mac starts, on an interval, and as soon as
@@ -359,14 +369,7 @@ func (m *mac) items(ctx context.Context) []Item {
 			_, err := m.asUser(ctx, "/usr/bin/sudo", "-n", "-k", "/usr/bin/true")
 			return err
 		}, Repair: m.writeSudoRule},
-		{Name: "power", Check: checkPower, Repair: func(ctx context.Context) error {
-			for key, want := range power {
-				if _, err := run(ctx, "/usr/bin/pmset", "-a", key, want); err != nil {
-					return err
-				}
-			}
-			return nil
-		}},
+		{Name: "power", Check: checkPower, Repair: m.repairPower},
 		{Name: "restart after a freeze", Check: func(ctx context.Context) error {
 			return wantSuffix(ctx, "On", "/usr/sbin/systemsetup", "-getrestartfreeze")
 		}, Repair: func(ctx context.Context) error {
@@ -496,35 +499,6 @@ func jobAccounts(context.Context) error {
 	for _, path := range []string{support + "/job-pool", support + "/job-leases", support + "/job-scheduler-policy"} {
 		if _, err := os.Stat(path); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-// power keeps a Mac with no display awake and brings it back after an
-// outage. autorestartatconnect is left out: turning it on turns
-// autorestart off.
-var power = map[string]string{"sleep": "0", "displaysleep": "0", "autorestart": "1", "womp": "1"}
-
-func checkPower(ctx context.Context) error {
-	out, err := run(ctx, "/usr/bin/pmset", "-g", "custom")
-	if err != nil {
-		return err
-	}
-	return powerDrift(out)
-}
-
-func powerDrift(custom string) error {
-	seen := map[string]string{}
-	for _, line := range strings.Split(custom, "\n") {
-		if f := strings.Fields(line); len(f) == 2 {
-			seen[f[0]] = f[1]
-		}
-	}
-	for key, want := range power {
-		// Not every model lists every setting.
-		if got, ok := seen[key]; ok && got != want {
-			return fmt.Errorf("%s is %s, want %s", key, got, want)
 		}
 	}
 	return nil
@@ -916,6 +890,18 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if st, err := m.lending(ctx, "status"); err != nil || st.Off == "" || !st.Quiescent {
 		return errors.Join(errors.New("turn this Mac off for new work first: myce host off --wait --reason \"Ending dedication\" "+m.Host), err)
 	}
+	// First, so a check can't put back what follows. Reload after stopping
+	// because the last check may have just saved the undo value.
+	if err := stopHelper(ctx); err != nil {
+		return err
+	}
+	current, err := load(ctx)
+	if err != nil {
+		return err
+	}
+	if err := current.restoreStartupPower(ctx); err != nil {
+		return err
+	}
 	password, err := savedLogin()
 	if err == nil {
 		err = m.screenLock(ctx, "immediate", password)
@@ -925,8 +911,6 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		_, err := run(ctx, name, args...)
 		errs = append(errs, err)
 	}
-	// First, so a check can't put back what follows.
-	do("/bin/launchctl", "bootout", "system/"+label)
 	do("/usr/bin/defaults", "delete", loginWindow, "autoLoginUser")
 	do("/usr/bin/defaults", "delete", updates, "AutomaticallyInstallMacOSUpdates")
 	do("/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
