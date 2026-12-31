@@ -5,11 +5,29 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
 const removalResolve = unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS
+
+func removalMountPoints() ([]string, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	var points []string
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(data), "\n"), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			return nil, errors.New("cannot read mount points from mountinfo")
+		}
+		points = append(points, unescape.Replace(fields[4]))
+	}
+	return points, nil
+}
 
 // CheckRemoveTree verifies that the worker can safely clean up job files.
 func CheckRemoveTree() error {

@@ -30,6 +30,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 	jobruntime "mycelium/v7/runtime"
@@ -790,7 +791,12 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fmt.Errorf("nothing installed at %s: %w", l.Config(), err)
 	}
+	drained := false
 	if *role == "worker" {
+		marker, _ := os.ReadFile(ending(l.Config()))
+		drained = string(marker) == drainedCopies
+	}
+	if *role == "worker" && !drained {
 		c, err := client.FromInstalled(l.Config())
 		if err == nil {
 			err = drain(ctx, c, cfg, *now, stdout)
@@ -798,8 +804,12 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		if err != nil {
 			return fmt.Errorf("leave before uninstall: %w", err)
 		}
+		drained = !*now
 	}
-	if err := l.end(ctx); err != nil {
+	if err := l.end(ctx, drained); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if *role == "worker" { // nobody is left here to end this computer's copy of the queue
@@ -811,20 +821,17 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			}
 		}
 	}
-	if *role == "worker" && *root == "" {
-		forgetCache(ctx, stderr)
-	}
 	if cfg.Attached {
 		// The worker has stopped, so its credential has no more use.
 		if err := l.takeBack(ctx); err != nil {
 			fmt.Fprintln(stderr, detachHint(cfg.Host, err))
 		}
 	}
-	if err := l.uninstallPersonalData(ctx, cfg, stderr); err != nil {
+	if err := l.remove(ctx, cfg, true, stderr); err != nil {
 		return macUninstallError(l, err)
 	}
-	if err := l.remove(cfg, true); err != nil {
-		return macUninstallError(l, err)
+	if *role == "worker" && *root == "" {
+		forgetCache(ctx, stderr)
 	}
 	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
 	return err
@@ -843,7 +850,7 @@ var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker f
 // end stops the role's service for good, with whatever a worker still runs. A
 // plain stop leaves jobs running for the next worker, and here none follows.
 // A computer lent only while a command ran never had a service.
-func (l Layout) end(ctx context.Context) error {
+func (l Layout) end(ctx context.Context, drained bool) error {
 	macWorker := l.OS == "darwin" && l.Role == "worker" && l.Root == ""
 	_, unitErr := os.Lstat(l.Unit())
 	if macWorker {
@@ -854,9 +861,20 @@ func (l Layout) end(ctx context.Context) error {
 		return nil
 	}
 	if l.Role != "worker" {
-		return l.stop(ctx)
+		err := l.stop(ctx)
+		if err != nil && l.OS == "darwin" {
+			unloaded, noSession := l.macServiceUnloaded(ctx)
+			if unloaded || noSession {
+				return nil
+			}
+		}
+		return err
 	}
-	if err := writeFile(ending(l.Config()), nil, 0o600); err != nil {
+	var marker []byte
+	if drained {
+		marker = []byte(drainedCopies)
+	}
+	if err := writeFile(ending(l.Config()), marker, 0o600); err != nil {
 		return err
 	}
 	if !macWorker {
@@ -887,6 +905,37 @@ func (l Layout) end(ctx context.Context) error {
 	return l.stopWorkerForRemoval(ctx, true, true)
 }
 
+var checkQueueRemoval = localfs.CheckRemoveTree
+
+func removeLinuxQueueState(path, lock string) error {
+	if path == "" {
+		return nil
+	}
+	err := checkQueueRemoval()
+	if err == nil {
+		return localfs.RemoveInstalledTree(path, lock)
+	}
+	if !errors.Is(err, syscall.ENOSYS) && !errors.Is(err, syscall.EPERM) {
+		return err
+	}
+	// A queue can run without openat2. Recheck for mounts immediately
+	// before using the previous uninstall path for its own stopped state.
+	if err := localfs.CheckRemoveMounts(path); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".uninstall-")
+	if err != nil {
+		return err
+	}
+	err = os.Rename(path, filepath.Join(dir, "state"))
+	return errors.Join(err, os.RemoveAll(dir))
+}
+
 func (l Layout) stopWorkerForRemoval(ctx context.Context, macWorker, unitMissing bool) error {
 	s := Setup{Layout: l}
 	checkIdle := s.checkWorkerIdle
@@ -894,7 +943,7 @@ func (l Layout) stopWorkerForRemoval(ctx context.Context, macWorker, unitMissing
 		if !macWorker {
 			return err
 		}
-		unloaded, noSession := l.macWorkerUnloaded(ctx)
+		unloaded, noSession := l.macServiceUnloaded(ctx)
 		switch {
 		case unloaded:
 		case noSession && unitMissing:
@@ -925,6 +974,8 @@ func (l Layout) stopWorkerForRemoval(ctx context.Context, macWorker, unitMissing
 
 func ending(config string) string { return config + ".ending" }
 
+const drainedCopies = "copies-verified\n"
+
 // Ending reports that the installed worker with this config is being taken out.
 func Ending(config string) bool {
 	_, err := os.Stat(ending(config))
@@ -938,14 +989,41 @@ func Started(config string) { os.Remove(ending(config)) }
 // remove deletes what install wrote, never r6.77's state beside it (its
 // database stays for rollback). binary: the shared myce goes too,
 // unless the other role uses it.
-func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
+func (l Layout) remove(ctx context.Context, cfg contract.NodeConfig, binary bool, personalReport io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cfg.StateRoot != "" && filepath.Clean(cfg.StateRoot) != l.State() {
+		return errors.New("the installed state directory is outside its expected location")
+	}
+	if l.Role == "queue" {
+		if err := localfs.CheckRemoveMounts(cfg.StateRoot); err != nil {
+			return err
+		}
+	}
 	var stateLock io.Closer
+	var lockPath string
 	var err error
+	macWorker := l.OS == "darwin" && l.Role == "worker"
+	personalMac := macWorker && cfg.PersonalApp
 	switch {
 	case l.Role == "queue" && cfg.DB != "":
-		stateLock, err = store.Take(cfg.DB)
+		var claim *store.Claim
+		claim, err = l.takeQueueForRemoval(ctx, cfg.DB)
+		if claim != nil {
+			stateLock, lockPath = claim, claim.File()+".lock"
+		}
 	case l.Role == "worker" && l.OS == "linux" && cfg.StateRoot != "":
 		stateLock, err = worker.TakeCustody(cfg.StateRoot)
+		lockPath = filepath.Join(cfg.StateRoot, worker.CustodyLockName)
+	case macWorker && !personalMac && cfg.StateRoot != "":
+		// A legacy state symlink is removed as a link. Only take custody
+		// when removal will enter the directory.
+		if info, statErr := os.Lstat(cfg.StateRoot); statErr != nil {
+			err = statErr
+		} else if info.IsDir() {
+			stateLock, err = worker.TakeCustody(cfg.StateRoot)
+		}
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		if errors.Is(err, store.ErrInUse) {
@@ -972,19 +1050,27 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 		}
 	}
 	var errs []error
-	installed := []string{l.keepRunningFile(), l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
+	installed := []string{l.keepRunningFile(), l.Unit(), l.Credentials(), l.JoiningFile(), filepath.Join(filepath.Dir(l.Config()), "service.log")}
 	if l.Role == "worker" {
 		installed = append(installed, filepath.Join(l.base(), enrolledMarker))
 	}
-	macWorker := l.OS == "darwin" && l.Role == "worker"
-	personalMac := macWorker && cfg.PersonalApp
 	if macWorker && !personalMac {
+		if cfg.StateRoot == l.State() {
+			if err := env.DetachStoppedMacBuildVolumes(ctx, cfg.StateRoot); err != nil {
+				return err
+			}
+		}
 		// Keep the settings until a Mac can retry from a partial cleanup.
 		if err := removeMacWorkerState(cfg.StateRoot); err != nil {
 			return err
 		}
 	}
 	if personalMac {
+		if personalReport != nil {
+			if err := l.uninstallPersonalData(ctx, cfg, personalReport); err != nil {
+				return err
+			}
+		}
 		if info, err := os.Lstat(l.State()); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			if err := os.Remove(l.State()); err != nil {
 				return err
@@ -994,10 +1080,21 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 		}
 		installed = append(installed, l.personalDataRecord())
 	}
+	if l.Role == "queue" && l.OS == "linux" {
+		if err := removeLinuxQueueState(cfg.StateRoot, lockPath); err != nil {
+			return err
+		}
+	} else if !macWorker {
+		if err := localfs.RemoveInstalledTree(cfg.StateRoot, lockPath); err != nil {
+			return err
+		}
+	}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
-	if _, err := os.Stat(other.Config()); binary && errors.Is(err, os.ErrNotExist) {
-		installed = append(installed, l.Binary(), l.Binary()+".lock", filepath.Join(filepath.Dir(l.Binary()), "install.lock"))
+	_, otherErr := os.Stat(other.Config())
+	removeBinary := binary && errors.Is(otherErr, os.ErrNotExist)
+	if removeBinary {
+		installed = append(installed, l.Binary(), l.Binary()+".lock")
 		if dest, err := os.Readlink(l.Command()); err == nil && dest == l.Binary() {
 			installed = append(installed, l.Command())
 		}
@@ -1007,10 +1104,10 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 			errs = append(errs, err)
 		}
 	}
-	if !macWorker {
-		errs = append(errs, removeStoppedState(cfg.StateRoot))
-	}
 	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if err := os.Remove(l.Config()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if macWorker && l.Root == "" {
@@ -1018,30 +1115,27 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 			return err
 		}
 	}
+	if removeBinary {
+		_ = os.Remove(filepath.Join(filepath.Dir(l.Binary()), "install.lock"))
+	}
 	for _, dir := range []string{filepath.Dir(l.keepRunningFile()), filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
 		os.Remove(dir) // only when nothing else is left in it
 	}
 	return nil
 }
 
-// Retire the whole state directory before unlinking the ownership lock
-// inside it. A new process can only create files at the original path.
-func removeStoppedState(path string) error {
-	if path == "" {
-		return nil
-	}
-	if _, err := os.Lstat(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+func (l Layout) takeQueueForRemoval(ctx context.Context, db string) (*store.Claim, error) {
+	deadline := time.Now().Add(goodbye)
+	for {
+		claim, err := store.Take(db)
+		// launchctl bootout can return before the queue closes its store.
+		if l.OS != "darwin" || !errors.Is(err, store.ErrInUse) || !time.Now().Before(deadline) {
+			return claim, err
 		}
-		return err
+		if err := pause(ctx); err != nil {
+			return nil, err
+		}
 	}
-	dir, err := os.MkdirTemp(filepath.Dir(path), ".uninstall-")
-	if err != nil {
-		return err
-	}
-	err = os.Rename(path, filepath.Join(dir, "state"))
-	return errors.Join(err, os.RemoveAll(dir))
 }
 
 const waitingForJob = "waiting for the running non-resumable job to finish (to restart it elsewhere now, cancel this command and run myce uninstall --now)"
@@ -1062,9 +1156,12 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 		}
 		return context.WithCancel(ctx)
 	}
-	kept := keeps(cfg)
+	kept, err := keeps(cfg)
+	if err != nil && !now {
+		return fmt.Errorf("can't inspect files this computer keeps: %w", err)
+	}
 	leaving := func() (left contract.LeavingReply, err error) {
-		if kept != "" {
+		if kept {
 			asked, cancel := quick()
 			defer cancel()
 			err = c.Call(asked, http.MethodPost, "/api/files/leaving", contract.Leaving{Machine: cfg.Host}, &left)
@@ -1072,11 +1169,9 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 		return left, err
 	}
 	started, said := time.Now(), false
-	for kept != "" && !now {
+	for kept && !now {
 		left, err := leaving()
-		if ended(err) {
-			return nil
-		} else if err != nil {
+		if err != nil {
 			return fmt.Errorf("can't tell whether the only copy of a file is here: %w. To go without those files: myce uninstall --now", err)
 		}
 		if left.Known && left.Only == 0 {
@@ -1127,16 +1222,37 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 	}
 }
 
-// keeps is a folder where this machine keeps files for the queue, or ""
-// while it keeps none.
-func keeps(cfg contract.NodeConfig) string {
-	for _, root := range []string{filepath.Join(cfg.CacheRoot, "inputs"), cfg.StorageDisk} {
+// keeps checks whether the worker has any of the queue's retained files.
+func keeps(cfg contract.NodeConfig) (bool, error) {
+	var inputs string
+	if cfg.CacheRoot != "" {
+		inputs = filepath.Join(cfg.CacheRoot, "inputs")
+	}
+	for _, root := range []string{inputs, cfg.StorageDisk} {
+		if root == "" {
+			continue
+		}
 		dir := filepath.Join(root, "kept")
-		if found, err := os.ReadDir(dir); root != "" && err == nil && len(found) > 0 {
-			return dir
+		found, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return false, err
+		}
+		if len(found) > 0 {
+			return true, nil
 		}
 	}
-	return ""
+	return false, nil
+}
+
+func requireNoKept(cfg contract.NodeConfig) error {
+	kept, err := keeps(cfg)
+	if err != nil {
+		return fmt.Errorf("can't inspect files this computer keeps: %w", err)
+	}
+	if kept {
+		return errors.New("this computer still keeps files for its queue. Run myce uninstall before attaching again")
+	}
+	return nil
 }
 
 // leaveCmd stops new work on a machine and moves its running work.

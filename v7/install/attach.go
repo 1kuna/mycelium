@@ -698,10 +698,13 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 			return errors.New("this computer is already attached. Run the line on the new one (" + commandHere() + " uninstall takes this one out)")
 		}
 		// Its owner detached it. What is left here is only its own.
-		if err := l.end(ctx); err != nil {
+		if err := requireNoKept(prev.NodeConfig); err != nil {
 			return err
 		}
-		if err := l.remove(prev.NodeConfig, true); err != nil {
+		if err := l.end(ctx, false); err != nil {
+			return err
+		}
+		if err := l.remove(ctx, prev.NodeConfig, true, nil); err != nil {
 			return err
 		}
 		prev = previous{}
@@ -768,10 +771,13 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 				stderr.Write(text[max(0, len(text)-2048):])
 			}
 		}
+		if e := requireNoKept(s.Node); e != nil {
+			return errors.Join(err, e)
+		}
 		if e := s.takeBack(context.WithoutCancel(ctx)); e != nil {
 			fmt.Fprintln(stderr, detachHint(s.Node.Host, e))
 		}
-		return errors.Join(err, s.remove(s.Node, mine))
+		return errors.Join(err, s.remove(context.WithoutCancel(ctx), s.Node, mine, nil))
 	}
 	if err := s.Apply(ctx); err != nil {
 		return err
