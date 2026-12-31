@@ -59,12 +59,14 @@ class PinTests(unittest.TestCase):
                 advanced = body.get("advanced", {})
                 gpu = (body.get("needs") or {}).get("gpu") or {}
                 self.assertNotIn("pin", advanced)
+                if "wire_advanced" in case:
+                    self.assertEqual(advanced, case["wire_advanced"])
+                if "wire_gpu" in case:
+                    self.assertEqual(gpu, case["wire_gpu"])
                 got = {
                     "allowed_machines": advanced.get("allowed_machines") or body.get("allowed_machines"),
                     "excluded_machines": advanced.get("excluded_machines") or body.get("excluded_machines"),
                     "devices": gpu.get("devices"),
-                    "gpu_count": gpu.get("count"),
-                    "advanced_resumable": advanced.get("resumable"),
                     "targets": body.get("targets"),
                     "requirement_reasons": {**body.get("requirement_reasons", {}), **advanced.get("requirement_reasons", {})},
                 }

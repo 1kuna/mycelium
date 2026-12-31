@@ -50,8 +50,6 @@ type QueueConfig struct {
 	Retention        time.Duration // file retention, 72 h by default; 0 keeps everything
 	NASRoot          string        // shared inputs, when set
 	Hook             string        // health hook executable
-	Planner          string        // ignored legacy setting
-	Shadow           string        // ignored legacy setting
 	PlanRecordingDir string        // optional private directory for replay inputs
 	NotifyAllow      []string      // receivers besides public HTTPS
 	API              api.Options
@@ -101,13 +99,6 @@ func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 
 func (n *QueueNode) open() error {
 	cfg := n.cfg
-	if cfg.Planner != "" {
-		log.Printf("queue: planner %q is ignored, using pour", cfg.Planner)
-	}
-	if cfg.Shadow != "" {
-		log.Printf("queue: shadow planner %q is ignored", cfg.Shadow)
-	}
-
 	local := filepath.Dir(cfg.DB)
 
 	if err := cfg.FileStore.validate(local); err != nil {

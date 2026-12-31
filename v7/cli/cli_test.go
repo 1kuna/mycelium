@@ -198,7 +198,6 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health refusals", args: []string{"health"}, setup: capacityFixture, stdout: "~Could have cleared the disk check for 1 refused request."},
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b", "--history"}, stderr: "usage: myce status", code: 1},
-		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
 		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "for several job IDs, print totals with details only for failures"},
 		{name: "wait includes command output by default", args: []string{"wait", "job4"}, setup: func(f *fakeAPI) {
 			succeed(f, nil)(f.jobs[done.ID])
