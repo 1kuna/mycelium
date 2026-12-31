@@ -8,12 +8,15 @@ import os
 import re
 import sys
 
+from gate_full_receipts import EXPECTED_SKIPS, PLAN, expected_skips, package_errors
+
 parser = argparse.ArgumentParser()
 parser.add_argument("packages", nargs="*")
 parser.add_argument("--linux-tests", nargs=2, metavar=("FILES", "NAMES"),
                     help="Linux-only source files and the pipe-separated test names selected from them")
 parser.add_argument("--expected-skips", help="fail on a skipped test this file does not list for this system")
 parser.add_argument("--package-report", help="require exactly one Go result per named package and record the tests")
+parser.add_argument("--plan", default=PLAN, help="classify packages with no test files for the package report")
 args = parser.parse_args()
 linux_files = linux_tests = None
 if args.linux_tests is not None:
@@ -23,7 +26,8 @@ if args.linux_tests is not None:
 TOP = 10
 failures = {}
 test_seconds, package_seconds, writes = {}, {}, {}
-required = {"mycelium/" + path.removeprefix("./") for path in args.packages}
+required = {path if path.startswith("mycelium/") else "mycelium/" + path.removeprefix("./")
+            for path in args.packages}
 tested, passed, skipped = set(), set(), set()
 finished = defaultdict(list)
 started = Counter()
@@ -96,20 +100,29 @@ if summary:
             print(f"could not write the step summary: {error}", file=sys.stderr)
 
 missing = required - (tested & passed) if not args.package_report else set()
-package_errors = []
+report_errors = []
+packages = {}
 if args.package_report:
     for package in sorted(required | started.keys() | finished.keys()):
         endings = finished[package]
         if package not in required or started[package] != 1 or len(endings) != 1:
-            package_errors.append(f"{package}: expected one package run; "
-                                  f"expected={package in required}, starts={started[package]}, results={endings}")
+            report_errors.append(f"{package}: expected one package run; "
+                                 f"expected={package in required}, starts={started[package]}, results={endings}")
+        else:
+            packages[package] = {"result": endings[0], "tests": test_results[package],
+                                 "write_bytes": writes.get(package, (None, None))[0]}
+    if not report_errors and not failures:
+        with open(args.plan) as plan:
+            no_test_files = json.load(plan)["no_test_files"]
+        report_errors.extend(package_errors(packages, required, no_test_files,
+                                             expected_skips(EXPECTED_SKIPS, "linux")))
 for package in sorted(missing):
     source = f" from Linux-only files {linux_files}" if linux_tests is not None else ""
     print(f"{package}: release requires a passing package and at least one passing test{source}", file=sys.stderr)
 
 if report := os.environ.get("GATE_FAILURE_REPORT"):
     with open(report, "a") as receipt:
-        for error in package_errors:
+        for error in report_errors:
             print(error, file=receipt)
         for package, tests in sorted(failures.items()):
             names = f" ({', '.join(sorted(tests))})" if tests else ""
@@ -117,20 +130,15 @@ if report := os.environ.get("GATE_FAILURE_REPORT"):
 
 unexpected = set()
 if args.expected_skips:
-    with open(args.expected_skips) as listed:
-        rows = [line.split(maxsplit=2) for line in listed if line.strip() and not line.startswith("#")]
-    unexpected = skipped - {test for system, test, _ in rows if system in (sys.platform, "any")}
+    unexpected = skipped - expected_skips(args.expected_skips, sys.platform)
     for test in sorted(unexpected):
         print(f"{test}: skipped in CI; install what it needs or list it in {args.expected_skips}", file=sys.stderr)
 
-for error in package_errors:
+for error in report_errors:
     print(error, file=sys.stderr)
-if missing or failures or unexpected or package_errors:
+if missing or failures or unexpected or report_errors:
     sys.exit(1)
 if args.package_report:
     with open(args.package_report, "w") as receipt:
-        json.dump({package: {"result": finished[package][0],
-                             "tests": test_results[package],
-                             "write_bytes": writes.get(package, (None, None))[0]}
-                   for package in sorted(required)}, receipt, sort_keys=True)
+        json.dump(packages, receipt, sort_keys=True)
         receipt.write("\n")

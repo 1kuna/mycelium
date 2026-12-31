@@ -46,6 +46,10 @@ class GoTestProfileTests(unittest.TestCase):
         scripts = root / 'scripts'
         scripts.mkdir()
         shutil.copy(Path(__file__).with_name('gate.sh'), scripts)
+        shutil.copy(Path(__file__).with_name('gate_full_receipts.py'), scripts)
+        (scripts / 'gate-full-plan.json').write_text(
+            '{"pieces":{"first":["mycelium/example"],"checks":[]},"no_test_files":[]}')
+        (scripts / 'gate-expected-skips.txt').touch()
         (scripts / 'gate-related.py').write_text('import sys\nprint(sys.argv[1])\n')
         (scripts / 'gate-go-cache.py').write_text('raise SystemExit(12)\n')
         (root / '.mycelium').mkdir()
@@ -71,8 +75,25 @@ case "$RESULT" in
     failed) exit 7 ;;
     expired) exit 125 ;;
     missing) exit 0 ;;
-    *) echo "gate $RESULT: exit=0" > "$out/gate-result.txt"
-       echo '{}' > "$out/gate-packages.json" ;;
+    *) if [ "$2" = --summary ]; then
+           printf 'gate full: exit=0\n' > "$out/gate-result.txt"
+           echo '{"mycelium/example":{"result":"pass","tests":{"TestExample":"pass"}}}' > "$out/gate-packages.json"
+           if [ "$RESULT" != missing-piece ]; then
+               mkdir "$6/checks"
+               printf 'gate %s: exit=0\n' "$RESULT" > "$6/checks/gate-result.txt"
+               echo '{}' > "$6/checks/gate-packages.json"
+           fi
+           case "$RESULT" in
+               empty-piece) echo '{}' > "$out/gate-packages.json" ;;
+               extra-piece) mkdir "$6/extra" ;;
+               repeated-package) cp "$out/gate-packages.json" "$6/checks/gate-packages.json" ;;
+           esac
+           case "$RESULT" in
+               empty-piece|extra-piece|repeated-package) printf 'gate full: exit=0\n' > "$6/checks/gate-result.txt" ;;
+           esac
+       else
+           echo "gate $RESULT: exit=0" > "$out/gate-result.txt"
+       fi ;;
 esac
 """)
         myce.chmod(0o755)
@@ -128,6 +149,19 @@ esac
                 summary = '--summary ' if mode == 'full' else ''
                 self.assertEqual(gate.stdout.splitlines()[0], f'run {summary}--entry {entry}')
 
+    def test_full_gate_requires_the_complete_plan(self):
+        _, run = self.linux_gate()
+        for result, detail in [
+            ('missing-piece', "missing ['checks']"),
+            ('empty-piece', 'mycelium/example: missing from package receipt'),
+            ('extra-piece', "unexpected ['extra']"),
+            ('repeated-package', 'mycelium/example: unexpected in package receipt'),
+        ]:
+            with self.subTest(result=result):
+                gate = run('full', result=result)
+                self.assertEqual(gate.returncode, 1)
+                self.assertIn(detail, gate.stderr)
+
     def test_gate_wrapper(self):
         script = Path(__file__).resolve().with_name('gate-profile.sh')
         with tempfile.TemporaryDirectory() as folder:
@@ -158,12 +192,12 @@ esac
             self.assertEqual((root / 'gate-args').read_text(), 'quick\n--selection\ngate-selection.tsv\n')
             self.assertEqual((root / 'gate-result.txt').read_text(), 'gate quick: exit=0\n')
             (root / 'go-args').unlink()
-            run = subprocess.run(['bash', str(script), 'full-piece', 'dev', './v7/dev'], cwd=root,
+            run = subprocess.run(['bash', str(script), 'full-piece', 'dev'], cwd=root,
                                  env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertFalse((root / 'go-args').exists())
-            self.assertEqual((root / 'gate-args').read_text(), 'full-piece\ndev\n./v7/dev\n')
+            self.assertEqual((root / 'gate-args').read_text(), 'full-piece\ndev\n')
             self.assertEqual((root / 'gate-result.txt').read_text(), 'gate full: exit=0\n')
             (root / 'scripts/gate.sh').write_text('#!/bin/sh\nexit 7\n')
             (root / 'gate-result.txt').unlink()
@@ -455,6 +489,8 @@ class GateTestCostTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             packages = Path(folder) / 'packages.json'
             report = Path(folder) / 'failures.txt'
+            plan = Path(folder) / 'plan.json'
+            plan.write_text('{"no_test_files":["mycelium/empty"]}')
             env = dict(os.environ, GATE_FAILURE_REPORT=str(report))
             events = [start, test_pass, end, dict(start, Package='mycelium/empty'), empty]
             for name, stream, want_error in [
@@ -463,6 +499,11 @@ class GateTestCostTests(unittest.TestCase):
                 ('repeat', events + [start, end], 'mycelium/example: expected one package run'),
                 ('wrong package', events + [dict(end, Package='mycelium/extra')],
                  'mycelium/extra: expected one package run'),
+                ('all tests skipped', [start, dict(test_pass, Action='skip'), *events[2:]],
+                 'every test skipped, including unlisted TestExample'),
+                ('expected skip', [start, dict(test_pass, Action='skip', Test='TestOperations'), *events[2:]],
+                 ''),
+                ('no tests reported', [start, *events[2:]], 'expected tests with a passing package result'),
                 ('failed test', [start, dict(test_pass, Action='fail'), dict(end, Action='fail'), *events[3:]],
                  'mycelium/example: failed (TestExample)'),
             ]:
@@ -470,7 +511,7 @@ class GateTestCostTests(unittest.TestCase):
                     packages.unlink(missing_ok=True)
                     report.unlink(missing_ok=True)
                     proof = subprocess.run(
-                        [sys.executable, parser, '--package-report', packages, './example', './empty'],
+                        [sys.executable, parser, '--package-report', packages, '--plan', plan, './example', './empty'],
                         input='\n'.join(map(json.dumps, stream)), env=env,
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(proof.returncode, bool(want_error), proof.stderr)
@@ -479,7 +520,8 @@ class GateTestCostTests(unittest.TestCase):
                         self.assertFalse(packages.exists())
                     else:
                         data = json.loads(packages.read_text())
-                        self.assertEqual(data[pkg]['tests'], {'TestExample': 'pass'})
+                        outcome = {'TestOperations': 'skip'} if name == 'expected skip' else {'TestExample': 'pass'}
+                        self.assertEqual(data[pkg]['tests'], outcome)
                         self.assertEqual(data['mycelium/empty']['result'], 'skip')
 
     def test_unwritable_step_summary_keeps_test_verdict_and_failure_report(self):

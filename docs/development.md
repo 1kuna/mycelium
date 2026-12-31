@@ -123,7 +123,7 @@ Use `MYCE_GATE=native` for a single native run, or set the Git option to
 Run full explicitly with `myce run --summary --entry mycelium-gate-full-linux`.
 Its pieces run whole packages under the race detector and check their
 assignments against `go list -race ./...`. Assign new packages to one piece
-in [the adapter](../.mycelium/adapter.yaml). Add `--out DIR` to collect verified
+in [the package plan](../scripts/gate-full-plan.json). Add `--out DIR` to collect verified
 per-piece `gate-packages.json` files with package outcomes, test names and
 Linux write counts. The `checks` piece runs the build, vet and script and client
 checks. For a failed piece, `myce result JOB --attempt N --out DIR` returns
