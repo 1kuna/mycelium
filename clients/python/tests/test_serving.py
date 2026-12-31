@@ -2685,6 +2685,41 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.keys, {})
             self.assertEqual([call.args for call in client.cancel.call_args_list], [("queued",), ("queued",)])
 
+    async def test_renewed_workflow_defers_replacement_until_expiry(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium.serving import Gateway, PoolState, WORKFLOW_LEASE_SECONDS, recipe
+
+        client = self.one_worker()
+        client.get.side_effect = lambda child: dict(id=child, state="running")
+        auth = {"Authorization": "Bearer caller"}
+        job = {"project": "fixture", "name": "new"}
+        now = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "state")
+            state = PoolState(path, client, "fixture")
+            key = "a" * 32
+            state.save(keys={"old-set": ["old"]}, persistent=True, slots=1,
+                       recipe=recipe({**job, "name": "old"}, "demo", 1),
+                       workflow_leases={key: dict(model="demo", child="old", used=True,
+                                                  until=WORKFLOW_LEASE_SECONDS)})
+            pool = Gateway(client, job, "demo", "caller", PoolState(path, client, "fixture"),
+                           1, clock=lambda: now)
+            pool.submit_set = AsyncMock(side_effect=RuntimeError("stop after recording the submission"))
+            await pool.restore_sets()
+            async with TestClient(TestServer(pool.app())) as http:
+                for _ in range(3):
+                    now += WORKFLOW_LEASE_SECONDS - 1
+                    reply = await http.put("/v1/workflows/" + key, headers=auth, json={"model": "demo"})
+                    self.assertEqual(reply.status, 200)
+                    await pool.expire()
+                    pool.submit_set.assert_not_called()
+                    self.assertEqual(pool.published, {"old"})
+                    self.assertEqual(pool.state.keys, {"old-set": ["old"]})
+                now += WORKFLOW_LEASE_SECONDS
+                await pool.expire()
+                await asyncio.wait_for(pool.replacement_task, 2)
+                pool.submit_set.assert_awaited_once_with(job, 1, queue=True)
+
     async def test_workflow_borrows_chat_replica_and_preserves_its_chat_deadline(self):
         from aiohttp.test_utils import TestClient, TestServer
         from mycelium.deployments import Deployments
@@ -3730,6 +3765,8 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gateway.live(), {})
 
     async def test_replacement_preserves_a_workflow_until_close(self):
+        from mycelium.serving import restore
+
         gateway, runner = await self.launch()
         await gateway.reserve(1, gateway.job)
         await asyncio.wait_for(gateway.ready(), timeout=30)
@@ -3751,13 +3788,36 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         await runner.cleanup()
         self.spec["name"] = "revised"
         self.args.job.write_text(json.dumps(self.spec))
-        gateway, runner = await self.launch()
+        gateway = await restore(self.client, self.args, "caller")
+        gateway.submit_set = AsyncMock(wraps=gateway.submit_set)
+        connect = gateway.connect
+        reconnect = asyncio.Event()
+        allow_reconnect = asyncio.Event()
 
-        async def two_ready():
-            return len(gateway.live()) == 2
+        async def late_connect(request):
+            if request.match_info["job"] == child:
+                reconnect.set()
+                await allow_reconnect.wait()
+            return await connect(request)
 
-        await self.until("replacement ready", two_ready, seconds=30)
-        self.assertEqual(gateway.published, {child})
+        gateway.connect = late_connect
+        gateway, runner = await self.launch(gateway=gateway)
+        try:
+            await asyncio.wait_for(reconnect.wait(), timeout=30)
+            async with gateway.admission:
+                await gateway.expire()
+            self.assertEqual(gateway.live(), {})
+            gateway.submit_set.assert_not_called()
+            self.assertEqual(gateway.published, {child})
+        finally:
+            allow_reconnect.set()
+
+        async def old_ready():
+            return child in gateway.live()
+
+        await self.until("old engine reconnects", old_ready, seconds=30)
+        status, ordinary = await self.chat("ordinary turn while replacement waits")
+        self.assertEqual((status, ordinary["id"]), (200, child))
         status, deployments = await self.send("GET", "/v1/deployments?resident_only=1")
         self.assertEqual(status, 200)
         pin = deployments["data"][0]["resident_allocation"]
@@ -3766,8 +3826,10 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         status, answer = await turn(pin)
         self.assertEqual(status, 200)
         self.assertEqual(answer["id"], child)
+        gateway.submit_set.assert_not_called()
         self.assertEqual((await self.send("DELETE", path, {"model": "demo"}))[0], 204)
         await asyncio.wait_for(gateway.ready(), timeout=30)
+        gateway.submit_set.assert_awaited_once()
         self.assertEqual(len(gateway.published), 1)
         self.assertNotIn(child, gateway.published)
         self.assertEqual((await self.chat("replaced"))[0], 200)

@@ -768,10 +768,11 @@ After a crash, restart with the same file. The gateway retries interrupted
 cancellations before serving and adopts matching sets, including queued
 copies. To change a recipe, restart with the revised job and the same
 state file. Keep the alias, weights and origin consistent.
-The old engines reconnect and serve while the replacements start. Both
-sets need room at once. Once every new relay connects, the gateway waits
-for the workflows bound to the old engines to close or expire. It then
-records the new set, switches traffic and releases the old engines.
+The gateway waits for workflows bound to the old engines to close or
+expire before starting replacements. The old engines can reconnect and
+keep serving during that wait. Both sets need room once replacements
+start. When every new relay connects, the gateway records the new set,
+switches traffic and releases the old engines.
 If submission fails or the new set misses `--startup-timeout`, the old
 set keeps serving. Restart with the same state file to retry or restore
 the previous configuration.

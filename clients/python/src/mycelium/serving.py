@@ -279,7 +279,6 @@ class WorkflowDemand:
         self.model = model
         self.clock = clock
         self.loading = None
-        self.changed = asyncio.Event()
 
     def lease(self, key):
         lease = self.state.workflow_leases.get(key)
@@ -295,12 +294,9 @@ class WorkflowDemand:
     def active(self):
         return any(self.users())
 
-    def users_on(self, pool, children, *, excluding=None):
-        return (lease for lease in self.users(excluding=excluding) if lease.get("child") in children
-                or ("child" not in lease and not children.isdisjoint(pool.state.workflow_only)))
-
     def keeps(self, pool, child, *, excluding=None):
-        return any(self.users_on(pool, {child}, excluding=excluding))
+        return any(lease.get("child") == child or ("child" not in lease and child in pool.state.workflow_only)
+                   for lease in self.users(excluding=excluding))
 
     def update(self, key, lease):
         leases = self.state.workflow_leases.copy()
@@ -309,14 +305,12 @@ class WorkflowDemand:
         else:
             leases[key] = lease
         self.state.save(workflow_leases=leases)
-        self.changed.set()
 
     def expire(self):
         now = self.clock()
         leases = {key: lease for key, lease in self.state.workflow_leases.items() if lease["until"] > now}
         if len(leases) != len(self.state.workflow_leases):
             self.state.save(workflow_leases=leases)
-            self.changed.set()
 
     def child(self, key):
         return (self.lease(key) or {}).get("child")
@@ -333,7 +327,6 @@ class WorkflowDemand:
                  and lease["model"] == self.model and lease["used"] and lease["until"] > self.clock()}
         if moved:
             self.state.save(workflow_leases={**leases, **moved})
-            self.changed.set()
 
 
 def expired_workflow():
@@ -831,7 +824,6 @@ class Gateway:
 
     def notify_change(self):
         self.changed.set()
-        self.workflows.changed.set()
         self.capacity.note_load()
 
     async def connect(self, request, *, verify=None):
@@ -901,7 +893,7 @@ class Gateway:
         return ws
 
     async def ready(self):
-        while self.replacement == "starting" or len(self.live()) < self.requested:
+        while self.replacement in ("waiting", "starting") or len(self.live()) < self.requested:
             self.changed.clear()
             await self.changed.wait()
 
@@ -1084,7 +1076,7 @@ class Gateway:
         current = recipe(self.job, self.engine_model or self.model, self.slots)
         if current != self.state.recipe and self.requested:
             self.slots = self.state.slots or self.slots
-            self.replacement = "starting"
+            self.replacement = "waiting"
             return
         if current != self.state.recipe:
             self.state.high_water = {}
@@ -1094,12 +1086,21 @@ class Gateway:
     async def start_replacement(self, app):
         # restore() runs before the HTTPS listener exists. Relays must be
         # able to reconnect to the old set while its successor starts.
-        if self.replacement == "starting":
-            if self.published <= self.state.workflow_only and not self.workflows.active():
-                self.replacement = "failed"
-                self.wake.set()
-                return
-            self.replacement_task = asyncio.create_task(self.replace_engine())
+        self.maybe_replace()
+
+    def maybe_replace(self):
+        # Published job IDs come from the journal even before their relays
+        # reconnect. A disconnected engine is not necessarily a dead one.
+        if (self.closing or self.replacement != "waiting"
+                or any(self.workflows.keeps(self, child) for child in self.published)):
+            return
+        if self.published <= self.state.workflow_only and not self.workflows.active():
+            self.replacement = "failed"
+            self.notify_change()
+            self.wake.set()
+            return
+        self.replacement = "starting"
+        self.replacement_task = asyncio.create_task(self.replace_engine())
 
     async def cancel_replacement(self):
         if self.replacement_task:
@@ -1118,20 +1119,6 @@ class Gateway:
                 while not children <= self.live().keys():
                     self.changed.clear()
                     await self.changed.wait()
-            # The old allocation keeps serving its bound workflows, even
-            # between turns. Recheck after renewals, closes and relay loss.
-            while True:
-                live = self.live().keys()
-                if not children <= live:
-                    raise ConnectionError("replacement engine lost before handoff")
-                deadline = min((lease["until"] for lease in self.workflows.users_on(self, self.published & live)),
-                               default=None)
-                if deadline is None:
-                    break
-                self.workflows.changed.clear()
-                with contextlib.suppress(asyncio.TimeoutError):
-                    async with timeout(max(0, deadline - self.clock())):
-                        await self.workflows.changed.wait()
             # Until this atomic save, crash recovery cancels only the
             # candidate. Afterwards the ready children own the service.
             updated = dict.fromkeys(old)
@@ -1267,6 +1254,13 @@ class Gateway:
                 self.state.save()
 
     async def expire_idle(self):
+        if self.replacement == "waiting":
+            if not self.published:
+                await self.release()
+                self.notify_change()
+            else:
+                self.maybe_replace()
+            return
         if self.replacement == "starting":
             if self.published - self.state.workflow_only or self.workflows.active():
                 return
@@ -1784,6 +1778,12 @@ async def serve(request, body, pools, lock, load):
         if pins != [allocation(ready)]:
             return error(409, "repeat resident preflight", code="resident_unavailable")
     if workflow is not None:
+        # Workflows can join the old set while replacement is deferred.
+        # Once a successor is starting, route new work to stable backends.
+        pools = [pool for pool in pools if pool.replacement != "starting"]
+        if not pools:
+            return unavailable()
+        ready = [item for item in ready if item[0] in pools]
         if not lease["used"]:
             demand.update(workflow, dict(lease, used=True))
         if not ready and demand.child(workflow) not in {child for pool in pools for child in pool.published}:
@@ -1808,6 +1808,7 @@ async def serve(request, body, pools, lock, load):
     if workflow is not None:
         if not demand.lease(workflow):
             return expired_workflow()
+        ready = [item for item in ready if item[0].replacement != "starting"]
         home = demand.child(workflow)
         ready.sort(key=lambda item: item[1] != home)
         if not pins and ready and full(ready[0]) and (free := next((item for item in ready if not full(item)), None)):
