@@ -751,6 +751,9 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	var installed bool
 	var unpacked uint64 // the most that the archives so far take
 	linked := c.keepsWheels(req) && linkedRequirements(string(r.Files["requirements.txt"]))
+	wheelOnly := c.keepsWheels(req) && publicPythonRecipe(r)
+	mixedLock := runtime.GOOS == "linux" && c.keepsWheels(req) && !wheelOnly &&
+		publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"], true) && publicWheelIn(r.Files["uv.lock"])
 	// Nothing in this install writes more than its archives unpack to, and
 	// uv gets no archive before the machine has reserved that. The worker's
 	// own disk takes it then, many times faster than a volume does, and
@@ -774,16 +777,21 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return err
 	}
-	if c.keepsWheels(req) && publicPythonRecipe(r) || linked && !gitRequirement.Match(r.Files["requirements.txt"]) {
+	if wheelOnly || linked && !gitRequirement.Match(r.Files["requirements.txt"]) {
 		err = installWheels(nil)
 	}
-	if err == nil && !installed && linked {
+	if err == nil && !installed && (linked || mixedLock) {
 		// Only the packages without a wheel need the volume, which costs far
 		// more for each file. The rest is most of the image.
 		if err = mount(); err != nil {
 			return marker{}, err
 		}
-		built, failure := buildSourceWheels(ctx, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ, logs: logs, run: run})
+		in := pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ, logs: logs, run: run}
+		build := buildSourceWheels
+		if mixedLock {
+			build = buildLockedSourceWheels
+		}
+		built, failure := build(ctx, in)
 		if err = failure; err == nil {
 			if err = again(); err == nil && built != nil {
 				m.CompiledHere = built.compiled

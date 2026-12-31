@@ -32,6 +32,68 @@ import (
 	"mycelium/v7/runtime"
 )
 
+func TestLockedSourceBuildSkipsWheelsAndKeepsFrozenSelection(t *testing.T) {
+	const plan = `lock-version = "1.0"
+created-by = "uv"
+[[packages]]
+name = "registry-wheel"
+version = "1.0"
+wheels = [{url = "https://files.pythonhosted.org/registry-wheel.whl"}]
+[[packages]]
+name = "from-source"
+version = "2.0"
+sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
+`
+	for _, tc := range []struct {
+		name, plan string
+		build      bool
+	}{
+		{"mixed", plan, true},
+		{"marker alternatives", plan + "\n[[packages]]\nname = \"registry-wheel\"\nversion = \"2.0\"\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work, scratch := t.TempDir(), t.TempDir()
+			cache := filepath.Join(work, "uv-cache")
+			built := filepath.Join(cache, "sdists-v9")
+			in := pinnedInstall{dir: work, scratch: scratch, env: map[string]string{"UV_CACHE_DIR": cache},
+				recipe: contract.EnvironmentRecipe{Python: "3.12"}, logs: io.Discard,
+				run: func(_ map[string]string, args ...string) error {
+					switch args[0] {
+					case "export":
+						return os.WriteFile(filepath.Join(work, wheelPlanFile), []byte(tc.plan), 0600)
+					case "sync":
+						if !tc.build || !slices.Equal(args[len(args)-2:], []string{"--no-install-package", "registry-wheel"}) {
+							t.Fatalf("unexpected source install: %v", args)
+						}
+						if err := os.MkdirAll(built, 0700); err != nil {
+							return err
+						}
+						mustWrite(t, filepath.Join(built, "from_source-1.0-py3-none-any.whl"), []byte("build dependency"), 0600)
+						mustWrite(t, filepath.Join(built, "from_source-2.0-py3-none-any.whl"), []byte("locked source result"), 0600)
+						return nil
+					default:
+						t.Fatalf("unexpected installer command: %v", args)
+						return nil
+					}
+				}}
+			got, err := buildLockedSourceWheels(t.Context(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.build {
+				if got != nil {
+					t.Fatalf("planned a name-wide exclusion with marker alternatives: %+v", got)
+				}
+				return
+			}
+			if got == nil || len(got.wheels) != 1 || got.wheels[0].wheel.filename != "from_source-2.0-py3-none-any.whl" ||
+				string(got.plan) != tc.plan {
+				t.Fatalf("lost the frozen plan or picked a different version: %+v", got)
+			}
+		})
+	}
+}
+
 // wheelRegistry serves archives by URL and records what each request asked
 // for. A stalled URL delivers half of what remains, then waits for the reader.
 type wheelRegistry struct {

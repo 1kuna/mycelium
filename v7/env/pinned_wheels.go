@@ -279,6 +279,62 @@ func buildSourceWheels(ctx context.Context, in pinnedInstall) (*sourceWheels, er
 	if err := in.run(in.env, "pip", "install", "--no-deps", "--python", in.python, "-r", sources); err != nil {
 		return nil, err
 	}
+	return collectSourceWheels(ctx, in, out, versions)
+}
+
+// buildLockedSourceWheels uses uv's frozen resolution for source packages
+// while keeping registry wheels out of the bounded build volume.
+func buildLockedSourceWheels(ctx context.Context, in pinnedInstall) (*sourceWheels, error) {
+	if err := in.run(in.env, "export", "--offline", "--frozen", "--no-dev", "--no-emit-project",
+		"--format", wheelPlanFile, "-o", wheelPlanFile); err != nil {
+		if ctx.Err() != nil || !IsInstallerExit(err) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	data, err := confine.ReadFile(in.dir, wheelPlanFile, contract.RequestBodyLimit)
+	if err != nil {
+		return nil, err
+	}
+	var plan struct {
+		Packages []map[string]any `toml:"packages"`
+	}
+	if toml.Unmarshal(data, &plan) != nil {
+		return nil, nil
+	}
+	versions := make(map[string]string)
+	seen := make(map[string]bool)
+	args := []string{"sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", in.recipe.Python}
+	for _, pkg := range plan.Packages {
+		name, _ := pkg["name"].(string)
+		version, _ := pkg["version"].(string)
+		name = normalizedPackage(name)
+		// An export may contain multiple versions behind platform markers.
+		// A name-wide exclusion would skip the source variant too.
+		if seen[name] || name == "" || version == "" {
+			return nil, nil
+		}
+		seen[name] = true
+		if hasWheel(pkg) {
+			args = append(args, "--no-install-package", name)
+		} else {
+			versions[name] = version
+		}
+	}
+	if len(versions) == 0 || len(versions) == len(seen) {
+		return nil, nil
+	}
+	fmt.Fprintf(in.logs, "environment %s: building %d packages that have no wheel\n", short(in.recipe.Key), len(versions))
+	if err := in.run(in.env, args...); err != nil {
+		if ctx.Err() != nil || !IsInstallerExit(err) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return collectSourceWheels(ctx, in, &sourceWheels{plan: data}, versions)
+}
+
+func collectSourceWheels(ctx context.Context, in pinnedInstall, out *sourceWheels, versions map[string]string) (*sourceWheels, error) {
 	cache := in.env["UV_CACHE_DIR"]
 	found, err := wheelsBuiltHere(ctx, cache)
 	if err != nil {
@@ -290,10 +346,11 @@ func buildSourceWheels(ctx context.Context, in pinnedInstall) (*sourceWheels, er
 		return nil, err
 	}
 	for _, rel := range found {
-		name, _, _ := strings.Cut(filepath.Base(rel), "-")
+		name, rest, _ := strings.Cut(filepath.Base(rel), "-")
+		builtVersion, _, _ := strings.Cut(rest, "-")
 		name = normalizedPackage(name)
 		version, ok := versions[name]
-		if !ok {
+		if !ok || builtVersion != version {
 			continue // built to build another
 		}
 		digest, err := copyBuiltWheel(ctx, cache, rel, dir)
