@@ -905,6 +905,37 @@ func (l Layout) end(ctx context.Context, drained bool) error {
 	return l.stopWorkerForRemoval(ctx, true, true)
 }
 
+var checkQueueRemoval = localfs.CheckRemoveTree
+
+func removeLinuxQueueState(path, lock string) error {
+	if path == "" {
+		return nil
+	}
+	err := checkQueueRemoval()
+	if err == nil {
+		return localfs.RemoveInstalledTree(path, lock)
+	}
+	if !errors.Is(err, syscall.ENOSYS) && !errors.Is(err, syscall.EPERM) {
+		return err
+	}
+	// A queue can run without openat2. Recheck for mounts immediately
+	// before using the previous uninstall path for its own stopped state.
+	if err := localfs.CheckRemoveMounts(path); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".uninstall-")
+	if err != nil {
+		return err
+	}
+	err = os.Rename(path, filepath.Join(dir, "state"))
+	return errors.Join(err, os.RemoveAll(dir))
+}
+
 func (l Layout) stopWorkerForRemoval(ctx context.Context, macWorker, unitMissing bool) error {
 	s := Setup{Layout: l}
 	checkIdle := s.checkWorkerIdle
@@ -1049,7 +1080,11 @@ func (l Layout) remove(ctx context.Context, cfg contract.NodeConfig, binary bool
 		}
 		installed = append(installed, l.personalDataRecord())
 	}
-	if !macWorker {
+	if l.Role == "queue" && l.OS == "linux" {
+		if err := removeLinuxQueueState(cfg.StateRoot, lockPath); err != nil {
+			return err
+		}
+	} else if !macWorker {
 		if err := localfs.RemoveInstalledTree(cfg.StateRoot, lockPath); err != nil {
 			return err
 		}
