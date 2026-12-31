@@ -114,6 +114,22 @@ func sandboxMode() mode {
 	return hostSandbox
 }
 
+// knownSandbox is for the worker's description of itself, which its first
+// check-in needs. A slow check leaves the sandbox out until the launcher is
+// ready, when the worker reads its inventory again.
+func knownSandbox() mode {
+	select {
+	case <-detectSandbox():
+		return hostSandbox
+	case <-time.After(2 * time.Second):
+		return mode{}
+	}
+}
+
+// AwaitSandbox waits for the check, for a process that has no custody to report
+// and reads its sandbox only once.
+func AwaitSandbox() { <-detectSandbox() }
+
 func probeSandbox() mode {
 	if bwrap, err := exec.LookPath("bwrap"); err == nil && probeBubblewrap(bwrap) == nil {
 		return mode{"bwrap", bwrap}
@@ -127,9 +143,9 @@ func probeSandbox() mode {
 }
 
 func probeBubblewrap(bwrap string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
+	// The answer holds for the life of the worker, so a busy machine gets
+	// the time it needs. knownSandbox keeps custody from waiting for it.
+	cmd := exec.Command(bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
 	cmd.Env = []string{}
 	return cmd.Run()
 }
@@ -170,7 +186,7 @@ func (h linuxHost) ownShm(p *plan) []string {
 }
 
 func detectSandboxes() []string {
-	if m := sandboxMode(); m.enforcer != "" {
+	if m := knownSandbox(); m.enforcer != "" {
 		return []string{m.enforcer}
 	}
 	return nil
@@ -232,7 +248,7 @@ func (h linuxHost) protectsPublicImages() bool { return h.enforcer == "bwrap" }
 // SupportsRAMProbe is advertised only by runners that can require a Linux cgroup
 // before launch and have no Intel graphics or compute device on this host.
 func (r *Runner) SupportsRAMProbe() bool {
-	return r.cfg.Slice != "" && sandboxMode().enforcer == "bwrap" && ramProbeHardware()
+	return r.cfg.Slice != "" && knownSandbox().enforcer == "bwrap" && ramProbeHardware()
 }
 
 func ramProbeHardware() bool {
