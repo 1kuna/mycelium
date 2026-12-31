@@ -367,9 +367,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
 			// RAMFloor fences the refused sequence, even from older workers
 			// that do not report the size of a host shortage.
-			if refusal != nil && refusal.Refused != nil && refusal.Refused.Kind == contract.RefusedAdmission && !refusal.Refused.At.IsZero() {
+			if refusal != nil && refusal.Refused != nil && refusal.Refused.Kind == contract.RefusedAdmission {
 				r := *refusal.Refused
 				r.Machine, r.Variant, r.Worker = a.Machine, a.VariantKey, w.workerOf(a)
+				r.At = w.now
 				last := j.Refusals.Admission(r.Machine, r.Variant)
 				j.Refusals = j.Refusals.With(r.AdmissionRetry(last, a.RAMRoom))
 			}

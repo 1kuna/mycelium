@@ -20,7 +20,7 @@ type Refusal struct {
 	Reason  string `json:"reason,omitempty"`
 
 	// At is when: by the queue's clock for a launch, and by the worker's
-	// reading of the room for disk and RAM.
+	// reading of the room for allocation refusals.
 	At    time.Time     `json:"at"`
 	Times int           `json:"times,omitempty"` // in a row
 	After time.Duration `json:"after,omitempty"` // how long to stay away, unless what it lacked shows sooner
@@ -33,10 +33,6 @@ type Refusal struct {
 	Room  map[string]uint64 `json:"room,omitempty"`
 	Tried map[string]uint64 `json:"tried,omitempty"`
 	Need  map[string]uint64 `json:"need,omitempty"`
-
-	// LaunchRAM is the grant that would have fit the worker's accounting
-	// at a RefusedAdmission. Zero means none of this grant would have fit.
-	LaunchRAM uint64 `json:"launch_ram,omitempty"`
 
 	// Content is the shared cache entry a refused write was for, and
 	// ContentBytes its part of Need. Another job may bring it in.
@@ -173,29 +169,14 @@ func (r Refusal) Stands(m *MachineView, now time.Time) bool {
 	case r.launch():
 		return r.Holds(m.Worker(), now)
 	case r.Kind == RefusedAdmission:
-		return r.Worker == m.Worker() && (!r.freshAdmission(m) ||
-			m.Sample.UsableRAM() < r.Need["ram"] && m.Sample.At.Before(r.At.Add(r.After)))
+		// The queue already fences the refused sequence for this worker.
+		return r.Worker == m.Worker() && now.Before(r.At.Add(r.After)) && m.Sample.UsableRAM() < r.Need["ram"]
 	case r.Kind == RefusedRAM && len(r.Need) > 0: // it waits for a larger opening, not for a later reading
 		return r.delayed(m)
 	case r.Kind == RefusedDisk || r.Kind == RefusedRAM:
 		return r.early(m) || len(r.Need) == 0 && r.short(m)
 	}
 	return false
-}
-
-// freshAdmission returns whether there is a new room reading from the worker
-// that refused the grant.
-func (r Refusal) freshAdmission(m *MachineView) bool {
-	return !m.Sample.MemoryStale && m.Sample.At.After(r.At)
-}
-
-// AdmissionLimit leaves a smaller trial when the old grant was a guess. A
-// reading that confirms more room can restore the original guess at once.
-func (r Refusal) AdmissionLimit(m *MachineView) uint64 {
-	if r.Kind == RefusedAdmission && r.Worker == m.Worker() && r.freshAdmission(m) && m.Sample.UsableRAM() < r.Need["ram"] {
-		return r.LaunchRAM
-	}
-	return 0
 }
 
 // AdmissionRetry compares new readings with the opening that actually earned
@@ -414,11 +395,10 @@ func (s Sample) OutOfRAM(reason string) Refusal {
 }
 
 // RefusedGrant records the opening and the shortfall at local host admission.
-func (s Sample) RefusedGrant(reason string, grant, short uint64) Refusal {
+func (s Sample) RefusedGrant(reason string, short uint64) Refusal {
 	r := s.OutOfRAM(reason)
 	r.Kind = RefusedAdmission
 	r.Need = map[string]uint64{"ram": AddBytes(r.Tried["ram"], short)}
-	r.LaunchRAM = grant - min(grant, short)
 	return r
 }
 

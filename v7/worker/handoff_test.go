@@ -1578,7 +1578,7 @@ func TestRefusalRefresh(t *testing.T) {
 			t.Fatalf("missing refreshed reservation refusal: %+v", api.sent)
 		}
 		if r.Refused == nil || r.Refused.Kind != contract.RefusedAdmission ||
-			r.Refused.LaunchRAM != 1<<29 || r.Refused.Need["ram"] != 1<<30 {
+			r.Refused.Room["ram"] != 1<<29 || r.Refused.Need["ram"] != 1<<30 {
 			t.Fatalf("missing evidence from the admitting sample: %+v", r.Refused)
 		}
 	})

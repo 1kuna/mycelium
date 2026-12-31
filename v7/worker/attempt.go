@@ -1481,7 +1481,7 @@ func (w *worker) admitStart(a *attempt) error {
 		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d host_short_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], short, w.ramEvidence(&mv))
 		err := w.refuseRAMLocked(a, reason)
 		if short > 0 && a.dropped == "" {
-			return &ramAdmissionError{err, mv.Sample.RefusedGrant(reason, a.launch.Expected["ram"], short)}
+			return &ramAdmissionError{err, mv.Sample.RefusedGrant(reason, short)}
 		}
 		return err
 	}
