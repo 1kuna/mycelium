@@ -2171,6 +2171,27 @@ recovery evidence.
 Every command takes installed authority, or `--config QUEUE_CONFIG` on the
 queue host. Status shows the result of each.
 
+### Look up a past placement wait
+
+On the queue host, set `job_id` to the job ID and read its wait transitions.
+
+```sh
+journalctl --user -u myce-queue --grep="queue: wait job=$job_id " -o cat
+```
+
+Each line's `at` is the planner's decision time. A later line changes its
+`code`, machine or kind of refusal. `end=true` closes the last reason. Numeric
+readings describe the transition and do not generate further lines on their
+own. Use `myce status JOB_ID --history` for exact attempt and job state times.
+The timeline follows committed plans, and journal retention limits how far
+back you can look.
+
+`route=forecast_deferred` gives the best start-now machine and variant
+that placement left open because another route was expected to finish sooner.
+CPU events include the worker reading and booked and launching cores. Growth
+events report separate allowances for the incoming job, individual running
+jobs and the largest late growth shared across settled jobs, in bytes.
+
 ### Hosts and devices
 
 ```sh

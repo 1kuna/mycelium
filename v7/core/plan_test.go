@@ -453,7 +453,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		if wait < 100*time.Second {
 			for _, job := range pair.Jobs {
 				r := p.Reasons[job.ID]
-				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
+				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.Wait.DeferredMachine != a.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
 					t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
 				}
 			}
