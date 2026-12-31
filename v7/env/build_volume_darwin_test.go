@@ -49,3 +49,41 @@ func TestBuildStageDetachesImageWithoutMountedVolume(t *testing.T) {
 		t.Fatalf("cleanup left the image attached: %v, %v", devices, err)
 	}
 }
+
+func TestDetachStoppedMacBuildVolumes(t *testing.T) {
+	state := t.TempDir()
+	root := filepath.Join(state, "cache", "environments")
+	newMount := func(stage string) string {
+		t.Helper()
+		work, image := filepath.Join(stage, "work"), filepath.Join(stage, buildVolumeBacking)
+		if err := os.MkdirAll(work, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := detachBuildVolume(context.Background(), stage, unmountBuildVolume); err != nil {
+				t.Error(err)
+			}
+		})
+		v := buildVolume{image: image, work: work}
+		if err := v.create(t.Context(), 2*probeBytes); err != nil {
+			t.Fatal(err)
+		}
+		return work
+	}
+	ownedStage := filepath.Join(ProjectWheelCache(root), publicBuilds, buildVolumeProbeKey)
+	owned := newMount(ownedStage)
+	otherStage := filepath.Join(t.TempDir(), buildVolumeProbeKey)
+	other := newMount(otherStage)
+	if err := os.Symlink(otherStage, filepath.Join(ProjectWheelCache(root), publicBuilds, buildVolumeProbeKey+"-1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := DetachStoppedMacBuildVolumes(t.Context(), state); err != nil {
+		t.Fatal(err)
+	}
+	if mounted, err := mountedBuildVolume(ownedStage, owned); err != nil || mounted {
+		t.Fatalf("worker's build volume remains: mounted=%t, %v", mounted, err)
+	}
+	if mounted, err := mountedBuildVolume(otherStage, other); err != nil || !mounted {
+		t.Fatalf("unrelated image was disturbed: mounted=%t, %v", mounted, err)
+	}
+}
