@@ -873,6 +873,9 @@ func TestInlinePathCompatibility(t *testing.T) {
 			result{"print(open('README').read())", "", false}, result{"print(open('README').read())", "", false}},
 		{"unsupported shell syntax", "fish", "for f in ROOT/README; cat $f; end",
 			result{"for f in README; cat $f; end", "", false}, result{"for f in README; cat $f; end", "", false}},
+		{"parser fallback", "sh", "if true; then printf hi > OUT/worker.log",
+			result{"if true; then printf hi > outside-logs/worker.log", "", true},
+			result{"if true; then printf hi > outside-logs/worker.log", "", true}},
 	}
 	for _, redirect := range []struct{ name, program, script string }{
 		{"and", "sh", "true && printf hi > OUT/worker.log"},
@@ -888,6 +891,11 @@ func TestInlinePathCompatibility(t *testing.T) {
 		{"append", "sh", "printf hi >> OUT/worker.log"},
 		{"stderr", "sh", "sh -c 'printf hi >&2' 2> OUT/worker.log"},
 		{"combined", "bash", "printf hi &> OUT/worker.log"},
+		{"continued target", "sh", "printf hi > \\\nOUT/worker.log"},
+		{"command tee", "sh", "printf hi | command tee OUT/worker.log >/dev/null"},
+		{"absolute tee", "sh", "printf hi | /usr/bin/tee OUT/worker.log >/dev/null"},
+		{"assignment before tee", "sh", "printf hi | LC_ALL=C tee OUT/worker.log >/dev/null"},
+		{"after ANSI-quoted here document", "bash", "cat <<$'EOF' >/dev/null\nprintf body > /literal\nEOF\nprintf hi > OUT/worker.log"},
 		{"after here document", "sh", "cat <<-'EOF' >/dev/null\n\tprintf \"body > /literal\n\tEOF\nprintf \"hi\" > OUT/worker.log"},
 	} {
 		want := result{strings.ReplaceAll(redirect.script, "OUT/worker.log", "outside-logs/worker.log"), "", true}

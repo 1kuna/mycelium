@@ -528,7 +528,7 @@ func (n *named) arguments(command []string, start int) error {
 		previous = arg
 		if i == inline {
 			source, hasPrefix := strings.CutPrefix(arg, "--command=")
-			script, err := n.inlinePaths(source, true)
+			script, err := n.inlinePaths(source, command[0])
 			if err != nil {
 				return err
 			}
@@ -542,7 +542,7 @@ func (n *named) arguments(command []string, start int) error {
 			continue
 		}
 		if _, err := os.Stat(under(filepath.Join(n.root, n.dir), value)); err != nil && strings.ContainsAny(value, " \t\n;|<>(") {
-			rewritten, err := n.inlinePaths(arg, false)
+			rewritten, err := n.inlinePaths(arg, "")
 			if err != nil {
 				return err
 			}
@@ -559,11 +559,15 @@ func (n *named) arguments(command []string, start int) error {
 	return nil
 }
 
-func (n *named) inlinePaths(text string, shell bool) (string, error) {
+func (n *named) inlinePaths(text, shell string) (string, error) {
 	var outputs map[int]bool
 	var bodies [][2]int
-	if shell {
-		outputs, bodies = inlineOutputs(text)
+	if shell != "" {
+		var err error
+		outputs, bodies, err = inlineOutputs(shell, text)
+		if err != nil {
+			return n.legacyInlinePaths(text)
+		}
 	}
 	var out strings.Builder
 	end := 0
@@ -608,6 +612,31 @@ func (n *named) inlinePaths(text string, shell bool) (string, error) {
 	}
 	out.WriteString(text[end:])
 	return out.String(), nil
+}
+
+// Keep the original mapping when we cannot identify shell syntax. In that
+// case an unrecognized output still needs the stand-in it previously used.
+func (n *named) legacyInlinePaths(text string) (string, error) {
+	if _, err := os.Stat(under(filepath.Join(n.root, n.dir), text)); err == nil || !strings.ContainsAny(text, " \t\n;|<>(") {
+		name, err := n.path(text, true, false)
+		if err == nil {
+			n.noteMapping(text, name)
+		}
+		return name, err
+	}
+	if n.empty != "" {
+		return text, nil
+	}
+	var fault error
+	text = shellWord.ReplaceAllStringFunc(text, func(word string) string {
+		name, err := n.path(word, true, false)
+		fault = errors.Join(fault, err)
+		if err == nil {
+			n.noteMapping(word, name)
+		}
+		return name
+	})
+	return text, fault
 }
 
 // foreign reports a program built for this kind of machine.
