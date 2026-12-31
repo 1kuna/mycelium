@@ -8,6 +8,41 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestDemoteIfIdleRechecksTheQueue(t *testing.T) {
+	e := newEnv(t)
+	const idle = 30 * time.Minute
+	held, uploaded, idleRef := ref(1), ref(2), ref(3)
+	e.blobs.add(held, uploaded, idleRef)
+	for _, r := range []contract.FileRef{held, uploaded, idleRef} {
+		must(t, e.q.FileStored(e.ctx, r))
+	}
+	e.clock.Advance(idle)
+	cutoff := e.clock.Now().Add(-idle)
+	candidates, err := e.q.IdleFiles(cutoff)
+	must(t, err)
+	if len(candidates) != 3 {
+		t.Fatalf("eligible uploads: %v", candidates)
+	}
+	e.clock.Advance(time.Second)
+	s := spec("consumer")
+	s.Files = contract.FileManifest{"input": held}
+	e.submit(s)
+	must(t, e.q.FileStored(e.ctx, uploaded))
+	e.reopen()
+	for _, r := range candidates {
+		want := r == idleRef
+		called := false
+		ok, err := e.q.DemoteIfIdle(r.SHA256, cutoff, func() error {
+			called = true
+			return nil
+		})
+		must(t, err)
+		if called != want || ok != want {
+			t.Fatalf("demotion returned %v and unlinked %v for %s, want %v", ok, called, r.SHA256, want)
+		}
+	}
+}
+
 func TestFileFencePruning(t *testing.T) {
 	e := newEnv(t)
 	begin := func() uint64 {

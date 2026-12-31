@@ -29,6 +29,81 @@ type sharedDiskProbe struct {
 	volume contract.DiskVolume
 }
 
+func TestDevCanSubmitAnUploadAfterIdleDemotionAndRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, share, work := t.TempDir(), t.TempDir(), t.TempDir()
+	clock := &Clock{}
+	opts := api.Options{Token: "test"}
+	cfg := QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: clock, API: opts, Retention: core.DefaultFileRetention}
+	open := func() (*QueueNode, *client.Client, func()) {
+		t.Helper()
+		n, err := NewQueue(cfg)
+		must(err)
+		files.WithDiskUsage(func(string) (uint64, uint64, error) { return 150 << 30, 200 << 30, nil })(n.store)
+		n.cold = n.store.WithColdTier(share, "", 1, n.Queue, clock, nil)
+		srv := httptest.NewServer(n.Handler)
+		c, err := client.New(client.Config{Queue: srv.URL, Token: opts.Token})
+		must(err)
+		return n, c, func() {
+			srv.Close()
+			must(n.Close())
+		}
+	}
+	const payload = "content uploaded ahead of a submission"
+	input := filepath.Join(work, "upload")
+	must(os.WriteFile(input, []byte(payload), 0600))
+	ref := func() contract.FileRef {
+		n, c, closeQueue := open()
+		defer closeQueue()
+		ref, err := c.PutPath(ctx, input)
+		must(err)
+		run, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); n.cold.Run(run, func() bool { return false }) }()
+		defer func() { stop(); <-done }()
+		wait := func(predicate func(*contract.FileCopyCounts) bool) {
+			t.Helper()
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if counts := n.cold.Health().Counts; counts != nil && predicate(counts) {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("cold tier did not reach expected state: %+v", n.cold.Health())
+				case <-ticker.C:
+				}
+			}
+		}
+		wait(func(c *contract.FileCopyCounts) bool { return c.Files == 1 && c.OneCopy == 0 })
+		clock.Advance(time.Hour)
+		wait(func(c *contract.FileCopyCounts) bool { return c.NASOnly == 1 })
+		return ref
+	}()
+	_, c, stop := open()
+	defer stop()
+	_, err := c.Submit(ctx, contract.Spec{
+		Name: "consume upload", Project: "test", Run: contract.RunSpec{Command: []string{"true"}},
+		Files: contract.FileManifest{"input": ref},
+	}, "")
+	must(err)
+	out := filepath.Join(work, "download")
+	must(c.Get(ctx, ref, out))
+	got, err := os.ReadFile(out)
+	must(err)
+	if string(got) != payload {
+		t.Fatalf("downloaded %q", got)
+	}
+}
+
 func (p sharedDiskProbe) Sample(ctx context.Context, a []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
 	s, err := p.Prober.Sample(ctx, a, memory)
 	s.Disk = []contract.DiskVolume{p.volume}

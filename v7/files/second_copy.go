@@ -474,9 +474,9 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	return err
 }
 
-func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time, comfort bool) (bool, error) {
+func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time, routine bool) (bool, error) {
 	l := &c.copies
-	count, bytes, err := c.demote(ctx, paused, until, comfort)
+	count, bytes, err := c.demote(ctx, paused, until, routine)
 	if errors.Is(err, errColdPressure) {
 		// The routine read has closed its local file before we get here.
 		n, more, pressureErr := c.demote(ctx, paused, time.Time{}, false)
@@ -491,7 +491,7 @@ func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bo
 	if l.roomTrouble = err; err != nil {
 		log.Printf("queue: could not make local room, trying again in a minute: %v", err)
 	}
-	return comfort && err == nil && (count > 0 || !c.clock.Now().Before(until)), nil
+	return routine && err == nil && (count > 0 || !c.clock.Now().Before(until)), nil
 }
 
 // copyMissing gives every file without a copy one, making room even

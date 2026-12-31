@@ -63,6 +63,14 @@ type source struct {
 	quiet bool
 }
 
+type storeWaitKey struct{}
+
+// WithFileStoreWait reports when a download is waiting for the queue's
+// backing store. The transfer still follows its normal retry schedule.
+func WithFileStoreWait(ctx context.Context, notify func()) context.Context {
+	return context.WithValue(ctx, storeWaitKey{}, notify)
+}
+
 func (t *transfer) queue() source { return source{base: t.base, hc: t.hc} }
 
 // NewTransfer returns the client- and worker-side transfer over a queue's
@@ -653,6 +661,12 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		}
 		if !retryable(err) {
 			return err
+		}
+		if notify, ok := ctx.Value(storeWaitKey{}).(func()); ok {
+			var api *contract.APIError
+			if errors.As(err, &api) && api.Code == contract.CodeFileStoreUnavailable {
+				notify()
+			}
 		}
 		from.failed = true
 		if got {

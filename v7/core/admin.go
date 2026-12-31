@@ -583,6 +583,42 @@ func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
 	return refs, err
 }
 
+// IdleFiles lists old enough files for routine demotion. DemoteIfIdle
+// checks again because a job can name a file while its NAS copy is read.
+func (q *Queue) IdleFiles(before time.Time) ([]contract.FileRef, error) {
+	var refs []contract.FileRef
+	err := q.read(func(tx *store.Tx) error {
+		return tx.Scan(store.Files, "seen <= ? ORDER BY seen, id", []any{before.UnixNano()}, func(_ string, data []byte) error {
+			var row store.File
+			if err := json.Unmarshal(data, &row); err != nil {
+				return err
+			}
+			refs = append(refs, row.FileRef)
+			return nil
+		})
+	})
+	return refs, err
+}
+
+// DemoteIfIdle excludes new holders through the local name unlink. The
+// caller has already verified both copies and opened the local file. Only
+// the unlink runs under the queue lock, not the file close or directory sync.
+func (q *Queue) DemoteIfIdle(sha string, before time.Time, unlink func() error) (bool, error) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.pending != nil || q.held()[sha] {
+		return false, nil
+	}
+	row, found, err := q.file(sha)
+	if err != nil || !found || row.Seen.After(before) {
+		return false, err
+	}
+	if err := unlink(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // OwnedFiles is OldestFiles with whose they are.
 func (q *Queue) OwnedFiles() ([]contract.OwnedFile, error) {
 	if err := q.nameOlderFiles(); err != nil {
