@@ -588,8 +588,8 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		}
 		w.buildLeft = nil
 	}
-	// Admission accounts for job promises. A running build yields to
-	// measured scarcity, so a promise alone cannot keep restarting it.
+	// Ordinary promises govern admission. A running build yields to
+	// measured scarcity or to the room protected jobs were promised.
 	ram := s.Pools[i]
 	free := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
 	first, now, running := w.ramYield.IsZero(), w.clock.Now(), 0
@@ -601,8 +601,20 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		}
 	}
 	short := ram.AtAdmissionReserve()
-	soon := !short && !s.MemoryStale && running > 1 && float64(free) <= w.ramFalls*yieldTime.Seconds()
-	if !short && !soon {
+	hasJobs, protectedShort := false, false
+	if !short && !s.MemoryStale && running > 0 {
+		protected := w.memoryViewLocked(s)
+		hasJobs = len(protected.Running) > 0
+		protected.Running = slices.DeleteFunc(protected.Running, func(a contract.RunningAttempt) bool {
+			return contract.JobTier(a.Class, "") > contract.JobTier("interactive", "low")
+		})
+		protected.Sample.Relieves = false // charge the full promise, including interactive jobs
+		protectedShort = len(protected.Running) > 0 && room.RAM(&protected, now) == 0
+	}
+	// A build alone can use RAM all the way to the reserve. With other
+	// work present, start giving it back before an impending shortage.
+	soon := !short && !s.MemoryStale && (running > 1 || hasJobs) && float64(free) <= w.ramFalls*yieldTime.Seconds()
+	if !short && !protectedShort && !soon {
 		w.ramYield = time.Time{}
 		return
 	}
@@ -613,8 +625,11 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		return
 	}
 	trigger := "forecast"
-	if short {
+	switch {
+	case short:
 		trigger = "physical_reserve"
+	case protectedShort:
+		trigger = "protected_promise"
 	}
 	w.ramYield = now
 	for {

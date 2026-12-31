@@ -830,6 +830,80 @@ func TestPreparationDoesNotYieldToCommitments(t *testing.T) {
 	}
 }
 
+func TestPreparationProtectsPromisedRAM(t *testing.T) {
+	const gib = 1 << 30
+	for _, class := range []string{"production", "interactive", "experiment"} {
+		t.Run(class, func(t *testing.T) {
+			h := newHarness(t)
+			w := h.w
+			w.cfg.Envs = stalledEnvs{entered: make(chan struct{}, 1)}
+			// Two GiB is already in use outside the worker. The build
+			// can start with ten GiB available above the reserve.
+			w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
+				{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: 14 * gib, ReserveBytes: 4 * gib},
+			}}
+			recipe := &contract.EnvironmentRecipe{Key: "fixture"}
+			w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"})
+			t.Cleanup(w.stopPreparations)
+			w.mu.Lock()
+			prep := onlyBuild(w)
+			if prep == nil {
+				w.mu.Unlock()
+				t.Fatal("the fixture did not start its build")
+			}
+			if cap := prep.admittedRAM; cap != 10*gib {
+				w.mu.Unlock()
+				t.Fatalf("want a lone build capped at 10 GiB, got %d bytes", cap)
+			}
+			prep.usedRAM = 5 * gib
+			job := &attempt{ref: ref1, phase: contract.PhaseRunning,
+				launch: contract.Launch{Class: class, Expected: map[string]uint64{"ram": 5 * gib}}}
+			w.attempts[ref1] = job
+			sample := w.sample
+			sample.Pools = slices.Clone(sample.Pools)
+			sample.Pools[0].FreeBytes = 9 * gib
+			sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 0}}}
+			w.checkPreparations(sample)
+			evidence := prep.stopEvidence
+			w.mu.Unlock()
+			if class == "experiment" {
+				if evidence != "" {
+					t.Fatalf("the ordinary grant restarted the build with 9 GiB free: %s", evidence)
+				}
+				w.mu.Lock()
+				w.watchFreeRAM(sample)
+				sample.At = sample.At.Add(contract.MemoryPeriod)
+				sample.Pools[0].FreeBytes = 7 * gib
+				prep.usedRAM += 2 * gib
+				w.watchFreeRAM(sample)
+				w.checkPreparations(sample)
+				evidence = prep.stopEvidence
+				w.mu.Unlock()
+				if !strings.HasSuffix(evidence, " ram_trigger=forecast") {
+					t.Fatalf("the lone build did not yield while physical RAM was falling: %s", evidence)
+				}
+				return
+			}
+			if !errors.Is(context.Cause(prep.ctx), errPreparationPressure) {
+				t.Fatalf("the %s grant did not get its room back before growth: %s", class, evidence)
+			}
+			<-prep.done
+
+			// The installer released five GiB. The job can now grow
+			// into all five GiB of its grant and leave the reserve intact.
+			w.mu.Lock()
+			sample.At = h.clock.Now().Add(contract.MemoryPeriod)
+			sample.Attempts[0].Footprint["ram"] = 5 * gib
+			w.applyLocked(sample, 0)
+			stopped := job.stop != nil
+			w.mu.Unlock()
+			if stopped {
+				t.Fatal("the job was stopped after growing into its grant")
+			}
+		})
+	}
+}
+
 type completedBuild struct {
 	fakeEnvs
 	mode, published string
