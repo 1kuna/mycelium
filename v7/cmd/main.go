@@ -329,11 +329,24 @@ func queueRole(args []string) error {
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, replaced
 	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, nil, q.Leaving), install.Attached(q.Queue)
+	// Keep the API closed while either listener waits for the network.
+	plain, err := listenQueue(ctx, n.Listen, net.Listen)
+	if err != nil {
+		return err
+	}
+	defer plain.Close()
+	var joining net.Listener
 	var joiningTLS *tls.Config
-	if host, port, err := net.SplitHostPort(n.JoiningListen); err == nil {
-		door := install.Door{Host: host}
-		if door.Port, err = net.LookupPort("tcp", port); err != nil {
+	if n.JoiningListen != "" {
+		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
+		if err != nil {
 			return err
+		}
+		defer joining.Close()
+		addr := joining.Addr().(*net.TCPAddr)
+		door := install.Door{Host: addr.IP.String(), Port: addr.Port}
+		if addr.Zone != "" {
+			door.Host += "%" + addr.Zone
 		}
 		if joiningTLS, door.Key, err = install.ServeIdentity(cert); err != nil {
 			return err
@@ -348,19 +361,6 @@ func queueRole(args []string) error {
 		go func() { <-ctx.Done(); srv.Close() }()
 		if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
-		}
-	}
-	// Keep the API closed while either listener waits for the network.
-	plain, err := listenQueue(ctx, n.Listen, net.Listen)
-	if err != nil {
-		return err
-	}
-	defer plain.Close()
-	var joining net.Listener
-	if n.JoiningListen != "" {
-		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
-		if err != nil {
-			return err
 		}
 	}
 	q.StartServing()

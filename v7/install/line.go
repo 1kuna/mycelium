@@ -314,19 +314,24 @@ func hubAddress(queue string, door Door, address string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if host := u.Hostname(); !isLoopback(host) {
-		if u.Scheme == "https" && u.Port() != "" {
-			return u.Host, nil
-		}
-		return net.JoinHostPort(host, port), nil
+	host := u.Hostname()
+	if !isLoopback(host) && u.Scheme == "https" && u.Port() != "" {
+		// This client already reached the joining API on this endpoint.
+		return u.Host, nil
 	}
-	if door.Host != "" && !net.ParseIP(door.Host).IsUnspecified() {
+	bind := net.ParseIP(door.Host)
+	if door.Host != "" && !bind.IsUnspecified() {
 		if isLoopback(door.Host) {
 			return "", errors.New("the hub's joining port only listens on this computer; set the queue's --joining-listen to an address other computers can reach")
 		}
 		return net.JoinHostPort(door.Host, port), nil
 	}
-	addrs, err := connectedAddresses()
+	ipv4Only := bind != nil && bind.To4() != nil
+	if ip := net.ParseIP(host); host != "" && !isLoopback(host) && !ip.IsUnspecified() &&
+		(!ipv4Only || ip == nil || ip.To4() != nil) {
+		return net.JoinHostPort(host, port), nil
+	}
+	addrs, err := connectedAddresses(ipv4Only)
 	if err != nil {
 		return "", fmt.Errorf("couldn't list this hub's network addresses; use myce attach --address HOST: %w", err)
 	}
@@ -342,7 +347,7 @@ func hubAddress(queue string, door Door, address string) (string, error) {
 
 // A route to the internet says nothing about which interface shares the
 // newcomer's network. Inspect live interfaces and let the owner resolve ties.
-func connectedAddresses() ([]string, error) {
+func connectedAddresses(ipv4Only bool) ([]string, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil, err
@@ -356,15 +361,29 @@ func connectedAddresses() ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, addr := range addrs {
-			ip, _, err := net.ParseCIDR(addr.String())
-			if err == nil && (ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() && ip.To4() != nil) {
-				hosts = append(hosts, ip.String())
-			}
-		}
+		hosts = append(hosts, interfaceAddresses(addrs, ipv4Only)...)
 	}
 	slices.Sort(hosts)
 	return slices.Compact(hosts), nil
+}
+
+func interfaceAddresses(addrs []net.Addr, ipv4Only bool) []string {
+	var ipv4, ipv6 []string
+	for _, addr := range addrs {
+		ip, _, err := net.ParseCIDR(addr.String())
+		if err != nil {
+			continue
+		}
+		if ip.To4() != nil && (ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast()) {
+			ipv4 = append(ipv4, ip.String())
+		} else if ip.To4() == nil && ip.IsGlobalUnicast() {
+			ipv6 = append(ipv6, ip.String())
+		}
+	}
+	if len(ipv4) > 0 || ipv4Only {
+		return ipv4
+	}
+	return ipv6
 }
 
 // isMember says whether this computer is already in, so that myce attach

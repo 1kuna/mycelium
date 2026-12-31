@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -271,11 +272,41 @@ func TestLineNamesAnAddressThatWorks(t *testing.T) {
 	if got, err := hubAddress(local, Door{Port: 7332, Host: "192.0.2.8"}, ""); err != nil || got != "192.0.2.8:7332" {
 		t.Errorf("bound interface: %q, %v", got, err)
 	}
+	door := Door{Port: 7332, Host: "192.0.2.8"}
+	for queue, want := range map[string]string{
+		"http://192.0.2.7:7331":  "192.0.2.8:7332",
+		"https://192.0.2.7:8443": "192.0.2.7:8443",
+	} {
+		if got, err := hubAddress(queue, door, ""); err != nil || got != want {
+			t.Errorf("split listener with %s: %q, %v, want %q", queue, got, err, want)
+		}
+	}
 	if got, err := hubAddress(local, Door{Port: 7332}, "2001:db8::1"); err != nil || got != "[2001:db8::1]:7332" {
 		t.Errorf("explicit IPv6 address: %q, %v", got, err)
 	}
 	if _, err := hubAddress(local, Door{Port: 7332, Host: "::1"}, ""); err == nil || !strings.Contains(err.Error(), "only listens on this computer") {
 		t.Errorf("loopback listener: %v", err)
+	}
+}
+
+func TestJoiningInterfacePrefersIPv4AndFallsBackToIPv6(t *testing.T) {
+	var addrs []net.Addr
+	for _, cidr := range []string{"2001:db8::1/64", "192.0.2.8/24", "2001:db8::2/64"} {
+		ip, prefix, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix.IP = ip
+		addrs = append(addrs, prefix)
+	}
+	if got := interfaceAddresses(addrs, false); !slices.Equal(got, []string{"192.0.2.8"}) {
+		t.Errorf("dual stack: %v", got)
+	}
+	if got := interfaceAddresses(addrs[:1], false); !slices.Equal(got, []string{"2001:db8::1"}) {
+		t.Errorf("IPv6 fallback: %v", got)
+	}
+	if got := interfaceAddresses(addrs[:1], true); len(got) != 0 {
+		t.Errorf("IPv4-only listener advertised IPv6: %v", got)
 	}
 }
 
