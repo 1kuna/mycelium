@@ -576,9 +576,11 @@ myce dedicate --queue QUEUE --ticket TICKET   # both from `myce invite`
 A Mac that has already joined needs only `myce dedicate`. Approve Mycelium
 if macOS asks for Local Network access while joining. Dedication asks for the
 computer's name and login password and guides you through any remaining
-settings before a restart, if one is needed. Ordinary jobs and default
-dedication need no Full Disk Access. Run setup again at any time to apply
-settings that differ.
+settings before a restart, if one is needed. Setup verifies the worker with
+a small job before reporting it ready. Provision the [locked job account pool](#enable-plain-macos-jobs)
+before dedicating a Mac. That one-time administrator step needs access to the
+macOS scheduler policy files. An ordinary Mac worker can run jobs without
+Full Disk Access. Run setup again at any time to apply settings that differ.
 
 Before moving the Mac, save the destination Wi-Fi while the current
 connection still works, or arrange for Ethernet at the destination.
@@ -634,8 +636,9 @@ the same Mac under a different account.
 
 ### Enable plain macOS jobs
 
-The locked accounts are optional. Enable them to run jobs whose tools need
-to create their own sandbox. Ordinary jobs use Seatbelt without a pool.
+Dedicated Macs use locked accounts. On other Macs, enable them to run jobs
+whose tools need to create their own sandbox. Ordinary jobs use Seatbelt
+without a pool.
 Dedication refreshes the helper after updates on a dedicated Mac. Enabling
 the pool requires an administrator session that can access the protected
 `cron` and `at` scheduler files, so job accounts cannot submit work that

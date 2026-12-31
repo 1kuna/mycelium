@@ -352,6 +352,13 @@ func connectivityItems() []Item {
 
 func (m *mac) items(ctx context.Context) []Item {
 	list := []Item{
+		{Name: "locked job accounts", Check: func(context.Context) error {
+			uid, err := strconv.Atoi(m.uid)
+			if err != nil {
+				return err
+			}
+			return CheckJobAccounts(uid)
+		}},
 		{Name: "disk encryption", Check: func(ctx context.Context) error {
 			// isactive exits 0 when FileVault is on.
 			if out, _ := run(ctx, "/usr/bin/fdesetup", "isactive"); out != "false" {
@@ -434,6 +441,27 @@ func (m *mac) items(ctx context.Context) []Item {
 		}},
 		Item{Name: "silence", Check: checkSound, Repair: repairSound, Limit: 20 * time.Second},
 	)
+}
+
+// CheckJobAccounts keeps dedication from falling back to the ordinary Mac
+// sandbox when the separately provisioned job accounts are missing.
+func CheckJobAccounts(uid int) error {
+	for _, name := range []string{"job-helper", "job-pool", "job-leases", "job-scheduler-policy"} {
+		path := support + "/" + name
+		info, err := os.Lstat(path)
+		if err == nil {
+			switch {
+			case name == "job-leases" && info.IsDir() && info.Mode().Perm() == 0o700 && info.Sys().(*syscall.Stat_t).Uid == uint32(uid):
+				continue
+			case name != "job-leases" && info.Mode().IsRegular() && info.Mode().Perm()&022 == 0 &&
+				info.Sys().(*syscall.Stat_t).Uid == 0 && (name != "job-helper" || info.Mode().Perm()&0111 != 0):
+				continue
+			}
+			err = errors.New("unexpected owner or permissions")
+		}
+		return fmt.Errorf("locked job accounts need %s: %w. Have an administrator provision the locked job pool, then run myce dedicate again", path, err)
+	}
+	return nil
 }
 
 // nasRoot is where the worker expects the NAS; "" when it uses none.

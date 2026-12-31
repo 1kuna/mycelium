@@ -68,6 +68,9 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if reason := notDedicated(prev.NodeConfig, laptop()); reason != "" {
 		return errors.New(reason)
 	}
+	if err := machine.CheckJobAccounts(os.Getuid()); err != nil {
+		return err
+	}
 	// The queue can mark a machine as shared after it joined, which its own
 	// configuration doesn't show. Without an answer, don't guess.
 	if prev.Host != "" {
