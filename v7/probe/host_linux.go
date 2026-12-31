@@ -167,12 +167,17 @@ func containment(slice string) string {
 // unit reclaims most, whatever the worker and the kernel's scores say. Some
 // distributions turn it on for every user.
 func OOMD(ctx context.Context) string {
+	// This advisory must not tie inventory to a stuck service manager.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "systemd-oomd").Run() != nil {
 		return ""
 	}
 	uid := strconv.Itoa(os.Getuid())
 	for _, unit := range []string{"user@" + uid + ".service", "user-" + uid + ".slice", "user.slice", "-.slice"} {
-		out, _ := exec.CommandContext(ctx, "systemctl", "show", "--value", "-p", "ManagedOOMMemoryPressure", "-p", "ManagedOOMSwap", "--", unit).Output()
+		cmd := exec.CommandContext(ctx, "systemctl", "show", "--value", "-p", "ManagedOOMMemoryPressure", "-p", "ManagedOOMSwap", "--", unit)
+		cmd.WaitDelay = 100 * time.Millisecond
+		out, _ := cmd.Output()
 		if slices.Contains(strings.Fields(string(out)), "kill") {
 			return unit
 		}

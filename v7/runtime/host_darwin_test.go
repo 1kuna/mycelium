@@ -1245,13 +1245,13 @@ set -eu
 test ! -r "$CREDENTIAL_PROBE"
 : > ready
 for probe in mode acl secure; do
-    while [ ! -f "$probe" ]; do /bin/sleep 0.02; done
+    while [ ! -f "$PROBES/$probe" ]; do /bin/sleep 0.02; done
     test ! -r "$CREDENTIAL_PROBE"
-    : > "$probe.checked"
+    : > "$PROBES/$probe.checked"
 done
 `)
 	first.PlainPayload = true
-	first.Env["CREDENTIAL_PROBE"] = credential
+	first.Env["CREDENTIAL_PROBE"], first.Env["PROBES"] = credential, first.Dirs.Scratch
 	active := start(t, runner, first)
 	waitFor(t, "first job waiting", func() bool {
 		_, err := os.Stat(filepath.Join(first.Dirs.Work, "ready"))
@@ -1276,11 +1276,11 @@ done
 	}
 	checkActive := func(probe string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(first.Dirs.Work, probe), nil, 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(first.Dirs.Scratch, probe), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, "credential still private after "+probe, func() bool {
-			_, err := os.Stat(filepath.Join(first.Dirs.Work, probe+".checked"))
+			_, err := os.Stat(filepath.Join(first.Dirs.Scratch, probe+".checked"))
 			return err == nil
 		})
 	}
@@ -1724,5 +1724,110 @@ func TestDarwinGoCacheIsolation(t *testing.T) {
 	}
 	if launch(false, false) != "" {
 		t.Fatal("used a missing cache")
+	}
+}
+
+func TestDarwinNewWorkerLayout(t *testing.T) {
+	requireDisposableDarwinPool(t)
+	for _, stray := range []string{"", "worker/service.log", "worker/.DS_Store", ".DS_Store", "worker/old-state.json", "all"} {
+		name := stray
+		if name == "" {
+			name = "private-baseline"
+		}
+		t.Run(name, func(t *testing.T) {
+			home := darwinTestRoot(t)
+			root := filepath.Join(home, ".local", "share", "mycelium")
+			state := filepath.Join(root, "worker", "v7")
+			attempt := filepath.Join(state, "attempt")
+			for _, dir := range []string{attempt, filepath.Join(root, "queue"), filepath.Join(state, "other-attempt")} {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			credential := filepath.Join(root, "worker", "credentials.json")
+			queue := filepath.Join(root, "queue", "queue.db")
+			other := filepath.Join(state, "other-attempt", "output")
+			for path, mode := range map[string]os.FileMode{credential: 0600, queue: 0644, other: 0644} {
+				if err := os.WriteFile(path, []byte("private fixture"), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := specIn(t, attempt, `
+set -eu
+test "$(/usr/bin/id -u)" -ge 1073741824
+for file in "$CREDENTIAL" "$QUEUE_DATA" "$OTHER_ATTEMPT" "${STRAY:-}"; do
+    if [ -n "$file" ] && /bin/cat "$file" >/dev/null 2>&1; then
+        printf 'unexpected read: %s\n' "$file" >&2
+        exit 1
+    fi
+done
+printf 'locked job account denied all protected reads\n'
+`)
+			s.PlainPayload = true
+			s.Env["CREDENTIAL"], s.Env["QUEUE_DATA"], s.Env["OTHER_ATTEMPT"] = credential, queue, other
+			var strays []string
+			switch stray {
+			case "":
+			case "all":
+				strays = []string{"worker/service.log", "worker/.DS_Store", ".DS_Store"}
+			default:
+				strays = []string{stray}
+			}
+			for _, name := range strays {
+				path := filepath.Join(root, name)
+				if err := os.WriteFile(path, []byte("fixture"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(strays) == 1 {
+				s.Env["STRAY"] = filepath.Join(root, strays[0])
+			}
+			var logs logBuf
+			s.Logs = &logs
+			r := New(Config{Installed: true, WorkerDir: filepath.Join(root, "worker"), StateRoot: state,
+				Hide: []string{root}, Credentials: []string{credential}}).(*Runner)
+			if stray == "all" {
+				if reason := r.DarwinPlainJobFailure(); reason != "" {
+					t.Fatal(reason)
+				}
+			}
+			if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 {
+				t.Fatalf("job exit: %+v\n%s", exit, logs.String())
+			}
+			if !strings.Contains(logs.String(), "locked job account denied all protected reads") {
+				t.Fatalf("missing proof from the job: %s", logs.String())
+			}
+			t.Log(logs.String())
+			if stray == "all" {
+				// Use an unsafe ACL on a separate protected fixture. A path
+				// refusal must also block availability before a job is offered.
+				blocked := filepath.Join(root, "worker", "blocked.json")
+				if err := os.WriteFile(blocked, []byte("private fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := darwinACL(t.Context(), blocked, "group:"+darwinJobGroup+" allow read", false); err != nil {
+					t.Fatal(err)
+				}
+				if reason := r.DarwinPlainJobFailure(); !strings.Contains(reason, blocked) {
+					t.Fatalf("expected a diagnostic naming the unsafe path, got %q", reason)
+				}
+				if err := os.Remove(blocked); err != nil {
+					t.Fatal(err)
+				}
+				if reason := r.DarwinPlainJobFailure(); reason != "" {
+					t.Fatal(reason)
+				}
+			}
+			for _, name := range strays {
+				fixture := filepath.Join(root, name)
+				info, err := os.Stat(fixture)
+				if err != nil || info.Mode().Perm() != 0600 {
+					t.Errorf("%s was not repaired to 0600: %v, %v", name, info, err)
+				}
+			}
+		})
 	}
 }

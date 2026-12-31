@@ -169,8 +169,9 @@ full member with its own credential. The fleet token stays on the hub, unless
 [other machines may run the queue](#run-the-queue-on-more-than-one-machine): each
 of those has it too. Someone else who gets the line can only ask.
 
-The hub hands out its own program, and every kind in the approved signed release if
-it has one. For a kind it doesn't have, the line prints how to build `myce` there.
+The hub hands out its own program, the programs installed from a
+[source bundle](#build-for-a-mix-of-computers), and the programs in its approved
+signed release if it has one.
 With `myce` already on the new machine, `./myce attach` there finds the hub on the
 local network and prints a code to approve with `myce attach CODE`.
 
@@ -244,14 +245,31 @@ before the app trusts that identity. A relay or lookalike queue can't
 complete the exchange, and a failed proof voids the code. Discovery only finds
 addresses; it grants nothing.
 
-**By hand.** Copy a `myce` binary for the new
-machine and the hub's `~/.local/share/mycelium/queue/credentials.json` to it by
-private means such as `scp`. Build the binary on that machine,
-or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
-myce ./v7/cmd`; build a Mac binary on a Mac). Load the copy there with
-`set -a; . ./credentials.json; set +a`, run `./myce install worker --dry-run`
-and `./myce install worker`, then delete the copy. For later releases use
-[rolling fleet upgrades](#rolling-fleet-upgrades).
+#### Build for a mix of computers
+
+From the source checkout, build the programs the hub offers:
+
+```sh
+./scripts/build-hub.sh
+```
+
+On Linux the script builds for Linux x86-64 and ARM64. For a group that includes
+a Mac, run the script on an Apple Silicon Mac with the Xcode Command Line Tools.
+It builds all three programs there. If the hub is Linux, move the entire
+`artifacts/myce-hub` directory to it.
+
+From the parent directory of the bundle on the hub, run its own program to
+install the queue. For example, on Linux x86-64:
+
+```sh
+./myce-hub/myce-linux-amd64 install queue --attach-programs ./myce-hub
+```
+
+Use `myce-linux-arm64` on ARM64 Linux or `myce-darwin-arm64` on the Mac.
+The hub copies the programs into its local state. Use the matching bundle when
+updating a source-built hub. Run `~/.local/bin/myce attach` on the hub and paste
+the printed line on each newcomer. If a newcomer already has its own `myce`,
+it can also run `./myce attach` and give the hub owner the code it prints.
 
 ### 5. Verify
 
@@ -567,7 +585,10 @@ After that the root helper checks the Mac at every start, every five minutes
 and after each worker update. It keeps:
 
 - automatic login on and the screen lock off;
-- the Mac awake, and starting again after a power cut or a freeze;
+- the Mac and its display awake, and the Mac starting again after a power cut
+  or a freeze;
+- the worker's screen saver and the login window's screen saver off, with
+  automatic logout on inactivity disabled;
 - Remote Login, Screen Sharing and Wi-Fi on;
 - the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
@@ -584,11 +605,18 @@ and why, and what a person must do. When a repair needs a restart, the helper
 stops new work, waits for Mycelium jobs and any GitHub Actions job to finish,
 restarts and lends again. It never replaces a hold somebody else placed.
 
-On a Mac that lists both settings in `pmset -g cap`, the installed manual
-describes `autorestart` as power-loss recovery and `autorestartatconnect` as
-starting when power is connected. Dedicated mode keeps `autorestart` enabled.
-A clean shutdown followed by reconnection is a separate test. Check it on the
-Mac before relying on automatic startup after a move.
+On Macs that list `autorestartatconnect` in `pmset -g cap`, dedicated mode
+sets **Start up when power is connected → Always**. Apple describes this as
+starting when power is reconnected, including after an outage. Macs without
+that option keep **Start up automatically after a power failure**
+(`autorestart`). Before relying on startup after a move, test reconnection
+after a clean shutdown on that Mac.
+[Apple Energy settings](https://support.apple.com/guide/mac-help/change-energy-settings-mchlp1168/mac)
+
+If the helper changes the startup setting, `myce dedicate --undo` restores the
+setting it recorded before the first change. On an existing dedicated Mac
+that switches from power-failure recovery to Always, that first reading is
+the setting in effect just before the switch.
 
 The login password is stored once, in the root-only file macOS itself uses for
 automatic login. Jobs run under other accounts, or under Seatbelt, which can't
@@ -598,7 +626,10 @@ Mac can use it, and its disk isn't encrypted.
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
 `myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
-also restores the sound settings from before.
+also restores the sound settings and any screen saver or inactivity logout
+preferences the helper changed. If a changed preference was originally
+unset, undo removes the value the helper wrote. Run undo before dedicating
+the same Mac under a different account.
 
 ### Enable plain macOS jobs
 
@@ -1275,13 +1306,17 @@ process outside the queue.
 Between transfers, routine cleanup removes the largest eligible local files
 first, regardless of free space. A file qualifies when its NAS copy has been
 checked and aged for 30 minutes, nothing holds it, and at least 30 minutes
-have passed since it was last named or uploaded. A later job can still use
-the NAS copy within its retention window. A checkpoint restore waits and
-reports the file-store outage if it needs a demoted copy while the share is
-unavailable. When local space falls
-below 100 GB or a quarter of a smaller disk, or a job or upload needs more
-room, the queue uses its pressure pass in age order and can demote held
-files or prepare new copies for later. The queue keeps local files for at least 30 minutes after
+have passed since it was last named or uploaded. The queue accepts a
+checkpoint only once each part is on its own disk. It keeps the previous
+generation until the worker uploads every missing local part. When
+the queue keeps refusing checkpoint uploads, job status and `myce wait`
+show the reason and the age of the last accepted save. If a final
+publication stops making progress, the worker releases the attempt
+and uses the last accepted save if the job resumes. A visiting queue
+follows the owners' storage rules. When local space falls below
+100 GB or a quarter of a smaller disk, or a job or upload needs more room,
+the pressure pass can also demote held files outside the live saves, or
+prepare new copies for later. The queue keeps local files for at least 30 minutes after
 making or first finding each NAS copy. Before unlinking, it flushes the cold
 file by its final name, reopens it with direct I/O, and checks size and SHA-256
 against the queue index. The hash catches damaged bytes even when the file's
@@ -1579,6 +1614,13 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 - [Other recovery procedures](#other-recovery-procedures)
 
 ## Foreground and service control
+
+On a Linux computer without a working systemd user session, use
+`myce install queue --foreground` and `myce install worker --foreground` to
+write the local settings. Run the printed queue and worker commands in
+separate terminals, starting the queue first. To uninstall, stop the worker,
+run `myce uninstall` while the queue is still running, then stop the queue
+and run `myce uninstall --role queue`.
 
 `myce join` runs a worker with the installed settings, or those in
 `--config CONFIG`. Stop through the owning service manager or

@@ -5025,6 +5025,12 @@ func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 	if d := find(reply, contract.ActStart); d != nil {
 		t.Fatalf("successor received a start without a RAM reading: %+v", d)
 	}
+	reply, err = e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", SupportsSharedHost: true,
+		Sample: contract.Sample{At: e.clock.Now(), LauncherPending: true, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}})
+	if err != nil || find(reply, contract.ActStart) != nil {
+		t.Fatalf("queue offered a grant before the launcher was ready: %+v, %v", reply, err)
+	}
 	reply = e.checkin("m1", "s2")
 	if d := find(reply, contract.ActStart); d == nil || d.Ref != r || d.Launch == nil {
 		t.Fatalf("the unseen grant's start was not sent again: %+v", reply.Directives)
@@ -6575,6 +6581,46 @@ func TestOptInTranslationRechecksResidency(t *testing.T) {
 			e.tick()
 			if d := checkin(); d == nil || d.Ref.Job != j.ID || d.Launch.Variant.Form == nil || d.Launch.Variant.Form.Kind != contract.FormCUDAOnMetal {
 				t.Fatalf("expected a translated launch after lifting the restriction, got %+v", d)
+			}
+		})
+	}
+}
+
+func TestDarwinStorageFailureWithdrawsStartOffers(t *testing.T) {
+	for _, resend := range []bool{false, true} {
+		t.Run(fmt.Sprint("resend=", resend), func(t *testing.T) {
+			e := darwinEnv(t)
+			inv := inventory
+			inv.Kind.OS, inv.Kind.Arch = "darwin", "arm64"
+			inv.DarwinJobSlots = 2
+			check := func() *contract.Directive {
+				t.Helper()
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{
+					Machine: "mac", Session: "session", Ledger: "ledger", LedgerComplete: true, Inventory: &inv,
+					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}},
+				})
+				must(t, err)
+				return find(reply, contract.ActStart)
+			}
+			check()
+			j := e.submit(spec("plain Mac job"))
+			e.tick()
+			ref := contract.AttemptRef{Job: j.ID, Attempt: 1}
+			if resend {
+				if start := check(); start == nil || start.Ref != ref {
+					t.Fatalf("missing original offer: %+v", start)
+				}
+			}
+			if !custodyHeld(e, ref) {
+				t.Fatal("missing grant before storage failed")
+			}
+			inv.DarwinPlainJobFailure = "unsafe worker storage"
+			if start := check(); start != nil {
+				t.Fatalf("offered a job after the worker reported unsafe storage: %+v", start)
+			}
+			if custodyHeld(e, ref) {
+				t.Fatal("complete worker ledger still holds the withdrawn grant")
 			}
 		})
 	}

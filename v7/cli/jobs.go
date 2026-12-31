@@ -464,6 +464,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	var endStates []contract.WaitState
 	var overflow string
 	var progress waitProgress
+	checkpointWarned := map[string]bool{}
 	open := map[string]contract.WaitState{}
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		if open[w.ID] = w; w.State.Terminal() {
@@ -478,6 +479,14 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		case contract.StateFailed, contract.StateCancelled:
 			endStates = append(endStates, w)
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
+		}
+		if w.CheckpointWarning == "" {
+			delete(checkpointWarned, w.ID)
+		} else if !checkpointWarned[w.ID] {
+			checkpointWarned[w.ID] = true
+			if err := progress.line(s.err, w.ID+" "+oneLine(w.CheckpointWarning)); err != nil {
+				return err
+			}
 		}
 		if !*verbose {
 			if f.NArg() == 1 {
@@ -683,7 +692,13 @@ func waitActions(w contract.WaitState) []string {
 	var details []string
 	add := func(h contract.Hold, scope string) {
 		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
-			line := w.ID + scope + ": " + clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			detail := clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			if h.Code == contract.ReasonCantRunAnywhere {
+				if tool := unavailableJobTool(h.Detail); tool != "" {
+					detail = "No available worker can run this job with " + tool + "."
+				}
+			}
+			line := w.ID + scope + ": " + detail
 			if !slices.Contains(details, line) {
 				details = append(details, line)
 			}
@@ -696,6 +711,22 @@ func waitActions(w contract.WaitState) []string {
 		add(piece.Hold, fmt.Sprintf(" (%d %s)", piece.Count, plural(piece.Count, "piece")))
 	}
 	return details
+}
+
+func unavailableJobTool(detail string) string {
+	var tool string
+	for reason := range strings.SplitSeq(detail, "; ") {
+		missing, ok := strings.CutPrefix(reason, "missing tool ")
+		if !ok {
+			continue
+		}
+		name, _, hasWorkers := strings.Cut(missing, " on ")
+		if !hasWorkers || name == "" || tool != "" && name != tool {
+			return ""
+		}
+		tool = name
+	}
+	return tool
 }
 
 func resultRecovery(id string, err error) string {

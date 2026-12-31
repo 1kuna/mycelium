@@ -13,6 +13,17 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestWaitNamesMissingTool(t *testing.T) {
+	reason := contract.Reason{
+		Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou,
+		Detail: "missing tool compiler on worker-a, worker-b; a worker is paused",
+	}
+	got := waitActions(contract.WaitState{ID: jobID, State: contract.StateQueued, Hold: reason.Hold()})
+	if !slices.Equal(got, []string{jobID + ": No available worker can run this job with compiler."}) {
+		t.Fatalf("wait action: %v", got)
+	}
+}
+
 func TestOutcomeText(t *testing.T) {
 	noise := strings.Repeat("tests/test_a.py ........ [ 10%]\n", 500)
 	for _, tc := range []struct {

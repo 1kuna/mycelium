@@ -47,17 +47,19 @@ type Publisher interface {
 }
 
 type Config struct {
-	SealKey  ed25519.PublicKey // pinned cluster key for a terminal export
-	Cluster  string            // expected replicated queue identity, empty for standalone
-	Node     contract.NodeConfig
-	API      contract.WorkerAPI
-	Runner   contract.Runner
-	Prober   contract.Prober
-	Envs     contract.Environments
-	Stager   contract.Stager
-	Transfer contract.Transfer
-	Sweeper  contract.Sweeper
-	DiskTrim <-chan os.Signal // local operator request to reclaim all idle cache
+	SealKey ed25519.PublicKey // pinned cluster key for a terminal export
+	Cluster string            // expected replicated queue identity, empty for standalone
+	Node    contract.NodeConfig
+	API     contract.WorkerAPI
+	Runner  contract.Runner
+	// CheckLaunch checks whether a new job could start, after recovering custody.
+	CheckLaunch func(context.Context) error
+	Prober      contract.Prober
+	Envs        contract.Environments
+	Stager      contract.Stager
+	Transfer    contract.Transfer
+	Sweeper     contract.Sweeper
+	DiskTrim    <-chan os.Signal // local operator request to reclaim all idle cache
 	// Off is the owner's switch. The first value ends this machine's work at
 	// once, letting saving jobs save; a later one stops those too. It needs
 	// no answer from the queue.
@@ -175,7 +177,8 @@ type worker struct {
 	bound chan struct{}
 	// launchReady is closed after an accepted complete check-in. A lost
 	// ledger replaces it with an open channel until contact verifies it.
-	launchReady chan struct{} // guarded by mu
+	launchReady     chan struct{} // guarded by mu
+	launcherPending bool          // guarded by mu
 	// contact is when the newest answered check-in was sent, on the clock that
 	// counts sleep, set once its directives are applied. A sleep notice ends
 	// it. contacted closes at the next one. Guarded by mu.
@@ -768,6 +771,12 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Adopt existing job trees before probing anything used for new jobs.
+	// Their worker-side reporting needs the inventory, but adoption does not.
+	inventoryReady := make(chan struct{})
+	if err := w.recover(ctx, inventoryReady); err != nil {
+		return err
+	}
 	var inv contract.Inventory
 	if err := startup.WaitAny(ctx, "a reading of this computer's hardware", func() (err error) {
 		inv, err = w.cfg.Prober.Inventory(ctx)
@@ -778,7 +787,6 @@ func (w *worker) start(ctx context.Context) error {
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
 	w.ramProbeInventory(&inv)
 	inv.WheelImages, inv.SourceParts = false, true
-	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause
@@ -789,17 +797,7 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	w.inventory = inv
 	w.noRetainedData = !inv.RetainsData(0)
-	if support, ok := w.cfg.Envs.(interface {
-		SupportsWheelImages() bool
-		ProbeWheelViews(context.Context, string, func()) error
-	}); ok && support.SupportsWheelImages() {
-		w.shieldsWheelCache = true
-		w.wheelViewProbe = support.ProbeWheelViews
-		w.inventory.WheelImageProbePending = true
-	}
-	if err := w.recover(ctx); err != nil {
-		return err
-	}
+	w.cfg.Envs.RecoverBuilds(ctx)
 	// The last session the queue accepted wins over the one custody
 	// records: a second restart before custody was rebound names it.
 	if predecessor != "" {
@@ -817,18 +815,46 @@ func (w *worker) start(ctx context.Context) error {
 	go w.sendLogs(logs)
 	probeCtx, cancel := context.WithCancel(logs)
 	viewsDone, buildsDone := make(chan struct{}), make(chan struct{})
+	launcher := make(chan struct{})
+	w.launcherPending = w.cfg.CheckLaunch != nil
+	if !w.launcherPending {
+		w.initWheelSupport()
+		close(launcher)
+	}
+	close(inventoryReady)
 	w.stopProbes = func() {
 		cancel()
 		w.leaveAfter("the storage checks", viewsDone, buildsDone)
 	}
 	w.wg.Go(func() {
 		defer close(viewsDone)
+		if w.cfg.CheckLaunch != nil {
+			// The launcher is only needed for new work. Recovery and its
+			// check-ins, saves and results proceed while this retries.
+			if err := startup.WaitAny(probeCtx, "the job launcher", func() error {
+				return w.cfg.CheckLaunch(probeCtx)
+			}); err != nil {
+				return
+			}
+			w.initWheelSupport()
+			w.mu.Lock()
+			w.launcherPending, w.readInv = false, true
+			w.mu.Unlock()
+			close(launcher)
+			w.requestSample()
+			w.poke()
+		}
 		if w.wheelViewProbe != nil {
 			w.wheelViewLoop(probeCtx)
 		}
 	})
 	if runner, ok := w.cfg.Runner.(gpuServerRunner); ok && slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
 		w.wg.Go(func() {
+			select {
+			case <-logs.Done():
+				return
+			case <-launcher:
+			}
 			runner.KeepGPUServer(logs, func() { // the queue hears at once, not with the next sample
 				w.mu.Lock()
 				w.sample.Pools = slices.Clone(w.sample.Pools)
@@ -841,6 +867,11 @@ func (w *worker) start(ctx context.Context) error {
 	if probesBuilds {
 		w.wg.Go(func() {
 			defer close(buildsDone)
+			select {
+			case <-probeCtx.Done():
+				return
+			case <-launcher:
+			}
 			for probeCtx.Err() == nil {
 				failure := buildProbe.IsolatedBuildStatus(probeCtx)
 				var retry <-chan time.Time
@@ -872,6 +903,19 @@ func (w *worker) start(ctx context.Context) error {
 		close(buildsDone)
 	}
 	return nil
+}
+
+func (w *worker) initWheelSupport() {
+	if support, ok := w.cfg.Envs.(interface {
+		SupportsWheelImages() bool
+		ProbeWheelViews(context.Context, string, func()) error
+	}); ok && support.SupportsWheelImages() {
+		w.mu.Lock()
+		w.shieldsWheelCache = true
+		w.wheelViewProbe = support.ProbeWheelViews
+		w.inventory.WheelImageProbePending, w.sentInv = true, false
+		w.mu.Unlock()
+	}
 }
 
 // exit stops the log sender and waits for the worker's goroutines. The
@@ -1243,14 +1287,17 @@ func (w *worker) cycle(ctx context.Context) {
 		w.prefetch(ctx, reply.Prefetch)
 	}
 	ready := c.LedgerComplete
-	if c.Retry || c.Sample.MemoryStale {
+	if c.Retry || c.Sample.MemoryStale || c.Sample.LauncherPending {
 		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 			return d.Action == contract.ActStart
 		})
 		ready = false
-		if !c.Sample.MemoryStale {
+		if c.Retry && !c.Sample.MemoryStale {
 			w.poke()
 		}
+	}
+	if c.Sample.LauncherPending {
+		reply.Recipe, reply.PrepareKey, reply.PrepareInstead = nil, "", ""
 	}
 	w.apply(reply)
 	w.applyPreparation(reply)
@@ -2025,6 +2072,7 @@ func (w *worker) setNeeded(keys map[string]string, version string) {
 func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
 	inv, retain, pairedDisk := w.inventory, !w.noRetainedData, w.sample.HasVolumeLedger()
+	launcherPending := w.launcherPending
 	recoverBuilds := !w.saved && w.prevSession != ""
 	w.mu.Unlock()
 	var ready, cached []string
@@ -2048,6 +2096,9 @@ func (w *worker) checkin() contract.Checkin {
 		DarwinJobSlots() (int, []contract.AttemptRef)
 	}); ok {
 		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
+	}
+	if runner, ok := w.cfg.Runner.(interface{ DarwinPlainJobFailure() string }); ok && !launcherPending {
+		inv.DarwinPlainJobFailure = runner.DarwinPlainJobFailure()
 	}
 	var leased []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface{ DarwinJobLeases() []contract.AttemptRef }); ok {
@@ -2074,6 +2125,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
+	if w.inventory.DarwinPlainJobFailure != inv.DarwinPlainJobFailure {
+		w.inventory.DarwinPlainJobFailure, w.sentInv = inv.DarwinPlainJobFailure, false
 	}
 	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
 		previous := w.inventory.DarwinJobRetirement
@@ -2203,6 +2257,7 @@ func (w *worker) checkin() contract.Checkin {
 	// room before staging or reserving bytes for a build.
 	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed
 	c.Sample.MemoryStale = w.memoryStaleLocked()
+	c.Sample.LauncherPending = launcherPending
 	w.reportFreshMemory = c.Sample.MemoryStale || !hasRAM(c.Sample)
 	// An idle worker has no memory ticks. Repair a failed or absent
 	// reading alongside this check-in. A launch and a probe in progress
@@ -2454,6 +2509,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.inventory.BinarySHA256, w.inventory.WorkerService, w.inventory.MovesJobs
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
+	inv.DarwinPlainJobFailure = w.inventory.DarwinPlainJobFailure
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages, inv.SourceParts = w.inventory.WheelImages, w.inventory.SourceParts
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending

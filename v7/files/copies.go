@@ -1406,6 +1406,10 @@ func (s *Store) release(sha string) error {
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
+	if s.locallyHeld(sha, false) {
+		s.index.keepOwn(sha)
+		return nil
+	}
 	if !s.index.confirmOwn(sha) {
 		return nil
 	}

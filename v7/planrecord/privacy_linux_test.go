@@ -331,3 +331,27 @@ func TestPlanRecordingRejectsPoolNameCollisions(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanRecordingPreservesDarwinStorageBlockWithoutItsPath(t *testing.T) {
+	s := fixture(1)
+	s.Machines = s.Machines[:1]
+	inv := &s.Machines[0].Inventory
+	inv.Kind.OS, inv.Kind.Arch, inv.DarwinJobSlots = "darwin", "arm64", 1
+	s.Jobs[0].Variants[0].Target.OS, s.Jobs[0].Variants[0].Target.Arch = inv.Kind.OS, inv.Kind.Arch
+	if plan := pour.New().Plan(s); len(plan.Starts) != 1 {
+		t.Fatalf("healthy fixture did not start: %+v", plan.Reasons)
+	}
+	const privatePath = "/private/fixture/worker.log"
+	inv.DarwinPlainJobFailure = "restrict access to " + privatePath
+	plan := pour.New().Plan(s)
+	if len(plan.Starts) != 0 || plan.Reasons[s.Jobs[0].ID].Code != contract.ReasonLaunchFailure {
+		t.Fatalf("live planner did not block unsafe storage: %+v", plan)
+	}
+	frame, payload := writeAndRead(t, Frame{Input: s, Plan: plan})
+	if bytes.Contains(payload, []byte(privatePath)) {
+		t.Fatal("stored the private worker path")
+	}
+	if got := pour.New().Plan(frame.Input); len(got.Starts) != 0 || got.Reasons[frame.Input.Jobs[0].ID].Code != contract.ReasonLaunchFailure {
+		t.Fatalf("replay lost the unsafe storage block: %+v", got)
+	}
+}

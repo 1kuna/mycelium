@@ -9,6 +9,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -417,6 +418,99 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 	a := s.Machines[0].Running[0]
 	if !a.Launching || !a.ForecastStart.Equal(a.StartedAt.Add(30*time.Second)) {
 		t.Fatalf("lost grant-time forecast: %+v", a)
+	}
+}
+
+func TestPlacementUsesToolHintsWithoutExcludingRoutes(t *testing.T) {
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+		ToolHints: []string{"bundled-tool"}}
+	j := contract.JobView{ID: "job", Project: "p", Work: "job", Ready: true, State: contract.StateQueued,
+		Class: "experiment", Queued: t0, Variants: []contract.Variant{v}}
+	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerReport().Sample, Fresh: true, Lending: true, Role: "node"}
+	a.Inventory.ToolsAsked = []string{"bundled-tool"}
+	b := a
+	b.ID = "b"
+	s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a, b}}
+	var history []contract.Observation
+	check := func(want string) {
+		t.Helper()
+		fillEstimates(&s, learn.Build(nil, history, t0))
+		p := pour.New().Plan(s)
+		if len(p.Starts) != 1 || p.Starts[0].Machine != want {
+			t.Fatalf("want start on %s, got %+v, reasons %+v", want, p.Starts, p.Reasons)
+		}
+	}
+	check("a") // Neither has it. The command can bring its own.
+	s.Machines[1].Inventory.Tools = []string{"bundled-tool"}
+	check("b") // Prefer the verified worker even though a sorts first.
+	s.Machines[1].Off = "off"
+	check("a") // A known matching worker going away must not cause a hold.
+	s.Machines[1].Off = ""
+	for i, run := range []time.Duration{10 * time.Second, 25 * time.Second} {
+		history = append(history, contract.Observation{Work: j.Work, Machine: s.Machines[i].ID, Platform: inventory.Kind,
+			Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0, Run: run})
+	}
+	check("a") // The slower match must not displace measured speed.
+}
+
+func TestToolHintsKeepFallbackLaunchUnchanged(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		r := liveRig(t)
+		worker := r.station("worker")
+		const tool = "bundled-tool"
+		worker.Inventory.ToolsAsked = []string{tool}
+		if installed {
+			worker.Inventory.Tools = []string{tool}
+		}
+		worker.send(t)
+		s := spec("./install-and-run.sh")
+		s.ToolHints = []string{tool}
+		r.queue(t, s)
+		r.plan(t)
+		reply := worker.report(t)
+		d := find(reply, contract.ActStart)
+		if d == nil || d.Launch == nil {
+			t.Fatalf("no launch with installed=%v", installed)
+		}
+		if slices.Contains(d.Launch.Variant.ToolHints, tool) != installed || len(d.Launch.Variant.Tools) != 0 {
+			t.Fatalf("installed=%v, got launch variant %+v", installed, d.Launch.Variant)
+		}
+	}
+}
+
+func TestInferredXcodeWaitsForAnAllowedMac(t *testing.T) {
+	r := liveRig(t)
+	mac, linux := r.station("mac"), r.station("linux")
+	mac.Inventory.Kind.OS = "darwin"
+	mac.Inventory.DarwinJobSlots = 1
+	mac.Inventory.Tools = []string{"xcodebuild"}
+	mac.Sample.DarwinJobsTaken = 1
+	mac.send(t)
+	linux.Inventory.ToolsAsked = []string{"xcodebuild"}
+	linux.send(t)
+
+	build := spec("./build.sh")
+	build.ToolHints = []string{"xcodebuild", "optional-tool"}
+	j := r.queue(t, build)
+	r.plan(t)
+	linux.idle(t)
+	mac.idle(t)
+	if got := r.read(t, j.ID); got.State != contract.StateQueued || got.Hold == nil ||
+		!strings.Contains(got.Hold.Detail, "xcodebuild") || !strings.Contains(got.Hold.Next, "--no-tool-hints") {
+		t.Fatalf("expected a queued job with a tool explanation, got %+v", got)
+	}
+	// An explicit restriction that excludes the Mac leaves the normal route open.
+	build.AllowedMachines = []string{"linux"}
+	fallback := r.queue(t, build)
+	r.plan(t)
+	if got := linux.start(t); got.Job != fallback.ID {
+		t.Fatalf("expected the job without an allowed Mac, got %+v", got)
+	}
+	mac.Sample.DarwinJobsTaken = 0
+	mac.report(t)
+	r.plan(t)
+	if got := mac.start(t); got.Job != j.ID {
+		t.Fatalf("expected the Xcode job on the Mac, got %+v", got)
 	}
 }
 
