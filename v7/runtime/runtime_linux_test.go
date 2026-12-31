@@ -150,6 +150,32 @@ func TestSupervisorExecutableRecoversAfterWriterCloses(t *testing.T) {
 	}
 }
 
+func TestCgroupKillConfirmsConcurrentRemoval(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ENODEV, syscall.EACCES} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			scans := 0
+			err := waitCgroupEmpty(func(file string) (map[string]uint64, error) {
+				if scans == 0 {
+					return map[string]uint64{"populated": 1}, nil
+				}
+				return nil, &os.PathError{Op: "read", Path: file, Err: errno}
+			}, func() error {
+				scans++
+				return nil
+			})
+			if scans != 1 {
+				t.Fatalf("checked for a stalled drain %d times, want 1", scans)
+			}
+			if errno == syscall.ENODEV && err != nil {
+				t.Fatalf("removed cgroup should prove exit: %v", err)
+			}
+			if errno == syscall.EACCES && !errors.Is(err, errno) {
+				t.Fatalf("unreadable cgroup should retain custody: %v", err)
+			}
+		})
+	}
+}
+
 func TestCgroupKillReportsBlockedDrain(t *testing.T) {
 	for _, state := range []string{"D", "R"} {
 		t.Run(state, func(t *testing.T) {
