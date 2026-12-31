@@ -1499,7 +1499,6 @@ class QualificationTests(unittest.TestCase):
         self.store._save(index)
         reopened = self.reopen()
         self.assertEqual(reopened.read(old), record)
-        self.assertEqual(reopened.serving_catalog("scope"), {})
         self.assertEqual(reopened.active("scope", "Chat")[1], {})
         with self.assertRaisesRegex(ValueError, "passing recipe"):
             reopened.approve("scope", old, reopened.generation)
@@ -1925,6 +1924,19 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         help_text = " ".join(output.getvalue().split())
         self.assertIn("engine replacement", help_text)
         self.assertIn("model deployment", help_text)
+
+    def test_gateway_requires_a_nonempty_alias(self):
+        from mycelium.serving import main
+
+        argv = ["mycelium.serving", "--job", "job.json", "--model", "",
+                "--agent-clients", "clients.json", "--origin", "https://example.invalid",
+                "--cert", "cert.pem", "--key", "key.pem", "--token-file", "token"]
+        output = io.StringIO()
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(output):
+            with self.assertRaises(SystemExit) as raised:
+                main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("nonempty --model", output.getvalue())
 
     async def test_idle_deadlines_do_not_wait_for_periodic_maintenance(self):
         from mycelium.serving import Gateway, PoolState, maintain

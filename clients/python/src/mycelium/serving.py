@@ -1811,6 +1811,8 @@ def main():
                         help="benchmark and apply faster engine settings with low-priority jobs")
     parser.add_argument("--engine-model", help="native name for the configured model alias")
     args = parser.parse_args()
+    if not args.model:
+        parser.error("use a nonempty --model with --job")
     if args.engine_model and not args.deploy_context:
         parser.error("use --engine-model with --deploy-context")
     if args.extra_job and not args.deploy_context:
