@@ -10,7 +10,9 @@ on:
       - v7/runtime/view_darwin_test.go
       - v7/install/*darwin*.go
       - v7/install/attach.go
+      - v7/install/install.go
       - v7/install/join.go
+      - v7/env/build_volume*.go
       - v7/machine/*darwin*.go
   workflow_dispatch:
 
@@ -33,6 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           go test ./v7/machine ./v7/install
+          go test ./v7/env -run '^TestDetachStoppedMacBuildVolumes$'
           myce="$RUNNER_TEMP/myce"
           go build -o "$myce" ./v7/cmd
           trap '"$myce" uninstall >/dev/null 2>&1 || :; "$myce" uninstall --role queue >/dev/null 2>&1 || :' EXIT

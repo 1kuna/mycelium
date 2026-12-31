@@ -202,9 +202,6 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	}
 	// Preserve the old setup record's ownership of network preferences on a re-run.
 	r.Slots = 0
-	if previous, err := load(ctx); err == nil {
-		r.Slots = previous.Slots
-	}
 	u, err := user.Lookup(r.User)
 	if err != nil {
 		return err
@@ -218,6 +215,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		if err := previous.checkInstallUser(r.User); err != nil {
 			return err
 		}
+		r.Slots = previous.Slots
 	}
 	m := mac{Record: r.Record, uid: u.Uid}
 	m.StartupBefore = ""
