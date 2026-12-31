@@ -40,19 +40,29 @@ func SubmissionFingerprint(s Spec) string {
 // same kind, or a missing pin reason is refused. beside holds requirement reasons a
 // read-only request sends next to the spec. Folding twice is harmless.
 func (s *Spec) FoldAdvanced(beside map[string]string) error {
+	if err := s.foldJobPriority(); err != nil {
+		return err
+	}
 	return s.foldAdvanced(beside, false)
 }
 
 // FoldAuthoredAdvanced preserves the authored pin rules and checks worker
 // data before preview or submission can read inputs.
 func (s *Spec) FoldAuthoredAdvanced() error {
+	if err := s.foldJobPriority(); err != nil {
+		return err
+	}
+	return s.foldAuthoredAdvanced()
+}
+
+func (s *Spec) foldAuthoredAdvanced() error {
 	if err := s.foldAdvanced(nil, true); err != nil {
 		return err
 	}
 	return ValidateWorkerData(s.WorkerData)
 }
 
-func (s *Spec) foldAdvanced(beside map[string]string, authored bool) error {
+func (s *Spec) foldJobPriority() error {
 	// The command line calls scheduling levels priority. Accept those same
 	// values in YAML or JSON before deriving the canonical submission identity.
 	if ValidPriority(s.Priority) {
@@ -61,6 +71,10 @@ func (s *Spec) foldAdvanced(beside map[string]string, authored bool) error {
 		}
 		s.JobPriority, s.Priority = s.Priority, ""
 	}
+	return nil
+}
+
+func (s *Spec) foldAdvanced(beside map[string]string, authored bool) error {
 	a := s.Advanced
 	s.Advanced = nil
 	if a == nil {
