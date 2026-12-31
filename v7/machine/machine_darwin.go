@@ -292,14 +292,12 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 	}
 	m.uid = uid
 	// The first check after a start can run before the automatic login.
-	login, cancel := context.WithTimeout(ctx, 15*time.Second)
-	_ = eventually(login, func() error {
-		if !m.signedIn(login) {
+	_ = eventually(ctx, func() error {
+		if !m.signedIn(ctx) {
 			return errors.New("not signed in")
 		}
 		return nil
 	})
-	cancel()
 	findings, err = checkAndReport(ctx, statusPath, version, findings, m.items(ctx))
 	if err != nil {
 		return err
@@ -318,7 +316,6 @@ func checkAndReport(ctx context.Context, path, version string, findings []Findin
 
 func connectivityItems() []Item {
 	return []Item{
-		service("Remote Login", "com.openssh.sshd", "/System/Library/LaunchDaemons/ssh.plist", "22"),
 		{Name: "Wi-Fi", Check: checkWiFi, Repair: func(ctx context.Context) error {
 			device, err := wifiDevice(ctx)
 			if err != nil {
@@ -332,6 +329,7 @@ func connectivityItems() []Item {
 			}
 			return eventually(ctx, func() error { return checkWiFi(ctx) })
 		}},
+		service("Remote Login", "com.openssh.sshd", "/System/Library/LaunchDaemons/ssh.plist", "22"),
 	}
 }
 

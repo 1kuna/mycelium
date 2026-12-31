@@ -13,9 +13,9 @@ import (
 
 func TestConnectivityChecksLeadStatusWithBlockedLastItem(t *testing.T) {
 	first := connectivityItems()
-	if len(first) != 2 || first[0].Name != "Remote Login" || first[1].Name != "Wi-Fi" ||
+	if len(first) != 2 || first[0].Name != "Wi-Fi" || first[1].Name != "Remote Login" ||
 		first[0].Limit != 0 || first[1].Limit != 0 {
-		t.Fatal("Remote Login and Wi-Fi must run first without an item deadline")
+		t.Fatal("Wi-Fi and Remote Login must run first without an item deadline")
 	}
 	var checked []string
 	healthy := func(name string) Item {
@@ -46,7 +46,7 @@ func TestConnectivityChecksLeadStatusWithBlockedLastItem(t *testing.T) {
 	default:
 		t.Fatal("the blocking check never started")
 	}
-	want := []string{"Remote Login", "Wi-Fi", "worker service"}
+	want := []string{"Wi-Fi", "Remote Login", "worker service"}
 	if !slices.Equal(checked, want) || ctx.Err() != nil {
 		t.Fatalf("checks ran in order %v, want %v (run context: %v)", checked, want, ctx.Err())
 	}
@@ -59,7 +59,7 @@ func TestConnectivityChecksLeadStatusWithBlockedLastItem(t *testing.T) {
 		t.Fatal(err)
 	}
 	if status.At.IsZero() || !slices.Equal(status.Findings, []Finding{
-		{Name: "Remote Login", State: OK}, {Name: "Wi-Fi", State: OK},
+		{Name: "Wi-Fi", State: OK}, {Name: "Remote Login", State: OK},
 		{Name: "worker service", State: OK},
 		{Name: "silence", State: Failed, Detail: "machine check exceeded its time limit"},
 	}) {
