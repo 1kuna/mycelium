@@ -3021,7 +3021,7 @@ func testRestartPublishesAdoptedExitsFinalSave(t *testing.T, blocked bool) {
 			h.w.mu.Lock()
 			defer h.w.mu.Unlock()
 			return !h.w.launcherPending
-		}, false, func() {})
+		}, false, func() { h.w.sampleHost(h.ctx) })
 		if got := checks.Load(); got != 1 {
 			t.Fatalf("healthy launcher checks = %d, want 1", got)
 		}
@@ -7308,7 +7308,10 @@ func TestLauncherIsReadyOnlyWithItsSandbox(t *testing.T) {
 		t.Fatalf("first check-in: launcher pending=%t, inventory=%+v", c.Sample.LauncherPending, c.Inventory)
 	}
 	close(checked)
-	h.until(func() bool { return !h.api.last().Sample.LauncherPending }, true)
+	h.wait(func() bool { return !h.api.last().Sample.LauncherPending }, true, func() {
+		h.w.sampleHost(h.ctx)
+		h.cycle()
+	})
 	var known []string
 	for _, c := range h.api.all()[first:] {
 		if c.Inventory != nil {
