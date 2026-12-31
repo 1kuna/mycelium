@@ -73,7 +73,7 @@ Three names look alike:
 |---|---|---|---|
 | Job file, project entry, submitted spec | `class` | `production`, `interactive`, `deadline`, `experiment` and [others](jobs.md) | What kind of work it is, which sets the band |
 | Job file, project entry, submitted spec | `job_priority` | `urgent`, `normal`, `low` | The order inside the band. `--priority`, `myce priority` and the priority endpoint below set this one |
-| Job file, project entry, submitted spec | `priority` | `urgent`, `normal`, `low`, or the legacy class names `production`, `deadline`, `experiment` | The value determines whether it sets the scheduling level or class. Use `job_priority` or `class` for clarity |
+| Job file, submitted spec | `priority` | `production`, `deadline`, `experiment` | The old name for `class`. It never sets urgency. Write `class` instead |
 
 Change a live job and its pieces with
 `myce priority JOB_ID --project PROJECT --priority urgent`. A running one gets

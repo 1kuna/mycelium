@@ -339,6 +339,6 @@ opportunities on the same slot.
 
 ## Set priority
 
-Use `--priority urgent|normal|low` or YAML `job_priority` (`priority` accepts the same levels). The flag overrides an entry. Low work needs tested saves or `--preemptible` when restarting is safe. Leave long suites at `normal`. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services.
+Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. A long suite loses its progress each time, so leave it at `normal`. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services.
 
 In Python, pass the same scheduling options to `run_command` or `run_entry` for preview and submission. Use `priority="low", preemptible=True` for safe restarts on spare capacity. Use `class_="deadline", deadline=...` with an owner-set RFC3339 time. A wait timeout only detaches the caller.
