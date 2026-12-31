@@ -134,13 +134,18 @@ func attachedBuildDevices(ctx context.Context, image, mount string) ([]string, e
 	if dir, err := filepath.EvalSymlinks(filepath.Dir(image)); err == nil {
 		resolved = filepath.Join(dir, filepath.Base(image))
 	}
+	resolvedMount := mount
+	if mount != "" {
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(mount)); err == nil {
+			resolvedMount = filepath.Join(dir, filepath.Base(mount))
+		}
+	}
 	var devices []string
 	for _, entry := range inventory.Images {
 		if entry.Path != image && entry.Path != resolved {
 			continue
 		}
 		if mount != "" {
-			resolvedMount := filepath.Join(filepath.Dir(resolved), filepath.Base(mount))
 			matched := false
 			for _, entity := range entry.Entities {
 				switch entity.Mount {
