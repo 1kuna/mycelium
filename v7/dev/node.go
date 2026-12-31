@@ -673,4 +673,4 @@ type imageShare struct {
 
 func (i imageShare) Machine() string { return i.machine }
 
-func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.Adopt(ctx, f, false) }
+func (i imageShare) Adopt(ctx context.Context, f *os.File) { i.cache.AdoptArchive(ctx, f) }
