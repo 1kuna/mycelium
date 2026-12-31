@@ -225,7 +225,7 @@ func (q *Queue) builderReturned(lost []contract.LostBuilder) bool {
 // rank order. Resource admission follows in grant order.
 func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
 	if !q.currentTransferPlan() || !m.Inventory.RetainsData(m.InteractiveReserveGB) || !c.Prewarm || custodyIncomplete || m.Leaving || m.Off != "" ||
-		c.Sample.DiskStale || c.BuildRAM > 0 {
+		c.Sample.DiskStale || c.Sample.LauncherPending || c.BuildRAM > 0 {
 		return nil
 	}
 	var builds []*contract.Build

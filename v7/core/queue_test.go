@@ -5025,6 +5025,12 @@ func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 	if d := find(reply, contract.ActStart); d != nil {
 		t.Fatalf("successor received a start without a RAM reading: %+v", d)
 	}
+	reply, err = e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", SupportsSharedHost: true,
+		Sample: contract.Sample{At: e.clock.Now(), LauncherPending: true, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}})
+	if err != nil || find(reply, contract.ActStart) != nil {
+		t.Fatalf("queue offered a grant before the launcher was ready: %+v, %v", reply, err)
+	}
 	reply = e.checkin("m1", "s2")
 	if d := find(reply, contract.ActStart); d == nil || d.Ref != r || d.Launch == nil {
 		t.Fatalf("the unseen grant's start was not sent again: %+v", reply.Directives)
