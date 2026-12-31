@@ -6,6 +6,7 @@ import (
 	"fmt"
 	mrand "math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -387,6 +388,124 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 				t.Fail()
 			}
 		})
+	}
+}
+
+// A stop during setup has no installer footprint. The worker's next report
+// still lets the real planner protect that build beside later ordinary grants.
+func TestPreparationRetryClaimsRAMThroughGrantChurn(t *testing.T) {
+	const gib = 1 << 30
+	h := newHarness(t)
+	w := h.w
+	complete := make(chan struct{})
+	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1), complete: complete}
+	w.cfg.Envs = builder
+	w.inventory.Kind.MemoryLayout = "unified"
+	t.Cleanup(w.stopPreparations)
+	build := &simItem{id: "build", class: "production", priority: "normal", build: true}
+	large := &simItem{id: "large", class: "experiment", priority: "low", ram: 7 * 1024, takes: time.Minute}
+	small := &simItem{id: "small", class: "experiment", priority: "low", ram: 6 * 1024, takes: time.Minute}
+	sim := &ramSim{open: h.clock.Now(), machines: []*simMachine{{id: "a", ram: 7 * 1024, reserve: 1024, h: h}},
+		items: []*simItem{build}}
+	grant := func(class string, ram uint64) {
+		t.Helper()
+		h.clock.Advance(contract.MemoryPeriod)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if ram == 0 {
+			delete(w.attempts, ref1)
+		} else {
+			w.attempts[ref1] = &attempt{ref: ref1, phase: contract.PhaseRunning,
+				launch: contract.Launch{Class: class, Expected: map[string]uint64{"ram": ram}}}
+		}
+		w.sample.FreeCPUs = 10
+		w.applyLocked(contract.Sample{At: h.clock.Now(),
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 8 * gib, FreeBytes: 8 * gib, ReserveBytes: gib}}}, 0)
+	}
+	plan := func() (contract.Plan, contract.Delivery) {
+		t.Helper()
+		sim.now = h.clock.Now()
+		s := sim.snapshot()
+		// Once the normal production deferral expires, ordinary work can
+		// use the machine again and contend with the retry for RAM.
+		for i := range s.Jobs {
+			s.Jobs[i].Queued = s.Now.Add(-2 * time.Hour)
+		}
+		w.mu.Lock()
+		s.Machines[0].Running = w.memoryViewLocked(w.sample).Running
+		w.mu.Unlock()
+		return pour.New().Plan(s), pour.New().(contract.Deliverer).Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs)
+	}
+	offer := func(p contract.Plan, d contract.Delivery, id string) *preparation {
+		t.Helper()
+		b := p.Build("a", build.id)
+		if b == nil || !d.AdmitPreparation(nil, build.id, 0, "") {
+			t.Fatalf("build was not admitted: reason %+v, builds %+v", p.Reasons[build.id], p.Builds)
+		}
+		w.applyPreparation(contract.CheckinReply{Recipe: b.Recipe, PrepareKey: build.id, PrepareID: id})
+		select {
+		case req := <-builder.request:
+			if req.BackgroundRAM != 7*gib {
+				t.Fatalf("installer limit %d, want original 7 GiB", req.BackgroundRAM)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("worker did not start setup")
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.preparations[build.id]
+	}
+	wait := func(p *preparation) {
+		t.Helper()
+		select {
+		case <-p.done:
+		case <-time.After(time.Second):
+			t.Fatal("setup did not exit")
+		}
+	}
+
+	grant("", 0)
+	p, d := plan()
+	first := offer(p, d, "first")
+	grant("production", 7*gib)
+	wait(first)
+	for _, booked := range []uint64{7 * gib, 7*gib - gib/2, 7 * gib} {
+		grant("production", booked)
+		p, _ := plan()
+		if r := p.Reasons[build.id]; p.Build("a", build.id) != nil || !strings.Contains(r.Detail, "waiting for RAM") {
+			t.Fatalf("expected a RAM wait while production has its full grant, got %+v", r)
+		}
+	}
+	report := w.checkin().Environments[build.id]
+	if report.ClaimRAM != gib || report.ShortRAM != 0 {
+		t.Fatalf("setup stop should report an estimate and no measured shortage: %+v", report)
+	}
+
+	grant("", 0)
+	sim.items = append(sim.items, large, small)
+	p, d = plan()
+	retry := offer(p, d, "retry")
+	for range 3 {
+		if len(p.Starts) != 1 || p.Starts[0].Job != small.id || p.Starts[0].BuildRoom != gib {
+			t.Fatalf("ordinary grants did not leave space for the retry: starts %+v, reasons %+v", p.Starts, p.Reasons)
+		}
+		if why, _ := d.Check(p.Starts[0]); why != "" {
+			t.Fatalf("delivery disagreed with the planned grant: %s", why)
+		}
+		grant("experiment", p.Starts[0].Expected["ram"])
+		if retry.ctx.Err() != nil {
+			t.Fatalf("retry yielded to an ordinary grant: %s", retry.stopEvidence)
+		}
+		grant("", 0)
+		p, d = plan()
+	}
+	close(complete)
+	wait(retry)
+	w.mu.Lock()
+	ready := w.prepReports[build.id]
+	w.mu.Unlock()
+	if ready.State != contract.EnvironmentReady {
+		t.Fatalf("second setup did not finish: %+v", ready)
 	}
 }
 

@@ -12,8 +12,9 @@ import (
 // disk, slots, exclusive use and limits. Whether the start was worth it was
 // decided when it was planned.
 type delivery struct {
-	p *pass
-	m *machine
+	p         *pass
+	m         *machine
+	buildRoom int64
 }
 
 func (planner) Delivery(now time.Time, policy contract.Policy, m contract.MachineView, jobs []contract.JobView) contract.Delivery {
@@ -21,7 +22,7 @@ func (planner) Delivery(now time.Time, policy contract.Policy, m contract.Machin
 		jobs[i].VerifiedOnly = false // these views carry no history to verify it with; the plan did
 	}
 	p := newPass(&contract.Snapshot{Now: now, Policy: policy, Machines: []contract.MachineView{m}, Jobs: jobs})
-	return &delivery{p, p.machines[0]}
+	return &delivery{p: p, m: p.machines[0]}
 }
 
 // IncludePeer has nothing to add: only a machine's own check-in can say what
@@ -94,7 +95,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 	}
 	// Match the planner's build accounting. holdsBeside already checked
 	// that a RAM probe leaves the service's full grant available.
-	if st.BuildRoom > 0 && ordinary(j.v) && !j.v.ProductionHelper && m.free("ram", nil)-r.ram < st.BuildRoom {
+	if keep := max(st.BuildRoom, d.buildRoom); keep > 0 && ordinary(j.v) && !j.v.ProductionHelper && m.free("ram", nil)-r.ram < keep {
 		return "the environment build is using its retry room", false
 	}
 	j.start = m.add(r, st.Devices, p.now)
@@ -153,18 +154,20 @@ func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
 func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, replaces string) bool {
 	m := d.m
 	need := writes{shared: map[string]uint64{"env/" + recipe: bytes}}
-	building := m.v.Environments[recipe].State == contract.EnvironmentBuilding
+	state := m.v.Environments[recipe]
+	building := state.State == contract.EnvironmentBuilding
 	switch room := m.free("ram", nil); {
 	case m.block != nil || replaces == "" && !slices.Contains(m.build.active, recipe) && m.setups <= len(m.build.active):
 		return false
 	case len(m.disk.vols) > 0 && !m.disk.fits(need, false):
 		return false
 	case building || replaces != "":
-	case m.v.BuildRAM > 0 || m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
+	case m.v.BuildRAM > 0 || m.tight || room <= 0 || state.WaitingForBuildRAM(m.v.Sample, uint64(room)):
 		return false
 	}
 	if replaces == "" && !slices.Contains(m.build.active, recipe) {
 		m.build.active = append(m.build.active, recipe)
+		d.buildRoom += clamp(state.BuildClaim(m.v.Sample))
 	}
 	m.disk = m.disk.spend(need)
 	return true

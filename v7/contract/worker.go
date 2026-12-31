@@ -588,6 +588,7 @@ type EnvironmentPreparation struct {
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
 	ShortRAM       uint64         `json:"short_ram,omitempty"` // room this build needs more than. Of one under way, the most it ran short with
+	ClaimRAM       uint64         `json:"claim_ram,omitempty"` // estimated size after yielding to job commitments
 	HeldRAM        uint64         `json:"held_ram,omitempty"`  // by a build under way
 	Share          int            `json:"share,omitempty"`     // of a build under way
 }
@@ -683,8 +684,17 @@ type BuildRAMWait struct {
 	Most uint64    `json:"most,omitempty"` // the most any try was seen to hold
 }
 
+// BuildClaim is the estimated growth still to come. Keep positive room
+// while the installer runs, even if it has reached the estimate.
+func (p EnvironmentPreparation) BuildClaim(sample Sample) uint64 {
+	if p.ClaimRAM == 0 {
+		return 0
+	}
+	return min(sample.UsableRAM(), max(1, p.ClaimRAM-min(p.ClaimRAM, p.HeldRAM)))
+}
+
 func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
-	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room)
+	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room || room < p.BuildClaim(sample))
 }
 
 // EnvironmentRetryDelay paces failures without a worker-observable recovery condition.

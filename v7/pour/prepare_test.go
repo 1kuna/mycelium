@@ -60,19 +60,21 @@ func TestReadyJobsStartBesideSetups(t *testing.T) {
 
 func TestReadyJobsLeaveRoomForActiveBuildRetry(t *testing.T) {
 	for _, tc := range []struct {
-		name, class string
-		short       uint64
-		want        []string
+		name, class  string
+		short, claim uint64
+		want         []string
 	}{
-		{"first try", "test", 0, []string{"large", "small"}},
-		{"active retry", "test", 2 * gb, []string{"small"}},
-		{"production takes priority", "production", 2 * gb, []string{"large"}},
+		{"first try", "test", 0, 0, []string{"large", "small"}},
+		{"active retry", "test", 2 * gb, 0, []string{"small"}},
+		{"production takes priority", "production", 2 * gb, 0, []string{"large"}},
+		{"commitment retry", "test", 0, 4 * gb, []string{"small"}},
+		{"production takes priority over commitment retry", "production", 0, 4 * gb, []string{"large"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
 			m.Prewarm = true
 			m.Environments = map[string]contract.EnvironmentPreparation{"env": {
-				State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: tc.short,
+				State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: tc.short, ClaimRAM: tc.claim,
 			}}
 			w := newWorld(m)
 			waiting := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
@@ -123,6 +125,33 @@ func TestReadyJobAheadOfBuildKeepsItsGrant(t *testing.T) {
 		t.Fatalf("want a grant ahead of the build: starts %+v, builds %+v", p.Starts, p.Builds)
 	}
 	checkPlannedDelivery(t, s, p)
+}
+
+func TestDeliveryLeavesClaimForAnOfferedRetry(t *testing.T) {
+	m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
+	m.Prewarm = true
+	w := newWorld(m)
+	build := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
+	build.v.Priority = "urgent"
+	build.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+	ready := work("ready", time.Minute, 1, 8, "linux")
+	ready.v.Variants[0].FirstRunHost = 8 * gb
+	w.submit(build, ready)
+	s := w.snapshot()
+	p := New().Plan(s)
+	if len(p.Starts) != 1 || p.Starts[0].BuildRoom != 0 || p.Build("a", "env") == nil {
+		t.Fatalf("want a start from before the stop: %+v", p.Starts)
+	}
+	s.Machines[0].Environments = map[string]contract.EnvironmentPreparation{"env": {
+		State: contract.EnvironmentFailed, ClaimRAM: gb, RetryRAM: &contract.BuildRAMWait{At: s.Now.Add(-time.Second)},
+	}}
+	d := planner{}.Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs)
+	if !d.AdmitPreparation(nil, "env", 0, "") {
+		t.Fatal("idle machine could not offer the retry")
+	}
+	if why, _ := d.Check(p.Starts[0]); why != "the environment build is using its retry room" {
+		t.Fatalf("stale grant after retry offer: %q", why)
+	}
 }
 
 func TestDeliveryRechecksBuildRetryAfterRAMCommitmentsChange(t *testing.T) {

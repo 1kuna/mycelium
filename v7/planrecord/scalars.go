@@ -24,7 +24,7 @@ func init() {
 	allowScalars[contract.DeviceTiming]("Solo Shared SoloSpread SharedSpread")
 	allowScalars[contract.DiskNeeds]("InputBytes OutputBytes CheckpointBytes ScratchBytes MinScratchBytes")
 	allowScalars[contract.DiskVolume]("StateRoot CacheRoot WritesUnpaired TotalBytes FreeBytes RoomBytes LentBytes OverBytes")
-	allowScalars[contract.EnvironmentPreparation]("RetryAt CleanupElapsed BuildElapsed RegistryWait ShortRAM HeldRAM Share")
+	allowScalars[contract.EnvironmentPreparation]("RetryAt CleanupElapsed BuildElapsed RegistryWait ShortRAM ClaimRAM HeldRAM Share")
 	allowScalars[contract.EnvironmentRecipe]("UnhashedImage StagingEstimate PublicPackages Retarget TargetStaging AllPlatformStagingEstimate")
 	allowScalars[contract.Estimate]("MissingBytes Duration Spread Setup Success Samples PeakHost CheckoutHost KindHost KindCard HostPast CardPast PeakCard Cores SaveTime FetchRate")
 	allowScalars[contract.ExecutionLane]("ToolProbeFailed ExclusiveGPU PlainCommands GuestRAM")

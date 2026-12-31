@@ -751,7 +751,7 @@ func sameEnvironments(a, b map[string]contract.EnvironmentPreparation, previous,
 		if !reflect.DeepEqual(x.RetryRAM, y.RetryRAM) || !reflect.DeepEqual(x.RetryDisk, y.RetryDisk) {
 			return false
 		}
-		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID &&
+		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID && x.ClaimRAM == y.ClaimRAM &&
 			reflect.DeepEqual(x.RetryAt, y.RetryAt) && reflect.DeepEqual(x.BuildElapsed, y.BuildElapsed) &&
 			(x.RetryDisk == nil || x.RetryDisk.Waiting(previous) == x.RetryDisk.Waiting(current))
 	})

@@ -30,6 +30,7 @@ type preparation struct {
 	started      time.Time
 	ramAt        time.Time // evidence paired with the installer memory limit
 	admittedRAM  uint64
+	claimRAM     uint64
 	phase        string
 	stopEvidence string
 	yielded      string // why it was stopped for other work
@@ -211,7 +212,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, share: reply.PrepareDiskWeight,
-		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, shortRAM: report.ShortRAM, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
+		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, claimRAM: report.ClaimRAM, shortRAM: report.ShortRAM, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	// A repeated offer can hit the cache before the next disk sample.
 	if report.State != contract.EnvironmentReady || report.PrepareID != p.id {
@@ -323,16 +324,16 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
+		case !buildFailed && pressureStoppedBuild && errors.Is(cancellation, errBuildCommitments):
+			wait := p.lastShort
+			wait.At = p.ramAt
+			report.RetryAt, report.RetryRAM, report.ShortRAM = nil, &wait, p.shortRAM
+			report.ClaimRAM = p.claimRAM
+			report.Detail = "waiting for RAM beside job commitments"
 		case !buildFailed && pressureStoppedBuild && errors.Is(cancellation, errBuildRAM):
 			// A footprint alone is weak evidence of what the installer needs.
 			shortOfRAM(&report, p, max(p.shortRAM, min(p.usedRAM, p.admittedRAM/2)))
 			report.Detail = "waiting for more RAM to retry the build: " + p.yielded
-			if errors.Is(cancellation, errBuildCommitments) {
-				// This admission margin could not absorb new grants. Demand
-				// a better margin even if the installer held nothing yet.
-				report.RetryRAM.Room = max(report.RetryRAM.Room, p.admittedRAM)
-				report.Detail = "waiting for more uncommitted RAM than when the build started"
-			}
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseMemoryHeadroom:
 			shortOfRAM(&report, p, ram)
 			report.Detail = "waiting for more RAM for the environment build"
@@ -630,6 +631,12 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	w.ramYield = now
 	for {
 		p := w.firstToYield(func(*preparation) bool { return true })
+		if cause == errBuildCommitments {
+			// There may be no footprint during setup. Use the host's
+			// reserve as a starting estimate, bounded by room we've seen fit.
+			need := max(1, ram.ReserveBytes, contract.AddBytes(p.usedRAM, p.usedRAM))
+			p.claimRAM = max(p.claimRAM, min(p.admittedRAM, need))
+		}
 		w.interruptPreparation(p, s, "ram", cause)
 		reckoned, running = reckoned-2*max(p.usedRAM, p.shortRAM), running-1
 		if running == 0 && !s.MemoryStale && cause == errBuildRAM {

@@ -904,13 +904,20 @@ func TestSuccessfulPreparationReceipt(t *testing.T) {
 
 type measuredBuilder struct {
 	fakeEnvs
-	request chan contract.EnvRequest
+	request  chan contract.EnvRequest
+	complete <-chan struct{}
 }
 
 func (b measuredBuilder) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
 	b.request <- req
-	<-ctx.Done()
-	return contract.Activation{}, ctx.Err()
+	select {
+	case <-b.complete:
+		req.BuildRunning(true)
+		req.BuildRunning(false)
+		return contract.Activation{Key: req.Recipe.Key, Build: time.Second}, nil
+	case <-ctx.Done():
+		return contract.Activation{}, ctx.Err()
+	}
 }
 
 func TestSharedProfileRetiresOutstandingPreparation(t *testing.T) {
@@ -1654,16 +1661,14 @@ func TestPreparationSurvivesChangingCommitments(t *testing.T) {
 	}
 }
 
-func TestPreparationWaitsForMoreRoomAfterCommitmentStop(t *testing.T) {
+func TestPreparationRetriesAtOriginalIdleRoom(t *testing.T) {
 	const gib = 1 << 30
 	h := newHarness(t)
 	w := h.w
 	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
 	w.cfg.Envs = builder
 	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 4,
-		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 48 * gib, ReserveBytes: 4 * gib}}}
-	w.attempts[ref1] = &attempt{ref: ref1, phase: contract.PhaseRunning,
-		launch: contract.Launch{Class: "production", Expected: map[string]uint64{"ram": 40 * gib}}}
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 64 * gib, ReserveBytes: 4 * gib}}}
 	t.Cleanup(w.stopPreparations)
 	recipe := &contract.EnvironmentRecipe{Key: "env"}
 	offer := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "first"}
@@ -1674,27 +1679,24 @@ func TestPreparationWaitsForMoreRoomAfterCommitmentStop(t *testing.T) {
 		t.Fatal("installer did not start")
 	}
 
-	short := contract.AttemptRef{Job: "short", Attempt: 1}
-	update := func(booked bool, free uint64) {
+	update := func(booked bool) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if booked {
-			w.attempts[short] = &attempt{ref: short, phase: contract.PhaseStaging,
-				launch: contract.Launch{Expected: map[string]uint64{"ram": 4 * gib}}}
+			w.attempts[ref1] = &attempt{ref: ref1, phase: contract.PhaseRunning,
+				launch: contract.Launch{Class: "production", Expected: map[string]uint64{"ram": 60 * gib}}}
 		} else {
-			delete(w.attempts, short)
+			delete(w.attempts, ref1)
 		}
 		h.clock.Advance(contract.MemoryPeriod)
 		sample := w.sample
 		sample.At = h.clock.Now()
-		sample.Pools = slices.Clone(sample.Pools)
-		sample.Pools[0].FreeBytes = free
 		w.applyLocked(sample, 0)
 	}
 	w.mu.Lock()
 	p := w.preparations[recipe.Key]
 	w.mu.Unlock()
-	update(true, 48*gib)
+	update(true)
 	select {
 	case <-p.done:
 	case <-time.After(time.Second):
@@ -1702,26 +1704,15 @@ func TestPreparationWaitsForMoreRoomAfterCommitmentStop(t *testing.T) {
 	}
 
 	offer.PrepareID = "retry"
-	for range 3 {
-		update(false, 48*gib)
-		w.applyPreparation(offer)
-		c := w.checkin()
-		report := c.Environments[recipe.Key]
-		if report.State != contract.EnvironmentFailed || report.Cause != nil || report.ShortRAM != 0 ||
-			!report.WaitingForBuildRAM(c.Sample, 4*gib) {
-			t.Fatalf("same commitments restarted setup or claimed an installer memory need: %+v", report)
-		}
-		update(true, 48*gib)
-	}
-	update(false, 49*gib)
+	update(false)
 	w.applyPreparation(offer)
 	select {
 	case req := <-builder.request:
-		if req.BackgroundRAM != 5*gib {
-			t.Fatalf("retry used %d bytes, want the improved 5 GiB", req.BackgroundRAM)
+		if req.BackgroundRAM != 60*gib {
+			t.Fatalf("retry used %d bytes, want the original 60 GiB", req.BackgroundRAM)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("better room did not reopen the build")
+		t.Fatal("the original idle room did not reopen the build")
 	}
 }
 
