@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -306,6 +307,70 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 }
 
 const darwinDetachGrace = 15 * time.Second
+
+// DetachStoppedMacBuildVolumes releases the installed worker's shared build
+// images before uninstall removes its state. The caller has stopped the
+// worker and its job trees. Leave other mounts to the state removal guard.
+func DetachStoppedMacBuildVolumes(ctx context.Context, state string) error {
+	info, err := os.Lstat(state)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	state, err = filepath.EvalSymlinks(state)
+	if err != nil {
+		return err
+	}
+	device, err := localfs.Device(state)
+	if err != nil {
+		return err
+	}
+	root := filepath.Join(state, "cache", "environments")
+	for _, cache := range []string{filepath.Join(root, publicCacheDir), ProjectWheelCache(root)} {
+		parent := filepath.Join(cache, publicBuilds)
+		resolved, err := filepath.EvalSymlinks(parent)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if resolved != parent { // a cache redirected outside the installed tree
+			continue
+		}
+		stages, err := os.ReadDir(parent)
+		if err != nil {
+			return err
+		}
+		for _, entry := range stages {
+			key, _, _ := strings.Cut(entry.Name(), "-")
+			if !entry.IsDir() || !wheelDigest.MatchString(key) {
+				continue
+			}
+			stage := filepath.Join(parent, entry.Name())
+			stageDevice, err := localfs.Device(stage)
+			if err != nil {
+				return err
+			}
+			if stageDevice != device {
+				continue
+			}
+			image, err := os.Lstat(filepath.Join(stage, buildVolumeBacking))
+			if errors.Is(err, fs.ErrNotExist) || err == nil && !image.Mode().IsRegular() {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
+				return fmt.Errorf("release the stopped worker's build volume: %w", err)
+			}
+		}
+	}
+	return nil
+}
 
 func retryBuildVolumeDetach(grace time.Duration, detach func() error, stillAttached func() (bool, error)) error {
 	err := detach()

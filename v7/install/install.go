@@ -30,6 +30,7 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 	jobruntime "mycelium/v7/runtime"
@@ -801,6 +802,11 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if err := l.end(ctx); err != nil {
 		return err
+	}
+	if l.OS == "darwin" && l.Role == "worker" && !cfg.PersonalApp && cfg.StateRoot == l.State() {
+		if err := env.DetachStoppedMacBuildVolumes(ctx, cfg.StateRoot); err != nil {
+			return macUninstallError(l, err)
+		}
 	}
 	if *role == "worker" { // nobody is left here to end this computer's copy of the queue
 		q := l
