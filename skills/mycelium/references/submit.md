@@ -81,7 +81,7 @@ finished command with the same files returns its saved result. Add a new
   from `uv.lock` and first checks it with the `uv` on your `PATH`.
   `uv run --frozen` skips that check.
 - **Settings** go first: `myce run -- PYTHONPATH=src pytest`.
-- **OS.** Require it with `--os 'darwin: tests APFS'` or `--os macos --reason 'tests APFS'`.
+- **OS coverage.** If other systems would fail or skip tests, use `--os 'linux: tests file locking'`.
 - **Xcode.** `myce run -- xcodebuild ...` goes to a Mac with a full
   Xcode. If a script calls `xcodebuild` or `xcrun simctl`, add
   `--needs '{tools: [xcodebuild]}'`. Builds are unsigned, so pass
