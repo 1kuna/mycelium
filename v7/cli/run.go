@@ -233,7 +233,9 @@ Options:`)
 		return fail(exitUsage, "use --portable --resumable for a checkpoint-aware project command, or set advanced.resumable and advanced.checkpoint in the adapter")
 	}
 	if *portable && alone {
-		return fail(exitUsage, "--portable=false runs the command without the project, so leave out --resolve, --needs, --lock, --os, --reference, --verified and --qualify")
+		return fail(exitUsage, "--portable=false runs in an empty folder. Remove it to use project options. Examples:\n"+
+			"myce run --resolve --needs '{tools: [git]}' -- git --version\n"+
+			"myce run --portable=false --wait -- uname -s")
 	}
 	if *portable && useEntry {
 		return fail(exitUsage, "use myce run --portable -- COMMAND ARGS without --adapter or --entry")
@@ -368,9 +370,6 @@ Options:`)
 		}
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
-		}
-		if !*resolve && plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
-			fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
 		}
 		for _, note := range cmd.Discovery.Notes {
 			fmt.Fprintln(s.err, "note: "+note)
