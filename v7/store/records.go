@@ -321,6 +321,7 @@ type Attempt struct {
 	Beside            *contract.Load               `json:"beside,omitempty"`
 	CPU               *contract.CPUUse             `json:"cpu,omitempty"`
 	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
+	CheckpointRefusal string                       `json:"checkpoint_refusal,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`
 	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
 	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`

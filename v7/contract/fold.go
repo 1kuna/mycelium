@@ -28,6 +28,7 @@ type SubmissionLookup struct {
 func SubmissionFingerprint(s Spec) string {
 	s.SubmissionKey, s.AuthoringOrigin, s.JobPriority = "", "", ""
 	s.OnlyPlatform = false // its needs already name the platform, and older tools don't send it
+	s.ToolHints = nil      // automatic placement advice does not create new work
 	data, _ := json.Marshal(s)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])

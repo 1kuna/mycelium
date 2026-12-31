@@ -142,17 +142,24 @@ func openEnvironmentOverlay([]string, int, bool) error {
 // the opt-in cap is enforced from readings.
 type darwinHost struct {
 	installed    bool
+	workerDir    string
 	cacheRoot    string
 	entryParents []string
 }
 
-func newHost(cfg Config) (host, error) {
+func newHost(_ context.Context, cfg Config) (host, error) {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
-	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
-		entryParents: canonicalAll(cfg.EnvironmentEntryParents)}, nil
+	return custodyHost(cfg), nil
 }
+
+func custodyHost(cfg Config) host {
+	return darwinHost{installed: cfg.Installed, workerDir: cfg.WorkerDir, cacheRoot: canonical(cfg.EnvironmentCache),
+		entryParents: canonicalAll(cfg.EnvironmentEntryParents)}
+}
+
+func protectWorker() error { return nil }
 
 // WorkerSlice: macOS has no cgroups.
 func WorkerSlice(string) string { return "" }

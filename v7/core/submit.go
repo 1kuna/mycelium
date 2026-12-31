@@ -546,6 +546,17 @@ func (q *Queue) checkHeld(ctx context.Context, field string, s contract.Spec, fi
 	return err
 }
 
+// holdLocal secures the checkpoint parts before the decision that names them.
+func (q *Queue) holdLocal(ctx context.Context, s contract.Spec, files contract.FileManifest) (func(), []contract.FileRef, error) {
+	b, ok := q.cfg.Blobs.(interface {
+		HoldLocal(context.Context, map[string]int, []contract.FileRef) (func(), []contract.FileRef, error)
+	})
+	if !ok || len(files) == 0 {
+		return func() {}, nil, nil
+	}
+	return b.HoldLocal(ctx, s.FileOwners(), refs(files))
+}
+
 // specOf is a live job's spec. Caller holds q.mu.
 func (q *Queue) specOf(id string) contract.Spec {
 	if j := q.jobs[id]; j != nil {

@@ -131,6 +131,10 @@ func (n *QueueNode) open() error {
 		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
+	}), files.KeepLiveFiles(func(sha string) bool {
+		return n.Queue.NeedsLocalFile(sha)
+	}), files.RequireLocalUpload(func(sha string) bool {
+		return n.Queue.CheckpointNeedsUpload(sha)
 	}), files.OnStored(func(ref contract.FileRef) error {
 		return n.Queue.FileStored(ctx, ref)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
@@ -547,15 +551,19 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	runner := cfg.Runner
 	var native runtime.Config
+	var checkLaunch func(context.Context) error
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
 		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
 		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
-			Slice: n.Slice, Hide: hidden, Credentials: credentials,
+			Slice: n.Slice, Hide: hidden, Credentials: credentials, WorkerDir: filepath.Join(hidden[0], "worker"),
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
 		if cfg.Installed {
+			if checker, ok := runner.(interface{ CheckLaunch(context.Context) error }); ok {
+				checkLaunch = checker.CheckLaunch
+			}
 			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
 		}
 	}
@@ -614,10 +622,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	runner, environ, prober := lend(ctx, cfg, runner, cache, cfg.Prober, sweeper)
 	wc := worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: prober, Disposable: cfg.disposable,
-		FastCores: runtime.FastCores(),
-		Envs:      environ,
-		Stager:    stager,
-		Transfer:  cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
+		CheckLaunch: checkLaunch,
+		FastCores:   runtime.FastCores(),
+		Envs:        environ,
+		Stager:      stager,
+		Transfer:    cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(stager.WithCache(), cfg.API, n.Host, session, dir, ref)
 		},

@@ -119,6 +119,7 @@ type Job struct {
 	StartLatencySeconds float64              `json:"start_latency_seconds"`
 	Progress            int64                `json:"progress"` // newest accepted checkpoint generation (r6.77's meaning); 0 before one
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
+	CheckpointWarning   string               `json:"checkpoint_warning,omitempty"`
 	ReleaseConfirmed    bool                 `json:"release_confirmed,omitempty"`
 	Extension           *ExtensionSelection  `json:"extension,omitempty"` // the registered extension the job's attempts run, once one was granted
 
@@ -553,7 +554,8 @@ type WaitState struct {
 	StartedAt       *time.Time  `json:"started_at,omitempty"`
 	Stall           *Stall      `json:"stall,omitempty"`
 
-	ResultFiles *WaitResultFiles `json:"result_files,omitempty"`
+	CheckpointWarning string           `json:"checkpoint_warning,omitempty"`
+	ResultFiles       *WaitResultFiles `json:"result_files,omitempty"`
 }
 
 // WaitResultFiles summarizes accepted outputs without transferring any files.
@@ -719,6 +721,7 @@ type CompactMachine struct {
 	Running               int    `json:"running"`
 	ReleasePending        int    `json:"release_pending,omitempty"`
 	Detail                string `json:"detail,omitempty"`
+	DarwinPlainJobFailure string `json:"darwin_plain_job_failure,omitempty"`
 	WheelImageViewFailure string `json:"wheel_image_view_failure,omitempty"`
 }
 

@@ -62,7 +62,7 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
-	return statusLineWithStart(j, j.NoStartRecorded(), elapsed(j))
+	return clauses(". ", statusLineWithStart(j, j.NoStartRecorded(), elapsed(j)), oneLine(j.CheckpointWarning))
 }
 
 func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) string {
@@ -249,6 +249,9 @@ func machineLines(machines []contract.CompactMachine) string {
 				order = append(order, text)
 			}
 			groups[text] = append(groups[text], m.ID)
+		}
+		if reason := oneLine(m.DarwinPlainJobFailure); reason != "" {
+			fmt.Fprintf(&out, "%s plain macOS jobs unavailable: %s\n", m.ID, reason)
 		}
 		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
 			fmt.Fprintf(&out, "%s wheel images unavailable: %s\n", m.ID, reason)
