@@ -337,6 +337,21 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 	state, next = "ok", "none"
 	sentence = fmt.Sprintf("%d running, %d waiting, %d paused; %d of %d hyphae available",
 		s.Counts["running"], s.Counts["waiting"], s.Counts["paused"], s.Counts["available"], len(s.Machines))
+	var saves, results int
+	for _, job := range s.Jobs {
+		switch job.Uploading {
+		case contract.UploadCheckpoint:
+			saves++
+		case contract.UploadResult:
+			results++
+		}
+	}
+	if saves > 0 {
+		sentence += fmt.Sprintf("; %d %s uploading saves", saves, plural(saves, "job"))
+	}
+	if results > 0 {
+		sentence += fmt.Sprintf("; %d %s uploading result files", results, plural(results, "job"))
+	}
 	attention := func(reason, action string) {
 		if state == "ok" {
 			state, sentence, next = "attention", sentence+"; "+oneLine(reason), action
