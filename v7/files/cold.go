@@ -266,7 +266,13 @@ func (c *ColdTier) shortfall(worker uint64) (uint64, error) {
 	if worker != 0 {
 		worker = min(worker, c.WorkerTarget())
 	}
-	return c.hot.shortfall(worker, true)
+	return c.hot.shortfall(worker)
+}
+
+func (c *ColdTier) comfortShortfall() (uint64, error) {
+	free, total, err := c.hot.disk(c.hot.root)
+	target := total / 4
+	return target - min(target, free), err
 }
 
 // Visited says which files may not stay on this machine, which only helps the
@@ -283,16 +289,24 @@ func (c *ColdTier) visiting() (map[string]bool, error) {
 	return all, err
 }
 
-// demote removes local files whose copies have aged, and copies more to age.
-// A file that fails is set aside. An error means none can make room now.
-func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time, reading string) (int, int64, error) {
-	readyOnly := !until.IsZero()
+// demote handles existing pressure first. Between copies it can clean up
+// toward a quarter free, using only checked, aged copies.
+func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time, betweenCopies bool) (int, int64, error) {
 	worker := c.workerTarget()
-	need, err := c.shortfall(worker)
+	shortfall := func() (uint64, error) { return c.shortfall(worker) }
+	need, err := shortfall()
 	if err != nil {
 		return 0, 0, err
 	}
 	leave, err := c.visiting()
+	if err != nil {
+		return 0, 0, err
+	}
+	comfort := need == 0 && len(leave) == 0 && until.IsZero() && betweenCopies
+	if comfort {
+		shortfall = c.comfortShortfall
+		need, err = shortfall()
+	}
 	if err != nil || need == 0 && len(leave) == 0 {
 		return 0, 0, err
 	}
@@ -300,7 +314,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	// cover proactive headroom, defer another full index and mount walk.
 	// Upload pressure always gets a fresh pass. This estimate can only
 	// defer work, never authorize unlinking a local file.
-	if c.hot.Demand() == 0 && len(leave) == 0 {
+	if !comfort && c.hot.Demand() == 0 && len(leave) == 0 {
 		now := c.clock.Now()
 		var aging uint64
 		for copy := range c.copies.doubled() {
@@ -323,16 +337,19 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	if err != nil {
 		return 0, 0, err
 	}
+	now := c.clock.Now()
 	c.copies.mu.Lock()
 	refs = slices.DeleteFunc(refs, func(ref contract.FileRef) bool {
 		f := c.copies.files[ref.SHA256]
-		return f == nil || !f.hot || ref.SHA256 == reading
+		return f == nil || !f.hot || comfort && (!f.coldGood() || now.Before(f.cold.ready))
 	})
 	c.copies.mu.Unlock()
 	if len(refs) == 0 {
 		return 0, 0, ctx.Err()
 	}
-	c.orderDemotion(refs, leave)
+	if comfort {
+		c.orderDemotion(refs)
+	}
 	root, err := c.openShare()
 	if err != nil {
 		return 0, 0, err
@@ -341,34 +358,33 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	// Give fresh landings and live saves a turn between old copies and
 	// even during a single long read. This copy cannot enter demotion in
 	// turn, and the backlog still waits for the ordinary replication pass.
-	nextCopy := c.clock.Now().Add(time.Minute)
-	yield := func() error {
-		if paused() {
-			return errColdPaused
-		}
-		if readyOnly {
-			if !c.clock.Now().Before(until) {
+	var yield func() error
+	if comfort {
+		nextCopy := c.clock.Now().Add(time.Minute)
+		yield = func() error {
+			if paused() {
 				return errColdPaused
+			}
+			if c.clock.Now().Before(nextCopy) {
+				return nil
+			}
+			nextCopy = c.clock.Now().Add(time.Minute)
+			if file, ok := c.nextMissing(true); ok {
+				err := c.copyOne(ctx, root, file, paused, speed{rests: always})
+				nextCopy = c.clock.Now().Add(time.Minute)
+				return err
 			}
 			return nil
 		}
-		if c.clock.Now().Before(nextCopy) {
-			return nil
-		}
-		nextCopy = c.clock.Now().Add(time.Minute)
-		if file, ok := c.nextMissing(true); ok {
-			err := c.copyOne(ctx, root, file, paused, speed{rests: always})
-			nextCopy = c.clock.Now().Add(time.Minute)
-			return err
-		}
-		return nil
 	}
+	timed := !until.IsZero()
+	readyOnly := comfort || timed
 	var count int
 	var reclaimed int64
 	var pending uint64
 	tried := false
 	for _, ref := range refs {
-		if ctx.Err() != nil || paused() || readyOnly && tried && !c.clock.Now().Before(until) {
+		if ctx.Err() != nil || paused() || timed && tried && !c.clock.Now().Before(until) {
 			break
 		}
 		if pending >= need && !leave[ref.SHA256] {
@@ -382,16 +398,21 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 			if !f.hot || f.cold == nil || c.clock.Now().Before(f.cold.ready) {
 				continue
 			}
+			if comfort && !f.cold.checked {
+				continue
+			}
 			if _, busy := c.mutations.Load(ref.SHA256); busy {
 				continue // checked again after reading, before unlinking
 			}
 		}
-		if err := yield(); err != nil {
-			return count, reclaimed, err
+		if yield != nil {
+			if err := yield(); err != nil {
+				return count, reclaimed, err
+			}
 		}
 		previous, _ := c.copies.cold(ref.SHA256)
 		tried = true
-		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, yield, worker, leave[ref.SHA256], readyOnly)
+		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, yield, shortfall, leave[ref.SHA256], readyOnly)
 		if errors.Is(err, errColdPaused) {
 			break
 		}
@@ -413,7 +434,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		// A large transfer can outlast the shortage that triggered it.
 		copied, _ := c.copies.cold(ref.SHA256)
 		if removed || prepared && previous.ready != copied.ready {
-			need, err = c.shortfall(worker)
+			need, err = shortfall()
 			if err != nil {
 				return count, reclaimed, err
 			}
@@ -428,44 +449,22 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	return count, reclaimed, ctx.Err()
 }
 
-// Prefer already aged copies, starting with the largest blobs outside the
-// live working set. The index's age order breaks ties and still governs
-// which copies to prepare when there aren't enough ready.
-func (c *ColdTier) orderDemotion(refs []contract.FileRef, leave map[string]bool) {
-	now := c.clock.Now()
-	ready := make(map[string]bool)
-	for _, ref := range refs {
-		f := c.copies.get(ref.SHA256)
-		if f.hot && f.coldGood() && !now.Before(f.cold.ready) {
-			ready[ref.SHA256] = true
-		}
-	}
-	if len(ready) == 0 {
-		return
-	}
+// In routine cleanup, keep the live working set until last. The index's
+// age order breaks ties among files of the same size.
+func (c *ColdTier) orderDemotion(refs []contract.FileRef) {
 	held := c.index.HeldFiles()
-	rank := func(sha string) int {
-		switch {
-		case leave[sha] && ready[sha]:
-			return 0
-		case ready[sha] && !held[sha]:
-			return 1
-		case ready[sha]:
-			return 2
-		default:
-			return 3
-		}
-	}
 	slices.SortStableFunc(refs, func(a, b contract.FileRef) int {
-		ar, br := rank(a.SHA256), rank(b.SHA256)
-		if ar != br || ar == 3 {
-			return cmp.Compare(ar, br)
+		if aHeld, bHeld := held[a.SHA256], held[b.SHA256]; aHeld != bHeld {
+			if aHeld {
+				return 1
+			}
+			return -1
 		}
 		return cmp.Compare(b.SizeBytes, a.SizeBytes)
 	})
 }
 
-func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, yield func() error, worker uint64, visiting, readyOnly bool) (prepared, removed bool, err error) {
+func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, yield func() error, shortfall func() (uint64, error), visiting, readyOnly bool) (prepared, removed bool, err error) {
 	if !validRef(ref) {
 		return false, false, sourceError{ErrIntegrity}
 	}
@@ -496,7 +495,10 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			return false, false, err
 		}
 		err := c.flush(root, path)
-		if err == nil {
+		switch {
+		case err == nil && yield == nil:
+			_, err = c.readCopy(ctx, root, file, nil)
+		case err == nil:
 			between := func() error {
 				if err := yield(); err != nil {
 					return interruption{err}
@@ -507,7 +509,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			t := newTurn(ctx, c.clock, nil, at)
 			_, err = c.readCopy(ctx, root, file, t)
 			t.end()
-		} else if ctx.Err() == nil {
+		case ctx.Err() == nil:
 			c.copies.distrust(file, current)
 		}
 		if err == nil {
@@ -519,7 +521,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 				return false, false, err
 			}
 			if !visiting {
-				remaining, err := c.shortfall(worker)
+				remaining, err := shortfall()
 				if err != nil {
 					return false, false, err
 				}
@@ -559,7 +561,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		return false, false, nil
 	}
 	c.copies.coldGone(ref.SHA256)
-	at := c.background(ctx, root, paused, file.key(), func() bool { return c.hot.Demand() == 0 })
+	at := c.background(ctx, root, paused, func() bool { return c.hot.Demand() == 0 })
 	prepared, err = c.save(ctx, root, src, info, file, current, paused, at)
 	return prepared, false, err
 }

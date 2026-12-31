@@ -1278,15 +1278,18 @@ hold and the cold store's health if the share is unavailable or full.
 This makes room for queued work. It does not reserve space for a future
 process outside the queue.
 
-When the queue's local disk needs headroom, it starts with the largest
-files that have aged copies. It leaves queued jobs' inputs and paused jobs'
-saves until last, but can drop their local copies too. Those jobs then read
-from the share when they need the files. It keeps local files for at least 30 minutes after making or first
-finding each copy. Before unlinking, it flushes the cold file by its final
+Between transfers, routine cleanup toward the quarter target considers only
+checked, aged copies. It starts with the largest files and leaves queued
+jobs' inputs and paused jobs' saves until last. If it drops those local copies,
+the jobs read from the share when they need the files. When local space falls
+below 100 GB or a quarter of a smaller disk, or a job or upload needs more
+room, the queue uses its pressure pass in age order and can prepare new
+copies for later. The queue keeps local files for at least 30 minutes after
+making or first finding each NAS copy. Before unlinking, it flushes the cold file by its final
 name, reopens it with direct I/O, and checks size and SHA-256 against the
-queue index. The read uses the background pacing above. It catches damaged
+queue index. Routine cleanup reads with the background pacing above. The hash catches damaged
 bytes even when the file's identity, size and mtime are unchanged. Long
-reclamation passes check for a live save or new upload to copy after each
+routine passes check for a live save or new upload to copy after each
 minute of work, between I/O requests. A queue
 restart or a lost cold copy restarts the waiting period. A missing or
 read-only share, or a share at its free-space floor, defers local removal.

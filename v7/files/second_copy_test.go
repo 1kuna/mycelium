@@ -1051,7 +1051,7 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 
 		start := clock.Now()
 		ctx := t.Context()
-		copyTurn := newTurn(ctx, advancingCopyClock{clock}, nil, c.background(ctx, root, noPause, "", always))
+		copyTurn := newTurn(ctx, advancingCopyClock{clock}, nil, c.background(ctx, root, noPause, always))
 		defer copyTurn.end()
 		const slowWrite = 75 * time.Second
 		copyTurn.work(func() {
@@ -1261,32 +1261,30 @@ func TestLongDemotionLetsNewCheckpointReplicate(t *testing.T) {
 	}
 }
 
-func TestDemotionYieldsToCopyDuringLongRead(t *testing.T) {
+func TestTimedDemotionUnderPressureFinishesOldestRead(t *testing.T) {
 	s, c, _, clock := secondCopies(t)
 	s.disk = roomy
 	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
 	old := store(t, s, strings.Repeat("x", 2*mib))
+	larger := store(t, s, strings.Repeat("y", 3*mib))
 	copyAll(t, c)
 	clock.Advance(coldMinAge)
 	c.clock = advancingCopyClock{clock}
-	forceCold(s)
+	s.disk = func(string) (uint64, uint64, error) { return 99e9, 1800e9, nil }
 	verify := c.verify
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
-		step.work(func() { clock.Advance(75 * time.Second) })
-		err := verify(root, path, ref, ctx, step)
-		if !errors.Is(err, errColdPaused) {
-			t.Errorf("verification did not yield at the next MiB: %v", err)
+		if ref != old || step != nil {
+			t.Fatalf("timed pressure should finish the oldest read without comfort pacing: %v", ref)
 		}
-		return err
+		clock.Advance(75 * time.Second)
+		return verify(root, path, ref, ctx, step)
 	}
-	n, _, err := c.demote(t.Context(), noPause, clock.Now().Add(time.Minute), "")
-	if n != 0 || err != nil {
+	n, _, err := c.demote(t.Context(), noPause, clock.Now().Add(time.Minute), false)
+	if n != 1 || err != nil {
 		t.Fatalf("demotion after copy deadline = %d, %v", n, err)
 	}
-	assertHot(t, s, old, true)
-	if !c.copies.get(old.SHA256).coldGood() {
-		t.Fatal("yielding should not discredit the NAS copy")
-	}
+	assertHot(t, s, old, false)
+	assertHot(t, s, larger, true)
 }
 
 func checkLongDemotion(t *testing.T, large bool) {
@@ -1306,7 +1304,8 @@ func checkLongDemotion(t *testing.T, large bool) {
 	copyAll(t, c)
 	clock.Advance(coldMinAge)
 	c.clock = advancingCopyClock{clock}
-	forceCold(s)
+	comfortDisk := func(string) (uint64, uint64, error) { return 200e9, 1800e9, nil }
+	s.disk = comfortDisk
 
 	var save contract.FileRef
 	savedBeforeUnlink := false
@@ -1330,7 +1329,7 @@ func checkLongDemotion(t *testing.T, large bool) {
 				store(t, s, "new ordinary result")
 				save = store(t, s, "new live checkpoint")
 				index.live = []contract.FileRef{save}
-				forceCold(s)
+				s.disk = comfortDisk
 				clock.Advance(75 * time.Second)
 			})
 		}
@@ -1345,4 +1344,26 @@ func checkLongDemotion(t *testing.T, large bool) {
 		t.Fatal("long demotion held up copying the new checkpoint")
 	}
 	assertHot(t, s, old, false)
+}
+
+func TestComfortDemotionLeavesNASPreparationToReplication(t *testing.T) {
+	s, c, index, _ := secondCopies(t)
+	s.disk = func(string) (uint64, uint64, error) { return 200e9, 1800e9, nil }
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	old := store(t, s, strings.Repeat("x", 2*mib))
+	runCold(t, c, 0)
+	if c.copies.get(old.SHA256).cold != nil {
+		t.Fatal("comfort cleanup started a transfer for a file with no NAS copy")
+	}
+	save := store(t, s, "new live checkpoint")
+	index.live = []contract.FileRef{save}
+	flush := c.flush
+	c.flush = func(root *os.Root, path string) error {
+		if path == blobFile(old).path() && !c.copies.get(save.SHA256).coldGood() {
+			t.Fatal("old copy blocked fresh checkpoint replication")
+		}
+		return flush(root, path)
+	}
+	copyAll(t, c)
+	assertHot(t, s, old, true)
 }

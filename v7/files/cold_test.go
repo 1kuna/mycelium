@@ -115,7 +115,7 @@ func forceCold(s *Store) {
 
 func runCold(t *testing.T, c *ColdTier, want int) {
 	t.Helper()
-	n, _, err := c.demote(t.Context(), noPause, time.Time{}, "")
+	n, _, err := c.demote(t.Context(), noPause, time.Time{}, true)
 	if n != want || err != nil {
 		t.Fatalf("demoted %d, %v; want %d", n, err, want)
 	}
@@ -151,7 +151,7 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 					cancel()
 					return nil
 				}
-				n, _, err := c.demote(ctx, noPause, time.Time{}, "")
+				n, _, err := c.demote(ctx, noPause, time.Time{}, true)
 				if n != 0 || !errors.Is(err, context.Canceled) {
 					t.Fatalf("canceled demotion = %d, %v", n, err)
 				}
@@ -205,7 +205,7 @@ func TestColdTierLocalReaderCanOutliveDemotion(t *testing.T) {
 	}
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := c.demote(t.Context(), noPause, time.Time{}, "")
+		_, _, err := c.demote(t.Context(), noPause, time.Time{}, true)
 		finished <- err
 	}()
 	<-entered
@@ -247,7 +247,7 @@ func TestColdTierUnavailableAndReadOnly(t *testing.T) {
 		access.Add(1)
 		return nil, fs.ErrNotExist
 	}
-	if n, _, err := c.demote(t.Context(), noPause, time.Time{}, ""); n != 0 || err == nil {
+	if n, _, err := c.demote(t.Context(), noPause, time.Time{}, true); n != 0 || err == nil {
 		t.Fatalf("offline demoted %d, %v", n, err)
 	}
 	count := access.Load()
@@ -319,7 +319,7 @@ func TestColdTierFollowsIndexAgeAndBothVolumeFloors(t *testing.T) {
 	}
 	goodDisk := c.disk
 	c.disk = func(*os.Root) (uint64, uint64, error) { return 100, 1000, nil }
-	if n, _, err := c.demote(t.Context(), noPause, time.Time{}, ""); n != 0 || !errors.Is(err, ErrNoRoom) {
+	if n, _, err := c.demote(t.Context(), noPause, time.Time{}, true); n != 0 || !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("full share demoted %d: %v", n, err)
 	}
 	if _, err := os.Stat(coldPath(old)); !missing(err) {
@@ -680,9 +680,20 @@ func TestColdTierMakesRoomBeforeWorkerCleanup(t *testing.T) {
 	alone := putHot(t, s, index, "largest file, without a NAS copy")
 	clock.Advance(coldMinAge)
 	free--
-	if short, err := s.shortfall(0, false); short != 0 || err != nil {
+	if short, err := s.shortfall(0); short != 0 || err != nil {
 		t.Fatalf("ordinary worker target already short by %d: %v", short, err)
 	}
+	verify := c.verify
+	c.verify = func(*os.Root, string, contract.FileRef, context.Context, *turn) error {
+		t.Fatal("timed pass read a copy merely to reach the comfort target")
+		return nil
+	}
+	for range 3 {
+		if n, _, err := c.demote(t.Context(), noPause, clock.Now().Add(time.Minute), false); n != 0 || err != nil {
+			t.Fatalf("timed comfort cleanup demoted %d, %v", n, err)
+		}
+	}
+	c.verify = verify
 	runCold(t, c, 1)
 	assertHot(t, s, live, true)
 	assertHot(t, s, small, true)
@@ -704,7 +715,7 @@ func TestColdTierRetainsLocalWhenShareFillsDuringVerification(t *testing.T) {
 		return verify(root, path, ref, ctx, step)
 	}
 	for range 2 {
-		n, _, err := c.demote(t.Context(), noPause, time.Time{}, "")
+		n, _, err := c.demote(t.Context(), noPause, time.Time{}, true)
 		if n != 0 || !errors.Is(err, ErrNoRoom) {
 			t.Fatalf("full share demoted %d: %v", n, err)
 		}
@@ -766,7 +777,7 @@ func TestColdTierSlowVerificationKeepsLocalAndDoesNotBlockUploads(t *testing.T) 
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, _, err := c.demote(ctx, noPause, time.Time{}, "")
+		_, _, err := c.demote(ctx, noPause, time.Time{}, true)
 		result <- err
 	}()
 	select {
@@ -804,16 +815,17 @@ func BenchmarkColdTierDemotion(b *testing.B) {
 		c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
 		ref := putHot(b, s, index, body)
 		forceCold(s)
-		if _, _, err := c.demote(b.Context(), noPause, time.Time{}, ""); err != nil {
+		if _, _, err := c.demote(b.Context(), noPause, time.Time{}, true); err != nil {
 			b.Fatal(err)
 		}
 		clock.Advance(coldMinAge)
+		s.disk = func(string) (uint64, uint64, error) { return 200e9, 1800e9, nil }
 		c.clock = contract.SystemClock{}
 		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
 			return verifyColdFile(ctx, root, path, ref, true, nil, t)
 		}
 		b.StartTimer()
-		n, bytes, err := c.demote(b.Context(), noPause, time.Time{}, "")
+		n, bytes, err := c.demote(b.Context(), noPause, time.Time{}, true)
 		b.StopTimer()
 		if n != 1 || bytes != size || err != nil {
 			b.Fatalf("demoted %d files (%d bytes): %v", n, bytes, err)

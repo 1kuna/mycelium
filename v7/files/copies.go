@@ -1311,7 +1311,7 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 				s.lookAgain()
 			case <-s.index.wake:
 			}
-			short, _ := s.shortfall(0, false) // no release when the disk cannot be read
+			short, _ := s.shortfall(0) // no release when the disk cannot be read
 			s.index.relieveOwn(short)
 			s.index.settle()
 			for _, sha := range s.index.releaseOwn() {
@@ -1384,9 +1384,9 @@ func (s *Store) fetchKept(ctx context.Context, ref contract.FileRef) error {
 }
 
 // shortfall is how far the store's disk is from the room it should have: the
-// routine headroom, its floor plus refused uploads, or the physical target
-// the cold tier can reach for a waiting worker.
-func (s *Store) shortfall(worker uint64, cold bool) (uint64, error) {
+// headroom worker caches keep, its floor plus refused uploads, or the
+// physical target the cold tier can reach for a waiting worker.
+func (s *Store) shortfall(worker uint64) (uint64, error) {
 	free, total, err := s.disk(s.root)
 	if err != nil {
 		return 0, err
@@ -1395,13 +1395,7 @@ func (s *Store) shortfall(worker uint64, cold bool) (uint64, error) {
 	if floor == 0 {
 		floor = Floor(total)
 	}
-	routine := cleanLine(total)
-	if cold {
-		// Let the queue drop redundant bytes before a worker on the same
-		// disk reaches its own cleanup line and evicts reusable files.
-		routine = total / 4
-	}
-	target := max(worker, routine, floor+min(s.Demand(), ^uint64(0)-floor))
+	target := max(worker, cleanLine(total), floor+min(s.Demand(), ^uint64(0)-floor))
 	return target - min(target, free), nil
 }
 
