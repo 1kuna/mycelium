@@ -471,51 +471,7 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	l.unindexed, l.rowless = append(l.unindexed, ready...), rowless
 	l.mu.Unlock()
 	_, err := c.makeRoom(ctx, root, paused, time.Time{}, false)
-	if err == nil && !paused() {
-		c.restoreLiveSave(ctx)
-	}
 	return err
-}
-
-// restoreLiveSave brings back at most one NAS-only checkpoint part per turn,
-// using spare room after the disk target and pending uploads.
-func (c *ColdTier) restoreLiveSave(ctx context.Context) {
-	s := c.hot
-	if s.liveFile == nil || c.index.StoreProductionActive() {
-		return
-	}
-	free, total, err := s.disk(s.root)
-	if err != nil {
-		return
-	}
-	floor := s.floor
-	if floor == 0 {
-		floor = Floor(total)
-	}
-	target := max(contract.AddBytes(floor, s.Demand()), cleanLine(total), c.workerTarget())
-	refs, err := c.index.LiveCheckpoints()
-	if err != nil {
-		return
-	}
-	for _, ref := range refs {
-		if ctx.Err() != nil {
-			return
-		}
-		file := c.copies.get(ref.SHA256)
-		if file.hot || !file.coldGood() || uint64(ref.SizeBytes) > free-min(free, target) {
-			continue
-		}
-		if s.mayStay != nil && s.whose != nil {
-			owners, err := s.whose(ref.SHA256, "")
-			if err != nil || !s.mayStay(owners) {
-				continue
-			}
-		}
-		if _, err := s.restoreLocal(ctx, ref, c.budget); err != nil && ctx.Err() == nil {
-			log.Printf("queue: could not bring live checkpoint file %s back: %v", ref.SHA256, err)
-		}
-		return
-	}
 }
 
 func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time, routine bool) (bool, error) {

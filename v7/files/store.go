@@ -369,10 +369,13 @@ func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileR
 
 // HoldLocal brings back any missing file and holds its publication lock
 // until the queue records the checkpoint. Already local bytes take
-// only a metadata check. Visiting owners who cannot keep files here depend
-// on their authorized storage.
+// only a metadata check. A queue barred from keeping the files refuses
+// the checkpoint.
 func (s *Store) HoldLocal(ctx context.Context, owners map[string]int, refs []contract.FileRef) (func(), error) {
-	if s.cold == nil && s.liveFile == nil || s.mayStay != nil && !s.mayStay(owners) {
+	if s.mayStay != nil && !s.mayStay(owners) {
+		return nil, checkpointStaysHome()
+	}
+	if s.cold == nil && s.liveFile == nil {
 		return func() {}, nil
 	}
 	slices.SortFunc(refs, func(a, b contract.FileRef) int { return strings.Compare(a.SHA256, b.SHA256) })
@@ -397,7 +400,8 @@ func (s *Store) HoldLocal(ctx context.Context, owners map[string]int, refs []con
 				return nil, err
 			}
 			if !s.mayStay(previous) {
-				continue
+				release()
+				return nil, checkpointStaysHome()
 			}
 		}
 		unlock, err := s.holdLocal(ctx, ref)
@@ -433,12 +437,8 @@ func (s *Store) holdLocal(ctx context.Context, ref contract.FileRef) (func(), er
 	if gone {
 		return nil, unavailable()
 	}
-	local, err := s.restoreLocal(ctx, ref, nil)
-	if err != nil {
+	if err := s.restoreLocal(ctx, ref); err != nil {
 		return nil, err
-	}
-	if !local {
-		return func() {}, nil // verified on the share, but there is no room here
 	}
 	unlock, err = s.lockPublication(ctx, ref.SHA256)
 	if err != nil {
@@ -459,37 +459,24 @@ func (s *Store) holdLocal(ctx context.Context, ref contract.FileRef) (func(), er
 	return unlock, nil
 }
 
-func (s *Store) restoreLocal(ctx context.Context, ref contract.FileRef, pace *NASCopyBudget) (bool, error) {
+func checkpointStaysHome() error {
+	return &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStaysHome,
+		Message: "this checkpoint needs a local copy at a queue allowed to keep its files"}
+}
+
+func (s *Store) restoreLocal(ctx context.Context, ref contract.FileRef) error {
 	if c := s.cold; c != nil {
 		f, info, err := c.find(ref.SHA256, ref.SizeBytes)
 		if err == nil && f != nil {
-			err = s.putVerified(ctx, pace.reader(ctx, f), ref, returnBlob)
+			err = s.putVerified(ctx, contextReader{ctx, f}, ref, returnBlob)
 			f.Close()
-			var api *contract.APIError
-			switch {
-			case err == nil:
-				return true, nil
-			case errors.Is(err, ErrIntegrity):
-				c.rejectColdCopy(blobFile(ref), info)
-			case errors.As(err, &api) && api.Code == contract.CodeFileStoreCapacity:
-				root, err := c.openShare()
-				if err == nil {
-					_, err = c.readCopy(ctx, root, blobFile(ref), nil)
-					root.Close()
-				}
-				if err == nil {
-					return false, nil
-				}
-				if errors.Is(err, ErrIntegrity) {
-					c.rejectColdCopy(blobFile(ref), info)
-				}
-			default:
-				return false, err
+			if !errors.Is(err, ErrIntegrity) {
+				return err
 			}
+			c.rejectColdCopy(blobFile(ref), info)
 		}
 	}
-	err := s.fetchKept(ctx, ref)
-	return err == nil, err
+	return s.fetchKept(ctx, ref)
 }
 
 // locallyHeld runs under the placement lock, which orders the final unlink

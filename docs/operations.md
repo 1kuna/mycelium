@@ -1275,18 +1275,16 @@ process outside the queue.
 Between transfers, routine cleanup removes the largest eligible local files
 first, regardless of free space. A file qualifies when its NAS copy has been
 checked and aged for 30 minutes, nothing holds it, and at least 30 minutes
-have passed since it was last named or uploaded. Before accepting a
-checkpoint, the queue brings demoted parts back when it has room and keeps
-the local copies while the job can resume from them. If the disk is short
-of room, it can accept a part after reading it back and verifying it on
-the NAS. It brings back NAS-only checkpoint parts as room returns. A
-failed check makes the worker send the part again. If a planned stop
-cannot publish its new save within its allowance while the queue is
-reachable, it goes on from the previous save. A visiting queue follows
-the owners' storage rules. When local space falls below 100 GB or a
-quarter of a smaller disk, or a job or upload needs more room, the pressure
-pass can also demote held files outside the live saves, or prepare new
-copies for later. The queue keeps local files for at least 30 minutes after
+have passed since it was last named or uploaded. The queue accepts a
+checkpoint only once each part is on its own disk. It keeps the previous
+generation if a part cannot be brought back or there is insufficient
+local space. A bad NAS copy triggers a fresh upload. If a final
+publication stops making progress, the worker releases the attempt
+and uses the last accepted save if the job resumes. A visiting queue
+follows the owners' storage rules. When local space falls below
+100 GB or a quarter of a smaller disk, or a job or upload needs more room,
+the pressure pass can also demote held files outside the live saves, or
+prepare new copies for later. The queue keeps local files for at least 30 minutes after
 making or first finding each NAS copy. Before unlinking, it flushes the cold
 file by its final name, reopens it with direct I/O, and checks size and SHA-256
 against the queue index. The hash catches damaged bytes even when the file's
