@@ -186,45 +186,79 @@ func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 	return f, a
 }
 
-type recoveryFlagsKey struct{}
+type recoveryOptionsKey struct{}
 
-func withRecoveryFlags(ctx context.Context, f *flag.FlagSet) context.Context {
-	return context.WithValue(ctx, recoveryFlagsKey{}, f)
+type recoveryOptions struct {
+	flags     *flag.FlagSet
+	authority *authority
+	waitArgs  []string
 }
 
-// connectionCommand repeats the explicit authority options across subcommands.
-// Credentials stay in the original call or environment.
-func connectionCommand(f *flag.FlagSet, args ...string) string {
-	args = slices.Clone(args)
-	if f != nil {
-		if isSet(f, "token") && f.Lookup("token").Value.String() != "" {
+func withRecoveryFlags(ctx context.Context, f *flag.FlagSet, a *authority, waitArgs ...string) context.Context {
+	return context.WithValue(ctx, recoveryOptionsKey{}, recoveryOptions{f, a, waitArgs})
+}
+
+func recoveryFor(ctx context.Context) recoveryOptions {
+	options, _ := ctx.Value(recoveryOptionsKey{}).(recoveryOptions)
+	return options
+}
+
+func (options recoveryOptions) repeatableAuthority() bool {
+	f := options.flags
+	if f == nil {
+		return true
+	}
+	if isSet(f, "token") && f.Lookup("token").Value.String() != "" {
+		return false
+	}
+	if isSet(f, "queue") {
+		queue, err := url.Parse(f.Lookup("queue").Value.String())
+		return err == nil && queue.User == nil && !queue.ForceQuery && queue.RawQuery == "" && queue.Fragment == ""
+	}
+	return true
+}
+
+// render checks raw arguments before shell quoting can split a credential.
+func (options recoveryOptions) render(args []string) string {
+	var redactEffective func(string) string
+	if a := options.authority; a != nil {
+		c, err := a.client()
+		if err == nil {
+			redactEffective = c.Redact
+		} else if a.config != "" || a.joining != "" {
 			return ""
 		}
-		if isSet(f, "queue") {
-			address := f.Lookup("queue").Value.String()
-			queue, err := url.Parse(address)
-			if err != nil || queue.User != nil || queue.ForceQuery || queue.RawQuery != "" || queue.Fragment != "" {
-				return ""
-			}
-		}
+	}
+	if slices.ContainsFunc(args, func(arg string) bool {
+		return redact(arg) != arg || redactEffective != nil && redactEffective(arg) != arg
+	}) {
+		return ""
+	}
+	return shellWords(args)
+}
+
+// connectionCommand repeats explicit authority options across subcommands.
+func connectionCommand(ctx context.Context, args ...string) string {
+	options := recoveryFor(ctx)
+	if !options.repeatableAuthority() {
+		return ""
+	}
+	if f := options.flags; f != nil {
+		args = slices.Clone(args)
 		for _, option := range []string{"queue", "config", "joining-file"} {
 			if isSet(f, option) {
 				args = append(args, "--"+option, f.Lookup(option).Value.String())
 			}
 		}
 	}
-	if slices.ContainsFunc(args, func(arg string) bool { return redact(arg) != arg }) {
-		return ""
-	}
-	return shellWords(args)
+	return options.render(args)
 }
 
 func recoveryCommand(ctx context.Context, args ...string) string {
-	f, _ := ctx.Value(recoveryFlagsKey{}).(*flag.FlagSet)
-	if command := connectionCommand(f, args...); command != "" {
+	if command := connectionCommand(ctx, args...); command != "" {
 		return command
 	}
-	if command := connectionCommand(nil, args...); command != "" {
+	if command := recoveryFor(ctx).render(args); command != "" {
 		return command + " with the same queue and authentication options"
 	}
 	return "the corresponding command with the same queue and authentication options"

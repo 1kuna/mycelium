@@ -129,11 +129,11 @@ Options:`)
 		}
 		return fail(exitUsage, "%s. See myce run --help.", err)
 	}
-	ctx = withRecoveryFlags(ctx, f)
+	ctx = withRecoveryFlags(ctx, f, a)
 	defer func() {
 		var conflict *author.ReceiptKeyConflict
 		if errors.As(err, &conflict) {
-			err = fmt.Errorf("%w\n%s", err, waitForOriginal(f, conflict.JobID))
+			err = fmt.Errorf("%w\n%s", err, waitForOriginal(ctx, conflict.JobID))
 			return
 		}
 		var recovery runRecovery
@@ -1009,8 +1009,8 @@ func resumeRun(ctx context.Context, id, out string) string {
 	return "Resume with: " + recoveryCommand(ctx, args...)
 }
 
-func waitForOriginal(f *flag.FlagSet, id string) string {
-	if command := connectionCommand(f, "myce", "wait", id); command != "" {
+func waitForOriginal(ctx context.Context, id string) string {
+	if command := connectionCommand(ctx, "myce", "wait", id); command != "" {
 		return "To get the original result, run:\n" + command
 	}
 	return "To get the original result, run myce wait " + id + " with the same queue and authentication options."

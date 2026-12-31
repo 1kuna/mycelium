@@ -168,7 +168,7 @@ func cutShort(succeeded []string, ended []outcome, open map[string]contract.Wait
 
 // waitAgain repeats the original IDs and mode even if the first snapshot or
 // result download was interrupted. Keep private values in the original call.
-func waitAgain(f *flag.FlagSet) string {
+func waitAgain(ctx context.Context, f *flag.FlagSet) string {
 	again := "Repeat the same wait in the background"
 	if isSet(f, "timeout") {
 		again += " without --timeout"
@@ -193,7 +193,7 @@ func waitAgain(f *flag.FlagSet) string {
 			private = true
 		}
 	}
-	if command := connectionCommand(f, append(args, f.Args()...)...); !private && command != "" {
+	if command := connectionCommand(ctx, append(args, f.Args()...)...); !private && command != "" {
 		return again + ": " + command
 	}
 	return again + "."
