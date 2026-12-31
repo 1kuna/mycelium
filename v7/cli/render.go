@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -24,35 +25,50 @@ type recoveryFlagsKey struct{}
 
 // connectionCommand carries the caller's queue selection to another subcommand.
 func connectionCommand(f *flag.FlagSet, c *client.Client, args ...string) string {
+	args = appendConnectionFlags(f, args, nil)
+	if args == nil {
+		return ""
+	}
+	return safeRetryWords(c, args)
+}
+
+// Append only effective connection options. Authentication tokens stay local.
+func appendConnectionFlags(f *flag.FlagSet, args []string, rebase func(string) string) []string {
 	if isSet(f, "queue") {
 		address := f.Lookup("queue").Value.String()
 		u, err := url.Parse(address)
 		if err != nil || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
-			return ""
+			return nil
 		}
 	}
 	for _, option := range []string{"queue", "config", "joining-file"} {
 		if isSet(f, option) {
-			args = append(args, "--"+option, f.Lookup(option).Value.String())
+			value := f.Lookup(option).Value.String()
+			if rebase != nil && option != "queue" {
+				value = rebase(value)
+			}
+			if strings.ContainsFunc(value, func(r rune) bool {
+				return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+			}) {
+				return nil
+			}
+			args = append(args, "--"+option, value)
 		}
 	}
-	if slices.ContainsFunc(args, func(arg string) bool {
-		return redact(arg) != arg || c != nil && c.Redact(arg) != arg
-	}) {
-		return ""
-	}
-	return shellWords(args)
+	return args
 }
 
+// Finish the next-step text here, so rendering never rewrites quoted arguments.
 func resumeHold(ctx context.Context, c *client.Client, h *contract.Hold) *contract.Hold {
 	if h == nil {
 		return nil
 	}
 	code := cmp.Or(h.Code, h.Kind)
-	if code != contract.ReasonPaused && code != contract.ReasonNeedsYou {
-		return h
-	}
 	hold := *h
+	if code != contract.ReasonPaused && code != contract.ReasonNeedsYou {
+		hold.Next = oneLine(h.Next)
+		return &hold
+	}
 	hold.Next = "resume the pause using the same queue and authentication"
 	if code == contract.ReasonNeedsYou {
 		hold.Next = "fix the inputs or checkpoint, then " + hold.Next
@@ -89,7 +105,7 @@ func jobReason(j contract.Job) (reason, next string) {
 		return clauses(". ", j.Reason, strings.ReplaceAll(c.DetailCode, "_", " ")), ""
 	}
 	if reason, next := j.RefusedResult(); reason != "" && j.State == contract.StateSucceeded {
-		return reason, next
+		return reason, oneLine(next)
 	}
 	if j.Stall != nil {
 		return j.Stall.String(), j.Stall.Action(j.ID)
@@ -160,7 +176,7 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 	if j.Spec.JobPriority != "" && j.Spec.JobPriority != "normal" {
 		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
-	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	parts := []string{head, clauses("; next: ", oneLine(reason), next)}
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
 		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(seconds(p.AgeSeconds))))
 	}
@@ -185,7 +201,7 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 		if j.State.Terminal() {
 			detail = "last wait: " + oneLine(endedHold(group.Hold))
 		} else {
-			detail = clauses("; next: ", detail, oneLine(group.Hold.Next))
+			detail = clauses("; next: ", detail, group.Hold.Next)
 		}
 		parts = append(parts, fmt.Sprintf("%d %s: %s", group.Count, plural(group.Count, "piece"), detail))
 	}

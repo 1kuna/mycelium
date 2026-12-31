@@ -1149,8 +1149,8 @@ func checkProject(project string, owners []author.FileOwner, doc, class string, 
 	return nil
 }
 
-// Keep every original flag, including repeats and trials. Only rewrite
-// project flags and local paths affected by changing directories.
+// Keep workload flags, including repeats and trials, and rebase local paths.
+// Rebuild the connection from the effective options.
 func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string, owner author.FileOwner, move bool) string {
 	const guidance = " Set the owning project in your original command and reuse its queue and authentication settings."
 	if isSet(f, "token") {
@@ -1177,7 +1177,10 @@ func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string,
 		}
 		return abs
 	}
-	out := []string{"myce", "run", "--project", owner.Project}
+	out := appendConnectionFlags(f, []string{"myce", "run", "--project", owner.Project}, rebase)
+	if out == nil {
+		return guidance
+	}
 	flags := args[:len(args)-f.NArg()]
 	for i := 0; i < len(flags); i++ {
 		arg := flags[i]
@@ -1195,7 +1198,7 @@ func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string,
 			value = flags[i]
 		}
 		switch key {
-		case "project":
+		case "project", "queue", "config", "joining-file", "token":
 			continue
 		case "input", "reference":
 			_, statErr := os.Stat(value)
@@ -1213,7 +1216,7 @@ func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string,
 					return projectRetry(c, f, args, root, owner, false)
 				}
 			}
-		case "adapter", "config", "joining-file", "out":
+		case "adapter", "out":
 			value = rebase(value)
 		}
 		if joined {

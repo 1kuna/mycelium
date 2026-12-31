@@ -460,7 +460,7 @@ func holdsCredential(name, file string) bool {
 	return err != nil || secretSetting(data)
 }
 
-var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
+var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|access[-_]token|api[-_]key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
 
 // CheckCredentialArgs keeps recognizable credentials and the fleet token out of arguments.
 func CheckCredentialArgs(cmd []string) error {

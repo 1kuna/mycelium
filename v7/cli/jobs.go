@@ -700,7 +700,7 @@ func waitActions(w contract.WaitState) []string {
 	var details []string
 	add := func(h contract.Hold, scope string) {
 		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
-			detail := clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			detail := clauses("; next: ", oneLine(h.Summary()), h.Next)
 			if h.Code == contract.ReasonCantRunAnywhere {
 				if tool := unavailableJobTool(h.Detail); tool != "" {
 					detail = "No available worker can run this job with " + tool + "."
