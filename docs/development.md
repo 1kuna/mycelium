@@ -252,3 +252,14 @@ bounded smoke test is the [README quick start](../README.md#quick-start).
 Inside `myce dev -- COMMAND`, the CLI and Python's `Client.from_installed()`
 use the temporary queue. Keep the session environment intact. A missing
 address or token stops the command before it can use installed credentials.
+
+## Linux cgroup proof
+
+The uncapped proof compares the worker's inventory, memory pools and available
+RAM with a release on Linux. Make a source archive with
+`git archive --format=tar.gz -o /tmp/mycelium-release.tar.gz RELEASE_SHA` and run:
+
+```sh
+myce run --summary --entry mycelium-lab-cgroup-uncapped \
+  --input live.tar.gz=/tmp/mycelium-release.tar.gz
+```

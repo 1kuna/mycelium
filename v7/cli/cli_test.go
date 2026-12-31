@@ -4313,6 +4313,17 @@ func TestProjectRetryKeepsRunFlags(t *testing.T) {
 	if code != 64 || !strings.Contains(msg, want) {
 		t.Fatalf("exit %d, got %s", code, msg)
 	}
+	private := strings.Replace(srv.URL, "://", "://tester:fixture-password@", 1)
+	for _, flags := range [][]string{
+		{"--queue", private, "--queue", srv.URL},
+		{"--queue=" + private},
+	} {
+		safe := append([]string{"run"}, flags...)
+		_, diagnostic, code := runCLI(t, srv.URL, "", append(safe, args[1:]...)...)
+		if code != 64 || !strings.Contains(diagnostic, "would miss owner data rules") || strings.Contains(diagnostic, "fixture-password") {
+			t.Fatalf("credential in project retry (exit %d): %s", code, diagnostic)
+		}
+	}
 }
 
 func TestUnknownProjectRules(t *testing.T) {
@@ -4363,7 +4374,7 @@ func TestProjectRetryMovesLocalPaths(t *testing.T) {
 		if err := f.Parse(args); err != nil {
 			t.Fatal(err)
 		}
-		return projectRetry(f, args, root, author.FileOwner{Project: "owner", Root: owner}, true)
+		return projectRetry(nil, f, args, root, author.FileOwner{Project: "owner", Root: owner}, true)
 	}
 	line := retry("--out", "new/results", "--lock=owner/requirements.txt", "--output", "data", "--input", "copy=data", "--reference", "answer=data", "--", "make", "--silent", "--file=data", "literal")
 	for _, want := range []string{"cd " + owner, "--out " + root + "/new/results", "--lock=requirements.txt", "--output data", "copy=" + root + "/data", "answer=" + root + "/data", "-- make --silent '--file=" + root + "/data' literal"} {
