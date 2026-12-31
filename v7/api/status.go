@@ -218,6 +218,9 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if c.ReleasePending != 0 {
 		detail = append(detail, fmt.Sprintf("pending release (%d)", c.ReleasePending))
 	}
+	if warning := m.Sample.ResourceWarning; warning != "" {
+		detail = append(detail, warning)
+	}
 	viewFailure := m.Inventory.WheelImageViewFailure
 	c.WheelImageViewFailure = viewFailure
 	if viewFailure != "" {

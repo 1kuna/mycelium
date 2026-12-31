@@ -89,14 +89,17 @@ func TestBadCPUTicksDoNotDiscardDiskReading(t *testing.T) {
 	root := t.TempDir()
 	p := &local{
 		cfg: contract.NodeConfig{StateRoot: root, CacheRoot: root},
-		inv: &contract.Inventory{LogicalCPUs: 8},
 		cpu: cpuMeter{last: 0.5},
+	}
+	inv, err := p.Inventory(t.Context())
+	if err != nil {
+		t.Fatal(err)
 	}
 	bad := func() (uint64, uint64, error) {
 		return readCPUTicks([]byte("cpu 10 2 invalid 20 5 3 2 0\n"))
 	}
 	s, err := p.sample(t.Context(), nil, func(contract.Sample) {}, bad)
-	if err != nil || s.DiskStale || len(s.Disk) == 0 || s.FreeCPUs != 4 {
+	if err != nil || s.DiskStale || len(s.Disk) == 0 || s.FreeCPUs != float64(inv.LogicalCPUs)/2 {
 		t.Fatalf("CPU error discarded usable host data: %+v, %v", s, err)
 	}
 }

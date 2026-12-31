@@ -50,6 +50,7 @@ type local struct {
 	owner    pauses
 	here     bool
 	pressure pressureReading
+	limits   resourceLimits
 }
 
 func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
@@ -95,9 +96,11 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	if err != nil {
 		return contract.Inventory{}, err
 	}
+	limits := p.limits.read(p.cfg.Slice, contract.Pool{CapacityBytes: ram}, false)
 	inv := contract.Inventory{
-		LogicalCPUs: goruntime.NumCPU(),
-		RAMBytes:    ram,
+		LogicalCPUs: limits.cores,
+		CPUQuota:    limits.quota,
+		RAMBytes:    limits.ram.CapacityBytes,
 		Devices:     devices,
 		Chassis:     chassis(),
 		Personal:    p.cfg.Personal,
@@ -200,7 +203,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 }
 
 func (p *local) sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample), cpu func() (uint64, uint64, error)) (contract.Sample, error) {
-	s, err := p.Memory(ctx, attempts)
+	s, limits, err := p.memory(ctx, attempts)
 	if err != nil {
 		return s, err
 	}
@@ -227,7 +230,7 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	if cpuErr == nil {
 		idle = p.cpu.idle(cpuTicks{busy, all}, s.At)
 	}
-	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
+	s.FreeCPUs = float64(min(inv.LogicalCPUs, limits.cores)) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	if !s.CPUTo.IsZero() {
 		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs}
@@ -282,19 +285,32 @@ func cpuAfterExit(ctx context.Context, read func() (uint64, uint64, error), cloc
 
 // Memory reads the attempts' paired footprints and the raw pool readings.
 func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+	s, _, err := p.memory(ctx, attempts)
+	return s, err
+}
+
+func (p *local) memory(ctx context.Context, attempts []contract.Process) (contract.Sample, resources, error) {
 	p.mu.Lock()
 	inv := p.inv
 	p.mu.Unlock()
 	if inv == nil {
 		i, err := p.Inventory(ctx)
 		if err != nil {
-			return contract.Sample{}, err
+			return contract.Sample{}, resources{}, err
 		}
 		inv = &i
 	}
 	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
 	s.At = time.Now() // no later than the reading, which what ended before it must show in
-	if ram, err := hostMemory(); err == nil {
+	host, err := hostMemory()
+	limits := p.limits.read(p.cfg.Slice, host, true)
+	s.ResourceWarning = limits.warning
+	if limits.cores != inv.LogicalCPUs || limits.quota != inv.CPUQuota ||
+		limits.ram.CapacityBytes != 0 && limits.ram.CapacityBytes != inv.RAMBytes {
+		p.emit(contract.SignalInventory)
+	}
+	if err == nil {
+		ram := limits.ram
 		ram.Name = "ram"
 		ram.ReserveBytes = uint64(p.cfg.ReserveGB * (1 << 30))
 		if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
@@ -331,7 +347,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: bytes})
 		}
 	}
-	return s, nil
+	return s, limits, nil
 }
 
 // presence is the machine's kind and the owner's switch. A
@@ -340,6 +356,13 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 // running worker is a machine switched On, which lends fully.
 func presence(cfg contract.NodeConfig, chassis string) contract.OwnerPresence {
 	return contract.OwnerPresence{Personal: cfg.Personal || chassis == "laptop", LendingOn: true}
+}
+
+type resources struct {
+	ram     contract.Pool
+	cores   int
+	quota   float64
+	warning string
 }
 
 type cpuTicks struct{ busy, total uint64 }
