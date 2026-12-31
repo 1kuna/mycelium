@@ -104,9 +104,10 @@ def publish(cfg, out, version, ledger, target):
     archive = ledger / 'pending.tar'
     if not archive.exists() and not target.get('published'):
         names = [f'myce-{o}-{a}' for o, a, _ in TARGETS]
+        notices = Path(__file__).resolve().parents[1] / 'v7' / 'cli'
         tmp = archive.with_suffix('.tmp')
         try:
-            subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names], check=True)
+            subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names, '-C', str(notices), 'THIRD-PARTY-NOTICES.txt'], check=True)
             tmp.replace(archive)
         finally:
             tmp.unlink(missing_ok=True)

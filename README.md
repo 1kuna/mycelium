@@ -96,6 +96,8 @@ each install prints. Keep those terminals open while the hub is in use.
 
 To update this installation, follow [the source upgrade steps](docs/operations.md#update-a-single-hub-built-from-source).
 
+Third-party notices ship with releases and are available via `myce version --licenses`.
+
 ### Add a computer
 
 On the hub, or any computer that is already in, run:

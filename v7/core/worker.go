@@ -770,6 +770,7 @@ func (q *Queue) liveTools() []string {
 	for id := range q.jobs {
 		for _, v := range q.variants[id] {
 			out = append(out, v.Tools...)
+			out = append(out, v.ToolHints...)
 		}
 	}
 	slices.Sort(out)
@@ -2124,6 +2125,9 @@ func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.Prefe
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
 	v = v.ForInventory(mv.Inventory)
+	// Only activate optional tools that this grant's lane verified.
+	lane, _ := mv.Inventory.Lane(a.Target)
+	v.ToolHints = slices.DeleteFunc(slices.Clone(v.ToolHints), func(tool string) bool { return !slices.Contains(lane.Tools, tool) })
 	s := j.Spec
 	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{

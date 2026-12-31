@@ -150,20 +150,21 @@ func unusedLocks(d *author.Discovery) string {
 // matters even when the machines offer the same platform.
 func printResolveSummary(s stdio, r *env.ResolveReport, discovery *author.Discovery) error {
 	type group struct {
-		Target     string   `json:"target"`
-		Machines   []string `json:"machines,omitempty"`
-		Devices    []string `json:"devices,omitempty"`
-		Eligible   bool     `json:"eligible"`
-		Freshness  string   `json:"freshness,omitempty"`
-		Comparison string   `json:"comparison,omitempty"`
-		Wait       string   `json:"resource_wait,omitempty"`
-		Reason     string   `json:"reason,omitempty"`
-		Cost       *float64 `json:"ready_cost_seconds,omitempty"`
+		Target         string   `json:"target"`
+		ToolPreference string   `json:"tool_preference,omitempty"`
+		Machines       []string `json:"machines,omitempty"`
+		Devices        []string `json:"devices,omitempty"`
+		Eligible       bool     `json:"eligible"`
+		Freshness      string   `json:"freshness,omitempty"`
+		Comparison     string   `json:"comparison,omitempty"`
+		Wait           string   `json:"resource_wait,omitempty"`
+		Reason         string   `json:"reason,omitempty"`
+		Cost           *float64 `json:"ready_cost_seconds,omitempty"`
 	}
 	groups := make(map[string]*group)
 	for _, t := range r.Targets {
 		g := group{Target: targetLabel(t.Target), Devices: t.Devices, Eligible: t.Eligible, Comparison: t.Comparison,
-			Wait: t.ResourceWait, Cost: t.ReadyCost}
+			Wait: t.ResourceWait, Cost: t.ReadyCost, ToolPreference: t.ToolPreference}
 		if !t.Eligible || t.Reason != "eligible" {
 			g.Reason = t.Reason
 		}

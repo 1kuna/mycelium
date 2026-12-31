@@ -33,6 +33,14 @@ import (
 
 const jobID = "new00000000000000000000000000001" // the fake's first submitted job
 
+func TestVersionPrintsShippedLicenses(t *testing.T) {
+	var out, stderr bytes.Buffer
+	code := Main([]string{"version", "--licenses"}, nil, &out, &stderr)
+	if code != 0 || out.String() != thirdPartyNotices || !strings.Contains(out.String(), "Copyright (c) 2016, Daniel Martí") {
+		t.Fatalf("version --licenses exited %d with output %q and stderr %q", code, &out, &stderr)
+	}
+}
+
 func TestResultArchiveCanContainTheOldScratchName(t *testing.T) {
 	var data bytes.Buffer
 	archive := tar.NewWriter(&data)
