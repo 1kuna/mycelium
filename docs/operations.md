@@ -628,7 +628,8 @@ and the record it writes works only on that Mac's hardware. To go back, run
 `myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
 also restores the sound settings and any screen saver or inactivity logout
 preferences the helper changed. If a changed preference was originally
-unset, undo removes the value the helper wrote.
+unset, undo removes the value the helper wrote. Run undo before dedicating
+the same Mac under a different account.
 
 ### Enable plain macOS jobs
 

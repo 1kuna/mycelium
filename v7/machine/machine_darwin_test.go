@@ -128,6 +128,20 @@ func TestIdleRepairRemembersOriginalValues(t *testing.T) {
 	}
 }
 
+func TestDedicationRequiresUndoBeforeChangingWorkerAccounts(t *testing.T) {
+	for _, record := range []Record{
+		{User: "first-worker"},
+		{User: "first-worker", IdleBefore: map[string]string{workerSaverTime: "120"}},
+	} {
+		if err := record.checkInstallUser("first-worker"); err != nil {
+			t.Fatalf("same account cannot repair its dedication: %v", err)
+		}
+		if err := record.checkInstallUser("second-worker"); err == nil || !strings.Contains(err.Error(), "myce dedicate --undo") {
+			t.Fatalf("account change should require undo first, got %v", err)
+		}
+	}
+}
+
 func TestMissingIdlePreferenceDistinguishesReadFailure(t *testing.T) {
 	for _, message := range []string{
 		"Error: Domain 'com.apple.screensaver' not found.",

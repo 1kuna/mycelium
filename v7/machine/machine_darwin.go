@@ -84,6 +84,13 @@ func (record Record) save() error {
 	return publish(recordPath, data, 0o644)
 }
 
+func (record Record) checkInstallUser(user string) error {
+	if record.User != user {
+		return errors.New("this Mac is dedicated to another account; run myce dedicate --undo before changing accounts")
+	}
+	return nil
+}
+
 type Status struct {
 	At       time.Time `json:"at"`
 	Version  string    `json:"version"`
@@ -224,6 +231,13 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if u.Uid == "0" {
 		return errors.New("the worker runs as an ordinary user")
 	}
+	if previous, err := load(ctx); err == nil {
+		// Undo restores the first account's screen lock and preferences
+		// before a different account can take ownership of this Mac.
+		if err := previous.checkInstallUser(r.User); err != nil {
+			return err
+		}
+	}
 	m := mac{Record: r.Record, uid: u.Uid}
 	m.StartupBefore = ""
 	m.IdleBefore = nil
@@ -253,9 +267,6 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if previous, err := load(ctx); err == nil {
 		m.StartupBefore = previous.StartupBefore
 		m.IdleBefore = previous.IdleBefore
-		if previous.User != m.User {
-			delete(m.IdleBefore, workerSaverTime)
-		}
 	}
 	if err := m.Record.save(); err != nil {
 		return err
