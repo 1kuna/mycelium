@@ -1686,8 +1686,9 @@ func TestPreparationYieldsBeforeGrowingJobHitsReserve(t *testing.T) {
 	p := w.preparations[recipe.Key]
 	w.watchFreeRAM(w.sample)
 	// The job has used only half its grant. The installer has reached its
-	// cap and the job's observed growth would cross the reserve in one second.
-	h.clock.Advance(time.Second)
+	// cap and the observed fall could use up the remaining RAM before
+	// the worker could stop the installer on the next probe.
+	h.clock.Advance(4 * contract.MemoryPeriod)
 	w.applyLocked(reading(5*gib, 4*gib), 0)
 	stopped, jobStopped := context.Cause(p.ctx), a.stop != nil
 	w.mu.Unlock()

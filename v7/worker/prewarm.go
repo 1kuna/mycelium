@@ -584,7 +584,9 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	ram := s.Pools[i]
 	physical := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
 	short := physical == 0
-	soon := !short && float64(physical) <= w.ramFalls*(yieldTime+contract.MemoryPeriod).Seconds()
+	// The reserve already buys time to stop an installer. Act ahead of it
+	// if measured RAM could run out before a stop on the next probe finishes.
+	soon := !short && float64(ram.FreeBytes) <= w.ramFalls*(yieldTime+contract.MemoryPeriod).Seconds()
 	first, now, running := w.ramYield.IsZero(), w.clock.Now(), 0
 	var held, reckoned, caps uint64
 	for _, p := range w.preparations {
