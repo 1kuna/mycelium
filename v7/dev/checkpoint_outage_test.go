@@ -30,12 +30,13 @@ import (
 )
 
 func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
-	for _, mode := range []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "second copy", "silent queue", "legacy worker"} {
+	modes := []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "second copy", "silent queue"}
+	legacy := os.Getenv("MYCE_CHECKPOINT_LEGACY_TEST")
+	if legacy != "" {
+		modes = append(modes, "legacy worker")
+	}
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
-			legacy := os.Getenv("MYCE_CHECKPOINT_LEGACY_TEST")
-			if mode == "legacy worker" && legacy == "" {
-				t.Skip("set MYCE_CHECKPOINT_LEGACY_TEST to a test binary built from the previous release")
-			}
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			must := func(err error) {
@@ -260,7 +261,7 @@ while true; do sleep 1; done
 					t.Fatalf("status exit %d: %s %s", code, &status, &notices)
 				}
 				notices.Reset()
-				if code := cli.Main(append([]string{"wait", job.ID, "--timeout", "3s"}, connection...), strings.NewReader(""), io.Discard, &notices); code != 3 ||
+				if code := cli.Main(append([]string{"wait", job.ID, "--timeout", "1s"}, connection...), strings.NewReader(""), io.Discard, &notices); code != 3 ||
 					strings.Count(notices.String(), "above the disk floor") != 1 {
 					t.Fatalf("wait exit %d: %s", code, &notices)
 				}
@@ -277,6 +278,12 @@ while true; do sleep 1; done
 				Reason: "exercise a planned final save", Project: "test", Yield: true, IfAttempt: &job.Attempt,
 			})
 			must(err)
+			if mode == "silent queue" {
+				wait("the unacknowledged publication", silent.Load)
+				// Advance past two idle check-in periods while the queue
+				// has withheld every answer since publication started.
+				clock.Advance(2*contract.IdlePeriod + time.Second)
+			}
 			wait("the paused attempt to release", func() bool {
 				job = readJob()
 				return job.State == contract.StatePaused && job.ReleaseConfirmed
