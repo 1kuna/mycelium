@@ -55,9 +55,9 @@ type taskTime struct{ ran, waited int64 }
 // setupSlice prepares the delegated slice: the worker moves itself into a
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
 // enabled controllers), then enables the controllers attempts use.
-func setupSlice(slice string) (string, error) {
+func setupSlice(ctx context.Context, slice string) (string, error) {
 	if isUnit(slice) {
-		group, err := jobsGroup(slice)
+		group, err := jobsGroup(ctx, slice)
 		if err != nil {
 			return "", err
 		}
@@ -151,11 +151,25 @@ func isUnit(slice string) bool {
 // kernel refuses while the jobs' controllers are on there: the worker stays
 // down. Later releases first turn those controllers off, and the jobs lose
 // their limits. A holder keeps the unit alive while no job runs.
-func jobsGroup(unit string) (string, error) {
-	out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit).Output()
+func jobsGroup(ctx context.Context, unit string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show", "--property=ControlGroup", "--value", unit)
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
 	worker := strings.TrimSpace(string(out))
-	if err != nil || worker == "" {
-		return "", fmt.Errorf("runtime: the cgroup of %s is unknown: %v", unit, err)
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		var failure *exec.ExitError
+		if errors.As(err, &failure) && len(failure.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(failure.Stderr)))
+		}
+		return "", fmt.Errorf("could not read the cgroup for %s with systemctl --user: %w. Start the worker with its user service or use foreground settings with an empty slice", unit, err)
+	}
+	if worker == "" {
+		return "", fmt.Errorf("systemd has no active cgroup for %s. Start the worker with its user service or use foreground settings with an empty slice", unit)
 	}
 	parent, jobs := filepath.Dir(worker), contract.JobsUnit(unit)
 	group := filepath.Join(cgroupRoot, parent, jobs)
@@ -163,11 +177,16 @@ func jobsGroup(unit string) (string, error) {
 	if _, err := os.Stat(group); err == nil {
 		return group, settleHolder(group)
 	}
-	if out, err := exec.Command("systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
+	cmd = exec.CommandContext(ctx, "systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
 		"--description=Mycelium jobs, which outlive their worker",
 		"--property=Type=exec", // it is in its cgroup once this returns
 		"--property=Delegate=memory cpu io", "--property=KillMode=process",
-		"sleep", "infinity").CombinedOutput(); err != nil {
+		"sleep", "infinity")
+	cmd.WaitDelay = 100 * time.Millisecond
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return "", fmt.Errorf("runtime: start %s: %w: %s", jobs, err, strings.TrimSpace(string(out)))
 	}
 	return group, settleHolder(group)
@@ -269,6 +288,104 @@ func ownCgroup() (string, error) {
 	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
 }
 
+// JobScope lists the visible launch cgroups, with the jobs unit first when
+// one is configured. That entry is kept even while its directory is absent.
+type JobScope struct {
+	Groups      []string
+	Unit        string
+	UnitMissing bool
+	Note        string
+}
+
+func JobCgroups(slice string) JobScope {
+	unavailable := JobScope{Note: "cgroup v2 limits unavailable; using host readings"}
+	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); err != nil {
+		return unavailable
+	}
+	group := filepath.Join(cgroupRoot, slice)
+	var scope JobScope
+	switch {
+	case slice == "" || isUnit(slice):
+		self, err := ownCgroup()
+		if err != nil {
+			return unavailable
+		}
+		group = self
+		if isUnit(slice) {
+			scope.Unit = contract.JobsUnit(slice)
+			for part := self; part != cgroupRoot && within(cgroupRoot, part); part = filepath.Dir(part) {
+				if filepath.Base(part) == slice {
+					group = filepath.Join(filepath.Dir(part), scope.Unit)
+					break
+				}
+			}
+			if group == self {
+				// Pre-install inventory has no jobs unit in its launch context yet.
+				scope.Groups = []string{""}
+				scope.UnitMissing = true
+			}
+		}
+	case filepath.IsAbs(slice) && within(cgroupRoot, slice):
+		group = filepath.Clean(slice)
+	}
+	if !within(cgroupRoot, group) {
+		return unavailable
+	}
+	if strings.HasSuffix(group, contract.JobsUnit("")) {
+		scope.Unit = filepath.Base(group)
+	}
+	for path := group; path != cgroupRoot; path = filepath.Dir(path) {
+		_, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			if path == group && scope.Unit != "" && !scope.UnitMissing {
+				scope.Groups = append(scope.Groups, path)
+				scope.UnitMissing = true
+			}
+			scope.Note = "jobs cgroup unavailable; using visible launch ancestors"
+			continue
+		}
+		scope.Groups = append(scope.Groups, path)
+	}
+	if scope.UnitMissing {
+		scope.Note = "jobs cgroup unavailable; using known limits and visible launch ancestors"
+	}
+	// With a private cgroup namespace, the mount root can itself be limited.
+	scope.Groups = append(scope.Groups, cgroupRoot)
+	return scope
+}
+
+// JobUnitLimits asks the user manager for the settings that apply when a
+// missing jobs unit is started. It also accounts for the unit's drop-ins.
+func JobUnitLimits(unit string) map[string]string {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "--user", "show",
+		"--property=MemoryMax,CPUQuotaPerSecUSec,AllowedCPUs", "--", unit).Output()
+	if err != nil {
+		return nil
+	}
+	limits := make(map[string]string)
+	for line := range strings.Lines(string(out)) {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch name {
+		case "MemoryMax":
+			if value == "infinity" {
+				value = "max"
+			}
+			limits["memory.max"] = value
+		case "CPUQuotaPerSecUSec":
+			if value == "infinity" {
+				limits["cpu.max"] = "max 1000000"
+			} else if duration, err := time.ParseDuration(strings.ReplaceAll(strings.Join(strings.Fields(value), ""), "min", "m")); err == nil {
+				limits["cpu.max"] = strconv.FormatInt(duration.Microseconds(), 10) + " 1000000"
+			}
+		case "AllowedCPUs":
+			limits["cpuset.cpus.effective"] = strings.Join(strings.Fields(value), ",")
+		}
+	}
+	return limits
+}
+
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 // newCgroups makes launches take turns: the first may have to make the jobs
@@ -289,7 +406,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		err = os.Mkdir(g.path, 0o755)
 	} else if unit, ok := strings.CutSuffix(h.slice, contract.JobsUnit("")); ok && errors.Is(err, fs.ErrNotExist) {
 		// The holder was killed, and the group went with its last job.
-		if _, err = setupSlice(filepath.Base(unit) + ".service"); err == nil {
+		if _, err = setupSlice(context.Background(), filepath.Base(unit)+".service"); err == nil {
 			err = os.Mkdir(g.path, 0o755)
 		}
 	}
@@ -548,7 +665,8 @@ func (r *Runner) checkManagedCgroup() error {
 	if err != nil {
 		return err
 	}
-	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) && workerUnit(r.cfg.Slice, self) == "" {
+	slice := WorkerSlice(r.cfg.Slice)
+	if slice == "" || slice == cgroupRoot || !within(slice, self) && workerUnit(slice, self) == "" {
 		return errors.New("proof of an earlier exit requires the managed cgroup worker")
 	}
 	var fs unix.Statfs_t
@@ -621,7 +739,12 @@ func (g *cgroupGroup) write(file, value string) error {
 }
 
 func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
-	f, err := os.Open(filepath.Join(g.path, file))
+	return CgroupCounters(g.path, file)
+}
+
+// CgroupCounters reads the named counters in a cgroup v2 stat or events file.
+func CgroupCounters(group, file string) (map[string]uint64, error) {
+	f, err := os.Open(filepath.Join(group, file))
 	if err != nil {
 		return nil, err
 	}
@@ -760,7 +883,9 @@ func (g *cgroupGroup) usage() (usage, error) {
 	if err != nil {
 		return usage{}, err
 	}
-	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path),
+	// A memory-limit leaf has no I/O controller. The attempt group records
+	// I/O for the whole subtree, including stalls.
+	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.attemptPath()),
 		// The time in which every task that could run waited for a processor.
 		waited: groupPressure(g.path, "cpu", "full")}
 	g.delays(&u)

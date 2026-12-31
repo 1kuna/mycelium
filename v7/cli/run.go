@@ -65,6 +65,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
 	osFlag := f.String("os", "", "required OS or test coverage, e.g. 'linux: tests Linux file locking'")
 	resolve := f.Bool("resolve", false, "check placement without submitting")
+	noToolHints := f.Bool("no-tool-hints", false, "ignore tools inferred from project files")
 	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command against --reference; --verified or --out adds a final verified run")
 	references := map[string]string{}
@@ -202,7 +203,7 @@ Options:`)
 		return fail(exitUsage, "--priority must be urgent, normal or low")
 	}
 	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
-		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
+		Supersedes: explicit(f, "supersedes", supersedes), Key: *key, NoToolHints: *noToolHints}
 	if isSet(f, "needs") {
 		if strings.TrimSpace(*needs) == "" {
 			return fail(exitUsage, "--needs requires a resource map")
@@ -490,6 +491,9 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 			return errors.New(report.Findings[0].Problem)
 		}
 	}
+	if len(sub.Spec.ToolHints) != 0 {
+		previewToolHints(ctx, s.err, c, &sub.Spec)
+	}
 	if uploads == nil {
 		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
 		if err != nil {
@@ -507,6 +511,33 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		return err
 	}
 	return finishEntry(ctx, s, c, sub, unlock, opts, uploads, job)
+}
+
+func previewToolHints(ctx context.Context, out io.Writer, c *client.Client, spec *contract.Spec) {
+	preview := *spec
+	preview.Inputs = nil
+	var report env.ResolveReport
+	if err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &preview}, &report); err != nil || !report.ToolHintsChecked {
+		// Older queues don't understand the optional field at admission.
+		spec.ToolHints = nil
+		return
+	}
+	if report.ToolHintsPending {
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var checked env.ResolveReport
+		if err := c.Call(probe, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &preview}, &checked); err == nil {
+			report = checked
+		}
+	}
+	if report.ToolHintsPending {
+		fmt.Fprintln(out, "Tool checks are still pending. Usual placement is available.")
+	}
+	for _, note := range report.Notes {
+		if strings.HasPrefix(note, "No available worker has all inferred tools") {
+			fmt.Fprintln(out, note)
+		}
+	}
 }
 
 func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrides, opts entryOptions, cause error) error {

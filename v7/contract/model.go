@@ -98,6 +98,7 @@ type Inventory struct {
 	Kind         MachineKind       `json:"kind"`
 	Lanes        []ExecutionLane   `json:"lanes,omitempty"`
 	LogicalCPUs  int               `json:"logical_cpus"`
+	CPUQuota     float64           `json:"cpu_quota,omitempty"`
 	RAMBytes     uint64            `json:"ram_bytes"`
 	Devices      []Device          `json:"devices"`
 	Chassis      string            `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
@@ -489,6 +490,8 @@ type Sample struct {
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
 
+	ResourceWarning string `json:"resource_warning,omitempty"`
+
 	// One entry per macOS job account withheld for cleanup or repair. A
 	// zero ref is a withheld account with no known attempt.
 	DarwinRepair          DarwinRepair `json:"darwin_repair,omitzero"`
@@ -679,6 +682,7 @@ type Variant struct {
 	Network        bool               `json:"network,omitempty"`
 	Isolation      string             `json:"isolation,omitempty"` // "" | sandboxed | ci | unsandboxed
 	Tools          []string           `json:"tools,omitempty"`
+	ToolHints      []string           `json:"tool_hints,omitempty"`
 	Sidecars       bool               `json:"sidecars,omitempty"`
 	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
 
@@ -688,6 +692,37 @@ type Variant struct {
 	PlatformConflict bool `json:"-"`
 
 	Form *Form `json:"form,omitempty"` // nil: as the author wrote it
+}
+
+// HasToolHints reports positive evidence for the entire preference on this lane.
+func (v Variant) HasToolHints(inv Inventory) bool {
+	if len(v.ToolHints) == 0 {
+		return false
+	}
+	lane, ok := inv.Lane(v.Target)
+	return ok && !slices.ContainsFunc(v.ToolHints, func(tool string) bool {
+		return !slices.Contains(lane.Tools, tool)
+	})
+}
+
+// MacToolHints names inferred executables shipped as Apple developer tools.
+// Seeing an arbitrary tool on just one OS does not establish exclusivity.
+func (v Variant) MacToolHints() []string {
+	var tools []string
+	for _, tool := range v.ToolHints {
+		switch tool {
+		case "xcodebuild", "xcrun":
+			tools = append(tools, tool)
+		}
+	}
+	return tools
+}
+
+// HasMacTools verifies the required tools on a macOS execution lane.
+func (l ExecutionLane) HasMacTools(tools []string) bool {
+	return l.Kind.OS == "darwin" && len(tools) != 0 && !slices.ContainsFunc(tools, func(tool string) bool {
+		return !slices.Contains(l.Tools, tool)
+	})
 }
 
 // Observation records one ended attempt or one completed background build.

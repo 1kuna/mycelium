@@ -246,6 +246,8 @@ type CompletionWebhook struct {
 	DiagnosticCode  string       `json:"diagnostic_code,omitempty"`
 	Reason          string       `json:"reason,omitempty"`
 	Next            string       `json:"next,omitempty"`
+
+	CheckpointNotices []string `json:"checkpoint_notices,omitempty"`
 }
 
 // CompletionDelivery names the local receiver and the entire wire payload.
@@ -260,7 +262,7 @@ type CompletionDelivery struct {
 func CompletionID(id string) string { return "job-completion/" + id }
 
 func (j Job) Completion(outcome WebhookOutcome, expires time.Time) CompletionDelivery {
-	event := CompletionWebhook{ID: CompletionID(j.ID), Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs}
+	event := CompletionWebhook{ID: CompletionID(j.ID), Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs, CheckpointNotices: j.CheckpointNotices}
 	if j.State == StateFailed {
 		event.Hold, event.PieceHolds = j.Hold, j.PieceHolds
 		event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, j.FailureAction()
@@ -850,6 +852,7 @@ type Overrides struct {
 	Inputs      map[string]string
 
 	RequireOSReason bool
+	NoToolHints     bool
 }
 
 // FileSweep is the two-stage retention interface for a single writer.

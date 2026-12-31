@@ -13,6 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+
+	"github.com/dustin/go-humanize"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -100,7 +103,8 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 	defer tmp.Close()
 	h := sha256.New()
 	var have int64
-	r := request{method: http.MethodGet, path: path, replay: true, header: http.Header{}}
+	download := downloadProgress{size: ref.SizeBytes}
+	r := request{method: http.MethodGet, path: path, replay: true, header: http.Header{}, download: &download}
 	err = c.exchange(ctx, r, func(resp *http.Response) error {
 		if have > 0 {
 			want := fmt.Sprintf("bytes %d-%d/%d", have, ref.SizeBytes-1, ref.SizeBytes)
@@ -108,7 +112,7 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 				return errors.New("queue returned an invalid download resume range")
 			}
 		}
-		n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, ref.SizeBytes-have+1))
+		n, err := io.Copy(io.MultiWriter(tmp, h, &download), io.LimitReader(resp.Body, ref.SizeBytes-have+1))
 		have += n
 		if have == ref.SizeBytes && errors.Is(err, io.ErrUnexpectedEOF) {
 			// The connection can lose its HTTP terminator after yielding
@@ -135,6 +139,20 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 		return err
 	}
 	return os.Rename(tmp.Name(), dest)
+}
+
+type downloadProgress struct {
+	size  int64
+	bytes atomic.Int64
+}
+
+func (d *downloadProgress) amount(n int64) string {
+	return humanize.Bytes(uint64(min(n, d.size))) + " of " + humanize.Bytes(uint64(d.size))
+}
+
+func (d *downloadProgress) Write(p []byte) (int, error) {
+	d.bytes.Add(int64(len(p)))
+	return len(p), nil
 }
 
 func verify(h hash.Hash, n int64, ref contract.FileRef) error {

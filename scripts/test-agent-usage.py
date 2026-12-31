@@ -73,6 +73,54 @@ class AgentUsageTest(unittest.TestCase):
         self.assertIsNone(counts["output_tokens_per_job"])
         self.assertIsNone(usage.following([])["repeated_checks_per_job"])
 
+    def test_codex_scoped_cells_follow_only_their_own_jobs(self):
+        follow = usage.Follow()
+        job = "0123456789abcdef"
+        other = "abcdef0123456789"
+        timestamp = "2026-01-01T00:00:00Z"
+
+        def call(identifier, tool, args, output):
+            for payload in (
+                {"type": "function_call", "call_id": identifier, "name": tool, "arguments": json.dumps(args)},
+                {"type": "function_call_output", "call_id": identifier, "output": output},
+            ):
+                follow.line(json.dumps({"timestamp": timestamp, "payload": payload}))
+
+        call("run", "exec_command", {"cmd": "myce run -- server"},
+             f"Script running with cell ID r1:7\nOutput:\n{job} running")
+        call("other", "exec_command", {"cmd": "myce run -- client"},
+             f"Script running with cell ID r1:70\nOutput:\n{other} running")
+        call("unrelated", "wait", {"cell_id": "r1:700"}, "Script running with cell ID r1:700\nOutput:")
+        call("running", "wait", {"cell_id": "r1:7"}, "Script running with cell ID r1:7\nOutput:")
+        call("done", "wait", {"cell_id": "r1:7"}, f"Wall time: 0.1 seconds\nOutput:\n{job} succeeded")
+        call("closed", "wait", {"cell_id": "r1:7"}, "Unknown cell")
+        call("still running", "wait", {"cell_id": "r1:70"}, "Script running with cell ID r1:70\nOutput:")
+        self.assertEqual([(r[0], r[4], r[6]) for r in follow.rows if r[3] == "look"], [
+            ("running", "watched", (job,)),
+            ("done", "watched", (job,)),
+            ("still running", "watched", (other,)),
+        ])
+        self.assertEqual(follow.known, {job: "ended", other: "watched"})
+
+    def test_codex_exec_can_yield_a_nested_shell_session(self):
+        follow = usage.Follow()
+        job = "0123456789abcdef"
+        follow.ask("run", 0, 1, 'text(await tools.exec_command({cmd: "myce run -- sleep 150"}))',
+                   "Script running with cell ID r1:7\nOutput:", "exec")
+        follow.ask("cell", 1, 1, '{"cell_id":"r1:7"}',
+                   f'{{"session_id":45678,"original_token_count":0,"output":"{job} running"}}', "wait")
+        follow.ask("unrelated", 2, 1, 'text(await tools.write_stdin({session_id: 456789, chars: ""}))',
+                   "", "exec")
+        follow.ask("shell", 3, 1, 'text(await tools.write_stdin({session_id: 45678, chars: ""}))',
+                   f'{{"exit_code":0,"original_token_count":0,"output":"{job} succeeded"}}', "exec")
+        self.assertEqual([(r[0], r[4]) for r in follow.rows],
+                         [("run", ""), ("cell", "watched"), ("shell", "watched")])
+        self.assertEqual(follow.known[job], "ended")
+        counts = usage.following([(False, "session", *row) for row in follow.checks()])
+        self.assertEqual(counts["jobs_followed"], 1)
+        self.assertEqual(counts["repeated_checks_delivering_outcome"], 1)
+        self.assertEqual(counts["sleeps"], 0)
+
     def test_report_window_distinguishes_dst_fold(self):
         with tempfile.TemporaryDirectory() as directory:
             out = subprocess.run(

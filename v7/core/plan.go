@@ -163,10 +163,24 @@ func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint6
 
 func (q *Queue) stagePlan() (func(), []contract.WorkerSession, func(), error) {
 	snap := q.snapshot()
-	if q.estimator != nil {
-		fillEstimates(&snap, q.estimator)
-	}
+	macTools := fillEstimates(&snap, q.estimator)
 	p := q.decide(snap)
+	if p.Failed == nil {
+		for id, tools := range macTools {
+			r := p.Reasons[id]
+			switch r.Code {
+			case "", contract.ReasonStarting, contract.ReasonUpstream, contract.ReasonPaused, contract.ReasonNeedsYou:
+				continue
+			}
+			r.Detail = "This command calls " + strings.Join(tools, ", ") + " and needs a Mac that has it. " + cmp.Or(r.Detail, r.Clears)
+			override := "To bypass tool detection, cancel this job and rerun with --no-tool-hints and a new --key."
+			if r.Next != "" {
+				r.Next = strings.TrimRight(r.Next, ".") + ". "
+			}
+			r.Next += override
+			p.Reasons[id] = r
+		}
+	}
 	if id := p.ColdJob; id != "" && p.Failed == nil {
 		r := p.Reasons[id]
 		if store, ok := q.cfg.Blobs.(interface{ ColdWait() string }); ok && r.Machine == snap.StoreHost && r.Code == contract.ReasonDiskHeadroom {
@@ -904,12 +918,45 @@ func coreReason(j *store.Job) *contract.Reason {
 }
 
 // fillEstimates asks the estimator about every route.
-func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
+func fillEstimates(s *contract.Snapshot, est contract.Estimator) map[string][]string {
+	if est == nil {
+		return nil
+	}
+	preferTools := make(map[string]bool)
+	macTools := make(map[string][]string)
 	for i := range s.Jobs {
 		j := &s.Jobs[i]
 		j.Estimates = map[contract.RouteKey]contract.Estimate{}
 		if j.NoGuest == "" && !j.Frozen { // what is frozen ran in one
 			j.NoGuest = est.Unsuited(j.Program)
+		}
+		for _, v := range j.Variants {
+			if len(v.ToolHints) == 0 {
+				continue
+			}
+			mac := v.MacToolHints()
+			for _, m := range s.Machines {
+				if !m.Fresh || m.Silent || m.Off != "" || s.Policy.MachineRestriction(j.Project, j.Class, m.ID) != "" {
+					continue
+				}
+				all := v.HasToolHints(m.Inventory)
+				lane, _ := m.Inventory.Lane(v.Target)
+				apple := lane.HasMacTools(mac)
+				if !all && !apple {
+					continue
+				}
+				_, why := pour.StaticFit(j, &v, &m)
+				blocked, pending := j.Never(&v, &m, false)
+				if why == "" && blocked == "" && pending == "" {
+					preferTools[j.ID] = preferTools[j.ID] || all
+					if apple {
+						macTools[j.ID] = mac
+					}
+					if preferTools[j.ID] && (len(mac) == 0 || apple) {
+						break
+					}
+				}
+			}
 		}
 	}
 	for _, m := range s.Machines {
@@ -925,10 +972,21 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 					v = v.ForInventory(m.Inventory)
 				}
 				e := est.Estimate(input, v, m)
+				if mac := macTools[j.ID]; len(mac) > 0 {
+					lane, _ := m.Inventory.Lane(v.Target)
+					if !lane.HasMacTools(mac) {
+						e.Refused = "needs a Mac with " + strings.Join(mac, ", ")
+					}
+				}
+				if preferTools[j.ID] && e.Duration == contract.Unknown && e.Success == 1 && len(e.Comparisons) == 0 && !v.HasToolHints(m.Inventory) {
+					// Use the hint on cold routes without changing a learned estimate.
+					e.Success /= 3
+				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
 		}
 	}
+	return macTools
 }
 
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {

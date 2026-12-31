@@ -90,7 +90,13 @@ out; if this computer doesn't allow that, install prints the one command that
 does. To remove everything, run `./myce uninstall`, then
 `./myce uninstall --role queue`, which also deletes the queue's jobs.
 
+On Linux without a user service manager, add `--foreground` to each install
+command. Start the queue and worker in separate terminals with the commands
+each install prints. Keep those terminals open while the hub is in use.
+
 To update this installation, follow [the source upgrade steps](docs/operations.md#update-a-single-hub-built-from-source).
+
+Third-party notices ship with releases and are available via `myce version --licenses`.
 
 ### Add a computer
 
@@ -119,11 +125,12 @@ devices on your local network, click Allow. The line gets `myce` from your
 hub, not from the internet, and works only with your hub's key. The new computer
 needs `curl`, which Macs and most Linux systems have, and nothing else.
 
-Your hub hands out the program it runs itself, so this works between computers of
-the same kind (two Macs, or two Linux computers with the same type of processor).
-For another kind, the line prints how to build it there. A hub that runs a
-[signed release](docs/operations.md#deploy-a-v7-hotfix) hands out every kind in
-that release.
+If the hub lists several network addresses, rerun `./myce attach --address HOST`
+with the address the new computer can reach.
+
+For a mix of Linux x86-64, Linux ARM64 and Apple Silicon Macs, prepare the
+[hub programs from source](docs/operations.md#build-for-a-mix-of-computers)
+once before adding your first computer. Every newcomer uses the same attach line.
 
 To take a computer out, run `~/.local/bin/myce uninstall` on it, or
 `./myce detach NAME` on the hub if it is gone.

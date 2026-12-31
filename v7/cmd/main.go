@@ -329,16 +329,29 @@ func queueRole(args []string) error {
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, replaced
 	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, nil, q.Leaving), install.Attached(q.Queue)
+	// Keep the API closed while either listener waits for the network.
+	plain, err := listenQueue(ctx, n.Listen, net.Listen)
+	if err != nil {
+		return err
+	}
+	defer plain.Close()
+	var joining net.Listener
 	var joiningTLS *tls.Config
-	if _, port, err := net.SplitHostPort(n.JoiningListen); err == nil {
-		door := install.Door{}
-		if door.Port, err = net.LookupPort("tcp", port); err != nil {
+	if n.JoiningListen != "" {
+		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
+		if err != nil {
 			return err
+		}
+		defer joining.Close()
+		addr := joining.Addr().(*net.TCPAddr)
+		door := install.Door{Host: addr.IP.String(), Port: addr.Port}
+		if addr.Zone != "" {
+			door.Host += "%" + addr.Zone
 		}
 		if joiningTLS, door.Key, err = install.ServeIdentity(cert); err != nil {
 			return err
 		}
-		o.Line = install.LineHandler(q.Queue, door, exe, install.IdentityPath(root))
+		o.Line = install.LineHandler(q.Queue, door, exe, install.IdentityPath(root), n.StateRoot)
 	}
 	handler := q.HandlerWith(o)
 
@@ -348,19 +361,6 @@ func queueRole(args []string) error {
 		go func() { <-ctx.Done(); srv.Close() }()
 		if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
-		}
-	}
-	// Keep the API closed while either listener waits for the network.
-	plain, err := listenQueue(ctx, n.Listen, net.Listen)
-	if err != nil {
-		return err
-	}
-	defer plain.Close()
-	var joining net.Listener
-	if n.JoiningListen != "" {
-		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
-		if err != nil {
-			return err
 		}
 	}
 	q.StartServing()
@@ -472,7 +472,6 @@ func workerRole(args []string) (err error) {
 		}()
 	}
 	install.Started(configPath)
-	n.Slice = runtime.WorkerSlice(n.Slice)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if n.PersonalApp && goruntime.GOOS == "darwin" {
@@ -519,7 +518,9 @@ func workerRole(args []string) (err error) {
 		}
 	}()
 	go install.HoldQueue(ctx, n, c, configPath)
-	p := probe.Local(n)
+	probeNode := n
+	probeNode.Slice = runtime.WorkerSlice(n.Slice)
+	p := probe.Local(probeNode)
 	defer p.Close()
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,

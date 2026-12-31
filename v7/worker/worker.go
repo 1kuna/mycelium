@@ -47,17 +47,19 @@ type Publisher interface {
 }
 
 type Config struct {
-	SealKey  ed25519.PublicKey // pinned cluster key for a terminal export
-	Cluster  string            // expected replicated queue identity, empty for standalone
-	Node     contract.NodeConfig
-	API      contract.WorkerAPI
-	Runner   contract.Runner
-	Prober   contract.Prober
-	Envs     contract.Environments
-	Stager   contract.Stager
-	Transfer contract.Transfer
-	Sweeper  contract.Sweeper
-	DiskTrim <-chan os.Signal // local operator request to reclaim all idle cache
+	SealKey ed25519.PublicKey // pinned cluster key for a terminal export
+	Cluster string            // expected replicated queue identity, empty for standalone
+	Node    contract.NodeConfig
+	API     contract.WorkerAPI
+	Runner  contract.Runner
+	// CheckLaunch checks whether a new job could start, after recovering custody.
+	CheckLaunch func(context.Context) error
+	Prober      contract.Prober
+	Envs        contract.Environments
+	Stager      contract.Stager
+	Transfer    contract.Transfer
+	Sweeper     contract.Sweeper
+	DiskTrim    <-chan os.Signal // local operator request to reclaim all idle cache
 	// Off is the owner's switch. The first value ends this machine's work at
 	// once, letting saving jobs save; a later one stops those too. It needs
 	// no answer from the queue.
@@ -768,6 +770,17 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Adopt existing job trees before probing anything used for new jobs.
+	// Their worker-side reporting needs the inventory, but adoption does not.
+	inventoryReady := make(chan struct{})
+	if err := w.recover(ctx, inventoryReady); err != nil {
+		return err
+	}
+	if w.cfg.CheckLaunch != nil {
+		if err := startup.Wait(ctx, "the job launcher", func() error { return w.cfg.CheckLaunch(ctx) }); err != nil {
+			return fmt.Errorf("cannot prepare the job launcher: %w", err)
+		}
+	}
 	var inv contract.Inventory
 	if err := startup.WaitAny(ctx, "a reading of this computer's hardware", func() (err error) {
 		inv, err = w.cfg.Prober.Inventory(ctx)
@@ -778,7 +791,6 @@ func (w *worker) start(ctx context.Context) error {
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
 	w.ramProbeInventory(&inv)
 	inv.WheelImages, inv.SourceParts = false, true
-	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause
@@ -789,6 +801,7 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	w.inventory = inv
 	w.noRetainedData = !inv.RetainsData(0)
+	w.cfg.Envs.RecoverBuilds(ctx)
 	if support, ok := w.cfg.Envs.(interface {
 		SupportsWheelImages() bool
 		ProbeWheelViews(context.Context, string, func()) error
@@ -796,9 +809,6 @@ func (w *worker) start(ctx context.Context) error {
 		w.shieldsWheelCache = true
 		w.wheelViewProbe = support.ProbeWheelViews
 		w.inventory.WheelImageProbePending = true
-	}
-	if err := w.recover(ctx); err != nil {
-		return err
 	}
 	// The last session the queue accepted wins over the one custody
 	// records: a second restart before custody was rebound names it.
@@ -813,6 +823,7 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	logs, stop := context.WithCancel(ctx)
 	w.stopLogs = stop
+	close(inventoryReady)
 	w.wg.Add(1)
 	go w.sendLogs(logs)
 	probeCtx, cancel := context.WithCancel(logs)
@@ -1874,6 +1885,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 		w.sample.Sequence++
 		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 		w.sample.MemoryStale = s.MemoryStale
+		w.sample.ResourceWarning = s.ResourceWarning
 		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost && hasRAM(s) {
 			// A heartbeat can miss each fresh sample when the two loops
 			// run at the same cadence. Send the paired reading promptly.
@@ -1907,6 +1919,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if publish {
 		last := w.sample
 		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
+		s.ResourceWarning = last.ResourceWarning
 		if last.CPU != nil && last.CPU.AfterExit != nil && s.CPU != nil && last.CPU.AfterExit.At.After(s.CPU.At) {
 			reading := *s.CPU
 			reading.AfterExit = last.CPU.AfterExit

@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"iter"
 	"log"
 	"maps"
@@ -769,6 +770,7 @@ func (q *Queue) liveTools() []string {
 	for id := range q.jobs {
 		for _, v := range q.variants[id] {
 			out = append(out, v.Tools...)
+			out = append(out, v.ToolHints...)
 		}
 	}
 	slices.Sort(out)
@@ -1662,11 +1664,8 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
-		case r.Success && !matchesReference(j.Spec.Reference, r.Outputs):
+		case r.Success && checkReference(j.Spec.Reference, &r):
 			outcome = contract.OutcomeJobFault
-			r.Success, r.ExitCode = false, nil
-			r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch",
-				Reason: "result differs from the project reference, check the command, inputs and expected output"}
 		case r.Success && q.formWithdrawn(j, a):
 			outcome = contract.OutcomePlanned // it finished before its stop arrived, so it runs again as written
 			r.Success, r.Outputs = false, nil
@@ -1688,14 +1687,21 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 }
 
 // Complete has verified these output identities outside the transaction.
-// Comparing the named refs never opens files under the queue lock.
-func matchesReference(want, got contract.FileManifest) bool {
+func checkReference(want contract.FileManifest, r *contract.AttemptResult) bool {
 	for name, ref := range want {
-		if !got[name].SameBytes(ref) {
-			return false
+		got, exists := r.Outputs[name]
+		if got.SameBytes(ref) {
+			continue
 		}
+		reason := "result differs from the project reference, check the command, inputs and expected output"
+		if !exists {
+			reason = fmt.Sprintf("project reference requires a file at %q; for a folder output, declare and reference a specific file inside it", name)
+		}
+		r.Success, r.ExitCode = false, nil
+		r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch", Reason: reason}
+		return true
 	}
-	return true
+	return false
 }
 
 // Complete can release the attempt before its reply reaches the worker.
@@ -2122,6 +2128,9 @@ func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.Prefe
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
 	v = v.ForInventory(mv.Inventory)
+	// Only activate optional tools that this grant's lane verified.
+	lane, _ := mv.Inventory.Lane(a.Target)
+	v.ToolHints = slices.DeleteFunc(slices.Clone(v.ToolHints), func(tool string) bool { return !slices.Contains(lane.Tools, tool) })
 	s := j.Spec
 	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{

@@ -37,11 +37,11 @@ func TestEphemeralPublicPackageRecipes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !publicUVLock(lock, manifest) {
+	if !publicUVLock(lock, manifest, false) {
 		t.Fatal("the cross-platform PyPI and PyTorch lock should be eligible")
 	}
 	local := []byte("version = 1\n[[package]]\nname = 'payload'\nsource = {directory = 'input'}\n")
-	if publicUVLock(local, manifest) {
+	if publicUVLock(local, manifest, false) {
 		t.Fatal("a lock with a staged directory must stay private")
 	}
 }

@@ -157,7 +157,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.fenceMemoryStop(w, a, stoppedAt)
 	}
 	if outcome == contract.OutcomeAccepted {
-		o.Name = workName(j) // stalls are judged against these runs only
+		o.Name = q.stallWorkName(j) // stalls are judged against these runs only
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -233,6 +233,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
 		return
+	}
+	if res != nil {
+		j.CheckpointNotices = res.CheckpointNotices
 	}
 	switch {
 	case a.StartedAt == nil || ramProbeKilled:
@@ -1022,8 +1025,6 @@ func (a *accepted) count(c *store.Job) {
 	a.n++
 }
 
-const missingOutput = "producer has no accepted output "
-
 // resolve settles a waiting consumer from its producer's state as this write
 // sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
 // inputs, failed upstream_failed when the producer will never deliver,
@@ -1073,7 +1074,8 @@ func (q *Queue) resolve(w *txn, id string) {
 		source := a.Outputs[local]
 		ref, ok := u.outputs[source]
 		if !ok {
-			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", missingOutput+source)
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed",
+				fmt.Sprintf("producer has no accepted file %q; for a folder output, declare and bind a specific file inside it", source))
 			return
 		}
 		files[local] = ref

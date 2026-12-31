@@ -817,7 +817,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	attemptEnv := func(act contract.Activation, inputs map[string]string) (map[string]string, env.ToolActivation) {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
 		form(job)
-		toolActivation := w.tools.Activate(job, l.Variant.Tools)
+		toolActivation := w.tools.Activate(job, l.Variant.Tools, l.Variant.ToolHints...)
 		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
 			job["TMPDIR"], job["TMP"], job["TEMP"] = tmp, tmp, tmp
@@ -1906,8 +1906,13 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if stop == nil {
 		w.formResult(a, &res)
 	}
-	if a.pubDone != nil && !w.publishFinal(a, res.Outcome, res.Run) {
-		return nil
+	if a.pubDone != nil {
+		if !w.publishFinal(a, res.Outcome, res.Run) {
+			return nil
+		}
+		if pub, ok := a.pub.(interface{ CheckpointNotices() []string }); ok && a.launch.Resumable {
+			res.CheckpointNotices = pub.CheckpointNotices()
+		}
 	}
 	if res.Outcome == contract.OutcomeJobFault {
 		var paths []string
@@ -1920,6 +1925,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	if a.ctx.Err() != nil {
 		return nil
+	}
+	if a.spool != nil && a.launch.Logs != "none" && len(res.CheckpointNotices) != 0 {
+		if _, err := fmt.Fprint(a.spool, "\n", strings.Join(res.CheckpointNotices, "\n"), "\n"); err != nil {
+			log.Printf("worker: %v: checkpoint notice in job log: %v", a.ref, err)
+		}
 	}
 	return &res
 }
