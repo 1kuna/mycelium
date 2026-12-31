@@ -12,9 +12,16 @@ import (
 )
 
 // Tick applies custody expiry and clocked stops, then replans.
-func (q *Queue) Tick(_ context.Context) error {
+func (q *Queue) Tick(ctx context.Context) error {
+	return q.TickAt(ctx, q.clock.Now())
+}
+
+// TickAt also knows when the driver's timer should have fired.
+func (q *Queue) TickAt(_ context.Context, scheduled time.Time) error {
 	q.mu.Lock()
-	q.markAway(q.clock.Now())
+	now := q.clock.Now()
+	q.mu.noteDelay(scheduled, now)
+	q.markAway(now)
 	lost, err := q.stageTick()
 	if err == nil {
 		q.publishLosses(lost)
@@ -293,14 +300,16 @@ func (q *Queue) maintenance() maintenanceStore {
 func (s maintenanceStore) Write(fn func(*store.Tx) error) (seq uint64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.mu.outside(func() { seq, err = s.DB.Write(fn) })
+	s.mu.outside(func() { seq, err = s.DB.WriteTimed(fn, &s.mu.timing) })
+	s.mu.wrote, s.mu.failed = true, err != nil
 	return seq, err
 }
 
 func (s maintenanceStore) Prune(before time.Time, limit int) (rows int64, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.mu.outside(func() { rows, err = s.DB.Prune(before, limit) })
+	_, err = s.Write(func(tx *store.Tx) (err error) {
+		rows, err = tx.Prune(before, limit)
+		return err
+	})
 	return rows, err
 }
 

@@ -18,6 +18,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
+	"mycelium/v7/internal/slowlog"
 	"mycelium/v7/learn"
 	"mycelium/v7/localfs"
 	"mycelium/v7/pour"
@@ -138,7 +140,7 @@ type Queue struct {
 }
 
 // A decision owns the writer from staging through publication.
-// During I/O, only check-ins may inspect the still-committed state. Hand
+// During I/O, reads and check-ins may inspect the still-committed state. Hand
 // off directly to the oldest waiter in each class, alternating when both
 // have work. Arrivals cannot take a turn already promised to a waiter.
 type queueLock struct {
@@ -146,13 +148,20 @@ type queueLock struct {
 	reserved           bool // outside the lock for I/O or handing off to the next owner
 	checkins, ordinary []chan struct{}
 	ordinaryNext       bool
+	clock              contract.Clock
+	entered, began     time.Time
+	timing             store.WriteTiming
+	wrote, failed      bool
+	lateFrom, lateTo   time.Time
 }
 
 func (m *queueLock) Lock() {
+	entered := m.now()
 	m.state.Lock()
 	if m.reserved {
 		m.wait(&m.ordinary)
 	}
+	m.begin(entered)
 }
 
 func (m *queueLock) TryLock() bool {
@@ -163,7 +172,32 @@ func (m *queueLock) TryLock() bool {
 		m.state.Unlock()
 		return false
 	}
+	m.begin(m.now())
 	return true
+}
+
+func (m *queueLock) now() time.Time {
+	if m.clock == nil {
+		return time.Time{}
+	}
+	return m.clock.Now()
+}
+
+func (m *queueLock) begin(entered time.Time) {
+	m.entered, m.began = entered, m.now()
+	m.timing, m.wrote, m.failed = store.WriteTiming{}, false, false
+}
+
+// noteDelay records when the queue's own turn or timer occupied the time
+// usually available for worker check-ins.
+func (m *queueLock) noteDelay(from, to time.Time) {
+	if from.IsZero() || to.Sub(from) < slowlog.Threshold {
+		return
+	}
+	if !from.After(m.lateTo) && m.lateFrom.Before(from) {
+		from = m.lateFrom
+	}
+	m.lateFrom, m.lateTo = from, to
 }
 
 func (m *queueLock) wait(line *[]chan struct{}) {
@@ -174,7 +208,15 @@ func (m *queueLock) wait(line *[]chan struct{}) {
 	m.state.Lock()
 }
 
+var slowDecisions slowlog.Logger
+
 func (m *queueLock) Unlock() {
+	ended := m.now()
+	if _, real := m.clock.(contract.SystemClock); real {
+		m.noteDelay(m.began, ended)
+	}
+	total, wait := ended.Sub(m.entered), m.began.Sub(m.entered)
+	timing, wrote, failed := m.timing, m.wrote, m.failed
 	switch {
 	case len(m.ordinary) > 0 && (m.ordinaryNext || len(m.checkins) == 0):
 		close(m.ordinary[0])
@@ -189,6 +231,36 @@ func (m *queueLock) Unlock() {
 		m.ordinaryNext = false
 	}
 	m.state.Unlock()
+	if total >= slowlog.Threshold {
+		outcome := "no_write"
+		if failed {
+			outcome = "write_failed"
+		} else if wrote {
+			outcome = "committed"
+		}
+		slowDecisions.Printf("queue: slow decision operation=%s total=%s turn_wait=%s writer_wait=%s commit=%s outcome=%s",
+			decisionOperation(), total.Round(time.Millisecond), wait.Round(time.Millisecond), timing.WriterWait.Round(time.Millisecond), timing.Commit.Round(time.Millisecond), outcome)
+	}
+}
+
+// Use the calling queue operation when a helper releases its turn.
+func decisionOperation() string {
+	var pcs [12]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs[:])])
+	name := "decision"
+	for frame, more := frames.Next(); frame.Function != ""; frame, more = frames.Next() {
+		fn, _, _ := strings.Cut(strings.TrimPrefix(frame.Function, "mycelium/v7/"), ".func")
+		if name == "decision" {
+			name = fn
+		}
+		if method, ok := strings.CutPrefix(fn, "core.(*Queue)."); ok && method != "" && method[0] >= 'A' && method[0] <= 'Z' {
+			return method
+		}
+		if !more {
+			break
+		}
+	}
+	return name
 }
 
 // RLock reads committed memory, even while a decision is on its way to disk.
@@ -261,6 +333,7 @@ func queueImage(cfg Config) *Queue {
 	}
 	return &Queue{
 		cfg: cfg, clock: cfg.Clock,
+		mu:   queueLock{clock: cfg.Clock},
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
@@ -719,7 +792,8 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 		}
 	}
 	q.pending = w
-	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
+	q.mu.outside(func() { _, err = q.db.WriteTimed(w.persist, &q.mu.timing) })
+	q.mu.wrote, q.mu.failed = true, q.mu.failed || err != nil
 	q.pending = nil
 	if w.installed != nil {
 		defer close(w.installed)
