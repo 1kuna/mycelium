@@ -214,8 +214,18 @@ queue: {never: [%q]}
 	if err != nil {
 		t.Fatal(err)
 	}
-	for seq := uint64(2); seq <= 8; seq++ {
+	// The recorder drops offers while its pending slot is occupied. Drive
+	// passes until the writer has recorded a frame with both fixtures.
+	deadline := time.Now().Add(5 * time.Second)
+	for seq := uint64(2); ; seq++ {
 		report(seq)
+		if recordingHasSelectorFixtures(t, dir, job.ID, pinned.ID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("recording missed the submitted selector or pin fixture")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	got, err := n.Queue.Job(t.Context(), job.ID)
 	if err != nil || got.Machine != host {
@@ -303,5 +313,40 @@ queue: {never: [%q]}
 	}
 	if !tested || !testedPin {
 		t.Fatal("recording missed the submitted selector or pin fixture")
+	}
+}
+
+func recordingHasSelectorFixtures(t *testing.T, dir, job, pinned string) bool {
+	t.Helper()
+	segments, err := filepath.Glob(filepath.Join(dir, "*.mpk.zst"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segments) == 0 {
+		return false
+	}
+	data, err := os.ReadFile(segments[len(segments)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 {
+		return false
+	}
+	decode, stream, err := planrecord.Read(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	for {
+		var frame planrecord.Frame
+		if err := decode.Decode(&frame); errors.Is(err, io.EOF) {
+			return false
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(frame.Input.Jobs, func(j contract.JobView) bool { return j.ID == job }) &&
+			slices.ContainsFunc(frame.Input.Jobs, func(j contract.JobView) bool { return j.ID == pinned }) {
+			return true
+		}
 	}
 }
