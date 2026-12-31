@@ -717,6 +717,7 @@ type CompactMachine struct {
 	Kind                  string `json:"kind"`
 	State                 string `json:"state"`
 	Version               string `json:"version,omitempty"`
+	Connected             bool   `json:"connected,omitempty"`
 	WorkerService         string `json:"worker_service,omitempty"`
 	Running               int    `json:"running"`
 	ReleasePending        int    `json:"release_pending,omitempty"`

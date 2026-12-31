@@ -599,7 +599,7 @@ and after each worker update. It keeps:
   automatic logout on inactivity disabled;
 - Remote Login, Screen Sharing and Wi-Fi on;
 - macOS from installing updates by itself during a job;
-- Spotlight indexing off;
+- Spotlight indexing off on the volume that holds the worker's files;
 - controllable sound outputs and the startup chime silent. Use the display's
   own controls if macOS reports that it cannot mute an output;
 - the worker service and the helper's own release.
@@ -632,12 +632,15 @@ Mac can use it, and its disk isn't encrypted.
 
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
-`myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
-disables automatic login and deletes the saved password before trying the
-remaining settings. It restores the sound settings and any screen saver or inactivity logout
-preferences the helper changed. If a changed preference was originally
-unset, undo removes the value the helper wrote. Run undo before dedicating
-the same Mac under a different account.
+`myce host off --wait` for the Mac, then `myce dedicate --undo` on it. Keep
+it off for new work until undo finishes. Undo disables automatic login,
+restores the screen lock, and deletes the saved password once lock
+restoration has been recorded. It then restores the remaining recorded
+settings. If interrupted, run undo again to finish the pending restorations.
+If a changed preference was originally unset, undo removes the value the
+helper wrote. Older setups that disabled Spotlight globally did not save
+each volume's settings. Set indexing on those volumes to your preference.
+Run undo before dedicating the same Mac under a different account.
 
 ### Enable plain macOS jobs
 

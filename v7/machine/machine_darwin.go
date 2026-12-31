@@ -63,7 +63,8 @@ type Record struct {
 	Slots          int               `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
 	StartupBefore  string            `json:"startup_before,omitempty"`
 	IdleBefore     map[string]string `json:"idle_before,omitempty"`
-	SettingsBefore map[string]string `json:"settings_before"` // nil for setups before settings were recorded
+	SettingsBefore map[string]string `json:"settings_before,omitempty"` // read from older records
+	Undo           map[string]string `json:"undo"`
 }
 
 func (record Record) save() error {
@@ -75,20 +76,11 @@ func (record Record) save() error {
 }
 
 func (record Record) checkInstallUser(user string) error {
+	if record.Releasing {
+		return errors.New("finish myce dedicate --undo before dedicating this Mac again")
+	}
 	if record.User != user {
 		return errors.New("this Mac is dedicated to another account; run myce dedicate --undo before changing accounts")
-	}
-	return nil
-}
-
-func (m *mac) rememberSetting(key, before string) error {
-	if _, saved := m.SettingsBefore[key]; saved || m.SettingsBefore == nil {
-		return nil
-	}
-	m.SettingsBefore[key] = before
-	if err := m.Record.save(); err != nil {
-		delete(m.SettingsBefore, key)
-		return err
 	}
 	return nil
 }
@@ -211,6 +203,7 @@ func load(ctx context.Context) (*mac, error) {
 	if id != m.Hardware {
 		return nil, errors.New("this Mac is not the one that was dedicated; run myce dedicate here to dedicate it")
 	}
+	m.Record.importUndo()
 	return &m, nil
 }
 
@@ -238,7 +231,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	// Preserve the old setup record's ownership of network preferences on a re-run.
 	r.Slots = 0
 	r.Preparing = true
-	r.SettingsBefore = map[string]string{}
+	r.Undo = map[string]string{}
 	u, err := user.Lookup(r.User)
 	if err != nil {
 		return err
@@ -265,6 +258,13 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		r.Slots = previous.Slots
 		r.StartupBefore, r.IdleBefore = previous.StartupBefore, previous.IdleBefore
 		r.SettingsBefore = previous.SettingsBefore
+		r.Undo = previous.Undo
+	} else if errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(loginSecret); err == nil {
+			return errors.New("turn off existing automatic login in System Settings before dedicating this Mac")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -282,17 +282,23 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if err := installSigned(ctx, self); err != nil {
 		return err
 	}
-	if err := saveSound(ctx); err != nil {
-		return err
+	if _, recorded := m.Undo[undoSound]; !recorded {
+		sound, err := captureSound(ctx)
+		if err != nil {
+			return err
+		}
+		m.Undo[undoSound] = sound
 	}
 	if err := m.Record.save(); err != nil {
 		return err
 	}
 	// Undo needs the password if setup stops after unlocking the screen.
-	if err := publish(loginSecret, encodeLogin(r.Password), 0o600); err != nil {
+	if err := m.changeSetting(undoPassword, "", func() error {
+		return publish(loginSecret, encodeLogin(r.Password), 0o600)
+	}); err != nil {
 		return err
 	}
-	if err := m.unlockScreen(ctx, r.Password); err != nil {
+	if err := m.keepScreenUnlocked(ctx, r.Password); err != nil {
 		return err
 	}
 	if err := publish(daemonPlist, []byte(m.daemon()), 0o644); err != nil {
@@ -415,13 +421,15 @@ func (m *mac) items(ctx context.Context) []Item {
 			// Without a working saved password only the person can fix it.
 			password, err := savedLogin()
 			if err == nil {
-				err = m.unlockScreen(ctx, password)
+				err = m.keepScreenUnlocked(ctx, password)
 			}
 			if err != nil {
 				return err
 			}
-			_, err = run(ctx, "/usr/bin/defaults", "write", loginWindow, "autoLoginUser", "-string", m.User)
-			return err
+			return m.changeSetting(undoAutoLogin, "", func() error {
+				_, err := run(ctx, "/usr/bin/defaults", "write", loginWindow, "autoLoginUser", "-string", m.User)
+				return err
+			})
 		}, Person: "Run myce dedicate again and enter the current password"},
 		{Name: "administrator commands without a password", Check: func(ctx context.Context) error {
 			_, err := m.asUser(ctx, "/usr/bin/sudo", "-n", "-k", "/usr/bin/true")
@@ -432,8 +440,13 @@ func (m *mac) items(ctx context.Context) []Item {
 		{Name: "restart after a freeze", Check: func(ctx context.Context) error {
 			return wantSuffix(ctx, "On", "/usr/sbin/systemsetup", "-getrestartfreeze")
 		}, Repair: func(ctx context.Context) error {
-			_, err := run(ctx, "/usr/sbin/systemsetup", "-setrestartfreeze", "on")
-			return err
+			if err := wantSuffix(ctx, "Off", "/usr/sbin/systemsetup", "-getrestartfreeze"); err != nil {
+				return err
+			}
+			return m.changeSetting("restart after a freeze", "off", func() error {
+				_, err := run(ctx, "/usr/sbin/systemsetup", "-setrestartfreeze", "on")
+				return err
+			})
 		}},
 		service("Screen Sharing", "com.apple.screensharing", "/System/Library/LaunchDaemons/com.apple.screensharing.plist", "5900"),
 		{Name: "macOS restarts only when Mycelium says", Check: func(ctx context.Context) error {
@@ -442,35 +455,20 @@ func (m *mac) items(ctx context.Context) []Item {
 			}
 			return nil
 		}, Repair: func(ctx context.Context) error {
-			if m.SettingsBefore != nil {
-				const key = "AutomaticallyInstallMacOSUpdates"
-				before, err := run(ctx, "/usr/bin/defaults", "read", updates, key)
+			before, saved := m.Undo[updatesKey]
+			if !saved {
+				var err error
+				before, err = readPreference(ctx, updates, updatesKey)
 				if err != nil {
-					if !missingIdlePreference(before) {
-						return err
-					}
-					before = ""
-				}
-				if err := m.rememberSetting(key, before); err != nil {
 					return err
 				}
 			}
-			_, err := run(ctx, "/usr/bin/defaults", "write", updates, "AutomaticallyInstallMacOSUpdates", "-bool", "false")
-			return err
-		}},
-		{Name: "no search index", Check: func(ctx context.Context) error {
-			out, err := run(ctx, "/usr/bin/mdutil", "-a", "-s")
-			if err == nil && strings.Contains(out, "Indexing enabled") {
-				err = errors.New("Spotlight indexes the files jobs write")
-			}
-			return err
-		}, Repair: func(ctx context.Context) error {
-			if err := m.rememberSetting("spotlight", "on"); err != nil {
+			return m.changeSetting(updatesKey, before, func() error {
+				_, err := run(ctx, "/usr/bin/defaults", "write", updates, updatesKey, "-bool", "false")
 				return err
-			}
-			_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "off")
-			return err
+			})
 		}},
+		{Name: "build volume search index", Check: m.checkSpotlight, Repair: m.repairSpotlight},
 	}
 	if root := m.nasRoot(); root != "" {
 		// The remount helper is the repair and runs by itself.
@@ -643,13 +641,7 @@ func (m *mac) checkLogin(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return m.unlockScreen(ctx, password)
-}
-
-// unlockScreen turns the screen lock off. macOS refuses a wrong password,
-// so it also proves the saved one still works.
-func (m *mac) unlockScreen(ctx context.Context, password string) error {
-	return m.screenLock(ctx, "off", password)
+	return m.keepScreenUnlocked(ctx, password)
 }
 
 // The lock belongs to the user's login session; from anywhere else macOS
@@ -872,111 +864,6 @@ func (m *mac) restart(ctx context.Context) error {
 	}
 	_, err := run(ctx, "/sbin/shutdown", "-r", "now")
 	return err
-}
-
-// release puts the Mac back to one that asks for its password. Once the
-// worker is drained it returns to Seatbelt.
-func (m *mac) release(ctx context.Context, stdout io.Writer) error {
-	var errs []error
-	attempt := func(action string, err error) {
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", action, err))
-		}
-	}
-	remove := func(path string) error {
-		if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-	// Stop the reconciler first so it cannot put back settings we remove.
-	stop, cancel := context.WithTimeout(ctx, 15*time.Second)
-	attempt("stop the machine helper", stopHelper(stop))
-	cancel()
-	if current, err := load(ctx); err == nil {
-		m.Record = current.Record
-	} else {
-		attempt("reload the undo record", err)
-	}
-	m.Releasing = true
-	attempt("record that dedication is ending", m.Record.save())
-	// Keep the password only in memory long enough to restore the screen lock.
-	password, passwordErr := savedLogin()
-	attempt("disable automatic login", deletePreference(ctx, loginWindow, "autoLoginUser"))
-	attempt("remove the saved login password", remove(loginSecret))
-	uid, uidErr := run(ctx, "/usr/bin/id", "-u", m.User)
-	m.uid = uid
-	attempt("find the dedicated account", uidErr)
-	if passwordErr == nil {
-		if err := m.screenLock(ctx, "immediate", password); err != nil {
-			attempt("restore the screen lock in System Settings", err)
-		}
-	} else if !errors.Is(passwordErr, os.ErrNotExist) {
-		attempt("read the screen lock password", passwordErr)
-	}
-	drained := m.Host == ""
-	if drained {
-		if err := m.readInstalledHost(); err != nil && !errors.Is(err, os.ErrNotExist) {
-			drained = false
-			attempt("find the worker's queue", err)
-		}
-	}
-	if m.Host != "" {
-		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
-		st, err := m.lending(wait, "status")
-		cancel()
-		if err == nil && (st.Off == "" || !st.Quiescent) {
-			err = errors.New("turn this Mac off and wait for its jobs: myce host off --wait --reason \"Ending dedication\" " + m.Host)
-		}
-		drained = err == nil
-		attempt("check the worker is stopped for new work", err)
-	}
-	attempt("restore startup after power loss", m.restoreStartupPower(ctx))
-	attempt("restore idle login settings", m.restoreIdle(ctx))
-	const updatesKey = "AutomaticallyInstallMacOSUpdates"
-	if before, changed := m.SettingsBefore[updatesKey]; changed || m.SettingsBefore == nil {
-		if before == "" {
-			attempt("restore macOS update settings", deletePreference(ctx, updates, updatesKey))
-		} else {
-			_, err := run(ctx, "/usr/bin/defaults", "write", updates, updatesKey, "-bool", before)
-			attempt("restore macOS update settings", err)
-		}
-	}
-	for _, fallback := range []powerSetting{{"sleep", "1"}, {"displaysleep", "10"}} {
-		if m.SettingsBefore == nil {
-			attempt("restore "+fallback.key, fallback.apply(ctx))
-		} else if before, changed := m.SettingsBefore[fallback.key]; changed {
-			attempt("restore "+fallback.key, (powerSetting{fallback.key, before}).apply(ctx))
-		}
-	}
-	if _, changed := m.SettingsBefore["spotlight"]; changed || m.SettingsBefore == nil {
-		_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "on")
-		attempt("restore Spotlight indexing", err)
-	}
-	changed, err := removeLegacyNetworkExemptions(ctx, localNetwork)
-	attempt("restore Local Network privacy", err)
-	if changed {
-		fmt.Fprintln(stdout, "Restart to apply the original Local Network privacy settings.")
-	}
-	attempt("restore sound", restoreSound(ctx))
-	for _, path := range []string{statusPath, restartPath, daemonPlist} {
-		attempt("remove "+filepath.Base(path), remove(path))
-	}
-	if drained {
-		attempt("return the worker to Seatbelt", remove(Helper))
-		attempt("remove the dedicated sudo rule", remove(sudoRule))
-	}
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
-	if err := remove(recordPath); err != nil {
-		return err
-	}
-	fmt.Fprintln(stdout, "Automatic login is off. Remote Login and Screen Sharing stay on.")
-	if m.Host != "" {
-		fmt.Fprintln(stdout, "To take work again, run: myce host on "+m.Host)
-	}
-	return nil
 }
 
 func deletePreference(ctx context.Context, domain, key string) error {

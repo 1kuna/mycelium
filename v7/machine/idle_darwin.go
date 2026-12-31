@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"os/exec"
 	"strconv"
@@ -58,7 +57,11 @@ func (p idlePreference) read(ctx context.Context, m *mac) (string, error) {
 func (p idlePreference) set(ctx context.Context, m *mac, value string) error {
 	var err error
 	if value == "" {
-		_, err = p.defaults(ctx, m, "delete")
+		var out string
+		out, err = p.defaults(ctx, m, "delete")
+		if err != nil && missingIdlePreference(out) {
+			err = nil
+		}
 	} else {
 		_, err = p.defaults(ctx, m, "write", p.valueType, value)
 	}
@@ -124,49 +127,12 @@ func (m *mac) repairIdle(ctx context.Context) error {
 	if len(changes) == 0 {
 		return readErr
 	}
-	record := m.Record
-	record.IdleBefore = rememberIdle(m.IdleBefore, changes)
-	// Persist the original values before touching any preference.
-	if err := record.save(); err != nil {
-		return errors.Join(readErr, err)
-	}
-	m.Record = record
 	writeErrors := []error{readErr}
 	for _, change := range changes {
 		p := change.preference
-		if err := p.set(ctx, m, "0"); err != nil {
+		if err := m.changeSetting(p.key, change.before, func() error { return p.set(ctx, m, "0") }); err != nil {
 			writeErrors = append(writeErrors, fmt.Errorf("%s: %w", p.name, err))
 		}
 	}
 	return errors.Join(writeErrors...)
-}
-
-func rememberIdle(saved map[string]string, changes []idleChange) map[string]string {
-	before := make(map[string]string)
-	maps.Copy(before, saved)
-	for _, change := range changes {
-		key := change.preference.key
-		if _, saved := before[key]; !saved {
-			before[key] = change.before
-		}
-	}
-	return before
-}
-
-func (m *mac) restoreIdle(ctx context.Context) error {
-	var errs []error
-	for _, p := range idlePreferences {
-		before, changed := m.IdleBefore[p.key]
-		if !changed {
-			continue
-		}
-		current, err := p.read(ctx, m)
-		if err == nil && current != before {
-			err = p.set(ctx, m, before)
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", p.name, err))
-		}
-	}
-	return errors.Join(errs...)
 }

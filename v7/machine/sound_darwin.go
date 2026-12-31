@@ -94,18 +94,20 @@ func (o output) silence() {
 	}
 }
 
-func (o output) set(c control) {
+func (o output) set(c control) error {
 	if c.Mute {
 		v := C.UInt32(c.Value)
-		setProperty(o.id, c.address(), unsafe.Pointer(&v), C.UInt32(unsafe.Sizeof(v)))
-		return
+		return setProperty(o.id, c.address(), unsafe.Pointer(&v), C.UInt32(unsafe.Sizeof(v)))
 	}
 	v := C.Float32(c.Value)
-	setProperty(o.id, c.address(), unsafe.Pointer(&v), C.UInt32(unsafe.Sizeof(v)))
+	return setProperty(o.id, c.address(), unsafe.Pointer(&v), C.UInt32(unsafe.Sizeof(v)))
 }
 
-func setProperty(id C.AudioObjectID, a C.AudioObjectPropertyAddress, data unsafe.Pointer, size C.UInt32) {
-	C.AudioObjectSetPropertyData(id, &a, 0, nil, size, data) // the next reading shows whether it took
+func setProperty(id C.AudioObjectID, a C.AudioObjectPropertyAddress, data unsafe.Pointer, size C.UInt32) error {
+	if status := C.AudioObjectSetPropertyData(id, &a, 0, nil, size, data); status != 0 {
+		return fmt.Errorf("CoreAudio rejected the setting (%d)", status)
+	}
+	return nil
 }
 
 func global(selector C.AudioObjectPropertySelector) C.AudioObjectPropertyAddress {
@@ -355,14 +357,10 @@ type soundBefore struct {
 	Defaults []string `json:"defaults"`
 }
 
-// saveSound keeps the first dedication's answer when setup runs again.
-func saveSound(ctx context.Context) error {
-	if _, err := os.Stat(soundPath); err == nil {
-		return nil
-	}
+func captureSound(ctx context.Context) (string, error) {
 	list, err := outputs()
 	if err != nil {
-		return err
+		return "", err
 	}
 	was := soundBefore{Chime: chimeSetting(ctx), Outputs: list}
 	for _, selector := range defaultOutputs {
@@ -370,24 +368,27 @@ func saveSound(ctx context.Context) error {
 		was.Defaults = append(was.Defaults, soundText(id, C.kAudioDevicePropertyDeviceUID))
 	}
 	data, err := json.Marshal(was)
-	if err != nil {
-		return err
-	}
-	return publish(soundPath, data, 0o644)
+	return string(data), err
 }
 
-func restoreSound(ctx context.Context) error {
-	data, err := os.ReadFile(soundPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil // dedicated by a release that left sound alone
+func restoreSound(ctx context.Context, recorded string) error {
+	data := []byte(recorded)
+	if recorded == "" {
+		// Older releases wrote the audio settings in a companion file.
+		var err error
+		data, err = os.ReadFile(soundPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	var was soundBefore
-	if err == nil {
-		err = json.Unmarshal(data, &was)
-	}
-	if err != nil {
+	if err := json.Unmarshal(data, &was); err != nil {
 		return err
 	}
+	var err error
 	if was.Chime == "" {
 		var out string
 		out, err = run(ctx, "/usr/sbin/nvram", "-d", chime)
@@ -400,7 +401,13 @@ func restoreSound(ctx context.Context) error {
 	if err := errors.Join(err, restoreOutputs(was)); err != nil {
 		return err
 	}
-	return os.Remove(soundPath)
+	if chimeSetting(ctx) != was.Chime {
+		return errors.New("macOS did not restore the startup chime")
+	}
+	if recorded == "" {
+		return removeIfPresent(soundPath)
+	}
+	return nil
 }
 
 func restoreOutputs(was soundBefore) error {
@@ -408,19 +415,32 @@ func restoreOutputs(was soundBefore) error {
 	if err != nil {
 		return err
 	}
+	byUID := make(map[string]output, len(list))
 	for _, o := range list {
-		for _, w := range was.Outputs {
-			if w.UID == o.UID {
-				for _, c := range w.Controls {
-					o.set(c)
-				}
-			}
+		byUID[o.UID] = o
+	}
+	var errs []error
+	for _, previous := range was.Outputs {
+		o, present := byUID[previous.UID]
+		if !present && len(previous.Controls) != 0 {
+			errs = append(errs, fmt.Errorf("reconnect audio output %q to restore its settings", previous.UID))
 		}
-		for i, uid := range was.Defaults {
-			if uid == o.UID {
-				setProperty(C.kAudioObjectSystemObject, global(defaultOutputs[i]), unsafe.Pointer(&o.id), C.UInt32(unsafe.Sizeof(o.id)))
+		if present {
+			for _, c := range previous.Controls {
+				errs = append(errs, o.set(c))
 			}
 		}
 	}
-	return nil
+	for i, uid := range was.Defaults {
+		if uid == "" {
+			continue
+		}
+		o, present := byUID[uid]
+		if !present {
+			errs = append(errs, errors.New("reconnect the previous default audio output"))
+			continue
+		}
+		errs = append(errs, setProperty(C.kAudioObjectSystemObject, global(defaultOutputs[i]), unsafe.Pointer(&o.id), C.UInt32(unsafe.Sizeof(o.id))))
+	}
+	return errors.Join(errs...)
 }

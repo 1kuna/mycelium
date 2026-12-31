@@ -25,7 +25,9 @@ func (s Setup) waitForWorker(ctx context.Context, out io.Writer) error {
 			return fmt.Errorf("confirm this computer connected: %w", err)
 		}
 		for _, m := range status.Machines {
-			if m.ID == s.Node.Host && m.Version == Version && (m.State == "idle" || m.State == "busy" || m.State == "not lending") {
+			// Keep accepting the connected states reported by older queues.
+			connected := m.Connected || m.State == "idle" || m.State == "busy" || m.State == "not lending"
+			if m.ID == s.Node.Host && m.Version == Version && connected {
 				_, err := fmt.Fprintln(out, "The queue sees this computer connected and current.")
 				return err
 			}

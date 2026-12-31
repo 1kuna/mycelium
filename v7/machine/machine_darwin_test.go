@@ -3,7 +3,6 @@ package machine
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -135,18 +134,6 @@ func TestIdlePreferenceDefaults(t *testing.T) {
 	}
 	if idlePreferences[0].disabled("") || idlePreferences[1].disabled("") || !idlePreferences[2].disabled("") {
 		t.Error("only automatic logout defaults to off")
-	}
-}
-
-func TestIdleRepairRemembersOriginalValues(t *testing.T) {
-	worker, login, logout := idlePreferences[0], idlePreferences[1], idlePreferences[2]
-	before := rememberIdle(nil, []idleChange{{worker, ""}, {login, "120"}})
-	later := rememberIdle(before, []idleChange{{worker, "60"}, {login, "300"}, {logout, "450.5"}})
-	if want := map[string]string{worker.key: "", login.key: "120", logout.key: "450.5"}; !maps.Equal(later, want) {
-		t.Errorf("undo values = %v, want %v", later, want)
-	}
-	if len(before) != 2 {
-		t.Errorf("repair changed the previous record: %v", before)
 	}
 }
 

@@ -70,6 +70,17 @@ func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T)
 	t.Fatal("silent worker was omitted")
 }
 
+func TestStatusReportsConnectivityIndependentlyOfMaintenance(t *testing.T) {
+	m := contract.MachineView{ID: "held-worker", Off: "maintenance", Fresh: true}
+	if got := compactMachine(contract.View{}, m); got.State != "off" || !got.Connected {
+		t.Fatalf("held worker's current report was hidden: %+v", got)
+	}
+	m.Fresh, m.Silent = false, true
+	if got := compactMachine(contract.View{}, m); got.State != "off" || got.Connected {
+		t.Fatalf("held worker's stale report appeared current: %+v", got)
+	}
+}
+
 func TestWatchAndStatusHonorInventoryLending(t *testing.T) {
 	m := watchedMachineView("worker", 4, 4)
 	m.Inventory.Personal = true

@@ -87,22 +87,11 @@ func (m *mac) repairPower(ctx context.Context) error {
 		return err
 	}
 	for _, change := range changes {
-		if change.key == "sleep" || change.key == "displaysleep" {
-			if err := m.rememberSetting(change.key, values[change.key]); err != nil {
-				return err
-			}
+		key, before := change.key, values[change.key]
+		if key == startOnConnect || key == startAfterLoss {
+			key, before = undoStartup, startupPower(values)
 		}
-		if m.StartupBefore == "" && (change.key == startOnConnect || change.key == startAfterLoss) {
-			// Save before applying. A failed write or interrupted repair keeps
-			// the same undo value on the next check.
-			record := m.Record
-			record.StartupBefore = startupPower(values)
-			if err := record.save(); err != nil {
-				return err
-			}
-			m.Record = record
-		}
-		if err := change.apply(ctx); err != nil {
+		if err := m.changeSetting(key, before, func() error { return change.apply(ctx) }); err != nil {
 			return err
 		}
 	}
@@ -123,17 +112,21 @@ func startupPowerUndo(before, current string) (powerSetting, error) {
 	}
 }
 
-func (m *mac) restoreStartupPower(ctx context.Context) error {
-	if m.StartupBefore == "" {
-		return nil
-	}
+func restoreStartupPower(ctx context.Context, before string) error {
 	values, err := readPower(ctx)
 	if err != nil {
 		return err
 	}
-	change, err := startupPowerUndo(m.StartupBefore, startupPower(values))
+	change, err := startupPowerUndo(before, startupPower(values))
 	if err != nil || change.key == "" {
 		return err
 	}
-	return change.apply(ctx)
+	if err := change.apply(ctx); err != nil {
+		return err
+	}
+	values, err = readPower(ctx)
+	if err == nil && startupPower(values) != before {
+		return fmt.Errorf("macOS did not restore startup after power loss to %s", before)
+	}
+	return err
 }

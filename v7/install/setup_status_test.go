@@ -20,14 +20,15 @@ func TestWaitForWorkerRequiresCurrentCheckin(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		state, version := "idle", Version
+		version := Version
+		connected := true
 		switch checks.Add(1) {
 		case 1:
 			version = "earlier"
 		case 2:
-			state = "silent"
+			connected = false
 		}
-		reply(w, contract.CompactStatus{Machines: []contract.CompactMachine{{ID: host, State: state, Version: version}}})
+		reply(w, contract.CompactStatus{Machines: []contract.CompactMachine{{ID: host, State: "off", Version: version, Connected: connected}}})
 	}))
 	defer srv.Close()
 	s := Setup{Layout: Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}, Node: contract.NodeConfig{Host: host}}
