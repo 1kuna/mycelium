@@ -30,7 +30,7 @@ import (
 )
 
 func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
-	modes := []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "second copy", "silent queue",
+	modes := []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "second copy", "silent queue", "publish retry",
 		"restart after 1s save", "restart after 40ms save", "unavailable after 40ms save"}
 	legacy := os.Getenv("MYCE_CHECKPOINT_LEGACY_TEST")
 	if legacy != "" {
@@ -75,6 +75,20 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			must(err)
 			closeQueue := sync.OnceValue(n.Close)
 			defer closeQueue()
+			exited := func(ctx context.Context) bool {
+				view, err := n.Queue.View(ctx)
+				if err != nil {
+					return false
+				}
+				for _, machine := range view.Machines {
+					for _, running := range machine.Running {
+						if running.Exited {
+							return true
+						}
+					}
+				}
+				return false
+			}
 			files.WithDiskUsage(func(string) (uint64, uint64, error) { return free.Load(), total, nil })(n.store)
 			cold := n.store.WithColdTier(share, "", 1, n.Queue, coldClock, nil)
 			if mode != "local offline" {
@@ -119,6 +133,8 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			var missedUploads, capacityRefusals atomic.Int32
 			var final, silent atomic.Bool
 			var attempts, uploads atomic.Int32
+			var answered, unanswered atomic.Int32
+			retryPublish := make(chan struct{})
 			var detached, makeCopies sync.Once
 			copyDone := make(chan struct{})
 			copyCtx, stopCopies := context.WithCancel(ctx)
@@ -168,11 +184,28 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 				case contract.RouteCheckin, "GET /api/ping":
 					if silent.Load() {
 						w.WriteHeader(http.StatusServiceUnavailable)
+						if r.Method+" "+r.URL.Path == contract.RouteCheckin {
+							unanswered.Add(1)
+						}
 						return
 					}
 				}
 				if final.Load() && r.Method+" "+r.URL.Path == contract.RouteCheckpoint {
-					attempts.Add(1)
+					if (mode == "silent queue" || mode == "publish retry" || mode == "second copy") && !exited(r.Context()) {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					attempt := attempts.Add(1)
+					if mode == "publish retry" && attempt == 1 {
+						_, _ = io.Copy(io.Discard, r.Body)
+						select {
+						case <-retryPublish:
+							w.WriteHeader(http.StatusServiceUnavailable)
+						case <-r.Context().Done():
+						case <-ctx.Done():
+						}
+						return
+					}
 					if mode == "silent queue" {
 						silent.Store(true)
 						_, _ = io.Copy(io.Discard, r.Body)
@@ -206,6 +239,9 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 					uploads.Add(1)
 				}
 				n.Handler.ServeHTTP(w, r)
+				if r.Method+" "+r.URL.Path == contract.RouteCheckin {
+					answered.Add(1)
+				}
 			}))
 			defer srv.Close()
 			c, err := client.New(client.Config{Queue: srv.URL, Token: opts.Token})
@@ -331,25 +367,24 @@ while true; do sleep 1; done
 				restarting.Store(false)
 			}
 			if mode == "capacity" {
-				wait("the exited worker report", func() bool {
-					view, err := n.Queue.View(ctx)
-					must(err)
-					for _, machine := range view.Machines {
-						for _, running := range machine.Running {
-							if running.Ref.Job == job.ID && running.Exited {
-								return true
-							}
-						}
-					}
-					return false
-				})
+				wait("the exited worker report", func() bool { return exited(ctx) })
 				before := capacityRefusals.Load()
 				wait("final upload refusals", func() bool { return capacityRefusals.Load() >= before+2 })
 				clock.Advance(contract.FirstSaveGrace + time.Second)
 			}
 			if mode == "silent queue" {
-				wait("the unacknowledged publication", silent.Load)
+				// Drain any check-in already in flight when silence began.
+				wait("the unanswered check-ins", func() bool { return unanswered.Load() >= 2 })
 				clock.Advance(contract.FirstSaveGrace + time.Second)
+			}
+			if mode == "publish retry" {
+				wait("the first final publication", func() bool { return attempts.Load() == 1 })
+				for range 2 {
+					before := answered.Load()
+					clock.Advance(8 * time.Minute)
+					wait("answered check-ins during publication", func() bool { return answered.Load() >= before+2 })
+				}
+				close(retryPublish)
 			}
 			wait("the paused attempt to release", func() bool {
 				job = readJob()
@@ -357,6 +392,9 @@ while true; do sleep 1; done
 			})
 			if job.Progress != want || mode != "capacity" && attempts.Load() == 0 {
 				t.Fatalf("paused with generation %d after %d final publications, want %d", job.Progress, attempts.Load(), want)
+			}
+			if mode == "publish retry" && attempts.Load() < 2 {
+				t.Fatal("the final checkpoint was accepted without retrying publication")
 			}
 			if mode == "capacity" {
 				if _, err := os.Stat(filepath.Join(root, blob)); !errors.Is(err, os.ErrNotExist) {

@@ -2097,6 +2097,15 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 	var mu sync.Mutex
 	last := w.clock.Now()
 	var publishingSince time.Time
+	latest := func() time.Time {
+		if !publishingSince.IsZero() {
+			heard := time.Unix(0, w.answered.Load())
+			if heard.After(publishingSince) && heard.After(last) {
+				return heard
+			}
+		}
+		return last
+	}
 	changed := make(chan struct{}, 1)
 	wake := func() {
 		select {
@@ -2108,14 +2117,7 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 	go func() {
 		for {
 			mu.Lock()
-			now := w.clock.Now()
-			wait := limit - now.Sub(last)
-			if !publishingSince.IsZero() {
-				heard := time.Unix(0, w.answered.Load())
-				if heard.After(publishingSince) {
-					wait = max(wait, limit-now.Sub(heard))
-				}
-			}
+			wait := limit - w.clock.Now().Sub(latest())
 			if wait <= 0 {
 				cancel(errFinalUploadIdle)
 				mu.Unlock()
@@ -2137,6 +2139,7 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 		if active {
 			publishingSince = w.clock.Now()
 		} else {
+			last = latest()
 			publishingSince = time.Time{}
 		}
 		wake()
