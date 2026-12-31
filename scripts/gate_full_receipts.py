@@ -45,16 +45,20 @@ def package_errors(packages, required, no_test_files, allowed_skips):
     return errors
 
 
-def verify(root, plan, allowed_skips, architectures, plan_digest):
+def verify(root, plan, allowed_skips, plan_digest):
     pieces = plan["pieces"]
+    results = {}
     seen = {path.name for path in root.iterdir() if path.is_dir()}
     if seen != pieces.keys():
-        return [f"gate pieces differ: missing {sorted(pieces.keys() - seen)}, unexpected {sorted(seen - pieces.keys())}"]
+        missing = sorted(pieces.keys() - seen)
+        extra = sorted(seen - pieces.keys())
+        return [f"gate pieces differ: missing {missing}, unexpected {extra}"], results
     errors = []
     source = None
     for piece, required in pieces.items():
         folder = root / piece
         try:
+            arch = None
             if (folder / "gate-result.txt").read_text() != "gate full: exit=0\n":
                 errors.append(f"{piece}: invalid gate result")
             if plan_digest is not None:
@@ -68,14 +72,15 @@ def verify(root, plan, allowed_skips, architectures, plan_digest):
                     source = digest
                 elif source != digest:
                     errors.append(f"{piece}: receipt belongs to a different source snapshot")
-                if receipt["arch"] not in ("amd64", "arm64"):
-                    errors.append(f"{piece}: invalid Linux architecture {receipt['arch']!r}")
-                architectures[piece] = receipt["arch"]
+                arch = receipt["arch"]
+                if arch not in ("amd64", "arm64"):
+                    errors.append(f"{piece}: invalid Linux architecture {arch!r}")
             packages = json.loads((folder / "gate-packages.json").read_text(), object_pairs_hook=unique_keys)
             errors.extend(package_errors(packages, required, plan["no_test_files"], allowed_skips))
+            results[piece] = arch, packages
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             errors.append(f"{piece}: invalid or missing receipt ({error})")
-    return errors
+    return errors, results
 
 
 def unique_keys(pairs):
@@ -88,13 +93,16 @@ def unique_keys(pairs):
 if __name__ == "__main__":
     data = Path(sys.argv[2]).read_bytes()
     plan = json.loads(data, object_pairs_hook=unique_keys)
-    architectures = {}
-    failures = verify(Path(sys.argv[1]), plan, expected_skips(EXPECTED_SKIPS, "linux"),
-                      architectures, hashlib.sha256(data).hexdigest())
+    failures, results = verify(Path(sys.argv[1]), plan, expected_skips(EXPECTED_SKIPS, "linux"),
+                               hashlib.sha256(data).hexdigest())
     for failure in failures:
         print(failure, file=sys.stderr)
     if failures:
         sys.exit(1)
-    for piece, arch in architectures.items():
-        packages = " ".join(plan["pieces"][piece])
-        print(f"{piece} (linux/{arch}){': ' + packages if packages else ''}")
+    for piece, (arch, packages) in results.items():
+        names = " ".join(plan["pieces"][piece])
+        print(f"{piece} (linux/{arch}){': ' + names if names else ''}")
+        for package, row in sorted(packages.items()):
+            skipped = sorted(test for test, result in row["tests"].items() if result == "skip")
+            if skipped:
+                print(f"  {package} skipped: {', '.join(skipped)}")

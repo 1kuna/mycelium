@@ -103,7 +103,7 @@ for name, packages in plan['pieces'].items():
     (folder / 'gate-result.txt').write_text(f'gate {marker}: exit=0\n')
     receipt = {
         package: {'result': 'skip', 'tests': {}} if package in plan['no_test_files']
-        else {'result': 'pass', 'tests': {'TestExample': 'pass'}}
+        else {'result': 'pass', 'tests': {'TestExample': 'pass', 'TestNeedsHardware': 'skip'}}
         for package in packages
     }
     if result == 'empty-piece' and name == 'dev':
@@ -151,6 +151,7 @@ PYTHON
         self.assertEqual(full.returncode, 0, full.stderr)
         self.assertEqual(full.stdout.splitlines()[0], 'run --summary --entry mycelium-gate-full-linux')
         self.assertIn('dev (linux/amd64): mycelium/example', full.stdout)
+        self.assertIn('mycelium/example skipped: TestNeedsHardware', full.stdout)
         for settings in ({'MYCE_JOB_ID': 'job'}, {'MYCE_GATE': 'native'}):
             self.assertEqual(run('full', **settings).returncode, 12)
 
