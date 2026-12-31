@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,13 +56,14 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	base, recovery := t.TempDir(), t.TempDir()
 	share, scratch := t.TempDir(), t.TempDir()
 	clock := &laterClock{}
+	var pauseCopies atomic.Bool
 	open := func(dir string) (*QueueNode, *client.Client, func()) {
 		t.Helper()
 		n, err := NewQueue(QueueConfig{DB: filepath.Join(dir, "queue.db"), Clock: clock, API: api.Options{Token: "t"}, Retention: core.DefaultFileRetention})
 		require(err)
 		// A mount needs its own device, so the share is attached by hand.
 		n.cold = n.store.WithColdTier(share, "", 1, n.Queue, clock, nil)
-		n.secondCopies = func(ctx context.Context) { n.cold.Run(ctx, func() bool { return false }) }
+		n.secondCopies = func(ctx context.Context) { n.cold.Run(ctx, pauseCopies.Load) }
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() { done <- n.Run(run) }()
@@ -159,9 +161,20 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	later := save(2)
 	late := put(c, "stored after the backup", mibs<<19)
 	until("the last hour's second copies", allCopied(n, 7))
+	pauseCopies.Store(true)
+	newest := save(3)
+	newestRef := newest.Files["generation-3/state"]
+	_, err = os.Stat(filepath.Join(share, "blobs", newestRef.SHA256[:2], newestRef.SHA256))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the newest save should be on the queue disk only: %v", err)
+	}
+	clock.ahead.Store(int64(4 * time.Hour))
+	require(files.Sweep(ctx, n.Queue, n.Blobs, core.DefaultFileRetention, clock.Now()))
+	require(get(c, saved.Files["generation-1/state"])) // the late backup still names it
 	silence()
 	stop()
 	require(os.RemoveAll(base))
+	pauseCopies.Store(false)
 
 	at = time.Now()
 	require(RestoreQueueBackup(ctx, filepath.Join(share, backupName), recovery, io.Discard))
@@ -193,7 +206,7 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 		t.Fatalf("health after the restore: %+v", h.Counts)
 	}
 
-	clock.ahead.Store(int64(core.DefaultFileRetention + time.Hour))
+	clock.ahead.Add(int64(core.DefaultFileRetention + time.Hour))
 	require(files.Sweep(ctx, n.Queue, n.Blobs, core.DefaultFileRetention, clock.Now()))
 	until("retention of files no job names", func() bool {
 		return !slices.ContainsFunc(unnamed, func(ref contract.FileRef) bool {
@@ -202,6 +215,105 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 		})
 	})
 	require(get(c, saved.Files["generation-1/state"])) // the live job still needs it
+}
+
+func TestReplacedCheckpointSweepsAcrossNASOutage(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	require := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock := &laterClock{}
+	base := t.TempDir()
+	n, err := NewQueue(QueueConfig{DB: filepath.Join(base, "queue.db"), Clock: clock, Retention: core.DefaultFileRetention})
+	require(err)
+	share := filepath.Join(t.TempDir(), "share")
+	require(os.Mkdir(share, 0700))
+	n.cold = n.store.WithColdTier(share, "", 1, n.Queue, clock, nil)
+	n.secondCopies = func(ctx context.Context) { n.cold.Run(ctx, func() bool { return false }) }
+	done := make(chan error, 1)
+	go func() { done <- n.Run(ctx) }()
+	defer func() {
+		stop()
+		require(<-done)
+		require(n.Close())
+	}()
+	srv := httptest.NewServer(n.HandlerWith(api.Options{Token: "fixture"}))
+	defer srv.Close()
+	c, err := client.New(client.Config{Queue: srv.URL, Token: "fixture"})
+	require(err)
+	job, err := c.Submit(ctx, contract.Spec{Name: "train", Project: "p",
+		Run: contract.RunSpec{Command: []string{"train"}}, Resumable: true, CheckpointPolicy: "local_files"}, "")
+	require(err)
+	w := &restoreWorker{t: t, clock: clock, session: "first"}
+	first := w.start(c, job.ID)
+	scratch := t.TempDir()
+	save := func(gen int64, contents string) contract.FileRef {
+		t.Helper()
+		name := "generation-" + strconv.FormatInt(gen, 10) + "/state"
+		path := filepath.Join(scratch, "upload")
+		require(os.WriteFile(path, []byte(contents), 0600))
+		ref, err := c.PutPath(ctx, path)
+		require(err)
+		require(os.WriteFile(path, []byte(name), 0600))
+		marker, err := c.PutPath(ctx, path)
+		require(err)
+		ack, err := c.PublishCheckpoint(ctx, contract.CheckpointPublication{Ref: first.Ref, Machine: "worker", Session: w.session,
+			Checkpoint: contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{name: ref}}, Marker: marker})
+		require(err)
+		if !ack.Accepted {
+			t.Fatalf("save %d was not accepted: %+v", gen, ack)
+		}
+		return ref
+	}
+	old, latest := save(1, "previous"), save(2, "latest")
+	blob := filepath.Join("blobs", old.SHA256[:2], old.SHA256)
+	nasPath := filepath.Join(share, blob)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(nasPath); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("old checkpoint did not reach the share: %v", err)
+		}
+	}
+	_, err = os.Stat(filepath.Join(base, blob))
+	require(err)
+	require(os.Rename(share, share+".offline"))
+	clock.ahead.Store(int64(3*time.Hour + time.Minute))
+	if err := files.Sweep(ctx, n.Queue, n.Blobs, core.DefaultFileRetention, clock.Now()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected a failed NAS unlink: %v", err)
+	}
+	if _, found, err := n.Queue.IndexedFile(old.SHA256); err != nil || !found {
+		t.Fatalf("the NAS unlink must stay pending: indexed=%v err=%v", found, err)
+	}
+	if _, err := os.Stat(filepath.Join(base, blob)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the old local copy survived the sweep: %v", err)
+	}
+	missing := contract.Spec{Name: "late", Project: "p", Run: contract.RunSpec{Command: []string{"read"}},
+		Files: contract.FileManifest{"earlier-weights": old}}
+	if _, err := c.Submit(ctx, missing, ""); err == nil || !strings.Contains(err.Error(), "earlier-weights") {
+		t.Fatalf("submission with an expired input: %v", err)
+	}
+	w.previous, w.session = w.session, "second"
+	resume := w.start(c, job.ID)
+	if resume.Resume == nil || resume.Resume.Generation != 2 || resume.Resume.Files["generation-2/state"] != latest {
+		t.Fatalf("expected to resume from the newest generation: %+v", resume.Resume)
+	}
+	restored := t.TempDir()
+	p := files.NewPublisher(c, c, "worker", w.session, restored, resume.Ref)
+	require(p.Restore(ctx, resume))
+	content, err := os.ReadFile(filepath.Join(restored, "generation-2", "state"))
+	require(err)
+	if string(content) != "latest" {
+		t.Fatalf("restored %q", content)
+	}
+	require(os.Rename(share+".offline", share))
+	require(files.Sweep(ctx, n.Queue, n.Blobs, core.DefaultFileRetention, clock.Now()))
+	if _, err := os.Stat(nasPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the old NAS copy survived retry: %v", err)
+	}
 }
 
 // restoreWorker checks in as one machine and takes what it is granted.

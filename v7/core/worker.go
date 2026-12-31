@@ -256,15 +256,6 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if q.machines[c.Machine] == nil {
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
 	}
-	// A start can be replayed with a different save. Leave every file
-	// handed to a worker to ordinary retention in case it is still restoring.
-	for _, d := range reply.Directives {
-		if d.Launch != nil && d.Launch.Resume != nil {
-			for _, f := range d.Launch.Resume.Files {
-				delete(q.fresh, f.SHA256)
-			}
-		}
-	}
 	q.publishCheckin(c, now, changed, &reply)
 	return reply, nil
 }
@@ -1869,12 +1860,13 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
-		w.save = s.Resumable
-		if w.save {
-			if contract.WrittenKey(a.VariantKey) {
-				w.replaced = j.Checkpoint
-			} else if old, ok := j.FormSaves[a.VariantKey]; ok {
-				w.replaced = &old.Checkpoint
+		if s.Resumable {
+			w.saveJob = j.ID
+			if old := j.SaveFor(a.VariantKey); old != nil && !old.Whole() {
+				// A rebuilt form's first save does not replace the written form.
+				if _, sameForm := j.FormSaves[a.VariantKey]; sameForm || contract.WrittenKey(a.VariantKey) {
+					w.replaced = append(refs(old.Files), old.Marker)
+				}
 			}
 		}
 		if j.Checkpoint.Whole() {
@@ -1890,7 +1882,14 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 			j.Checkpoint = &c
 			for form, s := range j.FormSaves {
 				if s.Generation <= c.Generation {
-					w.dropFormSave(j, form)
+					if w.saveJob != "" {
+						w.replaced = append(w.replaced, refs(s.Files)...)
+						w.replaced = append(w.replaced, s.Marker)
+						j.FormSaves = maps.Clone(j.FormSaves)
+						delete(j.FormSaves, form)
+					} else {
+						w.dropFormSave(j, form)
+					}
 				}
 			}
 		}

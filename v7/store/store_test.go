@@ -9,6 +9,77 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestLegacyFileNameClearsCheckpointEvidence(t *testing.T) {
+	at := time.Unix(1000, 0).UTC()
+	d, err := Open(filepath.Join(t.TempDir(), "q.db"), contract.NewFakeClock(at))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	ref := contract.FileRef{SHA256: "save", SizeBytes: 1}
+	owners := map[string]int{"project:p": 1}
+	file := contract.OwnedFile{FileRef: ref, For: owners}
+	write := func(fn func(*Tx) error) {
+		t.Helper()
+		if _, err := d.Write(fn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(func(tx *Tx) error { return tx.SeeUpload(at, contract.OwnedFile{FileRef: ref}) })
+	for range 2 {
+		write(func(tx *Tx) error { return tx.SeeCheckpoint(at, "job", file) })
+	}
+	write(func(tx *Tx) error { return tx.ReplaceCheckpoint(at, "job", owners, []contract.FileRef{ref}) })
+	read := func() File {
+		t.Helper()
+		var row File
+		if err := d.Read(func(tx *Tx) error {
+			ok, err := tx.Get(Files, ref.SHA256, &row)
+			if err == nil && !ok {
+				t.Fatal("file row disappeared")
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	retired := read()
+	if retired.SaveReplaced != at.UnixNano() || retired.SaveReplacement == 0 {
+		t.Fatalf("same-tick checkpoint names lost eligibility: %+v", retired)
+	}
+	write(func(tx *Tx) error { return tx.DropFiles(at, ref) })
+	if row := read(); row.Drop || row.SaveReplaced != retired.SaveReplaced || row.SaveReplacement != retired.SaveReplacement {
+		t.Fatalf("sender drop bypassed checkpoint protection: %+v", row)
+	}
+
+	// The old queue updates seen and patches data, preserving unknown JSON
+	// fields. A name or re-upload can leave both values identical.
+	write(func(tx *Tx) error {
+		_, err := tx.affected("UPDATE files SET seen=seen, data=data WHERE id=?", ref.SHA256)
+		return err
+	})
+	if row := read(); row.SaveJob != "" || row.SaveReplaced != 0 || row.SaveReplacement != 0 ||
+		!row.Seen.Equal(at) || row.For["project:p"] != 1 || row.FileRef != ref {
+		t.Fatalf("legacy name must clear only checkpoint evidence: %+v", row)
+	}
+
+	upload := contract.FileRef{SHA256: "unclaimed", SizeBytes: 1}
+	write(func(tx *Tx) error { return tx.SeeUpload(at, contract.OwnedFile{FileRef: upload}) })
+	write(func(tx *Tx) error { return tx.DropFiles(at, upload) })
+	if err := d.Read(func(tx *Tx) error {
+		var row File
+		_, err := tx.Get(Files, upload.SHA256, &row)
+		if err == nil && !row.Drop {
+			t.Fatal("generic drop must still mark an unclaimed upload")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Every committed write is one ordered change set with stable IDs and
 // explicit deletes, published after commit.
 func TestChangeLog(t *testing.T) {

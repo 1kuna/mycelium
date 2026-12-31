@@ -274,8 +274,11 @@ entry shows what it keeps, its room and whether it is marked as storage.
 Finished jobs' files are kept for 72 hours, then return `result_expired`. An upload nothing references,
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
-waits. A discarded save can free its files early once no live or retained job
-needs those bytes. The queue store has no size of its own; it refuses a new upload with HTTP 507
+waits. A replaced application checkpoint's exclusive files are eligible for
+removal after three hours, once no live or retained job needs them. If the
+queue has an independent backup, that backup must include the replacement.
+A submission that names an expired file is refused with the file's name.
+The queue store has no size of its own; it refuses a new upload with HTTP 507
 `file_store_capacity` when the write and existing reservations cannot fit
 above the disk floor. The floor depends on the size and operating system of
 the queue's disk. The queue can ask its worker on that volume to reclaim

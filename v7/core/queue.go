@@ -51,6 +51,7 @@ type Config struct {
 	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	TimeIsRight   func() bool                                          // whether other machines bear this one's clock out; not under the lock; nil without any
 	FileRetention time.Duration                                        // default 72h; 0 keeps everything
+	BackupHealth  func() contract.QueueBackupHealth                    // current independent backup
 	StoreHost     string                                               // worker colocated with the queue file store
 	StoreVolume   func() string                                        // cached filesystem identity; no I/O under q.mu
 	StoreDemand   func() uint64                                        // atomic read of upload admission demand
@@ -106,11 +107,6 @@ type Queue struct {
 	sweepBefore      time.Time       // index cutoff of the active sweep
 	dropped          chan struct{}   // FilesDropped
 	olderNamed       atomic.Bool     // nameOlderFiles is done
-
-	// Only a first upload used by one chain of application saves can be
-	// reclaimed early. Any reuse, other owner, restore or restart opts out.
-	fresh    map[string]time.Time // zero until acceptance, then the save's Seen
-	saveOnly map[string]time.Time // replaced saves awaiting a sweep
 
 	planPolicyRevision uint64
 	hostHolds          map[string]contract.HostHolds
@@ -264,7 +260,6 @@ func queueImage(cfg Config) *Queue {
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
-		fresh: map[string]time.Time{}, saveOnly: map[string]time.Time{},
 		condemned: map[string]bool{}, fence: map[string]uint64{}, fileChecks: map[uint64]int{}, dropped: make(chan struct{}, 1),
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
@@ -661,8 +656,8 @@ type txn struct {
 	obs             []contract.Observation
 	observed        []contract.AttemptRef
 	upload          bool // first placement of a file
-	save            bool // accepting an application save
-	replaced        *store.Checkpoint
+	saveJob         string
+	replaced        []contract.FileRef
 	see             []contract.OwnedFile
 	drop            []contract.FileRef    // requests early reclamation
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
@@ -880,18 +875,24 @@ func (w *txn) persist(tx *store.Tx) error {
 			return err
 		}
 	}
-	if w.upload {
-		var row store.File
-		found, err := tx.Get(store.Files, w.see[0].SHA256, &row)
-		if err != nil {
-			return err
-		}
-		w.upload = !found
-	}
 	if err := tx.DropFiles(w.now, w.drop...); err != nil {
 		return err
 	}
-	if err := tx.SeeFiles(w.now, w.see...); err != nil {
+	var err error
+	switch {
+	case w.upload:
+		err = tx.SeeUpload(w.now, w.see...)
+	case w.saveJob != "":
+		if len(w.replaced) > 0 {
+			if err := tx.ReplaceCheckpoint(w.now, w.saveJob, w.jobs[w.saveJob].Spec.FileOwners(), w.replaced); err != nil {
+				return err
+			}
+		}
+		err = tx.SeeCheckpoint(w.now, w.saveJob, w.see...)
+	default:
+		err = tx.SeeFiles(w.now, w.see...)
+	}
+	if err != nil {
 		return err
 	}
 	for _, fn := range w.extra {
@@ -909,19 +910,7 @@ func (w *txn) install() {
 		q.hostHolds = w.hostHolds
 		q.holdsChanged = true
 	}
-	// Only the save being replaced can pass eligibility to its successor.
-	// Unrelated saves may have exactly the same acceptance time.
-	carried := map[string]bool{}
-	if c := w.replaced; c != nil {
-		for _, f := range append(refs(c.Files), c.Marker) {
-			if at, ok := q.fresh[f.SHA256]; ok && at.Equal(c.At) {
-				q.saveOnly[f.SHA256] = at
-				delete(q.fresh, f.SHA256)
-				carried[f.SHA256] = true
-			}
-		}
-	}
-	if w.replaced != nil || len(w.drop) > 0 {
+	if len(w.drop) > 0 {
 		select {
 		case q.dropped <- struct{}{}:
 		default:
@@ -933,22 +922,9 @@ func (w *txn) install() {
 	if b, ok := q.cfg.Blobs.(copyKeeper); ok && len(w.see) > 0 {
 		b.Named(w.see)
 	}
-	// Any other name, even at the same clock tick, cancels early removal.
-	// A restart forgets both sets and leaves the normal retention intact.
 	for _, r := range w.see {
-		sha := r.SHA256
 		if q.named != nil {
-			q.named[sha] = true
-		}
-		delete(q.saveOnly, sha)
-		at, fresh := q.fresh[sha]
-		switch {
-		case w.upload:
-			q.fresh[sha] = time.Time{}
-		case w.save && (carried[sha] || fresh && at.IsZero()):
-			q.fresh[sha] = w.now
-		default:
-			delete(q.fresh, sha)
+			q.named[r.SHA256] = true
 		}
 	}
 	for id, out := range w.pieces {

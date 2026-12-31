@@ -6041,6 +6041,9 @@ func TestReplacedCheckpointRetention(t *testing.T) {
 
 func replacedCheckpointRetention(t *testing.T, rolling bool) {
 	e := newEnv(t)
+	backup := contract.QueueBackupHealth{State: "ready"}
+	e.cfg.BackupHealth = func() contract.QueueBackupHealth { return backup }
+	e.reopen()
 	s := spec("train")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
 	e.submit(s)
@@ -6082,27 +6085,48 @@ func replacedCheckpointRetention(t *testing.T, rolling bool) {
 		}
 		e.clock.Advance(time.Second)
 		save(at, "a", n, previous...)
-		before, err := e.q.OldestFiles()
-		must(t, err)
-		want := 5 // two payloads, two markers and the fixed shared file
-		if rolling && n > 2 {
-			want++
+	}
+	e.reopen()
+	backup.Sequence = e.q.EventSequence()
+	sweep()
+	if !e.blobs.have[payload(1).SHA256] {
+		t.Fatal("a verified backup shortened the three-hour window")
+	}
+	e.clock.Advance(3 * time.Hour)
+	backup.Sequence = 0
+	sweep()
+	if !e.blobs.have[payload(1).SHA256] {
+		t.Fatal("deleted a save a late backup can still need")
+	}
+	reader := spec("reader")
+	reader.Files = contract.FileManifest{"earlier-weights": payload(1)}
+	readerJob := e.submit(reader)
+	backup.Sequence = e.q.EventSequence()
+	sweep()
+	files, err := e.q.OldestFiles()
+	must(t, err)
+	expected := []contract.FileRef{payload(1), payload(42), ref(200), ref(142)}
+	if rolling {
+		expected = append(expected, payload(41))
+	}
+	if len(files) != len(expected) {
+		t.Fatalf("after replacement grace: %v", files)
+	}
+	for _, f := range expected {
+		if !slices.Contains(files, f) {
+			t.Fatalf("sweep lost %v", f)
 		}
-		if n > 1 && len(before) != want {
-			t.Fatalf("before sweep %d: %v", n, before)
-		}
-		sweep()
-		files, err := e.q.OldestFiles()
-		must(t, err)
-		expected := append(previous, payload(n), ref(200), ref(100+n))
-		if len(files) != len(expected) {
-			t.Fatalf("after generation %d: %v", n, files)
-		}
-		for _, f := range expected {
-			if !slices.Contains(files, f) {
-				t.Fatalf("generation %d lost %v", n, f)
-			}
-		}
+	}
+	missing := spec("late reader")
+	missing.Files = contract.FileManifest{"earlier-weights": payload(2)}
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: missing}); err == nil || !strings.Contains(err.Error(), "earlier-weights") {
+		t.Fatalf("submit referencing removed checkpoint: %v", err)
+	}
+	_, err = e.q.Cancel(e.ctx, readerJob.ID)
+	must(t, err)
+	sweep()
+	if !e.blobs.have[payload(1).SHA256] {
+		t.Fatal("deleted a finished reader's retained input")
 	}
 	e.expire(at)
 	e.checkin("b", "s1")
@@ -6157,7 +6181,7 @@ func replacedCheckpointRetention(t *testing.T, rolling bool) {
 	// The other job replaces its own save at the same clock tick.
 	save(sender, "c", 50)
 	save(sender, "c", 51, shared)
-	_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: sender, Machine: "c", Session: "s1", Checkpoint: contract.FileCheckpoint{Generation: 52}, Sending: []contract.FileRef{payload(44)}})
+	_, err = e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: sender, Machine: "c", Session: "s1", Checkpoint: contract.FileCheckpoint{Generation: 52}, Sending: []contract.FileRef{payload(44)}})
 	must(t, err)
 	save(at, "b", 45, between)
 	if ok, err := e.q.FileReused(e.ctx, late); !ok || err != nil {
@@ -6183,17 +6207,23 @@ func replacedCheckpointRetention(t *testing.T, rolling bool) {
 		t.Fatal("swept another sender's reuse or another job's save")
 	}
 	save(at, "b", 47)
-	e.reopen() // a committed replacement loses its early sweep on restart
+	e.reopen()
 	sweep()
 	if !e.blobs.have[payload(46).SHA256] || !e.blobs.have[payload(47).SHA256] {
 		t.Fatal("restart shortened retention")
+	}
+	e.clock.Advance(3 * time.Hour)
+	backup.Sequence = e.q.EventSequence()
+	sweep()
+	if e.blobs.have[payload(46).SHA256] || !e.blobs.have[payload(47).SHA256] {
+		t.Fatal("restart lost the scheduled removal or the newest save")
 	}
 	e.clock.Advance(DefaultFileRetention + time.Second)
 	gone, err := e.q.CondemnFiles(e.ctx, e.clock.Now())
 	must(t, err)
 	if !slices.Contains(gone, ref(300)) || !slices.Contains(gone, payload(43)) ||
-		slices.Contains(gone, payload(44)) || !slices.Contains(gone, payload(46)) || slices.Contains(gone, payload(47)) ||
-		!slices.Contains(gone, between) || !slices.Contains(gone, shared) {
+		slices.Contains(gone, payload(44)) || slices.Contains(gone, payload(47)) ||
+		!slices.Contains(gone, payload(1)) || !slices.Contains(gone, between) || !slices.Contains(gone, shared) {
 		t.Fatalf("after result retention: %v", gone)
 	}
 }

@@ -574,8 +574,11 @@ func (m *Machine) SetBuild(p *Preparation) {
 // holder named the file or a holder finished; retention compares it.
 type File struct {
 	contract.OwnedFile
-	Seen time.Time `json:"seen"`
-	Drop bool      `json:"drop,omitempty"`
+	Seen            time.Time `json:"seen"`
+	Drop            bool      `json:"drop,omitempty"`
+	SaveJob         string    `json:"save_job,omitempty"` // upload sentinel or job ID prefixed by a bit that flips on each name
+	SaveReplaced    int64     `json:"save_replaced,omitempty"`
+	SaveReplacement uint64    `json:"save_replacement_seq,omitempty"`
 }
 
 // PolicyDoc is the owner policy document and its revision.
@@ -793,6 +796,23 @@ func (t *Tx) PruneSettledDeletions(cutoff time.Time, limit int) (int64, error) {
 // SeeFiles records that holders named refs at time at. A file keeps every
 // owner it was ever named for. A new name clears a pending drop.
 func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
+	return t.seeFiles(at, "", refs...)
+}
+
+const newSaveUpload = "upload"
+
+// SeeUpload can mark a new digest as available for an exclusive save.
+func (t *Tx) SeeUpload(at time.Time, refs ...contract.OwnedFile) error {
+	return t.seeFiles(at, newSaveUpload, refs...)
+}
+
+// SeeCheckpoint keeps exclusive use only for a new upload or the same job's
+// rolling save. An ordinary name or another job ends that eligibility.
+func (t *Tx) SeeCheckpoint(at time.Time, job string, refs ...contract.OwnedFile) error {
+	return t.seeFiles(at, job, refs...)
+}
+
+func (t *Tx) seeFiles(at time.Time, saveJob string, refs ...contract.OwnedFile) error {
 	if !t.write {
 		return errReadOnly
 	}
@@ -808,7 +828,11 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 		}
 		if !ok {
 			named[r.SHA256] = len(rows)
-			rows = append(rows, File{OwnedFile: r, Seen: at})
+			row := File{OwnedFile: r, Seen: at}
+			if saveJob == newSaveUpload {
+				row.SaveJob = newSaveUpload
+			}
+			rows = append(rows, row)
 		} else if was := rows[i].For; !maps.Equal(was, r.For) {
 			rows[i].For = maps.Clone(r.For)
 			maps.Copy(rows[i].For, was)
@@ -826,11 +850,44 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	// A row from an earlier release says that its owners weren't noted.
 	const had = `CASE WHEN json_type(CAST(files.data AS TEXT), '$.for') IS NULL THEN json_set(CAST(files.data AS TEXT), '$.for', json('{"` + contract.OwnersEarlier + `":1}')) ELSE CAST(files.data AS TEXT) END`
 	const sent = `CASE json_extract(CAST(excluded.data AS TEXT), '$.for') WHEN '{}' THEN json_remove(CAST(excluded.data AS TEXT), '$.for') ELSE CAST(excluded.data AS TEXT) END`
+	const merged = `json_remove(CASE WHEN files.seen <= excluded.seen
+		THEN json_patch(` + had + `, ` + sent + `)
+		ELSE json_patch(` + sent + `, ` + had + `) END, '$.drop', '$.save_job', '$.save_replaced', '$.save_replacement_seq')`
+	const priorSave = `json_extract(CAST(files.data AS TEXT), '$.save_job')`
 	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
-		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(json_remove(CASE WHEN files.seen <= excluded.seen
-			THEN json_patch(`+had+`, `+sent+`)
-			ELSE json_patch(`+sent+`, `+had+`) END, '$.drop') AS BLOB)`, at.UnixNano(), string(data))
+		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(CASE
+			WHEN ? NOT IN ('', '`+newSaveUpload+`') AND (`+priorSave+` = '`+newSaveUpload+`' OR substr(`+priorSave+`, 2) = ?)
+			THEN json_set(`+merged+`, '$.save_job', (CASE substr(`+priorSave+`, 1, 1) WHEN '0' THEN '1' ELSE '0' END) || ?)
+			ELSE `+merged+` END AS BLOB)`, at.UnixNano(), string(data), saveJob, saveJob, saveJob)
+	return err
+}
+
+// ReplaceCheckpoint dates the old files in the transaction that accepts their
+// successor. Naming a file in the new save clears the date.
+func (t *Tx) ReplaceCheckpoint(at time.Time, job string, owners map[string]int, refs []contract.FileRef) error {
+	if !t.write {
+		return errReadOnly
+	}
+	data, err := json.Marshal(refs)
+	if err != nil {
+		return err
+	}
+	ownerData, err := json.Marshal(owners)
+	if err != nil {
+		return err
+	}
+	// The checkpoint's job update makes this a new commit. The backup
+	// identifies the committed snapshot by this same sequence.
+	_, err = t.affected(`UPDATE files
+		SET data=CAST(json_set(CAST(data AS TEXT), '$.save_replaced', ?,
+			'$.save_replacement_seq', coalesce((SELECT value FROM meta WHERE key='seq'), 0) + 1) AS BLOB)
+		WHERE id IN (SELECT json_extract(value, '$.sha256') FROM json_each(?))
+		AND substr(json_extract(CAST(data AS TEXT), '$.save_job'), 2) = ?
+		AND NOT EXISTS (
+			SELECT key FROM json_each(CAST(files.data AS TEXT), '$.for')
+			EXCEPT SELECT key FROM json_each(?)
+		)`, at.UnixNano(), string(data), job, string(ownerData))
 	return err
 }
 
@@ -861,10 +918,28 @@ func (t *Tx) DropFiles(at time.Time, refs ...contract.FileRef) error {
 
 const dropField = `json_extract(CAST(data AS TEXT), '$.drop')`
 const dropRequested = dropField + ` = 1`
+const saveReplacedField = `json_extract(CAST(data AS TEXT), '$.save_replaced')`
+
+// Older queues merge unknown fields during a name or reupload. Discard
+// checkpoint evidence they leave untouched, even at the same clock tick.
+// A drop request from an interrupted sender must not bypass the grace and
+// backup checks for an already retired save, including after rollback.
+const protectSave = `CREATE TRIGGER IF NOT EXISTS files_protect_save
+	AFTER UPDATE OF seen ON files
+	WHEN (json_extract(CAST(new.data AS TEXT), '$.save_job') =
+		json_extract(CAST(old.data AS TEXT), '$.save_job')
+		AND coalesce(json_extract(CAST(new.data AS TEXT), '$.drop'), 0) != 1)
+		OR (json_extract(CAST(old.data AS TEXT), '$.save_replaced') IS NOT NULL
+			AND json_extract(CAST(new.data AS TEXT), '$.drop') = 1)
+	BEGIN
+		UPDATE files SET data=CASE WHEN json_extract(CAST(new.data AS TEXT), '$.drop') = 1 THEN old.data
+			ELSE CAST(json_remove(CAST(new.data AS TEXT),
+				'$.save_job', '$.save_replaced', '$.save_replacement_seq') AS BLOB) END WHERE id=new.id;
+	END`
 
 // FileCandidates reads the ordinary expiry backlog and requests for early removal.
-func (t *Tx) FileCandidates(before time.Time, visit func(File) error) error {
-	return t.Scan(Files, "seen < ? OR "+dropRequested, []any{before.UnixNano()}, func(_ string, data []byte) error {
+func (t *Tx) FileCandidates(before time.Time, replaced int64, visit func(File) error) error {
+	return t.Scan(Files, "seen < ? OR "+dropRequested+" OR "+saveReplacedField+" <= ?", []any{before.UnixNano(), replaced}, func(_ string, data []byte) error {
 		var f File
 		if err := json.Unmarshal(data, &f); err != nil {
 			return err

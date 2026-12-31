@@ -96,6 +96,7 @@ func schema() []string {
 	}
 	out = append(out, `CREATE INDEX IF NOT EXISTS jobs_inputs ON jobs(`+jobInputs+`) WHERE `+jobInputs+` IS NOT NULL`)
 	out = append(out, `CREATE INDEX IF NOT EXISTS files_drop ON files(`+dropField+`) WHERE `+dropRequested)
+	out = append(out, `CREATE INDEX IF NOT EXISTS files_save_replaced ON files(`+saveReplacedField+`) WHERE `+saveReplacedField+` IS NOT NULL`, protectSave)
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
 }

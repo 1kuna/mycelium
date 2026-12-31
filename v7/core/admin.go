@@ -625,6 +625,19 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	q.sweep.Lock() // one pass owns the epoch and the named set
 	defer q.sweep.Unlock()
 	q.releaseCondemned()
+	now := q.agedNow()
+	replacedCutoff := now.Add(-3 * time.Hour).UnixNano()
+	backupSequence := ^uint64(0) // there is no independent backup to protect
+	if q.cfg.BackupHealth != nil {
+		backup := q.cfg.BackupHealth()
+		switch backup.State {
+		case "disabled":
+		case "ready":
+			backupSequence = backup.Sequence
+		default:
+			backupSequence = 0
+		}
+	}
 	q.mu.Lock()
 	// Ordinary age already accounts for finished holders: finishing names
 	// their files again. Early removal needs to check those holders directly.
@@ -632,7 +645,7 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	if q.cfg.FileRetention == 0 {
 		before = retainAfter
 	} else {
-		retainAfter = q.agedNow().Add(-q.cfg.FileRetention)
+		retainAfter = now.Add(-q.cfg.FileRetention)
 		if retainAfter.Before(before) {
 			before = retainAfter
 		}
@@ -640,7 +653,6 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 			before = legacy
 		}
 	}
-	early := maps.Clone(q.saveOnly)
 	q.sweepBefore = before
 	q.named = map[string]bool{}
 	q.mu.Unlock()
@@ -650,22 +662,16 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	var live map[string]bool
 	var retained map[string]time.Time
 	err := q.db.Read(func(tx *store.Tx) error {
-		for sha, at := range early {
-			if at.Before(before) {
-				continue // already in the ordinary scan
+		if err := tx.FileCandidates(before, replacedCutoff, func(f store.File) error {
+			replaced := f.SaveReplaced != 0 && f.Seen.UnixNano() <= f.SaveReplaced
+			if replaced && (f.SaveReplaced > replacedCutoff || f.SaveReplacement > backupSequence) {
+				return nil // a backup may still refer to this generation
 			}
-			var row store.File
-			ok, err := tx.Get(store.Files, sha, &row)
-			if err != nil {
-				return err
+			if !replaced && !f.Drop && !f.Seen.Before(before) {
+				return nil
 			}
-			if ok && !row.Drop && row.Seen.Equal(at) {
-				found = append(found, row.FileRef)
-			}
-		}
-		if err := tx.FileCandidates(before, func(f store.File) error {
 			found = append(found, f.FileRef)
-			if f.Seen.Equal(store.Dropped) || f.Drop && !f.Seen.Before(before) {
+			if replaced || f.Seen.Equal(store.Dropped) || f.Drop && !f.Seen.Before(before) {
 				drops[f.SHA256] = f
 			}
 			return nil
@@ -833,7 +839,7 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 				if err != nil {
 					return err
 				}
-				if ok && (row.Drop || row.Seen.Before(q.sweepBefore) || row.Seen.Equal(q.saveOnly[f.SHA256])) {
+				if ok && (row.Drop || row.Seen.Before(q.sweepBefore) || row.SaveReplaced != 0) {
 					if err := tx.Delete(store.Files, f.SHA256); err != nil {
 						return err
 					}
@@ -844,12 +850,6 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 		if err != nil {
 			return err
 		}
-		q.mu.Lock()
-		for _, f := range rows {
-			delete(q.saveOnly, f.SHA256)
-			delete(q.fresh, f.SHA256)
-		}
-		q.mu.Unlock()
 	}
 	return nil
 }
@@ -901,6 +901,9 @@ func (q *Queue) clearRetainedDrops(candidates map[string]store.File, retained ma
 					return err
 				}
 				was := candidates[sha]
+				if !was.Drop && !was.Seen.Equal(store.Dropped) {
+					continue // a retained input or output can hold a retired save
+				}
 				if !ok || row.Drop != was.Drop || !row.Seen.Equal(was.Seen) {
 					continue
 				}

@@ -187,6 +187,7 @@ func (n *QueueNode) open() error {
 		},
 		Planner: pour.New(), Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		FileRetention: cfg.Retention,
+		BackupHealth:  func() contract.QueueBackupHealth { return n.backup.health() },
 		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}
 	if n.standby != nil {
