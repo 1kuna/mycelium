@@ -9,11 +9,10 @@ import (
 )
 
 // stall reports a running job that has stopped working, judged against
-// finished runs of the same project job. Its silence must exceed twice the
-// longest of them, or 20/n times it while only n runs are known: with n
-// samples the chance that a heavy-tailed run exceeds c times their maximum
-// is about 1/(c*n), so few samples need a wider margin. Over 551 recorded
-// runs this flagged no run that went on to succeed (#1504).
+// finished runs of the same execution recipe and variant. Its silence must
+// exceed twice the longest of them, or 20/n times it while only n runs are
+// known: with n samples the chance that a heavy-tailed run exceeds c times
+// their maximum is about 1/(c*n), so few samples need a wider margin (#1504).
 //
 // Without a finished run there is nothing to compare with, and services are
 // quiet whenever nobody calls them, so neither is ever stalled. Nothing here
@@ -54,9 +53,10 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 	}
 	var longest time.Duration
 	runs := 0
-	name := workName(j)
+	work := memoryWork(j)
 	for _, o := range q.obs {
-		if o.Name == name && o.Outcome == contract.OutcomeAccepted && o.Run > 0 {
+		if o.MemoryWork == work && o.Variant == a.VariantKey &&
+			o.Outcome == contract.OutcomeAccepted && !o.Comparison.Invalidated && o.Run > 0 {
 			longest, runs = max(longest, o.Run), runs+1
 		}
 	}
@@ -110,8 +110,6 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 	}
 	return contract.AttemptReading{}
 }
-
-func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
 
 // setupOf names what an attempt sets up before its command, and where.
 func (q *Queue) setupOf(a *store.Attempt) string {

@@ -723,7 +723,7 @@ type Observation struct {
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
-	Name        string              `json:"name,omitempty"`  // project/name: what its runs are compared by for stalls
+	Name        string              `json:"name,omitempty"`  // project/name displayed in recent outcomes
 	Quiet       time.Duration       `json:"quiet,omitempty"` // longest stretch without a sign of work (AttemptReading.Quiet)
 
 	CheckoutMemory WorkKey `json:"-"` // derived from retained checkout jobs for RAM admission

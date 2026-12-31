@@ -137,7 +137,7 @@ product minus what the rulings retired.
   needed. A job sends no completion while it is waiting, moving or retrying.
 - **Stalls.** The worker reports how long each running command has shown no
   CPU, disk, GPU, output or save activity. The queue calls that a stall when
-  it exceeds the longest accepted run of the same project and name times
+  it exceeds the longest accepted run of the same execution recipe and variant times
   `max(2, 20/n)`, where `n` is the number of those runs it retains. A stall
   is derived on read, sends nothing and never stops a job. No accepted run,
   the `interactive` class or an unmeasured GPU means no judgment.

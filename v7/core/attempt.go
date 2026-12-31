@@ -157,7 +157,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.fenceMemoryStop(w, a, stoppedAt)
 	}
 	if outcome == contract.OutcomeAccepted {
-		o.Name = workName(j) // stalls are judged against these runs only
+		o.Name = j.Spec.Project + "/" + j.Spec.Name
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -197,8 +197,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if unsuited && cause.GuestVersion != 0 { // one that doesn't name its version speaks for this job only
 		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), cause.GuestVersion
 	}
-	if len(o.Peaks) > 0 {
+	if outcome == contract.OutcomeAccepted || len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
+	}
+	if len(o.Peaks) > 0 {
 		o.Program = q.program(j)
 	}
 	if headroom && cause.Code == contract.CauseMemoryHeadroom && o.Peaks["ram"].Killed {
