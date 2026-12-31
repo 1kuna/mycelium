@@ -365,7 +365,21 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
 			q.retryLaunch(w, j, contract.Refusal{Machine: a.Machine, Variant: a.VariantKey, Kind: contract.RefusedCache, Reason: cause.Reason, Worker: w.workerOf(a)})
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
-			// Nothing to wait for but the next reading: see RAMFloor.
+			// RAMFloor fences the refused sequence, even from older workers
+			// that do not report the size of a host shortage.
+			if refusal != nil && refusal.Refused != nil && refusal.Refused.Kind == contract.RefusedAdmission {
+				r := *refusal.Refused
+				r.Machine, r.Variant, r.Worker = a.Machine, a.VariantKey, w.workerOf(a)
+				r.At = w.now
+				last := j.Refusals.Admission(r.Machine, r.Variant)
+				j.Refusals = j.Refusals.With(r.AdmissionRetry(last, a.RAMRoom))
+				// Persist the pause with the refusal so a tick or restart
+				// before the next plan cannot spend the retry wait.
+				if j.Spec.Class == "production" && j.Starts == 0 && j.CancelledAt == nil &&
+					j.Spec.StartBy == nil && j.StartBy != nil && j.StartWait == nil && !w.now.After(*j.StartBy) {
+					j.StartWait = tptr(w.now)
+				}
+			}
 		} else if headroom {
 			var read *contract.Refusal
 			if refusal != nil {
