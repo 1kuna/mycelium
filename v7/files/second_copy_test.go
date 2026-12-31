@@ -333,17 +333,10 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 			clock.Advance(scanEvery)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			var read bool
-			verify := c.verify
-			c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
-				err := verify(root, path, ref, ctx, step)
-				read = true
-				return err
-			}
 			var stopped bool
 			disk := c.disk
 			c.disk = func(root *os.Root) (uint64, uint64, error) {
-				if !read || stopped {
+				if stopped {
 					return disk(root)
 				}
 				stopped = true
@@ -1366,4 +1359,57 @@ func TestComfortDemotionLeavesNASPreparationToReplication(t *testing.T) {
 	}
 	copyAll(t, c)
 	assertHot(t, s, old, true)
+}
+
+func TestComfortCopyMakesRoomForRefusedUpload(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	old := store(t, s, "old duplicate")
+	large := store(t, s, strings.Repeat("x", 2*mib))
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.clock = advancingCopyClock{clock}
+	const free = 200e9
+	s.disk = func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(s.blobPath(old.SHA256)); missing(err) {
+			return free + uint64(old.SizeBytes), 1800e9, nil
+		}
+		return free, 1800e9, nil
+	}
+	var save contract.FileRef
+	c.disk = func(*os.Root) (uint64, uint64, error) {
+		var refusal *contract.APIError
+		if err := s.admitRequest(free-s.floor+1, "upload"); !errors.As(err, &refusal) ||
+			refusal.Code != contract.CodeFileStoreCapacity || s.Demand() == 0 {
+			t.Fatalf("could not create upload pressure: %v", err)
+		}
+		return roomy("")
+	}
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if ref == large && save.SHA256 == "" {
+			step.work(func() {
+				save = store(t, s, strings.Repeat("s", 2*mib))
+				index.live = []contract.FileRef{save}
+				clock.Advance(75 * time.Second)
+			})
+			c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	sawSave := false
+	flush := c.flush
+	c.flush = func(root *os.Root, path string) error {
+		if save.SHA256 != "" && path == blobFile(save).path() {
+			assertHot(t, s, old, false)
+			assertHot(t, s, large, true)
+			sawSave = true
+		}
+		return flush(root, path)
+	}
+	runCold(t, c, 1)
+	if !sawSave {
+		t.Fatal("comfort verification did not start checkpoint replication")
+	}
 }

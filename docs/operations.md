@@ -1292,7 +1292,8 @@ bytes even when the file's identity, size and mtime are unchanged. Long
 routine passes check for a live save or new upload to copy after each
 minute of work, between I/O requests. A queue
 restart or a lost cold copy restarts the waiting period. A missing or
-read-only share, or a share at its free-space floor, defers local removal.
+read-only share defers local removal. The share's free-space floor holds
+new copies while already verified copies can still make room locally.
 If verification is slow, the local file stays until it completes. Hot reads and
 uploads use the local store, while reads of files kept only on the share
 retry when it is unavailable. Both copies follow the same default 72-hour retention. Protect

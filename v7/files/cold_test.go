@@ -319,9 +319,7 @@ func TestColdTierFollowsIndexAgeAndBothVolumeFloors(t *testing.T) {
 	}
 	goodDisk := c.disk
 	c.disk = func(*os.Root) (uint64, uint64, error) { return 100, 1000, nil }
-	if n, _, err := c.demote(t.Context(), noPause, time.Time{}, true); n != 0 || !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("full share demoted %d: %v", n, err)
-	}
+	runCold(t, c, 0)
 	if _, err := os.Stat(coldPath(old)); !missing(err) {
 		t.Fatalf("copied below the cold floor: %v", err)
 	}
@@ -702,28 +700,23 @@ func TestColdTierMakesRoomBeforeWorkerCleanup(t *testing.T) {
 	readBlob(t, s, large, "large unused result")
 }
 
-func TestColdTierRetainsLocalWhenShareFillsDuringVerification(t *testing.T) {
-	s, c, index, clock := coldFixture(t)
-	ref := putHot(t, s, index, "the local fallback")
-	forceCold(s)
-	runCold(t, c, 0)
-	clock.Advance(coldMinAge)
-	verify, reads := c.verify, 0
-	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
-		reads++
-		c.disk = func(*os.Root) (uint64, uint64, error) { return c.floor, 1000, nil }
-		return verify(root, path, ref, ctx, step)
-	}
-	for range 2 {
-		n, _, err := c.demote(t.Context(), noPause, time.Time{}, true)
-		if n != 0 || !errors.Is(err, ErrNoRoom) {
-			t.Fatalf("full share demoted %d: %v", n, err)
-		}
-		assertHot(t, s, ref, true)
-		readBlob(t, s, ref, "the local fallback")
-	}
-	if reads != 1 {
-		t.Fatalf("verified %d copies, want one before the share filled and none while full", reads)
+func TestColdTierFullShareCanStillFreeRoom(t *testing.T) {
+	for _, free := range []uint64{99e9, 200e9} {
+		t.Run(fmt.Sprintf("%d_GB_free", free/1e9), func(t *testing.T) {
+			s, c, index, clock := coldFixture(t)
+			ref := putHot(t, s, index, "already duplicated")
+			forceCold(s)
+			runCold(t, c, 0)
+			s.disk = func(string) (uint64, uint64, error) { return free, 1800e9, nil }
+			c.disk = func(*os.Root) (uint64, uint64, error) { return c.floor, 1000, nil }
+			newUpload := putHot(t, s, index, "local-only upload on a full share")
+			clock.Advance(coldMinAge)
+			runCold(t, c, 1)
+			assertHot(t, s, ref, false)
+			readBlob(t, s, ref, "already duplicated")
+			assertHot(t, s, newUpload, true)
+			readBlob(t, s, newUpload, "local-only upload on a full share")
+		})
 	}
 }
 
@@ -739,9 +732,9 @@ func TestColdTierRechecksNASNameAfterSpaceCheck(t *testing.T) {
 		read = true
 		return err
 	}
-	disk := c.disk
+	disk := s.disk
 	replaced := false
-	c.disk = func(root *os.Root) (uint64, uint64, error) {
+	s.disk = func(path string) (uint64, uint64, error) {
 		if read && !replaced {
 			path := blobPath(c.path, ref.SHA256)
 			writeFile(t, path+".replacement", []byte("evil"))
@@ -750,7 +743,7 @@ func TestColdTierRechecksNASNameAfterSpaceCheck(t *testing.T) {
 			}
 			replaced = true
 		}
-		return disk(root)
+		return disk(path)
 	}
 	runCold(t, c, 0)
 	if !replaced {

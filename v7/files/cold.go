@@ -356,8 +356,8 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	}
 	defer root.Close()
 	// Give fresh landings and live saves a turn between old copies and
-	// even during a single long read. This copy cannot enter demotion in
-	// turn, and the backlog still waits for the ordinary replication pass.
+	// even during a single long read. The nested copy can make room under
+	// pressure but never starts routine cleanup. The backlog waits its turn.
 	var yield func() error
 	if comfort {
 		nextCopy := c.clock.Now().Add(time.Minute)
@@ -370,7 +370,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 			}
 			nextCopy = c.clock.Now().Add(time.Minute)
 			if file, ok := c.nextMissing(true); ok {
-				err := c.copyOne(ctx, root, file, paused, speed{rests: always})
+				err := c.copyOne(ctx, root, file, paused, c.background(ctx, root, paused, always))
 				nextCopy = c.clock.Now().Add(time.Minute)
 				return err
 			}
@@ -418,10 +418,6 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		}
 		if c.ends(ctx, root, err) {
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
-		}
-		var floor *nasFloorError
-		if errors.As(err, &floor) && floor.atFloor() {
-			return count, reclaimed, err
 		}
 		if err != nil && !errors.Is(err, ErrNoRoom) {
 			c.refuse(blobFile(ref), err)
@@ -491,9 +487,6 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		if err := localfs.Writable(filepath.Dir(src.Name())); err != nil {
 			return false, false, err
 		}
-		if err := c.checkShareRoom(root); err != nil {
-			return false, false, err
-		}
 		err := c.flush(root, path)
 		switch {
 		case err == nil && yield == nil:
@@ -517,9 +510,6 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 				return false, false, nil
 			}
 			defer c.mutations.Delete(ref.SHA256)
-			if err := c.checkShareRoom(root); err != nil {
-				return false, false, err
-			}
 			if !visiting {
 				remaining, err := shortfall()
 				if err != nil {
@@ -564,23 +554,6 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 	at := c.background(ctx, root, paused, func() bool { return c.hot.Demand() == 0 })
 	prepared, err = c.save(ctx, root, src, info, file, current, paused, at)
 	return prepared, false, err
-}
-
-// A share already at its floor should keep its local fallback even when an
-// existing copy is still readable.
-func (c *ColdTier) checkShareRoom(root *os.Root) error {
-	free, total, err := c.disk(root)
-	if err != nil {
-		return err
-	}
-	floor := c.floor
-	if floor == 0 {
-		floor = Floor(total)
-	}
-	if free <= floor {
-		return &nasFloorError{free: free, floor: floor}
-	}
-	return nil
 }
 
 // save makes the share hold file and starts the copy's age. A copy made here
