@@ -140,6 +140,7 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 	report.ToolHintsChecked = len(s.ToolHints) != 0
 	pendingHints := map[string][]string{}
 	var preferred bool
+	var macTools []string
 	var parity *contract.Hold
 	if job.ResidentStage {
 		variants = contract.ResidentVariants(variants)
@@ -197,6 +198,12 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 				target.ResourceWait = pour.ResourceWait(&v, m, job, vt, estimate)
 				if len(vt.ToolHints) != 0 && m.Fresh {
 					lane, _ := m.Inventory.Lane(vt.Target)
+					mac := vt.MacToolHints()
+					for _, tool := range vt.ToolHints {
+						if !slices.Contains(lane.Tools, tool) && !slices.Contains(lane.ToolsAsked, tool) {
+							pendingHints[m.ID] = append(pendingHints[m.ID], tool)
+						}
+					}
 					switch {
 					case vt.HasToolHints(m.Inventory):
 						preferred, target.ToolPreference = true, "matched"
@@ -206,10 +213,10 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 						target.ToolPreference = "missing"
 					default:
 						target.ToolPreference = "unchecked"
-						for _, tool := range vt.ToolHints {
-							if !slices.Contains(lane.Tools, tool) && !slices.Contains(lane.ToolsAsked, tool) {
-								pendingHints[m.ID] = append(pendingHints[m.ID], tool)
-							}
+					}
+					if lane.HasMacTools(mac) {
+						if blocked, pending := job.Never(&vt, &m, false); blocked == "" && pending == "" {
+							macTools, target.ToolPreference = mac, "required"
 						}
 					}
 				}
@@ -251,7 +258,17 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			}
 		}
 	}
-	if report.ToolHintsChecked && !preferred {
+	if len(macTools) != 0 {
+		report.Resolved = report.Resolved[:0]
+		for i := range report.Targets {
+			t := &report.Targets[i]
+			if t.ToolPreference == "required" {
+				report.Resolved = append(report.Resolved, t.Machine+" "+t.Target.OS+"/"+t.Target.Arch+"/"+t.Target.Platform)
+			} else if t.Eligible {
+				t.Eligible, t.Reason = false, "needs a Mac with "+strings.Join(macTools, ", ")
+			}
+		}
+	} else if report.ToolHintsChecked && !preferred {
 		report.ToolHintsPending = len(pendingHints) > 0
 		for machine, tools := range pendingHints {
 			if v.ToolChecks != nil {
@@ -259,7 +276,7 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			}
 		}
 		if !report.ToolHintsPending && slices.ContainsFunc(report.Targets, func(t ResolveTarget) bool { return t.ToolPreference == "missing" }) {
-			report.Notes = append(report.Notes, "No available worker has all inferred tools. Usual placement still applies.")
+			report.Notes = append(report.Notes, "No available worker has all inferred tools ("+strings.Join(s.ToolHints, ", ")+"), so usual placement applies.")
 		}
 	}
 	if report.TrialKeys {

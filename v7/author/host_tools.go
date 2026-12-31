@@ -132,7 +132,7 @@ func (s *toolScan) script(dir, name, language string) {
 	switch {
 	case language == "python" || path.Base(scriptTool([]byte(text))) == "python3":
 		text = pythonStrings.ReplaceAllString(text, "")
-		if pythonImportsSubprocess.MatchString(text) {
+		if pythonImportsSubprocess.MatchString(text) && !pythonControlFlow.MatchString(text) {
 			for _, match := range pythonCommand.FindAllStringSubmatch(text, -1) {
 				var argv []string
 				for _, arg := range pythonArgument.FindAllStringSubmatch(match[1], -1) {
@@ -149,6 +149,7 @@ func (s *toolScan) script(dir, name, language string) {
 var (
 	pythonStrings           = regexp.MustCompile(`(?s)""".*?"""|'''.*?'''`)
 	pythonImportsSubprocess = regexp.MustCompile(`(?m)^import subprocess[ \t]*(?:#.*)?$`)
+	pythonControlFlow       = regexp.MustCompile(`(?m)^(?:if|for|while|try|with|match|raise)\b`)
 	pythonArgument          = regexp.MustCompile(`["']([A-Za-z0-9_./+-]+)["']`)
 	pythonCommand           = regexp.MustCompile(`(?m)^subprocess\.(?:run|check_call|check_output|call|Popen)\(\s*[\[(]\s*((?:["'][A-Za-z0-9_./+-]+["']\s*,\s*)*["'][A-Za-z0-9_./+-]+["'])\s*,?\s*[\])]`)
 )
@@ -269,9 +270,7 @@ func (s *toolScan) npm(dir string, args []string) {
 	}
 	// A dependency can provide a local executable on npm's augmented PATH.
 	prior := maps.Clone(s.tools)
-	for _, name := range []string{"pre" + target, target, "post" + target} {
-		s.shell(dir, pkg.Scripts[name], false)
-	}
+	s.shell(dir, pkg.Scripts[target], false)
 	for _, dependencies := range []map[string]string{pkg.Dependencies, pkg.DevDependencies, pkg.OptionalDependencies} {
 		for name := range dependencies {
 			bin := path.Base(name)
@@ -284,7 +283,7 @@ func (s *toolScan) npm(dir string, args []string) {
 
 var (
 	makeRule      = regexp.MustCompile(`^([A-Za-z0-9_.-]+):(.*)$`)
-	makeOverrides = regexp.MustCompile(`(?m)^(?:-?include\s|sinclude\s|\.DEFAULT_GOAL\s*[:?+]?=|\.ONESHELL\s*:|\.IGNORE\s*:|(?:export\s+)?(?:PATH|SHELL)\s*[:?+]?=)`)
+	makeOverrides = regexp.MustCompile(`(?m)^[ ]*(?:-?include\s|sinclude\s|(?:ifdef|ifndef|ifeq|ifneq|else|endif)\b|\.DEFAULT_GOAL\s*[:?+]?=|\.ONESHELL\s*:|\.IGNORE\s*:|(?:export\s+)?(?:PATH|SHELL)\s*[:?+]?=)`)
 )
 
 func (s *toolScan) make(dir string, args []string) {

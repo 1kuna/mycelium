@@ -32,6 +32,7 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 		command string
 		need    []string
 		exclude []string
+		noHints bool
 	}{
 		{command: "./shell.sh", need: []string{"xcodebuild"}},
 		{command: "./nested.sh", need: []string{"xcodebuild"}},
@@ -46,11 +47,12 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 		{command: "./cuda.sh", need: []string{"nvcc"}},
 		{command: "./missing.sh", need: []string{"example-no-such-tool"}},
 		{command: "./install.sh", need: []string{"example-installed-tool"}},
+		{command: "./shell.sh --override", exclude: []string{"xcodebuild"}, noHints: true},
 	} {
 		t.Run(test.command, func(t *testing.T) {
 			sub, release, err := Portable(t.Context(), PortableOptions{
 				Command: strings.Fields(test.command), Resolve: true,
-			}, contract.Overrides{})
+			}, contract.Overrides{NoToolHints: test.noHints})
 			if err != nil {
 				t.Fatal(err)
 			}

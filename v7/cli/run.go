@@ -65,6 +65,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
 	osFlag := f.String("os", "", "required OS or test coverage, e.g. 'linux: tests Linux file locking'")
 	resolve := f.Bool("resolve", false, "check placement without submitting")
+	noToolHints := f.Bool("no-tool-hints", false, "ignore tools inferred from project files")
 	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command against --reference; --verified or --out adds a final verified run")
 	references := map[string]string{}
@@ -202,7 +203,7 @@ Options:`)
 		return fail(exitUsage, "--priority must be urgent, normal or low")
 	}
 	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
-		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
+		Supersedes: explicit(f, "supersedes", supersedes), Key: *key, NoToolHints: *noToolHints}
 	if isSet(f, "needs") {
 		if strings.TrimSpace(*needs) == "" {
 			return fail(exitUsage, "--needs requires a resource map")
@@ -533,7 +534,7 @@ func previewToolHints(ctx context.Context, out io.Writer, c *client.Client, spec
 		fmt.Fprintln(out, "Tool checks are still pending. Usual placement is available.")
 	}
 	for _, note := range report.Notes {
-		if strings.HasPrefix(note, "No available worker has all inferred tools.") {
+		if strings.HasPrefix(note, "No available worker has all inferred tools") {
 			fmt.Fprintln(out, note)
 		}
 	}

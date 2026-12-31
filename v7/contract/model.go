@@ -701,6 +701,26 @@ func (v Variant) HasToolHints(inv Inventory) bool {
 	})
 }
 
+// MacToolHints names inferred executables shipped as Apple developer tools.
+// Seeing an arbitrary tool on just one OS does not establish exclusivity.
+func (v Variant) MacToolHints() []string {
+	var tools []string
+	for _, tool := range v.ToolHints {
+		switch tool {
+		case "xcodebuild", "xcrun":
+			tools = append(tools, tool)
+		}
+	}
+	return tools
+}
+
+// HasMacTools verifies the required tools on a macOS execution lane.
+func (l ExecutionLane) HasMacTools(tools []string) bool {
+	return l.Kind.OS == "darwin" && len(tools) != 0 && !slices.ContainsFunc(tools, func(tool string) bool {
+		return !slices.Contains(l.Tools, tool)
+	})
+}
+
 // Observation records one ended attempt or one completed background build.
 // A build has no job or outcome and teaches only setup time.
 type Observation struct {

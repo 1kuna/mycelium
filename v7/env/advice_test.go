@@ -427,7 +427,7 @@ func TestResolveToolHintsStayEligible(t *testing.T) {
 	for i := range view.Machines {
 		view.Machines[i].Inventory.ToolsAsked = []string{tool}
 	}
-	if got := resolve(); got.ToolHintsPending || len(got.Resolved) != 2 || got.Hold != nil || len(got.Notes) != 1 {
+	if got := resolve(); got.ToolHintsPending || len(got.Resolved) != 2 || got.Hold != nil || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], tool) {
 		t.Fatalf("confirmed missing hints should keep both routes: %+v", got)
 	}
 	view.Machines[1].Inventory.Tools = []string{tool}
@@ -438,6 +438,13 @@ func TestResolveToolHintsStayEligible(t *testing.T) {
 	spec.Needs.Tools = []string{tool}
 	if got := resolve(); len(got.Resolved) != 0 || got.Hold == nil {
 		t.Fatalf("a declared tool should remain strict: %+v", got)
+	}
+	spec = contract.Spec{ToolHints: []string{"xcodebuild"}}
+	xcode := &view.Machines[1].Inventory
+	xcode.Kind.OS = "darwin"
+	xcode.Tools = []string{"xcodebuild"}
+	if got := resolve(); len(got.Resolved) != 1 || got.Targets[0].Eligible || got.Targets[1].ToolPreference != "required" {
+		t.Fatalf("verified Mac tool should restrict placement: %+v", got)
 	}
 }
 

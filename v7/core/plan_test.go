@@ -9,6 +9,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -467,6 +468,42 @@ func TestToolHintsKeepFallbackLaunchUnchanged(t *testing.T) {
 		if slices.Contains(d.Launch.Variant.ToolHints, tool) != installed || len(d.Launch.Variant.Tools) != 0 {
 			t.Fatalf("installed=%v, got launch variant %+v", installed, d.Launch.Variant)
 		}
+	}
+}
+
+func TestInferredXcodeWaitsForAnAllowedMac(t *testing.T) {
+	r := liveRig(t)
+	mac, linux := r.station("mac"), r.station("linux")
+	mac.Inventory.Kind.OS = "darwin"
+	mac.Inventory.DarwinJobSlots = 1
+	mac.Inventory.Tools = []string{"xcodebuild"}
+	mac.Sample.DarwinJobsTaken = 1
+	mac.send(t)
+	linux.Inventory.ToolsAsked = []string{"xcodebuild"}
+	linux.send(t)
+
+	build := spec("./build.sh")
+	build.ToolHints = []string{"xcodebuild", "optional-tool"}
+	j := r.queue(t, build)
+	r.plan(t)
+	linux.idle(t)
+	mac.idle(t)
+	if got := r.read(t, j.ID); got.State != contract.StateQueued || got.Hold == nil ||
+		!strings.Contains(got.Hold.Detail, "xcodebuild") || !strings.Contains(got.Hold.Next, "--no-tool-hints") {
+		t.Fatalf("expected a queued job with a tool explanation, got %+v", got)
+	}
+	// An explicit restriction that excludes the Mac leaves the normal route open.
+	build.AllowedMachines = []string{"linux"}
+	fallback := r.queue(t, build)
+	r.plan(t)
+	if got := linux.start(t); got.Job != fallback.ID {
+		t.Fatalf("expected the job without an allowed Mac, got %+v", got)
+	}
+	mac.Sample.DarwinJobsTaken = 0
+	mac.report(t)
+	r.plan(t)
+	if got := mac.start(t); got.Job != j.ID {
+		t.Fatalf("expected the Xcode job on the Mac, got %+v", got)
 	}
 }
 

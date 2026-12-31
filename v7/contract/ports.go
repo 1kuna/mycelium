@@ -852,6 +852,7 @@ type Overrides struct {
 	Inputs      map[string]string
 
 	RequireOSReason bool
+	NoToolHints     bool
 }
 
 // FileSweep is the two-stage retention interface for a single writer.

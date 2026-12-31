@@ -2125,13 +2125,9 @@ func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.Prefe
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
 	v = v.ForInventory(mv.Inventory)
-	// A fallback route keeps its ordinary environment. Activate optional
-	// tools only where this grant's lane verified the whole set.
-	placed := v
-	placed.Target = a.Target
-	if !placed.HasToolHints(mv.Inventory) {
-		v.ToolHints = nil
-	}
+	// Only activate optional tools that this grant's lane verified.
+	lane, _ := mv.Inventory.Lane(a.Target)
+	v.ToolHints = slices.DeleteFunc(slices.Clone(v.ToolHints), func(tool string) bool { return !slices.Contains(lane.Tools, tool) })
 	s := j.Spec
 	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{
