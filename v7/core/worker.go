@@ -9,7 +9,6 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -1661,13 +1660,8 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
-		case r.Success && q.outputDirectoryConflict(j, &r):
+		case r.Success && checkReference(j.Spec.Reference, &r):
 			outcome = contract.OutcomeJobFault
-		case r.Success && !matchesReference(j.Spec.Reference, r.Outputs):
-			outcome = contract.OutcomeJobFault
-			r.Success, r.ExitCode = false, nil
-			r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch",
-				Reason: "result differs from the project reference, check the command, inputs and expected output"}
 		case r.Success && q.formWithdrawn(j, a):
 			outcome = contract.OutcomePlanned // it finished before its stop arrived, so it runs again as written
 			r.Success, r.Outputs = false, nil
@@ -1688,78 +1682,21 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 	})
 }
 
-// Check exact-file uses at settlement, so a dependency submitted while
-// the producer was running is covered without changing the launch protocol.
-func (q *Queue) outputDirectoryConflict(j *store.Job, r *contract.AttemptResult) bool {
-	var directories map[string]bool
-	for name := range j.Spec.Outputs {
-		if !strings.ContainsAny(name, "*?[") && !strings.HasSuffix(name, "/") && outputDirectory(r.Outputs, name) {
-			if directories == nil {
-				directories = map[string]bool{}
-			}
-			directories[name] = true
-		}
-	}
-	if len(directories) == 0 {
-		return false
-	}
-	conflict := ""
-	useFile := func(name string) {
-		if directories[name] && (conflict == "" || name < conflict) {
-			conflict = name
-		}
-	}
-	for name := range j.Spec.Reference {
-		useFile(name)
-	}
-	for _, c := range q.jobs {
-		if !waitingForDependency(c) {
+// Complete has verified these output identities outside the transaction.
+func checkReference(want contract.FileManifest, r *contract.AttemptResult) bool {
+	for name, ref := range want {
+		if r.Outputs[name].SameBytes(ref) {
 			continue
 		}
-		a := c.Spec.After
-		switch {
-		case j.Parent == "" && a.Job == j.ID, j.Parent != "" && a.Job == j.Parent && a.Piece == j.Piece:
-			for _, source := range a.Outputs {
-				useFile(source)
-			}
-		case j.Parent != "" && a.Job == j.Parent && a.Piece == "":
-			for _, source := range a.Outputs {
-				if name, ok := strings.CutPrefix(source, j.Piece+"/"); ok {
-					useFile(name)
-				}
-			}
+		reason := "result differs from the project reference, check the command, inputs and expected output"
+		if outputDirectory(r.Outputs, name) {
+			reason = fmt.Sprintf("output %q is a directory, but the project reference requires a single file", name)
 		}
-	}
-	if conflict == "" {
-		return false
-	}
-	r.Success, r.Outputs = false, nil
-	r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "output_contract",
-		Reason: fmt.Sprintf("the command exited with code 0, but its declared output %q can't be kept: a single file is required. To keep the directory, declare %q with its trailing slash and change the file binding or reference", conflict, conflict+"/")}
-	return true
-}
-
-func outputDirectory(outputs contract.FileManifest, name string) bool {
-	if _, file := outputs[name]; file {
-		return false
-	}
-	for output := range outputs {
-		if strings.HasPrefix(output, name+"/") {
-			return true
-		}
+		r.Success, r.ExitCode = false, nil
+		r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch", Reason: reason}
+		return true
 	}
 	return false
-}
-
-// Complete has verified these output identities outside the transaction.
-// Comparing the named refs never opens files under the queue lock.
-func matchesReference(want, got contract.FileManifest) bool {
-	for name, ref := range want {
-		if !got[name].SameBytes(ref) {
-			return false
-		}
-	}
-	return true
 }
 
 // Complete can release the attempt before its reply reaches the worker.

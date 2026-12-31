@@ -1027,6 +1027,19 @@ func (a *accepted) count(c *store.Job) {
 
 const missingOutput = "producer has no accepted output "
 
+func outputDirectory(outputs contract.FileManifest, name string) bool {
+	if _, file := outputs[name]; file {
+		return false
+	}
+	prefix := name + "/"
+	for output := range outputs {
+		if strings.HasPrefix(output, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolve settles a waiting consumer from its producer's state as this write
 // sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
 // inputs, failed upstream_failed when the producer will never deliver,
@@ -1074,10 +1087,11 @@ func (q *Queue) resolve(w *txn, id string) {
 	files := contract.FileManifest{}
 	for _, local := range slices.Sorted(maps.Keys(a.Outputs)) {
 		source := a.Outputs[local]
-		ref, ok := u.outputs[source]
+		name := u.outputPrefix + source
+		ref, ok := u.outputs[name]
 		if !ok {
 			reason := missingOutput + source
-			if outputDirectory(u.outputs, source) {
+			if outputDirectory(u.outputs, name) {
 				reason = fmt.Sprintf("producer output %q is a directory, but this input needs a single file", source)
 			}
 			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", reason)
@@ -1153,13 +1167,14 @@ func rebuiltResult(job string, made []contract.RebuiltBy) string {
 // edge is what an `after:` edge sees of its producer (the job, or the one
 // piece it selects) as of a write.
 type edge struct {
-	waiting   bool // the producer may still deliver
-	state     contract.JobState
-	cancelled bool
-	exec      contract.AttemptRef
-	outputs   contract.FileManifest // accepted outputs by the names the edge maps
-	rebuilt   []contract.RebuiltBy  // what rebuilt programs made of them
-	kept      *time.Time            // when retention last renewed them; nil while a live parent holds them
+	waiting      bool // the producer may still deliver
+	state        contract.JobState
+	cancelled    bool
+	exec         contract.AttemptRef
+	outputs      contract.FileManifest // accepted outputs
+	outputPrefix string                // tallied pieces share the parent manifest
+	rebuilt      []contract.RebuiltBy  // what rebuilt programs made of them
+	kept         *time.Time            // when retention last renewed them; nil while a live parent holds them
 }
 
 // upstream reads an edge's producer from memory: this write, the live jobs
@@ -1217,13 +1232,8 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 		t, ok = q.pieces[p.ID]
 	}
 	if end, done := t.ends[a.Piece]; ok && done {
-		out := contract.FileManifest{}
-		for _, source := range a.Outputs {
-			if ref, ok := t.files[a.Piece+"/"+source]; ok {
-				out[source] = ref
-			}
-		}
-		return edge{state: end.state, cancelled: end.cancelled, exec: end.exec, outputs: out, rebuilt: end.rebuilt, kept: kept(end.at)}
+		return edge{state: end.state, cancelled: end.cancelled, exec: end.exec, outputs: t.files,
+			outputPrefix: a.Piece + "/", rebuilt: end.rebuilt, kept: kept(end.at)}
 	}
 	if !p.State.Terminal() {
 		return edge{waiting: true}

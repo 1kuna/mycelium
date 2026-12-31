@@ -1377,53 +1377,64 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	}
 }
 
-func TestDirectoryOutputNeedsNoSingleFileConsumer(t *testing.T) {
+func TestDirectoryOutputKeepsProducerResult(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"owner only", "late consumer", "waiting consumer", "piece consumer", "gather consumer", "reference"} {
-		t.Run(mode, func(t *testing.T) {
-			e := newEnv(t)
-			producer := spec("report")
-			producer.Outputs = map[string]string{"report": "results"}
-			if mode == "piece consumer" || mode == "gather consumer" {
-				producer.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}}}
-			}
-			e.blobs.add(ref(1), ref(2))
-			if mode == "reference" {
-				producer.Reference = contract.FileManifest{"report": ref(2)}
-			}
-			p := e.submit(producer)
-			attempt := e.start("m1", "s1")
-			use := spec("use")
-			use.After = &contract.PieceDependency{Job: p.ID, Outputs: map[string]string{"input": "report"}}
-			switch mode {
-			case "piece consumer":
-				use.After.Piece = "a"
-			case "gather consumer":
-				use.After.Outputs["input"] = "a/report"
-			}
-			waiting := strings.HasSuffix(mode, "consumer") && mode != "late consumer"
-			if waiting {
-				e.submit(use) // the worker already has its grant
-			}
-			must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
-			got := e.job(attempt.Job)
-			if waiting || mode == "reference" {
-				if got.State != contract.StateFailed || got.DiagnosticCode != "output_contract" ||
-					!strings.Contains(got.Reason, "single file is required") || len(got.OutputRefs) != 0 {
-					t.Fatalf("required file: %+v", got)
-				}
-				return
-			}
-			if got.State != contract.StateSucceeded || got.OutputRefs["report/summary"] != ref(1) {
-				t.Fatalf("directory result: %+v", got)
-			}
-			if mode == "late consumer" {
-				c := e.submit(use)
-				if got := e.job(c.ID); got.State != contract.StateFailed || !strings.Contains(got.Reason, "is a directory") {
-					t.Fatalf("late consumer: %+v", got)
-				}
-			}
-		})
+	e := newEnv(t)
+	producer := spec("report")
+	producer.Outputs = map[string]string{"report": "results"}
+	producer.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	e.blobs.add(ref(1))
+	p := e.submit(producer)
+	complete := func(attempt contract.AttemptRef) {
+		t.Helper()
+		must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
+	}
+	first := e.start("m1", "s1")
+	complete(first)
+	pieces := []string{"a", "b"}
+	if first.Job == p.FanOut.Children[1] {
+		pieces = []string{"b", "a"}
+	}
+
+	pieceUse := spec("use-piece")
+	pieceUse.After = &contract.PieceDependency{Job: p.ID, Piece: pieces[0], Outputs: map[string]string{"input": "report"}}
+	checkFailedBinding := func(id string) {
+		t.Helper()
+		got := e.job(id)
+		if got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" || got.Starts != 0 ||
+			!strings.Contains(got.Reason, "is a directory") {
+			t.Fatalf("file binding to a directory: %+v", got)
+		}
+	}
+	checkFailedBinding(e.submit(pieceUse).ID)
+
+	gather := spec("gather")
+	gather.After = &contract.PieceDependency{Job: p.ID, Outputs: map[string]string{"first": "a/report", "second": "b/report"}}
+	waiting := e.submit(gather)
+	complete(e.start("m1", "s1"))
+	checkFailedBinding(waiting.ID)
+
+	got := e.job(p.ID)
+	if got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 ||
+		got.OutputRefs["a/report/summary"] != ref(1) || got.OutputRefs["b/report/summary"] != ref(1) {
+		t.Fatalf("producer folders were not kept: %+v", got)
+	}
+}
+
+func TestDirectoryOutputDoesNotMatchFileReference(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	producer := spec("report")
+	producer.Outputs = map[string]string{"report": "results"}
+	producer.Reference = contract.FileManifest{"report": ref(2)}
+	e.blobs.add(ref(1), ref(2))
+	p := e.submit(producer)
+	attempt := e.start("m1", "s1")
+	must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
+	got := e.job(p.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != "reference_mismatch" ||
+		!strings.Contains(got.Reason, "reference requires a single file") || len(got.OutputRefs) != 0 {
+		t.Fatalf("file reference to a directory: %+v", got)
 	}
 }
 
