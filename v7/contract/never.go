@@ -60,6 +60,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return j.Closed[m.ID], ""
 	case slices.Contains(j.Excluded, m.ID):
 		return "its author excluded it", ""
+	case inv.CPUQuota > 0 && inv.CPUQuota < 1:
+		return fmt.Sprintf("its CPU quota is %.3g cores; placement needs at least one whole core", inv.CPUQuota), ""
 	case v.MinCPUCores > inv.LogicalCPUs:
 		return fmt.Sprintf("it needs at least %d cores", v.MinCPUCores), ""
 	case !v.LeavesPin() && j.PinHost != "" && j.PinHost != m.ID:

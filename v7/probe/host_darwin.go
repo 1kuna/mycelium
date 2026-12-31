@@ -222,13 +222,17 @@ func allowSleep() { C.myce_allow_sleep() }
 
 // devices are the Apple silicon GPU: one unified Metal device whose memory
 // is the machine's RAM (one pool, never counted twice).
-func devices(ctx context.Context, ram uint64) ([]contract.Device, error) {
+func devices(ctx context.Context) ([]contract.Device, error) {
 	if goruntime.GOARCH != "arm64" {
 		return nil, nil
 	}
 	out, err := exec.CommandContext(ctx, "/usr/sbin/system_profiler", "SPDisplaysDataType", "-json").Output()
 	if err != nil {
 		return nil, fmt.Errorf("probe: system_profiler: %w", err)
+	}
+	ram, err := totalRAM()
+	if err != nil {
+		return nil, err
 	}
 	return readMetalDevices(out, ram, osVersion())
 }

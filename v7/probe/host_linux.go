@@ -57,44 +57,22 @@ func readMeminfo(r io.Reader) (map[string]uint64, error) {
 	return out, nil
 }
 
-func jobRAM(slice string) (uint64, error) {
+func totalRAM() (uint64, error) {
 	m, err := meminfo()
 	if err != nil {
 		return 0, err
 	}
 	if total := m["MemTotal"]; total != 0 {
-		groups, err := runtime.JobCgroups(slice)
-		if err != nil {
-			return 0, err
-		}
-		p, _, err := limitMemory(contract.Pool{CapacityBytes: total}, groups, false)
-		return p.CapacityBytes, err
+		return total, nil
 	}
 	return 0, errors.New("probe: /proc/meminfo has no usable MemTotal")
 }
 
 func hostMemory() (contract.Pool, error) {
-	p, _, err := scopedMemory("")
-	return p, err
-}
-
-func scopedMemory(slice string) (contract.Pool, string, error) {
 	m, err := meminfo()
 	if err != nil {
-		return contract.Pool{}, "", err
+		return contract.Pool{}, err
 	}
-	p, err := procMemory(m)
-	if err != nil {
-		return contract.Pool{}, "", err
-	}
-	groups, err := runtime.JobCgroups(slice)
-	if err != nil {
-		return contract.Pool{}, "", err
-	}
-	return limitMemory(p, groups, true)
-}
-
-func procMemory(m map[string]uint64) (contract.Pool, error) {
 	avail, ok := m["MemAvailable"]
 	if !ok {
 		return contract.Pool{}, errors.New("probe: /proc/meminfo has no MemAvailable")
@@ -113,45 +91,12 @@ func procMemory(m map[string]uint64) (contract.Pool, error) {
 	return pool, nil
 }
 
-func readCPU(cpus string) (uint64, uint64, error) {
+func readCPU() (uint64, uint64, error) {
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return 0, 0, err
 	}
-	if cpus == "" {
-		return readCPUTicks(data)
-	}
-	return readCPUList(data, cpus)
-}
-
-func readCPUList(data []byte, cpus string) (busy, total uint64, err error) {
-	wanted := map[string]bool{}
-	for part := range strings.SplitSeq(cpus, ",") {
-		first, last, _ := strings.Cut(part, "-")
-		a, _ := strconv.Atoi(first)
-		b := a
-		if last != "" {
-			b, _ = strconv.Atoi(last)
-		}
-		for n := a; n <= b; n++ {
-			wanted["cpu"+strconv.Itoa(n)] = true
-		}
-	}
-	for line := range strings.Lines(string(data)) {
-		key, _, _ := strings.Cut(line, " ")
-		if wanted[key] {
-			b, t, err := readCPUTicks([]byte("cpu" + line[len(key):]))
-			if err != nil {
-				return 0, 0, err
-			}
-			busy, total = busy+b, total+t
-			delete(wanted, key)
-		}
-	}
-	if len(wanted) > 0 {
-		return 0, 0, errors.New("probe: missing CPU counters for the job CPU set")
-	}
-	return busy, total, nil
+	return readCPUTicks(data)
 }
 
 func readCPUTicks(data []byte) (uint64, uint64, error) {
@@ -261,7 +206,7 @@ func pciGPUs() []pciGPU {
 // devices lists CUDA cards (selectors in PCI order, as CUDA_DEVICE_ORDER=
 // PCI_BUS_ID numbers them) and discrete Xe cards (Level Zero's PCI order).
 // A card the driver can't describe is listed with its fault.
-func devices(ctx context.Context, ram uint64) ([]contract.Device, error) {
+func devices(ctx context.Context) ([]contract.Device, error) {
 	gpus := pciGPUs()
 	var out []contract.Device
 	var nvidia []pciGPU
@@ -276,20 +221,16 @@ func devices(ctx context.Context, ram uint64) ([]contract.Device, error) {
 			}
 		}
 	}
-	private := (len(nvidia) > 0 || len(intel) > 0) && privateDevices()
 	if len(nvidia) > 0 {
 		info, err := nvidiaQuery(ctx, "pci.bus_id,uuid,name,memory.total,driver_version")
-		mapped := map[string]bool{}
-		visible := 0
+		nodes, _ := filepath.Glob("/dev/nvidia[0-9]*")
+		if err != nil && len(nodes) == 0 && privateDevices() {
+			nvidia = nil // the host's PCI listing can survive a private /dev
+		}
+		ram, _ := totalRAM()
 		for i, g := range nvidia {
+			d := contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Selector: strconv.Itoa(i), Identity: g.addr}
 			row, ok := info[g.addr]
-			node := runtime.NVIDIADeviceNode(g.addr)
-			if !ok && !cudaDevicePresent(node, private) {
-				continue
-			}
-			mapped[node] = true
-			d := contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Selector: strconv.Itoa(visible), Identity: g.addr}
-			visible++
 			switch {
 			case err != nil:
 				d.Fault = "driver_unavailable"
@@ -305,34 +246,16 @@ func devices(ctx context.Context, ram uint64) ([]contract.Device, error) {
 			}
 			out = append(out, d)
 		}
-		// A broken driver can hide the PCI-to-minor mapping. Report the
-		// exposed device nodes without guessing which PCI cards they are.
-		if private && err != nil {
-			nodes, _ := filepath.Glob("/dev/nvidia[0-9]*")
-			for _, node := range nodes {
-				name := filepath.Base(node)
-				if _, err := strconv.ParseUint(strings.TrimPrefix(name, "nvidia"), 10, 32); err == nil && !mapped[node] && cudaDevicePresent(node, true) {
-					out = append(out, contract.Device{ID: "cuda:" + name, Platform: "cuda", Fault: "driver_unavailable"})
-				}
-			}
-		}
 	}
-	visible := 0
 	for i, g := range intel {
 		if g.driver != "xe" {
-			visible++ // i915 cards can still have a Level Zero ordinal
 			continue
 		}
 		total, _, err := xeMemory(g.addr)
-		if private && errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.EPERM) {
-			continue
-		}
-		selector := strconv.Itoa(visible)
-		visible++
 		if err == nil && total == 0 {
 			continue // integrated: no VRAM, not an XPU card
 		}
-		d := contract.Device{ID: "xpu:" + strconv.Itoa(i), Platform: "xpu", Selector: selector, Identity: g.addr, MemoryBytes: total,
+		d := contract.Device{ID: "xpu:" + strconv.Itoa(i), Platform: "xpu", Selector: strconv.Itoa(i), Identity: g.addr, MemoryBytes: total,
 			Fingerprint: readTrim(filepath.Join("/sys/bus/pci/devices", g.addr, "device")) + " xe " + osVersion()}
 		if err != nil {
 			d.Fault = "memory_unreadable"
@@ -342,28 +265,14 @@ func devices(ctx context.Context, ram uint64) ([]contract.Device, error) {
 	return out, nil
 }
 
-// A PCI function can be visible in sysfs while its device nodes are
-// withheld by the container or service. Keep other driver failures visible.
-func cudaDevicePresent(path string, private bool) bool {
-	if path == "" {
-		return !private // PCI alone can describe a broken card on the host
-	}
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
-	if err == nil {
-		unix.Close(fd)
-	}
-	return !(private && errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.EPERM))
-}
-
-// devtmpfs is the kernel's device view. Docker and systemd PrivateDevices
-// supply a separate tmpfs; an absent node there is evidence of isolation.
+// A separate tmpfs at /dev is how containers and PrivateDevices hide host nodes.
 func privateDevices() bool {
-	b, _ := os.ReadFile("/proc/self/mountinfo")
-	for line := range strings.Lines(string(b)) {
-		pre, post, _ := strings.Cut(line, " - ")
-		f := strings.Fields(pre)
-		if len(f) > 4 && f[4] == "/dev" {
-			return strings.HasPrefix(post, "tmpfs ")
+	data, _ := os.ReadFile("/proc/self/mountinfo")
+	for line := range strings.Lines(string(data)) {
+		mount, kind, _ := strings.Cut(line, " - ")
+		fields := strings.Fields(mount)
+		if len(fields) > 4 && fields[4] == "/dev" {
+			return strings.HasPrefix(kind, "tmpfs ")
 		}
 	}
 	return false
@@ -444,11 +353,8 @@ func deviceFree(ctx context.Context, devs []contract.Device) (map[string]uint64,
 // DRM_XE_DEVICE_QUERY_MEM_REGIONS) through the card's render node.
 func xeMemory(pci string) (total, used uint64, err error) {
 	nodes, _ := filepath.Glob(filepath.Join("/sys/bus/pci/devices", pci, "drm", "renderD*"))
-	if len(nodes) == 0 {
-		return 0, 0, fmt.Errorf("probe: xe render node unavailable: %w", os.ErrNotExist)
-	}
-	if len(nodes) > 1 {
-		return 0, 0, errors.New("probe: multiple xe render nodes")
+	if len(nodes) != 1 {
+		return 0, 0, errors.New("probe: xe render node unavailable")
 	}
 	fd, err := unix.Open("/dev/dri/"+filepath.Base(nodes[0]), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -506,7 +412,6 @@ func ownerSignals(ctx context.Context) owner {
 type pressureReading struct {
 	file  *os.File
 	until time.Time
-	scope string
 }
 
 func (p *pressureReading) close() {
@@ -527,31 +432,16 @@ const (
 // full-stall threshold illustrated in the PSI documentation, in its shortest
 // unprivileged window (2 s). The average and total also count brief stalls
 // that occur with ample RAM.
-func openPressure() pressureReading { return openPressureAt("") }
-
-func openPressureAt(scope string) pressureReading {
-	path := "/proc/pressure/memory"
-	if scope != "" {
-		path = filepath.Join(scope, "memory.pressure")
-	}
-	p := pressureReading{scope: scope}
-	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
+func openPressure() pressureReading {
+	f, err := os.OpenFile("/proc/pressure/memory", os.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return p
+		return pressureReading{}
 	}
 	if _, err := fmt.Fprintf(f, "full %d %d\n", pressureStall.Microseconds(), pressureWindow.Microseconds()); err != nil {
 		f.Close()
-		return p
+		return pressureReading{}
 	}
-	p.file = f
-	return p
-}
-
-func (p *pressureReading) use(scope string) {
-	if scope != p.scope {
-		p.close()
-		*p = openPressureAt(scope)
-	}
+	return pressureReading{file: f}
 }
 
 func (p *pressureReading) read(now time.Time) bool {

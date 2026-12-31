@@ -48,13 +48,11 @@ measure of room: they include idle applications' memory and miss active file
 cache. The macOS pressure level compares compressed memory with the rest of
 RAM, so unlike a Linux stall event it does describe a shortage.
 
-For a Linux worker under a visible cgroup v2 memory limit, capacity is
-bounded by the tightest hard limit in the jobs' hierarchy. Free memory
-is the smaller of host availability and headroom across the jobs group
-and its ancestors, including their throttling thresholds. Cgroup headroom
-charges file cache because the counters cannot show which cache is
-protected from reclaim. The worker's configured reserve applies to the
-resulting pool.
+On Linux, readable cgroup v2 limits can reduce the host RAM offer. Free
+memory is bounded by host availability and by the jobs group's headroom
+at each visible ancestor. Headroom credits clean active and inactive file
+cache. The probe uses the worker's group while the jobs group is absent
+and reports unreadable measurements in status.
 
 Before sending a start, the queue rechecks the pools named in the grant
 against the worker's current sample and the commitments ahead of it.

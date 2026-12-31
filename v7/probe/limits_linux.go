@@ -10,161 +10,114 @@ import (
 	"strconv"
 	"strings"
 
-	"golang.org/x/sys/unix"
-
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
 )
 
-const unlimited = ^uint64(0)
+func resourcesFor(slice string, ram contract.Pool, live bool) resources {
+	groups, note := runtime.JobCgroups(slice)
+	return limitResources(ram, goruntime.NumCPU(), groups, note, live)
+}
 
-// readControl is a seam for exercising read failures on a running probe.
-var readControl = os.ReadFile
-
-func groupControl(group, file string) (string, error) {
-	data, err := readControl(filepath.Join(group, file))
-	if err == nil {
-		value := strings.TrimSpace(string(data))
-		if value == "" {
-			return "", errors.New("probe: empty cgroup control " + file)
+// Start with the host readings. An unreadable controller can't prevent the
+// worker from registering or reporting what it can still measure.
+func limitResources(ram contract.Pool, cores int, groups []string, note string, live bool) resources {
+	r := resources{ram: ram, cores: cores}
+	hostRawFree := ram.FreeBytes - min(ram.FreeBytes, ram.ReclaimableBytes)
+	rawFree := hostRawFree
+	var missing []string
+	read := func(group, name string) string {
+		value, err := os.ReadFile(filepath.Join(group, name))
+		text := strings.TrimSpace(string(value))
+		if err == nil && text == "" || err != nil && !errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, name)
 		}
-		return value, nil
+		return text
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	// A controller not delegated here still constrains jobs at its parent.
-	// Treat a missing expected control file as a failure rather than "max".
-	controllers, listErr := os.ReadFile(filepath.Join(group, "cgroup.controllers"))
-	if listErr != nil {
-		return "", listErr
-	}
-	controller, _, _ := strings.Cut(file, ".")
-	if !slices.Contains(strings.Fields(string(controllers)), controller) {
-		return "", nil
-	}
-	if _, typeErr := os.Stat(filepath.Join(group, "cgroup.type")); errors.Is(typeErr, os.ErrNotExist) {
-		return "", nil // controller files with limits do not exist at the real root
-	}
-	return "", err
-}
-
-func groupLimit(group, file string) (uint64, error) {
-	value, err := groupControl(group, file)
-	if err != nil {
-		return 0, err
-	}
-	if value == "" || value == "max" {
-		return unlimited, nil
-	}
-	return strconv.ParseUint(value, 10, 64)
-}
-
-// limitMemory bounds the host pool by the hard ceiling and headroom at each
-// visible ancestor. The usage at a looser parent can include other services.
-// A high limit throttles allocation and bounds live room, but isn't a hard cap.
-func limitMemory(p contract.Pool, groups []string, live bool) (contract.Pool, string, error) {
-	var scope string
-	capacity := p.CapacityBytes
-	if capacity == 0 {
-		capacity = unlimited // missing MemTotal, still honor a known group limit
-	}
-	rawHost := p.FreeBytes - min(p.FreeBytes, p.ReclaimableBytes)
 	for _, group := range groups {
-		hard, err := groupLimit(group, "memory.max")
-		if err != nil {
-			return contract.Pool{}, group, fmt.Errorf("probe: memory.max: %w", err)
+		if value := read(group, "cpuset.cpus.effective"); value != "" {
+			if count := cpuCount(value); count > 0 {
+				r.cores = min(r.cores, count)
+			}
 		}
-		capacity = min(capacity, hard)
+		if value := read(group, "cpu.max"); value != "" {
+			q, period, ok := strings.Cut(value, " ")
+			quota, qe := strconv.ParseUint(q, 10, 64)
+			p, pe := strconv.ParseUint(strings.TrimSpace(period), 10, 64)
+			switch {
+			case ok && q == "max":
+			case !ok || qe != nil || pe != nil || quota == 0 || p == 0:
+				missing = append(missing, "cpu.max")
+			default:
+				cap := float64(quota) / float64(p)
+				if cap < float64(cores) && (r.quota == 0 || cap < r.quota) {
+					r.quota = cap
+					r.cores = min(r.cores, int(cap))
+				}
+			}
+		}
+		value := read(group, "memory.max")
+		if value == "" || value == "max" {
+			continue
+		}
+		limit, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			missing = append(missing, "memory.max")
+			continue
+		}
+		r.ram.CapacityBytes = min(r.ram.CapacityBytes, limit)
 		if !live {
 			continue
 		}
-		high, err := groupLimit(group, "memory.high")
+		used, err := strconv.ParseUint(read(group, "memory.current"), 10, 64)
 		if err != nil {
-			return contract.Pool{}, group, fmt.Errorf("probe: memory.high: %w", err)
-		}
-		limit := min(hard, high)
-		if limit == unlimited {
+			missing = append(missing, "memory.current")
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(group, "memory.current"))
+		stats, err := runtime.CgroupCounters(group, "memory.stat")
 		if err != nil {
-			return contract.Pool{}, group, fmt.Errorf("probe: memory.current: %w", err)
+			missing = append(missing, "memory.stat")
+			continue
 		}
-		used, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
-		if err != nil {
-			return contract.Pool{}, group, fmt.Errorf("probe: memory.current: %w", err)
-		}
-		// File-cache counters don't say which bytes the kernel can reclaim
-		// under this group, particularly with protected descendants.
-		if free := limit - min(limit, used); free <= p.FreeBytes {
-			p.FreeBytes, scope = free, group
-			p.ReclaimableBytes = free - min(free, rawHost)
-			p.ReleasableBytes = min(p.ReleasableBytes, p.ReclaimableBytes)
-		}
+		// File LRUs exclude shmem and unevictable pages. Dirty and writeback
+		// pages cannot be reclaimed at once. Don't credit those as headroom.
+		file := contract.AddBytes(stats["active_file"], stats["inactive_file"])
+		clean := file - min(file, contract.AddBytes(stats["file_dirty"], stats["file_writeback"]))
+		usedWithoutCache := used - min(used, clean)
+		r.ram.FreeBytes = min(r.ram.FreeBytes, limit-min(limit, usedWithoutCache))
+		rawFree = min(rawFree, limit-min(limit, used))
 	}
-	if capacity != unlimited {
-		p.CapacityBytes = capacity
+	if r.ram.FreeBytes != ram.FreeBytes || rawFree != hostRawFree {
+		r.ram.ReclaimableBytes = r.ram.FreeBytes - min(r.ram.FreeBytes, rawFree)
+		r.ram.ReleasableBytes = min(ram.ReleasableBytes, r.ram.ReclaimableBytes)
 	}
-	return p, scope, nil
+	if len(missing) != 0 {
+		slices.Sort(missing)
+		if note != "" {
+			note += "; "
+		}
+		note += "could not read cgroup " + strings.Join(slices.Compact(missing), ", ") + "; using readable limits and host readings"
+	}
+	if r.quota > 0 && r.quota < 1 {
+		if note != "" {
+			note += "; "
+		}
+		note += fmt.Sprintf("CPU quota %.3g cores is below the one-core scheduling minimum", r.quota)
+	}
+	r.warning = note
+	return r
 }
 
-func localCPU(slice string) (cpuSource, error) {
-	groups, err := runtime.JobCgroups(slice)
-	if err != nil {
-		return cpuSource{}, err
-	}
-	cores := goruntime.NumCPU()
-	var selected string
-	if slice != "" {
-		for _, group := range groups {
-			allowed, err := groupControl(group, "cpuset.cpus.effective")
-			if err != nil {
-				return cpuSource{}, err
-			}
-			if selected = allowed; selected != "" {
-				break
-			}
-		}
-	} else {
-		var affinity unix.CPUSet
-		if unix.SchedGetaffinity(0, &affinity) == nil && affinity.Count() > 0 {
-			cores = affinity.Count()
-			if all := readTrim("/sys/devices/system/cpu/online"); all == "" || countCPUList(all) != cores {
-				var cpus []string
-				for cpu := 0; cpu < len(affinity)*64; cpu++ {
-					if affinity.IsSet(cpu) {
-						cpus = append(cpus, strconv.Itoa(cpu))
-					}
-				}
-				selected = strings.Join(cpus, ",")
-			}
-		}
-	}
-	if selected != "" {
-		cores = countCPUList(selected)
-		if cores == 0 {
-			return cpuSource{}, errors.New("probe: invalid job CPU set")
-		}
-		if selected == readTrim("/sys/devices/system/cpu/online") {
-			selected = ""
-		}
-	}
-	source, err := limitedCPU(cores, groups)
-	source.cpus = selected
-	return source, err
-}
-
-func countCPUList(list string) int {
+func cpuCount(list string) int {
 	count := 0
 	for part := range strings.SplitSeq(list, ",") {
-		first, last, ranged := strings.Cut(part, "-")
+		first, last, rangeSet := strings.Cut(part, "-")
 		a, err := strconv.Atoi(first)
 		if err != nil || a < 0 {
 			return 0
 		}
 		b := a
-		if ranged {
+		if rangeSet {
 			b, err = strconv.Atoi(last)
 			if err != nil || b < a {
 				return 0
@@ -173,51 +126,4 @@ func countCPUList(list string) int {
 		count += b - a + 1
 	}
 	return count
-}
-
-func limitedCPU(cores int, groups []string) (cpuSource, error) {
-	source := cpuSource{cores: cores}
-	bandwidth := float64(cores)
-	for _, group := range groups {
-		value, err := groupControl(group, "cpu.max")
-		if err != nil {
-			return cpuSource{}, err
-		}
-		if value == "" {
-			continue
-		}
-		fields := strings.Fields(value)
-		if len(fields) != 2 {
-			return cpuSource{}, errors.New("probe: malformed cpu.max")
-		}
-		if fields[0] == "max" {
-			continue
-		}
-		quota, qerr := strconv.ParseUint(fields[0], 10, 64)
-		period, perr := strconv.ParseUint(fields[1], 10, 64)
-		if qerr != nil || perr != nil || quota == 0 || period == 0 {
-			return cpuSource{}, errors.New("probe: malformed cpu.max")
-		}
-		if have := float64(quota) / float64(period); have <= bandwidth {
-			source.group, bandwidth = group, have
-		}
-	}
-	if source.group != "" {
-		source.cores = max(1, int(bandwidth))
-		source.bandwidth = bandwidth
-	}
-	return source, nil
-}
-
-func (s cpuSource) ticks() (uint64, uint64, error) {
-	if s.group == "" {
-		return readCPU(s.cpus)
-	}
-	stat, err := runtime.CgroupCounters(s.group, "cpu.stat")
-	busy, ok := stat["usage_usec"]
-	if err != nil || !ok {
-		return 0, 0, errors.New("probe: cgroup CPU usage unavailable")
-	}
-	awake, _ := clocks()
-	return busy, uint64(float64(awake.Microseconds()) * s.bandwidth), nil
 }
