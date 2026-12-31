@@ -33,9 +33,13 @@ def package_errors(packages, required, no_test_files, allowed_skips):
             errors.append(f"{package}: expected tests with a passing package result")
         elif any(action not in ("pass", "skip") for action in tests.values()):
             errors.append(f"{package}: receipt contains an unsuccessful test")
-        elif "pass" not in tests.values():
-            unlisted = sorted(tests.keys() - allowed_skips)
-            if unlisted:
+        else:
+            # Go can report that a parent passed when every subtest skipped.
+            parents = {name.rsplit("/", 1)[0] for name in tests if "/" in name}
+            passed = any(action == "pass" and name not in parents for name, action in tests.items())
+            unlisted = sorted(name for name, action in tests.items()
+                              if action == "skip" and name not in allowed_skips)
+            if not passed and unlisted:
                 errors.append(f"{package}: every test skipped, including unlisted {', '.join(unlisted)}")
     return errors
 
