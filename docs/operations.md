@@ -1899,7 +1899,8 @@ identity, which it needed to become the queue. To make those useless:
 
 A machine that leaves gets nothing new. It deletes its copy when the queue tells
 it to. One that's cut off keeps the copy as it was then, and while its process
-still runs, the key to that copy.
+still runs, the key. Removing a machine doesn't change the key, so it opens later
+copies too. Step 4 changes it.
 
 A machine that leads has to answer as the queue within 30 seconds of its last
 progress. If its disk hangs, its port is taken or something else holds it up, it

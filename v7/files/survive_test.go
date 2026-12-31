@@ -1534,6 +1534,47 @@ func TestAVisitorKeepsNoPrivateWheel(t *testing.T) {
 	}
 }
 
+func TestAVisitorRefusesWheelFoundAfterFailedShareFlush(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.RequireSecondCopies()
+	s.Visits(func(map[string]int) bool { return false }, nil)
+	const project, data = "private", "a private wheel"
+	ref := refOf([]byte(data))
+	file := wheelFile(filepath.Join(wheelsFolder, WheelScope(project), ref.SHA256), ref.SizeBytes)
+	if err := s.putProjectWheel(t.Context(), strings.NewReader(data), filepath.Join(s.root, file.path()), ref); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("share refused the flush")
+	c.flush = func(*os.Root, string) error { return refused }
+	root, err := c.openShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	if _, err := c.saveOne(t.Context(), root, file, noPause, speed{}); !errors.Is(err, refused) {
+		t.Fatalf("initial publication should fail at the flush: %v", err)
+	}
+	if err := c.scan(t.Context(), root, noPause); err != nil {
+		t.Fatal(err)
+	}
+	if cold, ok := c.copies.cold(file.key()); !ok || cold.checked {
+		t.Fatalf("scan should find an unchecked wheel: found %v, checked %v", ok, cold.checked)
+	}
+	_, readErr := c.readCopy(t.Context(), root, file, nil)
+	if !errors.Is(readErr, refused) {
+		t.Errorf("readback should report the flush refusal: %v", readErr)
+	}
+
+	s.errands.ask([]storedFile{file}, file.SizeBytes, clock.Now())
+	clock.Advance(takesAtLeast)
+	owners := contract.Spec{Project: project}.FileOwners()
+	var refusal *contract.APIError
+	if err := s.ProtectProjectWheels(t.Context(), project, owners, []contract.FileRef{ref}); !errors.As(err, &refusal) || refusal.Code != contract.CodeFileStaysHome {
+		t.Fatalf("visitor should refuse the wheel without a durable share copy: %v", err)
+	}
+}
+
 // A helper hands back everything it took in, and what is of no use to anyone
 // holds nothing up. A queue that runs on yet another machine gets only what may
 // be there, and the rest waits for the NAS or for home.

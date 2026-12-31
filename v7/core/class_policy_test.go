@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
+	"mycelium/v7/store"
 )
 
 const classMachinePolicy = `version: 1
@@ -520,6 +522,29 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 		inputs.SharedInputs["archive"].Manifest["record"] != ref(1) || inputs.Models["model"].Repo != "fixture/tiny" {
 		t.Fatalf("wrong launch inputs: %+v", inputs)
 	}
+	writing, release, unlocked := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		e.q.mu.Lock()
+		e.q.mu.outside(func() { close(writing); <-release })
+		e.q.mu.Unlock()
+		close(unlocked)
+	}()
+	<-writing
+	read := make(chan error, 1)
+	go func() {
+		_, err := e.q.FetchPrefetch(t.Context(), r)
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		close(release)
+		<-unlocked
+		must(t, err)
+	case <-time.After(5 * time.Second):
+		close(release)
+		<-unlocked
+		t.Fatal("the prefetch waited for an unrelated decision")
+	}
 	e.q.mu.Lock()
 	delete(e.q.plan.PublicModelsOnly, report.Machine)
 	e.q.mu.Unlock()
@@ -561,6 +586,90 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 	must(t, err)
 	if _, err = e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
 		t.Fatalf("nonretaining worker fetched inputs: %v", err)
+	}
+}
+
+func TestPrefetchChecksCommittedFences(t *testing.T) {
+	for _, name := range []string{"cancel", "worker replacement", "policy change", "standby save replacement"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.q.planMu.Lock()
+			defer e.q.planMu.Unlock()
+			job := e.submit(spec("true"))
+			report := workerReport()
+			_, err := e.q.Checkin(t.Context(), report)
+			must(t, err)
+			r := contract.PrefetchRequest{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Job: job.ID}
+			e.q.mu.Lock()
+			if name == "standby save replacement" {
+				j := e.q.jobs[job.ID]
+				j.Checkpoint = &store.Checkpoint{Program: true, Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}
+				e.q.standbySaves = map[string]*store.Checkpoint{job.ID: j.Checkpoint}
+				r.Job += "@1"
+			}
+			e.q.plan.Prefetch = map[string]string{report.Machine: r.Job}
+			e.q.mu.Unlock()
+			_, err = e.q.FetchPrefetch(t.Context(), r)
+			must(t, err)
+			base := e.q.eventCursor()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			stream, err := e.q.Events(ctx, base)
+			must(t, err)
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			e.q.db.Subscribe(func(store.Commit) { <-resume })
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				switch name {
+				case "cancel":
+					_, err = e.q.Cancel(t.Context(), job.ID)
+				case "worker replacement":
+					report.Session, report.PreviousSession = "replacement", report.Session
+					_, err = e.q.Checkin(t.Context(), report)
+				case "policy change":
+					_, err = e.q.SetPolicy(t.Context(), []byte("version: 1\nprojects: {p: {allowed_machines: [peer]}}\n"), 0)
+				case "standby save replacement":
+					e.q.mu.Lock()
+					err = e.q.tx(func(w *txn) error {
+						w.job(job.ID).Checkpoint = &store.Checkpoint{Program: true, Generation: 2, Files: contract.FileManifest{contract.ProgramPart(2, 0): ref(2)}}
+						return nil
+					})
+					e.q.mu.Unlock()
+				}
+				done <- err
+			}()
+			select {
+			case event := <-stream.Events:
+				if event.Seq <= base {
+					t.Fatalf("wrong durable change: %+v", event)
+				}
+			case err := <-done:
+				t.Fatalf("the mutation returned before its durable event: %v", err)
+			case <-ctx.Done():
+				t.Fatal("the durable change was not visible in the event stream")
+			}
+			read := make(chan error, 1)
+			go func() {
+				_, err := e.q.FetchPrefetch(ctx, r)
+				read <- err
+			}()
+			select {
+			case err := <-read:
+				if !errors.Is(err, contract.ErrStale) {
+					t.Errorf("old hint after the durable event but before publication: %v", err)
+				}
+			case <-ctx.Done():
+				t.Error("prefetch waited for memory publication")
+			}
+			release()
+			must(t, <-done)
+			if _, err := e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
+				t.Fatalf("old hint after %s: %v", name, err)
+			}
+		})
 	}
 }
 

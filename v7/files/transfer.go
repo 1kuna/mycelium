@@ -87,8 +87,11 @@ func checkpointRefusal(ctx context.Context, api *contract.APIError) {
 
 func noteCheckpointRefusal(ctx context.Context, err error) {
 	var api *contract.APIError
-	if errors.As(err, &api) && api.Status == http.StatusInsufficientStorage {
-		checkpointRefusal(ctx, api)
+	if errors.As(err, &api) {
+		switch api.Code {
+		case contract.CodeFileStoreCapacity, contract.CodeFileStoreUnavailable, contract.CodeFileStaysHome:
+			checkpointRefusal(ctx, api)
+		}
 	}
 }
 

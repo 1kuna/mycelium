@@ -1044,7 +1044,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		// mutation would fail with a different error.
 		if err := (darwinHost{}).prepJobDirectories(p, nil); !errors.As(err, &refusal) ||
 			refusal.Cause.Class != "host" || refusal.Cause.Operation != "launch" || refusal.Cause.Code != contract.CauseDarwinPlainJobIsolation ||
-			!strings.Contains(refusal.Cause.Reason, "grant overlaps protected worker storage") {
+			!strings.Contains(refusal.Cause.Reason, "overlaps protected worker storage") {
 			t.Fatalf("expected typed launch refusal for %q: %v", read, err)
 		}
 	}

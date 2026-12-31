@@ -209,6 +209,7 @@ func (q *Queue) pipelineWaitReason(j *store.Job) *contract.Reason {
 	for _, id := range slices.Sorted(maps.Keys(q.plan.Reasons)) {
 		if resident := q.jobs[id]; pipelineResident(resident) && residentStageKey(resident) == residentStageKey(j) {
 			if r := q.plan.PlacementReason(id); r != nil {
+				q.displayPlacementReason(r, q.clock.Now())
 				return r
 			}
 		}

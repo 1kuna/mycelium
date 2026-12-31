@@ -228,7 +228,9 @@ func (p *publisher) Final(ctx context.Context) error {
 	p.mu.Lock()
 	p.seen = nil
 	p.mu.Unlock()
-	return p.publish(ctx, true)
+	err := p.publish(ctx, true)
+	noteCheckpointRefusal(ctx, err)
+	return err
 }
 
 // Retain moves accepted files into the ordinary cache before the attempt is
@@ -282,7 +284,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	if p.seen != nil && os.SameFile(info, p.seen) && info.ModTime().Equal(p.seen.ModTime()) && info.Size() == p.seen.Size() {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(mf, markerLimit+1))
+	data, err := io.ReadAll(uploadProgress(ctx, io.LimitReader(mf, markerLimit+1), "prepare:"+mf.Name(), 0))
 	if err != nil {
 		return err
 	}

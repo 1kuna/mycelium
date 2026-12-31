@@ -676,6 +676,7 @@ var plainReasons = map[string]string{
 	contract.ReasonPreparing:           "getting its files and tools ready",
 	contract.ReasonReleasing:           "the job before it is still stopping",
 	contract.ReasonMachineSilent:       "the computer it needs isn't answering",
+	contract.ReasonQueueDelayed:        "the queue is catching up before it can place this job",
 	contract.ReasonRetrying:            "starting again",
 	contract.ReasonUpstream:            "an earlier job has to finish first",
 	contract.ReasonDarwinRepair:        "a computer is being tidied up",

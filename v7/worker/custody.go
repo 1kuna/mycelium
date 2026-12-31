@@ -74,7 +74,9 @@ func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "cust
 
 const ledgerName = "ledger"
 
-func custodyLockPath(stateRoot string) string { return filepath.Join(stateRoot, "custody.lock") }
+const CustodyLockName = "custody.lock"
+
+func custodyLockPath(stateRoot string) string { return filepath.Join(stateRoot, CustodyLockName) }
 
 // Only one worker may take a complete inventory or start from this ledger.
 // The descriptor closes on exec; the successor inventories before check-in.

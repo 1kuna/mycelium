@@ -17,6 +17,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return j.TranslationBlocker, ""
 	}
 	inv := &m.Inventory
+	// A worker still checking its launcher can't say yet what it confines.
+	checked := !m.Sample.LauncherPending
 	lane, ok := inv.Lane(v.Target)
 	switch {
 	case j.SourceInParts && !inv.SourceParts:
@@ -48,13 +50,13 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return "its worker does not support resident stages", ""
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "its locked Pixi Node layer does not cover this system", ""
-	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
+	case checked && v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
 		return "its worker has no verified wheel images", ""
-	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
+	case checked && v.ProjectNPM() && !lane.SupportsReadOnlyCache():
 		return "it cannot protect a read-only npm cache", ""
 	case !lane.Allows(*v):
 		return "this guest runs plain commands only", ""
-	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
+	case checked && (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox", ""
 	case j.Closed[m.ID] != "": // also for a form that may leave a pin
 		return j.Closed[m.ID], ""
