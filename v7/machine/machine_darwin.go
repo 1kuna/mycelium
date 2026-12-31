@@ -135,6 +135,12 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	if args[0] == "install" {
 		return installHelper(ctx, stdin)
 	}
+	if args[0] == "reconcile" {
+		// An in-process macOS call can ignore the context. Allow time to
+		// publish status after cancellation, then end the launchd invocation.
+		watchdog := time.AfterFunc(4*time.Minute+5*time.Second, func() { os.Exit(1) })
+		defer watchdog.Stop()
+	}
 	m, err := load(ctx)
 	if err != nil {
 		return err
@@ -145,6 +151,10 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	case "restart":
 		return m.restart(ctx)
 	case "release":
+		m.uid, err = run(ctx, "/usr/bin/id", "-u", m.User)
+		if err != nil {
+			return err
+		}
 		return m.release(ctx, stdout)
 	}
 	return fmt.Errorf("unknown machine action %q", args[0])
@@ -173,11 +183,6 @@ func load(ctx context.Context) (*mac, error) {
 	if id != m.Hardware {
 		return nil, errors.New("this Mac is not the one that was dedicated; run myce dedicate here to dedicate it")
 	}
-	u, err := user.Lookup(m.User)
-	if err != nil {
-		return nil, err
-	}
-	m.uid = u.Uid
 	return &m, nil
 }
 
@@ -271,12 +276,21 @@ func escape(v string) string {
 }
 
 func (m *mac) reconcile(ctx context.Context, version string) error {
-	// An update replaced the worker: run its helper before anything else.
+	// Restore remote access before touching the worker or its login session.
+	findings := Reconcile(ctx, connectivityItems())
+	// An update replaced the worker: let its helper run the remaining checks.
 	if same, err := sameFile(m.Binary, Helper); err == nil && !same {
 		if err := installSigned(ctx, m.Binary); err == nil {
 			return syscall.Exec(Helper, os.Args, os.Environ())
 		}
 	}
+	uid, err := run(ctx, "/usr/bin/id", "-u", m.User)
+	if err != nil {
+		findings = append(findings, Finding{Name: "dedicated account", State: Failed, Detail: err.Error()})
+		_, statusErr := checkAndReport(ctx, statusPath, version, findings, nil)
+		return errors.Join(err, statusErr)
+	}
+	m.uid = uid
 	// The first check after a start can run before the automatic login.
 	_ = eventually(ctx, func() error {
 		if !m.signedIn(ctx) {
@@ -284,15 +298,39 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 		}
 		return nil
 	})
-	findings := Reconcile(ctx, m.items(ctx))
-	data, err := json.Marshal(Status{At: time.Now(), Version: version, Findings: findings})
+	findings, err = checkAndReport(ctx, statusPath, version, findings, m.items(ctx))
 	if err != nil {
 		return err
 	}
-	if err := publish(statusPath, data, 0o644); err != nil {
-		return err
-	}
 	return m.restartWhenIdle(ctx, findings)
+}
+
+func checkAndReport(ctx context.Context, path, version string, findings []Finding, items []Item) ([]Finding, error) {
+	findings = append(findings, Reconcile(ctx, items)...)
+	data, err := json.Marshal(Status{At: time.Now(), Version: version, Findings: findings})
+	if err != nil {
+		return nil, err
+	}
+	return findings, publish(path, data, 0o644)
+}
+
+func connectivityItems() []Item {
+	return []Item{
+		{Name: "Wi-Fi", Check: checkWiFi, Repair: func(ctx context.Context) error {
+			device, err := wifiDevice(ctx)
+			if err != nil {
+				return err
+			}
+			if _, err := run(ctx, "/usr/sbin/networksetup", "-setairportpower", device, "off"); err != nil {
+				return err
+			}
+			if _, err := run(ctx, "/usr/sbin/networksetup", "-setairportpower", device, "on"); err != nil {
+				return err
+			}
+			return eventually(ctx, func() error { return checkWiFi(ctx) })
+		}},
+		service("Remote Login", "com.openssh.sshd", "/System/Library/LaunchDaemons/ssh.plist", "22"),
+	}
 }
 
 func (m *mac) items(ctx context.Context) []Item {
@@ -343,20 +381,6 @@ func (m *mac) items(ctx context.Context) []Item {
 			}
 			return nil
 		}},
-		{Name: "Wi-Fi", Check: checkWiFi, Repair: func(ctx context.Context) error {
-			device, err := wifiDevice(ctx)
-			if err != nil {
-				return err
-			}
-			if _, err := run(ctx, "/usr/sbin/networksetup", "-setairportpower", device, "off"); err != nil {
-				return err
-			}
-			if _, err := run(ctx, "/usr/sbin/networksetup", "-setairportpower", device, "on"); err != nil {
-				return err
-			}
-			return eventually(ctx, func() error { return checkWiFi(ctx) })
-		}},
-		service("Remote Login", "com.openssh.sshd", "/System/Library/LaunchDaemons/ssh.plist", "22"),
 		service("Screen Sharing", "com.apple.screensharing", "/System/Library/LaunchDaemons/com.apple.screensharing.plist", "5900"),
 		{Name: "macOS restarts only when Mycelium says", Check: func(ctx context.Context) error {
 			if out, err := run(ctx, "/usr/bin/plutil", "-extract", "AutomaticallyInstallMacOSUpdates", "raw", "-o", "-", updates); err != nil || out != "false" {
@@ -377,19 +401,7 @@ func (m *mac) items(ctx context.Context) []Item {
 			_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "off")
 			return err
 		}},
-		{Name: "silence", Check: checkSound, Repair: repairSound},
 		{Name: "worker's Full Disk Access", Check: m.checkWorkerAccess, Person: addAccess + "myce", Pane: privacy},
-		{Name: "worker service", Check: func(ctx context.Context) error {
-			_, err := run(ctx, "/bin/launchctl", "print", "gui/"+m.uid+"/local.mycelium.worker")
-			return err
-		}, Repair: func(ctx context.Context) error {
-			u, err := user.Lookup(m.User)
-			if err != nil {
-				return err
-			}
-			_, err = run(ctx, "/bin/launchctl", "bootstrap", "gui/"+m.uid, filepath.Join(u.HomeDir, "Library/LaunchAgents/local.mycelium.worker.plist"))
-			return err
-		}},
 	}
 	if root := m.nasRoot(); root != "" {
 		// The remount helper is the repair and runs by itself.
@@ -411,7 +423,22 @@ func (m *mac) items(ctx context.Context) []Item {
 			return err
 		}})
 	}
-	return list
+	// Directory Services and CoreAudio can block inside the helper. Keep
+	// them behind the checks that use deadline-aware commands.
+	return append(list,
+		Item{Name: "worker service", Limit: 20 * time.Second, Check: func(ctx context.Context) error {
+			_, err := run(ctx, "/bin/launchctl", "print", "gui/"+m.uid+"/local.mycelium.worker")
+			return err
+		}, Repair: func(ctx context.Context) error {
+			u, err := user.Lookup(m.User)
+			if err != nil {
+				return err
+			}
+			_, err = run(ctx, "/bin/launchctl", "bootstrap", "gui/"+m.uid, filepath.Join(u.HomeDir, "Library/LaunchAgents/local.mycelium.worker.plist"))
+			return err
+		}},
+		Item{Name: "silence", Check: checkSound, Repair: repairSound, Limit: 20 * time.Second},
+	)
 }
 
 // nasRoot is where the worker expects the NAS; "" when it uses none.
