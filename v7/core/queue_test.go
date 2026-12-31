@@ -3125,6 +3125,45 @@ func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
 	}
 }
 
+func TestFrozenLockCoveragePersistsForNewFanOutOnly(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := spec("true")
+	s.Environment = contract.Environment{Backend: "pixi", LockFile: "pixi.lock", Files: map[string][]byte{
+		"pixi.toml": []byte("[workspace]\nplatforms = ['osx-arm64']"),
+		"pixi.lock": []byte("version: 7\nenvironments: {}\npackages: []"),
+	}}
+	oldSpec, err := s.PrepareJob()
+	must(t, err)
+	old := &store.Job{ID: "before-upgrade", Spec: oldSpec, State: contract.StateQueued, Queued: t0, WaitingSince: t0}
+	must(t, e.q.write(func(tx *store.Tx) error { return tx.PutJob(old) }))
+	e.cfg.Variants = buildenv.Variants
+	e.reopen()
+
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	job := e.submit(s)
+	linux := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
+	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
+	check := func() {
+		t.Helper()
+		e.q.mu.RLock()
+		defer e.q.mu.RUnlock()
+		for _, id := range append([]string{job.ID}, e.q.jobs[job.ID].Children...) {
+			vs := e.q.variants[id]
+			if len(vs) != 1 || vs[0].AllowsLockTarget(linux) || !vs[0].AllowsLockTarget(mac) {
+				t.Fatalf("wrong frozen coverage for %s: %+v", id, vs)
+			}
+		}
+		vs := e.q.variants[old.ID]
+		if len(vs) != 1 || !vs[0].AllowsLockTarget(linux) || !vs[0].AllowsLockTarget(mac) {
+			t.Fatalf("legacy job eligibility changed: %+v", vs)
+		}
+	}
+	check()
+	e.reopen()
+	check()
+}
+
 func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	t.Parallel()
 	for _, osName := range []string{"linux", "darwin"} {

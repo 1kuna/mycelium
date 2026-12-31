@@ -1022,6 +1022,10 @@ func (v Variant) AllowsNodeTarget(t ExecutionTarget) bool {
 	})
 }
 
+func (v Variant) AllowsLockTarget(t ExecutionTarget) bool {
+	return v.Environment == nil || allowsLockedTarget(v.Environment.LockTargets, t)
+}
+
 func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }

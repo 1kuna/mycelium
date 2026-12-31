@@ -1034,6 +1034,131 @@ func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
 	}
 }
 
+func TestResolveUsesUVLockCoverage(t *testing.T) {
+	const marker = `"platform_machine == 'arm64' and sys_platform == 'darwin'"`
+	for _, tc := range []struct {
+		name, lockHeader, class, workerData string
+		lockFile, backend                   string
+		pinned, linuxOnly, unmanaged        bool
+		want                                int
+	}{
+		{name: "uv.lock with default backend", lockHeader: "supported-markers = [" + marker + "]", want: 1},
+		{name: "uv.lock with explicit backend", backend: "uv", lockHeader: "supported-markers = [" + marker + "]", want: 1},
+		{name: "pyproject.toml with default backend", lockFile: "pyproject.toml", lockHeader: "supported-markers = [" + marker + "]", want: 1},
+		{name: "pyproject.toml with explicit backend", lockFile: "pyproject.toml", backend: "uv", lockHeader: "supported-markers = [" + marker + "]", want: 1},
+		{name: "existing explicit Mac", lockHeader: "supported-markers = [" + marker + "]", pinned: true, want: 1},
+		{name: "no Mac attached", lockHeader: "supported-markers = [" + marker + "]", linuxOnly: true},
+		{name: "resolution markers alone", lockHeader: "resolution-markers = [" + marker + "]", want: 2},
+		{name: "unrecognized marker", lockHeader: "supported-markers = [" + marker + `, "python_version >= '3.12'"]`, want: 2},
+		{name: "empty marker list", lockHeader: "supported-markers = []", want: 2},
+		{name: "no managed environment", lockHeader: "supported-markers = [" + marker + "]", unmanaged: true, want: 2},
+		{name: "production", lockHeader: "supported-markers = [" + marker + "]", class: "production", want: 2},
+		{name: "deadline", lockHeader: "supported-markers = [" + marker + "]", class: "deadline", want: 2},
+		{name: "interactive", lockHeader: "supported-markers = [" + marker + "]", class: "interactive", want: 2},
+		{name: "ephemeral", lockHeader: "supported-markers = [" + marker + "]", workerData: contract.WorkerDataEphemeral, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := fleet()
+			if tc.linuxOnly {
+				view.Machines = view.Machines[:1]
+			}
+			lock := tc.lockFile
+			if lock == "" {
+				lock = "uv.lock"
+			}
+			spec := contract.Spec{Class: tc.class, WorkerData: tc.workerData, Environment: contract.Environment{
+				Backend: tc.backend, LockFile: "env/app/" + lock, Python: "3.12",
+				Files: map[string][]byte{
+					"uv.lock":        []byte("version = 1\n" + tc.lockHeader + "\n[[package]]\nname = \"app\"\n"),
+					"pyproject.toml": []byte("[project]\nname = \"app\"\nversion = \"1.0.0\"\n"),
+				},
+			}}
+			if tc.pinned {
+				spec.Targets = []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}
+			}
+			if tc.unmanaged {
+				spec.Environment.LockFile = ""
+			}
+			body, err := json.Marshal(resolveRequest{Spec: spec})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := Resolve(t.Context(), body, view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := out.(ResolveReport)
+			if len(report.Resolved) != tc.want {
+				t.Fatalf("want %d eligible routes, got %+v", tc.want, report)
+			}
+			if tc.want == 1 && !strings.Contains(report.Resolved[0], " darwin/arm64/cpu") {
+				t.Fatalf("resolved the wrong route: %v", report.Resolved)
+			}
+			if tc.linuxOnly && (report.Hold == nil || len(report.Targets) != 1 ||
+				!strings.Contains(report.Targets[0].Reason, "frozen uv lock does not cover linux/amd64; add the platform to tool.uv.environments in pyproject.toml and run uv lock")) {
+				t.Fatalf("missing reason for no eligible worker: %+v", report)
+			}
+			if tc.linuxOnly {
+				variants, err := previewVariants(spec, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				job := contract.JobView{ID: "job", Project: "p", Class: "experiment", State: contract.StateQueued,
+					Ready: true, Queued: view.At.Add(-time.Hour), Work: "job", Variants: variants}
+				plan := planner.New().Plan(contract.Snapshot{Now: view.At, Machines: view.Machines, Jobs: []contract.JobView{job}})
+				reason := plan.Reasons[job.ID]
+				if len(plan.Starts) != 0 || reason.Code != contract.ReasonCantRunAnywhere ||
+					!strings.Contains(reason.Detail, "frozen uv lock does not cover linux/amd64; add the platform to tool.uv.environments in pyproject.toml and run uv lock") {
+					t.Fatalf("unexpected queued placement: starts=%v, reason=%+v", plan.Starts, reason)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveUsesPixiManifestCoverage(t *testing.T) {
+	const lock = "version: 7\nplatforms: [{name: native, subdir: osx-arm64}]\n" +
+		"environments: {default: {packages: {native: []}}}\npackages: []"
+	for _, tc := range []struct {
+		manifest string
+		want     int
+	}{
+		{manifest: "[workspace]\nplatforms = ['osx-arm64']", want: 1},
+		{manifest: "[project]\nplatforms = ['osx-arm64']", want: 1},
+		{manifest: "[workspace]\nplatforms = [{name = 'mac-ci', platform = 'osx-arm64', macos = '13.3'}]", want: 1},
+		{manifest: "[workspace]\nplatforms = [{name = 'mac-ci'}]", want: 2},
+		{manifest: "[workspace]\nplatforms = ['osx-arm64', 'linux-64']", want: 2},
+		{manifest: "[workspace]\nplatforms = ['osx-arm64', 'unknown']", want: 2},
+		{manifest: "[workspace]", want: 2},
+		{manifest: "[workspace", want: 2},
+	} {
+		spec := contract.Spec{Environment: contract.Environment{Backend: "pixi", LockFile: "env/app/pixi.lock",
+			Files: map[string][]byte{
+				"pixi.lock": []byte(lock),
+				"pixi.toml": []byte(tc.manifest),
+			},
+		}}
+		body, err := json.Marshal(resolveRequest{Spec: spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := Resolve(t.Context(), body, fleet())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := out.(ResolveReport)
+		if len(report.Resolved) != tc.want || tc.want == 1 && !strings.Contains(report.Resolved[0], " darwin/arm64/cpu") {
+			t.Fatalf("coverage for %q: got %v, want %d eligible routes", tc.manifest, report.Resolved, tc.want)
+		}
+		if tc.want == 1 && !slices.ContainsFunc(report.Targets, func(route ResolveTarget) bool {
+			return !route.Eligible && strings.Contains(route.Reason,
+				"frozen Pixi workspace does not cover linux/amd64; add the platform to pixi.toml and run pixi lock")
+		}) {
+			t.Fatalf("missing Pixi platform repair: %+v", report.Targets)
+		}
+	}
+}
+
 func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 	spec := contract.Spec{Environment: contract.Environment{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
 		"package.json":      []byte(`{}`),
