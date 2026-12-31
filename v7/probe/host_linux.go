@@ -23,6 +23,23 @@ import (
 	"mycelium/v7/runtime"
 )
 
+// StartupResourceWarning describes limits visible when the worker starts.
+func (*local) StartupResourceWarning(inv contract.Inventory) string {
+	cores := float64(inv.LogicalCPUs)
+	ramLimit, cpuLimit := runtime.WorkerResourceLimits(inv.RAMBytes, cores)
+	var limits []string
+	if ramLimit < inv.RAMBytes {
+		limits = append(limits, fmt.Sprintf("%g GiB RAM", float64(ramLimit)/(1<<30)))
+	}
+	if cpuLimit < cores {
+		limits = append(limits, fmt.Sprintf("%g CPU cores", cpuLimit))
+	}
+	if len(limits) == 0 {
+		return ""
+	}
+	return "Worker process's visible cgroup limits at startup: " + strings.Join(limits, ", ") + ". Regular workers still offer host capacity."
+}
+
 var procMeminfo = "/proc/meminfo"
 
 func meminfo() (map[string]uint64, error) {

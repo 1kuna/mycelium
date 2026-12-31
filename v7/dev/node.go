@@ -631,6 +631,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
 		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Replaced: cfg.Replaced, OnDisk: cfg.OnDisk, Restart: cfg.Restart, Ends: cfg.Ends, Final: cfg.Final, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
 	}
+	if p, ok := cfg.Prober.(interface {
+		StartupResourceWarning(contract.Inventory) string
+	}); ok {
+		wc.StartupResourceWarning = p.StartupResourceWarning
+	}
 	if cfg.Installed {
 		if goruntime.GOOS == "darwin" {
 			sum := sha256.Sum256([]byte(n.StateRoot))

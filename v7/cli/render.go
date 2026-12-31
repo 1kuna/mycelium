@@ -399,6 +399,9 @@ func machineLines(machines []contract.CompactMachine) string {
 		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
 			fmt.Fprintf(&out, "%s wheel images unavailable: %s\n", m.ID, reason)
 		}
+		if warning := oneLine(m.CgroupWarning); warning != "" {
+			fmt.Fprintf(&out, "%s %s\n", m.ID, warning)
+		}
 	}
 	for _, text := range order {
 		fmt.Fprintf(&out, "%s %s\n", strings.Join(groups[text], ", "), text)

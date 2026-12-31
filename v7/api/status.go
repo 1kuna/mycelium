@@ -191,6 +191,7 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	}
 	c.Personal = m.Inventory.Personal || m.Sample.Owner.Personal || m.Inventory.Chassis == "laptop"
 	var detail []string
+	c.CgroupWarning = m.Inventory.CgroupWarning
 	switch {
 	case m.Off != "":
 		c.State = "off"
@@ -220,6 +221,9 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	}
 	if m.Sample.LauncherPending {
 		detail = append(detail, "waiting for the job launcher. See the worker's startup log")
+	}
+	if c.CgroupWarning != "" {
+		detail = append(detail, c.CgroupWarning)
 	}
 	c.DarwinPlainJobFailure = m.Inventory.DarwinPlainJobFailure
 	if c.DarwinPlainJobFailure != "" {

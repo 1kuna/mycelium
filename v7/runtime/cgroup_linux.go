@@ -288,6 +288,38 @@ func ownCgroup() (string, error) {
 	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
 }
 
+// WorkerResourceLimits checks the worker's visible cgroup v2 limits once at
+// startup. These readings are diagnostic and do not feed resource offers.
+func WorkerResourceLimits(ram uint64, cores float64) (uint64, float64) {
+	self, err := ownCgroup()
+	if err != nil {
+		return ram, cores
+	}
+	return cgroupResourceLimits(cgroupRoot, self, ram, cores)
+}
+
+func cgroupResourceLimits(root, group string, ram uint64, cores float64) (uint64, float64) {
+	for within(root, group) {
+		memory, _ := os.ReadFile(filepath.Join(group, "memory.max"))
+		if limit, err := strconv.ParseUint(strings.TrimSpace(string(memory)), 10, 64); err == nil {
+			ram = min(ram, limit)
+		}
+		cpu, _ := os.ReadFile(filepath.Join(group, "cpu.max"))
+		if fields := strings.Fields(string(cpu)); len(fields) == 2 {
+			quota, qerr := strconv.ParseUint(fields[0], 10, 64)
+			period, perr := strconv.ParseUint(fields[1], 10, 64)
+			if qerr == nil && perr == nil && quota > 0 && period > 0 {
+				cores = min(cores, float64(quota)/float64(period))
+			}
+		}
+		if group == root {
+			break
+		}
+		group = filepath.Dir(group)
+	}
+	return ram, cores
+}
+
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 // newCgroups makes launches take turns: the first may have to make the jobs
