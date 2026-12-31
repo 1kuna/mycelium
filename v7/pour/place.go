@@ -895,6 +895,20 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			return false // it would not take the room once it had it
 		}
 	}
+	const answerWindow = 3 * time.Second
+	if until := j.v.WaitingSince.Add(answerWindow); j.v.Class != "production" && !j.v.ProductionHelper && until.After(p.now) &&
+		slices.ContainsFunc(best.out, func(l leave) bool {
+			if l.free {
+				return false
+			}
+			save := p.saving(l.h.j, l.h.a.Machine)
+			return p.loss(l.h) > answerWindow || l.h.a.Resumable && save != contract.Unknown && save > answerWindow
+		}) {
+		r := p.reason(contract.ReasonWaitingForRoom, "", &until, "giving other workers time to answer before stopping work")
+		r.Clears, r.Next = "a worker can take it or the wait ends", "wait for another worker to answer"
+		p.out.Reasons[j.v.ID] = r
+		return true
+	}
 	return p.evict(j, best.r, best.out, pending)
 }
 
