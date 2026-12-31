@@ -40,7 +40,7 @@ jobs:
           go build -o "$myce" ./v7/cmd
           trap '"$myce" uninstall >/dev/null 2>&1 || :; "$myce" uninstall --role queue >/dev/null 2>&1 || :' EXIT
           "$myce" install queue >/dev/null
-          "$myce" install worker >/dev/null
+          "$myce" install worker | grep -Fx 'This computer finished its setup job.'
           cnt=0
           until "$myce" status | grep -q '1 of 1 hyphae available'; do
             cnt=$((cnt + 1))

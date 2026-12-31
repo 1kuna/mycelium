@@ -434,7 +434,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 	mux.Handle("/api/invites", join)
 	mux.Handle("/api/invites/redeem", join)
 	mux.Handle("/api/fleet/", fleet)
-	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+fleetToken {
 			w.WriteHeader(401)
 			return
@@ -444,7 +444,26 @@ func TestInviteRedeemJoin(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		json.NewEncoder(w).Encode(contract.CompactStatus{Machines: []contract.CompactMachine{{ID: cfg.Host}}})
+		var spec contract.Spec
+		if err := json.NewDecoder(r.Body).Decode(&spec); err != nil ||
+			!slices.Equal(spec.AllowedMachines, []string{cfg.Host}) || !slices.Equal(spec.Run.Command, []string{"echo", "hello"}) {
+			t.Errorf("join setup submitted the wrong job: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		reply(w, contract.Job{ID: "setup", State: contract.StateQueued})
+	})
+	mux.HandleFunc("GET /api/jobs/setup", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+fleetToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		cfg, err := client.ReadInstalled(l.Config())
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		reply(w, contract.Job{ID: "setup", State: contract.StateSucceeded, Machine: cfg.Host})
 	})
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
@@ -463,7 +482,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 	if code := Main([]string{"join", "--queue", srv.URL, "--pin", pin, "--ticket", inv.Ticket, "--root", root, "--storage-gb", "500"}, &out, &errOut); code != 0 {
 		t.Fatalf("join exit %d: %s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "is in the fleet") || strings.Contains(out.String()+errOut.String(), fleetToken) {
+	if !strings.Contains(out.String(), "finished its setup job") || !strings.Contains(out.String(), "is in the fleet") || strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatalf("join output %q %q", out.String(), errOut.String())
 	}
 	cfg, err := client.ReadInstalled(l.Config())
