@@ -87,6 +87,52 @@ func noService(t *testing.T) {
 	t.Cleanup(func() { Service = old })
 }
 
+func TestInstallWithoutLinuxUserManager(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd only")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	old := Service
+	t.Cleanup(func() { Service = old })
+	var calls int
+	Service = func(_ context.Context, name string, args ...string) error {
+		calls++
+		if name != "systemctl" || !slices.Equal(args, []string{"--user", "show-environment"}) {
+			t.Fatalf("unexpected service manager call: %s %v", name, args)
+		}
+		return errors.New("no user bus")
+	}
+	for _, options := range [][]string{{"--dry-run"}, nil} {
+		var stderr bytes.Buffer
+		if code := Main(append([]string{"install", "queue"}, options...), io.Discard, &stderr); code != 1 ||
+			!strings.Contains(stderr.String(), "myce install queue --foreground") {
+			t.Fatalf("exit %d: %s", code, &stderr)
+		}
+		if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+			t.Fatalf("failed install changed the home directory: %v, %v", entries, err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	for _, role := range []string{"queue", "worker"} {
+		stdout.Reset()
+		if code := Main([]string{"install", role, "--foreground"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit %d: %s", code, &stderr)
+		}
+		l, _ := localLayout("", role)
+		if _, err := os.Stat(l.Unit()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("foreground %s created a service: %v", role, err)
+		}
+		cfg, err := client.ReadInstalled(l.Config())
+		if err != nil || cfg.Slice != "" || !strings.Contains(stdout.String(), " --config "+shellQuote(l.Config())) {
+			t.Fatalf("missing foreground settings or command for %s: %v", role, err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("foreground install called the service manager")
+	}
+}
+
 // A role that starts from an older install gives its service the restart rule
 // that never gives up, once.
 func TestRunningInstallGainsTheRestartRule(t *testing.T) {

@@ -169,8 +169,9 @@ full member with its own credential. The fleet token stays on the hub, unless
 [other machines may run the queue](#run-the-queue-on-more-than-one-machine): each
 of those has it too. Someone else who gets the line can only ask.
 
-The hub hands out its own program, and every kind in the approved signed release if
-it has one. For a kind it doesn't have, the line prints how to build `myce` there.
+The hub hands out its own program, the programs installed from a
+[source bundle](#build-for-a-mix-of-computers), and the programs in its approved
+signed release if it has one.
 With `myce` already on the new machine, `./myce attach` there finds the hub on the
 local network and prints a code to approve with `myce attach CODE`.
 
@@ -244,14 +245,31 @@ before the app trusts that identity. A relay or lookalike queue can't
 complete the exchange, and a failed proof voids the code. Discovery only finds
 addresses; it grants nothing.
 
-**By hand.** Copy a `myce` binary for the new
-machine and the hub's `~/.local/share/mycelium/queue/credentials.json` to it by
-private means such as `scp`. Build the binary on that machine,
-or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
-myce ./v7/cmd`; build a Mac binary on a Mac). Load the copy there with
-`set -a; . ./credentials.json; set +a`, run `./myce install worker --dry-run`
-and `./myce install worker`, then delete the copy. For later releases use
-[rolling fleet upgrades](#rolling-fleet-upgrades).
+#### Build for a mix of computers
+
+From the source checkout, build the programs the hub offers:
+
+```sh
+./scripts/build-hub.sh
+```
+
+On Linux the script builds for Linux x86-64 and ARM64. For a group that includes
+a Mac, run the script on an Apple Silicon Mac with the Xcode Command Line Tools.
+It builds all three programs there. If the hub is Linux, move the entire
+`artifacts/myce-hub` directory to it.
+
+From the parent directory of the bundle on the hub, run its own program to
+install the queue. For example, on Linux x86-64:
+
+```sh
+./myce-hub/myce-linux-amd64 install queue --attach-programs ./myce-hub
+```
+
+Use `myce-linux-arm64` on ARM64 Linux or `myce-darwin-arm64` on the Mac.
+The hub copies the programs into its local state. Use the matching bundle when
+updating a source-built hub. Run `~/.local/bin/myce attach` on the hub and paste
+the printed line on each newcomer. If a newcomer already has its own `myce`,
+it can also run `./myce attach` and give the hub owner the code it prints.
 
 ### 5. Verify
 
@@ -1579,6 +1597,13 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 - [Other recovery procedures](#other-recovery-procedures)
 
 ## Foreground and service control
+
+On a Linux computer without a working systemd user session, use
+`myce install queue --foreground` and `myce install worker --foreground` to
+write the local settings. Run the printed queue and worker commands in
+separate terminals, starting the queue first. To uninstall, stop the worker,
+run `myce uninstall` while the queue is still running, then stop the queue
+and run `myce uninstall --role queue`.
 
 `myce join` runs a worker with the installed settings, or those in
 `--config CONFIG`. Stop through the owning service manager or
