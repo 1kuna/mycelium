@@ -412,6 +412,47 @@ func TestReleaseApproval(t *testing.T) {
 
 // A ticket redeems once, only over the pinned identity; the joined machine
 // is installed with the pin and reaches the queue through it.
+func TestJoinValidatesInviteBeforePreparingTheWorker(t *testing.T) {
+	validPin := strings.Repeat("a", 64)
+	for _, tc := range []struct{ queue, pin, failure string }{
+		{"https://example.invalid", "", "--pin"},
+		{"http://example.invalid", validPin, "HTTPS"},
+		{"https://example.invalid", "bad", "fingerprint"},
+	} {
+		if _, err := planJoin([]string{"--queue", tc.queue, "--pin", tc.pin, "--ticket", "example"}, io.Discard); err == nil || !strings.Contains(err.Error(), tc.failure) {
+			t.Fatalf("invalid invite failed without %q: %v", tc.failure, err)
+		}
+	}
+}
+
+type networkNotice struct{ shown atomic.Bool }
+
+func (n *networkNotice) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("Local Network")) {
+		n.shown.Store(true)
+	}
+	return len(p), nil
+}
+
+func TestJoinExplainsLocalNetworkBeforeRedeeming(t *testing.T) {
+	var notice networkNotice
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !notice.shown.Load() {
+			t.Error("contacted the queue before explaining Local Network access")
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		reply(w, contract.APIError{Code: "invite_invalid", Message: "expired invite"})
+	}))
+	defer srv.Close()
+	j := workerJoin{
+		setup: Setup{Layout: Layout{Root: t.TempDir(), OS: "darwin", Role: "worker"}, Node: contract.NodeConfig{Host: "new-worker"}},
+		queue: srv.URL, pin: contract.Fingerprint(srv.Certificate().Raw), ticket: "example",
+	}
+	if err := j.run(t.Context(), io.Discard, &notice); err == nil || !strings.Contains(err.Error(), "expired invite") {
+		t.Fatalf("join did not report the failed redemption: %v", err)
+	}
+}
+
 func TestInviteRedeemJoin(t *testing.T) {
 	noService(t)
 	// Like the real browse, the stream ends only when its context does.
@@ -434,6 +475,9 @@ func TestInviteRedeemJoin(t *testing.T) {
 	mux.Handle("/api/invites", join)
 	mux.Handle("/api/invites/redeem", join)
 	mux.Handle("/api/fleet/", fleet)
+	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, contract.PolicyDocument{YAML: contract.DefaultPolicy})
+	})
 	mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+fleetToken {
 			w.WriteHeader(401)

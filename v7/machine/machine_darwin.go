@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -820,6 +821,13 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if err := current.restoreIdle(ctx); err != nil {
 		return err
 	}
+	changed, err := removeLegacyNetworkExemptions(ctx, localNetwork)
+	if err != nil {
+		return err
+	}
+	if changed {
+		fmt.Fprintln(stdout, "Restart to apply the original Local Network privacy settings.")
+	}
 	password, err := savedLogin()
 	if err == nil {
 		err = m.screenLock(ctx, "immediate", password)
@@ -838,17 +846,44 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 			errs = append(errs, err)
 		}
 	}
-	if m.Slots > 0 {
-		if err := os.Remove(localNetwork); err == nil {
-			fmt.Fprintln(stdout, "Restart to apply the original Local Network privacy settings.")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-		}
-	}
 	// Last: without the record, the worker leaves the sound alone.
 	errs = append(errs, restoreSound(ctx))
 	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login and Screen Sharing stay on. It takes no new work until you run: myce host on "+m.Host)
 	return errors.Join(errs...)
+}
+
+// Recognize the exact legacy Mycelium exemptions even when rollback and a
+// second upgrade left no slot count in the dedication record.
+func removeLegacyNetworkExemptions(ctx context.Context, path string) (bool, error) {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	out, err := run(ctx, "/usr/bin/plutil", "-convert", "json", "-o", "-", path)
+	if err != nil {
+		return false, err
+	}
+	var prefs map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &prefs); err != nil {
+		return false, err
+	}
+	legacy := []string{"10.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"}
+	var changed bool
+	for _, key := range []string{"AllowedWiFiLocalNetworkAddresses", "AllowedEthernetLocalNetworkAddresses"} {
+		var networks []string
+		if json.Unmarshal(prefs[key], &networks) != nil {
+			continue
+		}
+		slices.Sort(networks)
+		if slices.Equal(networks, legacy) {
+			if _, err := run(ctx, "/usr/bin/plutil", "-remove", key, path); err != nil {
+				return changed, err
+			}
+			changed = true
+		}
+	}
+	return changed, nil
 }
 
 func hardware(ctx context.Context) (string, error) {

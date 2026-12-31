@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/core"
 )
 
 const setupJobTimeout = 2 * time.Minute
@@ -18,6 +19,12 @@ const setupJobTimeout = 2 * time.Minute
 // checkSetupJob submits ordinary work pinned to the worker being set up. A
 // check-in by itself proves neither that the sandbox starts nor that a job ends.
 func (s Setup) checkSetupJob(ctx context.Context, out io.Writer) error {
+	return s.checkSetupCommand(ctx, out, []string{"echo", "hello"}, false)
+}
+
+const setupJobWrongAccount = 78
+
+func (s Setup) checkSetupCommand(ctx context.Context, out io.Writer, command []string, lockedAccount bool) error {
 	c, err := s.joinStatusClient()
 	if err != nil {
 		return err
@@ -25,11 +32,19 @@ func (s Setup) checkSetupJob(ctx context.Context, out io.Writer) error {
 	ctx, stop := context.WithTimeout(ctx, setupJobTimeout)
 	defer stop()
 	deadline, _ := ctx.Deadline()
+	var doc contract.PolicyDocument
+	if err := c.Call(ctx, http.MethodGet, "/api/policy", nil, &doc); err != nil {
+		return fmt.Errorf("read the job policy for the setup check: %w", err)
+	}
+	project, err := core.SetupJobProject([]byte(doc.YAML), s.Node.Host)
+	if err != nil {
+		return err
+	}
 	spec := contract.Spec{
-		Name: "Check new worker", Project: "default", SubmissionKey: rand.Text(),
+		Name: "Check new worker", Project: project, SubmissionKey: rand.Text(),
 		AllowedMachines:    []string{s.Node.Host},
 		RequirementReasons: map[string]string{"host": "Verify the computer being set up can run a job"},
-		Run:                contract.RunSpec{Command: []string{"echo", "hello"}},
+		Run:                contract.RunSpec{Command: command},
 		Needs:              contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}},
 		GiveUpAt:           &deadline,
 		WallTime:           "15s",
@@ -54,7 +69,11 @@ func (s Setup) checkSetupJob(ctx context.Context, out io.Writer) error {
 			if job.Machine != s.Node.Host {
 				return fmt.Errorf("setup job %s finished on a different computer", id)
 			}
-			_, err := fmt.Fprintln(out, "This computer finished its setup job.")
+			message := "This computer finished its setup job."
+			if lockedAccount {
+				message = "This computer finished its setup job using a locked job account."
+			}
+			_, err := fmt.Fprintln(out, message)
 			return err
 		}
 		if hold := job.Hold; s.OS == "darwin" && hold != nil && hold.Owner != contract.OwnerMycelium {
@@ -71,6 +90,9 @@ func (s Setup) checkSetupJob(ctx context.Context, out io.Writer) error {
 			}
 		}
 		if job.State.Terminal() || job.Hold != nil && job.Hold.Kind == contract.ReasonLaunchFailure {
+			if lockedAccount && job.ExitCode != nil && *job.ExitCode == setupJobWrongAccount {
+				return fmt.Errorf("setup job %s ran outside the locked job account pool. Check the worker's protected environment cache and job pool with myce dedicate --status, then run myce dedicate again", id)
+			}
 			return s.setupJobError(job)
 		}
 		err := pause(ctx)

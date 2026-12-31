@@ -12,6 +12,28 @@ import (
 	"time"
 )
 
+func TestUndoRemovesLegacyNetworkExemptionWithoutARecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "local-network.plist")
+	const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>AllowedWiFiLocalNetworkAddresses</key><array><string>10.0.0.0/8</string><string>172.16.0.0/12</string><string>192.168.0.0/16</string><string>169.254.0.0/16</string><string>fc00::/7</string><string>fe80::/10</string></array>
+<key>AllowedEthernetLocalNetworkAddresses</key><array><string>192.0.2.0/24</string></array>
+</dict></plist>`
+	if err := os.WriteFile(path, []byte(plist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := removeLegacyNetworkExemptions(t.Context(), path); err != nil || !changed {
+		t.Fatalf("legacy cleanup: changed=%t, %v", changed, err)
+	}
+	out, err := run(t.Context(), "/usr/bin/plutil", "-convert", "json", "-o", "-", path)
+	if err != nil || strings.Contains(out, "AllowedWiFi") || !strings.Contains(out, "192.0.2.0") {
+		t.Fatalf("wrong preferences left after cleanup: %s, %v", out, err)
+	}
+	if changed, err := removeLegacyNetworkExemptions(t.Context(), path); err != nil || changed {
+		t.Fatalf("second cleanup: changed=%t, %v", changed, err)
+	}
+}
+
 func TestConnectivityChecksLeadStatusWithBlockedLastItem(t *testing.T) {
 	first := connectivityItems()
 	if len(first) != 2 || first[0].Name != "Wi-Fi" || first[1].Name != "Remote Login" ||

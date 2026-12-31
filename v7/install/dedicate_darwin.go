@@ -15,6 +15,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,9 +24,10 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/machine"
+	"mycelium/v7/runtime"
 )
 
-const dedicateUsage = "usage: myce dedicate [--ticket CODE --queue URL ...] | --status | --undo"
+const dedicateUsage = "usage: myce dedicate [--queue URL --pin PIN --ticket CODE] | --status | --undo"
 
 const privacySettings = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
 
@@ -68,12 +70,26 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if reason := notDedicated(prev.NodeConfig, laptop()); reason != "" {
 		return errors.New(reason)
 	}
+	var join workerJoin
+	if prev.Host == "" {
+		join, err = planJoin(args, stderr)
+		if err != nil {
+			return err
+		}
+	} else if len(args) != 0 {
+		return errors.New("this Mac has already joined: run myce dedicate without join options")
+	}
 	if err := machine.CheckJobAccounts(os.Getuid()); err != nil {
 		return err
+	}
+	accounts, err := runtime.DarwinJobAccountUIDs()
+	if err != nil {
+		return fmt.Errorf("read the locked job account roster: %w", err)
 	}
 	// The queue can mark a machine as shared after it joined, which its own
 	// configuration doesn't show. Without an answer, don't guess.
 	if prev.Host != "" {
+		l.explainLocalNetwork(stderr)
 		c, err := client.FromInstalled(l.Config())
 		if err != nil {
 			return err
@@ -112,17 +128,14 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 	if answer, err := in.ReadString('\n'); err != nil || !sameName(answer, computer) {
 		return errors.New("the name did not match; nothing was changed")
 	}
-	if err := waitForFileVaultOff(ctx, tty); err != nil {
-		return err
-	}
 	if prev.Host == "" {
-		if len(args) == 0 {
-			return errors.New("this Mac has not joined yet: add the --queue and --ticket from myce invite")
-		}
 		fmt.Fprintln(tty, "Joining the fleet...")
-		if err := joinCmd(ctx, args, stdout, stderr); err != nil {
+		if err := join.run(ctx, stdout, stderr); err != nil {
 			return err
 		}
+	}
+	if err := waitForFileVaultOff(ctx, tty); err != nil {
+		return err
 	}
 	n, err := client.ReadInstalled(l.Config())
 	if err != nil {
@@ -148,10 +161,24 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 	if err := walk(ctx, tty); err != nil {
 		return err
 	}
-	if err := (Setup{Layout: l, Node: n}).checkSetupJob(ctx, tty); err != nil {
+	if err := (Setup{Layout: l, Node: n}).checkSetupCommand(ctx, tty, lockedAccountCheck(accounts), true); err != nil {
 		return err
 	}
 	return finish(ctx, tty, n, stdout, stderr)
+}
+
+// A setup job under Seatbelt retains the worker's UID. Prove that the actual
+// payload switched to one of the administrator's locked accounts.
+func lockedAccountCheck(accounts []uint32) []string {
+	command := []string{"/bin/sh", "-ec", `uid=$(/usr/bin/id -u)
+for expected do
+	if [ "$uid" = "$expected" ]; then echo hello; exit 0; fi
+done
+exit ` + strconv.Itoa(setupJobWrongAccount), "myce-setup"}
+	for _, uid := range accounts {
+		command = append(command, strconv.FormatUint(uint64(uid), 10))
+	}
+	return command
 }
 
 // FileVault has to be off before setting up an unattended login. Keep the

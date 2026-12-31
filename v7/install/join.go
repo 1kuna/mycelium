@@ -404,6 +404,19 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''
 // joinCmd redeems an invite over the pinned identity, installs the worker,
 // starts it and waits until the fleet sees this machine.
 func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	join, err := planJoin(args, stderr)
+	if err != nil {
+		return err
+	}
+	return join.run(ctx, stdout, stderr)
+}
+
+type workerJoin struct {
+	setup              Setup
+	queue, pin, ticket string
+}
+
+func planJoin(args []string, stderr io.Writer) (workerJoin, error) {
 	f := flag.NewFlagSet("join", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	queue := f.String("queue", "", "the queue's https joining address")
@@ -412,18 +425,26 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	root := f.String("root", "", "install under this directory instead of / (tests)")
 	storage := f.Float64("storage-gb", 0, storageUsage)
 	if err := f.Parse(args); err != nil {
-		return err
+		return workerJoin{}, err
 	}
-	if *queue == "" || *pin == "" || *ticket == "" || f.NArg() != 0 {
-		return errors.New("usage: paste the line from myce invite")
+	if *queue == "" || *pin == "" || strings.TrimSpace(*ticket) == "" || f.NArg() != 0 {
+		return workerJoin{}, errors.New("joining needs --queue, --pin and --ticket from myce invite")
+	}
+	addr, err := url.Parse(*queue)
+	if err != nil || addr.Scheme != "https" || addr.Hostname() == "" || addr.User != nil {
+		return workerJoin{}, errors.New("joining needs the HTTPS queue address from myce invite")
+	}
+	fingerprint, err := hex.DecodeString(*pin)
+	if err != nil || len(fingerprint) != sha256.Size {
+		return workerJoin{}, errors.New("joining needs the certificate fingerprint from myce invite")
 	}
 	l, err := localLayout(*root, "worker")
 	if err != nil {
-		return err
+		return workerJoin{}, err
 	}
 	prev, err := readPrevious(l.Config())
 	if err != nil {
-		return err
+		return workerJoin{}, err
 	}
 	// An invite can change fleets. Keep only the storage the owner lends, not
 	// settings such as the native roots granted to the previous fleet.
@@ -434,17 +455,22 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 	s, err := plan(l, n, prev)
 	if err != nil {
-		return err
+		return workerJoin{}, err
 	}
+	return workerJoin{setup: s, queue: *queue, pin: strings.ToLower(*pin), ticket: *ticket}, nil
+}
+
+func (j workerJoin) run(ctx context.Context, stdout, stderr io.Writer) error {
+	s := j.setup
+	s.Layout.explainLocalNetwork(stderr)
 	if err := s.checkWorkerIdle(ctx); err != nil {
 		return err
 	}
-	addr, token, err := redeem(ctx, *queue, *pin, *ticket, s.Node.Host)
+	addr, token, err := redeem(ctx, j.queue, j.pin, j.ticket, s.Node.Host)
 	if err != nil {
 		return err
 	}
-	s.Authorize(addr, token, *pin)
-	s.explainLocalNetwork(stderr)
+	s.Authorize(addr, token, j.pin)
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}

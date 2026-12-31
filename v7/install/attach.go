@@ -689,6 +689,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	if err != nil {
 		return err
 	}
+	l.explainLocalNetwork(stderr)
 	prev, err := readPrevious(l.Config())
 	if err != nil {
 		return err
@@ -792,7 +793,6 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		}
 		return errors.Join(err, s.remove(context.WithoutCancel(ctx), s.Node, mine, nil))
 	}
-	s.explainLocalNetwork(stderr)
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}
@@ -898,9 +898,9 @@ type AttachedSelf struct {
 	Finished int  `json:"finished"`
 }
 
-// explainLocalNetwork runs before launchd starts the worker and can show its prompt.
-func (s Setup) explainLocalNetwork(out io.Writer) {
-	if s.OS == "darwin" {
+// Explain the prompt before this setup tries to contact a peer.
+func (l Layout) explainLocalNetwork(out io.Writer) {
+	if l.OS == "darwin" {
 		fmt.Fprintln(out, "If macOS asks whether Mycelium can find devices on your local network, click Allow. If joining stays here with no alert, look for Mycelium in System Settings > Privacy & Security > Local Network and turn it on if listed.")
 	}
 }

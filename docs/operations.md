@@ -570,7 +570,7 @@ then run with no display, keyboard or typed password. On the new Mac, sign in,
 join its Wi-Fi, install the Command Line Tools and run:
 
 ```sh
-myce dedicate --queue QUEUE --ticket TICKET   # both from `myce invite`
+myce dedicate --queue QUEUE --pin PIN --ticket TICKET   # from `myce invite`
 ```
 
 A Mac that has already joined needs only `myce dedicate`. Approve Mycelium

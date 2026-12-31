@@ -1,10 +1,28 @@
 package install
 
 import (
+	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
 )
+
+func TestLockedAccountCheckUsesPayloadUID(t *testing.T) {
+	for _, uid := range []uint32{uint32(os.Geteuid()), uint32(os.Geteuid() + 1)} {
+		command := lockedAccountCheck([]uint32{uid})
+		out, err := exec.CommandContext(t.Context(), command[0], command[1:]...).CombinedOutput()
+		if uid == uint32(os.Geteuid()) {
+			if err != nil || strings.TrimSpace(string(out)) != "hello" {
+				t.Fatalf("expected UID refused: %v, %q", err, out)
+			}
+		} else if e := (*exec.ExitError)(nil); !errors.As(err, &e) || e.ExitCode() != setupJobWrongAccount {
+			t.Fatalf("unexpected UID did not fail setup: %v, %q", err, out)
+		}
+	}
+}
 
 func TestDedicateRefusesAMacSomebodyUses(t *testing.T) {
 	for name, c := range map[string]struct {
