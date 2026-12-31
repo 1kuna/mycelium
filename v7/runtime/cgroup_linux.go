@@ -55,9 +55,9 @@ type taskTime struct{ ran, waited int64 }
 // setupSlice prepares the delegated slice: the worker moves itself into a
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
 // enabled controllers), then enables the controllers attempts use.
-func setupSlice(slice string) (string, error) {
+func setupSlice(ctx context.Context, slice string) (string, error) {
 	if isUnit(slice) {
-		group, err := jobsGroup(slice)
+		group, err := jobsGroup(ctx, slice)
 		if err != nil {
 			return "", err
 		}
@@ -151,11 +151,25 @@ func isUnit(slice string) bool {
 // kernel refuses while the jobs' controllers are on there: the worker stays
 // down. Later releases first turn those controllers off, and the jobs lose
 // their limits. A holder keeps the unit alive while no job runs.
-func jobsGroup(unit string) (string, error) {
-	out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit).Output()
+func jobsGroup(ctx context.Context, unit string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show", "--property=ControlGroup", "--value", unit)
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
 	worker := strings.TrimSpace(string(out))
-	if err != nil || worker == "" {
-		return "", fmt.Errorf("runtime: the cgroup of %s is unknown: %v", unit, err)
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		var failure *exec.ExitError
+		if errors.As(err, &failure) && len(failure.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(failure.Stderr)))
+		}
+		return "", fmt.Errorf("could not read the cgroup for %s with systemctl --user: %w. Start the worker with its user service or use foreground settings with an empty slice", unit, err)
+	}
+	if worker == "" {
+		return "", fmt.Errorf("systemd has no active cgroup for %s. Start the worker with its user service or use foreground settings with an empty slice", unit)
 	}
 	parent, jobs := filepath.Dir(worker), contract.JobsUnit(unit)
 	group := filepath.Join(cgroupRoot, parent, jobs)
@@ -163,11 +177,16 @@ func jobsGroup(unit string) (string, error) {
 	if _, err := os.Stat(group); err == nil {
 		return group, settleHolder(group)
 	}
-	if out, err := exec.Command("systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
+	cmd = exec.CommandContext(ctx, "systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
 		"--description=Mycelium jobs, which outlive their worker",
 		"--property=Type=exec", // it is in its cgroup once this returns
 		"--property=Delegate=memory cpu io", "--property=KillMode=process",
-		"sleep", "infinity").CombinedOutput(); err != nil {
+		"sleep", "infinity")
+	cmd.WaitDelay = 100 * time.Millisecond
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return "", fmt.Errorf("runtime: start %s: %w: %s", jobs, err, strings.TrimSpace(string(out)))
 	}
 	return group, settleHolder(group)
@@ -289,7 +308,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		err = os.Mkdir(g.path, 0o755)
 	} else if unit, ok := strings.CutSuffix(h.slice, contract.JobsUnit("")); ok && errors.Is(err, fs.ErrNotExist) {
 		// The holder was killed, and the group went with its last job.
-		if _, err = setupSlice(filepath.Base(unit) + ".service"); err == nil {
+		if _, err = setupSlice(context.Background(), filepath.Base(unit)+".service"); err == nil {
 			err = os.Mkdir(g.path, 0o755)
 		}
 	}
@@ -548,7 +567,8 @@ func (r *Runner) checkManagedCgroup() error {
 	if err != nil {
 		return err
 	}
-	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) && workerUnit(r.cfg.Slice, self) == "" {
+	slice := WorkerSlice(r.cfg.Slice)
+	if slice == "" || slice == cgroupRoot || !within(slice, self) && workerUnit(slice, self) == "" {
 		return errors.New("proof of an earlier exit requires the managed cgroup worker")
 	}
 	var fs unix.Statfs_t

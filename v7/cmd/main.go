@@ -472,7 +472,6 @@ func workerRole(args []string) (err error) {
 		}()
 	}
 	install.Started(configPath)
-	n.Slice = runtime.WorkerSlice(n.Slice)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if n.PersonalApp && goruntime.GOOS == "darwin" {
@@ -519,7 +518,9 @@ func workerRole(args []string) (err error) {
 		}
 	}()
 	go install.HoldQueue(ctx, n, c, configPath)
-	p := probe.Local(n)
+	probeNode := n
+	probeNode.Slice = runtime.WorkerSlice(n.Slice)
+	p := probe.Local(probeNode)
 	defer p.Close()
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,

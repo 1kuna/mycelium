@@ -460,7 +460,7 @@ func readRecords(stateRoot string) ([]record, error) {
 // one Adopt refuses is one this worker does not own. Records keep the
 // session the queue holds them under until a check-in rebinds them, so a
 // second restart before that still names it.
-func (w *worker) recover(ctx context.Context) error {
+func (w *worker) recover(ctx context.Context, inventoryReady <-chan struct{}) error {
 	var recs []record
 	err := startup.Wait(ctx, "the records of earlier jobs", func() (err error) {
 		if recs, err = readRecords(w.cfg.Node.StateRoot); err == nil && w.cfg.Cluster != "" {
@@ -484,6 +484,17 @@ func (w *worker) recover(ctx context.Context) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	resume := func(a *attempt) {
+		if inventoryReady != nil {
+			select {
+			case <-inventoryReady:
+			case <-ctx.Done():
+				w.wg.Done()
+				return
+			}
+		}
+		w.life(a)
+	}
 	for _, rec := range recs {
 		if rec.Released {
 			w.prevSession = rec.Session
@@ -545,7 +556,7 @@ func (w *worker) recover(ctx context.Context) error {
 			a.replay, a.recoveredHold = true, holds[rec.Ref]
 			w.attempts[rec.Ref] = a
 			w.wg.Add(1)
-			go w.life(a)
+			go resume(a)
 			continue
 		}
 		var proc contract.Process
@@ -639,7 +650,7 @@ func (w *worker) recover(ctx context.Context) error {
 			if release := holds[rec.Ref]; release != nil {
 				defer release()
 			}
-			w.life(a)
+			resume(a)
 		}()
 	}
 	return nil

@@ -95,17 +95,37 @@ type Runner struct {
 // happens on first use; its failure is returned by every Start.
 func New(cfg Config) contract.Runner { return &Runner{cfg: cfg} }
 
+// CheckLaunch checks the host facilities needed for a basic command before the
+// worker advertises that it can accept jobs. Each job still has its own checks.
+func (r *Runner) CheckLaunch(ctx context.Context) error {
+	if err := r.initContext(ctx); err != nil {
+		return err
+	}
+	return r.host.admit(&plan{Policy: policy{Sandbox: true, Network: true}})
+}
+
 func (r *Runner) init() error {
-	r.once.Do(r.prepare)
+	return r.initContext(context.Background())
+}
+
+func (r *Runner) initContext(ctx context.Context) error {
 	r.again.Lock()
 	defer r.again.Unlock()
-	if r.setup != nil {
-		r.prepare() // the service manager may only have been slow to answer
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	initial := false
+	r.once.Do(func() {
+		initial = true
+		r.prepare(ctx)
+	})
+	if !initial && r.setup != nil {
+		r.prepare(ctx) // the service manager may only have been slow to answer
 	}
 	return r.setup
 }
 
-func (r *Runner) prepare() {
+func (r *Runner) prepare(ctx context.Context) {
 	exe, err := os.Executable()
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
@@ -115,7 +135,7 @@ func (r *Runner) prepare() {
 		return
 	}
 	r.exe = exe
-	r.host, r.setup = newHost(r.cfg)
+	r.host, r.setup = newHost(ctx, r.cfg)
 	if r.setup == nil && r.cfg.PublicImages != "" {
 		if r.host.protectsPublicImages() {
 			// A mount-based policy needs this root before the first job,
@@ -158,7 +178,7 @@ func executableSharingError(err error) bool {
 }
 
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
-	if err := r.init(); err != nil {
+	if err := r.initContext(ctx); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
 	if err := ctx.Err(); err != nil {
@@ -589,9 +609,13 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if c.Leader <= 0 || c.Birth == "" {
 		return nil, custodyError(errors.New("missing supervisor identity"))
 	}
-	if err := r.init(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := protectWorker(); err != nil {
+		return nil, err
+	}
+	h := custodyHost(r.cfg)
 	data, err := os.ReadFile(planPath(c.Dirs.Root))
 	if err != nil {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan: %w", c.Ref.Job, c.Ref.Attempt, err)
@@ -600,7 +624,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
 	}
-	g, err := r.host.openGroup(c, &p)
+	g, err := h.openGroup(c, &p)
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +644,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 			log.Printf("worker: %v: its limits may be missing: %v", c.Ref, err)
 		}
 	}
-	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
+	proc := newProcess(h, &p, g, c.Leader, c.Birth)
 	if logs != nil && p.spoolsLogs() {
 		// Done waits for the tail: whoever reads the exit next flushes and
 		// closes logs, so every byte the tree printed must be in it by then.
@@ -642,7 +666,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 // Exited is a read-only custody check for cache retention. Unlike Adopt
 // it never starts a watcher or signals a process group.
 func (r *Runner) Exited(c contract.Custody) bool {
-	if c.Leader <= 0 || c.Birth == "" || r.init() != nil {
+	if c.Leader <= 0 || c.Birth == "" {
 		return false
 	}
 	data, err := os.ReadFile(planPath(c.Dirs.Root))
@@ -654,7 +678,7 @@ func (r *Runner) Exited(c contract.Custody) bool {
 	if err != nil || alive {
 		return false
 	}
-	g, err := r.host.openGroup(c, &p)
+	g, err := custodyHost(r.cfg).openGroup(c, &p)
 	if err != nil {
 		return false
 	}

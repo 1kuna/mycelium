@@ -5604,7 +5604,7 @@ func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted.ctx = t.Context()
-	if err := restarted.recover(t.Context()); err != nil {
+	if err := restarted.recover(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	restarted.wg.Wait()
