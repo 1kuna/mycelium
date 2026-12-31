@@ -18,10 +18,6 @@ func TestCheckoutMemoryRecipe(t *testing.T) {
 	if key == "" || next.CheckoutMemoryRecipe() != key || next.MemoryRecipe() == base.MemoryRecipe() {
 		t.Fatal("only checkout memory history should follow the invocation across source and generated wrapper changes")
 	}
-	invocation := base.InvocationRecipe()
-	if next.InvocationRecipe() != invocation {
-		t.Fatal("the invocation changed with a source revision")
-	}
 	for _, tc := range []struct {
 		name   string
 		change func(*Spec)
@@ -39,9 +35,6 @@ func TestCheckoutMemoryRecipe(t *testing.T) {
 			tc.change(&s)
 			if s.CheckoutMemoryRecipe() == key {
 				t.Fatal("changed invocation reused checkout memory")
-			}
-			if same := s.InvocationRecipe() == invocation; same != (tc.name == "input") {
-				t.Fatalf("same invocation = %t after changing %s", same, tc.name)
 			}
 		})
 	}

@@ -703,7 +703,6 @@ type Observation struct {
 	Job         string              `json:"job"` // a job's own attempts outrank its kind's
 	Work        WorkKey             `json:"work"`
 	MemoryWork  WorkKey             `json:"memory_work,omitempty"` // frozen execution and input recipe
-	Invocation  WorkKey             `json:"invocation,omitempty"`  // command recipe across input revisions, for stalls
 	Program     WorkKey             `json:"program,omitempty"`     // the kind of work, Spec.ProgramRecipe
 	Variant     string              `json:"variant"`               // VariantKey
 	Machine     string              `json:"machine"`
@@ -724,7 +723,7 @@ type Observation struct {
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
-	Name        string              `json:"name,omitempty"`  // project/name displayed in recent outcomes
+	Name        string              `json:"name,omitempty"`  // project/name: what its runs are compared by for stalls
 	Quiet       time.Duration       `json:"quiet,omitempty"` // longest stretch without a sign of work (AttemptReading.Quiet)
 
 	CheckoutMemory WorkKey `json:"-"` // derived from retained checkout jobs for RAM admission

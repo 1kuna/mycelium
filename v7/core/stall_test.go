@@ -80,9 +80,7 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 		}
 		return out
 	}
-	work := spec("sh", "suite.sh")
-	e.blobs.add(ref(1), ref(2))
-	work.Files = contract.FileManifest{"suite.sh": ref(1)}
+	work := spec("work")
 	work.Name, work.Class = "gate", "production"
 	check()
 
@@ -104,8 +102,10 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	submit(work)
 	finish(start()[0], 5*time.Second)
 
-	short := spec("sh", "-c", "sleep 2")
+	e.blobs.add(ref(1), ref(2), ref(3))
+	short := spec("sh", "-c", "exec sh ./task.sh", "myce-git", "ignored")
 	short.Name, short.Class = "sh", work.Class
+	short.Files = contract.FileManifest{contract.SourceBundle: ref(3), "task.sh": ref(1)}
 	for range 10 {
 		j := submit(short)
 		refs = start()
@@ -114,29 +114,51 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 		}
 		finish(refs[0], 2*time.Second)
 	}
-	slow := short
-	slow.Run.Command = []string{"sh", "-c", "echo started; sleep 12; echo ended"}
-	healthy := submit(slow)
+
+	other := short
+	other.Name = "different-task"
+	other.Files = contract.FileManifest{contract.SourceBundle: ref(3), "task.sh": ref(2)}
+	unrelated := submit(other)
 	refs = start()
-	if len(refs) != 1 {
-		t.Fatalf("slow run did not start: %+v", e.job(healthy.ID))
+	quiet(time.Minute, refs...)
+	if got := stalls(unrelated.ID)[0]; got != nil {
+		t.Fatalf("another named job supplied stall history: %+v", got)
 	}
-	quiet(4800*time.Millisecond, refs...)
+	finish(refs[0], time.Minute)
+
+	edited := other
+	edited.Name = short.Name
+	edited.Run.Command = []string{"sh", "-c", "sleep 12", "myce-git", "ignored"}
+	healthy := submit(edited)
+	refs = start()
+	quiet(12*time.Second, refs...)
 	if got := stalls(healthy.ID)[0]; got != nil {
-		t.Errorf("a different shell command supplied stall history: %+v", got)
+		t.Fatalf("healthy replacement reported as stalled: %+v", got)
 	}
 	finish(refs[0], 12*time.Second)
 
+	edited.Run.Command = []string{"sh", "-c", "exec sh ./task.sh --seed 2", "myce-git", "ignored"}
+	stuck := submit(edited)
+	refs = start()
+	floor := 2 * contract.SilentPeriods * contract.IdlePeriod
+	quiet(floor, refs...)
+	if got := stalls(stuck.ID)[0]; got != nil {
+		t.Fatalf("stalled at the reporting floor: %+v", got)
+	}
+	quiet(floor+time.Second, refs...)
+	if got := stalls(stuck.ID)[0]; got == nil || got.Runs != 11 {
+		t.Fatalf("edited task lost its history: %+v", got)
+	}
+	finish(refs[0], time.Minute)
+
 	work.Outputs = map[string]string{"out.txt": "out.txt"}
-	work.Name = "renamed-gate"
-	work.Files = contract.FileManifest{"suite.sh": ref(2)}
 	hung := submit(work)
 	after := spec("after")
 	after.Name, after.After = "after", &contract.PieceDependency{Job: hung.ID, Outputs: map[string]string{"in.txt": "out.txt"}}
 	blocked := submit(after)
 	refs = start()
-	chat := work
-	chat.Class = "interactive"
+	chat := spec("serve")
+	chat.Name, chat.Class = "gate", "interactive"
 	served := submit(chat)
 	refs = start(refs...)
 	if len(refs) != 2 {
@@ -179,24 +201,17 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 
 	work.Outputs = nil
 	work.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{
-		{Key: "a", Args: []string{"a"}}, {Key: "b", Args: []string{"b"}},
+		{Key: "a", Args: []string{"--seed", "1"}},
+		{Key: "b", Args: []string{"--seed", "2"}},
 	}}
-	others := refs
-	submit(work)
-	refs = start(others...)[2:]
-	if len(refs) != 2 {
-		t.Fatalf("started %v", refs)
-	}
-	finish(refs[0], 10*time.Second, append(slices.Clone(others), refs[1])...)
-	finish(refs[1], 10*time.Second, others...)
-
 	parent := submit(work)
+	others := refs
 	refs = start(others...)[2:]
 	if len(refs) != 2 {
 		t.Fatalf("started %v", refs)
 	}
 	quiet(time.Hour, append(slices.Clone(refs), others...)...)
-	if got := stalls(parent.ID)[0]; got == nil || got.Pieces != 2 || got.Runs != 1 {
+	if got := stalls(parent.ID)[0]; got == nil || got.Pieces != 2 {
 		t.Fatalf("both pieces hang: %+v", got)
 	}
 	report.Sample.Attempts[1].Quiet = 0
@@ -204,8 +219,10 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	if got := stalls(parent.ID)[0]; got != nil {
 		t.Fatalf("a piece still works: %+v", got)
 	}
+	finish(refs[0], 10*time.Second, append(slices.Clone(others), refs[1])...)
+	finish(refs[1], 10*time.Second, others...)
 	quiet(time.Hour, others...)
-	if got := stalls(hung.ID)[0]; got == nil || got.Runs != 2 {
-		t.Fatalf("pieces with different arguments supplied stall history: %+v", got)
+	if got := stalls(hung.ID)[0]; got == nil || got.Runs != 4 {
+		t.Fatalf("finished pieces are history too: %+v", got)
 	}
 }

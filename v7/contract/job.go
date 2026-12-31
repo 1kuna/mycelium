@@ -209,7 +209,7 @@ func (s Stall) Action(id string) string {
 	if s.WaitedSeconds > 0 {
 		return fmt.Sprintf("myce wait --verbose %s to keep waiting: it goes on as others finish", id)
 	}
-	return fmt.Sprintf("read myce logs %s, then myce cancel %s and resubmit, or myce wait --verbose %s to keep waiting", id, id, id)
+	return fmt.Sprintf("inspect with myce logs %s or keep waiting with myce wait --verbose %s", id, id)
 }
 
 // ApplicationProgress is the current attempt's own progress file

@@ -418,7 +418,6 @@ func claimStateRoot(dir, dbName string) error {
 func (q *Queue) load(tx *store.Tx) error {
 	if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
 		j.MemoryRecipe = j.Spec.MemoryRecipe()
-		j.InvocationRecipe = j.Spec.InvocationRecipe()
 		j.CheckoutMemoryRecipe = checkoutMemoryRecipe(j)
 		q.jobs[j.ID] = j
 		return nil

@@ -9,10 +9,12 @@ import (
 )
 
 // stall reports a running job that has stopped working, judged against
-// finished runs of the same command recipe and variant. Its silence must
-// exceed twice the longest of them, or 20/n times it while only n runs are
-// known: with n samples the chance that a heavy-tailed run exceeds c times
-// their maximum is about 1/(c*n), so few samples need a wider margin (#1504).
+// finished runs of the same project job. Its silence must exceed twice the
+// longest of them, or 20/n times it while only n runs are known: with n
+// samples the chance that a heavy-tailed run exceeds c times their maximum
+// is about 1/(c*n), so few samples need a wider margin (#1504).
+// A job name may cover several workloads, so wait for at least two full
+// check-in allowances before reporting silence against a short history.
 //
 // Without a finished run there is nothing to compare with, and services are
 // quiet whenever nobody calls them, so neither is ever stalled. Nothing here
@@ -53,18 +55,21 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 	}
 	var longest time.Duration
 	runs := 0
-	work := invocationRecipe(j)
+	name := workName(j)
 	for _, o := range q.obs {
-		if o.Invocation == work && o.Variant == a.VariantKey &&
-			o.Outcome == contract.OutcomeAccepted && !o.Comparison.Invalidated && o.Run > 0 {
+		if o.Name == name && o.Outcome == contract.OutcomeAccepted && o.Run > 0 {
 			longest, runs = max(longest, o.Run), runs+1
 		}
 	}
-	limit := longest.Seconds() * max(2, 20/float64(runs))
+	if runs == 0 {
+		return nil
+	}
+	// The busy heartbeat can be faster than idle sampling. Use at least
+	// the allowance for an idle worker, even when recent check-ins are fast.
+	allowance := max(contract.SilentPeriods*idlePeriod, q.machines[a.Machine].allowance())
+	limit := max(2*allowance.Seconds(), longest.Seconds()*max(2, 20/float64(runs)))
 	s := &contract.Stall{QuietSeconds: r.Quiet.Seconds(), LongestRunSeconds: longest.Seconds(), Runs: runs, Machine: a.Machine}
 	switch {
-	case runs == 0:
-		return nil
 	case s.QuietSeconds > limit:
 		return s
 	case r.Waited.Seconds() > limit:
@@ -72,13 +77,6 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 		return s
 	}
 	return nil
-}
-
-func invocationRecipe(j *store.Job) contract.WorkKey {
-	if j.InvocationRecipe != "" {
-		return j.InvocationRecipe
-	}
-	return j.Spec.InvocationRecipe()
 }
 
 // pieceStall is a fan-out whose every unfinished piece has stalled. Until
@@ -117,6 +115,8 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 	}
 	return contract.AttemptReading{}
 }
+
+func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
 
 // setupOf names what an attempt sets up before its command, and where.
 func (q *Queue) setupOf(a *store.Attempt) string {
