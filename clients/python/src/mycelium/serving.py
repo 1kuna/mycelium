@@ -41,8 +41,11 @@ ADMISSION_HEADER = "X-Mycelium-Admission"
 COMPLETION_TOKENS = web.ResponseKey("completion_tokens", int) if hasattr(web, "ResponseKey") else "completion_tokens"
 
 
-def unavailable(code="not_ready"):
-    return error(503, "model not ready, retry the complete turn after backoff", code=code)
+def unavailable(code="not_ready", *, waiting=False):
+    response = error(503, "model not ready, retry the complete turn after backoff", code=code)
+    if waiting:
+        response.headers[ADMISSION_HEADER] = "waiting"
+    return response
 
 
 def authorize(request, token):
@@ -1725,6 +1728,9 @@ def residency(pools, resident_only=False, *, ready=None):
     serving = sum(engine["in_flight"] for engine in engines) - waiting
     row = dict(model=pools[0].model, state=state, engines=engines, loading=loading, draining=draining,
                requests_serving=serving, requests_waiting=waiting)
+    changes = {pool.replacement for pool in pools}
+    if replacement := next((phase for phase in ("failed", "starting", "waiting") if phase in changes), None):
+        row["replacement"] = replacement
     if resident_only:
         row["resident_allocation"] = allocation(ready)
     return row
@@ -1762,9 +1768,9 @@ async def request_turn_capacity(pools, lock, load, workflow):
 
 
 async def serve(request, body, pools, lock, load):
-    if any(pool.closing for pool in pools):
-        return unavailable()
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
+    if any(pool.closing for pool in pools):
+        return unavailable(waiting=not pins)
     workflows = request.headers.getall(WORKFLOW_HEADER, [])
     if len(workflows) > 1:
         return error(400, "supply one workflow ID", code="invalid_workflow")
@@ -1782,7 +1788,7 @@ async def serve(request, body, pools, lock, load):
         # Once a successor is starting, route new work to stable backends.
         pools = [pool for pool in pools if pool.replacement != "starting"]
         if not pools:
-            return unavailable()
+            return unavailable(waiting=not pins)
         ready = [item for item in ready if item[0] in pools]
         if not lease["used"]:
             demand.update(workflow, dict(lease, used=True))
@@ -1803,7 +1809,7 @@ async def serve(request, body, pools, lock, load):
         except (Refusal, OSError, RuntimeError, web.HTTPServiceUnavailable) as exc:
             if isinstance(exc, APIError) and 400 <= exc.status < 500:
                 return error(exc.status, "queue rejected model load", code=exc.code)
-            return unavailable("queue_unavailable")
+            return unavailable("queue_unavailable", waiting=True)
         ready = targets(pools)
     if workflow is not None:
         if not demand.lease(workflow):
@@ -1816,14 +1822,17 @@ async def serve(request, body, pools, lock, load):
             ready, workflow = [free], None
     if pins or workflow is not None:
         ready = ready[:1]
+    attempted = False
     for pool, child, replica in ready:
         if not replica.available or child not in pool.published or pool.connected.get(child) is not replica:
             continue
+        attempted = True
         try:
             return await answer_turn(request, body, pool, child, replica, workflow)
         except (ConnectionError, asyncio.TimeoutError):
             continue
-    return unavailable()
+    # A relay failure can happen after it accepted the turn.
+    return unavailable(waiting=not pins and not attempted)
 
 
 async def answer_turn(request, body, pool, child, replica, workflow, *, context=None):

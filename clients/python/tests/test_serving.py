@@ -2253,7 +2253,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
         from mycelium.deployments import Deployments
-        from mycelium.serving import Gateway, PoolState
+        from mycelium.serving import ADMISSION_HEADER, Gateway, PoolState
 
         client = self.one_worker()
         client.get.side_effect = lambda child: dict(id=child, state="running", attempt=1)
@@ -2275,6 +2275,11 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 client.get.assert_not_called()
                 client.submit.assert_not_called()
                 replica.answer.assert_awaited_once()
+                replica.answer.side_effect = ConnectionError("relay closed after dispatch")
+                reply = await http.post("/v1/chat/completions", json={"model": "demo"},
+                                        headers={"Authorization": "Bearer caller"})
+                self.assertEqual(reply.status, 503)
+                self.assertNotIn(ADMISSION_HEADER, reply.headers)
 
     async def test_full_release_waits_for_cancellation_acknowledgement(self):
         from aiohttp.test_utils import TestClient, TestServer
@@ -3765,7 +3770,8 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gateway.live(), {})
 
     async def test_replacement_preserves_a_workflow_until_close(self):
-        from mycelium.serving import restore
+        from mycelium.serving import ADMISSION_HEADER, restore
+        from mycelium.workflow import Workflow
 
         gateway, runner = await self.launch()
         await gateway.reserve(1, gateway.job)
@@ -3793,14 +3799,28 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         connect = gateway.connect
         reconnect = asyncio.Event()
         allow_reconnect = asyncio.Event()
+        candidate = asyncio.Event()
+        allow_candidate = asyncio.Event()
+        refused = asyncio.Future()
+        chat = gateway.chat
 
         async def late_connect(request):
             if request.match_info["job"] == child:
                 reconnect.set()
                 await allow_reconnect.wait()
+            else:
+                candidate.set()
+                await allow_candidate.wait()
             return await connect(request)
 
+        async def observe_chat(request):
+            reply = await chat(request)
+            if reply.status == 503 and not refused.done():
+                refused.set_result(reply.headers.get(ADMISSION_HEADER))
+            return reply
+
         gateway.connect = late_connect
+        gateway.chat = observe_chat
         gateway, runner = await self.launch(gateway=gateway)
         try:
             await asyncio.wait_for(reconnect.wait(), timeout=30)
@@ -3820,7 +3840,9 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status, ordinary["id"]), (200, child))
         status, deployments = await self.send("GET", "/v1/deployments?resident_only=1")
         self.assertEqual(status, 200)
-        pin = deployments["data"][0]["resident_allocation"]
+        row = deployments["data"][0]
+        self.assertEqual(row["replacement"], "waiting")
+        pin = row["resident_allocation"]
         path = "/v1/workflows/" + workflow
         self.assertEqual((await self.send("PUT", path, {"model": "demo"}))[0], 200)
         status, answer = await turn(pin)
@@ -3828,7 +3850,31 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answer["id"], child)
         gateway.submit_set.assert_not_called()
         self.assertEqual((await self.send("DELETE", path, {"model": "demo"}))[0], 204)
-        await asyncio.wait_for(gateway.ready(), timeout=30)
+
+        async def first_turn(scope):
+            async with scope.chat([{"role": "user", "content": "first turn during replacement"}]) as reply:
+                return (await reply.json())["id"]
+
+        try:
+            await asyncio.wait_for(candidate.wait(), timeout=30)
+            status, report = await self.send("GET", "/status")
+            self.assertEqual(status, 200)
+            self.assertEqual(report["data"][0]["replacement"], "starting")
+            async with Workflow.open(self.args.origin + "/v1", "caller", "demo", ssl=self.trust) as scope:
+                pending = asyncio.create_task(first_turn(scope))
+                try:
+                    self.assertEqual(await asyncio.wait_for(refused, timeout=10), "waiting")
+                    self.assertFalse(gateway.workflows.lease(scope.key)["used"])
+                    allow_candidate.set()
+                    await asyncio.wait_for(gateway.ready(), timeout=30)
+                    self.assertIn(await asyncio.wait_for(pending, timeout=10), gateway.published)
+                finally:
+                    if not pending.done():
+                        pending.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await pending
+        finally:
+            allow_candidate.set()
         gateway.submit_set.assert_awaited_once()
         self.assertEqual(len(gateway.published), 1)
         self.assertNotIn(child, gateway.published)
