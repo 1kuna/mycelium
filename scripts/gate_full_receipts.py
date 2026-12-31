@@ -4,12 +4,7 @@ from pathlib import Path
 import sys
 
 
-PLAN = Path(__file__).with_name("gate-full-plan.json")
 EXPECTED_SKIPS = Path(__file__).with_name("gate-expected-skips.txt")
-
-
-def load_plan():
-    return json.loads(PLAN.read_text())
 
 
 def expected_skips(path, system):
@@ -70,7 +65,8 @@ def unique_keys(pairs):
 
 
 if __name__ == "__main__":
-    failures = verify(Path(sys.argv[1]), load_plan(), expected_skips(EXPECTED_SKIPS, "linux"))
+    plan = json.loads(Path(sys.argv[2]).read_text(), object_pairs_hook=unique_keys)
+    failures = verify(Path(sys.argv[1]), plan, expected_skips(EXPECTED_SKIPS, "linux"))
     for failure in failures:
         print(failure, file=sys.stderr)
     sys.exit(bool(failures))

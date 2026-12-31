@@ -133,7 +133,7 @@ go_piece_tests() {
     python3 "$repo/scripts/gate-test-output.py" --package-report "$GATE_PACKAGE_REPORT" "$@"
 }
 full_plan() {
-  go run scripts/gate-full-plan.go "$@" > "$scratch/full-packages"
+  python3 scripts/gate_full_plan.py packages gate-full-plan.json "$1" > "$scratch/full-packages"
 }
 python_tests() {
   PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest discover -s clients/python/tests
@@ -158,7 +158,11 @@ if [[ $mode == full-piece ]]; then
     while IFS= read -r package; do
       packages+=("$package")
     done < "$scratch/full-packages"
-    step go-tests go_piece_tests "${packages[@]}"
+    if [[ ${#packages[@]} == 0 ]]; then
+      printf '{}\n' > "$GATE_PACKAGE_REPORT"
+    else
+      step go-tests go_piece_tests "${packages[@]}"
+    fi
     exit "$status"
   fi
   printf '{}\n' > "$GATE_PACKAGE_REPORT"

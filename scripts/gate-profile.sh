@@ -5,10 +5,10 @@ set -euo pipefail
 mode=${1:-full}
 case "$mode:$#" in
   full:0|full:1) gate=(full) ;;
-  full-piece:*) shift; gate=(full-piece "$@") ;;
+  full-piece:2) gate=(full-piece "$2") ;;
   release:*) shift; gate=(release "$@") ;;
   quick:1) gate=(quick --selection gate-selection.tsv) ;;
-  *) echo 'usage: scripts/gate-profile.sh [full|full-piece KEY [PACKAGE...]|quick|release PACKAGE...]' >&2; exit 2 ;;
+  *) echo 'usage: scripts/gate-profile.sh [full|full-piece KEY|quick|release PACKAGE...]' >&2; exit 2 ;;
 esac
 export GATE_FAILURE_REPORT="$PWD/gate-failures.txt"
 : > "$GATE_FAILURE_REPORT"
@@ -17,6 +17,11 @@ rm -f gate-result.txt
 if [[ $mode == full-piece ]]; then
   export GATE_PACKAGE_REPORT="$PWD/gate-packages.json"
   rm -f "$GATE_PACKAGE_REPORT"
+  if [[ ! -s gate-full-plan.json ]]; then
+    printf 'missing full gate plan; run MYCE_GATE=linux ./scripts/gate.sh full\n' | tee "$GATE_FAILURE_REPORT" >&2
+    exit 2
+  fi
+  export CGO_ENABLED=1 GOFLAGS=
 fi
 failed() {
   status=$?

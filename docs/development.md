@@ -120,12 +120,15 @@ one outcome for the pieces and waits for all of them to finish.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
 `native` to restore local checks. Worker jobs always run their gates in place.
 
-Run full explicitly with `myce run --summary --entry mycelium-gate-full-linux`.
-Its pieces run whole packages under the race detector and check their
-assignments against `go list -race ./...`. Assign new packages to one piece
-in [the package plan](../scripts/gate-full-plan.json). Add `--out DIR` to collect verified
-per-piece `gate-packages.json` files with package outcomes, test names and
-Linux write counts. The `checks` piece runs the build, vet and script and client
+Run full explicitly with `MYCE_GATE=linux ./scripts/gate.sh full`. The wrapper
+generates one plan from the current checkout with `go list -race ./...`. It
+uses [past package timings](../scripts/gate-full-timings.json) when available
+and a default estimate for new packages. Set `MYCE_GATE_TIMINGS` to use a
+different JSON file mapping package names to seconds. Each worker checks the plan against
+its own package list before running its assigned packages under the race
+detector. Add `--out DIR` with an empty directory to keep the plan and verified per-piece
+`gate-packages.json` files with package outcomes, test names and Linux write
+counts. The `checks` piece runs the build, vet and script and client
 checks. For a failed piece, `myce result JOB --attempt N --out DIR` returns
 `kept/gate-failures.txt`. Use `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`
 for the single-worker Mac gate.
