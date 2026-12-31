@@ -51,9 +51,6 @@ class Deployment(Capacity):
                      for sidecar in pool.job.get("run", {}).get("sidecars", ())) for pool in self.pools):
             status["input_modalities"] = ["text", "image"]
         status.update(self.report())
-        changes = [pool.replacement for pool in self.pools if pool.replacement]
-        if changes:
-            status["replacement"] = "failed" if "failed" in changes else "starting"
         return status
 
     async def size_engine(self):
