@@ -1974,16 +1974,23 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Dur
 	}
 	requeues := outcome == contract.OutcomePlanned || outcome == contract.OutcomeHostFault
 	for {
-		err := w.retry(a, func() error {
-			if a.launch.Resumable {
-				return a.pub.Final(a.ctx)
-			}
-			return w.finalWithin(a, max(ran/2, w.currentPeriod()))
-		})
+		var err error
+		switch {
+		case !a.launch.Resumable:
+			err = w.retry(a, func() error {
+				return w.finalWithin(a, max(ran/2, w.currentPeriod()), a.pub.Final)
+			})
+		case outcome == contract.OutcomePlanned:
+			err = w.finalWithin(a, w.finalSaveGrace(a), func(ctx context.Context) error {
+				return w.retryContext(ctx, a, func() error { return a.pub.Final(ctx) })
+			})
+		default:
+			err = w.retry(a, func() error { return a.pub.Final(a.ctx) })
+		}
 		switch {
 		case err == nil:
 		case errors.Is(err, errNotWorthSending):
-			log.Printf("worker: %v: sending its save takes longer than the %v it ran here; it goes on from the save before", a.ref, ran.Round(time.Second))
+			log.Printf("worker: %v: final save exceeded its publication time; going on from the last accepted save", a.ref)
 		case a.ctx.Err() != nil || refused(err):
 			w.giveUp(a, "final checkpoint", err)
 			return false
@@ -2013,9 +2020,27 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Dur
 
 var errNotWorthSending = errors.New("the save is not worth sending")
 
+// finalSaveGrace uses the cooperative stop allowance for publishing a
+// planned stop's final save while the queue is reachable.
+func (w *worker) finalSaveGrace(a *attempt) time.Duration {
+	grace := contract.FirstSaveGrace
+	if a.launch.SaveTime > 0 {
+		grace = 2 * a.launch.SaveTime
+	}
+	w.mu.Lock()
+	if a.stop != nil && a.stop.grace > 0 {
+		grace = a.stop.grace
+	}
+	w.mu.Unlock()
+	if cap := a.launch.CheckpointGrace; cap > 0 {
+		grace = min(grace, cap)
+	}
+	return grace
+}
+
 // finalWithin gives the final save this long. A queue that didn't answer
 // meanwhile says nothing of the save, so then there is more time.
-func (w *worker) finalWithin(a *attempt, limit time.Duration) error {
+func (w *worker) finalWithin(a *attempt, limit time.Duration, publish func(context.Context) error) error {
 	ctx, cancel := context.WithCancelCause(a.ctx)
 	defer cancel(nil)
 	go func() {
@@ -2032,7 +2057,7 @@ func (w *worker) finalWithin(a *attempt, limit time.Duration) error {
 			}
 		}
 	}()
-	err := a.pub.Final(ctx)
+	err := publish(ctx)
 	if err != nil && errors.Is(context.Cause(ctx), errNotWorthSending) {
 		return errNotWorthSending
 	}
@@ -2326,9 +2351,13 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 // attempt is let go. Between tries it waits one check-in period: the worker
 // is offline, and the next try is the next contact.
 func (w *worker) retry(a *attempt, op func() error) error {
+	return w.retryContext(a.ctx, a, op)
+}
+
+func (w *worker) retryContext(ctx context.Context, a *attempt, op func() error) error {
 	for {
 		err := op()
-		again := err != nil && retryable(err) && a.ctx.Err() == nil
+		again := err != nil && retryable(err) && ctx.Err() == nil
 		w.mu.Lock()
 		if a.held = ""; again {
 			a.held = err.Error()
@@ -2338,8 +2367,8 @@ func (w *worker) retry(a *attempt, op func() error) error {
 			return err
 		}
 		select {
-		case <-a.ctx.Done():
-			return a.ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-w.clock.After(w.currentPeriod()):
 		}
 	}
