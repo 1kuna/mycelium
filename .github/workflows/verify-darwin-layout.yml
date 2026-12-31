@@ -30,11 +30,12 @@ jobs:
           test ! -e "$support"
           export GOTMPDIR="$fixture/tmp"
           mkdir "$GOTMPDIR"
-          go test -race -c -o "$fixture/runtime.test" ./v7/runtime
+          GOCACHE="$fixture/cache" go test -race -c -o "$fixture/runtime.test" ./v7/runtime
+          rm -rf -- "$fixture/cache"
 
           # The hosted test helper is an unsigned test binary.
           sed '/^verify_release "\$release"$/d' v7/machine/macos-job-pool.sh > "$fixture/provision"
-          sudo -n /bin/bash "$fixture/provision" "$fixture/runtime.test" "$(id -un)" 2
+          sudo -n /bin/bash "$fixture/provision" "$fixture/runtime.test" "$(id -un)" 10
 
           cd v7/runtime
           export MYCE_TEST_DARWIN_DISPOSABLE_POOL=1
