@@ -165,6 +165,11 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
 			}
+			for _, notice := range j.CheckpointNotices {
+				if _, err := fmt.Fprintln(s.out, notice); err != nil {
+					return err
+				}
+			}
 			if j.State == contract.StateFailed && j.ExitCode != nil && *j.ExitCode > 0 && j.Next == "" {
 				if _, err := fmt.Fprintln(s.out, explain(ctx, c, j, statusBytes/len(ids))); err != nil {
 					return err
@@ -671,7 +676,7 @@ type waitIntervention struct {
 
 func (e *waitIntervention) Error() string {
 	if e.stalled > 0 {
-		return "Stalled jobs keep running until you stop them. Repeat the wait with the same IDs after you do.\n" +
+		return "Stalled jobs keep running.\n" +
 			strings.Join(e.details, "\n")
 	}
 	return "Action needed. Jobs continue or stay paused. After addressing the hold, repeat the wait with the same IDs. To drop a job instead: myce cancel JOB_ID\n" +

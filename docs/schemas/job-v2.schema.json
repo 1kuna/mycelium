@@ -3436,6 +3436,14 @@
           "$ref": "#/$defs/FileCheckpoint",
           "x-contract": "diagnostic"
         },
+        "checkpoint_notices": {
+          "description": "Notices for checkpoint uploads that were still pending at attempt exit and did not finish with confirmed acceptance.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-contract": "diagnostic"
+        },
         "runtime": {
           "$ref": "#/$defs/JobRuntime",
           "x-contract": "diagnostic"

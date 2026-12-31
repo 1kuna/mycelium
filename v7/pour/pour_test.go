@@ -1099,6 +1099,28 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 	t.Run("interactive role", func(t *testing.T) { checkLastChoice(t, false) })
 	t.Run("agent host", func(t *testing.T) { checkLastChoice(t, true) })
 }
+func TestUrgentUsesUnattendedHostWhenFinishesAreClose(t *testing.T) {
+	t.Parallel()
+	interactive := box("interactive", 8, 32, "linux")
+	interactive.Role = "interactive"
+	w := newWorld(interactive, box("node", 8, 32, "linux"))
+	w.speed["interactive"] = 1.02
+	j := work("urgent", time.Minute, 1, 4, "linux")
+	j.v.Class = "production"
+	for _, m := range w.machines {
+		run := time.Duration(float64(time.Minute) / w.fast(m.ID))
+		w.seen[w.key(j, 0, m.ID)] = contract.Estimate{
+			Duration: run, Spread: run / 20, Success: 1, Samples: 9,
+			Cores: 1, PeakHost: 4 * gb, HostSource: contract.MemoryLearned,
+		}
+	}
+	w.submit(j)
+	pl := New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Machine != "node" {
+		t.Fatalf("near-tied urgent start: %+v", pl.Starts)
+	}
+}
+
 func checkLastChoice(t *testing.T, agents bool) {
 	for name, c := range map[string]struct {
 		class  string
@@ -1902,6 +1924,37 @@ func TestAGuessRunsBesideAClaimedCard(t *testing.T) {
 	w.submit(cold)
 	if pl := w.step(t, time.Minute); len(pl.Starts) != 1 || pl.Starts[0].Job != "cold" || !slices.Equal(pl.Starts[0].Devices, []string{"xpu:0"}) {
 		t.Errorf("starts %+v; cold waits: %+v", pl.Starts, pl.Reasons["cold"])
+	}
+}
+
+func TestCardSortFindsFitBesideClaim(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("node", 16, 64, "linux", gpu("xpu:0", "xpu", 24), gpu("xpu:1", "xpu", 24)))
+	head := onGPU(work("head", time.Hour, 1, 4, "linux"), "xpu", 16)
+	next := onGPU(work("next", time.Hour, 1, 4, "linux"), "xpu", 8)
+	head.v.PinDevice, head.v.Variants[0].Exclusive = "xpu:0", true
+	for _, j := range []*truth{head, next} {
+		j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = j.ram, j.card
+		w.seen[w.key(j, 0, "node")] = contract.Estimate{
+			Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 9,
+			Cores: 1, PeakHost: j.ram, PeakCard: j.card,
+			HostSource: contract.MemoryLearned, CardSource: contract.MemoryLearned,
+		}
+	}
+	w.submit(head, next)
+	s := w.snapshot()
+	p := newPass(&s)
+	m := p.machines[0]
+	hr := p.route(p.jobs["head"], 0, m)
+	if _, ok := m.fit(hr, nil); !ok {
+		t.Fatalf("claim route does not fit by itself: %q", hr.never)
+	}
+	at := s.Now.Add(time.Minute)
+	p.claim(&claim{j: hr.j, r: hr, devs: []string{"xpu:0"}, at: at, due: at})
+	nr := p.route(p.jobs["next"], 0, m)
+	c, ok := p.canStart(nr)
+	if !ok || !slices.Equal(c.devs, []string{"xpu:1"}) {
+		t.Fatalf("start beside claimed card: available=%t cards=%v reason=%q", ok, c.devs, nr.never)
 	}
 }
 

@@ -43,7 +43,7 @@ func publicPythonRecipe(r contract.EnvironmentRecipe) bool {
 	if len(r.Files) != 2 || len(r.Files["pyproject.toml"]) == 0 {
 		return false
 	}
-	return publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"])
+	return publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"], false)
 }
 
 // uv accepts LF, CRLF and bare CR as line endings, including in comments.
@@ -93,7 +93,7 @@ func registryRequirements(requirements string, hashed bool) bool {
 	return true
 }
 
-func publicUVLock(lock, manifest []byte) bool {
+func publicUVLock(lock, manifest []byte, allowSourceOnly bool) bool {
 	var project struct {
 		Project struct{ Name string }
 	}
@@ -123,7 +123,7 @@ func publicUVLock(lock, manifest []byte) bool {
 			// uv sync --no-install-project excludes this exact root.
 			continue
 		}
-		if !publicRegistryURL(p.Source["registry"]) || len(p.Wheels) == 0 ||
+		if !publicRegistryURL(p.Source["registry"]) || len(p.Wheels) == 0 && (!allowSourceOnly || p.SDist == nil) ||
 			p.SDist != nil && !valid(*p.SDist) {
 			return false
 		}

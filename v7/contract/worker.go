@@ -943,6 +943,8 @@ type AttemptResult struct {
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
 
+	CheckpointNotices []string `json:"checkpoint_notices,omitempty"`
+
 	Ref             AttemptRef          `json:"ref"`
 	Machine         string              `json:"machine"`
 	Session         string              `json:"session"`

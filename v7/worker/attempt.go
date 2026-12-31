@@ -1934,8 +1934,13 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if stop == nil {
 		w.formResult(a, &res)
 	}
-	if a.pubDone != nil && !w.publishFinal(a, &res) {
-		return nil
+	if a.pubDone != nil {
+		if !w.publishFinal(a, &res) {
+			return nil
+		}
+		if pub, ok := a.pub.(interface{ CheckpointNotices() []string }); ok && a.launch.Resumable {
+			res.CheckpointNotices = pub.CheckpointNotices()
+		}
 	}
 	if res.Outcome == contract.OutcomeJobFault {
 		var paths []string
@@ -1948,6 +1953,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	if a.ctx.Err() != nil {
 		return nil
+	}
+	if a.spool != nil && a.launch.Logs != "none" && len(res.CheckpointNotices) != 0 {
+		if _, err := fmt.Fprint(a.spool, "\n", strings.Join(res.CheckpointNotices, "\n"), "\n"); err != nil {
+			log.Printf("worker: %v: checkpoint notice in job log: %v", a.ref, err)
+		}
 	}
 	return &res
 }

@@ -16,9 +16,8 @@ import (
 )
 
 // Collect lists the files dir's outputs declare, as sorted result names
-// (clean slash paths under dir), checking the output contract: an output key is one file ("a.json"),
-// every file under a folder ("plots/"), or a glob ("logs/*.txt", a matched
-// folder giving every file beneath it). A missing file, a symlink, an empty
+// (clean slash paths under dir), checking the output contract: an output key
+// names a file or folder, or selects both with a glob. A missing file, a symlink, an empty
 // folder or an unmatched glob fails. The caller opens each name beneath dir
 // through package confine; the job can still change the folder after this
 // listing.
@@ -48,7 +47,7 @@ func Collect(dir string, prepared contract.Launch) ([]string, error) {
 	}
 	var scanErr error
 	for i, decl := range decls {
-		if scanErr = collectOne(root, decl, has, found, func(name string) {
+		if scanErr = collectOne(root, decl, prepared.Pipeline != nil, has, found, func(name string) {
 			groups[i] = append(groups[i], name)
 			pending[name] = true
 		}); scanErr != nil {
@@ -90,7 +89,7 @@ func Collect(dir string, prepared contract.Launch) ([]string, error) {
 			}
 		}
 		if !any {
-			return nil, nameOutput(decls[i], noOutputMatch(strings.HasSuffix(decls[i], "/")))
+			return nil, nameOutput(decls[i], noOutputMatch(!outputGlob(decls[i])))
 		}
 	}
 	if scanErr != nil {
@@ -137,36 +136,18 @@ func (s *spelled) has(name string) (bool, error) {
 	return names[path.Base(name)], nil
 }
 
-func collectOne(root *os.Root, decl string, has func(string) (bool, error), found map[string]bool, candidate func(string)) error {
+func outputGlob(decl string) bool {
+	return !strings.HasSuffix(decl, "/") && strings.ContainsAny(decl, "*?[")
+}
+
+func collectOne(root *os.Root, decl string, pipeline bool, has func(string) (bool, error), found map[string]bool, candidate func(string)) error {
 	base, folder := strings.CutSuffix(decl, "/")
 	if !cleanName(base) || workerOwned(base) {
 		return fail("output_contract", "invalid_name", "", errors.New("output names are clean relative paths"))
 	}
-	if !folder && !strings.ContainsAny(base, "*?[") {
-		info, err := root.Lstat(base)
-		if err == nil {
-			var ok bool
-			if ok, err = has(base); err == nil && !ok {
-				err = fs.ErrNotExist
-			}
-		}
-		switch {
-		case err != nil && !localfs.Gone(err):
-			return unread(root, base, err)
-		case err != nil:
-			return fail("output_contract", "missing", "", err)
-		case info.Mode()&fs.ModeSymlink != 0:
-			return fail("output_contract", "symlink", "", errors.New("an output is a symlink"))
-		case info.IsDir():
-			return fail("output_contract", "not_regular", "", fmt.Errorf("to keep this directory, declare %q with its trailing slash", base+"/"))
-		case !info.Mode().IsRegular():
-			return fail("output_contract", "not_regular", "", errors.New("an output file is not a regular file"))
-		}
-		found[base] = true
-		return nil
-	}
+	glob := outputGlob(decl)
 	matches := []string{base}
-	if !folder {
+	if glob {
 		var err error
 		if matches, err = localfs.Glob(root, base, os.Getuid()); errors.Is(err, path.ErrBadPattern) {
 			return fail("output_contract", "invalid_name", "", err)
@@ -183,7 +164,7 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 		if err != nil {
 			return unread(root, base, err)
 		}
-		if !ok && !folder {
+		if !ok && glob {
 			continue
 		}
 		info, err := root.Lstat(match)
@@ -199,6 +180,15 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 			return fail("output_contract", "symlink", "", errors.New("an output is a symlink"))
 		case folder && !info.IsDir():
 			return fail("output_contract", "not_regular", "", errors.New("an output folder is not a folder"))
+		case !glob && !folder && !info.IsDir():
+			if !info.Mode().IsRegular() {
+				return fail("output_contract", "not_regular", "", errors.New("an output file is not a regular file"))
+			}
+			found[match] = true
+			return nil
+		case !glob && !folder && pipeline:
+			// Resident task completions require exact names on older queues.
+			return fail("output_contract", "not_regular", "", fmt.Errorf("to keep this directory, declare %q with its trailing slash", base+"/"))
 		}
 		err = fs.WalkDir(root.FS(), match, func(name string, d fs.DirEntry, err error) error {
 			switch {
@@ -229,7 +219,7 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 		}
 	}
 	if !any {
-		return noOutputMatch(folder)
+		return noOutputMatch(!glob)
 	}
 	return nil
 }

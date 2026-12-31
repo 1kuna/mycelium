@@ -32,9 +32,9 @@ wait early.
 
 It also exits 5 once every job still pending has stalled, with the counts,
 each stall's evidence and the finished jobs' failures in one report. Jobs that
-share a cause share a line. Other running jobs keep the wait open. The
-stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
-wait through. Read `myce logs ID` to see the last output.
+share a cause share a line. Other running jobs keep the wait open. Inspect
+the last output with `myce logs ID` and use the wait command printed in the
+report to keep waiting. Cancel only if the logs show the job is stuck.
 
 `myce run` returns the command's own exit code, or 1 for another failed or
 cancelled job. 125 means starting, waiting or downloading failed, which can

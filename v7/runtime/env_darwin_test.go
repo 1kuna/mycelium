@@ -245,6 +245,68 @@ func TestDarwinSimulatorTools(t *testing.T) {
 	check("build test -destination "+destination+" -DVTSimulatorSetLocation="+dir+"/devices", "xcodebuild", "test", "-destination", destination)
 }
 
+func TestDarwinSimulatorRetriesOnlyMissingRuntime(t *testing.T) {
+	const missing = "Could not find an available runtime for device type 'iPhone 17'"
+	for _, tc := range []struct {
+		mode   string
+		code   int
+		trace  string
+		output string
+	}{
+		{"ready", 0, "create\nbuild", ""},
+		{"missing", 0, "create\nscan\ncreate\nbuild", ""},
+		{"other-error", 145, "create", "Another simulator error"},
+		{"scan-failed", 145, "create\nscan", missing},
+		{"still-missing", 145, "create\nscan\ncreate", missing},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			stub := filepath.Join(dir, "fake-xcrun")
+			fake := `#!/bin/bash
+case "$*" in
+    "test "*) echo build >> "$TRACE" ;;
+    "simctl runtime scan-and-mount")
+        echo scan >> "$TRACE"
+        [[ $MODE != scan-failed ]] || exit 1
+        /usr/bin/touch "$SCANNED"
+        ;;
+    "simctl --set "*' list devices available') ;;
+    "simctl --set "*' create iPhone 17 iPhone 17')
+        echo create >> "$TRACE"
+        case "$MODE" in
+            ready) exit 0 ;;
+            missing) [[ -f $SCANNED ]] && exit 0 ;;
+            other-error) echo 'Another simulator error' >&2; exit 145 ;;
+        esac
+        echo "Could not find an available runtime for device type 'iPhone 17'" >&2
+        exit 145
+        ;;
+    *) exit 99 ;;
+esac
+`
+			if err := os.WriteFile(stub, []byte(fake), 0700); err != nil {
+				t.Fatal(err)
+			}
+			wrapper := filepath.Join(dir, "xcodebuild")
+			replacer := strings.NewReplacer("/usr/bin/xcrun", "\""+stub+"\"", "/usr/bin/xcodebuild", "\""+stub+"\"")
+			if err := os.WriteFile(wrapper, []byte(replacer.Replace(string(simulatorTool))), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(wrapper, "test", "-destination", "platform=iOS Simulator,name=iPhone 17")
+			tracePath := filepath.Join(dir, "trace")
+			cmd.Env = append(os.Environ(), "MODE="+tc.mode, "SCANNED="+filepath.Join(dir, "scanned"), "TRACE="+tracePath)
+			out, err := cmd.CombinedOutput()
+			if code := cmd.ProcessState.ExitCode(); code != tc.code || strings.TrimSpace(string(out)) != tc.output {
+				t.Fatalf("exit %d (%v), output %q, want %d and %q", code, err, out, tc.code, tc.output)
+			}
+			trace, err := os.ReadFile(tracePath)
+			if err != nil || strings.TrimSpace(string(trace)) != tc.trace {
+				t.Fatalf("commands %q (%v), want %q", trace, err, tc.trace)
+			}
+		})
+	}
+}
+
 func TestDarwinSimulatorHomeWithAbsoluteToolPath(t *testing.T) {
 	p := &plan{Dirs: contract.AttemptDirs{Tmp: t.TempDir()}, Members: []member{
 		{Env: []string{"PATH=/project"}},
