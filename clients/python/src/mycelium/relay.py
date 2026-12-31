@@ -1,5 +1,6 @@
 """Attempt main for a project gateway. Only the local engine receives prompts."""
 import asyncio
+from base64 import b64decode
 from collections import deque
 from contextlib import suppress
 import json
@@ -31,6 +32,7 @@ def gateway_tls(chain):
 MARGIN = 4096
 IMAGE_UNSUPPORTED = "This model does not support image input."
 INLINE_IMAGES = "Send images as base64 image data URLs."
+BROKEN_IMAGE = "The model could not read the image. Re-encode it and try again."
 
 
 def media_parts(body):
@@ -57,14 +59,34 @@ def invalid_media(body):
             url = image.get("url") if isinstance(image, dict) else None
             if isinstance(url, str):
                 header, _, data = url.partition(",")
-                if header.startswith("data:image/") and header.endswith(";base64") and data:
-                    continue
+                if (header.startswith("data:image/") and header.endswith(";base64")
+                        and data and len(data) % 4 == 0 and not data.endswith("===")):
+                    try:
+                        b64decode(data, validate=True)
+                    except ValueError:
+                        pass
+                    else:
+                        continue
             return "invalid_image", INLINE_IMAGES
 
 
 def image_error(code, message):
     return json.dumps({"error": {"code": code, "message": message}}).encode()
 
+
+def image_decode_failed(payload):
+    try:
+        reply = json.loads(payload)
+    except ValueError:
+        return False
+    error = reply.get("error") if isinstance(reply, dict) else None
+    return isinstance(error, dict) and error.get("message") == "Failed to load image or audio file"
+
+
+async def send_result(ws, request_id, status, payload):
+    await ws.send_json({"id": request_id, "status": status, "stream": False})
+    await ws.send_bytes(request_id.to_bytes(8, "big") + payload)
+    await ws.send_json({"id": request_id, "done": True})
 
 
 class Turn:
@@ -163,7 +185,10 @@ async def count_image(session, engine, headers, body, pool):
     async with session.post(engine + "/v1/chat/completions/input_tokens", headers=headers, json=body,
                             allow_redirects=False) as response:
         if response.status != 200:
-            return response.status, await response.read()
+            payload = await response.read()
+            if response.status == 500 and image_decode_failed(payload):
+                return 400, image_error("invalid_image", BROKEN_IMAGE)
+            return response.status, payload
         reply = await response.json()
         tokens = reply.get("input_tokens")
         if reply.get("object") == "response.input_tokens" and type(tokens) is int and tokens > 0:
@@ -175,10 +200,11 @@ async def complete(session, ws, engine, headers, request, pool):
     request_id = request["id"]
     body = request["body"]
     turn = None
+    vision = has_image(body)
     try:
         if problem := invalid_media(body):
             status, prompt = 400, image_error(*problem)
-        elif has_image(body):
+        elif vision:
             status, prompt = await count_image(session, engine, headers, body, pool)
         elif pool is not None:
             status, prompt = await count(session, engine, headers, body)
@@ -186,9 +212,7 @@ async def complete(session, ws, engine, headers, request, pool):
             status, prompt = 200, None
         if status != 200:
             # The completion would refuse the same body.
-            await ws.send_json({"id": request_id, "status": status, "stream": False})
-            await ws.send_bytes(request_id.to_bytes(8, "big") + prompt)
-            await ws.send_json({"id": request_id, "done": True})
+            await send_result(ws, request_id, status, prompt)
             return
         if pool is not None:
             limit = body.get("max_completion_tokens") or body.get("max_tokens")
@@ -199,6 +223,9 @@ async def complete(session, ws, engine, headers, request, pool):
             # The GGUF endpoint has no per-turn cancellation receipt. A
             # closed client socket alone cannot prove the engine is idle.
             if not request.get("cancel") and not ws.closed:
+                if vision and response.status == 500 and image_decode_failed(await response.read()):
+                    await send_result(ws, request_id, 400, image_error("invalid_image", BROKEN_IMAGE))
+                    return
                 if response.status >= 500 or 300 <= response.status < 400:
                     await ws.send_json({"id": request_id, "error": True})
                     return
