@@ -162,7 +162,7 @@ func (n *Node) roll() roll {
 }
 
 // answer hears what others ask over keyProtocol, one line each: "roll", or
-// "key" and the ID of the member that asks for it. Only home has the key. known
+// "key" and the ID of the member that asks for it. Only home answers that. known
 // are the members it knows of, and own its roll, or nil if it takes no part.
 func (l *link) answer(own func() roll, known func() []raft.Server, key func() string) {
 	for {
@@ -190,8 +190,10 @@ func (l *link) answer(own func() roll, known func() []raft.Server, key func() st
 // belongs reports whether the member id asks, from its own address, and still
 // has a vote. A machine that was removed shows the same identity as the members,
 // and this one may have been away meanwhile, so its own word isn't enough: the
-// newest roll that anyone has must name the one that asks, and most voters in it,
-// one of them another machine, must have that same roll.
+// newest roll that anyone has must name the one that asks, and most voters in it
+// must have that same roll. So must another machine, voter or not, unless this
+// one takes no part and has no roll to compare. The only voter can't have been
+// removed without a newer roll of its own, since it gave the next one its vote.
 func (l *link) belongs(id raft.ServerID, from net.Addr, own func() roll, known []raft.Server) bool {
 	host, _, _ := net.SplitHostPort(from.String())
 	if !slices.ContainsFunc(known, func(s raft.Server) bool {
@@ -221,11 +223,14 @@ func (l *link) belongs(id raft.ServerID, from net.Addr, own func() roll, known [
 		}
 	}
 	newest := slices.MaxFunc(rolls, func(a, b roll) int { return cmp.Compare(a.Index, b.Index) })
-	have, another := 0, false
+	have, another := 0, own == nil
 	for _, r := range rolls {
-		if r.same(newest) && slices.Contains(newest.Voters, r.ID) {
+		if !r.same(newest) {
+			continue
+		}
+		another = another || r.ID != id
+		if slices.Contains(newest.Voters, r.ID) {
 			have++
-			another = another || r.ID != id
 		}
 	}
 	return slices.Contains(newest.Voters, id) && another && have > len(newest.Voters)/2

@@ -1,6 +1,7 @@
 package standby
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -88,6 +89,69 @@ func TestAnOutdatedListGivesNoKey(t *testing.T) {
 	go l.answer(nil, func() []raft.Server { return known }, func() string { return "the key" })
 	if key := c.link.ask(at(l), "key "+string(c.ID())); key != "the key" {
 		t.Errorf("a member that all agree on gets %q", key)
+	}
+}
+
+// The only voter restarted, and home has no vote. Nobody else could give that
+// voter the key, nor give home its vote back.
+func TestTheOnlyVoterGetsTheKey(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "b", "home")
+	key := func() string { return "the key" }
+	f.give = map[string]func() string{"home": key}
+	f.start("b", true)
+	f.start("home", false)
+	b, home := f.members["b"], f.members["home"]
+	must(t, b.Raft.AddNonvoter(home.ID(), raft.ServerAddress(home.cfg.Listen), 0, changeWait).Error())
+	for start := time.Now(); !home.roll().same(roll{Index: b.roll().Index, Voters: []raft.ServerID{b.ID()}}); time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("home doesn't follow")
+		}
+	}
+	if got := b.AskKey(); got != "the key" {
+		t.Errorf("home gives it %q", got)
+	}
+	// Nor can home take part any more.
+	must(t, errors.Join(home.Close(), os.Remove(home.cfg.Queue.Proof())))
+	delete(f.members, "home")
+	known, _, err := Known(home.cfg)
+	if !errors.Is(err, store.ErrCorrupt) {
+		t.Fatalf("home knows %v, %v", known, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	c, done := home.cfg, make(chan struct{})
+	c.Key = key
+	go func() { GiveKey(ctx, c, known); close(done) }()
+	defer func() { cancel(); <-done }()
+	for start := time.Now(); b.AskKey() != "the key"; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("a home that takes no part gives it no key")
+		}
+	}
+}
+
+// It was the only voter when home went away. Since then it gave another one a
+// vote, which it knows, and was removed, which it may not.
+func TestTheOnlyVoterThatWasRemovedGetsNoKey(t *testing.T) {
+	t.Parallel()
+	id := identity(t)
+	lineage := func() (string, error) { return "line", nil }
+	was := func(name raft.ServerID, index uint64, voters ...raft.ServerID) func() roll {
+		return func() roll { return roll{name, index, voters} }
+	}
+	for name, own := range map[string]func() roll{"home was away": was("home/1", 5, "b/1"), "home takes no part": nil} {
+		b, err := newLink("127.0.0.1:0", *id, keyProtocol, lineage)
+		must(t, err)
+		defer b.Close()
+		go b.answer(was("b/1", 7, "b/1", "c/1"), nil, nil)
+		home, err := newLink("127.0.0.1:0", *id, keyProtocol, lineage)
+		must(t, err)
+		defer home.Close()
+		known := []raft.Server{{ID: "b/1", Address: raft.ServerAddress(b.Addr().String())}}
+		go home.answer(own, func() []raft.Server { return known }, func() string { return "the key" })
+		if key := b.ask(raft.ServerAddress(home.Addr().String()), "key b/1"); key != "" {
+			t.Errorf("%s: the member that was removed gets %q", name, key)
+		}
 	}
 }
 
