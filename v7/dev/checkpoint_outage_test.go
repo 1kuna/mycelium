@@ -31,7 +31,7 @@ import (
 
 func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 	modes := []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "second copy", "silent queue",
-		"restart after 1s save", "restart after 40ms save"}
+		"restart after 1s save", "restart after 40ms save", "unavailable after 40ms save"}
 	legacy := os.Getenv("MYCE_CHECKPOINT_LEGACY_TEST")
 	if legacy != "" {
 		modes = append(modes, "legacy worker")
@@ -69,9 +69,9 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			ref := fileRef(payload)
 			var free atomic.Uint64
 			free.Store(150 << 30)
-			clock, coldClock := &Clock{}, &Clock{}
+			queueClock, clock, coldClock := &Clock{}, &Clock{}, &Clock{}
 			opts := api.Options{Token: "test"}
-			n, err := NewQueue(QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: clock, API: opts})
+			n, err := NewQueue(QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: queueClock, API: opts})
 			must(err)
 			closeQueue := sync.OnceValue(n.Close)
 			defer closeQueue()
@@ -104,7 +104,7 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			switch mode {
 			case "restart after 1s save":
 				saveSeconds = 1
-			case "restart after 40ms save":
+			case "restart after 40ms save", "unavailable after 40ms save":
 				saveSeconds = 0.04
 			}
 			marker := func(gen int, data string) string {
@@ -115,7 +115,8 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 				return string(p)
 			}
 			finalMarker := fileRef(marker(2, payload))
-			var restarting, missedUpload atomic.Bool
+			var restarting atomic.Bool
+			var missedUploads, capacityRefusals atomic.Int32
 			var final, silent atomic.Bool
 			var attempts, uploads atomic.Int32
 			var detached, makeCopies sync.Once
@@ -130,14 +131,36 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if restarting.Load() {
 					switch {
-					case r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/"+finalMarker.SHA256):
-						missedUpload.Store(true)
+					case mode == "unavailable after 40ms save" && r.Method == http.MethodPost && r.URL.Path == contract.RouteUploads:
+						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(http.StatusServiceUnavailable)
+						_ = json.NewEncoder(w).Encode(contract.APIError{Code: contract.CodeFileStoreUnavailable, Message: "backing volume unavailable"})
+						missedUploads.Add(1)
 						return
-					case missedUpload.Load() && (r.Method+" "+r.URL.Path == contract.RouteCheckin || r.URL.Path == "/api/ping"):
+					case r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/"+finalMarker.SHA256):
+						if mode != "unavailable after 40ms save" {
+							missedUploads.Add(1)
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+					case mode != "unavailable after 40ms save" && missedUploads.Load() > 0 &&
+						(r.Method+" "+r.URL.Path == contract.RouteCheckin || r.URL.Path == "/api/ping"):
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
+				}
+				if mode == "capacity" && r.Method == http.MethodPost && r.URL.Path == contract.RouteUploads {
+					rec := httptest.NewRecorder()
+					n.Handler.ServeHTTP(rec, r)
+					for key, values := range rec.Header() {
+						w.Header()[key] = values
+					}
+					w.WriteHeader(rec.Code)
+					_, _ = w.Write(rec.Body.Bytes())
+					if rec.Code == http.StatusInsufficientStorage {
+						capacityRefusals.Add(1)
+					}
+					return
 				}
 				switch r.Method + " " + r.URL.Path {
 				case contract.RouteComplete:
@@ -192,14 +215,6 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			node := contract.NodeConfig{Host: workerName(0), Roles: []string{"worker"}, Queue: srv.URL, Role: "node",
 				StateRoot: filepath.Join(worker, "state"), CacheRoot: filepath.Join(worker, "cache")}
 			var uploadHTTP *http.Client
-			grace := ""
-			if mode == "capacity" {
-				grace = "2s"
-			}
-			const silentGrace = time.Minute
-			if mode == "silent queue" {
-				grace = silentGrace.String()
-			}
 			if mode == "slow upload" {
 				uploadHTTP = &http.Client{Transport: slowCheckpointUpload{digest: ref.SHA256}}
 			}
@@ -262,7 +277,7 @@ mv generation.tmp generation.json
 while true; do sleep 1; done
 `, want, partSize, marker(2, payload), previous, marker(1, previous), runningSave)
 			job, err := c.Submit(ctx, contract.Spec{Name: "checkpoint worker", Project: "test", Run: contract.RunSpec{Command: []string{"sh", "-c", command}},
-				Resumable: true, CheckpointPolicy: "local_files", CheckpointGrace: grace}, "")
+				Resumable: true, CheckpointPolicy: "local_files"}, "")
 			must(err)
 			readJob := func() contract.Job {
 				t.Helper()
@@ -275,6 +290,10 @@ while true; do sleep 1; done
 				return job.State == contract.StateRunning && job.Progress == 1
 			})
 			if mode == "capacity" {
+				// After two replies the running publisher has seen a refusal
+				// and started the warning timer. Advance only the worker.
+				wait("running refusals", func() bool { return capacityRefusals.Load() >= 2 })
+				clock.Advance(time.Minute + time.Second)
 				wait("the running checkpoint warning", func() bool {
 					job = readJob()
 					return job.State == contract.StateRunning && strings.Contains(job.CheckpointWarning, "above the disk floor") &&
@@ -306,15 +325,31 @@ while true; do sleep 1; done
 			})
 			must(err)
 			if saveSeconds > 0 {
-				// Let the worker receive the stop, then withhold its first
-				// final upload and check-ins as if the queue restarted.
-				wait("the upload interrupted by the queue restart", missedUpload.Load)
+				// After two replies the worker has processed one failure.
+				wait("the interrupted final upload", func() bool { return missedUploads.Load() >= 2 })
 				clock.Advance(30 * time.Second)
 				restarting.Store(false)
 			}
+			if mode == "capacity" {
+				wait("the exited worker report", func() bool {
+					view, err := n.Queue.View(ctx)
+					must(err)
+					for _, machine := range view.Machines {
+						for _, running := range machine.Running {
+							if running.Ref.Job == job.ID && running.Exited {
+								return true
+							}
+						}
+					}
+					return false
+				})
+				before := capacityRefusals.Load()
+				wait("final upload refusals", func() bool { return capacityRefusals.Load() >= before+2 })
+				clock.Advance(contract.FirstSaveGrace + time.Second)
+			}
 			if mode == "silent queue" {
 				wait("the unacknowledged publication", silent.Load)
-				clock.Advance(silentGrace + time.Second)
+				clock.Advance(contract.FirstSaveGrace + time.Second)
 			}
 			wait("the paused attempt to release", func() bool {
 				job = readJob()
