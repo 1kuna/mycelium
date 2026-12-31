@@ -113,17 +113,27 @@ worker journeys, including the pinned job reply schemas.
 On a development machine that sends gates to the fleet, set
 `git config --local mycelium.gate linux` once for the checkout and its
 worktrees. Both `scripts/gate.sh quick [BASE]` and `scripts/gate.sh full`
-then run on a Linux worker of either architecture. Quick computes its package
+then run on Linux workers of either architecture. Quick computes its package
 selection locally. Both gates use the files on disk, including uncommitted
-adapter edits.
-The command streams the run and requires the verified `gate-result.txt`
-for the requested mode. Expired or missing results fail the gate.
+adapter edits. Both require verified `gate-result.txt` receipts. Full reports
+one outcome for the pieces and waits for all of them to finish.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
 `native` to restore local checks. Worker jobs always run their gates in place.
 
-Run full explicitly with `myce run --entry mycelium-gate-full-linux --out DIR`
-or `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`. On failure,
-`myce result JOB --attempt N --out DIR` returns `kept/gate-failures.txt`.
+Run full explicitly with `MYCE_GATE=linux ./scripts/gate.sh full`. The wrapper
+generates one plan from the current checkout with `go list -race ./...`. It
+uses [past package timings](../scripts/gate-full-timings.json) when available
+and a default estimate for new packages. Set `MYCE_GATE_TIMINGS` to use a
+different JSON file mapping package names to seconds. Each worker checks the
+plan against its own package list before running its assigned packages under
+the race detector. The summary shows which architecture ran each piece and
+which tests skipped, including tests that need hardware the worker lacks.
+Add `--out DIR` with an empty directory to keep the plan, source and architecture
+receipts, and package outcomes with test names and Linux write counts.
+The `checks` piece runs the build, vet and script and client
+checks. For a failed piece, `myce result JOB --attempt N --out DIR` returns
+`kept/gate-failures.txt`. Use `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`
+for the single-worker Mac gate.
 For ad-hoc tests, use
 `myce run --entry mycelium-go-test -- -race ./v7/scenario -run '^TestRestart$'`.
 `mycelium-core-darwin` and `mycelium-core-linux` split the whole core suite
