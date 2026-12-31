@@ -81,6 +81,22 @@ jobs:
         run: go test -count=1 ./v7/core -run '^Test(CommandExecutorReplay|CommandPlanning|ClockLint)$'
       - name: Check offline smoke under the hosted runner's default namespace policy
         run: &offline-smoke go test -v -race -count=1 ./v7/author ./v7/cli -run '^Test(CLIGolden|.*Smoke.*)$'
+      - name: Install Mycelium using a real Linux user service manager
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          sudo systemctl start "user@$(id -u).service"
+          systemctl --user show-environment >/dev/null
+          trap 'systemctl --user stop myce-worker.service myce-queue.service' EXIT
+          go build -o "$RUNNER_TEMP/myce" ./v7/cmd
+          "$RUNNER_TEMP/myce" install queue --dry-run
+          "$RUNNER_TEMP/myce" install queue
+          "$RUNNER_TEMP/myce" install worker
+          systemctl --user is-active myce-queue.service myce-worker.service
+          for attempt in {1..30}; do
+            if "$RUNNER_TEMP/myce" status | grep -F '1 of 1 hyphae available'; then break; fi
+            sleep 1
+          done
+          timeout 60 "$RUNNER_TEMP/myce" run --portable=false --wait -- echo hello
       - name: Exercise real bounded build volumes outside restricted jobs
         env:
           MYCE_TEST_REQUIRE_FUSE: "1"

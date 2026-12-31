@@ -1580,6 +1580,13 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 
 ## Foreground and service control
 
+On a Linux computer without a working systemd user session, use
+`myce install queue --foreground` and `myce install worker --foreground` to
+write the local settings. Run the printed queue and worker commands in
+separate terminals, starting the queue first. To uninstall, stop the worker,
+run `myce uninstall` while the queue is still running, then stop the queue
+and run `myce uninstall --role queue`.
+
 `myce join` runs a worker with the installed settings, or those in
 `--config CONFIG`. Stop through the owning service manager or
 foreground interrupt. Ctrl-C drains through a responsive queue. If queue

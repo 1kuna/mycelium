@@ -17,7 +17,52 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 )
+
+func TestUninstallKeepsRunningQueueWithoutService(t *testing.T) {
+	noService(t)
+	root := t.TempDir()
+	l, _ := localLayout(root, "queue")
+	var out, stderr bytes.Buffer
+	if code := Main([]string{"install", "queue", "--root", root}, &out, &stderr); code != 0 {
+		t.Fatalf("install exit %d: %s", code, stderr.String())
+	}
+	if err := os.Remove(l.Unit()); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := client.ReadInstalled(l.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(cfg.StateRoot, "keep")
+	if err := os.WriteFile(state, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.Take(cfg.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"uninstall", "--root", root, "--role", "queue"}
+	code := Main(args, &out, &stderr)
+	if err := claim.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code == 0 || !strings.Contains(stderr.String(), "stop the queue") {
+		t.Fatalf("uninstall with live queue exited %d: %s", code, stderr.String())
+	}
+	for _, path := range []string{state, l.Config(), l.Credentials(), l.Binary()} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := Main(args, &out, &stderr); code != 0 {
+		t.Fatalf("uninstall after stop exited %d: %s", code, stderr.String())
+	}
+	if _, err := os.Stat(cfg.StateRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state after uninstall: %v", err)
+	}
+}
 
 func TestInstallRefusesLegacyStateWithoutWrites(t *testing.T) {
 	for _, role := range []string{"queue", "worker"} {
