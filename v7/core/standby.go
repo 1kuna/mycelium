@@ -94,13 +94,12 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 const standbyMark = "@"
 
 // standbyInputs is what a machine standing by for a copied job fetches.
-func standbyInputs(j *store.Job) contract.PrefetchInputs {
-	in := launchInputs(j.Spec, j.Dependency)
-	in.Inputs = maps.Clone(in.Inputs)
+func standbyInputs(spec contract.Spec, dep *contract.DependencyState, save *store.Checkpoint) contract.PrefetchInputs {
+	in := launchInputs(spec, dep)
 	if in.Inputs == nil {
 		in.Inputs = contract.FileManifest{}
 	}
-	for name, f := range j.Checkpoint.Files {
+	for name, f := range save.Files {
 		in.Inputs[standbyMark+name] = f
 	}
 	return in

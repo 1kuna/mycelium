@@ -20,6 +20,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/localfs"
+	"mycelium/v7/worker"
 )
 
 func (l Layout) personalDataRecord() string {
@@ -209,6 +210,9 @@ func removeMacWorkerState(path string) error {
 }
 
 func (f *personalFolder) remove(ctx context.Context) error {
+	if err := localfs.CheckRemoveMounts(f.root.Name()); err != nil {
+		return err
+	}
 	parent, err := f.parent.Stat(".")
 	if err != nil {
 		return err
@@ -225,7 +229,7 @@ func (f *personalFolder) remove(ctx context.Context) error {
 		return err
 	}
 	defer dir.Close()
-	return localfs.RemoveTreeAt(ctx, dir, f.name, f.root.Name(), f.info)
+	return localfs.RemoveTreeAt(ctx, dir, f.name, f.root.Name(), f.info, worker.CustodyLockName)
 }
 
 func cleanPersonalData(ctx context.Context, path, id string, stderr io.Writer) (removed bool, err error) {
@@ -243,6 +247,17 @@ func cleanPersonalData(ctx context.Context, path, id string, stderr io.Writer) (
 		return false, nil
 	}
 	defer folder.Close()
+	lock, err := folder.root.OpenFile(worker.CustodyLockName, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	if err := localfs.TryLock(lock); err != nil {
+		if localfs.LockBusy(err) {
+			return false, errWorkerBusy
+		}
+		return false, err
+	}
 	if err := folder.remove(ctx); err != nil {
 		return false, fmt.Errorf("could not finish cleaning worker data at %q: %w", path, err)
 	}

@@ -358,10 +358,13 @@ func (n *QueueNode) Run(ctx context.Context) (err error) {
 			if ctx.Err() == nil {
 				return err
 			}
-		case <-clock.After(tickEvery):
+		case scheduled := <-clock.After(tickEvery):
 			// A tick is periodic and idempotent: a failed one is retried by
 			// the next instead of taking the queue down.
-			if err := n.Queue.Tick(ctx); err != nil && ctx.Err() == nil {
+			if _, real := clock.(contract.SystemClock); !real {
+				scheduled = clock.Now() // deliberate clock advances are not server delays
+			}
+			if err := n.Queue.TickAt(ctx, scheduled); err != nil && ctx.Err() == nil {
 				log.Printf("queue: tick failed, retrying: %v", err)
 			}
 		}
@@ -565,6 +568,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 				checkLaunch = checker.CheckLaunch
 			}
 			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
+		} else {
+			runtime.AwaitSandbox()
 		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))

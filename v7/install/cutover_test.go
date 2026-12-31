@@ -301,7 +301,8 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 
 // An attached computer leaves as any worker does, once its work has ended and
 // no file is left that only it keeps, and gives up its own key last. One whose
-// access is already gone, or whom the queue has forgotten, just cleans up.
+// access is already gone, or whom the queue has forgotten, can clean up
+// once it has no retained files.
 func TestUninstallAttached(t *testing.T) {
 	noService(t)
 	for _, how := range []string{"", "detached", "forgotten", "now"} {
@@ -323,7 +324,7 @@ func TestUninstallAttached(t *testing.T) {
 				switch call := asked[len(asked)-1]; {
 				case detached:
 					apiError(w, 401, contract.CodeMachineRemoved, "removed")
-				case forgotten && strings.Contains(call, "/m-1/"):
+				case forgotten && (strings.Contains(call, "/m-1/") || call == "POST /api/files/leaving"):
 					apiError(w, 404, contract.CodeMachineUnknown, "machine is unknown")
 				case call == "POST /api/workers/m-1/leave":
 					if only < 3 && !now {
@@ -370,6 +371,18 @@ func TestUninstallAttached(t *testing.T) {
 				args = append(args, "--now")
 			}
 			var out, errOut bytes.Buffer
+			if detached || forgotten {
+				if code := Main(args, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "only copy") {
+					t.Fatalf("uninstall did not refuse unverified retained files: %s", errOut.String())
+				}
+				if got, err := os.ReadFile(kept); err != nil || string(got) != "a kept file" {
+					t.Fatalf("uninstall changed the retained file: %q, %v", got, err)
+				}
+				if err := os.Remove(kept); err != nil {
+					t.Fatal(err)
+				}
+				errOut.Reset()
+			}
 			if code := Main(args, &out, &errOut); code != 0 {
 				t.Fatalf("uninstall exit %d: %s", code, errOut.String())
 			}

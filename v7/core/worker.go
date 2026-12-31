@@ -222,6 +222,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if c.Round != 0 && q.moved != nil {
 		return q.answerMoved(c)
 	}
+	waiting := q.clock.Now()
 	q.mu.state.Lock()
 	if q.overtaken(c) {
 		q.mu.state.Unlock()
@@ -240,6 +241,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		// rolls back. Never send a directive from the speculative pass.
 		q.mu.wait(&q.mu.checkins)
 	}
+	q.mu.begin(waiting)
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return contract.CheckinReply{}, err
@@ -2120,21 +2122,27 @@ func (q *Queue) prefetchable(j *store.Job, machine string) bool {
 
 // FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
 func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
-	q.mu.Lock()
-	id, standing := standbyJob(r.Job)
-	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
-		q.mu.Unlock()
+	q.mu.RLock()
+	// An event can expose the commit before its changes are installed.
+	// A reader after that event must not see the previous authorization.
+	if w := q.pending; w != nil && w.baseSeq < q.eventCursor() {
+		q.mu.RUnlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
-	spec, dep := j.Spec, j.Dependency
-	if standing {
-		inputs := standbyInputs(j)
-		q.mu.Unlock()
-		return inputs, nil
+	id, standing := standbyJob(r.Job)
+	m, j := q.machines[r.Machine], q.jobs[id]
+	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) ||
+		standing && (j == nil || !j.Checkpoint.Whole() || j.Checkpoint != q.standbySaves[id]) ||
+		!standing && !q.prefetchable(j, r.Machine) {
+		q.mu.RUnlock()
+		return contract.PrefetchInputs{}, contract.ErrStale
 	}
+	spec, dep, save := j.Spec, j.Dependency, j.Checkpoint
 	publicOnly := q.plan.PublicModelsOnly[r.Machine]
-	q.mu.Unlock()
+	q.mu.RUnlock()
+	if standing {
+		return standbyInputs(spec, dep, save), nil
+	}
 	inputs := launchInputs(spec, dep)
 	inputs.AllowGatedModels = !publicOnly
 	return inputs, nil

@@ -31,6 +31,7 @@ type FakeProber struct {
 
 // Fake returns a FakeProber as a contract.Prober.
 func Fake(cpus int, ramGB float64, devices []FakeDevice) contract.Prober {
+	runtime.AwaitSandbox() // it is read only here
 	inv := contract.Inventory{
 		LogicalCPUs: cpus,
 		RAMBytes:    uint64(ramGB * (1 << 30)),

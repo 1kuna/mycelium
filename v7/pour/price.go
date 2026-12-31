@@ -275,12 +275,10 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	kind := beside(r.est.KindHost)
 	r.ram = beside(r.est.PeakHost)
 	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; kind > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && kind > r.ram) {
-		r.guessed = true
 		if r.est.CheckoutHost {
-			r.ram = max(r.ram, min(size, kind))
-		} else {
-			r.ram = kind // others of its kind have needed this much
+			kind = max(r.ram, kind)
 		}
+		r.ram, r.guessed = kind, true // others of its kind have needed this much
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
@@ -460,7 +458,7 @@ func (m *machine) fitsEmpty(r *route) bool {
 	var walk func(int) bool
 	walk = func(from int) bool {
 		if len(set) == r.width {
-			return r.allows(slices.Sorted(slices.Values(set)))
+			return r.allows(set) // size keeps cards in the machine's device ID order
 		}
 		for i := from; i <= len(r.cards)-(r.width-len(set)); i++ {
 			set = append(set, r.cards[i].d.ID)
