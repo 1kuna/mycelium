@@ -3914,30 +3914,43 @@ func (p stalledFinalSave) Final(ctx context.Context) error {
 }
 
 func TestHostFaultReleasesAfterFinalSaveStalls(t *testing.T) {
-	clock := contract.NewFakeClock(time.Time{}.Add(time.Hour))
-	bound := make(chan struct{})
-	close(bound)
-	w := &worker{clock: clock, bound: bound, period: time.Second}
-	started := make(chan struct{})
-	a := &attempt{ctx: t.Context(), pub: stalledFinalSave{started: started},
-		launch: contract.Launch{Resumable: true, CheckpointGrace: time.Second}}
-	res := contract.AttemptResult{Outcome: contract.OutcomeHostFault}
-	done := make(chan bool, 1)
-	go func() { done <- w.publishFinal(a, &res) }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("worker did not try its final save")
-	}
-	clock.Advance(time.Second)
-	select {
-	case release := <-done:
-		if !release {
-			t.Fatal("the exited attempt did not report release")
+	synctest.Test(t, func(t *testing.T) {
+		clock := contract.NewFakeClock(time.Unix(0, 0))
+		bound := make(chan struct{})
+		close(bound)
+		w := &worker{clock: clock, bound: bound, period: time.Second}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := make(chan struct{})
+		a := &attempt{ctx: ctx, pub: stalledFinalSave{started: started},
+			launch: contract.Launch{Resumable: true, SaveTime: 40 * time.Millisecond, CheckpointGrace: time.Second}}
+		res := contract.AttemptResult{Outcome: contract.OutcomeHostFault}
+		done := make(chan bool, 1)
+		go func() { done <- w.publishFinal(a, &res) }()
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("worker did not try its final save")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("stalled final save kept the exited attempt")
-	}
+		clock.Advance(contract.FirstSaveGrace - time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("the worker discarded the save before the first-save allowance")
+		default:
+		}
+		clock.Advance(time.Second)
+		synctest.Wait()
+		select {
+		case release := <-done:
+			if !release {
+				t.Fatal("the exited attempt did not report release")
+			}
+		default:
+			t.Fatal("stalled final save kept the exited attempt")
+		}
+	})
 }
 
 // A final save the worker can't publish for a local reason costs a result
