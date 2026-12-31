@@ -3196,6 +3196,24 @@ func TestEnvironmentCoverageAcrossPlacement(t *testing.T) {
 						!laptop.want && reason != preview.Targets[0].Reason {
 						t.Fatalf("delivery %q disagreed with preview %q", reason, preview.Targets[0].Reason)
 					}
+
+					// Check the same route when it needs an isolated build
+					// before a grant and the worker can prepare it.
+					cold := j
+					cold.Variants = slices.Clone(variants)
+					image := *cold.Variants[0].Environment
+					image.ImageKey = image.Key
+					cold.Variants[0].Environment = &image
+					m.Inventory.IsolatedEnvironmentBuilds = "ready"
+					m.Prewarm, m.SetupPermits = true, 1
+					m.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true,
+						TotalBytes: 100 << 30, FreeBytes: 80 << 30, RoomBytes: 80 << 30, LentBytes: 100 << 30}}
+					snapshot.Machines[0], snapshot.Jobs[0] = m, cold
+					coldPlan := planner.Plan(snapshot)
+					delivery = planner.(contract.Deliverer).Delivery(t0, snapshot.Policy, m, snapshot.Jobs)
+					if built, staged := coldPlan.Build(m.ID, image.Key) != nil, delivery.CanStage(cold, image.Key); built != laptop.want || staged != laptop.want {
+						t.Fatalf("preparation planned=%v deliverable=%v, want %v", built, staged, laptop.want)
+					}
 				})
 			}
 		})
@@ -3218,6 +3236,7 @@ func TestFrozenLockCoveragePersistsForNewFanOutOnly(t *testing.T) {
 	e.reopen()
 
 	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	s.SubmissionKey = "platform-coverage"
 	job := e.submit(s)
 	linux := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
 	mac := contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}
@@ -3238,6 +3257,9 @@ func TestFrozenLockCoveragePersistsForNewFanOutOnly(t *testing.T) {
 	}
 	check()
 	e.reopen()
+	if retry := e.submit(s); retry.ID != job.ID {
+		t.Fatalf("restored submission key changed %s to %s", job.ID, retry.ID)
+	}
 	check()
 }
 
