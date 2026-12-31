@@ -56,7 +56,7 @@ func TestShadowUsesRetainedReceipts(t *testing.T) {
 	}}
 	v := contract.Variant{Target: target}
 	o := contract.Observation{At: now, Machine: m.ID, Variant: contract.VariantKeyOn(v, m.Inventory.KindFor(target)), Work: "work", Fingerprint: "inventory",
-		Timing: &contract.AttemptTiming{TimingWork: contract.TimingWork{Project: "p"}, Release: time.Second}}
+		Timing: &contract.AttemptTiming{TimingWork: contract.TimingWork{Project: "p"}, Release: time.Second, SaveOnStop: true}}
 	data, err := json.Marshal(o)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestShadowUsesRetainedReceipts(t *testing.T) {
 	if before.Duration != after.Duration || before.Setup != after.Setup || before.SaveTime != after.SaveTime || before.Success != after.Success {
 		t.Fatalf("shadow-only receipt changed incumbent timing")
 	}
-	if got := est.(ShadowEstimator).ShadowTiming(input, v, m, at); got.Release.Typical != time.Second || got.Run.Samples != 0 {
+	if got := est.(ShadowEstimator).ShadowTiming(ShadowTimingInput{EstimateInput: input, Elapsed: 6 * time.Second, SaveOnStop: true}, v, m, at); got.Release.Typical != time.Second || got.Run.Samples != 0 || got.RunLowerBound != 6*time.Second {
 		t.Fatalf("retained receipt did not teach the release phase only: %+v", got)
 	}
 }

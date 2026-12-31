@@ -220,21 +220,29 @@ func closeSize(a, b uint64) bool {
 	return bits.Len64(max(a, b))-bits.Len64(min(a, b)) <= 2
 }
 
+// ShadowTimingInput supplies the phase conditions that the incumbent
+// EstimateInput does not need.
+type ShadowTimingInput struct {
+	contract.EstimateInput
+	Elapsed    time.Duration
+	SaveOnStop bool
+}
+
 // ShadowEstimator exposes the experimental forecast alongside Estimate.
 // Placement currently uses the incumbent Estimator interface.
 type ShadowEstimator interface {
 	contract.Estimator
-	ShadowTiming(input contract.EstimateInput, v contract.Variant, m contract.MachineView, now time.Time) TimingEstimate
+	ShadowTiming(input ShadowTimingInput, v contract.Variant, m contract.MachineView, now time.Time) TimingEstimate
 }
 
 var _ ShadowEstimator = (*estimator)(nil)
 
-func (e *estimator) ShadowTiming(input contract.EstimateInput, v contract.Variant, m contract.MachineView, now time.Time) TimingEstimate {
+func (e *estimator) ShadowTiming(input ShadowTimingInput, v contract.Variant, m contract.MachineView, now time.Time) TimingEstimate {
 	kind := m.Inventory.KindFor(v.Target)
 	return e.timing().Predict(TimingQuery{
 		TimingWork: input.TimingWork, Work: input.Work, Inputs: input.MemoryWork, Program: input.Program,
 		Machine: m.ID, Fingerprint: m.Inventory.Fingerprint, Variant: contract.VariantKeyOn(v, kind),
 		InputBytes: input.InputBytes, TransferBytes: input.MissingBytes - min(input.MissingBytes, input.RestoreMissingBytes),
-		RestoreBytes: input.RestoreBytes, Resuming: input.Resuming,
+		RestoreBytes: input.RestoreBytes, Resuming: input.Resuming, Elapsed: input.Elapsed, SaveOnStop: input.SaveOnStop,
 	}, now)
 }
