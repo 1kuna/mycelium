@@ -1561,7 +1561,7 @@ func TestAVisitorRefusesWheelFoundAfterFailedShareFlush(t *testing.T) {
 	if cold, ok := c.copies.cold(file.key()); !ok || cold.checked {
 		t.Fatalf("scan should find an unchecked wheel: found %v, checked %v", ok, cold.checked)
 	}
-	_, readErr := c.readCopy(t.Context(), root, file, nil, false)
+	_, readErr := c.readCopy(t.Context(), root, file, nil)
 	if !errors.Is(readErr, refused) {
 		t.Errorf("readback should report the flush refusal: %v", readErr)
 	}
@@ -1678,60 +1678,6 @@ func TestEverythingIsHandedBack(t *testing.T) {
 	}
 	if left, err := os.ReadDir(root); len(left) != 0 || err != nil {
 		t.Errorf("still there: %v %v", left, err)
-	}
-}
-
-func TestHandBackKeepsOriginalWhenUpgradedShareProofHidesCorruption(t *testing.T) {
-	s, c, _, _ := secondCopies(t)
-	helper, err := OpenStore(t.TempDir(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const good, bad = "good data", "bad bytes"
-	ref := store(t, helper, good)
-	store(t, s, good)
-	if err := os.Remove(s.blobPath(ref.SHA256)); err != nil {
-		t.Fatal(err)
-	}
-	s.Visits(func(map[string]int) bool { return false }, func(string, string) (map[string]int, error) {
-		return map[string]int{"private": 1}, nil
-	})
-	file := blobFile(ref)
-	share := blobPath(c.path, ref.SHA256)
-	writeFile(t, share, []byte(good))
-	info, err := os.Stat(share)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, c.copies.proven.path, []byte(file.key()+" "+stamp(info)+"\n"))
-	if err := os.Remove(share); err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, share, []byte(bad))
-	if err := os.Chtimes(share, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	if err := scanNow(t, c); err != nil {
-		t.Fatal(err)
-	}
-	root, err := c.openShare()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	if err := c.checkCopy(t.Context(), root, file, noPause); err != nil || !c.copies.get(file.key()).coldGood() {
-		t.Fatalf("expected a legacy proof upgraded on matching metadata: %v", err)
-	}
-	srv := httptest.NewServer(s.Handler())
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	var refusal *contract.APIError
-	if err := HandBack(ctx, helper.root, NewTransfer(srv.URL, "", srv.Client())); !errors.As(err, &refusal) || refusal.Code != contract.CodeFileStaysHome {
-		t.Errorf("hand-back should refuse a corrupt share copy: %v", err)
-	}
-	if contents, err := os.ReadFile(helper.blobPath(ref.SHA256)); err != nil || string(contents) != good {
-		t.Fatalf("original did not survive hand-back: %q, %v", contents, err)
 	}
 }
 

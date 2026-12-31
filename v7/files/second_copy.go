@@ -398,8 +398,8 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 	if !moreCopies {
 		if len(l.unindexed) > 0 && !l.indexBusy {
 			checked, err = true, c.adoptNext(ctx, root, paused)
-		} else {
-			checked, err = c.checkCopies(ctx, root, paused)
+		} else if file, found := c.nextUnchecked(); found {
+			checked, err = true, c.checkCopy(ctx, root, file, paused)
 		}
 	}
 	if err != nil {
@@ -655,9 +655,9 @@ func (l *copyList) next(want func(*fileCopies) bool, lists ...*[]storedFile) (st
 	return storedFile{}, false
 }
 
-// readBack checks one file on the share, letting new files and local headroom
-// go first between MiB reads or after flushing an already verified file.
-func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile, paused func() bool, reuseLegacyProof bool) error {
+// readBack reads one file on the share whole. That can take long, so after
+// each MiB it lets new files and local headroom go first.
+func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile, paused func() bool) error {
 	at := c.background(ctx, root, paused, always)
 	room := at.restCheck
 	at.restCheck = func() error {
@@ -680,31 +680,22 @@ func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile,
 	}
 	t := newTurn(ctx, c.clock, nil, at)
 	defer t.end()
-	_, err := c.readCopy(ctx, root, file, t, reuseLegacyProof)
+	_, err := c.readCopy(ctx, root, file, t)
 	return err
 }
 
-// readCopy commits and verifies the share's copy. A scan can discover the
-// final name before the writer has flushed the rename, or after it failed.
-// Checks that do not authorize deletion can complete legacy proofs whose bytes already matched.
-func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile, t *turn, reuseLegacyProof bool) (fs.FileInfo, error) {
+// readCopy flushes the share's copy and reads it whole. It is the only way a copy
+// found there comes to count, and a copy that fails stops counting before
+// anything else happens.
+func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile, t *turn) (fs.FileInfo, error) {
 	before, err := c.shared(root, file)
 	if err == nil && before == nil {
 		err = fs.ErrNotExist
 	}
 	if err == nil {
-		err = ctx.Err()
-	}
-	reused := err == nil && t != nil && reuseLegacyProof && c.copies.proven.hasLegacy(file, before)
-	if err == nil && reused {
-		t.work(func() { err = c.flush(root, file.path()) })
-		if err == nil {
-			err = t.rest()
-		}
-	} else if err == nil {
 		err = c.flush(root, file.path())
 	}
-	if err == nil && !reused {
+	if err == nil {
 		err = c.verify(root, file.path(), file.FileRef, ctx, t)
 	}
 	if err == nil {
@@ -720,53 +711,18 @@ func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile,
 		}
 		return nil, err
 	}
-	if reused {
-		if !c.copies.proven.upgrade(file, before) {
-			return nil, errCopyChanged // a concurrent check invalidated the legacy proof
-		}
-	} else {
-		c.copies.proven.add(file, before)
-	}
+	c.copies.proven.add(file, before)
 	c.copies.change(file.key(), func(f *fileCopies) {
 		if f.cold != nil && sameCopy(f.cold.info, before) {
 			checked := *f.cold // others may still read the record this replaces
-			checked.checked = true
-			if !reused {
-				checked.read, f.reread = c.clock.Now(), false
-			}
-			f.cold, f.tries = &checked, 0
+			checked.checked, checked.read = true, c.clock.Now()
+			f.cold, f.tries, f.reread = &checked, 0, false
 		}
 	})
 	return before, nil
 }
 
 var errCopyChanged = errors.New("the share's copy changed while it was read")
-
-// Group cheap legacy flushes in one turn so each file doesn't trigger a
-// separate routine demotion scan. Full readbacks still get one at a time.
-func (c *ColdTier) checkCopies(ctx context.Context, root *os.Root, paused func() bool) (checked bool, err error) {
-	l := &c.copies
-	until := c.clock.Now().Add(time.Minute)
-	if l.nextScan.Before(until) {
-		until = l.nextScan
-	}
-	for !checked || c.clock.Now().Before(until) {
-		file, found := c.nextUnchecked()
-		if !found {
-			return checked, nil
-		}
-		f := l.get(file.key())
-		legacy := f.cold != nil && !f.reread && l.proven.hasLegacy(file, f.cold.info)
-		if err := c.checkCopy(ctx, root, file, paused); err != nil {
-			return true, err
-		}
-		checked = true
-		if !legacy || !l.get(file.key()).coldGood() {
-			break
-		}
-	}
-	return checked, nil
-}
 
 // interruption is an error of the work let in, not of the file being read.
 type interruption struct{ error }
@@ -783,7 +739,7 @@ func interrupted(ctx context.Context, err error) bool {
 func (c *ColdTier) checkCopy(ctx context.Context, root *os.Root, file storedFile, paused func() bool) error {
 	l := &c.copies
 	l.report("checking", nil)
-	err := c.readBack(ctx, root, file, paused, !l.get(file.key()).reread)
+	err := c.readBack(ctx, root, file, paused)
 	switch {
 	case err == nil:
 		if file.wheel != "" && !l.get(file.key()).hot {
@@ -1036,9 +992,8 @@ type provenCopies struct {
 }
 
 const (
-	provenName   = "file-store.checked"
-	failedCopy   = "failed"
-	flushedStamp = "flushed "
+	provenName = "file-store.checked"
+	failedCopy = "failed"
 )
 
 func stamp(info fs.FileInfo) string {
@@ -1066,30 +1021,7 @@ func (p *provenCopies) get(file storedFile) string {
 func (p *provenCopies) has(file storedFile, info fs.FileInfo) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.get(file) == flushedStamp+stamp(info)
-}
-
-// Legacy stamps can still prove that the file's bytes were verified, but do
-// not prove that its final name was flushed.
-func (p *provenCopies) hasLegacy(file storedFile, info fs.FileInfo) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	return p.get(file) == stamp(info)
-}
-
-func (p *provenCopies) upgrade(file storedFile, info fs.FileInfo) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	legacy := stamp(info)
-	switch p.get(file) {
-	case legacy:
-		p.set(file, flushedStamp+legacy, false)
-	case flushedStamp + legacy:
-		// It was flushed and verified again concurrently.
-	default:
-		return false
-	}
-	return true
 }
 
 // knows reports whether some copy of file was read back right last.
@@ -1108,16 +1040,16 @@ func (p *provenCopies) made(file storedFile, info fs.FileInfo) bool {
 	if p.get(file) == failedCopy {
 		return false
 	}
-	p.set(file, flushedStamp+stamp(info), false)
+	p.set(file, stamp(info), false)
 	return true
 }
 
-// add records a flushed copy with verified bytes. Losing the line costs a
+// add records a copy that was read back right. Losing the line costs a
 // second check.
 func (p *provenCopies) add(file storedFile, info fs.FileInfo) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.set(file, flushedStamp+stamp(info), false)
+	p.set(file, stamp(info), false)
 }
 
 // drop records that a copy failed, and returns once that is on disk. With
@@ -1217,7 +1149,7 @@ func (c *ColdTier) adopt(ctx context.Context, root *os.Root, ref contract.FileRe
 	}
 	damaged := false
 	if !l.proven.has(file, info) {
-		err := c.readBack(ctx, root, file, paused, false)
+		err := c.readBack(ctx, root, file, paused)
 		if missing(err) {
 			return nil
 		}

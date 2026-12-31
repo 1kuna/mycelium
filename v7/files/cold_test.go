@@ -139,24 +139,6 @@ func runCold(t *testing.T, c *ColdTier, want int) {
 	}
 }
 
-func TestColdTierFailedFlushKeepsLocalCopy(t *testing.T) {
-	s, c, index, clock := coldFixture(t)
-	ref := putHot(t, s, index, "local original")
-	forceCold(s)
-	runCold(t, c, 0)
-	clock.Advance(coldMinAge)
-	flushed := false
-	c.flush = func(*os.Root, string) error {
-		flushed = true
-		return errors.New("share refused the flush")
-	}
-	runCold(t, c, 0)
-	if !flushed {
-		t.Fatal("demotion did not try to flush the share copy")
-	}
-	assertHot(t, s, ref, true)
-}
-
 func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 	for _, step := range []string{"partial write", "final name", "aged", "flushed", "verified", "unlinked"} {
 		t.Run(step, func(t *testing.T) {

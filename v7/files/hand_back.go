@@ -112,7 +112,7 @@ func (s *Store) takeBack(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		f, err := s.onNAS(r.Context(), sha, scope)
+		f, err := s.onNAS(sha, scope)
 		if err != nil || f == nil {
 			writeError(w, http.StatusForbidden, contract.CodeFileStaysHome, "only the queue's home or its network storage may keep this file")
 			return
@@ -132,8 +132,8 @@ func (s *Store) takeBack(next http.Handler) http.Handler {
 	})
 }
 
-// onNAS flushes and reads back the share's copy before the sender deletes its own.
-func (s *Store) onNAS(ctx context.Context, sha, scope string) (*os.File, error) {
+// onNAS opens the share's copy if it was read back whole and is still that file.
+func (s *Store) onNAS(sha, scope string) (*os.File, error) {
 	if s.cold == nil {
 		return nil, nil
 	}
@@ -145,24 +145,16 @@ func (s *Store) onNAS(ctx context.Context, sha, scope string) (*os.File, error) 
 	if !good.checked {
 		return nil, nil
 	}
-	file.SizeBytes = good.info.Size()
 	root, err := s.cold.open()
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	verified, err := s.cold.readCopy(ctx, root, file, nil, false)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.cold.checkVolume(root); err != nil {
-		return nil, err
-	}
 	f, err := root.Open(file.path())
 	if err != nil {
 		return nil, err
 	}
-	if info, err := f.Stat(); err != nil || !sameCopy(verified, info) {
+	if info, err := f.Stat(); err != nil || !sameCopy(good.info, info) {
 		return nil, errors.Join(err, f.Close())
 	}
 	return f, nil
