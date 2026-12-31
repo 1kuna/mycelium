@@ -15,6 +15,8 @@ import (
 
 const attachChecksums = "SHA256SUMS"
 
+func attachGeneration(manifest []byte) string { return fmt.Sprintf("%x", sha256.Sum256(manifest)) }
+
 func programName(kind string) string { return "myce-" + strings.ReplaceAll(kind, "/", "-") }
 
 func attachProgramsDir(state string) string {
@@ -64,32 +66,40 @@ func (s Setup) installAttachPrograms(src string, dry bool) error {
 		return errors.New("run install queue with the myce for this computer from the same hub programs folder")
 	}
 	dir := attachProgramsDir(s.State())
-	if !dry {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-	}
 	for kind, want := range sums {
 		if kind == here {
 			continue // the hub already installs this binary
 		}
 		name := programName(kind)
-		path := filepath.Join(src, name)
-		if dry {
-			got, _, err := fileSum(path)
-			if err != nil {
-				return err
-			}
-			if got != want {
-				return fmt.Errorf("%s does not match its checksum; rebuild the hub programs", name)
-			}
-			continue
-		}
-		f, err := os.Open(path)
+		got, _, err := fileSum(filepath.Join(src, name))
 		if err != nil {
 			return err
 		}
-		err = localfs.PublishTemp(filepath.Join(dir, name), ".attach-*", func(dst *os.File) error {
+		if got != want {
+			return fmt.Errorf("%s does not match its checksum; rebuild the hub programs", name)
+		}
+	}
+	if dry {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(dir, ".attach-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	for kind, want := range sums {
+		if kind == here {
+			continue
+		}
+		name := programName(kind)
+		f, err := os.Open(filepath.Join(src, name))
+		if err != nil {
+			return err
+		}
+		err = localfs.PublishTemp(filepath.Join(stage, name), ".attach-*", func(dst *os.File) error {
 			h := sha256.New()
 			if _, err := io.Copy(io.MultiWriter(dst, h), f); err != nil {
 				return err
@@ -97,14 +107,26 @@ func (s Setup) installAttachPrograms(src string, dry bool) error {
 			if fmt.Sprintf("%x", h.Sum(nil)) != want {
 				return fmt.Errorf("%s does not match its checksum; rebuild the hub programs", name)
 			}
-			return nil
+			return dst.Sync()
 		}, os.Rename)
 		if err := errors.Join(err, f.Close()); err != nil {
 			return err
 		}
 	}
-	if dry {
-		return nil
+	if err := localfs.WriteDurable(filepath.Join(stage, attachChecksums), manifest); err != nil {
+		return err
 	}
-	return writeFile(filepath.Join(dir, attachChecksums), manifest, 0o600)
+	generation := filepath.Join(dir, attachGeneration(manifest))
+	if err := os.Rename(stage, generation); err != nil {
+		// Identical concurrent installs may already have published this bundle.
+		if info, statErr := os.Stat(generation); statErr != nil || !info.IsDir() {
+			return err
+		}
+	}
+	if err := localfs.SyncParent(generation); err != nil {
+		return err
+	}
+	// A script pins its generation so a newer manifest cannot change the
+	// programs it downloads. Published generations are never edited.
+	return localfs.WriteDurable(filepath.Join(dir, attachChecksums), manifest)
 }

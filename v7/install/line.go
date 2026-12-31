@@ -114,14 +114,14 @@ func curlKey(public []byte) string {
 func LineHandler(q contract.Queue, door Door, exe, identity, state string) http.Handler {
 	here := runtime.GOOS + "/" + runtime.GOARCH
 	dir := attachProgramsDir(state)
-	local := func(nativeSum string) map[string]string {
+	local := func(nativeSum string) (map[string]string, string) {
 		if state != "" {
-			sums, _, err := attachChecksumsFor(dir)
+			sums, manifest, err := attachChecksumsFor(dir)
 			if err == nil && sums[here] == nativeSum {
-				return sums
+				return sums, attachGeneration(manifest)
 			}
 		}
-		return map[string]string{here: nativeSum}
+		return map[string]string{here: nativeSum}, ""
 	}
 
 	release := func(ctx context.Context) (r Release, err error) {
@@ -150,7 +150,7 @@ func LineHandler(q contract.Queue, door Door, exe, identity, state string) http.
 			apiError(w, 500, "request_failed", "the queue cannot read its own program")
 			return
 		}
-		programs := local(sum)
+		programs, generation := local(sum)
 		rel, err := release(r.Context())
 		if err == nil && len(rel.Targets) > 0 {
 			for _, a := range rel.Manifest.Artifacts {
@@ -160,10 +160,12 @@ func LineHandler(q contract.Queue, door Door, exe, identity, state string) http.
 			}
 		}
 		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
-		io.WriteString(w, attachScript("https://"+r.Host, programs, err != nil))
+		io.WriteString(w, attachScript("https://"+r.Host, programs, generation, err != nil))
 	})
 	m.HandleFunc("GET "+RouteProgram, func(w http.ResponseWriter, r *http.Request) {
-		goos, arch := r.URL.Query().Get("os"), r.URL.Query().Get("arch")
+		query := r.URL.Query()
+		goos, arch := query.Get("os"), query.Get("arch")
+		want, generation := query.Get("sum"), query.Get("bundle")
 		if r.TLS == nil {
 			apiError(w, 403, "attach_needs_tls", "use the line myce attach prints")
 			return
@@ -174,14 +176,27 @@ func LineHandler(q contract.Queue, door Door, exe, identity, state string) http.
 		}
 		rel, err := release(r.Context())
 		if err == nil && len(rel.Targets) > 0 {
-			if a, ok := rel.Manifest.Artifact(goos, arch); ok {
+			if a, ok := rel.Manifest.Artifact(goos, arch); ok && (want == "" || want == a.SHA256) {
 				serveArtifact(w, r, rel, a)
 				return
 			}
 		}
-		if sum, _, sumErr := fileSum(exe); sumErr == nil && local(sum)[goos+"/"+arch] != "" {
-			http.ServeFile(w, r, filepath.Join(dir, programName(goos+"/"+arch)))
-			return
+		if state != "" {
+			if generation == "" {
+				_, manifest, _ := attachChecksumsFor(dir)
+				generation = attachGeneration(manifest)
+			}
+			if hex64.MatchString(generation) {
+				bundle := filepath.Join(dir, generation)
+				sums, manifest, manifestErr := attachChecksumsFor(bundle)
+				native, _, sumErr := fileSum(exe)
+				kind := goos + "/" + arch
+				if manifestErr == nil && sumErr == nil && attachGeneration(manifest) == generation &&
+					sums[here] == native && sums[kind] != "" && (want == "" || sums[kind] == want) {
+					http.ServeFile(w, r, filepath.Join(bundle, programName(kind)))
+					return
+				}
+			}
 		}
 		if err != nil {
 			apiError(w, 500, "request_failed", "the queue could not read its release")
@@ -196,7 +211,7 @@ var plainHost = regexp.MustCompile(`^[A-Za-z0-9.:\[\]-]{1,255}$`)
 
 // attachScript gets the right myce for the computer it runs on and starts
 // attaching. It is one function, so a cut-off download runs nothing.
-func attachScript(origin string, programs map[string]string, releaseUnreadable bool) string {
+func attachScript(origin string, programs map[string]string, generation string, releaseUnreadable bool) string {
 	unavailable := "Your hub needs the Mycelium program for $os/$arch before this computer can attach."
 	if releaseUnreadable {
 		unavailable = "Your hub could not read its release. Check the release on the hub and run the attach line again."
@@ -222,7 +237,7 @@ case $os/$arch in
 esac
 dir=$(mktemp -d "$HOME/.myce.XXXXXX"); trap 'rm -rf "$dir"' EXIT; trap 'exit 130' INT TERM
 echo "Getting Mycelium from your hub..." >&2
-curl -fSk --progress-bar -o "$dir/myce" "` + origin + RouteProgram + `?os=$os&arch=$arch" || {
+curl -fSk --progress-bar -o "$dir/myce" "` + origin + RouteProgram + `?os=$os&arch=$arch&sum=$sum&bundle=` + generation + `" || {
   echo "Couldn't get it from ` + origin + `. Check that both computers are on the same network, then run the line again." >&2; exit 1; }
 got=$( (sha256sum "$dir/myce" 2>/dev/null || shasum -a 256 "$dir/myce") | cut -d ' ' -f 1)
 [ "$got" = "$sum" ] || { echo "The download didn't arrive whole. Run the line again." >&2; exit 1; }

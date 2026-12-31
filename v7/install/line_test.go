@@ -173,7 +173,7 @@ func TestLineRunsMyceFromTheQueue(t *testing.T) {
 	}
 	// A download that differs from the authenticated script's checksum cannot run.
 	kind := runtime.GOOS + "/" + runtime.GOARCH
-	stale := attachScript(srv.URL, map[string]string{kind: strings.Repeat("0", 64)}, false)
+	stale := attachScript(srv.URL, map[string]string{kind: strings.Repeat("0", 64)}, "", false)
 	if out, err := run(stale); err == nil || strings.Contains(out, "ran:") || !strings.Contains(out, "didn't arrive whole") {
 		t.Fatalf("mismatched program checksum: %v\n%s", err, out)
 	}
@@ -207,7 +207,7 @@ func TestLineForAnotherKindOfComputer(t *testing.T) {
 		"Darwin x86_64": "Intel Macs can't attach", "FreeBSD amd64": "needs Linux or a Mac",
 	} {
 		system, machine, _ := strings.Cut(kind, " ")
-		script := "uname() { case $1 in -s) echo " + system + " ;; *) echo " + machine + " ;; esac; }\n" + attachScript("https://192.0.2.1:7332", nil, false)
+		script := "uname() { case $1 in -s) echo " + system + " ;; *) echo " + machine + " ;; esac; }\n" + attachScript("https://192.0.2.1:7332", nil, "", false)
 		cmd := exec.Command("sh", "-s", "12345678")
 		home := t.TempDir()
 		cmd.Env = append(os.Environ(), "HOME="+home)
@@ -238,12 +238,23 @@ func TestAttachSourceProgramsFollowHubBuild(t *testing.T) {
 	otherSum := digest(program)
 	manifest := native + " " + programName(runtime.GOOS+"/"+runtime.GOARCH) + "\n" +
 		otherSum + " " + programName(other) + "\n"
-	if err := writeFile(filepath.Join(dir, attachChecksums), []byte(manifest), 0o600); err != nil {
-		t.Fatal(err)
+	publish := func(manifest string, program []byte) string {
+		t.Helper()
+		id := attachGeneration([]byte(manifest))
+		for path, data := range map[string][]byte{
+			filepath.Join(dir, id, programName(other)): program,
+			filepath.Join(dir, id, attachChecksums):    []byte(manifest),
+		} {
+			if err := writeFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeFile(filepath.Join(dir, attachChecksums), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return id
 	}
-	if err := writeFile(filepath.Join(dir, programName(other)), program, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	id := publish(manifest, program)
 	hc := &http.Client{Transport: contract.PinnedTransport(pin)}
 	get := func(path string) (int, string) {
 		t.Helper()
@@ -260,11 +271,21 @@ func TestAttachSourceProgramsFollowHubBuild(t *testing.T) {
 	}
 	goos, arch, _ := strings.Cut(other, "/")
 	path := RouteProgram + "?os=" + goos + "&arch=" + arch
-	if _, script := get(RouteLine); !strings.Contains(script, other+") sum="+otherSum) {
+	if _, script := get(RouteLine); !strings.Contains(script, other+") sum="+otherSum) ||
+		!strings.Contains(script, "bundle="+id) {
 		t.Fatal("the source program was missing from the attach script")
 	}
 	if code, got := get(path); code != http.StatusOK || got != string(program) {
 		t.Fatalf("source program: HTTP %d, %q", code, got)
+	}
+	replacement := []byte("new program for the other kind")
+	publish(strings.Replace(manifest, otherSum, digest(replacement), 1), replacement)
+	pinned := path + "&sum=" + otherSum + "&bundle=" + id
+	if code, got := get(pinned); code != http.StatusOK || got != string(program) {
+		t.Fatalf("previous script's download after publication: HTTP %d, %q", code, got)
+	}
+	if code, got := get(path); code != http.StatusOK || got != string(replacement) {
+		t.Fatalf("current source program after publication: HTTP %d, %q", code, got)
 	}
 	if err := writeFile(exe, []byte("the replacement hub"), 0o700); err != nil {
 		t.Fatal(err)
@@ -272,8 +293,65 @@ func TestAttachSourceProgramsFollowHubBuild(t *testing.T) {
 	if _, script := get(RouteLine); strings.Contains(script, other+") sum=") {
 		t.Fatal("the new hub advertised an old source program")
 	}
-	if code, _ := get(path); code != http.StatusNotFound {
+	if code, _ := get(pinned); code != http.StatusNotFound {
 		t.Fatalf("old program served: HTTP %d", code)
+	}
+}
+
+func TestRejectedSourceBundleLeavesPublishedPrograms(t *testing.T) {
+	l, err := localLayout(t.TempDir(), "queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, _, err := fileSum(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	here := runtime.GOOS + "/" + runtime.GOARCH
+	manifest := native + " " + programName(here) + "\n"
+	var other []string
+	src := t.TempDir()
+	for _, target := range Targets {
+		kind := target.OS + "/" + target.Arch
+		if kind != here && kind != "windows/amd64" {
+			other = append(other, kind)
+			manifest += digest([]byte("old")) + " " + programName(kind) + "\n"
+			if err := writeFile(filepath.Join(src, programName(kind)), []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	manifestPath := filepath.Join(src, attachChecksums)
+	if err := writeFile(manifestPath, []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := Setup{Layout: l}
+	if err := s.installAttachPrograms(src, false); err != nil {
+		t.Fatal(err)
+	}
+	newManifest := strings.ReplaceAll(manifest, digest([]byte("old")), digest([]byte("new")))
+	if err := writeFile(manifestPath, []byte(newManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(src, programName(other[0])), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.installAttachPrograms(src, false); err == nil {
+		t.Fatal("the changed bundle with a bad checksum was accepted")
+	}
+	dir := attachProgramsDir(l.State())
+	if got, err := os.ReadFile(filepath.Join(dir, attachChecksums)); err != nil || string(got) != manifest {
+		t.Fatalf("the rejected install changed the active manifest: %q, %v", got, err)
+	}
+	for _, kind := range other {
+		path := filepath.Join(dir, attachGeneration([]byte(manifest)), programName(kind))
+		if got, err := os.ReadFile(path); err != nil || string(got) != "old" {
+			t.Fatalf("the rejected install changed %s: %q, %v", kind, got, err)
+		}
 	}
 }
 
