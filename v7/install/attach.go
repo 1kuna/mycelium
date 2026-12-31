@@ -733,7 +733,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		return err
 	}
 	s.Authorize(addr, credential, pin)
-	if !here && !serviceManager(ctx) {
+	if !here && l.OS == "linux" && !serviceManager(ctx) {
 		here = true
 		fmt.Fprintln(stderr, "This computer has no user service manager, so it is lent while this command runs.")
 	}
@@ -794,13 +794,6 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 }
 
 const bubblewrapHelp = "https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md#optional-administrator-action-per-host-apparmor-user-namespaces"
-
-func serviceManager(ctx context.Context) bool {
-	if runtime.GOOS != "linux" {
-		return true
-	}
-	return exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Run() == nil
-}
 
 // takeBack ends this computer's access, so nothing is left at the queue of a
 // computer that was lent for a while.

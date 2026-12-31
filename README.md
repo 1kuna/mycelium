@@ -90,6 +90,10 @@ out; if this computer doesn't allow that, install prints the one command that
 does. To remove everything, run `./myce uninstall`, then
 `./myce uninstall --role queue`, which also deletes the queue's jobs.
 
+On Linux without a user service manager, add `--foreground` to each install
+command. Start the queue and worker in separate terminals with the commands
+each install prints. Keep those terminals open while the hub is in use.
+
 To update this installation, follow [the source upgrade steps](docs/operations.md#update-a-single-hub-built-from-source).
 
 ### Add a computer

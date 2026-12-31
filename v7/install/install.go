@@ -174,7 +174,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	role := args[0]
 	var root, queue string
-	var dry, serviceOnly bool
+	var dry, serviceOnly, foreground bool
 	// Settings the operator leaves out keep the value in n: the installed
 	// configuration on a reinstall, else the default.
 	parse := func(n *contract.NodeConfig) (*flag.FlagSet, error) {
@@ -182,6 +182,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		f.SetOutput(stderr)
 		f.BoolVar(&dry, "dry-run", false, "check and print the plan without changing anything")
 		f.BoolVar(&serviceOnly, "service-only", false, "apply only the installed worker's generated service unit")
+		f.BoolVar(&foreground, "foreground", false, "Linux: install settings for running in a terminal")
 		f.StringVar(&root, "root", "", "install under this directory instead of / (tests and previews)")
 		f.StringVar(&queue, "queue", os.Getenv(contract.EnvQueue), "queue address")
 		list := func(dst *[]string, name, usage string) {
@@ -234,6 +235,19 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	l, err := localLayout(root, role)
 	if err != nil {
+		return err
+	}
+	if foreground {
+		if l.OS != "linux" {
+			return errors.New("--foreground is for Linux")
+		}
+		if _, err := os.Lstat(l.Unit()); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return errors.New("a Mycelium service is already installed for this role")
+		}
+	} else if err := l.checkServiceManager(ctx); err != nil {
 		return err
 	}
 	if serviceOnly {
@@ -332,24 +346,31 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if role == "queue" {
 		s.Identity = prev.identity()
 	}
+	if foreground && !isSet(f, "cgroup-slice") {
+		s.Node.Slice = ""
+	}
+	description := s.Describe()
+	if foreground {
+		description = s.describe() + fmt.Sprintf("  run    %s %s --config %s\n", shellQuote(s.Binary()), s.command(), shellQuote(s.Config()))
+	}
 	if dry {
-		if err := s.checkWorkerIdle(ctx); err != nil {
+		if err := s.checkInstallIdle(ctx, foreground); err != nil {
 			return err
 		}
-		_, err := fmt.Fprint(stdout, s.Describe())
+		_, err := fmt.Fprint(stdout, description)
 		return err
 	}
-	if err := s.Apply(ctx); err != nil {
+	if err := s.applyInstall(ctx, foreground); err != nil {
 		return err
 	}
-	if l.Root == "" {
+	if l.Root == "" && !foreground {
 		stayOn(ctx, stderr)
 		if role == "worker" {
 			adviseOOMD(ctx, stderr)
 			adviseCache(ctx, stderr)
 		}
 	}
-	_, err = fmt.Fprint(stdout, s.Describe())
+	_, err = fmt.Fprint(stdout, description)
 	return err
 }
 
@@ -475,25 +496,33 @@ func (s *Setup) Authorize(queue, token, pin string) {
 }
 
 func (s Setup) Describe() string {
-	return fmt.Sprintf("%s %s: queue %s\n  config %s\n  token  %s (0600)\n  binary %s\n  unit   %s\n",
-		s.Role, s.Node.Host, s.Node.Queue, s.Config(), cmpOr(s.Node.JoiningFile, s.Node.Credentials), s.Binary(), s.Unit())
+	return s.describe() + fmt.Sprintf("  unit   %s\n", s.Unit())
+}
+
+func (s Setup) describe() string {
+	return fmt.Sprintf("%s %s: queue %s\n  config %s\n  token  %s (0600)\n  binary %s\n",
+		s.Role, s.Node.Host, s.Node.Queue, s.Config(), cmpOr(s.Node.JoiningFile, s.Node.Credentials), s.Binary())
 }
 
 // Apply writes the binary, credential, configuration and unit, then
 // (without a root override) loads the unit so the role starts now. The
 // queue claims its own state root when it opens it.
 func (s Setup) Apply(ctx context.Context) error {
+	return s.applyInstall(ctx, false)
+}
+
+func (s Setup) applyInstall(ctx context.Context, foreground bool) error {
 	if s.Role == "worker" && s.Root == "" {
 		unlock, err := s.lockWorkerInstall()
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		if err := s.checkWorkerIdle(ctx); err != nil {
+		if err := s.checkInstallIdle(ctx, foreground); err != nil {
 			return err
 		}
 	}
-	return s.apply(ctx, false)
+	return s.apply(ctx, foreground)
 }
 
 // apply assumes the caller holds the install lock for a worker service.
@@ -501,7 +530,7 @@ func (s Setup) apply(ctx context.Context, foreground bool) error {
 	if err := ensureSelf(ctx, s.Binary()); err != nil {
 		return err
 	}
-	if !foreground {
+	if !s.Node.Here {
 		if err := s.linkCommand(); err != nil {
 			return err
 		}
@@ -913,7 +942,7 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
-	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(other.Config()); binary && errors.Is(err, os.ErrNotExist) {
 		installed = append(installed, l.Binary(), l.Binary()+".lock", filepath.Join(filepath.Dir(l.Binary()), "install.lock"))
 		if dest, err := os.Readlink(l.Command()); err == nil && dest == l.Binary() {
 			installed = append(installed, l.Command())
