@@ -599,6 +599,70 @@ func TestWaitForOriginalKeyUsesExplicitQueue(t *testing.T) {
 	}
 }
 
+func TestHoldRecoveryCommandReturnsToOriginalQueue(t *testing.T) {
+	for _, mode := range []string{"default", "queue", "config", "joining-file"} {
+		t.Run(mode, func(t *testing.T) {
+			var ready atomic.Bool
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/wait" {
+					http.NotFound(w, r)
+					return
+				}
+				job := contract.WaitState{ID: jobID, State: contract.StateQueued}
+				if ready.Load() {
+					job.State = contract.StateSucceeded
+				} else {
+					job.Hold = (contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou}).Hold()
+				}
+				send(w, contract.WaitReply{Jobs: []contract.WaitState{job}})
+			})
+			var srv *httptest.Server
+			if mode == "joining-file" {
+				srv = httptest.NewTLSServer(handler)
+			} else {
+				srv = httptest.NewServer(handler)
+			}
+			t.Cleanup(srv.Close)
+			path := filepath.Join(t.TempDir(), "queue's file.json")
+			write := func(doc string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var options []string
+			defaultQueue := ""
+			switch mode {
+			case "default":
+				defaultQueue = srv.URL
+			case "queue":
+				options = []string{"--queue", srv.URL}
+			case "config":
+				write(fmt.Sprintf(`{"queue":%q}`, srv.URL))
+				options = []string{"--config", path}
+			case "joining-file":
+				write(fmt.Sprintf(`{"version":1,"address":%q,"fingerprint":"%x","token":%q}`,
+					srv.URL, sha256.Sum256(srv.Certificate().Raw), token))
+				options = []string{"--joining-file", path}
+			}
+			args := append([]string{"wait", jobID}, options...)
+			_, diagnostic, code := runCLI(t, defaultQueue, "", args...)
+			_, command, found := strings.Cut(strings.TrimSpace(diagnostic), "\nmyce wait ")
+			if code != 5 || !found || strings.Contains(diagnostic, token) {
+				t.Fatalf("wait exited %d: %s", code, diagnostic)
+			}
+			printed := recoveryArgs(t, "myce wait "+command)
+			if !slices.Equal(printed, args) {
+				t.Fatalf("recovery args = %q, want %q", printed, args)
+			}
+			ready.Store(true)
+			if _, diagnostic, code := runCLI(t, defaultQueue, "", printed...); code != 0 {
+				t.Fatalf("printed wait exited %d: %s", code, diagnostic)
+			}
+		})
+	}
+}
+
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	t.Chdir(t.TempDir()) // outside a checkout
 	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)

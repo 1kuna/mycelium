@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -130,10 +129,11 @@ Options:`)
 		}
 		return fail(exitUsage, "%s. See myce run --help.", err)
 	}
+	ctx = withRecoveryFlags(ctx, f)
 	defer func() {
 		var conflict *author.ReceiptKeyConflict
 		if errors.As(err, &conflict) {
-			err = fmt.Errorf("%w\n%s", err, waitForOriginal(f, a, conflict.JobID))
+			err = fmt.Errorf("%w\n%s", err, waitForOriginal(f, conflict.JobID))
 			return
 		}
 		var recovery runRecovery
@@ -427,7 +427,7 @@ Options:`)
 	}
 	job, err := c.Submit(ctx, spec, *target)
 	if err != nil && ctx.Err() != nil {
-		return detached(spec.Project, spec.SubmissionKey)
+		return detached(ctx, spec.Project, spec.SubmissionKey)
 	}
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
@@ -534,7 +534,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	}
 	job, err := c.Submit(ctx, sub.Spec, opts.target)
 	if err != nil && ctx.Err() != nil {
-		return detached(sub.Spec.Project, sub.Spec.SubmissionKey)
+		return detached(ctx, sub.Spec.Project, sub.Spec.SubmissionKey)
 	}
 	if err != nil {
 		return err
@@ -615,7 +615,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 			case errors.Is(err, os.ErrPermission):
 				cause = "permission denied updating the local receipt"
 			}
-			err = fail(exitInfra, "%s accepted, but %s; next: myce wait %s", job.ID, cause, job.ID)
+			err = fail(exitInfra, "%s accepted, but %s; next: %s", job.ID, cause, recoveryCommand(ctx, "myce", "wait", job.ID))
 		}
 	}
 	unlock()
@@ -636,7 +636,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 			return err
 		}
 		if !job.State.Terminal() && opts.target == "" {
-			fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
+			fmt.Fprintf(s.err, "wake: %s\n", recoveryCommand(ctx, "myce", "wait", job.ID))
 		}
 		return nil
 	}
@@ -740,7 +740,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 			return err
 		}
 		if summary {
-			progress.show(s.err, w)
+			progress.show(ctx, s.err, w)
 			return nil
 		}
 		if changed && !w.State.Terminal() {
@@ -759,20 +759,20 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	})
 	if ctx.Err() != nil {
 		if !last.State.Terminal() {
-			stop := shellWords([]string{"myce", "cancel", id, "--project", submitted.Project})
-			return recoveryError(exitDetached, "%s continues. %s\nTo stop it: %s", id, resumeRun(id, out), stop)
+			stop := recoveryCommand(ctx, "myce", "cancel", id, "--project", submitted.Project)
+			return recoveryError(exitDetached, "%s continues. %s\nTo stop it: %s", id, resumeRun(ctx, id, out), stop)
 		}
 		if err != nil {
-			return interruptedResult(last, out, "log retrieval")
+			return interruptedResult(ctx, last, out, "log retrieval")
 		}
 	}
 	if err != nil {
 		var action *waitIntervention
 		if errors.As(err, &action) {
-			return recoveryError(exitDetached, "%s\n%s", action, resumeRun(id, out))
+			return recoveryError(exitDetached, "%s\n%s", action, resumeRun(ctx, id, out))
 		}
 		if summary {
-			return recoveryError(exitInfra, "%s wait: %s\n%s", id, err, resumeRun(id, out))
+			return recoveryError(exitInfra, "%s wait: %s\n%s", id, err, resumeRun(ctx, id, out))
 		}
 		if last.State == contract.StateFailed {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
@@ -786,7 +786,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 		return returned(ctx, s, c, id, last, summary, out, logsOff, limit)
 	}
 	if out == "" && last.State == contract.StateSucceeded {
-		showResultFiles(s.err, id, last.ResultFiles)
+		showResultFiles(ctx, s.err, id, last.ResultFiles)
 	}
 	if summary && (out == "" || last.State != contract.StateSucceeded) {
 		j, err := c.Job(ctx, last.ID, "")
@@ -815,10 +815,10 @@ func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Jo
 	}
 	n, err := fetchResult(ctx, s.err, c, id, out, 0, true)
 	if err != nil && ctx.Err() != nil {
-		return interruptedResult(last, out, "output retrieval")
+		return interruptedResult(ctx, last, out, "output retrieval")
 	}
 	if err != nil {
-		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
+		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(ctx, id, err))
 	}
 	_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
 	return err
@@ -879,20 +879,20 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 	if out != "" && last.State == contract.StateSucceeded {
 		n, err := fetchResult(ctx, s.err, c, id, out, 0, true)
 		if err != nil && ctx.Err() != nil {
-			return interruptedResult(last, out, "output retrieval")
+			return interruptedResult(ctx, last, out, "output retrieval")
 		}
 		if err != nil {
-			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
+			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(ctx, id, err))
 		}
 		_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
 		return err
 	}
 	note, err := bringBack(ctx, c, id, jobs, out, true)
 	if err != nil && ctx.Err() != nil {
-		return interruptedResult(last, out, "output retrieval")
+		return interruptedResult(ctx, last, out, "output retrieval")
 	}
 	if err != nil {
-		return recoveryError(exitInfra, "%s %s, but its files are not here: %s\n%s", id, displayState(j.State), err, resumeRun(id, out))
+		return recoveryError(exitInfra, "%s %s, but its files are not here: %s\n%s", id, displayState(j.State), err, resumeRun(ctx, id, out))
 	}
 	if note != "" {
 		fmt.Fprintln(s.err, note)
@@ -990,57 +990,35 @@ func recoveryError(code int, format string, args ...any) error {
 	return runRecovery{fail(code, format, args...)}
 }
 
-func interruptedResult(last contract.WaitState, out, phase string) error {
+func interruptedResult(ctx context.Context, last contract.WaitState, out, phase string) error {
 	if last.State != contract.StateSucceeded {
 		out = ""
 	}
-	next := resumeRun(last.ID, out)
+	next := resumeRun(ctx, last.ID, out)
 	if phase == "log retrieval" {
-		next += "\nFor logs: myce logs " + last.ID
+		next += "\nFor logs: " + recoveryCommand(ctx, "myce", "logs", last.ID)
 	}
 	return recoveryError(exitDetached, "%s %s. %s interrupted.\n%s", last.ID, displayState(last.State), phase, next)
 }
 
-func resumeRun(id, out string) string {
+func resumeRun(ctx context.Context, id, out string) string {
 	args := []string{"myce", "wait", id}
 	if out != "" {
 		args = append(args, "--out="+out)
 	}
-	if command := shellWords(args); command != "" {
-		return "Resume with: " + command
-	}
-	return "Repeat the same run command to resume."
+	return "Resume with: " + recoveryCommand(ctx, args...)
 }
 
-func waitForOriginal(f *flag.FlagSet, a *authority, id string) string {
-	fallback := "To get the original result, run myce wait " + id + " with the same queue and authentication options."
-	args := []string{"myce", "wait", id}
-	if isSet(f, "queue") && a.queue != "" {
-		queue, err := url.Parse(a.queue)
-		if err != nil || queue.User != nil || queue.ForceQuery || queue.RawQuery != "" || queue.Fragment != "" {
-			return fallback
-		}
-		args = append(args, "--queue", a.queue)
+func waitForOriginal(f *flag.FlagSet, id string) string {
+	if command := connectionCommand(f, "myce", "wait", id); command != "" {
+		return "To get the original result, run:\n" + command
 	}
-	for _, option := range []string{"config", "joining-file"} {
-		if isSet(f, option) {
-			args = append(args, "--"+option, f.Lookup(option).Value.String())
-		}
-	}
-	command := shellWords(args)
-	if command == "" || redact(command) != command {
-		return fallback
-	}
-	message := "To get the original result, run:\n" + command
-	if isSet(f, "token") {
-		message += "\nUse the same authentication."
-	}
-	return message
+	return "To get the original result, run myce wait " + id + " with the same queue and authentication options."
 }
 
 // detached recovers an interrupted submit whose reply may have been lost.
-func detached(project, key string) error {
-	return recoveryError(exitDetached, "submission reply interrupted; ID unknown. Rerun with the same --key %q (project %q), or cancel with myce cancel --project %q --key %q", key, project, project, key)
+func detached(ctx context.Context, project, key string) error {
+	return recoveryError(exitDetached, "submission reply interrupted; ID unknown. Rerun with the same --key %q (project %q), or cancel with %s", key, project, recoveryCommand(ctx, "myce", "cancel", "--project", project, "--key", key))
 }
 
 type policyProjectRule struct {

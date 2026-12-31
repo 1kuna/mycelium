@@ -9,8 +9,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -182,6 +184,51 @@ func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 	f.StringVar(&a.token, "token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
 	f.StringVar(&a.joining, "joining-file", os.Getenv(contract.EnvJoin), "private pinned joining authority")
 	return f, a
+}
+
+type recoveryFlagsKey struct{}
+
+func withRecoveryFlags(ctx context.Context, f *flag.FlagSet) context.Context {
+	return context.WithValue(ctx, recoveryFlagsKey{}, f)
+}
+
+// connectionCommand repeats the explicit authority options across subcommands.
+// Credentials stay in the original call or environment.
+func connectionCommand(f *flag.FlagSet, args ...string) string {
+	args = slices.Clone(args)
+	if f != nil {
+		if isSet(f, "token") && f.Lookup("token").Value.String() != "" {
+			return ""
+		}
+		if isSet(f, "queue") {
+			address := f.Lookup("queue").Value.String()
+			queue, err := url.Parse(address)
+			if err != nil || queue.User != nil || queue.ForceQuery || queue.RawQuery != "" || queue.Fragment != "" {
+				return ""
+			}
+		}
+		for _, option := range []string{"queue", "config", "joining-file"} {
+			if isSet(f, option) {
+				args = append(args, "--"+option, f.Lookup(option).Value.String())
+			}
+		}
+	}
+	command := shellWords(args)
+	if redact(command) != command {
+		return ""
+	}
+	return command
+}
+
+func recoveryCommand(ctx context.Context, args ...string) string {
+	f, _ := ctx.Value(recoveryFlagsKey{}).(*flag.FlagSet)
+	if command := connectionCommand(f, args...); command != "" {
+		return command
+	}
+	if command := connectionCommand(nil, args...); command != "" {
+		return command + " with the same queue and authentication options"
+	}
+	return "the corresponding command with the same queue and authentication options"
 }
 
 func (a *authority) resolve() (*client.Client, error) {

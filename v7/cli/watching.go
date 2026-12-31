@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"flag"
 	"fmt"
@@ -118,7 +119,7 @@ func watched(id string) bool {
 }
 
 // waitAdvice tells the reader of an open job's status how to hear the end.
-func waitAdvice(open []string) string {
+func waitAdvice(ctx context.Context, open []string) string {
 	var heard, alone []string
 	for _, id := range open {
 		if watched(id) {
@@ -132,7 +133,7 @@ func waitAdvice(open []string) string {
 		parts = append(parts, "Your waiting command will report "+strings.Join(heard, " ")+" when it ends or needs you. No need to check again.")
 	}
 	if len(alone) > 0 {
-		parts = append(parts, "To hear when it ends, run this once in the background: myce wait "+strings.Join(alone, " "))
+		parts = append(parts, "To hear when it ends, run this once in the background: "+recoveryCommand(ctx, append([]string{"myce", "wait"}, alone...)...))
 	}
 	return strings.Join(parts, "\n")
 }
@@ -182,7 +183,7 @@ func waitAgain(f *flag.FlagSet) string {
 			}
 		case "out":
 			args = append(args, "--out="+o.Value.String())
-		case "timeout":
+		case "timeout", "queue", "config", "joining-file", "token":
 		default:
 			private = true
 		}
@@ -192,7 +193,7 @@ func waitAgain(f *flag.FlagSet) string {
 			private = true
 		}
 	}
-	if command := shellWords(append(args, f.Args()...)); !private && command != "" {
+	if command := connectionCommand(f, append(args, f.Args()...)...); !private && command != "" {
 		return again + ": " + command
 	}
 	return again + "."

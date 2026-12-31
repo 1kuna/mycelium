@@ -46,6 +46,7 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if *project != "" && (f.NArg() > 0 || *history || *sections != "") || isSet(f, "since") && (*project == "" || *since <= 0) {
 		return errors.New("usage: myce status --project PROJECT [--since DURATION]")
 	}
+	ctx = withRecoveryFlags(ctx, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -185,7 +186,7 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 		}
 	}
 	if len(open) > 0 {
-		fmt.Fprintln(s.err, waitAdvice(open))
+		fmt.Fprintln(s.err, waitAdvice(ctx, open))
 	}
 	return errors.Join(problems...)
 }
@@ -382,7 +383,7 @@ func printLocal(w io.Writer, raw []byte, queue, config string) error {
 // A single job can get many revisions while waiting for the same resources.
 type waitProgress struct{ waiting, running, announced bool }
 
-func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
+func (p *waitProgress) show(ctx context.Context, out io.Writer, w contract.WaitState) {
 	if w.State == contract.StateRunning && w.StartedAt != nil {
 		if !p.running {
 			p.running = true
@@ -390,7 +391,7 @@ func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
 		}
 		return
 	}
-	if p.waiting || w.State.Terminal() || len(waitActions(w)) > 0 {
+	if p.waiting || w.State.Terminal() || len(waitActions(ctx, w)) > 0 {
 		return
 	}
 	p.waiting = true
@@ -454,6 +455,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if !*verbose {
 		a.err = io.Discard
 	}
+	ctx = withRecoveryFlags(ctx, f)
 	c, err := a.client()
 	if err != nil {
 		return &exitError{2, err}
@@ -490,8 +492,8 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 		if !*verbose {
 			if f.NArg() == 1 {
-				progress.show(s.err, w)
-			} else if !progress.announced && !w.State.Terminal() && w.Stall == nil && len(waitActions(w)) == 0 {
+				progress.show(ctx, s.err, w)
+			} else if !progress.announced && !w.State.Terminal() && w.Stall == nil && len(waitActions(ctx, w)) == 0 {
 				progress.announced = true
 				fmt.Fprint(s.err, waitNotice)
 			}
@@ -544,7 +546,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			}
 			n, err := fetchResultFiles(ctx, s.err, c, id, *outDir, prefix, 0, true)
 			if err != nil {
-				downloadErrors = append(downloadErrors, resultRecovery(id, err))
+				downloadErrors = append(downloadErrors, resultRecovery(ctx, id, err))
 			}
 			files += n
 			if ctx.Err() != nil {
@@ -598,7 +600,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if f.NArg() <= contract.WaitResultDetailsLimit {
 		for _, id := range succeeded {
 			if !sources[id].Returns {
-				showResultFiles(s.err, id, resultFiles[id])
+				showResultFiles(ctx, s.err, id, resultFiles[id])
 			}
 		}
 	} else if len(resultFiles) > 0 {
@@ -684,7 +686,7 @@ func (e *waitIntervention) Error() string {
 
 // These holds name a fix the submitter can apply. Ordinary pauses can have
 // an automatic resume time and operator holds can clear on another route.
-func waitActions(w contract.WaitState) []string {
+func waitActions(ctx context.Context, w contract.WaitState) []string {
 	if w.State.Terminal() {
 		return nil
 	}
@@ -697,10 +699,10 @@ func waitActions(w contract.WaitState) []string {
 				if tool := unavailableJobTool(h.Detail); tool != "" {
 					summary = "No available worker can run this job with " + tool + "."
 				}
-				next = "After a compatible worker joins, run myce wait " + w.ID +
-					". If changing the job's inputs or requirements, submit the corrected job with a new key."
+				next = "If changing the job's inputs or requirements, submit the corrected job with a new key. After a compatible worker joins, run:\n" +
+					recoveryCommand(ctx, "myce", "wait", w.ID)
 			case contract.ReasonParityRequired:
-				next = clauses(". ", next, "After approval, run myce wait "+w.ID)
+				next = clauses(". ", next, "After approval, run:\n"+recoveryCommand(ctx, "myce", "wait", w.ID))
 			}
 			line := w.ID + scope + ": " + clauses(". ", strings.TrimSuffix(summary, "."), next)
 			if !slices.Contains(details, line) {
@@ -733,8 +735,8 @@ func unavailableJobTool(detail string) string {
 	return tool
 }
 
-func resultRecovery(id string, err error) string {
-	next := "retry myce result " + id + " --out DIR"
+func resultRecovery(ctx context.Context, id string, err error) string {
+	next := "retry " + recoveryCommand(ctx, "myce", "result", id, "--out", "DIR")
 	var result *resultError
 	if errors.As(err, &result) && result.code == contract.CodeResultExpired {
 		next = "look for an earlier download or rerun the job with a new key"
@@ -775,7 +777,7 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 				}
 				shown[w.ID], ended[w.ID] = line, w.State.Terminal()
 				if stopForAction {
-					actions = append(actions, waitActions(w)...)
+					actions = append(actions, waitActions(ctx, w)...)
 				}
 			}
 			if !w.State.Terminal() {
@@ -877,7 +879,7 @@ type resultError struct {
 func (e *resultError) Error() string { return e.code + ": " + e.err.Error() }
 func (e *resultError) Unwrap() error { return e.err }
 
-func showResultFiles(notices io.Writer, id string, files *contract.WaitResultFiles) {
+func showResultFiles(ctx context.Context, notices io.Writer, id string, files *contract.WaitResultFiles) {
 	if files == nil || len(files.Names) == 0 {
 		return
 	}
@@ -896,7 +898,7 @@ func showResultFiles(notices io.Writer, id string, files *contract.WaitResultFil
 		fmt.Fprintf(notices, "%s: Its files expired: %s.\n", id, list)
 		return
 	}
-	fmt.Fprintf(notices, "%s: Its files: %s (%s total). To get them: myce result %s --out DIR\n", id, list, humanize.Bytes(files.Bytes), id)
+	fmt.Fprintf(notices, "%s: Its files: %s (%s total). To get them: %s\n", id, list, humanize.Bytes(files.Bytes), recoveryCommand(ctx, "myce", "result", id, "--out", "DIR"))
 }
 
 // fetchResult downloads a job's accepted outputs (a fan-out parent's as
@@ -1048,6 +1050,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	if *after < 0 {
 		return errors.New("logs --after must be nonnegative")
 	}
+	ctx = withRecoveryFlags(ctx, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -1057,8 +1060,9 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	showKept := func(job contract.Job) {
-		if action := job.KeptFileAction(); action != "" && *after == 0 {
-			fmt.Fprintln(s.err, "next:", action)
+		if *after == 0 && job.KeptFileAction() != "" {
+			cmd := recoveryCommand(ctx, "myce", "result", job.ID, "--attempt", strconv.Itoa(job.Attempt), "--out", "DIR")
+			fmt.Fprintln(s.err, "next: fetch retained diagnostics with", cmd)
 		}
 	}
 	retries := retryNotes{client: c, job: j.ID}
@@ -1119,7 +1123,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		})
 	}
 	if err != nil {
-		return fmt.Errorf("%w; resume with: myce logs %s --after %d", err, j.ID, cursor)
+		return fmt.Errorf("%w; resume with: %s", err, recoveryCommand(ctx, "myce", "logs", j.ID, "--after", strconv.FormatInt(cursor, 10)))
 	}
 	if cursor != 0 {
 		return nil
@@ -1220,10 +1224,10 @@ func pause(ctx context.Context, s stdio, args []string) error {
 	if errors.As(err, &api) {
 		switch {
 		case api.Code == "job_pause_conflict" && api.Message == "use --yield to pause a running job":
-			return fmt.Errorf("%w. Run %s --yield", err, projectControlRetry(f, r.Project, []string{j.ID}))
+			return fmt.Errorf("%w. Run %s", err, projectControlRetry(f, r.Project, []string{j.ID}, "--yield"))
 		case api.Code == "job_yield_confirmation_required":
-			return fmt.Errorf("Pausing this job will discard work. If restarting is safe, run %s --confirm-restart",
-				projectControlRetry(f, r.Project, []string{j.ID}))
+			return fmt.Errorf("Pausing this job will discard work. If restarting is safe, run %s",
+				projectControlRetry(f, r.Project, []string{j.ID}, "--confirm-restart"))
 		}
 	}
 	if err != nil {
@@ -1262,7 +1266,14 @@ func priority(ctx context.Context, s stdio, args []string) error {
 	if err := c.Call(ctx, http.MethodPost, client.JobPath(j.ID, "/priority"), r, &raw); err != nil {
 		var api *contract.APIError
 		if r.Priority == "low" && errors.As(err, &api) && api.Code == "job_priority_invalid" {
-			return errors.New("this job cannot switch to low. If restarting is safe, repeat the original submission with --key NEW --priority low --preemptible")
+			next := "submit a replacement with a fresh key and allow it to restart from scratch"
+			switch j.Spec.AuthoringOrigin {
+			case "job_spec":
+				next = "set submission_key: NEW, job_priority: low, and advanced.preemptible: true in the job file, then submit it again"
+			case "command", "adapter":
+				next = "repeat the original submission with --key NEW --priority low --preemptible"
+			}
+			return fmt.Errorf("this job cannot switch to low. If restarting is safe, %s", next)
 		}
 		return err
 	}
@@ -1305,6 +1316,7 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	if isSet(f, "timeout") && (!*confirm || *timeout <= 0) {
 		return fail(2, "--timeout requires --wait and a positive duration")
 	}
+	ctx = withRecoveryFlags(ctx, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -1374,31 +1386,27 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	return result
 }
 
-func projectControlRetry(f *flag.FlagSet, project string, ids []string) string {
-	if queue := f.Lookup("queue").Value.String(); queue != "" && isSet(f, "queue") {
-		u, err := url.Parse(queue)
-		if err != nil || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
-			return "your original command with --project " + shellWord(project)
-		}
-	}
+func projectControlRetry(f *flag.FlagSet, project string, ids []string, extra ...string) string {
 	command := append([]string{"myce", f.Name()}, ids...)
 	command = append(command, "--project", project)
 	f.Visit(func(option *flag.Flag) {
 		switch option.Name {
-		case "project", "token":
+		case "project", "queue", "config", "joining-file", "token", "reason":
 		case "wait", "yield", "confirm-restart":
-			if option.Value.String() == "true" {
+			if option.Value.String() == "true" && !slices.Contains(extra, "--"+option.Name) {
 				command = append(command, "--"+option.Name)
 			}
 		default:
 			command = append(command, "--"+option.Name, option.Value.String())
 		}
 	})
-	// Keep a caller-supplied multiline pause reason inside its shell quotes.
-	for i, word := range command {
-		command[i] = shellWord(word)
+	if f.Name() == "pause" {
+		command = append(command, "--reason", "TEXT")
 	}
-	return strings.Join(command, " ")
+	if command := connectionCommand(f, append(command, extra...)...); command != "" {
+		return command
+	}
+	return strings.Join(append([]string{"your original command with --project", shellWord(project)}, extra...), " ")
 }
 
 func finishCancellation(ctx context.Context, out io.Writer, c *client.Client, ack contract.Cancellation, project string, confirm bool) error {
@@ -1451,7 +1459,7 @@ func finishCancellation(ctx context.Context, out io.Writer, c *client.Client, ac
 	}
 	retry := "Repeat the same cancellation with --wait."
 	if ack.JobID != nil && *ack.JobID != "" {
-		retry = "Run " + shellWords([]string{"myce", "cancel", "--wait", *ack.JobID, "--project", project})
+		retry = "Run " + recoveryCommand(ctx, "myce", "cancel", "--wait", *ack.JobID, "--project", project)
 	}
 	return fail(exitBusy, "cancel acknowledged but %s (release=%s). %s", message, release, retry)
 }
@@ -1473,6 +1481,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err := batchInputs(&sub, *filesFrom); err != nil {
 		return err
 	}
+	ctx = withRecoveryFlags(ctx, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -1491,7 +1500,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	printHostHold(s.err, job)
 	_, err = fmt.Fprintln(s.out, job.ID)
 	if err == nil && *target == "" && !job.State.Terminal() {
-		fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
+		fmt.Fprintf(s.err, "wake: %s\n", recoveryCommand(ctx, "myce", "wait", job.ID))
 	}
 	return err
 }
