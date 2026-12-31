@@ -1685,12 +1685,13 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 // Complete has verified these output identities outside the transaction.
 func checkReference(want contract.FileManifest, r *contract.AttemptResult) bool {
 	for name, ref := range want {
-		if r.Outputs[name].SameBytes(ref) {
+		got, exists := r.Outputs[name]
+		if got.SameBytes(ref) {
 			continue
 		}
 		reason := "result differs from the project reference, check the command, inputs and expected output"
-		if outputDirectory(r.Outputs, name) {
-			reason = fmt.Sprintf("output %q is a directory, but the project reference requires a single file", name)
+		if !exists {
+			reason = fmt.Sprintf("project reference requires a file at %q; for a folder output, declare and reference a specific file inside it", name)
 		}
 		r.Success, r.ExitCode = false, nil
 		r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch", Reason: reason}

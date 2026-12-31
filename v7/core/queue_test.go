@@ -1402,7 +1402,7 @@ func TestDirectoryOutputKeepsProducerResult(t *testing.T) {
 		t.Helper()
 		got := e.job(id)
 		if got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" || got.Starts != 0 ||
-			!strings.Contains(got.Reason, "is a directory") {
+			!strings.Contains(got.Reason, "producer has no accepted file") {
 			t.Fatalf("file binding to a directory: %+v", got)
 		}
 	}
@@ -1433,7 +1433,7 @@ func TestDirectoryOutputDoesNotMatchFileReference(t *testing.T) {
 	must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
 	got := e.job(p.ID)
 	if got.State != contract.StateFailed || got.DiagnosticCode != "reference_mismatch" ||
-		!strings.Contains(got.Reason, "reference requires a single file") || len(got.OutputRefs) != 0 {
+		!strings.Contains(got.Reason, `project reference requires a file at "report"`) || len(got.OutputRefs) != 0 {
 		t.Fatalf("file reference to a directory: %+v", got)
 	}
 }
