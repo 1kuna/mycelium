@@ -57,15 +57,26 @@ func TestProductionCoreSchedulingCookie(t *testing.T) {
 		if err := json.Unmarshal(out, &c); err != nil {
 			t.Fatal(err)
 		}
-		before, err := coreCookie(c.Leader)
-		if err != nil {
-			t.Fatal(err)
-		}
 		proc, err := New(Config{Slice: testSlice()}).Adopt(t.Context(), c, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { proc.Kill(); waitExitOf(t, proc) })
+		// Without environment attachment, the worker can report custody
+		// before the supervisor has initialized its core cookie.
+		names := [...]string{"main.pid", "side.pid"}
+		var pids [len(names)]int
+		for i, name := range names {
+			waitFor(t, name, func() bool {
+				b, _ := os.ReadFile(filepath.Join(s.Dirs.Work, name))
+				pids[i], _ = strconv.Atoi(strings.TrimSpace(string(b)))
+				return pids[i] > 0
+			})
+		}
+		before, err := coreCookie(c.Leader)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if production && seen[before] || !production && before != base {
 			t.Fatalf("production=%t cookie=%d, used=%v", production, before, seen)
 		}
@@ -83,15 +94,9 @@ func TestProductionCoreSchedulingCookie(t *testing.T) {
 				t.Fatalf("supervisor thread %d: cookie %d, %v, want %d", tid, got, err, before)
 			}
 		}
-		for _, name := range []string{"main.pid", "side.pid"} {
-			var pid int
-			waitFor(t, name, func() bool {
-				b, _ := os.ReadFile(filepath.Join(s.Dirs.Work, name))
-				pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-				return pid > 0
-			})
+		for i, pid := range pids {
 			if got, err := coreCookie(pid); err != nil || got != before {
-				t.Fatalf("%s after adoption: %d, %v, want %d", name, got, err, before)
+				t.Fatalf("%s after adoption: %d, %v, want %d", names[i], got, err, before)
 			}
 		}
 	}
