@@ -225,9 +225,6 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if c.DarwinPlainJobFailure != "" {
 		detail = append(detail, "plain macOS jobs: "+c.DarwinPlainJobFailure)
 	}
-	if warning := m.Sample.ResourceWarning; warning != "" {
-		detail = append(detail, warning)
-	}
 	viewFailure := m.Inventory.WheelImageViewFailure
 	c.WheelImageViewFailure = viewFailure
 	if viewFailure != "" {
