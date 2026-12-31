@@ -210,6 +210,9 @@ func removeMacWorkerState(path string) error {
 }
 
 func (f *personalFolder) remove(ctx context.Context) error {
+	if err := localfs.CheckRemoveMounts(f.root.Name()); err != nil {
+		return err
+	}
 	parent, err := f.parent.Stat(".")
 	if err != nil {
 		return err

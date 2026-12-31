@@ -104,7 +104,7 @@ func (l Layout) beginQueue(ctx context.Context, worker contract.NodeConfig, p co
 
 // dropQueue takes a member away, never a queue that began here.
 func (l Layout) dropQueue(ctx context.Context, n contract.NodeConfig) error {
-	if err := l.end(ctx); err != nil {
+	if err := l.end(ctx, false); err != nil {
 		return err
 	}
 	return l.remove(ctx, n, true, nil)

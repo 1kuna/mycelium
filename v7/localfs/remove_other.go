@@ -10,6 +10,14 @@ import (
 	"path/filepath"
 )
 
+func RemoveInstalledTree(string, string) error {
+	return errors.New("safe installed-state removal is supported on macOS and Linux")
+}
+
+func CheckRemoveMounts(string) error {
+	return errors.New("safe installed-state removal is supported on macOS and Linux")
+}
+
 func RemoveTree(path string) error {
 	parent, err := os.OpenRoot(filepath.Dir(path))
 	if errors.Is(err, fs.ErrNotExist) {

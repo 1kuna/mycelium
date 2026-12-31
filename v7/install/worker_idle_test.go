@@ -13,10 +13,55 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
 	"mycelium/v7/store"
 	"mycelium/v7/worker"
 )
+
+func queueUninstallRefusesMount(t *testing.T, attach func(string) func()) {
+	t.Helper()
+	root := t.TempDir()
+	l, err := localLayout(root, "queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := contract.NodeConfig{DB: filepath.Join(l.State(), "queue.db"), StateRoot: l.State()}
+	target := filepath.Join(l.State(), "nested", "volume")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	detach := attach(target)
+	t.Cleanup(detach)
+	protected := filepath.Join(target, "mounted")
+	ordinary := filepath.Join(l.State(), "ordinary")
+	for _, path := range []string{protected, ordinary, l.Unit()} {
+		if err := writeFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeJSON(l.Config(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--root", root, "--role", "queue"}
+	err = uninstallCmd(t.Context(), args, io.Discard, io.Discard)
+	var boundary *localfs.MountBoundaryError
+	if !errors.As(err, &boundary) || boundary.Path != target {
+		t.Fatalf("uninstall failed to name the mounted path: %v", err)
+	}
+	for _, path := range []string{protected, ordinary, l.Unit(), l.Config()} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("uninstall touched %s before refusing the mount: %v", path, err)
+		}
+	}
+	detach()
+	if err := uninstallCmd(t.Context(), args, io.Discard, io.Discard); err != nil {
+		t.Fatalf("retry after unmount: %v", err)
+	}
+	if _, err := os.Stat(l.State()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry left queue state: %v", err)
+	}
+}
 
 func TestMacUninstallKeepsMarkerAfterCanceledStop(t *testing.T) {
 	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
@@ -39,7 +84,7 @@ func TestMacUninstallKeepsMarkerAfterCanceledStop(t *testing.T) {
 		return nil, ctx.Err()
 	}
 
-	if err := l.end(ctx); !errors.Is(err, context.Canceled) {
+	if err := l.end(ctx, false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("uninstall did not stop at cancellation: %v", err)
 	}
 	if _, err := os.Stat(l.Unit()); err != nil {
@@ -48,7 +93,7 @@ func TestMacUninstallKeepsMarkerAfterCanceledStop(t *testing.T) {
 	if !Ending(l.Config()) {
 		t.Fatal("uninstall cleared its marker after stopping the worker")
 	}
-	if err := l.end(t.Context()); err != nil {
+	if err := l.end(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 	if !Ending(l.Config()) {
