@@ -12,10 +12,15 @@ func TestPortableHostTools(t *testing.T) {
 	dir, _ := checkout(t, map[string]string{
 		"shell.sh":    "#!/bin/bash\nset -euo pipefail\nxcodebuild -version\nprintf 'done\\n'\n",
 		"nested.sh":   "#!/bin/bash\n./shell.sh\n",
+		"no-set.sh":   "#!/bin/sh\nxcodebuild -version > version.txt\ntest -s version.txt\n",
+		"exit.sh":     "#!/bin/sh\nexit 0\nxcodebuild -version\n",
 		"portable.sh": "#!/bin/bash\nif [ \"$(uname)\" = Darwin ]; then xcodebuild -version; else echo ok; fi\n",
 		"fallback.sh": "#!/bin/bash\nxcodebuild -version || echo ok\n",
 		"comment.sh":  "#!/bin/bash\n# xcodebuild -version\necho 'xcodebuild -version'\n",
 		"python.py":   "import subprocess\nsubprocess.run([\n    'xcodebuild', '-version',\n], check=True)\n",
+		"early.py":    "import subprocess\nimport sys\nsys.exit(0)\nsubprocess.run(['xcodebuild', '-version'], check=True)\n",
+		"late.py":     "import subprocess\nimport sys\nsubprocess.run(['xcodebuild', '-version'], check=True)\nsys.exit(0)\n",
+		"early.js":    "process.exit(0);\nrequire('child_process').execFileSync('xcodebuild', ['-version']);\n",
 		"swift.py":    "import subprocess\nsubprocess.run(['swift', 'build'], check=True)\n",
 		"Makefile":    ".PHONY: xcode portable\nxcode:\n\txcodebuild -version\nportable:\n\t@echo ok\n",
 		"Package.swift": `import PackageDescription
@@ -36,9 +41,14 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 	}{
 		{command: "./shell.sh", need: []string{"xcodebuild"}},
 		{command: "./nested.sh", need: []string{"xcodebuild"}},
+		{command: "./no-set.sh", need: []string{"xcodebuild"}},
+		{command: "./exit.sh", exclude: []string{"xcodebuild"}},
 		{command: "make xcode", need: []string{"xcodebuild"}},
 		{command: "make portable", exclude: []string{"xcodebuild"}},
 		{command: "python3 python.py", need: []string{"xcodebuild"}},
+		{command: "python3 early.py", exclude: []string{"xcodebuild"}},
+		{command: "python3 late.py", need: []string{"xcodebuild"}},
+		{command: "node early.js", exclude: []string{"xcodebuild"}},
 		{command: "python3 swift.py", need: []string{"swift", "xcrun"}},
 		{command: "swift build", need: []string{"swift", "xcrun"}},
 		{command: "./portable.sh", exclude: []string{"xcodebuild"}},
@@ -75,6 +85,23 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 				}
 			}
 		})
+	}
+}
+
+func TestFanOutDoesNotShareTheFirstPiecesToolHints(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{"Makefile": "apple:\n\txcodebuild -version\nportable:\n\t@echo portable\n"})
+	t.Chdir(dir)
+	sub, release, err := Portable(t.Context(), PortableOptions{
+		Command: []string{"make", "{}"}, Trials: []string{"apple", "portable"}, Lock: "none", Resolve: true,
+	}, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if release != nil {
+		defer release()
+	}
+	if sub.Spec.FanOut == nil || len(sub.Spec.FanOut.Pieces) != 2 || len(sub.Spec.ToolHints) != 0 {
+		t.Fatalf("expected two pieces without shared tool hints, got %+v, hints %v", sub.Spec.FanOut, sub.Spec.ToolHints)
 	}
 }
 

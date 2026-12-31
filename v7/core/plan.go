@@ -978,9 +978,8 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) map[string][]st
 						e.Refused = "needs a Mac with " + strings.Join(mac, ", ")
 					}
 				}
-				if preferTools[j.ID] && !v.HasToolHints(m.Inventory) {
-					// A route with all the tools has stronger evidence
-					// of working. Keep the other routes in contention.
+				if preferTools[j.ID] && e.Duration == contract.Unknown && e.Success == 1 && len(e.Comparisons) == 0 && !v.HasToolHints(m.Inventory) {
+					// Use the hint on cold routes without changing a learned estimate.
 					e.Success /= 3
 				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e

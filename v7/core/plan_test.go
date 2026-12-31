@@ -431,9 +431,10 @@ func TestPlacementUsesToolHintsWithoutExcludingRoutes(t *testing.T) {
 	b := a
 	b.ID = "b"
 	s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a, b}}
+	var history []contract.Observation
 	check := func(want string) {
 		t.Helper()
-		fillEstimates(&s, learn.Build(nil, nil, t0))
+		fillEstimates(&s, learn.Build(nil, history, t0))
 		p := pour.New().Plan(s)
 		if len(p.Starts) != 1 || p.Starts[0].Machine != want {
 			t.Fatalf("want start on %s, got %+v, reasons %+v", want, p.Starts, p.Reasons)
@@ -444,6 +445,12 @@ func TestPlacementUsesToolHintsWithoutExcludingRoutes(t *testing.T) {
 	check("b") // Prefer the verified worker even though a sorts first.
 	s.Machines[1].Off = "off"
 	check("a") // A known matching worker going away must not cause a hold.
+	s.Machines[1].Off = ""
+	for i, run := range []time.Duration{10 * time.Second, 25 * time.Second} {
+		history = append(history, contract.Observation{Work: j.Work, Machine: s.Machines[i].ID, Platform: inventory.Kind,
+			Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0, Run: run})
+	}
+	check("a") // The slower match must not displace measured speed.
 }
 
 func TestToolHintsKeepFallbackLaunchUnchanged(t *testing.T) {

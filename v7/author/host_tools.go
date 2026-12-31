@@ -101,7 +101,7 @@ func (s *toolScan) command(dir string, argv []string, nested bool) {
 	switch tool {
 	case "sh", "bash", "dash", "ksh", "zsh":
 		if len(args) == 2 && args[0] == "-c" {
-			s.shell(dir, args[1], false)
+			s.shell(dir, args[1])
 		} else if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			s.script(dir, args[0], "shell")
 		}
@@ -132,6 +132,9 @@ func (s *toolScan) script(dir, name, language string) {
 	switch {
 	case language == "python" || path.Base(scriptTool([]byte(text))) == "python3":
 		text = pythonStrings.ReplaceAllString(text, "")
+		if end := pythonExit.FindStringIndex(text); end != nil {
+			text = text[:end[0]]
+		}
 		if pythonImportsSubprocess.MatchString(text) && !pythonControlFlow.MatchString(text) {
 			for _, match := range pythonCommand.FindAllStringSubmatch(text, -1) {
 				var argv []string
@@ -142,7 +145,7 @@ func (s *toolScan) script(dir, name, language string) {
 			}
 		}
 	case language == "shell" || shellScript(name, text):
-		s.shell(dir, text, false)
+		s.shell(dir, text)
 	}
 }
 
@@ -150,16 +153,17 @@ var (
 	pythonStrings           = regexp.MustCompile(`(?s)""".*?"""|'''.*?'''`)
 	pythonImportsSubprocess = regexp.MustCompile(`(?m)^import subprocess[ \t]*(?:#.*)?$`)
 	pythonControlFlow       = regexp.MustCompile(`(?m)^(?:if|for|while|try|with|match|raise)\b`)
+	pythonExit              = regexp.MustCompile(`(?m)^(?:(?:sys\.exit|os\._exit|exit|quit)[ \t]*\(|raise[ \t]+SystemExit\b)`)
 	pythonArgument          = regexp.MustCompile(`["']([A-Za-z0-9_./+-]+)["']`)
 	pythonCommand           = regexp.MustCompile(`(?m)^subprocess\.(?:run|check_call|check_output|call|Popen)\(\s*[\[(]\s*((?:["'][A-Za-z0-9_./+-]+["']\s*,\s*)*["'][A-Za-z0-9_./+-]+["'])\s*,?\s*[\])]`)
 )
 
-func (s *toolScan) shell(dir, text string, failFast bool) {
+func (s *toolScan) shell(dir, text string) {
 	f, err := syntax.NewParser().Parse(strings.NewReader(text), "")
 	if err != nil {
 		return
 	}
-	for i, stmt := range f.Stmts {
+	for _, stmt := range f.Stmts {
 		if stmt.Background || stmt.Negated {
 			continue
 		}
@@ -182,13 +186,6 @@ func (s *toolScan) shell(dir, text string, failFast bool) {
 			continue
 		}
 		switch args[0] {
-		case "set":
-			if len(args) > 1 && strings.ContainsAny(args[1], "+-") {
-				option := args[1]
-				if strings.Contains(option, "e") {
-					failFast = option[0] == '-'
-				}
-			}
 		case "source", ".", "eval", "export", "alias", "exit", "return":
 			return
 		case "cd":
@@ -203,9 +200,7 @@ func (s *toolScan) shell(dir, text string, failFast bool) {
 			s.command(dir, args[1:], true)
 			return
 		default:
-			if failFast || i == len(f.Stmts)-1 {
-				s.command(dir, args, true)
-			}
+			s.command(dir, args, true)
 		}
 	}
 }
@@ -270,7 +265,7 @@ func (s *toolScan) npm(dir string, args []string) {
 	}
 	// A dependency can provide a local executable on npm's augmented PATH.
 	prior := maps.Clone(s.tools)
-	s.shell(dir, pkg.Scripts[target], false)
+	s.shell(dir, pkg.Scripts[target])
 	for _, dependencies := range []map[string]string{pkg.Dependencies, pkg.DevDependencies, pkg.OptionalDependencies} {
 		for name := range dependencies {
 			bin := path.Base(name)
@@ -309,7 +304,7 @@ func (s *toolScan) make(dir string, args []string) {
 				if target != "" && target == selected && !strings.ContainsAny(line, "$\\") {
 					recipe := strings.TrimSpace(line)
 					if !strings.HasPrefix(strings.TrimLeft(recipe, "@+"), "-") {
-						s.shell(dir, strings.TrimLeft(recipe, "@+"), false)
+						s.shell(dir, strings.TrimLeft(recipe, "@+"))
 					}
 				}
 				continue

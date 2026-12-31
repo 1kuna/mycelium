@@ -420,7 +420,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	var inferredTools []string
 	// A caller-supplied PATH can point inside the job and supersede the
 	// worker's inventory. Only infer native tools under the normal PATH.
-	if !o.NoToolHints && e.Run.Env["PATH"] == "" && len(cmd.References) == 0 && !cmd.Qualify {
+	// Fan-out children inherit the parent hints. A piece may reach a
+	// different command, so do not infer hints for the whole batch.
+	if !o.NoToolHints && len(commands) == 1 && e.Run.Env["PATH"] == "" && len(cmd.References) == 0 && !cmd.Qualify {
 		inferredTools = names.hostTools(tree, commands[0])
 	}
 	if bareCommand || len(e.Needs.Tools) != 0 || len(inferredTools) != 0 {
