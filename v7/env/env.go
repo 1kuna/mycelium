@@ -122,7 +122,7 @@ type marker struct {
 	Bytes               uint64            `json:"bytes"`
 	Build               time.Duration     `json:"build"`
 	PrepareID           string            `json:"prepare_id,omitempty"`
-	PeakBytes           uint64            `json:"peak_bytes"`
+	PeakBytes           uint64            `json:"peak_bytes,omitempty"`
 	CPUSeconds          float64           `json:"cpu_seconds"`
 	Public              bool              `json:"public,omitempty"`
 	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
@@ -1464,6 +1464,14 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 		return contract.AttemptReading{}, canceled
 	}
 	reading, _ := p.Reading()
+	if exit.SampledRAMPeak > reading.HighWater["ram"] {
+		if reading.HighWater == nil {
+			reading.HighWater = make(map[string]uint64, 1)
+		}
+		// Done may have removed the cgroup before Reading could use it.
+		// The kernel exit peak includes file cache.
+		reading.HighWater["ram"] = exit.SampledRAMPeak
+	}
 	if exit.Code != 0 || exit.Signaled || exit.DiskFull || exit.OOM {
 		failure := &buildStepExit{exit: exit}
 		if output, ok := spec.Logs.(*installerOutput); ok {

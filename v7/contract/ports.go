@@ -651,6 +651,7 @@ type Exit struct {
 	MemoryLimitHit bool   // the attempt's own cap caused the kill
 	DiskFull       bool   // supervisor setup could not allocate disk space
 	RAMPeak        uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
+	SampledRAMPeak uint64 // the highest complete working-set reading before exit; 0 if unknown
 	PutAway        bool   // the command didn't end: its worker asked for it to be saved whole, and it is
 	Cause          *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
 	At             time.Time

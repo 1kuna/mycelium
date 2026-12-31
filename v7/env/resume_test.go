@@ -31,6 +31,7 @@ type stepRunner struct {
 	fail    bool
 	orphan  *scriptedProc // what Adopt finds still running
 	install func(contract.ProcessSpec) error
+	exit    contract.Exit
 }
 
 type scriptedProc struct {
@@ -113,7 +114,7 @@ func (r *stepRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 		if fail {
 			p.end(contract.Exit{Code: 1})
 		}
-		p.end(contract.Exit{})
+		p.end(r.exit)
 	}()
 	return p, nil
 }
@@ -145,6 +146,43 @@ func uvRecipe(t *testing.T) contract.EnvRequest {
 	t.Setenv("PATH", bin)
 	return contract.EnvRequest{Recipe: contract.EnvironmentRecipe{LockFile: "requirements.txt", Python: "3.12",
 		Files: map[string][]byte{"requirements.txt": []byte("numpy==2.0.0\n")}}}
+}
+
+func TestInstallerPublishesOnlyMeasuredRAM(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		peak uint64
+	}{
+		{"sampled", 64 << 20},
+		{"unknown", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := uvRecipe(t)
+			r := &stepRunner{exit: contract.Exit{SampledRAMPeak: tc.peak, RAMPeak: 256 << 20}}
+			c := New(t.TempDir(), &sweeper{}, r)
+			act, err := c.Prepare(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Release(act.HeldKeys...)
+			data, err := os.ReadFile(filepath.Join(act.Dir, markerFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(data, &fields); err != nil {
+				t.Fatal(err)
+			}
+			_, measured := fields["peak_bytes"]
+			if act.BuildPeakRAM != tc.peak || measured != (tc.peak > 0) {
+				t.Fatalf("activation peak %d, marker peak %s, want %d", act.BuildPeakRAM, fields["peak_bytes"], tc.peak)
+			}
+		})
+	}
+	var legacy marker
+	if err := json.Unmarshal([]byte(`{"peak_bytes":0}`), &legacy); err != nil || legacy.PeakBytes != 0 {
+		t.Fatalf("legacy marker must read as unknown: %d, %v", legacy.PeakBytes, err)
+	}
 }
 
 // uv can copy a wheel's metadata before its payload. The next sync sees

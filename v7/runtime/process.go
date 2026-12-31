@@ -653,6 +653,7 @@ func (p *process) watch(wait func() error) {
 	// Read before the group goes: an allocation and a kernel kill between
 	// two samples leave no reading of the peak but this one.
 	exit.RAMPeak = max(p.capRAM, p.g.peak())
+	exit.SampledRAMPeak = p.high["ram"]
 	p.mu.Unlock()
 	if exit.At.IsZero() {
 		exit.At = time.Now()
