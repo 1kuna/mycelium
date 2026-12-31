@@ -1630,7 +1630,7 @@ func TestRunShowsPathMappingForShellArguments(t *testing.T) {
 				t.Fatal(err)
 			}
 			argv := program(&spec)
-			if want := []string{"sh", "-c", `cat "$1" > outside-logs/worker.log`, "sh", "input data.txt"}; !slices.Equal(argv, want) {
+			if want := []string{"sh", "-c", `cat "$1" > "outside-logs/worker.log"`, "sh", "input data.txt"}; !slices.Equal(argv, want) {
 				t.Fatalf("worker command %q; want %q", argv, want)
 			}
 			if mode == "--id-only" {

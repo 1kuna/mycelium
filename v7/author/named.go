@@ -528,7 +528,7 @@ func (n *named) arguments(command []string, start int) error {
 		previous = arg
 		if i == inline {
 			source, hasPrefix := strings.CutPrefix(arg, "--command=")
-			script, err := n.shellPaths(command[0], source)
+			script, err := n.inlinePaths(source, true)
 			if err != nil {
 				return err
 			}
@@ -542,9 +542,11 @@ func (n *named) arguments(command []string, start int) error {
 			continue
 		}
 		if _, err := os.Stat(under(filepath.Join(n.root, n.dir), value)); err != nil && strings.ContainsAny(value, " \t\n;|<>(") {
-			if err := n.inlinePaths(value); err != nil {
+			rewritten, err := n.inlinePaths(arg, false)
+			if err != nil {
 				return err
 			}
+			command[i] = rewritten
 			continue
 		}
 		name, err := n.path(value, true, output)
@@ -557,19 +559,50 @@ func (n *named) arguments(command []string, start int) error {
 	return nil
 }
 
-func (n *named) inlinePaths(text string) error {
-	for _, word := range shellWord.FindAllString(text, -1) {
-		if filepath.IsAbs(word) || strings.HasPrefix(filepath.ToSlash(word), "../") {
-			n.note(inlinePathNote)
-		}
-		// Discover checkout-relative files without replacing text or
-		// staging paths from outside the checkout.
+// Only recognize output positions with a simple, balanced prefix. In
+// particular, a redirect inside a quoted script or here document is not
+// an output of the outer shell.
+const simpleShellWord = `(?:[^ \t\r\n'"\x60\\#;|&<>()]+|'[^'\n]*'|"(?:[^"\\\n]|\\.)*")`
+
+var inlineOutput = regexp.MustCompile(`^(?:(?:` + simpleShellWord + `|[ \t]+|\|)*(?:>>?|>\|)[ \t]*|(?:(?:` + simpleShellWord + `|[ \t]+|\|)*\|)?[ \t]*tee[ \t]+(?:-[a-zA-Z]+[ \t]+)*)['"]?$`)
+
+func (n *named) inlinePaths(text string, shell bool) (string, error) {
+	var out strings.Builder
+	end := 0
+	for _, at := range shellWord.FindAllStringIndex(text, -1) {
+		start, stop := at[0], at[1]
+		word := text[start:stop]
+		out.WriteString(text[end:start])
+		end = stop
 		whole := word == text && filepath.IsLocal(word)
-		if _, err := n.path(word, whole, false); err != nil {
-			return err
+		output := false
+		if filepath.IsAbs(word) || strings.HasPrefix(filepath.ToSlash(word), "../") {
+			_, inside := n.inside(n.abs(word))
+			if !inside {
+				// The matcher may only have found a fragment of a quoted,
+				// escaped, or expanded path. Never stage that fragment.
+				before, after := text[:start], text[stop:]
+				quote := byte(0)
+				if start > 0 && strings.ContainsRune("'\"", rune(text[start-1])) {
+					quote = text[start-1]
+				}
+				if strings.ContainsAny(word, "\\*?[") || quote != 0 && (after == "" || after[0] != quote) ||
+					quote == 0 && after != "" && strings.ContainsRune("$`{", rune(after[0])) {
+					out.WriteString(word)
+					continue
+				}
+				output = shell && inlineOutput.MatchString(before)
+			}
 		}
+		name, err := n.path(word, whole, output)
+		if err != nil {
+			return "", err
+		}
+		n.noteMapping(word, name)
+		out.WriteString(name)
 	}
-	return nil
+	out.WriteString(text[end:])
+	return out.String(), nil
 }
 
 // foreign reports a program built for this kind of machine.
@@ -595,7 +628,7 @@ func fileHead(name string) string {
 // longer argument, which may not be a path at all. output is true when its
 // flag says the command writes there.
 func (n *named) path(arg string, whole, output bool) (string, error) {
-	if !whole && (n.empty != "" || filepath.IsAbs(arg)) {
+	if !whole && n.empty != "" {
 		return arg, nil
 	}
 	abs := n.abs(arg)
@@ -636,7 +669,7 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 		}
 		return arg, nil
 	}
-	if !whole || !filepath.IsAbs(arg) && !strings.HasPrefix(filepath.ToSlash(arg), "../") {
+	if !filepath.IsAbs(arg) && !strings.HasPrefix(filepath.ToSlash(arg), "../") {
 		return arg, nil
 	}
 	if dest := n.givenPath(abs); dest != "" {
@@ -648,7 +681,13 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 	if n.trackedOnly && err == nil && info.Mode().IsRegular() {
 		return "", fmt.Errorf("nothing sent. %q is outside the checkout. Use --input %q", arg, arg)
 	}
-	if err != nil || output {
+	if !whole && !output && err != nil {
+		return arg, nil
+	}
+	if !whole && err == nil && info.IsDir() {
+		return arg, nil
+	}
+	if err != nil || whole && output {
 		// A result for a folder elsewhere. The job writes to a stand-in, and
 		// the files come back to the folder named here.
 		dir := abs

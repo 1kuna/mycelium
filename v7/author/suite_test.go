@@ -792,71 +792,125 @@ func TestGitCheckoutWithThousandsOfInputs(t *testing.T) {
 	}
 }
 
-func TestInlineCommandKeepsPaths(t *testing.T) {
-	dir, _ := checkout(t, map[string]string{"README": "project"})
-	outside := t.TempDir()
+// Keep the previous command beside the required result. This also lets the
+// same fixtures run against the baseline author without the fix.
+func TestInlinePathCompatibility(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{"README": "checkout", "one.txt": "one"})
+	parent := t.TempDir()
+	outside := filepath.Join(parent, "logs")
+	writeFiles(t, outside, map[string]string{
+		"data.json": "input", "private notes.txt": "wanted", "private\\ notes.txt": "wrong",
+		"private\nnotes.txt": "newline",
+	})
 	tree, _, err := worktree(t.Context(), dir, source{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	type result struct {
+		script string
+		inputs string
+		home   bool
+	}
 	for _, tc := range []struct {
-		name, flags, script string
+		name, program, script string
+		main, fixed           result
 	}{
-		{"container path", "-c", "container-tool --workdir " + outside + "/project"},
-		{"single word", "-c", outside + "/project"},
-		{"external directory", "-c", "container-tool --workdir " + outside},
-		{"nested script", "-c", "container-tool sh -c 'printf ok > " + outside + "/worker.log'"},
-		{"here document", "-c", "cat <<'EOF'\nprintf ok > " + outside + "/worker.log\nEOF\n"},
-		{"dynamic redirection", "-c", `printf ok > "` + outside + `/$file"`},
+		{"missing container path", "sh", "container-tool --workdir OUT/project",
+			result{"container-tool --workdir outside-logs/project", "", true},
+			result{"container-tool --workdir OUT/project", "", false}},
+		{"missing shell command", "sh", "OUT/project",
+			result{"outside-logs/project", "", true}, result{"OUT/project", "", false}},
+		{"existing external directory", "sh", "container-tool --workdir OUT",
+			result{"", "", false}, result{"container-tool --workdir OUT", "", false}},
+		{"checkout cd", "sh", "cd 'ROOT' && cat README",
+			result{"cd '.' && cat README", "", false}, result{"cd '.' && cat README", "", false}},
+		{"local input", "bash", "cat 'OUT/data.json'",
+			result{"cat 'data.json'", "data.json", false}, result{"cat 'data.json'", "data.json", false}},
+		{"container path matching a local file", "sh", "container-tool --workdir OUT/data.json",
+			result{"container-tool --workdir data.json", "data.json", false},
+			result{"container-tool --workdir data.json", "data.json", false}},
+		{"quoted local input with spaces", "sh", "cat 'OUT/private notes.txt'",
+			result{"cat 'outside-logs/private notes.txt'", "", true},
+			result{"cat 'OUT/private notes.txt'", "", false}},
+		{"outer redirect", "sh", "printf log > 'OUT/worker.log'",
+			result{"printf log > 'outside-logs/worker.log'", "", true},
+			result{"printf log > 'outside-logs/worker.log'", "", true}},
+		{"tee", "sh", "printf hi | tee 'OUT/new.log'",
+			result{"printf hi | tee 'outside-logs/new.log'", "", true},
+			result{"printf hi | tee 'outside-logs/new.log'", "", true}},
+		{"nested script redirect", "sh", "container-tool sh -c 'printf ok > OUT/worker.log'",
+			result{"container-tool sh -c 'printf ok > outside-logs/worker.log'", "", true},
+			result{"container-tool sh -c 'printf ok > OUT/worker.log'", "", false}},
+		{"here document", "sh", "cat <<'EOF'\nprintf ok > OUT/worker.log\nEOF\n",
+			result{"cat <<'EOF'\nprintf ok > outside-logs/worker.log\nEOF\n", "", true},
+			result{"cat <<'EOF'\nprintf ok > OUT/worker.log\nEOF\n", "", false}},
+		{"dynamic redirection", "sh", `printf ok > "OUT/$file"`,
+			result{"", "", false}, result{`printf ok > "OUT/$file"`, "", false}},
+		{"escaped file name", "sh", `cat OUT/private\ notes.txt`,
+			result{`cat outside-logs/private\ notes.txt`, "", true}, result{`cat OUT/private\ notes.txt`, "", false}},
+		{"printed file name", "sh", `printf "%s
+" "OUT/private notes.txt"`,
+			result{`printf "%s
+" "outside-logs/private notes.txt"`, "", true},
+			result{`printf "%s
+" "OUT/private notes.txt"`, "", false}},
+		{"newline in file name", "sh", "cat 'OUT/private\nnotes.txt'",
+			result{"cat 'outside-logs/private\nnotes.txt'", "", true},
+			result{"cat 'OUT/private\nnotes.txt'", "", false}},
+		{"nested shell checkout", "bash", "bash -c 'cat ROOT/README'",
+			result{"bash -c 'cat README'", "", false}, result{"bash -c 'cat README'", "", false}},
+		{"fish checkout", "fish", "cat ROOT/README",
+			result{"cat README", "", false}, result{"cat README", "", false}},
+		{"checkout glob", "sh", "cat ROOT/*.txt",
+			result{"cat *.txt", "", false}, result{"cat *.txt", "", false}},
+		{"checkout variable", "sh", `cat "ROOT/README$suffix"`,
+			result{`cat "README$suffix"`, "", false}, result{`cat "README$suffix"`, "", false}},
+		{"python inline checkout", "python3", "print(open('ROOT/README').read())",
+			result{"print(open('README').read())", "", false}, result{"print(open('README').read())", "", false}},
+		{"unsupported shell syntax", "fish", "for f in ROOT/README; cat $f; end",
+			result{"for f in README; cat $f; end", "", false}, result{"for f in README; cat $f; end", "", false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			commands := [][]string{{"sh", tc.flags, tc.script}}
+			spell := strings.NewReplacer("ROOT", dir, "OUT", outside)
+			commands := [][]string{{tc.program, "-c", spell.Replace(tc.script)}}
 			n, err := nameFiles(t.Context(), dir, tree, commands, nil, nil, nil, false, "", "", false)
+			want := tc.fixed
+			if want.script == "" {
+				if err == nil {
+					t.Fatal("expected path discovery to refuse the command")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if commands[0][2] != tc.script || len(n.homes()) != 0 {
-				t.Fatalf("inline command = %q, return paths = %v; want %q and no return paths", commands[0][2], n.homes(), tc.script)
+			if got := commands[0][2]; got != spell.Replace(want.script) {
+				t.Errorf("command = %q; want %q", got, spell.Replace(want.script))
 			}
-		})
-	}
-}
-
-// Execute the mapped scripts from a fresh worker directory, with only their
-// checkout and staged inputs. Run these cases through the project test runner.
-func TestInlineLocalPaths(t *testing.T) {
-	dir, _ := checkout(t, map[string]string{"README": "sender"})
-	outside, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	input, log := filepath.Join(outside, "data with spaces.json"), filepath.Join(outside, "job log.txt")
-	writeFiles(t, outside, map[string]string{filepath.Base(input): "data"})
-	tree, _, err := worktree(t.Context(), dir, source{}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name, script, original, want string
-	}{
-		{"checkout", fmt.Sprintf("cd '%s' && cat README", dir), dir, "project"},
-		{"local file", fmt.Sprintf("cat '%s'", input), input, "data"},
-		{"container file collision", fmt.Sprintf("sh container-tool --workdir '%s'", input), input, filepath.Base(input)},
-		{"outer redirect", fmt.Sprintf("printf log > '%s'", log), log, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			commands := [][]string{{"sh", "-c", tc.script}}
-			n, err := nameFiles(t.Context(), dir, tree, commands, nil, nil, nil, false, "", "", false)
-			if err != nil {
-				t.Fatal(err)
+			if inputs := strings.Join(slices.Sorted(maps.Keys(n.inputs)), ","); inputs != want.inputs {
+				t.Errorf("inputs = %q; want %q", inputs, want.inputs)
+			}
+			if home := n.homes()["outside-logs"]; (home != "") != want.home {
+				t.Errorf("return paths = %v; want output home: %t", n.homes(), want.home)
+			}
+			output, run := map[string]string{
+				"checkout cd": "checkout", "local input": "input", "outer redirect": "", "tee": "hi",
+				"nested shell checkout": "checkout", "checkout glob": "one", "checkout variable": "checkout",
+				"python inline checkout": "checkout\n",
+			}[tc.name]
+			if !run || t.Failed() {
+				return
+			}
+			if tc.program == "python3" {
+				// The author test runner only requires Go and the system shells.
+				if _, err := exec.LookPath(tc.program); err != nil {
+					return
+				}
 			}
 			worker := t.TempDir()
-			writeFiles(t, worker, map[string]string{
-				"README":         "project",
-				"container-tool": `printf '%s' "$2"`,
-			})
-			for dest, src := range n.inputs {
-				data, err := os.ReadFile(src)
+			writeFiles(t, worker, map[string]string{"README": "checkout", "one.txt": "one"})
+			for dest, source := range n.inputs {
+				data, err := os.ReadFile(source)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -867,23 +921,16 @@ func TestInlineLocalPaths(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			cmd := exec.CommandContext(t.Context(), commands[0][0], commands[0][1:]...)
+			cmd := exec.CommandContext(t.Context(), tc.program, commands[0][1:]...)
 			cmd.Dir = worker
-			if out, err := cmd.CombinedOutput(); err != nil || string(out) != tc.want {
-				t.Fatalf("worker output = %q, error = %v; want %q", out, err, tc.want)
+			cmd.Env = append(os.Environ(), "suffix=")
+			if got, err := cmd.CombinedOutput(); err != nil || string(got) != output {
+				t.Fatalf("worker output = %q, error = %v; want %q", got, err, output)
 			}
-			if tc.original == log {
-				for got, original := range n.homes() {
-					if data, err := os.ReadFile(filepath.Join(worker, got, filepath.Base(log))); original != filepath.Dir(log) || err != nil || string(data) != "log" {
-						t.Fatalf("worker log = %q, error = %v, home = %q", data, err, original)
-					}
+			if tc.name == "outer redirect" {
+				if got, err := os.ReadFile(filepath.Join(worker, "outside-logs", "worker.log")); err != nil || string(got) != "log" {
+					t.Fatalf("worker log = %q, error = %v", got, err)
 				}
-				if len(n.homes()) != 1 {
-					t.Fatal("missing return path for shell redirection")
-				}
-			}
-			if !strings.Contains(strings.Join(n.notes, "\n"), fmt.Sprintf("Worker path: %q becomes", tc.original)) {
-				t.Fatalf("missing path mapping in %q", n.notes)
 			}
 		})
 	}
