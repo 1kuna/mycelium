@@ -840,17 +840,23 @@ func (w *worker) start(ctx context.Context) error {
 			}); err != nil {
 				return
 			}
-			// The queue must learn what this machine confines no later than
-			// that it is ready, or it turns such work away.
-			read := make(chan struct{})
+			// If the sandbox check answered after the first inventory, the
+			// queue must learn the answer no later than that this machine is
+			// ready, or it turns such work away.
+			var read chan struct{}
 			w.mu.Lock()
-			w.readInv, w.invRead = true, read
+			if len(w.inventory.Sandbox) == 0 {
+				read = make(chan struct{})
+				w.readInv, w.invRead = true, read
+			}
 			w.mu.Unlock()
-			w.requestSample()
-			select {
-			case <-probeCtx.Done():
-				return
-			case <-read:
+			if read != nil {
+				w.requestSample()
+				select {
+				case <-probeCtx.Done():
+					return
+				case <-read:
+				}
 			}
 			w.initWheelSupport()
 			w.mu.Lock()
