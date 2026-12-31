@@ -921,6 +921,13 @@ func (q *Queue) clearRetainedDrops(candidates map[string]store.File, retained ma
 	return nil
 }
 
+// HeldFiles snapshots the live working set for ordering local reclamation.
+func (q *Queue) HeldFiles() map[string]bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.held()
+}
+
 // held is every file a live job, attempt or extension holds, and the outputs
 // of every live fan-out parent's finished pieces. Caller holds q.mu.
 func (q *Queue) held() map[string]bool {

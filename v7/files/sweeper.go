@@ -1139,7 +1139,7 @@ func headroom(total uint64) uint64 {
 	return max(Floor(total), cleanLine(total))
 }
 
-// cleanLine is the free space routine cleanup aims for, on workers and in the queue's store.
+// cleanLine is the routine cleanup target for workers and stores without a NAS.
 func cleanLine(total uint64) uint64 {
 	return min(total/4, 100e9)
 }

@@ -1192,8 +1192,10 @@ way. Once an hour the queue compares its index with the names and sizes on
 both disks, so a copy that disappears is made again.
 
 A file the queue finds on the share counts as a copy only after the queue has
-read it back once and its SHA-256 matched. A damaged one is made again from
-the local file, and the new one is read back too before it counts. This
+read it back once and its SHA-256 matched. For a new copy it writes, the
+queue checks the SHA-256 of the bytes it sends and flushes the final name.
+A damaged copy is made again from the local file, and the replacement is
+read back before it counts. This
 reading comes after all copying, and new files are copied in between. The
 results are kept in `file-store.checked` beside the database, so a restart
 doesn't read everything again. A copy that fails any later reading loses its
@@ -1260,8 +1262,12 @@ fsync commits through that transaction. [ext4 rename](https://github.com/torvald
 
 #### How the queue's disk gets room back
 
-Routine cleanup aims for 100 GB free, or a quarter of a smaller disk, so copies can
-age before writes reach the disk floor. When the queue also runs a worker,
+The NAS-backed queue store aims to keep a quarter of its local volume free,
+so copies can age before writes reach the disk floor. The worker's routine
+cleanup still aims for up to 100 GB free or follows its storage reservation.
+On a large shared volume the queue drops its own redundant bytes first,
+giving the worker room to keep reusable inputs and environments.
+When the queue also runs a worker,
 a job ready except for disk space can raise that target on their shared
 volume. The planner includes outstanding writes and subtracts what the
 worker can free itself. The queue waits for enough verified, aged copies
@@ -1271,12 +1277,16 @@ hold and the cold store's health if the share is unavailable or full.
 This makes room for queued work. It does not reserve space for a future
 process outside the queue.
 
-When the queue's local disk needs headroom, maintenance removes the local
-bytes of the oldest files that have a copy. It keeps them for at least 30
-minutes after making or first finding each copy. In a later pass it flushes the cold file by its final
+When the queue's local disk needs headroom, it starts with the largest
+files that have aged copies and leaves files held by unfinished jobs until
+last. It keeps local files for at least 30 minutes after making or first
+finding each copy. Before unlinking, it flushes the cold file by its final
 name, reopens it with direct I/O, and checks size and SHA-256 against the
-queue index before unlinking the local name. A queue restart or a lost cold copy restarts the waiting
-period. A missing or read-only share defers copying and local removal. Hot reads and
+queue index. The read uses the background pacing above. It catches damaged
+bytes even when the file's identity, size and mtime are unchanged. A queue
+restart or a lost cold copy restarts the waiting period. A missing or
+read-only share, or a share at its free-space floor, defers local removal.
+If verification is slow, the local file stays until it completes. Hot reads and
 uploads use the local store, while reads of files kept only on the share
 retry when it is unavailable. Both copies follow the same default 72-hour retention. Protect
 cold-only blobs with your storage backup if the share's underlying volume can

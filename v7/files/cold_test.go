@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 type coldInventory struct {
 	mu   sync.Mutex
 	refs []contract.FileRef
+	live []contract.FileRef
 }
 
 func (i *coldInventory) store(ref contract.FileRef) error {
@@ -51,9 +54,17 @@ func (i *coldInventory) OldestFiles() ([]contract.FileRef, error) {
 	defer i.mu.Unlock()
 	return slices.Clone(i.refs), nil
 }
-func (*coldInventory) LiveCheckpoints() ([]contract.FileRef, error) { return nil, nil }
+func (i *coldInventory) LiveCheckpoints() ([]contract.FileRef, error) { return i.live, nil }
 
-func coldFixture(t *testing.T) (*Store, *ColdTier, *coldInventory, *contract.FakeClock) {
+func (i *coldInventory) HeldFiles() map[string]bool {
+	held := make(map[string]bool, len(i.live))
+	for _, ref := range i.live {
+		held[ref.SHA256] = true
+	}
+	return held
+}
+
+func coldFixture(t testing.TB) (*Store, *ColdTier, *coldInventory, *contract.FakeClock) {
 	t.Helper()
 	clock := contract.NewFakeClock(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
 	index := &coldInventory{}
@@ -67,7 +78,7 @@ func coldFixture(t *testing.T) (*Store, *ColdTier, *coldInventory, *contract.Fak
 	return s, c, index, clock
 }
 
-func putHot(t *testing.T, s *Store, index *coldInventory, data string) contract.FileRef {
+func putHot(t testing.TB, s *Store, index *coldInventory, data string) contract.FileRef {
 	t.Helper()
 	ref := refOf([]byte(data))
 	if err := s.Put(t.Context(), strings.NewReader(data), ref); err != nil {
@@ -104,7 +115,7 @@ func forceCold(s *Store) {
 
 func runCold(t *testing.T, c *ColdTier, want int) {
 	t.Helper()
-	n, _, err := c.demote(t.Context(), noPause, time.Time{})
+	n, _, err := c.demote(t.Context(), noPause, time.Time{}, "")
 	if n != want || err != nil {
 		t.Fatalf("demoted %d, %v; want %d", n, err, want)
 	}
@@ -140,7 +151,7 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 					cancel()
 					return nil
 				}
-				n, _, err := c.demote(ctx, noPause, time.Time{})
+				n, _, err := c.demote(ctx, noPause, time.Time{}, "")
 				if n != 0 || !errors.Is(err, context.Canceled) {
 					t.Fatalf("canceled demotion = %d, %v", n, err)
 				}
@@ -191,7 +202,7 @@ func TestColdTierLocalReaderCanOutliveDemotion(t *testing.T) {
 	}
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := c.demote(t.Context(), noPause, time.Time{})
+		_, _, err := c.demote(t.Context(), noPause, time.Time{}, "")
 		finished <- err
 	}()
 	<-entered
@@ -233,7 +244,7 @@ func TestColdTierUnavailableAndReadOnly(t *testing.T) {
 		access.Add(1)
 		return nil, fs.ErrNotExist
 	}
-	if n, _, err := c.demote(t.Context(), noPause, time.Time{}); n != 0 || err == nil {
+	if n, _, err := c.demote(t.Context(), noPause, time.Time{}, ""); n != 0 || err == nil {
 		t.Fatalf("offline demoted %d, %v", n, err)
 	}
 	count := access.Load()
@@ -269,10 +280,13 @@ func TestColdTierRequiresNewAgeAfterNASLosesCopy(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				original := c.copies.files[ref.SHA256].cold.info.ModTime()
+				original := c.copies.files[ref.SHA256].cold.info
 				writeFile(t, path, []byte("evil"))
-				if err := os.Chtimes(path, original, original); err != nil {
+				if err := os.Chtimes(path, original.ModTime(), original.ModTime()); err != nil {
 					t.Fatal(err)
+				}
+				if after, err := os.Stat(path); err != nil || !sameCopy(original, after) {
+					t.Fatalf("corruption changed the metadata checked before demotion: %v", err)
 				}
 			}
 			clock.Advance(coldMinAge)
@@ -302,7 +316,9 @@ func TestColdTierFollowsIndexAgeAndBothVolumeFloors(t *testing.T) {
 	}
 	goodDisk := c.disk
 	c.disk = func(*os.Root) (uint64, uint64, error) { return 100, 1000, nil }
-	runCold(t, c, 0)
+	if n, _, err := c.demote(t.Context(), noPause, time.Time{}, ""); n != 0 || !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("full share demoted %d: %v", n, err)
+	}
 	if _, err := os.Stat(coldPath(old)); !missing(err) {
 		t.Fatalf("copied below the cold floor: %v", err)
 	}
@@ -636,5 +652,134 @@ func TestColdTierOnlyMovesEnoughForReachableWorkerDemand(t *testing.T) {
 	assertHot(t, s, b, true)
 	if s.Demand() != 0 {
 		t.Fatal("job demand bypassed normal copy pacing")
+	}
+}
+
+func TestColdTierMakesRoomBeforeWorkerCleanup(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	live := putHot(t, s, index, "large live checkpoint")
+	small := putHot(t, s, index, "small")
+	large := putHot(t, s, index, "large unused result")
+	index.live = []contract.FileRef{live}
+	const total = 1800e9
+	var free uint64 = total / 4
+	s.disk = func(string) (uint64, uint64, error) {
+		for _, ref := range []contract.FileRef{live, small, large} {
+			if _, err := os.Stat(s.blobPath(ref.SHA256)); missing(err) {
+				return total / 4, total, nil
+			}
+		}
+		return free, total, nil
+	}
+	if _, err := c.pass(t.Context(), noPause); err != nil {
+		t.Fatal(err)
+	}
+	alone := putHot(t, s, index, "largest file, without a NAS copy")
+	clock.Advance(coldMinAge)
+	free--
+	if short, err := s.shortfall(0, false); short != 0 || err != nil {
+		t.Fatalf("ordinary worker target already short by %d: %v", short, err)
+	}
+	runCold(t, c, 1)
+	assertHot(t, s, live, true)
+	assertHot(t, s, small, true)
+	assertHot(t, s, alone, true)
+	assertHot(t, s, large, false)
+	readBlob(t, s, large, "large unused result")
+}
+
+func TestColdTierRetainsLocalWhenShareFillsDuringVerification(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	ref := putHot(t, s, index, "the local fallback")
+	forceCold(s)
+	runCold(t, c, 0)
+	clock.Advance(coldMinAge)
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		c.disk = func(*os.Root) (uint64, uint64, error) { return c.floor, 1000, nil }
+		return verify(root, path, ref, ctx, step)
+	}
+	for range 2 {
+		n, _, err := c.demote(t.Context(), noPause, time.Time{}, "")
+		if n != 0 || !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("full share demoted %d: %v", n, err)
+		}
+		assertHot(t, s, ref, true)
+		readBlob(t, s, ref, "the local fallback")
+	}
+}
+
+func TestColdTierSlowVerificationKeepsLocalAndDoesNotBlockUploads(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	ref := putHot(t, s, index, "original bytes")
+	forceCold(s)
+	runCold(t, c, 0)
+	clock.Advance(coldMinAge)
+	s.disk = func(string) (uint64, uint64, error) { return 150, 1000, nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waiting := make(chan struct{})
+	c.verify = func(_ *os.Root, _ string, _ contract.FileRef, ctx context.Context, _ *turn) error {
+		close(waiting)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := c.demote(ctx, noPause, time.Time{}, "")
+		result <- err
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("demotion did not reach the NAS read")
+	}
+	putHot(t, s, index, "can still admit a write")
+	tooBig := refOf([]byte(strings.Repeat("x", 51)))
+	var refusal *contract.APIError
+	if err := s.Put(t.Context(), strings.NewReader(""), tooBig); !errors.As(err, &refusal) || refusal.Code != contract.CodeFileStoreCapacity {
+		t.Fatalf("upload would cross the local floor: %v", err)
+	}
+	readBlob(t, s, ref, "original bytes")
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("demotion returned %v after cancellation", err)
+	}
+	assertHot(t, s, ref, true)
+}
+
+func BenchmarkColdTierDemotion(b *testing.B) {
+	if runtime.GOOS != "linux" {
+		b.Skip("the benchmark requires Linux direct I/O")
+	}
+	const size = 64 << 20 // at most 128 MiB of test files at any time
+	b.SetBytes(size)
+	b.StopTimer()
+	data := make([]byte, size)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(data)
+	body := string(data)
+	for range b.N {
+		s, c, index, clock := coldFixture(b)
+		s.disk = roomy
+		c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+		ref := putHot(b, s, index, body)
+		forceCold(s)
+		if _, _, err := c.demote(b.Context(), noPause, time.Time{}, ""); err != nil {
+			b.Fatal(err)
+		}
+		clock.Advance(coldMinAge)
+		c.clock = contract.SystemClock{}
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
+			return verifyColdFile(ctx, root, path, ref, true, nil, t)
+		}
+		b.StartTimer()
+		n, bytes, err := c.demote(b.Context(), noPause, time.Time{}, "")
+		b.StopTimer()
+		if n != 1 || bytes != size || err != nil {
+			b.Fatalf("demoted %d files (%d bytes): %v", n, bytes, err)
+		}
+		if err := os.Remove(blobPath(c.path, ref.SHA256)); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

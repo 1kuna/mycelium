@@ -371,7 +371,7 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 		return false, err
 	}
 	defer root.Close()
-	if err := c.eachMinute(ctx, root, paused); err != nil {
+	if err := c.eachMinute(ctx, root, paused, ""); err != nil {
 		return false, err
 	}
 	if !c.clock.Now().Before(l.nextScan) {
@@ -387,7 +387,7 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 			l.nextScan = now.Add(time.Minute)
 		}
 	}
-	if err := c.copyMissing(ctx, root, paused); err != nil {
+	if err := c.copyMissing(ctx, root, paused, ""); err != nil {
 		return false, err
 	}
 	if !c.clock.Now().Before(l.nextScan) {
@@ -426,7 +426,7 @@ func (c *ColdTier) openShare() (*os.Root, error) {
 }
 
 // eachMinute lines up what was put off and makes local room.
-func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() bool) error {
+func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() bool, reading string) error {
 	l := &c.copies
 	now := c.clock.Now()
 	if now.Before(l.nextMinute) {
@@ -447,14 +447,14 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	l.backlog, l.held = append(l.held, l.backlog...), nil
 	l.unindexed, l.rowless = append(l.unindexed, ready...), rowless
 	l.mu.Unlock()
-	return c.makeRoom(ctx, root, paused, time.Time{})
+	return c.makeRoom(ctx, root, paused, time.Time{}, reading)
 }
 
 // Only mid-transfer checks have a deadline. Between copies the driver
 // makes room and prepares new copies without a time budget.
-func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time) error {
+func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time, reading string) error {
 	l := &c.copies
-	count, bytes, err := c.demote(ctx, paused, until)
+	count, bytes, err := c.demote(ctx, paused, until, reading)
 	if count > 0 {
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}
@@ -470,10 +470,10 @@ func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bo
 // copyMissing gives every file without a copy one, making room even
 // during a copy: room for uploads comes before a backlog that can take hours.
 // It returns only errors that end the pass.
-func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool) error {
+func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool, reading string) error {
 	l := &c.copies
 	for copied := false; ; copied = true {
-		if err := c.eachMinute(ctx, root, paused); err != nil {
+		if err := c.eachMinute(ctx, root, paused, reading); err != nil {
 			return err
 		}
 		if l.floor != nil && l.floor.atFloor() {
@@ -491,7 +491,7 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 			l.hold(file)
 			return cmp.Or(err, errColdPaused)
 		}
-		prepared, err := c.saveOne(ctx, root, file, paused, c.background(ctx, root, paused, always))
+		prepared, err := c.saveOne(ctx, root, file, paused, c.background(ctx, root, paused, reading, always))
 		var floor *nasFloorError
 		switch {
 		case prepared:
@@ -630,7 +630,7 @@ func (l *copyList) next(want func(*fileCopies) bool, lists ...*[]storedFile) (st
 // readBack reads one file on the share whole. That can take long, so after
 // each MiB it lets new files and local headroom go first.
 func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile, paused func() bool) error {
-	at := c.background(ctx, root, paused, always)
+	at := c.background(ctx, root, paused, file.key(), always)
 	room := at.restCheck
 	at.restCheck = func() error {
 		if paused() {
@@ -645,7 +645,7 @@ func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile,
 		if paused() {
 			return interruption{errColdPaused}
 		}
-		if err := c.copyMissing(ctx, root, paused); err != nil {
+		if err := c.copyMissing(ctx, root, paused, file.key()); err != nil {
 			return interruption{err}
 		}
 		return nil
@@ -1256,7 +1256,7 @@ type speed struct {
 }
 
 // Only the driver can run a room check. Concurrent errands never enter it.
-func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() bool, rests func() bool) speed {
+func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() bool, reading string, rests func() bool) speed {
 	// After each minute of copying, spend up to that much time making
 	// room, finishing the last file. No debt carries into the next copy.
 	since := c.clock.Now()
@@ -1266,7 +1266,7 @@ func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() 
 		if copied < time.Minute {
 			return nil
 		}
-		err := c.makeRoom(ctx, root, paused, now.Add(copied))
+		err := c.makeRoom(ctx, root, paused, now.Add(copied), reading)
 		since = c.clock.Now()
 		return err
 	}

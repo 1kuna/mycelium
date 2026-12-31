@@ -1044,7 +1044,7 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 
 		start := clock.Now()
 		ctx := t.Context()
-		copyTurn := newTurn(ctx, advancingCopyClock{clock}, nil, c.background(ctx, root, noPause, always))
+		copyTurn := newTurn(ctx, advancingCopyClock{clock}, nil, c.background(ctx, root, noPause, "", always))
 		defer copyTurn.end()
 		const slowWrite = 75 * time.Second
 		copyTurn.work(func() {

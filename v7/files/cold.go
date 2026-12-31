@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,6 +29,8 @@ type ColdIndex interface {
 	OldestFiles() ([]contract.FileRef, error)
 	// LiveCheckpoints are the files unfinished jobs would resume from.
 	LiveCheckpoints() ([]contract.FileRef, error)
+	// HeldFiles reports the working set to keep local until last.
+	HeldFiles() map[string]bool
 }
 
 // ColdTier keeps a second copy of every indexed file on the share, and
@@ -262,7 +266,7 @@ func (c *ColdTier) shortfall(worker uint64) (uint64, error) {
 	if worker != 0 {
 		worker = min(worker, c.WorkerTarget())
 	}
-	return c.hot.shortfall(worker)
+	return c.hot.shortfall(worker, true)
 }
 
 // Visited says which files may not stay on this machine, which only helps the
@@ -281,7 +285,7 @@ func (c *ColdTier) visiting() (map[string]bool, error) {
 
 // demote removes local files whose copies have aged, and copies more to age.
 // A file that fails is set aside. An error means none can make room now.
-func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time) (int, int64, error) {
+func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time, reading string) (int, int64, error) {
 	readyOnly := !until.IsZero()
 	worker := c.workerTarget()
 	need, err := c.shortfall(worker)
@@ -319,6 +323,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	if err != nil {
 		return 0, 0, err
 	}
+	c.orderDemotion(refs, leave)
 	root, err := c.openShare()
 	if err != nil {
 		return 0, 0, err
@@ -332,7 +337,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		if ctx.Err() != nil || paused() || readyOnly && tried && !c.clock.Now().Before(until) {
 			break
 		}
-		if pending >= need && !leave[ref.SHA256] {
+		if ref.SHA256 == reading || pending >= need && !leave[ref.SHA256] {
 			continue
 		}
 		f := c.copies.get(ref.SHA256)
@@ -355,6 +360,10 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		}
 		if c.ends(ctx, root, err) {
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
+		}
+		var floor *nasFloorError
+		if errors.As(err, &floor) && floor.atFloor() {
+			return count, reclaimed, err
 		}
 		if err != nil && !errors.Is(err, ErrNoRoom) {
 			c.refuse(blobFile(ref), err)
@@ -380,6 +389,43 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		}
 	}
 	return count, reclaimed, ctx.Err()
+}
+
+// Prefer already aged copies, starting with the largest blobs outside the
+// live working set. The index's age order breaks ties and still governs
+// which copies to prepare when there aren't enough ready.
+func (c *ColdTier) orderDemotion(refs []contract.FileRef, leave map[string]bool) {
+	now := c.clock.Now()
+	ready := make(map[string]bool)
+	for _, ref := range refs {
+		f := c.copies.get(ref.SHA256)
+		if f.hot && f.coldGood() && !now.Before(f.cold.ready) {
+			ready[ref.SHA256] = true
+		}
+	}
+	if len(ready) == 0 {
+		return
+	}
+	held := c.index.HeldFiles()
+	rank := func(sha string) int {
+		switch {
+		case leave[sha] && ready[sha]:
+			return 0
+		case ready[sha] && !held[sha]:
+			return 1
+		case ready[sha]:
+			return 2
+		default:
+			return 3
+		}
+	}
+	slices.SortStableFunc(refs, func(a, b contract.FileRef) int {
+		ar, br := rank(a.SHA256), rank(b.SHA256)
+		if ar != br || ar == 3 {
+			return cmp.Compare(ar, br)
+		}
+		return cmp.Compare(b.SizeBytes, a.SizeBytes)
+	})
 }
 
 func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, worker uint64, visiting, readyOnly bool) (prepared, removed bool, err error) {
@@ -411,7 +457,16 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		}
 		err := c.flush(root, path)
 		if err == nil {
-			_, err = c.readCopy(ctx, root, file, nil)
+			checkPause := func() error {
+				if paused() {
+					return interruption{errColdPaused}
+				}
+				return nil
+			}
+			at := speed{rests: func() bool { return c.hot.Demand() == 0 }, between: checkPause, restCheck: checkPause}
+			t := newTurn(ctx, c.clock, nil, at)
+			_, err = c.readCopy(ctx, root, file, t)
+			t.end()
 		} else if ctx.Err() == nil {
 			c.copies.distrust(file, current)
 		}
@@ -422,14 +477,21 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			defer c.mutations.Delete(ref.SHA256)
 			// Recheck the namespace after reading through the fresh handle.
 			after, err := root.Lstat(path)
+			latest, known := c.copies.cold(ref.SHA256)
 			if err != nil || !sameCopy(current, after) {
 				c.recheck(file, after, err)
 				return false, false, err
 			}
+			if !known || !latest.checked || c.clock.Now().Before(latest.ready) || !sameCopy(latest.info, after) {
+				return false, false, nil
+			}
 			if err := c.checkVolume(root); err != nil {
 				return false, false, err
 			}
-			if worker != 0 && !visiting {
+			if err := c.checkShareRoom(root); err != nil {
+				return false, false, err
+			}
+			if !visiting {
 				remaining, err := c.shortfall(worker)
 				if err != nil {
 					return false, false, err
@@ -456,8 +518,26 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		return false, false, nil
 	}
 	c.copies.coldGone(ref.SHA256)
-	prepared, err = c.save(ctx, root, src, info, file, current, paused, c.background(ctx, root, paused, func() bool { return c.hot.Demand() == 0 }))
+	at := c.background(ctx, root, paused, file.key(), func() bool { return c.hot.Demand() == 0 })
+	prepared, err = c.save(ctx, root, src, info, file, current, paused, at)
 	return prepared, false, err
+}
+
+// A share already at its floor should keep its local fallback even when an
+// existing copy is still readable.
+func (c *ColdTier) checkShareRoom(root *os.Root) error {
+	free, total, err := c.disk(root)
+	if err != nil {
+		return err
+	}
+	floor := c.floor
+	if floor == 0 {
+		floor = Floor(total)
+	}
+	if free <= floor {
+		return &nasFloorError{free: free, floor: floor}
+	}
+	return nil
 }
 
 // save makes the share hold file and starts the copy's age. A copy made here
