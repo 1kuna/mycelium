@@ -551,13 +551,9 @@ func (w *worker) readBuilds(now time.Time) (cores float64) {
 	return cores
 }
 
-// checkPreparations has a build give up its room when resources get tight,
-// the least urgent first and the newest among equals, because it loses least.
-// While RAM goes so fast that it would be gone before that build gave its own
-// back, as many stop as leave the others room to grow. If that wasn't enough
-// all but the most urgent stop. That one stops only if it is still short with
-// the others gone, so whenever a build fits, one gets done. The caller holds
-// w.mu.
+// checkPreparations stops the least urgent, newest build first. If measured
+// RAM is falling fast, it can stop more than one before the reserve is reached.
+// The caller holds w.mu.
 func (w *worker) checkPreparations(s contract.Sample) {
 	i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" })
 	if i < 0 || s.At.Before(w.buildStopped) {
@@ -585,23 +581,32 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		}
 		w.buildLeft = nil
 	}
-	// A probe that crossed a supervisor change can count a running
-	// attempt in physical usage without its matching footprint. Keep
-	// responding to the physical reserve, and wait for paired evidence
-	// before using the attempt commitments to stop a build. A running build
-	// already holds its room, so an OS hold on new starts doesn't stop it.
-	mv := w.memoryViewLocked(s)
+	ram := s.Pools[i]
+	physical := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
+	short := physical == 0
+	soon := !short && float64(physical) <= w.ramFalls*(yieldTime+contract.MemoryPeriod).Seconds()
 	first, now, running := w.ramYield.IsZero(), w.clock.Now(), 0
-	var held, reckoned uint64
+	var held, reckoned, caps uint64
 	for _, p := range w.preparations {
+		caps = contract.AddBytes(caps, p.admittedRAM)
 		if p.ctx.Err() == nil {
 			running++
 			held, reckoned = contract.AddBytes(held, p.usedRAM), contract.AddBytes(reckoned, 2*max(p.usedRAM, p.shortRAM))
 		}
 	}
-	short, room := s.Pools[i].AtAdmissionReserve(), room.RAM(&mv, now)
-	soon := !short && !s.MemoryStale && room > 0 && running > 1 && float64(room) <= w.ramFalls*yieldTime.Seconds()
-	if !short && !soon && (s.MemoryStale || room > 0) {
+	// Admission limits the installer to uncommitted RAM at the time it
+	// starts. Later grants can change that balance without using memory.
+	// Keep the stricter check beside production and unified memory, and
+	// when installers could consume all measured headroom at their caps.
+	// A probe across a supervisor change cannot pair the grants with their
+	// footprints, so it can only act on measured host RAM.
+	if running > 0 && !short && !soon && !s.MemoryStale {
+		mv := w.memoryViewLocked(s)
+		protected := caps >= physical || room.InFull(&mv) || w.inventory.Kind.MemoryLayout == "unified" ||
+			slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified })
+		short = protected && room.RAM(&mv, now) == 0
+	}
+	if !short && !soon {
 		w.ramYield = time.Time{}
 		return
 	}
@@ -619,7 +624,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		if running == 0 && !s.MemoryStale {
 			w.buildLeft, p.stoppedAt = p, w.probeGeneration
 		}
-		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, room)) {
+		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, physical)) {
 			return
 		}
 	}

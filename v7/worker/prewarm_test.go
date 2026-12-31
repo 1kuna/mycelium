@@ -769,20 +769,25 @@ func TestMemoryReadingsApplyInOrder(t *testing.T) {
 	}
 }
 
-func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
+func TestPreparationProtectsCommitmentsWithLessRoomForGrowth(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
-		name     string
-		free     uint64
-		stale    bool
-		pressure bool
-		foot     uint64
-		yield    bool
+		name        string
+		free        uint64
+		stale       bool
+		pressure    bool
+		foot        uint64
+		yield       bool
+		class       string
+		layout      string
+		freeAtStart uint64
 	}{
-		{name: "probe crossed a supervisor change", free: 5 * gib, stale: true},
-		{name: "paired probe credits the resident attempt", free: 5 * gib, foot: 7 * gib},
-		{name: "paired probe confirms commitments exceed room", free: 5 * gib, yield: true},
-		{name: "pressure with physical room", free: 5 * gib, stale: true, pressure: true},
+		{name: "probe crossed a supervisor change", free: 5 * gib, stale: true, class: "production"},
+		{name: "paired probe credits the resident attempt", free: 5 * gib, foot: 7 * gib, class: "production"},
+		{name: "paired probe confirms production commitments exceed room", free: 5 * gib, yield: true, class: "production"},
+		{name: "paired probe confirms unified memory commitments exceed room", free: 5 * gib, yield: true, layout: "unified"},
+		{name: "the installer cap could exhaust headroom", free: 5 * gib, yield: true, freeAtStart: 16 * gib},
+		{name: "pressure with physical room", free: 5 * gib, stale: true, pressure: true, class: "production"},
 		{name: "physical reserve still yields", free: gib, stale: true, yield: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -790,11 +795,13 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 			w := h.w
 			w.cfg.Cluster = "fixture"
 			w.cfg.Envs = stalledEnvs{entered: make(chan struct{}, 1)}
+			w.inventory.Kind.MemoryLayout = tc.layout
+			free := max(tc.freeAtStart, 12*gib)
 			w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{
-				{Name: "ram", CapacityBytes: 32 * gib, FreeBytes: 16 * gib, ReserveBytes: gib},
+				{Name: "ram", CapacityBytes: 32 * gib, FreeBytes: free, ReserveBytes: gib},
 			}}
 			w.attempts[ref1] = &attempt{ref: ref1, phase: contract.PhaseRunning,
-				launch: contract.Launch{Expected: map[string]uint64{"ram": 8 * gib}}}
+				launch: contract.Launch{Class: tc.class, Expected: map[string]uint64{"ram": 8 * gib}}}
 			recipe := &contract.EnvironmentRecipe{Key: "fixture"}
 			w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "request"})
 			t.Cleanup(w.stopPreparations)
@@ -1595,4 +1602,108 @@ func onlyBuild(w *worker) *preparation {
 		return p
 	}
 	return nil
+}
+
+func TestPreparationSurvivesChangingCommitments(t *testing.T) {
+	const gib = 1 << 30
+	h := newHarness(t)
+	w := h.w
+	builder := measuredBuilder{request: make(chan contract.EnvRequest, 2)}
+	w.cfg.Envs = builder
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 4,
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 48 * gib, ReserveBytes: 4 * gib}}}
+	w.attempts[ref1] = &attempt{ref: ref1, phase: contract.PhaseRunning,
+		launch: contract.Launch{Expected: map[string]uint64{"ram": 40 * gib}}}
+	t.Cleanup(w.stopPreparations)
+	for _, key := range []string{"first", "second"} {
+		w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key})
+		select {
+		case req := <-builder.request:
+			if req.BackgroundRAM != 4*gib {
+				t.Fatalf("installer cap = %d, want the uncommitted 4 GiB", req.BackgroundRAM)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("build %s did not start", key)
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, tc := range []struct {
+		ref  contract.AttemptRef
+		ram  uint64
+		free uint64
+	}{
+		{contract.AttemptRef{Job: "new", Attempt: 1}, 2 * gib, 47 * gib},
+		{contract.AttemptRef{Job: "another", Attempt: 1}, gib, 47 * gib},
+	} {
+		a := w.newAttempt(contract.Launch{Ref: tc.ref, Expected: map[string]uint64{"ram": tc.ram}}, record{})
+		defer a.cancel()
+		w.attempts[a.ref] = a
+		w.watchFreeRAM(w.sample)
+		h.clock.Advance(contract.MemoryPeriod)
+		sample := w.sample
+		sample.At = h.clock.Now()
+		sample.Pools = slices.Clone(sample.Pools)
+		sample.Pools[0].FreeBytes = tc.free
+		w.applyLocked(sample, 0)
+		for _, p := range w.preparations {
+			if p.ctx.Err() != nil {
+				t.Fatalf("build stopped as commitments changed: %s", p.stopEvidence)
+			}
+		}
+	}
+}
+
+func TestPreparationYieldsBeforeGrowingJobHitsReserve(t *testing.T) {
+	const gib = 1 << 30
+	h := newHarness(t)
+	w := h.w
+	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
+	w.cfg.Envs = builder
+	reading := func(free, footprint uint64) contract.Sample {
+		return contract.Sample{At: h.clock.Now(), FreeCPUs: 4,
+			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: free, ReserveBytes: gib}},
+			Attempts: []contract.AttemptReading{ramReading(ref1, footprint)}}
+	}
+	w.sample = reading(9*gib, 2*gib)
+	a := w.newAttempt(contract.Launch{Ref: ref1, Expected: map[string]uint64{"ram": 8 * gib}}, record{})
+	t.Cleanup(a.cancel)
+	a.phase = contract.PhaseRunning
+	a.proc = &fakeProc{started: h.clock.Now(), done: make(chan contract.Exit, 1)}
+	w.attempts[a.ref] = a
+	recipe := &contract.EnvironmentRecipe{Key: "env"}
+	w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "prepare"})
+	t.Cleanup(w.stopPreparations)
+	select {
+	case req := <-builder.request:
+		if req.BackgroundRAM != 2*gib {
+			t.Fatalf("installer cap = %d, want 2 GiB beside the outstanding grant", req.BackgroundRAM)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the build did not start")
+	}
+	w.mu.Lock()
+	p := w.preparations[recipe.Key]
+	w.watchFreeRAM(w.sample)
+	// The job has used only half its grant. The installer has reached its
+	// cap and the job's observed growth would cross the reserve in one second.
+	h.clock.Advance(time.Second)
+	w.applyLocked(reading(5*gib, 4*gib), 0)
+	stopped, jobStopped := context.Cause(p.ctx), a.stop != nil
+	w.mu.Unlock()
+	if !errors.Is(stopped, errBuildRAM) || jobStopped {
+		t.Fatalf("installer stop = %v, job stopped = %t", stopped, jobStopped)
+	}
+	select {
+	case <-p.done:
+	case <-time.After(time.Second):
+		t.Fatal("installer did not give its memory back")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	h.clock.Advance(time.Second)
+	w.applyLocked(reading(3*gib, 8*gib), 0)
+	if a.stop != nil || !a.holdsResources() {
+		t.Fatal("the job lost its grant even after the build returned its RAM")
+	}
 }
