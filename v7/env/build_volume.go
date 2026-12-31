@@ -319,7 +319,7 @@ func DetachStoppedMacBuildVolumes(ctx context.Context, state string) error {
 	if err != nil {
 		return err
 	}
-	state, err = filepath.EvalSymlinks(state)
+	resolvedState, err := filepath.EvalSymlinks(state)
 	if err != nil {
 		return err
 	}
@@ -327,9 +327,10 @@ func DetachStoppedMacBuildVolumes(ctx context.Context, state string) error {
 	if err != nil {
 		return err
 	}
-	root := filepath.Join(state, "cache", "environments")
+	root := filepath.Join("cache", "environments")
 	for _, cache := range []string{filepath.Join(root, publicCacheDir), ProjectWheelCache(root)} {
-		parent := filepath.Join(cache, publicBuilds)
+		relative := filepath.Join(cache, publicBuilds)
+		parent := filepath.Join(state, relative)
 		resolved, err := filepath.EvalSymlinks(parent)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -337,7 +338,7 @@ func DetachStoppedMacBuildVolumes(ctx context.Context, state string) error {
 		if err != nil {
 			return err
 		}
-		if resolved != parent { // a cache redirected outside the installed tree
+		if resolved != filepath.Join(resolvedState, relative) { // a redirected cache
 			continue
 		}
 		stages, err := os.ReadDir(parent)
