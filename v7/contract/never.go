@@ -50,6 +50,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return "its worker does not support resident stages", ""
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "its locked Pixi Node layer does not cover this system", ""
+	case !v.AllowsLockTarget(v.Target.On(lane.Kind)):
+		return "its frozen environment lock does not cover this system", ""
 	case checked && v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
 		return "its worker has no verified wheel images", ""
 	case checked && v.ProjectNPM() && !lane.SupportsReadOnlyCache():

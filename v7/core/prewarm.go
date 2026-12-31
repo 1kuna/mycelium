@@ -15,11 +15,15 @@ func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
 	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) {
 		return false
 	}
-	if !v.UsesLockedNPM() {
+	if !v.UsesLockedNPM() && (v.Environment == nil || len(v.Environment.LockTargets) == 0) {
 		return true
 	}
 	lane, ok := inv.Lane(v.Target)
-	return ok && v.AllowsNodeTarget(v.Target.On(lane.Kind)) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
+	if !ok {
+		return false
+	}
+	target := v.Target.On(lane.Kind)
+	return v.AllowsLockTarget(target) && v.AllowsNodeTarget(target) && (!v.ProjectNPM() || lane.SupportsReadOnlyCache())
 }
 
 // settlePreparations records each failure report on its own receipt once, or

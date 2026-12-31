@@ -229,15 +229,19 @@ uv has already cached.
 
 ## Discover CPU targets from locks
 
-A non-production CPU entry with no `targets` runs where its lock covers:
+For ordinary CPU jobs without `targets`, Mycelium can use the lock to check
+worker compatibility.
 
-- **Pixi:** the platforms listed in `pixi.toml` (`[workspace] platforms`).
-- **uv:** set `tool.uv.environments` to `sys_platform`/`platform_machine`
-  pairs and run `uv lock`; Mycelium reads the resulting `supported-markers`.
+- For a managed `pixi.lock`, Mycelium uses the default environment's
+  locked platforms. Plain Pixi commands also read `[workspace] platforms`
+  from `pixi.toml`.
+- For a managed `uv.lock`, Mycelium uses `supported-markers` when each
+  marker is an exact `sys_platform` and `platform_machine` pair.
 
-Unknown coverage leaves every machine type open. A type where the entry's first
-run fails is skipped as a coverage finding
-([entries without targets](adapter.md#entries-without-targets)).
+With absent or unrecognized coverage, the package manager checks compatibility
+when installing the environment. The lock describes where the dependencies can install.
+Use an explicit target when the job needs native behavior or coverage beyond
+what the lock describes.
 
 ## CPU tools with pixi
 

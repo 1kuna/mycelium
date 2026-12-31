@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -93,6 +94,17 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		findings = append(findings, LockFindings(r)...)
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
+		if cpuOnly && len(s.Targets) == 0 && !slices.Contains([]string{"production", "deadline", "interactive"}, s.Class) &&
+			s.WorkerData != contract.WorkerDataEphemeral {
+			switch {
+			case (r.Backend == "" || r.Backend == "uv") && path.Base(r.LockFile) == "uv.lock":
+				r.LockTargets = uvLockTargets(r.Files["uv.lock"])
+			case r.Backend == "pixi" && path.Base(r.LockFile) == "pixi.lock":
+				if targets, complete := pixiDefaultTargets(r.Files["pixi.lock"]); complete {
+					r.LockTargets = targets
+				}
+			}
+		}
 		r.Key = RecipeKey(r)
 		selectImage(&r, s)
 		if r.LockedWheels() {

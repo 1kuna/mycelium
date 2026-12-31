@@ -228,18 +228,23 @@ func npmNodeLayerTargets(r contract.EnvironmentRecipe) []contract.ExecutionTarge
 	if !r.LockedNPM() || len(r.Files["pixi.lock"]) == 0 {
 		return nil
 	}
+	targets, _ := pixiDefaultTargets(r.Files["pixi.lock"])
+	return targets
+}
+
+func pixiDefaultTargets(data []byte) ([]contract.ExecutionTarget, bool) {
 	var lock struct {
 		Platforms    []struct{ Name, Subdir string }
 		Environments map[string]struct {
 			Packages map[string]yaml.Node
 		}
 	}
-	if yaml.Unmarshal(r.Files["pixi.lock"], &lock) != nil {
-		return nil
+	if yaml.Unmarshal(data, &lock) != nil {
+		return nil, false
 	}
 	packages := lock.Environments["default"].Packages
 	if len(packages) == 0 {
-		return nil
+		return nil, false
 	}
 	subdirs := make(map[string]string, len(lock.Platforms))
 	for _, p := range lock.Platforms {
@@ -248,13 +253,16 @@ func npmNodeLayerTargets(r contract.EnvironmentRecipe) []contract.ExecutionTarge
 		}
 	}
 	targets := make([]contract.ExecutionTarget, 0, len(packages))
+	complete := true
 	for _, name := range slices.Sorted(maps.Keys(packages)) {
 		if subdir := subdirs[name]; subdir != "" {
 			name = subdir
 		}
-		if target, ok := pixiNodeTargets[name]; ok && !slices.Contains(targets, target) {
+		target, ok := pixiNodeTargets[name]
+		complete = complete && ok
+		if ok && !slices.Contains(targets, target) {
 			targets = append(targets, target)
 		}
 	}
-	return targets
+	return targets, complete
 }
