@@ -35,15 +35,7 @@ func TestProductionCoreSchedulingCookie(t *testing.T) {
 	if err != nil {
 		t.Skipf("core scheduling unavailable: %v", err)
 	}
-	probe := exec.Command("sleep", "30")
-	if err := probe.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { probe.Process.Kill(); probe.Wait() }()
-	if err := unix.Prctl(unix.PR_SCHED_CORE, unix.PR_SCHED_CORE_CREATE, uintptr(probe.Process.Pid), unix.PR_SCHED_CORE_SCOPE_THREAD_GROUP, 0); err != nil {
-		t.Skipf("cannot create cookie: %v", err)
-	}
-	seen := map[uint64]bool{base: true}
+	seen := map[uint64]bool{0: true, base: true}
 	for _, production := range []bool{true, true, false} {
 		s := spec(t, "echo $$ > main.pid; exec sleep 30")
 		s.Production = production
@@ -54,6 +46,8 @@ func TestProductionCoreSchedulingCookie(t *testing.T) {
 		}
 		exe, _ := os.Executable()
 		cmd := exec.Command(exe)
+		// The worker's Linux runner marks itself nondumpable before
+		// starting the supervisor.
 		cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data), "RUNTIME_TEST_SLICE="+testSlice())
 		out, err := cmd.Output()
 		if err != nil {
@@ -76,6 +70,19 @@ func TestProductionCoreSchedulingCookie(t *testing.T) {
 			t.Fatalf("production=%t cookie=%d, used=%v", production, before, seen)
 		}
 		seen[before] = true
+		threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", c.Leader))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, thread := range threads {
+			tid, err := strconv.Atoi(thread.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := coreCookie(tid); err != unix.ESRCH && (err != nil || got != before) {
+				t.Fatalf("supervisor thread %d: cookie %d, %v, want %d", tid, got, err, before)
+			}
+		}
 		for _, name := range []string{"main.pid", "side.pid"} {
 			var pid int
 			waitFor(t, name, func() bool {

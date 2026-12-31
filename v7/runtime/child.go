@@ -336,6 +336,9 @@ func supervise(path string, disposable bool) int {
 	if p.needsAttachment() != (line == attachAhead) {
 		return fault(errors.New("the worker and supervisor disagree on environment attachment"))
 	}
+	if p.Production {
+		preferWholeCores(p.Ref)
+	}
 	// Keep worker control, output, diagnostics and exit (0–3), then one
 	// mount and one lease per prepared environment or volatile overlay, and
 	// the attempt lease.

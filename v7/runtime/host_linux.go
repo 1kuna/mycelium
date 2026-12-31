@@ -3,7 +3,6 @@ package runtime
 import (
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -277,21 +276,14 @@ func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, 
 	return deviceUse(p.Devices, pids, cuda)
 }
 
-var coreWarning sync.Once
-
-// The supervisor is suspended and unreaped. Set one cookie on all its
-// threads before any of them can start the launcher. Sidecars and the
-// command inherit it across fork and exec, even if the worker restarts.
-func preferWholeCores(pid int) {
+// Set the supervisor's cookie after exec, before it forks the launcher.
+// Using its own thread group avoids a ptrace permission check during exec.
+func preferWholeCores(ref contract.AttemptRef) {
 	if data, err := os.ReadFile("/sys/devices/system/cpu/smt/active"); err == nil && strings.TrimSpace(string(data)) != "1" {
-		coreWarning.Do(func() { log.Printf("worker: SMT is inactive, keeping ordinary CPU sharing") })
 		return
 	}
-	err := unix.Prctl(unix.PR_SCHED_CORE, unix.PR_SCHED_CORE_CREATE, uintptr(pid), unix.PR_SCHED_CORE_SCOPE_THREAD_GROUP, 0)
-	if err != nil {
-		coreWarning.Do(func() {
-			log.Printf("worker: core scheduling unavailable (%v), keeping CPU weights alone", err)
-		})
+	if err := unix.Prctl(unix.PR_SCHED_CORE, unix.PR_SCHED_CORE_CREATE, 0, unix.PR_SCHED_CORE_SCOPE_THREAD_GROUP, 0); err != nil {
+		fmt.Fprintf(os.Stderr, "worker: %v: core scheduling unavailable (%v), keeping CPU weights alone\n", ref, err)
 	}
 }
 
