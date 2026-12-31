@@ -1300,9 +1300,14 @@ read-only share defers local removal. The share's free-space floor holds
 new copies while already verified copies can still make room locally.
 If verification is slow, the local file stays until it completes. Hot reads and
 uploads use the local store, while reads of files kept only on the share
-retry when it is unavailable. Both copies follow the same default 72-hour retention. Protect
-cold-only blobs with your storage backup if the share's underlying volume can
-be lost.
+retry when it is unavailable. Foreground NAS file operations wait up to
+three seconds for an open or read to make progress. A request that has not
+started streaming gets a retryable storage error on a stalled open. A
+download whose stream is cut retries from its last received offset. While a
+timed-out filesystem call is still stuck in the kernel, the queue refuses
+new foreground NAS operations. Local copies remain available. Both copies
+follow the same default 72-hour retention. Protect cold-only blobs with your
+storage backup if the share's underlying volume can be lost.
 
 #### Keep the share's recycle bin out of it
 

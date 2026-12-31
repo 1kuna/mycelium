@@ -204,20 +204,31 @@ func checkedBlob(f *os.File, size int64) (*os.File, os.FileInfo, bool, error) {
 	return f, info, false, nil
 }
 
-func (s *Store) find(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+type blobReader interface {
+	io.ReadSeekCloser
+	io.ReaderAt
+}
+
+func (s *Store) find(ctx context.Context, sha string, size int64) (blobReader, os.FileInfo, bool, error) {
 	f, info, gone, err := s.openLocal(sha, size)
 	if f != nil || gone || err != nil || s.cold == nil {
+		if f == nil {
+			return nil, nil, gone, err
+		}
 		return f, info, gone, err
 	}
-	f, info, err = s.cold.find(sha, size)
+	cold, info, err := s.cold.find(ctx, sha, size)
 	// A local publication or expiry may have landed during a share read.
 	if local, stat, expired, localErr := s.openLocal(sha, size); local != nil || expired || localErr != nil {
-		if f != nil {
-			f.Close()
+		if cold != nil {
+			cold.Close()
+		}
+		if local == nil {
+			return nil, nil, expired, localErr
 		}
 		return local, stat, expired, localErr
 	}
-	return f, info, false, err
+	return cold, info, false, err
 }
 
 func (s *Store) openLocal(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
@@ -245,7 +256,7 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 	if !validRef(ref) {
 		return false, ErrIntegrity
 	}
-	f, _, gone, err := s.find(ref.SHA256, ref.SizeBytes)
+	f, _, gone, err := s.find(ctx, ref.SHA256, ref.SizeBytes)
 	if f != nil {
 		return true, f.Close()
 	}
@@ -268,15 +279,15 @@ func (s *Store) Expired(ctx context.Context, ref contract.FileRef) (bool, error)
 	if !validSHA(ref.SHA256) {
 		return false, ErrIntegrity
 	}
-	f, _, gone, err := s.find(ref.SHA256, -1)
+	f, _, gone, err := s.find(ctx, ref.SHA256, -1)
 	if f != nil {
 		f.Close()
 	}
 	return gone, err
 }
 
-func (s *Store) present(sha string, size int64) (bool, error) {
-	f, _, _, err := s.find(sha, size)
+func (s *Store) present(ctx context.Context, sha string, size int64) (bool, error) {
+	f, _, _, err := s.find(ctx, sha, size)
 	if f != nil {
 		return true, f.Close()
 	}
@@ -288,7 +299,7 @@ func (s *Store) Open(ctx context.Context, ref contract.FileRef) (io.ReadCloser, 
 	if !validRef(ref) {
 		return nil, ErrIntegrity
 	}
-	f, _, _, err := s.find(ref.SHA256, ref.SizeBytes)
+	f, _, _, err := s.find(ctx, ref.SHA256, ref.SizeBytes)
 	if f == nil && err == nil {
 		err = os.ErrNotExist
 	}

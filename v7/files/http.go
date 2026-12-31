@@ -91,7 +91,7 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
 		return
 	}
-	f, info, gone, err := s.find(sha, -1)
+	f, info, gone, err := s.find(r.Context(), sha, -1)
 	if f != nil {
 		defer f.Close()
 	}
@@ -290,7 +290,7 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 	}
 	var need uint64
 	for sha, size := range sizes {
-		ok, err := s.present(sha, size)
+		ok, err := s.present(r.Context(), sha, size)
 		var api *contract.APIError
 		if err != nil && !(errors.As(err, &api) && api.Code == contract.CodeFileStoreUnavailable) {
 			writeFailure(w, err)

@@ -2,6 +2,7 @@ package files
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -231,7 +232,7 @@ func (s *Store) Leaving(machine string) contract.LeavingReply {
 	out := contract.LeavingReply{Known: known, Present: present}
 	for _, ref := range only {
 		if s.cold != nil {
-			if f, _, err := s.cold.find(ref.SHA256, ref.SizeBytes); err == nil && f != nil {
+			if f, _, err := s.cold.find(context.Background(), ref.SHA256, ref.SizeBytes); err == nil && f != nil {
 				f.Close()
 				continue
 			}

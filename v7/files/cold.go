@@ -41,6 +41,7 @@ type ColdTier struct {
 	// Set before Run. This never changes the pace of copying to the share.
 	WorkerTarget func() uint64
 
+	foreground   coldRequests
 	expiryMu     sync.Mutex
 	expiredCount int
 	expiredBytes int64
@@ -71,7 +72,7 @@ type coldCopy struct {
 // WithColdTier attaches the configured secondary volume before serving.
 func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, clock contract.Clock, budget *NASCopyBudget) *ColdTier {
 	c := &ColdTier{hot: s, path: path, mount: mount, floor: floor, index: index, clock: clock,
-		budget: budget, disk: coldUsage, flush: flushColdFile}
+		budget: budget, disk: coldUsage, flush: flushColdFile, foreground: coldRequests{wait: coldRequestWait}}
 	c.open = c.openVolume
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
 		budget := c.budget
@@ -156,23 +157,38 @@ func checkVolume(root *os.Root, path, mountPath string) error {
 	return nil
 }
 
-func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, error) {
+func (c *ColdTier) find(ctx context.Context, sha string, size int64) (blobReader, os.FileInfo, error) {
 	ref, ok, err := c.index.IndexedFile(sha)
 	if !ok || err != nil || size >= 0 && ref.SizeBytes != size {
 		return nil, nil, err
 	}
-	root, err := c.open()
-	if err != nil {
-		return nil, nil, unavailable()
+	type found struct {
+		file *os.File
+		info os.FileInfo
 	}
-	defer root.Close()
-	f, info, err := openColdBlob(root, sha, ref.SizeBytes)
-	if err != nil || f == nil {
+	got, err := coldRequest(ctx, &c.foreground, func() found {
+		root, err := c.open()
+		if err != nil {
+			return found{}
+		}
+		defer root.Close()
+		f, info, _ := openColdBlob(root, sha, ref.SizeBytes)
+		return found{f, info}
+	}, func(result found) {
+		if result.file != nil {
+			result.file.Close()
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if got.file == nil {
 		// The index says the queue accepted these bytes. Readers need
 		// to distinguish a lost cold copy from an unknown digest.
 		return nil, nil, unavailable()
 	}
-	return f, info, nil
+	reader := coldReadAt{ctx, &c.foreground, got.file}
+	return coldFile{io.NewSectionReader(reader, 0, got.info.Size()), got.file}, got.info, nil
 }
 
 func openColdBlob(root *os.Root, sha string, size int64) (*os.File, os.FileInfo, error) {
