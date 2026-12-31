@@ -1606,7 +1606,8 @@ A warning and `skill_refresh: failed` in the receipt mean the release still
 succeeded. The installer tries every default folder, and reports any that
 need attention. On a managed refresh, it removes retired files whose bytes
 still match the previous install record. Edited retired files and unknown
-files stay in place. If a file the release still ships was edited, the
+files stay in place. The install record protects preserved retired files
+if an older release is installed again. If a file the release still ships was edited, the
 installer asks for an explicit replacement and moves the old folder aside.
 
 Worker updates run under service accounts and leave agent folders alone.

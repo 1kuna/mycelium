@@ -118,6 +118,8 @@ Read `variant_advice` for possible routes, and use
   and `stop` gives the reason and readings behind an interruption.
 - For recipe failures use `environment_preparation` and the
   [installer diagnostics](environments.md#cache-placement-and-failures).
+  A background build can fail before attempt 1. Check `build_seconds` for
+  build time and `started_at` for evidence that the command started.
 
 On a Mac worker, `myce status` also reports a local route failure (for
 example a blocked Local Network permission) even when the queue is down.
@@ -144,8 +146,9 @@ stable `--name` for the workload. Interactive jobs, jobs with logging
 disabled, and GPUs without activity readings cannot report a silence
 stall. A hung command that keeps computing or printing may look active.
 
-Read `quiet_seconds` alongside `cpu.waited_seconds`. Waiting for CPU
-and waiting for setup are separate from a silent command. If compact wait
+Read `quiet_seconds` alongside `cpu.waited_seconds`. A running job
+waiting for CPU can also report a stall when its wait exceeds the
+threshold. Setup time appears separately in `reason`. If compact wait
 exits 5 for a stall, use `myce wait --verbose JOB_ID` to keep following it.
 See the [stall contract](v7/spec.md#22-jobs) for thresholds.
 

@@ -56,7 +56,7 @@ func TestSkillUpgradePrunesOnlyUnchangedRetiredFiles(t *testing.T) {
 	for _, name := range []string{removed, edited, gone} {
 		old[name] = []byte("former documentation")
 	}
-	if err := writeSkill(dir, old); err != nil {
+	if err := writeSkill(dir, old, nil); err != nil {
 		t.Fatal(err)
 	}
 	for name, data := range map[string]string{edited: "my notes", personal: "mine"} {
@@ -93,8 +93,11 @@ func TestSkillUpgradePrunesOnlyUnchangedRetiredFiles(t *testing.T) {
 		}
 	}
 	state, rec, err := skillState(dir, want)
-	if err != nil || state != "current" || len(rec.Files) != len(want) {
-		t.Fatalf("after refresh: %s, %d managed files, %v", state, len(rec.Files), err)
+	if err != nil || state != "current" || len(rec.Files) != len(want)+1 {
+		t.Fatalf("after refresh: %s, %d recorded files, %v", state, len(rec.Files), err)
+	}
+	if rec.Preserved[edited] != digest(old[edited]) || rec.Files[edited] == digest([]byte("my notes")) {
+		t.Fatalf("rollback marker for edited path: %+v", rec.Preserved)
 	}
 	if err := installSkill(io.Discard, dir, want, false, false); err != nil {
 		t.Fatal(err)
@@ -114,11 +117,30 @@ func TestSkillPruneIgnoresAliasedPaths(t *testing.T) {
 		}
 	}
 	rec := skillRecord{Files: map[string]string{}}
+	original := digest([]byte("same bytes"))
 	for _, name := range []string{"../personal.md", "link.md", "linked/personal.md"} {
-		rec.Files[name] = digest([]byte("same bytes"))
+		rec.Files[name] = original
 	}
-	if err := pruneSkill(io.Discard, dir, rec, nil, false); err != nil {
+	preserved, err := pruneSkill(io.Discard, dir, rec, nil, false)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(preserved) != 2 || preserved["link.md"] != original || preserved["linked/personal.md"] != original {
+		t.Fatalf("preserved aliases: %+v", preserved)
+	}
+	if err := writeSkill(dir, nil, preserved); err != nil {
+		t.Fatal(err)
+	}
+	state, rec, err := skillState(dir, nil)
+	if err != nil || state != "current" || rec.Files["link.md"] == original {
+		t.Fatalf("alias rollback guard: %q, %q, %v", state, rec.Files["link.md"], err)
+	}
+	alias := filepath.Join(t.TempDir(), "skill")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pruneSkill(io.Discard, alias, rec, nil, false); err == nil {
+		t.Fatal("pruned through a symlinked skill directory")
 	}
 	for _, name := range []string{target, filepath.Join(dir, "link.md")} {
 		if data, err := os.ReadFile(name); err != nil || string(data) != "same bytes" {
