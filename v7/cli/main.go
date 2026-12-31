@@ -213,11 +213,10 @@ func connectionCommand(f *flag.FlagSet, args ...string) string {
 			}
 		}
 	}
-	command := shellWords(args)
-	if redact(command) != command {
+	if slices.ContainsFunc(args, func(arg string) bool { return redact(arg) != arg }) {
 		return ""
 	}
-	return command
+	return shellWords(args)
 }
 
 func recoveryCommand(ctx context.Context, args ...string) string {

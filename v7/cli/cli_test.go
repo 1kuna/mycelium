@@ -599,6 +599,26 @@ func TestWaitForOriginalKeyUsesExplicitQueue(t *testing.T) {
 	}
 }
 
+func TestRecoveryCommandKeepsCredentialsPrivate(t *testing.T) {
+	const privateToken = "fixture'private"
+	t.Setenv(contract.EnvToken, privateToken)
+	for _, options := range [][]string{
+		{"--queue", "http://tester:private@example.test"},
+		{"--queue", "http://example.test?access=private"},
+		{"--config", "config-" + privateToken},
+		{"--token", privateToken},
+	} {
+		f, _ := newFlags(stdio{err: io.Discard}, "wait")
+		if err := parseMixed(f, options); err != nil {
+			t.Fatal(err)
+		}
+		want := "myce wait " + jobID + " with the same queue and authentication options"
+		if got := recoveryCommand(withRecoveryFlags(t.Context(), f), "myce", "wait", jobID); got != want {
+			t.Fatalf("recovery = %q, want %q", got, want)
+		}
+	}
+}
+
 func TestHoldRecoveryCommandReturnsToOriginalQueue(t *testing.T) {
 	for _, mode := range []string{"default", "queue", "config", "joining-file"} {
 		t.Run(mode, func(t *testing.T) {
