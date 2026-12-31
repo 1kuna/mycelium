@@ -1203,6 +1203,9 @@ func roomChanged(a, b contract.Sample, scratch uint64, cores int) bool {
 		return true
 	}
 	aMeasured, bMeasured := a.MeasuredCPUs(cores), b.MeasuredCPUs(cores)
+	if a.LauncherPending != b.LauncherPending {
+		return true
+	}
 	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) ||
 		(aMeasured != a.FreeCPUs || bMeasured != b.FreeCPUs) && aMeasured != bMeasured || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
@@ -1405,7 +1408,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// An incomplete round can still provide current capacity for planning.
 	// Delivery needs its own complete evidence. Keep the grant for that
 	// round so republishing evidence does not withdraw and replan it.
-	if c.Incomplete || len(starts) == 0 && len(builds) == 0 {
+	if c.Incomplete || sample.LauncherPending || len(starts) == 0 && len(builds) == 0 {
 		return nil
 	}
 	var heads []string

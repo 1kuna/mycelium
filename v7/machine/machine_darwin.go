@@ -53,12 +53,28 @@ const (
 // Record says this Mac was dedicated on purpose. It names the hardware, so
 // a copy restored onto another Mac does nothing there.
 type Record struct {
-	Hardware      string `json:"hardware"`
-	User          string `json:"user"`
-	Host          string `json:"host"`
-	Binary        string `json:"binary"`          // the installed worker
-	Slots         int    `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
-	StartupBefore string `json:"startup_before,omitempty"`
+	Hardware      string            `json:"hardware"`
+	User          string            `json:"user"`
+	Host          string            `json:"host"`
+	Binary        string            `json:"binary"`          // the installed worker
+	Slots         int               `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
+	StartupBefore string            `json:"startup_before,omitempty"`
+	IdleBefore    map[string]string `json:"idle_before,omitempty"`
+}
+
+func (record Record) save() error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	return publish(recordPath, data, 0o644)
+}
+
+func (record Record) checkInstallUser(user string) error {
+	if record.User != user {
+		return errors.New("this Mac is dedicated to another account; run myce dedicate --undo before changing accounts")
+	}
+	return nil
 }
 
 type Status struct {
@@ -196,8 +212,16 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	if u.Uid == "0" {
 		return errors.New("the worker runs as an ordinary user")
 	}
+	if previous, err := load(ctx); err == nil {
+		// Undo restores the first account's screen lock and preferences
+		// before a different account can take ownership of this Mac.
+		if err := previous.checkInstallUser(r.User); err != nil {
+			return err
+		}
+	}
 	m := mac{Record: r.Record, uid: u.Uid}
 	m.StartupBefore = ""
+	m.IdleBefore = nil
 	// This both proves the password and turns the lock off.
 	if err := m.unlockScreen(ctx, r.Password); err != nil {
 		return err
@@ -223,9 +247,9 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	}
 	if previous, err := load(ctx); err == nil {
 		m.StartupBefore = previous.StartupBefore
+		m.IdleBefore = previous.IdleBefore
 	}
-	record, _ := json.Marshal(m.Record)
-	if err := publish(recordPath, record, 0o644); err != nil {
+	if err := m.Record.save(); err != nil {
 		return err
 	}
 	if err := os.Remove(statusPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -354,6 +378,7 @@ func (m *mac) items(ctx context.Context) []Item {
 			return err
 		}, Repair: m.writeSudoRule},
 		{Name: "power", Check: checkPower, Repair: m.repairPower},
+		{Name: "screen saver and inactivity logout", Check: m.checkIdle, Repair: m.repairIdle},
 		{Name: "restart after a freeze", Check: func(ctx context.Context) error {
 			return wantSuffix(ctx, "On", "/usr/sbin/systemsetup", "-getrestartfreeze")
 		}, Repair: func(ctx context.Context) error {
@@ -763,6 +788,10 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		return err
 	}
 	if err := current.restoreStartupPower(ctx); err != nil {
+		return err
+	}
+	current.uid = m.uid
+	if err := current.restoreIdle(ctx); err != nil {
 		return err
 	}
 	password, err := savedLogin()
