@@ -632,6 +632,9 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		return receipt{}, false, errors.New("submission receipt identifies a different project or key")
 	}
 	if r.Intent != pl.intent {
+		if _, err := strconv.ParseUint(r.JobID, 16, 64); err == nil && len(r.JobID) == 16 {
+			return receipt{}, false, &ReceiptKeyConflict{JobID: r.JobID}
+		}
 		msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
 		if r.Spec.Supersedes != "" {
 			msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)

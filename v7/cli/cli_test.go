@@ -563,6 +563,38 @@ func TestJobPriorityCLI(t *testing.T) {
 	}
 }
 
+func TestWaitForOriginalKeyUsesExplicitQueue(t *testing.T) {
+	t.Chdir(project(t))
+	_, queue := newFake(t)
+	sub, release, err := author.LockEntry(t.Context(), "", "report", contract.Overrides{Key: "saved-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	const job = "1234567890abcdef"
+	if err := author.RecordJob(sub.Receipt, contract.Job{ID: job, State: contract.StateQueued}); err != nil {
+		t.Fatal(err)
+	}
+	const config = "custom queue.json"
+	if err := os.WriteFile(config, []byte(fmt.Sprintf(`{"queue":%q}`, queue)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		flags []string
+		want  string
+	}{
+		{[]string{"--queue", queue}, "myce wait " + job + " --queue " + shellWord(queue)},
+		{[]string{"--config", config}, "myce wait " + job + " --config 'custom queue.json'"},
+		{[]string{"--queue", strings.Replace(queue, "//", "//tester:confidential@", 1)}, "myce wait " + job + " with the same queue"},
+	} {
+		args := slices.Concat([]string{"run", "--entry", "report", "--key", "saved-key"}, tc.flags, []string{"--", "different"})
+		_, diagnostic, code := runCLI(t, queue, "", args...)
+		if code != 65 || !strings.Contains(diagnostic, tc.want) || strings.Contains(diagnostic, "confidential") {
+			t.Errorf("exit %d, diagnostic %q, want %q", code, diagnostic, tc.want)
+		}
+	}
+}
+
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	t.Chdir(t.TempDir()) // outside a checkout
 	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
