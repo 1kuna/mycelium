@@ -104,7 +104,7 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 
 	e.blobs.add(ref(1), ref(2), ref(3))
 	short := spec("sh", "-c", "exec sh ./task.sh", "myce-git", "ignored")
-	short.Name, short.Class = "sh", work.Class
+	short.Name, short.Class = "task", work.Class
 	short.Files = contract.FileManifest{contract.SourceBundle: ref(3), "task.sh": ref(1)}
 	for range 10 {
 		j := submit(short)
@@ -125,6 +125,22 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 		t.Fatalf("another named job supplied stall history: %+v", got)
 	}
 	finish(refs[0], time.Minute)
+
+	for _, name := range []string{"", "command", "sh"} {
+		generic := short
+		generic.Name = name
+		submit(generic)
+		finish(start()[0], time.Second)
+
+		generic.Run.Command = []string{"sh", "-c", "sleep 60"}
+		job := submit(generic)
+		refs = start()
+		quiet(time.Minute, refs...)
+		if got := stalls(job.ID)[0]; got != nil {
+			t.Fatalf("shared name %q supplied stall history: %+v", name, got)
+		}
+		finish(refs[0], time.Minute)
+	}
 
 	edited := other
 	edited.Name = short.Name

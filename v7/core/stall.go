@@ -53,6 +53,10 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 	if r.Quiet == 0 && r.Waited == 0 {
 		return nil
 	}
+	switch j.Spec.Name {
+	case "", "command", "sh":
+		return nil // shared default names group unrelated workloads
+	}
 	var longest time.Duration
 	runs := 0
 	name := workName(j)
