@@ -513,11 +513,12 @@ func (pl *plan) checkedSource(ctx context.Context, stage string, s *contract.Spe
 }
 
 // A saved entry uses worker paths as written. Check a direct Python launch
-// when a caller supplied the script under a different destination.
+// when a caller supplied the script under a different destination. An
+// accepted receipt can rebuild its upload to recover the original job.
 func (pl *plan) checkScriptInput(files map[string]bool) error {
 	s := pl.selected.Spec
 	cmd := s.Run.Command
-	if len(pl.items) == 0 || len(cmd) < 2 || pl.Native != nil ||
+	if pl.retrySource != (contract.FileRef{}) || len(pl.items) == 0 || len(cmd) < 2 || pl.Native != nil ||
 		s.Execution != nil || len(s.Run.Sidecars) != 0 || s.After != nil || s.FanOut != nil ||
 		s.Resumable || s.WorkerData != "" || len(s.SharedInputs) != 0 || len(s.ModelSnapshots) != 0 {
 		return nil
