@@ -323,12 +323,46 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	if err != nil {
 		return 0, 0, err
 	}
+	c.copies.mu.Lock()
+	refs = slices.DeleteFunc(refs, func(ref contract.FileRef) bool {
+		f := c.copies.files[ref.SHA256]
+		return f == nil || !f.hot || ref.SHA256 == reading
+	})
+	c.copies.mu.Unlock()
+	if len(refs) == 0 {
+		return 0, 0, ctx.Err()
+	}
 	c.orderDemotion(refs, leave)
 	root, err := c.openShare()
 	if err != nil {
 		return 0, 0, err
 	}
 	defer root.Close()
+	// Give fresh landings and live saves a turn between old copies and
+	// even during a single long read. This copy cannot enter demotion in
+	// turn, and the backlog still waits for the ordinary replication pass.
+	nextCopy := c.clock.Now().Add(time.Minute)
+	yield := func() error {
+		if paused() {
+			return errColdPaused
+		}
+		if readyOnly {
+			if !c.clock.Now().Before(until) {
+				return errColdPaused
+			}
+			return nil
+		}
+		if c.clock.Now().Before(nextCopy) {
+			return nil
+		}
+		nextCopy = c.clock.Now().Add(time.Minute)
+		if file, ok := c.nextMissing(true); ok {
+			err := c.copyOne(ctx, root, file, paused, speed{rests: always})
+			nextCopy = c.clock.Now().Add(time.Minute)
+			return err
+		}
+		return nil
+	}
 	var count int
 	var reclaimed int64
 	var pending uint64
@@ -337,7 +371,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		if ctx.Err() != nil || paused() || readyOnly && tried && !c.clock.Now().Before(until) {
 			break
 		}
-		if ref.SHA256 == reading || pending >= need && !leave[ref.SHA256] {
+		if pending >= need && !leave[ref.SHA256] {
 			continue
 		}
 		f := c.copies.get(ref.SHA256)
@@ -352,9 +386,12 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 				continue // checked again after reading, before unlinking
 			}
 		}
+		if err := yield(); err != nil {
+			return count, reclaimed, err
+		}
 		previous, _ := c.copies.cold(ref.SHA256)
 		tried = true
-		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, worker, leave[ref.SHA256], readyOnly)
+		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, yield, worker, leave[ref.SHA256], readyOnly)
 		if errors.Is(err, errColdPaused) {
 			break
 		}
@@ -428,7 +465,7 @@ func (c *ColdTier) orderDemotion(refs []contract.FileRef, leave map[string]bool)
 	})
 }
 
-func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, worker uint64, visiting, readyOnly bool) (prepared, removed bool, err error) {
+func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, yield func() error, worker uint64, visiting, readyOnly bool) (prepared, removed bool, err error) {
 	if !validRef(ref) {
 		return false, false, sourceError{ErrIntegrity}
 	}
@@ -455,15 +492,18 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		if err := localfs.Writable(filepath.Dir(src.Name())); err != nil {
 			return false, false, err
 		}
+		if err := c.checkShareRoom(root); err != nil {
+			return false, false, err
+		}
 		err := c.flush(root, path)
 		if err == nil {
-			checkPause := func() error {
-				if paused() {
-					return interruption{errColdPaused}
+			between := func() error {
+				if err := yield(); err != nil {
+					return interruption{err}
 				}
 				return nil
 			}
-			at := speed{rests: func() bool { return c.hot.Demand() == 0 }, between: checkPause, restCheck: checkPause}
+			at := speed{rests: func() bool { return c.hot.Demand() == 0 }, between: between, restCheck: between}
 			t := newTurn(ctx, c.clock, nil, at)
 			_, err = c.readCopy(ctx, root, file, t)
 			t.end()
@@ -475,19 +515,6 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 				return false, false, nil
 			}
 			defer c.mutations.Delete(ref.SHA256)
-			// Recheck the namespace after reading through the fresh handle.
-			after, err := root.Lstat(path)
-			latest, known := c.copies.cold(ref.SHA256)
-			if err != nil || !sameCopy(current, after) {
-				c.recheck(file, after, err)
-				return false, false, err
-			}
-			if !known || !latest.checked || c.clock.Now().Before(latest.ready) || !sameCopy(latest.info, after) {
-				return false, false, nil
-			}
-			if err := c.checkVolume(root); err != nil {
-				return false, false, err
-			}
 			if err := c.checkShareRoom(root); err != nil {
 				return false, false, err
 			}
@@ -499,6 +526,20 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 				if remaining == 0 {
 					return false, false, errColdPaused
 				}
+			}
+			// Check the mount and the name after the disk queries so a
+			// replacement during those queries cannot authorize removal.
+			if err := c.checkVolume(root); err != nil {
+				return false, false, err
+			}
+			after, err := root.Lstat(path)
+			if err != nil || !sameCopy(current, after) {
+				c.recheck(file, after, err)
+				return false, false, err
+			}
+			latest, known := c.copies.cold(ref.SHA256)
+			if !known || !latest.checked || c.clock.Now().Before(latest.ready) || !sameCopy(latest.info, after) {
+				return false, false, nil
 			}
 			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused)
 			return false, removed, err

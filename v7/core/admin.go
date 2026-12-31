@@ -937,26 +937,31 @@ func (q *Queue) held() map[string]bool {
 			held[r.SHA256] = true
 		}
 	}
+	holdManifest := func(files contract.FileManifest) {
+		for _, ref := range files {
+			held[ref.SHA256] = true
+		}
+	}
 	for _, j := range q.jobs {
 		if inputsHeld(j, q.jobs[j.Parent]) {
-			hold(refs(j.OwnInputs))
+			holdManifest(j.OwnInputs)
 		} else {
-			hold(refs(stored(j.Spec)))
+			holdManifest(stored(j.Spec))
 		}
-		hold(refs(j.Outputs))
+		holdManifest(j.Outputs)
 		if j.Pipeline != nil && j.Pipeline.Prepared != nil {
-			hold(refs(j.Pipeline.Prepared.Outputs))
+			holdManifest(j.Pipeline.Prepared.Outputs)
 		}
 		if j.Dependency != nil {
-			hold(refs(j.Dependency.Files))
+			holdManifest(j.Dependency.Files)
 		}
 		hold(j.SavedFiles())
 	}
 	for _, out := range q.pieces {
-		hold(refs(out.files))
+		holdManifest(out.files)
 	}
 	for _, a := range q.attempts {
-		hold(refs(a.Kept))
+		holdManifest(a.Kept)
 		if a.EndedAt == nil {
 			hold(a.Sending)
 		}

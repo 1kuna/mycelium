@@ -1263,7 +1263,8 @@ fsync commits through that transaction. [ext4 rename](https://github.com/torvald
 #### How the queue's disk gets room back
 
 The NAS-backed queue store aims to keep a quarter of its local volume free,
-so copies can age before writes reach the disk floor. The worker's routine
+so copies can age before writes reach the disk floor. It can fall below that
+target when ready NAS copies cannot cover the gap. The worker's routine
 cleanup still aims for up to 100 GB free or follows its storage reservation.
 On a large shared volume the queue drops its own redundant bytes first,
 giving the worker room to keep reusable inputs and environments.
@@ -1278,12 +1279,15 @@ This makes room for queued work. It does not reserve space for a future
 process outside the queue.
 
 When the queue's local disk needs headroom, it starts with the largest
-files that have aged copies and leaves files held by unfinished jobs until
-last. It keeps local files for at least 30 minutes after making or first
+files that have aged copies. It leaves queued jobs' inputs and paused jobs'
+saves until last, but can drop their local copies too. Those jobs then read
+from the share when they need the files. It keeps local files for at least 30 minutes after making or first
 finding each copy. Before unlinking, it flushes the cold file by its final
 name, reopens it with direct I/O, and checks size and SHA-256 against the
 queue index. The read uses the background pacing above. It catches damaged
-bytes even when the file's identity, size and mtime are unchanged. A queue
+bytes even when the file's identity, size and mtime are unchanged. Long
+reclamation passes check for a live save or new upload to copy after each
+minute of work, between I/O requests. A queue
 restart or a lost cold copy restarts the waiting period. A missing or
 read-only share, or a share at its free-space floor, defers local removal.
 If verification is slow, the local file stays until it completes. Hot reads and

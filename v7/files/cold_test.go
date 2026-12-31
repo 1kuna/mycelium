@@ -173,6 +173,9 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 				assertHot(t, restarted, ref, false)
 				return
 			}
+			if err := scanNow(t, next); err != nil {
+				t.Fatal(err)
+			}
 			runCold(t, next, 0)
 			clock.Advance(coldMinAge - time.Second)
 			runCold(t, next, 0)
@@ -694,8 +697,9 @@ func TestColdTierRetainsLocalWhenShareFillsDuringVerification(t *testing.T) {
 	forceCold(s)
 	runCold(t, c, 0)
 	clock.Advance(coldMinAge)
-	verify := c.verify
+	verify, reads := c.verify, 0
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		reads++
 		c.disk = func(*os.Root) (uint64, uint64, error) { return c.floor, 1000, nil }
 		return verify(root, path, ref, ctx, step)
 	}
@@ -707,6 +711,42 @@ func TestColdTierRetainsLocalWhenShareFillsDuringVerification(t *testing.T) {
 		assertHot(t, s, ref, true)
 		readBlob(t, s, ref, "the local fallback")
 	}
+	if reads != 1 {
+		t.Fatalf("verified %d copies, want one before the share filled and none while full", reads)
+	}
+}
+
+func TestColdTierRechecksNASNameAfterSpaceCheck(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	ref := putHot(t, s, index, "good")
+	forceCold(s)
+	runCold(t, c, 0)
+	clock.Advance(coldMinAge)
+	verify, read := c.verify, false
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		err := verify(root, path, ref, ctx, step)
+		read = true
+		return err
+	}
+	disk := c.disk
+	replaced := false
+	c.disk = func(root *os.Root) (uint64, uint64, error) {
+		if read && !replaced {
+			path := blobPath(c.path, ref.SHA256)
+			writeFile(t, path+".replacement", []byte("evil"))
+			if err := os.Rename(path+".replacement", path); err != nil {
+				t.Fatal(err)
+			}
+			replaced = true
+		}
+		return disk(root)
+	}
+	runCold(t, c, 0)
+	if !replaced {
+		t.Fatal("did not replace the NAS copy during the space check")
+	}
+	assertHot(t, s, ref, true)
+	readBlob(t, s, ref, "good")
 }
 
 func TestColdTierSlowVerificationKeepsLocalAndDoesNotBlockUploads(t *testing.T) {

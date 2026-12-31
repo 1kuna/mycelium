@@ -482,33 +482,41 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 		if copied && !c.clock.Now().Before(l.nextScan) {
 			return nil // new files may never stop coming, and the scan is due
 		}
-		file, ok := c.nextMissing()
+		file, ok := c.nextMissing(false)
 		if !ok {
 			return nil
 		}
-		l.report("copying", nil)
-		if err := ctx.Err(); err != nil || paused() {
-			l.hold(file)
-			return cmp.Or(err, errColdPaused)
-		}
-		prepared, err := c.saveOne(ctx, root, file, paused, c.background(ctx, root, paused, reading, always))
-		var floor *nasFloorError
-		switch {
-		case prepared:
-			c.heard(file, false, nil)
-		case c.ends(ctx, root, err):
-			l.hold(file)
+		if err := c.copyOne(ctx, root, file, paused, c.background(ctx, root, paused, reading, always)); err != nil {
 			return err
-		case errors.As(err, &floor):
-			l.floor = floor
-			c.heard(file, false, err)
-			l.hold(file) // a smaller file may still fit
-		case err != nil:
-			c.refuse(file, err)
-		default:
-			l.hold(file) // it expired or changed, which next minute settles
 		}
 	}
+}
+
+func (c *ColdTier) copyOne(ctx context.Context, root *os.Root, file storedFile, paused func() bool, at speed) error {
+	l := &c.copies
+	l.report("copying", nil)
+	if err := ctx.Err(); err != nil || paused() {
+		l.hold(file)
+		return cmp.Or(err, errColdPaused)
+	}
+	prepared, err := c.saveOne(ctx, root, file, paused, at)
+	var floor *nasFloorError
+	switch {
+	case prepared:
+		c.heard(file, false, nil)
+	case c.ends(ctx, root, err):
+		l.hold(file)
+		return err
+	case errors.As(err, &floor):
+		l.floor = floor
+		c.heard(file, false, err)
+		l.hold(file) // a smaller file may still fit
+	case err != nil:
+		c.refuse(file, err)
+	default:
+		l.hold(file) // it expired or changed, which next minute settles
+	}
+	return nil
 }
 
 func (c *ColdTier) saveOne(ctx context.Context, root *os.Root, file storedFile, paused func() bool, at speed) (prepared bool, err error) {
@@ -570,7 +578,7 @@ func (l *copyList) hold(file storedFile) {
 
 // nextMissing picks the next file to copy: what an unfinished job would
 // resume from, then new files, then the backlog.
-func (c *ColdTier) nextMissing() (storedFile, bool) {
+func (c *ColdTier) nextMissing(freshOnly bool) (storedFile, bool) {
 	l := &c.copies
 	l.mu.Lock()
 	refresh := l.landings
@@ -589,6 +597,10 @@ func (c *ColdTier) nextMissing() (storedFile, bool) {
 			l.mu.Unlock()
 		}
 	}
+	lists := []*[]storedFile{&l.urgent, &l.fresh}
+	if !freshOnly {
+		lists = append(lists, &l.backlog)
+	}
 	return l.next(func(f *fileCopies) bool {
 		if !f.hot || f.tries >= 2 || f.cold != nil {
 			return false
@@ -598,7 +610,7 @@ func (c *ColdTier) nextMissing() (storedFile, bool) {
 			return false
 		}
 		return true
-	}, &l.urgent, &l.fresh, &l.backlog)
+	}, lists...)
 }
 
 // nextUnchecked picks a copy that was found rather than made here, one that
@@ -1257,8 +1269,8 @@ type speed struct {
 
 // Only the driver can run a room check. Concurrent errands never enter it.
 func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() bool, reading string, rests func() bool) speed {
-	// After each minute of copying, spend up to that much time making
-	// room, finishing the last file. No debt carries into the next copy.
+	// After each minute of copying, give that much time to making room.
+	// No debt carries into the next copy.
 	since := c.clock.Now()
 	check := func() error {
 		now := c.clock.Now()

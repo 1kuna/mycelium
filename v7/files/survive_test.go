@@ -372,7 +372,7 @@ func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
 	if err := scanNow(t, c); err != nil {
 		t.Fatal(err)
 	}
-	if file, ok := c.nextMissing(); ok {
+	if file, ok := c.nextMissing(false); ok {
 		t.Errorf("background copier selected a file still being copied: %s", file.key())
 	}
 	close(finish)
