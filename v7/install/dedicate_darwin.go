@@ -101,7 +101,6 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
   - It signs in to %s by itself and never locks, so anyone who can touch it can use it.
   - Its disk is not encrypted.
   - Mycelium changes its settings, updates and restarts it without asking.
-  - Every program on it may use the local network without asking.
   - Spotlight stops indexing its disks, so searches there find nothing.
   - It makes no sound, whatever plays on it.
 Use it only on a Mac nobody works on. Undo later with: myce dedicate --undo
@@ -130,7 +129,7 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 		return err
 	}
 	request, err := json.Marshal(machine.Request{Password: password,
-		Record: machine.Record{User: u.Username, Host: n.Host, Binary: l.Binary(), Slots: machine.Slots()}})
+		Record: machine.Record{User: u.Username, Host: n.Host, Binary: l.Binary()}})
 	if err != nil {
 		return err
 	}
@@ -216,6 +215,9 @@ func walk(ctx context.Context, tty io.Writer) error {
 			}
 			if next == nil {
 				for _, f := range s.Findings {
+					if f.State == machine.Note {
+						fmt.Fprintf(tty, "\nNote: %s\n", f.Detail)
+					}
 					if f.State == machine.Failed {
 						return fmt.Errorf("could not set %s: %s", f.Name, f.Detail)
 					}

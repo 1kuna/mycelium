@@ -54,8 +54,9 @@ func TestReconcileRepairsDriftAndNamesWhatNeedsAPerson(t *testing.T) {
 			return nil
 		}, Repair: func(context.Context) error { t.Fatal("rewrote a setting that waits for a restart"); return nil }},
 		{Name: "share", Check: func(context.Context) error { return errors.New("not mounted: no NAS") }},
+		{Name: "sound", Check: func(context.Context) error { return advisory("use the display's controls") }},
 	}
-	want := []State{Repaired, Person, Person, Restart, Failed}
+	want := []State{Repaired, Person, Person, Restart, Failed, Note}
 	for i, f := range Reconcile(t.Context(), items) {
 		if f.State != want[i] {
 			t.Errorf("%s: %s, want %s", f.Name, f.State, want[i])
@@ -63,7 +64,7 @@ func TestReconcileRepairsDriftAndNamesWhatNeedsAPerson(t *testing.T) {
 	}
 	restarted = true
 	got := Summary(Reconcile(t.Context(), items))
-	if got != "needs a person: login (run setup again); needs a person: disk access (turn on myce); share: not mounted: no NAS" {
+	if got != "needs a person: login (run setup again); needs a person: disk access (turn on myce); share: not mounted: no NAS; sound: use the display's controls" {
 		t.Error(got)
 	}
 }

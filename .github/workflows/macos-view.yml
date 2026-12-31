@@ -8,12 +8,66 @@ on:
       - v7/worker/attempt.go
       - v7/env/clone_darwin.go
       - v7/runtime/view_darwin_test.go
+      - v7/install/*darwin*.go
+      - v7/install/attach.go
+      - v7/install/join.go
+      - v7/machine/*darwin*.go
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  setup-and-run:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Build, run and remove a Mac worker without privacy grants
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./v7/machine ./v7/install
+          myce="$RUNNER_TEMP/myce"
+          go build -o "$myce" ./v7/cmd
+          trap '"$myce" uninstall >/dev/null 2>&1 || :; "$myce" uninstall --role queue >/dev/null 2>&1 || :' EXIT
+          "$myce" install queue >/dev/null
+          "$myce" install worker >/dev/null
+          cnt=0
+          until "$myce" status | grep -q '1 of 1 hyphae available'; do
+            cnt=$((cnt + 1))
+            test "$cnt" -lt 30
+            sleep 1
+          done
+          "$myce" run --portable=false --wait -- /bin/sh -eu -c '
+            printf "%s\n" "* * * * * /usr/bin/true" > cron-input
+            printf "%s\n" "/usr/bin/true" > at-input
+            for tool in crontab at; do
+              case "$tool" in
+                crontab) set -- cron-input ;;
+                at) set -- -f at-input now + 1 day ;;
+              esac
+              code=0
+              "/usr/bin/$tool" "$@" > "$tool.log" 2>&1 || code=$?
+              if test "$code" -ne 126; then
+                cat "$tool.log"
+                printf "%s should have been denied execution (exit %s)\n" "$tool" "$code" >&2
+                exit 1
+              fi
+            done
+            echo hello
+          ' | tee "$RUNNER_TEMP/smoke.log"
+          grep -Fx hello "$RUNNER_TEMP/smoke.log"
+          "$myce" uninstall >/dev/null
+          "$myce" uninstall --role queue >/dev/null
+          test ! -e "$HOME/Library/LaunchAgents/local.mycelium.worker.plist"
+          test ! -e "$HOME/Library/LaunchAgents/local.mycelium.queue.plist"
+          trap - EXIT
   private-view:
     runs-on: macos-26
     timeout-minutes: 10

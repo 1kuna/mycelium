@@ -555,10 +555,12 @@ join its Wi-Fi, leave FileVault off, install the Command Line Tools and run:
 myce dedicate --queue QUEUE --ticket TICKET   # both from `myce invite`
 ```
 
-A Mac that has already joined needs only `myce dedicate`. It asks for the
-computer's name, then the login password, once. It opens the right settings
-page for anything only a person can do and moves on when macOS reports it
-done. Run it again at any time; it changes only what differs.
+A Mac that has already joined needs only `myce dedicate`. Approve Mycelium
+if macOS asks for Local Network access while joining. Dedication asks for the
+computer's name and login password and guides you through any remaining
+settings before a restart, if one is needed. Ordinary jobs and default
+dedication need no Full Disk Access. Run setup again at any time to apply
+settings that differ.
 
 Before moving the Mac, save the destination Wi-Fi while the current
 connection still works, or arrange for Ethernet at the destination.
@@ -569,12 +571,11 @@ and after each worker update. It keeps:
 - automatic login on and the screen lock off;
 - the Mac awake, and starting again after a power cut or a freeze;
 - Remote Login, Screen Sharing and Wi-Fi on;
-- the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
 - Spotlight indexing off;
-- every sound output and the startup chime silent. Programs can still play, and
-  the worker silences an output as soon as something turns it up;
-- the job accounts, the worker service and the helper's own release.
+- controllable sound outputs and the startup chime silent. Use the display's
+  own controls if macOS reports that it cannot mute an output;
+- the worker service and the helper's own release.
 
 It also checks that the worker's NAS share is mounted; the
 [remount helper](../deploy/macos-nas-remount.md) mounts it.
@@ -602,8 +603,12 @@ also restores the sound settings from before.
 
 ### Enable plain macOS jobs
 
-`myce dedicate` does this for a dedicated Mac and refreshes the helper after
-each update. The steps below are for a Mac that is also used for other things.
+The locked accounts are optional. Enable them to run jobs whose tools need
+to create their own sandbox. Ordinary jobs use Seatbelt without a pool.
+Dedication refreshes the helper after updates on a dedicated Mac. Enabling
+the pool requires an administrator session that can access the protected
+`cron` and `at` scheduler files, so job accounts cannot submit work that
+outlives the job.
 
 On an installed worker with noninteractive administrative access, provision
 a fixed pool of locked standard accounts using the verified release binary.
@@ -2458,11 +2463,9 @@ with nobody at the Mac, so the installer refuses a binary signed otherwise.
 Processes started over SSH aren't subject to it, so test reachability under
 launchd.
 
-A [dedicated Mac](#dedicate-a-mac) needs no approval. Its private networks are
-listed in Apple's `com.apple.network.local-network` settings, which exempt
-every program from the prompt after the next restart
-([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)).
-The rest of this section is for other Macs.
+The same approval applies when setting up a newly dedicated Mac.
+An existing dedicated Mac may already have a system-wide network exemption
+from an earlier setup. See [Apple's explanation of Local Network privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
 
 That refresh happens only while no Local Network alert for the identifier
 is waiting on the Mac's screen. Never start a copy signed

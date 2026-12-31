@@ -239,14 +239,22 @@ func checkOutputs() error {
 }
 
 func audible(list []output) error {
-	var names []string
+	var loud, fixed []string
 	for _, o := range list {
-		if !o.silent() {
-			names = append(names, o.name)
+		if o.silent() {
+			continue
+		}
+		if len(o.Controls) == 0 {
+			fixed = append(fixed, o.name)
+		} else {
+			loud = append(loud, o.name)
 		}
 	}
-	if len(names) > 0 {
-		return errors.New(strings.Join(names, ", ") + " can make sound")
+	if len(loud) > 0 {
+		return errors.New(strings.Join(loud, ", ") + " can make sound")
+	}
+	if len(fixed) > 0 {
+		return advisory("macOS cannot mute " + strings.Join(fixed, ", ") + "; use the device's own controls if needed")
 	}
 	return nil
 }

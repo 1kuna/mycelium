@@ -444,12 +444,13 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	s.Authorize(addr, token, *pin)
+	s.explainLocalNetwork(stderr)
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}
 	fmt.Fprint(stderr, s.Describe())
 	fmt.Fprintf(stderr, "waiting until the fleet sees %s\n", s.Node.Host)
-	if err := waitSeen(ctx, l.Config(), s.Node.Host); err != nil {
+	if err := s.waitSeen(ctx); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "joined: %s is in the fleet\n", s.Node.Host)
@@ -497,8 +498,8 @@ func redeemAt(ctx context.Context, addr, pin, ticket, host string) (string, erro
 }
 
 // waitSeen reads status until the queue lists this machine.
-func waitSeen(ctx context.Context, config, host string) error {
-	c, err := client.FromInstalled(config)
+func (s Setup) waitSeen(ctx context.Context) error {
+	c, err := s.joinStatusClient()
 	if err != nil {
 		return err
 	}
@@ -508,7 +509,7 @@ func waitSeen(ctx context.Context, config, host string) error {
 			return err
 		}
 		for _, m := range st.Machines {
-			if m.ID == host {
+			if m.ID == s.Node.Host {
 				return nil
 			}
 		}

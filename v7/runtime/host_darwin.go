@@ -342,6 +342,11 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 func seatbeltProfile(pol policy) string {
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
+	// Work submitted to a system scheduler would outlive the attempt's
+	// Seatbelt profile and process custody. Plain UID jobs use the account
+	// pool's separate scheduler policy instead.
+	b.WriteString("(deny process-exec (literal \"/usr/bin/crontab\") (literal \"/usr/bin/at\") (literal \"/usr/bin/batch\"))\n")
+	b.WriteString("(deny file-write* (subpath \"/private/var/at\"))\n")
 	if pol.Mark != "" {
 		fmt.Fprintf(&b, "(deny mach-lookup (global-name %s))\n", strconv.Quote(pol.Mark))
 	}

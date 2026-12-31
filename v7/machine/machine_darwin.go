@@ -3,7 +3,6 @@ package machine
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,8 +14,6 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,7 +30,6 @@ const (
 	support    = "/Library/Application Support/Mycelium"
 	recordPath = support + "/dedicated.json"
 	statusPath = support + "/machine-status.json"
-	accessPath = support + "/access-check"
 	// restartPath exists from an automatic restart until its setting took
 	// effect, so a setting that never does can't restart the Mac forever.
 	restartPath = support + "/restarted"
@@ -47,22 +43,12 @@ const (
 	loginWindow  = "/Library/Preferences/com.apple.loginwindow.plist"
 	localNetwork = "/Library/Preferences/com.apple.network.local-network.plist"
 	updates      = "/Library/Preferences/com.apple.SoftwareUpdate.plist"
-	// macOS 27.3 dropped the link that opened Full Disk Access directly.
-	privacy  = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
-	interval = 5 * time.Minute
+	privacy      = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+	interval     = 5 * time.Minute
 
 	// Command is the hidden first argument of this package's entry points.
 	Command = "__machine"
 )
-
-// macOS asks a person before a program may use the local network, once per
-// program, and an update can raise the question again. Networks named here
-// are exempt for every program (Apple TN3179), so there is nothing to ask.
-// All private ranges are named because the Mac may move to another network.
-var privateNetworks = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"}
-
-//go:embed macos-job-pool.sh
-var jobPool []byte
 
 // Record says this Mac was dedicated on purpose. It names the hardware, so
 // a copy restored onto another Mac does nothing there.
@@ -70,8 +56,8 @@ type Record struct {
 	Hardware string `json:"hardware"`
 	User     string `json:"user"`
 	Host     string `json:"host"`
-	Binary   string `json:"binary"` // the installed worker
-	Slots    int    `json:"slots"`
+	Binary   string `json:"binary"`          // the installed worker
+	Slots    int    `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
 }
 
 type Status struct {
@@ -118,16 +104,6 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	}
 	if args[0] == "supported" {
 		return nil
-	}
-	if args[0] == "access" {
-		// launchd runs the installed worker this way, so macOS applies the
-		// permission the real worker has.
-		answer := "denied"
-		if diskAccess() == nil {
-			answer = "granted"
-		}
-		_, err := io.WriteString(stdout, answer)
-		return err
 	}
 	if os.Geteuid() != 0 {
 		return syscall.EPERM
@@ -206,6 +182,11 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	}
 	if r.Hardware, err = hardware(ctx); err != nil {
 		return err
+	}
+	// Preserve the old setup record's ownership of network preferences on a re-run.
+	r.Slots = 0
+	if previous, err := load(ctx); err == nil {
+		r.Slots = previous.Slots
 	}
 	u, err := user.Lookup(r.User)
 	if err != nil {
@@ -298,6 +279,10 @@ func (m *mac) reconcile(ctx context.Context, version string) error {
 		}
 		return nil
 	})
+	if m.Slots > 0 {
+		findings = append(findings, Finding{Name: "Full Disk Access", State: Note,
+			Detail: "Mycelium no longer needs Full Disk Access for jobs. You can turn off any grants you added for myce or job-helper."})
+	}
 	findings, err = checkAndReport(ctx, statusPath, version, findings, m.items(ctx))
 	if err != nil {
 		return err
@@ -334,7 +319,6 @@ func connectivityItems() []Item {
 }
 
 func (m *mac) items(ctx context.Context) []Item {
-	const addAccess = "In System Settings > Privacy & Security > Full Disk Access, turn on "
 	list := []Item{
 		{Name: "disk encryption", Check: func(ctx context.Context) error {
 			// isactive exits 0 when FileVault is on.
@@ -373,14 +357,6 @@ func (m *mac) items(ctx context.Context) []Item {
 			_, err := run(ctx, "/usr/sbin/systemsetup", "-setrestartfreeze", "on")
 			return err
 		}},
-		{Name: "local network without a prompt", Check: checkLocalNetwork, Repair: func(ctx context.Context) error {
-			for _, key := range networkKeys {
-				if _, err := run(ctx, "/usr/bin/defaults", append([]string{"write", localNetwork, key, "-array"}, privateNetworks...)...); err != nil {
-					return err
-				}
-			}
-			return nil
-		}},
 		service("Screen Sharing", "com.apple.screensharing", "/System/Library/LaunchDaemons/com.apple.screensharing.plist", "5900"),
 		{Name: "macOS restarts only when Mycelium says", Check: func(ctx context.Context) error {
 			if out, err := run(ctx, "/usr/bin/plutil", "-extract", "AutomaticallyInstallMacOSUpdates", "raw", "-o", "-", updates); err != nil || out != "false" {
@@ -401,18 +377,11 @@ func (m *mac) items(ctx context.Context) []Item {
 			_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "off")
 			return err
 		}},
-		{Name: "worker's Full Disk Access", Check: m.checkWorkerAccess, Person: addAccess + "myce", Pane: privacy},
 	}
 	if root := m.nasRoot(); root != "" {
 		// The remount helper is the repair and runs by itself.
 		list = append(list, Item{Name: "NAS share", Check: func(ctx context.Context) error { return m.checkShare(ctx, root) }})
 	}
-	if jobAccounts(ctx) != nil {
-		// Creating them edits the at and cron lists, which macOS protects.
-		list = append(list, Item{Name: "helper's Full Disk Access", Check: func(context.Context) error { return diskAccess() },
-			Person: addAccess + "job-helper", Pane: privacy})
-	}
-	list = append(list, Item{Name: "job accounts", Check: jobAccounts, Repair: m.provisionJobs})
 	if _, err := os.Stat("/Applications/Xcode.app"); err == nil {
 		const xcodebuild = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
 		list = append(list, Item{Name: "Xcode licence", Check: func(ctx context.Context) error {
@@ -492,15 +461,6 @@ func remountReason(service string) string {
 	return "the remount helper stopped with code " + code
 }
 
-func jobAccounts(context.Context) error {
-	for _, path := range []string{support + "/job-pool", support + "/job-leases", support + "/job-scheduler-policy"} {
-		if _, err := os.Stat(path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // power keeps a Mac with no display awake and brings it back after an
 // outage. autorestartatconnect is left out: turning it on turns
 // autorestart off.
@@ -526,35 +486,6 @@ func powerDrift(custom string) error {
 		if got, ok := seen[key]; ok && got != want {
 			return fmt.Errorf("%s is %s, want %s", key, got, want)
 		}
-	}
-	return nil
-}
-
-var networkKeys = []string{"AllowedWiFiLocalNetworkAddresses", "AllowedEthernetLocalNetworkAddresses"}
-
-func checkLocalNetwork(ctx context.Context) error {
-	for _, key := range networkKeys {
-		out, err := run(ctx, "/usr/bin/plutil", "-extract", key, "json", "-o", "-", localNetwork)
-		var got []string
-		if err != nil || json.Unmarshal([]byte(out), &got) != nil {
-			return errors.New("macOS may block a new release until someone answers an alert")
-		}
-		for _, network := range privateNetworks {
-			if !slices.Contains(got, network) {
-				return fmt.Errorf("%s is missing from %s", network, key)
-			}
-		}
-	}
-	info, err := os.Stat(localNetwork)
-	if err != nil {
-		return err
-	}
-	boot, err := unix.SysctlTimeval("kern.boottime")
-	if err != nil {
-		return err
-	}
-	if info.ModTime().Unix() >= boot.Sec {
-		return ErrRestart
 	}
 	return nil
 }
@@ -687,74 +618,6 @@ func (m *mac) writeSudoRule(ctx context.Context) error {
 		return err
 	}
 	return os.Rename(temp, sudoRule)
-}
-
-func diskAccess() error {
-	// Only a program with Full Disk Access can open this database.
-	f, err := os.Open("/Library/Application Support/com.apple.TCC/TCC.db")
-	if err == nil {
-		f.Close()
-	}
-	return err
-}
-
-func (m *mac) checkWorkerAccess(ctx context.Context) error {
-	const id = "local.mycelium.access"
-	uid, _ := strconv.Atoi(m.uid)
-	if err := publish(accessPath, nil, 0o600); err != nil {
-		return err
-	}
-	defer os.Remove(accessPath)
-	if err := os.Chown(accessPath, uid, -1); err != nil {
-		return err
-	}
-	plist := accessPath + ".plist"
-	defer os.Remove(plist)
-	if err := publish(plist, []byte(`<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>Label</key><string>`+id+`</string><key>RunAtLoad</key><true/><key>ProgramArguments</key><array><string>`+
-		escape(m.Binary)+`</string><string>`+Command+`</string><string>access</string></array><key>StandardOutPath</key><string>`+accessPath+`</string></dict></plist>
-`), 0o644); err != nil {
-		return err
-	}
-	domain := "gui/" + m.uid
-	_, _ = run(ctx, "/bin/launchctl", "bootout", domain+"/"+id)
-	if _, err := run(ctx, "/bin/launchctl", "bootstrap", domain, plist); err != nil {
-		return err
-	}
-	defer run(ctx, "/bin/launchctl", "bootout", domain+"/"+id)
-	// launchd may put off a RunAtLoad job until something asks for it.
-	if _, err := run(ctx, "/bin/launchctl", "kickstart", domain+"/"+id); err != nil {
-		return err
-	}
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	for {
-		answer, err := os.ReadFile(accessPath)
-		switch {
-		case err != nil:
-			return err
-		case string(answer) == "granted":
-			return nil
-		case string(answer) == "denied":
-			return errors.New("macOS denies the worker full disk access")
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New("the worker did not answer the access check")
-		case <-tick.C:
-		}
-	}
-}
-
-func (m *mac) provisionJobs(ctx context.Context) error {
-	cmd := command(ctx, "/bin/bash", "-s", "--", Helper, m.User, strconv.Itoa(m.Slots))
-	cmd.Stdin = bytes.NewReader(jobPool)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%w: %s", err, bytes.TrimSpace(out))
-	}
-	return nil
 }
 
 // installSigned copies a release into place as the helper. It checks the
@@ -931,14 +794,21 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	do("/usr/bin/defaults", "delete", updates, "AutomaticallyInstallMacOSUpdates")
 	do("/usr/bin/pmset", "-a", "sleep", "1", "displaysleep", "10")
 	do("/usr/bin/mdutil", "-a", "-i", "on")
-	for _, path := range []string{loginSecret, localNetwork, sudoRule, Helper, statusPath, restartPath, recordPath, daemonPlist} {
+	for _, path := range []string{loginSecret, sudoRule, Helper, statusPath, restartPath, recordPath, daemonPlist} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	if m.Slots > 0 {
+		if err := os.Remove(localNetwork); err == nil {
+			fmt.Fprintln(stdout, "Restart to apply the original Local Network privacy settings.")
+		} else if !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}
 	// Last: without the record, the worker leaves the sound alone.
 	errs = append(errs, restoreSound(ctx))
-	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login, Screen Sharing and the locked job accounts are still there. Restart it to restore the local network prompt. It takes no new work until you run: myce host on "+m.Host)
+	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login, Screen Sharing and the locked job accounts are still there. It takes no new work until you run: myce host on "+m.Host)
 	return errors.Join(errs...)
 }
 
@@ -1014,6 +884,3 @@ func wantSuffix(ctx context.Context, want, name string, args ...string) error {
 	}
 	return err
 }
-
-// Slots is one job account per logical CPU.
-func Slots() int { return runtime.NumCPU() }

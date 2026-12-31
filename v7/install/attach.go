@@ -769,6 +769,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		}
 		return errors.Join(err, s.remove(s.Node, mine))
 	}
+	s.explainLocalNetwork(stderr)
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}
@@ -884,23 +885,32 @@ type AttachedSelf struct {
 // unseenHint is several check-in periods: a service that works is seen in one.
 const unseenHint = 10 * time.Second
 
-// unseen says why a computer that was let in may still not be there.
-func (s Setup) unseen() string {
+// explainLocalNetwork runs before launchd starts the worker and can show its prompt.
+func (s Setup) explainLocalNetwork(out io.Writer) {
 	if s.OS == "darwin" {
-		return "Approved, but macOS may be keeping myce off your network. If it asks to find devices on your local network, click Allow.\nNo question? Turn on myce in System Settings > Privacy & Security > Local Network. Still waiting..."
+		fmt.Fprintln(out, "If macOS asks whether Mycelium can find devices on your local network, click Allow. If joining stays here with no alert, look for Mycelium in System Settings > Privacy & Security > Local Network and turn it on if listed.")
 	}
-	return "Approved, but the service here hasn't reached the queue yet. To see why: journalctl --user -u " + filepath.Base(s.Unit()) + "\nStill waiting..."
+}
+
+func (s Setup) joinStatusClient() (*client.Client, error) {
+	var cfg client.Config
+	if s.OS == "darwin" {
+		// The local terminal can reach a healthy queue while macOS blocks
+		// the worker. The generic queue restart notice obscures the setup step.
+		cfg.RetryOutput = io.Discard
+	}
+	return client.Resolve(s.Config(), cfg)
 }
 
 // firstWork waits until this computer has finished its first piece of work,
 // or the queue has seen it and has nothing for it.
 func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
-	c, err := client.FromInstalled(s.Config())
+	c, err := s.joinStatusClient()
 	if err != nil {
 		return err
 	}
 	said, idle := false, 0
-	for started, hinted := time.Now(), false; ; {
+	for started, hinted := time.Now(), s.OS == "darwin"; ; {
 		var me AttachedSelf
 		if err := c.Call(ctx, http.MethodGet, RouteAttachSelf, nil, &me); err != nil {
 			return err
@@ -911,7 +921,7 @@ func (s Setup) firstWork(ctx context.Context, stdout io.Writer) error {
 		}
 		if !me.Seen && !hinted && time.Since(started) > unseenHint {
 			hinted = true
-			fmt.Fprintln(stdout, s.unseen())
+			fmt.Fprintf(stdout, "Approved, but the service here hasn't reached the queue yet. To see why: journalctl --user -u %s\nStill waiting...\n", filepath.Base(s.Unit()))
 		}
 		if me.Finished > 0 {
 			fmt.Fprintln(stdout, "First piece of work finished. You can walk away.")
