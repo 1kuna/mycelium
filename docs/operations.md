@@ -9,6 +9,20 @@
 Run `myce` as the service's ordinary account. Keep the fleet credential
 private. Use installed authority for operator commands.
 
+## Send private workflow feedback
+
+```sh
+myce feedback <<'JSON'
+{"outcome":"Retrieve two finished jobs","observed":"I found the single-job result command first","impact":"I checked each job separately"}
+JSON
+```
+
+Use authenticated HTTPS for remote queues or HTTP on loopback. See
+`myce feedback --help` for fields and redaction guidance. A `received`
+receipt confirms queue storage. A `pending` receipt is saved locally and
+can be retried by a later report or `myce feedback flush` from the same
+account and queue profile.
+
 ## Review private workflow feedback
 
 On the queue's storage host, run `myce feedback review` as the queue service
@@ -1585,8 +1599,11 @@ After the queue and every expected worker reach the release, the deploy
 script runs `myce skill install` with the signed CLI it just built. It uses
 the release account's default agent folders, including `CODEX_HOME`.
 A warning and `skill_refresh: failed` in the receipt mean the release still
-succeeded. An edited or unmanaged copy can stop the installer before later
-copies are reached. Check all copies after a warning.
+succeeded. The installer tries every default folder, and reports any that
+need attention. On a managed refresh, it removes retired files whose bytes
+still match the previous install record. Edited retired files and unknown
+files stay in place. If a file the release still ships was edited, the
+installer asks for an explicit replacement and moves the old folder aside.
 
 Worker updates run under service accounts and leave agent folders alone.
 Check other accounts, computers and custom folders separately.

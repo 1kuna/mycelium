@@ -64,10 +64,65 @@ Without an environment, the command uses the worker's installed tools; list
 them in `needs.tools`. Mycelium supplies
 `uv`, `uvx`, `node`, `npm` and `npx` when an entry names them.
 
+### Use a Pixi lock in a subdirectory
+
+Create `.mycelium/` in the project root and generate `env/pixi.lock` beside
+`env/pixi.toml`. The CLI freezes both files from the relative path in the entry.
+
+```sh
+# env/pixi.toml and env/pixi.lock come from `pixi lock` in your project.
+cat > .mycelium/adapter.yaml <<'YAML'
+project: example
+entries:
+  pixi-task:
+    source: {directory: source}
+    run:
+      command: [sh, -c, "printf 'pixi-ok\n' > result.txt"]
+    environment: {backend: pixi, lock_file: env/pixi.lock}
+    outputs: {result.txt: results}
+YAML
+myce run --entry pixi-task
+```
+
 ## Reuse prebuilt Python wheels
 
-[Upload and lock private wheels](../skills/mycelium/references/submit.md#prebuilt-python-wheels)
-under the submitting project. Workers verify every selected artifact against
+Upload each private wheel once, under the job's project name.
+
+```sh
+myce file put --project example --wheel dist/example_pkg-1.0-py3-none-any.whl
+```
+
+The command prints `sha256` and `size_bytes`. Use a `pylock.toml` with a
+SHA-256 pin for every wheel, including public dependencies:
+
+1. List the public packages in a `pyproject.toml` and run `uv lock`, if the
+   project has no `uv.lock` yet.
+2. Run `uv export --frozen --no-dev --no-emit-project --format pylock.toml -o pylock.toml`.
+3. Delete every `sdist` line. Keep the wheels and their markers.
+4. Add an entry like `example-pkg` below for each private package, or replace
+   the one it has. Put the uploaded wheel's byte count and filename in the URL,
+   and its digest in `hashes`.
+
+```toml
+lock-version = "1.0"
+created-by = "uv"
+requires-python = ">=3.12"
+
+[[packages]]
+name = "packaging"
+version = "25.0"
+index = "https://pypi.org/simple"
+wheels = [{url = "https://files.pythonhosted.org/packages/20/12/38679034af332785aac8774540895e234f4d07f7545804097de4b666afd8/packaging-25.0-py3-none-any.whl", hashes = {sha256 = "29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484"}}]
+
+[[packages]]
+name = "example-pkg"
+version = "1.0"
+archive = {url = "https://myce.invalid/wheels/1234/example_pkg-1.0-py3-none-any.whl", hashes = {sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
+```
+
+Use `environment: {lock_file: pylock.toml, python: '3.12'}` in the entry.
+
+Workers verify every selected artifact against
 the SHA-256 pin before installing without build code or attempt files. The
 worker publishes the completed image and uses copy-on-write views for
 attempts. The queue keys images with uploaded wheels by project and recipe.
@@ -239,6 +294,15 @@ Unknown coverage leaves every machine type open. A type where the entry's first
 run fails is skipped as a coverage finding
 ([entries without targets](adapter.md#entries-without-targets)).
 
+For Linux x86-64, Linux ARM64 and Apple silicon, a Pixi manifest can use
+`platforms = ["linux-64", "linux-aarch64", "osx-arm64"]` under `[workspace]`.
+For uv, the corresponding marker pairs are `linux` with `x86_64` or
+`aarch64`, and `darwin` with `arm64`. Regenerate the lock after changing them.
+
+When NumPy or SciPy uses OpenBLAS on ARM, setting `OPENBLAS_CORETYPE=ARMV8`
+in `run.env` can reduce processor-dependent differences. Compare representative
+outputs on each intended target before relying on byte equality.
+
 ## CPU tools with pixi
 
 A `cpu` recipe serves CPU work on Linux and macOS, including a GPU host's CPU.
@@ -302,6 +366,11 @@ Python version, update the lock and resubmit. A job whose other variant has a
 different lock still tries that one. An index that is unreachable, refuses the
 request or returns an error isn't such a finding, so the install is retried.
 
+For `build_reservation_grew`, the installer filled its temporary volume.
+Keep the same job. It can retry when the larger reservation fits without
+spending an infrastructure retry. A cache-volume allocation refusal waits
+for a fresh disk reading.
+
 The worker logs the last 4 KiB of installer output locally. With job logging enabled,
 `myce logs JOB` shows that tail, including preparation failures at attempt
 zero. Anyone with the fleet token can read job logs. Set `logs: none` to
@@ -309,6 +378,102 @@ keep the installer output on the worker.
 For `lock_newer_than_worker_tool`, update the worker's package manager or
 regenerate the lock in a format the worker can read. Each worker's disk sweep frees
 environments in the same order when its disk is tight.
+
+## Warm Go build cache
+
+When Mycelium supplies Go for an ordinary project command, it defaults to
+`GOFLAGS="-trimpath -count=1"`. This lets Go reuse compiled packages across
+checkout folders while running the tests again. Go command flags win. To
+keep full paths, use `myce run -- go test -trimpath=false ./...`. Setting
+`GOFLAGS` yourself, even to an empty value, replaces both defaults.
+
+Trimming changes file names in stack traces. Mycelium keeps full paths when
+it sees caller lookups such as `runtime.Caller` in the sent Go source.
+It can miss code generated later or in downloaded dependencies.
+
+Ordinary Linux jobs using the same worker home can already read and write
+the same Go cache. Use this only among trusted jobs. Non-ephemeral production
+jobs can share that home too. Production and ephemeral jobs keep their
+existing flags. An ephemeral job gets a private home. Jobs with separate
+accounts or scratch caches may still start cold.
+
+On macOS, a worker can build the standard library once when it prepares
+Mycelium’s Go toolchain. Ordinary jobs using the default trimmed paths and
+a separate job account get a verified, writable APFS clone in their temporary
+folder. An explicit `GOCACHE` or `GOCACHEPROG` takes precedence. Nothing
+flows back from jobs. If the clone is unavailable or damaged, Go builds
+normally. The worker logs `started with a private Go standard library cache`
+when it supplies a clone.
+
+### Seed a private build cache
+
+A trusted project can opt in to a read-only seed of compiled packages. Each
+attempt gets its own verified copy. Changes to the copy stay in the attempt.
+This is useful when the worker does not keep a Go build cache between jobs.
+
+1. From the project root, copy the helper into a scripts directory and
+   commit it. It uses Python 3.9 or newer, Go and the system copy tools
+   on macOS or GNU/Linux.
+
+   ```sh
+   mkdir -p scripts
+   myce skill show scripts/go-cache-seed.py > scripts/go-cache-seed.py
+   ```
+2. On a trusted machine, from a reviewed commit, compile what the jobs build:
+
+   ```sh
+   python3 scripts/go-cache-seed.py pack .cache/gocache-linux-amd64.tar.gz -- go test -run '^$' ./...
+   ```
+
+   Use the same toolchain, OS and architecture as the target workers and the
+   same build flags as the job, such as `-race` or `CGO_ENABLED`. Make one seed
+   per target. `pack` prints the `shared_inputs` block and the `--tree` digest.
+3. Keep the seed out of Git (ignore `.cache/`). Declare it in the entry with
+   its digest and wrap the command:
+
+   ```yaml
+   entries:
+     test-linux-amd64:
+       class: test
+       targets: [{os: linux, arch: amd64, platform: cpu}]
+       advanced: {disk: {min_scratch_bytes: M}}
+       run:
+         command: [python3, scripts/go-cache-seed.py, exec, --tree, TREE_SHA256,
+                   --bytes, "M", --, go, test, -count=1, ./...]
+       shared_inputs:
+         gocache: {local: .cache/gocache-linux-amd64.tar.gz, sha256: ARCHIVE_SHA256,
+                   size_bytes: N, archive: tar.gz, unpacked_bytes: M}
+   ```
+
+   Use the printed unpacked size for `M`. Raise the scratch minimum to
+   include additional build and test space when needed. The wrapper
+   checks the size before copying. `myce run --entry` uploads the file and refuses a
+   file whose digest differs. A seed on the NAS uses `nas: PATH` in place of
+   `local`. Each seed requires its exact OS and architecture. With a local archive, [smoke](adapter.md#smoke-test-the-frozen-source)
+   unpacks the seed under the same byte limit as a worker.
+
+Each attempt verifies and copies the seed.
+
+- The worker verifies the archive's SHA-256 and unpacks it once per host.
+  `exec` copies it into `$MYCE_SCRATCH_DIR/go-build`. It uses APFS clones on
+  macOS and reflinks on Linux filesystems that support them, and copies
+  otherwise. The copy is removed with the attempt.
+- `exec` checks every file in its private copy against `--tree` before it runs
+  the command. A missing, added, changed or symlinked entry exits 3 without
+  running the command. Always point Go at the private copy. Writing to the
+  shared input can break verification for subsequent jobs.
+- A seed for another Go version, OS or architecture leaves the cache empty
+  and says so on stderr. The build still runs, uncached.
+- Seeds never hold test results (`pack` adds `-count=1`), so tests always run.
+- `exec` adds `-trimpath` to `GOFLAGS`, which `pack` also uses. Go then keys
+  packages by module path and version instead of their folder, so the seed
+  matches in every attempt folder and other projects' builds. A build without
+  `-trimpath` matches nothing in the seed.
+
+Anyone who can produce a seed can put compiled code into your builds. Pack
+only on trusted machines from reviewed commits. Repack when the Go version,
+native libraries or dependencies change. Without clone support, allow scratch
+for both the copy and the build. Seed packing and reuse require Linux or macOS.
 
 ## Command environment and native library precedence
 

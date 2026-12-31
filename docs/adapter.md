@@ -247,7 +247,7 @@ with `myce result JOB_ID --out DIR`.
 An entry uses the adapter's project. For a one-off command, use
 `myce run --project PROJECT -- CMD` to look up the receiver in its registered
 project. Without `--project`, a command in a checkout uses
-[the checkout's project](../skills/mycelium/references/submit.md#run-a-project-command),
+[the checkout's project](jobs.md#one-line-commands),
 and one outside a checkout uses `default`.
 Use `--output NAME` to make a file available to
 `myce result`. When you need to wait in the current shell, `myce run --wait`
@@ -317,7 +317,9 @@ no fleet token.
 
 ## Write an extension
 
-New integrations use adapter entries with `variants`.
+New integrations use adapter entries with `variants`. A variant using only
+bundled scripts and installed tools can omit its environment and list those
+executables in `needs.tools`. The qualification check still runs.
 An existing extension folder names its work by the extension's own name
 (`extension:NAME`), with one native implementation per target, each qualified
 against a recorded baseline before it gets real work. Each variant has its own
@@ -372,6 +374,15 @@ must satisfy `|actual - expected| <= absolute + relative * |expected|`.
 `platform_baselines.PLATFORM.KEY` records a different baseline per backend.
 Never fabricate a baseline or widen an allowance to pass.
 
+### Smoke-test the frozen source
+
+`myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- CMD`
+stages the job's source and inputs in a temporary directory and runs the
+command offline. To check a locked environment, pass `--package-cache DIR`
+before the adapter path. Populate the relevant cache in `DIR/npm`,
+`DIR/uv` or `DIR/pixi` first. Put uv-managed interpreters in
+`DIR/python`. Missing packages fail the check.
+
 ## Install and qualify
 
 On the worker, with its queue running:
@@ -398,7 +409,13 @@ unversioned pass at first use because the old receipt omitted which
 comparison ran. Earlier failures still require an explicit recheck.
 A check job submitted with
 `extension_check` keeps its own declared inputs as check data.
-`myce portability --extension NAME@VERSION` lists uncovered targets.
+`myce portability --extension NAME@VERSION --project PROJECT --summary`
+lists uncovered targets. For a missing check, use the reported command and
+match the host and accelerator ordinal against `myce status --sections machines`.
+Run it on an available device with a fresh key. Reuse that key if the reply
+is lost. Check missing tools on the worker's PATH or supply them with the
+variant. Production [parity](scheduling.md#production-approval-by-kind-of-machine)
+requires a comparison of actual job outputs after native qualification.
 
 Jobs then name the extension, not a command:
 
