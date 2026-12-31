@@ -1277,8 +1277,9 @@ first, regardless of free space. A file qualifies when its NAS copy has been
 checked and aged for 30 minutes, nothing holds it, and at least 30 minutes
 have passed since it was last named or uploaded. The queue accepts a
 checkpoint only once each part is on its own disk. It keeps the previous
-generation if a part cannot be brought back or there is insufficient
-local space. A bad NAS copy triggers a fresh upload. If a final
+generation until the worker uploads every missing local part. When
+the queue keeps refusing checkpoint uploads, job status and `myce wait`
+show the reason and the age of the last accepted save. If a final
 publication stops making progress, the worker releases the attempt
 and uses the last accepted save if the job resumes. A visiting queue
 follows the owners' storage rules. When local space falls below

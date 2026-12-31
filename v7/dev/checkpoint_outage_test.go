@@ -3,6 +3,7 @@
 package dev
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -27,8 +30,12 @@ import (
 )
 
 func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
-	for _, mode := range []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload"} {
+	for _, mode := range []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "legacy worker"} {
 		t.Run(mode, func(t *testing.T) {
+			legacy := os.Getenv("MYCE_CHECKPOINT_LEGACY_TEST")
+			if mode == "legacy worker" && legacy == "" {
+				t.Skip("set MYCE_CHECKPOINT_LEGACY_TEST to a test binary built from the previous release")
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			must := func(err error) {
@@ -64,10 +71,11 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			opts := api.Options{Token: "test"}
 			n, err := NewQueue(QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: clock, API: opts})
 			must(err)
-			defer n.Close()
+			closeQueue := sync.OnceValue(n.Close)
+			defer closeQueue()
 			files.WithDiskUsage(func(string) (uint64, uint64, error) { return free.Load(), total, nil })(n.store)
 			cold := n.store.WithColdTier(share, "", 1, n.Queue, coldClock, nil)
-			if mode != "slow upload" && mode != "local offline" {
+			if mode != "local offline" {
 				must(n.Blobs.Put(ctx, strings.NewReader(payload), ref))
 				coldCtx, stopCold := context.WithCancel(ctx)
 				coldDone := make(chan struct{})
@@ -91,7 +99,7 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 				must(os.WriteFile(filepath.Join(share, blob), []byte(strings.Repeat("y", partSize)), 0600))
 			}
 			var final atomic.Bool
-			var attempts atomic.Int32
+			var attempts, uploads atomic.Int32
 			var detached sync.Once
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if final.Load() && r.Method+" "+r.URL.Path == contract.RouteCheckpoint {
@@ -104,6 +112,9 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 						})
 					}
 				}
+				if final.Load() && r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/"+ref.SHA256) {
+					uploads.Add(1)
+				}
 				n.Handler.ServeHTTP(w, r)
 			}))
 			defer srv.Close()
@@ -115,22 +126,38 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 				StateRoot: filepath.Join(worker, "state"), CacheRoot: filepath.Join(worker, "cache")}
 			var uploadHTTP *http.Client
 			grace := "8s"
-			if mode == "slow upload" {
+			if mode == "slow upload" || mode == "capacity" {
 				grace = "2s"
+			}
+			if mode == "slow upload" {
 				uploadHTTP = &http.Client{Transport: slowCheckpointUpload{digest: ref.SHA256}}
 			}
+			cfgJSON, err := json.Marshal(node)
+			must(err)
 			go func() {
+				if mode == "legacy worker" {
+					cmd := exec.CommandContext(ctx, legacy, "-test.run=^TestCheckpointLegacyWorker$")
+					cmd.Env = append(os.Environ(), "MYCE_CHECKPOINT_TEST_NODE="+string(cfgJSON))
+					cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+					out, err := cmd.CombinedOutput()
+					if err != nil {
+						err = fmt.Errorf("legacy worker: %w: %s", err, out)
+					}
+					done <- err
+					return
+				}
 				done <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: files.NewTransfer(srv.URL, opts.Token, uploadHTTP),
 					Prober: probe.Fake(4, 16, nil), Clock: clock, Version: Version, disposable: true})
 			}()
-			defer func() {
+			stop := sync.OnceFunc(func() {
 				cancel()
 				for range 2 {
 					if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 						t.Error(err)
 					}
 				}
-			}()
+			})
+			defer stop()
 
 			marker := func(gen int, data string) string {
 				p, err := json.Marshal(map[string]any{"protocol": contract.CheckpointProtocolFiles, "myce_checkpoint": map[string]any{
@@ -139,8 +166,14 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 				return string(p)
 			}
 			want := int64(2)
-			if mode == "outage" || mode == "capacity" {
+			if mode == "capacity" {
 				want = 1
+			}
+			runningSave := ""
+			if mode == "capacity" {
+				free.Store(floor + 10<<10)
+				runningSave = `while [ ! -f .myce-accepted.json ]; do sleep 0.1; done
+save`
 			}
 			command := fmt.Sprintf(`
 set -eu
@@ -154,15 +187,15 @@ save() {
   head -c %d /dev/zero | tr '\000' x > generation-2/state
   printf '%%s' '%s' > generation.tmp
   mv generation.tmp generation.json
-  exit 0
 }
-trap save TERM
+trap 'save; exit 0' TERM
 mkdir -p generation-1
 printf '%%s' '%s' > generation-1/state
 printf '%%s' '%s' > generation.tmp
 mv generation.tmp generation.json
+%s
 while true; do sleep 1; done
-`, want, partSize, marker(2, payload), previous, marker(1, previous))
+`, want, partSize, marker(2, payload), previous, marker(1, previous), runningSave)
 			job, err := c.Submit(ctx, contract.Spec{Name: "checkpoint worker", Project: "test", Run: contract.RunSpec{Command: []string{"sh", "-c", command}},
 				Resumable: true, CheckpointPolicy: "local_files", CheckpointGrace: grace}, "")
 			must(err)
@@ -176,8 +209,23 @@ while true; do sleep 1; done
 				job = readJob()
 				return job.State == contract.StateRunning && job.Progress == 1
 			})
-			if want == 1 {
-				free.Store(floor + 10<<10)
+			if mode == "capacity" {
+				wait("the running checkpoint warning", func() bool {
+					job = readJob()
+					return job.State == contract.StateRunning && strings.Contains(job.CheckpointWarning, "above the disk floor") &&
+						strings.Contains(job.CheckpointWarning, "Last accepted checkpoint was")
+				})
+				var status, notices bytes.Buffer
+				connection := []string{"--queue", srv.URL, "--token", opts.Token, "--joining-file", ""}
+				if code := cli.Main(append([]string{"status", job.ID}, connection...), strings.NewReader(""), &status, &notices); code != 0 ||
+					!strings.Contains(status.String(), "above the disk floor") {
+					t.Fatalf("status exit %d: %s %s", code, &status, &notices)
+				}
+				notices.Reset()
+				if code := cli.Main(append([]string{"wait", job.ID, "--timeout", "3s"}, connection...), strings.NewReader(""), io.Discard, &notices); code != 3 ||
+					strings.Count(notices.String(), "above the disk floor") != 1 {
+					t.Fatalf("wait exit %d: %s", code, &notices)
+				}
 			}
 			if mode == "local offline" {
 				must(os.Rename(share, offline))
@@ -192,11 +240,8 @@ while true; do sleep 1; done
 				job = readJob()
 				return job.State == contract.StatePaused && job.ReleaseConfirmed
 			})
-			if job.Progress != want || attempts.Load() == 0 {
+			if job.Progress != want || mode != "capacity" && attempts.Load() == 0 {
 				t.Fatalf("paused with generation %d after %d final publications, want %d", job.Progress, attempts.Load(), want)
-			}
-			if mode == "corrupt" && attempts.Load() < 2 {
-				t.Fatal("the worker never retried its final publication")
 			}
 			if mode == "capacity" {
 				if _, err := os.Stat(filepath.Join(root, blob)); !errors.Is(err, os.ErrNotExist) {
@@ -211,6 +256,25 @@ while true; do sleep 1; done
 			}
 			if mode != "outage" && mode != "local offline" {
 				must(os.Rename(share, offline))
+			}
+			if mode == "legacy worker" {
+				if attempts.Load() < 2 || uploads.Load() == 0 {
+					t.Fatalf("legacy worker made %d final publications and %d part uploads", attempts.Load(), uploads.Load())
+				}
+				markerRef := fileRef(marker(2, payload))
+				stop()
+				must(closeQueue())
+				cmd := exec.CommandContext(t.Context(), legacy, "-test.run=^TestCheckpointLegacyQueue$", "-test.v")
+				cmd.Env = append(os.Environ(), "MYCE_CHECKPOINT_TEST_DB="+filepath.Join(root, "queue.db"),
+					"MYCE_CHECKPOINT_TEST_NAS="+share, "MYCE_CHECKPOINT_TEST_JOB="+job.ID,
+					fmt.Sprintf("MYCE_CHECKPOINT_TEST_MARKER=%s/%d", markerRef.SHA256, markerRef.SizeBytes))
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("rollback read: %v: %s", err, out)
+				}
+				t.Logf("legacy worker published %d times and resent the part in %d PATCH requests", attempts.Load(), uploads.Load())
+				t.Log(string(out))
+				return
 			}
 			_, err = n.Queue.Resume(ctx, job.ID, contract.ResumeJobRequest{IfRevision: job.PauseRevision})
 			must(err)

@@ -459,6 +459,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	var endStates []contract.WaitState
 	var overflow string
 	var progress waitProgress
+	checkpointWarned := map[string]bool{}
 	open := map[string]contract.WaitState{}
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		if open[w.ID] = w; w.State.Terminal() {
@@ -473,6 +474,14 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		case contract.StateFailed, contract.StateCancelled:
 			endStates = append(endStates, w)
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
+		}
+		if w.CheckpointWarning == "" {
+			delete(checkpointWarned, w.ID)
+		} else if !checkpointWarned[w.ID] {
+			checkpointWarned[w.ID] = true
+			if err := progress.line(s.err, w.ID+" "+oneLine(w.CheckpointWarning)); err != nil {
+				return err
+			}
 		}
 		if !*verbose {
 			if f.NArg() == 1 {

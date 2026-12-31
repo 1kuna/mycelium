@@ -1065,7 +1065,7 @@ func TestColdPressureKeepsFilesBeingAcceptedAndInUse(t *testing.T) {
 	}
 	clock.Advance(coldMinAge)
 
-	release, err := s.HoldLocal(t.Context(), nil, []contract.FileRef{active})
+	release, _, err := s.HoldLocal(t.Context(), nil, []contract.FileRef{active})
 	if err != nil {
 		t.Fatal(err)
 	}

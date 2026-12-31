@@ -71,6 +71,27 @@ func WithFileStoreWait(ctx context.Context, notify func()) context.Context {
 	return context.WithValue(ctx, storeWaitKey{}, notify)
 }
 
+type checkpointRefusalKey struct{}
+
+// WithCheckpointRefusal observes storage refusals even while Put is retrying.
+// A nil refusal means the running publisher made it through publication.
+func WithCheckpointRefusal(ctx context.Context, notify func(*contract.APIError)) context.Context {
+	return context.WithValue(ctx, checkpointRefusalKey{}, notify)
+}
+
+func checkpointRefusal(ctx context.Context, api *contract.APIError) {
+	if notify, ok := ctx.Value(checkpointRefusalKey{}).(func(*contract.APIError)); ok {
+		notify(api)
+	}
+}
+
+func noteCheckpointRefusal(ctx context.Context, err error) {
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Status == http.StatusInsufficientStorage {
+		checkpointRefusal(ctx, api)
+	}
+}
+
 type uploadProgressKey struct{}
 
 // WithUploadProgress observes offsets reached while hashing and sending
@@ -426,6 +447,7 @@ func (t *transfer) putRef(ctx context.Context, f *os.File, ref contract.FileRef,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		noteCheckpointRefusal(ctx, err)
 		if !retryable(err) {
 			return err
 		}
@@ -547,9 +569,15 @@ func (t *transfer) sessionGone(ctx context.Context, p *pace, ref contract.FileRe
 	return offset, errPending
 }
 
+type localUploadKey struct{}
+
 // stored asks whether the queue holds the exact bytes.
 func (t *transfer) stored(ctx context.Context, p *pace, ref contract.FileRef) (bool, error) {
-	res, done, err := t.do(ctx, p, http.MethodHead, blobsPath+ref.SHA256, nil, 0, nil)
+	var headers map[string]string
+	if ctx.Value(localUploadKey{}) == true {
+		headers = map[string]string{localBlobHeader: "1"}
+	}
+	res, done, err := t.do(ctx, p, http.MethodHead, blobsPath+ref.SHA256, nil, 0, headers)
 	if err != nil {
 		return false, err
 	}

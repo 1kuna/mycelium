@@ -97,6 +97,7 @@ type attempt struct {
 	check           quiet // of the extension's check that runs now
 	checking        bool
 	checkpoint      *contract.FileCheckpoint
+	saveRefusal     string
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
 	settled         bool // the queue has the result
@@ -134,6 +135,9 @@ func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
 		Refused: a.refused, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	if r.Cause == nil && a.saveRefusal != "" && a.phase == contract.PhaseRunning {
+		r.Cause = &contract.Cause{Class: "host", Operation: "checkpoint", Code: contract.CauseCheckpointRefused, Reason: a.saveRefusal}
+	}
 	r.CanMove, r.StaysWhy = a.leaving()
 	if a.live() && a.stop == nil {
 		r.Priority = cmp.Or(a.priority, "normal")
@@ -1684,6 +1688,30 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			if !w.awaitBound(ctx) {
 				return
 			}
+			var first time.Time
+			delay := min(time.Minute, w.finalSaveGrace(a))
+			ctx = files.WithCheckpointRefusal(ctx, func(api *contract.APIError) {
+				message := ""
+				if api == nil {
+					first = time.Time{}
+				} else {
+					now := w.clock.Now()
+					if first.IsZero() {
+						first = now
+					}
+					if now.Sub(first) < delay {
+						return
+					}
+					message = api.Message
+				}
+				w.mu.Lock()
+				changed := a.saveRefusal != message
+				a.saveRefusal = message
+				w.mu.Unlock()
+				if changed {
+					w.poke()
+				}
+			})
 			if err := a.pub.Run(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: %v: checkpoint publisher: %v", a.ref, err)
 			}
@@ -1969,6 +1997,7 @@ func (w *worker) publishFinal(a *attempt, result *contract.AttemptResult) bool {
 	defer stop()
 	requeues := result.Outcome == contract.OutcomePlanned || result.Outcome == contract.OutcomeHostFault
 	var blocked *contract.APIError
+	ctx = files.WithCheckpointRefusal(ctx, func(api *contract.APIError) { blocked = api })
 	for {
 		err := w.retryContext(ctx, a, func() error {
 			err := a.pub.Final(ctx)

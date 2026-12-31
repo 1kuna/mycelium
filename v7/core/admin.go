@@ -960,6 +960,18 @@ func (q *Queue) NeedsLocalFile(sha string) bool {
 	return false
 }
 
+// CheckpointNeedsUpload reports a part that a worker was asked to resend.
+func (q *Queue) CheckpointNeedsUpload(sha string) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	for _, a := range q.attempts {
+		if a.EndedAt == nil && slices.ContainsFunc(a.Sending, func(ref contract.FileRef) bool { return ref.SHA256 == sha }) {
+			return true
+		}
+	}
+	return false
+}
+
 // held is every file a live job, attempt or extension holds, and the outputs
 // of every live fan-out parent's finished pieces. Caller holds q.mu.
 func (q *Queue) held() map[string]bool {

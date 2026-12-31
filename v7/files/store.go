@@ -42,6 +42,7 @@ type Store struct {
 	floor      uint64          // 0 = the volume's measured Floor
 	stored     func(contract.FileRef) error
 	liveFile   func(string) bool
+	needLocal  func(string) bool
 	refused    func(stage, remedy string, bytes uint64)
 	reused     func(context.Context, contract.FileRef) (bool, error)
 	disk       func(string) (free, total uint64, err error)
@@ -84,6 +85,11 @@ func OnStored(fn func(contract.FileRef) error) StoreOption { return func(st *Sto
 // KeepLiveFiles reports files the queue needs locally until a job releases them.
 func KeepLiveFiles(needed func(string) bool) StoreOption {
 	return func(s *Store) { s.liveFile = needed }
+}
+
+// RequireLocalUpload marks missing parts an older checkpoint publisher will resend.
+func RequireLocalUpload(needed func(string) bool) StoreOption {
+	return func(s *Store) { s.needLocal = needed }
 }
 
 // OnCapacityRefused records requests rejected at the file-store floor.
@@ -213,10 +219,17 @@ func checkedBlob(f *os.File, size int64) (*os.File, os.FileInfo, bool, error) {
 
 func (s *Store) find(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
 	f, info, gone, err := s.openLocal(sha, size)
-	if f != nil || gone || err != nil || s.cold == nil {
+	if f != nil || gone || err != nil {
 		return f, info, gone, err
 	}
-	f, info, err = s.cold.find(sha, size)
+	return s.findCold(sha, size)
+}
+
+func (s *Store) findCold(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+	if s.cold == nil {
+		return nil, nil, false, nil
+	}
+	f, info, err := s.cold.find(sha, size)
 	// A local publication or expiry may have landed during a share read.
 	if local, stat, expired, localErr := s.openLocal(sha, size); local != nil || expired || localErr != nil {
 		if f != nil {
@@ -367,16 +380,11 @@ func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileR
 	return s.place(ctx, ref, tmp, mode)
 }
 
-// HoldLocal brings back any missing file and holds its publication lock
-// until the queue records the checkpoint. Already local bytes take
-// only a metadata check. A queue barred from keeping the files refuses
-// the checkpoint.
-func (s *Store) HoldLocal(ctx context.Context, owners map[string]int, refs []contract.FileRef) (func(), error) {
+// HoldLocal checks local bytes and excludes reclamation until the queue
+// records the checkpoint. Missing parts are returned for the worker to upload.
+func (s *Store) HoldLocal(ctx context.Context, owners map[string]int, refs []contract.FileRef) (func(), []contract.FileRef, error) {
 	if s.mayStay != nil && !s.mayStay(owners) {
-		return nil, checkpointStaysHome()
-	}
-	if s.cold == nil && s.liveFile == nil {
-		return func() {}, nil
+		return nil, nil, checkpointStaysHome()
 	}
 	slices.SortFunc(refs, func(a, b contract.FileRef) int { return strings.Compare(a.SHA256, b.SHA256) })
 	releases := make([]func(), 0, len(refs))
@@ -385,98 +393,49 @@ func (s *Store) HoldLocal(ctx context.Context, owners map[string]int, refs []con
 			unlock()
 		}
 	}
+	var absent []contract.FileRef
 	for i, ref := range refs {
-		if i > 0 && refs[i-1].SHA256 == ref.SHA256 {
-			if refs[i-1] != ref {
-				release()
-				return nil, ErrIntegrity
-			}
+		if !validRef(ref) || i > 0 && refs[i-1].SHA256 == ref.SHA256 && refs[i-1] != ref {
+			release()
+			return nil, nil, ErrIntegrity
+		}
+		if i > 0 && refs[i-1] == ref {
 			continue
 		}
 		if s.mayStay != nil && s.whose != nil {
 			previous, err := s.whose(ref.SHA256, "")
 			if err != nil {
 				release()
-				return nil, err
+				return nil, nil, err
 			}
 			if !s.mayStay(previous) {
 				release()
-				return nil, checkpointStaysHome()
+				return nil, nil, checkpointStaysHome()
 			}
 		}
-		unlock, err := s.holdLocal(ctx, ref)
+		unlock, err := s.lockPublication(ctx, ref.SHA256)
 		if err != nil {
 			release()
-			return nil, err
+			return nil, nil, err
 		}
 		releases = append(releases, unlock)
-	}
-	return release, nil
-}
-
-func (s *Store) holdLocal(ctx context.Context, ref contract.FileRef) (func(), error) {
-	if !validRef(ref) {
-		return nil, ErrIntegrity
-	}
-	unlock, err := s.lockPublication(ctx, ref.SHA256)
-	if err != nil {
-		return nil, err
-	}
-	f, _, gone, err := s.openLocal(ref.SHA256, ref.SizeBytes)
-	if f != nil {
-		if err := f.Close(); err != nil {
-			unlock()
-			return nil, err
+		if found, err := s.presentLocal(ref.SHA256, ref.SizeBytes); err != nil {
+			release()
+			return nil, nil, err
+		} else if !found {
+			absent = append(absent, ref)
 		}
-		return unlock, nil
 	}
-	unlock()
-	if err != nil {
-		return nil, err
+	if len(absent) != 0 {
+		release()
+		return nil, absent, nil
 	}
-	if gone {
-		return nil, unavailable()
-	}
-	if err := s.restoreLocal(ctx, ref); err != nil {
-		return nil, err
-	}
-	unlock, err = s.lockPublication(ctx, ref.SHA256)
-	if err != nil {
-		return nil, err
-	}
-	f, _, _, err = s.openLocal(ref.SHA256, ref.SizeBytes)
-	if f == nil {
-		unlock()
-		if err != nil {
-			return nil, err
-		}
-		return nil, unavailable()
-	}
-	if err := f.Close(); err != nil {
-		unlock()
-		return nil, err
-	}
-	return unlock, nil
+	return release, nil, nil
 }
 
 func checkpointStaysHome() error {
 	return &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStaysHome,
 		Message: "this checkpoint needs a local copy at a queue allowed to keep its files"}
-}
-
-func (s *Store) restoreLocal(ctx context.Context, ref contract.FileRef) error {
-	if c := s.cold; c != nil {
-		f, info, err := c.find(ref.SHA256, ref.SizeBytes)
-		if err == nil && f != nil {
-			err = s.putVerified(ctx, contextReader{ctx, f}, ref, returnBlob)
-			f.Close()
-			if !errors.Is(err, ErrIntegrity) {
-				return err
-			}
-			c.rejectColdCopy(blobFile(ref), info)
-		}
-	}
-	return s.fetchKept(ctx, ref)
 }
 
 // locallyHeld runs under the placement lock, which orders the final unlink

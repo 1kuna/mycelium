@@ -175,24 +175,7 @@ func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, error) {
 		// to distinguish a lost cold copy from an unknown digest.
 		return nil, nil, unavailable()
 	}
-	if rotten := c.copies.get(sha).rotten; rotten != nil && sameCopy(rotten, info) {
-		f.Close()
-		return nil, nil, unavailable()
-	}
 	return f, info, nil
-}
-
-// rejectColdCopy also handles a bad replacement of a previously checked
-// copy. Confirm that the failed inode is still at the share's name.
-func (c *ColdTier) rejectColdCopy(file storedFile, failed fs.FileInfo) {
-	root, err := c.openShare()
-	if err != nil {
-		return
-	}
-	defer root.Close()
-	if current, err := c.shared(root, file); err == nil && current != nil && sameCopy(failed, current) {
-		c.recheck(file, current, nil)
-	}
 }
 
 func openColdBlob(root *os.Root, sha string, size int64) (*os.File, os.FileInfo, error) {

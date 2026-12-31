@@ -127,8 +127,14 @@ func broken(err error) bool {
 // attempt is no longer current (contract.ErrStale), which it returns.
 func (p *publisher) Run(ctx context.Context) error {
 	for {
-		if err := p.publish(ctx, false); errors.Is(err, contract.ErrStale) {
+		err := p.publish(ctx, false)
+		if errors.Is(err, contract.ErrStale) {
 			return err
+		}
+		if err == nil {
+			checkpointRefusal(ctx, nil)
+		} else {
+			noteCheckpointRefusal(ctx, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -182,6 +188,7 @@ func (p *publisher) Retain(ctx context.Context) {
 func (p *publisher) publish(ctx context.Context, final bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	ctx = context.WithValue(ctx, localUploadKey{}, true)
 	p.recordAccepted() // what an earlier poll had no room for
 	mf, err := confine.Open(p.dir, contract.CheckpointMarker)
 	switch {

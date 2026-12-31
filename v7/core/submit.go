@@ -547,12 +547,12 @@ func (q *Queue) checkHeld(ctx context.Context, field string, s contract.Spec, fi
 }
 
 // holdLocal secures the checkpoint parts before the decision that names them.
-func (q *Queue) holdLocal(ctx context.Context, s contract.Spec, files contract.FileManifest) (func(), error) {
+func (q *Queue) holdLocal(ctx context.Context, s contract.Spec, files contract.FileManifest) (func(), []contract.FileRef, error) {
 	b, ok := q.cfg.Blobs.(interface {
-		HoldLocal(context.Context, map[string]int, []contract.FileRef) (func(), error)
+		HoldLocal(context.Context, map[string]int, []contract.FileRef) (func(), []contract.FileRef, error)
 	})
 	if !ok || len(files) == 0 {
-		return func() {}, nil
+		return func() {}, nil, nil
 	}
 	return b.HoldLocal(ctx, s.FileOwners(), refs(files))
 }
