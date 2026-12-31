@@ -135,6 +135,8 @@ type Job struct {
 	ResumeFiles     *FileCheckpoint  `json:"resume_files,omitempty"`
 	Checkpoint      string           `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it
 
+	CheckpointNotices []string `json:"checkpoint_notices,omitempty"`
+
 	Pause         *JobPause `json:"pause,omitempty"`
 	PauseRevision uint64    `json:"pause_revision"`
 

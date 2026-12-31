@@ -60,6 +60,43 @@ type publisher struct {
 	refused       int64                     // newest generation found invalid; never retried
 	seen          os.FileInfo
 	missingFile   string // a running save waits here before sending anything else
+
+	pending   *checkpointUpload // current upload, across retries of the same marker
+	abandoned *checkpointUpload // pending at exit, replaced by the final save
+}
+
+type checkpointUpload struct {
+	generation int64
+	marker     contract.FileRef
+	files      contract.FileManifest
+	confirmed  map[contract.FileRef]bool
+}
+
+// CheckpointNotices reports saves still outstanding after final publication.
+// Count only complete files the transfer confirmed. The contents may still
+// be unreferenced in the store, and a partial blob cannot restore a file.
+func (p *publisher) CheckpointNotices() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var notices []string
+	for _, upload := range []*checkpointUpload{p.abandoned, p.pending} {
+		if upload == nil {
+			continue
+		}
+		var stored int
+		var total, confirmed uint64
+		for _, ref := range upload.files {
+			total = contract.AddBytes(total, uint64(ref.SizeBytes))
+			if upload.confirmed[ref] {
+				stored++
+				confirmed = contract.AddBytes(confirmed, uint64(ref.SizeBytes))
+			}
+		}
+		notices = append(notices, fmt.Sprintf(
+			"Checkpoint generation %d had no confirmed acceptance. Upload confirmed %d of %d files (%d of %d bytes) in storage.",
+			upload.generation, stored, len(upload.files), confirmed, total))
+	}
+	return notices
 }
 
 // NewPublisher returns the publisher for attempt ref's checkpoint folder
@@ -223,12 +260,20 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		}
 	}
 	p.missingFile = ""
+	want := contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
+	if p.pending == nil || p.pending.marker != want {
+		// A replacement picked up by Run is routine. Only the handoff
+		// to Final can leave a still-pending older upload worth reporting.
+		if final && p.pending != nil && p.pending.generation < gen {
+			p.abandoned = p.pending
+		}
+		p.pending = &checkpointUpload{generation: gen, marker: want, files: m.Body.Files, confirmed: make(map[contract.FileRef]bool)}
+	}
 	if !final {
 		if err := writeAtomicMode(filepath.Join(p.dir, contract.CheckpointSending), data, checkpointStatusMode); err != nil {
 			return err
 		}
 	}
-	want := contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
 	if contract.ProgramCheckpoint(gen, m.Body.Files) {
 		sending := []contract.FileRef{want}
 		for _, r := range m.Body.Files {
@@ -250,6 +295,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	}
 	for name, want := range m.Body.Files {
 		if p.holds[want] {
+			p.pending.confirmed[want] = true
 			continue
 		}
 		got, err := p.put(ctx, name)
@@ -269,6 +315,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 			}
 			return err
 		}
+		p.pending.confirmed[want] = true
 	}
 	ack, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
@@ -292,6 +339,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		p.acceptedFiles = m.Body.Files
 	}
 	p.acknowledge(gen, markerRef, m.Body.Files)
+	p.pending = nil
 	return nil
 }
 
