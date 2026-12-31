@@ -106,7 +106,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if o.Project != nil && (*o.Project == "" || *o.Project != p.Project) {
 		return nil, refusal(64, fmt.Sprintf("--project must match the adapter project %q", p.Project))
 	}
-	if err := checkCredentialArgs(o.Args); err != nil {
+	if err := CheckCredentialArgs(o.Args); err != nil {
 		return nil, refusal(64, "entry_invalid: "+err.Error())
 	}
 	if o.Supersedes != nil {

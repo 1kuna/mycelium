@@ -598,11 +598,17 @@ The new code is `v7/standby`, `ship.go` and `seal.go` in `v7/store`, and parts o
 
 ## The fault test
 
-`v7/standby/lab` runs queue members on one Linux host. Use `myce run` for the
-build and lab, with user namespaces, FUSE for `cuts`, and a size-limited scratch
-volume that is discarded when the job ends. `gen -files 3450` creates the large
-synthetic database. Give `bench` and `cuts` its `queue/queue.db` via `-db` and a
-fresh scratch directory via `-root` for each run.
+`v7/standby/lab` runs queue members on one Linux host with user namespaces
+and FUSE for `cuts`. Use the saved entries to run the lab with synthetic data and
+discard its scratch files afterward.
+
+- `myce run --summary --entry mycelium-lab-failover-cuts` runs one cut in a
+  size-limited tmpfs. To select a different case or dataset, append
+  `-- JOBS FILES ROUNDS ONLY [RATE]`.
+- `myce run --summary --entry mycelium-lab-failover-namespace` checks restart
+  while the home queue has no vote.
+- `myce run --summary --entry mycelium-lab-failover-bench -- bench -modes standby -for 20s`
+  measures submission gaps with the larger synthetic database.
 
 `bench` reports the longest gap between confirmed submissions. Its synthetic
 workers receive start instructions without launching commands. `cuts` checks
