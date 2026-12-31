@@ -8,8 +8,8 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"mycelium/v7/api"
@@ -592,76 +592,83 @@ func TestStandalonePrefetchInputs(t *testing.T) {
 func TestPrefetchChecksCommittedFences(t *testing.T) {
 	for _, name := range []string{"cancel", "worker replacement", "policy change", "standby save replacement"} {
 		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				e := newEnv(t)
-				e.q.planMu.Lock()
-				defer e.q.planMu.Unlock()
-				job := e.submit(spec("true"))
-				report := workerReport()
-				_, err := e.q.Checkin(t.Context(), report)
-				must(t, err)
-				r := contract.PrefetchRequest{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Job: job.ID}
-				e.q.mu.Lock()
-				if name == "standby save replacement" {
-					j := e.q.jobs[job.ID]
-					j.Checkpoint = &store.Checkpoint{Program: true, Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}
-					e.q.standbySaves = map[string]*store.Checkpoint{job.ID: j.Checkpoint}
-					r.Job += "@1"
+			e := newEnv(t)
+			e.q.planMu.Lock()
+			defer e.q.planMu.Unlock()
+			job := e.submit(spec("true"))
+			report := workerReport()
+			_, err := e.q.Checkin(t.Context(), report)
+			must(t, err)
+			r := contract.PrefetchRequest{Machine: report.Machine, Session: report.Session, Ledger: report.Ledger, Job: job.ID}
+			e.q.mu.Lock()
+			if name == "standby save replacement" {
+				j := e.q.jobs[job.ID]
+				j.Checkpoint = &store.Checkpoint{Program: true, Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}
+				e.q.standbySaves = map[string]*store.Checkpoint{job.ID: j.Checkpoint}
+				r.Job += "@1"
+			}
+			e.q.plan.Prefetch = map[string]string{report.Machine: r.Job}
+			e.q.mu.Unlock()
+			_, err = e.q.FetchPrefetch(t.Context(), r)
+			must(t, err)
+			base := e.q.eventCursor()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			stream, err := e.q.Events(ctx, base)
+			must(t, err)
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			e.q.db.Subscribe(func(store.Commit) { <-resume })
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				switch name {
+				case "cancel":
+					_, err = e.q.Cancel(t.Context(), job.ID)
+				case "worker replacement":
+					report.Session, report.PreviousSession = "replacement", report.Session
+					_, err = e.q.Checkin(t.Context(), report)
+				case "policy change":
+					_, err = e.q.SetPolicy(t.Context(), []byte("version: 1\nprojects: {p: {allowed_machines: [peer]}}\n"), 0)
+				case "standby save replacement":
+					e.q.mu.Lock()
+					err = e.q.tx(func(w *txn) error {
+						w.job(job.ID).Checkpoint = &store.Checkpoint{Program: true, Generation: 2, Files: contract.FileManifest{contract.ProgramPart(2, 0): ref(2)}}
+						return nil
+					})
+					e.q.mu.Unlock()
 				}
-				e.q.plan.Prefetch = map[string]string{report.Machine: r.Job}
-				e.q.mu.Unlock()
-				_, err = e.q.FetchPrefetch(t.Context(), r)
-				must(t, err)
-				base := e.q.eventCursor()
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				stream, err := e.q.Events(ctx, base)
-				must(t, err)
-				resume := make(chan struct{})
-				e.q.db.Subscribe(func(store.Commit) { <-resume })
-				returned := false
-				go func() {
-					switch name {
-					case "cancel":
-						_, err = e.q.Cancel(t.Context(), job.ID)
-					case "worker replacement":
-						report.Session, report.PreviousSession = "replacement", report.Session
-						_, err = e.q.Checkin(t.Context(), report)
-					case "policy change":
-						_, err = e.q.SetPolicy(t.Context(), []byte("version: 1\nprojects: {p: {allowed_machines: [peer]}}\n"), 0)
-					case "standby save replacement":
-						e.q.mu.Lock()
-						err = e.q.tx(func(w *txn) error {
-							w.job(job.ID).Checkpoint = &store.Checkpoint{Program: true, Generation: 2, Files: contract.FileManifest{contract.ProgramPart(2, 0): ref(2)}}
-							return nil
-						})
-						e.q.mu.Unlock()
-					}
-					returned = true
-				}()
-				synctest.Wait()
-				select {
-				case event := <-stream.Events:
-					if event.Seq <= base || returned {
-						t.Errorf("event did not precede the mutation reply: %+v, returned=%t", event, returned)
-					}
-				default:
-					t.Error("the durable change was not visible in the event stream")
+				done <- err
+			}()
+			select {
+			case event := <-stream.Events:
+				if event.Seq <= base {
+					t.Fatalf("wrong durable change: %+v", event)
 				}
-				_, pendingErr := e.q.FetchPrefetch(t.Context(), r)
-				close(resume)
-				synctest.Wait()
-				if !errors.Is(pendingErr, contract.ErrStale) {
-					t.Errorf("old hint after the durable event but before publication: %v", pendingErr)
+			case err := <-done:
+				t.Fatalf("the mutation returned before its durable event: %v", err)
+			case <-ctx.Done():
+				t.Fatal("the durable change was not visible in the event stream")
+			}
+			read := make(chan error, 1)
+			go func() {
+				_, err := e.q.FetchPrefetch(ctx, r)
+				read <- err
+			}()
+			select {
+			case err := <-read:
+				if !errors.Is(err, contract.ErrStale) {
+					t.Errorf("old hint after the durable event but before publication: %v", err)
 				}
-				if !returned {
-					t.Fatal("writer did not finish publishing")
-				}
-				must(t, err)
-				if _, err := e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
-					t.Fatalf("old hint after %s: %v", name, err)
-				}
-			})
+			case <-ctx.Done():
+				t.Error("prefetch waited for memory publication")
+			}
+			release()
+			must(t, <-done)
+			if _, err := e.q.FetchPrefetch(t.Context(), r); !errors.Is(err, contract.ErrStale) {
+				t.Fatalf("old hint after %s: %v", name, err)
+			}
 		})
 	}
 }
