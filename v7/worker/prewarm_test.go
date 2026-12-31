@@ -1138,6 +1138,7 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 	} {
 		h := newHarness(t)
 		w := h.w
+		w.cfg.Node.SetupPermits = 4
 		entered := make(chan struct{}, 4)
 		w.cfg.Envs = stalledEnvs{entered: entered}
 		h.prober.set(func(s *contract.Sample) {
