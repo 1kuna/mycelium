@@ -638,9 +638,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
 		return err
 	}
-	for id, j := range q.jobs {
+	for _, j := range q.jobs {
 		if !pipelineTask(j) {
-			q.compile(id, j.Spec)
+			q.compile(j)
 		}
 	}
 	return nil
@@ -649,8 +649,10 @@ func (q *Queue) load(tx *store.Tx) error {
 // compile runs the variant compiler for job id. A spec it refuses after
 // submission (an extension since removed, an imported job missing what v7
 // needs) has no variants. The next tick settles the queued job as failed.
-func (q *Queue) compile(id string, s contract.Spec) {
+func (q *Queue) compile(j *store.Job) {
+	id, s := j.ID, j.Spec
 	v, err := q.cfg.Variants(s, q.extensionFor(s))
+	environment.ApplyLockTargets(v, j.LockTargets)
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
 	}
@@ -1037,7 +1039,7 @@ func (w *txn) install() {
 			delete(q.specRefusals, id)
 		} else {
 			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || w.before[id] == "") {
-				q.compile(id, j.Spec)
+				q.compile(j)
 			}
 			q.jobs[id] = j
 		}

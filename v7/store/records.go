@@ -41,6 +41,9 @@ type Job struct {
 	Fingerprint          string            `json:"fingerprint,omitempty"`
 	Notify               string            `json:"notify,omitempty"` // completion target (--notify)
 
+	// LockTargets is frozen during admission. Old jobs have no inferred restriction.
+	LockTargets []contract.ExecutionTarget `json:"lock_targets,omitempty"`
+
 	Attempt         int       `json:"attempt"`                // current attempt
 	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
 	Starts          int       `json:"starts"`

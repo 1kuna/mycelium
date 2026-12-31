@@ -50,6 +50,12 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return "its worker does not support resident stages", ""
 	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
 		return "its locked Pixi Node layer does not cover this system", ""
+	case !v.AllowsLockTarget(v.Target.On(lane.Kind)):
+		system := lane.Kind.OS + "/" + lane.Kind.Arch
+		if v.Environment.Backend == "pixi" {
+			return "its frozen Pixi workspace does not cover " + system + "; add the platform to pixi.toml and run pixi lock", ""
+		}
+		return "its frozen uv lock does not cover " + system + "; add the platform to tool.uv.environments in pyproject.toml and run uv lock", ""
 	case checked && v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
 		return "its worker has no verified wheel images", ""
 	case checked && v.ProjectNPM() && !lane.SupportsReadOnlyCache():

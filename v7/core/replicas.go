@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
@@ -153,6 +154,7 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 		if err != nil {
 			return out, err
 		}
+		environment.ApplyLockTargets(a.variants, environment.FrozenLockTargets(s))
 		a.spec = s
 		proposals = append(proposals, a)
 	}
