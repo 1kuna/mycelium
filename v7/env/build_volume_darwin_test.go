@@ -73,6 +73,7 @@ func TestDetachStoppedMacBuildVolumes(t *testing.T) {
 	}
 	ownedStage := filepath.Join(ProjectWheelCache(root), publicBuilds, buildVolumeProbeKey)
 	owned := newMount(ownedStage)
+	image := filepath.Join(ownedStage, buildVolumeBacking)
 	otherStage := filepath.Join(t.TempDir(), buildVolumeProbeKey)
 	other := newMount(otherStage)
 	if err := os.Symlink(otherStage, filepath.Join(ProjectWheelCache(root), publicBuilds, buildVolumeProbeKey+"-1")); err != nil {
@@ -87,18 +88,41 @@ func TestDetachStoppedMacBuildVolumes(t *testing.T) {
 	if mounted, err := mountedBuildVolume(otherStage, other); err != nil || !mounted {
 		t.Fatalf("unrelated image was disturbed: mounted=%t, %v", mounted, err)
 	}
+	assertDetached := func() {
+		t.Helper()
+		if devices, err := attachedBuildDevices(t.Context(), image, ""); err != nil || len(devices) != 0 {
+			t.Fatalf("worker's backing image is still attached: %v, %v", devices, err)
+		}
+	}
+	assertDetached()
+	if err := DetachStoppedMacBuildVolumes(t.Context(), state); err != nil {
+		t.Fatalf("retry with no attached image: %v", err)
+	}
+	if err := runHdiutil(t.Context(), "attach", "-nomount", image); err != nil {
+		t.Fatal(err)
+	}
+	if devices, err := attachedBuildDevices(t.Context(), image, ""); err != nil || len(devices) != 1 {
+		t.Fatalf("expected the backing image to be attached: %v, %v", devices, err)
+	}
+	if mounted, err := mountedBuildVolume(ownedStage, owned); err != nil || mounted {
+		t.Fatalf("expected no stage mount: mounted=%t, %v", mounted, err)
+	}
+	if err := DetachStoppedMacBuildVolumes(t.Context(), state); err != nil {
+		t.Fatalf("detach attached-only build image: %v", err)
+	}
+	assertDetached()
 	elsewhere := filepath.Join(t.TempDir(), "other-mount")
 	if err := os.Mkdir(elsewhere, 0700); err != nil {
 		t.Fatal(err)
 	}
 	// Reattach the same backing file outside the stage's work directory.
-	if err := runHdiutil(t.Context(), "attach", "-nobrowse", "-mountpoint", elsewhere, filepath.Join(ownedStage, buildVolumeBacking)); err != nil {
+	if err := runHdiutil(t.Context(), "attach", "-nobrowse", "-mountpoint", elsewhere, image); err != nil {
 		t.Fatal(err)
 	}
 	if err := DetachStoppedMacBuildVolumes(t.Context(), state); err == nil || !strings.Contains(err.Error(), "mounted outside") {
 		t.Fatalf("expected uninstall to leave the relocated mount: %v", err)
 	}
-	if devices, err := attachedBuildDevices(t.Context(), filepath.Join(ownedStage, buildVolumeBacking), elsewhere); err != nil || len(devices) != 1 {
+	if devices, err := attachedBuildDevices(t.Context(), image, elsewhere); err != nil || len(devices) != 1 {
 		t.Fatalf("relocated image was disturbed: %v, %v", devices, err)
 	}
 }

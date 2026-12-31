@@ -102,9 +102,9 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 	return file, nil
 }
 
-// Look up whole disk devices by backing path. An image can remain
-// attached even when none of its volumes has a reachable mount point. For
-// uninstall, mount requires proof that the image is serving this build stage.
+// Look up whole disk devices by backing path, including attached images
+// without a mounted volume. For uninstall, mount limits where the image's
+// volumes may be mounted.
 func attachedBuildDevices(ctx context.Context, image, mount string) ([]string, error) {
 	plist, err := procenv.CommandContext(ctx, hdiutil, "info", "-plist").Output()
 	if err != nil {
@@ -146,18 +146,10 @@ func attachedBuildDevices(ctx context.Context, image, mount string) ([]string, e
 			continue
 		}
 		if mount != "" {
-			matched := false
 			for _, entity := range entry.Entities {
-				switch entity.Mount {
-				case mount, resolvedMount:
-					matched = true
-				case "":
-				default:
+				if entity.Mount != "" && entity.Mount != mount && entity.Mount != resolvedMount {
 					return nil, fmt.Errorf("build image is mounted outside its staging folder at %q", entity.Mount)
 				}
-			}
-			if !matched {
-				return nil, errors.New("build image is attached without its staging mount")
 			}
 		}
 		found := false
