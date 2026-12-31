@@ -130,7 +130,7 @@ go_tests() {
 }
 go_piece_tests() {
   go test -race -count=1 -timeout=1h -p=1 -json ${test_io[@]+"${test_io[@]}"} -vet=off "$@" |
-    python3 "$repo/scripts/gate-test-output.py" --package-report "$GATE_PACKAGE_REPORT" "$@"
+    python3 "$repo/scripts/gate-test-output.py" --package-report "$GATE_PACKAGE_REPORT" --plan gate-full-plan.json "$@"
 }
 full_plan() {
   python3 scripts/gate_full_plan.py packages gate-full-plan.json "$1" > "$scratch/full-packages"

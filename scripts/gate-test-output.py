@@ -8,7 +8,7 @@ import os
 import re
 import sys
 
-from gate_full_receipts import EXPECTED_SKIPS, PLAN, expected_skips, package_errors
+from gate_full_receipts import EXPECTED_SKIPS, expected_skips, package_errors
 
 parser = argparse.ArgumentParser()
 parser.add_argument("packages", nargs="*")
@@ -16,8 +16,10 @@ parser.add_argument("--linux-tests", nargs=2, metavar=("FILES", "NAMES"),
                     help="Linux-only source files and the pipe-separated test names selected from them")
 parser.add_argument("--expected-skips", help="fail on a skipped test this file does not list for this system")
 parser.add_argument("--package-report", help="require exactly one Go result per named package and record the tests")
-parser.add_argument("--plan", default=PLAN, help="classify packages with no test files for the package report")
+parser.add_argument("--plan", help="classify packages with no test files for the package report")
 args = parser.parse_args()
+if args.package_report and not args.plan:
+    parser.error("--package-report requires --plan")
 linux_files = linux_tests = None
 if args.linux_tests is not None:
     linux_files, names = args.linux_tests
