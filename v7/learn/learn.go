@@ -356,25 +356,26 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 
 // Build folds the observations retained after prior into an Estimator.
 // Observations dated after now are not facts yet and are left out. prior
-// is never modified.
+// is never modified. The observation prefix remains immutable while the
+// estimator is in use.
 func Build(prior *State, obs []contract.Observation, now time.Time) contract.Estimator {
 	e := &estimator{State: prior.Clone()}
 	// The shadow history uses the existing seven-day receipt retention.
 	// The regular planner does not need to build it.
-	var timings []contract.Observation
+	var timings []*contract.Observation
 	sorted := make([]*contract.Observation, 0, len(obs))
 	for i := range obs {
 		if !obs[i].At.After(now) {
 			sorted = append(sorted, &obs[i])
 			if obs[i].Timing != nil {
-				timings = append(timings, obs[i])
+				timings = append(timings, &obs[i])
 			}
 		}
 	}
 	e.timing = sync.OnceValue(func() TimingHistory {
 		h := make(TimingHistory)
 		for _, o := range timings {
-			h.Add(o)
+			h.Add(*o)
 		}
 		return h
 	})
