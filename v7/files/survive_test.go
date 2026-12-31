@@ -1681,6 +1681,55 @@ func TestEverythingIsHandedBack(t *testing.T) {
 	}
 }
 
+func TestHandBackKeepsOriginalWhenUpgradedShareProofHidesCorruption(t *testing.T) {
+	s, c, _, _ := secondCopies(t)
+	helper, err := OpenStore(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const good, bad = "good data", "bad bytes"
+	ref := store(t, helper, good)
+	store(t, s, good)
+	if err := os.Remove(s.blobPath(ref.SHA256)); err != nil {
+		t.Fatal(err)
+	}
+	s.Visits(func(map[string]int) bool { return false }, nil)
+	file := blobFile(ref)
+	share := blobPath(c.path, ref.SHA256)
+	writeFile(t, share, []byte(good))
+	info, err := os.Stat(share)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, c.copies.proven.path, []byte(file.key()+" "+stamp(info)+"\n"))
+	if err := os.Remove(share); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, share, []byte(bad))
+	if err := os.Chtimes(share, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := scanNow(t, c); err != nil {
+		t.Fatal(err)
+	}
+	root, err := c.openShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := c.checkCopy(t.Context(), root, file, noPause); err != nil || !c.copies.get(file.key()).coldGood() {
+		t.Fatalf("expected a legacy proof upgraded on matching metadata: %v", err)
+	}
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	if err := HandBack(t.Context(), helper.root, NewTransfer(srv.URL, "", srv.Client())); err == nil {
+		t.Error("hand-back accepted a corrupt share copy")
+	}
+	if contents, err := os.ReadFile(helper.blobPath(ref.SHA256)); err != nil || string(contents) != good {
+		t.Fatalf("original did not survive hand-back: %q, %v", contents, err)
+	}
+}
+
 func TestCanceledCopyErrandReturnsToIdle(t *testing.T) {
 	s, c, _, clock := coldFixture(t)
 	ref := blobFile(refOf([]byte("copy to a second store")))

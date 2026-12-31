@@ -686,7 +686,7 @@ func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile,
 
 // readCopy commits and verifies the share's copy. A scan can discover the
 // final name before the writer has flushed the rename, or after it failed.
-// Background checks can complete legacy proofs whose bytes already matched.
+// Checks that do not authorize deletion can complete legacy proofs whose bytes already matched.
 func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile, t *turn, reuseLegacyProof bool) (fs.FileInfo, error) {
 	before, err := c.shared(root, file)
 	if err == nil && before == nil {

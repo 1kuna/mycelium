@@ -950,7 +950,7 @@ func (c *ColdTier) saveNow(ctx context.Context, e *errand, paused func() bool) (
 	} else if !cold.checked {
 		t := newTurn(ctx, c.clock, nil, at)
 		defer t.end()
-		_, err = c.readCopy(ctx, root, e.file, t, false)
+		_, err = c.readCopy(ctx, root, e.file, t, true)
 	}
 	return true, c.ends(ctx, root, err), err
 }

@@ -129,6 +129,39 @@ func TestScanFlushesLegacyShareProofWithoutRereading(t *testing.T) {
 	}
 }
 
+func TestRequestedCopyFlushesLegacyProofWithoutRereading(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	const contents = "a copy requested before the background upgrade"
+	ref := store(t, s, contents)
+	file := blobFile(ref)
+	path := blobPath(c.path, ref.SHA256)
+	writeFile(t, path, []byte(contents))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, c.copies.proven.path, []byte(file.key()+" "+stamp(info)+"\n"))
+	if err := scanNow(t, c); err != nil {
+		t.Fatal(err)
+	}
+	flush := c.flush
+	flushes := 0
+	c.flush = func(root *os.Root, path string) error {
+		flushes++
+		return flush(root, path)
+	}
+	c.verify = func(*os.Root, string, contract.FileRef, context.Context, *turn) error {
+		return errors.New("unexpected readback during a request")
+	}
+	if tried, away, err := c.saveNow(t.Context(), &errand{file: file}, noPause); err != nil || !tried || away {
+		t.Fatalf("request should upgrade the legacy proof: tried %v, away %v, err %v", tried, away, err)
+	}
+	fresh, _ := c.copies.readBack(file.key(), clock.Now().Add(-time.Minute))
+	if flushes != 1 || !c.copies.get(file.key()).coldGood() || fresh {
+		t.Fatalf("request should leave a flushed proof without a fresh read: flushes %d, fresh read %v", flushes, fresh)
+	}
+}
+
 func TestCopyHealthReportsOverdueComparisons(t *testing.T) {
 	s, c, _, clock := secondCopies(t)
 	clock.Advance(2 * scanEvery)
