@@ -314,7 +314,8 @@ func TestReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, err = LockEntry(t.Context(), "", "", contract.Overrides{Key: "fixed", Args: []string{"changed"}})
-	if !errors.As(err, &r) || r.ExitCode() != 65 || !strings.Contains(err.Error(), "\nmyce wait "+job) {
+	var conflict *ReceiptKeyConflict
+	if !errors.As(err, &conflict) || conflict.ExitCode() != 65 || conflict.JobID != job {
 		t.Fatalf("changed intent under an acknowledged key: %v", err)
 	}
 	if _, err := os.Stat(sub.Source); !os.IsNotExist(err) {

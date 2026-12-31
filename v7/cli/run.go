@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -120,14 +121,18 @@ Options:`)
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	if a.queue != "" || a.joining != "" || slices.ContainsFunc([]string{"queue", "config", "joining-file", "token"}, func(name string) bool { return isSet(f, name) }) {
-		defer func() {
-			var recovery runRecovery
-			if errors.As(err, &recovery) {
-				err = fmt.Errorf("%w\nReuse the same Mycelium environment and any --queue, --config, --joining-file or --token options you ran with.", err)
-			}
-		}()
-	}
+	defer func() {
+		var conflict *author.ReceiptKeyConflict
+		if errors.As(err, &conflict) {
+			err = fmt.Errorf("%w\n%s", err, waitForOriginal(f, a, conflict.JobID))
+			return
+		}
+		var recovery runRecovery
+		if errors.As(err, &recovery) && (a.queue != "" || a.joining != "" ||
+			slices.ContainsFunc([]string{"queue", "config", "joining-file", "token"}, func(name string) bool { return isSet(f, name) })) {
+			err = fmt.Errorf("%w\nReuse the same Mycelium environment and any --queue, --config, --joining-file or --token options you ran with.", err)
+		}
+	}()
 	// Checked after parsing: the flag package would turn a refusal from the
 	// flag's own function into an untyped error and lose the usage code.
 	inputs := map[string]string{}
@@ -981,6 +986,32 @@ func resumeRun(id, out string) string {
 		return "Resume with: " + command
 	}
 	return "Repeat the same run command to resume."
+}
+
+func waitForOriginal(f *flag.FlagSet, a *authority, id string) string {
+	fallback := "To get the original result, run myce wait " + id + " with the same queue and authentication options."
+	args := []string{"myce", "wait", id}
+	if isSet(f, "queue") && a.queue != "" {
+		queue, err := url.Parse(a.queue)
+		if err != nil || queue.User != nil || queue.ForceQuery || queue.RawQuery != "" || queue.Fragment != "" {
+			return fallback
+		}
+		args = append(args, "--queue", a.queue)
+	}
+	for _, option := range []string{"config", "joining-file"} {
+		if isSet(f, option) {
+			args = append(args, "--"+option, f.Lookup(option).Value.String())
+		}
+	}
+	command := shellWords(args)
+	if command == "" || redact(command) != command {
+		return fallback
+	}
+	message := "To get the original result, run:\n" + command
+	if isSet(f, "token") {
+		message += "\nUse the same authentication."
+	}
+	return message
 }
 
 // detached recovers an interrupted submit whose reply may have been lost.

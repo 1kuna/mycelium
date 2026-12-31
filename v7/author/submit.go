@@ -33,6 +33,15 @@ func (r *Refusal) ExitCode() int { return r.Code }
 
 func refusal(code int, msg string) error { return &Refusal{code, msg} }
 
+// ReceiptKeyConflict identifies the acknowledged job bound to an explicit key.
+type ReceiptKeyConflict struct{ JobID string }
+
+func (*ReceiptKeyConflict) Error() string {
+	return "submission_key_conflict: this key belongs to another run. Use a new --key for these changes."
+}
+
+func (*ReceiptKeyConflict) ExitCode() int { return 65 }
+
 // CheckOSReason refuses a bare OS selector outside protected work.
 func CheckOSReason(class string, hasDeadline bool, workerData string) error {
 	if workerData == contract.WorkerDataEphemeral || class == "production" || class == "deadline" && hasDeadline {
