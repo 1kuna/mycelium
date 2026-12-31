@@ -123,24 +123,25 @@ func InCheckout(ctx context.Context) bool {
 }
 
 type PortableOptions struct {
-	References          map[string]string
-	VerifiedOnly        bool
-	Resumable           bool
-	Qualify             bool
-	BeforePublish       func(contract.Submission) error
-	ReportNamed         func(total string, names []string)
-	CheckProject        func(string, []FileOwner) error
-	Command, Outputs    []string
-	Trials              []string // run Command once for each of these values
-	Files               []string // local files and folders to send, by path
-	Return              bool     // bring back the files the command writes
-	Name                string   // job label, or empty for "command"
-	Lock                string   // a checkout-relative lock file, "none", or empty to detect
-	Project, GPU, Needs string
-	OS                  string // macos or linux, with an optional /ARCH
-	CPU                 int
-	Resolve             bool
-	Discovery           *Discovery
+	References       map[string]string
+	VerifiedOnly     bool
+	Resumable        bool
+	Qualify          bool
+	BeforePublish    func(contract.Submission) error
+	ReportNamed      func(total string, names []string)
+	CheckProject     func(string, []FileOwner) error
+	Command, Outputs []string
+	Trials           []string // run Command once for each of these values
+	Files            []string // local files and folders to send, by path
+	Return           bool     // bring back the files the command writes
+	Name             string   // job label, or empty for "command"
+	Lock             string   // a checkout-relative lock file, "none", or empty to detect
+	Project, GPU     string
+	Needs            RunNeeds
+	OS               string // macos or linux, with an optional /ARCH
+	CPU              int
+	Resolve          bool
+	Discovery        *Discovery
 }
 
 // Portable freezes an ordinary command as an in-memory project entry.

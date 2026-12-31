@@ -1348,7 +1348,7 @@ entries:
 		})
 	}
 	keys := map[string]string{}
-	for _, system := range []string{"macos", "linux", "macos/arm64"} {
+	for _, system := range []string{"macos", "linux", "macos/arm64", "darwin/arm64", "Mac", "OSX"} {
 		var spec contract.Spec
 		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", system+": native filesystem coverage")
 		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.SubmissionKey == "" {
@@ -1366,7 +1366,8 @@ entries:
 		}
 		keys[system] = spec.SubmissionKey
 	}
-	if keys["macos"] != keys["macos/arm64"] || keys["macos"] == keys["linux"] {
+	if keys["macos"] != keys["macos/arm64"] || keys["macos"] != keys["darwin/arm64"] ||
+		keys["macos"] != keys["Mac"] || keys["macos"] != keys["OSX"] || keys["macos"] == keys["linux"] {
 		t.Fatalf("submission keys don't reflect narrowed targets: %v", keys)
 	}
 	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", "portable", "--os", "macos/arm64", "--class", "production"); code != 64 ||
@@ -1391,11 +1392,47 @@ func TestRunBareOSRefusesWithoutChangingLocalReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", "linux")
-	if code != 64 || out != "" || !strings.Contains(diagnostic, "myce wait ID --out DIR") || len(f.requests) != 0 {
+	if code != 64 || out != "" || !strings.Contains(diagnostic, "myce run --os 'linux: verify the linux kernel name' -- uname -s") || len(f.requests) != 0 {
 		t.Fatalf("retry exited %d with %q, %q, requests %v", code, out, diagnostic, f.requests)
 	}
 	if after, err := os.ReadFile(sub.Receipt); err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("retry changed the existing receipt: %v", err)
+	}
+}
+
+func TestRunOSReasonSpellings(t *testing.T) {
+	t.Chdir(project(t))
+	const reason = "checks APFS behavior"
+	f, url := newFake(t)
+	for _, args := range [][]string{
+		{"--os", "darwin", "--reason", reason},
+		{"--os", "darwin: " + reason},
+		{"--needs", "{os: darwin}", "--reason", reason},
+		{"--needs", "{os: 'darwin: " + reason + "'}"},
+	} {
+		argv := slices.Concat([]string{"run", "--id-only"}, args, []string{"--", "uname", "-s"})
+		_, diagnostic, code := runCLI(t, url, "", argv...)
+		var spec contract.Spec
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil ||
+			!slices.Equal(spec.Targets, []contract.ExecutionTarget{{OS: "darwin"}}) || spec.RequirementReasons["target"] != reason {
+			t.Fatalf("%v: exit %d, diagnostic %q, targets %v, reasons %v", args, code, diagnostic, spec.Targets, spec.RequirementReasons)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--needs", "{os: darwin}"}, "myce run --os 'macos:"},
+		{[]string{"--os", "darwin", "--reason", " "}, "give an OS and a reason"},
+		{[]string{"--reason", reason}, "use --reason with an OS"},
+		{[]string{"--wrong"}, "See myce run --help."},
+	} {
+		requests := len(f.requests)
+		argv := slices.Concat([]string{"run"}, tc.args, []string{"--", "uname", "-s"})
+		_, diagnostic, code := runCLI(t, url, "", argv...)
+		if code != 64 || !strings.Contains(diagnostic, tc.want) || strings.Contains(diagnostic, "Usage:") || len(f.requests) != requests {
+			t.Fatalf("%v: exit %d, diagnostic %q, requests %v", tc.args, code, diagnostic, f.requests[requests:])
+		}
 	}
 }
 
