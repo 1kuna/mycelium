@@ -84,7 +84,7 @@ func hubServer(t *testing.T, identity string) (*attachQueue, *httptest.Server, *
 	mux := http.NewServeMux()
 	srv := httptest.NewUnstartedServer(mux)
 	mux.Handle("/", AttachHandler(q, pin, nil, nil))
-	line := LineHandler(q, Door{Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe, identity)
+	line := LineHandler(q, Door{Host: "192.0.2.8", Port: srv.Listener.Addr().(*net.TCPAddr).Port, Key: key}, exe, identity)
 	for _, route := range []string{RouteLine, RouteProgram, RouteDoor} {
 		mux.Handle(route, line)
 	}
