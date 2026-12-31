@@ -27,6 +27,8 @@ import (
 
 const dedicateUsage = "usage: myce dedicate [--ticket CODE --queue URL ...] | --status | --undo"
 
+const privacySettings = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+
 // dedicateCmd gives this Mac to Mycelium. It asks for everything a person
 // must do, once; the privileged helper applies the settings and keeps them.
 func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -85,9 +87,6 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		filepath.Join(l.Home, "Library/Preferences/MobileMeAccounts.plist")).Output(); err == nil && strings.TrimSpace(string(out)) != "0" {
 		return errors.New("somebody is signed in to an Apple Account on this Mac. If nobody uses it, sign out in System Settings, then run myce dedicate again")
 	}
-	if out, _ := exec.Command("/usr/bin/fdesetup", "isactive").Output(); strings.TrimSpace(string(out)) != "false" {
-		return errors.New("FileVault is on, so this Mac would stop at a password screen after every restart. Turn it off in System Settings > Privacy & Security > FileVault, then run myce dedicate again")
-	}
 	u, err := user.Current()
 	if err != nil {
 		return err
@@ -99,16 +98,19 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	computer := strings.TrimSpace(string(name))
 	fmt.Fprintf(tty, `This gives %q to Mycelium.
   - It signs in to %s by itself and never locks, so anyone who can touch it can use it.
-  - Its disk is not encrypted.
+  - Automatic login requires FileVault to be off.
   - Mycelium changes its settings, updates and restarts it without asking.
   - Spotlight stops indexing its disks, so searches there find nothing.
-  - It makes no sound, whatever plays on it.
+  - Mycelium turns down sound that macOS controls.
 Use it only on a Mac nobody works on. Undo later with: myce dedicate --undo
 
 %s
 Type the computer's name to continue: `, computer, u.Username, openApps())
 	if answer, err := in.ReadString('\n'); err != nil || !sameName(answer, computer) {
 		return errors.New("the name did not match; nothing was changed")
+	}
+	if err := waitForFileVaultOff(ctx, tty); err != nil {
+		return err
 	}
 	if prev.Host == "" {
 		if len(args) == 0 {
@@ -144,6 +146,32 @@ Type the computer's name to continue: `, computer, u.Username, openApps())
 		return err
 	}
 	return finish(ctx, tty, n, stdout, stderr)
+}
+
+// FileVault has to be off before setting up an unattended login. Keep the
+// same setup session open while a person makes the change in Settings.
+func waitForFileVaultOff(ctx context.Context, status io.Writer) error {
+	for shown := false; ; {
+		// fdesetup exits nonzero when FileVault is off, so read its answer.
+		out, err := exec.CommandContext(ctx, "/usr/bin/fdesetup", "isactive").Output()
+		switch strings.TrimSpace(string(out)) {
+		case "false":
+			return nil
+		case "true":
+			if !shown {
+				fmt.Fprintln(status, "Turn FileVault off in System Settings > Privacy & Security > FileVault. Setup will continue here when macOS reports it off.")
+				_ = exec.CommandContext(ctx, "/usr/bin/open", privacySettings).Run()
+				shown = true
+			}
+		default:
+			return fmt.Errorf("could not check whether FileVault is off: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 func hostState(ctx context.Context, c *client.Client, host string) (contract.HostState, error) {

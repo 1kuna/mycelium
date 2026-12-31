@@ -60,7 +60,9 @@ jobs:
                 exit 1
               fi
             done
-            echo hello
+            printf "%s\n" "#include <stdio.h>" "int main(void) { puts(\"hello\"); }" > hello.c
+            /usr/bin/cc hello.c -o hello
+            ./hello
           ' | tee "$RUNNER_TEMP/smoke.log"
           grep -Fx hello "$RUNNER_TEMP/smoke.log"
           "$myce" uninstall >/dev/null

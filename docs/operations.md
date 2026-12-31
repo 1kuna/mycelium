@@ -549,7 +549,7 @@ are disabled again.
 
 `myce dedicate` gives a Mac to Mycelium: a machine nobody works on, which can
 then run with no display, keyboard or typed password. On the new Mac, sign in,
-join its Wi-Fi, leave FileVault off, install the Command Line Tools and run:
+join its Wi-Fi, install the Command Line Tools and run:
 
 ```sh
 myce dedicate --queue QUEUE --ticket TICKET   # both from `myce invite`

@@ -808,7 +808,7 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	}
 	// Last: without the record, the worker leaves the sound alone.
 	errs = append(errs, restoreSound(ctx))
-	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login, Screen Sharing and the locked job accounts are still there. It takes no new work until you run: myce host on "+m.Host)
+	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login and Screen Sharing stay on. It takes no new work until you run: myce host on "+m.Host)
 	return errors.Join(errs...)
 }
 
