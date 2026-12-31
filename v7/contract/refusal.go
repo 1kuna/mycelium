@@ -34,6 +34,10 @@ type Refusal struct {
 	Tried map[string]uint64 `json:"tried,omitempty"`
 	Need  map[string]uint64 `json:"need,omitempty"`
 
+	// LaunchRAM is the grant that would have fit the worker's accounting
+	// at a RefusedAdmission. Zero means none of this grant would have fit.
+	LaunchRAM uint64 `json:"launch_ram,omitempty"`
+
 	// Content is the shared cache entry a refused write was for, and
 	// ContentBytes its part of Need. Another job may bring it in.
 	Content      string `json:"content,omitempty"`
@@ -56,9 +60,10 @@ const (
 	RefusedPlatform = "unsupported" // its packages can't be installed on this platform
 	RefusedCache    = "cache"       // it lacked RAM only because file cache held it
 
-	RefusedOnce = "once" // turned down with nothing to wait for. It counts against the machine
-	RefusedDisk = "disk"
-	RefusedRAM  = "ram"
+	RefusedOnce      = "once" // turned down with nothing to wait for. It counts against the machine
+	RefusedDisk      = "disk"
+	RefusedRAM       = "ram"
+	RefusedAdmission = "ram_admission" // the worker found less room than its grant needed
 )
 
 // WorkerID is a worker as a failed launch met it.
@@ -104,6 +109,9 @@ func (rs Refusals) Launch(machine, variant string) Refusal {
 }
 func (rs Refusals) Disk(machine string) Refusal { return rs.find(machine, "", RefusedDisk) }
 func (rs Refusals) RAM(machine string) Refusal  { return rs.find(machine, "", RefusedRAM) }
+func (rs Refusals) Admission(machine, variant string) Refusal {
+	return rs.find(machine, variant, RefusedAdmission)
+}
 
 // Times is how often in a row machine itself turned the job down. Room that ran
 // short says nothing against a machine.
@@ -152,7 +160,8 @@ func (j *JobView) RefusedBy(m *MachineView, variant string) []Refusal {
 	if len(j.Refusals)+len(engine) == 0 {
 		return nil
 	}
-	return slices.DeleteFunc([]Refusal{j.Refusals.Launch(m.ID, variant), engine.Launch("", variant), j.Refusals.Disk(m.ID), j.Refusals.RAM(m.ID)},
+	return slices.DeleteFunc([]Refusal{j.Refusals.Launch(m.ID, variant), engine.Launch("", variant), j.Refusals.Disk(m.ID), j.Refusals.RAM(m.ID),
+		j.Refusals.Admission(m.ID, variant)},
 		func(r Refusal) bool { return r.Kind == "" })
 }
 
@@ -163,12 +172,44 @@ func (r Refusal) Stands(m *MachineView, now time.Time) bool {
 	switch {
 	case r.launch():
 		return r.Holds(m.Worker(), now)
+	case r.Kind == RefusedAdmission:
+		return r.Worker == m.Worker() && (!r.freshAdmission(m) ||
+			m.Sample.UsableRAM() < r.Need["ram"] && m.Sample.At.Before(r.At.Add(r.After)))
 	case r.Kind == RefusedRAM && len(r.Need) > 0: // it waits for a larger opening, not for a later reading
 		return r.delayed(m)
 	case r.Kind == RefusedDisk || r.Kind == RefusedRAM:
 		return r.early(m) || len(r.Need) == 0 && r.short(m)
 	}
 	return false
+}
+
+// freshAdmission returns whether there is a new room reading from the worker
+// that refused the grant.
+func (r Refusal) freshAdmission(m *MachineView) bool {
+	return !m.Sample.MemoryStale && m.Sample.At.After(r.At)
+}
+
+// AdmissionLimit leaves a smaller trial when the old grant was a guess. A
+// reading that confirms more room can restore the original guess at once.
+func (r Refusal) AdmissionLimit(m *MachineView) uint64 {
+	if r.Kind == RefusedAdmission && r.Worker == m.Worker() && r.freshAdmission(m) && m.Sample.UsableRAM() < r.Need["ram"] {
+		return r.LaunchRAM
+	}
+	return 0
+}
+
+// AdmissionRetry compares new readings with the opening that actually earned
+// the grant. The try may itself have lowered the rejected reading. Leave a
+// bounded retry for jobs that fit exactly when the shortage was transient.
+func (r Refusal) AdmissionRetry(last Refusal, planned uint64) Refusal {
+	read := r.Tried["ram"]
+	short := r.Need["ram"] - min(r.Need["ram"], read)
+	r.Need = map[string]uint64{"ram": AddBytes(max(read, planned), short)}
+	r.After = 5 * MemoryPeriod
+	if r.Worker == last.Worker && planned < last.Need["ram"] {
+		r.After = min(ownRAMDelay, max(r.After, 2*last.After))
+	}
+	return r
 }
 
 // Lacks says whether m still lacks the room r found missing, or must be left
@@ -369,6 +410,15 @@ func (s Sample) OutOfRAM(reason string) Refusal {
 	if open {
 		r.Room["ram"] = usable
 	}
+	return r
+}
+
+// RefusedGrant records the opening and the shortfall at local host admission.
+func (s Sample) RefusedGrant(reason string, grant, short uint64) Refusal {
+	r := s.OutOfRAM(reason)
+	r.Kind = RefusedAdmission
+	r.Need = map[string]uint64{"ram": AddBytes(r.Tried["ram"], short)}
+	r.LaunchRAM = grant - min(grant, short)
 	return r
 }
 

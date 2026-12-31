@@ -19,6 +19,7 @@ import (
 	"mycelium/v7/learn"
 	"mycelium/v7/localfs"
 	"mycelium/v7/pour"
+	"mycelium/v7/room"
 )
 
 // During a rolling upgrade an older stager reports only the storage class.
@@ -248,6 +249,131 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 	e.tick()
 	if retry := find(checkin(6), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
 		t.Fatalf("fresh sample did not retry the original reservation: %+v", retry)
+	}
+}
+
+func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	const mib = 1 << 20
+	for _, tc := range []struct {
+		name     string
+		stated   bool
+		capacity uint64
+	}{
+		{"resize a capacity guess", false, 8 * gib},
+		{"retry a stated size when more room appears", true, 9 * gib},
+		{"retry a stated size at exact fit", true, 8 * gib},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = pour.New()
+			if tc.stated {
+				e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+					variants, err := cpuVariants(s, ext)
+					variants[0].FirstRunHost = 8 << 30
+					return variants, err
+				}
+			}
+			e.reopen()
+			j := e.submit(spec("x"))
+			inv := inventory
+			inv.RAMBytes, inv.LogicalCPUs = tc.capacity, 1
+			sample := func(sequence, free uint64) contract.Sample {
+				return contract.Sample{At: e.clock.Now(), Sequence: sequence, FreeCPUs: 1,
+					Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: free}}}
+			}
+			checkin := func(s contract.Sample, reports ...contract.AttemptReport) contract.CheckinReply {
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: s, Attempts: reports})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			offer := func(s contract.Sample) *contract.Directive {
+				checkin(s)
+				e.tick()
+				return find(checkin(s), contract.ActStart)
+			}
+			start := offer(sample(1, 8*gib))
+			if start == nil {
+				t.Fatal("no first grant")
+			}
+			if got := start.Launch.Expected["ram"]; got != 8*gib {
+				t.Fatalf("expected a full-pool grant, got %d bytes", got)
+			}
+			admit := func(d *contract.Directive, s contract.Sample) (string, uint64) {
+				mv := contract.MachineView{Inventory: inv, Sample: s, Running: []contract.RunningAttempt{
+					{Ref: d.Ref, Expected: d.Launch.Expected},
+				}}
+				return room.Refuses(&mv, "", nil, s.At)
+			}
+			refuse := func(d *contract.Directive, s contract.Sample) contract.AttemptReport {
+				cause := contract.ErrLaunchRAM.Cause
+				var short uint64
+				cause.Reason, short = admit(d, s)
+				if cause.Reason != "host RAM reservations no longer fit above the launch reserve" {
+					t.Fatalf("worker admission said %q for %v, free %d", cause.Reason, d.Launch.Expected, s.Pools[0].FreeBytes)
+				}
+				evidence := s.RefusedGrant(cause.Reason, d.Launch.Expected["ram"], short)
+				return contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseRefused, Cause: &cause, RefusedSequence: s.Sequence, Refused: &evidence}
+			}
+			if tc.stated {
+				e.clock.Advance(100 * time.Millisecond)
+				r := refuse(start, sample(2, 8*gib-7*mib))
+				e.clock.Advance(100 * time.Millisecond)
+				checkin(sample(3, 8*gib), r)
+				for i, free := range []uint64{8 * gib, 8*gib - 2*mib, min(tc.capacity, 8*gib+2*mib)} {
+					e.clock.Advance(100 * time.Millisecond)
+					if retry := offer(sample(uint64(4+i), free)); retry != nil {
+						t.Fatalf("regranted at the same opening: %+v", retry)
+					}
+				}
+				if got := e.job(j.ID); got.Hold == nil || got.Hold.Code != contract.ReasonMemoryHeadroom || got.Losses != 0 {
+					t.Fatalf("didn't explain the RAM wait: %+v", got)
+				}
+				free := uint64(8*gib + 7*mib)
+				if tc.capacity == 8*gib {
+					free = 8 * gib
+					e.clock.Advance(time.Second)
+				}
+				start = offer(sample(7, free))
+				if start == nil || start.Launch.Expected["ram"] != 8*gib {
+					t.Fatalf("didn't retry the original size once it could fit: %+v", start)
+				}
+				if why, _ := admit(start, sample(8, 8*gib)); why != "" {
+					t.Fatalf("the retry didn't fit exactly: %s", why)
+				}
+				return
+			}
+			regrants := 0
+			for i, dip := range []uint64{7 * mib, 5 * mib, 6 * mib} {
+				sequence := uint64(2 + 2*i)
+				e.clock.Advance(100 * time.Millisecond)
+				if start != nil {
+					r := refuse(start, sample(sequence, 8*gib-dip))
+					e.clock.Advance(100 * time.Millisecond)
+					checkin(sample(sequence+1, 8*gib), r)
+				}
+				start = offer(sample(sequence+1, 8*gib))
+				if start != nil && start.Launch.Expected["ram"] == 8*gib {
+					regrants++
+				} else {
+					break
+				}
+			}
+			if regrants != 0 {
+				t.Fatalf("granted %s the same full pool %d times after the worker refused it", j.ID, regrants)
+			}
+			if start == nil || start.Launch.Expected["ram"] != 8*gib-7*mib {
+				t.Fatalf("didn't resize the full-pool guess to the worker's opening: %+v", start)
+			}
+			for _, dip := range []uint64{7 * mib, 5 * mib, 6 * mib, 7 * mib} {
+				if why, _ := admit(start, sample(4, 8*gib-dip)); why != "" {
+					t.Fatalf("the new grant still refuses when room wobbles: %s", why)
+				}
+			}
+		})
 	}
 }
 

@@ -4053,7 +4053,8 @@ func workerRefuses(mv contract.MachineView, st contract.Start, class string, now
 		a.Known, a.Guessed = known, false
 	}
 	mv.Running = append(mv.Running, contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: 7}, Class: class, Expected: st.Expected, Devices: st.Devices})
-	return room.Refuses(&mv, "", st.Devices, now)
+	reason, _ := room.Refuses(&mv, "", st.Devices, now)
+	return reason
 }
 
 // Production gets all it was granted whatever else starts, so it counts for

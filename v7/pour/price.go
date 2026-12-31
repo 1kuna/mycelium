@@ -307,6 +307,12 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if least > could {
 		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
 	}
+	if r.blind && v.Cards == 0 && r.guest == "" && r.est.KindHost == 0 && m.like(r.j).usual == 0 {
+		refusal := r.j.v.Refusals.Admission(m.v.ID, contract.VariantKeyOn(*v, lane.Kind))
+		if fit := clamp(refusal.AdmissionLimit(m.v)); fit > 0 && fit >= least {
+			r.ram = min(r.ram, fit)
+		}
+	}
 	most, r.ram = max(most, least), max(r.ram, least) // under that it cannot work, so it waits for it
 	r.holds, r.short, r.stated[0] = r.ram <= could, r.ram > most, r.ram
 	// Too little room says nothing about what the job needs. Where someone
@@ -522,6 +528,9 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 		if !f.Stands(m.v, p.now) || f.Kind == contract.RefusedCache && m.uncached(r) { // it needs no cache freed now
 			continue
 		}
+		if f.Kind == contract.RefusedAdmission && r.ram > 0 && r.ram <= clamp(f.AdmissionLimit(m.v)) {
+			continue // a smaller grant fits the refused reading
+		}
 		switch f.Kind {
 		case contract.RefusedDisk:
 			return say(contract.ReasonDiskHeadroom, nil, f.Reason)
@@ -532,6 +541,8 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 				return x
 			}
 			return say(contract.ReasonMemoryHeadroom, nil, f.Reason)
+		case contract.RefusedAdmission:
+			return say(contract.ReasonMemoryHeadroom, f.Until(), f.Reason)
 		case contract.RefusedPlatform:
 			x := say(contract.ReasonLaunchFailure, nil, f.Reason)
 			x.Clears, x.Next = "another machine that can install the packages has room", "wait for that machine, or resubmit with packages that support this platform"
