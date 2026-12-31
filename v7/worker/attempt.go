@@ -97,6 +97,7 @@ type attempt struct {
 	check           quiet // of the extension's check that runs now
 	checking        bool
 	checkpoint      *contract.FileCheckpoint
+	saveRefusal     string
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
 	settled         bool // the queue has the result
@@ -134,6 +135,9 @@ func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
 		Refused: a.refused, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	if r.Cause == nil && a.saveRefusal != "" && a.phase == contract.PhaseRunning {
+		r.Cause = &contract.Cause{Class: "host", Operation: "checkpoint", Code: contract.CauseCheckpointRefused, Reason: a.saveRefusal}
+	}
 	r.CanMove, r.StaysWhy = a.leaving()
 	if a.live() && a.stop == nil {
 		r.Priority = cmp.Or(a.priority, "normal")
@@ -1684,6 +1688,30 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			if !w.awaitBound(ctx) {
 				return
 			}
+			var first time.Time
+			delay := min(time.Minute, w.finalSaveGrace(a))
+			ctx = files.WithCheckpointRefusal(ctx, func(api *contract.APIError) {
+				message := ""
+				if api == nil {
+					first = time.Time{}
+				} else {
+					now := w.clock.Now()
+					if first.IsZero() {
+						first = now
+					}
+					if now.Sub(first) < delay {
+						return
+					}
+					message = api.Message
+				}
+				w.mu.Lock()
+				changed := a.saveRefusal != message
+				a.saveRefusal = message
+				w.mu.Unlock()
+				if changed {
+					w.poke()
+				}
+			})
 			if err := a.pub.Run(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: %v: checkpoint publisher: %v", a.ref, err)
 			}
@@ -1907,7 +1935,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		w.formResult(a, &res)
 	}
 	if a.pubDone != nil {
-		if !w.publishFinal(a, res.Outcome, res.Run) {
+		if !w.publishFinal(a, &res) {
 			return nil
 		}
 		if pub, ok := a.pub.(interface{ CheckpointNotices() []string }); ok && a.launch.Resumable {
@@ -1964,36 +1992,44 @@ func (w *worker) recordStop(a *attempt) {
 // and before the result, so the next attempt resumes from it. It returns
 // false when the attempt was let go.
 //
-// A result that requeues the job (a planned stop, a host fault) waits for
-// the save: the queue would resume from the previous one, and the end of
-// the attempt removes this folder. So a local failure (a file the worker
-// can't open or read now) keeps the generation on disk and is tried again
-// each check-in period, reported as checkpoint_publish_pending, and again
-// by the next worker process if this one stops first: no result is recorded
-// until the save is accepted or proven invalid. A result that ends the job
-// (success, the job's own failure) needs no save, so a local failure costs
-// only the save.
-//
-// A whole program that saved itself is as large as its memory, however little
-// it had done. Fetching it takes about as long as sending it, so once sending
-// has taken half as long as the job ran here, starting from the last accepted
-// save again is the quicker way, and this one is dropped.
-func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Duration) bool {
+// Requeued jobs retry a temporarily unreadable save, or publish it on the
+// next worker process after a restart. A stalled publication falls back to
+// the previous save so the exited attempt can release.
+func (w *worker) publishFinal(a *attempt, result *contract.AttemptResult) bool {
 	if !w.awaitBound(a.ctx) {
 		return false
 	}
-	requeues := outcome == contract.OutcomePlanned || outcome == contract.OutcomeHostFault
+	limit := w.finalSaveGrace(a)
+	if !a.launch.Resumable {
+		limit = max(result.Run/2, w.currentPeriod())
+	}
+	ctx, stop := w.watchFinalUpload(a.ctx, limit)
+	defer stop()
+	requeues := result.Outcome == contract.OutcomePlanned || result.Outcome == contract.OutcomeHostFault
+	var blocked *contract.APIError
+	ctx = files.WithCheckpointRefusal(ctx, func(api *contract.APIError) { blocked = api })
 	for {
-		err := w.retry(a, func() error {
-			if a.launch.Resumable {
-				return a.pub.Final(a.ctx)
+		err := w.retryContext(ctx, a, func() error {
+			err := a.pub.Final(ctx)
+			var api *contract.APIError
+			if errors.As(err, &api) && (api.Code == contract.CodeFileStoreCapacity ||
+				api.Code == contract.CodeFileStoreUnavailable || api.Code == contract.CodeFileStaysHome) {
+				blocked = api
 			}
-			return w.finalWithin(a, max(ran/2, w.currentPeriod()))
+			return err
 		})
 		switch {
 		case err == nil:
-		case errors.Is(err, errNotWorthSending):
-			log.Printf("worker: %v: sending its save takes longer than the %v it ran here; it goes on from the save before", a.ref, ran.Round(time.Second))
+		case errors.Is(context.Cause(ctx), errFinalUploadIdle):
+			log.Printf("worker: %v: final save made no progress for %v; going on from the last accepted save", a.ref, limit)
+			if requeues && result.Cause != nil && blocked != nil {
+				cause := *result.Cause
+				if cause.DetailCode == "" {
+					cause.DetailCode = blocked.Code
+				}
+				cause.Reason = strings.TrimSpace(cause.Reason + " Final checkpoint was not accepted. " + blocked.Message)
+				result.Cause = &cause
+			}
 		case a.ctx.Err() != nil || refused(err):
 			w.giveUp(a, "final checkpoint", err)
 			return false
@@ -2008,8 +2044,10 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Dur
 			w.mu.Unlock()
 			w.poke()
 			select {
-			case <-a.ctx.Done():
-				return false
+			case <-ctx.Done():
+				if a.ctx.Err() != nil {
+					return false
+				}
 			case <-w.clock.After(w.currentPeriod()):
 			}
 			continue
@@ -2021,32 +2059,87 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Dur
 	}
 }
 
-var errNotWorthSending = errors.New("the save is not worth sending")
+var errFinalUploadIdle = errors.New("the final save stopped making progress")
 
-// finalWithin gives the final save this long. A queue that didn't answer
-// meanwhile says nothing of the save, so then there is more time.
-func (w *worker) finalWithin(a *attempt, limit time.Duration) error {
-	ctx, cancel := context.WithCancelCause(a.ctx)
-	defer cancel(nil)
+// finalSaveGrace uses the cooperative stop allowance for publishing a
+// final save after a resumable process exits.
+func (w *worker) finalSaveGrace(a *attempt) time.Duration {
+	grace := contract.FirstSaveGrace
+	if a.launch.SaveTime > 0 {
+		grace = 2 * a.launch.SaveTime
+	}
+	w.mu.Lock()
+	if a.stop != nil && a.stop.grace > 0 {
+		grace = a.stop.grace
+	}
+	w.mu.Unlock()
+	if cap := a.launch.CheckpointGrace; cap > 0 {
+		grace = min(grace, cap)
+	}
+	return grace
+}
+
+// watchFinalUpload counts new offsets while the worker prepares and sends
+// files. While the queue is deciding, check-ins distinguish a live queue
+// making second copies from a silent queue.
+func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	var mu sync.Mutex
+	last := w.clock.Now()
+	// The worker can switch back to the idle cadence during the request.
+	publishGap := max(limit, 2*max(w.currentPeriod(), contract.IdlePeriod))
+	var publishingSince time.Time
+	phaseChanged := make(chan struct{}, 1)
+	offsets := map[string]int64{}
 	go func() {
 		for {
-			began := w.clock.Now()
+			mu.Lock()
+			now := w.clock.Now()
+			wait := limit - now.Sub(last)
+			if !publishingSince.IsZero() {
+				heard := time.Unix(0, w.answered.Load())
+				if heard.Before(publishingSince) {
+					heard = publishingSince
+				}
+				wait = publishGap - now.Sub(heard)
+			}
+			if wait <= 0 {
+				cancel(errFinalUploadIdle)
+				mu.Unlock()
+				return
+			}
+			due := w.clock.After(wait)
+			mu.Unlock()
 			select {
 			case <-ctx.Done():
 				return
-			case <-w.clock.After(limit):
-			}
-			if w.answered.Load() > began.UnixNano() {
-				cancel(errNotWorthSending)
-				return
+			case <-due:
+			case <-phaseChanged:
 			}
 		}
 	}()
-	err := a.pub.Final(ctx)
-	if err != nil && errors.Is(context.Cause(ctx), errNotWorthSending) {
-		return errNotWorthSending
-	}
-	return err
+	ctx = files.WithCheckpointPublishing(ctx, func(active bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		now := w.clock.Now()
+		if active {
+			publishingSince = now
+		} else {
+			last = last.Add(now.Sub(publishingSince))
+			publishingSince = time.Time{}
+		}
+		select {
+		case phaseChanged <- struct{}{}:
+		default:
+		}
+	})
+	return files.WithUploadProgress(ctx, func(file string, offset int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		if offset > offsets[file] {
+			offsets[file], last = offset, w.clock.Now()
+		}
+	}), func() { cancel(nil) }
 }
 
 // causePublishPending: the attempt exited with a save the worker hasn't
@@ -2336,9 +2429,13 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 // attempt is let go. Between tries it waits one check-in period: the worker
 // is offline, and the next try is the next contact.
 func (w *worker) retry(a *attempt, op func() error) error {
+	return w.retryContext(a.ctx, a, op)
+}
+
+func (w *worker) retryContext(ctx context.Context, a *attempt, op func() error) error {
 	for {
 		err := op()
-		again := err != nil && retryable(err) && a.ctx.Err() == nil
+		again := err != nil && retryable(err) && ctx.Err() == nil
 		w.mu.Lock()
 		if a.held = ""; again {
 			a.held = err.Error()
@@ -2348,8 +2445,8 @@ func (w *worker) retry(a *attempt, op func() error) error {
 			return err
 		}
 		select {
-		case <-a.ctx.Done():
-			return a.ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-w.clock.After(w.currentPeriod()):
 		}
 	}
@@ -2376,7 +2473,7 @@ func refused(err error) bool {
 // change by asking again, nor will a local file error or an invalid
 // checkpoint; a lost connection or a 5xx will.
 func retryable(err error) bool {
-	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errNotWorthSending) || errors.Is(err, errSpool) {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errSpool) {
 		return false
 	}
 	var api *contract.APIError

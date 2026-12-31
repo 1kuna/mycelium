@@ -1003,6 +1003,15 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		}
 		a = wa
 	}
+	refusal := ""
+	if r.Phase == contract.PhaseRunning && r.Cause != nil && r.Cause.Code == contract.CauseCheckpointRefused {
+		refusal = r.Cause.Reason
+	}
+	if a.CheckpointRefusal != refusal {
+		a = w.attempt(id)
+		a.CheckpointRefusal = refusal
+		w.job(a.Ref.Job) // wake waiters on the change
+	}
 	// A draining resident can be replaced before Complete arrives. Fence
 	// that placement after started clears the previous attempt's holds.
 	if r.Stopping && r.Refused != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
@@ -1786,7 +1795,7 @@ func verifiedDeletion(d *contract.DeletionReceipt, machine string) bool {
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,
-// above the accepted generation, after every file is in the store.
+// above the accepted generation, after every file is safe to restore.
 func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
 	var epoch uint64
 	check := func() (contract.CheckpointAck, bool, error) {
@@ -1806,7 +1815,13 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 		return ack, err
 	}
 	files := checkpointFiles(p)
-	statErr := q.checkHeld(ctx, "checkpoint", spec, files)
+	release, absent, statErr := q.holdLocal(ctx, spec, files)
+	if release != nil {
+		defer release()
+	}
+	if statErr == nil && len(absent) == 0 {
+		statErr = q.checkHeld(ctx, "checkpoint", spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {
@@ -1817,6 +1832,24 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	}
 	if statErr != nil {
 		return contract.CheckpointAck{}, statErr
+	}
+	if len(absent) != 0 {
+		// An older worker clears its holds after this reply. Its next
+		// presence checks must also ask for local copies of these parts.
+		if err := q.tx(func(w *txn) error {
+			a := w.attempt(store.AttemptID(p.Ref))
+			a.Sending = slices.Clone(a.Sending)
+			for _, f := range absent {
+				if !slices.Contains(a.Sending, f) {
+					a.Sending = append(a.Sending, f)
+				}
+			}
+			return nil
+		}); err != nil {
+			return contract.CheckpointAck{}, err
+		}
+		return contract.CheckpointAck{}, &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy,
+			Field: "checkpoint", Message: "some checkpoint parts are not stored locally; upload them again"}
 	}
 	return q.acceptCheckpoint(p, files)
 }

@@ -343,7 +343,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	if !j.State.Terminal() {
 		wait := q.waitState(j)
 		out.Hold, out.PieceHolds, out.VariantAdvice, out.Stall = wait.Hold, wait.PieceHolds, wait.VariantAdvice, wait.Stall
-		out.Reason = wait.Reason
+		out.Reason, out.CheckpointWarning = wait.Reason, wait.CheckpointWarning
 		if out.Hold != nil {
 			out.Reason = out.Hold.Reason
 		}
@@ -426,6 +426,15 @@ func (q *Queue) waitState(j *store.Job) contract.WaitState {
 		s.Hold, s.Reason, s.VariantAdvice = r.Hold(), r.Code, r.VariantAdvice
 	}
 	s.Stall = q.stall(j)
+	ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
+	if a := q.attempts[store.AttemptID(ref)]; j.State == contract.StateRunning && a != nil && a.CheckpointRefusal != "" {
+		last := "No checkpoint has been accepted yet."
+		if c := j.SaveFor(a.VariantKey); c != nil {
+			age := max(0, q.clock.Now().Sub(c.At)).Round(time.Second)
+			last = fmt.Sprintf("Last accepted checkpoint was %s ago.", age)
+		}
+		s.CheckpointWarning = "Checkpoint uploads are blocked. " + a.CheckpointRefusal + " " + last
+	}
 	return s
 }
 

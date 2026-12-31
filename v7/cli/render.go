@@ -62,7 +62,7 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
-	return statusLineWithStart(j, j.NoStartRecorded(), elapsed(j))
+	return clauses(". ", statusLineWithStart(j, j.NoStartRecorded(), elapsed(j)), oneLine(j.CheckpointWarning))
 }
 
 func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) string {
