@@ -914,7 +914,8 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 					if repaired.Load() {
 						row.State = contract.StateSucceeded
 					} else if n >= first && (id == ids[0] || id == ids[len(ids)-1]) {
-						row.Hold = contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Next: "repair " + id}.Hold()
+						row.Hold = contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou,
+							Detail: "repair " + id, Next: "resume after repairing the input"}.Hold()
 					}
 					reply.Jobs = append(reply.Jobs, row)
 				}
@@ -949,7 +950,8 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 		for _, id := range ids[:len(ids)-1] {
 			j := contract.Job{ID: id, State: contract.StateQueued}
 			if id == ids[0] {
-				j.Hold = contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Next: "repair input"}.Hold()
+				j.Hold = contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou,
+					Detail: "repair input", Next: "resume after repairing the input"}.Hold()
 			}
 			f.add(j)
 		}
