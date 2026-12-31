@@ -295,6 +295,7 @@ type request struct {
 	singleAttempt bool
 	wrote         *atomic.Bool // optional record of the current attempt's completed HTTP write
 	hold          time.Duration
+	download      *downloadProgress
 }
 
 func (r request) isWait() bool {
@@ -560,11 +561,28 @@ func (c *Client) watch(ctx context.Context, r request) error {
 	checkin := r.method+" "+r.path == contract.RouteCheckin
 	var said time.Duration
 	var last *contract.QueueProgress
+	var received, shown int64
+	var lastDownloadNotice time.Time
+	if r.download != nil {
+		received = r.download.bytes.Load()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(wait):
+		}
+		if r.download != nil {
+			now, n := time.Now(), r.download.bytes.Load()
+			if n > received {
+				progressAt, received = now, n
+				if n > shown && now.Sub(lastDownloadNotice) >= 5*time.Second {
+					c.say(fmt.Sprintf("myce: downloading %d of %d bytes", min(n, r.download.size), r.download.size))
+					shown, lastDownloadNotice = n, now
+				}
+				wait = c.period
+				continue
+			}
 		}
 		probe, cancel := context.WithTimeout(ctx, window)
 		sent := time.Now()
@@ -589,7 +607,7 @@ func (c *Client) watch(ctx context.Context, r request) error {
 			}
 			last = &p
 		}
-		if waited := now.Sub(started) - r.hold; progressAt.Equal(now) && waited >= max(window, 2*said) && !strings.HasPrefix(r.path, "/api/workers/") {
+		if waited := now.Sub(started) - r.hold; received == 0 && progressAt.Equal(now) && waited >= max(window, 2*said) && !strings.HasPrefix(r.path, "/api/workers/") {
 			said = waited
 			c.say(fmt.Sprintf("myce: no answer after %s, still waiting. The queue itself is working", waited.Round(time.Second)))
 		}
