@@ -4188,6 +4188,36 @@ func TestSlowGrowthLeavesTheMachineFull(t *testing.T) {
 	}
 }
 
+func TestDiskLendingLimit(t *testing.T) {
+	const need = 60 * gb
+	m := box("a", 16, 64, "linux")
+	m.Sample.Disk = []contract.DiskVolume{{ID: "v", StateRoot: true, CacheRoot: true,
+		TotalBytes: 100 * gb, FreeBytes: 90 * gb, ReserveBytes: 20 * gb,
+		RoomBytes: 50 * gb, LentBytes: 50 * gb}}
+	w := newWorld(m)
+	j := work("large", time.Hour, 1, 1, "linux")
+	j.v.PrivateDisk.MinScratchBytes = need
+	w.submit(j)
+	pl := New().Plan(w.snapshot())
+	why := pl.Reasons[j.v.ID]
+	t.Run("decision", func(t *testing.T) {
+		if len(pl.Starts) != 0 || why.Code != contract.ReasonCantRunAnywhere {
+			t.Fatalf("job above the disk lending limit: starts %+v, reason %+v", pl.Starts, why)
+		}
+		w.machines[0].Sample.Disk[0].RoomBytes = need
+		w.machines[0].Sample.Disk[0].LentBytes = need
+		if atLimit := New().Plan(w.snapshot()); len(atLimit.Starts) != 1 || atLimit.Starts[0].Machine != "a" {
+			t.Fatalf("job at the disk lending limit: starts %+v, reasons %+v", atLimit.Starts, atLimit.Reasons)
+		}
+	})
+	t.Run("detail", func(t *testing.T) {
+		want := fmt.Sprintf("its files need %d bytes of disk, with %d bytes lent by this machine, %d bytes free, and %d bytes reserved for the system", need, 50*gb, 90*gb, 20*gb)
+		if why.Detail != want {
+			t.Fatalf("disk lending refusal = %q, want %q", why.Detail, want)
+		}
+	})
+}
+
 // Production waited for lower work to end when only its disk was in the way,
 // and more such work took the disk that came free meanwhile.
 func TestProductionGetsTheDiskItNeeds(t *testing.T) {

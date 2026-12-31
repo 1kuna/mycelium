@@ -1319,7 +1319,7 @@ func diskRefusal(sample contract.Sample, err error) *contract.Refusal {
 	reading.Need = files.RefusedNeed(err)
 	for _, volume := range sample.Disk {
 		if needed, ok := reading.Need[volume.ID]; ok {
-			reading.Reason = volume.WriteSpace(needed)
+			reading.Reason = "Last disk reading: " + volume.WriteSpace(needed)
 			break
 		}
 	}
@@ -1352,6 +1352,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		if refused.Reason != "" {
 			withReading := *cause
 			withReading.Reason = refused.Reason
+			if cause.Reason != "" {
+				withReading.Reason = cause.Reason + ". " + refused.Reason
+			}
 			cause = &withReading
 		}
 		w.requestSample()

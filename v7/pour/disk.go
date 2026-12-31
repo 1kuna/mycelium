@@ -213,6 +213,20 @@ func (d disk) fits(w writes, empty bool) bool {
 	return len(d.vols) > 0
 }
 
+// lendingShort explains a failed fit against the empty machine's disk limit.
+func (d disk) lendingShort(w writes, volumes []contract.DiskVolume) string {
+	for _, volume := range volumes {
+		needed, lent := d.added(w, volume.ID), d.vols[volume.ID].most
+		if needed > lent {
+			if volume.ReserveBytes == 0 {
+				return fmt.Sprintf("its files need %d bytes of disk, with %d bytes lent by this machine and %d bytes free", needed, lent, volume.FreeBytes)
+			}
+			return fmt.Sprintf("its files need %d bytes of disk, with %d bytes lent by this machine, %d bytes free, and %d bytes reserved for the system", needed, lent, volume.FreeBytes, volume.ReserveBytes)
+		}
+	}
+	return "its files need more disk than this machine lends"
+}
+
 // diskAfter is m's disk once the work g marks has gone and its files with it.
 func (m *machine) diskAfter(g gone) disk {
 	d := m.disk
