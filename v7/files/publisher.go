@@ -88,16 +88,10 @@ func (p *publisher) CheckpointNotices() []string {
 	}
 	var kept string
 	switch {
-	case p.kept < 0:
-		kept = "The worker could not confirm which save was kept."
-	case p.keptUncertain && p.kept == 0:
-		kept = "No earlier save was confirmed kept."
-	case p.keptUncertain:
-		kept = fmt.Sprintf("Save %d was the last save confirmed kept.", p.kept)
-	case p.kept == 0:
-		kept = "No complete save was kept."
-	default:
-		kept = fmt.Sprintf("Save %d was kept.", p.kept)
+	case p.kept > 0 && p.keptUncertain:
+		kept = fmt.Sprintf(" Save %d was the last save confirmed kept.", p.kept)
+	case p.kept > 0:
+		kept = fmt.Sprintf(" Save %d was kept.", p.kept)
 	}
 
 	var notices []string
@@ -130,7 +124,7 @@ func (p *publisher) CheckpointNotices() []string {
 		default:
 			notice = fmt.Sprintf("Save %d was not kept. The worker could not finish saving it after the job ended (%s).", upload.generation, progress)
 		}
-		notices = append(notices, notice+" "+kept)
+		notices = append(notices, notice+kept)
 	}
 	return notices
 }

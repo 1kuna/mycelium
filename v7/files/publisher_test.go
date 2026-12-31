@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	jobstore "mycelium/v7/store"
 )
 
 const helperSaves = `
@@ -269,7 +270,7 @@ func TestFinalCheckpointNoticeSaysWhichSaveWasKept(t *testing.T) {
 		notice     string
 	}{
 		{"no earlier save", false, false, false,
-			"Save 2 was not kept. The worker could not finish saving it after the job ended (0 of 1 files, 0 B of 4 B confirmed stored). No complete save was kept."},
+			"Save 2 was not kept. The worker could not finish saving it after the job ended (0 of 1 files, 0 B of 4 B confirmed stored)."},
 		{"earlier save was kept", true, false, false,
 			"Save 2 was not kept. The worker could not finish saving it after the job ended (0 of 1 files, 0 B of 4 B confirmed stored). Save 1 was kept."},
 		{"queue kept save but reply was lost", true, true, false,
@@ -338,6 +339,37 @@ func TestFinalCheckpointNoticeSaysWhichSaveWasKept(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFinalCheckpointNoticeWithSaveFromAnotherForm(t *testing.T) {
+	q := newQueueSide(t)
+	dir := t.TempDir()
+	ref := contract.AttemptRef{Job: "j", Attempt: 2}
+	job := jobstore.Job{FormSaves: map[string]jobstore.FormSave{
+		"darwin/arm64/metal/gpu-from-cuda": {Checkpoint: jobstore.Checkpoint{
+			Generation: 7, Files: contract.FileManifest{"generation-7/state": q.storeBytes(t, []byte("old form"))},
+		}},
+	}}
+	if job.SaveFor("linux/amd64/cuda") != nil || job.NewestSave().Generation != 7 {
+		t.Fatal("expected a retained save unavailable to the as-written attempt")
+	}
+	api := &fakeWorkerAPI{b: q.store, current: ref}
+	pub := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
+	if err := pub.Restore(t.Context(), contract.Launch{Resumable: true}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := restoreMarker(contract.Launch{Resume: &contract.FileCheckpoint{
+		Generation: 1, Files: contract.FileManifest{"generation-1/state": refOf([]byte("last"))},
+	}})
+	writeFile(t, filepath.Join(dir, contract.CheckpointMarker), data)
+	if err := pub.Final(t.Context()); !errors.Is(err, contract.ErrCheckpointInvalid) {
+		t.Fatalf("final publication: %v", err)
+	}
+	want := "Save 1 was not kept. The worker could not finish saving it after the job ended (0 of 1 files, 0 B of 4 B confirmed stored)."
+	if got := pub.CheckpointNotices(); !slices.Equal(got, []string{want}) {
+		t.Fatalf("notices = %q, want %q", got, want)
+	}
+	t.Log(want)
 }
 
 func TestNewerSaveAfterALostCheckpointReplyStaysQuiet(t *testing.T) {
