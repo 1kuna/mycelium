@@ -773,7 +773,6 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		cost   time.Duration
 		finish time.Duration
 		total  time.Duration
-		kept   bool // j is already gathering room there
 	}
 	var best *option
 	wait, coming := contract.Unknown, contract.Unknown // coming is when j is done where its disk is on its way already
@@ -842,17 +841,11 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		}
 		o.finish = hold + r.finish(nil, removed)
 		o.total = o.cost + o.finish
-		if o.kept = j.gathers(r); o.kept {
-			o.total /= 2
-		}
 		if best == nil {
 			best = &o
 			continue
 		}
 		tiers := cmp.Compare(best.tier, o.tier)
-		if o.kept || best.kept {
-			tiers = 0 // work already left there for it
-		}
 		if cmp.Or(tiers, cmp.Compare(o.total, best.total)) < 0 {
 			best = &o
 		}
