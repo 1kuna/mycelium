@@ -1693,7 +1693,9 @@ func TestHandBackKeepsOriginalWhenUpgradedShareProofHidesCorruption(t *testing.T
 	if err := os.Remove(s.blobPath(ref.SHA256)); err != nil {
 		t.Fatal(err)
 	}
-	s.Visits(func(map[string]int) bool { return false }, nil)
+	s.Visits(func(map[string]int) bool { return false }, func(string, string) (map[string]int, error) {
+		return map[string]int{"private": 1}, nil
+	})
 	file := blobFile(ref)
 	share := blobPath(c.path, ref.SHA256)
 	writeFile(t, share, []byte(good))
@@ -1722,8 +1724,11 @@ func TestHandBackKeepsOriginalWhenUpgradedShareProofHidesCorruption(t *testing.T
 	}
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
-	if err := HandBack(t.Context(), helper.root, NewTransfer(srv.URL, "", srv.Client())); err == nil {
-		t.Error("hand-back accepted a corrupt share copy")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var refusal *contract.APIError
+	if err := HandBack(ctx, helper.root, NewTransfer(srv.URL, "", srv.Client())); !errors.As(err, &refusal) || refusal.Code != contract.CodeFileStaysHome {
+		t.Errorf("hand-back should refuse a corrupt share copy: %v", err)
 	}
 	if contents, err := os.ReadFile(helper.blobPath(ref.SHA256)); err != nil || string(contents) != good {
 		t.Fatalf("original did not survive hand-back: %q, %v", contents, err)
