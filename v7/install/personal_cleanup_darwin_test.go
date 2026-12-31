@@ -6,15 +6,88 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/worker"
 )
+
+func TestMacPlainUninstallVerifiesCopiesAfterCanceledNow(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	l := Layout{Home: home, OS: "darwin", Role: "worker"}
+	s := Setup{Layout: l, Node: contract.NodeConfig{
+		Host: "fixture", StateRoot: l.State(), CacheRoot: filepath.Join(l.State(), "cache"),
+	}}
+	kept := filepath.Join(s.Node.CacheRoot, "inputs", "kept", "only-copy")
+	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/workers/fixture/leave", "GET /api/hosts/fixture/maintenance":
+			fmt.Fprint(w, "{}")
+		case "POST /api/files/leaving":
+			fmt.Fprint(w, `{"known":true,"present":false,"only":1}`)
+		default:
+			t.Errorf("unexpected queue request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer queue.Close()
+	s.Authorize(queue.URL, "fixture", "")
+	for _, err := range []error{
+		s.writeAuthority(), writeJSON(l.Config(), s.Node),
+		writeFile(l.Unit(), nil, 0o600), writeFile(kept, []byte("keep"), 0o600),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldService, oldProbe := Service, installProbe
+	t.Cleanup(func() { Service, installProbe = oldService, oldProbe })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	Service = func(context.Context, string, ...string) error {
+		cancel() // bootout completes after writing the marker, before removal
+		return nil
+	}
+	installProbe.output = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		return nil, ctx.Err()
+	}
+	if err := uninstallCmd(ctx, []string{"--now"}, io.Discard, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("forced uninstall did not stop at cancellation: %v", err)
+	}
+	if !Ending(l.Config()) {
+		t.Fatal("missing interrupted-stop marker")
+	}
+	if err := uninstallCmd(t.Context(), nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "only copy") {
+		t.Fatalf("plain retry did not verify the retained file: %v", err)
+	}
+	if got, err := os.ReadFile(kept); err != nil || string(got) != "keep" {
+		t.Fatalf("plain retry changed the retained file: %q, %v", got, err)
+	}
+}
+
+func TestMacQueueUninstallRefusesMountedState(t *testing.T) {
+	queueUninstallRefusesMount(t, func(target string) func() {
+		image := filepath.Join(t.TempDir(), "test.dmg")
+		run := func(args ...string) {
+			t.Helper()
+			if out, err := exec.Command("/usr/bin/hdiutil", args...).CombinedOutput(); err != nil {
+				t.Fatalf("hdiutil %s: %v: %s", args[0], err, out)
+			}
+		}
+		run("create", "-quiet", "-size", "32m", "-fs", "HFS+", "-volname", "QueueTest", image)
+		run("attach", "-quiet", "-nobrowse", "-mountpoint", target, image)
+		return sync.OnceFunc(func() { run("detach", "-quiet", target) })
+	})
+}
 
 func TestPersonalCleanupPreservesUnverifiedData(t *testing.T) {
 	for _, scenario := range []string{"legacy", "unmarked", "unverifiable filesystem", "missing disk", "replacement", "replaced by link"} {
@@ -374,7 +447,7 @@ func TestMacUninstallRequiresOwnerLaunchDomain(t *testing.T) {
 					return nil, nil
 				}
 			}
-			err := l.end(t.Context())
+			err := l.end(t.Context(), false)
 			if tc.name == "confirmed already unloaded" {
 				if err != nil {
 					t.Fatalf("uninstall could not resume as the owner: %v", err)
@@ -428,7 +501,7 @@ func TestMacUninstallStopsHelperReloadBeforeStateCleanup(t *testing.T) {
 		}
 		return nil, nil
 	}
-	if err := l.end(t.Context()); err != nil {
+	if err := l.end(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 	if stops != 2 || idleChecks != 2 {
@@ -479,7 +552,7 @@ func TestMacUninstallResumesWithRetiredCustody(t *testing.T) {
 					}
 				}
 				writeExitedAttempt(t, l.State())
-				if err := l.end(t.Context()); err != nil {
+				if err := l.end(t.Context(), false); err != nil {
 					t.Fatalf("first stop could not prove the attempt exited: %v", err)
 				}
 				path, err := filepath.EvalSymlinks(l.State())
@@ -501,7 +574,7 @@ func TestMacUninstallResumesWithRetiredCustody(t *testing.T) {
 				}
 				retry, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
-				if err := l.end(retry); err != nil {
+				if err := l.end(retry, false); err != nil {
 					t.Fatalf("retry could not prove the worker stopped: %v", err)
 				}
 				if personal {
@@ -550,13 +623,13 @@ func TestMacUninstallHeadlessAttachment(t *testing.T) {
 		return nil, nil
 	}
 	l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
-	if err := l.end(t.Context()); err != nil {
+	if err := l.end(t.Context(), false); err != nil {
 		t.Fatalf("headless foreground attachment could not be stopped: %v", err)
 	}
 	if err := writeFile(l.Unit(), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.end(t.Context()); err == nil || !strings.Contains(err.Error(), "Log in") {
+	if err := l.end(t.Context(), false); err == nil || !strings.Contains(err.Error(), "Log in") {
 		t.Fatalf("headless LaunchAgent uninstall did not say how to retry: %v", err)
 	}
 }
