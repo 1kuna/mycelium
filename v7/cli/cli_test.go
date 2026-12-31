@@ -543,6 +543,10 @@ func TestJobPriorityCLI(t *testing.T) {
 	if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs/"+id+"/priority"]), &r) != nil || r.Project != "p" || r.Priority != "urgent" {
 		t.Fatalf("update %d: %s %+v", code, err, r)
 	}
+	_, diagnostic, code := runCLI(t, url, "", "priority", id, "--priority", "urgent")
+	if code == 0 || !strings.Contains(diagnostic, "myce priority "+id+" --project p --priority urgent") {
+		t.Fatalf("outside the checkout: exit %d, diagnostic %q", code, diagnostic)
+	}
 	dir := project(t)
 	t.Chdir(dir)
 	adapter := "project: example\nentries:\n  report:\n    job_priority: urgent\n    run: {command: [true]}\n"

@@ -679,8 +679,7 @@ func (e *waitIntervention) Error() string {
 		return "Stalled jobs keep running.\n" +
 			strings.Join(e.details, "\n")
 	}
-	return "Action needed. Jobs continue or stay paused. After addressing the hold, repeat the wait with the same IDs. To drop a job instead: myce cancel JOB_ID\n" +
-		strings.Join(e.details, "\n")
+	return "Action needed. Jobs continue or stay paused.\n" + strings.Join(e.details, "\n")
 }
 
 // These holds name a fix the submitter can apply. Ordinary pauses can have
@@ -692,13 +691,18 @@ func waitActions(w contract.WaitState) []string {
 	var details []string
 	add := func(h contract.Hold, scope string) {
 		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
-			detail := clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
-			if h.Code == contract.ReasonCantRunAnywhere {
+			summary, next := oneLine(h.Summary()), oneLine(h.Next)
+			switch h.Code {
+			case contract.ReasonCantRunAnywhere:
 				if tool := unavailableJobTool(h.Detail); tool != "" {
-					detail = "No available worker can run this job with " + tool + "."
+					summary = "No available worker can run this job with " + tool + "."
 				}
+				next = "After a compatible worker joins, run myce wait " + w.ID +
+					". If changing the job's inputs or requirements, submit the corrected job with a new key."
+			case contract.ReasonParityRequired:
+				next = clauses(". ", next, "After approval, run myce wait "+w.ID)
 			}
-			line := w.ID + scope + ": " + detail
+			line := w.ID + scope + ": " + clauses(". ", strings.TrimSuffix(summary, "."), next)
 			if !slices.Contains(details, line) {
 				details = append(details, line)
 			}
@@ -1213,6 +1217,15 @@ func pause(ctx context.Context, s stdio, args []string) error {
 		r.IfRevision = nil
 		err = c.Call(ctx, http.MethodPost, path, r, &raw)
 	}
+	if errors.As(err, &api) {
+		switch {
+		case api.Code == "job_pause_conflict" && api.Message == "use --yield to pause a running job":
+			return fmt.Errorf("%w. Run %s --yield", err, projectControlRetry(f, r.Project, []string{j.ID}))
+		case api.Code == "job_yield_confirmation_required":
+			return fmt.Errorf("Pausing this job will discard work. If restarting is safe, run %s --confirm-restart",
+				projectControlRetry(f, r.Project, []string{j.ID}))
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1222,20 +1235,35 @@ func pause(ctx context.Context, s stdio, args []string) error {
 func priority(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "priority")
 	var r contract.PriorityRequest
-	f.StringVar(&r.Project, "project", "", "owning project")
+	f.StringVar(&r.Project, "project", "", "owning project when outside its checkout")
 	f.StringVar(&r.Priority, "priority", "", "urgent, normal or low")
-	if err := positionals(f, args, 1, "usage: myce priority JOB_ID --project PROJECT --priority urgent|normal|low"); err != nil {
+	if err := positionals(f, args, 1, "usage: myce priority JOB_ID --priority urgent|normal|low [--project PROJECT]"); err != nil {
 		return err
 	}
-	if r.Project == "" || !contract.ValidPriority(r.Priority) {
-		return fail(exitUsage, "specify --project and --priority urgent|normal|low")
+	if !contract.ValidPriority(r.Priority) {
+		return fail(exitUsage, "specify --priority urgent|normal|low")
 	}
 	c, err := a.client()
 	if err != nil {
 		return err
 	}
+	j, err := c.Job(ctx, f.Arg(0), "")
+	if err != nil {
+		return err
+	}
+	if !isSet(f, "project") {
+		r.Project = author.KnownCheckoutProject(ctx)
+	}
+	if r.Project == "" || r.Project != j.Spec.Project {
+		return fmt.Errorf("job %s belongs to project %q. To change its priority, run %s", j.ID, j.Spec.Project,
+			projectControlRetry(f, j.Spec.Project, []string{j.ID}))
+	}
 	var raw []byte
-	if err := c.Call(ctx, http.MethodPost, client.JobPath(f.Arg(0), "/priority"), r, &raw); err != nil {
+	if err := c.Call(ctx, http.MethodPost, client.JobPath(j.ID, "/priority"), r, &raw); err != nil {
+		var api *contract.APIError
+		if r.Priority == "low" && errors.As(err, &api) && api.Code == "job_priority_invalid" {
+			return errors.New("this job cannot switch to low. If restarting is safe, repeat the original submission with --key NEW --priority low --preemptible")
+		}
 		return err
 	}
 	return printRaw(s.out, raw)
@@ -1347,6 +1375,12 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 }
 
 func projectControlRetry(f *flag.FlagSet, project string, ids []string) string {
+	if queue := f.Lookup("queue").Value.String(); queue != "" && isSet(f, "queue") {
+		u, err := url.Parse(queue)
+		if err != nil || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return "your original command with --project " + shellWord(project)
+		}
+	}
 	command := append([]string{"myce", f.Name()}, ids...)
 	command = append(command, "--project", project)
 	f.Visit(func(option *flag.Flag) {

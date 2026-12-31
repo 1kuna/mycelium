@@ -177,6 +177,37 @@ func TestPauseRequiresOwningProject(t *testing.T) {
 	}
 }
 
+func TestJobControlRecoveryCommands(t *testing.T) {
+	for _, tc := range []struct {
+		args                []string
+		code, message, want string
+	}{
+		{[]string{"pause", "--reason", "fixture"}, "job_pause_conflict", "use --yield to pause a running job",
+			"myce pause " + jobID + " --project demo --reason fixture --yield"},
+		{[]string{"pause", "--reason", "fixture", "--yield"}, "job_yield_confirmation_required", "confirm_restart is required",
+			"myce pause " + jobID + " --project demo --reason fixture --yield --confirm-restart"},
+		{[]string{"priority", "--priority", "low"}, "job_priority_invalid", "low work must yield immediately",
+			"--key NEW --priority low --preemptible"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					send(w, contract.Job{ID: jobID, State: contract.StateRunning, Spec: contract.Spec{Project: "demo"}})
+					return
+				}
+				w.WriteHeader(http.StatusConflict)
+				send(w, contract.APIError{Code: tc.code, Message: tc.message})
+			}))
+			t.Cleanup(srv.Close)
+			args := slices.Concat(tc.args, []string{jobID, "--project", "demo"})
+			_, diagnostic, code := runCLI(t, srv.URL, "", args...)
+			if code == 0 || !strings.Contains(diagnostic, tc.want) {
+				t.Fatalf("exit %d, diagnostic %q, want %q", code, diagnostic, tc.want)
+			}
+		})
+	}
+}
+
 func TestCancelFindsProjectInWorktreeSubfolder(t *testing.T) {
 	home := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, ".gitignore"), []byte(".mycelium/\n"), 0o600); err != nil {

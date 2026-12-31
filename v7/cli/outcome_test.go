@@ -19,7 +19,9 @@ func TestWaitNamesMissingTool(t *testing.T) {
 		Detail: "missing tool compiler on worker-a, worker-b; a worker is paused",
 	}
 	got := waitActions(contract.WaitState{ID: jobID, State: contract.StateQueued, Hold: reason.Hold()})
-	if !slices.Equal(got, []string{jobID + ": No available worker can run this job with compiler."}) {
+	want := jobID + ": No available worker can run this job with compiler. After a compatible worker joins, run myce wait " + jobID +
+		". If changing the job's inputs or requirements, submit the corrected job with a new key."
+	if !slices.Equal(got, []string{want}) {
 		t.Fatalf("wait action: %v", got)
 	}
 }
