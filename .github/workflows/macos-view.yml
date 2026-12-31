@@ -54,7 +54,7 @@ jobs:
               esac
               code=0
               "/usr/bin/$tool" "$@" > "$tool.log" 2>&1 || code=$?
-              if test "$code" -ne 126; then
+              if test "$code" -eq 0 || ! grep -Eq ": /usr/bin/$tool: (Operation not permitted|Permission denied)$" "$tool.log"; then
                 cat "$tool.log"
                 printf "%s should have been denied execution (exit %s)\n" "$tool" "$code" >&2
                 exit 1
