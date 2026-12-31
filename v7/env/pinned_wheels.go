@@ -340,11 +340,7 @@ func collectSourceWheels(ctx context.Context, in pinnedInstall, out *sourceWheel
 	if err != nil {
 		return nil, err
 	}
-	out.compiled = compiledHere(found)
-	dir := filepath.Join(in.scratch, "source-wheels")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		return nil, err
-	}
+	matched := make(map[string]string, len(versions))
 	for _, rel := range found {
 		name, rest, _ := strings.Cut(filepath.Base(rel), "-")
 		builtVersion, _, _ := strings.Cut(rest, "-")
@@ -353,16 +349,27 @@ func collectSourceWheels(ctx context.Context, in pinnedInstall, out *sourceWheel
 		if !ok || builtVersion != version {
 			continue // built to build another
 		}
+		if matched[name] != "" {
+			return nil, nil // a build dependency produced another wheel for this pin
+		}
+		matched[name] = rel
+	}
+	if len(matched) != len(versions) {
+		return nil, nil
+	}
+	out.compiled = compiledHere(found)
+	dir := filepath.Join(in.scratch, "source-wheels")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return nil, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(matched)) {
+		rel := matched[name]
 		digest, err := copyBuiltWheel(ctx, cache, rel, dir)
 		if err != nil {
 			return nil, err
 		}
-		delete(versions, name)
-		out.wheels = append(out.wheels, namedWheel{name, version, directWheel{filename: filepath.Base(rel), digest: digest,
+		out.wheels = append(out.wheels, namedWheel{name, versions[name], directWheel{filename: filepath.Base(rel), digest: digest,
 			local: filepath.Join(dir, filepath.Base(rel))}})
-	}
-	if len(versions) != 0 {
-		return nil, nil
 	}
 	return out, nil
 }

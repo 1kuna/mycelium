@@ -47,9 +47,11 @@ sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
 	for _, tc := range []struct {
 		name, plan string
 		build      bool
+		duplicate  bool
 	}{
-		{"mixed", plan, true},
-		{"marker alternatives", plan + "\n[[packages]]\nname = \"registry-wheel\"\nversion = \"2.0\"\n", false},
+		{"mixed", plan, true, false},
+		{"ambiguous source result", plan, true, true},
+		{"marker alternatives", plan + "\n[[packages]]\nname = \"registry-wheel\"\nversion = \"2.0\"\n", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			work, scratch := t.TempDir(), t.TempDir()
@@ -70,6 +72,9 @@ sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
 						}
 						mustWrite(t, filepath.Join(built, "from_source-1.0-py3-none-any.whl"), []byte("build dependency"), 0600)
 						mustWrite(t, filepath.Join(built, "from_source-2.0-py3-none-any.whl"), []byte("locked source result"), 0600)
+						if tc.duplicate {
+							mustWrite(t, filepath.Join(built, "other-index", "from_source-2.0-py3-none-any.whl"), []byte("duplicate"), 0600)
+						}
 						return nil
 					default:
 						t.Fatalf("unexpected installer command: %v", args)
@@ -80,9 +85,9 @@ sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !tc.build {
+			if !tc.build || tc.duplicate {
 				if got != nil {
-					t.Fatalf("planned a name-wide exclusion with marker alternatives: %+v", got)
+					t.Fatalf("ambiguous lock or build should use the regular installer: %+v", got)
 				}
 				return
 			}
