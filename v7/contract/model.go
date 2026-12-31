@@ -122,10 +122,11 @@ type Inventory struct {
 	SourceParts               bool   `json:"source_parts,omitempty"`                // unpacks a source sent in parts, giving all its files one time
 	UnhashedImages            bool   `json:"unhashed_images,omitempty"`             // builds an image from a lock with pins without hashes
 
-	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
-	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
-	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
-	OOMD                string              `json:"oomd,omitempty"`         // the systemd unit around the worker whose jobs systemd-oomd kills by itself
+	DarwinPlainJobFailure string              `json:"darwin_plain_job_failure,omitempty"` // unsafe worker storage used by locked-account jobs
+	DarwinJobSlots        int                 `json:"darwin_job_slots,omitempty"`         // provisioned plain-job accounts
+	DarwinJobRetirement   DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
+	MachineCare           string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
+	OOMD                  string              `json:"oomd,omitempty"`         // the systemd unit around the worker whose jobs systemd-oomd kills by itself
 
 	GuestKernel string `json:"guest_kernel,omitempty"` // what the kernel that this machine gives guests lacks
 
@@ -678,6 +679,7 @@ type Variant struct {
 	Network        bool               `json:"network,omitempty"`
 	Isolation      string             `json:"isolation,omitempty"` // "" | sandboxed | ci | unsandboxed
 	Tools          []string           `json:"tools,omitempty"`
+	ToolHints      []string           `json:"tool_hints,omitempty"`
 	Sidecars       bool               `json:"sidecars,omitempty"`
 	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
 
@@ -687,6 +689,37 @@ type Variant struct {
 	PlatformConflict bool `json:"-"`
 
 	Form *Form `json:"form,omitempty"` // nil: as the author wrote it
+}
+
+// HasToolHints reports positive evidence for the entire preference on this lane.
+func (v Variant) HasToolHints(inv Inventory) bool {
+	if len(v.ToolHints) == 0 {
+		return false
+	}
+	lane, ok := inv.Lane(v.Target)
+	return ok && !slices.ContainsFunc(v.ToolHints, func(tool string) bool {
+		return !slices.Contains(lane.Tools, tool)
+	})
+}
+
+// MacToolHints names inferred executables shipped as Apple developer tools.
+// Seeing an arbitrary tool on just one OS does not establish exclusivity.
+func (v Variant) MacToolHints() []string {
+	var tools []string
+	for _, tool := range v.ToolHints {
+		switch tool {
+		case "xcodebuild", "xcrun":
+			tools = append(tools, tool)
+		}
+	}
+	return tools
+}
+
+// HasMacTools verifies the required tools on a macOS execution lane.
+func (l ExecutionLane) HasMacTools(tools []string) bool {
+	return l.Kind.OS == "darwin" && len(tools) != 0 && !slices.ContainsFunc(tools, func(tool string) bool {
+		return !slices.Contains(l.Tools, tool)
+	})
 }
 
 // Observation records one ended attempt or one completed background build.
@@ -2047,6 +2080,13 @@ type Build struct {
 // LostBuilder identifies a build the planner discounted because its machine was lost.
 type LostBuilder struct {
 	Machine, Key string
+}
+
+// NeedsDarwinJobSlot identifies native plain payloads dispatched through the
+// worker's locked macOS accounts.
+func (m *MachineView) NeedsDarwinJobSlot(v *Variant, lane ExecutionLane, extension string) bool {
+	return m.Inventory.DarwinJobSlots > 0 && lane.From == "" && extension == "" &&
+		(v.Isolation == "" || v.Isolation == "unsandboxed")
 }
 
 // StillBuilding says whether m has key under way and is blocked only until its

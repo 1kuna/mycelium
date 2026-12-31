@@ -770,6 +770,7 @@ func (q *Queue) liveTools() []string {
 	for id := range q.jobs {
 		for _, v := range q.variants[id] {
 			out = append(out, v.Tools...)
+			out = append(out, v.ToolHints...)
 		}
 	}
 	slices.Sort(out)
@@ -1001,6 +1002,15 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			q.started(w, wa, *r.StartedAt, r.RunBeforeReport)
 		}
 		a = wa
+	}
+	refusal := ""
+	if r.Phase == contract.PhaseRunning && r.Cause != nil && r.Cause.Code == contract.CauseCheckpointRefused {
+		refusal = r.Cause.Reason
+	}
+	if a.CheckpointRefusal != refusal {
+		a = w.attempt(id)
+		a.CheckpointRefusal = refusal
+		w.job(a.Ref.Job) // wake waiters on the change
 	}
 	// A draining resident can be replaced before Complete arrives. Fence
 	// that placement after started clears the previous attempt's holds.
@@ -1356,6 +1366,9 @@ func (q *Queue) startBlocker(j *store.Job, l *contract.Launch, m *contract.Machi
 		return contract.CauseQualificationFailed
 	}
 	lane, _ := m.Inventory.Lane(v.Target)
+	if m.Inventory.DarwinPlainJobFailure != "" && m.NeedsDarwinJobSlot(v, lane, job.Extension) {
+		return "plain macOS job storage is unsafe"
+	}
 	for _, id := range l.Devices {
 		i := slices.IndexFunc(m.Inventory.Devices, func(d contract.Device) bool { return d.ID == id })
 		if i < 0 || m.DevicesOff[id] != "" {
@@ -1782,7 +1795,7 @@ func verifiedDeletion(d *contract.DeletionReceipt, machine string) bool {
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,
-// above the accepted generation, after every file is in the store.
+// above the accepted generation, after every file is safe to restore.
 func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
 	var epoch uint64
 	check := func() (contract.CheckpointAck, bool, error) {
@@ -1802,7 +1815,13 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 		return ack, err
 	}
 	files := checkpointFiles(p)
-	statErr := q.checkHeld(ctx, "checkpoint", spec, files)
+	release, absent, statErr := q.holdLocal(ctx, spec, files)
+	if release != nil {
+		defer release()
+	}
+	if statErr == nil && len(absent) == 0 {
+		statErr = q.checkHeld(ctx, "checkpoint", spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {
@@ -1813,6 +1832,24 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	}
 	if statErr != nil {
 		return contract.CheckpointAck{}, statErr
+	}
+	if len(absent) != 0 {
+		// An older worker clears its holds after this reply. Its next
+		// presence checks must also ask for local copies of these parts.
+		if err := q.tx(func(w *txn) error {
+			a := w.attempt(store.AttemptID(p.Ref))
+			a.Sending = slices.Clone(a.Sending)
+			for _, f := range absent {
+				if !slices.Contains(a.Sending, f) {
+					a.Sending = append(a.Sending, f)
+				}
+			}
+			return nil
+		}); err != nil {
+			return contract.CheckpointAck{}, err
+		}
+		return contract.CheckpointAck{}, &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy,
+			Field: "checkpoint", Message: "some checkpoint parts are not stored locally; upload them again"}
 	}
 	return q.acceptCheckpoint(p, files)
 }
@@ -2124,6 +2161,9 @@ func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.Prefe
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
 	v = v.ForInventory(mv.Inventory)
+	// Only activate optional tools that this grant's lane verified.
+	lane, _ := mv.Inventory.Lane(a.Target)
+	v.ToolHints = slices.DeleteFunc(slices.Clone(v.ToolHints), func(tool string) bool { return !slices.Contains(lane.Tools, tool) })
 	s := j.Spec
 	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{

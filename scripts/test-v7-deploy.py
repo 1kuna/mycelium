@@ -64,6 +64,8 @@ class ReleaseTests(unittest.TestCase):
 
             def interrupted_tar(args, *, check):
                 self.assertEqual(args[:2], ["tar", "cf"])
+                self.assertEqual(args[-1], "THIRD-PARTY-NOTICES.txt")
+                self.assertTrue((Path(args[-2]) / args[-1]).is_file())
                 Path(args[2]).write_bytes(b"partial archive")
                 raise subprocess.CalledProcessError(1, args)
 

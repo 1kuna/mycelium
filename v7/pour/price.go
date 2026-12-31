@@ -155,7 +155,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 		return r, lane, ""
 	}
 	lane, _ = m.v.Inventory.Lane(v.Target)
-	r.slot = m.v.Inventory.DarwinJobSlots > 0 && lane.From == "" && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
+	r.slot = m.v.NeedsDarwinJobSlot(v, lane, j.v.Extension)
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
 	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.Refusals.Disk(m.v.ID).Missing(m.v))
@@ -498,6 +498,12 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	}
 	if m.block != nil {
 		return m.block
+	}
+	if failure := m.v.Inventory.DarwinPlainJobFailure; r.slot && failure != "" {
+		x := say(contract.ReasonLaunchFailure, nil, failure)
+		x.Clears = "the worker confirms its macOS job storage is private"
+		x.Next = "repair the worker storage permissions in the reported path"
+		return x
 	}
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
 		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")

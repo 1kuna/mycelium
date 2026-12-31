@@ -47,17 +47,19 @@ type Publisher interface {
 }
 
 type Config struct {
-	SealKey  ed25519.PublicKey // pinned cluster key for a terminal export
-	Cluster  string            // expected replicated queue identity, empty for standalone
-	Node     contract.NodeConfig
-	API      contract.WorkerAPI
-	Runner   contract.Runner
-	Prober   contract.Prober
-	Envs     contract.Environments
-	Stager   contract.Stager
-	Transfer contract.Transfer
-	Sweeper  contract.Sweeper
-	DiskTrim <-chan os.Signal // local operator request to reclaim all idle cache
+	SealKey ed25519.PublicKey // pinned cluster key for a terminal export
+	Cluster string            // expected replicated queue identity, empty for standalone
+	Node    contract.NodeConfig
+	API     contract.WorkerAPI
+	Runner  contract.Runner
+	// CheckLaunch checks whether a new job could start, after recovering custody.
+	CheckLaunch func(context.Context) error
+	Prober      contract.Prober
+	Envs        contract.Environments
+	Stager      contract.Stager
+	Transfer    contract.Transfer
+	Sweeper     contract.Sweeper
+	DiskTrim    <-chan os.Signal // local operator request to reclaim all idle cache
 	// Off is the owner's switch. The first value ends this machine's work at
 	// once, letting saving jobs save; a later one stops those too. It needs
 	// no answer from the queue.
@@ -768,6 +770,17 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Adopt existing job trees before probing anything used for new jobs.
+	// Their worker-side reporting needs the inventory, but adoption does not.
+	inventoryReady := make(chan struct{})
+	if err := w.recover(ctx, inventoryReady); err != nil {
+		return err
+	}
+	if w.cfg.CheckLaunch != nil {
+		if err := startup.Wait(ctx, "the job launcher", func() error { return w.cfg.CheckLaunch(ctx) }); err != nil {
+			return fmt.Errorf("cannot prepare the job launcher: %w", err)
+		}
+	}
 	var inv contract.Inventory
 	if err := startup.WaitAny(ctx, "a reading of this computer's hardware", func() (err error) {
 		inv, err = w.cfg.Prober.Inventory(ctx)
@@ -778,7 +791,6 @@ func (w *worker) start(ctx context.Context) error {
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
 	w.ramProbeInventory(&inv)
 	inv.WheelImages, inv.SourceParts = false, true
-	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause
@@ -789,6 +801,7 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	w.inventory = inv
 	w.noRetainedData = !inv.RetainsData(0)
+	w.cfg.Envs.RecoverBuilds(ctx)
 	if support, ok := w.cfg.Envs.(interface {
 		SupportsWheelImages() bool
 		ProbeWheelViews(context.Context, string, func()) error
@@ -796,9 +809,6 @@ func (w *worker) start(ctx context.Context) error {
 		w.shieldsWheelCache = true
 		w.wheelViewProbe = support.ProbeWheelViews
 		w.inventory.WheelImageProbePending = true
-	}
-	if err := w.recover(ctx); err != nil {
-		return err
 	}
 	// The last session the queue accepted wins over the one custody
 	// records: a second restart before custody was rebound names it.
@@ -813,6 +823,7 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	logs, stop := context.WithCancel(ctx)
 	w.stopLogs = stop
+	close(inventoryReady)
 	w.wg.Add(1)
 	go w.sendLogs(logs)
 	probeCtx, cancel := context.WithCancel(logs)
@@ -2049,6 +2060,9 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
 	}
+	if runner, ok := w.cfg.Runner.(interface{ DarwinPlainJobFailure() string }); ok {
+		inv.DarwinPlainJobFailure = runner.DarwinPlainJobFailure()
+	}
 	var leased []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface{ DarwinJobLeases() []contract.AttemptRef }); ok {
 		leased = runner.DarwinJobLeases()
@@ -2074,6 +2088,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
+	if w.inventory.DarwinPlainJobFailure != inv.DarwinPlainJobFailure {
+		w.inventory.DarwinPlainJobFailure, w.sentInv = inv.DarwinPlainJobFailure, false
 	}
 	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
 		previous := w.inventory.DarwinJobRetirement
@@ -2454,6 +2471,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.inventory.BinarySHA256, w.inventory.WorkerService, w.inventory.MovesJobs
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
+	inv.DarwinPlainJobFailure = w.inventory.DarwinPlainJobFailure
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages, inv.SourceParts = w.inventory.WheelImages, w.inventory.SourceParts
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending

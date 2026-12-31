@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -589,12 +590,16 @@ func initCmd(ctx context.Context, s stdio, args []string) error {
 // Commit is this binary's source commit, set by the build.
 var Commit = ""
 
+//go:embed THIRD-PARTY-NOTICES.txt
+var thirdPartyNotices string
+
 func version(ctx context.Context, s stdio, args []string) error {
 	f := flag.NewFlagSet("version", flag.ContinueOnError)
 	f.SetOutput(s.err)
 	v := f.String("expect-version", "", "require this release version")
 	goos := f.String("expect-os", "", "require this operating system")
 	arch := f.String("expect-arch", "", "require this architecture")
+	licenses := f.Bool("licenses", false, "print third-party license notices")
 	f.Bool("json", false, "print version as JSON")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -604,6 +609,10 @@ func version(ctx context.Context, s stdio, args []string) error {
 	}
 	if *v != "" && *v != Version || *goos != "" && *goos != runtime.GOOS || *arch != "" && *arch != runtime.GOARCH {
 		return errors.New("release version or target mismatch")
+	}
+	if *licenses {
+		_, err := io.WriteString(s.out, thirdPartyNotices)
+		return err
 	}
 	return printJSON(s.out, map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol})
 }

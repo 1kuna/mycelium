@@ -58,6 +58,21 @@ func (s Setup) checkWorkerIdle(ctx context.Context) error {
 	return err
 }
 
+func (s Setup) checkInstallIdle(ctx context.Context, foreground bool) error {
+	if !foreground {
+		return s.checkWorkerIdle(ctx)
+	}
+	if s.Role != "worker" || s.Root != "" {
+		return nil
+	}
+	if _, err := os.Stat(s.Config()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return installProbe.executableIdle(ctx, s.Layout, "exe")
+}
+
 var installProbe = workerProbe{
 	output: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return exec.CommandContext(ctx, name, args...).Output()

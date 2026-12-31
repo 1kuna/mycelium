@@ -34,7 +34,7 @@ func serveAsWorker() {
 			os.Exit(1)
 		}
 	}
-	r := New(Config{Slice: WorkerSlice(testUnit)})
+	r := New(Config{Slice: testUnit})
 	specs, err := filepath.Glob(filepath.Join(dir, "*.spec"))
 	check(err)
 	for _, path := range specs {

@@ -3840,6 +3840,44 @@ func (p observedFinalSave) Final(ctx context.Context) error {
 	return err
 }
 
+type stalledFinalSave struct {
+	Publisher
+	started chan struct{}
+}
+
+func (p stalledFinalSave) Final(ctx context.Context) error {
+	close(p.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestHostFaultReleasesAfterFinalSaveStalls(t *testing.T) {
+	clock := contract.NewFakeClock(time.Time{}.Add(time.Hour))
+	bound := make(chan struct{})
+	close(bound)
+	w := &worker{clock: clock, bound: bound, period: time.Second}
+	started := make(chan struct{})
+	a := &attempt{ctx: t.Context(), pub: stalledFinalSave{started: started},
+		launch: contract.Launch{Resumable: true, CheckpointGrace: time.Second}}
+	res := contract.AttemptResult{Outcome: contract.OutcomeHostFault}
+	done := make(chan bool, 1)
+	go func() { done <- w.publishFinal(a, &res) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not try its final save")
+	}
+	clock.Advance(time.Second)
+	select {
+	case release := <-done:
+		if !release {
+			t.Fatal("the exited attempt did not report release")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stalled final save kept the exited attempt")
+	}
+}
+
 // A final save the worker can't publish for a local reason costs a result
 // that ends the job nothing: the successful command's outputs are still
 // delivered, at once.
@@ -5604,7 +5642,7 @@ func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted.ctx = t.Context()
-	if err := restarted.recover(t.Context()); err != nil {
+	if err := restarted.recover(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	restarted.wg.Wait()

@@ -417,7 +417,15 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		maps.Copy(e.Environment.Files, suite.generated)
 	}
 	bareCommand := !strings.ContainsAny(command[0], "/\\")
-	if bareCommand || len(e.Needs.Tools) != 0 {
+	var inferredTools []string
+	// A caller-supplied PATH can point inside the job and supersede the
+	// worker's inventory. Only infer native tools under the normal PATH.
+	// Fan-out children inherit the parent hints. A piece may reach a
+	// different command, so do not infer hints for the whole batch.
+	if !o.NoToolHints && len(commands) == 1 && e.Run.Env["PATH"] == "" && len(cmd.References) == 0 && !cmd.Qualify {
+		inferredTools = names.hostTools(tree, commands[0])
+	}
+	if bareCommand || len(e.Needs.Tools) != 0 || len(inferredTools) != 0 {
 		locked := e.Environment
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
@@ -452,6 +460,16 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 						requireTool(&e.Spec, "metal")
 					}
 				}
+			}
+		}
+		for _, tool := range inferredTools {
+			kind := path.Base(locked.LockFile)
+			if suite.supplies(tool) || lockedTool(locked, tool, e.Targets) ||
+				kind == "pixi.lock" && pixiInstalls(locked.Files[kind], tool, e.Targets) {
+				continue
+			}
+			if !slices.Contains(e.Needs.Tools, tool) {
+				e.ToolHints = append(e.ToolHints, tool)
 			}
 		}
 	}

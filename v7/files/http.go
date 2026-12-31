@@ -81,6 +81,8 @@ func writeFailure(w http.ResponseWriter, err error) {
 
 // ---- Blobs ----------------------------------------------------------------
 
+const localBlobHeader = "Myce-Local-Blob"
+
 // serveBlob answers GET and HEAD with the exact length, the digest as ETag,
 // and Range for resumed downloads. HEAD is how a sender asks whether to
 // upload: bytes it then reuses must survive until it names them, so HEAD
@@ -91,7 +93,15 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
 		return
 	}
-	f, info, gone, err := s.find(sha, -1)
+	head := r.Method == http.MethodHead
+	localOnly := head && r.Header.Get(localBlobHeader) == "1"
+	f, info, gone, err := s.openLocal(sha, -1)
+	if f == nil && !gone && err == nil {
+		localOnly = localOnly || head && s.needLocal != nil && s.needLocal(sha)
+		if !localOnly {
+			f, info, gone, err = s.findCold(sha, -1)
+		}
+	}
 	if f != nil {
 		defer f.Close()
 	}
@@ -101,9 +111,10 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		err = nil
 		if _, doubt := s.damaged.Load(sha); doubt {
 			f = nil
+			localOnly = localOnly || s.needLocal != nil && s.needLocal(sha)
 		}
 	}
-	if f == nil && !gone {
+	if f == nil && !gone && !localOnly {
 		// Neither the store nor its cold tier has the bytes. A file the
 		// store handed to machines that keep it is read from them, whatever
 		// the cold tier answered for it.
@@ -141,6 +152,10 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f == nil {
+		if localOnly {
+			writeError(w, http.StatusNotFound, "file_not_found", "file is not stored locally")
+			return
+		}
 		s.relayBlob(w, r, sha)
 		return
 	}

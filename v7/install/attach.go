@@ -602,6 +602,7 @@ func attachCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	f := flag.NewFlagSet("attach", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	at := f.String("queue", "", "HTTPS joining address, when this computer isn't on the queue's network")
+	address := f.String("address", "", "hub address to put in the line when adding another computer")
 	here := f.Bool("here", false, "lend this computer only while this command runs")
 	personal := f.Bool("personal", laptop(), "someone uses this computer too, so it never borrows system-wide job accounts")
 	storage := f.Float64("storage-gb", 0, storageUsage)
@@ -632,7 +633,10 @@ func attachCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		if err != nil {
 			return err
 		}
-		return attachAnother(ctx, c, *yes, stdin, stdout)
+		return attachAnother(ctx, c, *address, *yes, stdin, stdout)
+	}
+	if *address != "" {
+		return errors.New("run myce attach --address on a computer that has already joined")
 	}
 	return attachThis(ctx, *at, *code, *here, *personal, *storage, stdout, stderr)
 }
@@ -733,7 +737,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		return err
 	}
 	s.Authorize(addr, credential, pin)
-	if !here && !serviceManager(ctx) {
+	if !here && l.OS == "linux" && !serviceManager(ctx) {
 		here = true
 		fmt.Fprintln(stderr, "This computer has no user service manager, so it is lent while this command runs.")
 	}
@@ -795,13 +799,6 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 }
 
 const bubblewrapHelp = "https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md#optional-administrator-action-per-host-apparmor-user-namespaces"
-
-func serviceManager(ctx context.Context) bool {
-	if runtime.GOOS != "linux" {
-		return true
-	}
-	return exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Run() == nil
-}
 
 // takeBack ends this computer's access, so nothing is left at the queue of a
 // computer that was lent for a while.

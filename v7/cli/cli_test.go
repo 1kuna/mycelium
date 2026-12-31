@@ -33,6 +33,14 @@ import (
 
 const jobID = "new00000000000000000000000000001" // the fake's first submitted job
 
+func TestVersionPrintsShippedLicenses(t *testing.T) {
+	var out, stderr bytes.Buffer
+	code := Main([]string{"version", "--licenses"}, nil, &out, &stderr)
+	if code != 0 || out.String() != thirdPartyNotices || !strings.Contains(out.String(), "Copyright (c) 2016, Daniel Martí") {
+		t.Fatalf("version --licenses exited %d with output %q and stderr %q", code, &out, &stderr)
+	}
+}
+
 func TestResultArchiveCanContainTheOldScratchName(t *testing.T) {
 	var data bytes.Buffer
 	archive := tar.NewWriter(&data)
@@ -1103,8 +1111,8 @@ func TestWaitReportsBatchWithStall(t *testing.T) {
 	f.jobs["slow"].State = contract.StateSucceeded
 	f.mu.Unlock()
 	out, diagnostic, code := runCLI(t, url, "", "wait", "good", "bad1", "bad2", "hung", "slow")
-	want := `2 succeeded, 2 failed or cancelled, 1 stalled so far. Stalled jobs keep running until you stop them. Repeat the wait with the same IDs after you do.
-hung stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+	want := `2 succeeded, 2 failed or cancelled, 1 stalled so far. Stalled jobs keep running.
+hung stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: inspect with myce logs hung or keep waiting with myce wait --verbose hung
 bad1 bad2 failed. exit status 2; next: read myce logs JOB_ID
 `
 	if code != 5 || out != "" || diagnostic != want {
@@ -1131,7 +1139,7 @@ bad1 bad2 gate failed. exit status 2; next: read myce logs JOB_ID
 wrong fit must not be used: its result was found wrong; next: run it again
 used sweep must not be used: its result was found wrong; next: run it again
 whole sweep failed. b failed. Also, the result of a was found wrong; next: check myce status whole
-hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: inspect with myce logs hung or keep waiting with myce wait --verbose hung
 `
 	if code != 0 || diagnostic != "" || out != want {
 		t.Fatalf("exit %d: %q\n%s", code, diagnostic, out)

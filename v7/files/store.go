@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,10 +37,12 @@ type Store struct {
 	cold       *ColdTier
 	placements [256]sync.Mutex
 	states     [256]sync.Mutex // state-file commits and reads, never upload bodies
-	publishing sync.Map        // per-digest publication and hot expiry
+	publishing sync.Map        // per-digest publication, local acceptance and hot expiry
 	unsynced   sync.Map        // hot names whose directory sync reported an error
 	floor      uint64          // 0 = the volume's measured Floor
 	stored     func(contract.FileRef) error
+	liveFile   func(string) bool
+	needLocal  func(string) bool
 	refused    func(stage, remedy string, bytes uint64)
 	reused     func(context.Context, contract.FileRef) (bool, error)
 	disk       func(string) (free, total uint64, err error)
@@ -78,6 +81,16 @@ func WithPeerToken(token string) StoreOption { return func(s *Store) { s.peerTok
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside the placement lock and serializes with expiry of that digest.
 func OnStored(fn func(contract.FileRef) error) StoreOption { return func(st *Store) { st.stored = fn } }
+
+// KeepLiveFiles reports files the queue needs locally until a job releases them.
+func KeepLiveFiles(needed func(string) bool) StoreOption {
+	return func(s *Store) { s.liveFile = needed }
+}
+
+// RequireLocalUpload marks missing parts an older checkpoint publisher will resend.
+func RequireLocalUpload(needed func(string) bool) StoreOption {
+	return func(s *Store) { s.needLocal = needed }
+}
 
 // OnCapacityRefused records requests rejected at the file-store floor.
 func OnCapacityRefused(fn func(stage, remedy string, bytes uint64)) StoreOption {
@@ -206,10 +219,17 @@ func checkedBlob(f *os.File, size int64) (*os.File, os.FileInfo, bool, error) {
 
 func (s *Store) find(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
 	f, info, gone, err := s.openLocal(sha, size)
-	if f != nil || gone || err != nil || s.cold == nil {
+	if f != nil || gone || err != nil {
 		return f, info, gone, err
 	}
-	f, info, err = s.cold.find(sha, size)
+	return s.findCold(sha, size)
+}
+
+func (s *Store) findCold(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+	if s.cold == nil {
+		return nil, nil, false, nil
+	}
+	f, info, err := s.cold.find(sha, size)
 	// A local publication or expiry may have landed during a share read.
 	if local, stat, expired, localErr := s.openLocal(sha, size); local != nil || expired || localErr != nil {
 		if f != nil {
@@ -358,6 +378,72 @@ func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileR
 		return err
 	}
 	return s.place(ctx, ref, tmp, mode)
+}
+
+// HoldLocal checks local bytes and excludes reclamation until the queue
+// records the checkpoint. Missing parts are returned for the worker to upload.
+func (s *Store) HoldLocal(ctx context.Context, owners map[string]int, refs []contract.FileRef) (func(), []contract.FileRef, error) {
+	if s.mayStay != nil && !s.mayStay(owners) {
+		return nil, nil, checkpointStaysHome()
+	}
+	slices.SortFunc(refs, func(a, b contract.FileRef) int { return strings.Compare(a.SHA256, b.SHA256) })
+	releases := make([]func(), 0, len(refs))
+	release := func() {
+		for _, unlock := range releases {
+			unlock()
+		}
+	}
+	var absent []contract.FileRef
+	for i, ref := range refs {
+		if !validRef(ref) || i > 0 && refs[i-1].SHA256 == ref.SHA256 && refs[i-1] != ref {
+			release()
+			return nil, nil, ErrIntegrity
+		}
+		if i > 0 && refs[i-1] == ref {
+			continue
+		}
+		if s.mayStay != nil && s.whose != nil {
+			previous, err := s.whose(ref.SHA256, "")
+			if err != nil {
+				release()
+				return nil, nil, err
+			}
+			if !s.mayStay(previous) {
+				release()
+				return nil, nil, checkpointStaysHome()
+			}
+		}
+		unlock, err := s.lockPublication(ctx, ref.SHA256)
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		releases = append(releases, unlock)
+		if found, err := s.presentLocal(ref.SHA256, ref.SizeBytes); err != nil {
+			release()
+			return nil, nil, err
+		} else if !found {
+			absent = append(absent, ref)
+		}
+	}
+	if len(absent) != 0 {
+		release()
+		return nil, absent, nil
+	}
+	return release, nil, nil
+}
+
+func checkpointStaysHome() error {
+	return &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStaysHome,
+		Message: "this checkpoint needs a local copy at a queue allowed to keep its files"}
+}
+
+// locallyHeld runs under the placement lock, which orders the final unlink
+// against the local check in HoldLocal. After the publication lock is
+// released, the live job owns the hold.
+func (s *Store) locallyHeld(sha string, visiting bool) bool {
+	_, publishing := s.publishing.Load(sha)
+	return publishing || !visiting && s.liveFile != nil && s.liveFile(sha)
 }
 
 // Remove removes bytes for the retention sweep. The tombstone is written
