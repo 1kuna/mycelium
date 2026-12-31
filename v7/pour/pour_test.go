@@ -5187,3 +5187,62 @@ func TestCheckoutMemoryWaitsForOrdinaryWorkToFinish(t *testing.T) {
 		t.Fatalf("checkout start must use its guess once full room opens: starts=%+v stops=%+v waits=%+v", p.Starts, p.Stops, p.Reasons)
 	}
 }
+
+// Two jobs were waiting before the low-priority grant. The older claim can
+// share its expected opening with the second job or with the low-priority
+// job. All three do not fit. A grant beside just the first claim sets up a
+// rank stop when the second job takes its turn.
+func TestGrantFitsBesideBothWaitingJobs(t *testing.T) {
+	w := newWorld(box("worker", 16, 22, "linux"))
+	known := func(id string, duration time.Duration, ram uint64) *truth {
+		j := work(id, duration, 1, ram, "linux")
+		j.v.Variants[0].FirstRunHost = j.ram
+		w.seen[w.key(j, 0, "worker")] = contract.Estimate{
+			Duration: duration, Spread: time.Second, Success: 1, Samples: 10,
+			Cores: 1, PeakHost: j.ram, HostSource: contract.MemoryLearned,
+		}
+		return j
+	}
+	busy := known("busy", time.Minute, 18)
+	first := known("first", 2*time.Minute, 16)
+	second := known("second", 33*time.Second, 5)
+	low := known("low", 5*time.Minute, 3)
+	low.v.Priority, low.v.Preemptible = "low", true
+	w.submit(busy, first, second, low)
+	busy.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: "busy", Attempt: 1}, Machine: "worker",
+		Cores: 1, Class: busy.v.Class, Expected: map[string]uint64{"ram": busy.ram},
+		StartedAt: t0.Add(-36 * time.Second),
+	}
+	first.v.Queued, second.v.Queued = t0.Add(-93*time.Second), t0.Add(-171*time.Second)
+	first.v.Opening = &contract.Opening{
+		Machine: "worker", Since: t0.Add(-time.Minute), By: t0,
+	}
+	before := w.snapshot()
+	plan := New().Plan(before)
+	t.Logf("grant pass has %d starts and %d stops", len(plan.Starts), len(plan.Stops))
+	if plan.Openings[first.v.ID] == nil || plan.Openings[second.v.ID] == nil || len(plan.Starts) != 0 || len(plan.Stops) != 0 {
+		t.Errorf("wanted both claims and no competing grant: starts %+v, stops %+v, reasons %+v", plan.Starts, plan.Stops, plan.Reasons)
+	}
+	w.obey(plan)
+
+	busy.ended, busy.on, w.now = true, nil, t0.Add(24*time.Second)
+	first.v.Opening, second.v.Opening = plan.Openings[first.v.ID], plan.Openings[second.v.ID]
+	plan = New().Plan(w.snapshot())
+	t.Logf("release pass has %d starts and %d stops", len(plan.Starts), len(plan.Stops))
+	if len(plan.Starts) != 2 || len(plan.Stops) != 0 ||
+		!slices.ContainsFunc(plan.Starts, func(s contract.Start) bool { return s.Job == first.v.ID }) ||
+		!slices.ContainsFunc(plan.Starts, func(s contract.Start) bool { return s.Job == second.v.ID }) {
+		t.Fatalf("wanted both claimed starts with zero stops: starts %+v, stops %+v", plan.Starts, plan.Stops)
+	}
+
+	// A candidate that leaves room for both still uses the available slot.
+	small := known("small", 5*time.Minute, 1)
+	small.v.Priority, small.v.Preemptible = "low", true
+	busy.ended, busy.on, w.now = false, &before.Machines[0].Running[0], t0
+	w.submit(small)
+	plan = New().Plan(w.snapshot())
+	if len(plan.Starts) != 1 || plan.Starts[0].Job != small.v.ID || len(plan.Stops) != 0 {
+		t.Fatalf("wanted the compatible start: starts %+v, stops %+v", plan.Starts, plan.Stops)
+	}
+}

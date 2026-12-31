@@ -694,7 +694,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 				Placement: []contract.PortabilityPlacement{{Field: "allowed_machines", Unreasoned: true}}},
 		}},
 		PieceHolds: []contract.PieceHold{{Count: 2, Hold: *hold}}, Hold: hold, Next: "resolve the blockers before retrying",
-		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
+		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1, PlannedStops: 2,
 		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, WorkerStartedAt: &at, FinishedAt: &at, CancelledAt: &at,
 		ExecutionTarget:     &contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
 		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code, DeviceExclusive: &whole,

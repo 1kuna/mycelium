@@ -107,7 +107,7 @@ func (p *pass) place(j *job) {
 			p.out.Reasons[v.ID] = x
 		}
 		c.r.queue()
-		if len(c.r.m.claims) == 0 {
+		if canGather(c) {
 			c.due = c.at
 			p.claim(c)
 		}
@@ -621,7 +621,7 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 			left = min(left, c.at.Sub(p.now))
 		}
 	}
-	return v.Resumable && left > r.ready+2*p.typical.beat || r.known && finish+r.spread <= left || v.Preemptible && finish <= left
+	return v.Resumable && left > r.ready+2*p.typical.beat || r.known && finish+r.spread <= left
 }
 
 // bearable is how much later r's job may start so that others are better off:
@@ -656,13 +656,13 @@ func (m *machine) conflict(n *hold, g gone) *claim {
 		devs, ok := m.fit(&at, out)
 		others := func(h *hold) bool { return h == n || out(h) }
 		d := m.diskAfter(out)
-		if !out(n) {
+		if n != nil && !out(n) {
 			d = d.spend(n.r.writes)
 		}
 		for _, h := range kept {
 			d = d.spend(h.r.writes)
 		}
-		if !ok || !d.later(c.r, false) || !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
+		if !ok || !d.later(c.r, false) || n != nil && !out(n) && n.cores > 0 && m.spare(out)+m.below(c.j.tier, others) < min(c.r.cores, m.cores) {
 			return c
 		}
 		kept = append(kept, m.add(c.r, devs, c.at))
@@ -1278,7 +1278,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
 	at := later(best.at, p.soon(m))
-	if len(m.claims) > 0 {
+	if len(m.claims) > 0 && (j.v.Spare || !canGather(best)) {
 		return p.reason(contract.ReasonBehindHigher, m.v.ID, &at, "behind "+m.claims[0].j.v.ID), best
 	}
 	if !j.v.Spare { // an added engine takes what is left, and keeps none for later
@@ -1288,6 +1288,24 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	x := p.waitsForRoom(best.r, &at)
 	x.Detail += p.frees(best, routes)
 	return x, best
+}
+
+// canGather shares a future opening only when all earlier claims and this one
+// can be honored together. A job already waiting for that room then counts
+// when the next grant is tested, even if it wasn't first in line.
+func canGather(c *claim) bool {
+	m := c.r.m
+	if len(m.claims) == 0 {
+		return true
+	}
+	if !ordinary(c.j.v) || c.j.v.Priority == "urgent" || c.j.v.ProductionHelper {
+		return false
+	}
+	c.due = c.at
+	m.claims = append(m.claims, c)
+	conflict := m.conflict(nil, nil)
+	m.claims = m.claims[:len(m.claims)-1]
+	return conflict == nil
 }
 
 // gathers says whether j was gathering room for r's form there last time.

@@ -83,12 +83,12 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 func TestStatusAnswersForSeveralJobs(t *testing.T) {
 	f, url := newFake(t)
 	started, ended := time.Now().Add(-12*time.Minute), time.Now().Add(-2*time.Minute)
-	f.add(contract.Job{ID: "going", State: contract.StateRunning, Attempt: 1, Machine: "m1", StartedAt: &started})
+	f.add(contract.Job{ID: "going", State: contract.StateRunning, Attempt: 4, Starts: 3, PlannedStops: 3, Machine: "m1", StartedAt: &started})
 	f.add(contract.Job{ID: "broke", State: contract.StateFailed, Attempt: 1, Machine: "m2", StartedAt: &started, FinishedAt: &ended,
 		ExitCode: ptr(3), Reason: "the command exited with code 3"})
 	f.logs["broke"] = []contract.Log{{Seq: 1, Attempt: 1, Text: "KeyError: rate\n"}}
 	out, diagnostic, code := runCLI(t, url, "", "status", "going", "broke")
-	for _, want := range []string{"going running for 12m · attempt 1 on m1\n", "broke failed with exit code 3 after 10m, 2m0s ago", "KeyError: rate"} {
+	for _, want := range []string{"going running for 12m · attempt 4 on m1 · 3 planned stops\n", "broke failed with exit code 3 after 10m, 2m0s ago", "KeyError: rate"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in %s", want, out)
 		}
@@ -98,7 +98,7 @@ func TestStatusAnswersForSeveralJobs(t *testing.T) {
 	}
 	out, _, code = runCLI(t, url, "", "status", "--json", "going", "broke")
 	first, second, _ := strings.Cut(out, "\n")
-	if code != 0 || strings.Count(out, "\n") != 2 || !strings.Contains(first, `"id":"going"`) || !strings.Contains(second, `"id":"broke"`) {
+	if code != 0 || strings.Count(out, "\n") != 2 || !strings.Contains(first, `"id":"going"`) || !strings.Contains(first, `"planned_stops":3`) || !strings.Contains(second, `"id":"broke"`) {
 		t.Fatalf("one document per line in argument order, exit %d: %s", code, out)
 	}
 	out, diagnostic, code = runCLI(t, url, "", "status", "gone", "going")

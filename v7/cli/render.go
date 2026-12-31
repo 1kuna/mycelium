@@ -105,6 +105,9 @@ func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) 
 	if j.Spec.JobPriority != "" && j.Spec.JobPriority != "normal" {
 		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
+	if j.PlannedStops > 0 {
+		head = clauses(" · ", head, fmt.Sprintf("%d planned %s", j.PlannedStops, plural(j.PlannedStops, "stop")))
+	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
 		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(seconds(p.AgeSeconds))))

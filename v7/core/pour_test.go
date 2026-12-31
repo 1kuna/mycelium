@@ -95,6 +95,9 @@ func TestPourRunsTheQueue(t *testing.T) {
 	if live[out].Attempt != 2 {
 		t.Fatalf("the stopped job did not run again: %+v", r.read(t, out).Reason)
 	}
+	if got := r.read(t, out); got.PlannedStops != 1 || got.Losses != 0 {
+		t.Fatalf("stopped job reports %d planned stops and %d infrastructure losses", got.PlannedStops, got.Losses)
+	}
 
 	for _, id := range small {
 		finish(id, contract.OutcomeAccepted)
@@ -811,5 +814,76 @@ func TestIdleReleaseAnswersDuringCheckin(t *testing.T) {
 	})
 	if !checkedIn || a.Head != head.ID || len(a.Engines) != 1 || a.Engines[0] != engine {
 		t.Fatalf("check-in %v, advice %+v, want head %s and engine %+v", checkedIn, a, head.ID, engine)
+	}
+}
+
+func TestQueueDoesNotGrantRoomBothWaitersNeed(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Register = environment.Variants, environment.Register
+	r := newRig(t, e)
+	w := r.station("worker")
+	const gib = 1 << 30
+	w.Inventory.RAMBytes = 22 * gib
+	ram := &w.Sample.Pools[0]
+	ram.CapacityBytes, ram.FreeBytes = 22*gib, 22*gib
+	w.report(t)
+	submit := func(name string, memory float64, limit, priority string) contract.Job {
+		s := spec(name)
+		s.Needs.HostMemoryGB, s.WallTime, s.JobPriority = memory, limit, priority
+		s.Preemptible = priority == "low"
+		return r.queue(t, s)
+	}
+	busy := submit("busy", 18, "25s", "normal")
+	r.plan(t)
+	active := w.start(t)
+	if active.Job != busy.ID {
+		t.Fatal("worker did not get the initial job")
+	}
+	ram.FreeBytes = 4 * gib
+	w.Sample.Attempts = []contract.AttemptReading{{
+		Ref: active, Clean: true, Cores: 1, Footprint: map[string]uint64{"ram": 18 * gib},
+	}}
+	w.report(t, running(active))
+	first := submit("first", 16, "2m", "normal")
+	r.plan(t)
+	second := submit("second", 5, "2m", "normal")
+	low := submit("low", 3, "5m", "low")
+	r.plan(t)
+
+	inFlight := []contract.AttemptReport{running(active)}
+	lowStarted := false
+	for _, directive := range w.report(t, inFlight...).Directives {
+		if directive.Action == contract.ActStart && directive.Ref.Job == low.ID {
+			lowStarted = true
+			inFlight = append(inFlight, running(directive.Ref))
+			ram.FreeBytes = gib
+			w.Sample.Attempts = append(w.Sample.Attempts, contract.AttemptReading{
+				Ref: directive.Ref, Clean: true, Cores: 1, Footprint: map[string]uint64{"ram": 3 * gib},
+			})
+		}
+	}
+	w.report(t, inFlight...)
+	for range 23 {
+		r.clock.Advance(time.Second)
+		w.report(t, inFlight...)
+	}
+	w.finish(t, contract.AttemptResult{Ref: active, Released: true, Success: true})
+	inFlight = inFlight[1:]
+	ram.FreeBytes = 22 * gib
+	w.Sample.Attempts = w.Sample.Attempts[1:]
+	if lowStarted {
+		ram.FreeBytes -= 3 * gib
+	}
+	w.report(t, inFlight...)
+	r.plan(t)
+	view, err := r.View(t.Context())
+	must(t, err)
+	starts := view.Plan.Starts
+	stops := view.Plan.Stops
+	t.Logf("grant before release: %t, starts after release: %d, stops after release: %d", lowStarted, len(starts), len(stops))
+	if lowStarted || len(stops) != 0 || len(starts) != 2 ||
+		!slices.ContainsFunc(starts, func(s contract.Start) bool { return s.Job == first.ID }) ||
+		!slices.ContainsFunc(starts, func(s contract.Start) bool { return s.Job == second.ID }) {
+		t.Fatalf("wanted both waiting jobs to get the released room: starts %+v, stops %+v, reasons %+v", starts, stops, view.Plan.Reasons)
 	}
 }

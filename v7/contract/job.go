@@ -100,6 +100,7 @@ type Job struct {
 	Losses                int `json:"losses"`
 	InfrastructureRetries int `json:"infrastructure_retries"`
 	PreemptionCount       int `json:"preemption_count"`
+	PlannedStops          int `json:"planned_stops,omitempty"` // settled stops to make room for other jobs
 
 	Machine          string           `json:"machine,omitempty"`
 	Session          string           `json:"session,omitempty"`

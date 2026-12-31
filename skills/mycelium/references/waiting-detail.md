@@ -242,6 +242,9 @@ the loss in its history. A command failure still ends the job.
 - `spec.job_priority` gives the job’s effective scheduling priority
   (`urgent`, `normal` or `low`). It replaces `priority_policy` in full job replies.
 - `attempt`, `machine` and `allocated_devices`: where it runs.
+- `planned_stops` counts settled interruptions to make room for other jobs,
+  including attempts stopped before their command began. The text status
+  shows this count. `losses` tracks failures separately.
 - While a model downloads ahead of a grant, `hold.detail` shows the bytes
   received and an estimated time left once the worker measures a rate.
   A paused job can reuse partial files until disk reclamation evicts them.
