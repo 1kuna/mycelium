@@ -373,6 +373,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				r.At = w.now
 				last := j.Refusals.Admission(r.Machine, r.Variant)
 				j.Refusals = j.Refusals.With(r.AdmissionRetry(last, a.RAMRoom))
+				// Persist the pause with the refusal so a tick or restart
+				// before the next plan cannot spend the retry wait.
+				if j.Spec.Class == "production" && j.Starts == 0 && j.CancelledAt == nil &&
+					j.Spec.StartBy == nil && j.StartBy != nil && j.StartWait == nil && !w.now.After(*j.StartBy) {
+					j.StartWait = tptr(w.now)
+				}
 			}
 		} else if headroom {
 			var read *contract.Refusal

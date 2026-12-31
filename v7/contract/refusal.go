@@ -19,8 +19,8 @@ type Refusal struct {
 	Kind    string `json:"kind"`
 	Reason  string `json:"reason,omitempty"`
 
-	// At is when: by the queue's clock for a launch, and by the worker's
-	// reading of the room for allocation refusals.
+	// At uses the queue's clock for launch retries and the worker's room
+	// reading time for allocation refusals.
 	At    time.Time     `json:"at"`
 	Times int           `json:"times,omitempty"` // in a row
 	After time.Duration `json:"after,omitempty"` // how long to stay away, unless what it lacked shows sooner
@@ -396,10 +396,9 @@ func (s Sample) OutOfRAM(reason string) Refusal {
 
 // RefusedGrant records the opening and the shortfall at local host admission.
 func (s Sample) RefusedGrant(reason string, short uint64) Refusal {
-	r := s.OutOfRAM(reason)
-	r.Kind = RefusedAdmission
-	r.Need = map[string]uint64{"ram": AddBytes(r.Tried["ram"], short)}
-	return r
+	usable, _ := s.ram()
+	return Refusal{Kind: RefusedAdmission, Reason: reason,
+		Tried: map[string]uint64{"ram": usable}, Need: map[string]uint64{"ram": AddBytes(usable, short)}}
 }
 
 // RAMReserve is what the machine keeps free of its RAM.

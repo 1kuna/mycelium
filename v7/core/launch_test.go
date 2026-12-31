@@ -257,13 +257,14 @@ func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
 	const gib = 1 << 30
 	const mib = 1 << 20
 	for _, tc := range []struct {
-		name              string
-		capacity          uint64
-		stated, clockStep bool
+		name                       string
+		capacity                   uint64
+		stated, clockStep, restart bool
 	}{
-		{"keep the production capacity guess", 8 * gib, false, false},
-		{"try again as soon as more room appears", 9 * gib, true, true},
-		{"try an exact fit after the delay", 8 * gib, true, true},
+		{"keep the production capacity guess", 8 * gib, false, false, false},
+		{"try again as soon as more room appears", 9 * gib, true, true, false},
+		{"try an exact fit after the delay", 8 * gib, true, true, false},
+		{"restart before the planner records the wait", 8 * gib, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -276,6 +277,11 @@ func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
 				}
 			}
 			e.reopen()
+			if tc.restart {
+				e.q.mu.Lock()
+				e.q.planning = true // only explicit ticks may plan before the restart
+				e.q.mu.Unlock()
+			}
 			s := spec("x")
 			s.Class, s.StartWindow = "production", "800ms"
 			j := e.submit(s)
@@ -314,7 +320,11 @@ func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
 				}}
 				return room.Refuses(&mv, "", nil, s.At)
 			}
-			e.clock.Advance(100 * time.Millisecond)
+			if tc.restart {
+				e.clock.Advance(750 * time.Millisecond)
+			} else {
+				e.clock.Advance(100 * time.Millisecond)
+			}
 			read := sample(2, 8*gib-7*mib)
 			cause := contract.ErrLaunchRAM.Cause
 			var short uint64
@@ -325,6 +335,15 @@ func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
 			evidence := read.RefusedGrant(cause.Reason, short)
 			checkin(read, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
 				Cause: &cause, RefusedSequence: read.Sequence, Refused: &evidence})
+			if tc.restart {
+				e.clock.Advance(100 * time.Millisecond)
+				e.reopen()
+				e.tick()
+				if got := e.stored(j.ID); got.State != contract.StateQueued {
+					t.Fatalf("the first tick after restart expired the RAM retry: %s (%s)", got.State, got.Diagnostic)
+				}
+				return
+			}
 			if retry := offer(sample(2, 8*gib+7*mib)); retry != nil {
 				t.Fatal("regranted before the refused sequence was replaced")
 			}
