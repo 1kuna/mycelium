@@ -24,6 +24,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/localfs"
 	"mycelium/v7/probe"
 )
@@ -52,7 +53,8 @@ func (c coldPassClock) After(d time.Duration) <-chan time.Time {
 }
 
 func TestDevCanSubmitAnUploadAfterIdleDemotionAndRestart(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := testhost.Context(t)
+	defer cancel()
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
