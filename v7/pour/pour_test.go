@@ -21,6 +21,25 @@ import (
 
 const gb = uint64(1) << 30
 
+func TestColdRuntimeUsesMeasuredDurations(t *testing.T) {
+	s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{
+		{ID: "untimed-a", Running: &contract.RunningAttempt{StartedAt: t0.Add(-12 * time.Hour)}},
+		{ID: "untimed-b", Running: &contract.RunningAttempt{StartedAt: t0.Add(-10 * time.Hour)}},
+		{ID: "measured", Estimates: map[contract.RouteKey]contract.Estimate{
+			{Machine: "a"}: {Duration: 4 * time.Minute},
+		}},
+	}}
+	if got := newPass(&s).typical.run; got != 4*time.Minute {
+		t.Fatalf("typical runtime = %s, want 4m", got)
+	}
+
+	s.Jobs = s.Jobs[:2]
+	p := newPass(&s)
+	if p.typical.run != p.typical.beat || p.typical.stays != contract.Unknown {
+		t.Fatalf("without timing evidence, runtime = %s and stay = %s", p.typical.run, p.typical.stays)
+	}
+}
+
 func TestWaitNamesTheHostSharingLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
