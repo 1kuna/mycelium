@@ -602,7 +602,8 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 		over, past uint64 // its grant, and what it counts for
 		tier       int
 	}
-	ram, short := s.Pools[i], s.Pools[i].ReserveBytes-s.Pools[i].FreeBytes
+	ram := s.Pools[i].ForMemoryStop()
+	short := ram.ReserveBytes - ram.FreeBytes
 	soon := float64(ram.FreeBytes) <= w.ramFalls*yieldTime.Seconds()
 	warned := ram.Pressure || ram.OSWarning
 	now, leaving, freed := w.clock.Now(), back, uint64(0)

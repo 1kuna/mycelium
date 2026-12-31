@@ -101,6 +101,7 @@ func Pools(m *contract.MachineView, counts []Count, full bool) map[string]*Pool 
 	}
 	pools := map[string]*Pool{}
 	for _, pl := range m.Sample.Pools {
+		pl = pl.ForAdmission()
 		free := clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve())
 		now, bare := free-clamp(pl.OthersCache()), free-clamp(min(pl.ReclaimableBytes, pl.FreeBytes))
 		total, held, unlisted := int64(0), int64(0), int64(0)

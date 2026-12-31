@@ -1361,6 +1361,7 @@ func (p *pass) forestall() {
 		free, rate, grows := int64(0), 0.0, int64(0)
 		for _, pl := range m.v.Sample.Pools {
 			if pl.Name == "ram" {
+				pl = pl.ForAdmission()
 				free = clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve())
 			}
 		}

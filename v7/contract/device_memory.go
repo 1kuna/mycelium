@@ -61,6 +61,7 @@ func (l ExecutionLane) DeviceFor(v Variant, d Device, pin string) bool {
 // Reach gives live available bytes if the currently sampled managed
 // footprints were released. The static pool ceiling still applies.
 func (p Pool) Reach(readings []AttemptReading) uint64 {
+	p = p.ForAdmission()
 	free := p.FreeBytes
 	for _, a := range readings {
 		free += min(a.Footprint[p.Name], ^uint64(0)-free)

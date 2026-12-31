@@ -131,6 +131,9 @@ func (l *resourceLimits) measure(ram contract.Pool, cores int, scope runtime.Job
 		r.ram.ReclaimableBytes = r.ram.FreeBytes - min(r.ram.FreeBytes, rawFree)
 		r.ram.ReleasableBytes = min(ram.ReleasableBytes, r.ram.ReclaimableBytes)
 	}
+	if live && (r.ram.CapacityBytes != ram.CapacityBytes || r.ram.FreeBytes != ram.FreeBytes || rawFree != hostRawFree) {
+		r.ram.HostRAM = contract.HostRAM{CapacityBytes: ram.CapacityBytes, FreeBytes: ram.FreeBytes, RawFreeBytes: hostRawFree}
+	}
 	note := scope.Note
 	if len(missing) != 0 {
 		slices.Sort(missing)

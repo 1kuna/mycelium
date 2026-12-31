@@ -225,6 +225,13 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if warning := m.Sample.ResourceWarning; warning != "" {
 		detail = append(detail, warning)
 	}
+	for _, pool := range m.Sample.Pools {
+		if pool.Name == "ram" && pool.HostRAM != (contract.HostRAM{}) {
+			detail = append(detail, fmt.Sprintf("RAM above reserve: %.1f GiB (%.1f GiB ceiling)",
+				float64(m.Sample.UsableRAM())/gib, float64(pool.Ceiling())/gib))
+			break
+		}
+	}
 	viewFailure := m.Inventory.WheelImageViewFailure
 	c.WheelImageViewFailure = viewFailure
 	if viewFailure != "" {

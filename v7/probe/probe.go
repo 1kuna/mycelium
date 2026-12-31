@@ -45,6 +45,7 @@ type local struct {
 	mu       sync.Mutex
 	closed   bool
 	inv      *contract.Inventory
+	hostRAM  uint64
 	cpu      cpuMeter
 	lastAt   time.Time
 	owner    pauses
@@ -123,7 +124,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	inv.Fingerprint = keptFingerprint(p.cfg.StateRoot, inv, osVersion())
 	p.mu.Lock()
 	changed := p.inv != nil && p.inv.Fingerprint != inv.Fingerprint
-	p.inv = &inv
+	p.inv, p.hostRAM = &inv, ram
 	p.mu.Unlock()
 	if changed {
 		p.emit(contract.SignalInventory)
@@ -291,7 +292,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 
 func (p *local) memory(ctx context.Context, attempts []contract.Process) (contract.Sample, resources, error) {
 	p.mu.Lock()
-	inv := p.inv
+	inv, hostTotal := p.inv, p.hostRAM
 	p.mu.Unlock()
 	if inv == nil {
 		i, err := p.Inventory(ctx)
@@ -303,10 +304,18 @@ func (p *local) memory(ctx context.Context, attempts []contract.Process) (contra
 	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
 	s.At = time.Now() // no later than the reading, which what ended before it must show in
 	host, err := hostMemory()
+	if err == nil && host.CapacityBytes == 0 {
+		if hostTotal == 0 {
+			p.mu.Lock()
+			hostTotal = p.hostRAM
+			p.mu.Unlock()
+		}
+		host.CapacityBytes = hostTotal
+	}
 	limits := p.limits.read(p.cfg.Slice, host, true)
 	s.ResourceWarning = limits.warning
 	if limits.cores != inv.LogicalCPUs || limits.quota != inv.CPUQuota ||
-		limits.ram.CapacityBytes != 0 && limits.ram.CapacityBytes != inv.RAMBytes {
+		host.CapacityBytes != 0 && limits.ram.CapacityBytes != inv.RAMBytes {
 		p.emit(contract.SignalInventory)
 	}
 	if err == nil {
@@ -319,6 +328,7 @@ func (p *local) memory(ctx context.Context, attempts []contract.Process) (contra
 		unifiedCUDA := slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA)
 		if !unifiedCUDA {
 			ram.ReclaimableBytes, ram.ReleasableBytes, ram.CacheAdvice = 0, 0, ""
+			ram.HostRAM.RawFreeBytes = ram.HostRAM.FreeBytes
 		}
 		p.mu.Lock()
 		ram.OSWarning = p.pressure.read(s.At)
@@ -328,10 +338,7 @@ func (p *local) memory(ctx context.Context, attempts []contract.Process) (contra
 		// own limit, so it says nothing about room. A macOS warning is a
 		// sustained level.
 		ram.Pressure = ram.OSWarning && goruntime.GOOS != "linux"
-		// Installed memory does not change while the worker runs. When this
-		// reading lost the total, the inventory's still applies, so measured
-		// low memory keeps protecting the machine.
-		if ram.CapacityBytes == 0 {
+		if host.CapacityBytes == 0 {
 			ram.CapacityBytes = inv.RAMBytes
 		}
 		s.Pools = append(s.Pools, ram)

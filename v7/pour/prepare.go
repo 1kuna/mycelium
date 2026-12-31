@@ -247,7 +247,7 @@ func (p *pass) clearToBuild(j *job, routes []*route) *route {
 		// At zero free bytes the reading cannot tell how far below the
 		// reserve the worker is. A release alone cannot prove a retry fits.
 		if len(out) > 0 && state.RetryRAM != nil && slices.ContainsFunc(m.v.Sample.Pools, func(pool contract.Pool) bool {
-			return pool.Name == "ram" && pool.FreeBytes == 0 && pool.AdmissionReserve() > 0
+			return pool.Name == "ram" && pool.ForAdmission().FreeBytes == 0 && pool.AdmissionReserve() > 0
 		}) {
 			continue
 		}

@@ -354,8 +354,9 @@ type Pool struct {
 	// NoGPUServerSince is when its tries began to fail.
 	NoGPUServerSince time.Time `json:"no_gpu_server_since,omitzero"`
 
-	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
-	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
+	SliceBytes              uint64  `json:"slice_bytes,omitempty"`
+	InteractiveReserveBytes uint64  `json:"interactive_reserve_bytes,omitempty"`
+	HostRAM                 HostRAM `json:"host_ram,omitzero"`
 
 	Name          string `json:"pool"` // "ram" or a Device.ID
 	CapacityBytes uint64 `json:"capacity_bytes"`
@@ -363,6 +364,38 @@ type Pool struct {
 	ReserveBytes  uint64 `json:"reserve_bytes"`        // ruled RAM reserve
 	Pressure      bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
 	OSWarning     bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
+}
+
+// HostRAM is the physical reading paired with a cgroup-limited RAM pool.
+// The reserve belongs to this reading. The pool's own ceiling and free bytes
+// still describe what the job cgroup can use.
+type HostRAM struct {
+	CapacityBytes uint64 `json:"capacity_bytes"`
+	FreeBytes     uint64 `json:"free_bytes"`
+	RawFreeBytes  uint64 `json:"raw_free_bytes"`
+}
+
+// ForAdmission expresses both constraints with the admission reserve still
+// included, so the planner can subtract it and account for committed RAM.
+func (p Pool) ForAdmission() Pool { return p.withHostReserve(p.AdmissionReserve()) }
+
+// ForMemoryStop applies only the physical reserve, which is the worker's
+// threshold for stopping running jobs.
+func (p Pool) ForMemoryStop() Pool { return p.withHostReserve(p.ReserveBytes) }
+
+func (p Pool) withHostReserve(reserve uint64) Pool {
+	if p.HostRAM == (HostRAM{}) {
+		return p
+	}
+	host := p.HostRAM
+	raw := p.FreeBytes - min(p.FreeBytes, p.ReclaimableBytes)
+	p.CapacityBytes = min(host.CapacityBytes, AddBytes(p.CapacityBytes, reserve))
+	p.FreeBytes = min(host.FreeBytes, AddBytes(p.FreeBytes, reserve))
+	raw = min(host.RawFreeBytes, AddBytes(raw, reserve))
+	p.ReclaimableBytes = p.FreeBytes - min(p.FreeBytes, raw)
+	p.ReleasableBytes = min(p.ReleasableBytes, p.ReclaimableBytes)
+	p.HostRAM = HostRAM{}
+	return p
 }
 
 // OthersCache is the part of FreeBytes that is file cache the worker cannot
@@ -374,7 +407,7 @@ func (p Pool) OthersCache() uint64 {
 
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
-	return p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
+	return p.Name == "ram" && p.ForMemoryStop().FreeBytes <= p.ReserveBytes
 }
 
 // WithInteractiveReserve raises the admission floor on a private copy.
@@ -398,6 +431,7 @@ func (s Sample) RAMEvidence(room uint64, attempts int) string {
 	if i := slices.IndexFunc(s.Pools, func(p Pool) bool { return p.Name == "ram" }); i >= 0 {
 		ram = s.Pools[i]
 	}
+	ram = ram.ForAdmission()
 	return fmt.Sprintf("free_bytes=%d reclaimable_bytes=%d releasable_bytes=%d reserve_bytes=%d room_bytes=%d pressure=%t os_warning=%t stale=%t attempts=%d",
 		ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes, ram.AdmissionReserve(), room, ram.Pressure, ram.OSWarning, s.MemoryStale || ram.Name == "", attempts)
 }
@@ -410,7 +444,7 @@ func (p Pool) AdmissionReserve() uint64 {
 
 // AtAdmissionReserve reports that no measured RAM is left for work to use.
 func (p Pool) AtAdmissionReserve() bool {
-	return p.InteractiveReserveBytes > 0 && p.FreeBytes <= p.InteractiveReserveBytes || p.AtReserve()
+	return p.InteractiveReserveBytes > 0 && p.ForAdmission().FreeBytes <= p.InteractiveReserveBytes || p.AtReserve()
 }
 
 // BlocksStart holds new starts. Work that already holds a grant keeps its
@@ -421,6 +455,7 @@ func (p Pool) BlocksStart() bool {
 
 // Ceiling is the most this pool ever lends: all of it but the reserve, or its slice.
 func (p Pool) Ceiling() uint64 {
+	p = p.ForAdmission()
 	most := p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve())
 	if p.SliceBytes > 0 {
 		return min(most, p.SliceBytes)

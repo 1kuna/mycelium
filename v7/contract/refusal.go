@@ -388,7 +388,7 @@ func (s Sample) ram() (usable uint64, open bool) {
 	if i < 0 {
 		return 0, false
 	}
-	p := s.Pools[i]
+	p := s.Pools[i].ForAdmission()
 	return min(p.Ceiling(), p.FreeBytes-min(p.FreeBytes, p.AdmissionReserve())), !p.BlocksStart()
 }
 

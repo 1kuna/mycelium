@@ -354,7 +354,7 @@ func (p *pass) aboutMachine(j *job, m *machine) []change {
 				on.disk.vols[id] = v
 			}
 		default:
-			short, ram := max(0, r.ram-m.freeFor(r, "ram", nil)), m.pool("ram")
+			short, ram := max(0, r.ram-m.freeFor(r, "ram", nil)), m.pool("ram").ForAdmission()
 			if ram.AtAdmissionReserve() {
 				short = max(short, clamp(ram.AdmissionReserve())-clamp(ram.FreeBytes)+1)
 			}
