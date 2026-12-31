@@ -235,12 +235,12 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	if file := missingInput(log); file != "" && author.RetryInput(ctx, file) {
 		command, _ := author.JobCommand(j.ID)
 		if argv := unwrapCommand(command); len(argv) > 0 {
-			return head, clauses("\n", detail, retryLine(file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))), note
+			return head, clauses("\n", detail, retryLine(c, file+" stayed here.", append([]string{"myce", "run", "--input", file, "--"}, argv...))), note
 		}
 	}
 	if missingModule.MatchString(log) {
 		command, lock := author.JobCommand(j.ID)
-		if next := moduleRetry(log, command, lock); next != "" {
+		if next := moduleRetry(c, log, command, lock); next != "" {
 			return head, clauses("\n", detail, next), note
 		}
 	}
@@ -568,7 +568,7 @@ var simpleWord = regexp.MustCompile(`^[a-zA-Z0-9_./+-]+$`)
 
 // Suggest only known distribution names. An import is never permission to
 // install a package of the same name, especially for private modules.
-func moduleRetry(log string, command []string, lock string) string {
+func moduleRetry(c *client.Client, log string, command []string, lock string) string {
 	m := missingModule.FindStringSubmatch(log)
 	if m == nil {
 		return ""
@@ -586,7 +586,7 @@ func moduleRetry(log string, command []string, lock string) string {
 		args = append(args, "--lock", "none")
 	}
 	args = append(args, "--", "uv", "run", "--with", pkg)
-	return retryLine("Missing "+m[1]+".", append(args, command...))
+	return retryLine(c, "Missing "+m[1]+".", append(args, command...))
 }
 
 func unwrapCommand(command []string) []string {
@@ -602,11 +602,21 @@ func unwrapCommand(command []string) []string {
 	}
 	return command
 }
-func retryLine(problem string, command []string) string {
-	if args := shellWords(command); args != "" {
+func retryLine(c *client.Client, problem string, command []string) string {
+	if args := safeRetryWords(c, command); args != "" {
 		return problem + " Try " + args
 	}
 	return ""
+}
+
+// Check raw words before shell quoting can split a credential across quotes.
+func safeRetryWords(c *client.Client, command []string) string {
+	if author.CheckCredentialArgs(command) != nil || slices.ContainsFunc(command, func(arg string) bool {
+		return redact(arg) != arg || c != nil && c.Redact(arg) != arg
+	}) {
+		return ""
+	}
+	return shellWords(command)
 }
 
 func shellWords(command []string) string {

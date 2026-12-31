@@ -462,7 +462,8 @@ func holdsCredential(name, file string) bool {
 
 var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
 
-func checkCredentialArgs(cmd []string) error {
+// CheckCredentialArgs keeps recognizable credentials and the fleet token out of arguments.
+func CheckCredentialArgs(cmd []string) error {
 	token := os.Getenv(contract.EnvToken)
 	for _, arg := range cmd {
 		if credentialArg.MatchString(arg) || token != "" && strings.Contains(arg, token) {

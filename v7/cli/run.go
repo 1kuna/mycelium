@@ -354,7 +354,7 @@ Options:`)
 				return err
 			}
 			return checkProject(project, owners, doc.YAML, cmpOr(*class, "experiment"), func(owner author.FileOwner, move bool) string {
-				return projectRetry(f, args, owners[0].Root, owner, move)
+				return projectRetry(c, f, args, owners[0].Root, owner, move)
 			})
 		}
 		var checked contract.WorkKey
@@ -1164,7 +1164,11 @@ func checkProject(project string, owners []author.FileOwner, doc, class string, 
 
 // Keep every original flag, including repeats and trials. Only rewrite
 // project flags and local paths affected by changing directories.
-func projectRetry(f *flag.FlagSet, args []string, root string, owner author.FileOwner, move bool) string {
+func projectRetry(c *client.Client, f *flag.FlagSet, args []string, root string, owner author.FileOwner, move bool) string {
+	const guidance = " Set the owning project in your original command and reuse its queue and authentication settings."
+	if isSet(f, "token") {
+		return guidance
+	}
 	rebase := func(word string) string {
 		if !move || word == "" {
 			return word
@@ -1188,7 +1192,6 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 	}
 	out := []string{"myce", "run", "--project", owner.Project}
 	flags := args[:len(args)-f.NArg()]
-	withToken := false
 	for i := 0; i < len(flags); i++ {
 		arg := flags[i]
 		if arg == "--" {
@@ -1207,9 +1210,6 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 		switch key {
 		case "project":
 			continue
-		case "token":
-			withToken = true
-			continue
 		case "input", "reference":
 			_, statErr := os.Stat(value)
 			if dest, local, ok := strings.Cut(value, "="); ok && (key == "reference" || statErr != nil) {
@@ -1223,7 +1223,7 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 				// A lock cannot be supplied from outside the new checkout.
 				// Keep the original checkout and change only its project.
 				if filepath.IsAbs(value) {
-					return projectRetry(f, args, root, owner, false)
+					return projectRetry(c, f, args, root, owner, false)
 				}
 			}
 		case "adapter", "config", "joining-file", "out":
@@ -1241,16 +1241,16 @@ func projectRetry(f *flag.FlagSet, args []string, root string, owner author.File
 		command = author.RebaseCommand(root, command, rebase)
 	}
 	out = append(out, command...)
-	line := retryLine("", out)
-	if withToken && line != "" {
-		line = strings.Replace(line, "myce run ", `myce run --token "${MYCE_TOKEN:?set MYCE_TOKEN}" `, 1)
+	line := retryLine(c, "", out)
+	if line == "" {
+		return guidance
 	}
-	if !move || line == "" {
+	if !move {
 		return line
 	}
-	cd := retryLine("", []string{"cd", owner.Root})
+	cd := retryLine(c, "", []string{"cd", owner.Root})
 	if cd == "" {
-		return ""
+		return guidance
 	}
 	return cd + " && " + strings.TrimPrefix(line, " Try ")
 }
