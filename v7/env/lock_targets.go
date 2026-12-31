@@ -1,7 +1,6 @@
 package env
 
 import (
-	"path"
 	"slices"
 
 	"github.com/pelletier/go-toml/v2"
@@ -23,15 +22,15 @@ func FrozenLockTargets(s contract.Spec) []contract.ExecutionTarget {
 		return nil
 	}
 	e := s.Environment
-	switch path.Base(e.LockFile) {
-	case "uv.lock":
-		if e.Backend == "" || e.Backend == "uv" {
-			return uvLockTargets(e.Files["uv.lock"])
-		}
-	case "pixi.lock":
-		if e.Backend == "pixi" {
-			return pixiManifestTargets(e.Files["pixi.toml"])
-		}
+	files, err := LockFiles(e.Backend, e.LockFile)
+	if err != nil {
+		return nil
+	}
+	switch {
+	case slices.Contains(files, "uv.lock"):
+		return uvLockTargets(e.Files["uv.lock"])
+	case e.Backend == "pixi":
+		return pixiManifestTargets(e.Files["pixi.toml"])
 	}
 	return nil
 }

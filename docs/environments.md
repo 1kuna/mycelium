@@ -235,8 +235,9 @@ worker compatibility.
 - For a managed `pixi.lock`, Mycelium reads the declared platforms in the
   frozen `pixi.toml` workspace. Platforms with no packages can be absent from
   the lock.
-- For a managed `uv.lock`, Mycelium uses `supported-markers` when each
-  marker is an exact `sys_platform` and `platform_machine` pair.
+- For uv projects, `environment.lock_file` can name `uv.lock` or
+  `pyproject.toml`. Both use the frozen lock's `supported-markers` when
+  each marker is an exact `sys_platform` and `platform_machine` pair.
 
 With absent or unrecognized coverage, the package manager checks compatibility
 when installing the environment. Mycelium records inferred coverage for new
