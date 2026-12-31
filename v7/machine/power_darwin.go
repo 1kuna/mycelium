@@ -2,7 +2,6 @@ package machine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -93,11 +92,7 @@ func (m *mac) repairPower(ctx context.Context) error {
 			// the same undo value on the next check.
 			record := m.Record
 			record.StartupBefore = startupPower(values)
-			data, err := json.Marshal(record)
-			if err != nil {
-				return err
-			}
-			if err := publish(recordPath, data, 0o644); err != nil {
+			if err := record.save(); err != nil {
 				return err
 			}
 			m.Record = record

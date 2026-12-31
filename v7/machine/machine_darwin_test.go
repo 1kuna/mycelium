@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -101,6 +102,44 @@ func TestPowerChanges(t *testing.T) {
 				t.Errorf("changes = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestIdlePreferenceDefaults(t *testing.T) {
+	for _, p := range idlePreferences {
+		if !p.disabled("0") || p.disabled("300") {
+			t.Errorf("%s does not distinguish Never from a timer", p.name)
+		}
+	}
+	if idlePreferences[0].disabled("") || idlePreferences[1].disabled("") || !idlePreferences[2].disabled("") {
+		t.Error("only automatic logout defaults to off")
+	}
+}
+
+func TestIdleRepairRemembersOriginalValues(t *testing.T) {
+	worker, login, logout := idlePreferences[0], idlePreferences[1], idlePreferences[2]
+	before := rememberIdle(nil, []idleChange{{worker, ""}, {login, "120"}})
+	later := rememberIdle(before, []idleChange{{worker, "60"}, {login, "300"}, {logout, "450.5"}})
+	if want := map[string]string{worker.key: "", login.key: "120", logout.key: "450.5"}; !maps.Equal(later, want) {
+		t.Errorf("undo values = %v, want %v", later, want)
+	}
+	if len(before) != 2 {
+		t.Errorf("repair changed the previous record: %v", before)
+	}
+}
+
+func TestMissingIdlePreferenceDistinguishesReadFailure(t *testing.T) {
+	for _, message := range []string{
+		"Error: Domain 'com.apple.screensaver' not found.",
+		"Error: Could not find key 'idleTime' in domain 'com.apple.screensaver'.",
+		"The domain/default pair of (com.apple.screensaver, idleTime) does not exist",
+	} {
+		if !missingIdlePreference(message) {
+			t.Errorf("did not recognize an absent value: %s", message)
+		}
+	}
+	if missingIdlePreference("sudo: a password is required") {
+		t.Fatal("treated a permissions failure as an absent preference")
 	}
 }
 
