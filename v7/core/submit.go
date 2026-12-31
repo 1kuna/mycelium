@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
@@ -103,13 +104,14 @@ type admission struct {
 	fp              string
 	foldErr, keyErr error
 
-	spec      contract.Spec
-	variants  []contract.Variant
-	files     contract.FileManifest
-	epoch     uint64
-	preflight error
-	jobs      []*store.Job
-	inputs    store.SharedInputs // what a.jobs have in common, if anything
+	spec        contract.Spec
+	variants    []contract.Variant
+	lockTargets []contract.ExecutionTarget
+	files       contract.FileManifest
+	epoch       uint64
+	preflight   error
+	jobs        []*store.Job
+	inputs      store.SharedInputs // what a.jobs have in common, if anything
 }
 
 func foldSubmission(r contract.SubmitRequest) *admission {
@@ -149,6 +151,9 @@ func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
 	err := q.preflightSubmission(ctx, a)
 	if err == nil && a.preflight == nil {
 		a.jobs = prepareJobs(a.spec, a.fp, a.request.NotifyTarget)
+		for _, j := range a.jobs {
+			j.LockTargets = a.lockTargets
+		}
 		a.inputs, err = shareInputs(a.jobs)
 	}
 	return err
@@ -167,6 +172,8 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	if extErr == nil {
 		variants, variantsErr = q.cfg.Variants(spec, ext)
 		if variantsErr == nil {
+			a.lockTargets = environment.FrozenLockTargets(spec)
+			environment.ApplyLockTargets(variants, a.lockTargets)
 			variantsErr = spec.ValidateResumeCompatibility(variants)
 		}
 	}

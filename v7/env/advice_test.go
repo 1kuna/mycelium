@@ -2,7 +2,6 @@ package env
 
 import (
 	"encoding/json"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -1086,7 +1085,7 @@ func TestResolveUsesUVLockCoverage(t *testing.T) {
 				t.Fatalf("missing reason for no eligible worker: %+v", report)
 			}
 			if tc.linuxOnly {
-				variants, err := Variants(spec, nil)
+				variants, err := previewVariants(spec, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1103,20 +1102,26 @@ func TestResolveUsesUVLockCoverage(t *testing.T) {
 	}
 }
 
-func TestResolveUsesPixiLockCoverage(t *testing.T) {
+func TestResolveUsesPixiManifestCoverage(t *testing.T) {
 	const lock = "version: 7\nplatforms: [{name: native, subdir: osx-arm64}]\n" +
-		"environments: {default: {packages: {native: []%s}}}\npackages: []"
+		"environments: {default: {packages: {native: []}}}\npackages: []"
 	for _, tc := range []struct {
-		extra string
-		want  int
+		manifest string
+		want     int
 	}{
-		{want: 1},
-		{extra: ", unknown: []", want: 2},
+		{manifest: "[workspace]\nplatforms = ['osx-arm64']", want: 1},
+		{manifest: "[project]\nplatforms = ['osx-arm64']", want: 1},
+		{manifest: "[workspace]\nplatforms = [{name = 'mac-ci', platform = 'osx-arm64', macos = '13.3'}]", want: 1},
+		{manifest: "[workspace]\nplatforms = [{name = 'mac-ci'}]", want: 2},
+		{manifest: "[workspace]\nplatforms = ['osx-arm64', 'linux-64']", want: 2},
+		{manifest: "[workspace]\nplatforms = ['osx-arm64', 'unknown']", want: 2},
+		{manifest: "[workspace]", want: 2},
+		{manifest: "[workspace", want: 2},
 	} {
 		spec := contract.Spec{Environment: contract.Environment{Backend: "pixi", LockFile: "env/app/pixi.lock",
 			Files: map[string][]byte{
-				"pixi.lock": []byte(fmt.Sprintf(lock, tc.extra)),
-				"pixi.toml": []byte("[workspace]"),
+				"pixi.lock": []byte(lock),
+				"pixi.toml": []byte(tc.manifest),
 			},
 		}}
 		body, err := json.Marshal(resolveRequest{Spec: spec})
@@ -1129,7 +1134,7 @@ func TestResolveUsesPixiLockCoverage(t *testing.T) {
 		}
 		resolved := out.(ResolveReport).Resolved
 		if len(resolved) != tc.want || tc.want == 1 && !strings.Contains(resolved[0], " darwin/arm64/cpu") {
-			t.Fatalf("coverage for %q: got %v, want %d eligible routes", tc.extra, resolved, tc.want)
+			t.Fatalf("coverage for %q: got %v, want %d eligible routes", tc.manifest, resolved, tc.want)
 		}
 	}
 }

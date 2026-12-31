@@ -81,7 +81,7 @@ versions ignore it for portable commands and reject it for saved entries.
 
 A non-production entry without `targets` runs where its platform and
 `needs.tools` fit. For ordinary CPU entries, the queue also checks
-[supported platforms in managed locks](environments.md#discover-cpu-targets-from-locks).
+[supported platforms in managed environments](environments.md#discover-cpu-targets-from-locks).
 Each explicit target names an OS and architecture, for example
 `targets: [{os: linux, arch: arm64, platform: cpu}]`. Use `darwin` for macOS.
 `myce run --os 'linux: tests Linux file locking'` restricts a run to an OS. Use `linux/amd64` for architecture-specific coverage.

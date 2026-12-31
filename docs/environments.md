@@ -232,14 +232,15 @@ uv has already cached.
 For ordinary CPU jobs without `targets`, Mycelium can use the lock to check
 worker compatibility.
 
-- For a managed `pixi.lock`, Mycelium uses the default environment's
-  locked platforms. Plain Pixi commands also read `[workspace] platforms`
-  from `pixi.toml`.
+- For a managed `pixi.lock`, Mycelium reads the declared platforms in the
+  frozen `pixi.toml` workspace. Platforms with no packages can be absent from
+  the lock.
 - For a managed `uv.lock`, Mycelium uses `supported-markers` when each
   marker is an exact `sys_platform` and `platform_machine` pair.
 
 With absent or unrecognized coverage, the package manager checks compatibility
-when installing the environment. The lock describes where the dependencies can install.
+when installing the environment. Mycelium records inferred coverage for new
+jobs when it accepts them.
 Use an explicit target when the job needs native behavior or coverage beyond
 what the lock describes.
 

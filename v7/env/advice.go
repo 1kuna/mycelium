@@ -129,7 +129,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 
 func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extension, v contract.View) {
 	x := extensionFor(s, recipe, v)
-	variants, err := Variants(s, x)
+	variants, err := previewVariants(s, x)
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
 	} else if err := s.ValidateResumeCompatibility(variants); err != nil {
@@ -655,7 +655,7 @@ func JobPortability(j contract.Job, variants []contract.Variant, x *contract.Ext
 	var unfiltered []contract.Variant
 	if len(s.Targets) > 0 {
 		unpinned.Targets = nil
-		unfiltered, _ = Variants(unpinned, x)
+		unfiltered, _ = previewVariants(unpinned, x)
 	}
 	report := &contract.JobPortability{}
 	for _, m := range view.Machines {
@@ -892,7 +892,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 	if (s.Extension != "" || req.Recipe != nil) && x == nil {
 		return nil, &contract.APIError{Status: 404, Code: "extension_unknown", Message: "extension " + s.Extension + " is not registered"}
 	}
-	variants, err := Variants(s, x)
+	variants, err := previewVariants(s, x)
 	if err != nil {
 		return nil, err
 	}
