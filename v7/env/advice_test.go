@@ -403,6 +403,44 @@ func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
 	check(true, "eligible")
 }
 
+func TestResolveToolHintsStayEligible(t *testing.T) {
+	view := fleet()
+	view.ToolChecks = map[string][]string{}
+	tool := "project-tool"
+	spec := contract.Spec{ToolHints: []string{tool}}
+	resolve := func() ResolveReport {
+		t.Helper()
+		body, err := json.Marshal(resolveRequest{Spec: spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := Resolve(t.Context(), body, view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(ResolveReport)
+	}
+	if got := resolve(); !got.ToolHintsPending || len(got.Resolved) != 2 || len(view.ToolChecks) != 2 {
+		t.Fatalf("unchecked hints should only ask for probes: %+v", got)
+	}
+	clear(view.ToolChecks)
+	for i := range view.Machines {
+		view.Machines[i].Inventory.ToolsAsked = []string{tool}
+	}
+	if got := resolve(); got.ToolHintsPending || len(got.Resolved) != 2 || got.Hold != nil || len(got.Notes) != 1 {
+		t.Fatalf("confirmed missing hints should keep both routes: %+v", got)
+	}
+	view.Machines[1].Inventory.Tools = []string{tool}
+	if got := resolve(); len(got.Resolved) != 2 || got.Targets[1].ToolPreference != "matched" || len(got.Notes) != 0 {
+		t.Fatalf("matched hints should show a preference: %+v", got)
+	}
+	view.Machines[1].Inventory.Tools = nil
+	spec.Needs.Tools = []string{tool}
+	if got := resolve(); len(got.Resolved) != 0 || got.Hold == nil {
+		t.Fatalf("a declared tool should remain strict: %+v", got)
+	}
+}
+
 func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 	view := fleet()
 	view.Machines = view.Machines[:1]

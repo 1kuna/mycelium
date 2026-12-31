@@ -678,6 +678,7 @@ type Variant struct {
 	Network        bool               `json:"network,omitempty"`
 	Isolation      string             `json:"isolation,omitempty"` // "" | sandboxed | ci | unsandboxed
 	Tools          []string           `json:"tools,omitempty"`
+	ToolHints      []string           `json:"tool_hints,omitempty"`
 	Sidecars       bool               `json:"sidecars,omitempty"`
 	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
 
@@ -687,6 +688,17 @@ type Variant struct {
 	PlatformConflict bool `json:"-"`
 
 	Form *Form `json:"form,omitempty"` // nil: as the author wrote it
+}
+
+// HasToolHints reports positive evidence for the entire preference on this lane.
+func (v Variant) HasToolHints(inv Inventory) bool {
+	if len(v.ToolHints) == 0 {
+		return false
+	}
+	lane, ok := inv.Lane(v.Target)
+	return ok && !slices.ContainsFunc(v.ToolHints, func(tool string) bool {
+		return !slices.Contains(lane.Tools, tool)
+	})
 }
 
 // Observation records one ended attempt or one completed background build.

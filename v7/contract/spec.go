@@ -75,6 +75,7 @@ type Spec struct {
 
 	Run       RunSpec        `json:"run" yaml:"run"`
 	Needs     ResourceNeeds  `json:"needs" yaml:"needs"`
+	ToolHints []string       `json:"tool_hints,omitempty" yaml:"-"`
 	Execution *ExecutionSpec `json:"execution,omitempty" yaml:"execution,omitempty"`
 	Args      []string       `json:"args,omitempty" yaml:"args,omitempty"`
 

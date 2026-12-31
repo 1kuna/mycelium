@@ -490,6 +490,9 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 			return errors.New(report.Findings[0].Problem)
 		}
 	}
+	if len(sub.Spec.ToolHints) != 0 {
+		previewToolHints(ctx, s.err, c, &sub.Spec)
+	}
 	if uploads == nil {
 		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
 		if err != nil {
@@ -507,6 +510,33 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		return err
 	}
 	return finishEntry(ctx, s, c, sub, unlock, opts, uploads, job)
+}
+
+func previewToolHints(ctx context.Context, out io.Writer, c *client.Client, spec *contract.Spec) {
+	preview := *spec
+	preview.Inputs = nil
+	var report env.ResolveReport
+	if err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &preview}, &report); err != nil || !report.ToolHintsChecked {
+		// Older queues don't understand the optional field at admission.
+		spec.ToolHints = nil
+		return
+	}
+	if report.ToolHintsPending {
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var checked env.ResolveReport
+		if err := c.Call(probe, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &preview}, &checked); err == nil {
+			report = checked
+		}
+	}
+	if report.ToolHintsPending {
+		fmt.Fprintln(out, "Tool checks are still pending. Usual placement is available.")
+	}
+	for _, note := range report.Notes {
+		if strings.HasPrefix(note, "No available worker has all inferred tools.") {
+			fmt.Fprintln(out, note)
+		}
+	}
 }
 
 func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrides, opts entryOptions, cause error) error {

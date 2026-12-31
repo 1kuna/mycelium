@@ -817,7 +817,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	attemptEnv := func(act contract.Activation, inputs map[string]string) (map[string]string, env.ToolActivation) {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
 		form(job)
-		toolActivation := w.tools.Activate(job, l.Variant.Tools)
+		toolActivation := w.tools.Activate(job, l.Variant.Tools, l.Variant.ToolHints...)
 		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
 			job["TMPDIR"], job["TMP"], job["TEMP"] = tmp, tmp, tmp

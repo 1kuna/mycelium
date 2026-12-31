@@ -24,6 +24,8 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 		"Sources/App/main.swift": "import AppKit\nprint(NSApplication.self)\n",
 		"cuda.sh":                "#!/bin/bash\nnvcc --version\n",
 		"missing.sh":             "#!/bin/bash\nexample-no-such-tool\n",
+		"install.sh":             "#!/bin/bash\nset -e\n./setup.sh\nexample-installed-tool check\n",
+		"setup.sh":               "#!/bin/bash\n# Fixture representing an installer.\n",
 	})
 	t.Chdir(dir)
 	for _, test := range []struct {
@@ -43,6 +45,7 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 		{command: "./comment.sh", exclude: []string{"xcodebuild", "echo"}},
 		{command: "./cuda.sh", need: []string{"nvcc"}},
 		{command: "./missing.sh", need: []string{"example-no-such-tool"}},
+		{command: "./install.sh", need: []string{"example-installed-tool"}},
 	} {
 		t.Run(test.command, func(t *testing.T) {
 			sub, release, err := Portable(t.Context(), PortableOptions{
@@ -55,13 +58,18 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 				defer release()
 			}
 			for _, tool := range test.need {
-				if !slices.Contains(sub.Spec.Needs.Tools, tool) {
-					t.Errorf("missing %s from %v", tool, sub.Spec.Needs.Tools)
+				if !slices.Contains(sub.Spec.ToolHints, tool) && !slices.Contains(sub.Spec.Needs.Tools, tool) {
+					t.Errorf("missing %s from requirements %v and hints %v", tool, sub.Spec.Needs.Tools, sub.Spec.ToolHints)
+				}
+				if tool != "swift" || test.command != "swift build" {
+					if slices.Contains(sub.Spec.Needs.Tools, tool) {
+						t.Errorf("guess %s became a hard requirement", tool)
+					}
 				}
 			}
 			for _, tool := range test.exclude {
-				if slices.Contains(sub.Spec.Needs.Tools, tool) {
-					t.Errorf("unexpected %s in %v", tool, sub.Spec.Needs.Tools)
+				if slices.Contains(sub.Spec.Needs.Tools, tool) || slices.Contains(sub.Spec.ToolHints, tool) {
+					t.Errorf("unexpected %s in requirements %v and hints %v", tool, sub.Spec.Needs.Tools, sub.Spec.ToolHints)
 				}
 			}
 		})
@@ -70,7 +78,7 @@ let package = Package(name: "App", targets: [.executableTarget(name: "App")])
 
 func TestHostToolsUsesSelectedNPMRecipeAndFrozenSource(t *testing.T) {
 	dir, run := checkout(t, map[string]string{
-		"package.json": `{"scripts":{"check":"./build.sh","other":"other-tool","precheck":"project-bin"},"devDependencies":{"project-bin":"1.0.0"}}`,
+		"package.json": `{"scripts":{"check":"./build.sh","other":"other-tool","precheck":"tsc && project-bin","types":"tsc"},"devDependencies":{"project-bin":"1.0.0","typescript":"1.0.0"}}`,
 		"build.sh":     "#!/bin/bash\nrequired-tool --help\n",
 	})
 	tree := strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))
@@ -81,5 +89,14 @@ func TestHostToolsUsesSelectedNPMRecipeAndFrozenSource(t *testing.T) {
 	}
 	if got, want := names.hostTools(tree, []string{"npm", "run", "check"}), []string{"required-tool"}; !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := names.hostTools(tree, []string{"npm", "run", "types"}); !slices.Equal(got, []string{"tsc"}) {
+		t.Fatalf("without a lock the alias must remain a hint: %v", got)
+	}
+	lock := contract.Environment{LockFile: "package-lock.json", Files: map[string][]byte{
+		"package-lock.json": []byte(`{"packages":{"node_modules/typescript":{"bin":{"tsc":"bin/tsc"}}}}`),
+	}}
+	if !lockedTool(lock, "tsc", nil) {
+		t.Fatal("the npm lock must cover the aliased binary")
 	}
 }

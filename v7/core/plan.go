@@ -905,11 +905,28 @@ func coreReason(j *store.Job) *contract.Reason {
 
 // fillEstimates asks the estimator about every route.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
+	preferTools := make(map[string]bool)
 	for i := range s.Jobs {
 		j := &s.Jobs[i]
 		j.Estimates = map[contract.RouteKey]contract.Estimate{}
 		if j.NoGuest == "" && !j.Frozen { // what is frozen ran in one
 			j.NoGuest = est.Unsuited(j.Program)
+		}
+		for _, v := range j.Variants {
+			if len(v.ToolHints) == 0 {
+				continue
+			}
+			for _, m := range s.Machines {
+				if !m.Fresh || m.Silent || m.Off != "" || s.Policy.MachineRestriction(j.Project, j.Class, m.ID) != "" || !v.HasToolHints(m.Inventory) {
+					continue
+				}
+				_, why := pour.StaticFit(j, &v, &m)
+				blocked, pending := j.Never(&v, &m, false)
+				if why == "" && blocked == "" && pending == "" {
+					preferTools[j.ID] = true
+					break
+				}
+			}
 		}
 	}
 	for _, m := range s.Machines {
@@ -925,6 +942,11 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 					v = v.ForInventory(m.Inventory)
 				}
 				e := est.Estimate(input, v, m)
+				if preferTools[j.ID] && !v.HasToolHints(m.Inventory) {
+					// A route with all the tools has stronger evidence
+					// of working. Keep the other routes in contention.
+					e.Success /= 3
+				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
 		}

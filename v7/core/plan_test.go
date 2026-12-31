@@ -420,6 +420,56 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 	}
 }
 
+func TestPlacementUsesToolHintsWithoutExcludingRoutes(t *testing.T) {
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+		ToolHints: []string{"bundled-tool"}}
+	j := contract.JobView{ID: "job", Project: "p", Work: "job", Ready: true, State: contract.StateQueued,
+		Class: "experiment", Queued: t0, Variants: []contract.Variant{v}}
+	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerReport().Sample, Fresh: true, Lending: true, Role: "node"}
+	a.Inventory.ToolsAsked = []string{"bundled-tool"}
+	b := a
+	b.ID = "b"
+	s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a, b}}
+	check := func(want string) {
+		t.Helper()
+		fillEstimates(&s, learn.Build(nil, nil, t0))
+		p := pour.New().Plan(s)
+		if len(p.Starts) != 1 || p.Starts[0].Machine != want {
+			t.Fatalf("want start on %s, got %+v, reasons %+v", want, p.Starts, p.Reasons)
+		}
+	}
+	check("a") // Neither has it. The command can bring its own.
+	s.Machines[1].Inventory.Tools = []string{"bundled-tool"}
+	check("b") // Prefer the verified worker even though a sorts first.
+	s.Machines[1].Off = "off"
+	check("a") // A known matching worker going away must not cause a hold.
+}
+
+func TestToolHintsKeepFallbackLaunchUnchanged(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		r := liveRig(t)
+		worker := r.station("worker")
+		const tool = "bundled-tool"
+		worker.Inventory.ToolsAsked = []string{tool}
+		if installed {
+			worker.Inventory.Tools = []string{tool}
+		}
+		worker.send(t)
+		s := spec("./install-and-run.sh")
+		s.ToolHints = []string{tool}
+		r.queue(t, s)
+		r.plan(t)
+		reply := worker.report(t)
+		d := find(reply, contract.ActStart)
+		if d == nil || d.Launch == nil {
+			t.Fatalf("no launch with installed=%v", installed)
+		}
+		if slices.Contains(d.Launch.Variant.ToolHints, tool) != installed || len(d.Launch.Variant.Tools) != 0 {
+			t.Fatalf("installed=%v, got launch variant %+v", installed, d.Launch.Variant)
+		}
+	}
+}
+
 func TestPlacementPricesMissingInputs(t *testing.T) {
 	t.Parallel()
 	big, small, other := ref(1), ref(2), ref(3)

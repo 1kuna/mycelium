@@ -420,7 +420,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	var inferredTools []string
 	// A caller-supplied PATH can point inside the job and supersede the
 	// worker's inventory. Only infer native tools under the normal PATH.
-	if e.Run.Env["PATH"] == "" {
+	if e.Run.Env["PATH"] == "" && len(cmd.References) == 0 && !cmd.Qualify {
 		inferredTools = names.hostTools(tree, commands[0])
 	}
 	if bareCommand || len(e.Needs.Tools) != 0 || len(inferredTools) != 0 {
@@ -466,7 +466,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 				kind == "pixi.lock" && pixiInstalls(locked.Files[kind], tool, e.Targets) {
 				continue
 			}
-			requireTool(&e.Spec, tool)
+			if !slices.Contains(e.Needs.Tools, tool) {
+				e.ToolHints = append(e.ToolHints, tool)
+			}
 		}
 	}
 	if err := e.validate(); err != nil {

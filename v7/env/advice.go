@@ -32,6 +32,8 @@ type resolveRequest struct {
 
 // ResolveReport is the /api/resolve body.
 type ResolveReport struct {
+	ToolHintsChecked   bool             `json:"tool_hints_checked,omitempty"`
+	ToolHintsPending   bool             `json:"tool_hints_pending,omitempty"`
 	TranslationChecked bool             `json:"translation_checked,omitempty"`
 	ReferenceChecked   bool             `json:"reference_checked,omitempty"`
 	TrialKeys          bool             `json:"trial_keys,omitempty"` // includes selected tools and preparation
@@ -44,6 +46,7 @@ type ResolveReport struct {
 }
 
 type ResolveTarget struct {
+	ToolPreference string                   `json:"tool_preference,omitempty"`
 	Stage          string                   `json:"stage,omitempty"`
 	ResourceWait   string                   `json:"resource_wait,omitempty"`
 	Comparison     string                   `json:"comparison,omitempty"`
@@ -134,6 +137,9 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 		return
 	}
 	job := previewJob(s, x, &v)
+	report.ToolHintsChecked = len(s.ToolHints) != 0
+	pendingHints := map[string][]string{}
+	var preferred bool
 	var parity *contract.Hold
 	if job.ResidentStage {
 		variants = contract.ResidentVariants(variants)
@@ -189,6 +195,24 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
 			if ok {
 				target.ResourceWait = pour.ResourceWait(&v, m, job, vt, estimate)
+				if len(vt.ToolHints) != 0 && m.Fresh {
+					lane, _ := m.Inventory.Lane(vt.Target)
+					switch {
+					case vt.HasToolHints(m.Inventory):
+						preferred, target.ToolPreference = true, "matched"
+					case slices.ContainsFunc(vt.ToolHints, func(tool string) bool {
+						return slices.Contains(lane.ToolsAsked, tool) && !slices.Contains(lane.Tools, tool)
+					}):
+						target.ToolPreference = "missing"
+					default:
+						target.ToolPreference = "unchecked"
+						for _, tool := range vt.ToolHints {
+							if !slices.Contains(lane.Tools, tool) && !slices.Contains(lane.ToolsAsked, tool) {
+								pendingHints[m.ID] = append(pendingHints[m.ID], tool)
+							}
+						}
+					}
+				}
 			}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 				for _, d := range m.Inventory.Devices {
@@ -225,6 +249,17 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 						Reason: fmt.Sprintf("no variant for %s/%s (%s), %s", k.OS, k.Arch, strings.Join(k.Platforms, ", "), fix)})
 				}
 			}
+		}
+	}
+	if report.ToolHintsChecked && !preferred {
+		report.ToolHintsPending = len(pendingHints) > 0
+		for machine, tools := range pendingHints {
+			if v.ToolChecks != nil {
+				v.ToolChecks[machine] = append(v.ToolChecks[machine], tools...)
+			}
+		}
+		if !report.ToolHintsPending && slices.ContainsFunc(report.Targets, func(t ResolveTarget) bool { return t.ToolPreference == "missing" }) {
+			report.Notes = append(report.Notes, "No available worker has all inferred tools. Usual placement still applies.")
 		}
 	}
 	if report.TrialKeys {
