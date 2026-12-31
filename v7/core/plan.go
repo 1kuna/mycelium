@@ -382,6 +382,20 @@ func (q *Queue) ColdTarget() uint64 {
 	return q.plan.ColdFree
 }
 
+// StoreProductionActive reports whether an offered production attempt may
+// still be preparing or running on the worker that shares the queue disk.
+func (q *Queue) StoreProductionActive() bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	for _, a := range q.attempts {
+		if q.cfg.StoreHost != "" && a.Machine == q.cfg.StoreHost && a.Class == "production" &&
+			!a.Unsent && a.Live() && a.EndedAt == nil && a.Phase != contract.PhaseExited {
+			return true
+		}
+	}
+	return false
+}
+
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()

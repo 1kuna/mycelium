@@ -25,10 +25,11 @@ import (
 )
 
 type coldInventory struct {
-	mu   sync.Mutex
-	refs []contract.FileRef
-	live []contract.FileRef
-	seen map[string]time.Time
+	mu         sync.Mutex
+	refs       []contract.FileRef
+	live       []contract.FileRef
+	seen       map[string]time.Time
+	production bool
 }
 
 func (i *coldInventory) store(ref contract.FileRef) error {
@@ -78,6 +79,8 @@ func (i *coldInventory) HeldFiles() map[string]bool {
 	}
 	return held
 }
+
+func (i *coldInventory) StoreProductionActive() bool { return i.production }
 
 func coldFixture(t testing.TB) (*Store, *ColdTier, *coldInventory, *contract.FakeClock) {
 	t.Helper()

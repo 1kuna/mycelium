@@ -21,6 +21,35 @@ import (
 
 type unpersistablePlan struct{ contract.Planner }
 
+func TestStoreProductionActiveFollowsOfferedLocalAttempts(t *testing.T) {
+	e := newEnv(t)
+	q := e.q
+	q.cfg.StoreHost = "local"
+	at := e.clock.Now()
+	for _, tc := range []struct {
+		name    string
+		attempt store.Attempt
+		want    bool
+	}{
+		{"remote production", store.Attempt{Machine: "remote", Class: "production", Phase: contract.PhaseRunning}, false},
+		{"local non-production", store.Attempt{Machine: "local", Class: "batch", Phase: contract.PhaseRunning}, false},
+		{"unoffered production", store.Attempt{Machine: "local", Class: "production", Unsent: true}, false},
+		{"preparing production", store.Attempt{Machine: "local", Class: "production", Phase: contract.PhasePreparing}, true},
+		{"running production", store.Attempt{Machine: "local", Class: "production", Phase: contract.PhaseRunning}, true},
+		{"exited production", store.Attempt{Machine: "local", Class: "production", Phase: contract.PhaseExited}, false},
+		{"ended production", store.Attempt{Machine: "local", Class: "production", EndedAt: &at}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q.mu.Lock()
+			q.attempts["attempt"] = &tc.attempt
+			q.mu.Unlock()
+			if got := q.StoreProductionActive(); got != tc.want {
+				t.Fatalf("StoreProductionActive() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func (unpersistablePlan) Plan(s contract.Snapshot) contract.Plan {
 	return contract.Plan{
 		At: s.Now,

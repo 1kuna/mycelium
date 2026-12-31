@@ -33,6 +33,7 @@ type ColdIndex interface {
 	LiveCheckpoints() ([]contract.FileRef, error)
 	// HeldFiles reports the working set to skip in routine demotion.
 	HeldFiles() map[string]bool
+	StoreProductionActive() bool
 }
 
 // ColdTier keeps a second copy of every indexed file on the share, and
@@ -299,7 +300,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	if err != nil {
 		return 0, 0, err
 	}
-	routine := need == 0 && len(leave) == 0 && allowRoutine
+	routine := need == 0 && len(leave) == 0 && allowRoutine && !c.index.StoreProductionActive()
 	if !routine && need == 0 && len(leave) == 0 {
 		return 0, 0, nil
 	}
@@ -356,14 +357,18 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 			if paused() {
 				return errColdPaused
 			}
+			production := c.index.StoreProductionActive()
 			now, current := c.clock.Now(), c.hot.Demand()
-			if now.Before(next) && current == demand {
+			if !production && now.Before(next) && current == demand {
 				return nil
 			}
 			next, demand = now.Add(time.Second), current
 			need, err := c.shortfall(c.workerTarget())
 			if err == nil && need > 0 {
 				return errColdPressure
+			}
+			if err == nil && production {
+				return errColdPaused
 			}
 			return err
 		}
@@ -469,6 +474,11 @@ func (c *ColdTier) routineCandidates(now, before time.Time) ([]contract.FileRef,
 }
 
 func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, checkPressure func() error, shortfall func() (uint64, error), visiting, readyOnly bool, idleBefore time.Time) (prepared, removed bool, err error) {
+	if checkPressure != nil {
+		if err := checkPressure(); err != nil {
+			return false, false, interruption{err}
+		}
+	}
 	if !validRef(ref) {
 		return false, false, sourceError{ErrIntegrity}
 	}
