@@ -3729,6 +3729,50 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         await gateway.release()
         self.assertEqual(gateway.live(), {})
 
+    async def test_replacement_preserves_a_workflow_until_close(self):
+        gateway, runner = await self.launch()
+        await gateway.reserve(1, gateway.job)
+        await asyncio.wait_for(gateway.ready(), timeout=30)
+        child, = gateway.live()
+        status, lease = await self.send("POST", "/v1/workflows", {"model": "demo"})
+        self.assertEqual(status, 200)
+        workflow = lease["id"]
+
+        async def turn(pin=None):
+            headers = {"Authorization": "Bearer caller", "X-Mycelium-Workflow": workflow}
+            if pin:
+                headers["X-Mycelium-Resident-Only"] = pin
+            body = {"model": "demo", "messages": [{"role": "user", "content": "continue"}]}
+            async with self.session.post(self.args.origin + "/v1/chat/completions", json=body,
+                                         headers=headers, ssl=self.trust) as reply:
+                return reply.status, await reply.json()
+
+        self.assertEqual((await turn())[0], 200)
+        await runner.cleanup()
+        self.spec["name"] = "revised"
+        self.args.job.write_text(json.dumps(self.spec))
+        gateway, runner = await self.launch()
+
+        async def two_ready():
+            return len(gateway.live()) == 2
+
+        await self.until("replacement ready", two_ready, seconds=30)
+        self.assertEqual(gateway.published, {child})
+        status, deployments = await self.send("GET", "/v1/deployments?resident_only=1")
+        self.assertEqual(status, 200)
+        pin = deployments["data"][0]["resident_allocation"]
+        path = "/v1/workflows/" + workflow
+        self.assertEqual((await self.send("PUT", path, {"model": "demo"}))[0], 200)
+        status, answer = await turn(pin)
+        self.assertEqual(status, 200)
+        self.assertEqual(answer["id"], child)
+        self.assertEqual((await self.send("DELETE", path, {"model": "demo"}))[0], 204)
+        await asyncio.wait_for(gateway.ready(), timeout=30)
+        self.assertEqual(len(gateway.published), 1)
+        self.assertNotIn(child, gateway.published)
+        self.assertEqual((await self.chat("replaced"))[0], 200)
+        await gateway.release()
+
     async def test_replace_legacy_engines(self):
         # Preserve both legacy engines until a replacement is ready.
         gateway, runner = await self.launch()

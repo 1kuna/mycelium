@@ -279,6 +279,7 @@ class WorkflowDemand:
         self.model = model
         self.clock = clock
         self.loading = None
+        self.changed = asyncio.Event()
 
     def lease(self, key):
         lease = self.state.workflow_leases.get(key)
@@ -294,9 +295,12 @@ class WorkflowDemand:
     def active(self):
         return any(self.users())
 
+    def users_on(self, pool, children, *, excluding=None):
+        return (lease for lease in self.users(excluding=excluding) if lease.get("child") in children
+                or ("child" not in lease and not children.isdisjoint(pool.state.workflow_only)))
+
     def keeps(self, pool, child, *, excluding=None):
-        return any(lease.get("child") == child or ("child" not in lease and child in pool.state.workflow_only)
-                   for lease in self.users(excluding=excluding))
+        return any(self.users_on(pool, {child}, excluding=excluding))
 
     def update(self, key, lease):
         leases = self.state.workflow_leases.copy()
@@ -305,12 +309,14 @@ class WorkflowDemand:
         else:
             leases[key] = lease
         self.state.save(workflow_leases=leases)
+        self.changed.set()
 
     def expire(self):
         now = self.clock()
         leases = {key: lease for key, lease in self.state.workflow_leases.items() if lease["until"] > now}
         if len(leases) != len(self.state.workflow_leases):
             self.state.save(workflow_leases=leases)
+            self.changed.set()
 
     def child(self, key):
         return (self.lease(key) or {}).get("child")
@@ -327,6 +333,7 @@ class WorkflowDemand:
                  and lease["model"] == self.model and lease["used"] and lease["until"] > self.clock()}
         if moved:
             self.state.save(workflow_leases={**leases, **moved})
+            self.changed.set()
 
 
 def expired_workflow():
@@ -824,6 +831,7 @@ class Gateway:
 
     def notify_change(self):
         self.changed.set()
+        self.workflows.changed.set()
         self.capacity.note_load()
 
     async def connect(self, request, *, verify=None):
@@ -1110,6 +1118,20 @@ class Gateway:
                 while not children <= self.live().keys():
                     self.changed.clear()
                     await self.changed.wait()
+            # The old allocation keeps serving its bound workflows, even
+            # between turns. Recheck after renewals, closes and relay loss.
+            while True:
+                live = self.live().keys()
+                if not children <= live:
+                    raise ConnectionError("replacement engine lost before handoff")
+                deadline = min((lease["until"] for lease in self.workflows.users_on(self, self.published & live)),
+                               default=None)
+                if deadline is None:
+                    break
+                self.workflows.changed.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    async with timeout(max(0, deadline - self.clock())):
+                        await self.workflows.changed.wait()
             # Until this atomic save, crash recovery cancels only the
             # candidate. Afterwards the ready children own the service.
             updated = dict.fromkeys(old)
