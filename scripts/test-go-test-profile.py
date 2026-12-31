@@ -111,6 +111,8 @@ for name, packages in plan['pieces'].items():
     if result == 'repeated-package' and name == 'checks':
         receipt['mycelium/example'] = {'result': 'pass', 'tests': {'TestExample': 'pass'}}
     (folder / 'gate-packages.json').write_text(json.dumps(receipt))
+    source = 'previous' if result == 'stale-source' and name == 'dev' else plan['source_sha256']
+    (folder / 'gate-piece.json').write_text(json.dumps({'source_sha256': source, 'arch': 'amd64'}))
 if result == 'extra-piece':
     (out / 'extra').mkdir()
 PYTHON
@@ -143,7 +145,8 @@ PYTHON
         self.assertTrue((root / 'input.tsv').exists())
         full = run('full', result='full')
         self.assertEqual(full.returncode, 0, full.stderr)
-        self.assertEqual(full.stdout.strip(), 'run --summary --entry mycelium-gate-full-linux')
+        self.assertEqual(full.stdout.splitlines()[0], 'run --summary --entry mycelium-gate-full-linux')
+        self.assertIn('dev (linux/amd64): mycelium/example', full.stdout)
         for settings in ({'MYCE_JOB_ID': 'job'}, {'MYCE_GATE': 'native'}):
             self.assertEqual(run('full', **settings).returncode, 12)
 
@@ -160,6 +163,10 @@ PYTHON
 
     def test_linux_gate_submits_with_uncommitted_adapter_changes(self):
         root, run = self.linux_gate()
+        clean = run('full', '--out', 'clean', result='full')
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        clean_plan = json.loads((root / 'clean/gate-full-plan.json').read_text())
+        shutil.rmtree(root / 'clean')
         (root / '.mycelium/adapter.yaml').write_text('edited command\n')
         (root / 'new-package.go').touch()
         for mode, entry in (('quick', 'mycelium-gate-quick'), ('full', 'mycelium-gate-full-linux')):
@@ -174,6 +181,7 @@ PYTHON
         self.assertEqual(set(sum(plan['pieces'].values(), [])),
                          {'mycelium/example', 'mycelium/new', 'mycelium/no-tests'})
         self.assertEqual(plan['no_test_files'], ['mycelium/no-tests'])
+        self.assertNotEqual(plan['source_sha256'], clean_plan['source_sha256'])
 
     def test_full_gate_requires_the_complete_plan(self):
         _, run = self.linux_gate()
@@ -182,6 +190,7 @@ PYTHON
             ('empty-piece', 'mycelium/example: missing from package receipt'),
             ('extra-piece', "unexpected ['extra']"),
             ('repeated-package', 'mycelium/example: unexpected in package receipt'),
+            ('stale-source', 'dev: receipt belongs to a different source snapshot'),
         ]:
             with self.subTest(result=result):
                 gate = run('full', result=result)
@@ -212,10 +221,12 @@ PYTHON
                 (root / tool).write_text('#!/bin/sh\nexit 0\n')
                 (root / tool).chmod(0o755)
             (root / 'go').write_text(
-                '#!/bin/sh\nif [ "$1" = env ]; then echo go1.26.7; '
+                '#!/bin/sh\nif [ "$2" = GOARCH ]; then echo amd64; '
+                'elif [ "$1" = env ]; then echo go1.26.7; '
                 'else printf "%s\\n" "$*" > go-args; fi\n')
             (root / 'go').chmod(0o755)
             (root / 'scripts').mkdir()
+            shutil.copy(Path(__file__).with_name('gate_full_plan.py'), root / 'scripts')
             (root / 'scripts/gate.sh').write_text(
                 '#!/bin/sh\nprintf "%s\\n" "$@" > gate-args\n'
                 'if [ -n "$GATE_PACKAGE_REPORT" ]; then echo "{}" > "$GATE_PACKAGE_REPORT"; fi\n')
@@ -240,7 +251,7 @@ PYTHON
             self.assertEqual(run.returncode, 2, run.stderr)
             self.assertIn('MYCE_GATE=linux ./scripts/gate.sh full', run.stderr)
             self.assertFalse((root / 'go-args').exists())
-            (root / 'gate-full-plan.json').write_text('{}')
+            (root / 'gate-full-plan.json').write_text('{"source_sha256": "fixture"}')
             run = subprocess.run(['bash', str(script), 'full-piece', 'dev'], cwd=root,
                                  env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
                                  capture_output=True, text=True)
@@ -248,6 +259,8 @@ PYTHON
             self.assertFalse((root / 'go-args').exists())
             self.assertEqual((root / 'gate-args').read_text(), 'full-piece\ndev\n')
             self.assertEqual((root / 'gate-result.txt').read_text(), 'gate full: exit=0\n')
+            self.assertEqual(json.loads((root / 'gate-piece.json').read_text()),
+                             {'source_sha256': 'fixture', 'arch': 'amd64'})
             (root / 'scripts/gate.sh').write_text('#!/bin/sh\nexit 7\n')
             (root / 'gate-result.txt').unlink()
             run = subprocess.run(['bash', str(script)], cwd=root,
@@ -553,6 +566,9 @@ class GateTestCostTests(unittest.TestCase):
                 ('all subtests skipped', [start, test_pass,
                                           dict(test_pass, Action='skip', Test='TestExample/child'), *events[2:]],
                  'every test skipped, including unlisted TestExample/child'),
+                ('slash in subtest name', [start, test_pass,
+                                           dict(test_pass, Action='skip', Test='TestExample/group/case'), *events[2:]],
+                 'every test skipped, including unlisted TestExample/group/case'),
                 ('expected skip', [start, dict(test_pass, Action='skip', Test='TestOperations'), *events[2:]],
                  ''),
                 ('no tests reported', [start, *events[2:]], 'expected tests with a passing package result'),
@@ -575,6 +591,16 @@ class GateTestCostTests(unittest.TestCase):
                         outcome = {'TestOperations': 'skip'} if name == 'expected skip' else {'TestExample': 'pass'}
                         self.assertEqual(data[pkg]['tests'], outcome)
                         self.assertEqual(data['mycelium/empty']['result'], 'skip')
+
+    def test_release_requires_a_passing_subtest(self):
+        parser = Path(__file__).with_name('gate-test-output.py')
+        for action in ('pass', 'skip'):
+            events = [{'Action': result, 'Package': 'mycelium/example', **fields}
+                      for result, fields in [(action, {'Test': 'TestExample/group/case'}),
+                                              ('pass', {'Test': 'TestExample'}), ('pass', {})]]
+            proof = subprocess.run([sys.executable, parser, './example'], input='\n'.join(map(json.dumps, events)),
+                                   capture_output=True, text=True, timeout=5)
+            self.assertEqual(proof.returncode, int(action == 'skip'), proof.stderr)
 
     def test_unwritable_step_summary_keeps_test_verdict_and_failure_report(self):
         parser = Path(__file__).with_name('gate-test-output.py')

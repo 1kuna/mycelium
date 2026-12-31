@@ -13,6 +13,13 @@ def expected_skips(path, system):
     return {test for platform, test, _ in rows if platform in (system, "any")}
 
 
+def passing_tests(tests):
+    # A subtest may contain a slash in its name. Go only emits events for
+    # the full name and real ancestors, not for the intermediate prefixes.
+    ancestors = {name[:i] for name in tests for i, char in enumerate(name) if char == "/"}
+    return {name for name, action in tests.items() if action == "pass" and name not in ancestors}
+
+
 def package_errors(packages, required, no_test_files, allowed_skips):
     missing = set(required) - packages.keys()
     extra = packages.keys() - set(required)
@@ -29,17 +36,14 @@ def package_errors(packages, required, no_test_files, allowed_skips):
         elif any(action not in ("pass", "skip") for action in tests.values()):
             errors.append(f"{package}: receipt contains an unsuccessful test")
         else:
-            # Go can report that a parent passed when every subtest skipped.
-            parents = {name.rsplit("/", 1)[0] for name in tests if "/" in name}
-            passed = any(action == "pass" and name not in parents for name, action in tests.items())
             unlisted = sorted(name for name, action in tests.items()
                               if action == "skip" and name not in allowed_skips)
-            if not passed and unlisted:
+            if not passing_tests(tests) and unlisted:
                 errors.append(f"{package}: every test skipped, including unlisted {', '.join(unlisted)}")
     return errors
 
 
-def verify(root, plan, allowed_skips):
+def verify(root, plan, allowed_skips, architectures):
     pieces = plan["pieces"]
     seen = {path.name for path in root.iterdir() if path.is_dir()}
     if seen != pieces.keys():
@@ -50,6 +54,13 @@ def verify(root, plan, allowed_skips):
         try:
             if (folder / "gate-result.txt").read_text() != "gate full: exit=0\n":
                 errors.append(f"{piece}: invalid gate result")
+            if "source_sha256" in plan:
+                receipt = json.loads((folder / "gate-piece.json").read_text(), object_pairs_hook=unique_keys)
+                if receipt["source_sha256"] != plan["source_sha256"]:
+                    errors.append(f"{piece}: receipt belongs to a different source snapshot")
+                if receipt["arch"] not in ("amd64", "arm64"):
+                    errors.append(f"{piece}: invalid Linux architecture {receipt['arch']!r}")
+                architectures[piece] = receipt["arch"]
             packages = json.loads((folder / "gate-packages.json").read_text(), object_pairs_hook=unique_keys)
             errors.extend(package_errors(packages, required, plan["no_test_files"], allowed_skips))
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
@@ -66,7 +77,12 @@ def unique_keys(pairs):
 
 if __name__ == "__main__":
     plan = json.loads(Path(sys.argv[2]).read_text(), object_pairs_hook=unique_keys)
-    failures = verify(Path(sys.argv[1]), plan, expected_skips(EXPECTED_SKIPS, "linux"))
+    architectures = {}
+    failures = verify(Path(sys.argv[1]), plan, expected_skips(EXPECTED_SKIPS, "linux"), architectures)
     for failure in failures:
         print(failure, file=sys.stderr)
-    sys.exit(bool(failures))
+    if failures:
+        sys.exit(1)
+    for piece, arch in architectures.items():
+        packages = " ".join(plan["pieces"][piece])
+        print(f"{piece} (linux/{arch}){': ' + packages if packages else ''}")

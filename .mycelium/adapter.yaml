@@ -23,6 +23,7 @@ entries:
         outputs:
             gate-result.txt: results
             gate-packages.json: results
+            gate-piece.json: results
         pieces:
             - key: dev
               args: [dev]

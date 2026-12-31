@@ -8,7 +8,7 @@ import os
 import re
 import sys
 
-from gate_full_receipts import EXPECTED_SKIPS, expected_skips, package_errors
+from gate_full_receipts import EXPECTED_SKIPS, expected_skips, package_errors, passing_tests
 
 parser = argparse.ArgumentParser()
 parser.add_argument("packages", nargs="*")
@@ -30,7 +30,7 @@ failures = {}
 test_seconds, package_seconds, writes = {}, {}, {}
 required = {path if path.startswith("mycelium/") else "mycelium/" + path.removeprefix("./")
             for path in args.packages}
-tested, passed, skipped = set(), set(), set()
+passed, skipped = set(), set()
 finished = defaultdict(list)
 started = Counter()
 test_results = defaultdict(dict)
@@ -40,14 +40,15 @@ for line in sys.stdin:
     except ValueError:
         print(line, end="", flush=True)
         continue
-    if args.package_report and (package := event.get("Package")):
+    if package := event.get("Package"):
         action = event.get("Action")
-        if test := event.get("Test"):
+        test = event.get("Test")
+        if test and (args.package_report or package in required):
             if action in ("pass", "fail", "skip"):
                 test_results[package][test] = action
-        elif action == "start":
+        elif args.package_report and not test and action == "start":
             started[package] += 1
-        elif action in ("pass", "fail", "skip"):
+        elif args.package_report and not test and action in ("pass", "fail", "skip"):
             finished[package].append(action)
     if output := event.get("Output"):
         if not event.get("Test") and output.startswith("gate-test-io: "):
@@ -63,11 +64,8 @@ for line in sys.stdin:
             test_seconds[event["Package"], event["Test"]] = event["Elapsed"]
     if event.get("Action") == "skip" and event.get("Test"):
         skipped.add(event["Test"])
-    if event.get("Action") == "pass":
-        if not event.get("Test"):
-            passed.add(event["Package"])
-        elif "/" not in event["Test"] and (linux_tests is None or event["Test"] in linux_tests):
-            tested.add(event["Package"])
+    if event.get("Action") == "pass" and not event.get("Test"):
+        passed.add(event["Package"])
     if event.get("Action") in ("fail", "build-fail"):
         package = event.get("Package") or event["ImportPath"]
         tests = failures.setdefault(package, set())
@@ -101,7 +99,11 @@ if summary:
         except OSError as error:
             print(f"could not write the step summary: {error}", file=sys.stderr)
 
-missing = required - (tested & passed) if not args.package_report else set()
+missing = set()
+if not args.package_report:
+    tested = {package for package, tests in test_results.items()
+              if any(linux_tests is None or test.split("/")[0] in linux_tests for test in passing_tests(tests))}
+    missing = required - (tested & passed)
 report_errors = []
 packages = {}
 if args.package_report:

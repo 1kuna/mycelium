@@ -16,7 +16,7 @@ phase=setup
 rm -f gate-result.txt
 if [[ $mode == full-piece ]]; then
   export GATE_PACKAGE_REPORT="$PWD/gate-packages.json"
-  rm -f "$GATE_PACKAGE_REPORT"
+  rm -f "$GATE_PACKAGE_REPORT" gate-piece.json
   if [[ ! -s gate-full-plan.json ]]; then
     printf 'missing full gate plan; run MYCE_GATE=linux ./scripts/gate.sh full\n' | tee "$GATE_FAILURE_REPORT" >&2
     exit 2
@@ -60,8 +60,12 @@ if [[ $mode != full-piece || ${gate[1]:-} == checks ]]; then
 fi
 phase=execution
 ./scripts/gate.sh "${gate[@]}"
-if [[ $mode == full-piece && ! -s $GATE_PACKAGE_REPORT ]]; then
-  echo 'full gate piece returned no package report' >&2
-  exit 1
+if [[ $mode == full-piece ]]; then
+  if [[ ! -s $GATE_PACKAGE_REPORT ]]; then
+    echo 'full gate piece returned no package report' >&2
+    exit 1
+  fi
+  arch=$(go env GOARCH)
+  python3 scripts/gate_full_plan.py attest gate-full-plan.json "$arch" > gate-piece.json
 fi
 printf 'gate %s: exit=0\n' "${mode%-piece}" > gate-result.txt
