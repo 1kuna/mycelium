@@ -496,11 +496,18 @@ func (m *machine) hostRoom(r *route, g gone) (*hold, int, *job) {
 // those jobs share room for the largest late jump. A jump can outrun
 // the next reading. A new or climbing job still needs its own room.
 func (m *machine) bears(r *route, g gone) bool {
-	left, room := m.freeFor(r, "ram", g)-r.ram, m.lends(g)
-	var jump int64
+	fits, _ := m.growthRoom(r, g)
+	return fits
+}
+
+func (m *machine) growthRoom(r *route, g gone) (bool, contract.GrowthWait) {
+	spare, room := m.freeFor(r, "ram", g), m.lends(g)
+	evidence := contract.GrowthWait{Want: r.ram, Spare: spare}
+	left := spare - r.ram
 	serves, guess := false, r.guessed
 	if guess {
-		left -= max(0, m.reach(r.j, room)-r.ram)
+		evidence.Incoming = max(0, m.reach(r.j, room)-r.ram)
+		left -= evidence.Incoming
 	}
 	for _, h := range m.holds {
 		switch {
@@ -511,15 +518,17 @@ func (m *machine) bears(r *route, g gone) bool {
 			guess = true
 			usual := max(h.need["ram"], m.like(h.j).usual)
 			left -= usual - h.need["ram"]
+			evidence.Running += usual - h.need["ram"]
 			extra := max(0, m.reach(h.j, room)-usual)
 			if m.relief && h.read && !h.climbs() && !m.v.Sample.At.Before(m.news(h)) {
-				jump = max(jump, extra)
+				evidence.Shared = max(evidence.Shared, extra)
 			} else {
 				left -= extra
+				evidence.Running += extra
 			}
 		}
 	}
-	return !serves || !guess || urgent(r.j) || left >= jump
+	return !serves || !guess || urgent(r.j) || left >= evidence.Shared, evidence
 }
 
 // widens says whether one more job of unknown size may start. What others have

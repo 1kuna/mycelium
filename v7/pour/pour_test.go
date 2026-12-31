@@ -3052,8 +3052,17 @@ func TestLevelJobsBesideServices(t *testing.T) {
 	} {
 		s := w.snapshot()
 		change(&s.Machines[0])
-		if pl := New().Plan(s); len(pl.Starts) != 0 {
+		pl := New().Plan(s)
+		if len(pl.Starts) != 0 {
 			t.Errorf("%s: started %+v", name, pl.Starts)
+		}
+		if name == "no local relief" {
+			wait := pl.Reasons["third"].Wait
+			g := wait.Growth
+			if wait.Kind != "unknown_size_growth" || g == nil || g.Shared != 0 ||
+				g.Spare < g.Want || g.Spare-g.Want >= g.Incoming+g.Running || g.Running <= 0 {
+				t.Errorf("expected the growth allowance that prevented admission, got %+v / %+v", wait, g)
+			}
 		}
 	}
 	// The worker test TestLateGrowthStopsOrdinaryJobsBeforeServices covers relief.

@@ -89,11 +89,12 @@ func (m *machine) shortAtOnce(r *route) bool {
 // waitsForRoom is the reason r waits, with what a person can do about it where
 // file cache its worker can't free is all that is in the way.
 func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
-	detail := p.lacks(r)
+	detail, evidence := p.roomShortage(r)
 	if r.est.CheckoutHost {
 		detail += "; RAM estimate uses earlier versions of the same command"
 	}
 	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, detail)
+	x.Wait = evidence
 	if r.sameOpening() {
 		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
 	}
@@ -111,88 +112,104 @@ func (r *route) sameOpening() bool {
 
 // lacks names what r is short of now.
 func (p *pass) lacks(r *route) string {
+	detail, _ := p.roomShortage(r)
+	return detail
+}
+
+func (p *pass) roomShortage(r *route) (string, contract.WaitEvidence) {
 	m := r.m
 	switch {
 	case m.tight:
-		return "RAM is short"
+		return "RAM is short", contract.WaitEvidence{Kind: "ram_pressure"}
 	case m.noServer(r):
-		return contract.NoGPUServerDetail
+		return contract.NoGPUServerDetail, contract.WaitEvidence{Kind: "gpu_server"}
 	case r.sameOpening():
 		why := "it ran out of memory here before"
 		if t := r.j.v.Refusals.RAM(m.v.ID); t.Next() != "" {
 			why = t.Reason
 		}
-		return fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s%s", why, gib(min(r.opening, m.empty)), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
+		return fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s%s", why, gib(min(r.opening, m.empty)), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start")), contract.WaitEvidence{Kind: "prior_ram_refusal"}
 	case m.freeFor(r, "ram", nil) < r.ram:
-		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
+		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start")), contract.WaitEvidence{Kind: "ram"}
 	case r.guest != "" && m.freeFor(r, r.guest, nil) < r.ram:
-		return fmt.Sprintf("needs %s of guest RAM, %s is available", gib(r.ram), gib(max(0, m.freeFor(r, r.guest, nil))))
+		return fmt.Sprintf("needs %s of guest RAM, %s is available", gib(r.ram), gib(max(0, m.freeFor(r, r.guest, nil)))), contract.WaitEvidence{Kind: "guest_ram"}
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
-		return m.disk.waits(r)
+		return m.disk.waits(r), contract.WaitEvidence{Kind: "disk"}
 	case m.setups <= 0:
-		return "the machine is preparing as many launches as it can"
+		return "the machine is preparing as many launches as it can", contract.WaitEvidence{Kind: "launch_slots"}
 	case r.slot && m.slots < 1:
-		return "plain macOS job accounts are in use"
+		return "plain macOS job accounts are in use", contract.WaitEvidence{Kind: "mac_job_accounts"}
 	case !m.gains(r, nil):
-		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.spareFor(r, nil)))
+		cpu := contract.CPUWait{Want: r.cores, Spare: max(0, m.spareFor(r, nil))}
+		for _, h := range m.holds {
+			if h.isStart() {
+				cpu.Planned += h.cores
+			}
+		}
+		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", cpu.Want, cpu.Spare), contract.WaitEvidence{Kind: "cpu", CPU: &cpu}
 	case m.shortAtOnce(r):
 		return fmt.Sprintf("needs %s of RAM free at once to start beside the work on the cuda device: %s is free or can be freed, and %s more is file cache its worker can't free%s",
-			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim), m.holders("ram"))
-	case !m.agreed && !m.bears(r, nil):
-		return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram"))
-	case !m.agreed && !m.widens(r, nil):
-		return "waiting for memory readings from other jobs whose size is still unknown"
+			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim), m.holders("ram")), contract.WaitEvidence{Kind: "cuda_launch_ram"}
+	}
+	if !m.agreed {
+		if fits, growth := m.growthRoom(r, nil); !fits {
+			return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram")),
+				contract.WaitEvidence{Kind: "unknown_size_growth", Growth: &growth}
+		}
+		if !m.widens(r, nil) {
+			return "waiting for memory readings from other jobs whose size is still unknown", contract.WaitEvidence{Kind: "unknown_size_readings"}
+		}
 	}
 	holder, _, owner := m.hostRoom(r, nil)
 	switch {
 	case holder != nil && r.host:
-		return "needs the machine to itself"
+		return "needs the machine to itself", contract.WaitEvidence{Kind: "exclusive_host"}
 	case holder != nil && holder.host:
-		return "a running attempt has exclusive use of the machine"
+		return "a running attempt has exclusive use of the machine", contract.WaitEvidence{Kind: "host_in_use"}
 	case holder != nil:
-		return "there is too little RAM to try this job beside a running service"
+		return "there is too little RAM to try this job beside a running service", contract.WaitEvidence{Kind: "ram_beside_service"}
 	case owner != nil:
-		return fmt.Sprintf("job %s limits concurrency on this machine to %d", owner.v.ID, owner.v.PlacementCost.HostLimit())
+		return fmt.Sprintf("job %s limits concurrency on this machine to %d", owner.v.ID, owner.v.PlacementCost.HostLimit()), contract.WaitEvidence{Kind: "host_concurrency"}
 	}
 	if r.width > 0 && m.chooseCards(r, nil) == nil {
 		switch {
 		case r.whole:
-			return "needs exclusive use of the " + r.v.Target.Platform + " device"
+			return "needs exclusive use of the " + r.v.Target.Platform + " device", contract.WaitEvidence{Kind: "exclusive_device"}
 		case r.width > 1:
-			return fmt.Sprintf("needs capacity on %d %s cards", r.width, r.v.Target.Platform)
+			return fmt.Sprintf("needs capacity on %d %s cards", r.width, r.v.Target.Platform), contract.WaitEvidence{Kind: "card_count"}
 		case slices.ContainsFunc(m.holds, func(h *hold) bool {
 			return h.whole && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(h.devs, c.d.ID) })
 		}):
-			return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device"
+			return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device", contract.WaitEvidence{Kind: "device_in_use"}
 		case r.cards[0].pool == nil:
-			return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
+			return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram")), contract.WaitEvidence{Kind: "accelerator_share"}
 		case !r.rest && slices.ContainsFunc(r.cards, func(c *card) bool { return m.free(c.d.ID, nil) >= r.card }):
-			return fmt.Sprintf("a %s card has the memory it needs, but the work there now may not have this beside it", r.v.Target.Platform)
+			return fmt.Sprintf("a %s card has the memory it needs, but the work there now may not have this beside it", r.v.Target.Platform), contract.WaitEvidence{Kind: "accelerator_coexistence"}
 		case !r.rest:
-			return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
+			return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID)), contract.WaitEvidence{Kind: "device_ram"}
 		default:
-			return "needs a " + r.v.Target.Platform + " card to itself until its size is known"
+			return "needs a " + r.v.Target.Platform + " card to itself until its size is known", contract.WaitEvidence{Kind: "device_size_unknown"}
 		}
 	}
 	if ahead := m.wanted[r.width > 0]; r.j.v.Spare && r.j.v.ReplicaDrain > 0 && ahead != "" && ahead != r.j.v.ID {
 		if j := p.jobs[ahead]; j != nil && j.start != nil {
-			return "this replica was held back for job " + ahead + ", which is starting in this plan"
+			return "this replica was held back for job " + ahead + ", which is starting in this plan", contract.WaitEvidence{Kind: "replica_drain"}
 		}
-		return "waiting for job " + ahead + " because this replica would still be draining when its room comes back"
+		return "waiting for job " + ahead + " because this replica would still be draining when its room comes back", contract.WaitEvidence{Kind: "replica_drain"}
 	}
 	if b := m.breaks(r); b != nil && b.trying {
-		return "another job is checking whether setup works again"
+		return "another job is checking whether setup works again", contract.WaitEvidence{Kind: "setup_retry"}
 	}
 	if len(m.claims) != 0 {
 		if c, _ := p.fits(r, nil); c.blockedBy != nil {
 			waiting, holder := r.j.v, c.blockedBy.j.v
 			if waiting.Replica && holder.Replica && waiting.Group != "" && waiting.Group == holder.Group {
-				return "the room is reserved for this set's own replica"
+				return "the room is reserved for this set's own replica", contract.WaitEvidence{Kind: "replica_reservation"}
 			}
-			return "the room is promised to job " + holder.ID
+			return "the room is promised to job " + holder.ID, contract.WaitEvidence{Kind: "higher_rank_reservation"}
 		}
 	}
-	return "the planner did not identify what this job is waiting for"
+	return "the planner did not identify what this job is waiting for", contract.WaitEvidence{Kind: "unspecified"}
 }
 
 // frees names the cards c waits for and what has to end there, and a model

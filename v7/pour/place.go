@@ -20,13 +20,14 @@ const serverTries = time.Minute
 // work there has gone. Others may use it only if they are out by the time it
 // was first due, so work that runs over cannot let more work in behind it.
 type claim struct {
-	j    *job
-	r    *route
-	devs []string
-	at   time.Time // when the room is expected now
-	due  time.Time // when it was first expected
-	soon bool      // it is being cleared now, and may be free any moment
-	here bool      // a build's RAM, all of it free already: nothing has to go first
+	j        *job
+	r        *route
+	devs     []string
+	at       time.Time // when the room is expected now
+	due      time.Time // when it was first expected
+	soon     bool      // it is being cleared now, and may be free any moment
+	forecast bool      // expected to finish sooner than the best admissible start now
+	here     bool      // a build's RAM, all of it free already: nothing has to go first
 }
 
 // place finds room for one job: on the best machine that has some, else by
@@ -98,6 +99,11 @@ func (p *pass) place(j *job) {
 			} else {
 				x.Detail += "; someone works on " + best.r.m.v.ID + ", so it is the last choice"
 			}
+			p.out.Reasons[v.ID] = x
+		}
+		if c.forecast {
+			x := p.out.Reasons[v.ID]
+			x.Wait.DeferredMachine, x.Wait.DeferredVariant = best.r.m.v.ID, best.r.vi
 			p.out.Reasons[v.ID] = x
 		}
 		c.r.queue()
@@ -232,7 +238,7 @@ func (p *pass) sooner(j *job, routes []*route, now choice) *claim {
 		}
 		at = at.Add(r.m.queued[r.width > 0])
 		if f := at.Sub(p.now) + r.finish(devs, by(at)) + r.spread; f < soonest {
-			soonest, best = f, &claim{j: j, r: r, devs: devs, at: at}
+			soonest, best = f, &claim{j: j, r: r, devs: devs, at: at, forecast: true}
 		}
 	}
 	return best

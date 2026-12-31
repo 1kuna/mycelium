@@ -610,12 +610,14 @@ func (p *pass) blockOf(m *machine) (*contract.Reason, bool) {
 	case v.Sample.DiskStale:
 		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a fresh disk reading")
+		r.Wait.Kind = "disk_reading"
 	case m.pools["ram"] == nil || v.Sample.MemoryStale:
 		refreshing = true
 		r = p.reason(contract.ReasonMemoryReading, v.ID, &soon, "no current RAM reading")
 	case v.AwaitingRAM:
 		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a RAM reading to confirm available memory")
+		r.Wait.Kind = "ram_reading"
 	case (v.Sample.Owner.Personal || v.Inventory.Chassis == "laptop") && !v.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, v.ID, nil, "lending is off")
 	default:

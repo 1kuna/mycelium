@@ -77,6 +77,8 @@ func ReasonOwner(code string) (Owner, bool) {
 // non-terminal job, produced by the planner (or by core for paused and
 // needs_you), rendered as Hold.
 type Reason struct {
+	Wait WaitEvidence `json:"-" codec:"-"`
+
 	Code          string     `json:"code"`
 	Owner         Owner      `json:"owner"`
 	Clears        string     `json:"clears"`            // the clearing condition, one plain sentence
@@ -85,6 +87,24 @@ type Reason struct {
 	Next          string     `json:"next"`              // the owner's next action
 	Detail        string     `json:"detail,omitempty"`
 	VariantAdvice []string   `json:"variant_advice,omitempty"`
+}
+
+// WaitEvidence accompanies a planner reason in the queue log. Replay computes
+// it from the input, so recordings and job replies omit it.
+type WaitEvidence struct {
+	Kind            string
+	DeferredMachine string
+	DeferredVariant int
+	CPU             *CPUWait
+	Growth          *GrowthWait
+}
+
+type CPUWait struct {
+	Want, Spare, Planned float64 // route charge, admissible spare, and same-pass starts
+}
+
+type GrowthWait struct {
+	Want, Spare, Incoming, Running, Shared int64 // bytes; Spare is before growth
 }
 
 // MaintenanceReason tells the operator which switch clears maintenance, or

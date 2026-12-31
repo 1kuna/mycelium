@@ -63,13 +63,20 @@ func (q *Queue) planPass() error {
 	q.planMu.Lock()
 	defer q.planMu.Unlock()
 	q.lockForPlan()
-	defer q.mu.Unlock()
+	var writeWaits func()
+	defer func() {
+		q.mu.Unlock()
+		if writeWaits != nil {
+			writeWaits()
+		}
+	}()
 	if err := q.syncPipelineResidents(); err != nil {
 		return err
 	}
-	publish, hints, err := q.stagePlan()
+	publish, hints, logWaits, err := q.stagePlan()
 	if err == nil {
 		publish()
+		writeWaits = logWaits
 		q.wake(hints)
 	}
 	return err
@@ -154,7 +161,7 @@ func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint6
 	return ok
 }
 
-func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
+func (q *Queue) stagePlan() (func(), []contract.WorkerSession, func(), error) {
 	snap := q.snapshot()
 	if q.estimator != nil {
 		fillEstimates(&snap, q.estimator)
@@ -185,7 +192,7 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 
 	publish, err := q.apply(p)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// A grant can depend on finishing a build first. Wake only for a new
 	// selection, never for a repeated plan while the worker is preparing.
@@ -196,8 +203,8 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 			hints = append(hints, contract.WorkerSession{Machine: m.ID, Session: m.Session})
 		}
 	}
+	before := q.plan.Reasons
 	return func() {
-		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
 		q.standbySaves = saves
 		if b, ok := q.cfg.Blobs.(interface{ StandBy(map[string]string) }); ok {
@@ -208,24 +215,106 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 		if q.cfg.Show != nil {
 			q.cfg.Show(snap, p, q.obs)
 		}
-	}, hints, nil
+	}, hints, func() { logWaitChanges(snap, before, p.Reasons, log.Print) }, nil
 }
 
-// logRoomHolds records the reading behind each job that starts waiting for
-// room, or moves to another machine's room. A repeated hold stays quiet.
-func logRoomHolds(snap contract.Snapshot, before, after map[string]contract.Reason) {
-	for _, id := range slices.Sorted(maps.Keys(after)) {
-		r, old := after[id], before[id]
-		if r.Code != contract.ReasonWaitingForRoom || old.Code == r.Code && old.Machine == r.Machine {
+// logWaitChanges uses only the committed plan and its snapshot. The plan
+// mutex keeps passes in order while journal writes run outside the queue lock.
+func logWaitChanges(snap contract.Snapshot, before, after map[string]contract.Reason, write func(...any)) {
+	var at string
+	var machines map[string]*contract.MachineView
+	cpu, ram := map[string]string{}, map[string]string{}
+	for id, r := range after {
+		old := before[id]
+		w, previous := r.Wait, old.Wait
+		if r.Code == "" || old.Code == r.Code && old.Machine == r.Machine && previous.Kind == w.Kind &&
+			previous.DeferredMachine == w.DeferredMachine && previous.DeferredVariant == w.DeferredVariant {
 			continue
 		}
-		i := slices.IndexFunc(snap.Machines, func(m contract.MachineView) bool { return m.ID == r.Machine })
-		if i < 0 {
-			continue
+		if at == "" {
+			at = snap.Now.Format(time.RFC3339Nano)
 		}
-		mv := &snap.Machines[i]
-		log.Printf("queue: job %s held for room on %s: %s; %s", id, r.Machine, r.Detail, mv.Sample.RAMEvidence(room.RAM(mv, snap.Now), len(mv.Running)))
+		var line strings.Builder
+		fmt.Fprintf(&line, "queue: wait job=%s at=%s code=%s", id, at, r.Code)
+		if r.Machine != "" {
+			fmt.Fprintf(&line, " machine=%q", r.Machine)
+		}
+		if w.Kind != "" {
+			fmt.Fprintf(&line, " kind=%s", w.Kind)
+		}
+		if w.DeferredMachine != "" {
+			fmt.Fprintf(&line, " route=forecast_deferred deferred_machine=%q deferred_variant=%d", w.DeferredMachine, w.DeferredVariant)
+		}
+		memory := waitHasRAMEvidence(r)
+		if w.CPU != nil || memory {
+			if machines == nil {
+				machines = make(map[string]*contract.MachineView, len(snap.Machines))
+				for i := range snap.Machines {
+					machines[snap.Machines[i].ID] = &snap.Machines[i]
+				}
+			}
+			mv := machines[r.Machine]
+			if w.CPU != nil {
+				fmt.Fprintf(&line, " want_cores=%.2f spare_cores=%.2f planned_cores=%.2f", w.CPU.Want, w.CPU.Spare, w.CPU.Planned)
+				if mv != nil {
+					if _, ok := cpu[r.Machine]; !ok {
+						cpu[r.Machine] = waitCPUEvidence(mv)
+					}
+					line.WriteString(cpu[r.Machine])
+				}
+			} else if mv != nil {
+				if _, ok := ram[r.Machine]; !ok {
+					ram[r.Machine] = mv.Sample.RAMEvidence(room.RAM(mv, snap.Now), len(mv.Running))
+				}
+				line.WriteByte(' ')
+				line.WriteString(ram[r.Machine])
+			}
+		}
+		if g := w.Growth; g != nil {
+			fmt.Fprintf(&line, " want_bytes=%d spare_bytes=%d incoming_growth_bytes=%d running_growth_bytes=%d shared_growth_bytes=%d",
+				g.Want, g.Spare, g.Incoming, g.Running, g.Shared)
+		}
+		write(line.String())
 	}
+	for id, r := range before {
+		if r.Code == "" || after[id].Code != "" {
+			continue
+		}
+		if at == "" {
+			at = snap.Now.Format(time.RFC3339Nano)
+		}
+		write(fmt.Sprintf("queue: wait job=%s at=%s end=true", id, at))
+	}
+}
+
+func waitHasRAMEvidence(r contract.Reason) bool {
+	if r.Code == contract.ReasonMemoryReading || r.Code == contract.ReasonMemoryHeadroom {
+		return true
+	}
+	switch r.Wait.Kind {
+	case "ram", "ram_reading", "ram_pressure", "prior_ram_refusal", "guest_ram", "cuda_launch_ram",
+		"unknown_size_growth", "unknown_size_readings", "ram_beside_service":
+		return true
+	default:
+		return false
+	}
+}
+
+func waitCPUEvidence(mv *contract.MachineView) string {
+	var booked, launching float64
+	for _, a := range mv.Running {
+		booked += a.Cores
+		if a.Launching && !a.Exited {
+			launching += a.Cores
+		}
+	}
+	var line strings.Builder
+	fmt.Fprintf(&line, " worker_idle_cores=%.2f worker_free_cores=%.2f booked_cores=%.2f launching_cores=%.2f",
+		mv.Sample.MeasuredCPUs(mv.Inventory.LogicalCPUs), mv.Sample.FreeCPUs, booked, launching)
+	if reading := mv.Sample.CPU; reading != nil {
+		fmt.Fprintf(&line, " worker_read_idle_cores=%.2f", reading.Idle)
+	}
+	return line.String()
 }
 
 // Views can see a completed trial before the next planning pass. Share
