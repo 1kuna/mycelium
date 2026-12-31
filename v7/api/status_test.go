@@ -55,6 +55,28 @@ func TestStatusNamesWheelViewWithdrawalAndMissingStagingDependency(t *testing.T)
 	}
 }
 
+func TestStatusReportsPackageCapabilities(t *testing.T) {
+	v := statusFixture()
+	machine := &v.Machines[0]
+	machine.Inventory.Fingerprint = "test-worker"
+	machine.Inventory.IsolatedEnvironmentBuilds = contract.IsolatedBuildProbePending
+	m := Status(v, nil).Machines[0]
+	if m.IsolatedPythonBuilds != contract.IsolatedBuildProbePending || m.NPMCacheProtection != "requires bubblewrap (bwrap)" {
+		t.Fatalf("missing package prerequisites: %+v", m)
+	}
+	machine.Inventory.Sandbox = []string{"bwrap"}
+	machine.Inventory.IsolatedEnvironmentBuilds = "ready"
+	m = Status(v, nil).Machines[0]
+	if m.IsolatedPythonBuilds != "ready" || m.NPMCacheProtection != "ready" {
+		t.Fatalf("missing ready capabilities: %+v", m)
+	}
+	machine.Silent = true
+	m = Status(v, nil).Machines[0]
+	if m.IsolatedPythonBuilds != "" || m.NPMCacheProtection != "" {
+		t.Fatalf("reported stale capabilities: %+v", m)
+	}
+}
+
 func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T) {
 	v := statusFixture()
 	v.Machines[1].Version = "v7.0.1"

@@ -1317,6 +1317,12 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 func diskRefusal(sample contract.Sample, err error) *contract.Refusal {
 	reading := sample.OutOfDisk("")
 	reading.Need = files.RefusedNeed(err)
+	for _, volume := range sample.Disk {
+		if needed, ok := reading.Need[volume.ID]; ok {
+			reading.Reason = "Last disk reading: " + volume.WriteSpace(needed)
+			break
+		}
+	}
 	reading.Content, reading.ContentBytes = files.RefusedContent(err)
 	if !files.KeptRoom(err) { // the sample may be from before others wrote
 		for id := range reading.Need {
@@ -1343,6 +1349,14 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		w.mu.Lock()
 		refused = diskRefusal(w.sample, err)
 		w.mu.Unlock()
+		if refused.Reason != "" {
+			withReading := *cause
+			withReading.Reason = refused.Reason
+			if cause.Reason != "" {
+				withReading.Reason = cause.Reason + ". " + refused.Reason
+			}
+			cause = &withReading
+		}
 		w.requestSample()
 	} else if cause.ReservationSuperseded() {
 		var admission *ramAdmissionError

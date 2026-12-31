@@ -113,7 +113,7 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	if len(m.disk.vols) > 0 && !m.disk.fits(r.writes, true) {
-		r.never = "its files need more disk than this machine lends"
+		r.never = m.disk.lendingShort(r.writes, m.v.Sample.Disk)
 		return r
 	}
 	p.takes(r)

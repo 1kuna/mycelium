@@ -1209,7 +1209,8 @@ func TestDiskThatCantBeFreed(t *testing.T) {
 	if len(store.entries) != 2 {
 		t.Error("evicted an idle file for a request it could not meet")
 	}
-	if h := e.job(large.ID).Hold; h == nil || !strings.Contains(h.Detail, "can free only 4.0 GiB") {
+	if h := e.job(large.ID).Hold; h == nil || !strings.Contains(h.Detail, "can free only 4.0 GiB") ||
+		!strings.Contains(h.Detail, "with 900.0 GiB free and 46.6 GiB held back for the system") {
 		t.Errorf("the job waits without saying why: %+v", h)
 	}
 	submit(3 * gib)

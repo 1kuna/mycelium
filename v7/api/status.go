@@ -233,6 +233,24 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if reason := m.Inventory.IsolatedEnvironmentBuilds; reason != "" && reason != "ready" && reason != viewFailure {
 		detail = append(detail, "isolated builds: "+reason)
 	}
+	if m.Fresh && !m.Silent && m.Off == "" {
+		c.IsolatedPythonBuilds = cmp.Or(m.Inventory.IsolatedEnvironmentBuilds, "not reported")
+		c.NPMCacheProtection = "not reported"
+		if m.Inventory.Fingerprint != "" {
+			if lane, ok := m.Inventory.Lane(contract.ExecutionTarget{OS: k.OS, Arch: k.Arch, Platform: "cpu"}); ok {
+				switch {
+				case lane.SupportsReadOnlyCache():
+					c.NPMCacheProtection = "ready"
+				case k.OS == "linux":
+					c.NPMCacheProtection = "requires bubblewrap (bwrap)"
+				case k.OS == "darwin":
+					c.NPMCacheProtection = "requires Seatbelt"
+				default:
+					c.NPMCacheProtection = "unavailable on " + k.OS
+				}
+			}
+		}
+	}
 	if lacks := m.Inventory.GuestKernel; lacks != "" {
 		detail = append(detail, "guests: "+lacks)
 	}

@@ -723,6 +723,8 @@ type CompactMachine struct {
 	Detail                string `json:"detail,omitempty"`
 	DarwinPlainJobFailure string `json:"darwin_plain_job_failure,omitempty"`
 	WheelImageViewFailure string `json:"wheel_image_view_failure,omitempty"`
+	IsolatedPythonBuilds  string `json:"isolated_python_builds,omitempty"`
+	NPMCacheProtection    string `json:"npm_cache_protection,omitempty"`
 }
 
 type CompactLocal struct {
