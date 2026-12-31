@@ -169,13 +169,18 @@ func TestInstallerPublishesOnlyMeasuredRAM(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var fields map[string]json.RawMessage
-			if err := json.Unmarshal(data, &fields); err != nil {
+			var published struct {
+				PeakBytes *uint64 `json:"peak_bytes"`
+			}
+			if err := json.Unmarshal(data, &published); err != nil {
 				t.Fatal(err)
 			}
-			_, measured := fields["peak_bytes"]
-			if act.BuildPeakRAM != tc.peak || measured != (tc.peak > 0) {
-				t.Fatalf("activation peak %d, marker peak %s, want %d", act.BuildPeakRAM, fields["peak_bytes"], tc.peak)
+			if tc.peak > 0 {
+				if published.PeakBytes == nil || *published.PeakBytes != tc.peak {
+					t.Fatalf("marker %s does not report the sampled peak %d", data, tc.peak)
+				}
+			} else if published.PeakBytes != nil {
+				t.Fatalf("marker contains the unknown peak %d", *published.PeakBytes)
 			}
 		})
 	}
