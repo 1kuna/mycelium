@@ -32,6 +32,8 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
+	jobruntime "mycelium/v7/runtime"
+	"mycelium/v7/store"
 	"mycelium/v7/worker"
 )
 
@@ -917,6 +919,38 @@ func Started(config string) { os.Remove(ending(config)) }
 // database stays for rollback). binary: the shared myce goes too,
 // unless the other role uses it.
 func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
+	var stateLock io.Closer
+	var err error
+	switch {
+	case l.Role == "queue" && cfg.DB != "":
+		stateLock, err = store.Take(cfg.DB)
+	case l.Role == "worker" && l.OS == "linux" && cfg.StateRoot != "":
+		stateLock, err = worker.TakeCustody(cfg.StateRoot)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, store.ErrInUse) {
+			return fmt.Errorf("stop the queue before uninstalling: %w", err)
+		}
+		if localfs.LockBusy(err) {
+			return errWorkerBusy
+		}
+		return err
+	}
+	if err == nil && stateLock != nil {
+		defer stateLock.Close()
+	}
+	if l.Role == "worker" && l.OS == "linux" {
+		if _, err := os.Lstat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+			runner := jobruntime.New(jobruntime.Config{Slice: cfg.Slice}).(interface{ Exited(contract.Custody) bool })
+			idle, err := worker.AttemptTreesExited(cfg.StateRoot, runner)
+			if err != nil {
+				return err
+			}
+			if !idle {
+				return errWorkerBusy
+			}
+		}
+	}
 	var errs []error
 	installed := []string{l.keepRunningFile(), l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
 	if l.Role == "worker" {
@@ -954,7 +988,7 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 		}
 	}
 	if !macWorker {
-		errs = append(errs, os.RemoveAll(cfg.StateRoot))
+		errs = append(errs, removeStoppedState(cfg.StateRoot))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err
@@ -968,6 +1002,26 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 		os.Remove(dir) // only when nothing else is left in it
 	}
 	return nil
+}
+
+// Retire the whole state directory before unlinking the ownership lock
+// inside it. A new process can only create files at the original path.
+func removeStoppedState(path string) error {
+	if path == "" {
+		return nil
+	}
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".uninstall-")
+	if err != nil {
+		return err
+	}
+	err = os.Rename(path, filepath.Join(dir, "state"))
+	return errors.Join(err, os.RemoveAll(dir))
 }
 
 const waitingForJob = "waiting for the running non-resumable job to finish (to restart it elsewhere now, cancel this command and run myce uninstall --now)"

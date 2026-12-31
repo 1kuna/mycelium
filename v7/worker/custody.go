@@ -82,11 +82,16 @@ func lockCustody(stateRoot string) (*localfs.HeldLock, error) {
 	if err := os.MkdirAll(custodyDir(stateRoot), 0o700); err != nil {
 		return nil, err
 	}
+	return TakeCustody(stateRoot)
+}
+
+// TakeCustody excludes a worker from its existing state while it is removed.
+func TakeCustody(stateRoot string) (*localfs.HeldLock, error) {
 	f, err := os.OpenFile(custodyLockPath(stateRoot), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := localfs.TryLock(f); err != nil {
+	if err := localfs.TryLockCurrent(f); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("worker: lock custody: %w", err)
 	}
