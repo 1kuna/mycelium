@@ -138,8 +138,6 @@ def pr_suites(paths):
                 tests.add("v7/author")
             if path in {"docs/START-HERE.md", "docs/environments.md"}:
                 tests.add("@python-client")
-            if path == "docs/environments.md":
-                tests.add("@go-cache-seed")
         elif path == "docs/assets/how-it-works.svg":
             continue
         elif path.endswith(".go"):

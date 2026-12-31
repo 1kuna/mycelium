@@ -783,7 +783,9 @@ machine that moves its own jobs.
 
 The donor also needs `mkfs.ext4` (e2fsprogs). Macs fetch the kernel from the
 donor and find a new donor by themselves. `myce status` shows these jobs like
-any others.
+any others. If a guest fails a PATH probe, the worker retries it. If the
+failure persists, check the guest service from the worker account and
+keep the queued job ID. Placement can resume after a successful probe.
 
 - Before a job starts, its whole environment is on the Mac, and so is whatever
   jobs of its kind used elsewhere. A first job of a new kind may still fetch a
@@ -1467,7 +1469,9 @@ not a read. Ephemeral jobs and machines that keep no data never prefetch. Backgr
 At startup and hourly the worker brings the store back inside the
 reservation, retries outstanding demand and prunes abandoned staging.
 Staging asks the same sweep for room. A build with unresolved process custody
-stays in place.
+stays in place. If a worker reports `installer_stop_failed`, drain it and
+check that the installer processes are gone before clearing the hold. Use
+the machine and attempt IDs in the hold to trace the reservation.
 
 An interrupted uv install starts with an empty environment and reuses
 the finished package downloads. Public registry pins in `requirements.txt`
