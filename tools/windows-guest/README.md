@@ -11,7 +11,8 @@ myce run --summary --entry windows-smoke --out ./windows-results
 ## Worker and image
 
 The worker needs QEMU with KVM, PNG screendump support, Secure Boot OVMF,
-`swtpm`, Python 3.10 or newer, and Linux pidfds. The worker's account needs
+`swtpm`, Python 3.10 or newer, Linux pidfds, and Mycelium's private
+`/dev/shm` mount through bubblewrap. The worker's account needs
 access to `/dev/kvm` and the private image. A test that forwards a loopback
 fixture also needs `nc`. Keep the baseline on local storage. Use a separate
 sealed directory for each image version and supply the absolute paths to its
@@ -69,7 +70,8 @@ python3 windows-guest.py screenshot desktop.png
 
 One console client uses QMP at a time. Coordinates are pixels in the current
 desktop. Typing supports printable ASCII with a US keyboard layout. The
-QEMU and TPM sockets, UEFI variables and TPM state sit inside the attempt.
+QEMU and TPM sockets, UEFI variables and TPM state sit in the attempt's
+private tmpfs. Linux drops that mount when the attempt processes exit.
 The anonymous QCOW2 overlay uses RAM when available and attempt scratch
 otherwise. A guest that used a local RTC during setup can pass the same
 zone via `--rtc-zone`.

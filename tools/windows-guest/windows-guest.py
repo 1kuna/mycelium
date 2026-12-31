@@ -65,8 +65,8 @@ def wait_for_socket(path: Path, process: subprocess.Popen, worker: select.poll) 
     raise RuntimeError(f"{path.name} socket did not appear (child exit {process.poll()})")
 
 
-def worker_fd() -> int:
-    """Find the worker that owns this attempt and pin its process identity."""
+def worker_fd() -> tuple[int, Path]:
+    """Pin the worker identity and locate the supervisor outside the job."""
     pid = os.getppid()
     while pid > 1:
         proc = Path("/proc") / str(pid)
@@ -80,7 +80,7 @@ def worker_fd() -> int:
             fd = os.pidfd_open(parent)
             try:
                 if parent_pid(proc) == parent:
-                    return fd
+                    return fd, proc
             except OSError:
                 pass
             os.close(fd)
@@ -100,6 +100,19 @@ def parent_pid(proc: Path) -> int:
 def check_worker(worker: select.poll, timeout_ms: int = 0) -> None:
     if worker.poll(timeout_ms):
         raise RuntimeError("Mycelium worker exited; discarding the Windows guest")
+
+
+def private_shm(supervisor: Path) -> Path:
+    """Require the attempt's tmpfs so state disappears even after a hard kill."""
+    shm = Path("/dev/shm")
+    device = shm.stat().st_dev
+    ours = f"{os.major(device)}:{os.minor(device)}"
+    mounts = (supervisor / "mountinfo").read_text().splitlines()
+    for line in mounts:
+        fields = line.split()
+        if fields[2] == ours:
+            raise RuntimeError("Windows requires Mycelium's private /dev/shm (bubblewrap)")
+    return shm
 
 
 def group_io() -> int | None:
@@ -147,9 +160,10 @@ def run(args: argparse.Namespace) -> int:
     # QEMU inherits the lock so a killed launcher cannot admit a second guest early.
     with ExitStack() as cleanup:
         worker = select.poll()
-        owner = worker_fd()
+        owner, supervisor = worker_fd()
         cleanup.callback(os.close, owner)
         worker.register(owner, select.POLLIN)
+        shm = private_shm(supervisor)
         slot = cleanup.enter_context(open("/dev/kvm", "rb"))
         try:
             fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -163,16 +177,16 @@ def run(args: argparse.Namespace) -> int:
         )
         use_ram = (
             not args.disk_overlay
-            and shutil.disk_usage("/dev/shm").free >= OVERLAY_BUDGET
+            and shutil.disk_usage(shm).free >= OVERLAY_BUDGET
             and available >= MEMORY
         )
-        location = Path("/dev/shm") if use_ram else scratch
+        location = shm if use_ram else scratch
         if shutil.disk_usage(location).free < OVERLAY_BUDGET:
             raise ValueError("12 GiB of free overlay space is required")
         # The overlay has no directory entry. Even SIGKILL cannot leave it behind.
         overlay = cleanup.enter_context(TemporaryFile(dir=location))
         fd = overlay.fileno()
-        work = Path(cleanup.enter_context(TemporaryDirectory(prefix="windows-", dir=scratch)))
+        work = Path(cleanup.enter_context(TemporaryDirectory(prefix="windows-", dir=shm)))
         socket_path = work / "qmp"
         writes_before = group_io()
 
