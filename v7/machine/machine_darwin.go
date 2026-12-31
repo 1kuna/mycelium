@@ -883,12 +883,13 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	} else if !errors.Is(passwordErr, os.ErrNotExist) {
 		attempt("read the screen lock password", passwordErr)
 	}
-	if m.Host == "" {
+	drained := m.Host == ""
+	if drained {
 		if err := m.readInstalledHost(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			drained = false
 			attempt("find the worker's queue", err)
 		}
 	}
-	drained := m.Host == ""
 	if m.Host != "" {
 		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
 		st, err := m.lending(wait, "status")

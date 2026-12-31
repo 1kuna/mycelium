@@ -287,8 +287,9 @@ func chimeSetting(ctx context.Context) string {
 // helper's checks cover the moments it isn't.
 func KeepSilent(ctx context.Context) error {
 	return keepSilent(ctx, func() bool {
-		_, err := os.Stat(recordPath)
-		return err == nil
+		data, err := os.ReadFile(recordPath)
+		var record Record
+		return err == nil && json.Unmarshal(data, &record) == nil && !record.Releasing
 	})
 }
 
@@ -388,7 +389,11 @@ func restoreSound(ctx context.Context) error {
 		return err
 	}
 	if was.Chime == "" {
-		_, err = run(ctx, "/usr/sbin/nvram", "-d", chime)
+		var out string
+		out, err = run(ctx, "/usr/sbin/nvram", "-d", chime)
+		if strings.Contains(out, "data was not found") {
+			err = nil
+		}
 	} else {
 		_, err = run(ctx, "/usr/sbin/nvram", chime+"="+was.Chime)
 	}
