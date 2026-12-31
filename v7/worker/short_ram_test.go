@@ -6,6 +6,7 @@ import (
 	"fmt"
 	mrand "math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -396,6 +397,45 @@ func TestOrdinaryBuildBesideProductionService(t *testing.T) {
 	m := &ramSim{items: append(items, service), machines: []*simMachine{{id: "a", ram: 4096, reserve: 512, reads: 1}}}
 	if !m.run(t, 65*time.Minute, items) || items[0].ended.Sub(m.open) < time.Hour || m.stops != 0 {
 		t.Fatalf("build finished at %s with %d stops", items[0].ended.Sub(m.open), m.stops)
+	}
+}
+
+func TestGrowingBuildsYieldForProduction(t *testing.T) {
+	const second = time.Second
+	const mib = 1 << 20
+	builds := simBuilds(2, "experiment", "normal", 7680, 6*second, 0, second)
+	production := &simItem{id: "production", class: "production", ram: 4096, at: 4 * second, takes: second}
+	m := &simMachine{id: "a", ram: 12288, reserve: 4096, reads: 1}
+	s := &ramSim{items: append(builds, production), machines: []*simMachine{m}}
+	s.run(t, production.at, []*simItem{production})
+	w := m.h.w
+	c := w.checkin()
+	free := c.Sample.Pools[0].FreeBytes / mib
+	if len(contract.ActiveBuilds(c.Environments)) != 2 || free >= m.reserve+production.ram || free <= m.reserve {
+		t.Fatalf("need two admitted builds and too little physical room for production: %d MiB free", free)
+	}
+	w.mu.Lock()
+	newer := w.preparations[builds[1].id]
+	w.mu.Unlock()
+
+	// Both installers were allowed to start. Once they have taken the
+	// physical reserve, an installer must give back RAM.
+	s.run(t, 4*contract.MemoryPeriod, []*simItem{production})
+	free = w.checkin().Sample.Pools[0].FreeBytes / mib
+	w.mu.Lock()
+	stop := newer.stopEvidence
+	w.mu.Unlock()
+	if !strings.HasPrefix(stop, "reason=ram ") {
+		t.Fatalf("builds did not yield: %d MiB free, %s", free, stop)
+	}
+
+	if !s.run(t, 5*second, []*simItem{production}) {
+		t.Fatal("production did not finish after the installer gave back RAM")
+	}
+	wait := production.begun.Sub(s.open) - production.at
+	t.Logf("production started after %s", wait)
+	if wait > 2*second || production.cuts != 0 {
+		t.Fatalf("production waited %s and was stopped %d times", wait, production.cuts)
 	}
 }
 

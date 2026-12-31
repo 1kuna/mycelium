@@ -585,12 +585,10 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		}
 		w.buildLeft = nil
 	}
-	// A probe that crossed a supervisor change can count a running
-	// attempt in physical usage without its matching footprint. Keep
-	// responding to the physical reserve, and wait for paired evidence
-	// before using the attempt commitments to stop a build. A running build
-	// already holds its room, so an OS hold on new starts doesn't stop it.
-	mv := w.memoryViewLocked(s)
+	// Admission accounts for job promises. A running build yields to
+	// measured scarcity, so a promise alone cannot keep restarting it.
+	ram := s.Pools[i]
+	free := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
 	first, now, running := w.ramYield.IsZero(), w.clock.Now(), 0
 	var held, reckoned uint64
 	for _, p := range w.preparations {
@@ -599,9 +597,9 @@ func (w *worker) checkPreparations(s contract.Sample) {
 			held, reckoned = contract.AddBytes(held, p.usedRAM), contract.AddBytes(reckoned, 2*max(p.usedRAM, p.shortRAM))
 		}
 	}
-	short, room := s.Pools[i].AtAdmissionReserve(), room.RAM(&mv, now)
-	soon := !short && !s.MemoryStale && room > 0 && running > 1 && float64(room) <= w.ramFalls*yieldTime.Seconds()
-	if !short && !soon && (s.MemoryStale || room > 0) {
+	short := ram.AtAdmissionReserve()
+	soon := !short && !s.MemoryStale && running > 1 && float64(free) <= w.ramFalls*yieldTime.Seconds()
+	if !short && !soon {
 		w.ramYield = time.Time{}
 		return
 	}
@@ -619,7 +617,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		if running == 0 && !s.MemoryStale {
 			w.buildLeft, p.stoppedAt = p, w.probeGeneration
 		}
-		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, room)) {
+		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, free)) {
 			return
 		}
 	}

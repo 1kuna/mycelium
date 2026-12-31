@@ -622,11 +622,12 @@ func TestPreparationPressure(t *testing.T) {
 		{name: "setup", phase: "setup", free: 50 * gib},
 		{name: "install", phase: "install", free: 50 * gib},
 		{name: "charged neighbor", charge: 4 * gib, free: 50 * gib},
+		{name: "commitments leave no unpromised room", charge: 52 * gib, free: 50 * gib},
 		{name: "launch in progress", stale: true, charge: 4 * gib, free: 50 * gib},
 		{name: "at reserve", free: gib, yield: true},
 		{name: "at reserve during a launch", stale: true, free: gib, yield: true},
-		{name: "neighbor may still grow", charge: 4 * gib, free: 4 * gib, yield: true},
-		{name: "neighbor peaked higher", charge: 4 * gib, peak: 6 * gib, free: 6 * gib, yield: true},
+		{name: "neighbor may still grow", charge: 4 * gib, free: 4 * gib},
+		{name: "neighbor peaked higher", charge: 4 * gib, peak: 6 * gib, free: 6 * gib},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newHarness(t).w
@@ -769,7 +770,7 @@ func TestMemoryReadingsApplyInOrder(t *testing.T) {
 	}
 }
 
-func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
+func TestPreparationDoesNotYieldToCommitments(t *testing.T) {
 	const gib = 1 << 30
 	for _, tc := range []struct {
 		name     string
@@ -777,11 +778,12 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 		stale    bool
 		pressure bool
 		foot     uint64
+		grows    bool
 		yield    bool
 	}{
 		{name: "probe crossed a supervisor change", free: 5 * gib, stale: true},
 		{name: "paired probe credits the resident attempt", free: 5 * gib, foot: 7 * gib},
-		{name: "paired probe confirms commitments exceed room", free: 5 * gib, yield: true},
+		{name: "paired probe confirms commitments exceed room", free: 5 * gib, grows: true},
 		{name: "pressure with physical room", free: 5 * gib, stale: true, pressure: true},
 		{name: "physical reserve still yields", free: gib, stale: true, yield: true},
 	} {
@@ -812,6 +814,13 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": tc.foot}}}
 			}
 			w.applyLocked(sample, 0)
+			if tc.grows {
+				// The job now allocates part of its grant. The paired
+				// footprint increases as physical free memory decreases.
+				sample.Pools[0].FreeBytes = 2 * gib
+				sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 3 * gib}}}
+				w.applyLocked(sample, 0)
+			}
 			cause := context.Cause(prep.ctx)
 			w.mu.Unlock()
 			if tc.yield && !errors.Is(cause, errPreparationPressure) || !tc.yield && cause != nil {
@@ -1121,7 +1130,12 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 	for _, tc := range []struct {
 		older, newer string // class
 		stops        string
-	}{{"experiment", "experiment", "newer"}, {"experiment", "production", "older"}} {
+		growing      bool
+	}{
+		{"experiment", "experiment", "newer", false},
+		{"experiment", "production", "older", false},
+		{"experiment", "experiment", "newer", true},
+	} {
 		h := newHarness(t)
 		w := h.w
 		entered := make(chan struct{}, 4)
@@ -1137,8 +1151,13 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 		}
 		offer("older", tc.older)
 		offer("older", tc.older) // a repeated reply
+		admitted := 2
+		if tc.growing {
+			offer("middle", tc.older)
+			admitted++
+		}
 		offer("newer", tc.newer)
-		for range 2 {
+		for range admitted {
 			select {
 			case <-entered:
 			case <-time.After(time.Second):
@@ -1146,13 +1165,24 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 			}
 		}
 		c := w.checkin()
-		if len(entered) != 0 || len(contract.ActiveBuilds(c.Environments)) != 2 {
+		if len(entered) != 0 || len(contract.ActiveBuilds(c.Environments)) != admitted {
 			t.Fatalf("builds %+v", c.Environments)
 		}
 		w.mu.Lock()
 		stopped := w.preparations[tc.stops].done
 		tight := w.sample
 		tight.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: gib, ReserveBytes: gib}}
+		if tc.growing {
+			// Three builds grew by 2 GiB each in one second. The sample is
+			// 5 GiB above reserve, but the decline leaves less than a
+			// second for the least urgent installer to release its RAM.
+			for _, p := range w.preparations {
+				p.usedRAM = 2 * gib
+			}
+			h.clock.Advance(yieldTime)
+			tight.At, tight.Pools[0].FreeBytes = h.clock.Now(), 6*gib
+			w.watchFreeRAM(tight)
+		}
 		w.checkPreparations(tight)
 		w.checkPreparations(tight) // the first has yet to give its room back
 		w.mu.Unlock()
@@ -1165,8 +1195,8 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 		if r := c.Environments[tc.stops]; r.State != contract.EnvironmentFailed || r.Cause != nil || !strings.Contains(r.Detail, "RAM") || !r.WaitingForBuildRAM(w.sample, 11*gib) {
 			t.Fatalf("the stopped build gave no reason or would repeat in the same room: %+v", r)
 		}
-		if active := contract.ActiveBuilds(c.Environments); len(active) != 1 {
-			t.Fatalf("the other build stopped too: %+v", c.Environments)
+		if active := contract.ActiveBuilds(c.Environments); len(active) != admitted-1 {
+			t.Fatalf("more than one build stopped: %+v", c.Environments)
 		}
 		w.stopPreparations()
 	}
