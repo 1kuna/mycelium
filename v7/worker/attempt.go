@@ -2118,7 +2118,7 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 			}
 		}
 	}()
-	ctx = files.WithCheckpointPublishing(ctx, func(active bool) {
+	upload := files.WithCheckpointPublishing(ctx, func(active bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		now := w.clock.Now()
@@ -2133,7 +2133,7 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 		default:
 		}
 	})
-	return files.WithUploadProgress(ctx, func(file string, offset int64) {
+	return files.WithUploadProgress(upload, func(file string, offset int64) {
 		mu.Lock()
 		defer mu.Unlock()
 		if offset > offsets[file] {
