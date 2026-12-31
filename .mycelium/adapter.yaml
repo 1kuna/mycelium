@@ -229,4 +229,64 @@ entries:
             - arch: arm64
               os: darwin
               platform: cpu
+    mycelium-lab-failover-cuts:
+        class: test
+        advanced:
+            pin:
+                target: linux
+                reason: The fault lab uses Linux network and mount namespaces and FUSE.
+            wall_time: 20m
+        environment: {backend: pixi, lock_file: env/mycelium-gate/pixi.lock}
+        needs:
+            platform: cpu
+            cpu_cores: 2
+            host_memory_gb: 8
+            network: true
+            tools: [unshare, mount, ip, nsenter, tc]
+        run: {command: [sh, .mycelium/labs/failover-cuts.sh]}
+    mycelium-lab-failover-namespace:
+        class: test
+        advanced:
+            pin:
+                target: linux
+                reason: The failover lab uses Linux network and mount namespaces and FUSE.
+            wall_time: 8m
+        environment: {backend: pixi, lock_file: env/mycelium-gate/pixi.lock}
+        needs:
+            platform: cpu
+            cpu_cores: 2
+            host_memory_gb: 8
+            network: true
+            tools: [unshare, mount, ip, nsenter, tc, timeout]
+        run: {command: [bash, .mycelium/labs/failover-namespace.sh]}
+    mycelium-lab-failover-bench:
+        class: test
+        advanced:
+            disk: {scratch_bytes: 21474836480}
+            pin:
+                target: linux
+                reason: The failover benchmark uses Linux network and mount namespaces.
+            wall_time: 20m
+        environment: {backend: pixi, lock_file: env/mycelium-gate/pixi.lock}
+        needs:
+            platform: cpu
+            cpu_cores: 2
+            host_memory_gb: 8
+            network: true
+            tools: [unshare, mount, ip, nsenter, tc]
+        run: {command: [bash, .mycelium/labs/failover-bench.sh]}
+    mycelium-lab-cgroup-uncapped:
+        class: test
+        advanced:
+            pin:
+                target: linux
+                reason: The harness compares native Linux cgroup inventory with the release under test.
+            wall_time: 10m
+        environment: {backend: pixi, lock_file: env/mycelium-gate/pixi.lock}
+        needs:
+            platform: cpu
+            cpu_cores: 2
+            network: true
+            tools: [docker]
+        run: {command: [bash, .mycelium/labs/cgroup/uncapped.sh]}
 project: mycelium
