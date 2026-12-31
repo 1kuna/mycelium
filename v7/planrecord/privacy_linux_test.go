@@ -3,7 +3,6 @@ package planrecord
 import (
 	"bytes"
 	"compress/gzip"
-	"io"
 	"os"
 	"reflect"
 	"regexp"
@@ -103,12 +102,12 @@ func writeAndRead(t *testing.T, raw Frame) (Frame, []byte) {
 	if err := decode.Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	unzip, err := gzip.NewReader(bytes.NewReader(encoded))
+	plain, closer, err := Read(bytes.NewReader(encoded))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unzip.Close()
-	payload, err := io.ReadAll(unzip)
+	defer closer.Close()
+	payload, err := plain.payload()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +303,8 @@ func TestPlanRecordingRejectsUnapprovedOutput(t *testing.T) {
 	rules[reflect.TypeFor[contract.Device]()]["ID"] = unsafe
 	t.Cleanup(func() { rules[reflect.TypeFor[contract.Device]()]["ID"] = field })
 	w := &writer{days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
-	if n, err := w.write(s.Now, Frame{Input: s}); n != 0 || err != nil || w.rejected != 1 || w.file != nil {
-		t.Fatalf("unapproved frame reached disk: bytes=%d err=%v rejected=%d", n, err, w.rejected)
+	if n, err := w.write(s.Now, Frame{Input: s}); n != 0 || err != nil || w.losses[privacyGuard] != 1 || w.file != nil {
+		t.Fatalf("unapproved frame reached disk: bytes=%d err=%v rejected=%d", n, err, w.losses[privacyGuard])
 	}
 }
 
@@ -325,8 +324,8 @@ func TestPlanRecordingRejectsPoolNameCollisions(t *testing.T) {
 					t.Fatalf("rejection field = %q, want %q", got, field)
 				}
 				w := &writer{days: map[string]int64{}, dayLimit: dayLimit, totalLimit: totalLimit}
-				if n, err := w.write(s.Now, raw); n != 0 || err != nil || w.rejected != 1 || w.file != nil {
-					t.Fatalf("collision reached disk: bytes=%d err=%v rejected=%d", n, err, w.rejected)
+				if n, err := w.write(s.Now, raw); n != 0 || err != nil || w.losses[privacyGuard] != 1 || w.file != nil {
+					t.Fatalf("collision reached disk: bytes=%d err=%v rejected=%d", n, err, w.losses[privacyGuard])
 				}
 			})
 		}
