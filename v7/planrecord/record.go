@@ -378,7 +378,7 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 	}
 	safe, field := w.projector.frame(frame)
 	if field != "" {
-		w.losses.add(privacyGuard)
+		w.losses[privacyGuard]++
 		if rejected := w.losses[privacyGuard]; rejected == 1 || rejected%1024 == 0 {
 			log.Printf("queue: plan recording rejected %d frames, unapproved field %s", rejected, field)
 		}

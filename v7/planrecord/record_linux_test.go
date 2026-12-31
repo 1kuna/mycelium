@@ -388,8 +388,9 @@ func TestPlanRecordingRejectsDamagedPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	// One complete payload with an incorrect checksum in a valid Zstd stream.
-	payload := append([]byte(zstdFormat), 1, 0, 0, 0, 0, 0, 0, 0, 0xc0)
-	if _, err := z.Write(payload); err != nil {
+	header := captureHeader([]byte{0xc0})
+	payload := append([]byte(zstdFormat), header[:]...)
+	if _, err := z.Write(append(payload, 0xc1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := z.Close(); err != nil {
@@ -402,5 +403,49 @@ func TestPlanRecordingRejectsDamagedPayload(t *testing.T) {
 	defer closer.Close()
 	if err := r.Decode(new(Frame)); err == nil || errors.Is(err, io.EOF) {
 		t.Fatalf("damaged frame must fail rather than end the stream: %v", err)
+	}
+}
+
+func TestPlanRecordingRejectsDamagedLengthBeforeLaterPass(t *testing.T) {
+	var encoded bytes.Buffer
+	z, err := zstd.NewWriter(&encoded, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(z, zstdFormat); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		var payload bytes.Buffer
+		if err := codec.NewEncoder(&payload, handle).Encode(&Frame{Skipped: uint64(i)}); err != nil {
+			t.Fatal(err)
+		}
+		header := captureHeader(payload.Bytes())
+		if i == 1 {
+			// Keep the length below the raw limit but beyond the available
+			// bytes. The complete third pass must not look like torn data.
+			header[2] ^= 1
+		}
+		if _, err := z.Write(header[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.Write(payload.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := z.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Simulate a process exit without the stream footer.
+	r, closer, err := Read(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	if err := r.Decode(new(Frame)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Decode(new(Frame)); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("complete damaged header must fail rather than end the stream: %v", err)
 	}
 }

@@ -46,9 +46,7 @@ func (e *captureEncoder) encode(data []byte, newSegment bool) error {
 			return err
 		}
 	}
-	var header [8]byte
-	binary.LittleEndian.PutUint32(header[:4], uint32(len(data)))
-	binary.LittleEndian.PutUint32(header[4:], crc32.ChecksumIEEE(data))
+	header := captureHeader(data)
 	if _, err := e.stream.Write(header[:]); err != nil {
 		return err
 	}
@@ -56,6 +54,14 @@ func (e *captureEncoder) encode(data []byte, newSegment bool) error {
 		return err
 	}
 	return e.stream.Flush()
+}
+
+func captureHeader(data []byte) [12]byte {
+	var header [12]byte
+	binary.LittleEndian.PutUint32(header[:4], uint32(len(data)))
+	binary.LittleEndian.PutUint32(header[4:8], crc32.ChecksumIEEE(data))
+	binary.LittleEndian.PutUint32(header[8:], crc32.ChecksumIEEE(header[:8]))
+	return header
 }
 
 type zstdCapture struct {
@@ -84,9 +90,12 @@ func readZstd(in io.Reader) (*Decoder, io.Closer, error) {
 }
 
 func (d *zstdCapture) next() ([]byte, error) {
-	var header [8]byte
+	var header [12]byte
 	if _, err := io.ReadFull(d, header[:]); err != nil {
 		return nil, err
+	}
+	if crc32.ChecksumIEEE(header[:8]) != binary.LittleEndian.Uint32(header[8:]) {
+		return nil, errors.New("plan recording header checksum mismatch")
 	}
 	size := binary.LittleEndian.Uint32(header[:4])
 	if size > rawFrameLimit {
@@ -96,7 +105,7 @@ func (d *zstdCapture) next() ([]byte, error) {
 	if _, err := io.ReadFull(d, data); err != nil {
 		return nil, err
 	}
-	if crc32.ChecksumIEEE(data) != binary.LittleEndian.Uint32(header[4:]) {
+	if crc32.ChecksumIEEE(data) != binary.LittleEndian.Uint32(header[4:8]) {
 		return nil, errors.New("plan recording frame checksum mismatch")
 	}
 	return data, nil
