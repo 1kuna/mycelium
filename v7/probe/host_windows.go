@@ -56,7 +56,7 @@ func osVersion() string {
 func chassis() string                                                          { return "desktop" } // the app always enrolls as personal
 func containment(string) string                                                { return "job-object" }
 func OOMD(context.Context) string                                              { return "" }
-func devices(context.Context) ([]contract.Device, error)                       { return nil, nil }
+func devices(context.Context, uint64) ([]contract.Device, error)               { return nil, nil }
 func deviceFree(context.Context, []contract.Device) (map[string]uint64, error) { return nil, nil }
 
 type owner struct {

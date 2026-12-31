@@ -261,26 +261,88 @@ func ownCgroup() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if rest, ok := strings.CutPrefix(line, "0::"); ok {
+	for line := range strings.Lines(string(data)) {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "0::"); ok {
 			return filepath.Join(cgroupRoot, rest), nil
 		}
 	}
 	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
 }
 
-// WorkerCgroups lists the worker's visible cgroup v2 hierarchy, leaf first.
-func WorkerCgroups() []string {
-	group, err := ownCgroup()
-	if err != nil || !within(cgroupRoot, group) {
-		return nil
+// JobCgroups lists the visible cgroup v2 hierarchy that contains new jobs,
+// leaf first. An unmanaged worker launches in its own group; an installed
+// worker has already resolved its jobs unit through WorkerSlice.
+func JobCgroups(slice string) ([]string, error) {
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return nil, err
+	}
+	var own string
+	for line := range strings.Lines(string(data)) {
+		line = strings.TrimSpace(line)
+		if group, ok := strings.CutPrefix(line, "0::"); ok {
+			own = group
+			continue
+		}
+		_, rest, _ := strings.Cut(line, ":")
+		controllers, _, _ := strings.Cut(rest, ":")
+		for controller := range strings.SplitSeq(controllers, ",") {
+			switch controller {
+			case "memory", "cpu", "cpuset":
+				return nil, errors.New("probe: job memory and CPU controllers require cgroup v2")
+			}
+		}
+	}
+	if own == "" {
+		return nil, errors.New("probe: cannot locate the cgroup v2 hierarchy")
+	}
+	if slice == "" {
+		slice = filepath.Join(cgroupRoot, own)
+	} else if !filepath.IsAbs(slice) && !isUnit(slice) {
+		slice = filepath.Join(cgroupRoot, slice)
+	}
+	root := cgroupRoot
+	if _, err := os.Stat(filepath.Join(slice, "cgroup.controllers")); err != nil && slice == filepath.Join(cgroupRoot, own) {
+		if leaf, mount := mountedCgroup(own); leaf != "" {
+			slice, root = leaf, mount
+		}
+	}
+	if !within(root, slice) {
+		return nil, errors.New("probe: jobs cgroup is outside the visible cgroup hierarchy")
 	}
 	var groups []string
-	for ; group != cgroupRoot; group = filepath.Dir(group) {
-		groups = append(groups, group)
+	for {
+		if _, err := os.Stat(filepath.Join(slice, "cgroup.controllers")); err != nil {
+			return nil, fmt.Errorf("probe: jobs cgroup: %w", err)
+		}
+		groups = append(groups, slice)
+		if slice == root {
+			return groups, nil
+		}
+		slice = filepath.Dir(slice)
 	}
-	// A private cgroup namespace may mount a limited group at the root.
-	return append(groups, cgroupRoot)
+}
+
+func mountedCgroup(group string) (leaf, mount string) {
+	data, _ := os.ReadFile("/proc/self/mountinfo")
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for line := range strings.Lines(string(data)) {
+		before, after, _ := strings.Cut(line, " - ")
+		fields := strings.Fields(before)
+		if len(fields) < 5 || !strings.HasPrefix(after, "cgroup2 ") {
+			continue
+		}
+		root, point := unescape.Replace(fields[3]), unescape.Replace(fields[4])
+		rel, err := filepath.Rel(root, group)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		path := filepath.Join(point, rel)
+		if _, err := os.Stat(filepath.Join(path, "cgroup.controllers")); err == nil {
+			return path, point
+		}
+	}
+	return "", ""
 }
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)

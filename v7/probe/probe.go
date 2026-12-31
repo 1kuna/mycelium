@@ -31,8 +31,10 @@ func Local(cfg contract.NodeConfig) *local {
 	ctx, stop := context.WithCancel(context.Background())
 	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pressure: openPressure(),
 		stop: stop, done: make(chan struct{})}
-	p.cpu.source = localCPU()
-	p.cpu.base.busy, p.cpu.base.total, _ = p.cpu.source.ticks() // the first sample's base
+	if source, err := localCPU(cfg.Slice); err == nil {
+		p.cpu.source = source
+		p.cpu.base.busy, p.cpu.base.total, _ = source.ticks() // the first sample's base
+	}
 	go p.watch(ctx)
 	return p
 }
@@ -88,16 +90,20 @@ func InventoryFor(ctx context.Context, cfg contract.NodeConfig) (contract.Invent
 
 // Inventory reads the machine's hardware, devices, tools and isolation.
 func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
-	devices, err := devices(ctx)
+	ram, err := jobRAM(p.cfg.Slice)
 	if err != nil {
 		return contract.Inventory{}, err
 	}
-	ram, err := totalRAM()
+	cpu, err := localCPU(p.cfg.Slice)
+	if err != nil {
+		return contract.Inventory{}, err
+	}
+	devices, err := devices(ctx, ram)
 	if err != nil {
 		return contract.Inventory{}, err
 	}
 	inv := contract.Inventory{
-		LogicalCPUs: localCPU().cores,
+		LogicalCPUs: cpu.cores,
 		RAMBytes:    ram,
 		Devices:     devices,
 		Chassis:     chassis(),
@@ -197,7 +203,10 @@ func fingerprint(inv contract.Inventory, osVer string) string {
 
 // Sample takes one live reading of the machine and its attempts.
 func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
-	source := localCPU()
+	source, err := localCPU(p.cfg.Slice)
+	if err != nil {
+		return contract.Sample{}, err
+	}
 	return p.sample(ctx, attempts, memory, source, source.ticks)
 }
 
@@ -269,12 +278,15 @@ const exitCPUInterval = 200 * time.Millisecond
 // exit, so disk, memory and older busy intervals cannot delay this reading.
 
 func (p *local) CPUAfterExit(ctx context.Context) (contract.CPUInterval, error) {
-	source := localCPU()
+	source, err := localCPU(p.cfg.Slice)
+	if err != nil {
+		return contract.CPUInterval{}, err
+	}
 	reading, err := cpuAfterExit(ctx, source.ticks, contract.SystemClock{}, source.group != "")
 	if err != nil || reading.At.IsZero() {
 		return reading, err
 	}
-	if source != localCPU() {
+	if now, err := localCPU(p.cfg.Slice); err != nil || source != now {
 		return contract.CPUInterval{}, nil // the interval straddled a capacity change
 	}
 	p.mu.Lock()
@@ -320,7 +332,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	}
 	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
 	s.At = time.Now() // no later than the reading, which what ended before it must show in
-	if ram, scope, err := scopedMemory(); err == nil {
+	if ram, scope, err := scopedMemory(p.cfg.Slice); err == nil {
 		if (ram.CapacityBytes != 0 || scope != "") && ram.CapacityBytes != inv.RAMBytes {
 			p.emit(contract.SignalInventory)
 		}
@@ -375,6 +387,7 @@ func presence(cfg contract.NodeConfig, chassis string) contract.OwnerPresence {
 type cpuSource struct {
 	cores     int
 	group     string
+	cpus      string
 	bandwidth float64
 }
 

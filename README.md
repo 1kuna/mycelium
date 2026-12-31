@@ -72,7 +72,8 @@ test suite uses it the same way.
 
 ## Install it
 
-You need Linux or an Apple Silicon Mac, with working drivers for any GPU. Start
+You need Linux or an Apple Silicon Mac, with working drivers for any GPU. Linux
+workers require cgroup v2 for CPU and memory accounting. Start
 with one computer that stays on, in the folder where you built `myce`:
 
 ```sh

@@ -57,32 +57,41 @@ func readMeminfo(r io.Reader) (map[string]uint64, error) {
 	return out, nil
 }
 
-func totalRAM() (uint64, error) {
+func jobRAM(slice string) (uint64, error) {
 	m, err := meminfo()
 	if err != nil {
 		return 0, err
 	}
 	if total := m["MemTotal"]; total != 0 {
-		return limitedRAM(total, runtime.WorkerCgroups()), nil
+		groups, err := runtime.JobCgroups(slice)
+		if err != nil {
+			return 0, err
+		}
+		p, _, err := limitMemory(contract.Pool{CapacityBytes: total}, groups, false)
+		return p.CapacityBytes, err
 	}
 	return 0, errors.New("probe: /proc/meminfo has no usable MemTotal")
 }
 
 func hostMemory() (contract.Pool, error) {
-	p, _, err := scopedMemory()
+	p, _, err := scopedMemory("")
 	return p, err
 }
 
-func scopedMemory() (contract.Pool, string, error) {
+func scopedMemory(slice string) (contract.Pool, string, error) {
 	m, err := meminfo()
 	if err != nil {
 		return contract.Pool{}, "", err
 	}
-	if p, scope, err := limitedMemory(m["MemTotal"], runtime.WorkerCgroups()); scope != "" {
-		return p, scope, err
-	}
 	p, err := procMemory(m)
-	return p, "", err
+	if err != nil {
+		return contract.Pool{}, "", err
+	}
+	groups, err := runtime.JobCgroups(slice)
+	if err != nil {
+		return contract.Pool{}, "", err
+	}
+	return limitMemory(p, groups, true)
 }
 
 func procMemory(m map[string]uint64) (contract.Pool, error) {
@@ -104,12 +113,45 @@ func procMemory(m map[string]uint64) (contract.Pool, error) {
 	return pool, nil
 }
 
-func readCPU() (uint64, uint64, error) {
+func readCPU(cpus string) (uint64, uint64, error) {
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return 0, 0, err
 	}
-	return readCPUTicks(data)
+	if cpus == "" {
+		return readCPUTicks(data)
+	}
+	return readCPUList(data, cpus)
+}
+
+func readCPUList(data []byte, cpus string) (busy, total uint64, err error) {
+	wanted := map[string]bool{}
+	for part := range strings.SplitSeq(cpus, ",") {
+		first, last, _ := strings.Cut(part, "-")
+		a, _ := strconv.Atoi(first)
+		b := a
+		if last != "" {
+			b, _ = strconv.Atoi(last)
+		}
+		for n := a; n <= b; n++ {
+			wanted["cpu"+strconv.Itoa(n)] = true
+		}
+	}
+	for line := range strings.Lines(string(data)) {
+		key, _, _ := strings.Cut(line, " ")
+		if wanted[key] {
+			b, t, err := readCPUTicks([]byte("cpu" + line[len(key):]))
+			if err != nil {
+				return 0, 0, err
+			}
+			busy, total = busy+b, total+t
+			delete(wanted, key)
+		}
+	}
+	if len(wanted) > 0 {
+		return 0, 0, errors.New("probe: missing CPU counters for the job CPU set")
+	}
+	return busy, total, nil
 }
 
 func readCPUTicks(data []byte) (uint64, uint64, error) {
@@ -219,7 +261,7 @@ func pciGPUs() []pciGPU {
 // devices lists CUDA cards (selectors in PCI order, as CUDA_DEVICE_ORDER=
 // PCI_BUS_ID numbers them) and discrete Xe cards (Level Zero's PCI order).
 // A card the driver can't describe is listed with its fault.
-func devices(ctx context.Context) ([]contract.Device, error) {
+func devices(ctx context.Context, ram uint64) ([]contract.Device, error) {
 	gpus := pciGPUs()
 	var out []contract.Device
 	var nvidia []pciGPU
@@ -237,14 +279,15 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 	private := (len(nvidia) > 0 || len(intel) > 0) && privateDevices()
 	if len(nvidia) > 0 {
 		info, err := nvidiaQuery(ctx, "pci.bus_id,uuid,name,memory.total,driver_version")
-		ram, _ := totalRAM()
-		nodes, _ := filepath.Glob("/dev/nvidia[0-9]*")
+		mapped := map[string]bool{}
 		visible := 0
 		for i, g := range nvidia {
 			row, ok := info[g.addr]
-			if !ok && !cudaDevicePresent(runtime.NVIDIADeviceNode(g.addr), private, len(nodes) != 0) {
+			node := runtime.NVIDIADeviceNode(g.addr)
+			if !ok && !cudaDevicePresent(node, private) {
 				continue
 			}
+			mapped[node] = true
 			d := contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Selector: strconv.Itoa(visible), Identity: g.addr}
 			visible++
 			switch {
@@ -261,6 +304,17 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 				}
 			}
 			out = append(out, d)
+		}
+		// A broken driver can hide the PCI-to-minor mapping. Report the
+		// exposed device nodes without guessing which PCI cards they are.
+		if private && err != nil {
+			nodes, _ := filepath.Glob("/dev/nvidia[0-9]*")
+			for _, node := range nodes {
+				name := filepath.Base(node)
+				if _, err := strconv.ParseUint(strings.TrimPrefix(name, "nvidia"), 10, 32); err == nil && !mapped[node] && cudaDevicePresent(node, true) {
+					out = append(out, contract.Device{ID: "cuda:" + name, Platform: "cuda", Fault: "driver_unavailable"})
+				}
+			}
 		}
 	}
 	visible := 0
@@ -290,9 +344,9 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 
 // A PCI function can be visible in sysfs while its device nodes are
 // withheld by the container or service. Keep other driver failures visible.
-func cudaDevicePresent(path string, private, anyNodes bool) bool {
+func cudaDevicePresent(path string, private bool) bool {
 	if path == "" {
-		return !private || anyNodes // with no minor from the driver, use the device view
+		return !private // PCI alone can describe a broken card on the host
 	}
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err == nil {
