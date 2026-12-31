@@ -1062,12 +1062,19 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 		t.Fatalf("normal work for idle time only: %v", err)
 	}
 	s.Preemptible, s.ReplicaSpare = false, false
-	s.JobPriority = "low"
+	s.Class, s.Priority = s.EffectiveClass(), "low"
 	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "job_priority_invalid" {
 		t.Fatalf("unsafe low: %v", err)
 	}
 	s.Preemptible, s.ReplicaSpare = true, true
 	j := e.submit(s)
+	if j.Spec.Class != s.Class || j.Spec.JobPriority != "low" {
+		t.Fatalf("scheduling spelling changed class or priority: %+v", j.Spec)
+	}
+	s.Priority, s.JobPriority = "", "low"
+	if got := e.submit(s); got.ID != j.ID {
+		t.Fatalf("canonical spelling created a second job: %s != %s", got.ID, j.ID)
+	}
 	req := contract.PriorityRequest{Project: "other", Priority: "urgent"}
 	if _, err := e.q.Reprioritize(e.ctx, j.ID, req); code(err) != "job_project_mismatch" {
 		t.Fatalf("wrong owner: %v", err)

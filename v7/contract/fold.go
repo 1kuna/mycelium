@@ -53,6 +53,14 @@ func (s *Spec) FoldAuthoredAdvanced() error {
 }
 
 func (s *Spec) foldAdvanced(beside map[string]string, authored bool) error {
+	// The command line calls scheduling levels priority. Accept those same
+	// values in YAML or JSON before deriving the canonical submission identity.
+	if ValidPriority(s.Priority) {
+		if s.JobPriority != "" && s.JobPriority != s.Priority {
+			return foldErr("job_priority_invalid", "priority", "priority and job_priority name different scheduling levels; set job_priority once")
+		}
+		s.JobPriority, s.Priority = s.Priority, ""
+	}
 	a := s.Advanced
 	s.Advanced = nil
 	if a == nil {
