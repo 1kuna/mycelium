@@ -3,7 +3,6 @@
 import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -156,22 +155,13 @@ def run(args: argparse.Namespace) -> int:
     if memory < MEMORY or cores < CORES:
         raise ValueError("Windows requires a Mycelium grant of 22 GiB and four CPU cores")
 
-    # The device inode is common across runs, even with different image versions.
-    # QEMU inherits the lock so a killed launcher cannot admit a second guest early.
+    started = time.monotonic()
     with ExitStack() as cleanup:
         worker = select.poll()
         owner, supervisor = worker_fd()
         cleanup.callback(os.close, owner)
         worker.register(owner, select.POLLIN)
         shm = private_shm(supervisor)
-        slot = cleanup.enter_context(open("/dev/kvm", "rb"))
-        while True:
-            try:
-                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                check_worker(worker, 500)
-        started = time.monotonic()
         image_fd = os.open(args.image, os.O_RDONLY | os.O_DIRECTORY)
         cleanup.callback(os.close, image_fd)
         disk, variables, tpm_state = sealed_files(image_fd)
@@ -235,7 +225,7 @@ def run(args: argparse.Namespace) -> int:
             "-nic", nic, "-device", "qemu-xhci", "-device", "usb-tablet",
             "-display", "none", "-qmp", "unix:qmp,server=on,wait=off",
             "-monitor", "none", "-serial", "none",
-        ], cwd=work, env=boot_env, pass_fds=(fd, overlay_reader, image_fd, slot.fileno()))
+        ], cwd=work, env=boot_env, pass_fds=(fd, overlay_reader, image_fd))
         cleanup.callback(stop, vm)
         wait_for_socket(socket_path, vm, worker)
         log("windows-started", seconds=round(time.monotonic() - started, 3),

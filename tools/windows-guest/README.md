@@ -63,9 +63,9 @@ including the evaluation image, out of the repository and Mycelium inputs.
 Define a Linux x86-64 CPU test entry with low priority and allow it to restart.
 Request and require 22 GiB and four cores. The grant needs a 22 GiB runtime
 memory limit. This launcher runs in a trusted unsandboxed job so it can read
-the local image, access KVM, and track its worker's process lifetime. A
-second launcher waits for the worker's Windows slot. Keep the test image
-free of project credentials.
+the local image, access KVM, and track its worker's process lifetime.
+Mycelium can admit multiple guests when the worker has room for their grants.
+Keep the test image free of project credentials.
 
 From the entry's command, run:
 
