@@ -20,6 +20,7 @@ import (
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 var errBuildRAM = fmt.Errorf("RAM: %w", errPreparationPressure)
+var errBuildCommitments = fmt.Errorf("commitments: %w", errBuildRAM)
 
 type preparation struct {
 	key          string
@@ -323,10 +324,15 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
 		case !buildFailed && pressureStoppedBuild && errors.Is(cancellation, errBuildRAM):
-			// A footprint is no proof of what fits, so the next try can have all
-			// this one began with. checkPreparations has the proof.
+			// A footprint alone is weak evidence of what the installer needs.
 			shortOfRAM(&report, p, max(p.shortRAM, min(p.usedRAM, p.admittedRAM/2)))
 			report.Detail = "waiting for more RAM to retry the build: " + p.yielded
+			if errors.Is(cancellation, errBuildCommitments) {
+				// This admission margin could not absorb new grants. Demand
+				// a better margin even if the installer held nothing yet.
+				report.RetryRAM.Room = max(report.RetryRAM.Room, p.admittedRAM)
+				report.Detail = "waiting for more uncommitted RAM than when the build started"
+			}
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseMemoryHeadroom:
 			shortOfRAM(&report, p, ram)
 			report.Detail = "waiting for more RAM for the environment build"
@@ -584,6 +590,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	ram := s.Pools[i]
 	physical := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
 	short := physical == 0
+	cause := errBuildRAM
 	// The reserve already buys time to stop an installer. Act ahead of it
 	// if measured RAM could run out before a stop on the next probe finishes.
 	soon := !short && float64(ram.FreeBytes) <= w.ramFalls*(yieldTime+contract.MemoryPeriod).Seconds()
@@ -606,7 +613,9 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		mv := w.memoryViewLocked(s)
 		protected := caps >= physical || room.InFull(&mv) || w.inventory.Kind.MemoryLayout == "unified" ||
 			slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified })
-		short = protected && room.RAM(&mv, now) == 0
+		if protected && room.RAM(&mv, now) == 0 {
+			short, cause = true, errBuildCommitments
+		}
 	}
 	if !short && !soon {
 		w.ramYield = time.Time{}
@@ -621,9 +630,9 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	w.ramYield = now
 	for {
 		p := w.firstToYield(func(*preparation) bool { return true })
-		w.interruptPreparation(p, s, "ram", errBuildRAM)
+		w.interruptPreparation(p, s, "ram", cause)
 		reckoned, running = reckoned-2*max(p.usedRAM, p.shortRAM), running-1
-		if running == 0 && !s.MemoryStale {
+		if running == 0 && !s.MemoryStale && cause == errBuildRAM {
 			w.buildLeft, p.stoppedAt = p, w.probeGeneration
 		}
 		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, physical)) {

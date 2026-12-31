@@ -1654,6 +1654,77 @@ func TestPreparationSurvivesChangingCommitments(t *testing.T) {
 	}
 }
 
+func TestPreparationWaitsForMoreRoomAfterCommitmentStop(t *testing.T) {
+	const gib = 1 << 30
+	h := newHarness(t)
+	w := h.w
+	builder := measuredBuilder{request: make(chan contract.EnvRequest, 1)}
+	w.cfg.Envs = builder
+	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 4,
+		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 48 * gib, ReserveBytes: 4 * gib}}}
+	w.attempts[ref1] = &attempt{ref: ref1, phase: contract.PhaseRunning,
+		launch: contract.Launch{Class: "production", Expected: map[string]uint64{"ram": 40 * gib}}}
+	t.Cleanup(w.stopPreparations)
+	recipe := &contract.EnvironmentRecipe{Key: "env"}
+	offer := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "first"}
+	w.applyPreparation(offer)
+	select {
+	case <-builder.request:
+	case <-time.After(time.Second):
+		t.Fatal("installer did not start")
+	}
+
+	short := contract.AttemptRef{Job: "short", Attempt: 1}
+	update := func(booked bool, free uint64) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if booked {
+			w.attempts[short] = &attempt{ref: short, phase: contract.PhaseStaging,
+				launch: contract.Launch{Expected: map[string]uint64{"ram": 4 * gib}}}
+		} else {
+			delete(w.attempts, short)
+		}
+		h.clock.Advance(contract.MemoryPeriod)
+		sample := w.sample
+		sample.At = h.clock.Now()
+		sample.Pools = slices.Clone(sample.Pools)
+		sample.Pools[0].FreeBytes = free
+		w.applyLocked(sample, 0)
+	}
+	w.mu.Lock()
+	p := w.preparations[recipe.Key]
+	w.mu.Unlock()
+	update(true, 48*gib)
+	select {
+	case <-p.done:
+	case <-time.After(time.Second):
+		t.Fatal("setup did not yield to production's commitments")
+	}
+
+	offer.PrepareID = "retry"
+	for range 3 {
+		update(false, 48*gib)
+		w.applyPreparation(offer)
+		c := w.checkin()
+		report := c.Environments[recipe.Key]
+		if report.State != contract.EnvironmentFailed || report.Cause != nil || report.ShortRAM != 0 ||
+			!report.WaitingForBuildRAM(c.Sample, 4*gib) {
+			t.Fatalf("same commitments restarted setup or claimed an installer memory need: %+v", report)
+		}
+		update(true, 48*gib)
+	}
+	update(false, 49*gib)
+	w.applyPreparation(offer)
+	select {
+	case req := <-builder.request:
+		if req.BackgroundRAM != 5*gib {
+			t.Fatalf("retry used %d bytes, want the improved 5 GiB", req.BackgroundRAM)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("better room did not reopen the build")
+	}
+}
+
 func TestPreparationYieldsBeforeGrowingJobHitsReserve(t *testing.T) {
 	const gib = 1 << 30
 	h := newHarness(t)
@@ -1685,11 +1756,11 @@ func TestPreparationYieldsBeforeGrowingJobHitsReserve(t *testing.T) {
 	w.mu.Lock()
 	p := w.preparations[recipe.Key]
 	w.watchFreeRAM(w.sample)
-	// The job has used only half its grant. The installer has reached its
-	// cap and the observed fall could use up the remaining RAM before
-	// the worker could stop the installer on the next probe.
+	// The observed fall could use up RAM before the worker could stop
+	// the installer on the next probe.
 	h.clock.Advance(4 * contract.MemoryPeriod)
-	w.applyLocked(reading(5*gib, 4*gib), 0)
+	// A positive 1 GiB of uncommitted RAM must not hide the physical fall.
+	w.applyLocked(reading(5*gib, 5*gib), 0)
 	stopped, jobStopped := context.Cause(p.ctx), a.stop != nil
 	w.mu.Unlock()
 	if !errors.Is(stopped, errBuildRAM) || jobStopped {
@@ -1706,5 +1777,72 @@ func TestPreparationYieldsBeforeGrowingJobHitsReserve(t *testing.T) {
 	w.applyLocked(reading(3*gib, 8*gib), 0)
 	if a.stop != nil || !a.holdsResources() {
 		t.Fatal("the job lost its grant even after the build returned its RAM")
+	}
+}
+
+func TestPreparationsGiveWayWhileJobsGrowIntoGrants(t *testing.T) {
+	const gib = 1 << 30
+	h := newHarness(t)
+	w := h.w
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	w.cfg.Envs = stuckEnvs{entered: entered, release: release}
+	t.Cleanup(func() {
+		close(release)
+		w.stopPreparations()
+	})
+	ref2 := contract.AttemptRef{Job: "new", Attempt: 1}
+	add := func(ref contract.AttemptRef, grant uint64) *attempt {
+		a := w.newAttempt(contract.Launch{Ref: ref, Expected: map[string]uint64{"ram": grant}}, record{})
+		t.Cleanup(a.cancel)
+		a.phase = contract.PhaseRunning
+		a.proc = &fakeProc{started: h.clock.Now(), done: make(chan contract.Exit, 1)}
+		w.attempts[ref] = a
+		return a
+	}
+	reading := func(free, first, second uint64) contract.Sample {
+		return contract.Sample{At: h.clock.Now(), FreeCPUs: 4,
+			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: free, ReserveBytes: 4 * gib}},
+			Attempts: []contract.AttemptReading{ramReading(ref1, first), ramReading(ref2, second)}}
+	}
+	w.sample = reading(48*gib, 0, 0)
+	a := add(ref1, 40*gib)
+	for _, key := range []string{"older", "newer"} {
+		w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key})
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatalf("installer %s did not start", key)
+		}
+		h.clock.Advance(time.Millisecond)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	b := add(ref2, 3*gib)
+	older, newer := w.preparations["older"], w.preparations["newer"]
+	w.applyLocked(reading(48*gib, 0, 0), 0)
+	if older.admittedRAM != 4*gib || newer.admittedRAM != 4*gib ||
+		older.ctx.Err() != nil || newer.ctx.Err() != nil {
+		t.Fatal("installers did not survive a grant while physical RAM was ample")
+	}
+
+	// Jobs have grown by 35 GiB and the installers hold 1 GiB between
+	// them. Eight GiB remain above the reserve, all committed to jobs.
+	h.clock.Advance(10 * time.Second)
+	w.applyLocked(reading(12*gib, 35*gib, 0), 0)
+	if !errors.Is(context.Cause(newer.ctx), errBuildCommitments) || older.ctx.Err() != nil {
+		t.Fatal("the cap check did not ask the newest installer to give way first")
+	}
+
+	// Both jobs reach their full grants in the next sample. The first
+	// installer is still winding down and has returned none of its RAM.
+	h.clock.Advance(contract.MemoryPeriod)
+	w.applyLocked(reading(4*gib, 40*gib, 3*gib), 0)
+	select {
+	case <-newer.done:
+		t.Fatal("installer exited before the sample meant to overlap cleanup")
+	default:
+	}
+	if a.stop != nil || b.stop != nil {
+		t.Fatal("a job lost its memory while still within its grant")
 	}
 }
