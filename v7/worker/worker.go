@@ -2062,6 +2062,9 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
 	}
+	if runner, ok := w.cfg.Runner.(interface{ DarwinPlainJobFailure() string }); ok {
+		inv.DarwinPlainJobFailure = runner.DarwinPlainJobFailure()
+	}
 	var leased []contract.AttemptRef
 	if runner, ok := w.cfg.Runner.(interface{ DarwinJobLeases() []contract.AttemptRef }); ok {
 		leased = runner.DarwinJobLeases()
@@ -2087,6 +2090,9 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	if w.inventory.DarwinJobSlots != inv.DarwinJobSlots {
 		w.inventory.DarwinJobSlots, w.sentInv = inv.DarwinJobSlots, false
+	}
+	if w.inventory.DarwinPlainJobFailure != inv.DarwinPlainJobFailure {
+		w.inventory.DarwinPlainJobFailure, w.sentInv = inv.DarwinPlainJobFailure, false
 	}
 	if w.inventory.DarwinJobRetirement != inv.DarwinJobRetirement {
 		previous := w.inventory.DarwinJobRetirement
@@ -2467,6 +2473,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.inventory.BinarySHA256, w.inventory.WorkerService, w.inventory.MovesJobs
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
+	inv.DarwinPlainJobFailure = w.inventory.DarwinPlainJobFailure
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
 	inv.WheelImages, inv.SourceParts = w.inventory.WheelImages, w.inventory.SourceParts
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending

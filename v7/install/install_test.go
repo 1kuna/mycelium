@@ -837,3 +837,26 @@ func fakeRelease(version string) []byte {
 }
 
 func runtimeTarget() string { return goruntime.GOOS + "/" + goruntime.GOARCH }
+
+func TestDarwinUnitCreatesPrivateServiceLog(t *testing.T) {
+	s := Setup{Layout: Layout{Root: t.TempDir(), Home: "home", OS: "darwin", Role: "worker"}}
+	if err := os.MkdirAll(s.State(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.applyUnit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(s.base(), "service.log")
+	if st, err := os.Stat(log); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatalf("service log: %v %v", st, err)
+	}
+	if err := os.WriteFile(log, []byte("previous run"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.applyUnit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if contents, err := os.ReadFile(log); err != nil || string(contents) != "previous run" {
+		t.Fatalf("reinstall changed the log: %q, %v", contents, err)
+	}
+}

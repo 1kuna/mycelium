@@ -561,6 +561,20 @@ func (s Setup) apply(ctx context.Context, foreground bool) error {
 }
 
 func (s Setup) applyUnit(ctx context.Context) error {
+	if s.OS == "darwin" {
+		// launchd opens this before the process starts. Create it with the
+		// right mode, without replacing or truncating an existing log.
+		log := filepath.Join(s.base(), "service.log")
+		f, err := os.OpenFile(log, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err == nil {
+			err = f.Close()
+		} else if errors.Is(err, os.ErrExist) {
+			err = nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
 		return err
 	}
