@@ -1,0 +1,55 @@
+name: Darwin layout verification
+on:
+  push:
+    branches: ["t3/stop-new-macs-from-refusing-every-job"]
+permissions:
+  contents: read
+jobs:
+  darwin-layout:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run the real job-UID launcher in a disposable pool
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d /private/tmp/myce-darwin-ci.XXXXXXXX)
+          trap 'rm -rf -- "$fixture"' EXIT
+          support='/Library/Application Support/Mycelium'
+          test ! -e "$support"
+          export GOTMPDIR="$fixture/tmp"
+          mkdir "$GOTMPDIR"
+          go test -race -c -o "$fixture/runtime.test" ./v7/runtime
+
+          group=_mycelium_jobs
+          account=_myce_job_slot_1
+          uid=1073742400
+          sudo -n /usr/sbin/dseditgroup -o create "$group"
+          gid=$(/usr/bin/dscl . -read "/Groups/$group" PrimaryGroupID | /usr/bin/awk '{print $2}')
+          {
+            echo '0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Users 8 dsAttrTypeStandard:RecordName dsAttrTypeStandard:Password dsAttrTypeStandard:UniqueID dsAttrTypeStandard:PrimaryGroupID dsAttrTypeStandard:RealName dsAttrTypeStandard:NFSHomeDirectory dsAttrTypeStandard:UserShell dsAttrTypeNative:IsHidden'
+            printf '%s:*:%s:%s:%s:/var/empty:/usr/bin/false:1\n' "$account" "$uid" "$gid" "$account"
+          } > "$fixture/account.txt"
+          sudo -n /usr/bin/dsimport "$fixture/account.txt" /Local/Default I
+          test "$(/usr/bin/id -u "$account")" = "$uid"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$support"
+          sudo -n /usr/bin/install -d -o "$(/usr/bin/id -un)" -g wheel -m 0700 "$support/job-leases"
+          sudo -n /usr/bin/install -o root -g wheel -m 0755 "$fixture/runtime.test" "$support/job-helper"
+          printf '%s\n' "$uid" > "$fixture/roster"
+          sudo -n /usr/bin/install -o root -g wheel -m 0644 "$fixture/roster" "$support/job-pool"
+
+          cd v7/runtime
+          export MYCE_TEST_DARWIN_DISPOSABLE_POOL=1
+          "$fixture/runtime.test" -test.v -test.timeout=3m \
+            -test.run '^TestDarwin(NewWorkerLayout|SearchGrantsWithPrivateACL)$' | tee "$fixture/test.log"

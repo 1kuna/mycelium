@@ -1726,3 +1726,62 @@ func TestDarwinGoCacheIsolation(t *testing.T) {
 		t.Fatal("used a missing cache")
 	}
 }
+
+func TestDarwinNewWorkerLayout(t *testing.T) {
+	requireDisposableDarwinPool(t)
+	for _, stray := range []string{"", "worker/service.log", "worker/.DS_Store", ".DS_Store"} {
+		name := stray
+		if name == "" {
+			name = "private-baseline"
+		}
+		t.Run(name, func(t *testing.T) {
+			home := darwinTestRoot(t)
+			root := filepath.Join(home, ".local", "share", "mycelium")
+			state := filepath.Join(root, "worker", "v7")
+			attempt := filepath.Join(state, "attempt")
+			for _, dir := range []string{attempt, filepath.Join(root, "queue"), filepath.Join(state, "other-attempt")} {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			credential := filepath.Join(root, "worker", "credentials.json")
+			queue := filepath.Join(root, "queue", "queue.db")
+			other := filepath.Join(state, "other-attempt", "output")
+			for path, mode := range map[string]os.FileMode{credential: 0600, queue: 0644, other: 0644} {
+				if err := os.WriteFile(path, []byte("private fixture"), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := specIn(t, attempt, `
+set -eu
+test "$(/usr/bin/id -u)" -ge 1073741824
+for file in "$CREDENTIAL" "$QUEUE_DATA" "$OTHER_ATTEMPT" "$STRAY"; do
+    if [ -n "$file" ] && /bin/cat "$file" >/dev/null 2>&1; then
+        printf 'unexpected read: %s\n' "$file" >&2
+        exit 1
+    fi
+done
+printf 'locked job account denied all protected reads\n'
+`)
+			s.PlainPayload = true
+			s.Env["CREDENTIAL"], s.Env["QUEUE_DATA"], s.Env["OTHER_ATTEMPT"] = credential, queue, other
+			if stray != "" {
+				path := filepath.Join(root, stray)
+				if err := os.WriteFile(path, []byte("fixture"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0644); err != nil {
+					t.Fatal(err)
+				}
+				s.Env["STRAY"] = path
+			}
+			var logs logBuf
+			s.Logs = &logs
+			r := New(Config{Installed: true, StateRoot: state, Hide: []string{root}, Credentials: []string{credential}})
+			if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 {
+				t.Fatalf("job exit: %+v\n%s", exit, logs.String())
+			}
+			t.Log(logs.String())
+		})
+	}
+}
