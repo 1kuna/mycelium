@@ -2,6 +2,7 @@ package planrecord
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,9 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/ugorji/go/codec"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/pour"
@@ -140,6 +144,9 @@ func TestPlanRecordingCapsIncludePriorSegments(t *testing.T) {
 	if n, err := restarted.write(at.AddDate(0, 0, 2), frame); err != nil || n != 0 {
 		t.Fatalf("total budget reopened: %d bytes, %v", n, err)
 	}
+	if restarted.losses[dailyLimit] != 1 || restarted.losses[directoryLimit] != 1 {
+		t.Fatalf("wrong budget loss counts: %v", restarted.losses)
+	}
 }
 
 func TestPlanRecordingSamplesQuietPassesAndDropsWhenBusy(t *testing.T) {
@@ -164,7 +171,7 @@ func TestPlanRecordingSamplesQuietPassesAndDropsWhenBusy(t *testing.T) {
 	<-r.queue
 	r.Offer(s, plan)
 	next := <-r.queue
-	if next.seen != 3 || next.skipped != 0 {
+	if next.seen != 3 || next.skipped != 0 || next.full != 1 {
 		t.Fatalf("start passes did not bypass sampling: %+v", next)
 	}
 }
@@ -272,9 +279,12 @@ func TestPlanRecordingRejectsLargeFrameBeforeProjection(t *testing.T) {
 		frame := Frame{Input: contract.Snapshot{
 			Jobs: make([]contract.JobView, sizes[0]), Machines: make([]contract.MachineView, sizes[1]),
 		}}
-		if size, err := w.write(now, frame); size != 0 || err != nil || w.projector.key != "" || w.stream != nil {
+		if size, err := w.write(now, frame); size != 0 || err != nil || w.projector.key != "" || w.packed.stream != nil {
 			t.Fatalf("oversize frame reached setup: size=%d err=%v", size, err)
 		}
+	}
+	if w.losses[frameTooLarge] != 3 {
+		t.Fatalf("wrong oversized loss count: %v", w.losses)
 	}
 }
 
@@ -319,7 +329,7 @@ func TestPlanRecordingStartsWithFullDirectory(t *testing.T) {
 	dir := privateDir(t)
 	const segments = 48
 	for i := range segments {
-		file, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("2026-01-01_%d%s", i, suffix)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		file, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("2026-01-01_%d%s", i, []string{legacySuffix, suffix}[i%2])), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -338,4 +348,104 @@ func TestPlanRecordingStartsWithFullDirectory(t *testing.T) {
 		t.Fatalf("full recording directory grew: %d entries, %v", len(entries), err)
 	}
 	t.Logf("open with %d sparse segments totaling 6 GiB: %v; open through close: %v", segments, opened, time.Since(start))
+}
+
+func TestPlanRecordingReadsLegacyGzip(t *testing.T) {
+	var encoded bytes.Buffer
+	old := gzip.NewWriter(&encoded)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for i := range 2 {
+		old.Reset(&encoded)
+		old.Extra = []byte(legacyFormat)
+		frame := Frame{Input: contract.Snapshot{Now: now.Add(time.Duration(i) * time.Second)}}
+		if err := codec.NewEncoder(old, handle).Encode(&frame); err != nil {
+			t.Fatal(err)
+		}
+		if err := old.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, closer, err := Read(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	for i := range 2 {
+		var frame Frame
+		if err := r.Decode(&frame); err != nil || !frame.Input.Now.Equal(now.Add(time.Duration(i)*time.Second)) {
+			t.Fatalf("legacy frame %d: %v", i, err)
+		}
+	}
+	if err := r.Decode(new(Frame)); !errors.Is(err, io.EOF) {
+		t.Fatalf("legacy end: %v", err)
+	}
+}
+
+func TestPlanRecordingRejectsDamagedPayload(t *testing.T) {
+	var encoded bytes.Buffer
+	z, err := zstd.NewWriter(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One complete payload with an incorrect checksum in a valid Zstd stream.
+	header := captureHeader([]byte{0xc0})
+	payload := append([]byte(zstdFormat), header[:]...)
+	if _, err := z.Write(append(payload, 0xc1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, closer, err := Read(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	if err := r.Decode(new(Frame)); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("damaged frame must fail rather than end the stream: %v", err)
+	}
+}
+
+func TestPlanRecordingRejectsDamagedLengthBeforeLaterPass(t *testing.T) {
+	var encoded bytes.Buffer
+	z, err := zstd.NewWriter(&encoded, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(z, zstdFormat); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		var payload bytes.Buffer
+		if err := codec.NewEncoder(&payload, handle).Encode(&Frame{Skipped: uint64(i)}); err != nil {
+			t.Fatal(err)
+		}
+		header := captureHeader(payload.Bytes())
+		if i == 1 {
+			// Keep the length below the raw limit but beyond the available
+			// bytes. The complete third pass must not look like torn data.
+			header[2] ^= 1
+		}
+		if _, err := z.Write(header[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.Write(payload.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := z.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Simulate a process exit without the stream footer.
+	r, closer, err := Read(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	if err := r.Decode(new(Frame)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Decode(new(Frame)); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("complete damaged header must fail rather than end the stream: %v", err)
+	}
 }

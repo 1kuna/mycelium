@@ -2,7 +2,6 @@ package dev
 
 import (
 	"bytes"
-	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	"mycelium/v7/api"
 	"mycelium/v7/contract"
@@ -75,7 +76,7 @@ func TestPlanRecordingLeavesQueueGrantsUnchanged(t *testing.T) {
 	if off.Machine != "worker" || on.Machine != off.Machine || on.Attempt != off.Attempt || on.State != off.State {
 		t.Fatalf("recording affected grant: off=%s/%s/%d on=%s/%s/%d", off.Machine, off.State, off.Attempt, on.Machine, on.State, on.Attempt)
 	}
-	segments, err := filepath.Glob(filepath.Join(dir, "*.mpk.gz"))
+	segments, err := filepath.Glob(filepath.Join(dir, "*.mpk.zst"))
 	if err != nil || len(segments) != 1 {
 		t.Fatalf("got %d recording segments: %v", len(segments), err)
 	}
@@ -223,7 +224,7 @@ queue: {never: [%q]}
 	if err := closeNode(); err != nil {
 		t.Fatal(err)
 	}
-	segments, err := filepath.Glob(filepath.Join(dir, "*.mpk.gz"))
+	segments, err := filepath.Glob(filepath.Join(dir, "*.mpk.zst"))
 	if err != nil || len(segments) != 1 {
 		t.Fatalf("got %d segments: %v", len(segments), err)
 	}
@@ -232,7 +233,7 @@ queue: {never: [%q]}
 		t.Fatal(err)
 	}
 	defer file.Close()
-	plain, err := gzip.NewReader(file)
+	plain, err := zstd.NewReader(file, zstd.WithDecoderConcurrency(1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,9 +241,7 @@ queue: {never: [%q]}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := plain.Close(); err != nil {
-		t.Fatal(err)
-	}
+	plain.Close()
 	// Search the pieces as well. A parser that copies only an index,
 	// digest, or one variant segment must still fail this test.
 	for _, piece := range []string{

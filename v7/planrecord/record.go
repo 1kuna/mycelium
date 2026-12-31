@@ -32,8 +32,9 @@ const (
 	maxFramePairs = 32768
 	closeLimit    = time.Second
 	quietEvery    = 5 * time.Second
-	format        = "mycelium-replay-2"
-	suffix        = ".replay.mpk.gz"
+	legacyFormat  = "mycelium-replay-2"
+	legacySuffix  = ".replay.mpk.gz"
+	suffix        = ".replay.mpk.zst"
 )
 
 var handle = func() *codec.MsgpackHandle {
@@ -54,10 +55,13 @@ type Frame struct {
 	Dropped uint64 // other missing passes before this frame
 }
 
-// Read opens one independently checksummed gzip member per frame. An
-// interrupted final member is ignored; a corrupt complete member is an error.
+// Read opens a plan recording, including older gzip segments. An interrupted
+// final frame is ignored; corruption in a complete frame is an error.
 func Read(in io.Reader) (*Decoder, io.Closer, error) {
 	reader := bufio.NewReader(in)
+	if magic, _ := reader.Peek(len(zstdMagic)); string(magic) == zstdMagic {
+		return readZstd(reader)
+	}
 	stream, err := gzip.NewReader(reader)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		d := &Decoder{ended: true}
@@ -67,7 +71,7 @@ func Read(in io.Reader) (*Decoder, io.Closer, error) {
 		return nil, nil, err
 	}
 	stream.Multistream(false)
-	if string(stream.Extra) != format {
+	if string(stream.Extra) != legacyFormat {
 		_ = stream.Close()
 		return nil, nil, errors.New("unsupported plan recording format")
 	}
@@ -78,30 +82,15 @@ func Read(in io.Reader) (*Decoder, io.Closer, error) {
 type Decoder struct {
 	reader *bufio.Reader
 	stream *gzip.Reader
+	packed *zstdCapture
 	first  bool
 	ended  bool
 }
 
 func (d *Decoder) Decode(frame *Frame) error {
-	if d.ended {
-		return io.EOF
-	}
-	if !d.first {
-		if err := d.stream.Reset(d.reader); err != nil {
-			return d.end(err)
-		}
-		d.stream.Multistream(false)
-		if string(d.stream.Extra) != format {
-			return errors.New("unsupported plan recording format")
-		}
-	}
-	d.first = false
-	data, err := io.ReadAll(io.LimitReader(d.stream, rawFrameLimit+1))
+	data, err := d.payload()
 	if err != nil {
-		return d.end(err)
-	}
-	if len(data) > rawFrameLimit {
-		return errFrameLimit
+		return err
 	}
 	if err := codec.NewDecoderBytes(data, handle).Decode(frame); err != nil {
 		return fmt.Errorf("invalid encoded plan recording frame: %v", err)
@@ -110,7 +99,42 @@ func (d *Decoder) Decode(frame *Frame) error {
 	return nil
 }
 
+// payload returns the approved bytes before restoring planner-only values.
+func (d *Decoder) payload() ([]byte, error) {
+	if d.ended {
+		return nil, io.EOF
+	}
+	if d.packed != nil {
+		data, err := d.packed.next()
+		if err != nil {
+			return nil, d.end(err)
+		}
+		return data, nil
+	}
+	if !d.first {
+		if err := d.stream.Reset(d.reader); err != nil {
+			return nil, d.end(err)
+		}
+		d.stream.Multistream(false)
+		if string(d.stream.Extra) != legacyFormat {
+			return nil, errors.New("unsupported plan recording format")
+		}
+	}
+	d.first = false
+	data, err := io.ReadAll(io.LimitReader(d.stream, rawFrameLimit+1))
+	if err != nil {
+		return nil, d.end(err)
+	}
+	if len(data) > rawFrameLimit {
+		return nil, errFrameLimit
+	}
+	return data, nil
+}
+
 func (d *Decoder) Close() error {
+	if d.packed != nil {
+		d.packed.Close()
+	}
 	if d.stream == nil {
 		return nil
 	}
@@ -166,9 +190,9 @@ func SameActions(a, b contract.Plan) bool {
 }
 
 type pairing struct {
-	input         contract.Snapshot
-	plan          contract.Plan
-	seen, skipped uint64
+	input               contract.Snapshot
+	plan                contract.Plan
+	seen, skipped, full uint64
 }
 
 // Recorder owns one asynchronous writer and one pending slot. The queue's
@@ -184,6 +208,8 @@ type Recorder struct {
 	closed    bool
 	seen      uint64
 	skipped   uint64
+	full      uint64
+	losses    dropCounts // published when the writer exits
 	lastQuiet time.Time
 	written   uint64 // published when the writer exits
 }
@@ -222,8 +248,9 @@ func (r *Recorder) Offer(input contract.Snapshot, plan contract.Plan) {
 		r.lastQuiet = input.Now
 	}
 	select {
-	case r.queue <- pairing{input, plan, r.seen, r.skipped}:
+	case r.queue <- pairing{input, plan, r.seen, r.skipped, r.full}:
 	default:
+		r.full++
 	}
 }
 
@@ -238,7 +265,8 @@ func (r *Recorder) Close() {
 	defer timer.Stop()
 	select {
 	case <-r.done:
-		log.Printf("queue: plan recording closed: %d frames, %d skips, %d drops", r.written, r.skipped, r.seen-r.skipped-r.written)
+		log.Printf("queue: plan recording closed: %d frames, %d skips, %d drops, %s",
+			r.written, r.skipped, r.seen-r.skipped-r.written, r.losses.withBuffer(r.full))
 	case <-timer.C:
 		r.disabled.Store(true)
 		log.Print("queue: plan recording did not close within 1s")
@@ -267,12 +295,13 @@ func (r *Recorder) run(dir string, open func(string) (*os.Root, *os.File, error)
 		if recover() != nil {
 			// A codec panic may contain planner data. Leave it out of logs.
 			log.Print("queue: plan recording stopped after an encoder panic")
+			_ = w.closeSegment()
+		} else if err := w.finishSegment(); err != nil {
+			log.Printf("queue: plan recording stopped: %v", err)
 		}
-		r.written = uint64(w.frames)
-		if w.file != nil {
-			_ = w.file.Close()
-		}
+		r.written, r.losses = uint64(w.frames), w.losses
 	}()
+	var lastDrops uint64
 	for pair := range r.queue {
 		if r.disabled.Load() {
 			return
@@ -285,9 +314,10 @@ func (r *Recorder) run(dir string, open func(string) (*os.Root, *os.File, error)
 			log.Printf("queue: plan recording stopped: %v", err)
 			return
 		}
-		if size > 0 && (w.frames == 1 || w.frames%1024 == 0) {
-			log.Printf("queue: plan recording: %d frames, %d bytes in latest frame, %d bytes today, %d skips, %d drops",
-				w.frames, size, w.days[w.day], frame.Skipped, frame.Dropped)
+		if size > 0 && (w.frames == 1 || w.frames%1024 == 0 || frame.Dropped != lastDrops) {
+			log.Printf("queue: plan recording: %d frames, %d bytes in latest frame, %d bytes today, %d skips, %d drops, %s",
+				w.frames, size, w.days[w.day], frame.Skipped, frame.Dropped, w.losses.withBuffer(pair.full))
+			lastDrops = frame.Dropped
 		}
 	}
 }
@@ -296,12 +326,12 @@ type writer struct {
 	projector            projector
 	root                 *os.Root
 	file                 *os.File
-	buf                  bytes.Buffer
-	stream               *gzip.Writer
+	raw                  bytes.Buffer
+	packed               captureEncoder
 	day                  string
 	days                 map[string]int64
 	total, frames        int64
-	rejected             uint64
+	losses               dropCounts
 	dayLimit, totalLimit int64
 }
 
@@ -313,7 +343,7 @@ func (w *writer) measure(dir *os.File) error {
 	for _, entry := range entries {
 		name := entry.Name()
 		day, _, valid := strings.Cut(name, "_")
-		if !valid || !strings.HasSuffix(name, suffix) {
+		if !valid || !(strings.HasSuffix(name, suffix) || strings.HasSuffix(name, legacySuffix)) {
 			return errors.New("plan recording requires its own directory")
 		}
 		if _, err := time.Parse(time.DateOnly, day); err != nil {
@@ -334,9 +364,13 @@ func (w *writer) measure(dir *os.File) error {
 
 func (w *writer) write(at time.Time, frame Frame) (int, error) {
 	day := at.Format(time.DateOnly)
-	budget := min(frameLimit, w.dayLimit-w.days[day], w.totalLimit-w.total)
 	jobs, hosts := len(frame.Input.Jobs), len(frame.Input.Machines)
-	if budget <= 0 || jobs > maxFrameJobs || hosts > maxFrameHosts || jobs*hosts > maxFramePairs {
+	if w.remaining(day) <= 0 {
+		w.dropForBudget(day)
+		return 0, nil
+	}
+	if jobs > maxFrameJobs || hosts > maxFrameHosts || jobs*hosts > maxFramePairs {
+		w.losses.add(frameTooLarge)
 		return 0, nil
 	}
 	if w.projector.key == "" {
@@ -344,39 +378,80 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 	}
 	safe, field := w.projector.frame(frame)
 	if field != "" {
-		w.rejected++
-		if w.rejected == 1 || w.rejected%1024 == 0 {
-			log.Printf("queue: plan recording rejected %d frames, unapproved field %s", w.rejected, field)
+		w.losses[privacyGuard]++
+		if rejected := w.losses[privacyGuard]; rejected == 1 || rejected%1024 == 0 {
+			log.Printf("queue: plan recording rejected %d frames, unapproved field %s", rejected, field)
 		}
 		return 0, nil
 	}
-	w.buf.Reset()
-	compressed := &boundedWriter{out: &w.buf, left: budget}
-	if w.stream == nil {
-		stream, err := gzip.NewWriterLevel(compressed, gzip.BestSpeed)
-		if err != nil {
-			return 0, err
-		}
-		w.stream = stream
-	} else {
-		w.stream.Reset(compressed)
-	}
-	w.stream.Extra = []byte(format)
-
-	// The raw limit also bounds decoding a highly compressible frame.
-	raw := &boundedWriter{out: w.stream, left: rawFrameLimit}
-	if err := errors.Join(codec.NewEncoder(raw, handle).Encode(&safe), w.stream.Close()); err != nil {
-		if raw.exceeded || compressed.exceeded {
+	w.raw.Reset()
+	raw := &boundedWriter{out: &w.raw, left: rawFrameLimit}
+	if err := codec.NewEncoder(raw, handle).Encode(&safe); err != nil {
+		if raw.exceeded {
+			w.losses.add(frameTooLarge)
 			return 0, nil
 		}
 		return 0, errors.New("could not encode plan recording frame")
 	}
+	return w.writePayload(at, day, w.raw.Bytes())
+}
+
+func (w *writer) remaining(day string) int64 {
+	return min(w.dayLimit-w.days[day], w.totalLimit-w.total)
+}
+
+func (w *writer) closeSegment() error {
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
+}
+
+func (w *writer) finishSegment() error {
+	if w.file == nil {
+		return nil
+	}
+	w.packed.bound(w.remaining(w.day))
+	err := w.packed.stream.Close()
+	switch {
+	case w.packed.limit.exceeded:
+		// Complete frames already on disk can be read without the footer.
+		err = nil
+	case err == nil:
+		_, err = w.appendPacked()
+	}
+	return errors.Join(err, w.closeSegment())
+}
+
+func (w *writer) writePayload(at time.Time, day string, data []byte) (int, error) {
 	if w.day != day {
-		if w.file != nil {
-			if err := w.file.Close(); err != nil {
-				return 0, err
-			}
+		if err := w.finishSegment(); err != nil {
+			return 0, err
 		}
+	}
+	budget := min(frameLimit, w.remaining(day))
+	if budget <= 0 {
+		w.dropForBudget(day)
+		return 0, nil
+	}
+	w.packed.bound(budget)
+	if err := w.packed.encode(data, w.file == nil); err != nil {
+		// A failed flush changed the compression history, so a later frame
+		// needs a new segment. Every earlier frame was already flushed.
+		closeErr := w.closeSegment()
+		if w.packed.limit.exceeded {
+			if budget == frameLimit {
+				w.losses.add(frameTooLarge)
+			} else {
+				w.dropForBudget(day)
+			}
+			return 0, closeErr
+		}
+		return 0, errors.Join(err, closeErr)
+	}
+	if w.file == nil {
 		name := fmt.Sprintf("%s_%d%s", day, at.UnixNano(), suffix)
 		file, err := w.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
@@ -384,13 +459,54 @@ func (w *writer) write(at time.Time, frame Frame) (int, error) {
 		}
 		w.file, w.day = file, day
 	}
-	n, err := w.file.Write(w.buf.Bytes())
-	w.days[day] += int64(n)
-	w.total += int64(n)
-	if err == nil {
-		w.frames++
+	n, err := w.appendPacked()
+	if err != nil {
+		return n, errors.Join(err, w.closeSegment())
 	}
+	w.frames++
+	return n, nil
+}
+
+func (w *writer) appendPacked() (int, error) {
+	n, err := w.file.Write(w.packed.buf.Bytes())
+	w.days[w.day] += int64(n)
+	w.total += int64(n)
 	return n, err
+}
+
+// Loss reasons stay in the queue log. The recording carries the cumulative
+// total so existing replay tools can keep checking for gaps.
+type dropReason int
+
+const (
+	frameTooLarge dropReason = iota
+	dailyLimit
+	directoryLimit
+	privacyGuard
+)
+
+var dropLabels = [...]string{"frame_too_large", "daily_limit", "total_limit", "privacy_guard"}
+
+type dropCounts [len(dropLabels)]uint64
+
+func (d *dropCounts) add(reason dropReason) {
+	d[reason]++
+	if d[reason] == 1 {
+		log.Printf("queue: plan recording dropped a frame: %s", dropLabels[reason])
+	}
+}
+
+func (d dropCounts) withBuffer(full uint64) string {
+	return fmt.Sprintf("buffer_full=%d frame_too_large=%d daily_limit=%d total_limit=%d privacy_guard=%d",
+		full, d[frameTooLarge], d[dailyLimit], d[directoryLimit], d[privacyGuard])
+}
+
+func (w *writer) dropForBudget(day string) {
+	if w.totalLimit-w.total <= w.dayLimit-w.days[day] {
+		w.losses.add(directoryLimit)
+	} else {
+		w.losses.add(dailyLimit)
+	}
 }
 
 var errFrameLimit = errors.New("plan recording frame exceeds its budget")
