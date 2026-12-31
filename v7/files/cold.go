@@ -27,8 +27,8 @@ import (
 type ColdIndex interface {
 	IndexedFile(sha string) (contract.FileRef, bool, error)
 	OldestFiles() ([]contract.FileRef, error)
-	IdleFiles(before time.Time) ([]contract.FileRef, error)
-	DemoteIfIdle(sha string, before time.Time, unlink func() error) (bool, error)
+	FileLastUse(sha string) (time.Time, bool, error)
+	FileIdle(sha string, before time.Time) (bool, error)
 	// LiveCheckpoints are the files unfinished jobs would resume from.
 	LiveCheckpoints() ([]contract.FileRef, error)
 	// HeldFiles reports the working set to skip in routine demotion.
@@ -330,38 +330,16 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	var idleBefore time.Time
 	if routine {
 		now := c.clock.Now()
-		ready := false
-		for copy := range c.copies.doubled() {
-			if copy.checked && !now.Before(copy.ready) {
-				ready = true
-				break
-			}
-		}
-		if !ready {
-			return 0, 0, ctx.Err()
-		}
 		idleBefore = now.Add(-coldMinAge)
-		refs, err = c.index.IdleFiles(idleBefore)
+		refs, err = c.routineCandidates(now, idleBefore)
 	} else {
 		refs, err = c.index.OldestFiles()
 	}
 	if err != nil {
 		return 0, 0, err
 	}
-	if routine {
-		now := c.clock.Now()
-		held := c.index.HeldFiles()
-		c.copies.mu.Lock()
-		refs = slices.DeleteFunc(refs, func(ref contract.FileRef) bool {
-			f := c.copies.files[ref.SHA256]
-			return held[ref.SHA256] || f == nil || !f.hot || !f.coldGood() || now.Before(f.cold.ready)
-		})
-		c.copies.mu.Unlock()
-		if len(refs) == 0 {
-			return 0, 0, ctx.Err()
-		}
-		// The index order breaks ties in size.
-		slices.SortStableFunc(refs, func(a, b contract.FileRef) int { return cmp.Compare(b.SizeBytes, a.SizeBytes) })
+	if routine && len(refs) == 0 {
+		return 0, 0, ctx.Err()
 	}
 	root, err := c.openShare()
 	if err != nil {
@@ -451,6 +429,43 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		}
 	}
 	return count, reclaimed, ctx.Err()
+}
+
+// routineCandidates starts with already checked duplicates. No queue lookup
+// is needed until a copy can actually leave the local store.
+func (c *ColdTier) routineCandidates(now, before time.Time) ([]contract.FileRef, error) {
+	var refs []contract.FileRef
+	c.copies.mu.Lock()
+	for _, f := range c.copies.files {
+		if f.file.wheel == "" && f.hot && f.coldGood() && !now.Before(f.cold.ready) {
+			refs = append(refs, f.file.FileRef)
+		}
+	}
+	c.copies.mu.Unlock()
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	held := c.index.HeldFiles()
+	lastUse := make(map[string]time.Time)
+	ready := refs[:0]
+	for _, ref := range refs {
+		if held[ref.SHA256] {
+			continue
+		}
+		seen, found, err := c.index.FileLastUse(ref.SHA256)
+		if err != nil {
+			return nil, err
+		}
+		if found && !seen.After(before) {
+			ready = append(ready, ref)
+			lastUse[ref.SHA256] = seen
+		}
+	}
+	slices.SortFunc(ready, func(a, b contract.FileRef) int {
+		return cmp.Or(cmp.Compare(b.SizeBytes, a.SizeBytes),
+			lastUse[a.SHA256].Compare(lastUse[b.SHA256]), cmp.Compare(a.SHA256, b.SHA256))
+	})
+	return ready, nil
 }
 
 func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, checkPressure func() error, shortfall func() (uint64, error), visiting, readyOnly bool, idleBefore time.Time) (prepared, removed bool, err error) {
@@ -741,15 +756,14 @@ func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, origin
 	if !os.SameFile(original, current) {
 		return false, nil
 	}
-	if idleBefore.IsZero() {
-		if err := os.Remove(f.Name()); err != nil {
-			return false, err
-		}
-	} else {
-		ok, err := s.cold.index.DemoteIfIdle(ref.SHA256, idleBefore, func() error { return os.Remove(f.Name()) })
+	if !idleBefore.IsZero() {
+		ok, err := s.cold.index.FileIdle(ref.SHA256, idleBefore)
 		if !ok || err != nil {
 			return false, err
 		}
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		return false, err
 	}
 	s.index.removed(ref.SHA256, false)
 	s.cold.copies.hotGone(ref.SHA256)
