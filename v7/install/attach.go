@@ -771,7 +771,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		if e := s.takeBack(context.WithoutCancel(ctx)); e != nil {
 			fmt.Fprintln(stderr, detachHint(s.Node.Host, e))
 		}
-		return errors.Join(err, s.remove(s.Node, mine))
+		return errors.Join(err, s.remove(context.WithoutCancel(ctx), s.Node, mine, nil))
 	}
 	if err := s.Apply(ctx); err != nil {
 		return err
