@@ -90,9 +90,10 @@ func TestResolveChecksSchedulingBeforeOfferingTargets(t *testing.T) {
 	}{
 		{`"class":"unknown"`, "class"},
 		{`"class":"batch","priority":"production"`, "class"},
-		{`"priority":"urgent"`, "priority"},
+		{`"priority":"unknown"`, "priority"},
 		{`"job_priority":"unknown"`, "job_priority"},
 		{`"job_priority":"low"`, "job_priority"},
+		{`"priority":"low"`, "job_priority"},
 		{`"job_priority":"low","advanced":{"preemptible":true}`, ""},
 		{`"run":{"command":["work"]},"wall_time":"0s"`, "wall_time"},
 		{`"run":{"command":["work"]},"submission_key":"bad/key"`, "submission_key"},
@@ -196,13 +197,15 @@ func TestResolveUsesTheSubmittedPriorityForCPUWaits(t *testing.T) {
 	for _, tc := range []struct {
 		name, class, priority string
 		free                  float64
-		wait                  bool
+		wait, alias           bool
 	}{
 		{name: "omitted", free: 2},
 		{name: "normal", priority: "normal", free: 2},
 		{name: "low", priority: "low", free: 2, wait: true},
+		{name: "low alias", priority: "low", free: 2, wait: true, alias: true},
 		{name: "ordinary with no free cores", wait: true},
 		{name: "urgent with no free cores", priority: "urgent"},
+		{name: "urgent alias with no free cores", priority: "urgent", alias: true},
 		{name: "production with no free cores", class: "production"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -211,6 +214,9 @@ func TestResolveUsesTheSubmittedPriorityForCPUWaits(t *testing.T) {
 			m.Sample.Attempts[0].Cores = m.Running[0].Cores
 			spec := contract.Spec{Class: tc.class, JobPriority: tc.priority, Preemptible: tc.priority == "low",
 				Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, CPUCores: 4, HostMemoryGB: 1}}
+			if tc.alias {
+				spec.Priority, spec.JobPriority = spec.JobPriority, ""
+			}
 			body, err := json.Marshal(resolveRequest{Spec: spec})
 			if err != nil {
 				t.Fatal(err)

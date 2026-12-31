@@ -1,15 +1,44 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 )
+
+func TestKeyedPipelineReplayPreservesStagePriority(t *testing.T) {
+	t.Parallel()
+	const document = `{
+		"name": "pipeline", "project": "p", "submission_key": "old-pipeline",
+		"job_priority": "normal",
+		"pipeline": {
+			"stages": [{"name": "resident", "batch": {"protocol": 1, "max_items": 3},
+				"job": {"priority": "urgent", "run": {"command": ["resident"]}}}],
+			"tasks": [{"key": "task"}]
+		}
+	}`
+	e := newEnv(t)
+	var old contract.Spec
+	must(t, json.Unmarshal([]byte(document), &old))
+	first := e.submit(old)
+
+	path := filepath.Join(t.TempDir(), "job.yaml")
+	must(t, os.WriteFile(path, []byte(document), 0600))
+	replay, err := author.Batch(path)
+	must(t, err)
+	if got := e.submit(replay.Spec); got.ID != first.ID {
+		t.Fatalf("replayed job = %s, want %s", got.ID, first.ID)
+	}
+}
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
 	t.Parallel()

@@ -26,7 +26,7 @@ func lowerStages(p *contract.PipelineSpec, path string) error {
 		if job.Pipeline != nil {
 			return fmt.Errorf("pipeline stage %q contains a pipeline", name)
 		}
-		if err := job.FoldAuthoredAdvanced(); err != nil {
+		if err := p.Stages[i].FoldAuthoredAdvanced(); err != nil {
 			return fmt.Errorf("pipeline stage %q: %w", name, err)
 		}
 		if err := attachLock(&job.Environment, filepath.Dir(path)); err != nil {
