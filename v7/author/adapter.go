@@ -225,8 +225,9 @@ func (e entry) validate() error {
 // a native recipe built for a variant entry, and the canonical authoring
 // bytes that become submission identity.
 type selected struct {
-	discovery *Discovery
-	sent      *Sent // how a Git HEAD source differs from the commit
+	githubStatus string
+	discovery    *Discovery
+	sent         *Sent // how a Git HEAD source differs from the commit
 	contract.Spec
 	Source      source
 	Check       []string
@@ -259,7 +260,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	if len(e.Variants) == 0 && zero(e.Needs) {
 		e.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}}
 	}
-	p := selected{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass}
+	p := selected{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass, githubStatus: e.GitHubStatus}
 	// A pipeline in an adapter contributes to the canonical key below.
 	// Only batch files submit pipeline jobs.
 	p.Pipeline = nil
@@ -294,6 +295,7 @@ func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
 	}
 	// The canonical selected authoring, apart from its frozen bytes.
 	value := &yaml.Node{}
+	e.GitHubStatus = "" // client reporting does not change what runs
 	if err := value.Encode(e); err != nil {
 		return p, err
 	}

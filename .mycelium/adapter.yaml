@@ -1,5 +1,6 @@
 entries:
     mycelium-gate-full-linux:
+        github_status: gate-full-linux
         advanced:
             keep_on_failure:
                 - gate-failures.txt
@@ -37,6 +38,7 @@ entries:
               os: linux
               platform: cpu
     mycelium-gate-full-darwin-arm64:
+        github_status: gate-full-darwin-arm64
         advanced:
             keep_on_failure:
                 - gate-failures.txt
@@ -70,6 +72,7 @@ entries:
               os: darwin
               platform: cpu
     mycelium-gate-quick:
+        github_status: gate-quick
         advanced:
             keep_on_failure:
                 - gate-failures.txt

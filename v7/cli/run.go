@@ -102,6 +102,7 @@ func run(ctx context.Context, s stdio, args []string) (err error) {
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
 	supersedes := f.String("supersedes", "", "replace a same-project job for notification only")
 	key := f.String("key", "", "reuse a submission with the same spec; change the key to rerun")
+	githubStatus := f.String("github-status", "", "report an attached test result to GitHub as mycelium/NAME")
 	target := notifyFlag(f)
 	var inputArgs []string
 	f.Func("input", "send PATH or rename with DEST=PATH (repeatable; entries need DEST=PATH files)", func(v string) error {
@@ -286,6 +287,17 @@ Options:`)
 	}
 	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
+	github := &githubReport{out: s.err, explicit: isSet(f, "github-status"), name: *githubStatus}
+	if clientErr == nil {
+		github.redact = credentialClient.Redact
+	}
+	if waiting && !*resolve && !*qualify && (useEntry || *portable) {
+		if github.explicit || useEntry && f.NArg() == 0 && len(inputArgs) == 0 && len(outputs) == 0 {
+			opts.github = github
+		}
+	} else {
+		github.skip("reporting requires an attached checkout run")
+	}
 	bareOS := selected && osReason == "" && !*resolve
 	if useEntry {
 		o.RequireOSReason = bareOS
@@ -341,6 +353,9 @@ Options:`)
 			GPU: *gpu, CPU: *cpu, Needs: resources, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
+		if opts.github != nil {
+			cmd.BeforePublish = opts.github.prepare(ctx, "", "", nil)
+		}
 		cmd.ReportNamed = func(total string, names []string) {
 			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
 		}
@@ -442,7 +457,7 @@ Options:`)
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
-	return follow(ctx, s, c, job, spec, waiting, *summary, *outDir)
+	return follow(ctx, s, c, job, spec, waiting, *summary, *outDir, nil)
 }
 
 func printHostHold(out io.Writer, job contract.Job) {
@@ -471,13 +486,20 @@ type entryRunReply struct {
 }
 
 type entryOptions struct {
+	github                   *githubReport
 	target, out              string
 	waiting, idOnly, summary bool
 	uploads                  map[string]string
 }
 
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
-	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
+	var observe func(string, string, []byte) func(contract.Submission) error
+	if opts.github != nil {
+		observe = func(name, path string, data []byte) func(contract.Submission) error {
+			return opts.github.prepare(ctx, name, path, data)
+		}
+	}
+	sub, unlock, err := author.LockEntryObserved(ctx, adapter, entry, o, observe)
 	if err != nil {
 		return recoverEntry(ctx, s, a, o, opts, err)
 	}
@@ -643,7 +665,7 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if !opts.summary && !job.State.Terminal() {
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
-	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out)
+	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out, opts.github.verify(sub.Spec))
 }
 
 // A submission acknowledgement can describe a job that already ended.
@@ -726,12 +748,21 @@ func writeJSON(path string, v any) error {
 
 // follow waits for a job and fetches its outputs. Attached runs stream logs
 // unless summary mode is selected. A signal detaches; the job continues.
-func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Job, submitted contract.Spec, strict, summary bool, out string) error {
+func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Job, submitted contract.Spec, strict, summary bool, out string, github *githubReport) error {
 	id := accepted.ID
 	logsOff := accepted.Spec.Logs == "none" || submitted.Logs == "none"
 	limit := summaryLogLimit(accepted.Spec, summaryLogLimit(submitted, outcomeBytes))
 	var cursor int64
 	var last contract.WaitState
+	if github != nil {
+		defer func() {
+			state := last.State
+			if !state.Terminal() {
+				state = accepted.State
+			}
+			github.finish(ctx, state)
+		}()
+	}
 	var progress waitProgress
 	retries := retryNotes{client: c, job: id}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {

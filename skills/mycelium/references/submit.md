@@ -317,3 +317,7 @@ To put many items through one loaded model, use a
 - `myce quiet 20m` slows uploads that get in the way here, and `myce quiet off`
   ends it. Keep submitting.
 - `myce watch` shows the computers at work.
+
+## GitHub test results
+
+Set `github_status: SUITE` on a saved test entry. Use its usual attached command, or add `--github-status SUITE` for a one-off test. Use a public suite name. Mycelium uses local `gh` to report completed results for clean snapshots of the exact head of an open PR from the same repository. Keep these statuses advisory.
