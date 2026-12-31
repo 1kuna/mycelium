@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"mycelium/skills"
+	"mycelium/v7/localfs"
 )
 
 const skillUsage = `usage: myce skill install [--replace] [--dry-run] [DIR...]
@@ -89,7 +90,7 @@ func skill(ctx context.Context, s stdio, args []string) error {
 	var installErr error
 	for _, dir := range dirs {
 		if args[0] == "install" {
-			installErr = errors.Join(installErr, installSkill(s.out, dir, want, replace, dry, os.Rename))
+			installErr = errors.Join(installErr, installSkill(ctx, s.out, dir, want, replace, dry, os.Rename))
 			continue
 		}
 		state, err := skillState(dir, want)
@@ -137,10 +138,22 @@ func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToStrin
 
 // Work beside the destination on the same filesystem. The active folder is
 // either complete or absent, so a rerun can always install a missing copy.
-func installSkill(out io.Writer, dir string, want map[string][]byte, replace, dry bool, rename func(string, string) error) error {
+func installSkill(ctx context.Context, out io.Writer, dir string, want map[string][]byte, replace, dry bool, rename func(string, string) error) error {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
+	}
+	var backups string
+	if !dry {
+		backups, err = skillBackupDir(dir)
+		if err != nil {
+			return err
+		}
+		lock, err := lockSkillRefresh(ctx, backups)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 	}
 	state, err := skillState(dir, want)
 	if err != nil {
@@ -155,10 +168,6 @@ func installSkill(out io.Writer, dir string, want map[string][]byte, replace, dr
 	}
 	if dry {
 		return nil
-	}
-	backups, err := skillBackupDir(dir, state != "current")
-	if err != nil || backups == "" {
-		return err
 	}
 	if state != "current" {
 		stage, err := os.MkdirTemp(backups, "stage-")
@@ -179,12 +188,12 @@ func installSkill(out io.Writer, dir string, want map[string][]byte, replace, dr
 			}
 			backup := filepath.Join(backups, prefix+time.Now().UTC().Format("20060102T150405.000000000Z"))
 			if err := rename(dir, backup); err != nil {
-				return err
+				return fmt.Errorf("move existing skill %s to backup: %w", dir, err)
 			}
 			fmt.Fprintf(out, "%s: saved previous copy in %s\n", dir, backup)
 		}
 		if err := rename(stage, dir); err != nil {
-			return err
+			return fmt.Errorf("publish staged skill %s: %w", dir, err)
 		}
 	}
 	return trimSkillBackups(backups)
@@ -193,25 +202,18 @@ func installSkill(out io.Writer, dir string, want map[string][]byte, replace, dr
 // Follow the configured skill parent (including a dotfiles symlink), but do
 // not follow aliases in the installer-owned backup path. The hidden directory
 // keeps old copies out of the agent's skill list.
-func skillBackupDir(dir string, create bool) (string, error) {
+func skillBackupDir(dir string) (string, error) {
 	parent := filepath.Dir(dir)
-	if create {
-		if err := os.MkdirAll(parent, 0o755); err != nil {
-			return "", err
-		}
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", err
 	}
 	backup := parent
 	for _, part := range []string{".myce-skill-backups", filepath.Base(dir)} {
 		backup = filepath.Join(backup, part)
-		if create {
-			if err := os.Mkdir(backup, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-				return "", err
-			}
+		if err := os.Mkdir(backup, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return "", err
 		}
 		info, err := os.Lstat(backup)
-		if !create && errors.Is(err, fs.ErrNotExist) {
-			return "", nil
-		}
 		if err != nil {
 			return "", err
 		}
@@ -220,6 +222,32 @@ func skillBackupDir(dir string, create bool) (string, error) {
 		}
 	}
 	return backup, nil
+}
+
+func lockSkillRefresh(ctx context.Context, backups string) (*localfs.HeldLock, error) {
+	lock, err := os.OpenFile(filepath.Join(backups, "refresh.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	// Leave the lock file in place so every waiter uses the same inode.
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		err := localfs.TryLockCurrent(lock)
+		if err == nil {
+			return &localfs.HeldLock{File: lock}, nil
+		}
+		if !localfs.LockBusy(err) {
+			lock.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			lock.Close()
+			return nil, ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 // Keep the newest automatic copy. If a late edit traveled with an older copy,
@@ -236,7 +264,13 @@ func trimSkillBackups(dir string) error {
 	}
 	newest := true
 	for i := len(entries) - 1; i >= 0; i-- {
-		name := entries[i].Name()
+		entry := entries[i]
+		name := entry.Name()
+		if entry.IsDir() && strings.HasPrefix(name, "stage-") {
+			if err := root.RemoveAll(name); err != nil {
+				return err
+			}
+		}
 		if !strings.HasPrefix(name, "auto-") {
 			continue
 		}

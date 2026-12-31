@@ -61,8 +61,9 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   For failures, stderr gives the same next step as the completion webhook.
 - Fleet `--json` returns compact job and machine rows.
   `--sections jobs,machines` selects those sections and includes detailed
-  current machine rows. Fleet `--history` includes retained compact job rows,
-  the plan, idle slots and detailed machine rows.
+  current machine rows. `release_pending` counts ended or expired attempts
+  that still await confirmed release. Fleet `--history` includes retained
+  compact job rows, the plan, idle slots and detailed machine rows.
 - `myce status JOB_ID --history` prints the job's retained event ledger as
   one JSON document.
 - `myce status JOB_ID --json` includes the submitted start constraints in
