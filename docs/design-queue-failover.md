@@ -20,8 +20,10 @@ quarter of a second. A submission took 3 to 11 ms longer than today.
 Since then a start also makes its working database from a proven copy
 ([item 4](#how-it-works)). For the same 1.27 GB that adds about half a second to
 a planned move on one machine. It adds about 6.5 s to a start on another, where
-the system lets little unwritten data pile up. If that proves too long, a standby
-can keep the working database ready.
+the system lets little unwritten data pile up. In the latest trial, at 1.9 GB on
+a file system that can't clone files, a kill paused the queue for 10.5 to 13 s.
+All members ran on one computer. This version hasn't been tested on separate
+computers or during heavy disk writes, so expect it to take longer there.
 
 ## What it gives
 
@@ -320,11 +322,28 @@ The key is stored in two places only: beside the database at the queue's home,
 and in the NAS folder of its files. The database names the key it needs, so a
 wrong one is never used and never replaces the right one. The other members get
 it from the queue over TLS while they belong to the group, and keep it in memory.
+The machine that runs the queue sends it in answer to their reports, and trusts
+the fleet's credentials there. Removing a machine doesn't change the key: one that
+kept it can read later copies too, if it gets hold of them.
 If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
-from the NAS or the home is back. A home that is up but can't run the queue still
-gives the key to the members, over the link that only they can open. That needs
-its list of them, from its log or `base`. Without a NAS, lose the home, or both of
+from the NAS or the home is back. A home that is up but doesn't run the queue also
+gives the key to a member, over the link that only they can open. That needs
+its list of them, from its log or `base`. All members show the same identity
+there, and one that was removed still has it. So the one that asks says which
+member it is and must ask from that member's address. Home, which may have been
+away when a machine was removed, then asks the others who has a vote. The newest
+list must name the one that asks, and most of the voters in it must have that
+list. Another machine must have it too, which can be home itself, with or without
+a vote. A home that can't take part has no list to compare and does without that.
+This stops a removed machine that runs this program on an intact disk. It doesn't
+stop one whose owner makes it lie: about its ID from a member's address, about its
+list while home's is outdated or gone, or together with another removed one. When
+home's log is gone, one such machine is enough, even if honest members disagree.
+That takes an identity per member
+([#4776](https://github.com/1kuna/mycelium/issues/4776)). Nor does it stop an
+honest machine whose disk was put back to an earlier state, if home's list is as
+old and home doesn't know the newer members. Without a NAS, lose the home, or both of
 those files there, and restart both others, and they wait for the owner, who has
 the key at home or kept a copy.
 
@@ -457,8 +476,12 @@ the new leader's CPU time in those 20 s. Every page was just proven, so it now w
 The time therefore grows with the file and shrinks with a faster disk. Storing
 each set of environment files once halves the file. Do that before another
 machine may take over. On three machines each has a disk of its own, so this has
-to be measured there. If a slow disk still makes it too long, a standby can keep
-that database ready ahead of time.
+to be measured there, and during heavy disk writes. Neither is done yet for this
+version.
+In the latest one, again on one computer whose file system can't clone files, a
+kill at 1.9 GB paused the queue for 10.5 to 13 s and a planned move for 5.3 to
+7.9 s. Don't have a standby prepare that database before it's elected: one that
+did served an outdated page over a confirmed decision.
 
 ### Power cuts and splits
 
