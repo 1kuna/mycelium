@@ -1672,13 +1672,22 @@ func slicesIndex(devices []contract.Device, id string) int {
 // beside it, and applies the job's own wall time. It returns false at
 // worker shutdown when the next worker will adopt the tree.
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
+	done := a.proc.Done()
 	if a.savesSomething() {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
 			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		}
+		a.pubDone = make(chan struct{})
+		// An attempt adopted after exit goes straight to Final without
+		// replacing the previous worker's record of what it was sending.
+		select {
+		case exit := <-done:
+			close(a.pubDone)
+			return exit, true
+		default:
+		}
 		var ctx context.Context
 		ctx, a.pubStop = context.WithCancel(a.ctx)
-		a.pubDone = make(chan struct{})
 		go func() {
 			defer close(a.pubDone)
 			if !w.awaitBound(ctx) {
@@ -1689,7 +1698,6 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			}
 		}()
 	}
-	done := a.proc.Done()
 	sidecars, _ := a.proc.(interface{ SidecarFailure() (string, bool) })
 	var sidecarPoll <-chan time.Time
 	if sidecars != nil {

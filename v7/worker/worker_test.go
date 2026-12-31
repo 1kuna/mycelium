@@ -2970,6 +2970,14 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	h.restart()
 	// The job writes its final save and exits before reconciliation.
 	dir := h.runner.spec(0).Dirs.Checkpoint
+	writeGeneration(t, h, dir, 8, []byte(`{"step": 8}`))
+	sending, err := os.ReadFile(filepath.Join(dir, contract.CheckpointMarker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, contract.CheckpointSending), sending, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	writeGeneration(t, h, dir, 9, []byte(`{"step": 9}`))
 	live.exit(contract.Exit{Code: 0})
 	for deadline := time.Now().Add(5 * time.Second); !h.phase(ref1, contract.PhaseExited)(); time.Sleep(time.Millisecond) {
@@ -2999,10 +3007,16 @@ func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	res, _ := h.api.result()
 	h.api.mu.Lock()
 	saves := h.api.saves
+	log := strings.Join(h.api.logs, "")
 	h.api.mu.Unlock()
 	if !res.Success || len(saves) != 1 || saves[0].Checkpoint.Generation != 9 || saves[0].Session != h.w.session {
 		t.Fatalf("result %+v, saves %+v", res, saves)
 	}
+	notice := "After a worker restart, Mycelium could not verify whether save 8 was kept or how much reached storage. Save 9 was kept."
+	if !slices.Equal(res.CheckpointNotices, []string{notice}) || !strings.Contains(log, notice) {
+		t.Fatalf("restart notice missing from result %q or log %q", res.CheckpointNotices, log)
+	}
+	t.Log(notice)
 }
 
 // A restarted worker resumes the adopted tree's log from the supervisor's

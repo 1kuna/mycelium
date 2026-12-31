@@ -1136,11 +1136,16 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	if d == nil || !d.Save {
 		t.Fatal("yield did not stop with save")
 	}
-	if err := e.complete("m1", "s1", r, false, contract.OutcomePlanned, nil); err != nil {
-		t.Fatal(err)
-	}
+	notice := "Save 1 was not kept."
+	must(t, e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1",
+		Chunks: []contract.LogChunk{{Ref: r, Text: notice}}}))
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: r, Machine: "m1", Session: "s1",
+		Outcome: contract.OutcomePlanned, Released: true, CheckpointNotices: []string{notice}}))
 	e.tick() // publish a plan that includes the pause
 	paused := e.job(j.ID)
+	if !slices.Equal(paused.CheckpointNotices, []string{notice}) {
+		t.Fatalf("paused checkpoint notices = %v", paused.CheckpointNotices)
+	}
 	if paused.State != contract.StatePaused || paused.Losses != 0 || paused.Hold == nil || paused.Hold.Detail != "owner" {
 		t.Fatalf("after yield: %+v", paused)
 	}
@@ -1152,6 +1157,15 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	got := e.job(j.ID)
 	if got.State != contract.StateRunning || next.Attempt != r.Attempt+1 || got.Hold != nil || got.Pause != nil || got.Reason != "" {
 		t.Fatalf("after the next grant: %+v", got)
+	}
+	must(t, e.complete("m1", "s1", next, true, contract.OutcomeAccepted, nil))
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || len(got.CheckpointNotices) != 0 {
+		t.Fatalf("successful retry has state %s and notices %v", got.State, got.CheckpointNotices)
+	}
+	rows, err := e.q.Logs(e.ctx, j.ID, 0)
+	must(t, err)
+	if !slices.ContainsFunc(rows, func(row contract.Log) bool { return row.Attempt == r.Attempt && row.Text == notice }) {
+		t.Fatalf("original attempt notice missing from logs: %v", rows)
 	}
 }
 

@@ -423,7 +423,8 @@ acknowledges it only after the queue has verified its files. Mycelium keeps only
 the newest accepted save for a job. Put finished results in declared `outputs`.
 If a save upload was still pending at exit and did not finish, job status,
 the completion message and the job log say how much reached storage and which
-save the worker could confirm was kept.
+save the worker could confirm was kept. After a restart, the old upload record
+may identify the save without its upload totals.
 
 A queue with a NAS copies every file it stores to the NAS, unfinished jobs'
 newest checkpoints first ([setup](operations.md#keep-a-second-copy-on-a-nas)).

@@ -284,7 +284,7 @@ func TestFinalCheckpointNoticeSaysWhichSaveWasKept(t *testing.T) {
 			queue := &fakeWorkerAPI{b: q.store, current: ref}
 			var api contract.WorkerAPI = queue
 			if tc.loseReply {
-				api = checkpointReplyLost{queue}
+				api = checkpointReplyLost{fakeWorkerAPI: queue, generation: 2}
 			}
 			pub := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
 			if err := pub.Restore(t.Context(), contract.Launch{Resumable: true}); err != nil {
@@ -340,11 +340,74 @@ func TestFinalCheckpointNoticeSaysWhichSaveWasKept(t *testing.T) {
 	}
 }
 
-type checkpointReplyLost struct{ *fakeWorkerAPI }
+func TestFinalCheckpointKeepsNewerSave(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		oldErr  error
+		restart bool
+		notice  string
+	}{
+		{"restart with an unfinished upload", os.ErrNotExist, true,
+			"After a worker restart, Mycelium could not verify whether save 1 was kept or how much reached storage. Save 2 was kept."},
+		{"restart after a confirmed upload", nil, true, ""},
+		{"newer save after a lost reply", context.DeadlineExceeded, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := newQueueSide(t)
+			dir := t.TempDir()
+			ref := contract.AttemptRef{Job: "j", Attempt: 1}
+			queue := &fakeWorkerAPI{b: q.store, current: ref}
+			var api contract.WorkerAPI = queue
+			if errors.Is(tc.oldErr, context.DeadlineExceeded) {
+				api = checkpointReplyLost{fakeWorkerAPI: queue, generation: 1}
+			}
+			p := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
+			if err := p.Restore(t.Context(), contract.Launch{Resumable: true}); err != nil {
+				t.Fatal(err)
+			}
+			save := func(gen int64, payload string, writePayload bool) {
+				t.Helper()
+				content := []byte(payload)
+				name := fmt.Sprintf("generation-%d/state", gen)
+				data, _ := restoreMarker(contract.Launch{Resume: &contract.FileCheckpoint{
+					Generation: gen, Files: contract.FileManifest{name: refOf(content)},
+				}})
+				if writePayload {
+					writeFile(t, filepath.Join(dir, name), content)
+				}
+				writeFile(t, filepath.Join(dir, contract.CheckpointMarker), data)
+			}
+			save(1, "prev", !errors.Is(tc.oldErr, os.ErrNotExist))
+			if err := p.publish(t.Context(), false); !errors.Is(err, tc.oldErr) {
+				t.Fatalf("first publication: %v, want %v", err, tc.oldErr)
+			}
+			save(2, "last", true)
+			if tc.restart {
+				p = NewPublisher(q.t, api, "m", "s2", dir, ref).(*publisher)
+			}
+			if err := p.Final(t.Context()); err != nil || queue.generation() != 2 {
+				t.Fatalf("final publication: %v, generation %d", err, queue.generation())
+			}
+			var want []string
+			if tc.notice != "" {
+				want = []string{tc.notice}
+			}
+			if got := p.CheckpointNotices(); !slices.Equal(got, want) {
+				t.Fatalf("notices = %q, want %q", got, want)
+			}
+			t.Logf("notices: %v", want)
+		})
+	}
+}
+
+type checkpointReplyLost struct {
+	*fakeWorkerAPI
+	generation int64
+}
 
 func (a checkpointReplyLost) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
 	ack, err := a.fakeWorkerAPI.PublishCheckpoint(ctx, p)
-	if err == nil && ack.Accepted && ack.Generation == 2 {
+	if err == nil && ack.Accepted && ack.Generation == a.generation {
 		return contract.CheckpointAck{}, context.DeadlineExceeded
 	}
 	return ack, err
