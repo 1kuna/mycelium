@@ -1317,6 +1317,12 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 func diskRefusal(sample contract.Sample, err error) *contract.Refusal {
 	reading := sample.OutOfDisk("")
 	reading.Need = files.RefusedNeed(err)
+	for _, volume := range sample.Disk {
+		if needed, ok := reading.Need[volume.ID]; ok {
+			reading.Reason = "Last disk reading: " + volume.WriteSpace(needed)
+			break
+		}
+	}
 	reading.Content, reading.ContentBytes = files.RefusedContent(err)
 	if !files.KeptRoom(err) { // the sample may be from before others wrote
 		for id := range reading.Need {
@@ -1343,8 +1349,21 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		w.mu.Lock()
 		refused = diskRefusal(w.sample, err)
 		w.mu.Unlock()
+		if refused.Reason != "" {
+			withReading := *cause
+			withReading.Reason = refused.Reason
+			if cause.Reason != "" {
+				withReading.Reason = cause.Reason + ". " + refused.Reason
+			}
+			cause = &withReading
+		}
 		w.requestSample()
-	} else if !cause.ReservationSuperseded() {
+	} else if cause.ReservationSuperseded() {
+		var admission *ramAdmissionError
+		if errors.As(err, &admission) {
+			refused = &admission.refusal
+		}
+	} else {
 		if cause.Code == contract.CauseMemoryHeadroom {
 			w.mu.Lock()
 			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).OutOfRAM("")
@@ -1472,12 +1491,24 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-	if reason := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
-		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], w.ramEvidence(&mv))
-		return w.refuseRAMLocked(a, reason)
+	if reason, short := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
+		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d host_short_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], short, w.ramEvidence(&mv))
+		err := w.refuseRAMLocked(a, reason)
+		if short > 0 && a.dropped == "" {
+			return &ramAdmissionError{err, mv.Sample.RefusedGrant(reason, short)}
+		}
+		return err
 	}
 	return nil
 }
+
+// ramAdmissionError carries the deciding reading through supervisor cleanup.
+type ramAdmissionError struct {
+	error
+	refusal contract.Refusal
+}
+
+func (e *ramAdmissionError) Unwrap() error { return e.error }
 
 func (w *worker) sharedCUDA(a *attempt) bool {
 	w.mu.Lock()

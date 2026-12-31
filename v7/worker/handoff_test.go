@@ -1531,7 +1531,7 @@ func TestRefusalRefresh(t *testing.T) {
 		logEntered := make(chan struct{})
 		h.api.logEntered = logEntered
 		api.edit = func(r *contract.CheckinReply) {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 1 << 30 })
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3 << 29 })
 			h.w.observe(h.ctx, false) // no room is left for the grant
 			r.Directives = []contract.Directive{start(ref1)}
 		}
@@ -1576,6 +1576,10 @@ func TestRefusalRefresh(t *testing.T) {
 		r, ok := h.report(ref1)
 		if !ok || !r.Cause.ReservationSuperseded() || r.RefusedSequence != before || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before {
 			t.Fatalf("missing refreshed reservation refusal: %+v", api.sent)
+		}
+		if r.Refused == nil || r.Refused.Kind != contract.RefusedAdmission ||
+			r.Refused.Tried["ram"] != 1<<29 || r.Refused.Need["ram"] != 1<<30 || !r.Refused.At.IsZero() || len(r.Refused.Room) != 0 {
+			t.Fatalf("missing evidence from the admitting sample: %+v", r.Refused)
 		}
 	})
 }

@@ -19,6 +19,7 @@ import (
 	"mycelium/v7/learn"
 	"mycelium/v7/localfs"
 	"mycelium/v7/pour"
+	"mycelium/v7/room"
 )
 
 // During a rolling upgrade an older stager reports only the storage class.
@@ -248,6 +249,130 @@ func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 	e.tick()
 	if retry := find(checkin(6), contract.ActStart); retry == nil || retry.Ref.Job != j.ID {
 		t.Fatalf("fresh sample did not retry the original reservation: %+v", retry)
+	}
+}
+
+func TestSupersededHostRAMWaitsForRoom(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	const mib = 1 << 20
+	for _, tc := range []struct {
+		name                       string
+		capacity                   uint64
+		stated, clockStep, restart bool
+	}{
+		{"keep the production capacity guess", 8 * gib, false, false, false},
+		{"try again as soon as more room appears", 9 * gib, true, true, false},
+		{"try an exact fit after the delay", 8 * gib, true, true, false},
+		{"restart before the planner records the wait", 8 * gib, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = pour.New()
+			if tc.stated {
+				e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+					variants, err := cpuVariants(s, ext)
+					variants[0].FirstRunHost = 8 << 30
+					return variants, err
+				}
+			}
+			e.reopen()
+			if tc.restart {
+				e.q.mu.Lock()
+				e.q.planning = true // only explicit ticks may plan before the restart
+				e.q.mu.Unlock()
+			}
+			s := spec("x")
+			s.Class, s.StartWindow = "production", "800ms"
+			j := e.submit(s)
+			inv := inventory
+			inv.RAMBytes, inv.LogicalCPUs = tc.capacity, 1
+			sample := func(sequence, free uint64) contract.Sample {
+				at := e.clock.Now()
+				if tc.clockStep && sequence > 2 {
+					at = at.Add(-time.Hour)
+				}
+				return contract.Sample{At: at, Sequence: sequence, FreeCPUs: 1,
+					Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: free}}}
+			}
+			checkin := func(s contract.Sample, reports ...contract.AttemptReport) contract.CheckinReply {
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: s, Attempts: reports})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reply
+			}
+			offer := func(s contract.Sample) *contract.Directive {
+				checkin(s)
+				e.tick()
+				return find(checkin(s), contract.ActStart)
+			}
+			start := offer(sample(1, 8*gib))
+			if start == nil {
+				t.Fatal("no first grant")
+			}
+			if got := start.Launch.Expected["ram"]; got != 8*gib {
+				t.Fatalf("expected a full-pool grant, got %d bytes", got)
+			}
+			admit := func(d *contract.Directive, s contract.Sample) (string, uint64) {
+				mv := contract.MachineView{Inventory: inv, Sample: s, Running: []contract.RunningAttempt{
+					{Ref: d.Ref, Expected: d.Launch.Expected},
+				}}
+				return room.Refuses(&mv, "", nil, s.At)
+			}
+			if tc.restart {
+				e.clock.Advance(750 * time.Millisecond)
+			} else {
+				e.clock.Advance(100 * time.Millisecond)
+			}
+			read := sample(2, 8*gib-7*mib)
+			cause := contract.ErrLaunchRAM.Cause
+			var short uint64
+			cause.Reason, short = admit(start, read)
+			if short != 7*mib {
+				t.Fatalf("worker admission gave %q, short %d bytes", cause.Reason, short)
+			}
+			evidence := read.RefusedGrant(cause.Reason, short)
+			checkin(read, contract.AttemptReport{Ref: start.Ref, Phase: contract.PhaseRefused,
+				Cause: &cause, RefusedSequence: read.Sequence, Refused: &evidence})
+			if tc.restart {
+				e.clock.Advance(100 * time.Millisecond)
+				e.reopen()
+				e.tick()
+				if got := e.stored(j.ID); got.State != contract.StateQueued {
+					t.Fatalf("the first tick after restart expired the RAM retry: %s (%s)", got.State, got.Diagnostic)
+				}
+				return
+			}
+			if retry := offer(sample(2, 8*gib+7*mib)); retry != nil {
+				t.Fatal("regranted before the refused sequence was replaced")
+			}
+			for i, free := range []uint64{8 * gib, 8*gib - 2*mib, min(tc.capacity, 8*gib+2*mib)} {
+				e.clock.Advance(100 * time.Millisecond)
+				if retry := offer(sample(uint64(3+i), free)); retry != nil {
+					t.Fatalf("regranted on a slight change in room: %+v", retry)
+				}
+			}
+			if got := e.job(j.ID); got.Hold == nil || got.Hold.Code != contract.ReasonWaitingForRoom ||
+				got.Hold.Next != "wait for Mycelium to retry the launch" || got.Losses != 0 {
+				t.Fatalf("didn't explain the RAM retry: %+v", got.Hold)
+			}
+			if got := e.stored(j.ID); got.StartWait == nil {
+				t.Fatal("the RAM retry used up the production start window")
+			}
+			free := uint64(8*gib + 7*mib)
+			if tc.capacity == 8*gib {
+				free = 8 * gib
+				e.clock.Advance(time.Second)
+			}
+			retry := offer(sample(6, free))
+			if retry == nil || retry.Launch.Expected["ram"] != 8*gib {
+				t.Fatalf("didn't retry with the original grant once it could fit: %+v", retry)
+			}
+			if why, _ := admit(retry, sample(7, 8*gib)); why != "" {
+				t.Fatalf("the retry didn't fit exactly: %s", why)
+			}
+		})
 	}
 }
 
@@ -1084,7 +1209,8 @@ func TestDiskThatCantBeFreed(t *testing.T) {
 	if len(store.entries) != 2 {
 		t.Error("evicted an idle file for a request it could not meet")
 	}
-	if h := e.job(large.ID).Hold; h == nil || !strings.Contains(h.Detail, "can free only 4.0 GiB") {
+	if h := e.job(large.ID).Hold; h == nil || !strings.Contains(h.Detail, "can free only 4.0 GiB") ||
+		!strings.Contains(h.Detail, "with 900.0 GiB free and 46.6 GiB held back for the system") {
 		t.Errorf("the job waits without saying why: %+v", h)
 	}
 	submit(3 * gib)

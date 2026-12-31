@@ -549,7 +549,7 @@ func TestJobPriorityCLI(t *testing.T) {
 	}
 	dir := project(t)
 	t.Chdir(dir)
-	adapter := "project: example\nentries:\n  report:\n    job_priority: urgent\n    run: {command: [true]}\n"
+	adapter := "project: example\nentries:\n  report:\n    class: test\n    priority: urgent\n    run: {command: [true]}\n"
 	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(adapter), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -561,7 +561,7 @@ func TestJobPriorityCLI(t *testing.T) {
 		}
 		out, stderr, code := runCLI(t, url, "", args...)
 		j := f.jobs[strings.TrimSpace(out)]
-		if code != 0 || j == nil || j.Spec.JobPriority != level {
+		if code != 0 || j == nil || j.Spec.JobPriority != level || j.Spec.Class != "test" || j.Spec.Priority != "" {
 			t.Fatalf("entry priority %s: exit %d, %s %s", level, code, out, stderr)
 		}
 	}

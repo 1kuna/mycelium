@@ -172,12 +172,18 @@ type PipelineStage struct {
 	IdleTimeout string            `json:"idle_timeout,omitempty" yaml:"idle_timeout,omitempty"`
 }
 
+// FoldAuthoredAdvanced lowers stage settings while preserving the submitted
+// stage priority for keyed replays. Residents use the parent's schedule.
+func (stage *PipelineStage) FoldAuthoredAdvanced() error {
+	return stage.Job.foldAuthoredAdvanced()
+}
+
 // residentSpec derives the process that will actually run for a stage.
 // Both advice and admission use the parent schedule and the same mailbox.
 func (stage *PipelineStage) residentSpec(parent *Spec, field string) (Spec, error) {
 	s := stage.Job
 	s.Project, s.Priority, s.Class, s.JobPriority = parent.Project, parent.Priority, parent.Class, parent.JobPriority
-	err := s.FoldAdvanced(nil)
+	err := s.foldAdvanced(nil, false)
 	if parent.Logs == "none" {
 		s.Logs = "none"
 	}
