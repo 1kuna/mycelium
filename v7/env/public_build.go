@@ -409,7 +409,16 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			err = errors.Join(err, cleanup)
 		}
 	}()
-	m, err = c.installPublic(ctx, req, logs, resolved, stage)
+	if err := os.MkdirAll(stage, 0700); err != nil {
+		return marker{}, publicStep("could not create the wheel build folder", err, ctx)
+	}
+	// uv writes physical paths into launchers. Install and relocate from the
+	// same spelling even if the configured cache lives behind a symlink.
+	installRoot, err := filepath.EvalSymlinks(stage)
+	if err != nil {
+		return marker{}, publicStep("could not resolve the wheel build folder", err, ctx)
+	}
+	m, err = c.installPublic(ctx, req, logs, resolved, installRoot)
 	if err != nil {
 		return marker{}, false, publicStep("could not build a verified wheel image", err, ctx)
 	}
@@ -435,7 +444,7 @@ func (c *Cache) buildPublic(ctx context.Context, req contract.EnvRequest, logs i
 			return marker{}, false, publicStep("could not retain selected wheels", err, ctx)
 		}
 	}
-	image := filepath.Join(stage, "image")
+	image := filepath.Join(installRoot, "image")
 	if err := normalizeImageLinks(ctx, image); err != nil {
 		return marker{}, false, publicStep("could not publish a verified wheel image", err, ctx)
 	}
@@ -567,9 +576,6 @@ func (c *Cache) resolveRegistry(ctx context.Context, req contract.EnvRequest, lo
 
 func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs io.Writer, resolved wheelPlan, stage string) (marker, error) {
 	r := req.Recipe
-	if err := os.MkdirAll(stage, 0700); err != nil {
-		return marker{}, err
-	}
 
 	// The only directory that will be published. Recipe text, uv's
 	// unverified cache, reports and download scratch stay outside it.
