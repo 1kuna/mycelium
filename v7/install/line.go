@@ -216,9 +216,9 @@ main() {
 os=$(uname -s | tr A-Z a-z); arch=$(uname -m)
 case $arch in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
 case $os/$arch in
-` + cases + `  darwin/amd64) echo "Intel Macs can't attach. It needs a Mac with Apple silicon, or a Linux computer." >&2; exit 1 ;;
+` + cases + `  darwin/amd64) echo "Intel Macs can't attach because Mycelium needs a Mac with Apple silicon or a supported Linux computer." >&2; exit 1 ;;
   linux/amd64|linux/arm64|darwin/arm64) echo "` + unavailable + `" >&2; exit 1 ;;
-  *) echo "Mycelium doesn't run on $os/$arch. It needs Linux or a Mac with Apple silicon." >&2; exit 1 ;;
+  *) echo "Mycelium needs Linux or a Mac with Apple silicon and doesn't run on $os/$arch." >&2; exit 1 ;;
 esac
 dir=$(mktemp -d "$HOME/.myce.XXXXXX"); trap 'rm -rf "$dir"' EXIT; trap 'exit 130' INT TERM
 echo "Getting Mycelium from your hub..." >&2
