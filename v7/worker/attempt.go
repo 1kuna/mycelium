@@ -1689,7 +1689,8 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 				return
 			}
 			var first time.Time
-			delay := min(time.Minute, w.finalSaveGrace(a))
+			_, refusalGrace := w.finalSaveGrace(a)
+			delay := min(time.Minute, refusalGrace)
 			ctx = files.WithCheckpointRefusal(ctx, func(api *contract.APIError) {
 				message := ""
 				if api == nil {
@@ -1999,31 +2000,34 @@ func (w *worker) publishFinal(a *attempt, result *contract.AttemptResult) bool {
 	if !w.awaitBound(a.ctx) {
 		return false
 	}
-	limit := w.finalSaveGrace(a)
-	if !a.launch.Resumable {
-		limit = max(result.Run/2, w.currentPeriod())
+	ctx := a.ctx
+	publish := func() error {
+		return w.finalWithin(a, max(result.Run/2, w.currentPeriod()))
 	}
-	ctx, stop := w.watchFinalUpload(a.ctx, limit)
-	defer stop()
+	if a.launch.Resumable {
+		quiet, refusal := w.finalSaveGrace(a)
+		watched, stop := w.watchFinalUpload(ctx, quiet, min(refusal, 2*contract.IdlePeriod))
+		defer stop()
+		ctx = watched
+		publish = func() error { return a.pub.Final(watched) }
+	}
 	requeues := result.Outcome == contract.OutcomePlanned || result.Outcome == contract.OutcomeHostFault
-	var blocked *contract.APIError
-	ctx = files.WithCheckpointRefusal(ctx, func(api *contract.APIError) { blocked = api })
 	for {
-		err := w.retryContext(ctx, a, func() error {
-			err := a.pub.Final(ctx)
-			var api *contract.APIError
-			if errors.As(err, &api) && (api.Code == contract.CodeFileStoreCapacity ||
-				api.Code == contract.CodeFileStoreUnavailable || api.Code == contract.CodeFileStaysHome) {
-				blocked = api
-			}
-			return err
-		})
+		err := w.retryContext(ctx, a, publish)
+		var blocked *contract.APIError
 		switch {
 		case err == nil:
+		case errors.Is(err, errNotWorthSending):
+			log.Printf("worker: %v: sending its save takes longer than the %v it ran here; it goes on from the save before", a.ref, result.Run.Round(time.Second))
 		case errors.Is(context.Cause(ctx), errFinalUploadIdle):
-			log.Printf("worker: %v: final save made no progress for %v; going on from the last accepted save", a.ref, limit)
-			if requeues && result.Cause != nil && blocked != nil {
-				cause := *result.Cause
+			log.Printf("worker: %v: final save made no progress; going on from the last accepted save", a.ref)
+		case errors.As(context.Cause(ctx), &blocked) && a.ctx.Err() == nil:
+			log.Printf("worker: %v: final checkpoint was not accepted: %v; going on from the last accepted save", a.ref, blocked)
+			if requeues {
+				cause := contract.Cause{Operation: "checkpoint", Class: "host", Code: contract.CauseCheckpointRefused}
+				if result.Cause != nil {
+					cause = *result.Cause
+				}
 				if cause.DetailCode == "" {
 					cause.DetailCode = blocked.Code
 				}
@@ -2061,35 +2065,70 @@ func (w *worker) publishFinal(a *attempt, result *contract.AttemptResult) bool {
 
 var errFinalUploadIdle = errors.New("the final save stopped making progress")
 
-// finalSaveGrace uses the cooperative stop allowance for publishing a
-// final save after a resumable process exits.
-func (w *worker) finalSaveGrace(a *attempt) time.Duration {
-	grace := contract.FirstSaveGrace
-	if a.launch.SaveTime > 0 {
-		grace = 2 * a.launch.SaveTime
+var errNotWorthSending = errors.New("the save is not worth sending")
+
+// finalWithin gives a whole-program save a window while the queue answers.
+// If the queue was silent during the window, the worker gives it another.
+func (w *worker) finalWithin(a *attempt, limit time.Duration) error {
+	ctx, cancel := context.WithCancelCause(a.ctx)
+	defer cancel(nil)
+	go func() {
+		for {
+			began := w.clock.Now()
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.clock.After(limit):
+			}
+			if w.answered.Load() > began.UnixNano() {
+				cancel(errNotWorthSending)
+				return
+			}
+		}
+	}()
+	err := a.pub.Final(ctx)
+	if err != nil && errors.Is(context.Cause(ctx), errNotWorthSending) {
+		return errNotWorthSending
+	}
+	return err
+}
+
+// finalSaveGrace gives slow or silent saves at least the first-save window.
+// An explicit storage refusal keeps the shorter cooperative stop allowance.
+func (w *worker) finalSaveGrace(a *attempt) (quiet, refusal time.Duration) {
+	measured := 2 * a.launch.SaveTime
+	quiet, refusal = max(contract.FirstSaveGrace, measured), measured
+	if refusal <= 0 {
+		refusal = contract.FirstSaveGrace
 	}
 	w.mu.Lock()
 	if a.stop != nil && a.stop.grace > 0 {
-		grace = a.stop.grace
+		quiet, refusal = max(quiet, a.stop.grace), a.stop.grace
 	}
 	w.mu.Unlock()
 	if cap := a.launch.CheckpointGrace; cap > 0 {
-		grace = min(grace, cap)
+		quiet, refusal = min(quiet, cap), min(refusal, cap)
 	}
-	return grace
+	return quiet, refusal
 }
 
 // watchFinalUpload counts new offsets while the worker prepares and sends
 // files. While the queue is deciding, check-ins distinguish a live queue
 // making second copies from a silent queue.
-func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (context.Context, func()) {
+func (w *worker) watchFinalUpload(parent context.Context, limit, refusalGrace time.Duration) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	var mu sync.Mutex
 	last := w.clock.Now()
-	// The worker can switch back to the idle cadence during the request.
-	publishGap := max(limit, 2*max(w.currentPeriod(), contract.IdlePeriod))
 	var publishingSince time.Time
-	phaseChanged := make(chan struct{}, 1)
+	var blocked *contract.APIError
+	var refusedAt time.Time
+	changed := make(chan struct{}, 1)
+	wake := func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
 	offsets := map[string]int64{}
 	go func() {
 		for {
@@ -2101,10 +2140,15 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 				if heard.Before(publishingSince) {
 					heard = publishingSince
 				}
-				wait = publishGap - now.Sub(heard)
+				wait = limit - now.Sub(heard)
+			}
+			var cause error = errFinalUploadIdle
+			if blocked != nil {
+				wait = min(wait, refusalGrace-now.Sub(refusedAt))
+				cause = blocked
 			}
 			if wait <= 0 {
-				cancel(errFinalUploadIdle)
+				cancel(cause)
 				mu.Unlock()
 				return
 			}
@@ -2114,7 +2158,7 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 			case <-ctx.Done():
 				return
 			case <-due:
-			case <-phaseChanged:
+			case <-changed:
 			}
 		}
 	}()
@@ -2128,16 +2172,23 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 			last = last.Add(now.Sub(publishingSince))
 			publishingSince = time.Time{}
 		}
-		select {
-		case phaseChanged <- struct{}{}:
-		default:
+		wake()
+	})
+	upload = files.WithCheckpointRefusal(upload, func(api *contract.APIError) {
+		mu.Lock()
+		defer mu.Unlock()
+		if blocked == nil && api != nil {
+			refusedAt = w.clock.Now()
+			wake()
 		}
+		blocked = api
 	})
 	return files.WithUploadProgress(upload, func(file string, offset int64) {
 		mu.Lock()
 		defer mu.Unlock()
 		if offset > offsets[file] {
 			offsets[file], last = offset, w.clock.Now()
+			blocked = nil
 		}
 	}), func() { cancel(nil) }
 }
