@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -44,36 +45,49 @@ func darwinRemoveAttempt(string) error {
 	return fmt.Errorf("Darwin attempt removal requires macOS")
 }
 
-func newHost(cfg Config) (host, error) {
+func protectWorker() error {
 	// A same-user job must not read the token from this process's memory
 	// or environment through /proc. Exec makes children dumpable again.
-	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+	return unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
+}
+
+func newHost(ctx context.Context, cfg Config) (host, error) {
+	if err := protectWorker(); err != nil {
 		return nil, err
 	}
-	m := sandboxMode()
-	h := linuxHost{enforcer: m.enforcer, tool: m.tool, probePidfd: checkPidfd}
+	h := linuxHost{probePidfd: checkPidfd}
 	if cfg.Slice != "" {
-		slice, err := setupSlice(cfg.Slice)
+		slice, err := setupSlice(ctx, cfg.Slice)
 		if err != nil {
 			return nil, err
 		}
 		h.slice = slice
 	}
+	select {
+	case <-detectSandbox():
+		h.enforcer, h.tool = hostSandbox.enforcer, hostSandbox.tool
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return h, nil
 }
 
-// WorkerSlice resolves the configured slice once, so the runner and the
-// probe see the same cgroup: the installed unit's name becomes the cgroup of
-// the jobs unit beside it, and a path systemd prints becomes one under
-// /sys/fs/cgroup. Left unresolved, the probe read the unit name as a path
-// and reported the worker's memory as uncontained.
+func custodyHost(cfg Config) host { return linuxHost{slice: WorkerSlice(cfg.Slice)} }
+
+// WorkerSlice finds the jobs cgroup from the running worker's own unit.
+// Reading it needs no service manager and creates no new cgroups.
 func WorkerSlice(configured string) string {
 	if isUnit(configured) {
-		group, err := jobsGroup(configured)
+		self, err := ownCgroup()
 		if err != nil {
-			return configured // the runner reports why it can't use it
+			return ""
 		}
-		configured = group
+		for ; self != cgroupRoot && within(cgroupRoot, self); self = filepath.Dir(self) {
+			if filepath.Base(self) == configured {
+				return filepath.Join(filepath.Dir(self), contract.JobsUnit(configured))
+			}
+		}
+		return ""
 	}
 	if configured != "" && !strings.HasPrefix(configured, cgroupRoot+"/") {
 		configured = filepath.Join(cgroupRoot, configured)
@@ -85,7 +99,22 @@ type mode struct{ enforcer, tool string }
 
 // sandboxMode is decided once per worker process: bubblewrap when it can
 // create namespaces here, else Landlock when the kernel has it, else none.
-var sandboxMode = sync.OnceValue(func() mode {
+var hostSandbox mode
+var detectSandbox = sync.OnceValue(func() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		hostSandbox = probeSandbox()
+		close(done)
+	}()
+	return done
+})
+
+func sandboxMode() mode {
+	<-detectSandbox()
+	return hostSandbox
+}
+
+func probeSandbox() mode {
 	if bwrap, err := exec.LookPath("bwrap"); err == nil && probeBubblewrap(bwrap) == nil {
 		return mode{"bwrap", bwrap}
 	}
@@ -95,10 +124,12 @@ var sandboxMode = sync.OnceValue(func() mode {
 		}
 	}
 	return mode{}
-})
+}
 
 func probeBubblewrap(bwrap string) error {
-	cmd := exec.Command(bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
 	cmd.Env = []string{}
 	return cmd.Run()
 }

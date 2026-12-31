@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,24 @@ import (
 
 	"mycelium/v7/contract"
 )
+
+func TestLaunchCheckCancelsWaitingForSystemctl(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\nexec /bin/sleep 4\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	r := &Runner{cfg: Config{Slice: "myce-worker.service"}}
+	start := time.Now()
+	if err := r.CheckLaunch(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CheckLaunch: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("cancel waited %s for systemctl", elapsed)
+	}
+}
 
 func coreCookie(pid int) (uint64, error) {
 	var cookie uint64
