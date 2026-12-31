@@ -281,11 +281,13 @@ func TestDevWaitingJobMakesRoomOnQueueDisk(t *testing.T) {
 	defer n.Close()
 	data := strings.Repeat("a", 4<<20)
 	ref := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(data))), SizeBytes: int64(len(data))}
-	blob := filepath.Join("blobs", ref.SHA256[:2], ref.SHA256)
+	idleData := strings.Repeat("b", len(data))
+	idle := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(idleData))), SizeBytes: int64(len(idleData))}
+	idleBlob := filepath.Join("blobs", idle.SHA256[:2], idle.SHA256)
 	const total = 200 << 30
 	disk := func(string) (uint64, uint64, error) {
 		free := files.Floor(total) + (64 << 20)
-		if _, err := os.Stat(filepath.Join(root, blob)); os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(root, idleBlob)); os.IsNotExist(err) {
 			free += uint64(len(data))
 		}
 		return free, total, nil
@@ -294,6 +296,7 @@ func TestDevWaitingJobMakesRoomOnQueueDisk(t *testing.T) {
 	n.cold = n.store.WithColdTier(share, "", 1, n.Queue, coldClock, nil)
 	n.cold.WorkerTarget = n.Queue.ColdTarget
 	must(n.Blobs.Put(ctx, strings.NewReader(data), ref))
+	must(n.Blobs.Put(ctx, strings.NewReader(idleData), idle))
 	srv := httptest.NewServer(n.HandlerWith(opts))
 	defer srv.Close()
 	c, err := client.New(client.Config{Queue: srv.URL, Token: opts.Token})
@@ -315,7 +318,7 @@ func TestDevWaitingJobMakesRoomOnQueueDisk(t *testing.T) {
 		}
 	}()
 	// Two 4 MiB staging copies plus scratch require 66 MiB. Ephemeral
-	// staging means the worker must fetch the input after demotion.
+	// staging means the worker needs both copies while the input stays local.
 	job, err := c.Submit(ctx, contract.Spec{
 		Name: "scratch", Project: "test", WorkerData: contract.WorkerDataEphemeral,
 		Files: contract.FileManifest{"input": ref},
@@ -352,10 +355,10 @@ func TestDevWaitingJobMakesRoomOnQueueDisk(t *testing.T) {
 	if job.State != contract.StateSucceeded || n.Queue.ColdTarget() != 0 {
 		t.Fatalf("after demotion: state %s, reason %s, target %d", job.State, job.Reason, n.Queue.ColdTarget())
 	}
-	if _, err := os.Stat(filepath.Join(root, blob)); !os.IsNotExist(err) {
-		t.Fatalf("hot copy: %v", err)
+	if _, err := os.Stat(filepath.Join(root, idleBlob)); !os.IsNotExist(err) {
+		t.Fatalf("idle copy: %v", err)
 	}
-	must(c.Get(ctx, ref, filepath.Join(work, "read-back")))
+	must(c.Get(ctx, idle, filepath.Join(work, "read-back")))
 	t.Log("command succeeded and the retained file read back from the share")
 }
 
