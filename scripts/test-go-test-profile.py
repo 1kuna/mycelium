@@ -2,6 +2,7 @@
 Gate and test runs keep the shared Go build cache bounded (#2655) and report
 test cost: slowest tests and, on Linux, each package's disk writes (#3352)."""
 import fcntl
+import json
 import os
 import re
 from pathlib import Path
@@ -427,6 +428,43 @@ func TestSlow(t *testing.T) { time.Sleep(300 * time.Millisecond) }
 
 
 class GateTestCostTests(unittest.TestCase):
+    def test_piece_requires_one_result_per_assigned_package(self):
+        parser = Path(__file__).with_name('gate-test-output.py')
+        pkg = 'mycelium/example'
+        start = {'Action': 'start', 'Package': pkg}
+        end = {'Action': 'pass', 'Package': pkg}
+        empty = {'Action': 'skip', 'Package': 'mycelium/empty'}
+        test_pass = dict(end, Test='TestExample')
+        with tempfile.TemporaryDirectory() as folder:
+            packages = Path(folder) / 'packages.json'
+            report = Path(folder) / 'failures.txt'
+            env = dict(os.environ, GATE_FAILURE_REPORT=str(report))
+            events = [start, test_pass, end, dict(start, Package='mycelium/empty'), empty]
+            for name, stream, want_error in [
+                ('complete', events, ''),
+                ('missing', events[:-1], 'mycelium/empty: expected one package run'),
+                ('repeat', events + [start, end], 'mycelium/example: expected one package run'),
+                ('wrong package', events + [dict(end, Package='mycelium/extra')],
+                 'mycelium/extra: expected one package run'),
+                ('failed test', [start, dict(test_pass, Action='fail'), dict(end, Action='fail'), *events[3:]],
+                 'mycelium/example: failed (TestExample)'),
+            ]:
+                with self.subTest(name=name):
+                    packages.unlink(missing_ok=True)
+                    report.unlink(missing_ok=True)
+                    proof = subprocess.run(
+                        [sys.executable, parser, '--package-report', packages, './example', './empty'],
+                        input='\n'.join(map(json.dumps, stream)), env=env,
+                        capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proof.returncode, bool(want_error), proof.stderr)
+                    if want_error:
+                        self.assertIn(want_error, report.read_text())
+                        self.assertFalse(packages.exists())
+                    else:
+                        data = json.loads(packages.read_text())
+                        self.assertEqual(data[pkg]['tests'], {'TestExample': 'pass'})
+                        self.assertEqual(data['mycelium/empty']['result'], 'skip')
+
     def test_unwritable_step_summary_keeps_test_verdict_and_failure_report(self):
         parser = Path(__file__).with_name('gate-test-output.py')
         with tempfile.TemporaryDirectory() as folder:
