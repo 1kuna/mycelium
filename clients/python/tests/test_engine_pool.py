@@ -114,6 +114,34 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(limited, pool.turns)
 
 
+class VisionRelayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_image_turn_admission_uses_native_count(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        picture = dict(type="image_url", image_url=dict(url="data:image/png;base64,AA=="))
+        body = dict(messages=[dict(role="user", content=[picture])])
+        seen = []
+
+        async def props(request):
+            return web.json_response({"modalities": {"vision": True}})
+
+        async def count(request):
+            seen.append(await request.json())
+            return web.json_response({"object": "response.input_tokens", "input_tokens": 576})
+
+        app = web.Application()
+        app.router.add_get("/props", props)
+        app.router.add_post("/v1/chat/completions/input_tokens", count)
+        async with TestClient(TestServer(app)) as client:
+            url = str(client.make_url("/")).rstrip("/")
+            self.assertEqual(await relay.count_image(client.session, url, {}, body, object()), (200, 576))
+        self.assertEqual(seen, [body])
+        picture["image_url"]["url"] = "https://example.invalid/image.png"
+        self.assertEqual(relay.invalid_media(body)[0], "invalid_image")
+
+
+
 class UsageTests(unittest.TestCase):
     def test_missing_server_reports_usage(self):
         for remainder in ([], ["--"]):

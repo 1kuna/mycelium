@@ -29,6 +29,42 @@ def gateway_tls(chain):
 
 # Draft and batch tokens beyond the counted ones.
 MARGIN = 4096
+IMAGE_UNSUPPORTED = "This model does not support image input."
+INLINE_IMAGES = "Send images as base64 image data URLs."
+
+
+def media_parts(body):
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            yield from (part for part in content if isinstance(part, dict))
+
+
+def has_image(body):
+    return any(part.get("type") == "image_url" for part in media_parts(body))
+
+
+def invalid_media(body):
+    for part in media_parts(body):
+        kind = part.get("type")
+        if kind in ("input_audio", "input_video", "video_url"):
+            return "unsupported_media", "This gateway accepts text and inline images."
+        if kind == "image_url":
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else None
+            if isinstance(url, str):
+                header, _, data = url.partition(",")
+                if header.startswith("data:image/") and header.endswith(";base64") and data:
+                    continue
+            return "invalid_image", INLINE_IMAGES
+
+
+def image_error(code, message):
+    return json.dumps({"error": {"code": code, "message": message}}).encode()
+
 
 
 class Turn:
@@ -113,19 +149,48 @@ async def count(session, engine, headers, body):
         return 200, len((await response.json())["tokens"])
 
 
+async def count_image(session, engine, headers, body, pool):
+    async with session.get(engine + "/props", headers=headers, allow_redirects=False) as response:
+        if response.status == 200 and response.content_type == "application/json":
+            if (await response.json()).get("modalities", {}).get("vision") is not True:
+                return 422, image_error("image_unsupported", IMAGE_UNSUPPORTED)
+        else:
+            return 422, image_error("image_unsupported", IMAGE_UNSUPPORTED)
+    if pool is None:
+        return 200, None
+    # The regular renderer returns a media placeholder, not the image's
+    # token count. Use the native counter with the same body.
+    async with session.post(engine + "/v1/chat/completions/input_tokens", headers=headers, json=body,
+                            allow_redirects=False) as response:
+        if response.status != 200:
+            return response.status, await response.read()
+        reply = await response.json()
+        tokens = reply.get("input_tokens")
+        if reply.get("object") == "response.input_tokens" and type(tokens) is int and tokens > 0:
+            return 200, tokens
+        return 422, image_error("invalid_image", "The engine could not count this image prompt.")
+
+
 async def complete(session, ws, engine, headers, request, pool):
     request_id = request["id"]
     body = request["body"]
     turn = None
     try:
-        if pool is not None:
+        if problem := invalid_media(body):
+            status, prompt = 400, image_error(*problem)
+        elif has_image(body):
+            status, prompt = await count_image(session, engine, headers, body, pool)
+        elif pool is not None:
             status, prompt = await count(session, engine, headers, body)
-            if status != 200:
-                # The completion would refuse the same body.
-                await ws.send_json({"id": request_id, "status": status, "stream": False})
-                await ws.send_bytes(request_id.to_bytes(8, "big") + prompt)
-                await ws.send_json({"id": request_id, "done": True})
-                return
+        else:
+            status, prompt = 200, None
+        if status != 200:
+            # The completion would refuse the same body.
+            await ws.send_json({"id": request_id, "status": status, "stream": False})
+            await ws.send_bytes(request_id.to_bytes(8, "big") + prompt)
+            await ws.send_json({"id": request_id, "done": True})
+            return
+        if pool is not None:
             limit = body.get("max_completion_tokens") or body.get("max_tokens")
             turn = Turn(prompt, limit if isinstance(limit, int) and limit > 0 else None, pool.window)
             await pool.admit(turn)

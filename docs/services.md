@@ -81,6 +81,32 @@ window above the verified limit returns HTTP 422 with `error.max_context`.
 - **Reasoning:** set `reasoning_effort` to `none` to disable reasoning, or
   to `low`, `high` or `xhigh`.
 
+### Image input
+
+For a deployment that lists `"image"` in `input_modalities`, send each
+image as an inline base64 data URL in a user message. A Chat Completions
+message can include both text and image parts.
+
+```json
+{
+  "role": "user",
+  "content": [
+    {"type": "text", "text": "Read the text in this image."},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BASE64_DATA"}}
+  ]
+}
+```
+
+Codex uses `input_image` with a string `image_url` on the agent or picker
+Responses endpoint. Run picker `--setup` again after adding a vision alias,
+then refresh the provider's model list. Images count toward the request
+limit and the engine's context. A text-only engine returns
+`image_unsupported`. Send the image bytes in the request.
+
+Audio would need a compatible model and audio projector, bounds on
+duration and decoded samples, and audio translation and token accounting
+along the Responses path.
+
 ### Readiness
 
 An ordinary chat for an unloaded model requests an engine through the
@@ -594,6 +620,11 @@ load it. Check `GET /v1/deployments` for readiness.
 Use public GGUF repositories from Qwen, ggml-org or HuggingFaceTB. Omit
 `quantization` when the revision offers one eligible selection. The gateway
 accepts top-level single files and complete numbered shards with LFS digests.
+When the revision ships a top-level GGUF projector (`mmproj*.gguf`), the
+gateway stages it alongside the weights, budgets its memory and calibrates
+image prefill when the engine reports vision support. Use a new alias to
+enable vision for a revision previously deployed as text-only.
+
 The assigned worker stages the selected files in its verified snapshot
 cache and checks the digest of its fixed llama.cpp build for Metal on
 Apple silicon, Linux CUDA on arm64 or Linux SYCL on amd64. Include a target

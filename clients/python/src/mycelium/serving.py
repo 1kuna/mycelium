@@ -22,7 +22,7 @@ from aiohttp import web, WSMsgType
 from .checkpoint import _atomic_local
 from .gguf import Refusal
 from .client import APIError, Client, ModelNotLoadedError, REQUEST_ERRORS, TERMINAL, _queue_timestamp, environment_files
-from .relay import timeout
+from .relay import invalid_media, timeout
 
 
 DEFAULT_IDLE_SECONDS = 2 * 60 * 60
@@ -1556,6 +1556,9 @@ async def request_turn_capacity(pools, lock, load, workflow):
 async def serve(request, body, pools, lock, load):
     if any(pool.closing for pool in pools):
         return unavailable()
+    if media_error := invalid_media(body):
+        code, message = media_error
+        return error(400, message, code=code)
     pins = request.headers.getall("X-Mycelium-Resident-Only", [])
     workflows = request.headers.getall(WORKFLOW_HEADER, [])
     if len(workflows) > 1:

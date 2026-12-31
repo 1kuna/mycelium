@@ -18,4 +18,6 @@ In Python, import `Workflow` from `mycelium.workflow`. Use `async with Workflow.
 
 For long prompts, set `context` to the total window including tools and replies. A 422 `context_capacity` gives the verified maximum in `max_context`. During a drain, keep the scope and model name. Unpinned turns can use another ready engine for the alias.
 
+If the alias lists `"image"` in `input_modalities` in `GET /v1/deployments`, attach pictures in Codex or send inline base64 `image_url` parts in Chat Completions. Rerun picker `--setup` and refresh the provider after adding a vision model. [Image input](https://github.com/1kuna/mycelium/blob/main/docs/services.md#image-input)
+
 While a scope is open, use `await asyncio.to_thread(client.run_command, command, **options)` for blocking project work so lease renewal continues. Keep gateway and queue credentials on the coordinator.

@@ -30,7 +30,8 @@ def entry(row):
               if {"chat", "tools", "stream"}.issubset(profile["features"])
               for feature in profile["features"] if feature.startswith("reasoning-")}
     supported = [dict(effort=e, description=e.title()) for e in EFFORTS if e in levels]
-    model = catalog_entry(row["model"], session_window(row, None), supported)
+    model = catalog_entry(row["model"], session_window(row, None), supported,
+                          vision="image" in row.get("input_modalities", ()))
     if supported:
         model["default_reasoning_level"] = supported[-1]["effort"]
     return model
@@ -167,7 +168,9 @@ def setup(home, port, models):
         config_path.write_text(tomli_w.dumps(config))
     elif provider["base_url"] != tomllib.loads(config_path.read_text())["model_providers"]["mycelium"]["base_url"]:
         raise ValueError("Use the original port or a new dedicated Codex home.")
-    flags = shlex.join(["-c", 'model_provider="mycelium"', "-c", f"model_catalog_json={json.dumps(str(path))}"])
+    vision = any("image" in model.get("input_modalities", ()) for model in models)
+    flags = shlex.join(["-c", 'model_provider="mycelium"', "-c", f"model_catalog_json={json.dumps(str(path))}",
+                        "-c", f"features.view_image={str(vision).lower()}"])
     return dict(driver="codex", displayName="Mycelium", enabled=True,
                 config=dict(binaryPath=shutil.which("codex"), homePath=str(home), launchArgs=flags))
 
