@@ -1593,7 +1593,11 @@ func TestRunShowsPathMappingForShellArguments(t *testing.T) {
 	if err := os.WriteFile(input, []byte("input\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	log := filepath.Join(t.TempDir(), "worker.log")
+	logDir := filepath.Join(t.TempDir(), "logs")
+	if err := os.Mkdir(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(logDir, "worker.log")
 	script := `cat "$1" > "` + log + `"`
 	for _, mode := range []string{"--resolve", "--id-only"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1608,8 +1612,8 @@ func TestRunShowsPathMappingForShellArguments(t *testing.T) {
 			if want := fmt.Sprintf("Worker path: %q becomes %q", input, "input data.txt"); code != 0 || !strings.Contains(diagnostic, want) {
 				t.Fatalf("exit %d, diagnostic %q; want %q", code, diagnostic, want)
 			}
-			if !strings.Contains(diagnostic, "Paths in inline text run as written") {
-				t.Fatalf("missing inline path notice in %q", diagnostic)
+			if want := fmt.Sprintf("Worker path: %q becomes %q", log, "outside-logs/worker.log"); !strings.Contains(diagnostic, want) {
+				t.Fatalf("diagnostic %q; want %q", diagnostic, want)
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -1626,19 +1630,22 @@ func TestRunShowsPathMappingForShellArguments(t *testing.T) {
 				t.Fatal(err)
 			}
 			argv := program(&spec)
-			if want := []string{"sh", "-c", script, "sh", "input data.txt"}; !slices.Equal(argv, want) {
+			if want := []string{"sh", "-c", `cat "$1" > outside-logs/worker.log`, "sh", "input data.txt"}; !slices.Equal(argv, want) {
 				t.Fatalf("worker command %q; want %q", argv, want)
 			}
 			if mode == "--id-only" {
 				cmd := exec.Command(argv[0], argv[1:]...)
 				cmd.Dir = t.TempDir()
+				if err := os.Mkdir(filepath.Join(cmd.Dir, "outside-logs"), 0755); err != nil {
+					t.Fatal(err)
+				}
 				if err := os.WriteFile(filepath.Join(cmd.Dir, "input data.txt"), []byte("input\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("run worker command: %v: %s", err, out)
 				}
-				if data, err := os.ReadFile(log); err != nil || string(data) != "input\n" {
+				if data, err := os.ReadFile(filepath.Join(cmd.Dir, "outside-logs", "worker.log")); err != nil || string(data) != "input\n" {
 					t.Fatalf("read worker log: %q, %v", data, err)
 				}
 			}

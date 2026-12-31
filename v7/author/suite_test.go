@@ -803,8 +803,11 @@ func TestInlineCommandKeepsPaths(t *testing.T) {
 		name, flags, script string
 	}{
 		{"container path", "-c", "container-tool --workdir " + outside + "/project"},
-		{"redirection", "-lc", "printf ok > " + outside + "/worker.log"},
 		{"single word", "-c", outside + "/project"},
+		{"external directory", "-c", "container-tool --workdir " + outside},
+		{"nested script", "-c", "container-tool sh -c 'printf ok > " + outside + "/worker.log'"},
+		{"here document", "-c", "cat <<'EOF'\nprintf ok > " + outside + "/worker.log\nEOF\n"},
+		{"dynamic redirection", "-c", `printf ok > "` + outside + `/$file"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			commands := [][]string{{"sh", tc.flags, tc.script}}
@@ -814,6 +817,73 @@ func TestInlineCommandKeepsPaths(t *testing.T) {
 			}
 			if commands[0][2] != tc.script || len(n.homes()) != 0 {
 				t.Fatalf("inline command = %q, return paths = %v; want %q and no return paths", commands[0][2], n.homes(), tc.script)
+			}
+		})
+	}
+}
+
+// Execute the mapped scripts from a fresh worker directory, with only their
+// checkout and staged inputs. Run these cases through the project test runner.
+func TestInlineLocalPaths(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{"README": "sender"})
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, log := filepath.Join(outside, "data with spaces.json"), filepath.Join(outside, "job log.txt")
+	writeFiles(t, outside, map[string]string{filepath.Base(input): "data"})
+	tree, _, err := worktree(t.Context(), dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, script, original, want string
+	}{
+		{"checkout", fmt.Sprintf("cd '%s' && cat README", dir), dir, "project"},
+		{"local file", fmt.Sprintf("cat '%s'", input), input, "data"},
+		{"container file collision", fmt.Sprintf("sh container-tool --workdir '%s'", input), input, filepath.Base(input)},
+		{"outer redirect", fmt.Sprintf("printf log > '%s'", log), log, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			commands := [][]string{{"sh", "-c", tc.script}}
+			n, err := nameFiles(t.Context(), dir, tree, commands, nil, nil, nil, false, "", "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker := t.TempDir()
+			writeFiles(t, worker, map[string]string{
+				"README":         "project",
+				"container-tool": `printf '%s' "$2"`,
+			})
+			for dest, src := range n.inputs {
+				data, err := os.ReadFile(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFiles(t, worker, map[string]string{dest: string(data)})
+			}
+			for dest := range n.makes {
+				if err := os.MkdirAll(filepath.Join(worker, dest), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.CommandContext(t.Context(), commands[0][0], commands[0][1:]...)
+			cmd.Dir = worker
+			if out, err := cmd.CombinedOutput(); err != nil || string(out) != tc.want {
+				t.Fatalf("worker output = %q, error = %v; want %q", out, err, tc.want)
+			}
+			if tc.original == log {
+				for got, original := range n.homes() {
+					if data, err := os.ReadFile(filepath.Join(worker, got, filepath.Base(log))); original != filepath.Dir(log) || err != nil || string(data) != "log" {
+						t.Fatalf("worker log = %q, error = %v, home = %q", data, err, original)
+					}
+				}
+				if len(n.homes()) != 1 {
+					t.Fatal("missing return path for shell redirection")
+				}
+			}
+			if !strings.Contains(strings.Join(n.notes, "\n"), fmt.Sprintf("Worker path: %q becomes", tc.original)) {
+				t.Fatalf("missing path mapping in %q", n.notes)
 			}
 		})
 	}

@@ -527,9 +527,15 @@ func (n *named) arguments(command []string, start int) error {
 		output := outputFlag.MatchString(strings.TrimLeft(flag, "-+~")) || flag == "" && strings.HasPrefix(previous, "-") && outputFlag.MatchString(strings.TrimLeft(previous, "-"))
 		previous = arg
 		if i == inline {
-			if err := n.inlinePaths(strings.TrimPrefix(arg, "--command=")); err != nil {
+			source, hasPrefix := strings.CutPrefix(arg, "--command=")
+			script, err := n.shellPaths(command[0], source)
+			if err != nil {
 				return err
 			}
+			if hasPrefix {
+				script = "--command=" + script
+			}
+			command[i] = script
 			continue
 		}
 		if value == "" {
@@ -554,7 +560,7 @@ func (n *named) arguments(command []string, start int) error {
 func (n *named) inlinePaths(text string) error {
 	for _, word := range shellWord.FindAllString(text, -1) {
 		if filepath.IsAbs(word) || strings.HasPrefix(filepath.ToSlash(word), "../") {
-			n.note(`Paths in inline text run as written. To send a local path, pass it as a separate argument (for example, sh -c 'cat "$1"' sh PATH).`)
+			n.note(inlinePathNote)
 		}
 		// Discover checkout-relative files without replacing text or
 		// staging paths from outside the checkout.
@@ -633,10 +639,8 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 	if !whole || !filepath.IsAbs(arg) && !strings.HasPrefix(filepath.ToSlash(arg), "../") {
 		return arg, nil
 	}
-	for given, dest := range n.dest {
-		if rel, err := filepath.Rel(given, abs); err == nil && filepath.IsLocal(rel) {
-			return n.relative(path.Join(dest, filepath.ToSlash(rel))), nil
-		}
+	if dest := n.givenPath(abs); dest != "" {
+		return dest, nil
 	}
 	if err == nil && !info.IsDir() && !info.Mode().IsRegular() {
 		return arg, nil // such as /dev/null
@@ -695,6 +699,15 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 	n.sent = append(n.sent, namedNotice{fmt.Sprintf("%s (%s) as %s", abs, size(info.Size()), dest), info.Size()})
 	n.script(dest, abs)
 	return n.relative(dest), nil
+}
+
+func (n *named) givenPath(abs string) string {
+	for given, dest := range n.dest {
+		if rel, err := filepath.Rel(given, abs); err == nil && filepath.IsLocal(rel) {
+			return n.relative(path.Join(dest, filepath.ToSlash(rel)))
+		}
+	}
+	return ""
 }
 
 // free is a name the job doesn't use yet.
