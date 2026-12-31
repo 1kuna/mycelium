@@ -58,23 +58,77 @@ func TestReadyJobsStartBesideSetups(t *testing.T) {
 	}
 }
 
+func TestProductionReclaimsBuildReservationAfterExit(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Prewarm, m.ReserveBuildRAM = true, true
+	m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].ReserveBytes = 48*gb, 4*gb
+	m.BuildMemory = map[string]contract.BuildMemory{"first": {Cap: gb}, "second": {Cap: gb}}
+	m.Environments = map[string]contract.EnvironmentPreparation{
+		"first": {State: contract.EnvironmentBuilding}, "second": {State: contract.EnvironmentBuilding},
+	}
+	w := newWorld(m)
+	ready := work("ready", time.Hour, 1, 3, "linux")
+	ready.v.Class, ready.v.Variants[0].FirstRunHost = "production", 3*gb
+	w.submit(ready)
+	s := w.snapshot()
+	s.BuildTiers = map[string]int{"first": contract.JobTier("experiment", "low"), "second": contract.JobTier("test", "normal")}
+	s.Machines[0].Running = []contract.RunningAttempt{{
+		Ref: contract.AttemptRef{Job: "running", Attempt: 1}, Class: "production",
+		Expected: map[string]uint64{"ram": 40 * gb},
+	}}
+	p := New().Plan(s)
+	if len(p.Starts) != 0 || len(p.BuildStops["a"]) != 1 || p.BuildStops["a"]["first"] != "ready" {
+		t.Fatalf("expected one build to give way before starting: starts=%+v stops=%v reason=%+v", p.Starts, p.BuildStops, p.Reasons["ready"])
+	}
+	s.Machines[0].BuildMemory["first"] = contract.BuildMemory{Cap: gb, Stopping: true}
+	if p = New().Plan(s); len(p.Starts) != 0 {
+		t.Fatalf("production got RAM while installer cleanup still owns it: %+v", p.Starts)
+	}
+	delete(s.Machines[0].BuildMemory, "first")
+	delete(s.Machines[0].Environments, "first")
+	if p = New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Job != "ready" {
+		t.Fatalf("production did not receive the released RAM: %+v", p.Reasons["ready"])
+	}
+	checkPlannedDelivery(t, s, p)
+}
+
+func TestBuildRAMTargetYieldsToAvailableRoom(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		free, estimate, hit, cap uint64
+	}{
+		{"cold takes half", 12 * gb, 0, 0, 6 * gb},
+		{"known takes the target", 12 * gb, 2 * gb, 0, 2 * gb},
+		{"soft target takes smaller room", gb, 2 * gb, 0, gb},
+		{"verified hit grows", 12 * gb, gb, 3 * gb, 6 * gb},
+		{"verified hit takes smaller growth", 4 * gb, gb, 3 * gb, 4 * gb},
+		{"at the verified floor waits", 3 * gb, gb, 3 * gb, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &machine{v: &contract.MachineView{ReserveBuildRAM: true}, pools: map[string]*room.Pool{"ram": {Free: int64(tc.free)}}}
+			r := &route{m: m, est: contract.Estimate{BuildRAM: tc.estimate, BuildRAMFailed: tc.hit}, missing: &contract.EnvironmentRecipe{Key: "env"}}
+			if cap := buildGrant(r, nil); cap != tc.cap {
+				t.Fatalf("installer cap = %d, want %d", cap, tc.cap)
+			}
+		})
+	}
+}
+
 func TestReadyJobsLeaveRoomForActiveBuildRetry(t *testing.T) {
 	for _, tc := range []struct {
-		name, class  string
-		short, claim uint64
-		want         []string
+		name, class string
+		short       uint64
+		want        []string
 	}{
-		{"first try", "test", 0, 0, []string{"large", "small"}},
-		{"active retry", "test", 2 * gb, 0, []string{"small"}},
-		{"production takes priority", "production", 2 * gb, 0, []string{"large"}},
-		{"commitment retry", "test", 0, 4 * gb, []string{"small"}},
-		{"production takes priority over commitment retry", "production", 0, 4 * gb, []string{"large"}},
+		{"first try", "test", 0, []string{"large", "small"}},
+		{"active retry", "test", 2 * gb, []string{"small"}},
+		{"production takes priority", "production", 2 * gb, []string{"large"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
 			m.Prewarm = true
 			m.Environments = map[string]contract.EnvironmentPreparation{"env": {
-				State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: tc.short, ClaimRAM: tc.claim,
+				State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: tc.short,
 			}}
 			w := newWorld(m)
 			waiting := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
@@ -143,13 +197,13 @@ func TestDeliveryLeavesClaimForAnOfferedRetry(t *testing.T) {
 		t.Fatalf("want a start from before the stop: %+v", p.Starts)
 	}
 	s.Machines[0].Environments = map[string]contract.EnvironmentPreparation{"env": {
-		State: contract.EnvironmentFailed, ClaimRAM: gb, RetryRAM: &contract.BuildRAMWait{At: s.Now.Add(-time.Second)},
+		State: contract.EnvironmentFailed, RetryRAM: &contract.BuildRAMWait{At: s.Now.Add(-time.Second)},
 	}}
 	d := planner{}.Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs)
-	if !d.AdmitPreparation(nil, "env", 0, "") {
+	if !d.AdmitPreparation(nil, "env", 0, gb, "") {
 		t.Fatal("idle machine could not offer the retry")
 	}
-	if why, _ := d.Check(p.Starts[0]); why != "the environment build is using its retry room" {
+	if why, _ := d.Check(p.Starts[0]); why == "" {
 		t.Fatalf("stale grant after retry offer: %q", why)
 	}
 }

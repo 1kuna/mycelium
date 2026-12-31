@@ -172,7 +172,8 @@ func SameActions(a, b contract.Plan) bool {
 			return false
 		}
 	}
-	if !maps.Equal(a.Yields, b.Yields) || len(a.Builds) != len(b.Builds) {
+	if !maps.Equal(a.Yields, b.Yields) || !maps.EqualFunc(a.BuildStops, b.BuildStops, maps.Equal[map[string]string, map[string]string]) ||
+		len(a.Builds) != len(b.Builds) {
 		return false
 	}
 	for machine, builds := range a.Builds {
@@ -181,7 +182,7 @@ func SameActions(a, b contract.Plan) bool {
 			if a == nil || b == nil {
 				return a == b
 			}
-			return a.Replaces == b.Replaces
+			return a.Replaces == b.Replaces && a.RAM == b.RAM
 		}) {
 			return false
 		}

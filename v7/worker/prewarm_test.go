@@ -21,6 +21,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/room"
 )
 
 type blockedBuildProbe struct {
@@ -649,7 +650,7 @@ func TestPreparationPressure(t *testing.T) {
 			defer w.mu.Unlock()
 			for range 36 {
 				w.applyLocked(sample, 0)
-				if w.preparationRAM(sample) != 0 {
+				if w.preparationRAM(sample, false) != 0 {
 					t.Fatal("pressure admitted new work")
 				}
 			}
@@ -976,7 +977,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 			w.sample = contract.Sample{FreeCPUs: 2, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30}}}
 			recipe := &contract.EnvironmentRecipe{Key: "env"}
 			reportKey := "preparation/build"
-			reserved := w.preparationRAM(w.sample)
+			reserved := w.preparationRAM(w.sample, false)
 			var grant uint64
 			if mode == "attempt-only" || mode == "retained" {
 				reportKey, reserved, grant = "attempt/job-1/1", 0, 1<<30
@@ -1620,10 +1621,13 @@ func TestPreparationSurvivesChangingCommitments(t *testing.T) {
 	w.sample = contract.Sample{At: h.clock.Now(), FreeCPUs: 4,
 		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 48 * gib, ReserveBytes: 4 * gib}}}
 	w.attempts[ref1] = &attempt{ref: ref1, phase: contract.PhaseRunning,
-		launch: contract.Launch{Expected: map[string]uint64{"ram": 40 * gib}}}
+		launch: contract.Launch{Expected: map[string]uint64{"ram": 32 * gib}}}
 	t.Cleanup(w.stopPreparations)
 	for _, key := range []string{"first", "second"} {
-		w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key})
+		w.mu.Lock()
+		w.applyLocked(w.sample, 0)
+		w.mu.Unlock()
+		w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key, PrepareRAM: 4 * gib})
 		select {
 		case req := <-builder.request:
 			if req.BackgroundRAM != 4*gib {
@@ -1640,8 +1644,8 @@ func TestPreparationSurvivesChangingCommitments(t *testing.T) {
 		ram  uint64
 		free uint64
 	}{
-		{contract.AttemptRef{Job: "new", Attempt: 1}, 2 * gib, 47 * gib},
-		{contract.AttemptRef{Job: "another", Attempt: 1}, gib, 47 * gib},
+		{contract.AttemptRef{Job: "new", Attempt: 1}, 2 * gib, 48 * gib},
+		{contract.AttemptRef{Job: "another", Attempt: 1}, 2 * gib, 48 * gib},
 	} {
 		a := w.newAttempt(contract.Launch{Ref: tc.ref, Expected: map[string]uint64{"ram": tc.ram}}, record{})
 		defer a.cancel()
@@ -1659,6 +1663,27 @@ func TestPreparationSurvivesChangingCommitments(t *testing.T) {
 			}
 		}
 	}
+	// The promised 32 GiB job grows into its grant. The measured free drop
+	// and its footprint describe the same allocation, while both 4 GiB
+	// build reservations remain charged.
+	for growth := uint64(gib); growth <= 32*gib; growth += gib {
+		h.clock.Advance(contract.MemoryPeriod)
+		sample := w.sample
+		sample.At = h.clock.Now()
+		sample.Pools = slices.Clone(sample.Pools)
+		sample.Pools[0].FreeBytes = 48*gib - growth
+		sample.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": growth}}}
+		w.applyLocked(sample, 0)
+	}
+	mv := w.memoryViewLocked(w.sample)
+	if remaining := room.BuildRAM(&mv, h.clock.Now()); remaining != 0 {
+		t.Fatalf("remaining RAM after promised growth = %d, want zero", remaining)
+	}
+	for _, p := range w.preparations {
+		if p.ctx.Err() != nil {
+			t.Fatalf("build stopped as the running job used its promise: %s", p.stopEvidence)
+		}
+	}
 }
 
 func TestPreparationRetriesAtOriginalIdleRoom(t *testing.T) {
@@ -1671,7 +1696,7 @@ func TestPreparationRetriesAtOriginalIdleRoom(t *testing.T) {
 		Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 64 * gib, ReserveBytes: 4 * gib}}}
 	t.Cleanup(w.stopPreparations)
 	recipe := &contract.EnvironmentRecipe{Key: "env"}
-	offer := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "first"}
+	offer := contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "first", PrepareRAM: 30 * gib}
 	w.applyPreparation(offer)
 	select {
 	case <-builder.request:
@@ -1696,20 +1721,21 @@ func TestPreparationRetriesAtOriginalIdleRoom(t *testing.T) {
 	w.mu.Lock()
 	p := w.preparations[recipe.Key]
 	w.mu.Unlock()
-	update(true)
+	w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{recipe.Key: offer.PrepareID}})
 	select {
 	case <-p.done:
 	case <-time.After(time.Second):
 		t.Fatal("setup did not yield to production's commitments")
 	}
 
+	update(true)
 	offer.PrepareID = "retry"
 	update(false)
 	w.applyPreparation(offer)
 	select {
 	case req := <-builder.request:
-		if req.BackgroundRAM != 60*gib {
-			t.Fatalf("retry used %d bytes, want the original 60 GiB", req.BackgroundRAM)
+		if req.BackgroundRAM != 30*gib {
+			t.Fatalf("retry used %d bytes, want the original 30 GiB", req.BackgroundRAM)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the original idle room did not reopen the build")
@@ -1734,7 +1760,7 @@ func TestPreparationYieldsBeforeGrowingJobHitsReserve(t *testing.T) {
 	a.proc = &fakeProc{started: h.clock.Now(), done: make(chan contract.Exit, 1)}
 	w.attempts[a.ref] = a
 	recipe := &contract.EnvironmentRecipe{Key: "env"}
-	w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "prepare"})
+	w.applyPreparation(contract.CheckinReply{Recipe: recipe, PrepareKey: recipe.Key, PrepareID: "prepare", PrepareRAM: 2 * gib})
 	t.Cleanup(w.stopPreparations)
 	select {
 	case req := <-builder.request:
@@ -1820,7 +1846,7 @@ func TestPreparationsGiveWayWhileJobsGrowIntoGrants(t *testing.T) {
 	// them. Eight GiB remain above the reserve, all committed to jobs.
 	h.clock.Advance(10 * time.Second)
 	w.applyLocked(reading(12*gib, 35*gib, 0), 0)
-	if !errors.Is(context.Cause(newer.ctx), errBuildCommitments) || older.ctx.Err() != nil {
+	if !errors.Is(context.Cause(newer.ctx), errBuildRAM) || older.ctx.Err() != nil {
 		t.Fatal("the cap check did not ask the newest installer to give way first")
 	}
 

@@ -60,35 +60,37 @@ type card struct {
 
 // hold is work that takes room: running, started by this pass, or on its way.
 type hold struct {
-	j      *job                     // nil when its job is not in the snapshot
-	a      *contract.RunningAttempt // nil for this pass's starts
-	r      *route                   // nil when its variant is unknown
-	need   map[string]int64         // what it is expected to take
-	kept   map[string]uint64        // daemon-owned memory that survives a stop
-	full   map[string]int64         // full charges, nil when identical to need
-	cores  float64
-	devs   []string
-	whole  bool // its cards
-	host   bool // the whole machine
-	slot   bool
-	tier   int
-	start  time.Time         // when its command started or will
-	begins time.Time         // the same, but still what was forecast once that has passed
-	end    time.Time         // best guess; zero for work that never ends by itself
-	sure   time.Time         // when a hard limit ends it; zero without one
-	likely time.Time         // when it is done going by its past runs, for one that is only tried
-	brief  bool              // it is done before the room gathered here is ready
-	leaves bool              // its stop is under way and on time
-	stuck  bool              // nobody can say when it will be gone
-	over   int64             // RAM used past what it was granted
-	wants  *float64          // cores it would use now if it never waited for one; nil when nobody knows
-	read   bool              // it is measured, and how fast it grows
-	rate   float64           // bytes of RAM it takes each second
-	grows  int64             // RAM it is still expected to take
-	known  map[string]uint64 // the size its guess has turned out to have
-	beside string            // the job whose gathering it was let in beside, to stay
-	back   bool              // started to be put back when a bigger job is ready
-	disk   uint64            // what it gives back there once it has gone
+	buildKey string // a background build, already charged in the RAM pool
+	buildOn  *machine
+	j        *job                     // nil when its job is not in the snapshot
+	a        *contract.RunningAttempt // nil for this pass's starts
+	r        *route                   // nil when its variant is unknown
+	need     map[string]int64         // what it is expected to take
+	kept     map[string]uint64        // daemon-owned memory that survives a stop
+	full     map[string]int64         // full charges, nil when identical to need
+	cores    float64
+	devs     []string
+	whole    bool // its cards
+	host     bool // the whole machine
+	slot     bool
+	tier     int
+	start    time.Time         // when its command started or will
+	begins   time.Time         // the same, but still what was forecast once that has passed
+	end      time.Time         // best guess; zero for work that never ends by itself
+	sure     time.Time         // when a hard limit ends it; zero without one
+	likely   time.Time         // when it is done going by its past runs, for one that is only tried
+	brief    bool              // it is done before the room gathered here is ready
+	leaves   bool              // its stop is under way and on time
+	stuck    bool              // nobody can say when it will be gone
+	over     int64             // RAM used past what it was granted
+	wants    *float64          // cores it would use now if it never waited for one; nil when nobody knows
+	read     bool              // it is measured, and how fast it grows
+	rate     float64           // bytes of RAM it takes each second
+	grows    int64             // RAM it is still expected to take
+	known    map[string]uint64 // the size its guess has turned out to have
+	beside   string            // the job whose gathering it was let in beside, to stay
+	back     bool              // started to be put back when a bigger job is ready
+	disk     uint64            // what it gives back there once it has gone
 
 	buildRoom    int64 // free RAM already claimed by builds when this job was placed
 	forAdmission bool  // stopped by this proposed replica set
@@ -100,6 +102,8 @@ func (h *hold) id() string {
 		return h.a.Ref.Job
 	case h.j != nil:
 		return h.j.v.ID
+	case h.buildKey != "":
+		return h.buildKey
 	}
 	return ""
 }
@@ -274,6 +278,18 @@ func (p *pass) account(m *machine) {
 		m.holds = append(m.holds, h)
 		used += h.cores
 	}
+	for _, key := range slices.Sorted(maps.Keys(v.BuildMemory)) {
+		b := v.BuildMemory[key]
+		tier, known := p.s.BuildTiers[key]
+		if !known {
+			tier = contract.JobTier("experiment", "low") + 1
+		}
+		h := &hold{buildKey: key, buildOn: m, tier: tier, need: map[string]int64{"ram": clamp(max(b.Cap, b.Footprint))}}
+		if b.Stopping {
+			h.leaves, h.end = true, p.soon(m)
+		}
+		m.holds = append(m.holds, h)
+	}
 	m.pools = room.Pools(v, counts, false)
 	for _, c := range m.cards {
 		c.pool = m.pools[c.d.ID]
@@ -419,14 +435,14 @@ func (m *machine) freeFor(r *route, name string, g gone) int64 {
 	if pl == nil {
 		return 0
 	}
-	n, more, full := pl.Free, int64(0), !m.relief || r != nil && !r.build && r.j.v.Class == "production"
+	n, more, full := pl.Free, int64(0), !m.relief || r != nil && (r.build && m.v.ReserveBuildRAM || !r.build && r.j.v.Class == "production")
 	capped := r != nil && r.est.HostSource == contract.MemoryRAMProbe
 	for _, h := range m.holds {
 		if g != nil && g(h) {
 			n += max(0, h.need[name]-clamp(h.kept[name]))
 			continue
 		}
-		full = full || h.production()
+		full = full || h.production() || name == "ram" && h.buildKey != ""
 		if h.full != nil {
 			if capped && h.serves() {
 				n -= h.full[name] - h.need[name]

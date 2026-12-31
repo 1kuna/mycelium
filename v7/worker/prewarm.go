@@ -20,7 +20,6 @@ import (
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
 var errBuildRAM = fmt.Errorf("RAM: %w", errPreparationPressure)
-var errBuildCommitments = fmt.Errorf("commitments: %w", errBuildRAM)
 
 type preparation struct {
 	key          string
@@ -30,7 +29,9 @@ type preparation struct {
 	started      time.Time
 	ramAt        time.Time // evidence paired with the installer memory limit
 	admittedRAM  uint64
-	claimRAM     uint64
+	reservedRAM  bool
+	footprint    uint64
+	footprintAt  time.Time
 	phase        string
 	stopEvidence string
 	yielded      string // why it was stopped for other work
@@ -71,10 +72,11 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 }
 
 type preparationCleanup struct {
-	id      string
-	ram     uint64
-	since   time.Time
-	pending *env.BuildCleanupPending
+	id       string
+	reserved bool
+	ram      uint64
+	since    time.Time
+	pending  *env.BuildCleanupPending
 }
 
 // A canceled prewarm has no attempt to carry its reservation. Drop it
@@ -87,7 +89,7 @@ func (w *worker) cleanupRAMLocked() uint64 {
 			w.buildStopped = w.clock.Now()
 			return true
 		}
-		if c.pending.Stuck() {
+		if c.pending.Stuck() && !c.reserved {
 			return false // it can't grow, and the host reading has what it holds
 		}
 		ram = contract.AddBytes(ram, c.ram)
@@ -168,8 +170,13 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for key, id := range reply.ReleasePreparations {
-		if report, ok := w.prepReports[key]; ok && report.PrepareID == id {
+		report, ok := w.prepReports[key]
+		if ok && report.PrepareID == id {
 			delete(w.prepReports, key)
+		} else if !ok && w.preparations[key] == nil && id != "" {
+			// The queue may withdraw an offer whose reply never arrived.
+			w.recordPreparation(key, contract.EnvironmentPreparation{State: contract.EnvironmentFailed, PrepareID: id})
+			w.poke()
 		}
 	}
 	for _, p := range w.preparations {
@@ -185,34 +192,58 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		}
 	}
 	r := reply.Recipe
-	if w.noRetainedData || r == nil || w.preparations[r.Key] != nil || w.stoppingLocked() > 0 || w.buildLeft != nil || w.setupFreeLocked() <= len(w.preparations) || r.Key != reply.PrepareKey || reply.Off != "" || reply.Leaving ||
-		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() ||
-		r.IsolatedImage() && !w.isolatesBuilds {
+	if r == nil || r.Key != reply.PrepareKey || w.preparations[r.Key] != nil {
 		return
 	}
 	report := w.prepReports[r.Key]
-	// Charged failures need a new receipt. Improved room can make a
-	// new offer eligible, but cannot revive a failed offer.
+	if reply.PrepareRAM > 0 && report.PrepareID == reply.PrepareID {
+		return // this exact offer already ended or was refused
+	}
+	refuse := func() {
+		if reply.PrepareRAM > 0 {
+			w.recordPreparation(r.Key, contract.EnvironmentPreparation{
+				State: contract.EnvironmentFailed, PrepareID: reply.PrepareID,
+				RetryAt: report.RetryAt, RetryDisk: report.RetryDisk,
+			})
+			w.poke()
+		}
+	}
+	if w.noRetainedData || w.stoppingLocked() > 0 || w.buildLeft != nil || w.setupFreeLocked() <= len(w.preparations) || reply.Off != "" || reply.Leaving ||
+		(r.LockedWheels() || r.IsolatedImage()) && !w.wheelImagesReadyLocked() || r.IsolatedImage() && !w.isolatesBuilds {
+		refuse()
+		return
+	}
+	limitHit := report.LimitHit
+	if reply.PrepareRAM > 0 {
+		report.RetryRAM = nil
+	}
 	if report.Cause != nil && report.PrepareID != "" && report.PrepareID == reply.PrepareID ||
 		report.RetryDisk != nil && w.diskFailed || report.WaitingToRetry(w.clock.Now(), w.sample) {
+		refuse()
 		return
 	}
 	if w.memoryStaleLocked() {
-		// Recheck the receipt after the sampler completes a paired reading.
-		// A delayed reply can arrive while the worker replaces its evidence.
 		w.refreshRAM = true
 		if w.memoryProbes == 0 {
 			w.requestSample()
 		}
+		refuse()
 		return
 	}
-	ram := w.preparationRAM(w.sample)
-	if ram == 0 || report.WaitingForBuildRAM(w.sample, ram) {
+	ram := w.preparationRAM(w.sample, reply.PrepareRAM > 0)
+	if reply.PrepareRAM > 0 {
+		if reply.PrepareRAM > ram || reply.PrepareRAM <= limitHit ||
+			slices.ContainsFunc(slices.Collect(maps.Values(w.preparations)), func(p *preparation) bool { return !p.reservedRAM }) {
+			refuse()
+			return
+		}
+		ram = reply.PrepareRAM
+	} else if ram == 0 || report.WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
 	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, share: reply.PrepareDiskWeight,
-		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, claimRAM: report.ClaimRAM, shortRAM: report.ShortRAM, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
+		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, reservedRAM: reply.PrepareRAM > 0, shortRAM: report.ShortRAM, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	// A repeated offer can hit the cache before the next disk sample.
 	if report.State != contract.EnvironmentReady || report.PrepareID != p.id {
@@ -225,6 +256,9 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		p.lastShort = *report.RetryRAM
 	}
 	w.preparations[p.key] = p
+	if p.reservedRAM {
+		w.probeGeneration++
+	}
 	go w.buildEnvironment(ctx, p, *r, ram)
 }
 
@@ -250,13 +284,26 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			// Where the kernel shares by no weight, only a band sets work apart.
 			spec.Background = w.ownerHere || share < contract.Share("production", "low")
 			w.mu.Unlock()
+			var step contract.Process
 			spec.Observe = func(tree contract.Process) {
 				w.mu.Lock()
+				step = tree
 				p.tree, p.treeShare = tree, share
+				if p.reservedRAM {
+					p.footprintAt = time.Time{}
+					w.probeGeneration++
+				}
 				w.mu.Unlock()
 				w.shareBuild(p)
 			}
-			return func() {}
+			return func() {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				if p.tree == step && step != nil && p.reservedRAM {
+					p.tree, p.footprintAt = nil, time.Time{}
+					w.probeGeneration++
+				}
+			}
 		},
 		BuildPhase: func(phase string) {
 			w.mu.Lock()
@@ -287,9 +334,12 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	var pending *env.BuildCleanupPending
 	if errors.As(err, &pending) {
 		pending.FinishStage(w.ctx, w.clock, w.period)
-		w.buildCleanup = append(w.buildCleanup, preparationCleanup{p.id, ram, w.clock.Now(), pending})
+		w.buildCleanup = append(w.buildCleanup, preparationCleanup{id: p.id, reserved: p.reservedRAM, ram: ram, since: w.clock.Now(), pending: pending})
 	}
 	delete(w.preparations, p.key)
+	if p.reservedRAM {
+		w.probeGeneration++
+	}
 	if ctx.Err() != nil {
 		w.buildStopped = finished
 		w.requestSample() // what it held is free for whoever it made way for
@@ -301,7 +351,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	// it only when this receipt actually ran the installer.
 	if err == nil && receipt() != "" && act.Key == p.key && act.Build > 0 {
 		elapsed := act.Build
-		w.recordPreparation(p.key, contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: p.id, BuildElapsed: &elapsed})
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: p.id, BuildElapsed: &elapsed, PeakRAM: max(p.usedRAM, act.BuildPeakRAM)}
+		if p.reservedRAM {
+			report.ReservedRAM = ram
+		}
+		w.recordPreparation(p.key, report)
 		w.requestSample()
 	} else if cancellation := context.Cause(ctx); err != nil && (pending == nil || errors.Is(cancellation, errBuildRAM)) && !errors.Is(cancellation, context.Canceled) {
 		failure := causeOf(err, contract.CauseEnvironmentBuildFailed)
@@ -324,12 +378,12 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		retry := w.clock.Now().Add(contract.EnvironmentRetryDelay)
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentFailed, RetryAt: &retry, PrepareID: p.id}
 		switch {
-		case !buildFailed && pressureStoppedBuild && errors.Is(cancellation, errBuildCommitments):
-			wait := p.lastShort
-			wait.At = p.ramAt
-			report.RetryAt, report.RetryRAM, report.ShortRAM = nil, &wait, p.shortRAM
-			report.ClaimRAM = p.claimRAM
-			report.Detail = "waiting for RAM beside job commitments"
+		case p.reservedRAM && env.BuildLimitHit(err):
+			report.RetryAt, report.LimitHit = nil, ram
+			report.Detail = "waiting for room above the installer RAM limit it hit"
+		case p.reservedRAM && !buildFailed && (pressureStoppedBuild || headroom != nil && headroom.Code == contract.CauseMemoryHeadroom):
+			report.RetryAt = nil
+			report.Detail = "waiting for host memory pressure to clear"
 		case !buildFailed && pressureStoppedBuild && errors.Is(cancellation, errBuildRAM):
 			// A footprint alone is weak evidence of what the installer needs.
 			shortOfRAM(&report, p, max(p.shortRAM, min(p.usedRAM, p.admittedRAM/2)))
@@ -397,6 +451,10 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}
 		w.recordPreparation(p.key, report)
 		reported = report.Cause
+	} else if p.reservedRAM {
+		// Includes a ranked stop, a cache hit, and an installer whose
+		// cleanup is still reported separately under this exact receipt.
+		w.recordPreparation(p.key, contract.EnvironmentPreparation{State: contract.EnvironmentFailed, PrepareID: p.id})
 	}
 	w.mu.Unlock()
 	if pending != nil {
@@ -497,11 +555,14 @@ func (w *worker) leaveAfter(what string, done ...<-chan struct{}) {
 
 // preparationRAM is the room a new build could take beside those under way,
 // whose use is already in the reading. The builder's tree is limited to it. The caller holds w.mu.
-func (w *worker) preparationRAM(s contract.Sample) uint64 {
+func (w *worker) preparationRAM(s contract.Sample, reserved bool) uint64 {
 	if slices.ContainsFunc(s.Pools, contract.Pool.BlocksStart) {
 		return 0
 	}
 	mv := w.memoryViewLocked(s)
+	if reserved {
+		return room.BuildRAM(&mv, w.clock.Now())
+	}
 	return room.RAM(&mv, w.clock.Now())
 }
 
@@ -530,7 +591,7 @@ func (w *worker) shareBuild(p *preparation) {
 
 // readBuilds is the cores the builds used since their last reading. It notes the
 // RAM they hold. A build keeps no core from a job, so what it uses counts as free.
-func (w *worker) readBuilds(now time.Time) (cores float64) {
+func (w *worker) readBuilds(now time.Time) (cores float64, footprints map[*preparation]buildFootprint) {
 	w.mu.Lock()
 	trees := map[*preparation]contract.Process{}
 	for _, p := range w.preparations {
@@ -545,7 +606,13 @@ func (w *worker) readBuilds(now time.Time) (cores float64) {
 			continue
 		}
 		w.mu.Lock()
-		p.usedRAM = max(p.usedRAM, r.Footprint["ram"])
+		p.usedRAM = max(p.usedRAM, r.Footprint["ram"], r.HighWater["ram"])
+		if p.reservedRAM && !r.Incomplete {
+			if footprints == nil {
+				footprints = make(map[*preparation]buildFootprint)
+			}
+			footprints[p] = buildFootprint{tree, r.Footprint["ram"]}
+		}
 		if dt := now.Sub(p.cpuAt).Seconds(); p.cpuTree != tree {
 			p.cpuTree, p.cpuAt, p.cpuSeconds, p.cores = tree, now, r.CPUSeconds, 0
 		} else if dt >= 0.5 { // too short a time measures noise
@@ -555,7 +622,19 @@ func (w *worker) readBuilds(now time.Time) (cores float64) {
 		cores += p.cores
 		w.mu.Unlock()
 	}
-	return cores
+	return cores, footprints
+}
+
+type buildFootprint struct {
+	tree  contract.Process
+	bytes uint64
+}
+
+func (p *preparation) footprintIn(s contract.Sample) uint64 {
+	if !s.MemoryStale && !p.footprintAt.IsZero() && p.footprintAt.Equal(s.At) {
+		return p.footprint
+	}
+	return 0
 }
 
 // checkPreparations stops the least urgent, newest build first. If measured
@@ -575,7 +654,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 			// a row in which the build held the same part of its room, however
 			// well its footprint reads.
 			had, last, room := p.admittedRAM, p.lastShort, report.ShortRAM
-			if left := w.preparationRAM(s); left < had/10*9 { // readings wander less than that
+			if left := w.preparationRAM(s, false); left < had/10*9 { // readings wander less than that
 				had = left
 			}
 			held := min(p.usedRAM, had)
@@ -590,59 +669,58 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	}
 	ram := s.Pools[i]
 	physical := ram.FreeBytes - min(ram.FreeBytes, ram.AdmissionReserve())
-	short := physical == 0
-	cause := errBuildRAM
-	// The reserve already buys time to stop an installer. Act ahead of it
-	// if measured RAM could run out before a stop on the next probe finishes.
-	soon := !short && float64(ram.FreeBytes) <= w.ramFalls*(yieldTime+contract.MemoryPeriod).Seconds()
-	first, now, running := w.ramYield.IsZero(), w.clock.Now(), 0
-	var held, reckoned, caps uint64
+	physicalShort := physical == 0
+	physicalSoon := !s.MemoryStale && !physicalShort && float64(physical) <= w.ramFalls*(yieldTime+contract.MemoryPeriod).Seconds()
+	first, now := w.ramYield.IsZero(), w.clock.Now()
+	var legacy int
 	for _, p := range w.preparations {
-		caps = contract.AddBytes(caps, p.admittedRAM)
-		if p.ctx.Err() == nil {
-			running++
-			held, reckoned = contract.AddBytes(held, p.usedRAM), contract.AddBytes(reckoned, 2*max(p.usedRAM, p.shortRAM))
+		if !p.reservedRAM && p.ctx.Err() == nil {
+			legacy++
 		}
 	}
-	// Admission limits the installer to uncommitted RAM at the time it
-	// starts. Later grants can change that balance without using memory.
-	// Keep the stricter check beside production and unified memory, and
-	// when installers could consume all measured headroom at their caps.
-	// A probe across a supervisor change cannot pair the grants with their
-	// footprints, so it can only act on measured host RAM.
-	if running > 0 && !short && !soon && !s.MemoryStale {
+	var legacyRoom uint64
+	if legacy > 0 && !s.MemoryStale {
 		mv := w.memoryViewLocked(s)
-		protected := caps >= physical || room.InFull(&mv) || w.inventory.Kind.MemoryLayout == "unified" ||
-			slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified })
-		if protected && room.RAM(&mv, now) == 0 {
-			short, cause = true, errBuildCommitments
+		legacyRoom = room.RAM(&mv, now)
+	}
+	legacySoon := legacy > 1 && legacyRoom > 0 && float64(legacyRoom) <= w.ramFalls*yieldTime.Seconds()
+	eligible := func(p *preparation) bool {
+		if p.reservedRAM {
+			return physicalShort || ram.Pressure || physicalSoon
+		}
+		return physicalShort || !s.MemoryStale && (legacyRoom == 0 || legacySoon)
+	}
+	var held, reckoned uint64
+	var running int
+	for _, p := range w.preparations {
+		if eligible(p) && p.ctx.Err() == nil {
+			running++
+			held = contract.AddBytes(held, p.usedRAM)
+			reckoned = contract.AddBytes(reckoned, 2*max(p.usedRAM, p.shortRAM))
 		}
 	}
-	if !short && !soon {
-		w.ramYield = time.Time{}
+	if running == 0 {
+		if !physicalShort && !ram.Pressure && !physicalSoon {
+			w.ramYield = time.Time{}
+		}
 		return
 	}
 	if !first && now.Sub(w.ramYield) < yieldTime && (running < len(w.preparations) || w.stoppingLocked() > 0) {
 		return // the RAM of those that stopped is on its way
 	}
-	if running == 0 {
-		return
-	}
 	w.ramYield = now
 	for {
-		p := w.firstToYield(func(*preparation) bool { return true })
-		if cause == errBuildCommitments {
-			// There may be no footprint during setup. Use the host's
-			// reserve as a starting estimate, bounded by room we've seen fit.
-			need := max(1, ram.ReserveBytes, contract.AddBytes(p.usedRAM, p.usedRAM))
-			p.claimRAM = max(p.claimRAM, min(p.admittedRAM, need))
-		}
-		w.interruptPreparation(p, s, "ram", cause)
+		p := w.firstToYield(eligible)
+		w.interruptPreparation(p, s, "ram", errBuildRAM)
 		reckoned, running = reckoned-2*max(p.usedRAM, p.shortRAM), running-1
-		if running == 0 && !s.MemoryStale && cause == errBuildRAM {
+		if running == 0 && !s.MemoryStale && !p.reservedRAM {
 			w.buildLeft, p.stoppedAt = p, w.probeGeneration
 		}
-		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, physical)) {
+		free, soon := legacyRoom, legacySoon
+		if p.reservedRAM {
+			free, soon = physical, physicalSoon
+		}
+		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, free)) {
 			return
 		}
 	}

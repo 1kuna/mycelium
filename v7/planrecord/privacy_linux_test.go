@@ -204,20 +204,24 @@ func TestPlanRecordingTokensJoinCacheAndRefusal(t *testing.T) {
 	m.Sample.Disk = []contract.DiskVolume{{Writes: []contract.PendingWrite{{Content: file}, {Content: build}}}}
 	m.Sample.InputFetch = &contract.InputFetch{Job: j.ID, Failed: "/private/path", Refused: map[string]string{"/private/path": "free text"}}
 	m.Environments = map[string]contract.EnvironmentPreparation{
-		digest: {State: contract.EnvironmentBuilding, ClaimRAM: 1 << 30}, strings.Repeat("b", 64): {State: contract.EnvironmentBuilding},
+		digest: {State: contract.EnvironmentBuilding, ReservedRAM: 1 << 30}, strings.Repeat("b", 64): {State: contract.EnvironmentBuilding},
 	}
 
-	got, payload := writeAndRead(t, Frame{Input: s})
+	stops := map[string]map[string]string{m.ID: {digest: j.ID}}
+	got, payload := writeAndRead(t, Frame{Input: s, Plan: contract.Plan{BuildStops: stops}})
 	if bytes.Contains(payload, []byte(digest)) || bytes.Contains(payload, []byte("/private/")) {
 		t.Fatal("capture exposed a digest or unverified job reference")
 	}
 	replayed, machine := got.Input.Jobs[0], got.Input.Machines[0]
 	f, tr := replayed.Inputs[0], replayed.Inputs[1]
 	env := replayed.Variants[0].Environment.Key
+	if got.Plan.BuildStops[machine.ID][env] != replayed.ID {
+		t.Fatal("build release did not retain the machine, recipe and job joins")
+	}
 	if !strings.HasPrefix(f, "files/") || !strings.HasPrefix(tr, "trees/") || replayed.ModelInputs[0] != tr ||
 		replayed.SetupDisk.Cache[f] != 10 || replayed.SetupDisk.Cache[tr] != 20 ||
 		!slices.Equal(machine.Cached, replayed.Inputs) || !machine.RecentInputs[f] ||
-		machine.Sample.Disk[0].Writes[0].Content != f || replayed.Refusals[0].Content != f || machine.Environments[env].ClaimRAM != 1<<30 {
+		machine.Sample.Disk[0].Writes[0].Content != f || replayed.Refusals[0].Content != f || machine.Environments[env].ReservedRAM != 1<<30 {
 		t.Fatal("cache and refusal tokens did not join")
 	}
 	if machine.Ready[0] != env || machine.Sample.Disk[0].Writes[1].Content != "env/"+env || replayed.Refusals[1].Content != "env/"+env {

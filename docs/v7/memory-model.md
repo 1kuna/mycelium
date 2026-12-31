@@ -142,6 +142,29 @@ important work, starts the count again. From the second kill on, the job
 says how often it was killed, with how much memory, when it tries again, and
 what to change.
 
+### Environment builds
+
+A background build takes a RAM reservation from the same ledger as job
+grants. It remains charged until the worker confirms the installer has
+exited. A higher-ranked job can ask a build to give way. A ready production
+job takes precedence over a build when they need the same room. The worker
+also stops builds first when physical memory runs low.
+
+The target comes from the recipe's observed peak on this kind of machine,
+then from other measured builds on that kind of machine. With no build
+history the target is half the RAM left after job grants and the host reserve.
+The target can shrink to fit. Only a confirmed limit hit requires the next
+try to have more room. Linux learning counts the installer working set and
+excludes reclaimable file cache.
+
+Linux with a managed memory cgroup uses a kernel limit that also charges file
+cache. Windows uses a Job Object limit on private committed memory. On
+macOS and Linux without a managed memory cgroup, the worker checks the
+installer's process tree and stops it when a sample exceeds its cap. A build
+can pass the cap between samples on those hosts. If either the queue or the
+worker predates build reservations, that pair uses the earlier admission
+and retry behavior during the upgrade.
+
 ### Who makes room
 
 The worker does, on its own reading and without asking the queue. It acts once

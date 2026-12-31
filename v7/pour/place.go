@@ -327,7 +327,7 @@ func (h *hold) owes(j *job) bool {
 // it costs less than doing it again.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
-	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
+	case h.buildKey != "" || urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
 		return true
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
@@ -678,7 +678,7 @@ func (c *claim) out(h *hold) bool {
 	if c.soon {
 		return h.leaves
 	}
-	if !h.leaves && !h.back && (h.a == nil && h.j.start != h || h.beside == c.j.v.ID) {
+	if !h.leaves && !h.back && (h.a == nil && (h.j == nil || h.j.start != h) || h.beside == c.j.v.ID) {
 		// It starts beside the gathering, or did, as work there is room for
 		// with everything the gathering takes. Unless a hard limit says it is
 		// gone by then it counts as staying, or two of those would not fit.
@@ -836,7 +836,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		for _, l := range o.out {
 			o.cost += l.cost
 			o.tier = min(o.tier, l.h.tier)
-			if l.h.a != nil {
+			if l.h.a != nil || l.h.buildKey != "" {
 				hold = max(hold, p.leaves(l.h)+r.m.v.Allowance)
 			}
 		}
@@ -916,6 +916,10 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	if h.leaves || h.stuck || j.v.CutOff && j.v.Frozen && h.tier <= j.tier {
 		return l, false
 	}
+	if h.buildKey != "" {
+		l.free = true
+		return l, urgent(j) && j.v.Class == "production" || j.tier < h.tier
+	}
 	if h.a != nil && h.a.Trial { // even of a job that has since finished
 		l.free = true
 		return l, true
@@ -980,7 +984,7 @@ func (h *hold) restarts(j *job) bool {
 func (p *pass) loss(h *hold) time.Duration {
 	ran := max(0, p.now.Sub(h.start))
 	switch {
-	case h.a.Launching || h.j != nil && h.j.v.Replica: // an engine has no progress to lose, only its load
+	case h.buildKey != "" || h.a.Launching || h.j != nil && h.j.v.Replica: // setup has no job progress to lose
 		return p.typical.beat
 	case h.a.CanMove == contract.MoveProgram:
 		return min(ran, freezing(h))
@@ -1026,6 +1030,9 @@ func freezing(h *hold) time.Duration { return contract.FreezeTime(uint64(max(0, 
 // leaves is how soon h should be gone once it is told to stop. A program that
 // is frozen has far longer than that before it is ended.
 func (p *pass) leaves(h *hold) time.Duration {
+	if h.buildKey != "" {
+		return 0
+	}
 	if h.a.CanMove == contract.MoveProgram {
 		return freezing(h)
 	}
@@ -1091,7 +1098,7 @@ func (p *pass) evict(j *job, r *route, outs []leave, pending gone) bool {
 	// Starts of this pass go first. If one no longer has another place, it
 	// keeps its own and j waits; nothing has been stopped yet.
 	for _, l := range outs {
-		if h := l.h; h.a == nil {
+		if h := l.h; h.a == nil && h.buildKey == "" {
 			was := choice{r: h.r, devs: h.devs, back: h.back, brief: h.brief}
 			to := p.elsewhere(h)
 			p.undo(h)
@@ -1104,7 +1111,7 @@ func (p *pass) evict(j *job, r *route, outs []leave, pending gone) bool {
 	}
 	for _, l := range outs {
 		h := l.h
-		if h.a == nil {
+		if h.a == nil && h.buildKey == "" {
 			continue
 		}
 		stopped = true
@@ -1137,6 +1144,18 @@ func (p *pass) evict(j *job, r *route, outs []leave, pending gone) bool {
 }
 
 func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
+	if h.buildKey != "" {
+		m := h.buildOn
+		h.leaves, h.end = true, p.soon(m)
+		if p.out.BuildStops == nil {
+			p.out.BuildStops = make(map[string]map[string]string)
+		}
+		if p.out.BuildStops[m.v.ID] == nil {
+			p.out.BuildStops[m.v.ID] = make(map[string]string)
+		}
+		p.out.BuildStops[m.v.ID][h.buildKey] = j.v.ID
+		return
+	}
 	grace := p.grace(h.a, h.j)
 	if cause == contract.StopMemory && !h.a.Resumable {
 		grace = 0

@@ -1601,6 +1601,14 @@ func (w *worker) memoryViewLocked(s contract.Sample) contract.MachineView {
 	}
 	s.Relieves = true
 	mv := contract.MachineView{Sample: s, Inventory: w.inventory, BuildRAM: w.cleanupRAMLocked()}
+	for key, p := range w.preparations {
+		if p.reservedRAM {
+			if mv.BuildMemory == nil {
+				mv.BuildMemory = make(map[string]contract.BuildMemory)
+			}
+			mv.BuildMemory[key] = contract.BuildMemory{Cap: p.admittedRAM, Footprint: p.footprintIn(s)}
+		}
+	}
 	atLeast := func(peak uint64, need map[string]uint64) map[string]uint64 {
 		if peak > need["ram"] {
 			if need = maps.Clone(need); need == nil {

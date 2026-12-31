@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-
 	"slices"
 
 	"mycelium/v7/contract"
@@ -35,20 +34,35 @@ func (q *Queue) settlePreparations(w *txn, m *store.Machine, c contract.Checkin)
 }
 
 func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation, c contract.Checkin) {
+	report := c.Environments[p.Key]
+	if p.RAMBytes > 0 {
+		if c.Incomplete || c.Ledger != "" && !c.LedgerComplete ||
+			c.Environments["preparation/"+p.ID].State == contract.EnvironmentBuilding {
+			return
+		}
+		if p.Recovering {
+			if c.BuildCleanup || slices.ContainsFunc(slices.Collect(maps.Values(c.Environments)), func(e contract.EnvironmentPreparation) bool {
+				return e.Cause != nil && e.Cause.Code == contract.CauseBuildCleanup
+			}) {
+				return
+			}
+		} else if report.PrepareID != p.ID || report.State != contract.EnvironmentReady && report.State != contract.EnvironmentFailed {
+			return
+		}
+	}
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) {
 		w.machine(m.ID).SetBuild(p.End())
 		return
 	}
-	report := c.Environments[p.Key]
 	if p.Recovering || report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
 		ready := slices.Contains(c.Ready, p.Key)
-		if p.Recovering || ready || m.Leaving || m.Off != "" {
+		if p.Recovering || ready || p.RAMBytes > 0 || m.Leaving || m.Off != "" {
 			ended := p.End()
 			if ready && report.State == contract.EnvironmentReady && report.PrepareID == p.ID &&
 				report.BuildElapsed != nil && *report.BuildElapsed > 0 && *report.BuildElapsed != contract.Unknown &&
 				(!p.Recovering || c.Inventory != nil && c.LedgerComplete) &&
 				p.Fingerprint != "" && p.Fingerprint == m.Inventory.Fingerprint {
-				ended.BuildElapsed = *report.BuildElapsed
+				ended.BuildElapsed, ended.PeakRAM, ended.Platform = *report.BuildElapsed, report.PeakRAM, m.Inventory.Kind
 			}
 			w.machine(m.ID).SetBuild(ended)
 		}
@@ -56,7 +70,11 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 	}
 	failure := report.Cause
 	if failure == nil {
-		w.machine(m.ID).SetBuild(p.End())
+		ended := p.End()
+		if p.RAMBytes > 0 && report.LimitHit == p.RAMBytes {
+			ended.LimitHit, ended.Platform = report.LimitHit, m.Inventory.Kind
+		}
+		w.machine(m.ID).SetBuild(ended)
 		return // resource and cache waits carry a receipt but spend no retry
 	}
 	if report.BuildElapsed != nil && *report.BuildElapsed >= 0 {
@@ -106,10 +124,15 @@ func (q *Queue) settleBuilds(w *txn) {
 func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 	if p.BuildElapsed > 0 {
 		q.machines[id].noteSetUp(p.Key, w.now)
-		// The plan retires this receipt once, even when several jobs
-		// share it or the successful check-in was delivered twice.
-		w.obs = append(w.obs, contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
-			BuildRecipe: p.Key, Setup: p.BuildElapsed})
+	}
+	if p.BuildElapsed > 0 || p.LimitHit > 0 {
+		// Retiring the receipt also consumes its observation exactly once.
+		o := contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
+			BuildRecipe: p.Key, Setup: p.BuildElapsed, Platform: p.Platform, Stopped: p.LimitHit > 0}
+		if peak := max(p.PeakRAM, p.LimitHit); peak > 0 {
+			o.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: peak, Clean: !o.Stopped}}
+		}
+		w.obs = append(w.obs, o)
 	}
 	build := q.plan.Build(id, p.Key)
 	if p.Fault == nil || p.Form != nil || build == nil {
@@ -221,6 +244,13 @@ func (q *Queue) builderReturned(lost []contract.LostBuilder) bool {
 	return false
 }
 
+func buildWait(state contract.EnvironmentPreparation, reserved bool) contract.EnvironmentPreparation {
+	if reserved {
+		state.RetryRAM = nil
+	}
+	return state
+}
+
 // selectedBuilds lists the plan's builds this worker could begin now, in
 // rank order. Resource admission follows in grant order.
 func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
@@ -237,7 +267,9 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
 		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for
 		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
-		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):
+		case state.State == contract.EnvironmentBuilding:
+		case c.ReserveBuildRAM && receipt == nil && b.RAM == 0 && b.Replaces == "":
+		case buildWait(state, c.ReserveBuildRAM).WaitingToRetry(w.now, c.Sample):
 		case receipt != nil && (receipt.Fault != nil || receipt.Ended): // the next plan settles it first
 		default:
 			builds = append(builds, b)
@@ -262,6 +294,33 @@ func (q *Queue) yields(key string, c contract.Checkin) bool {
 		contract.ReplaceableBuild(contract.JobTier("production", "low"), q.recipeTiers(), []string{key}) != ""
 }
 
+// chargeBuilds projects durable offers into the same RAM ledger as jobs.
+// The worker can credit only a footprint measured for that exact receipt.
+func chargeBuilds(v *contract.MachineView, m *store.Machine) {
+	for _, p := range m.Preparations {
+		if p.RAMBytes == 0 || p.Ended || p.Fault != nil {
+			continue
+		}
+		r := v.Environments[p.Key]
+		b := contract.BuildMemory{Cap: p.RAMBytes}
+		if r.PrepareID == p.ID && r.ReservedRAM == p.RAMBytes && r.State == contract.EnvironmentBuilding {
+			b.Stopping = r.Stopping
+			if !v.Sample.MemoryStale {
+				b.Footprint = r.HeldRAM
+			}
+		}
+		if cleanup := v.Environments["preparation/"+p.ID]; cleanup.ReservedRAM > 0 {
+			b.Stopping = true
+			// Older queues still need the worker's aggregate cleanup report.
+			v.BuildRAM -= min(v.BuildRAM, cleanup.ReservedRAM)
+		}
+		if v.BuildMemory == nil {
+			v.BuildMemory = make(map[string]contract.BuildMemory)
+		}
+		v.BuildMemory[p.Key] = b
+	}
+}
+
 // offerPreparation binds a receipt to the plan's recipe before the worker
 // sees it. A lost reply is sent again with the same ID.
 func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b *contract.Build, reply *contract.CheckinReply) {
@@ -277,6 +336,9 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b
 	p := m.Build(r.Key)
 	if p == nil {
 		p = &store.Preparation{ID: newID(), Key: r.Key}
+		if c.ReserveBuildRAM {
+			p.RAMBytes = b.RAM
+		}
 		p.Fingerprint = m.Inventory.Fingerprint
 		if c.Sample.HasVolumeLedger() {
 			p.DiskBytes = r.BuildDisk(c.BuildStaging)
@@ -285,10 +347,11 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b
 		// An offer the worker never took up is forgotten once unplanned.
 		rec.Preparations = slices.DeleteFunc(slices.Clone(rec.Preparations), func(old *store.Preparation) bool {
 			_, reported := c.Environments[old.Key]
-			return !reported && old.Fault == nil && !old.Ended && !old.Recovering && q.plan.Build(m.ID, old.Key) == nil
+			return old.RAMBytes == 0 && !reported && old.Fault == nil && !old.Ended && !old.Recovering && q.plan.Build(m.ID, old.Key) == nil
 		})
 		rec.SetBuild(p)
 	}
+	reply.PrepareRAM = p.RAMBytes
 	reply.PrepareKey, reply.PrepareID, reply.Recipe, reply.PrepareLogs = r.Key, p.ID, r, b.Logs
 }
 

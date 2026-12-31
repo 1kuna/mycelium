@@ -238,6 +238,7 @@ type machine struct {
 	preparing          bool   // offered or still held, including cancellation
 	offered            string // recipe in the last reply, until the next report says what became of it
 	buildRAM           uint64
+	reserveBuildRAM    bool
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
 	buildStaging       map[string]uint64

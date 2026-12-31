@@ -296,7 +296,7 @@ func init() {
 	allow[contract.MachineView]("Off", present)
 	allowMap[contract.MachineView]("DevicesOff", resource, present)
 	allow[contract.MachineView]("Cached RecentInputs", content)
-	allow[contract.MachineView]("Preparing SetUp Environments BuildStaging", recipeID)
+	allow[contract.MachineView]("Preparing SetUp Environments BuildStaging BuildMemory", recipeID)
 	allow[contract.MachineView]("Refusals", identity)
 	allow[contract.MachineView]("Ready", readyID)
 	allow[contract.WorkerID]("Session Version", opaque)
@@ -456,6 +456,10 @@ func init() {
 	allow[contract.Build]("Replaces", recipeID)
 	allow[contract.Plan]("DiskNeed Builds", machineID)
 	allow[contract.Plan]("ColdJob Openings Reasons Ranked PublicModelsOnly PrewarmTargets Environments", jobID)
+	allowMap[contract.Plan]("BuildStops", machineID, jobID)
+	policy := rules[reflect.TypeFor[contract.Plan]()]["BuildStops"]
+	policy.inner = recipeID
+	rules[reflect.TypeFor[contract.Plan]()]["BuildStops"] = policy
 	allowMap[contract.Plan]("ProductionReservations Prefetch Paused", machineID, jobID)
 	allowMap[contract.Plan]("Standby", jobID, machineID)
 	allowMap[contract.Plan]("VolumeNeed ProductionNeed", machineID, resource)

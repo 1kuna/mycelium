@@ -820,7 +820,7 @@ func activation(dir string, m marker) contract.Activation {
 		}
 		env["LD_LIBRARY_PATH"] = joinPath(append(dirs, env["LD_LIBRARY_PATH"], host)...)
 	}
-	return contract.Activation{Key: m.Key, Dir: dir, Env: env, Build: m.Build}
+	return contract.Activation{Key: m.Key, Dir: dir, Env: env, Build: m.Build, BuildPeakRAM: m.PeakBytes}
 }
 
 func (m marker) matches(r contract.EnvironmentRecipe) bool {
@@ -1664,6 +1664,12 @@ func completedInstallerFailure(exit contract.Exit) bool {
 	return exit.Code != 0 && !exit.Signaled && !exit.OOM && !exit.DiskFull && exit.Cause == nil
 }
 
+// BuildLimitHit reports a failure attributed to the installer's own memory cap.
+func BuildLimitHit(err error) bool {
+	var exit *buildStepExit
+	return errors.As(err, &exit) && exit.exit.MemoryLimitHit
+}
+
 // IsInstallerExit reports a failure recorded from the installer itself.
 func IsInstallerExit(err error) bool {
 	var exit *buildStepExit
@@ -2069,7 +2075,7 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 		}
 		if builds != nil && m.PrepareID != "" && m.Build > 0 {
 			elapsed := m.Build
-			builds[m.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: m.PrepareID, BuildElapsed: &elapsed}
+			builds[m.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentReady, PrepareID: m.PrepareID, BuildElapsed: &elapsed, PeakRAM: m.PeakBytes}
 		}
 		out = append(out, d.Name())
 		files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))

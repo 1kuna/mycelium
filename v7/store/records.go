@@ -408,15 +408,19 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt of one build on a worker. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	Fingerprint  string              `json:"fingerprint,omitempty"`
-	BuildElapsed time.Duration       `json:"build_elapsed,omitempty"`
-	DiskBytes    uint64              `json:"disk_bytes,omitempty"`
-	ID           string              `json:"id"`
-	Key          string              `json:"key"`
-	Form         *contract.FormBuild `json:"form,omitempty"`       // it is rebuilt for another GPU
-	Recovering   bool                `json:"recovering,omitempty"` // waiting for the successor's first complete cache inventory
-	Fault        *BuildFault         `json:"fault,omitempty"`      // the worker's failure report, until the next plan settles it
-	Ended        bool                `json:"ended,omitempty"`      // the build is over; the next plan clears it
+	Fingerprint  string               `json:"fingerprint,omitempty"`
+	BuildElapsed time.Duration        `json:"build_elapsed,omitempty"`
+	RAMBytes     uint64               `json:"ram_bytes,omitempty"`
+	LimitHit     uint64               `json:"limit_hit,omitempty"`
+	PeakRAM      uint64               `json:"peak_ram,omitempty"`
+	Platform     contract.MachineKind `json:"platform,omitzero"`
+	DiskBytes    uint64               `json:"disk_bytes,omitempty"`
+	ID           string               `json:"id"`
+	Key          string               `json:"key"`
+	Form         *contract.FormBuild  `json:"form,omitempty"`       // it is rebuilt for another GPU
+	Recovering   bool                 `json:"recovering,omitempty"` // waiting for the successor's first complete cache inventory
+	Fault        *BuildFault          `json:"fault,omitempty"`      // the worker's failure report, until the next plan settles it
+	Ended        bool                 `json:"ended,omitempty"`      // the build is over; the next plan clears it
 }
 
 // End marks the build over. The receipt stays until the next plan pass.

@@ -1208,7 +1208,7 @@ func (w *worker) cycle(ctx context.Context) {
 		}
 	}
 	for key, r := range c.Environments {
-		if pending := w.prepReports[key]; r.State == contract.EnvironmentReady && pending.State == r.State && pending.PrepareID == r.PrepareID {
+		if pending := w.prepReports[key]; r.State == contract.EnvironmentReady && r.ReservedRAM == 0 && pending.State == r.State && pending.PrepareID == r.PrepareID {
 			delete(w.prepReports, key)
 		}
 	}
@@ -1724,6 +1724,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		return false
 	}
+	buildCPUs, footprints := w.readBuilds(w.clock.Now())
 	applied := false
 	apply := func(s contract.Sample) {
 		defer unlock()
@@ -1757,9 +1758,15 @@ func (w *worker) observe(ctx context.Context, full bool) {
 				back = math.MaxUint64 // nobody knows how much
 			}
 		}
+		if !s.MemoryStale {
+			for p, f := range footprints {
+				if w.preparations[p.key] == p && p.tree == f.tree {
+					p.footprint, p.footprintAt = f.bytes, s.At
+				}
+			}
+		}
 		w.applyLocked(s, back)
 	}
-	buildCPUs := w.readBuilds(w.clock.Now())
 	var s contract.Sample
 	var err error
 	if full {
@@ -2191,6 +2198,7 @@ func (w *worker) checkin() contract.Checkin {
 		SetupPermits:       w.setupOffered,
 		Prewarm:            retain,
 		ParallelBuilds:     true,
+		ReserveBuildRAM:    true,
 		PrewarmReceipts:    true,
 		SupportsSharedHost: true,
 		PublicEnvironments: retain,
@@ -2208,7 +2216,7 @@ func (w *worker) checkin() contract.Checkin {
 	c.BuildCleanup = w.stoppingLocked() > 0
 	c.Environments = maps.Clone(w.prepReports)
 	maps.DeleteFunc(c.Environments, func(key string, r contract.EnvironmentPreparation) bool {
-		return r.State == contract.EnvironmentReady && (!retain || !slices.Contains(ready, key))
+		return r.State == contract.EnvironmentReady && r.ReservedRAM == 0 && (!retain || !slices.Contains(ready, key))
 	})
 	if retain && recoverBuilds && len(builds) != 0 {
 		if c.Environments == nil {
@@ -2219,6 +2227,12 @@ func (w *worker) checkin() contract.Checkin {
 	for _, cleanup := range w.buildCleanup {
 		c.Environments = putCleanupReport(c.Environments, "preparation/"+cleanup.id,
 			cleanup.pending, w.clock.Now().Sub(cleanup.since), 0)
+		if cleanup.reserved {
+			key := "preparation/" + cleanup.id
+			report := c.Environments[key]
+			report.ReservedRAM = cleanup.ram
+			c.Environments[key] = report
+		}
 	}
 	if cache, ok := w.cfg.Envs.(interface{ Leftovers() []env.Leftover }); ok {
 		for _, l := range cache.Leftovers() {
@@ -2247,7 +2261,11 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM, ClaimRAM: prep.claimRAM, ShortRAM: max(prep.shortRAM, prep.lastShort.Once, prep.lastShort.Most)}
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM, ShortRAM: max(prep.shortRAM, prep.lastShort.Once, prep.lastShort.Most)}
+		if prep.reservedRAM {
+			report.ReservedRAM, report.HeldRAM = prep.admittedRAM, prep.footprintIn(c.Sample)
+			report.Stopping = prep.ctx.Err() != nil
+		}
 		report.RegistryWait = prep.registryWait
 		if report.RegistryWait {
 			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"

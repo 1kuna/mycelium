@@ -798,8 +798,10 @@ type Activation struct {
 	HeldKeys        []string      // shared cache or donor holds acquired by this Prepare, one key per hold
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
-	Command  []string
-	Sidecars []Sidecar
+	Command      []string
+	Sidecars     []Sidecar
+	BuildPeakRAM uint64 // measured non-reclaimable installer RAM
+
 }
 
 // CloseViews releases unused attachments once launch has taken its own.

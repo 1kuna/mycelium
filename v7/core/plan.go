@@ -156,8 +156,8 @@ func (d *rechecks) CanStage(j contract.JobView, recipe string) (ok bool) {
 	return ok
 }
 
-func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) (ok bool) {
-	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk, replaces) })
+func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk, ram uint64, replaces string) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk, ram, replaces) })
 	return ok
 }
 
@@ -630,8 +630,9 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Preparing:         m.rec.Receipts(m.environments, m.offered),
 		Prewarm:           m.prewarm,
 		BuildCleanup:      m.buildCleanupHold(),
-		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
+		BuildRAM:          m.buildRAM, ReserveBuildRAM: m.reserveBuildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
+	chargeBuilds(&v, &m.rec)
 	v.DiskLeaving, v.FilesStay = q.diskLeaving(m)
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false

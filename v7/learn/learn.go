@@ -3,8 +3,8 @@
 // "Never stuck: one estimate, one objective", and memory v2's R5 and R6).
 //
 // Build is pure: a learned State and observations in, an Estimator out. No benchmark, probe or
-// forecast feeds it. Only job or machine causes and completed
-// background builds teach it. Planned and cancelled ends teach nothing.
+// forecast feeds it. A build stopped for memory contributes a floor and no
+// completion time.
 package learn
 
 import (
@@ -526,7 +526,21 @@ func (s *State) fold(o *contract.Observation) {
 		s.NoGuest[guestKey(o.Program, o.Guest)] = o.NoGuest
 	}
 	if o.BuildRecipe != "" {
-		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
+		if o.Setup > 0 {
+			s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
+		}
+		if pk := o.Peaks["ram"]; pk.Bytes != 0 {
+			host := buildHostClass(o.Platform)
+			w := windowOf(s.Windows, buildMemoryKey(o.BuildRecipe), host, "ram")
+			if o.Stopped {
+				w.From = max(w.From, pk.Bytes)
+				w.Raised = contract.AddBytes(w.From, w.From)
+			} else if pk.Clean {
+				w.addPeak(pk.Bytes)
+				w.From, w.Raised = 0, 0
+				windowOf(s.Windows, buildMemoryKey(""), host, "ram").addPeak(pk.Bytes)
+			}
+		}
 		return
 	}
 	if o.Outcome != contract.OutcomeAccepted && o.Outcome != contract.OutcomeJobFault && o.Outcome != contract.OutcomeHostFault {
@@ -644,6 +658,14 @@ func (s *State) fold(o *contract.Observation) {
 			w.From, w.Raised = past, raised
 		}
 	}
+}
+
+func buildMemoryKey(recipe string) contract.WorkKey {
+	return contract.WorkKey("build/" + recipe)
+}
+
+func buildHostClass(kind contract.MachineKind) string {
+	return kind.OS + "/" + kind.Arch + "/" + kind.MemoryLayout
 }
 
 // foldSharing counts device faults alone and beside another process. How a
@@ -798,6 +820,21 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.Sharing = e.Sharing[v.Target.Platform]
 	}
 	out.Setup = e.setup(input, v, m, exact, plat)
+	if r := v.MissingBeforeGrant(input.Ephemeral || v.LeavesPin(), &m, m.Ready); r != nil {
+		host := buildHostClass(m.Inventory.Kind)
+		if w := lookup(e.Windows, buildMemoryKey(r.Key), host, "ram"); w != nil {
+			out.BuildRAM, out.BuildRAMFailed = max(w.e(), w.Raised), w.From
+		}
+		if out.BuildRAM == 0 {
+			if w := lookup(e.Windows, buildMemoryKey(""), host, "ram"); w != nil {
+				peaks := slices.Clone(w.Peaks)
+				slices.Sort(peaks)
+				if len(peaks) > 0 {
+					out.BuildRAM = peaks[len(peaks)/2]
+				}
+			}
+		}
+	}
 	out.MissingBytes = input.MissingBytes
 	if r := e.Rate[m.ID]; r != nil && r.Secs > 0 {
 		out.FetchRate = r.Bytes / r.Secs

@@ -1220,11 +1220,13 @@ type Estimate struct {
 	MissingBytes       uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
 	Duration           time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread             time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
-	Setup              time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
-	Success            float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
-	Samples            float64       `json:"samples"`                 // effective sample count
-	PeakHost           uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
-	CheckoutHost       bool          `json:"-"`                       // RAM was guessed from earlier source
+	BuildRAM           uint64        `json:"build_ram,omitempty"`
+	BuildRAMFailed     uint64        `json:"build_ram_failed,omitempty"`
+	Setup              time.Duration `json:"setup"`     // 0 when prepared; Unknown when unprepared with no history
+	Success            float64       `json:"success"`   // accepted / attributed ends; 1 with no history
+	Samples            float64       `json:"samples"`   // effective sample count
+	PeakHost           uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
+	CheckoutHost       bool          `json:"-"`         // RAM was guessed from earlier source
 	HostSource         MemorySource  `json:"-"`
 	CardSource         MemorySource  `json:"-"`
 	KindHost, KindCard uint64        `json:"-"`         // the most its kind of work has needed in this form; 0 = not seen
@@ -1427,13 +1429,22 @@ type MachineView struct {
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
-	BuildCleanup       *BuildCleanupHold `json:",omitempty"`
-	BuildRAM           uint64            `json:",omitempty"` // canceled installers hold this RAM until they exit
-	SetupPermits       int               `json:",omitempty"`
-	Prewarm            bool              // worker supports environment builds outside a grant
-	PublicEnvironments bool              // worker can retain read-only public environments for ephemeral jobs
+	BuildCleanup       *BuildCleanupHold      `json:",omitempty"`
+	BuildRAM           uint64                 `json:",omitempty"` // legacy installer cleanup charge
+	ReserveBuildRAM    bool                   `json:",omitempty"`
+	BuildMemory        map[string]BuildMemory `json:",omitempty"`
+	SetupPermits       int                    `json:",omitempty"`
+	Prewarm            bool                   // worker supports environment builds outside a grant
+	PublicEnvironments bool                   // worker can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation
 	BuildStaging       map[string]uint64
+}
+
+// BuildMemory is a preparation's live RAM grant. Footprint is the part
+// already included in this host sample, excluding reclaimable file cache.
+type BuildMemory struct {
+	Cap, Footprint uint64
+	Stopping       bool
 }
 
 // UnsizedRun is one job that ended before anybody knew its size.
@@ -1995,6 +2006,11 @@ func (m *MachineView) ActiveBuilds() []string {
 			active = append(active, key)
 		}
 	}
+	for key := range m.BuildMemory {
+		if !slices.Contains(active, key) {
+			active = append(active, key)
+		}
+	}
 	slices.Sort(active)
 	return active
 }
@@ -2038,6 +2054,7 @@ type Plan struct {
 	Tools            []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
 	PublicModelsOnly map[string]bool              `json:",omitempty"` // newly eligible prefetch, no prior authority for gated downloads
 	Prefetch         map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
+	BuildStops       map[string]map[string]string `json:",omitempty"` // machine, recipe, then job that needs its room
 	Yields           map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
 
 	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
@@ -2076,6 +2093,7 @@ type Build struct {
 	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
 	DiskWeight int      `json:",omitempty"` // the lead job's Share
+	RAM        uint64   `json:",omitempty"`
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
@@ -2272,7 +2290,7 @@ type Delivery interface {
 	Check(Start) (lacks string, disk bool)
 	ResendFits(expected map[string]uint64, whole bool, devices []string) bool
 	CanStage(j JobView, recipe string) bool
-	AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) bool
+	AdmitPreparation(openings []string, recipe string, disk, ram uint64, replaces string) bool
 }
 
 func itoa(n int) string {

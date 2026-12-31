@@ -320,6 +320,39 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 	}
 }
 
+func TestBuildMemoryLearnsRecipeAndHostClass(t *testing.T) {
+	m := machine("a", "fp1")
+	v := cpuVariant
+	v.Target.Platform, v.Cards = "cuda", 1
+	v.Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+	observe := func(n int, key string, bytes uint64, stopped bool) contract.Observation {
+		return contract.Observation{At: t0.Add(time.Duration(n) * time.Second), BuildRecipe: key,
+			Platform: m.Inventory.Kind, Setup: time.Minute, Stopped: stopped,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: bytes, Clean: !stopped}}}
+	}
+	samples := []contract.Observation{observe(0, "other", 2*gb, false)}
+	estimate := func() contract.Estimate { return buildAll(nil, samples).Estimate(workInput(""), v, m) }
+	if e := estimate(); e.BuildRAM != 2*gb || e.BuildRAMFailed != 0 {
+		t.Fatalf("same class history = %d, floor = %d", e.BuildRAM, e.BuildRAMFailed)
+	}
+	samples = append(samples, observe(1, "recipe", gb, false))
+	if e := estimate(); e.BuildRAM != gb || e.BuildRAMFailed != 0 {
+		t.Fatalf("recipe history = %d, floor = %d", e.BuildRAM, e.BuildRAMFailed)
+	}
+	samples = append(samples, observe(2, "recipe", 3*gb, true))
+	if e := estimate(); e.BuildRAM != 6*gb || e.BuildRAMFailed != 3*gb {
+		t.Fatalf("after a limit hit: history = %d, floor = %d", e.BuildRAM, e.BuildRAMFailed)
+	}
+	samples = append(samples, observe(3, "recipe", 4*gb, false))
+	if e := estimate(); e.BuildRAM != 4*gb || e.BuildRAMFailed != 0 {
+		t.Fatalf("after recovery: history = %d, floor = %d", e.BuildRAM, e.BuildRAMFailed)
+	}
+	m.Inventory.Kind.MemoryLayout = "different"
+	if e := estimate(); e.BuildRAM != 0 || e.BuildRAMFailed != 0 {
+		t.Fatalf("different host class inherited history = %d, floor = %d", e.BuildRAM, e.BuildRAMFailed)
+	}
+}
+
 // Memory v2 R5 and R6: E is the window's maximum; a stop over E or a kernel
 // kill doubles it, capped at the machine's reach, until the next clean run;
 // when the cap can't beat what ended it, the raise stands and the machine is

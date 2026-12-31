@@ -68,6 +68,7 @@ type Checkin struct {
 
 	SetupPermits       int                               `json:"setup_permits,omitempty"`
 	Prewarm            bool                              `json:"prewarm,omitempty"` // understands GPU environment preparation
+	ReserveBuildRAM    bool                              `json:"reserve_build_ram,omitempty"`
 	ParallelBuilds     bool                              `json:"parallel_builds,omitempty"`
 	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
 	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
@@ -550,10 +551,11 @@ type CheckinReply struct {
 
 	// Release the reported builder or retry only for this exact preparation.
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
-	PrepareKey          string             `json:"prepare_key,omitempty"`         // the next environment to build beside those under way
-	PrepareInstead      string             `json:"prepare_instead,omitempty"`     // the build that gives up its room to PrepareKey
-	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
-	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
+	PrepareKey          string             `json:"prepare_key,omitempty"`     // the next environment to build beside those under way
+	PrepareInstead      string             `json:"prepare_instead,omitempty"` // the build that gives up its room to PrepareKey
+	PrepareID           string             `json:"prepare_id,omitempty"`      // durable request which the worker echoes
+	PrepareLogs         bool               `json:"prepare_logs,omitempty"`    // a job on this receipt accepts logs
+	PrepareRAM          uint64             `json:"prepare_ram,omitempty"`
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
 	BuildShares         map[string]int     `json:"build_shares,omitempty"`        // builds under way whose lead job now has another Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
@@ -588,9 +590,12 @@ type EnvironmentPreparation struct {
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
 	ShortRAM       uint64         `json:"short_ram,omitempty"` // room this build needs more than. Of one under way, the most it ran short with
-	ClaimRAM       uint64         `json:"claim_ram,omitempty"` // estimated size after yielding to job commitments
-	HeldRAM        uint64         `json:"held_ram,omitempty"`  // by a build under way
-	Share          int            `json:"share,omitempty"`     // of a build under way
+	PeakRAM        uint64         `json:"peak_ram,omitempty"`  // measured non-reclaimable peak on completion
+	LimitHit       uint64         `json:"limit_hit,omitempty"` // cap hit by this preparation
+	ReservedRAM    uint64         `json:"reserved_ram,omitempty"`
+	Stopping       bool           `json:"stopping,omitempty"`
+	HeldRAM        uint64         `json:"held_ram,omitempty"` // by a build under way
+	Share          int            `json:"share,omitempty"`    // of a build under way
 }
 
 // BuildDiskWait records the cache-volume reading at an allocation refusal.
@@ -684,17 +689,8 @@ type BuildRAMWait struct {
 	Most uint64    `json:"most,omitempty"` // the most any try was seen to hold
 }
 
-// BuildClaim is the estimated growth still to come. Keep positive room
-// while the installer runs, even if it has reached the estimate.
-func (p EnvironmentPreparation) BuildClaim(sample Sample) uint64 {
-	if p.ClaimRAM == 0 {
-		return 0
-	}
-	return min(sample.UsableRAM(), max(1, p.ClaimRAM-min(p.ClaimRAM, p.HeldRAM)))
-}
-
 func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
-	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room || room < p.BuildClaim(sample))
+	return p.RetryRAM != nil && (sample.MemoryStale || !sample.At.After(p.RetryRAM.At) || room <= p.RetryRAM.Room)
 }
 
 // EnvironmentRetryDelay paces failures without a worker-observable recovery condition.

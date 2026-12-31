@@ -76,7 +76,8 @@ func Of(a *contract.RunningAttempt, rd *contract.AttemptReading, now time.Time) 
 // grow into its room, and where the worker can't make room by itself once
 // work takes more than it was expected to.
 func InFull(m *contract.MachineView) bool {
-	return !m.Sample.Relieves || slices.ContainsFunc(m.Running, func(a contract.RunningAttempt) bool { return a.Class == "production" })
+	return !m.Sample.Relieves || len(m.BuildMemory) > 0 || m.BuildRAM > 0 ||
+		slices.ContainsFunc(m.Running, func(a contract.RunningAttempt) bool { return a.Class == "production" })
 }
 
 // Pool is what is left of a memory pool with every job counted. The planner
@@ -114,8 +115,12 @@ func Pools(m *contract.MachineView, counts []Count, full bool) map[string]*Pool 
 				unlisted += n
 			}
 		}
-		if pl.Name == "ram" { // a canceled installer, which no reading shows
+		if pl.Name == "ram" {
 			total, held = total+clamp(m.BuildRAM), held+clamp(m.BuildRAM)
+			for _, b := range m.BuildMemory {
+				cap, foot := clamp(b.Cap), clamp(b.Footprint)
+				total, held = total+max(cap, foot), held+max(0, cap-foot)
+			}
 		}
 		p := &Pool{Cap: clamp(pl.Ceiling()), Advice: pl.CacheAdvice}
 		p.Free = min(free-held, p.Cap-total)
@@ -131,6 +136,10 @@ func Pools(m *contract.MachineView, counts []Count, full bool) map[string]*Pool 
 
 // Left is Pools for m's work as it counts at now.
 func Left(m *contract.MachineView, now time.Time) map[string]*Pool {
+	return left(m, now, InFull(m))
+}
+
+func left(m *contract.MachineView, now time.Time, full bool) map[string]*Pool {
 	readings := map[contract.AttemptRef]*contract.AttemptReading{}
 	for i := range m.Sample.Attempts {
 		readings[m.Sample.Attempts[i].Ref] = &m.Sample.Attempts[i]
@@ -139,12 +148,20 @@ func Left(m *contract.MachineView, now time.Time) map[string]*Pool {
 	for i := range m.Running {
 		counts[i] = Of(&m.Running[i], readings[m.Running[i].Ref], now)
 	}
-	return Pools(m, counts, InFull(m))
+	return Pools(m, counts, full)
 }
 
 // RAM is the host RAM left for one more job or build.
 func RAM(m *contract.MachineView, now time.Time) uint64 {
 	if ram := Left(m, now)["ram"]; ram != nil {
+		return uint64(max(0, ram.Free))
+	}
+	return 0
+}
+
+// BuildRAM is the room left after every live job's full promise.
+func BuildRAM(m *contract.MachineView, now time.Time) uint64 {
+	if ram := left(m, now, true)["ram"]; ram != nil {
 		return uint64(max(0, ram.Free))
 	}
 	return 0

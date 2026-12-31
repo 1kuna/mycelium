@@ -3205,6 +3205,48 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 	}
 }
 
+func TestReservedPreparationDeliveryKeepsExactReceipt(t *testing.T) {
+	const ram = 2 << 30
+	const key = "recipe"
+	b := &contract.Build{Recipe: &contract.EnvironmentRecipe{Key: key}, RAM: ram, Lead: "job"}
+	for _, supported := range []bool{true, false} {
+		q := &Queue{}
+		m := &store.Machine{ID: "m1", Inventory: inventory}
+		tx := &txn{machines: map[string]*store.Machine{m.ID: m}}
+		c := contract.Checkin{PrewarmReceipts: true, ReserveBuildRAM: supported}
+		var first, repeated contract.CheckinReply
+		q.offerPreparation(tx, m, c, b, &first)
+		q.offerPreparation(tx, m, c, b, &repeated)
+		want := uint64(0)
+		if supported {
+			want = ram
+		}
+		if first.PrepareID == "" || repeated.PrepareID != first.PrepareID || first.PrepareRAM != want || repeated.PrepareRAM != want {
+			t.Fatalf("worker supports reservations %t: offers %+v then %+v", supported, first, repeated)
+		}
+		mv := contract.MachineView{}
+		chargeBuilds(&mv, m)
+		if mv.BuildMemory[key].Cap != want {
+			t.Fatalf("worker supports reservations %t: ledger %+v", supported, mv.BuildMemory)
+		}
+		if supported {
+			c.Environments = map[string]contract.EnvironmentPreparation{
+				key:                              {State: contract.EnvironmentFailed, PrepareID: first.PrepareID},
+				"preparation/" + first.PrepareID: {State: contract.EnvironmentBuilding, ReservedRAM: ram},
+			}
+			q.settlePreparations(tx, m, c)
+			if m.Build(key).Ended {
+				t.Fatal("terminal status settled before cleanup confirmed exit")
+			}
+			delete(c.Environments, "preparation/"+first.PrepareID)
+			q.settlePreparations(tx, m, c)
+			if !m.Build(key).Ended {
+				t.Fatal("confirmed exit left the reservation charged")
+			}
+		}
+	}
+}
+
 func TestQueuedJobsKeepTheirActiveBuildDuringSetupHold(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

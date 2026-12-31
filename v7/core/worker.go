@@ -517,8 +517,42 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	if m := q.machines[c.Machine]; m != nil && c.DeliveryNumber != 0 {
 		m.sender, m.delivery = c.DeliverySession, c.DeliveryNumber
 	}
+	var tiers map[string]int
+	for recipe, job := range q.plan.BuildStops[c.Machine] {
+		if tiers == nil {
+			tiers = q.recipeTiers()
+		}
+		buildTier := contract.JobTier("experiment", "low") + 1
+		if tier, ok := tiers[recipe]; ok {
+			buildTier = tier
+		}
+		m := q.machines[c.Machine]
+		r, j := c.Environments[recipe], q.jobs[job]
+		if p := m.rec.Build(recipe); r.PrepareID != "" && p != nil && r.PrepareID == p.ID && p.RAMBytes > 0 &&
+			j != nil && j.State == contract.StateQueued &&
+			(j.Spec.EffectiveClass() == "production" && !j.Spec.ReplicaSpare ||
+				contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority) < buildTier) {
+			if reply.ReleasePreparations == nil {
+				reply.ReleasePreparations = make(map[string]string)
+			}
+			reply.ReleasePreparations[recipe] = p.ID
+		}
+	}
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
+	if m := q.machines[c.Machine]; m != nil {
+		for _, p := range m.rec.Preparations {
+			if p.RAMBytes == 0 || p.Ended || p.Fault != nil || p.Recovering || reply.PrepareID == p.ID {
+				continue
+			}
+			if c.Environments[p.Key].PrepareID != p.ID {
+				if reply.ReleasePreparations == nil {
+					reply.ReleasePreparations = make(map[string]string)
+				}
+				reply.ReleasePreparations[p.Key] = p.ID
+			}
+		}
+	}
 	q.shareBuilds(c, reply)
 	reply.NeededVersion = demand.version
 	if c.NeededVersion != demand.version {
@@ -639,7 +673,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	preparing := offered != "" || c.BuildCleanup || c.BuildRAM > 0 || building
 	// A lost builder can return with exactly its previous report. Its
 	// availability changed even when the environment and sample did not.
-	if changed || m.lost || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.offered != offered || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
+	if changed || m.lost || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.offered != offered || m.buildRAM != c.BuildRAM || m.reserveBuildRAM != c.ReserveBuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine], m.rec.Inventory.LogicalCPUs) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) || (c.Sample.HasVolumeLedger() || c.Sample.InputFetch != nil) && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
@@ -672,6 +706,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
+	m.reserveBuildRAM = c.ReserveBuildRAM
 	m.preparing, m.offered, m.buildRAM, m.supportsSharedHost = preparing, offered, c.BuildRAM, c.SupportsSharedHost
 	m.buildStaging = c.BuildStaging
 	m.publicEnvironments = c.PublicEnvironments
@@ -751,7 +786,8 @@ func sameEnvironments(a, b map[string]contract.EnvironmentPreparation, previous,
 		if !reflect.DeepEqual(x.RetryRAM, y.RetryRAM) || !reflect.DeepEqual(x.RetryDisk, y.RetryDisk) {
 			return false
 		}
-		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID && x.ClaimRAM == y.ClaimRAM &&
+		return x.State == y.State && x.Detail == y.Detail && x.PrepareID == y.PrepareID && x.ReservedRAM == y.ReservedRAM && x.Stopping == y.Stopping &&
+			(x.ReservedRAM == 0 || x.HeldRAM == y.HeldRAM) &&
 			reflect.DeepEqual(x.RetryAt, y.RetryAt) && reflect.DeepEqual(x.BuildElapsed, y.BuildElapsed) &&
 			(x.RetryDisk == nil || x.RetryDisk.Waiting(previous) == x.RetryDisk.Waiting(current))
 	})
@@ -841,7 +877,7 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 					continue
 				}
 				ended := p.End()
-				if !p.Ended && p.Fingerprint != "" && m.succeeds(c.PreviousSession) {
+				if !p.Ended && (p.RAMBytes > 0 || p.Fingerprint != "" && m.succeeds(c.PreviousSession)) {
 					ended.Ended, ended.Recovering = false, true
 				}
 				rec.SetBuild(ended)
@@ -1248,6 +1284,8 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.Ready, mv.Cached, mv.AwaitingRAM = c.Ready, c.Cached, awaitingRAM(rec, sample)
 	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
+	mv.ReserveBuildRAM = c.ReserveBuildRAM
+	chargeBuilds(mv, rec)
 	mv.LastProductionEnd = rec.LastProductionEnd
 	mv.Session, mv.Version = rec.Session, rec.Version
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
@@ -1447,9 +1485,9 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 				disk = b.Recipe.BuildDisk(c.BuildStaging)
 			}
 			if (c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0) &&
-				delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, "") {
+				delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.RAM, "") {
 				q.offerPreparation(w, rec, c, b, reply)
-			} else if q.canReplace(b, c) && delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.Replaces) {
+			} else if q.canReplace(b, c) && delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.RAM, b.Replaces) {
 				reply.PrepareKey, reply.PrepareInstead = b.Recipe.Key, b.Replaces
 			}
 		}
