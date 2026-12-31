@@ -106,7 +106,7 @@ func TestInterruptedRunWithQueue(t *testing.T) {
 		t.Fatalf("run did not detach while waiting: %v", err)
 	}
 	message := err.Error()
-	if strings.Count(message, "--queue "+shellWord(server.URL)) != 2 || !strings.Contains(message, "To stop it: myce cancel ") ||
+	if strings.Contains(message, server.URL) || !strings.Contains(message, "To stop it: myce cancel ") ||
 		strings.Count(message, "Reuse the same Mycelium environment and any --queue, --config, --joining-file or --token options you ran with.") != 1 {
 		t.Fatalf("unexpected recovery advice: %q", message)
 	}
@@ -119,7 +119,7 @@ func TestInterruptedRunWithQueue(t *testing.T) {
 	f.mu.Lock()
 	f.finish = succeed(f, nil)
 	f.mu.Unlock()
-	args := recoveryArgs(t, "myce "+command)
+	args := append(strings.Fields(command), "--queue", server.URL)
 	stdout.Reset()
 	stderr.Reset()
 	if code := Main(args, strings.NewReader(""), &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "succeeded") {

@@ -273,14 +273,15 @@ type Hold struct {
 	Code     string     `json:"code"`
 	Deadline *time.Time `json:"deadline"`
 	// Existing clients also read code and deadline as kind and by.
-	Kind   string     `json:"kind"`
-	Owner  Owner      `json:"owner"`
-	Reason string     `json:"reason"`
-	Clears string     `json:"clears"`
-	By     *time.Time `json:"by,omitempty"`
-	Next   string     `json:"next"`
-	Detail string     `json:"detail"`
-	Scope  string     `json:"scope,omitempty"` // machine the reason is scoped to; "" = every machine
+	Kind      string     `json:"kind"`
+	Owner     Owner      `json:"owner"`
+	Reason    string     `json:"reason"`
+	Clears    string     `json:"clears"`
+	By        *time.Time `json:"by,omitempty"`
+	Next      string     `json:"next"`
+	ResumeJob string     `json:"resume_job,omitempty"`
+	Detail    string     `json:"detail"`
+	Scope     string     `json:"scope,omitempty"` // machine the reason is scoped to; "" = every machine
 }
 
 // Cause is a typed, public cause for an attempt end. Never a private error text.

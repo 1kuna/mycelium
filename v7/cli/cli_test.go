@@ -543,10 +543,6 @@ func TestJobPriorityCLI(t *testing.T) {
 	if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs/"+id+"/priority"]), &r) != nil || r.Project != "p" || r.Priority != "urgent" {
 		t.Fatalf("update %d: %s %+v", code, err, r)
 	}
-	_, diagnostic, code := runCLI(t, url, "", "priority", id, "--priority", "urgent")
-	if code == 0 || !strings.Contains(diagnostic, "myce priority "+id+" --project p --priority urgent") {
-		t.Fatalf("outside the checkout: exit %d, diagnostic %q", code, diagnostic)
-	}
 	dir := project(t)
 	t.Chdir(dir)
 	adapter := "project: example\nentries:\n  report:\n    class: test\n    priority: urgent\n    run: {command: [true]}\n"
@@ -596,175 +592,6 @@ func TestWaitForOriginalKeyUsesExplicitQueue(t *testing.T) {
 		if code != 65 || !strings.Contains(diagnostic, tc.want) || strings.Contains(diagnostic, "confidential") {
 			t.Errorf("exit %d, diagnostic %q, want %q", code, diagnostic, tc.want)
 		}
-	}
-}
-
-func TestRecoveryCommandKeepsCredentialsPrivate(t *testing.T) {
-	const privateToken = "fixture'private"
-	t.Setenv(contract.EnvToken, privateToken)
-	for _, options := range [][]string{
-		{"--queue", "http://tester:private@example.test"},
-		{"--queue", "http://example.test?access=private"},
-		{"--token", privateToken},
-	} {
-		f, a := newFlags(stdio{err: io.Discard}, "wait")
-		if err := parseMixed(f, options); err != nil {
-			t.Fatal(err)
-		}
-		want := "myce wait " + jobID + " with the same queue and authentication options"
-		if got := recoveryCommand(withRecoveryFlags(t.Context(), f, a), "myce", "wait", jobID); got != want {
-			t.Fatalf("recovery = %q, want %q", got, want)
-		}
-	}
-}
-
-func TestHoldRecoveryHidesJoiningTokenInFilename(t *testing.T) {
-	const joiningToken = "joining'private-fixture"
-	t.Setenv(contract.EnvToken, "")
-	t.Setenv(contract.EnvQueue, "")
-	t.Setenv(contract.EnvJoin, "")
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hold := (contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou}).Hold()
-		send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: jobID, State: contract.StateQueued, Hold: hold}}})
-	}))
-	t.Cleanup(srv.Close)
-	path := filepath.Join(t.TempDir(), "queue-"+joiningToken+".json")
-	doc := fmt.Sprintf(`{"version":1,"address":%q,"fingerprint":"%x","token":%q}`,
-		srv.URL, sha256.Sum256(srv.Certificate().Raw), joiningToken)
-	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
-		t.Fatal(err)
-	}
-	var out, diagnostic bytes.Buffer
-	code := Main([]string{"wait", jobID, "--joining-file", path}, strings.NewReader(""), &out, &diagnostic)
-	if text := diagnostic.String(); code != 5 || !strings.Contains(text, "the same wait command with its original options") ||
-		strings.Contains(text, "private-fixture") {
-		t.Fatalf("wait exited %d: %q", code, text)
-	}
-}
-
-func TestHoldRecoveryCommandReturnsToOriginalQueue(t *testing.T) {
-	for _, mode := range []string{"default", "queue", "config", "joining-file"} {
-		t.Run(mode, func(t *testing.T) {
-			var ready atomic.Bool
-			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/wait" {
-					http.NotFound(w, r)
-					return
-				}
-				job := contract.WaitState{ID: jobID, State: contract.StateQueued}
-				if ready.Load() {
-					job.State = contract.StateSucceeded
-				} else {
-					job.Hold = (contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou}).Hold()
-				}
-				send(w, contract.WaitReply{Jobs: []contract.WaitState{job}})
-			})
-			var srv *httptest.Server
-			if mode == "joining-file" {
-				srv = httptest.NewTLSServer(handler)
-			} else {
-				srv = httptest.NewServer(handler)
-			}
-			t.Cleanup(srv.Close)
-			path := filepath.Join(t.TempDir(), "queue's file.json")
-			write := func(doc string) {
-				t.Helper()
-				if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			var options []string
-			defaultQueue := ""
-			switch mode {
-			case "default":
-				defaultQueue = srv.URL
-			case "queue":
-				options = []string{"--queue", srv.URL}
-			case "config":
-				write(fmt.Sprintf(`{"queue":%q}`, srv.URL))
-				options = []string{"--config", path}
-			case "joining-file":
-				write(fmt.Sprintf(`{"version":1,"address":%q,"fingerprint":"%x","token":%q}`,
-					srv.URL, sha256.Sum256(srv.Certificate().Raw), token))
-				options = []string{"--joining-file", path}
-			}
-			args := append([]string{"wait", jobID}, options...)
-			_, diagnostic, code := runCLI(t, defaultQueue, "", args...)
-			_, command, found := strings.Cut(strings.TrimSpace(diagnostic), "\nmyce wait ")
-			if code != 5 || !found || strings.Contains(diagnostic, token) {
-				t.Fatalf("wait exited %d: %s", code, diagnostic)
-			}
-			printed := recoveryArgs(t, "myce wait "+command)
-			if !slices.Equal(printed, args) {
-				t.Fatalf("recovery args = %q, want %q", printed, args)
-			}
-			ready.Store(true)
-			if _, diagnostic, code := runCLI(t, defaultQueue, "", printed...); code != 0 {
-				t.Fatalf("printed wait exited %d: %s", code, diagnostic)
-			}
-		})
-	}
-}
-
-func TestHoldRecoveryPreservesOutputAndOtherJobIDs(t *testing.T) {
-	f, queue := newFake(t)
-	hold := (contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou}).Hold()
-	f.add(contract.Job{ID: "parent", State: contract.StateQueued, Hold: hold})
-	f.add(contract.Job{ID: "peer", State: contract.StateSucceeded})
-	dir := filepath.Join(t.TempDir(), "my results")
-	args := []string{"wait", "--summary", "parent", "--out", dir, "peer", "--queue", queue}
-	_, diagnostic, code := runCLI(t, "", "", args...)
-	command := ""
-	for line := range strings.SplitSeq(diagnostic, "\n") {
-		if strings.HasPrefix(line, "myce wait ") {
-			command = line
-			break
-		}
-	}
-	if code != 5 || command == "" {
-		t.Fatalf("wait exited %d: %s", code, diagnostic)
-	}
-	printed := recoveryArgs(t, command)
-	if !slices.Equal(printed, args) {
-		t.Fatalf("printed wait used %q, want %q", printed, args)
-	}
-	file := f.put("answer")
-	f.mu.Lock()
-	f.jobs["parent"].State, f.jobs["parent"].Hold = contract.StateSucceeded, nil
-	f.jobs["parent"].OutputRefs = contract.FileManifest{"proof.txt": file}
-	f.mu.Unlock()
-	if _, diagnostic, code := runCLI(t, "", "", printed...); code != 0 {
-		t.Fatalf("printed wait exited %d: %s", code, diagnostic)
-	}
-	if body, err := os.ReadFile(filepath.Join(dir, "parent", "proof.txt")); err != nil || string(body) != "answer" {
-		t.Fatalf("printed wait did not fetch the output: %q %v", body, err)
-	}
-}
-
-func TestNeedsYouResumeUsesOriginalQueue(t *testing.T) {
-	var resumed atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/wait":
-			hold := (contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Next: "fix the job, then myce resume " + jobID}).Hold()
-			send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: jobID, State: contract.StatePaused, Hold: hold}}})
-		case "/api/jobs/" + jobID:
-			send(w, contract.Job{ID: jobID, State: contract.StatePaused})
-		case "/api/jobs/" + jobID + "/resume":
-			resumed.Store(true)
-			send(w, struct{}{})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(server.Close)
-	_, diagnostic, code := runCLI(t, "", "", "wait", jobID, "--queue", server.URL)
-	_, command, found := strings.Cut(strings.TrimSpace(diagnostic), "then myce resume ")
-	if code != 5 || !found {
-		t.Fatalf("wait exited %d: %s", code, diagnostic)
-	}
-	if _, diagnostic, code := runCLI(t, "", "", recoveryArgs(t, "myce resume "+command)...); code != 0 || !resumed.Load() {
-		t.Fatalf("printed resume exited %d: %s", code, diagnostic)
 	}
 }
 
@@ -1255,6 +1082,83 @@ func TestAgentWaitDownloadsFanOutAfterReconnectAndPeerFailures(t *testing.T) {
 	}
 }
 
+func TestWaitResumeActionUsesQueueAndTypedTarget(t *testing.T) {
+	for _, mode := range []string{"typed", "old queue", "private joining file"} {
+		t.Run(mode, func(t *testing.T) {
+			const parent, child = "parent-job", "child-job"
+			const private = "private'fixture-token"
+			var resumed atomic.Bool
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/wait":
+					h := contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Next: "fix it, then myce resume " + child}
+					if mode != "old queue" {
+						h.ResumeJob = parent
+					}
+					send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: child, State: contract.StatePaused, Hold: h.Hold()}}})
+				case "/api/jobs/" + parent:
+					send(w, contract.Job{ID: parent, State: contract.StatePaused})
+				case "/api/jobs/" + parent + "/resume":
+					resumed.Store(true)
+					send(w, struct{}{})
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			server := httptest.NewUnstartedServer(handler)
+			t.Cleanup(server.Close)
+			t.Setenv(contract.EnvToken, token)
+			t.Setenv(contract.EnvQueue, "")
+			t.Setenv(contract.EnvJoin, "")
+			var connection []string
+			if mode == "private joining file" {
+				server.StartTLS()
+				path := filepath.Join(t.TempDir(), private+".json")
+				doc := fmt.Sprintf(`{"version":1,"address":%q,"fingerprint":"%x","token":%q}`,
+					server.URL, sha256.Sum256(server.Certificate().Raw), private)
+				if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv(contract.EnvToken, "")
+				connection = []string{"--joining-file", path}
+			} else {
+				server.Start()
+				connection = []string{"--queue", server.URL}
+			}
+			call := func(args []string) (string, int) {
+				var out, diagnostic bytes.Buffer
+				code := Main(args, strings.NewReader(""), &out, &diagnostic)
+				return diagnostic.String(), code
+			}
+			diagnostic, code := call(append([]string{"wait", child}, connection...))
+			if code != 5 || strings.Contains(diagnostic, "fixture-token") || strings.Contains(diagnostic, "myce resume "+child) {
+				t.Fatalf("wait exited %d: %s", code, diagnostic)
+			}
+			if mode != "typed" {
+				if strings.Contains(diagnostic, "myce resume") || !strings.Contains(diagnostic, "same queue and authentication") {
+					t.Fatalf("expected plain guidance: %s", diagnostic)
+				}
+				return
+			}
+			_, command, found := strings.Cut(strings.TrimSpace(diagnostic), "then run ")
+			if !found {
+				t.Fatalf("no resume command: %s", diagnostic)
+			}
+			argv, err := exec.Command("sh", "-c", `myce() { printf '%s\0' "$@"; }; `+command).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := strings.Split(strings.TrimSuffix(string(argv), "\x00"), "\x00")
+			if !slices.Equal(args, append([]string{"resume", parent}, connection...)) {
+				t.Fatalf("unexpected arguments: %q", args)
+			}
+			if diagnostic, code := call(args); code != 0 || !resumed.Load() {
+				t.Fatalf("printed resume exited %d: %s", code, diagnostic)
+			}
+		})
+	}
+}
+
 func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
 	f, url := newFake(t)
 	hold := func(code, next string) *contract.Hold {
@@ -1270,8 +1174,7 @@ func TestAgentWaitReturnsOneInterventionAndCanReattach(t *testing.T) {
 	if code != 5 || out != "" || strings.Count(diagnostic, "Action needed") != 1 ||
 		!strings.Contains(diagnostic, "parent (2 pieces)") || !strings.Contains(diagnostic, "next: add a variant") ||
 		!strings.Contains(diagnostic, "parent (3 pieces)") || !strings.Contains(diagnostic, "myce parity add") ||
-		!strings.Contains(diagnostic, "next: fix the inputs") || strings.Count(diagnostic, "\nmyce wait parent peer\n") != 2 ||
-		strings.Contains(diagnostic, "retrying") {
+		!strings.Contains(diagnostic, "next: fix the inputs") || strings.Contains(diagnostic, "retrying") {
 		t.Fatalf("exit %d: %q %q", code, out, diagnostic)
 	}
 	parentFile, peerFile := f.put("first"), f.put("second")

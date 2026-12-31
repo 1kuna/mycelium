@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -162,8 +161,8 @@ func TestPauseRequiresOwningProject(t *testing.T) {
 	f.add(contract.Job{ID: "foreign-job", Spec: contract.Spec{Project: "other"}})
 	args := []string{"pause", "foreign-job", "--reason", "fixture reason\nsecond line", "--until", "2030-01-01T00:00:00Z", "--yield", "--confirm-restart"}
 	out, diagnostic, code := runCLI(t, url, "", args...)
-	want := "myce pause foreign-job --project other --confirm-restart --until '2030-01-01T00:00:00Z' --yield --reason TEXT"
-	if code == 0 || out != "" || !strings.Contains(diagnostic, want) || strings.Contains(diagnostic, "fixture reason") {
+	want := "myce pause foreign-job --project other --confirm-restart --reason 'fixture reason\nsecond line' --until '2030-01-01T00:00:00Z' --yield"
+	if code == 0 || out != "" || !strings.Contains(diagnostic, want) {
 		t.Fatalf("exit %d: %q %q", code, out, diagnostic)
 	}
 	f.mu.Lock()
@@ -176,94 +175,6 @@ func TestPauseRequiresOwningProject(t *testing.T) {
 	if code != 0 || !strings.Contains(out, `"project":"other"`) {
 		t.Fatalf("explicit pause exited %d: %q %q", code, out, diagnostic)
 	}
-}
-
-func TestJobControlRecoveryCommands(t *testing.T) {
-	for _, tc := range []struct {
-		args                []string
-		code, message, want string
-	}{
-		{[]string{"pause", "--reason", "fixture"}, "job_pause_conflict", "use --yield to pause a running job",
-			"myce pause " + jobID + " --project demo --reason TEXT --yield"},
-		{[]string{"pause", "--reason", "fixture", "--yield"}, "job_yield_confirmation_required", "confirm_restart is required",
-			"myce pause " + jobID + " --project demo --yield --reason TEXT --confirm-restart"},
-	} {
-		t.Run(tc.code, func(t *testing.T) {
-			for _, explicit := range []bool{false, true} {
-				var retry atomic.Bool
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method == http.MethodGet {
-						send(w, contract.Job{ID: jobID, State: contract.StateRunning, Spec: contract.Spec{Project: "demo"}})
-						return
-					}
-					if retry.Load() {
-						var req contract.PauseJobRequest
-						if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Reason != "TEXT" ||
-							!req.Yield || req.ConfirmRestart != (tc.code == "job_yield_confirmation_required") {
-							t.Errorf("retry sent %+v (%v)", req, err)
-						}
-						send(w, struct{}{})
-						return
-					}
-					w.WriteHeader(http.StatusConflict)
-					send(w, contract.APIError{Code: tc.code, Message: tc.message})
-				}))
-				t.Cleanup(srv.Close)
-				args := slices.Concat(tc.args, []string{jobID, "--project", "demo"})
-				defaultQueue, want := srv.URL, tc.want
-				if explicit {
-					defaultQueue = "http://127.0.0.1:1"
-					args = append(args, "--queue", srv.URL)
-					want += " --queue " + shellWord(srv.URL)
-				}
-				_, diagnostic, code := runCLI(t, defaultQueue, "", args...)
-				if code == 0 || !strings.HasSuffix(strings.TrimSpace(diagnostic), want) || strings.Contains(diagnostic, "fixture") {
-					t.Fatalf("exit %d, diagnostic %q, want %q", code, diagnostic, want)
-				}
-				retry.Store(true)
-				if _, diagnostic, code := runCLI(t, defaultQueue, "", recoveryArgs(t, want)...); code != 0 {
-					t.Fatalf("printed retry exited %d: %s", code, diagnostic)
-				}
-			}
-		})
-	}
-}
-
-func TestLowPriorityRecoveryUsesSubmissionOrigin(t *testing.T) {
-	for _, tc := range []struct{ origin, want string }{
-		{"job_spec", "set submission_key: NEW, job_priority: low, and advanced.preemptible: true"},
-		{"command", "--key NEW --priority low --preemptible"},
-		{"adapter", "--key NEW --priority low --preemptible"},
-		{"", "submit a replacement with a fresh key and allow it to restart from scratch"},
-	} {
-		t.Run(tc.origin, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet {
-					send(w, contract.Job{ID: jobID, Spec: contract.Spec{Project: "demo", AuthoringOrigin: tc.origin}})
-					return
-				}
-				w.WriteHeader(http.StatusConflict)
-				send(w, contract.APIError{Code: "job_priority_invalid"})
-			}))
-			t.Cleanup(srv.Close)
-			_, diagnostic, code := runCLI(t, srv.URL, "", "priority", jobID, "--project", "demo", "--priority", "low")
-			if code == 0 || !strings.Contains(diagnostic, "If restarting is safe") || !strings.Contains(diagnostic, tc.want) ||
-				(tc.origin == "job_spec" || tc.origin == "") && strings.Contains(diagnostic, "--key") {
-				t.Fatalf("exit %d, diagnostic %q, want %q", code, diagnostic, tc.want)
-			}
-		})
-	}
-}
-
-// Let the shell parse exactly what the CLI printed, then replay those arguments
-// through Main without invoking a system-installed Mycelium.
-func recoveryArgs(t *testing.T, command string) []string {
-	t.Helper()
-	out, err := exec.Command("sh", "-c", `myce() { printf '%s\0' "$@"; }; `+command).Output()
-	if err != nil {
-		t.Fatalf("parse printed command %q: %v", command, err)
-	}
-	return strings.Split(string(bytes.TrimSuffix(out, []byte{0})), "\x00")
 }
 
 func TestCancelFindsProjectInWorktreeSubfolder(t *testing.T) {

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"crypto/sha256"
 	"flag"
 	"fmt"
@@ -119,7 +118,7 @@ func watched(id string) bool {
 }
 
 // waitAdvice tells the reader of an open job's status how to hear the end.
-func waitAdvice(ctx context.Context, open []string) string {
+func waitAdvice(open []string) string {
 	var heard, alone []string
 	for _, id := range open {
 		if watched(id) {
@@ -133,7 +132,7 @@ func waitAdvice(ctx context.Context, open []string) string {
 		parts = append(parts, "Your waiting command will report "+strings.Join(heard, " ")+" when it ends or needs you. No need to check again.")
 	}
 	if len(alone) > 0 {
-		parts = append(parts, "To hear when it ends, run this once in the background: "+recoveryCommand(ctx, append([]string{"myce", "wait"}, alone...)...))
+		parts = append(parts, "To hear when it ends, run this once in the background: myce wait "+strings.Join(alone, " "))
 	}
 	return strings.Join(parts, "\n")
 }
@@ -168,7 +167,7 @@ func cutShort(succeeded []string, ended []outcome, open map[string]contract.Wait
 
 // waitAgain repeats the original IDs and mode even if the first snapshot or
 // result download was interrupted. Keep private values in the original call.
-func waitAgain(ctx context.Context, f *flag.FlagSet) string {
+func waitAgain(f *flag.FlagSet) string {
 	again := "Repeat the same wait in the background"
 	if isSet(f, "timeout") {
 		again += " without --timeout"
@@ -183,7 +182,7 @@ func waitAgain(ctx context.Context, f *flag.FlagSet) string {
 			}
 		case "out":
 			args = append(args, "--out="+o.Value.String())
-		case "timeout", "queue", "config", "joining-file", "token":
+		case "timeout":
 		default:
 			private = true
 		}
@@ -193,7 +192,7 @@ func waitAgain(ctx context.Context, f *flag.FlagSet) string {
 			private = true
 		}
 	}
-	if command := connectionCommand(ctx, append(args, f.Args()...)...); !private && command != "" {
+	if command := shellWords(append(args, f.Args()...)); !private && command != "" {
 		return again + ": " + command
 	}
 	return again + "."

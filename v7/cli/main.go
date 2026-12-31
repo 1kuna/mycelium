@@ -9,10 +9,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/signal"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,84 +182,6 @@ func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 	f.StringVar(&a.token, "token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
 	f.StringVar(&a.joining, "joining-file", os.Getenv(contract.EnvJoin), "private pinned joining authority")
 	return f, a
-}
-
-type recoveryOptionsKey struct{}
-
-type recoveryOptions struct {
-	flags     *flag.FlagSet
-	authority *authority
-	waitArgs  []string
-}
-
-func withRecoveryFlags(ctx context.Context, f *flag.FlagSet, a *authority, waitArgs ...string) context.Context {
-	return context.WithValue(ctx, recoveryOptionsKey{}, recoveryOptions{f, a, waitArgs})
-}
-
-func recoveryFor(ctx context.Context) recoveryOptions {
-	options, _ := ctx.Value(recoveryOptionsKey{}).(recoveryOptions)
-	return options
-}
-
-func (options recoveryOptions) repeatableAuthority() bool {
-	f := options.flags
-	if f == nil {
-		return true
-	}
-	if isSet(f, "token") && f.Lookup("token").Value.String() != "" {
-		return false
-	}
-	if isSet(f, "queue") {
-		queue, err := url.Parse(f.Lookup("queue").Value.String())
-		return err == nil && queue.User == nil && !queue.ForceQuery && queue.RawQuery == "" && queue.Fragment == ""
-	}
-	return true
-}
-
-// render checks raw arguments before shell quoting can split a credential.
-func (options recoveryOptions) render(args []string) string {
-	var redactEffective func(string) string
-	if a := options.authority; a != nil {
-		c, err := a.client()
-		if err == nil {
-			redactEffective = c.Redact
-		} else if a.config != "" || a.joining != "" {
-			return ""
-		}
-	}
-	if slices.ContainsFunc(args, func(arg string) bool {
-		return redact(arg) != arg || redactEffective != nil && redactEffective(arg) != arg
-	}) {
-		return ""
-	}
-	return shellWords(args)
-}
-
-// connectionCommand repeats explicit authority options across subcommands.
-func connectionCommand(ctx context.Context, args ...string) string {
-	options := recoveryFor(ctx)
-	if !options.repeatableAuthority() {
-		return ""
-	}
-	if f := options.flags; f != nil {
-		args = slices.Clone(args)
-		for _, option := range []string{"queue", "config", "joining-file"} {
-			if isSet(f, option) {
-				args = append(args, "--"+option, f.Lookup(option).Value.String())
-			}
-		}
-	}
-	return options.render(args)
-}
-
-func recoveryCommand(ctx context.Context, args ...string) string {
-	if command := connectionCommand(ctx, args...); command != "" {
-		return command
-	}
-	if command := recoveryFor(ctx).render(args); command != "" {
-		return command + " with the same queue and authentication options"
-	}
-	return "the corresponding command with the same queue and authentication options"
 }
 
 func (a *authority) resolve() (*client.Client, error) {

@@ -46,7 +46,7 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if *project != "" && (f.NArg() > 0 || *history || *sections != "") || isSet(f, "since") && (*project == "" || *since <= 0) {
 		return errors.New("usage: myce status --project PROJECT [--since DURATION]")
 	}
-	ctx = withRecoveryFlags(ctx, f, a)
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -163,6 +163,12 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 				}
 				continue
 			}
+			if !j.State.Terminal() {
+				j.Hold = resumeHold(ctx, c, j.Hold)
+				for i := range j.PieceHolds {
+					j.PieceHolds[i].Hold = *resumeHold(ctx, c, &j.PieceHolds[i].Hold)
+				}
+			}
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
 			}
@@ -186,7 +192,7 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 		}
 	}
 	if len(open) > 0 {
-		fmt.Fprintln(s.err, waitAdvice(ctx, open))
+		fmt.Fprintln(s.err, waitAdvice(open))
 	}
 	return errors.Join(problems...)
 }
@@ -383,7 +389,7 @@ func printLocal(w io.Writer, raw []byte, queue, config string) error {
 // A single job can get many revisions while waiting for the same resources.
 type waitProgress struct{ waiting, running, announced bool }
 
-func (p *waitProgress) show(ctx context.Context, out io.Writer, w contract.WaitState) {
+func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
 	if w.State == contract.StateRunning && w.StartedAt != nil {
 		if !p.running {
 			p.running = true
@@ -391,7 +397,7 @@ func (p *waitProgress) show(ctx context.Context, out io.Writer, w contract.WaitS
 		}
 		return
 	}
-	if p.waiting || w.State.Terminal() || len(waitActions(ctx, w)) > 0 {
+	if p.waiting || w.State.Terminal() || len(waitActions(w)) > 0 {
 		return
 	}
 	p.waiting = true
@@ -455,7 +461,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if !*verbose {
 		a.err = io.Discard
 	}
-	ctx = withRecoveryFlags(ctx, f, a, args...)
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return &exitError{2, err}
@@ -492,8 +498,8 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 		if !*verbose {
 			if f.NArg() == 1 {
-				progress.show(ctx, s.err, w)
-			} else if !progress.announced && !w.State.Terminal() && w.Stall == nil && len(waitActions(ctx, w)) == 0 {
+				progress.show(s.err, w)
+			} else if !progress.announced && !w.State.Terminal() && w.Stall == nil && len(waitActions(w)) == 0 {
 				progress.announced = true
 				fmt.Fprint(s.err, waitNotice)
 			}
@@ -510,9 +516,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	var action *waitIntervention
 	switch {
 	case err != nil && errors.Is(context.Cause(ctx), errWaitTimeout):
-		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open), waitAgain(ctx, f)))
+		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open), waitAgain(f)))
 	case err != nil && ctx.Err() != nil:
-		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open), waitAgain(ctx, f)))
+		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open), waitAgain(f)))
 	case errors.As(err, &action):
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
@@ -546,7 +552,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			}
 			n, err := fetchResultFiles(ctx, s.err, c, id, *outDir, prefix, 0, true)
 			if err != nil {
-				downloadErrors = append(downloadErrors, resultRecovery(ctx, id, err))
+				downloadErrors = append(downloadErrors, resultRecovery(id, err))
 			}
 			files += n
 			if ctx.Err() != nil {
@@ -586,9 +592,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	switch {
 	case retrieving && errors.Is(context.Cause(ctx), errWaitTimeout):
-		return fail(3, "%s\nwait timed out during output retrieval\n%s", verdict, waitAgain(ctx, f))
+		return fail(3, "%s\nwait timed out during output retrieval\n%s", verdict, waitAgain(f))
 	case retrieving && ctx.Err() != nil:
-		return fail(4, "%s\nwait interrupted during output retrieval\n%s", verdict, waitAgain(ctx, f))
+		return fail(4, "%s\nwait interrupted during output retrieval\n%s", verdict, waitAgain(f))
 	}
 	// Once the jobs and file transfers settle, log readback is best effort.
 	if !*verbose && ctx.Err() == nil {
@@ -600,7 +606,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if f.NArg() <= contract.WaitResultDetailsLimit {
 		for _, id := range succeeded {
 			if !sources[id].Returns {
-				showResultFiles(ctx, s.err, id, resultFiles[id])
+				showResultFiles(s.err, id, resultFiles[id])
 			}
 		}
 	} else if len(resultFiles) > 0 {
@@ -681,38 +687,26 @@ func (e *waitIntervention) Error() string {
 		return "Stalled jobs keep running.\n" +
 			strings.Join(e.details, "\n")
 	}
-	return "Action needed. Jobs continue or stay paused.\n" + strings.Join(e.details, "\n")
+	return "Action needed. Jobs continue or stay paused. After addressing the hold, repeat the wait with the same IDs. To drop a job instead: myce cancel JOB_ID\n" +
+		strings.Join(e.details, "\n")
 }
 
 // These holds name a fix the submitter can apply. Ordinary pauses can have
 // an automatic resume time and operator holds can clear on another route.
-func waitActions(ctx context.Context, w contract.WaitState) []string {
+func waitActions(w contract.WaitState) []string {
 	if w.State.Terminal() {
 		return nil
 	}
 	var details []string
 	add := func(h contract.Hold, scope string) {
 		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
-			summary, next := oneLine(h.Summary()), oneLine(h.Next)
-			switch h.Code {
-			case contract.ReasonNeedsYou:
-				if prefix, id, ok := strings.Cut(next, "myce resume "); ok {
-					if simpleWord.MatchString(id) && !strings.HasPrefix(id, "-") {
-						next = prefix + recoveryCommand(ctx, "myce", "resume", id)
-					} else {
-						next = "fix the reported blocker, then resume the job on the original queue"
-					}
-				}
-			case contract.ReasonCantRunAnywhere:
+			detail := clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			if h.Code == contract.ReasonCantRunAnywhere {
 				if tool := unavailableJobTool(h.Detail); tool != "" {
-					summary = "No available worker can run this job with " + tool + "."
+					detail = "No available worker can run this job with " + tool + "."
 				}
-				next = clauses(". ", next, "If changing the job's inputs or requirements, submit the corrected job with a new key",
-					"After a compatible worker joins, run:\n"+holdWait(ctx, w.ID))
-			case contract.ReasonParityRequired:
-				next = clauses(". ", next, "After approval, run:\n"+holdWait(ctx, w.ID))
 			}
-			line := w.ID + scope + ": " + clauses("\nnext: ", summary, next)
+			line := w.ID + scope + ": " + detail
 			if !slices.Contains(details, line) {
 				details = append(details, line)
 			}
@@ -725,19 +719,6 @@ func waitActions(ctx context.Context, w contract.WaitState) []string {
 		add(piece.Hold, fmt.Sprintf(" (%d %s)", piece.Count, plural(piece.Count, "piece")))
 	}
 	return details
-}
-
-func holdWait(ctx context.Context, id string) string {
-	options := recoveryFor(ctx)
-	if len(options.waitArgs) == 0 {
-		return recoveryCommand(ctx, "myce", "wait", id)
-	}
-	if options.repeatableAuthority() {
-		if command := options.render(append([]string{"myce", "wait"}, options.waitArgs...)); command != "" {
-			return command
-		}
-	}
-	return "the same wait command with its original options"
 }
 
 func unavailableJobTool(detail string) string {
@@ -756,8 +737,8 @@ func unavailableJobTool(detail string) string {
 	return tool
 }
 
-func resultRecovery(ctx context.Context, id string, err error) string {
-	next := "retry " + recoveryCommand(ctx, "myce", "result", id, "--out", "DIR")
+func resultRecovery(id string, err error) string {
+	next := "retry myce result " + id + " --out DIR"
 	var result *resultError
 	if errors.As(err, &result) && result.code == contract.CodeResultExpired {
 		next = "look for an earlier download or rerun the job with a new key"
@@ -791,6 +772,12 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 			if !strings.HasPrefix(w.ID, ids[i]) {
 				return fmt.Errorf("wait reply names %q for requested ID %q", w.ID, ids[i])
 			}
+			if !w.State.Terminal() {
+				w.Hold = resumeHold(ctx, c, w.Hold)
+				for i := range w.PieceHolds {
+					w.PieceHolds[i].Hold = *resumeHold(ctx, c, &w.PieceHolds[i].Hold)
+				}
+			}
 			if !ended[w.ID] { // a prefix and the full ID can name one job
 				line := waitLine(w)
 				if err := observe(w, shown[w.ID] != line); err != nil {
@@ -798,7 +785,7 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 				}
 				shown[w.ID], ended[w.ID] = line, w.State.Terminal()
 				if stopForAction {
-					actions = append(actions, waitActions(ctx, w)...)
+					actions = append(actions, waitActions(w)...)
 				}
 			}
 			if !w.State.Terminal() {
@@ -900,7 +887,7 @@ type resultError struct {
 func (e *resultError) Error() string { return e.code + ": " + e.err.Error() }
 func (e *resultError) Unwrap() error { return e.err }
 
-func showResultFiles(ctx context.Context, notices io.Writer, id string, files *contract.WaitResultFiles) {
+func showResultFiles(notices io.Writer, id string, files *contract.WaitResultFiles) {
 	if files == nil || len(files.Names) == 0 {
 		return
 	}
@@ -919,7 +906,7 @@ func showResultFiles(ctx context.Context, notices io.Writer, id string, files *c
 		fmt.Fprintf(notices, "%s: Its files expired: %s.\n", id, list)
 		return
 	}
-	fmt.Fprintf(notices, "%s: Its files: %s (%s total). To get them: %s\n", id, list, humanize.Bytes(files.Bytes), recoveryCommand(ctx, "myce", "result", id, "--out", "DIR"))
+	fmt.Fprintf(notices, "%s: Its files: %s (%s total). To get them: myce result %s --out DIR\n", id, list, humanize.Bytes(files.Bytes), id)
 }
 
 // fetchResult downloads a job's accepted outputs (a fan-out parent's as
@@ -1071,7 +1058,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	if *after < 0 {
 		return errors.New("logs --after must be nonnegative")
 	}
-	ctx = withRecoveryFlags(ctx, f, a)
+	ctx = context.WithValue(ctx, recoveryFlagsKey{}, f)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -1081,9 +1068,8 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	showKept := func(job contract.Job) {
-		if *after == 0 && job.KeptFileAction() != "" {
-			cmd := recoveryCommand(ctx, "myce", "result", job.ID, "--attempt", strconv.Itoa(job.Attempt), "--out", "DIR")
-			fmt.Fprintln(s.err, "next: fetch retained diagnostics with", cmd)
+		if action := job.KeptFileAction(); action != "" && *after == 0 {
+			fmt.Fprintln(s.err, "next:", action)
 		}
 	}
 	retries := retryNotes{client: c, job: j.ID}
@@ -1144,7 +1130,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		})
 	}
 	if err != nil {
-		return fmt.Errorf("%w; resume with: %s", err, recoveryCommand(ctx, "myce", "logs", j.ID, "--after", strconv.FormatInt(cursor, 10)))
+		return fmt.Errorf("%w; resume with: myce logs %s --after %d", err, j.ID, cursor)
 	}
 	if cursor != 0 {
 		return nil
@@ -1214,7 +1200,6 @@ func pause(ctx context.Context, s stdio, args []string) error {
 		}
 		r.Until = &t
 	}
-	ctx = withRecoveryFlags(ctx, f, a)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -1228,7 +1213,7 @@ func pause(ctx context.Context, s stdio, args []string) error {
 	}
 	if r.Project == "" || r.Project != j.Spec.Project {
 		return fmt.Errorf("job %s belongs to project %q. To pause it, run %s", j.ID, j.Spec.Project,
-			projectControlRetry(ctx, f, j.Spec.Project, []string{j.ID}))
+			projectControlRetry(f, j.Spec.Project, []string{j.ID}))
 	}
 	r.IfRevision = &j.PauseRevision
 	if r.Yield { // a yield applies only to the attempt observed here
@@ -1243,15 +1228,6 @@ func pause(ctx context.Context, s stdio, args []string) error {
 		r.IfRevision = nil
 		err = c.Call(ctx, http.MethodPost, path, r, &raw)
 	}
-	if errors.As(err, &api) {
-		switch {
-		case api.Code == "job_pause_conflict" && api.Message == "use --yield to pause a running job":
-			return fmt.Errorf("%w. Run %s", err, projectControlRetry(ctx, f, r.Project, []string{j.ID}, "--yield"))
-		case api.Code == "job_yield_confirmation_required":
-			return fmt.Errorf("Pausing this job will discard work. If restarting is safe, run %s",
-				projectControlRetry(ctx, f, r.Project, []string{j.ID}, "--confirm-restart"))
-		}
-	}
 	if err != nil {
 		return err
 	}
@@ -1261,43 +1237,20 @@ func pause(ctx context.Context, s stdio, args []string) error {
 func priority(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "priority")
 	var r contract.PriorityRequest
-	f.StringVar(&r.Project, "project", "", "owning project when outside its checkout")
+	f.StringVar(&r.Project, "project", "", "owning project")
 	f.StringVar(&r.Priority, "priority", "", "urgent, normal or low")
-	if err := positionals(f, args, 1, "usage: myce priority JOB_ID --priority urgent|normal|low [--project PROJECT]"); err != nil {
+	if err := positionals(f, args, 1, "usage: myce priority JOB_ID --project PROJECT --priority urgent|normal|low"); err != nil {
 		return err
 	}
-	if !contract.ValidPriority(r.Priority) {
-		return fail(exitUsage, "specify --priority urgent|normal|low")
+	if r.Project == "" || !contract.ValidPriority(r.Priority) {
+		return fail(exitUsage, "specify --project and --priority urgent|normal|low")
 	}
-	ctx = withRecoveryFlags(ctx, f, a)
 	c, err := a.client()
 	if err != nil {
 		return err
 	}
-	j, err := c.Job(ctx, f.Arg(0), "")
-	if err != nil {
-		return err
-	}
-	if !isSet(f, "project") {
-		r.Project = author.KnownCheckoutProject(ctx)
-	}
-	if r.Project == "" || r.Project != j.Spec.Project {
-		return fmt.Errorf("job %s belongs to project %q. To change its priority, run %s", j.ID, j.Spec.Project,
-			projectControlRetry(ctx, f, j.Spec.Project, []string{j.ID}))
-	}
 	var raw []byte
-	if err := c.Call(ctx, http.MethodPost, client.JobPath(j.ID, "/priority"), r, &raw); err != nil {
-		var api *contract.APIError
-		if r.Priority == "low" && errors.As(err, &api) && api.Code == "job_priority_invalid" {
-			next := "submit a replacement with a fresh key and allow it to restart from scratch"
-			switch j.Spec.AuthoringOrigin {
-			case "job_spec":
-				next = "set submission_key: NEW, job_priority: low, and advanced.preemptible: true in the job file, then submit it again"
-			case "command", "adapter":
-				next = "repeat the original submission with --key NEW --priority low --preemptible"
-			}
-			return fmt.Errorf("this job cannot switch to low. If restarting is safe, %s", next)
-		}
+	if err := c.Call(ctx, http.MethodPost, client.JobPath(f.Arg(0), "/priority"), r, &raw); err != nil {
 		return err
 	}
 	return printRaw(s.out, raw)
@@ -1339,7 +1292,6 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	if isSet(f, "timeout") && (!*confirm || *timeout <= 0) {
 		return fail(2, "--timeout requires --wait and a positive duration")
 	}
-	ctx = withRecoveryFlags(ctx, f, a)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -1386,7 +1338,7 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	if mismatch != "" {
 		var retries []string
 		for _, name := range projects {
-			retries = append(retries, projectControlRetry(ctx, f, name, byProject[name]))
+			retries = append(retries, projectControlRetry(f, name, byProject[name]))
 		}
 		if len(retries) == 1 {
 			return fmt.Errorf("%s To cancel, run %s", mismatch, retries[0])
@@ -1409,27 +1361,25 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	return result
 }
 
-func projectControlRetry(ctx context.Context, f *flag.FlagSet, project string, ids []string, extra ...string) string {
+func projectControlRetry(f *flag.FlagSet, project string, ids []string) string {
 	command := append([]string{"myce", f.Name()}, ids...)
 	command = append(command, "--project", project)
 	f.Visit(func(option *flag.Flag) {
 		switch option.Name {
-		case "project", "queue", "config", "joining-file", "token", "reason":
+		case "project", "token":
 		case "wait", "yield", "confirm-restart":
-			if option.Value.String() == "true" && !slices.Contains(extra, "--"+option.Name) {
+			if option.Value.String() == "true" {
 				command = append(command, "--"+option.Name)
 			}
 		default:
 			command = append(command, "--"+option.Name, option.Value.String())
 		}
 	})
-	if f.Name() == "pause" {
-		command = append(command, "--reason", "TEXT")
+	// Keep a caller-supplied multiline pause reason inside its shell quotes.
+	for i, word := range command {
+		command[i] = shellWord(word)
 	}
-	if command := connectionCommand(ctx, append(command, extra...)...); command != "" {
-		return command
-	}
-	return strings.Join(append([]string{"your original command with --project", shellWord(project)}, extra...), " ")
+	return strings.Join(command, " ")
 }
 
 func finishCancellation(ctx context.Context, out io.Writer, c *client.Client, ack contract.Cancellation, project string, confirm bool) error {
@@ -1482,7 +1432,7 @@ func finishCancellation(ctx context.Context, out io.Writer, c *client.Client, ac
 	}
 	retry := "Repeat the same cancellation with --wait."
 	if ack.JobID != nil && *ack.JobID != "" {
-		retry = "Run " + recoveryCommand(ctx, "myce", "cancel", "--wait", *ack.JobID, "--project", project)
+		retry = "Run " + shellWords([]string{"myce", "cancel", "--wait", *ack.JobID, "--project", project})
 	}
 	return fail(exitBusy, "cancel acknowledged but %s (release=%s). %s", message, release, retry)
 }
@@ -1504,7 +1454,6 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err := batchInputs(&sub, *filesFrom); err != nil {
 		return err
 	}
-	ctx = withRecoveryFlags(ctx, f, a)
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -1523,7 +1472,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	printHostHold(s.err, job)
 	_, err = fmt.Fprintln(s.out, job.ID)
 	if err == nil && *target == "" && !job.State.Terminal() {
-		fmt.Fprintf(s.err, "wake: %s\n", recoveryCommand(ctx, "myce", "wait", job.ID))
+		fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
 	}
 	return err
 }

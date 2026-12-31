@@ -1,18 +1,73 @@
 package cli
 
 import (
+	"cmp"
+	"context"
+	"flag"
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
 
 func clauses(sep string, parts ...string) string {
 	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), sep)
+}
+
+type recoveryFlagsKey struct{}
+
+// connectionCommand carries the caller's queue selection to another subcommand.
+func connectionCommand(f *flag.FlagSet, c *client.Client, args ...string) string {
+	if isSet(f, "queue") {
+		address := f.Lookup("queue").Value.String()
+		u, err := url.Parse(address)
+		if err != nil || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return ""
+		}
+	}
+	for _, option := range []string{"queue", "config", "joining-file"} {
+		if isSet(f, option) {
+			args = append(args, "--"+option, f.Lookup(option).Value.String())
+		}
+	}
+	if slices.ContainsFunc(args, func(arg string) bool {
+		return redact(arg) != arg || c != nil && c.Redact(arg) != arg
+	}) {
+		return ""
+	}
+	return shellWords(args)
+}
+
+func resumeHold(ctx context.Context, c *client.Client, h *contract.Hold) *contract.Hold {
+	if h == nil {
+		return nil
+	}
+	code := cmp.Or(h.Code, h.Kind)
+	if code != contract.ReasonPaused && code != contract.ReasonNeedsYou {
+		return h
+	}
+	hold := *h
+	hold.Next = "resume the pause using the same queue and authentication"
+	if code == contract.ReasonNeedsYou {
+		hold.Next = "fix the inputs or checkpoint, then " + hold.Next
+	}
+	f, ok := ctx.Value(recoveryFlagsKey{}).(*flag.FlagSet)
+	if !ok || isSet(f, "token") || !simpleWord.MatchString(h.ResumeJob) || strings.HasPrefix(h.ResumeJob, "-") {
+		return &hold
+	}
+	if command := connectionCommand(f, c, "myce", "resume", h.ResumeJob); command != "" {
+		hold.Next = command
+		if code == contract.ReasonNeedsYou {
+			hold.Next = "fix the inputs or checkpoint, then run " + command
+		}
+	}
+	return &hold
 }
 
 func endedHold(h contract.Hold) string {
