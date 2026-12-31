@@ -180,15 +180,6 @@ func TestDevLateResultAndDependentSubmissionAfterDemotion(t *testing.T) {
 	spec := contract.Spec{Name: "consumer", Project: "test",
 		Run:   contract.RunSpec{Command: []string{"true"}},
 		Files: contract.FileManifest{"input": ref}}
-	consumer, err := c.Submit(ctx, spec, "")
-	must(err)
-	if consumer.ID == "" {
-		t.Fatal("consumer was not admitted")
-	}
-	input := worker.start(c, consumer.ID).Inputs["input"]
-	if input != ref {
-		t.Fatalf("worker received input %v, want %v", input, ref)
-	}
 
 	raw := func(t *testing.T, method, route string, body io.Reader) {
 		t.Helper()
@@ -229,7 +220,7 @@ func TestDevLateResultAndDependentSubmissionAfterDemotion(t *testing.T) {
 	})
 	download := make(chan error, 1)
 	go func() {
-		download <- files.NewTransfer(srv.URL, opts.Token, nil).Get(downloadCtx, input, filepath.Join(work, "input"))
+		download <- files.NewTransfer(srv.URL, opts.Token, nil).Get(downloadCtx, ref, filepath.Join(work, "input"))
 	}()
 	select {
 	case <-workerWait:
@@ -240,8 +231,15 @@ func TestDevLateResultAndDependentSubmissionAfterDemotion(t *testing.T) {
 	}
 	must(os.Rename(moved, share))
 	must(<-download)
-	_, err = c.Submit(ctx, spec, "")
+	consumer, err := c.Submit(ctx, spec, "")
 	must(err)
+	if consumer.ID == "" {
+		t.Fatal("consumer was not admitted")
+	}
+	input := worker.start(c, consumer.ID).Inputs["input"]
+	if input != ref {
+		t.Fatalf("worker received input %v, want %v", input, ref)
+	}
 	out := t.TempDir()
 	var notices bytes.Buffer
 	code := cli.Main([]string{"result", producer.ID, "--out", out, "--queue", srv.URL,
