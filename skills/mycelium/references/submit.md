@@ -22,8 +22,11 @@ finished command with the same files returns its saved result. Add a new
 - **Files that go.** Every tracked file goes with its edits, and so does every
   new file Git doesn't ignore. So does a file the command names, even if Git
   ignores it or it lies outside the project. An outside file lands in the
-  project's root and its argument is rewritten to match. For a file or folder
-  that only the script names, add `--input PATH`, or `--input DEST=PATH` to
+  project's root and its argument is rewritten to match. The CLI shows path
+  changes during submission and with `--resolve`. Inline shell text runs as
+  written. To send a local path with an inline script, pass it as a separate
+  argument, for example `myce run -- sh -c 'cat "$1"' sh /path/to/input.txt`.
+  For a file or folder that only the script names, add `--input PATH`, or `--input DEST=PATH` to
   choose its place. Mycelium stops if an import would be missing and notes
   other files that stay here. Production jobs take code only from commits.
   With `tracked_only: true` in the project adapter, use `git add FILE` to include a new file in the source snapshot.

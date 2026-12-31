@@ -89,10 +89,12 @@ func nameFiles(ctx context.Context, root, tree string, commands [][]string, vari
 			return nil, err
 		}
 	}
-	for name, value := range variables {
+	for _, name := range slices.Sorted(maps.Keys(variables)) {
+		value := variables[name]
 		if variables[name], err = n.path(value, true, false); err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
+		n.noteMapping(value, variables[name])
 	}
 	for i := range commands {
 		if commands[i], err = n.command(commands[i]); err != nil {
@@ -395,7 +397,8 @@ func localTool(first string, in bool) bool {
 // command rewrites one command for the job.
 func (n *named) command(command []string) ([]string, error) {
 	command = slices.Clone(command)
-	first := filepath.ToSlash(command[0])
+	original := command[0]
+	first := filepath.ToSlash(original)
 	if strings.Contains(first, "/") {
 		// This machine's copy of a tool means the tool. The project's lock
 		// supplies it, as it filled the virtual environment.
@@ -416,14 +419,16 @@ func (n *named) command(command []string) ([]string, error) {
 				}
 				command = append([]string{tool}, command...)
 				command[1] = path.Clean(name)
-				return command, n.arguments(command[2:])
+				n.noteMapping(original, command[1])
+				return command, n.arguments(command, 2)
 			}
 			if !strings.Contains(first, "./") && !filepath.IsAbs(first) {
 				command[0] = first
 			}
 		}
 	}
-	return command, n.arguments(command[1:])
+	n.noteMapping(original, command[0])
+	return command, n.arguments(command, 1)
 }
 
 var outputFlag = regexp.MustCompile(`^(o|out|output)([-_]?[a-z-_]*)?=?$`)
@@ -468,24 +473,71 @@ func argumentValue(arg string) (string, string) {
 	return flag, strings.TrimPrefix(arg, flag)
 }
 
-func (n *named) arguments(args []string) error {
+// inlineArgument locates the shell's command string, which can be a single
+// word that also looks like a standalone file argument.
+func inlineArgument(command []string) int {
+	switch path.Base(filepath.ToSlash(command[0])) {
+	case "sh", "bash", "dash", "zsh", "ksh", "ash", "fish":
+	default:
+		return -1
+	}
+	for i := 1; i < len(command); i++ {
+		arg := command[i]
+		if arg == "--" || len(arg) < 2 || !strings.ContainsAny(arg[:1], "-+") {
+			break
+		}
+		switch arg {
+		case "-o", "+o", "-O", "+O", "--rcfile", "--init-file":
+			i++
+			continue
+		case "--command":
+			return i + 1
+		}
+		if strings.HasPrefix(arg, "--command=") {
+			return i
+		}
+		if arg[0] == '-' && arg[1] != '-' && strings.ContainsRune(arg[1:], 'c') {
+			if i+1 < len(command) && command[i+1] == "--" {
+				i++
+			}
+			return i + 1
+		}
+	}
+	return -1
+}
+
+func (n *named) note(note string) {
+	if !slices.Contains(n.notes, note) {
+		n.notes = append(n.notes, note)
+	}
+}
+
+func (n *named) noteMapping(from, to string) {
+	if from != to {
+		n.note(fmt.Sprintf("Worker path: %q becomes %q", from, to))
+	}
+}
+
+func (n *named) arguments(command []string, start int) error {
+	inline := inlineArgument(command)
 	previous := ""
-	for i, arg := range args {
+	for i := start; i < len(command); i++ {
+		arg := command[i]
 		flag, value := argumentValue(arg)
 		output := outputFlag.MatchString(strings.TrimLeft(flag, "-+~")) || flag == "" && strings.HasPrefix(previous, "-") && outputFlag.MatchString(strings.TrimLeft(previous, "-"))
 		previous = arg
+		if i == inline {
+			if err := n.inlinePaths(strings.TrimPrefix(arg, "--command=")); err != nil {
+				return err
+			}
+			continue
+		}
 		if value == "" {
 			continue
 		}
 		if _, err := os.Stat(under(filepath.Join(n.root, n.dir), value)); err != nil && strings.ContainsAny(value, " \t\n;|<>(") {
-			var fault error
-			args[i] = shellWord.ReplaceAllStringFunc(arg, func(word string) string {
-				name, err := n.path(word, false, false)
-				fault = errors.Join(fault, err)
-				return name
-			})
-			if fault != nil {
-				return fault
+			if err := n.inlinePaths(value); err != nil {
+				return err
 			}
 			continue
 		}
@@ -493,7 +545,23 @@ func (n *named) arguments(args []string) error {
 		if err != nil {
 			return err
 		}
-		args[i] = flag + name
+		n.noteMapping(value, name)
+		command[i] = flag + name
+	}
+	return nil
+}
+
+func (n *named) inlinePaths(text string) error {
+	for _, word := range shellWord.FindAllString(text, -1) {
+		if filepath.IsAbs(word) || strings.HasPrefix(filepath.ToSlash(word), "../") {
+			n.note(`Paths in inline text run as written. To send a local path, pass it as a separate argument (for example, sh -c 'cat "$1"' sh PATH).`)
+		}
+		// Discover checkout-relative files without replacing text or
+		// staging paths from outside the checkout.
+		whole := word == text && filepath.IsLocal(word)
+		if _, err := n.path(word, whole, false); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -521,7 +589,7 @@ func fileHead(name string) string {
 // longer argument, which may not be a path at all. output is true when its
 // flag says the command writes there.
 func (n *named) path(arg string, whole, output bool) (string, error) {
-	if n.empty != "" && !whole {
+	if !whole && (n.empty != "" || filepath.IsAbs(arg)) {
 		return arg, nil
 	}
 	abs := n.abs(arg)
@@ -562,7 +630,7 @@ func (n *named) path(arg string, whole, output bool) (string, error) {
 		}
 		return arg, nil
 	}
-	if !filepath.IsAbs(arg) && !strings.HasPrefix(filepath.ToSlash(arg), "../") {
+	if !whole || !filepath.IsAbs(arg) && !strings.HasPrefix(filepath.ToSlash(arg), "../") {
 		return arg, nil
 	}
 	for given, dest := range n.dest {

@@ -792,6 +792,33 @@ func TestGitCheckoutWithThousandsOfInputs(t *testing.T) {
 	}
 }
 
+func TestInlineCommandKeepsPaths(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{"README": "project"})
+	outside := t.TempDir()
+	tree, _, err := worktree(t.Context(), dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, flags, script string
+	}{
+		{"container path", "-c", "container-tool --workdir " + outside + "/project"},
+		{"redirection", "-lc", "printf ok > " + outside + "/worker.log"},
+		{"single word", "-c", outside + "/project"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			commands := [][]string{{"sh", tc.flags, tc.script}}
+			n, err := nameFiles(t.Context(), dir, tree, commands, nil, nil, nil, false, "", "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if commands[0][2] != tc.script || len(n.homes()) != 0 {
+				t.Fatalf("inline command = %q, return paths = %v; want %q and no return paths", commands[0][2], n.homes(), tc.script)
+			}
+		})
+	}
+}
+
 // Naming a file sends it, whether Git ignores it or it lies elsewhere.
 func TestNameFiles(t *testing.T) {
 	ctx := context.Background()
@@ -816,7 +843,7 @@ func TestNameFiles(t *testing.T) {
 		return n, commands[0], err
 	}
 	n, command, err := name(false, nil, []string{other + "/set"}, "python", "local-only/try.py", "--scene="+other+"/scene.json", other+"/set/one.txt",
-		dir+"/data/a.npz", "-c", "cat "+other+"/scene.json > out/r.json", "--out", "data/b.npz", "/dev/null")
+		dir+"/data/a.npz", "-c", "cat scene.json > out/r.json", "--out", "data/b.npz", "/dev/null")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -829,7 +856,7 @@ func TestNameFiles(t *testing.T) {
 	if got := n.places([]string{"report/"}); !slices.Equal(got, []string{"data/a.npz", "data/b.npz", "data/c.npz", "local-only", "out", "scene.json", "set", "report"}) {
 		t.Fatalf("places %q", got)
 	}
-	if len(n.notes) != 1 || !strings.Contains(n.notes[0], "add --input data/c.npz") {
+	if !slices.ContainsFunc(n.notes, func(note string) bool { return strings.Contains(note, "add --input data/c.npz") }) {
 		t.Fatalf("notes %q", n.notes)
 	}
 	writeFiles(t, dir, map[string]string{"local-only/w.sh": "echo hi > out/log\n"})

@@ -1587,6 +1587,65 @@ type diagnosticWriter func([]byte) (int, error)
 
 func (w diagnosticWriter) Write(p []byte) (int, error) { return w(p) }
 
+func TestRunShowsPathMappingForShellArguments(t *testing.T) {
+	t.Chdir(project(t))
+	input := filepath.Join(t.TempDir(), "input data.txt")
+	if err := os.WriteFile(input, []byte("input\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "worker.log")
+	script := `cat "$1" > "` + log + `"`
+	for _, mode := range []string{"--resolve", "--id-only"} {
+		t.Run(mode, func(t *testing.T) {
+			f, url := newFake(t)
+			f.resolveEligible = true
+			args := []string{"run", mode}
+			if mode == "--resolve" {
+				args = append(args, "--input", input)
+			}
+			args = append(args, "--", "sh", "-c", script, "sh", input)
+			_, diagnostic, code := runCLI(t, url, "", args...)
+			if want := fmt.Sprintf("Worker path: %q becomes %q", input, "input data.txt"); code != 0 || !strings.Contains(diagnostic, want) {
+				t.Fatalf("exit %d, diagnostic %q; want %q", code, diagnostic, want)
+			}
+			if !strings.Contains(diagnostic, "Paths in inline text run as written") {
+				t.Fatalf("missing inline path notice in %q", diagnostic)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			body := f.bodies["POST /api/jobs"]
+			if mode == "--resolve" {
+				var req struct{ Spec json.RawMessage }
+				if err := json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req); err != nil {
+					t.Fatal(err)
+				}
+				body = string(req.Spec)
+			}
+			var spec contract.Spec
+			if err := json.Unmarshal([]byte(body), &spec); err != nil {
+				t.Fatal(err)
+			}
+			argv := program(&spec)
+			if want := []string{"sh", "-c", script, "sh", "input data.txt"}; !slices.Equal(argv, want) {
+				t.Fatalf("worker command %q; want %q", argv, want)
+			}
+			if mode == "--id-only" {
+				cmd := exec.Command(argv[0], argv[1:]...)
+				cmd.Dir = t.TempDir()
+				if err := os.WriteFile(filepath.Join(cmd.Dir, "input data.txt"), []byte("input\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("run worker command: %v: %s", err, out)
+				}
+				if data, err := os.ReadFile(log); err != nil || string(data) != "input\n" {
+					t.Fatalf("read worker log: %q, %v", data, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRunAnnouncesLargestNamedInputsBeforeUpload(t *testing.T) {
 	t.Chdir(t.TempDir())
 	write := func(name, contents string, size int64) {
