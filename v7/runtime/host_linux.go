@@ -127,9 +127,9 @@ func probeSandbox() mode {
 }
 
 func probeBubblewrap(bwrap string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
+	// The answer holds for the life of the worker, and custody doesn't wait
+	// for it, so a busy machine gets the time it needs.
+	cmd := exec.Command(bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
 	cmd.Env = []string{}
 	return cmd.Run()
 }
