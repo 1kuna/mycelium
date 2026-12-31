@@ -585,7 +585,10 @@ After that the root helper checks the Mac at every start, every five minutes
 and after each worker update. It keeps:
 
 - automatic login on and the screen lock off;
-- the Mac awake, and starting again after a power cut or a freeze;
+- the Mac and its display awake, and the Mac starting again after a power cut
+  or a freeze;
+- the worker's screen saver and the login window's screen saver off, with
+  automatic logout on inactivity disabled;
 - Remote Login, Screen Sharing and Wi-Fi on;
 - the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
@@ -623,7 +626,10 @@ Mac can use it, and its disk isn't encrypted.
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
 `myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
-also restores the sound settings from before.
+also restores the sound settings and any screen saver or inactivity logout
+preferences the helper changed. If a changed preference was originally
+unset, undo removes the value the helper wrote. Run undo before dedicating
+the same Mac under a different account.
 
 ### Enable plain macOS jobs
 
