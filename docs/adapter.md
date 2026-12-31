@@ -79,12 +79,10 @@ versions ignore it for portable commands and reject it for saved entries.
 
 ### Entries without targets
 
-A non-production entry without `targets` runs on any machine type where its
-platform, Pixi lock and `needs.tools` fit. The first failure on a type where
-the recipe (command, checks, inputs, environment, lock, tools, platform) never
-succeeded is a **coverage finding**: the queue skips that type for the entry
-and requeues elsewhere, and `entry_coverage.findings` in status names the type
-and fix. Any recipe change clears the skips. Each target names an OS and architecture, for example
+A non-production entry without `targets` runs where its platform and
+`needs.tools` fit. For ordinary CPU entries, the queue also checks
+[supported platforms in managed locks](environments.md#discover-cpu-targets-from-locks).
+Each explicit target names an OS and architecture, for example
 `targets: [{os: linux, arch: arm64, platform: cpu}]`. Use `darwin` for macOS.
 `myce run --os 'linux: tests Linux file locking'` restricts a run to an OS. Use `linux/amd64` for architecture-specific coverage.
 Production entries keep explicit targets until each machine kind has accepted
