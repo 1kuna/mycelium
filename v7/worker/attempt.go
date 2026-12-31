@@ -1823,6 +1823,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.CPU = &contract.CPUUse{Seconds: reading.CPUSeconds, WaitedSeconds: reading.Waited.Seconds()}
 	}
 	res.Disk, res.Beside = reading.Disk, beside
+	res.ScratchPeak = exit.ScratchPeak
 	if !exit.Signaled {
 		code := exit.Code
 		res.ExitCode = &code

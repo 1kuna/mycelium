@@ -167,6 +167,15 @@ are dropped). `MYCE_TOKEN` is always removed. Pass anything else through
 private temp directory as `HOME`, and `CFFIXED_USER_HOME` matches it so system
 frameworks such as Vision can keep their per-user caches there.
 
+On Linux, a finished native attempt can report `scratch_peak` in its
+`memory_attempts` entry. The supervisor samples allocated blocks and inodes
+in the work and disposable temporary directories every five seconds and
+at exit, including the disk-backed writable overlay layers. The byte and
+inode peaks can come from different scans. Short-lived and unlinked-open
+files, writes outside those directories and mounted subtrees can escape the
+count. Scans stop at 32,768 entries or an 80 ms work budget and mark partial
+coverage. Ephemeral jobs and private installer processes omit this reading.
+
 ## Plain-command pieces
 
 For `myce submit job.yaml`, put the pieces under `fan_out`. Each piece

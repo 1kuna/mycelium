@@ -42,7 +42,7 @@ func recordWorkerStop(a *store.Attempt, kind contract.StopCause, reading *contra
 }
 
 func attemptMemory(a *store.Attempt) contract.AttemptMemory {
-	out := contract.AttemptMemory{Attempt: a.Ref.Attempt, Machine: a.Machine, Session: a.Session}
+	out := contract.AttemptMemory{Attempt: a.Ref.Attempt, Machine: a.Machine, Session: a.Session, ScratchPeak: a.ScratchPeak}
 	if len(a.Peaks) > 0 || len(a.PeakSamples) > 0 {
 		// Keep the existing summary fields, including the legacy balanced
 		// card peak. The individual samples are in pools_gb.

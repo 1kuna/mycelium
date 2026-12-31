@@ -302,7 +302,9 @@ func supervise(path string, disposable bool) int {
 			fmt.Fprintf(os.Stderr, "mycelium runtime: dropped %d bytes of output after a log write failed\n", output.dropped)
 		}
 		output.mu.Unlock()
-		rec.At = time.Now()
+		if rec.At.IsZero() {
+			rec.At = time.Now()
+		}
 		data, _ := json.Marshal(rec)
 		exits.Write(append(data, '\n'))
 		exits.Close()
@@ -478,6 +480,8 @@ func supervise(path string, disposable bool) int {
 	if err := cmd.Start(); err != nil {
 		return fault(err)
 	}
+	scratchPeak := observeScratch(p)
+	defer scratchPeak()
 	for _, mount := range mounts {
 		_ = mount.Close()
 	}
@@ -595,7 +599,7 @@ func supervise(path string, disposable bool) int {
 			return fault(err)
 		}
 	}
-	rec := exitRecord{Started: started}
+	rec := exitRecord{Started: started, At: time.Now(), ScratchPeak: scratchPeak()}
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
 		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom

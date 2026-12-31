@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -585,6 +586,8 @@ func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
 	}
 	if e := waitExitOf(t, proc); e.Code != 9 {
 		t.Fatalf("exit %+v", e)
+	} else if runtime.GOOS == "linux" && (e.ScratchPeak == nil || e.ScratchPeak.Inodes == 0) {
+		t.Fatalf("adopted supervisor lost its scratch observation: %+v", e.ScratchPeak)
 	}
 	waitFor(t, "adopted output reaches the new worker's logs", func() bool { return strings.Contains(logs.String(), "adopted-output") })
 	if got := logs.String(); !strings.HasPrefix(got, "while-down\n") || strings.Contains(got, "held") {

@@ -967,6 +967,7 @@ type AttemptResult struct {
 	CPUCores        float64             `json:"cpu_cores"`
 	CPU             *CPUUse             `json:"cpu,omitempty"`
 	Disk            *DiskUse            `json:"disk,omitempty"`
+	ScratchPeak     *ScratchPeak        `json:"scratch_peak,omitempty"`
 	Beside          *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	Released        bool                `json:"released"`         // processes, devices and memory released exactly
 	Quiet           time.Duration       `json:"quiet,omitempty"`  // longest stretch without a sign of work

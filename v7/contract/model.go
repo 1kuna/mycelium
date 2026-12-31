@@ -689,6 +689,16 @@ type Variant struct {
 	Form *Form `json:"form,omitempty"` // nil: as the author wrote it
 }
 
+// ScratchPeak holds observed high-water marks of allocated bytes and inodes
+// in attempt-owned work and temporary files. Each maximum may come from a
+// different scan. Partial means a scan could not cover its entire scope.
+type ScratchPeak struct {
+	Bytes   uint64 `json:"bytes"`
+	Inodes  uint64 `json:"inodes"`
+	Samples uint32 `json:"samples"`
+	Partial bool   `json:"partial,omitempty"`
+}
+
 // Observation records one ended attempt or one completed background build.
 // A build has no job or outcome and teaches only setup time.
 type Observation struct {
@@ -721,6 +731,7 @@ type Observation struct {
 	Stopped     bool                `json:"stopped,omitempty"` // a started run was asked to end: its peak is a lower bound
 	CPUCores    float64             `json:"cpu_cores"`         // measured average cores used
 	Disk        *DiskUse            `json:"disk,omitempty"`
+	ScratchPeak *ScratchPeak        `json:"scratch_peak,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
 	Name        string              `json:"name,omitempty"`  // project/name: what its runs are compared by for stalls

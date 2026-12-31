@@ -65,17 +65,18 @@ type group interface {
 // the worker that started the tree, and written over the record file it
 // reserved (pending until then) for one that adopts it.
 type exitRecord struct {
-	Detail   string        `json:"detail,omitempty"`
-	Pending  bool          `json:"pending,omitempty"`
-	Code     int           `json:"code"`
-	Signaled bool          `json:"signaled,omitempty"`
-	DiskFull bool          `json:"disk_full,omitempty"`
-	Resource string        `json:"resource,omitempty"`
-	Errno    syscall.Errno `json:"errno,omitempty"`
-	Cause    string        `json:"cause,omitempty"`
-	Fault    string        `json:"fault,omitempty"`
-	Started  *time.Time    `json:"started,omitempty"` // when main began, if it did
-	At       time.Time     `json:"at"`
+	ScratchPeak *contract.ScratchPeak `json:"scratch_peak,omitempty"`
+	Detail      string                `json:"detail,omitempty"`
+	Pending     bool                  `json:"pending,omitempty"`
+	Code        int                   `json:"code"`
+	Signaled    bool                  `json:"signaled,omitempty"`
+	DiskFull    bool                  `json:"disk_full,omitempty"`
+	Resource    string                `json:"resource,omitempty"`
+	Errno       syscall.Errno         `json:"errno,omitempty"`
+	Cause       string                `json:"cause,omitempty"`
+	Fault       string                `json:"fault,omitempty"`
+	Started     *time.Time            `json:"started,omitempty"` // when main began, if it did
+	At          time.Time             `json:"at"`
 }
 
 // cause is the public cause of a fault the supervisor recorded.
@@ -757,7 +758,7 @@ func (p *process) recordedExit(liveRecord []byte) contract.Exit {
 			}
 			p.mu.Unlock()
 		}
-		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, DiskFull: rec.DiskFull, Cause: rec.cause(), At: rec.At}
+		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, DiskFull: rec.DiskFull, ScratchPeak: rec.ScratchPeak, Cause: rec.cause(), At: rec.At}
 	}
 	return contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}
 }

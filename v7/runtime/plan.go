@@ -27,21 +27,22 @@ type plan struct {
 
 	ManageSidecarStop bool `json:"manage_sidecar_stop,omitempty"`
 
-	Ref         contract.AttemptRef  `json:"ref"`
-	Dirs        contract.AttemptDirs `json:"dirs"`
-	Members     []member             `json:"members"` // sidecars in start order, then main (last)
-	Devices     []contract.Device    `json:"devices,omitempty"`
-	Eval        *contract.EvalInputs `json:"eval,omitempty"`
-	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
-	RAMProbe    bool                 `json:"ram_probe,omitempty"`
-	MemoryLimit uint64               `json:"memory_limit,omitempty"`
-	Cores       float64              `json:"cores"`
-	Background  bool                 `json:"background,omitempty"`
-	Production  bool                 `json:"production,omitempty"`
-	Share       int                  `json:"share,omitempty"`
-	PrivateData bool                 `json:"private_data,omitempty"` // worker owns deletion, including temporary layers
-	KernelGroup bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
-	TestScratch string               `json:"test_scratch,omitempty"`
+	Ref             contract.AttemptRef  `json:"ref"`
+	Dirs            contract.AttemptDirs `json:"dirs"`
+	Members         []member             `json:"members"` // sidecars in start order, then main (last)
+	Devices         []contract.Device    `json:"devices,omitempty"`
+	Eval            *contract.EvalInputs `json:"eval,omitempty"`
+	OOMScoreAdj     int                  `json:"oom_score_adj,omitempty"`
+	RAMProbe        bool                 `json:"ram_probe,omitempty"`
+	MemoryLimit     uint64               `json:"memory_limit,omitempty"`
+	Cores           float64              `json:"cores"`
+	Background      bool                 `json:"background,omitempty"`
+	Production      bool                 `json:"production,omitempty"`
+	Share           int                  `json:"share,omitempty"`
+	PreserveScratch bool                 `json:"preserve_scratch,omitempty"`
+	PrivateData     bool                 `json:"private_data,omitempty"` // worker owns deletion, including temporary layers
+	KernelGroup     bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
+	TestScratch     string               `json:"test_scratch,omitempty"`
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
@@ -228,7 +229,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{ManageSidecarStop: s.ManageSidecarStop, Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, RAMProbe: s.RAMProbe,
-		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+		Cores: s.Cores, Background: s.Background, Production: s.Production, Share: s.Share, PreserveScratch: s.PreserveScratch, DiscardOutput: s.DiscardOutput, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	if testChild {
 		p.TestScratch = os.Getenv(testScratchEnv)
 	}

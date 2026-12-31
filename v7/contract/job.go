@@ -436,6 +436,7 @@ type CancellationMember struct {
 }
 
 type AttemptMemory struct {
+	ScratchPeak    *ScratchPeak    `json:"scratch_peak,omitempty"`
 	Attempt        int             `json:"attempt"`
 	Machine        string          `json:"machine"`
 	Session        string          `json:"session"`

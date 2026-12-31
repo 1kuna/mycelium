@@ -645,6 +645,7 @@ type Custody struct {
 }
 
 type Exit struct {
+	ScratchPeak    *ScratchPeak
 	Code           int
 	Signaled       bool
 	OOM            bool   // killed by the kernel or sampled memory enforcement
