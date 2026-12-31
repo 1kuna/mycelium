@@ -1797,8 +1797,9 @@ func TestWaitLogTracksReasonKindAndEnd(t *testing.T) {
 	forecast := contract.Reason{Code: contract.ReasonFasterElsewhere, Machine: "other",
 		Wait: contract.WaitEvidence{DeferredMachine: "host", DeferredVariant: 1}}
 	upstream := contract.Reason{Code: contract.ReasonUpstream}
+	disk := contract.Reason{Code: cpu.Code, Machine: cpu.Machine, Wait: contract.WaitEvidence{Kind: "disk_reading"}}
 	var before map[string]contract.Reason
-	for _, r := range []contract.Reason{upstream, cpu, cpu, ram, forecast, forecast, {}} {
+	for _, r := range []contract.Reason{upstream, cpu, cpu, disk, ram, forecast, forecast, {}} {
 		if r.Wait.CPU != nil && len(lines) == 2 {
 			r.Wait.CPU = &contract.CPUWait{Want: 2, Spare: .5}
 			r.Detail = "the measurements changed"
@@ -1810,7 +1811,8 @@ func TestWaitLogTracksReasonKindAndEnd(t *testing.T) {
 	want := []string{
 		"code=waiting_on_upstream",
 		"kind=cpu want_cores=2.00 spare_cores=1.00 planned_cores=1.00 worker_idle_cores=3.00 worker_free_cores=4.00 booked_cores=5.00 launching_cores=2.00",
-		"want_bytes=1 spare_bytes=5 incoming_growth_bytes=1 running_growth_bytes=2 shared_growth_bytes=3",
+		"kind=disk_reading",
+		"free_bytes=0 reclaimable_bytes=0 releasable_bytes=0 reserve_bytes=0 room_bytes=0 pressure=false os_warning=false stale=true attempts=2 want_bytes=1 spare_bytes=5 incoming_growth_bytes=1 running_growth_bytes=2 shared_growth_bytes=3",
 		"code=faster_elsewhere machine=\"other\" route=forecast_deferred deferred_machine=\"host\" deferred_variant=1",
 		"end=true",
 	}
@@ -1821,5 +1823,8 @@ func TestWaitLogTracksReasonKindAndEnd(t *testing.T) {
 		if !strings.Contains(lines[i], "job=job ") || !strings.Contains(lines[i], part) {
 			t.Errorf("transition %d should include %q, got %q", i, part, lines[i])
 		}
+	}
+	if strings.Contains(lines[2], "free_bytes=") {
+		t.Errorf("disk reading included RAM evidence: %q", lines[2])
 	}
 }

@@ -223,7 +223,7 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, func(), error) {
 func logWaitChanges(snap contract.Snapshot, before, after map[string]contract.Reason, write func(...any)) {
 	var at string
 	var machines map[string]*contract.MachineView
-	ram := map[string]string{}
+	cpu, ram := map[string]string{}, map[string]string{}
 	for id, r := range after {
 		old := before[id]
 		w, previous := r.Wait, old.Wait
@@ -245,7 +245,8 @@ func logWaitChanges(snap contract.Snapshot, before, after map[string]contract.Re
 		if w.DeferredMachine != "" {
 			fmt.Fprintf(&line, " route=forecast_deferred deferred_machine=%q deferred_variant=%d", w.DeferredMachine, w.DeferredVariant)
 		}
-		if w.CPU != nil || r.Code == contract.ReasonWaitingForRoom {
+		memory := waitHasRAMEvidence(r)
+		if w.CPU != nil || memory {
 			if machines == nil {
 				machines = make(map[string]*contract.MachineView, len(snap.Machines))
 				for i := range snap.Machines {
@@ -256,18 +257,10 @@ func logWaitChanges(snap contract.Snapshot, before, after map[string]contract.Re
 			if w.CPU != nil {
 				fmt.Fprintf(&line, " want_cores=%.2f spare_cores=%.2f planned_cores=%.2f", w.CPU.Want, w.CPU.Spare, w.CPU.Planned)
 				if mv != nil {
-					var booked, launching float64
-					for _, a := range mv.Running {
-						booked += a.Cores
-						if a.Launching && !a.Exited {
-							launching += a.Cores
-						}
+					if _, ok := cpu[r.Machine]; !ok {
+						cpu[r.Machine] = waitCPUEvidence(mv)
 					}
-					fmt.Fprintf(&line, " worker_idle_cores=%.2f worker_free_cores=%.2f booked_cores=%.2f launching_cores=%.2f",
-						mv.Sample.MeasuredCPUs(mv.Inventory.LogicalCPUs), mv.Sample.FreeCPUs, booked, launching)
-					if cpu := mv.Sample.CPU; cpu != nil {
-						fmt.Fprintf(&line, " worker_read_idle_cores=%.2f", cpu.Idle)
-					}
+					line.WriteString(cpu[r.Machine])
 				}
 			} else if mv != nil {
 				if _, ok := ram[r.Machine]; !ok {
@@ -292,6 +285,36 @@ func logWaitChanges(snap contract.Snapshot, before, after map[string]contract.Re
 		}
 		write(fmt.Sprintf("queue: wait job=%s at=%s end=true", id, at))
 	}
+}
+
+func waitHasRAMEvidence(r contract.Reason) bool {
+	if r.Code == contract.ReasonMemoryReading || r.Code == contract.ReasonMemoryHeadroom {
+		return true
+	}
+	switch r.Wait.Kind {
+	case "ram", "ram_reading", "ram_pressure", "prior_ram_refusal", "guest_ram", "cuda_launch_ram",
+		"unknown_size_growth", "unknown_size_readings", "ram_beside_service":
+		return true
+	default:
+		return false
+	}
+}
+
+func waitCPUEvidence(mv *contract.MachineView) string {
+	var booked, launching float64
+	for _, a := range mv.Running {
+		booked += a.Cores
+		if a.Launching && !a.Exited {
+			launching += a.Cores
+		}
+	}
+	var line strings.Builder
+	fmt.Fprintf(&line, " worker_idle_cores=%.2f worker_free_cores=%.2f booked_cores=%.2f launching_cores=%.2f",
+		mv.Sample.MeasuredCPUs(mv.Inventory.LogicalCPUs), mv.Sample.FreeCPUs, booked, launching)
+	if reading := mv.Sample.CPU; reading != nil {
+		fmt.Fprintf(&line, " worker_read_idle_cores=%.2f", reading.Idle)
+	}
+	return line.String()
 }
 
 // Views can see a completed trial before the next planning pass. Share

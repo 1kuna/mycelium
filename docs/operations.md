@@ -2182,9 +2182,16 @@ journalctl --user -u myce-queue --grep="queue: wait job=$job_id " -o cat
 Each line's `at` is the planner's decision time. A later line changes its
 `code`, machine or kind of refusal. `end=true` closes the last reason. Numeric
 readings describe the transition and do not generate further lines on their
-own. Use `myce status JOB_ID --history` for exact attempt and job state times.
-The timeline follows committed plans, and journal retention limits how far
-back you can look.
+own. Read `myce status JOB_ID --history` alongside the journal for attempt
+and job state times, including pauses, resumes, cancellations and restarts.
+A queue restart starts a new wait timeline for jobs still waiting. A
+restart or a pause between planning passes can leave a wait without an
+`end=true` line. Journal retention limits how far back you can look.
+
+For a pipeline, look up the resident job ID for the item's pipeline and stage
+to see the resident's placement wait. The item's status may show that reason
+while the stage waits for a resident to start. Item waits on upstream work,
+an available resident or downstream queue room appear in item status.
 
 `route=forecast_deferred` gives the best start-now machine and variant
 that placement left open because another route was expected to finish sooner.
