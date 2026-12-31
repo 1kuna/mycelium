@@ -1074,45 +1074,6 @@ class QualificationStore:
                                      if (only is None or only == recipe)
                                      and (record := self.read(recipe))["report"]["schema"] == GRID_SCHEMA}
 
-    def serving_catalog(self, scope, *, allowed_machines=None):
-        """Advertise only combinations covered by a single approved recipe."""
-        index = self._load()
-        models = {}
-        for model, recipes in index["active"].get(scope, {}).items():
-            windows = {}
-            max_turn_us = 0
-            for recipe in recipes:
-                record = self.read(recipe)
-                if record["report"]["schema"] != GRID_SCHEMA:
-                    continue
-                if allowed_machines is not None and _grid_launch(record)["allocation"]["machine"] not in allowed_machines:
-                    continue
-                candidate = next(c for c in record["manifest"]["candidates"]
-                                 if digest(c) == record["report"]["candidate"])
-                if candidate["cards"] == 1 and _bounded_slots(candidate):
-                    budget = _turn_budget(record["report"]["curves"])
-                    max_turn_us = max(max_turn_us, budget["first_us"] + candidate["window"] * budget["token_us"]
-                                      + 2 * budget["grace_us"])
-                    for point in record["report"]["curves"]:
-                        if point["mode"] == "warm" and point["replicas"] == 1 and not point["competitor"]:
-                            key = tuple(point["features"]), point.get("image_pixels", 0)
-                            windows[key] = max(windows.get(key, 0), candidate["window"])
-            if windows:
-                models[model] = dict(target=index["targets"][model], context=max(windows.values()),
-                                     max_turn_seconds=math.ceil(max_turn_us / 1e6),
-                                     coverage=[dict(features=list(f), context=w,
-                                                    **({"max_image_pixels": pixels} if pixels else {}))
-                                               for (f, pixels), w in sorted(windows.items())])
-        current = self._load()["active"].get(scope, {})
-        if any(not set(recipes) <= set(current.get(model, []))
-               for model, recipes in index["active"].get(scope, {}).items()):
-            raise Refusal(409, "stale_qualification", "qualification changed during discovery")
-        return models
-
-    def has_alternative(self, scope, model, loaded):
-        recipes = self._load()["active"].get(scope, {}).get(model, [])
-        return any(recipe not in loaded for recipe in recipes)
-
     def eligible(self, scope, model, classes):
         """Intersect published receipts with freshly probed machine and device classes."""
         machines = self.client.status(sections="machines")["machines"]

@@ -58,8 +58,6 @@ def engine(origin):
         return web.json_response({"tokens": [1, 2, 3]})
 
     async def chat(request):
-        if "MYCE_ATTEMPT_PROOF" in os.environ or "X-Mycelium-Attempt-Proof" in request.headers:
-            raise web.HTTPForbidden()
         data = await request.json()
         job = os.environ["MYCE_JOB_ID"]
         text = data["messages"][0]["content"]
@@ -139,19 +137,46 @@ class RelayCleanupTests(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
-class QualifiedEventsTests(unittest.TestCase):
-    def test_valid_identity_precedes_output_across_all_chunk_boundaries(self):
-        from mycelium.serving import InvalidEngineResponse, QualifiedEvents
+class GatewayStateTests(unittest.TestCase):
+    def test_origin_keeps_its_recovery_path(self):
+        from mycelium import serving
 
-        good = 'data: {"model":\r\ndata: "exact", "text": "é"}\r\n\r\n'.encode()
-        wrong = b'data: {"model": "exact", "model": "other"}\n\n'
-        for split in range(1, len(good)):
-            with self.subTest(split=split):
-                events = QualifiedEvents("exact")
-                self.assertEqual(list(events.feed(good[:split])), [])
-                self.assertEqual(list(events.feed(good[split:])), [good.replace(b"\r", b"")])
-                with self.assertRaises(InvalidEngineResponse):
-                    list(events.feed(wrong))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            job = root / "job.json"
+            url = urlsplit("https://gateway.example")
+            alternate = urlsplit("https://GATEWAY.example:443")
+            with patch.object(Path, "home", return_value=root):
+                with serving.gateway_state(url, job, None) as original:
+                    with self.assertRaisesRegex(ValueError, "another gateway"):
+                        with serving.gateway_state(alternate, job, root / "different"):
+                            self.fail("second writer")
+                with serving.gateway_state(alternate, job, None) as state:
+                    self.assertEqual(state, original)
+                with self.assertRaisesRegex(ValueError, "same --state-file"):
+                    with serving.gateway_state(url, job, root / "different"):
+                        self.fail("orphaned the previous gateway")
+
+    def test_old_qualified_journal_must_be_drained(self):
+        from mycelium import serving
+
+        client = Mock(url="https://queue.example")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp, "gateway.json")
+            directory = Path(str(base) + ".qualified")
+            directory.mkdir()
+            path = directory / "card.json"
+            card = serving.PoolState(path, client, "fixture")
+            for live in (dict(deployment=dict(handoff=dict(until=10**10))), dict(keys={"uncertain": None})):
+                card.save(**live)
+                before = path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "drain the qualified gateway"):
+                    serving.check_cutover(base, client, "fixture")
+                self.assertEqual(path.read_bytes(), before)
+                card.save(deployment=None, keys={})
+            serving.check_cutover(base, client, "fixture")
+        client.cancel.assert_not_called()
+        client.cancel_submission.assert_not_called()
 
 
 @unittest.skipUnless(os.name == "posix", "gateway requires POSIX locks")
@@ -830,7 +855,6 @@ class QualificationTests(unittest.TestCase):
             self.assertGreater(point["input_bytes"]["low"], 0)
         self.assertNotIn("needle", json.dumps(recipes))
         self.assertEqual(len(recipes[recipe]["receipt"]["rounds"]), 9)
-        asyncio.run(self.serve_approved(reopened, recipe, plan))
         # Final release can precede filesystem cleanup. A delayed heartbeat
         # must not strand the transferred result as an unconfirmed exit.
         from mycelium.qualification_run import _directory_changes
@@ -842,69 +866,6 @@ class QualificationTests(unittest.TestCase):
                 if remaining <= 0 or not changed(remaining):
                     self.fail(f"unreleased attempt trees: {list(attempts.iterdir())}")
         self.assertEqual(list((custody.parent / "preserved").glob("*.json")), [])
-
-    async def serve_approved(self, store, recipe, plan):
-        """Use the sealed grid through discovery, staging, relay and handback."""
-        from aiohttp import ClientSession, TCPConnector
-        from aiohttp.test_utils import TestServer
-        from mycelium.qualified_gateway import QualifiedGateway
-        from mycelium.workflow import Workflow
-
-        config = self.root / "gateway.json"
-        config.write_text(json.dumps(dict(project="fixture", scope="scope", store=str(store.root),
-                                          probes=["plan"], artifacts="artifacts.json")))
-        (self.root / "artifacts.json").write_text(json.dumps(plan["artifacts"]))
-        cert = certificates(self.root)
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(cert, self.root / "localhost.key")
-        trust = ssl.create_default_context(cafile=self.root / "root.pem")
-        args = SimpleNamespace(qualified_config=config, state_file=self.root / "gateway.state",
-                               cert=cert, startup_timeout=90, idle_seconds=7200)
-        gateway = QualifiedGateway(store.client, args, "caller")
-        server = TestServer(gateway.app(), handler_cancellation=True)
-        await server.start_server(ssl=tls)
-        try:
-            args.origin = f"https://localhost:{server.port}"
-            url = args.origin + "/v1"
-            async with ClientSession(connector=TCPConnector(ssl=trust)) as http:
-                async with Workflow.open(url, "caller", "Chat", ssl=trust) as scope:
-                    def messages(word):
-                        return [dict(role="system", content="4"), dict(role="user", content=word)]
-
-                    # A raw request that opts out of waiting initiates the load.
-                    body = dict(model="Chat", context=262144, max_tokens=8, stream=True, messages=messages("first"))
-                    headers = {"Authorization": "Bearer caller", **scope.headers}
-                    async with http.post(url + "/chat/completions", headers=headers, json=body) as reply:
-                        self.assertEqual(reply.status, 503)
-                        self.assertEqual(reply.headers["X-Mycelium-Admission"], "waiting")
-
-                    async def ask(word):
-                        async with scope.chat(messages(word), context=262144, max_tokens=8, stream=True) as reply:
-                            data = await reply.text()
-                            self.assertEqual(reply.headers["X-Mycelium-Recipe"], recipe)
-                            self.assertIn(f'"content":"{word}"', data)
-                            self.assertTrue(data.endswith("data: [DONE]\n\n"))
-                            return reply.status
-
-                    pool, = gateway.pools()
-                    child, = pool.published
-                    self.assertEqual(await asyncio.wait_for(asyncio.gather(ask("alpha"), ask("bravo")), 90), [200, 200])
-                    # Reconnect the original relay and its open workflow using
-                    # the queue's public parent projection and the local journal.
-                    port = server.port
-                    await server.close()
-                    gateway = QualifiedGateway(store.client, args, "caller")
-                    server = TestServer(gateway.app(), port=port, handler_cancellation=True)
-                    await server.start_server(ssl=tls)
-                    self.assertEqual(await ask("next"), 200)
-                    pool, = gateway.pools()
-                    self.assertEqual(pool.published, {child})
-                job = await asyncio.to_thread(store.client.wait, child, timeout=30)
-                self.assertEqual((job["state"], job["starts"], job["release_confirmed"]), ("cancelled", 1, True))
-                for path in gateway.directory.glob("*.json"):
-                    self.assertNotIn("bravo", path.read_text())
-        finally:
-            await server.close()
 
     @staticmethod
     def photo(text, fmt="png", size=(64, 24)):
@@ -1538,7 +1499,6 @@ class QualificationTests(unittest.TestCase):
         self.store._save(index)
         reopened = self.reopen()
         self.assertEqual(reopened.read(old), record)
-        self.assertEqual(reopened.serving_catalog("scope"), {})
         self.assertEqual(reopened.active("scope", "Chat")[1], {})
         with self.assertRaisesRegex(ValueError, "passing recipe"):
             reopened.approve("scope", old, reopened.generation)
@@ -1934,7 +1894,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         socket.__aenter__.return_value = Mock(close_code=1000)
         session.ws_connect.side_effect = [OSError("private address"), OSError("private address"), socket]
 
-        async def stop_relay(session, ws, engine, headers, stopping, *, qualified):
+        async def stop_relay(session, ws, engine, headers, stopping):
             stopping.set()
 
         async def retry(wake, timeout):
@@ -1963,7 +1923,20 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exit.exception.code, 0)
         help_text = " ".join(output.getvalue().split())
         self.assertIn("engine replacement", help_text)
-        self.assertIn("qualified admission waits", help_text)
+        self.assertIn("model deployment", help_text)
+
+    def test_gateway_requires_a_nonempty_alias(self):
+        from mycelium.serving import main
+
+        argv = ["mycelium.serving", "--job", "job.json", "--model", "",
+                "--agent-clients", "clients.json", "--origin", "https://example.invalid",
+                "--cert", "cert.pem", "--key", "key.pem", "--token-file", "token"]
+        output = io.StringIO()
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(output):
+            with self.assertRaises(SystemExit) as raised:
+                main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("nonempty --model", output.getvalue())
 
     async def test_idle_deadlines_do_not_wait_for_periodic_maintenance(self):
         from mycelium.serving import Gateway, PoolState, maintain
@@ -3622,54 +3595,6 @@ class ServingTests(unittest.IsolatedAsyncioTestCase):
         self.client, self.args, self.spec = client, args, spec
         self.launch, self.send, self.chat = launch, send, chat
         self.session, self.trust, self.started = session, trust, started
-
-    async def test_worker_witnesses_qualified_sidecar_before_it_can_serve(self):
-        from mycelium.qualified_gateway import QualifiedGateway
-
-        # The dev queue simulates cards. Substitute only the approved recipe
-        # and engine, keeping real worker reports, HTTPS and both launch gates.
-        args = self.args
-        args.idle_seconds = 60
-        args.qualified_config = args.job.with_name("gateway.json")
-        args.qualified_config.write_text(json.dumps(dict(project="fixture", scope="test", store="proofs",
-                                                        probes=["fake"], artifacts="fake")))
-        gateway = QualifiedGateway(self.client, args, "caller")
-        gateway.store.serving_catalog = lambda scope, *, allowed_machines: {
-            "demo": dict(coverage=[dict(features=["chat", "stream"], context=4096)])}
-        machines = await asyncio.to_thread(self.client.status, sections="machines")
-        inventory = next(m["inventory"] for m in machines["machines"] if m["id"] == "fake-1")
-        card = next(d for d in inventory["devices"] if d["id"] == "fake:0")
-        quote = dict(version=2, rows=[dict(machine="fake-1", inventory=inventory["fingerprint"],
-                                          device=card["id"], fingerprint=card["fingerprint"], variant=0,
-                                          host_peers=0, device_peers=0, low_us=1000, high_us=2000)])
-        cost = dict(warm=[dict(features=["chat", "stream"])],
-                    turn_budget=dict(first_us=1_000_000, token_us=50_000, grace_us=15_000_000))
-        route = dict(machine="fake-1", device="fake:0", generation=gateway.store.generation,
-                     slots=2, window=4096, request=dict(model="demo", context=4096),
-                     target="a" * 64, recipe="b" * 64, cost=cost,
-                     placement_cost=quote, host_costs=[cost], availability=dict(enabled=True, ready=True))
-        gateway.routes = lambda *a, **kw: [route]
-        gateway.store.approved = lambda candidate: candidate["recipe"] == route["recipe"]
-        reason = "architecture: simulated device fixture"
-        self.spec["needs"]["gpu"] = dict(devices=[card["id"]])
-        self.spec.update(exclusive_device=True, allowed_machines=["fake-1"],
-                         requirement_reasons={"host": reason, "device": reason})
-        gateway.artifact_map.write_text("{}")
-        gateway.store.stage_serving_artifacts = lambda route, paths: self.spec
-        await self.launch(gateway=gateway)
-        status, reply = await self.chat("load")
-        self.assertEqual((status, reply["error"]["code"]), (503, "not_ready"))
-        pool, = gateway.pools()
-        self.assertEqual(pool.requested, 1)
-        await asyncio.wait_for(pool.ready(), timeout=30)
-        turns = await asyncio.gather(self.chat("left"), self.chat("right"))
-        self.assertEqual([status for status, _ in turns], [200, 200])
-        self.assertEqual([body["choices"][0]["message"]["content"] for _, body in turns], ["left", "right"])
-        self.assertEqual({body["id"] for _, body in turns}, pool.published)
-        running = await asyncio.to_thread(self.client.get, turns[0][1]["id"])
-        self.assertEqual(running["replica_host_limit"], 1)
-        self.assertNotIn("placement_cost", running["spec"])
-        await pool.release()
 
     async def test_reclaim(self):
         from aiohttp import ClientPayloadError
