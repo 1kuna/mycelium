@@ -613,6 +613,9 @@ func (p *pass) blockOf(m *machine) (*contract.Reason, bool) {
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
 	case v.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, v.ID, nil, "the worker cannot verify its launch ledger")
+	case v.Sample.LauncherPending:
+		r = p.reason(contract.ReasonLaunchFailure, v.ID, nil, "waiting for the job launcher")
+		r.Clears, r.Next = "the job launcher passes its startup check", "check the worker's startup log if the launcher keeps failing"
 	case v.Sample.DiskStale:
 		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a fresh disk reading")

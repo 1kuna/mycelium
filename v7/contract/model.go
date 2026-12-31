@@ -490,6 +490,8 @@ type Sample struct {
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
 
+	LauncherPending bool `json:"launcher_pending,omitempty"` // the worker can report custody while it waits to launch new jobs
+
 	ResourceWarning string `json:"resource_warning,omitempty"`
 
 	// One entry per macOS job account withheld for cleanup or repair. A
