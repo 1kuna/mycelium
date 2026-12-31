@@ -42,24 +42,6 @@ def assign(packages, timings):
     return {"pieces": pieces, "no_test_files": sorted(name for name, tests in packages.items() if not tests)}
 
 
-def source_digest():
-    listing = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-    digest = hashlib.sha256()
-    for name in sorted(set(listing.split(b"\0")) - {b""}):
-        path = Path(os.fsdecode(name))
-        if path.is_symlink():
-            kind, content = b"link", hashlib.sha256(os.fsencode(os.readlink(path)))
-        elif path.is_file():
-            kind, content = b"file", hashlib.sha256()
-            with path.open("rb") as file:
-                for chunk in iter(lambda: file.read(1 << 20), b""):
-                    content.update(chunk)
-        else:
-            continue
-        digest.update(name + b"\0" + kind + content.digest())
-    return digest.hexdigest()
-
-
 def create(timings_path):
     packages = inventory(GOOS="linux", GOARCH="amd64")
     if packages != inventory(GOOS="linux", GOARCH="arm64"):
@@ -73,9 +55,7 @@ def create(timings_path):
         for seconds in timings.values()
     ):
         raise ValueError("timings must map package paths to nonnegative seconds")
-    plan = assign(packages, timings)
-    plan["source_sha256"] = source_digest()
-    return plan
+    return assign(packages, timings)
 
 
 def check(plan, packages):
@@ -106,8 +86,11 @@ def main(args):
         for package in plan["pieces"][args[2]]:
             print(package)
     elif len(args) == 3 and args[0] == "attest":
-        plan = json.loads(Path(args[1]).read_text())
-        print(json.dumps({"source_sha256": plan["source_sha256"], "arch": args[2]}))
+        source = os.environ.get("MYCE_SOURCE_DIGEST")
+        if not source:
+            raise ValueError("the worker did not report a frozen source digest")
+        digest = hashlib.sha256(Path(args[1]).read_bytes()).hexdigest()
+        print(json.dumps({"source_sha256": source, "plan_sha256": digest, "arch": args[2]}))
     else:
         raise ValueError("usage: gate_full_plan.py create | packages PLAN PIECE | attest PLAN ARCH")
 

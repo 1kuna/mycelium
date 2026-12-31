@@ -1,6 +1,8 @@
 """Validate the packages and test outcomes in Linux full-gate receipts."""
+import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
 
@@ -43,20 +45,28 @@ def package_errors(packages, required, no_test_files, allowed_skips):
     return errors
 
 
-def verify(root, plan, allowed_skips, architectures):
+def verify(root, plan, allowed_skips, architectures, plan_digest):
     pieces = plan["pieces"]
     seen = {path.name for path in root.iterdir() if path.is_dir()}
     if seen != pieces.keys():
         return [f"gate pieces differ: missing {sorted(pieces.keys() - seen)}, unexpected {sorted(seen - pieces.keys())}"]
     errors = []
+    source = None
     for piece, required in pieces.items():
         folder = root / piece
         try:
             if (folder / "gate-result.txt").read_text() != "gate full: exit=0\n":
                 errors.append(f"{piece}: invalid gate result")
-            if "source_sha256" in plan:
+            if plan_digest is not None:
                 receipt = json.loads((folder / "gate-piece.json").read_text(), object_pairs_hook=unique_keys)
-                if receipt["source_sha256"] != plan["source_sha256"]:
+                if receipt["plan_sha256"] != plan_digest:
+                    errors.append(f"{piece}: receipt used a different package plan")
+                digest = receipt["source_sha256"]
+                if not re.fullmatch(r"[a-f0-9]{64}", digest):
+                    errors.append(f"{piece}: invalid frozen source digest")
+                elif source is None:
+                    source = digest
+                elif source != digest:
                     errors.append(f"{piece}: receipt belongs to a different source snapshot")
                 if receipt["arch"] not in ("amd64", "arm64"):
                     errors.append(f"{piece}: invalid Linux architecture {receipt['arch']!r}")
@@ -76,9 +86,11 @@ def unique_keys(pairs):
 
 
 if __name__ == "__main__":
-    plan = json.loads(Path(sys.argv[2]).read_text(), object_pairs_hook=unique_keys)
+    data = Path(sys.argv[2]).read_bytes()
+    plan = json.loads(data, object_pairs_hook=unique_keys)
     architectures = {}
-    failures = verify(Path(sys.argv[1]), plan, expected_skips(EXPECTED_SKIPS, "linux"), architectures)
+    failures = verify(Path(sys.argv[1]), plan, expected_skips(EXPECTED_SKIPS, "linux"),
+                      architectures, hashlib.sha256(data).hexdigest())
     for failure in failures:
         print(failure, file=sys.stderr)
     if failures:

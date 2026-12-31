@@ -89,7 +89,7 @@ if [ "$2" != --summary ]; then
     exit
 fi
 python3 - "$out" "${8#gate-full-plan.json=}" <<'PYTHON'
-import json, os, sys
+import hashlib, json, os, sys
 from pathlib import Path
 out, plan_path = map(Path, sys.argv[1:])
 plan = json.loads(plan_path.read_text())
@@ -111,8 +111,12 @@ for name, packages in plan['pieces'].items():
     if result == 'repeated-package' and name == 'checks':
         receipt['mycelium/example'] = {'result': 'pass', 'tests': {'TestExample': 'pass'}}
     (folder / 'gate-packages.json').write_text(json.dumps(receipt))
-    source = 'previous' if result == 'stale-source' and name == 'dev' else plan['source_sha256']
-    (folder / 'gate-piece.json').write_text(json.dumps({'source_sha256': source, 'arch': 'amd64'}))
+    source = 'b' * 64 if result == 'stale-source' and name == 'checks' else 'a' * 64
+    digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    if result == 'wrong-plan' and name == 'checks':
+        digest = 'c' * 64
+    (folder / 'gate-piece.json').write_text(
+        json.dumps({'source_sha256': source, 'plan_sha256': digest, 'arch': 'amd64'}))
 if result == 'extra-piece':
     (out / 'extra').mkdir()
 PYTHON
@@ -165,7 +169,6 @@ PYTHON
         root, run = self.linux_gate()
         clean = run('full', '--out', 'clean', result='full')
         self.assertEqual(clean.returncode, 0, clean.stderr)
-        clean_plan = json.loads((root / 'clean/gate-full-plan.json').read_text())
         shutil.rmtree(root / 'clean')
         (root / '.mycelium/adapter.yaml').write_text('edited command\n')
         (root / 'new-package.go').touch()
@@ -181,7 +184,6 @@ PYTHON
         self.assertEqual(set(sum(plan['pieces'].values(), [])),
                          {'mycelium/example', 'mycelium/new', 'mycelium/no-tests'})
         self.assertEqual(plan['no_test_files'], ['mycelium/no-tests'])
-        self.assertNotEqual(plan['source_sha256'], clean_plan['source_sha256'])
 
     def test_full_gate_requires_the_complete_plan(self):
         _, run = self.linux_gate()
@@ -190,7 +192,8 @@ PYTHON
             ('empty-piece', 'mycelium/example: missing from package receipt'),
             ('extra-piece', "unexpected ['extra']"),
             ('repeated-package', 'mycelium/example: unexpected in package receipt'),
-            ('stale-source', 'dev: receipt belongs to a different source snapshot'),
+            ('stale-source', 'checks: receipt belongs to a different source snapshot'),
+            ('wrong-plan', 'checks: receipt used a different package plan'),
         ]:
             with self.subTest(result=result):
                 gate = run('full', result=result)
@@ -251,16 +254,17 @@ PYTHON
             self.assertEqual(run.returncode, 2, run.stderr)
             self.assertIn('MYCE_GATE=linux ./scripts/gate.sh full', run.stderr)
             self.assertFalse((root / 'go-args').exists())
-            (root / 'gate-full-plan.json').write_text('{"source_sha256": "fixture"}')
+            (root / 'gate-full-plan.json').write_text('{}')
             run = subprocess.run(['bash', str(script), 'full-piece', 'dev'], cwd=root,
-                                 env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
+                                 env=dict(env, MYCE_SOURCE_DIGEST='a' * 64),
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertFalse((root / 'go-args').exists())
             self.assertEqual((root / 'gate-args').read_text(), 'full-piece\ndev\n')
             self.assertEqual((root / 'gate-result.txt').read_text(), 'gate full: exit=0\n')
-            self.assertEqual(json.loads((root / 'gate-piece.json').read_text()),
-                             {'source_sha256': 'fixture', 'arch': 'amd64'})
+            receipt = json.loads((root / 'gate-piece.json').read_text())
+            self.assertEqual(receipt['source_sha256'], 'a' * 64)
+            self.assertEqual(receipt['arch'], 'amd64')
             (root / 'scripts/gate.sh').write_text('#!/bin/sh\nexit 7\n')
             (root / 'gate-result.txt').unlink()
             run = subprocess.run(['bash', str(script)], cwd=root,
