@@ -3,11 +3,13 @@ package core
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"iter"
 	"log"
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -1659,6 +1661,8 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
+		case r.Success && q.outputDirectoryConflict(j, &r):
+			outcome = contract.OutcomeJobFault
 		case r.Success && !matchesReference(j.Spec.Reference, r.Outputs):
 			outcome = contract.OutcomeJobFault
 			r.Success, r.ExitCode = false, nil
@@ -1682,6 +1686,69 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		}
 		return nil
 	})
+}
+
+// Check exact-file uses at settlement, so a dependency submitted while
+// the producer was running is covered without changing the launch protocol.
+func (q *Queue) outputDirectoryConflict(j *store.Job, r *contract.AttemptResult) bool {
+	var directories map[string]bool
+	for name := range j.Spec.Outputs {
+		if !strings.ContainsAny(name, "*?[") && !strings.HasSuffix(name, "/") && outputDirectory(r.Outputs, name) {
+			if directories == nil {
+				directories = map[string]bool{}
+			}
+			directories[name] = true
+		}
+	}
+	if len(directories) == 0 {
+		return false
+	}
+	conflict := ""
+	useFile := func(name string) {
+		if directories[name] && (conflict == "" || name < conflict) {
+			conflict = name
+		}
+	}
+	for name := range j.Spec.Reference {
+		useFile(name)
+	}
+	for _, c := range q.jobs {
+		if !waitingForDependency(c) {
+			continue
+		}
+		a := c.Spec.After
+		switch {
+		case j.Parent == "" && a.Job == j.ID, j.Parent != "" && a.Job == j.Parent && a.Piece == j.Piece:
+			for _, source := range a.Outputs {
+				useFile(source)
+			}
+		case j.Parent != "" && a.Job == j.Parent && a.Piece == "":
+			for _, source := range a.Outputs {
+				if name, ok := strings.CutPrefix(source, j.Piece+"/"); ok {
+					useFile(name)
+				}
+			}
+		}
+	}
+	if conflict == "" {
+		return false
+	}
+	r.Success, r.Outputs = false, nil
+	r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "output_contract",
+		Reason: fmt.Sprintf("the command exited with code 0, but its declared output %q can't be kept: a single file is required. To keep the directory, declare %q with its trailing slash and change the file binding or reference", conflict, conflict+"/")}
+	return true
+}
+
+func outputDirectory(outputs contract.FileManifest, name string) bool {
+	if _, file := outputs[name]; file {
+		return false
+	}
+	for output := range outputs {
+		if strings.HasPrefix(output, name+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // Complete has verified these output identities outside the transaction.

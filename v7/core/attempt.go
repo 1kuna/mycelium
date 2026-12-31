@@ -1076,7 +1076,11 @@ func (q *Queue) resolve(w *txn, id string) {
 		source := a.Outputs[local]
 		ref, ok := u.outputs[source]
 		if !ok {
-			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", missingOutput+source)
+			reason := missingOutput + source
+			if outputDirectory(u.outputs, source) {
+				reason = fmt.Sprintf("producer output %q is a directory, but this input needs a single file", source)
+			}
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", reason)
 			return
 		}
 		files[local] = ref

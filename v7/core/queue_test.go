@@ -1377,6 +1377,56 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	}
 }
 
+func TestDirectoryOutputNeedsNoSingleFileConsumer(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"owner only", "late consumer", "waiting consumer", "piece consumer", "gather consumer", "reference"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newEnv(t)
+			producer := spec("report")
+			producer.Outputs = map[string]string{"report": "results"}
+			if mode == "piece consumer" || mode == "gather consumer" {
+				producer.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}}}
+			}
+			e.blobs.add(ref(1), ref(2))
+			if mode == "reference" {
+				producer.Reference = contract.FileManifest{"report": ref(2)}
+			}
+			p := e.submit(producer)
+			attempt := e.start("m1", "s1")
+			use := spec("use")
+			use.After = &contract.PieceDependency{Job: p.ID, Outputs: map[string]string{"input": "report"}}
+			switch mode {
+			case "piece consumer":
+				use.After.Piece = "a"
+			case "gather consumer":
+				use.After.Outputs["input"] = "a/report"
+			}
+			waiting := strings.HasSuffix(mode, "consumer") && mode != "late consumer"
+			if waiting {
+				e.submit(use) // the worker already has its grant
+			}
+			must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
+			got := e.job(attempt.Job)
+			if waiting || mode == "reference" {
+				if got.State != contract.StateFailed || got.DiagnosticCode != "output_contract" ||
+					!strings.Contains(got.Reason, "single file is required") || len(got.OutputRefs) != 0 {
+					t.Fatalf("required file: %+v", got)
+				}
+				return
+			}
+			if got.State != contract.StateSucceeded || got.OutputRefs["report/summary"] != ref(1) {
+				t.Fatalf("directory result: %+v", got)
+			}
+			if mode == "late consumer" {
+				c := e.submit(use)
+				if got := e.job(c.ID); got.State != contract.StateFailed || !strings.Contains(got.Reason, "is a directory") {
+					t.Fatalf("late consumer: %+v", got)
+				}
+			}
+		})
+	}
+}
+
 func TestGatherPricesOnlyMappedPiecesOnTheirWorkers(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
