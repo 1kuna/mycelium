@@ -309,14 +309,16 @@ func (p *process) Kill() error {
 	if p.plan.hasDevice("xpu") {
 		return p.Terminate()
 	}
-	err := p.g.kill()
-	if err == nil {
-		// Kill waits for the payload cgroup, but the supervisor can still be
-		// draining its exit record. Remove non-private views before returning
-		// so callers can safely remove the attempt directory immediately.
-		cleanupVolatileOverlays(p.plan)
+	if err := p.g.kill(); err != nil {
+		refusal := custodyError(err)
+		fmt.Fprintf(os.Stderr, "mycelium runtime: kill: %v: %v\n", refusal, err)
+		return refusal
 	}
-	return custodyError(err)
+	// Kill waits for the payload cgroup, but the supervisor can still be
+	// draining its exit record. Remove non-private views before returning
+	// so callers can safely remove the attempt directory immediately.
+	cleanupVolatileOverlays(p.plan)
+	return nil
 }
 
 // Background changes the priority alone: what the job itself has paused stays

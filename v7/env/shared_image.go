@@ -46,8 +46,8 @@ type ImageShare interface {
 	ImageRecords
 	// Machine names this machine in the wants it records.
 	Machine() string
-	// Adopt keeps a copy of an archive about to be uploaded in this
-	// machine's file cache, so peers can fetch it from here.
+	// Adopt keeps a completed, worker-owned archive in this machine's
+	// file cache. The caller never writes to the archive again.
 	Adopt(ctx context.Context, f *os.File)
 }
 

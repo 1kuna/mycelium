@@ -514,7 +514,7 @@ func TestSuiteTools(t *testing.T) {
 	t.Run("portable declared tools", func(t *testing.T) {
 		t.Chdir(bare)
 		d := &Discovery{}
-		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"uv", "run", "a.py"}, OS: "macos", Project: "p", Discovery: d, Resolve: true, Needs: "{tools: [rg, deno, zstd, xcodebuild]}"}, contract.Overrides{})
+		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"uv", "run", "a.py"}, OS: "macos", Project: "p", Discovery: d, Resolve: true, Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"rg", "deno", "zstd", "xcodebuild"}}}}, contract.Overrides{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -527,7 +527,7 @@ func TestSuiteTools(t *testing.T) {
 		var supplied, declared Discovery
 		for _, cmd := range []PortableOptions{
 			{Command: []string{"jq", "--version"}, Discovery: &supplied},
-			{Command: []string{"sh", "-c", "true"}, Discovery: &declared, Needs: "{tools: [jq]}"},
+			{Command: []string{"sh", "-c", "true"}, Discovery: &declared, Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"jq"}}}},
 		} {
 			cmd.Project, cmd.Resolve = "p", true
 			if _, _, err := Portable(t.Context(), cmd, contract.Overrides{}); err != nil {
@@ -561,7 +561,7 @@ func TestSuiteTools(t *testing.T) {
 			t.Setenv("PATH", tools)
 			t.Setenv("XDG_CACHE_HOME", t.TempDir())
 			d := &Discovery{}
-			sub, _, err := Portable(t.Context(), PortableOptions{Command: strings.Fields(tc.command), Needs: "{tools: [node]}", Project: "p", OS: "macos", Discovery: d, Resolve: true}, contract.Overrides{})
+			sub, _, err := Portable(t.Context(), PortableOptions{Command: strings.Fields(tc.command), Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"node"}}}, Project: "p", OS: "macos", Discovery: d, Resolve: true}, contract.Overrides{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -673,7 +673,7 @@ func TestSuiteTools(t *testing.T) {
 			})
 			t.Chdir(dir)
 			d := &Discovery{}
-			sub, _, err := Portable(ctx, PortableOptions{Command: []string{"sh", "-c", "true"}, OS: "linux", Project: "p", Discovery: d, Resolve: true, Needs: "{tools: [rg, xcodebuild]}"}, contract.Overrides{})
+			sub, _, err := Portable(ctx, PortableOptions{Command: []string{"sh", "-c", "true"}, OS: "linux", Project: "p", Discovery: d, Resolve: true, Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"rg", "xcodebuild"}}}}, contract.Overrides{})
 			if err != nil {
 				t.Fatal(err)
 			}

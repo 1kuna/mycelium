@@ -673,7 +673,7 @@ func (g *cgroupGroup) members() ([]int, error) {
 
 func (g *cgroupGroup) pids(file string) ([]int, error) {
 	data, err := os.ReadFile(filepath.Join(g.path, file))
-	if os.IsNotExist(err) {
+	if cgroupRemoved(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -688,29 +688,32 @@ func (g *cgroupGroup) pids(file string) ([]int, error) {
 	return out, nil
 }
 
-// waitEvent waits until cgroup.events shows key at want. The kernel updates
-// it asynchronously after a kill request.
-func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) error {
+// An open cgroup file returns ENODEV if the kernel deactivates it before I/O.
+// The kernel only lets the watcher remove an empty cgroup.
+func cgroupRemoved(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENODEV)
+}
+
+// The kernel updates populated asynchronously after a kill request.
+func waitCgroupEmpty(read func(string) (map[string]uint64, error), stalled func() error) error {
 	pause := time.Millisecond
 	for {
-		ev, err := g.keyed("cgroup.events")
-		if os.IsNotExist(err) {
+		ev, err := read("cgroup.events")
+		if cgroupRemoved(err) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		value, ok := ev[key]
+		value, ok := ev["populated"]
 		if !ok {
-			return fmt.Errorf("runtime: cgroup.events has no %s counter", key)
+			return errors.New("runtime: cgroup.events has no populated counter")
 		}
-		if value == want {
+		if value == 0 {
 			return nil
 		}
-		if stalled != nil {
-			if err := stalled(); err != nil {
-				return err
-			}
+		if err := stalled(); err != nil {
+			return err
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, 50*time.Millisecond)
@@ -723,8 +726,8 @@ func (g *cgroupGroup) background(bool, float64) error { return nil }
 
 func (g *cgroupGroup) kill() error {
 	err := g.write("cgroup.kill", "1")
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
-		return nil // removed already, which the kernel allows only once it is empty
+	if cgroupRemoved(err) {
+		return nil
 	}
 	if err != nil {
 		return err
@@ -742,7 +745,7 @@ const drainPatience = time.Second
 func (g *cgroupGroup) waitKilled(stat func(int) ([]string, error)) error {
 	var previous map[int]string
 	var since time.Time
-	return g.waitEvent("populated", 0, func() error {
+	return waitCgroupEmpty(g.keyed, func() error {
 		threads, err := g.pids("cgroup.threads")
 		if err != nil {
 			return err

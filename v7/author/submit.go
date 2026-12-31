@@ -33,15 +33,38 @@ func (r *Refusal) ExitCode() int { return r.Code }
 
 func refusal(code int, msg string) error { return &Refusal{code, msg} }
 
+// ReceiptKeyConflict identifies the acknowledged job bound to an explicit key.
+type ReceiptKeyConflict struct{ JobID string }
+
+func (*ReceiptKeyConflict) Error() string {
+	return "submission_key_conflict: this key belongs to another run. Use a new --key for these changes."
+}
+
+func (*ReceiptKeyConflict) ExitCode() int { return 65 }
+
 // CheckOSReason refuses a bare OS selector outside protected work.
-func CheckOSReason(class string, hasDeadline bool, workerData string) error {
+func CheckOSReason(system, class string, hasDeadline bool, workerData string) error {
 	if workerData == contract.WorkerDataEphemeral || class == "production" || class == "deadline" && hasDeadline {
 		return nil
 	}
-	return refusal(64, "Mycelium picks the computer and avoids busy or held workers.\n"+
-		"Remove --os if the same checks run on every system. A filtered test can pass without running anything.\n"+
-		"If the checks need one system, say why with --os 'linux: tests Linux file locking'.\n"+
-		"Already submitted? Use myce wait ID --out DIR to fetch its results.")
+	targets, err := narrowTargets(nil, system)
+	if err != nil {
+		return refusal(64, err.Error())
+	}
+	target, arch := "linux", ""
+	if len(targets) != 0 {
+		target, arch = targets[0].OS, targets[0].Arch
+	}
+	if target == "darwin" {
+		target = "macos"
+	}
+	example := target
+	if arch != "" {
+		example += "/" + arch
+	}
+	return refusal(64, "Remove --os if the same checks run on every system. A filtered test can pass without running anything.\n"+
+		"If your command needs one system, say why. Example:\n"+
+		"myce run --os '"+example+": verify the "+target+" kernel name' -- uname -s")
 }
 
 // digest is the identity hash of every authored part: SHA-256 of its JSON.
@@ -111,7 +134,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		p.Deadline = &d
 	}
 	if o.RequireOSReason {
-		if err := CheckOSReason(p.EffectiveClass(), p.Deadline != nil, p.WorkerData); err != nil {
+		if err := CheckOSReason(o.OS, p.EffectiveClass(), p.Deadline != nil, p.WorkerData); err != nil {
 			return nil, err
 		}
 	}

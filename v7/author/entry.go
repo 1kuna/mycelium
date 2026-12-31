@@ -123,24 +123,25 @@ func InCheckout(ctx context.Context) bool {
 }
 
 type PortableOptions struct {
-	References          map[string]string
-	VerifiedOnly        bool
-	Resumable           bool
-	Qualify             bool
-	BeforePublish       func(contract.Submission) error
-	ReportNamed         func(total string, names []string)
-	CheckProject        func(string, []FileOwner) error
-	Command, Outputs    []string
-	Trials              []string // run Command once for each of these values
-	Files               []string // local files and folders to send, by path
-	Return              bool     // bring back the files the command writes
-	Name                string   // job label, or empty for "command"
-	Lock                string   // a checkout-relative lock file, "none", or empty to detect
-	Project, GPU, Needs string
-	OS                  string // macos or linux, with an optional /ARCH
-	CPU                 int
-	Resolve             bool
-	Discovery           *Discovery
+	References       map[string]string
+	VerifiedOnly     bool
+	Resumable        bool
+	Qualify          bool
+	BeforePublish    func(contract.Submission) error
+	ReportNamed      func(total string, names []string)
+	CheckProject     func(string, []FileOwner) error
+	Command, Outputs []string
+	Trials           []string // run Command once for each of these values
+	Files            []string // local files and folders to send, by path
+	Return           bool     // bring back the files the command writes
+	Name             string   // job label, or empty for "command"
+	Lock             string   // a checkout-relative lock file, "none", or empty to detect
+	Project, GPU     string
+	Needs            RunNeeds
+	OS               string // macos or linux, with an optional /ARCH
+	CPU              int
+	Resolve          bool
+	Discovery        *Discovery
 }
 
 // Portable freezes an ordinary command as an in-memory project entry.
@@ -631,6 +632,9 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		return receipt{}, false, errors.New("submission receipt identifies a different project or key")
 	}
 	if r.Intent != pl.intent {
+		if _, err := strconv.ParseUint(r.JobID, 16, 64); err == nil && len(r.JobID) == 16 {
+			return receipt{}, false, &ReceiptKeyConflict{JobID: r.JobID}
+		}
 		msg := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
 		if r.Spec.Supersedes != "" {
 			msg += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)

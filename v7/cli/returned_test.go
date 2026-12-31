@@ -53,23 +53,13 @@ func TestReturnedFilesExplainGitIgnoredOutputs(t *testing.T) {
 	}
 }
 
-func TestProjectSizeWarningOnce(t *testing.T) {
+func TestProjectDoesNotWarnBeforeResults(t *testing.T) {
 	t.Chdir(project(t))
-	for _, tc := range []struct {
-		args []string
-		want int
-	}{
-		{[]string{"--output", "log.txt", "--", "echo", "{}", ":::", "one", "two"}, 1},
-		{[]string{"--portable", "--output", "log.txt", "--", "echo", "one"}, 0},
-		{[]string{"--portable=false", "--output", "log.txt", "--", "echo", "one"}, 0},
-		{[]string{"--", "echo", "one"}, 0},
-	} {
-		f, url := newFake(t)
-		f.resolveEligible = true
-		_, note, code := runCLI(t, url, "", append([]string{"run", "--id-only"}, tc.args...)...)
-		if code != 0 || strings.Count(note, "100 MiB") != tc.want {
-			t.Errorf("%v: exit %d, %s", tc.args, code, note)
-		}
+	f, url := newFake(t)
+	f.resolveEligible = true
+	_, note, code := runCLI(t, url, "", "run", "--id-only", "--output", "log.txt", "--", "echo", "{}", ":::", "one", "two")
+	if code != 0 || strings.Contains(note, "100 MiB") {
+		t.Errorf("exit %d, %s", code, note)
 	}
 }
 

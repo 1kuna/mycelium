@@ -567,6 +567,38 @@ func TestJobPriorityCLI(t *testing.T) {
 	}
 }
 
+func TestWaitForOriginalKeyUsesExplicitQueue(t *testing.T) {
+	t.Chdir(project(t))
+	_, queue := newFake(t)
+	sub, release, err := author.LockEntry(t.Context(), "", "report", contract.Overrides{Key: "saved-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	const job = "1234567890abcdef"
+	if err := author.RecordJob(sub.Receipt, contract.Job{ID: job, State: contract.StateQueued}); err != nil {
+		t.Fatal(err)
+	}
+	const config = "custom queue.json"
+	if err := os.WriteFile(config, []byte(fmt.Sprintf(`{"queue":%q}`, queue)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		flags []string
+		want  string
+	}{
+		{[]string{"--queue", queue}, "myce wait " + job + " --queue " + shellWord(queue)},
+		{[]string{"--config", config}, "myce wait " + job + " --config 'custom queue.json'"},
+		{[]string{"--queue", strings.Replace(queue, "//", "//tester:confidential@", 1)}, "myce wait " + job + " with the same queue"},
+	} {
+		args := slices.Concat([]string{"run", "--entry", "report", "--key", "saved-key"}, tc.flags, []string{"--", "different"})
+		_, diagnostic, code := runCLI(t, queue, "", args...)
+		if code != 65 || !strings.Contains(diagnostic, tc.want) || strings.Contains(diagnostic, "confidential") {
+			t.Errorf("exit %d, diagnostic %q, want %q", code, diagnostic, tc.want)
+		}
+	}
+}
+
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	t.Chdir(t.TempDir()) // outside a checkout
 	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
@@ -1352,7 +1384,7 @@ entries:
 		})
 	}
 	keys := map[string]string{}
-	for _, system := range []string{"macos", "linux", "macos/arm64"} {
+	for _, system := range []string{"macos", "linux", "macos/arm64", "darwin/arm64", "Mac", "OSX"} {
 		var spec contract.Spec
 		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", system+": native filesystem coverage")
 		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.SubmissionKey == "" {
@@ -1370,7 +1402,8 @@ entries:
 		}
 		keys[system] = spec.SubmissionKey
 	}
-	if keys["macos"] != keys["macos/arm64"] || keys["macos"] == keys["linux"] {
+	if keys["macos"] != keys["macos/arm64"] || keys["macos"] != keys["darwin/arm64"] ||
+		keys["macos"] != keys["Mac"] || keys["macos"] != keys["OSX"] || keys["macos"] == keys["linux"] {
 		t.Fatalf("submission keys don't reflect narrowed targets: %v", keys)
 	}
 	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", "portable", "--os", "macos/arm64", "--class", "production"); code != 64 ||
@@ -1395,11 +1428,47 @@ func TestRunBareOSRefusesWithoutChangingLocalReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", "linux")
-	if code != 64 || out != "" || !strings.Contains(diagnostic, "myce wait ID --out DIR") || len(f.requests) != 0 {
+	if code != 64 || out != "" || !strings.Contains(diagnostic, "myce run --os 'linux: verify the linux kernel name' -- uname -s") || len(f.requests) != 0 {
 		t.Fatalf("retry exited %d with %q, %q, requests %v", code, out, diagnostic, f.requests)
 	}
 	if after, err := os.ReadFile(sub.Receipt); err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("retry changed the existing receipt: %v", err)
+	}
+}
+
+func TestRunOSReasonSpellings(t *testing.T) {
+	t.Chdir(project(t))
+	const reason = "checks APFS behavior"
+	f, url := newFake(t)
+	for _, args := range [][]string{
+		{"--os", "darwin", "--reason", reason},
+		{"--os", "darwin: " + reason},
+		{"--needs", "{os: darwin}", "--reason", reason},
+		{"--needs", "{os: 'darwin: " + reason + "'}"},
+	} {
+		argv := slices.Concat([]string{"run", "--id-only"}, args, []string{"--", "uname", "-s"})
+		_, diagnostic, code := runCLI(t, url, "", argv...)
+		var spec contract.Spec
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil ||
+			!slices.Equal(spec.Targets, []contract.ExecutionTarget{{OS: "darwin"}}) || spec.RequirementReasons["target"] != reason {
+			t.Fatalf("%v: exit %d, diagnostic %q, targets %v, reasons %v", args, code, diagnostic, spec.Targets, spec.RequirementReasons)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--needs", "{os: darwin}"}, "myce run --os 'macos:"},
+		{[]string{"--os", "darwin", "--reason", " "}, "give an OS and a reason"},
+		{[]string{"--reason", reason}, "use --reason with an OS"},
+		{[]string{"--wrong"}, "See myce run --help."},
+	} {
+		requests := len(f.requests)
+		argv := slices.Concat([]string{"run"}, tc.args, []string{"--", "uname", "-s"})
+		_, diagnostic, code := runCLI(t, url, "", argv...)
+		if code != 64 || !strings.Contains(diagnostic, tc.want) || strings.Contains(diagnostic, "Usage:") || len(f.requests) != requests {
+			t.Fatalf("%v: exit %d, diagnostic %q, requests %v", tc.args, code, diagnostic, f.requests[requests:])
+		}
 	}
 }
 
@@ -1912,6 +1981,10 @@ fs.readFile('a' + name, cb)
 	}
 	if _, diagnostic, code := runCLI(t, url, "", "run", "--portable=false", "--os", "macos", "--", "true"); code != 64 || !strings.Contains(diagnostic, "--portable=false") {
 		t.Fatalf("project option without the project: %d %q", code, diagnostic)
+	}
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--portable=false", "--resolve", "--needs", "{tools: [git]}", "--", "git", "--version"); code != 64 ||
+		!strings.Contains(diagnostic, "myce run --resolve --needs '{tools: [git]}' -- git --version") {
+		t.Fatalf("project preview without the project: %d %q", code, diagnostic)
 	}
 	t.Run("bounded local hints", func(t *testing.T) {
 		dir := t.TempDir()
