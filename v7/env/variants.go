@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -13,6 +14,24 @@ import (
 // Accelerator platforms in tie order; "any" means any of these. fake is CPU
 // code on simulated device inventory (laptop tests).
 var accelerators = []string{"cuda", "xpu", "metal", "fake"}
+
+var uvTorch = regexp.MustCompile(`(?m)^name = "torch"\r?$`)
+
+// usesTorch reports whether a recipe pins PyTorch in a Python lock.
+func usesTorch(r *contract.EnvironmentRecipe) bool {
+	if r == nil || r.Backend != "" && r.Backend != "uv" || len(r.Build) > 0 {
+		return false
+	}
+	if lock := r.Files["uv.lock"]; lock != nil {
+		return uvTorch.Match(lock)
+	}
+	for line := range requirementLines(string(r.Files["requirements.txt"])) {
+		if m := requirementName.FindStringSubmatch(withoutHashes(line)); m != nil && normalizedPackage(m[1]) == "torch" {
+			return true
+		}
+	}
+	return false
+}
 
 func invalid(code, msg string) error {
 	return &contract.APIError{Status: 400, Code: code, Message: msg}
@@ -25,6 +44,9 @@ func gb(v float64) uint64 { return uint64(v * (1 << 30)) }
 // needs and checks that go with it. Hard facts only; which variant runs
 // where is the planner's cost. A contract.VariantCompiler.
 func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
+	if err := s.ValidateTranslation(); err != nil {
+		return nil, err
+	}
 	gpuErr := validateGPU(s.Needs.GPU)
 	if s.Extension != "" || s.ExtensionDigest != "" || e != nil {
 		vars, err := extensionVariants(s, e)
@@ -64,7 +86,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	}
 	var recipe *contract.EnvironmentRecipe
 	if s.Environment.Name != "" || s.Execution != nil && s.Execution.Main.Environment != "" {
-		findings = append(findings, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file (MY-44)"))
+		findings = append(findings, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file"))
 	}
 	if e := s.Environment; e.LockFile != "" {
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
@@ -83,12 +105,29 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		}
 		recipe = &r
 	}
+	targets := targetsFor(s.Targets, platforms)
+	if s.Needs.Translate != "" {
+		if !usesTorch(recipe) {
+			return nil, invalid("job_translation_invalid", "CUDA translation requires a Mac-compatible PyTorch lock")
+		}
+		for _, t := range targets {
+			if t.OS != "" && t.OS != "darwin" || t.Arch != "" && t.Arch != "arm64" {
+				return nil, invalid("job_translation_invalid", "CUDA translation requires Apple silicon and Metal")
+			}
+		}
+		if len(targets) != 0 {
+			targets = []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "metal"}}
+		}
+	}
 	var out []contract.Variant
 	var nodeTargetOK bool
-	for _, t := range targetsFor(s.Targets, platforms) {
+	for _, t := range targets {
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
-			Isolation: s.Isolation, Tools: n.Tools, Sidecars: len(s.Run.Sidecars) != 0 || s.Execution != nil && len(s.Execution.Sidecars) != 0}
+			Isolation: s.Isolation, Tools: n.Tools, ToolHints: s.ToolHints, Sidecars: len(s.Run.Sidecars) != 0 || s.Execution != nil && len(s.Execution.Sidecars) != 0}
+		if s.Needs.Translate != "" {
+			v.Form = &contract.Form{Kind: contract.FormCUDAOnMetal, From: "cuda"}
+		}
 		if tools := s.Run.PlatformTools[t.Platform]; len(tools) > 0 {
 			v.Tools = slices.Clone(v.Tools)
 			for _, tool := range tools {
@@ -127,63 +166,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
 	}
-	return append(out, gpuForms(s, nil, out)...), nil
-}
-
-// gpuForms are the ways to run a job on GPUs its author never wrote for: the
-// same program in environments rebuilt for that GPU, behind the layer in
-// package anygpu. They follow the authored variants, whose indexes persist.
-// Production runs only where its author put it. A pipeline's stages run as
-// written: the results of its items could not say which form made them.
-func gpuForms(s contract.Spec, x *contract.Extension, authored []contract.Variant) []contract.Variant {
-	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 || s.Trial != nil || s.VerifiedOnly || len(s.Reference) > 0 || s.OnlyPlatform || len(s.ExtensionCheck) > 0 || s.EffectiveClass() == "production" || s.AuthoringOrigin == "pipeline_replica" {
-		return nil // an exact card or GPU maker, or an exact comparison
-	}
-	// A program written for several is rebuilt from the way that covers most:
-	// the layer knows more of NVIDIA's and Intel's calls than Apple has.
-	var from *contract.Variant
-	for i, v := range authored {
-		if v.PlatformConflict || from != nil && from.Target.Platform != "metal" {
-			continue
-		}
-		if p := v.Target.Platform; p == "cuda" || p == "xpu" || p == "metal" && from == nil {
-			from = &authored[i]
-		}
-	}
-	if from == nil || from.Environment == nil {
-		return nil
-	}
-	recipes := append([]contract.EnvironmentRecipe{*from.Environment}, from.SidecarEnvironments...)
-	if slices.ContainsFunc(recipes, func(r contract.EnvironmentRecipe) bool { return !usesTorch(&r) || r.LockedWheels() }) {
-		return nil
-	}
-	if x == nil {
-		if from.Sidecars {
-			return nil
-		}
-	} else if ev, ok := writtenFor(x, from.Target.Platform); !ok || len(ev.Check) == 0 || len(ev.Setup) > 0 {
-		return nil // its own check is what decides whether a form of it may run
-	}
-	var out []contract.Variant
-	for _, t := range []contract.ExecutionTarget{{OS: "linux", Platform: "cuda"}, {OS: "linux", Arch: "amd64", Platform: "xpu"}, {OS: "darwin", Arch: "arm64", Platform: "metal"}} {
-		has := func(o contract.ExecutionTarget) bool { return o.Platform == t.Platform }
-		if slices.ContainsFunc(authored, func(v contract.Variant) bool { return has(v.Target) }) ||
-			x != nil && slices.ContainsFunc(x.Variants, func(v contract.ExtensionVariant) bool { return has(v.Target) }) {
-			continue
-		}
-		rebuilt := make([]contract.EnvironmentRecipe, len(recipes))
-		for i, r := range recipes {
-			r.Platform, r.Retarget, r.PublicPackages, r.ImageKey, r.UnhashedImage, r.StagingEstimate, r.WheelProject = t.Platform, true, false, "", false, 0, ""
-			r.TargetStaging = nil
-			r.Key = RecipeKey(r)
-			rebuilt[i] = r
-		}
-		v := *from
-		v.Target, v.Environment, v.SidecarEnvironments = t, &rebuilt[0], rebuilt[1:]
-		v.Form = &contract.Form{Kind: contract.FormGPU, From: from.Target.Platform, Check: true}
-		out = append(out, v)
-	}
-	return out
+	return out, nil
 }
 
 // LockFindings checks the authored recipe independent of a worker's package
@@ -280,8 +263,7 @@ func targetsFor(declared []contract.ExecutionTarget, platforms []string) []contr
 }
 
 // extensionVariants: an extension runs only as its declared variants, with
-// no inheritance or fallback between them (MY-12). A variant rebuilt for
-// another GPU must still pass the extension's own check there.
+// no inheritance or fallback between them.
 func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
 	if e == nil {
 		return nil, invalid("extension_unknown", fmt.Sprintf("extension %q (%s) is not registered", s.Extension, s.ExtensionDigest))
@@ -291,7 +273,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	}
 	isolation := e.Isolation
 	if isolation == "" {
-		isolation = "sandboxed" // extensions run sandboxed by default (MY-25)
+		isolation = "sandboxed" // extensions run sandboxed by default
 	}
 	declared := e.Variants
 	if len(declared) == 0 { // a single-recipe extension: one variant per platform
@@ -370,7 +352,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
 	}
-	return append(out, gpuForms(s, e, out)...), nil
+	return out, nil
 }
 
 // addBuildTools names the programs a build takes from the machine. Workers
@@ -393,9 +375,9 @@ func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platfo
 	r.Platform = platform
 	r.NodeLayerTargets = npmNodeLayerTargets(r)
 	// Registration hashes the entire build bundle. A read-only advice
-	// request carries that key and only the locks. Rehash legacy npm keys
-	// for the current cache format, as preparation does.
-	if r.Key == "" || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
+	// request carries that key and only the locks. Rehash old keys when
+	// the recipe has the bundle or needs the current npm cache format.
+	if r.Key == "" || ambiguousBundledBinary(r) || r.LockedNPM() && !strings.HasPrefix(r.Key, npmCachePrefix) {
 		r.Key = RecipeKey(r)
 	}
 	if r.LockedWheels() {

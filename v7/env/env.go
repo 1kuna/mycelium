@@ -36,7 +36,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
@@ -72,7 +71,6 @@ type Cache struct {
 	shareSlot       chan struct{} // one image upload at a time per machine
 	cloneTree       func(context.Context, string, string) string
 	publish         func(context.Context, string, func() error) error
-	stagingRevision atomic.Uint64
 	fixedStaging    uint64 // tests: build volume size instead of the recipe's
 
 	packages     sync.RWMutex // shared prepares exclude retirement of auxiliary package trees
@@ -82,10 +80,12 @@ type Cache struct {
 	recovered    int // adopted commands can still open paths from either cache layout
 	keyLock      map[string]chan struct{}
 	leftovers    map[string]*Leftover // build folders an unfinished installer still owns
+	buildStops   *buildStopReports    // shared by all build caches for this worker
 	buildTools   *Cache               // worker-owned pinned tools for scoped builds
 	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
-	downloadSizes sync.Map // download cache folder -> measuredDownloads
+	downloadSizes        sync.Map // download cache folder -> measuredDownloads
+	evictedDownloadSizes sync.Map // detached path -> charged bytes until removed
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
@@ -112,6 +112,7 @@ const pixiBuildVersion = 1
 
 // marker is written last into a built environment: the build is complete.
 type marker struct {
+	GoCacheVersion      int               `json:"go_cache_version,omitempty"` // preparation considered, including a cold fallback
 	NPMBuildVersion     int               `json:"npm_build_version,omitempty"`
 	PixiBuildVersion    int               `json:"pixi_build_version,omitempty"`
 	Key                 string            `json:"key"`
@@ -177,6 +178,7 @@ func NewWithProjectWheels(root string, sweep contract.Sweeper, run contract.Runn
 	get func(context.Context, string, contract.FileRef, string) error, images ImageShare) contract.Environments {
 	c := newCacheWithClock(root, sweep, run, contract.SystemClock{})
 	c.project = newCacheAt(ProjectWheelCache(root), sweep, run, c.clock)
+	c.project.buildStops = c.buildStops
 	c.project.sharedWheels, c.project.getProjectWheel = c.public, get
 	c.public.buildTools, c.project.buildTools = c, c
 	c.project.publish = c.publish
@@ -258,6 +260,7 @@ func probeFailure(ctx context.Context, err error) *contract.Cause {
 func newCacheWithClock(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
 	c := newCacheAt(root, sweep, run, clock)
 	c.public = newCacheAt(filepath.Join(root, publicCacheDir), sweep, run, clock)
+	c.public.buildStops = c.buildStops
 	if protection, ok := run.(interface {
 		PublishEnvironment(context.Context, string, func() error) error
 	}); ok {
@@ -274,8 +277,12 @@ func (c *Cache) publishEnvironment(ctx context.Context, dir string, publish func
 }
 
 func newCacheAt(root string, sweep contract.Sweeper, run contract.Runner, clock contract.Clock) *Cache {
+	if clock == nil {
+		clock = contract.SystemClock{}
+	}
 	c := &Cache{root: root, run: run, sweep: sweep, clock: clock, cloneTree: clonePublicTree,
-		inUse: map[string]int{}, keyLock: map[string]chan struct{}{}}
+		inUse: map[string]int{}, keyLock: map[string]chan struct{}{},
+		buildStops: &buildStopReports{stops: make(map[*BuildCleanupPending]Leftover)}}
 	if sweep != nil {
 		sweep.Register(c)
 	}
@@ -342,6 +349,7 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 // their working trees to retention.
 func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
+	private.buildStops = c.buildStops
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
 	return private
 }
@@ -353,6 +361,7 @@ func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 func (c *Cache) attemptCache(root string) *Cache {
 	scoped := func(path string, parent *Cache) *Cache {
 		cache := newCacheAt(path, nil, c.run, c.clock)
+		cache.buildStops = c.buildStops
 		cache.sweep, cache.measurements = c.sweep, parent
 		return cache
 	}
@@ -369,11 +378,14 @@ func (c *Cache) attemptCache(root string) *Cache {
 
 // Prepare makes the recipe's environment present (building it from the
 // exact lock when missing) and verifies the selected variant's qualification
-// for req.Target on req.Devices. The environment is held until Release,
-// including on a view attachment error so the caller can retry from that image.
+// for req.Target on req.Devices. HeldKeys names the shared holds the caller
+// owns, including on view attachment failure so it can retry from the image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
 	if r.Recipe.Retarget {
-		r.ViewRoot = "" // a shared wheel image is keyed by the author's lock
+		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{
+			Operation: "form", Class: "form", Code: contract.CauseFormRefused,
+			Reason: "automatic GPU translation has been retired",
+		}}
 	}
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
 	routes := c
@@ -466,7 +478,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 				// until that verdict is known so a refusal can carry it.
 				var output installerOutput
 				checkLogs := logs
-				if !r.Recheck {
+				if !r.Recheck && !r.PrivateOutput {
 					checkLogs = struct{ io.Writer }{&output}
 				}
 				err = c.qualify(ctx, routes, r, act, checkLogs)
@@ -487,9 +499,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 			act.CloseViews()
 			if viewStartFailed {
 				return contract.Activation{View: act.View, ViewReason: act.ViewReason,
-					ViewStartFailed: true, Key: act.Key, SidecarKeys: act.SidecarKeys}, err
+					ViewStartFailed: true, Key: act.Key, HeldKeys: act.HeldKeys}, err
 			}
-			c.Release(append(act.SidecarKeys, act.Key)...)
+			c.Release(act.HeldKeys...)
 			return contract.Activation{View: act.View, ViewReason: act.ViewReason}, err
 		}
 	}
@@ -511,9 +523,10 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		}
 		recipe.Key = hash([]string{"native", r.Extension.Digest, contract.VariantKey(contract.Variant{Target: r.Target})})
 		r.CacheOnly, r.ViewRoot = false, "" // image requirements still apply to the sidecars
-	} else if recipe.Key == "" || recipe.LockedNPM() {
-		// A recovered launch may carry a pre-upgrade npm key. Keep running
-		// attempts' holds on their original paths, derive new ones at setup.
+	} else if recipe.Key == "" || recipe.LockedNPM() || ambiguousBundledBinary(recipe) {
+		// A saved recipe may carry an old npm key or a key that only
+		// identified the bundled binary by its basename. Running attempts
+		// keep their original cache holds.
 		recipe.Key = RecipeKey(recipe)
 	}
 	r.Recipe = recipe
@@ -558,8 +571,7 @@ func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, e
 
 // command resolves an extension variant's main command and sidecars for
 // one launch: placeholders filled from the environments they name (each
-// built and held with the main one), the job's arguments appended (MY-12:
-// only the exact target's variant, never a fallback).
+// built and held with the main one), the job's arguments appended (only the exact target's variant, never a fallback).
 func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
 	x := r.Extension
 	v, ok := requestVariant(r)
@@ -596,7 +608,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		}
 		req := r
 		if r.ViewRoot != "" {
-			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarKeys))
+			req.ViewRoot = r.ViewRoot + "-sidecar-" + fmt.Sprint(len(act.SidecarRoots))
 		}
 		sa, err := c.prepareRecipe(ctx, recipe, req, logs)
 		if isImageRecipe(recipe) {
@@ -605,7 +617,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		if err != nil {
 			return err
 		}
-		act.SidecarKeys = append(act.SidecarKeys, sa.Key)
+		act.HeldKeys = append(act.HeldKeys, sa.HeldKeys...)
 		act.SidecarRoots = append(act.SidecarRoots, sa.Dir)
 		act.ImageCopies = append(act.ImageCopies, sa.ImageCopies...)
 		if sa.Overlay != nil {
@@ -816,6 +828,10 @@ func (m marker) matches(r contract.EnvironmentRecipe) bool {
 }
 
 func (m marker) currentBuild() bool {
+	return m.installed() && !m.needsGoCache(runtime.GOOS)
+}
+
+func (m marker) installed() bool {
 	// Before pixi_build_version, a Pixi layer showed as CONDA_PREFIX in Activation.
 	pixi := m.Backend == "pixi" || m.Activation["CONDA_PREFIX"] != "" || m.PixiBuildVersion != 0
 	return (!strings.HasPrefix(m.Key, npmCachePrefix) || m.NPMBuildVersion == npmBuildVersion) &&
@@ -862,7 +878,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 			c.touch(r.Key)
 			act := activation(dir, m)
 			act.ViewReason = viewReason
-			return act, nil
+			return c.withSharedHold(act), nil
 		}
 		return contract.Activation{}, cacheMiss(r.Key)
 	}
@@ -886,14 +902,20 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		}
 	}()
 
-	if m.matches(r) {
+	if m.Key == r.Key && m.installed() {
+		// Never take the destructive replacement path for an optional cache.
+		if m.needsGoCache(runtime.GOOS) {
+			if err := c.upgradeGoCache(ctx, dir, req, &m, logs); err != nil {
+				return contract.Activation{}, err
+			}
+		}
 		c.touch(r.Key)
 		if req.BackgroundRAM == 0 {
 			files.Read(c.sweep, r.Key, 0, m.Bytes) // its build time is its cost (marker)
 		}
 		act := activation(dir, m)
 		act.ViewReason = viewReason
-		return act, nil
+		return c.withSharedHold(act), nil
 	}
 	// A stale published build is replaced from scratch, so wait like an
 	// eviction until no attempt can still be running from it.
@@ -942,7 +964,16 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	}
 	act := activation(dir, m)
 	act.ViewReason = viewReason
-	return act, nil
+	return c.withSharedHold(act), nil
+}
+
+func (c *Cache) withSharedHold(act contract.Activation) contract.Activation {
+	// A scoped cache belongs to the attempt. Its measurements can reach
+	// the shared cache, but its own holds never do.
+	if c.measurements == nil && act.Key != "" {
+		act.HeldKeys = []string{act.Key}
+	}
+	return act
 }
 
 func (c *Cache) hold(key string) {
@@ -999,42 +1030,21 @@ func (c *Cache) measuredBytes(key string) uint64 {
 	return c.measuredSizes()[key]
 }
 
-// StagingRevision is local to this cache lifetime. A new process always
-// publishes a fresh tree before advertising a complete inventory.
-func (c *Cache) StagingRevision() [3]uint64 {
-	var rev [3]uint64
-	for i, cache := range []*Cache{c, c.public, c.project} {
-		if cache != nil {
-			rev[i] = cache.stagingRevision.Load()
-		}
-	}
-	return rev
-}
-
 // IsolatedStaging reports measured sizes even after eviction. Only the
 // planner knows which recipes are needed when it considers a route.
 func (c *Cache) IsolatedStaging() map[string]uint64 {
-	out, _ := c.StagingSnapshot()
-	return out
-}
-
-// StagingSnapshot distinguishes an empty cache from a failed read.
-// A partial snapshot cannot replace a previously acknowledged inventory.
-func (c *Cache) StagingSnapshot() (map[string]uint64, error) {
 	out := map[string]uint64{}
-	var failed error
 	for _, cache := range []*Cache{c, c.public, c.project} {
 		if cache == nil {
 			continue
 		}
 		sizes, err := cache.readSizes()
 		if err != nil {
-			failed = errors.Join(failed, err)
 			continue
 		}
 		maps.Copy(out, sizes)
 	}
-	return out, failed
+	return out
 }
 
 // Sizes survive eviction. Ordinary builds record installed bytes and
@@ -1108,11 +1118,7 @@ func (c *Cache) recordBytes(key string, n uint64) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(c.root, "sizes.json"), b); err != nil {
-		return err
-	}
-	c.stagingRevision.Add(1)
-	return nil
+	return writeFile(filepath.Join(c.root, "sizes.json"), b)
 }
 
 func writeFile(p string, b []byte) error {
@@ -1194,31 +1200,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if r.PublicPackages {
 		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
 	}
-	if r.Retarget {
-		uv, err := c.tool(ctx, "uv", env["PATH"])
-		if err != nil {
-			return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
-		}
-		if err := retarget(ctx, &r, dir, logs, func(args ...string) error {
-			argv := append([]string{uv}, args...)
-			_, output, err := runInstaller(ctx, req, true, "", env, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
-				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
-			})
-			if err != nil && noResolution(output.tail) {
-				return errNoResolution
-			}
-			if err != nil {
-				return installerFailure(r.Key, err, output, installerLock{}, nil)
-			}
-			return nil
-		}); err != nil {
-			if req.BackgroundRAM == 0 && ctx.Err() == nil {
-				os.RemoveAll(dir)
-			}
-			return marker{}, err
-		}
-		env["UV_INDEX_STRATEGY"], env["UV_PRERELEASE"] = "unsafe-best-match", "allow"
-	}
 	steps, err := plan(r, dir, c.root)
 	if err != nil {
 		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
@@ -1289,6 +1270,12 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			m.PixiBuildVersion = pixiBuildVersion
 		}
 		activate(m.Activation, layer)
+	}
+	if m.needsGoCache(runtime.GOOS) {
+		c.prepareGoCache(ctx, dir, req, &m)
+		if err := ctx.Err(); err != nil {
+			return marker{}, err
+		}
 	}
 	if npm {
 		m.NPMBuildVersion = npmBuildVersion
@@ -1397,7 +1384,10 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	if custody != "" {
 		root = filepath.Dir(custody)
 	}
-	_, installer := logs.(*installerOutput)
+	output, installer := logs.(*installerOutput)
+	if installer {
+		output.private = req.PrivateOutput
+	}
 	if installer {
 		home := dir
 		if runtime.GOOS == "windows" {
@@ -1410,7 +1400,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
-		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, Share: req.Share, Check: stage == contract.OverlayQualification}
+		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, DiscardOutput: req.PrivateOutput && !installer, Share: req.Share, Check: stage == contract.OverlayQualification}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
@@ -1454,14 +1444,13 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	case exit = <-done:
 	case <-ctx.Done():
 		canceled = ctx.Err()
-		exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
-		if err != nil {
-			if spec.IsolatedBuild {
+		if spec.IsolatedBuild {
+			exit, err = stopBuildStep(context.WithoutCancel(ctx), p, done)
+			if err != nil {
 				return contract.AttemptReading{}, errors.Join(ctx.Err(), err)
 			}
-			// Ordinary setup owns directories and reservations in its call
-			// stack. Keep them until the process exits, even if Kill failed.
-			exit = <-done
+		} else {
+			exit = c.stopOrdinaryBuild(context.WithoutCancel(ctx), spec.Ref, p, done)
 		}
 	}
 	if custody != "" {
@@ -1485,6 +1474,56 @@ func (c *Cache) runStep(ctx context.Context, spec contract.ProcessSpec, custody 
 	return reading, nil
 }
 
+const (
+	reportBuildStopAfter   = 5 * time.Second
+	escalateBuildStopAfter = 5 * time.Minute
+)
+
+func (c *Cache) stopOrdinaryBuild(ctx context.Context, ref contract.AttemptRef, p contract.Process, done <-chan contract.Exit) contract.Exit {
+	since := c.clock.Now()
+	reportBy, cancel := context.WithTimeout(ctx, reportBuildStopAfter)
+	exit, err := stopBuildStep(reportBy, p, done)
+	cancel()
+	if err == nil {
+		return exit
+	}
+	var pending *BuildCleanupPending
+	errors.As(err, &pending) // every error from stopBuildStep carries custody
+	report := Leftover{Name: ref.Job, Since: since,
+		Reason: "the ordinary installer stop has not returned"}
+	c.buildStops.set(pending, report)
+	defer c.buildStops.set(pending, Leftover{})
+	if returned, _ := pending.StopResult(); !returned {
+		select {
+		case <-pending.KillReturned:
+		case <-c.clock.After(escalateBuildStopAfter - c.clock.Now().Sub(since)):
+			if returned, _ := pending.StopResult(); !returned {
+				report.NeedsOperator = true
+				report.Reason = "the ordinary installer stop has not returned after five minutes"
+				c.buildStops.set(pending, report)
+			}
+			<-pending.KillReturned
+		}
+	}
+	report.NeedsOperator = false
+	report.Reason = "the ordinary installer has not exited after its stop request"
+	switch {
+	case pending.Stuck():
+		report.Reason = StuckInstaller
+	case pending.stopErr != nil:
+		report.NeedsOperator = true
+		report.Reason = "the ordinary installer stop did not clear the process tree"
+		var failure *contract.CauseError
+		if errors.As(pending.stopErr, &failure) && failure.Cause.Reason != "" {
+			report.Reason = failure.Cause.Reason
+		}
+	}
+	c.buildStops.set(pending, report)
+	// The reporting deadline does not release the stack's directories,
+	// reservation or build permit. Only a confirmed exit does.
+	return <-done
+}
+
 var errBuildStepStillRunning = errors.New("isolated build cleanup is still pending")
 
 // BuildCleanupPending preserves custody when a stop fails or its caller leaves.
@@ -1506,7 +1545,7 @@ func (p *BuildCleanupPending) Stuck() bool {
 
 func stuckReason(err error) string {
 	var failure *contract.CauseError
-	if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" {
+	if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" && failure.Cause.DetailCode == "" {
 		return failure.Cause.Reason
 	}
 	return ""
@@ -1666,9 +1705,6 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		devices[d.ID] = checkFingerprint(d)
 	}
 	base := check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint}
-	if r.Form != nil {
-		base.Translation = anygpu.Version()
-	}
 	id := base.id()
 	// Activations have separate pass files but share this route's failure.
 	// Serialize decisions for the same fingerprint across those activations.
@@ -1741,7 +1777,9 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 			}
 			// Private diagnostics can include paths or command output.
 			reason := "see the earlier check's log"
-			if c == routes && r.PrivateRoot == "" {
+			if r.PrivateOutput {
+				reason = "the qualification command failed"
+			} else if c == routes && r.PrivateRoot == "" {
 				reason = err.Error()
 			}
 			verdict := base
@@ -2088,10 +2126,9 @@ func (ch check) readyKey(prefix string) string {
 	return key
 }
 
-// current reports a check made on this machine as it is now, by this worker's
-// translation if the variant is rebuilt.
+// current reports a check made on this machine as it is now.
 func (ch check) current(inv contract.Inventory) bool {
-	if !contract.WrittenKey(ch.Variant) && ch.Translation != anygpu.Version() {
+	if !contract.WrittenKey(ch.Variant) {
 		return false
 	}
 	if ch.Host != "" && ch.Host != inv.Fingerprint {
@@ -2123,11 +2160,6 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			}
 		}
 	}
-	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey, retiredPublicUVDownloadsKey} {
-		if downloads, ok := c.uvDownloads(key); ok {
-			out = append(out, downloads)
-		}
-	}
 	out = append(out, c.packageDownloads()...)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
@@ -2156,11 +2188,18 @@ func (c *Cache) Entries() []contract.CacheEntry {
 		out = append(out, contract.CacheEntry{Key: pythonDir, Volume: c.root, Bytes: c.downloadBytes(dir, false), InUse: true, Environment: true})
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for i := range out {
 		out[i].InUse = out[i].InUse || c.recovered > 0 || c.inUse[out[i].Key] > 0
 	}
-	return out
+	c.mu.Unlock()
+	// Recovered commands can read the installed environments. uv copies
+	// packages into them, and removeUVDownloads checks the installer's lock.
+	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey, retiredPublicUVDownloadsKey} {
+		if downloads, ok := c.uvDownloads(key); ok {
+			out = append(out, downloads)
+		}
+	}
+	return append(out, c.evictedDownloadEntries()...)
 }
 
 // Remove evicts one environment that nothing holds. An image's card checks

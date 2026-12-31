@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -148,12 +149,7 @@ func checkDarwinAccountDir(dir string, uid uint32) error {
 
 // The UID owns the whole container, including siblings of 0, T, and C.
 // Anchor the audit and accounting at that container.
-func auditDarwinAccountContainer(dir string, uid uint32, probe func(darwinResidueProbe) error) ([]darwinResidue, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
+func auditDarwinRoot(root *os.Root, dir string, uid uint32, probe func(darwinResidueProbe) error) ([]darwinResidue, error) {
 	info, err := root.Lstat(".")
 	if err != nil {
 		return nil, err
@@ -336,21 +332,108 @@ func verifyDarwinOpaqueResidue(root interface {
 }
 
 func darwinResidueBytes(root *os.Root, name string) (bytes uint64, unmeasured int) {
-	info, err := root.Lstat(name)
+	return countDarwinResidue(context.Background(), root, name)
+}
+
+func countDarwinResidue(ctx context.Context, root *os.Root, name string) (bytes uint64, unmeasured int) {
+	parent, err := root.Open(".")
 	if err != nil {
 		return 0, 1
 	}
-	bytes = uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
-	if !info.IsDir() {
+	defer parent.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(parent.Fd()), &st); err != nil {
+		return 0, 1
+	}
+	return countDarwinEntry(ctx, int(parent.Fd()), name, st.Dev)
+}
+
+func countDarwinEntry(ctx context.Context, parent int, name string, device int32) (bytes uint64, unmeasured int) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || st.Dev != device {
+		return 0, 1
+	}
+	bytes = uint64(st.Blocks) * 512
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return bytes, 0
 	}
-	names, err := darwinNames(root, name)
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return bytes, 1
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	var opened unix.Stat_t
+	if err := unix.Fstat(fd, &opened); err != nil || opened.Dev != device || opened.Ino != st.Ino {
+		return bytes, 1
+	}
+	err = visitDarwinNames(ctx, f.Readdirnames, func(child string) error {
+		more, missed := countDarwinEntry(ctx, fd, child, device)
+		bytes, unmeasured = bytes+more, unmeasured+missed
+		return nil
+	})
 	if err != nil {
 		unmeasured++
 	}
-	for _, child := range names {
-		more, missed := darwinResidueBytes(root, filepath.Join(name, child))
-		bytes, unmeasured = bytes+more, unmeasured+missed
-	}
 	return bytes, unmeasured
+}
+
+// Bound work between deadline checks even for a single very large folder.
+func visitDarwinNames(ctx context.Context, read func(int) ([]string, error), visit func(string) error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		names, err := read(64)
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := visit(name); err != nil {
+				return err
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// Only empty the two private, system-pinned folders. Never unlink either
+// folder, change file flags or use a child path from the ledger.
+func clearDarwinCache(ctx context.Context, root *os.Root, uid uint32, dir darwinResidue) (darwinResidue, bool) {
+	info, err := root.Lstat(dir.Name)
+	if errors.Is(err, os.ErrNotExist) {
+		return dir, false
+	}
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return dir, true
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if st.Uid != uid || st.Dev != dir.Device || st.Flags&unix.SF_NOUNLINK == 0 {
+		return dir, true
+	}
+	return emptyDarwinCache(ctx, root, dir, st.Ino, func() error { return verifyDarwinRetiredUID(uid) })
+}
+
+func emptyDarwinCache(ctx context.Context, root *os.Root, dir darwinResidue, inode uint64, verify func() error) (darwinResidue, bool) {
+	parent, err := root.Open(".")
+	if err != nil {
+		return dir, true
+	}
+	defer parent.Close()
+	deletion := darwinDeletion{verify: verify, keepPinned: true}
+	if deletion.emptyFolder(ctx, int(parent.Fd()), dir.Name, unix.Stat_t{Dev: dir.Device, Ino: inode}) == nil {
+		return dir, false
+	}
+	if ctx.Err() == nil {
+		bytes, unmeasured := countDarwinResidue(ctx, root, dir.Name)
+		if ctx.Err() == nil {
+			dir.Bytes, dir.Unmeasured = bytes, unmeasured
+		}
+	}
+	return dir, true
 }

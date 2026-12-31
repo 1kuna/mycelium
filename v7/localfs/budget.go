@@ -49,9 +49,9 @@ func (b *WriteBudget) Add(name string, size uint64) error {
 	return nil
 }
 
-// DiskFloor is the MY-58 free-space reserve shared by jobs and queue migration.
+// DiskFloor is the free-space reserve shared by jobs and queue migration.
 func DiskFloor(total uint64) uint64 {
-	floor := uint64(40 << 30)
+	floor := uint64(50e9)
 	if runtime.GOOS != "darwin" {
 		floor = min(floor, total/4)
 	}

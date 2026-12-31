@@ -1,9 +1,8 @@
 """Loaded by every Python the program starts (PYTHONPATH). Patches torch the moment the program imports it."""
 import os, sys
 
-if os.environ.get("ANYGPU"):
-    if sys.platform == "darwin" and os.environ["ANYGPU"] == "run":
-        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+if sys.platform == "darwin" and os.environ.get("ANYGPU") == "run":
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     from importlib.abc import MetaPathFinder
 
     class _Hook(MetaPathFinder):

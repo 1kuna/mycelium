@@ -29,7 +29,7 @@ const (
 )
 
 // Handler serves every /api/files/ route: tus uploads, blob reads, the
-// capacity preflight, input claims and checkpoint resume reads. Package api
+// capacity preflight and input claims. Package api
 // mounts it behind authentication.
 func (s *Store) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -38,9 +38,8 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc("GET "+projectWheelsPath+"{scope}/{hash}", s.serveProjectWheel)
 	mux.HandleFunc(contract.RouteEnvironmentImagePut, s.serveEnvironmentImage)
 	mux.HandleFunc(contract.RouteEnvironmentImage, s.serveEnvironmentImage)
-	mux.HandleFunc("GET "+blobsPath+"{hash}", s.serveBlob)
+	mux.HandleFunc(contract.RouteBlob, s.serveBlob)
 	mux.HandleFunc(contract.RouteBlobChunks, s.serveBlobChunks)
-	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", s.serveBlob)
 	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)
 	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
 	mux.HandleFunc(contract.RouteHoldings, s.serveHoldings)
@@ -236,14 +235,16 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 			if err != nil {
 				continue
 			}
+			defer res.Body.Close()
 			for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control", encodingHeader} {
 				if v := res.Header.Get(name); v != "" {
 					w.Header().Set(name, v)
 				}
 			}
 			w.WriteHeader(res.StatusCode)
-			_, _ = io.Copy(w, res.Body)
-			res.Body.Close()
+			if _, err := io.Copy(w, res.Body); err != nil {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 	}

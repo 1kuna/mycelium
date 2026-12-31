@@ -25,6 +25,7 @@ type fakeAPI struct {
 	jobs            map[string]*contract.Job
 	keys            map[string]string
 	logs            map[string][]contract.Log
+	ledger          map[string][]contract.LedgerEntry
 	blobs           map[string][]byte
 	uploadSizes     map[string]int64
 	finish          func(j *contract.Job)
@@ -42,7 +43,7 @@ type fakeAPI struct {
 
 func newFake(t *testing.T) (*fakeAPI, string) {
 	f := &fakeAPI{jobs: map[string]*contract.Job{}, keys: map[string]string{}, logs: map[string][]contract.Log{},
-		blobs: map[string][]byte{}, uploadSizes: map[string]int64{}, bodies: map[string]string{}}
+		ledger: map[string][]contract.LedgerEntry{}, blobs: map[string][]byte{}, uploadSizes: map[string]int64{}, bodies: map[string]string{}}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	return f, srv.URL
@@ -112,7 +113,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.finish(j)
 				j.Revision++
 			}
-			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Next: j.Next, Hold: j.Hold, PieceHolds: j.PieceHolds, Stall: j.Stall, Revision: j.Revision})
+			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: j.ID, Attempt: j.Attempt, State: j.State, ExitCode: reportedExit(*j), Logs: j.Spec.Logs, StartedAt: j.StartedAt, Reason: j.Reason, Next: j.Next, Hold: j.Hold, PieceHolds: j.PieceHolds, Stall: j.Stall, Revision: j.Revision})
 		}
 		send(w, reply)
 	case route == "POST /api/jobs/cancel" || len(parts) == 4 && parts[3] == "cancel":
@@ -136,6 +137,11 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			send(w, out)
 		case parts[3] == "ledger":
+			if entries, ok := f.ledger[j.ID]; ok {
+				end := len(entries)
+				send(w, contract.LedgerPage{Entries: entries, HighWater: end, Next: end})
+				return
+			}
 			switch r.URL.RawQuery {
 			case "":
 				send(w, contract.LedgerPage{Entries: []contract.LedgerEntry{{Sequence: 1, Kind: "submitted"}}, HighWater: 102, Next: 1, HasMore: true})

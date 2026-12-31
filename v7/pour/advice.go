@@ -67,7 +67,7 @@ func (p *pass) advise() {
 		if j.start != nil {
 			continue
 		}
-		shape := j.shape()
+		shape := p.shape(j)
 		a, seen := before[shape]
 		if !seen {
 			for _, s := range slots {
@@ -140,7 +140,7 @@ func (p *pass) whyUnused(s *slot, j *job) {
 	for vi := range j.v.Variants {
 		on := *p.route(j, vi, s.m)
 		gpus = gpus || on.v.Cards > 0
-		if on.trial || on.v.Target.Platform != s.platform() || (on.v.Cards > 0) != (s.c != nil) {
+		if on.v.Target.Platform != s.platform() || (on.v.Cards > 0) != (s.c != nil) {
 			continue
 		}
 		if on.width == 1 {
@@ -235,7 +235,7 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 	if _, ok := p.canStart(r); !ok {
 		return contract.DeviceProtected, contract.ReasonBehindHigher, "the room is kept for work ahead of it", contract.ReasonBehindHigher, true
 	}
-	if r.worse || r.squeezed {
+	if r.squeezed {
 		return contract.DeviceProtected, contract.ReasonFasterElsewhere, "waiting takes less time than the form that fits here", contract.ReasonFasterElsewhere, true
 	}
 	return contract.DeviceDefect, waits.Code, "the job fits but has no planned start", contract.IdleSeemedToFit, true
@@ -243,7 +243,7 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 
 // opens lists the slots r could start on now.
 func (p *pass) opens(r *route) []string {
-	if r.never != "" || r.trial || r.block != nil || r.m.tight || r.m.noServer(r) || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+	if r.never != "" || r.block != nil || r.m.tight || r.m.noServer(r) || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 		return nil
 	}
 	if r.width != 1 {
@@ -332,7 +332,7 @@ func (p *pass) aboutMachine(j *job, m *machine) []change {
 	var out []change
 	for vi := range j.v.Variants {
 		r := p.route(j, vi, m)
-		if r.never != "" || r.trial {
+		if r.never != "" {
 			continue
 		}
 		on, c := *m, change{}
@@ -417,7 +417,7 @@ func (p *pass) aboutJob(j *job, m *machine) []change {
 			e[contract.RouteKey{Machine: m.v.ID}] = was
 		}
 		if slots := p.opens(as(v, e)); len(slots) > 0 && len(p.opens(p.price(j, vi, m))) == 0 {
-			out = append(out, change{cause: contract.CapacityPin, action: "Relax the job's host or device pin if the " + v.Target.Platform + " route is portable", slots: slots, platform: v.Target.Platform})
+			out = append(out, change{cause: contract.CapacityPin, action: "Review the entry and owner policy for the " + v.Target.Platform + " route", slots: slots, platform: v.Target.Platform})
 		}
 	}
 	kind := m.v.Inventory.Kind
@@ -436,7 +436,7 @@ func (p *pass) aboutJob(j *job, m *machine) []change {
 			c := change{cause: contract.CapacityVariant, action: "Add and test a variant targeting " + platform, slots: slots, platform: platform,
 				pinned: host || j.v.PinDevice != "" && platform != "cpu"}
 			if c.pinned {
-				c.action += " and relax its pin"
+				c.action += " and check placement policy"
 			}
 			for _, k := range m.cards {
 				if slices.Contains(slots, k.d.ID) && m.peers(k, nil) == 0 {

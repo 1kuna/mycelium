@@ -22,6 +22,14 @@ const piecePrefix = contract.PiecePrefix
 // (project, submission_key). The binding is committed before the reply.
 func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
 	a := foldSubmission(r)
+	if a.submitted.Needs.Translate != "" {
+		if err := a.submitted.ValidateTranslation(); err != nil {
+			return contract.Job{}, err
+		}
+		if r.Replicas || r.QueueReplicas {
+			return contract.Job{}, fieldErr("job_translation_invalid", "needs.translate", "CUDA translation is unavailable for resident replicas")
+		}
+	}
 	if a.submitted.Pipeline != nil {
 		return q.submitPipeline(ctx, a)
 	}
@@ -29,6 +37,8 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if j, err := q.replay(a); j != nil || err != nil {
 		return q.readJob(j, err)
 	}
+	a.epoch = q.beginFileCheck()
+	defer q.endFileCheck(a.epoch)
 	q.mu.Unlock()
 	if err := q.prepareSubmission(ctx, a); err != nil {
 		return contract.Job{}, err
@@ -49,10 +59,42 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		}
 		j, err := q.admit(a, rows)
 		if err != errProducerChanged {
+			// A receipt normally precedes the first plan. When a hold might
+			// matter, let the planner test every route before naming a cause.
+			if err == nil && !r.Replicas && j.State == contract.StateQueued && q.holdMayDelay(j, a.variants) {
+				id := j.ID
+				q.mu.Unlock()
+				_ = q.planPass() // acceptance already committed, even if planning fails
+				return q.Job(ctx, id)
+			}
 			return q.readJob(j, err)
 		}
 		q.mu.Unlock()
 	}
+}
+
+// Check the same static restrictions as placement before paying for a
+// synchronous plan. A hold on an unrelated machine cannot explain a wait.
+func (q *Queue) holdMayDelay(job *store.Job, variants []contract.Variant) bool {
+	s := job.Spec
+	if len(q.hostHolds) == 0 || s.After != nil && !dependencyReady(job) {
+		return false
+	}
+	now := q.clock.Now()
+	for id, holds := range q.hostHolds {
+		m := q.machines[id]
+		if m == nil || m.rec.Off != "" || m.rec.Leaving || holds.Active(now).Blocking(s.Project, s.EffectiveClass()) == nil {
+			continue
+		}
+		j, mv := q.staticJob(s), q.staticMachine(m)
+		j.Class, j.Variants = s.EffectiveClass(), variants
+		for i := range variants {
+			if why, _ := j.Never(&variants[i], &mv, true); why == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type admission struct {
@@ -117,7 +159,6 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	spec, specErr := submitted.PrepareJob()
 	q.mu.RLock()
 	ext, extErr := q.resolveExtension(&spec)
-	epoch := q.epoch
 	q.mu.RUnlock()
 
 	// The independent checks all run, and filesystem work stays outside q.mu.
@@ -166,7 +207,7 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	} else if spec.After == nil && r.NotifyTarget == "" && preflight != nil {
 		return preflight
 	}
-	a.spec, a.variants, a.files, a.epoch, a.preflight = spec, variants, files, epoch, preflight
+	a.spec, a.variants, a.files, a.preflight = spec, variants, files, preflight
 	return nil
 }
 
@@ -180,6 +221,26 @@ func (q *Queue) admit(a *admission, rows map[string]*store.Job) (*store.Job, err
 		return nil, errProducerChanged
 	}
 	spec, r, fp := a.spec, a.request, a.fp
+	if spec.Needs.Translate != "" {
+		if err := contract.ValidationErrors(a.preflight, q.policy.ValidateTranslation(spec)); err != nil {
+			return nil, err
+		}
+		job := q.staticJob(spec)
+		canTranslate := false
+		for _, m := range q.machines {
+			mv := q.staticMachine(m)
+			if slices.ContainsFunc(a.variants, func(v contract.Variant) bool {
+				why, _ := job.Never(&v, &mv, true)
+				return why == ""
+			}) {
+				canTranslate = true
+				break
+			}
+		}
+		if !canTranslate {
+			return nil, apiErr(400, contract.CodeNoQualifiedTarget, "no eligible Apple silicon worker supports opt-in CUDA translation; update the Mac worker and check placement restrictions")
+		}
+	}
 	var j *store.Job
 	err := q.tx(func(w *txn) error {
 		w.rows = rows
@@ -628,6 +689,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 	sib, program := spec.SiblingRecipe(), spec.ProgramRecipe()
 	j := submissionJob(spec, fp, notify, id)
 	j.WorkRecipe, j.Program, j.MemoryRecipe = sib, program, spec.MemoryRecipe()
+	j.CheckoutMemoryRecipe = checkoutMemoryRecipe(j)
 	j.NameEnvironment()
 	jobs := []*store.Job{j}
 	files, own := splitFiles(spec.Files)
@@ -716,7 +778,7 @@ func (q *Queue) endStartWait(j *store.Job, now time.Time) {
 
 // pausesWindow names the plan's waits that pause a relative start window:
 // an environment or check not ready yet, room or disk held by other work
-// (including a project limit or a machine an operator took off), or a release
+// (including a fan-out limit or a machine an operator took off), or a release
 // in progress. A route that can't start at all, a silent machine and a slow
 // launch still count against it.
 func pausesWindow(code string) bool {

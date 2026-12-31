@@ -34,7 +34,7 @@ func serveAsWorker() {
 			os.Exit(1)
 		}
 	}
-	r := New(Config{Slice: WorkerSlice(testUnit)})
+	r := New(Config{Slice: testUnit})
 	specs, err := filepath.Glob(filepath.Join(dir, "*.spec"))
 	check(err)
 	for _, path := range specs {
@@ -100,13 +100,13 @@ func TestWorkerRestartLeavesItsJobsAlone(t *testing.T) {
 StartLimitIntervalSec=0
 [Service]
 ExecStart=%q
-Environment=RUNTIME_TEST_ROLE=service "RUNTIME_TEST_DIR=%s"
+Environment=RUNTIME_TEST_ROLE=service "RUNTIME_TEST_DIR=%s" "MYCE_TEST_SCRATCH=%s"
 Restart=on-failure
 RestartSec=1
 Delegate=memory cpu io
 DelegateSubgroup=worker
 KillMode=process
-`, self, dir), 0o600); err != nil {
+`, self, dir, os.Getenv(testScratchEnv)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	groups := map[string]string{}

@@ -27,8 +27,8 @@ func keptPath(cache, sha string) string { return filepath.Join(cache, "kept", sh
 
 // Keeper is a worker's kept files, as the holdings reporter drives them.
 type Keeper struct {
-	s    *Stager
-	lent uint64
+	s     *Stager
+	offer bool
 
 	mu       sync.Mutex
 	reader   *semaphore.Weighted
@@ -39,10 +39,10 @@ type Keeper struct {
 	changed  atomic.Bool          // a kept name appeared or went since the reporter last listed them
 }
 
-// Keep lets the queue ask this machine to keep files inside the lent
-// bytes of its reservation. With nothing lent it keeps none.
-func (s *Stager) Keep(lent uint64) *Keeper {
-	k := &Keeper{s: s, lent: lent, reader: semaphore.NewWeighted(1),
+// Keep reports existing kept files and applies releases. An offer also
+// lets the queue ask for new copies inside the current reservation.
+func (s *Stager) Keep(offer bool) *Keeper {
+	k := &Keeper{s: s, offer: offer, reader: semaphore.NewWeighted(1),
 		fetching: map[string]*fileTask{}, checking: map[string]*fileTask{}}
 	s.keeper = k
 	if err := os.MkdirAll(filepath.Join(s.root, "kept"), 0o755); err != nil {
@@ -69,6 +69,15 @@ func (k *Keeper) Remove(context.Context, string) error {
 	return errors.New("kept files are not evicted")
 }
 
+func (k *Keeper) lent() uint64 {
+	if sweep, ok := k.s.sweep.(*sweeper); k.offer && ok {
+		sweep.spaceMu.Lock()
+		defer sweep.spaceMu.Unlock()
+		return sweep.lent
+	}
+	return 0
+}
+
 // room is what this machine can still keep, and the bytes of a refused
 // write that its kept files stand in the way of.
 func (k *Keeper) room() (room, short int64) {
@@ -79,7 +88,8 @@ func (k *Keeper) room() (room, short int64) {
 	if kept > 0 {
 		short = int64(Refused(k.s.sweep))
 	}
-	return int64(k.lent - min(k.lent, kept)), short
+	lent := k.lent()
+	return int64(lent - min(lent, kept)), short
 }
 
 // apply carries out one holdings reply. Drops finish before it returns, so
@@ -103,7 +113,11 @@ func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
 	}
 	k.schedule(ctx, k.checking, reply.Check, k.check)
 	k.schedule(ctx, k.fetching, reply.Keep, func(ctx context.Context, ref contract.FileRef) {
-		if err := k.fetch(ctx, ref); err != nil {
+		err := ErrNoRoom // an older queue may still have an outstanding keep
+		if k.lent() > 0 {
+			err = k.fetch(ctx, ref)
+		}
+		if err != nil {
 			k.mu.Lock()
 			if ctx.Err() == nil {
 				k.failed = append(k.failed, ref.SHA256)
@@ -264,7 +278,7 @@ func (k *Keeper) drop(sha string) {
 // Adopt returns the cached content identity, or a zero reference on a miss.
 func (s *Stager) Adopt(ctx context.Context, f *os.File, wanted bool) contract.FileRef {
 	info, err := f.Stat()
-	if !wanted && (s.keeper == nil || s.keeper.lent == 0) || err != nil || !info.Mode().IsRegular() {
+	if !wanted && (s.keeper == nil || s.keeper.lent() == 0) || err != nil || !info.Mode().IsRegular() {
 		return contract.FileRef{}
 	}
 	ctx = WithBackground(ctx)

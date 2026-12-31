@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 )
 
 const pipelineDir = "scratch/pipeline"
@@ -335,6 +337,9 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 				}
 			}
 		}
+		if a.launch.Logs == "none" && settlement.Error != "" {
+			settlement.Error = "the resident reported an item failure"
+		}
 		journal.Settlement = settlement
 		// After exact exit, a missing result always means abandonment.
 		// The initial lease journal already proves that on recovery, so
@@ -345,8 +350,54 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 			}
 		}
 	}
+	r := *journal.Settlement
+	r.PipelineWorker = w.pipelineWorker(a)
+	if len(r.Outputs) > 0 {
+		if _, err := root.Lstat(dir); err == nil {
+			err = w.pipelineRetry(ctx, func() error {
+				prepare := r
+				prepare.Custody = true
+				err := api.SettlePipeline(ctx, prepare)
+				var apiErr *contract.APIError
+				if !errors.As(err, &apiErr) || (apiErr.Code != contract.CodeFileStoreBusy && apiErr.Code != contract.CodeArtifactUnknown) {
+					return err
+				}
+				// Repair a lost upload only from the original result. If it
+				// is also gone or changed, return the item for another run.
+				out, err := w.pipelineOutputs(ctx, a, dir+"/outputs")
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
+				if err != nil || !maps.Equal(out, r.Outputs) {
+					r.Outputs, r.Abandoned = nil, true
+					return nil
+				}
+				return &contract.APIError{Status: 503, Code: apiErr.Code, Message: apiErr.Message}
+			})
+			switch {
+			case err == nil, requestStale(err), legacyPipelineQueue(err):
+				// An older queue needs the original receipt. A stale item
+				// still needs local deletion, and its resident may be current.
+			default:
+				return false, false, err
+			}
+			if r.Abandoned {
+				journal.Settlement.Outputs, journal.Settlement.Abandoned = nil, true
+				if err := pipelineWrite(root, journalPath, journal); err != nil {
+					return false, false, err
+				}
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false, false, err
+		}
+		// An old worker could have already deleted the tree before
+		// journaling any custody proof. Replay its original receipt.
+	}
 	for _, path := range []string{dir, pipelineStage + name} {
-		if err := makeDirsRemovable(root, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := localfs.MakeDirsRemovable(root, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return false, false, err
 		}
 		if err := root.RemoveAll(path); err != nil {
@@ -363,8 +414,9 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 			return false, false, err
 		}
 	}
-	r := *journal.Settlement
-	r.PipelineWorker = w.pipelineWorker(a)
+	if a.launch.Logs == "none" && r.Error != "" {
+		r.Error = "the resident reported an item failure"
+	}
 	r.DeletedAt = w.clock.Now()
 	err = w.pipelineRetry(ctx, func() error { return api.SettlePipeline(ctx, r) })
 	if err != nil && !requestStale(err) {
@@ -373,9 +425,14 @@ func (w *worker) finishPipelineItem(ctx context.Context, a *attempt, api contrac
 	return true, false, root.Remove(journalPath)
 }
 
+func legacyPipelineQueue(err error) bool {
+	var api *contract.APIError
+	return errors.As(err, &api) && api.Status == 400 && api.Code == "pipeline_invalid" && api.Field == "deleted_at"
+}
+
 func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (contract.FileManifest, error) {
 	out := contract.FileManifest{}
-	names, err := files.Collect(filepath.Join(a.dirs.Root, rel), contract.Launch{Outputs: a.launch.Pipeline.Outputs})
+	names, err := files.Collect(filepath.Join(a.dirs.Root, rel), contract.Launch{Outputs: a.launch.Pipeline.Outputs, Pipeline: a.launch.Pipeline})
 	if err != nil {
 		if cause, ok := files.CauseOf(err); ok && cause.Reason != "" {
 			return nil, errors.New(cause.Reason)

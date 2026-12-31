@@ -85,11 +85,48 @@ func normalizeClass(s *Spec) error {
 	return s.NormalizeClass()
 }
 
+// ValidateTranslation is shared by the submitting client and the queue.
+func (s Spec) ValidateTranslation() error {
+	if s.Needs.Translate == "" {
+		return nil
+	}
+	invalid := func(why string) error { return foldErr("job_translation_invalid", "needs.translate", why) }
+	switch {
+	case s.EffectiveClass() == "production":
+		return invalid("CUDA translation is unavailable for production jobs")
+	case s.WorkerData != "" || s.Advanced != nil && s.Advanced.WorkerData != "":
+		return invalid("CUDA translation is unavailable for private or customer data")
+	case s.Needs.Translate != "cuda":
+		return invalid("use cuda to translate a CUDA PyTorch command to Metal")
+	case s.Extension != "" || s.ExtensionDigest != "" || s.Pipeline != nil || s.AuthoringOrigin == "pipeline_replica" ||
+		s.After != nil || s.FanOut != nil || s.Resumable || s.Execution != nil || len(s.Run.Sidecars) != 0:
+		return invalid("CUDA translation requires a single plain command")
+	case !slices.Equal(s.Needs.Platform.Required, []string{"metal"}) || s.AllowCPUFallback ||
+		s.Needs.Platform.Any || len(s.Needs.Platform.Preferred) != 0:
+		return invalid("CUDA translation requires needs.platform: metal")
+	case slices.Contains(s.Environment.Platforms, FormCUDAOnMetal) ||
+		slices.ContainsFunc(s.Targets, func(t ExecutionTarget) bool { return t.Platform == FormCUDAOnMetal }):
+		return invalid("use metal in target and environment platform selectors; cuda-on-metal is reserved")
+	}
+	return nil
+}
+
+// ValidateTranslation checks the opt-in against the spec and current project policy.
+func (p Policy) ValidateTranslation(s Spec) error {
+	if err := s.ValidateTranslation(); err != nil {
+		return err
+	}
+	if _, restricted := p.StoredOn[s.Project]; s.Needs.Translate != "" && restricted {
+		return foldErr("job_translation_invalid", "needs.translate", "CUDA translation is unavailable for projects with data residency rules")
+	}
+	return nil
+}
+
 // ValidateJob checks the command and its bindings after folding.
 func (s *Spec) ValidateJob() error {
 	var findings []error
 	extension := s.Extension != "" || s.ExtensionDigest != ""
-	findings = append(findings, s.ValidateReferences())
+	findings = append(findings, s.ValidateReferences(), s.ValidateTranslation())
 	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
 	if hasRun && hasExec || !hasRun && !hasExec && !extension {
 		findings = append(findings, foldErr("job_execution_invalid", "run", "run or execution must describe one command"))
@@ -130,6 +167,11 @@ func (s *Spec) ValidateJob() error {
 		if strings.TrimSpace(tool) == "" {
 			findings = append(findings, foldErr("job_platform_invalid", "needs.tools", "each required tool must have a name"))
 		}
+	}
+	if len(s.ToolHints) > 24 || slices.ContainsFunc(s.ToolHints, func(tool string) bool {
+		return tool == "" || len(tool) > 80 || strings.ContainsAny(tool, "\x00\r\n/\\;:")
+	}) {
+		findings = append(findings, foldErr("job_platform_invalid", "tool_hints", "expected up to 24 executable names"))
 	}
 	if field, message := s.Needs.GPU.Invalid(); field != "" {
 		findings = append(findings, foldErr("gpu_selector_invalid", "needs.gpu."+field, message))

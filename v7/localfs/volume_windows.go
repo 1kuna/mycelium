@@ -142,3 +142,5 @@ func Allocated(info os.FileInfo) uint64 { return uint64(info.Size()) }
 
 // LinkedInode can't be told from the entry alone on Windows.
 func LinkedInode(os.FileInfo) any { return nil }
+
+func OwnedBy(os.FileInfo, int) bool { return false }

@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"iter"
 	"log"
 	"maps"
@@ -293,8 +294,16 @@ func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 	now := q.clock.Now()
 	_, err := q.reconcileCheckin(stage, c, now, &reply)
 	if err != nil || staged != nil || reply.PrepareKey != "" ||
-		len(reply.Directives)+len(reply.Stale)+len(reply.ReleaseAcks)+len(reply.DeletionAcks) != 0 {
+		len(reply.Directives)+len(reply.ReleaseAcks)+len(reply.DeletionAcks) != 0 {
 		return contract.CheckinReply{}, false
+	}
+	// A missing attempt can be reported stale from the committed ledger.
+	// The pending decision above cannot add one on this machine. Leave
+	// refusals of still-tracked attempts to the ordinary reconciliation.
+	for _, ref := range reply.Stale {
+		if q.attempts[store.AttemptID(ref)] != nil {
+			return contract.CheckinReply{}, false
+		}
 	}
 	q.publishCheckin(c, now, false, &reply)
 	return reply, true
@@ -379,6 +388,7 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 	err := change(func(w *txn) error {
 		w.reportFence = c.Machine
 		rec := q.checkinMachine(w, m, c)
+		w.noteRAMReading(rec, c)
 		if len(rec.CachedResults) > 0 {
 			rec = w.machine(c.Machine)
 			rec.CachedResults = nil
@@ -450,7 +460,7 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 			// released first; the worker repeats the receipt until acked.
 			if a == nil && retainedReport(r) && (r.Phase != contract.PhaseReleased || r.Deletion != nil) {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
-					return reconcileRetained(tx, c, r, reply)
+					return reconcileRetained(tx, c, r, w.now, reply)
 				})
 				continue
 			}
@@ -510,9 +520,6 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
 	q.shareBuilds(c, reply)
-	if m := q.machines[c.Machine]; m != nil {
-		q.keepRebuilds(m, c, reply)
-	}
 	reply.NeededVersion = demand.version
 	if c.NeededVersion != demand.version {
 		reply.Needed = demand.needed
@@ -596,10 +603,31 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// Heartbeats can change available memory without a durable commit.
 	q.placementVersion.Add(1)
 	// Speculative transfers belong to the policy snapshot that selected them.
-	if q.currentTransferPlan() {
-		reply.Prefetch = q.plan.Prefetch[c.Machine]
-	}
 	m := q.machines[c.Machine]
+	if f := c.Sample.InputFetch; f != nil {
+		// A worker reports just its last refusal. Keep earlier ones locally,
+		// without enlarging check-ins or mutating snapshots already being planned.
+		report := *f
+		if prev := m.sample.InputFetch; prev != nil && f.Failed != "" {
+			report.Refused = prev.Refused
+			if id := prev.Failed; id != "" && id != f.Failed {
+				report.Refused = map[string]string{}
+				for job, why := range prev.Refused {
+					if j := q.jobs[job]; j != nil && j.State == contract.StateQueued {
+						report.Refused[job] = why
+					}
+				}
+				if j := q.jobs[id]; j != nil && j.State == contract.StateQueued {
+					report.Refused[id] = prev.Refusal(id)
+				}
+			}
+		}
+		c.Sample.InputFetch = &report
+	}
+	if hint := q.plan.Prefetch[c.Machine]; hint != "" && q.currentTransferPlan() &&
+		(!q.plan.PublicModelsOnly[c.Machine] || c.Sample.InputFetch != nil) && c.Sample.InputFetch.Refusal(hint) == "" {
+		reply.Prefetch = hint
+	}
 	q.checkinHints.heard(c.Machine, c.Session, now)
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
@@ -612,8 +640,8 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// A lost builder can return with exactly its previous report. Its
 	// availability changed even when the environment and sample did not.
 	if changed || m.lost || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.offered != offered || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
-		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
-		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
+		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine], m.rec.Inventory.LogicalCPUs) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
+		!slices.Equal(m.ready, c.Ready) || (c.Sample.HasVolumeLedger() || c.Sample.InputFetch != nil) && !slices.Equal(m.cached, c.Cached) ||
 		m.prewarm != c.Prewarm || m.custodyIncomplete != custodyIncomplete || m.publicEnvironments != c.PublicEnvironments ||
 		!sameEnvironments(m.environments, c.Environments, m.sample, c.Sample) || !maps.Equal(m.buildStaging, c.BuildStaging) ||
 		(m.buildStaging == nil) != (c.BuildStaging == nil) {
@@ -632,6 +660,9 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	opened := m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := len(c.Attempts) < m.reported
 	m.noteWritten(c)
+	if reading := completedRAMReading(c); reading.After(m.ramReading) {
+		m.ramReading = reading
+	}
 	m.held = map[contract.AttemptRef]string{}
 	for _, r := range c.Attempts {
 		if r.Held != "" {
@@ -739,6 +770,7 @@ func (q *Queue) liveTools() []string {
 	for id := range q.jobs {
 		for _, v := range q.variants[id] {
 			out = append(out, v.Tools...)
+			out = append(out, v.ToolHints...)
 		}
 	}
 	slices.Sort(out)
@@ -793,6 +825,12 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
+			// Only a confirmed fault can carry over to a worker adopting
+			// this session. Every worker starts its own sample sequence.
+			rec.RAMFault.Reading = store.RAMReading{}
+			if !rec.RAMFault.Confirmed || !m.succeeds(c.PreviousSession) {
+				rec.RAMFault = store.RAMReadingFault{}
+			}
 			// A replacement worker must advertise what it can build and unpack itself.
 			rec.Inventory.TargetedIsolatedStaging, rec.Inventory.UnhashedImages, rec.Inventory.SourceParts = false, false, false
 			rec.Leaving, rec.Previous = false, nil
@@ -817,9 +855,45 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		rec.Session, rec.Ledger, rec.Version = c.Session, c.Ledger, c.Version
 		if c.Inventory != nil {
 			rec.Inventory = *c.Inventory
+			if rec.Inventory.Kind.OS != "linux" {
+				rec.RAMFault = store.RAMReadingFault{}
+			}
 		}
 	}
 	return rec
+}
+
+func (w *txn) noteRAMReading(m *store.Machine, c contract.Checkin) {
+	if m.Inventory.Kind.OS != "linux" || m.Off != "" || m.Leaving {
+		return
+	}
+	fault := m.RAMFault
+	reading := completedRAMReading(c)
+	if !reading.After(fault.Reading) {
+		return
+	}
+	if prev := w.q.machines[m.ID]; prev != nil && prev.rec.Session == m.Session && !reading.After(prev.ramReading) {
+		return
+	}
+	if slices.ContainsFunc(c.Sample.Pools, func(p contract.Pool) bool { return p.Name == "ram" }) {
+		if !fault.Since.IsZero() {
+			w.machine(m.ID).RAMFault = store.RAMReadingFault{Reading: reading}
+		}
+		return
+	}
+	if fault.Since.IsZero() {
+		fault.Since = w.now
+	}
+	fault.Reading = reading
+	fault.Confirmed = fault.Confirmed || w.now.Sub(fault.Since) >= machineLossGrace
+	w.machine(m.ID).RAMFault = fault
+}
+
+func completedRAMReading(c contract.Checkin) store.RAMReading {
+	if c.Retry || c.Sample.MemoryStale {
+		return store.RAMReading{}
+	}
+	return store.RAMReading{At: c.Sample.At, Sequence: c.Sample.Sequence}
 }
 
 // reconcile applies one reported attempt that this session holds. It
@@ -827,6 +901,10 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 // process that may still run.
 func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*contract.Directive, bool) {
 	id := store.AttemptID(a.Ref)
+	if r.PrivateData && (!a.PrivateData || !a.Reported || a.DeletionWaived) {
+		a = w.attempt(id)
+		a.PrivateData, a.Reported, a.DeletionWaived = true, true, false
+	}
 	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
 	if a.ExpiredAt != nil && a.EndedAt == nil {
 		j := w.jobOr(a.Ref.Job)
@@ -1109,8 +1187,15 @@ func (q *Queue) afterRelease(w *txn, job string) {
 
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
-func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+func roomChanged(a, b contract.Sample, scratch uint64, cores int) bool {
+	// The last speculative refusal changes admission. Byte progress already
+	// rides the existing disk write samples.
+	if (a.InputFetch == nil) != (b.InputFetch == nil) || a.InputFetch != nil && (a.InputFetch.Failed != b.InputFetch.Failed || a.InputFetch.Failure != b.InputFetch.Failure) {
+		return true
+	}
+	aMeasured, bMeasured := a.MeasuredCPUs(cores), b.MeasuredCPUs(cores)
+	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) ||
+		(aMeasured != a.FreeCPUs || bMeasured != b.FreeCPUs) && aMeasured != bMeasured || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -1151,8 +1236,16 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.Ready, mv.Cached, mv.AwaitingRAM = c.Ready, c.Cached, awaitingRAM(rec, sample)
 	mv.CustodyIncomplete = c.Ledger != "" && !c.LedgerComplete
 	mv.ID, mv.Role, mv.Sample, mv.BuildRAM = rec.ID, inv.Role, sample, c.BuildRAM
+	mv.LastProductionEnd = rec.LastProductionEnd
 	mv.Session, mv.Version = rec.Session, rec.Version
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
+	mv.Holds = q.hostHolds[rec.ID].Active(w.now)
+	for _, id := range q.plan.ProductionReservations[rec.ID] {
+		if j := w.jobOr(id); j != nil && j.State == contract.StateQueued && j.CancelledAt == nil && coreReason(j) == nil {
+			mv.PendingProduction = true
+			break
+		}
+	}
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
 	var peers, granted []*store.Attempt
@@ -1173,6 +1266,9 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		}
 		held := !pending[a.Ref] || !a.Unsent
 		ra := q.attemptView(a)
+		if a.Machine == rec.ID && !held && a.Class == "production" && !ra.Stopping && !ra.Exited {
+			mv.PendingProduction = true
+		}
 		if a.Machine == rec.ID && held {
 			mv.Running = append(mv.Running, ra)
 		} else if len(heads) > 0 && a.Machine != rec.ID && !a.Unsent {
@@ -1226,6 +1322,11 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		index[id] = len(jobs)
 		jobs = append(jobs, v)
 	}
+	fed := q.forProduction()
+	for i := range jobs {
+		j := w.jobOr(jobs[i].ID)
+		jobs[i].ProductionHelper = fed[j.ID] || fed[j.Parent]
+	}
 	learned(mv.Running, granted)
 	room := q.rechecks(w.now, *mv, jobs)
 	for id := range remote {
@@ -1235,12 +1336,15 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 }
 
 func deliveryStart(a *store.Attempt) contract.Start {
-	return contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks}
+	return contract.Start{AfterOpenings: a.AfterOpenings, BuildRoom: a.BuildRoom, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, MemorySources: a.MemorySources, WholePeaks: a.WholePeaks}
 }
 
 // First offers and replays need the same permission and physical devices.
 // Only a first offer needs to charge capacity again.
 func (q *Queue) startBlocker(j *store.Job, l *contract.Launch, m *contract.MachineView) string {
+	if p := store.PieceHold(q.jobs[j.Parent]); p != nil {
+		return "parent " + p.Parent + " is paused: " + p.Reason
+	}
 	job := q.jobView(j, nil)
 	v := &l.Variant
 	if why, _ := job.Never(v, m, false); why != "" {
@@ -1312,12 +1416,15 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 	// on both sides of them. A failed probe leaves no reservation. Each
 	// check-in begins one build, so the next is judged by a reading that
 	// already shows it.
+	// A planner with its own delivery checks also checks the class of a
+	// build on workers without volume accounting.
+	_, checksBuilds := q.cfg.Planner.(contract.Deliverer)
 	offerBuilds := func(n int) {
 		for _, b := range builds[:n] {
 			if reply.PrepareKey != "" {
 				break
 			}
-			if sample.HasVolumeLedger() && (b.Stage == nil || !delivery.CanStage(*b.Stage, b.Recipe.Key)) {
+			if (sample.HasVolumeLedger() || checksBuilds) && (b.Stage == nil || !delivery.CanStage(*b.Stage, b.Recipe.Key)) {
 				continue
 			}
 			disk := b.Recipe.PreparationDisk(b.Scratch, c.BuildStaging)
@@ -1341,16 +1448,22 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 		}
 		lostRAMLimit := a.MemorySources["ram"] == contract.MemoryHardLimit &&
 			(d.Launch.MemoryLimit != a.Expected["ram"] || !inv.EnforcesColdRAMLimit(d.Launch.Variant))
+		lostRAMProbe := a.MemorySources["ram"] == contract.MemoryRAMProbe &&
+			(!d.Launch.RAMProbe || d.Launch.MemoryLimit != a.Expected["ram"] || !inv.EnforcesRAMProbe(d.Launch.Variant))
 		var withdrawn string
 		switch {
+		case lostRAMProbe:
+			withdrawn = "worker can no longer enforce the trial RAM limit"
 		case a.Session != c.Session:
 			withdrawn = "worker session changed"
 		case a.Stop != nil:
 			withdrawn = "stop: " + string(a.Stop.Cause)
-		case rec.Off != "" || rec.Leaving:
-			withdrawn = "worker off or leaving"
+		case !q.hostOpen(rec, w.jobOr(a.Ref.Job).Spec, w.now):
+			withdrawn = "worker off, held or leaving"
 		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint(d.Launch.Variant):
 			withdrawn = "worker changed since reference placement"
+		case w.jobOr(a.Ref.Job).Spec.Needs.Translate == "" && !contract.WrittenKey(a.VariantKey):
+			withdrawn = "automatic GPU translation is retired"
 		case len(a.RebuiltBy) > 0 && formVersion(a) != formsOf(inv):
 			withdrawn = "worker's GPU translation changed since placement"
 		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
@@ -1411,6 +1524,13 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			}
 			offered := w.attempt(id)
 			offered.Unsent, offered.Ledger = false, c.Ledger
+			if offered.MemorySources["ram"] == contract.MemoryRAMProbe {
+				w.job(a.Ref.Job).RAMProbeTried = true
+			}
+		}
+		if (d.Launch.WorkerData == contract.WorkerDataEphemeral || !rec.Inventory.RetainsData(rec.InteractiveReserveGB)) &&
+			!w.attemptOr(id).PrivateData {
+			w.attempt(id).PrivateData = true
 		}
 		reply.Directives = append(reply.Directives, d)
 	}
@@ -1485,8 +1605,9 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
-	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch, q.specOf(r.Ref.Job)
+	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.beginFileCheck(), q.specOf(r.Ref.Job)
 	q.mu.Unlock()
+	defer q.endFileCheck(epoch)
 	if err != nil {
 		return err
 	}
@@ -1540,11 +1661,8 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		switch {
 		case j.CancelledAt != nil:
 			outcome = contract.OutcomeCancelled
-		case r.Success && !matchesReference(j.Spec.Reference, r.Outputs):
+		case r.Success && checkReference(j.Spec.Reference, &r):
 			outcome = contract.OutcomeJobFault
-			r.Success, r.ExitCode = false, nil
-			r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch",
-				Reason: "result differs from the project reference, check the command, inputs and expected output"}
 		case r.Success && q.formWithdrawn(j, a):
 			outcome = contract.OutcomePlanned // it finished before its stop arrived, so it runs again as written
 			r.Success, r.Outputs = false, nil
@@ -1566,14 +1684,21 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 }
 
 // Complete has verified these output identities outside the transaction.
-// Comparing the named refs never opens files under the queue lock.
-func matchesReference(want, got contract.FileManifest) bool {
+func checkReference(want contract.FileManifest, r *contract.AttemptResult) bool {
 	for name, ref := range want {
-		if !got[name].SameBytes(ref) {
-			return false
+		got, exists := r.Outputs[name]
+		if got.SameBytes(ref) {
+			continue
 		}
+		reason := "result differs from the project reference, check the command, inputs and expected output"
+		if !exists {
+			reason = fmt.Sprintf("project reference requires a file at %q; for a folder output, declare and reference a specific file inside it", name)
+		}
+		r.Success, r.ExitCode = false, nil
+		r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch", Reason: reason}
+		return true
 	}
-	return true
+	return false
 }
 
 // Complete can release the attempt before its reply reaches the worker.
@@ -1582,46 +1707,79 @@ func retainedReport(r contract.AttemptReport) bool {
 	return r.PrivateData || r.Phase == contract.PhaseExited
 }
 
-func reconcileRetained(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply) error {
+func reconcileRetained(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, now time.Time, reply *contract.CheckinReply) error {
 	var a store.Attempt
 	ok, err := tx.Get(store.Attempts, store.AttemptID(r.Ref), &a)
 	if err != nil {
 		return err
 	}
-	return acknowledgeRetained(&a, ok, c, r, reply, tx.PutAttempt)
-}
-
-func acknowledgeRetained(a *store.Attempt, ok bool, c contract.Checkin, r contract.AttemptReport, reply *contract.CheckinReply, save func(*store.Attempt) error) error {
+	if !ok && r.PrivateData {
+		return reconcileExpiredDeletion(tx, c, r, now, reply)
+	}
 	if !ok || a.Ref != r.Ref || a.Machine != c.Machine || a.Live() || a.EndedAt == nil ||
 		!r.PrivateData && (a.Session != c.Session || !a.ResultTransferred || a.Phase != contract.PhaseExited) {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
-	if r.Phase != contract.PhaseReleased {
+	changed := r.PrivateData && !a.Unsent && (!a.PrivateData || !a.Reported || a.DeletionWaived)
+	if changed {
+		a.PrivateData, a.Reported, a.DeletionWaived = true, true, false
+	}
+	switch {
+	case r.Phase != contract.PhaseReleased:
 		// A refusal reply can be lost before the worker journals release.
 		// A restart then reports the original staging record again.
 		if r.Phase != contract.PhaseRecovering {
-			reply.Directives = append(reply.Directives, releaseDirective(a))
+			reply.Directives = append(reply.Directives, releaseDirective(&a))
 		}
-		return nil
-	}
-	if !a.ResultTransferred && a.Outcome == contract.OutcomeAccepted {
+	case !a.ResultTransferred && a.Outcome == contract.OutcomeAccepted:
 		// An accepted outcome whose result never arrived is not settled.
+		reply.Stale = append(reply.Stale, r.Ref)
+	case verifiedDeletion(r.Deletion, c.Machine):
+		if a.Deletion == nil || !a.Deletion.Verified {
+			a.Deletion = r.Deletion
+			changed = true
+		}
+		reply.DeletionAcks = append(reply.DeletionAcks, r.Ref)
+	}
+	if changed {
+		return tx.PutAttempt(&a)
+	}
+	return nil
+}
+
+func reconcileExpiredDeletion(tx *store.Tx, c contract.Checkin, r contract.AttemptReport, now time.Time, reply *contract.CheckinReply) error {
+	d, ok, err := tx.ExpiredDeletion(r.Ref)
+	if err != nil {
+		return err
+	}
+	if !ok || d.Machine != c.Machine {
 		reply.Stale = append(reply.Stale, r.Ref)
 		return nil
 	}
-	d := r.Deletion
-	if !d.Verified || d.Machine != c.Machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+	if r.Phase != contract.PhaseReleased {
+		if r.Phase != contract.PhaseRecovering {
+			reply.Directives = append(reply.Directives, contract.Directive{Ref: r.Ref, Action: contract.ActRelease,
+				ResultAccepted: d.ResultAccepted, ResultAbandoned: d.ResultAbandoned})
+		}
 		return nil
 	}
-	if a.Deletion == nil {
-		a.Deletion = d
-		if err := save(a); err != nil {
+	if !verifiedDeletion(r.Deletion, c.Machine) || !d.ResultAccepted && !d.ResultAbandoned {
+		return nil
+	}
+	if d.SettledAt == 0 {
+		d.SettledAt = now.UnixNano()
+		if err := tx.PutExpiredDeletion(r.Ref, d); err != nil {
 			return err
 		}
 	}
 	reply.DeletionAcks = append(reply.DeletionAcks, r.Ref)
 	return nil
+}
+
+func verifiedDeletion(d *contract.DeletionReceipt, machine string) bool {
+	return d != nil && d.Verified && !d.NothingHeld && d.Machine == machine && !d.At.IsZero() &&
+		slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"})
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,
@@ -1637,9 +1795,10 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	}
 	q.mu.Lock()
 	ack, ok, err := check()
-	epoch = q.epoch
+	epoch = q.beginFileCheck()
 	spec := q.specOf(p.Ref.Job)
 	q.mu.Unlock()
+	defer q.endFileCheck(epoch)
 	if !ok {
 		return ack, err
 	}
@@ -1756,22 +1915,33 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	var kept []contract.LogChunk
+	live := make(map[contract.AttemptRef]bool)
 	for _, c := range b.Chunks {
 		a := q.attempts[store.AttemptID(c.Ref)]
 		if a == nil || a.Machine != b.Machine || a.Session != b.Session || a.ExpiredAt != nil && a.EndedAt != nil { // another took over, and writes that again
 			return contract.ErrStale
 		}
+		j, err := q.find(c.Ref.Job) // a final chunk can arrive after Complete
+		if err != nil {
+			return err
+		}
+		if j.Spec.Logs == "none" {
+			continue // acknowledge the old worker without moving the stored cursor
+		}
 		if c.Span != nil && (c.Text != "" || !c.Span.Valid()) {
 			return fieldErr(contract.CodeRequestInvalid, "chunks", "log span is invalid")
 		}
+		kept = append(kept, c)
+		live[c.Ref] = a.Executable()
 	}
-	if len(b.Chunks) == 0 {
+	if len(kept) == 0 {
 		return nil
 	}
 	return q.tx(func(w *txn) error {
 		w.extra = append(w.extra, func(tx *store.Tx) error {
-			for _, c := range b.Chunks {
-				if err := appendLog(tx, c, w.now); err != nil {
+			for _, c := range kept {
+				if err := appendLog(tx, c, w.now, live[c.Ref], contract.RunningLogBytes); err != nil {
 					return err
 				}
 			}
@@ -1781,12 +1951,23 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	})
 }
 
-func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
+func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time, live bool, limit int64) error {
 	row := store.LogRow{Job: c.Ref.Job, Attempt: c.Ref.Attempt, At: now, Text: c.Text}
-	if c.Span != nil {
-		last, err := lastLog(tx, c.Ref)
+	var last *store.LogRow
+	if c.Span != nil || live {
+		var err error
+		last, err = lastLog(tx, c.Ref)
 		if err != nil {
 			return err
+		}
+	}
+	if c.Span != nil {
+		span := c.Span
+		from := span.Offset
+		var notice string
+		if span.SkipFrom != nil {
+			from = *span.SkipFrom
+			notice = logGapNote(span.Offset - from)
 		}
 		// A row stored without an offset can't say where the stream stands.
 		if last == nil || last.End != 0 {
@@ -1794,14 +1975,23 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
 			if last != nil {
 				end = last.End
 			}
-			if c.Span.Offset != end {
+			if from != end {
 				return &contract.APIError{Status: 409, Code: contract.LogCursorConflict, Message: "log offset differs from the stored log", LogOffset: &end}
 			}
 		}
-		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
-		row.Apart, row.Tail = c.Span.Apart, c.Span.Tail
-		if !utf8.ValidString(row.Text) {
-			row.Text, row.Raw = "", c.Span.Data
+		row.End = span.Offset + span.Count
+		row.Apart, row.Tail = span.Apart, span.Tail
+		if utf8.Valid(span.Data) {
+			row.Text = notice + string(span.Data)
+		} else if notice != "" {
+			row.Raw = append([]byte(notice), span.Data...)
+		} else {
+			row.Raw = span.Data
+		}
+	}
+	if live && !row.Tail {
+		if err := keepRunningLog(tx, &row, last, limit); err != nil {
+			return err
 		}
 	}
 	_, err := tx.Append(store.Logs, row, row.Job, now.UnixNano())
@@ -1894,7 +2084,7 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 	q.mu.Lock()
 	id, standing := standbyJob(r.Job)
 	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
+	if m == nil || m.lost || q.plan.PublicModelsOnly[r.Machine] && m.sample.InputFetch == nil || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
@@ -1904,8 +2094,11 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 		q.mu.Unlock()
 		return inputs, nil
 	}
+	publicOnly := q.plan.PublicModelsOnly[r.Machine]
 	q.mu.Unlock()
-	return launchInputs(spec, dep), nil
+	inputs := launchInputs(spec, dep)
+	inputs.AllowGatedModels = !publicOnly
+	return inputs, nil
 }
 
 func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.PrefetchInputs {
@@ -1932,6 +2125,9 @@ func launchInputs(s contract.Spec, dep *contract.DependencyState) contract.Prefe
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *contract.MachineView) contract.Launch {
 	v = v.ForInventory(mv.Inventory)
+	// Only activate optional tools that this grant's lane verified.
+	lane, _ := mv.Inventory.Lane(a.Target)
+	v.ToolHints = slices.DeleteFunc(slices.Clone(v.ToolHints), func(tool string) bool { return !slices.Contains(lane.Tools, tool) })
 	s := j.Spec
 	inputs := launchInputs(s, j.Dependency)
 	l := contract.Launch{
@@ -1975,7 +2171,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if len(s.ExtensionCheck) > 0 && v.Extension != "" {
 		l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else
 	}
-	if s.MemoryLimitGB != nil {
+	if a.MemorySources["ram"] == contract.MemoryRAMProbe {
+		l.RAMProbe, l.MemoryLimit = true, a.Expected["ram"]
+	} else if s.MemoryLimitGB != nil {
 		l.MemoryLimit = uint64(*s.MemoryLimitGB * (1 << 30))
 	}
 	l.CheckpointGrace, _ = time.ParseDuration(s.CheckpointGrace)
@@ -2032,19 +2230,23 @@ func (q *Queue) shownSince(from contract.AttemptRef, before int) (n int64) {
 	return n
 }
 
-// interruption is the machine's measured mean time between interruptions:
-// its lifetime over the attempts it lost or moved, plus one.
+// interruption estimates the running time of one attempt between unexpected
+// host failures. Concurrent attempts each contribute their own run time.
 func (q *Queue) interruption(m *machine) time.Duration {
-	n := 1
-	if q.learned != nil {
-		n += q.learned.Interruptions[m.rec.ID]
-	}
+	// Start with the checkpoint helper's two-hour default as one observation.
+	const prior = 2 * time.Hour
+	run, losses := prior, 1
+	cutoff := q.clock.Now().Add(-RecordRetention)
 	for _, o := range q.obs {
-		if o.Machine == m.rec.ID && o.Form == nil && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
-			n++
+		if o.Machine != m.rec.ID || o.Form != nil || o.Run <= 0 || o.At.Before(cutoff) {
+			continue
+		}
+		run += o.Run
+		if o.Outcome == contract.OutcomeHostFault {
+			losses++
 		}
 	}
-	return q.clock.Now().Sub(m.rec.FirstSeen) / time.Duration(n)
+	return run / time.Duration(losses)
 }
 
 // Placement can use a host sample that has already changed when a grant

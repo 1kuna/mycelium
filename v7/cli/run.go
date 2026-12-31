@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 // Exit codes under --wait, --summary and --out: the command's own code when it failed,
@@ -55,18 +57,19 @@ func applyPriority(spec *contract.Spec, o contract.Overrides) {
 	spec.Preemptible = spec.Preemptible || o.Preemptible
 }
 
-func run(ctx context.Context, s stdio, args []string) error {
+func run(ctx context.Context, s stdio, args []string) (err error) {
 	f, a := newFlags(s, "run")
-	portable := f.Bool("portable", false, "run the project as it is on disk with its own tools and lock (default inside a checkout; --portable=false runs the command in an empty directory)")
-	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
-	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
-	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
-	system := f.String("os", "", "operating system the command needs: macos or linux, optionally with /arm64 or /amd64 (default: detect; implies --portable)")
-	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
-	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
-	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
+	portable := f.Bool("portable", false, "send the checkout, keep declared outputs, and return a JSON receipt by default; --portable=false runs in an empty directory")
+	resumable := f.Bool("resumable", false, "save and restore local file checkpoints on restart")
+	needs := f.String("needs", "", "requirements, e.g. '{tools: [xcodebuild]}'")
+	lock := f.String("lock", "", "project lock or none (default: detect; implies --portable)")
+	osFlag := f.String("os", "", "required OS or test coverage, e.g. 'linux: tests Linux file locking'")
+	resolve := f.Bool("resolve", false, "check placement without submitting")
+	noToolHints := f.Bool("no-tool-hints", false, "ignore tools inferred from project files")
+	verified := f.Bool("verified", false, "require a prior reference match on these inputs")
+	qualify := f.Bool("qualify", false, "repeat a safe command against --reference; --verified or --out adds a final verified run")
 	references := map[string]string{}
-	f.Func("reference", "require exact result against a local OUTPUT=FILE (repeatable, implies --portable and --output)", func(value string) error {
+	f.Func("reference", "match local OUTPUT=FILE (repeatable; implies --portable and --output)", func(value string) error {
 		dest, local, ok := strings.Cut(value, "=")
 		if !ok || !cleanName(dest) || local == "" || references[dest] != "" {
 			return errors.New("expected a unique OUTPUT=FILE")
@@ -74,37 +77,56 @@ func run(ctx context.Context, s stdio, args []string) error {
 		references[dest] = local
 		return nil
 	})
-	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
-	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
-	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
-	project := f.String("project", "default", "project")
+	platform := f.String("platform", "", "require one supported entry platform for this run")
+	gpu := f.String("gpu", "", "cuda, xpu or metal (default: CPU only)")
+	cpu := f.Int("cpu", 0, "runtime thread hint")
+	project := f.String("project", "default", "job project (saved entries use their declared project)")
 	priority := f.String("priority", "normal", "urgent, normal or low (low requires resumable saves or --preemptible)")
-	preemptible := f.Bool("preemptible", false, "allow restart from scratch when higher-priority work needs room")
+	preemptible := f.Bool("preemptible", false, "allow restart from scratch to make room for higher-priority work")
 	class := f.String("class", "", "job class (default: experiment)")
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline class)")
 	name := f.String("name", "", "job label")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
-	idOnly := f.Bool("id-only", false, "print only the accepted job ID, ignore MYCE_NOTIFY and return")
+	idOnly := f.Bool("id-only", false, "return only the accepted job ID; ignore MYCE_NOTIFY")
 	waitFlag := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
-	summary := f.Bool("summary", false, "wait for one outcome without logs, or group placement decisions with --resolve")
-	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
+	summary := f.Bool("summary", false, "wait for a compact outcome; group decisions with --resolve")
+	outDir := f.String("out", "", "wait and download verified outputs into DIR after success")
 	var outputs []string
-	f.Func("output", "inline command output NAME to keep for myce result or --out (repeatable)", func(v string) error {
+	f.Func("output", "output NAME to keep for myce result or --out (repeatable)", func(v string) error {
 		outputs = append(outputs, v)
 		return nil
 	})
 	adapter := f.String("adapter", "", "project adapter YAML (default: .mycelium/adapter.yaml)")
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
-	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
-	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
+	supersedes := f.String("supersedes", "", "replace a same-project job for notification only")
+	key := f.String("key", "", "reuse a submission with the same spec; change the key to rerun")
 	target := notifyFlag(f)
 	var inputArgs []string
-	f.Func("input", "also send this local file or folder: PATH, or DEST=PATH to rename it (repeatable; an adapter entry takes DEST=PATH files)", func(v string) error {
+	f.Func("input", "send PATH or rename with DEST=PATH (repeatable; entries need DEST=PATH files)", func(v string) error {
 		inputArgs = append(inputArgs, v)
 		return nil
 	})
+	f.Usage = func() {
+		fmt.Fprintln(s.err, `Usage: myce run [options] -- COMMAND [ARGS...]
+       myce run --summary --entry NAME [--out DIR]
+
+In a checkout, leave out --portable to wait and bring back changed files.
+Use --resolve to check placement.
+Use --priority low --preemptible for work that can restart.
+
+Options:`)
+		f.PrintDefaults()
+	}
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	if a.queue != "" || a.joining != "" || slices.ContainsFunc([]string{"queue", "config", "joining-file", "token"}, func(name string) bool { return isSet(f, name) }) {
+		defer func() {
+			var recovery runRecovery
+			if errors.As(err, &recovery) {
+				err = fmt.Errorf("%w\nReuse the same Mycelium environment and any --queue, --config, --joining-file or --token options you ran with.", err)
+			}
+		}()
 	}
 	// Checked after parsing: the flag package would turn a refusal from the
 	// flag's own function into an untyped error and lose the usage code.
@@ -131,22 +153,20 @@ func run(ctx context.Context, s stdio, args []string) error {
 	// In a checkout a command means the project in front of the caller, and
 	// the caller wants its answer. --portable=false is the one-off without it.
 	alone := isSet(f, "portable") && !*portable
-	plain := !useEntry && !isSet(f, "portable") && author.InCheckout(ctx)
+	if !useEntry && !alone {
+		if err := author.CheckScript(command); err != nil {
+			return err
+		}
+	}
+	plain := !useEntry && !isSet(f, "portable") && (author.InCheckout(ctx) || slices.ContainsFunc(command, author.LocalFile))
 	if plain {
 		*portable = true
 		if !*resolve && !*qualify && !*detach && !*idOnly && !*waitFlag && !isSet(f, "notify") {
 			*summary = true
 		}
 	}
-	if !useEntry && !*portable && !alone {
-		if len(trials) > 0 {
-			*portable = true // refused below with the reason
-		}
-		for _, arg := range command {
-			if author.LocalFile(arg) {
-				return fail(exitUsage, "%s would stay here, because this folder isn't in a Git checkout. Run git init in the script's folder first, no commit needed. If the command doesn't need the file, add --portable=false", arg)
-			}
-		}
+	if !useEntry && !alone && len(trials) > 0 {
+		*portable = true
 	}
 	waiting := *waitFlag || *outDir != "" || *summary && !*resolve
 	if *qualify {
@@ -183,7 +203,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		return fail(exitUsage, "--priority must be urgent, normal or low")
 	}
 	o := contract.Overrides{Preemptible: *preemptible, Class: explicit(f, "class", class), Deadline: explicit(f, "deadline", deadline),
-		Supersedes: explicit(f, "supersedes", supersedes), Key: *key}
+		Supersedes: explicit(f, "supersedes", supersedes), Key: *key, NoToolHints: *noToolHints}
 	if isSet(f, "needs") {
 		if strings.TrimSpace(*needs) == "" {
 			return fail(exitUsage, "--needs requires a resource map")
@@ -196,7 +216,17 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		*portable = true
 	}
-	if len(references) != 0 || *verified || *system != "" {
+	system, osReason, reasoned := strings.Cut(*osFlag, ":")
+	osReason = strings.TrimSpace(osReason)
+	if isSet(f, "os") {
+		if system == "" || reasoned && (osReason == "" || strings.ContainsAny(*osFlag, "\r\n")) {
+			return fail(exitUsage, "--os needs a target and reason, e.g. 'linux: tests Linux file locking'")
+		}
+		if !useEntry {
+			*portable = true
+		}
+	}
+	if len(references) != 0 || *verified {
 		*portable = true
 	}
 	if *resumable && !*portable {
@@ -213,14 +243,22 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	// Resolve locally before writing the arguments into a receipt. Preserve
 	// local usage errors when there is no queue configured yet.
-	if f.NArg() > 0 {
-		if c, err := a.client(); err == nil && slices.ContainsFunc(f.Args(), func(arg string) bool { return c.Redact(arg) != arg }) {
+	credentialClient, clientErr := a.client()
+	if clientErr == nil {
+		if slices.ContainsFunc(f.Args(), func(arg string) bool { return credentialClient.Redact(arg) != arg }) {
 			return fail(exitUsage, "keep the queue credential out of command arguments")
 		}
+		if credentialClient.Redact(osReason) != osReason {
+			return fail(exitUsage, "keep the queue credential out of the --os reason")
+		}
 	}
+	o.OSReason = osReason
 	opts := entryOptions{target: *target, out: *outDir, waiting: waiting, idOnly: *idOnly || *detach || plain && *target != "", summary: *summary}
+	bareOS := system != "" && !reasoned && !*resolve
 	if useEntry {
-		for _, opt := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
+		o.RequireOSReason = bareOS
+		o.OS, o.Project, o.Name, o.Outputs = system, explicit(f, "project", project), explicit(f, "name", name), outputs
+		for _, opt := range []string{"gpu", "cpu"} {
 			if isSet(f, opt) {
 				return fmt.Errorf("--%s is not supported with an adapter entry", opt)
 			}
@@ -253,6 +291,11 @@ func run(ctx context.Context, s stdio, args []string) error {
 			return errors.New("deadline must be RFC3339")
 		}
 	}
+	if bareOS {
+		if err := author.CheckOSReason(*class, *deadline != "", ""); err != nil {
+			return err
+		}
+	}
 	if *portable {
 		o.Inputs = inputs
 		if !isSet(f, "project") {
@@ -263,9 +306,25 @@ func run(ctx context.Context, s stdio, args []string) error {
 		verifiedRun := *verified || *qualify && *outDir != ""
 		cmd := author.PortableOptions{Name: *name, Command: command, Trials: trials, Files: files, Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
+			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: system, Resolve: *resolve, Discovery: &author.Discovery{},
 			// Programs that ask for --portable declare the outputs they want.
 			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
+		cmd.ReportNamed = func(total string, names []string) {
+			fmt.Fprintf(s.err, "Also sending %s total: %s\n", total, shortList(names))
+		}
+		cmd.CheckProject = func(project string, owners []author.FileOwner) error {
+			c, err := a.client()
+			if err != nil {
+				return err
+			}
+			var doc contract.PolicyDocument
+			if err := c.Call(ctx, http.MethodGet, "/api/policy", nil, &doc); err != nil {
+				return err
+			}
+			return checkProject(project, owners, doc.YAML, cmpOr(*class, "experiment"), func(owner author.FileOwner, move bool) string {
+				return projectRetry(f, args, owners[0].Root, owner, move)
+			})
+		}
 		var checked contract.WorkKey
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
@@ -285,16 +344,11 @@ func run(ctx context.Context, s stdio, args []string) error {
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
 		}
-		if !*resolve {
-			if plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
-				fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
-			}
-			if named := cmd.Discovery.Named; len(named) > 0 {
-				fmt.Fprintln(s.err, "Also sending "+shortList(named))
-			}
-			for _, note := range cmd.Discovery.Notes {
-				fmt.Fprintln(s.err, "note: "+note)
-			}
+		if !*resolve && plain && len(outputs) > 0 && sub.Spec.Outputs[author.WrittenFiles] != "" {
+			fmt.Fprintf(s.err, "If new unnamed files exceed %d MiB combined, the largest stay behind.\n", author.ExtraMiB)
+		}
+		for _, note := range cmd.Discovery.Notes {
+			fmt.Fprintln(s.err, "note: "+note)
 		}
 		if supplied := cmd.Discovery.Inferred.Supplied; len(supplied) > 0 && !*resolve {
 			fmt.Fprintln(s.err, "Supplied "+strings.Join(supplied, ", ")+".")
@@ -344,28 +398,38 @@ func run(ctx context.Context, s stdio, args []string) error {
 	}
 	job, err := c.Submit(ctx, spec, *target)
 	if err != nil && ctx.Err() != nil {
-		return detached("", spec.Project, spec.SubmissionKey)
+		return detached(spec.Project, spec.SubmissionKey)
 	}
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
+	if *key != "" {
+		terminalSubmission(s.err, job, "a new --key")
+	}
 	if !*idOnly && !*summary {
-		_ = printPortability(s.err, job.Portability)
+		printHostHold(s.err, job)
 	}
 	if *idOnly || *detach || *target != "" {
 		_, err = fmt.Fprintln(s.out, job.ID)
 		return err
 	}
-	return follow(ctx, s, c, job.ID, spec.Project, spec.SubmissionKey, waiting, *summary, *outDir)
+	return follow(ctx, s, c, job, spec, waiting, *summary, *outDir)
+}
+
+func printHostHold(out io.Writer, job contract.Job) {
+	if h := job.Hold; h != nil && h.Code == contract.ReasonMachineOff && h.By != nil {
+		fmt.Fprintln(out, h.Summary())
+	}
 }
 
 func cleanName(name string) bool {
 	return name != "" && name != "." && fs.ValidPath(strings.TrimSuffix(name, "/")) && !strings.ContainsAny(name, `\:`)
 }
 
-// receipt is what an entry run prints; author.RecordJob records the job
-// in the checkout's receipt.
-type receipt struct {
+// entryRunReply is the JSON an unattached entry run prints to stdout.
+type entryRunReply struct {
+	PieceHolds      []contract.PieceHold     `json:"piece_holds,omitempty"`
+	Hold            *contract.Hold           `json:"hold,omitempty"`
 	Key             string                   `json:"key"`
 	Project         string                   `json:"project"`
 	JobID           string                   `json:"job_id,omitempty"`
@@ -388,12 +452,18 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 	if err != nil {
 		return recoverEntry(ctx, s, a, o, opts, err)
 	}
+	if sub.LeftUntracked {
+		fmt.Fprintln(s.err, "note: "+author.UnstagedNote)
+	}
 	return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
 }
 
 func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client, error), sub contract.Submission, unlock func(), o contract.Overrides, opts entryOptions) error {
 	defer unlock()
 	applyPriority(&sub.Spec, o)
+	if err := sub.Spec.ValidateTranslation(); err != nil {
+		return err
+	}
 	c, err := getClient()
 	if err != nil {
 		return err
@@ -407,6 +477,23 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		}
 	}
 	uploads := opts.uploads
+	if uploads == nil && sub.Spec.Needs.Translate != "" {
+		preview := sub.Spec
+		preview.Inputs = nil
+		var report env.ResolveReport
+		if err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &preview}, &report); err != nil {
+			return err
+		}
+		if !report.TranslationChecked {
+			return errors.New("update the queue before submitting opt-in CUDA translation")
+		}
+		if len(report.Findings) != 0 {
+			return errors.New(report.Findings[0].Problem)
+		}
+	}
+	if len(sub.Spec.ToolHints) != 0 {
+		previewToolHints(ctx, s.err, c, &sub.Spec)
+	}
 	if uploads == nil {
 		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
 		if err != nil {
@@ -418,12 +505,39 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	}
 	job, err := c.Submit(ctx, sub.Spec, opts.target)
 	if err != nil && ctx.Err() != nil {
-		return detached("", sub.Spec.Project, sub.Spec.SubmissionKey)
+		return detached(sub.Spec.Project, sub.Spec.SubmissionKey)
 	}
 	if err != nil {
 		return err
 	}
 	return finishEntry(ctx, s, c, sub, unlock, opts, uploads, job)
+}
+
+func previewToolHints(ctx context.Context, out io.Writer, c *client.Client, spec *contract.Spec) {
+	preview := *spec
+	preview.Inputs = nil
+	var report env.ResolveReport
+	if err := c.Call(ctx, http.MethodPost, "/api/resolve", adviceRequest{Spec: &preview}, &report); err != nil || !report.ToolHintsChecked {
+		// Older queues don't understand the optional field at admission.
+		spec.ToolHints = nil
+		return
+	}
+	if report.ToolHintsPending {
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var checked env.ResolveReport
+		if err := c.Call(probe, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &preview}, &checked); err == nil {
+			report = checked
+		}
+	}
+	if report.ToolHintsPending {
+		fmt.Fprintln(out, "Tool checks are still pending. Usual placement is available.")
+	}
+	for _, note := range report.Notes {
+		if strings.HasPrefix(note, "No available worker has all inferred tools") {
+			fmt.Fprintln(out, note)
+		}
+	}
 }
 
 func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrides, opts entryOptions, cause error) error {
@@ -450,19 +564,30 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 		return fail(exitUsage, "cannot verify the saved submission with the queue. Retry with the same key: %v", err)
 	}
 	sub := contract.Submission{Spec: blocked.Spec, Receipt: blocked.Receipt}
+	if note := sourceNote(author.ReceiptSource(sub.Receipt)); note != "" {
+		fmt.Fprintln(s.err, job.ID+" source: "+note)
+	}
 	return finishEntry(ctx, s, c, sub, func() {}, opts, nil, job)
 }
 
 func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, unlock func(), opts entryOptions, uploads map[string]string, job contract.Job) error {
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
-	if sub.Source != "" && job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
-		fmt.Fprintln(s.err, job.ID+" already ran exactly this, so here is its saved result. To run it again, for example to time it, add --key NAME")
-	}
-	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
+	terminalSubmission(s.err, job, "a new --key")
+	r := entryRunReply{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
 		err = author.RecordJob(sub.Receipt, job)
+		if err != nil {
+			cause := "the local receipt could not be updated"
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				cause = "a local receipt file is missing"
+			case errors.Is(err, os.ErrPermission):
+				cause = "permission denied updating the local receipt"
+			}
+			err = fail(exitInfra, "%s accepted, but %s; next: myce wait %s", job.ID, cause, job.ID)
+		}
 	}
 	unlock()
 	if opts.idOnly {
@@ -474,9 +599,10 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 		return err
 	}
 	if !opts.summary {
-		_ = printPortability(s.err, job.Portability)
+		printHostHold(s.err, job)
 	}
 	if !opts.waiting {
+		_ = printPortability(s.err, job.Portability)
 		if err := printJSON(s.out, r); err != nil {
 			return err
 		}
@@ -485,10 +611,22 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 		}
 		return nil
 	}
-	if !opts.summary {
+	if !opts.summary && !job.State.Terminal() {
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
-	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
+	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out)
+}
+
+// A submission acknowledgement can describe a job that already ended.
+func terminalSubmission(out io.Writer, job contract.Job, freshKey string) {
+	if job.State.Terminal() {
+		when := ""
+		if job.FinishedAt != nil {
+			when = " from " + job.FinishedAt.Local().Format("Jan 2 3:04 PM MST")
+		}
+		fmt.Fprintf(out, "%s reusing saved outcome%s (%s). Use %s to run again.\n",
+			job.ID, when, displayState(job.State), freshKey)
+	}
 }
 
 // registerExtension registers a variant entry's frozen extension, so the
@@ -559,45 +697,53 @@ func writeJSON(path string, v any) error {
 
 // follow waits for a job and fetches its outputs. Attached runs stream logs
 // unless summary mode is selected. A signal detaches; the job continues.
-func follow(ctx context.Context, s stdio, c *client.Client, id, project, key string, strict, summary bool, out string) error {
+func follow(ctx context.Context, s stdio, c *client.Client, accepted contract.Job, submitted contract.Spec, strict, summary bool, out string) error {
+	id := accepted.ID
+	logsOff := accepted.Spec.Logs == "none" || submitted.Logs == "none"
+	limit := summaryLogLimit(accepted.Spec, summaryLogLimit(submitted, outcomeBytes))
 	var cursor int64
 	var last contract.WaitState
-	began, told := time.Now(), false
-	if summary { // a look at a run in the background finds this, not an empty file
-		fmt.Fprintln(s.err, id+" submitted. This command reports the end, or what needs you")
-	}
+	var progress waitProgress
+	retries := retryNotes{client: c, job: id}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
+		if err := retries.show(ctx, s.err, retryAttempt(w.Attempt, w.State)); err != nil {
+			return err
+		}
 		if summary {
-			// A run that starts promptly needs no word about the queue.
-			if !told && w.State == contract.StateQueued && time.Since(began) > 10*time.Second {
-				told = true
-				fmt.Fprintln(s.err, waitLine(w))
-			}
+			progress.show(s.err, w)
 			return nil
 		}
 		if changed && !w.State.Terminal() {
 			fmt.Fprintln(s.err, waitLine(w))
 		}
+		if logsOff {
+			return nil
+		}
 		return drainLogs(ctx, c, w.ID, &cursor, func(l contract.Log) error {
+			if err := retries.show(ctx, s.err, l.Attempt); err != nil {
+				return err
+			}
 			_, err := fmt.Fprint(s.out, l.Text)
 			return err
 		})
 	})
 	if ctx.Err() != nil {
-		return detached(id, project, key)
+		if !last.State.Terminal() {
+			stop := shellWords([]string{"myce", "cancel", id, "--project", submitted.Project})
+			return recoveryError(exitDetached, "%s continues. %s\nTo stop it: %s", id, resumeRun(id, out), stop)
+		}
+		if err != nil {
+			return interruptedResult(last, out, "log retrieval")
+		}
 	}
 	if err != nil {
 		var action *waitIntervention
 		if errors.As(err, &action) {
-			reattach := "myce wait " + id
-			if out != "" {
-				reattach += " --out DIR"
-			}
-			return fail(exitDetached, "%s\nReattach with %s.", action, reattach)
+			return recoveryError(exitDetached, "%s\n%s", action, resumeRun(id, out))
 		}
 		if summary {
-			return fail(exitInfra, "%s wait: %s; next: retry myce wait %s", id, err, id)
+			return recoveryError(exitInfra, "%s wait: %s\n%s", id, err, resumeRun(id, out))
 		}
 		if last.State == contract.StateFailed {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
@@ -607,44 +753,40 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		}
 		return err
 	}
-	if note := sourceNote(author.JobSource(id)); note != "" {
-		fmt.Fprintln(s.err, id+" ran "+note)
-	}
 	if author.JobReturns(id) {
-		return returned(ctx, s, c, id, last, summary, out)
+		return returned(ctx, s, c, id, last, summary, out, logsOff, limit)
 	}
-	if summary && out == "" && last.State == contract.StateSucceeded {
+	if out == "" && last.State == contract.StateSucceeded {
+		showResultFiles(s.err, id, last.ResultFiles)
+	}
+	if summary && (out == "" || last.State != contract.StateSucceeded) {
 		j, err := c.Job(ctx, last.ID, "")
 		if err != nil {
-			return fail(exitInfra, "%s succeeded, but its details are unavailable: %s", id, err)
+			if accepted.State == last.State {
+				j = accepted
+			} else if last.State == contract.StateSucceeded {
+				_, err := fmt.Fprintln(s.err, waitLine(last))
+				return err
+			} else {
+				return fail(1, "%s", waitFailure(last))
+			}
 		}
-		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return printOutcome(s, head, detail)
+		return printSummary(ctx, s, c, j, logsOff, limit)
 	}
 	if last.State != contract.StateSucceeded {
 		j, err := c.Job(ctx, last.ID, "")
 		if err != nil {
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
-		if summary && j.ExitCode != nil && *j.ExitCode > 0 {
-			head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-			return fail(commandExit(j), "%s", clauses("\n", detail, head))
-		}
-		if summary {
-			if last.Next == "" && j.State == contract.StateFailed {
-				last.Next = j.FailureAction()
-			}
-			return fail(commandExit(j), "%s", waitFailure(last))
-		}
-		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j)))
+		return attachedFailure(ctx, c, j, 0, false, false)
 	}
 	if out == "" {
 		_, err := fmt.Fprintln(s.err, waitLine(last))
 		return err
 	}
 	n, err := fetchResult(ctx, s.err, c, id, out, 0, true)
-	if ctx.Err() != nil {
-		return detached(id, project, key)
+	if err != nil && ctx.Err() != nil {
+		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
 		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
@@ -653,21 +795,50 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	return err
 }
 
+func printSummary(ctx context.Context, s stdio, c *client.Client, j contract.Job, logsOff bool, limit int) error {
+	if logsOff {
+		j.Spec.Logs = "none"
+	}
+	limit = summaryLogLimit(j.Spec, limit)
+	if j.State == contract.StateSucceeded {
+		head, detail, note := commandOutcome(ctx, c, j, limit)
+		return printOutcome(s, head, detail, note)
+	}
+	return attachedFailure(ctx, c, j, limit, true, false)
+}
+
+func attachedFailure(ctx context.Context, c *client.Client, j contract.Job, limit int, summary, filesReturned bool) error {
+	if filesReturned {
+		j = afterFileReturn(j)
+	}
+	if j.FanOut != nil {
+		if !summary {
+			limit = outcomeBytes
+		}
+		pieces, codes := pieceFailures(ctx, c, j, limit, summary, filesReturned)
+		j.Reason = pieceReason(j, codes)
+		head, detail := failedCommandOutcome(ctx, c, j, 0, true)
+		return fail(commandExit(j), "%s", clauses("\n", pieces, detail, head))
+	}
+	head, detail := failedCommandOutcome(ctx, c, j, limit, true)
+	return fail(commandExit(j), "%s", clauses("\n", detail, head))
+}
+
 // printOutcome keeps the command's own output on stdout, ready to pipe. The
 // verdict is last, where a caller that keeps only the tail still sees it.
-func printOutcome(s stdio, head, detail string) error {
+func printOutcome(s stdio, head, detail, note string) error {
 	if detail != "" {
 		if _, err := fmt.Fprintln(s.out, detail); err != nil {
 			return err
 		}
 	}
-	_, err := fmt.Fprintln(s.err, head)
+	_, err := fmt.Fprintln(s.err, clauses("\n", note, head))
 	return err
 }
 
 // returned ends an attached project command: its answer, and the files it
 // wrote, whether it passed or not.
-func returned(ctx context.Context, s stdio, c *client.Client, id string, last contract.WaitState, summary bool, out string) error {
+func returned(ctx context.Context, s stdio, c *client.Client, id string, last contract.WaitState, summary bool, out string, logsOff bool, limit int) error {
 	j, err := c.Job(ctx, last.ID, "")
 	if err != nil {
 		return fail(exitInfra, "%s\n%s", waitLine(last), err)
@@ -678,8 +849,8 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 	}
 	if out != "" && last.State == contract.StateSucceeded {
 		n, err := fetchResult(ctx, s.err, c, id, out, 0, true)
-		if ctx.Err() != nil {
-			return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
+		if err != nil && ctx.Err() != nil {
+			return interruptedResult(last, out, "output retrieval")
 		}
 		if err != nil {
 			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
@@ -688,57 +859,83 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return err
 	}
 	note, err := bringBack(ctx, c, id, jobs, out, true)
-	if ctx.Err() != nil {
-		return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
+	if err != nil && ctx.Err() != nil {
+		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
-		return fail(exitInfra, "%s %s, but its files are not here: %s\nTry again with myce wait %s", id, displayState(j.State), err, id)
+		return recoveryError(exitInfra, "%s %s, but its files are not here: %s\n%s", id, displayState(j.State), err, resumeRun(id, out))
 	}
 	if note != "" {
-		defer fmt.Fprintln(s.err, note)
+		fmt.Fprintln(s.err, note)
 	}
-	if j.FanOut != nil && summary {
-		return trialOutcomes(ctx, s, c, j, jobs)
+	if summary {
+		if logsOff {
+			j.Spec.Logs = "none"
+		}
+		if j.FanOut != nil {
+			return trialOutcomes(ctx, s, c, j, jobs, limit)
+		}
+		return printSummary(ctx, s, c, afterFileReturn(j), logsOff, limit)
 	}
 	if last.State == contract.StateSucceeded {
-		if !summary {
-			_, err := fmt.Fprintln(s.err, waitLine(last))
-			return err
-		}
-		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return printOutcome(s, head, detail)
+		_, err := fmt.Fprintln(s.err, waitLine(last))
+		return err
 	}
-	if summary && j.ExitCode != nil && *j.ExitCode > 0 {
-		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return fail(commandExit(j), "%s", clauses("\n", detail, head))
-	}
-	if last.Next == "" && j.State == contract.StateFailed {
-		last.Next = j.FailureAction()
-	}
-	return fail(commandExit(j), "%s", waitFailure(last))
+	return attachedFailure(ctx, c, j, 0, false, true)
 }
 
 // trialOutcomes prints what each trial said under its name.
-func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Job, jobs []ran) error {
+func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Job, jobs []ran, limit int) error {
 	code, failed := 0, []string{}
+	limit = summaryLogLimit(j.Spec, limit)
+	failureReads := 0
 	for _, r := range jobs {
-		head, detail := commandOutcome(ctx, c, r.job, outcomeBytes/len(jobs))
 		if r.job.State != contract.StateSucceeded {
-			failed = append(failed, r.key)
-			if code == 0 {
-				code = commandExit(r.job)
-			}
-			if r.job.ExitCode == nil || *r.job.ExitCode <= 0 {
-				reason, _ := jobReason(r.job)
-				detail = clauses("\n", reason, detail)
-			}
+			failureReads++
 		}
-		if _, err := fmt.Fprintln(s.out, clauses("\n", "== "+r.key+": "+head, detail)); err != nil {
-			return err
+	}
+	overflow := failureGroups{}
+	if failureReads > readBack && limit > 0 {
+		limit -= min(limit/3, overflowBytes)
+	}
+	failureReads = min(failureReads, readBack)
+	successReads := min(len(jobs)-failureReads, readBack-failureReads)
+	budgetPerRead := limit / max(failureReads+successReads, 1)
+	var failures []string
+	for _, r := range jobs {
+		if j.Spec.Logs == "none" {
+			r.job.Spec.Logs = "none"
+		}
+		budget := 0
+		if r.job.State == contract.StateSucceeded {
+			if successReads > 0 {
+				budget = summaryLogLimit(r.job.Spec, budgetPerRead)
+				successReads--
+			}
+			head, detail, note := commandOutcome(ctx, c, r.job, budget)
+			if err := printOutcome(s, "== "+r.key+": "+head, detail, note); err != nil {
+				return err
+			}
+			continue
+		}
+		if failureReads > 0 {
+			budget = summaryLogLimit(r.job.Spec, budgetPerRead)
+			failureReads--
+			head, detail := failedCommandOutcome(ctx, c, afterFileReturn(r.job), budget, true)
+			failures = append(failures, clauses("\n", "== "+r.key+": "+head, detail))
+		} else {
+			reason, _ := jobReason(r.job)
+			overflow.add(contract.WaitState{ID: r.job.ID, State: r.job.State, Reason: reason, ExitCode: reportedExit(r.job), Logs: r.job.Spec.Logs}, r.key, false)
+		}
+		failed = append(failed, r.key)
+		if code == 0 {
+			code = commandExit(r.job)
 		}
 	}
 	if len(failed) > 0 || j.State != contract.StateSucceeded {
-		return fail(max(code, 1), "%s %s: %d of %d trials failed: %s", j.ID, displayState(j.State), len(failed), len(jobs), shortList(failed))
+		code = max(code, 1)
+		head := fmt.Sprintf("%s %s (exit %d): %d of %d trials failed: %s", j.ID, displayState(j.State), code, len(failed), len(jobs), shortList(failed))
+		return fail(code, "%s", clauses("\n", strings.Join(failures, "\n"), overflow.report(j.ID, overflowBytes), head))
 	}
 	_, err := fmt.Fprintf(s.err, "%s succeeded: %d trials\n", j.ID, len(jobs))
 	return err
@@ -756,13 +953,249 @@ func commandExit(j contract.Job) int {
 	return 1
 }
 
-// detached changes nothing in the queue, even after an uncertain submit.
-func detached(id, project, key string) error {
-	if id == "" {
-		id = "ID unknown (submission reply interrupted)"
+type runRecovery struct{ error }
+
+func (e runRecovery) Unwrap() error { return e.error }
+
+func recoveryError(code int, format string, args ...any) error {
+	return runRecovery{fail(code, format, args...)}
+}
+
+func interruptedResult(last contract.WaitState, out, phase string) error {
+	if last.State != contract.StateSucceeded {
+		out = ""
 	}
-	if author.JobReturns(id) {
-		return fail(exitDetached, "detached; job %s continues. Repeat the same command or run myce wait %s to rejoin it. To stop it: myce cancel %s", id, id, id)
+	next := resumeRun(last.ID, out)
+	if phase == "log retrieval" {
+		next += "\nFor logs: myce logs " + last.ID
 	}
-	return fail(exitDetached, "detached; job %s continues; re-attach: rerun the same command with the same --key %q (project %q); cancel explicitly: myce cancel --project %q --key %q", id, key, project, project, key)
+	return recoveryError(exitDetached, "%s %s. %s interrupted.\n%s", last.ID, displayState(last.State), phase, next)
+}
+
+func resumeRun(id, out string) string {
+	args := []string{"myce", "wait", id}
+	if out != "" {
+		args = append(args, "--out="+out)
+	}
+	if command := shellWords(args); command != "" {
+		return "Resume with: " + command
+	}
+	return "Repeat the same run command to resume."
+}
+
+// detached recovers an interrupted submit whose reply may have been lost.
+func detached(project, key string) error {
+	return recoveryError(exitDetached, "submission reply interrupted; ID unknown. Rerun with the same --key %q (project %q), or cancel with myce cancel --project %q --key %q", key, project, project, key)
+}
+
+type policyProjectRule struct {
+	Allowed []string `yaml:"allowed_machines"`
+	Stored  []string `yaml:"stored_on"`
+	Classes map[string]struct {
+		Allowed []string             `yaml:"allowed_machines"`
+		Extra   map[string]yaml.Node `yaml:",inline"`
+	} `yaml:"classes"`
+	Extra map[string]yaml.Node `yaml:",inline"`
+}
+
+func (r policyProjectRule) unknown() bool {
+	for key := range r.Extra {
+		switch key {
+		case "default_call_priority", "max_concurrent", "weight", "max_concurrent_experiments", "max_memory_share":
+			// Existing scheduling fields do not change data access.
+		default:
+			return true
+		}
+	}
+	for _, rule := range r.Classes {
+		if len(rule.Extra) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep nil (unrestricted) distinct from an empty allow-list. Ask the
+// queue's policy methods about both explicit machines and the default for
+// any unlisted machine. Production files can have a different default.
+func permitsNoMore(p contract.Policy, selected, owner contract.Spec) bool {
+	if !covers(p.AllowedMachines(selected), p.AllowedMachines(owner)) {
+		return false
+	}
+	from, to := owner.FileOwners(), selected.FileOwners()
+	for _, machine := range append(slices.Clone(p.StoredOn[selected.Project]), "") {
+		if p.Stores(to, machine) && !p.Stores(from, machine) {
+			return false
+		}
+	}
+	return true
+}
+
+func covers(selected, owner []string) bool {
+	if owner == nil {
+		return true
+	}
+	if selected == nil {
+		return false
+	}
+	for _, machine := range selected {
+		if !slices.Contains(owner, machine) {
+			return false
+		}
+	}
+	return true
+}
+
+func checkProject(project string, owners []author.FileOwner, doc, class string, retry func(author.FileOwner, bool) string) error {
+	var policy struct {
+		Projects map[string]policyProjectRule `yaml:"projects"`
+		Machines map[string]struct {
+			Classes []string `yaml:"classes"`
+		} `yaml:"machines"`
+	}
+	if strings.TrimSpace(doc) == "" || yaml.Unmarshal([]byte(doc), &policy) != nil {
+		return fail(exitUsage, "cannot check project data rules. Run myce policy get")
+	}
+	p := contract.Policy{Allow: map[string][]string{}, ClassAllow: map[string]map[string][]string{}, StoredOn: map[string][]string{}, MachineClasses: map[string][]string{}}
+	for machine, rule := range policy.Machines {
+		p.MachineClasses[machine] = rule.Classes
+	}
+	for key, r := range policy.Projects {
+		if len(r.Allowed) > 0 {
+			p.Allow[key] = r.Allowed
+		}
+		if r.Stored != nil {
+			p.StoredOn[key] = r.Stored
+		}
+		if rule, ok := r.Classes[class]; ok {
+			p.ClassAllow[key] = map[string][]string{class: rule.Allowed}
+		}
+	}
+	selected := contract.Spec{Project: project, Class: class}
+	safe := func(key string) bool { return permitsNoMore(p, selected, contract.Spec{Project: key, Class: class}) }
+	crossing := slices.ContainsFunc(owners, func(owner author.FileOwner) bool { return owner.Project != project })
+	newer := func(key string) error {
+		return fail(exitUsage, "nothing sent. This client is older than the queue's rules for %s. Run myce upgrade", key)
+	}
+	if crossing && policy.Projects[project].unknown() {
+		return newer(project)
+	}
+	for i, owner := range owners {
+		if crossing && policy.Projects[owner.Project].unknown() {
+			return newer(owner.Project)
+		}
+		// An exact entry for the source wins over case variants. An exact
+		// entry for an override says nothing about the source.
+		if !safe(owner.Project) {
+			return fail(exitUsage, "nothing sent. %s would miss %s data rules.%s", project, owner.Project, retry(owner, i > 0))
+		}
+		if _, exact := policy.Projects[owner.Project]; exact {
+			continue
+		}
+		for key := range policy.Projects {
+			if slices.ContainsFunc(owner.Hints, func(h string) bool { return strings.EqualFold(h, key) }) {
+				if crossing && policy.Projects[key].unknown() {
+					return newer(key)
+				}
+				if safe(key) {
+					continue
+				}
+				return fail(exitUsage, "nothing sent. Check data rules for %s with myce policy get", owner.Project)
+			}
+		}
+	}
+	return nil
+}
+
+// Keep every original flag, including repeats and trials. Only rewrite
+// project flags and local paths affected by changing directories.
+func projectRetry(f *flag.FlagSet, args []string, root string, owner author.FileOwner, move bool) string {
+	rebase := func(word string) string {
+		if !move || word == "" {
+			return word
+		}
+		abs, err := filepath.Abs(word)
+		if err != nil {
+			return word
+		}
+		// Either side may be written through a link, like /var on a Mac.
+		real, home := abs, owner.Root
+		if v, err := filepath.EvalSymlinks(abs); err == nil {
+			real = v
+		}
+		if v, err := filepath.EvalSymlinks(owner.Root); err == nil {
+			home = v
+		}
+		if rel, err := filepath.Rel(home, real); err == nil && filepath.IsLocal(rel) {
+			return rel
+		}
+		return abs
+	}
+	out := []string{"myce", "run", "--project", owner.Project}
+	flags := args[:len(args)-f.NArg()]
+	withToken := false
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
+		if arg == "--" {
+			break
+		}
+		key, value, joined := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		opt := f.Lookup(key)
+		if toggle, ok := opt.Value.(interface{ IsBoolFlag() bool }); ok && toggle.IsBoolFlag() {
+			out = append(out, arg)
+			continue
+		}
+		if !joined {
+			i++
+			value = flags[i]
+		}
+		switch key {
+		case "project":
+			continue
+		case "token":
+			withToken = true
+			continue
+		case "input", "reference":
+			_, statErr := os.Stat(value)
+			if dest, local, ok := strings.Cut(value, "="); ok && (key == "reference" || statErr != nil) {
+				value = dest + "=" + rebase(local)
+			} else {
+				value = rebase(value)
+			}
+		case "lock":
+			if value != "none" && move {
+				value = rebase(filepath.Join(root, value))
+				// A lock cannot be supplied from outside the new checkout.
+				// Keep the original checkout and change only its project.
+				if filepath.IsAbs(value) {
+					return projectRetry(f, args, root, owner, false)
+				}
+			}
+		case "adapter", "config", "joining-file", "out":
+			value = rebase(value)
+		}
+		if joined {
+			out = append(out, strings.SplitN(arg, "=", 2)[0]+"="+value)
+		} else {
+			out = append(out, arg, value)
+		}
+	}
+	out = append(out, "--")
+	command := f.Args()
+	if move {
+		command = author.RebaseCommand(root, command, rebase)
+	}
+	out = append(out, command...)
+	line := retryLine("", out)
+	if withToken && line != "" {
+		line = strings.Replace(line, "myce run ", `myce run --token "${MYCE_TOKEN:?set MYCE_TOKEN}" `, 1)
+	}
+	if !move || line == "" {
+		return line
+	}
+	cd := retryLine("", []string{"cd", owner.Root})
+	if cd == "" {
+		return ""
+	}
+	return cd + " && " + strings.TrimPrefix(line, " Try ")
 }

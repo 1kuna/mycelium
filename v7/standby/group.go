@@ -29,15 +29,13 @@ type Machine struct {
 
 // Report is what a member tells the leader every couple of seconds.
 type Report struct {
-	Preparation   string    `json:"preparation,omitempty"`
-	PreparedBytes uint64    `json:"prepared_bytes,omitempty"`
-	ID            string    `json:"id"`
-	Port          int       `json:"port"` // where it hears the others
-	Applied       uint64    `json:"applied"`
-	Lineage       string    `json:"lineage,omitempty"`
-	Home          bool      `json:"home,omitempty"`  // the queue belongs there
-	Ready         bool      `json:"ready,omitempty"` // it could run the queue now
-	Now           time.Time `json:"now,omitzero"`    // its clock
+	ID      string    `json:"id"`
+	Port    int       `json:"port"` // where it hears the others
+	Applied uint64    `json:"applied"`
+	Lineage string    `json:"lineage,omitempty"`
+	Home    bool      `json:"home,omitempty"`  // the queue belongs there
+	Ready   bool      `json:"ready,omitempty"` // it could run the queue now
+	Now     time.Time `json:"now,omitzero"`    // its clock
 	// At is the last entry in its copy, and Digest what the copy then holds.
 	At     uint64 `json:"at"`
 	Digest uint64 `json:"digest"`
@@ -365,48 +363,8 @@ func (g *Group) onlyCopies(id raft.ServerID) bool {
 	return g.without(id) && g.did("holds only a copy among", id, g.Node.Raft.DemoteVoter(id, 0, changeWait))
 }
 
-// Raft puts the same address in every RPC header that it asks for a
-// vote under. Read this on heartbeats too, so a rolling change is noticed
-// even if no entries are sent. A reply from a new occupant of an old
-// address says nothing about the member that used to be there.
-func (n *Node) noteAddress(id raft.ServerID, h raft.RPCHeader) {
-	if raft.ServerID(h.ID) != id {
-		n.named.Delete(id)
-		return
-	}
-	named := raft.ServerID(h.Addr) == id
-	if was, _ := n.named.Load(id); was != named {
-		n.named.Store(id, named)
-		if !named {
-			log.Printf("queue: %s needs an update before it can vote alongside another older member", MachineOf(id))
-		}
-	}
-}
-
-// Before #4178 two machines used the same listening address. A voter
-// could mistake a second candidate for the one it had already voted for.
-// Count a member we have not heard from as old when granting new votes.
-func (g *Group) distinct(vote []raft.ServerID, unknown bool) bool {
-	old := false
-	for _, id := range vote {
-		if id == g.self() {
-			continue
-		}
-		named, seen := g.Node.named.Load(id)
-		if named == true || !seen && !unknown {
-			continue
-		}
-		if old {
-			return false
-		}
-		old = true
-	}
-	return true
-}
-
 func (g *Group) votes(id raft.ServerID) bool {
-	vote := append(g.voters(), id)
-	return g.distinct(vote, true) && g.safe(vote) && g.did("votes among", id, g.Node.Raft.AddVoter(id, g.Node.addressOf(id), 0, changeWait))
+	return g.safe(append(g.voters(), id)) && g.did("votes among", id, g.Node.Raft.AddVoter(id, g.Node.addressOf(id), 0, changeWait))
 }
 
 func (g *Group) did(what string, id raft.ServerID, f raft.IndexFuture) bool {
@@ -462,20 +420,8 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 			wait = append(wait, s.ID)
 		}
 	}
-	if !g.distinct(vote, false) {
-		for _, id := range vote {
-			if named, _ := g.Node.named.Load(id); named == false && g.onlyCopies(id) {
-				break
-			}
-		}
-		return ""
-	}
 	switch {
 	case len(vote) == 1 && len(wait) >= Members-1:
-		// Don't enter a two-voter configuration if the third is ineligible.
-		if !g.distinct(wait[:2], true) {
-			return ""
-		}
 		// Both at once: with two votes, either death would stop the queue.
 		if g.votes(wait[0]) {
 			g.votes(wait[1])
@@ -531,7 +477,6 @@ func (g *Group) Holders() (out []contract.QueueHolder) {
 		h := contract.QueueHolder{Machine: MachineOf(s.ID), Votes: s.Suffrage == raft.Voter, Runs: s.ID == g.self()}
 		if !h.Runs {
 			was := g.heard[s.ID]
-			h.Preparation = was.Preparation
 			h.Heard, h.Silent = was.at, g.Now().Sub(g.lastSeen(s.ID)) > silentFor
 			if was.Applied < last {
 				h.Behind = last - was.Applied
@@ -574,17 +519,4 @@ func (g *Group) homeward(vote []raft.ServerID) raft.ServerID {
 	}
 	g.ready = time.Time{}
 	return vote[i]
-}
-
-// Prepared returns a voter with a verified matching copy and a working
-// database ready for a planned restart. Move checks reachability again.
-func (g *Group) Prepared() raft.ServerID {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for _, id := range g.voters() {
-		if h := g.heard[id]; id != g.self() && h.Ready && h.Preparation == "ready" && g.upToDate(id) {
-			return id
-		}
-	}
-	return ""
 }

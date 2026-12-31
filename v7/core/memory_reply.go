@@ -72,6 +72,9 @@ func attemptMemory(a *store.Attempt) contract.AttemptMemory {
 		envelope := &contract.MemoryEnvelope{Machine: a.Machine, Enforcement: "scheduler",
 			HostGB: memoryGiB(a.Expected["ram"]), Pools: make(map[string]contract.MemoryPoolCharge, len(a.Expected))}
 		envelope.Source = a.MemorySources["ram"]
+		if envelope.Source == contract.MemoryRAMProbe {
+			envelope.Enforcement = "cgroup"
+		}
 		if envelope.Source == "" {
 			envelope.Source = "unknown" // grants made before provenance was stored
 		}

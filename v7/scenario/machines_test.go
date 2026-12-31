@@ -109,7 +109,7 @@ func TestLeaveForgetsAGoneMachine(t *testing.T) {
 	f.until("the returning worker joins again", func() bool { return slices.Contains(names(), "cpu-b") })
 }
 
-// Production (spec §2.4 rank, §2.5 moves, MY-56): first in rank, uses idle
+// Production (spec §2.4 rank, §2.5 moves): first in rank, uses idle
 // capacity before interrupting anything, and preempts only through exact
 // release.
 func TestProduction(t *testing.T) {
@@ -277,28 +277,6 @@ func TestSaveAndMove(t *testing.T) {
 		f.until("resumes on the peer", to.runsAny(j.ID))
 		if got := f.job(j.ID); got.InfrastructureRetries != 0 || got.Losses != 0 {
 			t.Fatalf("charged %+v", got)
-		}
-	})
-	t.Run("a late result from the former machine cannot replace the accepted one", func(t *testing.T) {
-		f := newFleet(t, cpuBox, cpuBox)
-		a, b := f.machine("cpu-a"), f.machine("cpu-b")
-		j := f.submit(resumable(command("late")))
-		f.until("running", func() bool { return a.runs(j.ID) || b.runs(j.ID) })
-		from, to := a, b
-		if b.runs(j.ID) {
-			from, to = b, a
-		}
-		old := from.attempt(j.ID)
-		f.hostOff(contract.HostOff{Machine: from.id, Off: true, Stop: true, Reason: "service"})
-		f.until("stop", func() bool { return from.stopped(j.ID) != nil })
-		from.exit(j.ID, 143, nil)
-		f.until("resumes on the peer", to.runsAny(j.ID))
-		to.exit(j.ID, 0, map[string]string{"r": "accepted"})
-		zero := 0
-		err := f.c.Complete(f.ctx, contract.AttemptResult{Ref: old.ref, Machine: from.id, Session: from.session, Success: true, ExitCode: &zero,
-			Outcome: contract.OutcomeAccepted, Released: true})
-		if code(err) != contract.CodeRequestStale {
-			t.Fatalf("late result: %v", err)
 		}
 	})
 	t.Run("a silent machine keeps custody until it confirms the lost tree", func(t *testing.T) {

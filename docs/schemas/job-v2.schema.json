@@ -1501,6 +1501,7 @@
       "type": "object"
     },
     "Environment": {
+      "description": "Canonical environment object. In a job submission, an environment string is equivalent to an object with that name. Plain commands use lock_file for managed environments.",
       "properties": {
         "backend": {
           "type": "string"
@@ -2798,7 +2799,7 @@
         },
         "advanced": {
           "$ref": "#/$defs/Advanced",
-          "description": "Read-only MY-54 view: the advanced settings this job changed from their defaults; absent when all keep their defaults. Never persisted. Disk, size, resume, failure-evidence and requirement-reason payloads keep their own fields.",
+          "description": "Read-only view: the advanced settings this job changed from their defaults; absent when all keep their defaults. Never persisted. Disk, size, resume, failure-evidence and requirement-reason payloads keep their own fields.",
           "x-contract": "diagnostic"
         },
         "allocated_devices": {
@@ -3435,6 +3436,14 @@
           "$ref": "#/$defs/FileCheckpoint",
           "x-contract": "diagnostic"
         },
+        "checkpoint_notices": {
+          "description": "Notices for checkpoint uploads that were still pending at attempt exit and did not finish with confirmed acceptance.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-contract": "diagnostic"
+        },
         "runtime": {
           "$ref": "#/$defs/JobRuntime",
           "x-contract": "diagnostic"
@@ -3940,6 +3949,7 @@
       "type": "object"
     },
     "KeepFile": {
+      "description": "Canonical kept-file object in job replies. In a job submission, an item in keep_on_failure or advanced.keep_on_failure may also be a path string, equivalent to an object with that path and no format.",
       "properties": {
         "format": {
           "type": "string"
@@ -5872,7 +5882,7 @@
       "properties": {
         "advanced": {
           "$ref": "#/$defs/Advanced",
-          "description": "Authoring section (MY-54). Stored and replied specs carry these values in their flat fields for one release, so this is absent from replies; read job.advanced instead.",
+          "description": "Authoring section. Stored and replied specs carry these values in their flat fields for one release, so this is absent from replies; read job.advanced instead.",
           "x-contract": "diagnostic"
         },
         "after": {

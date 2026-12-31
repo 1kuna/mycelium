@@ -32,6 +32,197 @@ import (
 	"mycelium/v7/runtime"
 )
 
+func TestLockedSourceBuildSkipsWheelsAndKeepsFrozenSelection(t *testing.T) {
+	const plan = `lock-version = "1.0"
+created-by = "uv"
+[[packages]]
+name = "registry-wheel"
+version = "1.0"
+wheels = [{url = "https://files.pythonhosted.org/registry-wheel.whl"}]
+[[packages]]
+name = "from-source"
+version = "2.0"
+sdist = {url = "https://files.pythonhosted.org/from-source.tar.gz"}
+`
+	for _, tc := range []struct {
+		name, plan  string
+		syncAllowed bool
+		fallback    bool
+		duplicate   bool
+		marker      string
+	}{
+		{"mixed", plan, true, false, false, ""},
+		{"ambiguous source result", plan, true, true, true, ""},
+		{"marker alternatives", plan + "\n[[packages]]\nname = \"registry-wheel\"\nversion = \"2.0\"\n", false, true, false, ""},
+		// The source sync on Linux can build this version for another
+		// package even though the source pin itself is only for macOS.
+		{"platform-specific source", plan + "marker = \"sys_platform == 'darwin'\"\n", true, false, false, "sys_platform == 'darwin'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work, scratch := t.TempDir(), t.TempDir()
+			cache := filepath.Join(work, "uv-cache")
+			built := filepath.Join(cache, "sdists-v9")
+			in := pinnedInstall{dir: work, scratch: scratch, env: map[string]string{"UV_CACHE_DIR": cache},
+				recipe: contract.EnvironmentRecipe{Python: "3.12"}, logs: io.Discard,
+				run: func(_ map[string]string, args ...string) error {
+					switch args[0] {
+					case "export":
+						return os.WriteFile(filepath.Join(work, wheelPlanFile), []byte(tc.plan), 0600)
+					case "sync":
+						if !tc.syncAllowed || !slices.Equal(args[len(args)-2:], []string{"--no-install-package", "registry-wheel"}) {
+							t.Fatalf("unexpected source install: %v", args)
+						}
+						if err := os.MkdirAll(built, 0700); err != nil {
+							return err
+						}
+						mustWrite(t, filepath.Join(built, "from_source-1.0-py3-none-any.whl"), []byte("build dependency"), 0600)
+						mustWrite(t, filepath.Join(built, "from_source-2.0-py3-none-any.whl"), []byte("locked source result"), 0600)
+						if tc.duplicate {
+							mustWrite(t, filepath.Join(built, "other-index", "from_source-2.0-py3-none-any.whl"), []byte("duplicate"), 0600)
+						}
+						return nil
+					default:
+						t.Fatalf("unexpected installer command: %v", args)
+						return nil
+					}
+				}}
+			got, err := buildLockedSourceWheels(t.Context(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.fallback {
+				if got != nil {
+					t.Fatalf("ambiguous lock or build should use the regular installer: %+v", got)
+				}
+				return
+			}
+			if got == nil || len(got.wheels) != 1 || got.wheels[0].wheel.filename != "from_source-2.0-py3-none-any.whl" ||
+				string(got.plan) != tc.plan {
+				t.Fatalf("lost the frozen plan or picked a different version: %+v", got)
+			}
+			final := wheelPlan{document: make(map[string]any)}
+			final.add(got.wheels)
+			marker, _ := final.packages[0]["marker"].(string)
+			if marker != tc.marker {
+				t.Fatalf("wheel plan marker = %q, want %q", marker, tc.marker)
+			}
+		})
+	}
+}
+
+func TestSourceWheelCopyNeedsRoomForLogicalSize(t *testing.T) {
+	cache, scratch := t.TempDir(), t.TempDir()
+	const name = "fixture-1.0-py3-none-any.whl"
+	const logical = 1 << 20
+	wheel := filepath.Join(cache, "sdists-v9", name)
+	mustWrite(t, wheel, nil, 0600)
+	if err := os.Truncate(wheel, logical); err != nil {
+		t.Fatal(err)
+	}
+	var requested uint64
+	in := pinnedInstall{
+		scratch: scratch, logs: io.Discard, env: map[string]string{"UV_CACHE_DIR": cache},
+		reserveSource: func(_ string, size uint64) (func(), error) {
+			requested = size
+			return nil, files.ErrNoRoom
+		},
+	}
+	got, err := collectSourceWheels(t.Context(), in, &sourceWheels{}, map[string]string{"fixture": "1.0"})
+	if requested != allocationBytes(logical) || got != nil || err != nil {
+		t.Fatalf("wheel copy did not fall back before writing: requested %d, result %+v, error %v", requested, got, err)
+	}
+	if _, err := os.Stat(filepath.Join(scratch, "source-wheels", name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused wheel copy left a file: %v", err)
+	}
+}
+
+func TestWheelBudgetReservesOnlyTheUnpackedTreesUVNeeds(t *testing.T) {
+	const GiB = 1 << 30
+	const payload = 10 * GiB
+	// Admission reads ZIP headers; no large fixture needs to be written.
+	var data bytes.Buffer
+	wheel := zip.NewWriter(&data)
+	if _, err := wheel.CreateRaw(&zip.FileHeader{Name: "sample/data", UncompressedSize64: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wheel.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, mode string
+		splitMount bool
+		links      bool
+	}{
+		{name: "same mount", mode: "hardlink", links: true},
+		{name: "copies requested", mode: "copy"},
+		{name: "different mounts", mode: "hardlink", splitMount: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			venv := filepath.Join(root, "venv")
+			if tc.splitMount {
+				var err error
+				venv, err = os.MkdirTemp("/dev/shm", "myce-wheel-budget-")
+				if err != nil {
+					t.Skipf("second mount unavailable: %v", err)
+				}
+				defer os.RemoveAll(venv)
+				rootDevice, err := localfs.Volume(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				venvDevice, err := localfs.Volume(venv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rootDevice == venvDevice {
+					t.Skip("test scratch is already in shared memory")
+				}
+			} else if err := os.Mkdir(venv, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cache := filepath.Join(root, "download-cache")
+			links := wheelHardlinks(map[string]string{
+				"UV_LINK_MODE": tc.mode, "UV_CACHE_DIR": cache, "UV_PROJECT_ENVIRONMENT": venv,
+			})
+			if links != tc.links {
+				t.Fatalf("hardlink probe = %t, want %t", links, tc.links)
+			}
+			target := filepath.Join(root, "publish")
+			sweep := files.NewSweeper(0)
+			files.SetDisk(sweep, func(string) (uint64, uint64, error) {
+				const total = 1000 * GiB
+				return files.Floor(total) + 15*GiB, total, nil
+			})
+			const staging = 2 * GiB
+			hold, err := sweep.Reserve(t.Context(), contract.DiskWrite{Path: target, Bytes: staging})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hold.Release()
+			budget := &wheelBudget{hold: hold, path: target, write: t.Context(), held: staging, hardlinks: links, grew: func(uint64) {}}
+			path := filepath.Join(root, "sample.whl")
+			mustWrite(t, path, data.Bytes(), 0600)
+			archive, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer archive.Close()
+			entry := &servedWheel{file: archive, size: int64(data.Len())}
+			(&wheelServer{admit: budget.admit}).admitWheel(entry)
+			if links && (entry.err != nil || entry.file == nil) {
+				t.Fatalf("10 GiB linked install refused with 15 GiB available: %v", entry.err)
+			}
+			if !links && (!errors.Is(entry.err, errNoUnpackRoom) || entry.file != nil) {
+				t.Fatalf("expected refusal before serving the wheel for a copy: %v", entry.err)
+			}
+			if entries, err := os.ReadDir(venv); len(entries) != 0 || err != nil {
+				t.Fatalf("hardlink probe left files in the venv: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
 // wheelRegistry serves archives by URL and records what each request asked
 // for. A stalled URL delivers half of what remains, then waits for the reader.
 type wheelRegistry struct {
@@ -338,7 +529,7 @@ func TestWheelBrokerRetriesInterruptedTransfer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, server, err = c.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", c.wheelRoom(unsized), plan, nil)
+		_, server, err = c.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", c.wheelRoom(unsized), plan, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -657,6 +848,16 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	}
 }
 
+func TestWithoutHashesKeepsTheRequirement(t *testing.T) {
+	const requirement = "fixture-pkg==1.0"
+	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, flags := range []string{" --hash sha256:" + digest, "\t--hash\tsha256:" + digest} {
+		if got := withoutHashes(requirement + flags); got != requirement {
+			t.Errorf("hash flags %q left %q, want %q", flags, got, requirement)
+		}
+	}
+}
+
 // uvLockRecipe locks the registry's wheels as uv does. PyPI lists a source
 // archive beside most wheels, which makes the image the project's own.
 func uvLockRecipe(wheels map[string][]byte) contract.EnvironmentRecipe {
@@ -802,13 +1003,15 @@ func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
 // something does, and runs every other step for real.
 type compileExit struct {
 	*runtime.Runner
-	exit contract.Exit
+	exit     contract.Exit
+	compiled bool
 }
 
-func (r compileExit) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+func (r *compileExit) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if !slices.Contains(s.Command, compileImage) {
 		return r.Runner.Start(ctx, s)
 	}
+	r.compiled = true
 	p := &scriptedProc{done: make(chan contract.Exit, 1)}
 	p.end(r.exit)
 	return p, nil
@@ -834,13 +1037,27 @@ func TestStoppedCompileKeepsTheInstall(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := isolatedWheelCache(t, files.NewSweeper(0))
-			c.project.run = compileExit{c.project.run.(*runtime.Runner), tc.exit}
+			runner := &compileExit{Runner: c.project.run.(*runtime.Runner), exit: tc.exit}
+			c.project.run = runner
 			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
-			if (err != nil) != tc.lost {
-				t.Fatalf("prepare = %v", err)
+			if !runner.compiled {
+				t.Fatalf("prepare did not reach compilation: %v", err)
 			}
-			if err == nil {
-				c.Release(act.Key)
+			if tc.lost {
+				var failure *contract.CauseError
+				if !errors.As(err, &failure) || failure.Cause.Code != contract.CauseContactLost {
+					t.Fatalf("prepare after contact loss: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Release(act.Key)
+			payload, err := os.ReadFile(filepath.Join(c.project.envDir(act.Key), "venv", "payload"))
+			want := append(bytes.Clone(wheels["small-1.0-py3-none-any.whl"]), wheels["large-1.0-py3-none-any.whl"]...)
+			if err != nil || !bytes.Equal(payload, want) {
+				t.Fatalf("published wheel payload: %d bytes, want %d, error %v", len(payload), len(want), err)
 			}
 		})
 	}

@@ -201,7 +201,6 @@ class Checkpoint:
 
     def _wait_accepted(self, generation: int, marker: bytes) -> None:
         expected = {"sha256": hashlib.sha256(marker).hexdigest(), "size_bytes": len(marker)}
-        requested = False
         while True:
             try:
                 ack = json.loads((self.directory / ".myce-accepted.json").read_bytes())
@@ -209,10 +208,6 @@ class Checkpoint:
                     return
             except FileNotFoundError:
                 pass
-            if self.protocol == _FILES_PROTOCOL and not requested:
-                request = {"protocol": self.protocol, "generation": generation, "marker": expected}
-                _atomic_local(self.directory / ".myce-awaiting.json", json.dumps(request).encode("utf-8"))
-                requested = True
             # Payload-side polling only: a short cooperative wait avoids a busy
             # spin. Worker cancellation/stop grace remains independent.
             time.sleep(0.05)
@@ -276,8 +271,8 @@ class Checkpoint:
         fs = os.statvfs(self.directory)
         total = fs.f_blocks * fs.f_frsize
         free = fs.f_bavail * fs.f_frsize
-        # Match the worker cache floor (MY-58), including small volumes.
-        reserve = 40 << 30
+        # Match the worker cache floor, including small volumes.
+        reserve = 50 * 10**9
         floor = max(reserve if sys.platform == "darwin" else min(reserve, total // 4), total // 100, 256 << 20)
         needed += 4 * fs.f_frsize
         if free < floor + needed:

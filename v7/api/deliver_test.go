@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -319,13 +320,12 @@ func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
 }
 
 // Health alerts reach the hook once on opening and once on closing, as JSON
-// on stdin, without the fleet token in its environment; a restart sends
-// nothing again, and a failing --check refuses to start.
+// on stdin, without the fleet token in its environment. A restart sends nothing again.
 func TestHealthHook(t *testing.T) {
 	t.Setenv(contract.EnvToken, token)
 	dir := t.TempDir()
 	hook := filepath.Join(dir, "hook")
-	script := "#!/bin/sh\nif [ \"$1\" = --check ]; then exit 0; fi\nn=$(ls " + dir + " | wc -l | tr -d ' ')\ncat > " + dir + "/$n.json\nenv > " + dir + "/$n.env\n"
+	script := "#!/bin/sh\nif [ \"$1\" = --check ]; then exit 3; fi\nn=$(ls " + dir + " | wc -l | tr -d ' ')\ncat > " + dir + "/$n.json\nenv > " + dir + "/$n.env\n"
 	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -350,6 +350,7 @@ func TestHealthHook(t *testing.T) {
 	f.view.Machines = []contract.MachineView{{ID: "m2", Fresh: true, Sample: contract.Sample{At: t0}}}
 	f.mu.Unlock()
 	f.publish(contract.Event{Kind: "machine", Machine: "m2"})
+	clock.Advance(time.Second)
 	eventually(t, "the closing to be recorded", func() bool {
 		data, _ := f.Setting(context.Background(), healthSetting)
 		return len(deliveries()) == 2 && string(data) == "{}"
@@ -372,11 +373,82 @@ func TestHealthHook(t *testing.T) {
 			t.Errorf("the hook saw the fleet token")
 		}
 	}
-	broken := filepath.Join(dir, "broken")
-	_ = os.WriteFile(broken, []byte("#!/bin/sh\nexit 3\n"), 0o755)
-	if err := Deliver(context.Background(), f, broken, nil, clock); err == nil || !strings.Contains(err.Error(), "check failed") {
-		t.Errorf("broken hook: %v", err)
+}
+
+type healthReads struct {
+	*fakeQueue
+	calls chan struct{}
+}
+
+func (q healthReads) View(ctx context.Context) (contract.View, error) {
+	q.calls <- struct{}{}
+	return q.fakeQueue.View(ctx)
+}
+
+func TestHealthHookCoalescesChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := contract.NewFakeClock(t0)
+		q := healthReads{newFake(), make(chan struct{}, 8)}
+		d := healthDelivery{q: q, status: new(HookStatus), clock: clock}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		changed := make(chan struct{}, 1)
+		nudge := func() {
+			select {
+			case changed <- struct{}{}:
+			default:
+			}
+			synctest.Wait()
+		}
+		expect := func(want int) {
+			t.Helper()
+			if got := len(q.calls); got != want {
+				t.Fatalf("views: %d, want %d", got, want)
+			}
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); d.run(ctx, changed) }()
+		synctest.Wait()
+		expect(1)
+		nudge()
+		nudge()
+		clock.Advance(999 * time.Millisecond)
+		synctest.Wait()
+		expect(1)
+		clock.Advance(time.Millisecond)
+		synctest.Wait()
+		expect(2)
+		clock.Advance(time.Second)
+		synctest.Wait()
+		expect(2) // the burst had one pass
+		nudge()
+		expect(3)
+		nudge() // shutdown can cancel a pending pass
+		cancel()
+		<-done
+		expect(3)
+	})
+}
+
+func TestBlockedHealthCheckDoesNotDelayCompletion(t *testing.T) {
+	hook := filepath.Join(t.TempDir(), "hook")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\ntouch \"$0.started\"\nexec sleep 60\n"), 0700); err != nil {
+		t.Fatal(err)
 	}
+	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
+	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
+	stop := start(t, f, hook, clock)
+	defer func() {
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	eventually(t, "blocked check", func() bool { _, err := os.Stat(hook + ".started"); return err == nil })
+	job := finished("example", contract.StateFailed)
+	job.CompletionTarget = "agent"
+	f.setView(job)
+	f.publish(contract.Event{Kind: "job", Job: job.ID, State: job.State})
+	eventually(t, "completion during check", func() bool { return f.completionOutcome(job.ID).Delivered })
 }
 
 func TestHealthHookFailureIsLoggedAndRetried(t *testing.T) {
@@ -398,6 +470,20 @@ func TestHealthHookFailureIsLoggedAndRetried(t *testing.T) {
 	if !strings.Contains(logs.String(), "machine_silent/fixture") || !strings.Contains(logs.String(), "exit status 3") {
 		t.Fatalf("health hook failed without a diagnostic: %q", logs.String())
 	}
+	for range 6 {
+		clock.Advance(next.Sub(clock.Now()))
+		next, err = d.pass(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.errs["SetSetting"] = errors.New("unchanged backoff must not rewrite the map")
+	clock.Advance(next.Sub(clock.Now()))
+	next, err = d.pass(t.Context())
+	if err != nil || next.Sub(clock.Now()) != 320*time.Second {
+		t.Fatalf("steady retry: %v, %v", next, err)
+	}
+
 }
 
 type observedWait struct {

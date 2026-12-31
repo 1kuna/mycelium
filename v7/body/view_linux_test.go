@@ -225,6 +225,29 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 	}
 }
 
+func TestRecordsChangeThatDisappearedAfterScan(t *testing.T) {
+	up := t.TempDir()
+	file := filepath.Join(up, "changed")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var v View
+	path, err := v.outside(up, nil)
+	if err != nil || path != "/changed" {
+		t.Fatalf("first scan found %q, %v", path, err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if !v.recordChange(path, err) {
+		t.Fatal("first scan's change was ignored")
+	}
+	_, why := v.Seen()
+	if why == "" || !v.Met() {
+		t.Fatalf("change was not recorded as a reach: reason %q, reach %v", why, v.Met())
+	}
+}
+
 // By the time a lock is heard of, its file's number may be another file's.
 func TestALockCountsWhenItsFileIsNotNamed(t *testing.T) {
 	own := t.TempDir()

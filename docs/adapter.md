@@ -27,7 +27,7 @@ another, and arguments after `--` are appended. Defaults:
 | Field | Default |
 | --- | --- |
 | `default` | The only entry |
-| `source` | Committed Git `HEAD` |
+| `source` | The project's files as they are on disk, new ones included. Production needs them committed |
 | `class` | `experiment` |
 | `needs` | `{cpu_cores: 1, memory: auto, platform: cpu}` |
 | `environment` | The worker's installed tools |
@@ -51,10 +51,31 @@ entries:
       result: [python3, scripts/analyze.py, --check]
 ```
 
-Plain commands default to credential protection (MY-25). Use
+Plain commands default to credential protection. Use
 `advanced: {isolation: ci}` for builds and tests that need a private home.
-On macOS, every mode uses Seatbelt and macOS rejects a second profile.
+On macOS, configured workers run plain jobs under separate standard accounts.
+Jobs using Seatbelt cannot start a second Seatbelt profile.
 See [native isolation](native-isolation.md).
+
+### Send only tracked files
+
+Set `tracked_only: true` at the top level of `.mycelium/adapter.yaml` to
+keep new unstaged files out of portable runs, trials, and saved entries that
+use the working tree. The setting defaults to false. A linked worktree uses
+it if either its own adapter or the main checkout enables it, so a branch
+cannot turn it off while the main checkout has it on. Edited tracked files
+still go, and `git add FILE` includes a new file. An entry's `source.paths`
+includes tracked and staged files under any listed directory. An exact
+file named in `source.paths` can go without staging.
+
+A portable command argument that names a file outside the snapshot, including
+in a value like `--opt=path`, stops the run before upload. Use `--input` to
+send a file explicitly. Portable runs also accept directories as inputs.
+
+Environment lock files, entries with an explicitly declared directory or tar
+snapshot source, and pending uploads prepared before opting in follow their
+existing rules. Upgrade the CLI before enabling the setting. Older
+versions ignore it for portable commands and reject it for saved entries.
 
 ### Entries without targets
 
@@ -63,9 +84,11 @@ platform, Pixi lock and `needs.tools` fit. The first failure on a type where
 the recipe (command, checks, inputs, environment, lock, tools, platform) never
 succeeded is a **coverage finding**: the queue skips that type for the entry
 and requeues elsewhere, and `entry_coverage.findings` in status names the type
-and fix. Any recipe change clears the skips. Targets that are listed must
-name the OS and architecture. Production entries keep explicit targets until each machine kind has accepted
-output parity (MY-19, MY-51).
+and fix. Any recipe change clears the skips. Each target names an OS and architecture, for example
+`targets: [{os: linux, arch: arm64, platform: cpu}]`. Use `darwin` for macOS.
+`myce run --os 'linux: tests Linux file locking'` restricts a run to an OS. Use `linux/amd64` for architecture-specific coverage.
+Production entries keep explicit targets until each machine kind has accepted
+output parity.
 
 Before submitting, run `myce portability --entry NAME` for coverage and
 `myce run --resolve --entry NAME` for current eligibility. Both read
@@ -125,15 +148,19 @@ choose a device type supported by that runtime and run:
 xcodebuild test -scheme Sample -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
-The first simulator command gives the account's launchd services a writable
-home. The job starts with an empty device set. A named iOS Simulator
+Before starting an Xcode job, Mycelium gives its launchd services a writable
+home and lets any CoreSimulator service already running in that account exit.
+The next service instance gets that home. If setup outlasts the worker's
+start authorization, the queue can retry the job on another Mac.
+Simulator commands share a device set that starts empty. A named iOS Simulator
 destination creates the matching device if missing. For a custom name, run
 `xcrun simctl create` in the same job. Calls to `xcrun simctl` and
 `xcodebuild` share the set until the attempt ends. Use a single job for
 create, boot and test. Devices and their IDs do not persist across attempts.
 
-Explicit device sets and absolute tool paths bypass this setup. Xcode may
-still log a warning about its default set under `/var/empty` while using
+Explicit device sets and absolute tool paths bypass automatic device set
+selection. Xcode may still log a warning about its default set under
+`/var/empty` while using
 the job's set. Check the test result. This setup does not apply to Seatbelt
 jobs or extensions.
 
@@ -176,8 +203,8 @@ Rerunning the same command adopts the same job and fetches again. Exit codes
 | `78` | No qualified target |
 | `125` | Accepted, but waiting, transport or output verification failed |
 
-Without `--wait`, `myce run --entry NAME` prints a JSON receipt and returns;
-then `myce wait JOB_ID` and `myce result JOB_ID --out DIR`. Receipts live in
+Without `--wait`, `myce run --entry NAME` prints a JSON receipt and returns.
+Use `myce wait JOB_ID --out DIR` to wait and fetch the files. Receipts live in
 `.mycelium/receipts/`; keep them private and ignored. Use a new `--key` for an
 intentional repeat.
 
@@ -260,12 +287,6 @@ retention can end retries earlier. A missing registration is a delivery
 failure. `myce status` and `myce health` report deliveries still owed after
 a failed attempt.
 
-Clients from before the queue webhook ran a local notifier executable from
-`--notify PATH`. The queue still accepts their submissions and `/api/wait`
-calls; it no longer offers the claim protocol, so such a client runs its
-notifier itself after it sees the job finish, without queue deduplication or
-placement-blocked alerts. Switch those projects to a registered receiver.
-
 Receiver URLs are credentials. They live in the queue database's
 `receivers` table. Every SQLite file the queue opens for
 queue state (the database, its `-wal`, `-shm` and `-journal` files,
@@ -281,16 +302,22 @@ of diagnostics and logs.
 
 ## Queue health notification
 
+See [machine alerts](machine-alerts.md) for the person-facing destination that only reports sustained machine loss and recovery.
+
+
 `myce install queue --health-hook EXECUTABLE` sends host
 problems to an operator receiver with the same `--check` and stdin contract. The
-queue refuses to start if the check fails. Each opening has a `delivery_id`;
+queue checks the hook in the background. Failed checks and deliveries retry
+automatically and appear in the queue log and `myce health`. Each opening has a `delivery_id`;
 its closing appends `/closed`; failures retry the same ID, so deduplicate.
+If an alert clears before delivery, its pair expires 72 hours after it began.
+Active alerts and closes for delivered openings keep retrying.
 Status `health_alerts` lists open and recent problems. The hook gets
 no fleet token.
 
 ## Write an extension
 
-New integrations use adapter entries with `variants` ([MY-22](DECISIONS.md#my-22)).
+New integrations use adapter entries with `variants`.
 An existing extension folder names its work by the extension's own name
 (`extension:NAME`), with one native implementation per target, each qualified
 against a recorded baseline before it gets real work. Each variant has its own

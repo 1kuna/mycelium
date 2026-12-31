@@ -2,16 +2,59 @@ package cli
 
 import (
 	"crypto/sha256"
+	"flag"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 )
+
+var sessionUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+// A child can inherit any of these IDs. Keep all of them in the identity
+// while showing just one session label.
+func maintenanceOwner() string {
+	var identity strings.Builder
+	var display string
+	count := 0
+	for _, candidate := range []struct{ env, label string }{
+		{"T3CODE_THREAD_ID", "T3"},
+		{"CODEX_THREAD_ID", "Codex"},
+		{"CLAUDE_CODE_SESSION_ID", "Claude"},
+		{"CODEX_SESSION_ID", "Codex"},
+	} {
+		id := os.Getenv(candidate.env)
+		if id == "" {
+			continue
+		}
+		uuid := sessionUUID.MatchString(id)
+		if uuid {
+			id = strings.ToLower(id)
+		}
+		fmt.Fprintf(&identity, "%s=%q\n", candidate.env, id)
+		count++
+		if display == "" {
+			if uuid {
+				display = candidate.label + " " + id
+			} else {
+				// Launcher IDs can include task names or paths.
+				digest := sha256.Sum256([]byte(id))
+				display = fmt.Sprintf("%s session %x", candidate.label, digest[:8])
+			}
+		}
+	}
+	if count > 1 {
+		digest := sha256.Sum256([]byte(identity.String()))
+		return fmt.Sprintf("%s (%x)", display, digest[:8])
+	}
+	return display
+}
 
 // An agent that has a command waiting for a job hears how it ends, so another
 // look tells it nothing. Each wait holds a shared lock on a file named for the
@@ -22,10 +65,18 @@ func watchFile(id string) string {
 	if err != nil {
 		return ""
 	}
-	// Only the harness knows what a session is. A person has none.
+	if session := agentSession(); session != "" {
+		return filepath.Join(cache, "mycelium", "waits", id+"-"+session)
+	}
+	return ""
+}
+
+// Only the harness knows what a session is. A person has none.
+func agentSession() string {
 	for _, name := range []string{"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "T3CODE_THREAD_ID"} {
 		if session := os.Getenv(name); session != "" {
-			return filepath.Join(cache, "mycelium", "waits", fmt.Sprintf("%s-%x", id, sha256.Sum256([]byte(session)))[:len(id)+17])
+			digest := sha256.Sum256([]byte(session))
+			return fmt.Sprintf("%x", digest[:8])
 		}
 	}
 	return ""
@@ -102,8 +153,7 @@ func stillWaiting(open map[string]contract.WaitState) string {
 	return "Waiting for " + strings.Join(parts, ", ")
 }
 
-// cutShort is what a wait knew when its time ran out, so its caller needs no
-// status to go on, and the command that needs no second one.
+// cutShort is what a wait knew when its time ran out.
 func cutShort(succeeded []string, ended []outcome, open map[string]contract.WaitState) string {
 	if len(open) == 0 {
 		return ""
@@ -112,6 +162,38 @@ func cutShort(succeeded []string, ended []outcome, open map[string]contract.Wait
 	if len(succeeded)+len(ended) > 0 {
 		done = clauses("\n", fmt.Sprintf("%d succeeded, %d failed or cancelled so far", len(succeeded), len(ended)), strings.Join(outcomeLines(ended), "\n"))
 	}
-	return clauses("\n", done, stillWaiting(open),
-		"To wait once, however long it takes, run this in the background without --timeout: myce wait "+strings.Join(slices.Sorted(maps.Keys(open)), " "))
+	return clauses("\n", done, stillWaiting(open))
+}
+
+// waitAgain repeats the original IDs and mode even if the first snapshot or
+// result download was interrupted. Keep private values in the original call.
+func waitAgain(f *flag.FlagSet) string {
+	again := "Repeat the same wait in the background"
+	if isSet(f, "timeout") {
+		again += " without --timeout"
+	}
+	args := []string{"myce", "wait"}
+	private := false
+	f.Visit(func(o *flag.Flag) {
+		switch o.Name {
+		case "summary", "verbose":
+			if o.Value.String() == "true" {
+				args = append(args, "--"+o.Name)
+			}
+		case "out":
+			args = append(args, "--out="+o.Value.String())
+		case "timeout":
+		default:
+			private = true
+		}
+	})
+	for _, id := range f.Args() {
+		if !simpleWord.MatchString(id) || strings.HasPrefix(id, "-") {
+			private = true
+		}
+	}
+	if command := shellWords(append(args, f.Args()...)); !private && command != "" {
+		return again + ": " + command
+	}
+	return again + "."
 }

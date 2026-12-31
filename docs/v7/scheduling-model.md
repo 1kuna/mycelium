@@ -1,135 +1,17 @@
 # v7 scheduling and placement
 
-> [Admission](#admission) and the placement half of
-> [Waiting and release](#waiting-and-release) describe `v7/plan`, the planner kept
-> as the way back. The live planner is `v7/pour`, described in
-> [the spec](spec.md#24-placement-never-stuck-one-estimate-one-objective).
-> [Stopping holders](#stopping-holders) covers the queue and worker under both.
-
 The queue evaluates a consistent snapshot with an injected clock. It decides
 rank, memory, placement, release and idle accounting in one pass. Workers
 recheck custody and current memory before launching a grant. [v7 spec](spec.md#24-placement-never-stuck-one-estimate-one-objective)
 
-## Admission
+## CPU room after an exit
 
-1. Take production first, then interactive, then the remaining policy tiers.
-   Within each class band, keep the configured tier order, project weight,
-   recent use, pipeline stage, front, deadline and queue age. Production
-   can take room from interactive work. [MY-56 and MY-70](../DECISIONS.md#my-56)
-2. Charge each attempt's expected peak to every pool it uses. Host and device
-   demand add on unified RAM. Discrete cards have individual ledgers, and a
-   guest lane can add a RAM pool backed by host RAM. An exclusive request or
-   a lane that requires exclusive device access holds its devices whole.
-   Stamp the chosen device set and charge into the grant. [Memory model](memory-model.md)
-3. Estimate each pool from an exact-recipe raise after demonstrated memory
-   failure, then clean exact history, clean sibling history, declared
-   first-run size, the RAM family median or live reach. For an unknown
-   discrete GPU peak, compute reach separately for each candidate from its
-   measured free memory and the footprints of attempts that would release.
-   This fits a cold job to a card's usable bytes without an exclusive grant.
-   Siblings share
-   the base execution recipe, including the command, environment, model
-   snapshots, sidecars and isolation. Piece arguments and frozen inputs
-   belong in the exact key. The queue reconstructs sibling keys from
-   retained submissions when it opens. [Learning](memory-model.md#learning)
-4. On each host, use one compatible card when its capacity can hold the
-   device demand. A busy card keeps that width. A command that opts in can
-   split an oversized model evenly across the smallest fitting card set.
-   The device width, per-card charge and host charge are known before the
-   grant. [GPU placement ruling](../DECISIONS.md#gpu-placement-2026-12-09)
-5. Among routes in rank order, minimize expected completion time using wait,
-   setup and duration divided by success rate. A tie prefers an immediate
-   start, fewer conflicts with jobs that have one opening, a less scarce
-   machine, CPU work off GPU hosts, fewer cards, fewer missing input bytes,
-   fewer missing cache keys, a prepared
-   environment and a smaller host. Use an idle card before sharing one, unless
-   that stops ready work from starting now. Pack occupied hosts by tightest
-   fit before opening equivalent empty ones. [Placement objective](spec.md#24-placement-never-stuck-one-estimate-one-objective)
-
-A job with nothing to fetch is due to start when it is granted, so its end is
-known from the grant. If the worker's report is overdue, the end is unknown
-again. Room that a release just returned is due at the machine's next memory
-reading: a known wait to weigh, though no start uses it before then.
-
-For inputs with known sizes, estimate staging from the distinct bytes
-missing on each worker and its measured staging rate. Count an archive at
-its transfer size and reserve disk for expansion separately. Include
-checkpoint restore bytes. For incomplete manifests, use at least the known
-missing bytes and estimate any remainder from history. A known transfer
-without a measured rate has unknown setup time. Ephemeral attempts fetch
-every distinct input into private staging.
-
-Prepared environments can still take time to attach and start sidecars.
-Learn grant-to-start time minus staging separately for prepared and cold
-grants. Use accepted attempts on the same worker fingerprint first, then
-other workers on the same platform. With no launch history, a prepared
-route costs only staging and a cold route has unknown setup time.
-
-When only one machine can fit a waiting job, portable work there can
-yield if it fits on another eligible machine once room frees. Both checks
-include the CPU cores the machine lends, host memory and whether the model
-fits on a compatible card or a supported set of cards. A job that would
-restart from scratch yields only when the waiter saves more time than the
-restart loses: the run it discards, its setup, and its wait for room on
-another machine. After exact release,
-the displaced job leaves room for the job it yielded to, even if the
-displaced job queued first. Both start when they fit together. The queue
-recovers the waiter from the last stop order after a restart.
-[Scarce-host yield](../design-proposal.md#scarce-host-yield)
-
-## Waiting and release
-
-For a GPU job that shares its environment cache, the worker builds missing
-main and sidecar recipes by environment key before the job can get a grant.
-The ranked plan picks a compatible worker. A worker builds as many recipes
-side by side as it has free cores, uncommitted host RAM and disk room for,
-at background priority, so running jobs keep their speed. Jobs that need the
-same recipe share its build. If RAM or disk gets tight, the least
-urgent build stops first, reports why and waits for more room. If RAM
-is still short after that, all the others stop together. A job over
-its RAM estimate is stopped only if builds have not given back enough
-within five seconds. When a more urgent job lacks only disk that builds have
-reserved, as many of them stop as it needs. An isolated build that fills its
-volume gets a larger one and keeps what it installed. While the recipe builds, the job has no
-attempt, device charge or fence and cannot ask a running job to yield. A
-grant only opens cached recipes. If one has disappeared, the worker returns
-the grant so placement can try again.
-
-Job status names the worker and whether its environment is pending, building,
-ready or failed. `myce health` counts those waiting jobs by worker. Input
-staging, device qualification and attempt-private environments still run in
-the attempt because they depend on that attempt's inputs, device or custody.
-Ephemeral jobs with a verified public lock and read-only cache support on
-the target worker follow the same preparation path.
-
-A head fences the room it needs at its earliest estimated start only if the
-current readings show a fit after the required releases. A route that
-needs more usable memory waits for a capacity change. Backfill
-leaves that room available, fits within the forecast using a declared
-execution limit and known setup, or can release room through the move path.
-A movable borrower is resumable or explicitly preemptible and must still be
-eligible for planned stops. Once ordinary blockers clear, the head reclaims
-the borrowers and waits for their exact release. Releasing capacity can
-still admit disjoint work. Learned duration forecasts inform routing and the
-head's estimated start. If an attempt still holds room at its predicted
-finish, its finish time becomes unknown. A waiting job can then use a free
-peer, or keep its place and recheck at the next report. A backfill job's
-enforced wall limit supplies its own execution bound.
-
-Interactive work uses production's release path against lower tiers.
-Only production or higher-ranked work can preempt an interactive job. A
-competing batch job waits or uses another route, and disjoint work can
-share the same machine. The worker gives a preempted job its full stop
-grace after SIGTERM. For a job that does not save, that grace is one
-control window. [Interactive preemption ruling](../DECISIONS.md#interactive-preemption-2026-12-11)
-
-Every wait names who can clear it. A registered fleet with no statically
-compatible route returns an actionable submission error. Temporary
-occupancy, lending, health and room produce a wait. If a confirmed RAM stop
-or a kernel kill over its grant already showed a need at or above every
-compatible machine's hardware ceiling, the job fails with
-`memory_exceeds_fleet`. The idle ledger uses the same pool, core and device fit as placement, and retains the slots,
-opportunities and misses consumed by `myce health`.
+An exit can free cores before the next host reading, or other runnable
+work can take them. Ordinary CPU starts use measured idle cores. The worker
+takes a CPU-only reading over 200 ms and groups exits during the reading
+into one follow-up. The short reading can confirm room up to the regular
+sample’s credited capacity. Protected placements retain the existing exit
+credit.
 
 ## Stopping holders
 
@@ -248,16 +130,7 @@ evidence.
    through ordinary placement. This keeps a free card useful at the cost of
    another model load when the current batch is still busy.
 
-On main, worker-local stops can lack a durable start and `makeRoom` counts
-stopping holders without a cutoff. It dates the fence from each pass and can
-order multiple victims. Replace this with fixed stop forecasts and a claim
-that survives partial release. Cancel currently replaces the order and the
-worker and queue can derive different grace periods. Use the original worker
-deadline for escalation. Store the raw exit cause alongside the stop instead
-of deriving it from the order or taking the stop branch before reading the
-exit. Distinguish cap enforcement from kernel OOM and from a RAM-pressure move.
-Resident task accounting needs the batch coverage rule at both replica
-creation and planner admission. [#3012](https://github.com/1kuna/mycelium/pull/3012)
+These rules aren't all built. [#3034](https://github.com/1kuna/mycelium/issues/3034) lists what is missing.
 
 The same path handles mailbox drain, RAM pressure, preemption, rank reclaim,
 scarce-host yield, explicit yield, cancel, leave, owner

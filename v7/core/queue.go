@@ -28,27 +28,25 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/learn"
 	"mycelium/v7/localfs"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	DB            string          // SQLite path
-	Claim         *store.Claim    // of DB, which the caller holds until after Close; nil to claim it here
-	Shipping      *store.Shipping // sends commits to standbys; nil without any
-	Confirm       func() error    // returns once the standbys have every decision so far; nil without any
-	Clock         contract.Clock
-	Blobs         contract.Blobs                               // Stat outside the lock only
-	CheckInputs   func(context.Context, contract.Spec) []error // outside the lock only
-	Planner       contract.Planner
-	Watch         func(contract.Snapshot, contract.Plan)                         // sees each committed plan, under the lock; optional
+	DB          string          // SQLite path
+	Claim       *store.Claim    // of DB, which the caller holds until after Close; nil to claim it here
+	Shipping    *store.Shipping // sends commits to standbys; nil without any
+	Confirm     func() error    // returns once the standbys have every decision so far; nil without any
+	Clock       contract.Clock
+	Blobs       contract.Blobs                               // Stat outside the lock only
+	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
+	Planner     contract.Planner
+
 	Show          func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn         func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants      contract.VariantCompiler
-	RebuildFor    []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
-	RebuildOnly   []string // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Portability   contract.JobPortabilityFunc
 	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	TimeIsRight   func() bool                                          // whether other machines bear this one's clock out; not under the lock; nil without any
@@ -58,7 +56,7 @@ type Config struct {
 	StoreDemand   func() uint64                                        // atomic read of upload admission demand
 }
 
-// DefaultFileRetention is MY-47's 72 hours.
+// DefaultFileRetention is 72 hours.
 const DefaultFileRetention = 72 * time.Hour
 
 // Queue is the queue authority.
@@ -69,45 +67,45 @@ type Queue struct {
 	db    *store.DB
 	clock contract.Clock
 
-	mu           queueLock
-	pending      *txn                  // reserved write; only its machine fences are read during I/O
-	jobs         map[string]*store.Job // non-terminal jobs
-	variants     map[string][]contract.Variant
-	pieces       map[string]accepted           // live fan-out parent -> its succeeded pieces
-	specRefusals map[string]*contract.APIError // job -> why the variant compiler refuses its spec
-	attempts     map[string]*store.Attempt     // attempts not yet proven released
-	machines     map[string]*machine
-	exts         map[string]contract.Extension // by digest
-	latestExt    map[string]string             // extension name -> most recently registered digest
-	demand       demand
-	approvals    []contract.ParityApproval
-	policy       contract.Policy
-	policyDoc    store.PolicyDoc
-	usage        map[string]store.Use
-	obs          []contract.Observation // retained observations, oldest first
-	trials       []store.Trial          // form checks without a verdict yet
-	judging      atomic.Bool            // one comparison at a time, outside mu
-	// What private said of jobs others come from, in this pass and the one before.
-	privateJobs, privateBefore map[string]bool
-	learned                    *learn.State // observations folded when their records expired
-	estimator                  contract.Estimator
-	estAt                      int // len(obs) the estimator was built from
-	plan                       contract.Plan
-	standbySaves               map[string]*store.Checkpoint // copies that selected the current standby destinations
-	portAdvice                 plan.PortAdvice
-	fleet                      contract.FleetRelease
-	moved                      *contract.QueueMove // the replicated queue this one continues; set only while opening
-	following                  map[string]follower // machines still sending that queue's numbered rounds
-	openedAt                   time.Time
-	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
-	fence                      map[string]uint64 // file -> epoch of its last condemnation change
-	epoch                      uint64            // rises with every CondemnFiles call
-	aged                       agedClock
-	named                      map[string]bool // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep                      sync.Mutex      // serializes changes to the active file sweep
-	sweepBefore                time.Time       // index cutoff of the active sweep
-	dropped                    chan struct{}   // FilesDropped
-	olderNamed                 atomic.Bool     // nameOlderFiles is done
+	mu               queueLock
+	pending          *txn                  // reserved write; only its machine fences are read during I/O
+	jobs             map[string]*store.Job // non-terminal jobs
+	variants         map[string][]contract.Variant
+	pieces           map[string]accepted           // live fan-out parent -> its succeeded pieces
+	specRefusals     map[string]*contract.APIError // job -> why the variant compiler refuses its spec
+	attempts         map[string]*store.Attempt     // attempts not yet proven released
+	machines         map[string]*machine
+	exts             map[string]contract.Extension // by digest
+	latestExt        map[string]string             // extension name -> most recently registered digest
+	demand           demand
+	approvals        []contract.ParityApproval
+	policy           contract.Policy
+	policyDoc        store.PolicyDoc
+	usage            map[string]store.Use
+	obs              []contract.Observation // retained observations, oldest first
+	learned          *learn.State           // observations folded when their records expired
+	estimator        contract.Estimator
+	estAt            int // len(obs) the estimator was built from
+	plan             contract.Plan
+	standbySaves     map[string]*store.Checkpoint // copies that selected the current standby destinations
+	portAdvice       pour.PortAdvice
+	fleet            contract.FleetRelease
+	moved            *contract.QueueMove // the replicated queue this one continues; set only while opening
+	following        map[string]follower // machines still sending that queue's numbered rounds
+	openedAt         time.Time
+	condemned        map[string]bool   // files condemned by the last CondemnFiles call
+	fence            map[string]uint64 // file -> epoch of its last condemnation change
+	fileCheckMu      sync.Mutex        // guards fileChecks, acquired after mu when both are needed
+	fileChecks       map[uint64]int    // epoch -> in-flight checks
+	fileFenceHistory []fileFenceBatch  // retained condemnation changes, guarded by sweep
+	epoch            uint64            // rises with every CondemnFiles call
+	aged             agedClock
+	privateLogs      privateLogCleanup
+	named            map[string]bool // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep            sync.Mutex      // serializes changes to the active file sweep
+	sweepBefore      time.Time       // index cutoff of the active sweep
+	dropped          chan struct{}   // FilesDropped
+	olderNamed       atomic.Bool     // nameOlderFiles is done
 
 	// Only a first upload used by one chain of application saves can be
 	// reclaimed early. Any reuse, other owner, restore or restart opts out.
@@ -115,6 +113,8 @@ type Queue struct {
 	saveOnly map[string]time.Time // replaced saves awaiting a sweep
 
 	planPolicyRevision uint64
+	hostHolds          map[string]contract.HostHolds
+	holdsChanged       bool
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
 
 	capacitySpells map[projectSlot]time.Time // first observation of each project's open idle spell
@@ -130,10 +130,11 @@ type Queue struct {
 	closed   bool
 	wg       sync.WaitGroup
 
-	evmu     sync.Mutex
-	lastSeq  uint64
-	subs     map[*subscriber]bool // nil once the queue closes
-	retained retainedJobs
+	evmu          sync.Mutex
+	lastSeq       uint64
+	subs          map[*subscriber]bool // nil once the queue closes
+	retained      retainedJobs
+	reopenVersion atomic.Uint64 // advances before a decision can move a retained job to live
 }
 
 // A decision owns the writer from staging through publication.
@@ -221,6 +222,8 @@ type machine struct {
 	lost     bool
 	away     bool // see markAway
 
+	ramReading store.RAMReading // latest completed reading, even between writes of the fault record
+
 	unsized []contract.UnsizedRun // see contract.MachineView
 	setUp   map[string]time.Time  // the same
 	written map[contract.AttemptRef]written
@@ -254,7 +257,7 @@ func newQueue(cfg Config) (*Queue, error) {
 
 func queueImage(cfg Config) *Queue {
 	if cfg.Planner == nil {
-		cfg.Planner = plan.New()
+		cfg.Planner = pour.New()
 	}
 	return &Queue{
 		cfg: cfg, clock: cfg.Clock,
@@ -262,7 +265,7 @@ func queueImage(cfg Config) *Queue {
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
 		fresh: map[string]time.Time{}, saveOnly: map[string]time.Time{},
-		condemned: map[string]bool{}, fence: map[string]uint64{}, dropped: make(chan struct{}, 1),
+		condemned: map[string]bool{}, fence: map[string]uint64{}, fileChecks: map[uint64]int{}, dropped: make(chan struct{}, 1),
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
 }
@@ -329,14 +332,24 @@ func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
 	return q.db.Backup(ctx, path)
 }
 
-// resolveOpened decides every waiting consumer as the queue opens. A stage
-// imported, or written by an earlier build, whose producer has already
-// finished settles now instead of waiting on it for good.
+// RefreshBackup updates the private staging file from this run's previous pass.
+func (q *Queue) RefreshBackup(ctx context.Context, path string) (uint64, error) {
+	return q.db.RefreshBackup(ctx, path)
+}
+
+// resolveOpened settles work left waiting by an import or an earlier build.
 func (q *Queue) resolveOpened() error {
-	var waiting []string
+	var waiting, retiredTrials []string
 	rows := map[string]*store.Job{}
 	err := q.db.Read(func(tx *store.Tx) error {
 		for id, j := range q.jobs {
+			if j.Trial != nil && !j.State.Terminal() {
+				a := q.attempts[store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})]
+				if a == nil || !a.Executable() {
+					retiredTrials = append(retiredTrials, id)
+				}
+				continue
+			}
 			a := j.Spec.After
 			if !waitingForDependency(j) {
 				continue
@@ -350,14 +363,18 @@ func (q *Queue) resolveOpened() error {
 		}
 		return nil
 	})
-	if err != nil || len(waiting) == 0 {
+	if err != nil || len(waiting)+len(retiredTrials) == 0 {
 		return err
 	}
 	slices.Sort(waiting)
+	slices.Sort(retiredTrials)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.tx(func(w *txn) error {
 		w.rows = rows
+		for _, id := range retiredTrials {
+			q.finish(w, w.job(id), contract.StateCancelled, "", automaticChecksRemoved)
+		}
 		for _, id := range waiting {
 			w.walk(jobTask{ID: id, Op: resolveDependency})
 		}
@@ -366,7 +383,7 @@ func (q *Queue) resolveOpened() error {
 }
 
 // claimStateRoot writes the .myce-format marker into a new state root and
-// refuses a non-empty root without it (MY-03). The marker is synced before it
+// refuses a non-empty root without it. The marker is synced before it
 // gets its name: a power cut that left it empty would keep the queue closed.
 func claimStateRoot(dir, dbName string) error {
 	marker := filepath.Join(dir, ".myce-format")
@@ -401,6 +418,7 @@ func claimStateRoot(dir, dbName string) error {
 func (q *Queue) load(tx *store.Tx) error {
 	if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
 		j.MemoryRecipe = j.Spec.MemoryRecipe()
+		j.CheckoutMemoryRecipe = checkoutMemoryRecipe(j)
 		q.jobs[j.ID] = j
 		return nil
 	}); err != nil {
@@ -497,6 +515,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	}); err != nil {
 		return err
 	}
+	if err := q.loadUnsized(tx); err != nil {
+		return err
+	}
 	if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
 		environment.RestoreExtensionFiles(&e) // older registrations stored them once
 		q.exts[e.Digest] = e
@@ -516,7 +537,7 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Settings, learnedSetting, &q.learned); err != nil {
 		return err
 	}
-	if _, err := tx.Get(store.Settings, trialsSetting, &q.trials); err != nil {
+	if _, err := tx.Get(store.Settings, hostHoldsSetting, &q.hostHolds); err != nil {
 		return err
 	}
 	if err := q.loadObservations(tx); err != nil {
@@ -560,9 +581,7 @@ func (q *Queue) compile(id string, s contract.Spec) {
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
 	}
-	if len(q.rebuildFor()) == 0 && !q.runsRebuilt(id) {
-		v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
-	}
+	v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
 	q.variants[id] = v
 	delete(q.specRefusals, id)
 	if err != nil {
@@ -591,11 +610,15 @@ func (q *Queue) Close() error {
 	q.mu.Unlock()
 	q.wg.Wait()
 	q.evmu.Lock()
-	for s := range q.subs {
-		close(s.live)
-	}
+	subs := q.subs
 	q.subs = nil
 	q.evmu.Unlock()
+	for s := range subs {
+		s.stop()
+	}
+	for s := range subs {
+		<-s.done
+	}
 	return q.db.Close()
 }
 
@@ -621,15 +644,18 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
+	hostHolds       map[string]contract.HostHolds
 	frontier        *[]jobTask
 	q               *Queue
 	now             time.Time
+	baseSeq         uint64        // event cursor before this decision can become visible
+	installed       chan struct{} // allocated only when a view awaits publication
+	reopensJob      bool
 	jobs            map[string]*store.Job
 	before          map[string]contract.JobState
 	attempts        map[string]*store.Attempt
 	machines        map[string]*store.Machine
-	trials          []store.Trial // replaces q.trials when set
-	order           []string      // job IDs in first-touch order
+	order           []string // job IDs in first-touch order
 	extra           []func(*store.Tx) error
 	usage           map[string]store.Use
 	obs             []contract.Observation
@@ -638,7 +664,7 @@ type txn struct {
 	save            bool // accepting an application save
 	replaced        *store.Checkpoint
 	see             []contract.OwnedFile
-	drop            []contract.FileRef    // named by nobody from this write on
+	drop            []contract.FileRef    // requests early reclamation
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
@@ -684,9 +710,20 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 	if err != nil || w == nil {
 		return err
 	}
+	w.baseSeq = q.eventCursor()
+	for id, before := range w.before {
+		if before.Terminal() && !w.jobs[id].State.Terminal() {
+			w.reopensJob = true
+			q.reopenVersion.Add(1)
+			break
+		}
+	}
 	q.pending = w
 	q.mu.outside(func() { _, err = q.db.Write(w.persist) })
 	q.pending = nil
+	if w.installed != nil {
+		defer close(w.installed)
+	}
 	if err != nil {
 		return err
 	}
@@ -783,7 +820,7 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 && w.trials == nil {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 {
 		return nil, nil
 	}
 	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
@@ -851,16 +888,11 @@ func (w *txn) persist(tx *store.Tx) error {
 		}
 		w.upload = !found
 	}
+	if err := tx.DropFiles(w.now, w.drop...); err != nil {
+		return err
+	}
 	if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
-	}
-	if err := tx.DropFiles(w.drop...); err != nil {
-		return err
-	}
-	if w.trials != nil {
-		if err := tx.Put(store.Settings, trialsSetting, w.trials); err != nil {
-			return err
-		}
 	}
 	for _, fn := range w.extra {
 		if err := fn(tx); err != nil {
@@ -873,6 +905,10 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
+	if w.hostHolds != nil {
+		q.hostHolds = w.hostHolds
+		q.holdsChanged = true
+	}
 	// Only the save being replaced can pass eligibility to its successor.
 	// Unrelated saves may have exactly the same acceptance time.
 	carried := map[string]bool{}
@@ -956,6 +992,9 @@ func (w *txn) install() {
 	}
 	for id, m := range w.machines {
 		if mm := q.machines[id]; mm != nil {
+			if mm.rec.Session != m.Session {
+				mm.ramReading = store.RAMReading{}
+			}
 			mm.rec = *m
 		} else {
 			q.machines[id] = &machine{rec: *m}
@@ -967,9 +1006,6 @@ func (w *txn) install() {
 	}
 	for project, usage := range w.usage {
 		q.usage[project] = usage
-	}
-	if w.trials != nil {
-		q.trials = w.trials
 	}
 	q.obs = append(q.obs, w.obs...)
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {
@@ -983,32 +1019,47 @@ const unsizedKept = 256
 
 // noteUnsized remembers how a job of unknown size that ended here did.
 func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKey) {
-	if !guessed(a) || was == nil || was.EndedAt != nil || a.EndedAt == nil || a.StartedAt == nil {
+	if was == nil || was.EndedAt != nil {
 		return
+	}
+	run, ok := unsizedRun(a)
+	if !ok {
+		return
+	}
+	run.Work = work()
+	// A new slice each time: a plan may still read the old one.
+	m.unsized = slices.Concat(m.unsized, []contract.UnsizedRun{run})
+	keepRecentUnsized(m)
+}
+
+func unsizedRun(a *store.Attempt) (contract.UnsizedRun, bool) {
+	probeSucceeded := a.MemorySources["ram"] == contract.MemoryRAMProbe && a.Outcome == contract.OutcomeAccepted
+	if !guessed(a) && !probeSucceeded || a.EndedAt == nil || a.StartedAt == nil {
+		return contract.UnsizedRun{}, false
 	}
 	code := ""
 	if a.Cause != nil {
 		code = a.Cause.Code
 	}
-	run := contract.UnsizedRun{Work: work(), Start: *a.StartedAt, End: *a.EndedAt, RAM: max(a.PeakSamples["ram"], a.Peaks["ram"].Bytes),
+	run := contract.UnsizedRun{Start: *a.StartedAt, End: *a.EndedAt, RAM: max(a.PeakSamples["ram"], a.Peaks["ram"].Bytes),
+		CPU: a.Target.Platform == "cpu" && len(a.Devices) == 0,
 		Over: a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory ||
 			code == "memory_killed" || code == contract.CauseMemoryOverExpected || code == contract.CauseMemoryHeadroom}
 	run.Well = !run.Over && (a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault)
-	// A new slice each time: a plan may still read the old one.
-	m.unsized = append(slices.Clone(m.unsized[max(0, len(m.unsized)+1-unsizedKept):]), run)
+	return run, true
 }
 
-// noteSetUp remembers that a command began in the environment of v, set up here
-// for it. That shows this machine can set it up, and a short job ends before any
-// plan sees it. An environment that was ready already would show nothing.
-func (m *machine) noteSetUp(v *contract.Variant, now time.Time) {
-	if v.Environment == nil {
+// noteSetUp remembers a successful build, including setup for a short job
+// that may already have ended when the next plan sees it. A cached recipe
+// does not count as a successful build.
+func (m *machine) noteSetUp(recipe string, now time.Time) {
+	if recipe == "" {
 		return
 	}
 	// A new map each time: a plan may still read the old one.
-	kept := map[string]time.Time{v.Environment.Key: now}
+	kept := map[string]time.Time{recipe: now}
 	for key, at := range m.setUp {
-		if key != v.Environment.Key && now.Sub(at) < contract.SetupDisproves {
+		if key != recipe && now.Sub(at) < contract.SetupDisproves {
 			kept[key] = at
 		}
 	}
@@ -1045,6 +1096,8 @@ type subscriber struct {
 	live    chan store.Commit
 	behind  chan struct{} // capacity 1
 	lagging bool          // guarded by evmu: the publisher skips this reader
+	stop    context.CancelFunc
+	done    chan struct{}
 }
 
 // publish runs on the writer after each commit. It never blocks: a reader
@@ -1082,23 +1135,32 @@ func (q *Queue) publish(c store.Commit) {
 // EventSequence captures the current stream position without loading a view.
 func (q *Queue) EventSequence() uint64 { return q.db.Seq() }
 
+func (q *Queue) eventCursor() uint64 {
+	q.evmu.Lock()
+	defer q.evmu.Unlock()
+	return q.lastSeq
+}
+
 // Events delivers committed changes after seq, in order and without gaps.
 // A reader that falls behind continues from the change log, so a slow
 // reader never loses its stream. The channel closes when ctx ends or the
 // queue closes.
 func (q *Queue) Events(ctx context.Context, after uint64) (contract.EventStream, error) {
-	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1)}
 	q.evmu.Lock()
 	if q.subs == nil {
 		q.evmu.Unlock()
 		return contract.EventStream{}, apiErr(503, "status_unavailable", "the queue is stopping, retry the subscription")
 	}
+	ctx, stop := context.WithCancel(ctx)
+	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1), stop: stop, done: make(chan struct{})}
 	upTo := q.lastSeq
 	q.subs[s] = true
 	q.evmu.Unlock()
 	out := make(chan contract.Event, 64)
 	ended := make(chan error, 1)
 	go func() {
+		defer close(s.done)
+		defer stop()
 		defer close(out)
 		defer close(ended)
 		defer func() {
@@ -1129,10 +1191,7 @@ func (q *Queue) Events(ctx context.Context, after uint64) (contract.EventStream,
 				after = upTo
 			}
 			select {
-			case c, ok := <-s.live:
-				if !ok {
-					return
-				}
+			case c := <-s.live:
 				if c.Seq > after && !send(c) {
 					return
 				}

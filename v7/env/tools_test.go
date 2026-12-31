@@ -82,14 +82,14 @@ func TestNativeCompilerOutsideServicePath(t *testing.T) {
 		if revision == "" || job["PATH"] != joinPath(service, bin) || !strings.HasPrefix(job["LD_LIBRARY_PATH"], sdk) {
 			t.Fatalf("%s missing at launch: %v", name, job)
 		}
-		if probe.PathConflict(job["PATH"], tools.Names) != "" || probe.PathConflict(service, tools.Names) != name {
+		if probe.PathConflict(job["PATH"], tools.Names, nil) != "" || probe.PathConflict(service, tools.Names, nil) != name {
 			t.Fatal("expected only the activated PATH to match inventory")
 		}
 		shadow := t.TempDir()
 		if err := os.WriteFile(filepath.Join(shadow, hostTools[name]), []byte("other tool"), 0755); err != nil {
 			t.Fatal(err)
 		}
-		if probe.PathConflict(joinPath(shadow, job["PATH"]), tools.Names) != hostTools[name] {
+		if probe.PathConflict(joinPath(shadow, job["PATH"]), tools.Names, nil) != hostTools[name] {
 			t.Fatal("the job could change the compiler's host tools")
 		}
 		if name == "icpx" {

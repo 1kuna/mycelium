@@ -130,14 +130,18 @@ func putCleanupReport(reports map[string]contract.EnvironmentPreparation, key st
 	return reports
 }
 
-// The folder an earlier worker process left behind. Its memory is already in the
-// host reading, so it holds back no other work.
+// These stops still hold their original reservation or are already in the host
+// reading. The cleanup report does not reserve their memory a second time.
 func putLeftoverReport(reports map[string]contract.EnvironmentPreparation, l env.Leftover, now time.Time) map[string]contract.EnvironmentPreparation {
 	if reports == nil {
 		reports = make(map[string]contract.EnvironmentPreparation)
 	}
-	reports["leftover/"+l.Name] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, Detail: l.Reason, CleanupElapsed: now.Sub(l.Since),
-		Cause: &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: l.Reason}}
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseBuildCleanup, Reason: l.Reason}
+	if l.NeedsOperator {
+		cause.DetailCode = contract.BuildCleanupStopFailed
+	}
+	reports["leftover/"+l.Name] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding,
+		Detail: l.Reason, CleanupElapsed: now.Sub(l.Since), Cause: cause}
 	return reports
 }
 
@@ -236,7 +240,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	w.mu.Lock()
 	first := p.share
 	w.mu.Unlock()
-	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000, Share: first, BuildReceipt: receipt,
+	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000, Share: first, BuildReceipt: receipt, PrivateOutput: !p.logs,
 		PrepareStep: func(spec *contract.ProcessSpec) func() {
 			w.mu.Lock()
 			share := p.share
@@ -275,9 +279,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		},
 	})
 	finished := w.clock.Now()
-	if err == nil {
-		w.cfg.Envs.Release(act.ReleaseKey())
-	}
+	w.cfg.Envs.Release(act.HeldKeys...)
 	var reported *contract.Cause
 	w.mu.Lock()
 	var pending *env.BuildCleanupPending
@@ -402,7 +404,11 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		}()
 	}
 	if reported != nil {
-		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, environmentErrorText(err))
+		detail := ""
+		if p.logs {
+			detail = environmentErrorText(err)
+		}
+		log.Printf("worker: environment %.12q: %s: %s; error: %.1024q", p.key, reported.DetailCode, reported.Reason, detail)
 	}
 	w.poke()
 }

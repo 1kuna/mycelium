@@ -25,7 +25,7 @@ import (
 	"mycelium/v7/localfs"
 )
 
-// Stager copies an attempt's inputs to this machine's disk first (MY-36),
+// Stager copies an attempt's inputs to this machine's disk first,
 // through a cache shared by every attempt on the machine. Layout under the
 // cache root:
 //
@@ -34,6 +34,7 @@ import (
 //	trees/ID       a verified tree: an unpacked archive, a manifest tree, a
 //	               model snapshot (ID is its content identity, see the keys)
 //	uses/KEY/...   one record per attempt folder reading the entry
+//	tmp/partial/ID     unpublished snapshot bytes, evictable under the tree lock
 //	tmp/           entries being built; they appear whole or not at all
 //
 // Every entry is keyed by content identity, so the same bytes are fetched
@@ -949,7 +950,7 @@ func (s *Stager) installFile(ctx context.Context, ref contract.FileRef, path str
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
+	defer os.RemoveAll(work)
 	tmp := filepath.Join(work, "data")
 	if err := fetch(withLanding(ctx, hold, bytes), tmp); err != nil {
 		return err
@@ -1046,6 +1047,62 @@ type cachedTransfer struct {
 	s *Stager
 }
 
+// retainCheckpoint admits the accepted file as ordinary cache content.
+// Move into private staging before hashing so the attempt no longer names
+// the file. Failed verification or a crash can only lose a local copy.
+func (s *Stager) retainCheckpoint(ctx context.Context, dir, name string, ref contract.FileRef, uid int) {
+	src, err := confine.Open(dir, name)
+	if err != nil {
+		return
+	}
+	defer src.Close()
+	before, err := src.Stat()
+	// Renaming into the cache cannot apply the destination directory's
+	// inherited ACL. In particular, never retain a pooled job UID's file.
+	if err != nil || !localfs.OwnedBy(before, uid) || localfs.LinkedInode(before) != nil {
+		return
+	}
+	s.staging.RLock()
+	defer s.staging.RUnlock()
+	key := contract.FileKey(ref)
+	lock := s.keyLock(key)
+	if !lock.TryAcquire(1) {
+		return
+	}
+	defer lock.Release(1)
+	dest := filepath.Join(s.root, key)
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		return // leave an existing entry to normal cache verification
+	}
+	_ = s.installFile(WithBackground(ctx), ref, dest, func(ctx context.Context, tmp string) error {
+		if err := confine.Move(dir, name, tmp); err != nil {
+			return err
+		}
+		f, err := confine.Open(filepath.Dir(tmp), filepath.Base(tmp))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(before, info) || !localfs.OwnedBy(info, uid) ||
+			info.Size() != ref.SizeBytes || localfs.LinkedInode(info) != nil {
+			return ErrIntegrity
+		}
+		got, err := hashContent(contextReader{ctx, f})
+		if err != nil {
+			return err
+		}
+		if got.SHA256 != ref.SHA256 {
+			return ErrIntegrity
+		}
+		touch(tmp)
+		return nil
+	})
+}
+
 // place gives dest its own copy of ref: from the cache if that has it, otherwise
 // straight from the queue. What isn't there yet doesn't go in, as the job has
 // room for its own copy only.
@@ -1071,16 +1128,38 @@ func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest stri
 		return false
 	}
 	defer os.RemoveAll(reader)
+	shared := s.inUse(key)
 	if s.use(key, reader) != nil {
 		return false
 	}
-	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(ctx, path, dest, 0o600) != nil {
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok {
 		return false
 	}
-	touch(path)
+	if !shared && runtime.GOOS != "windows" && moveCached(path, dest) {
+		s.chunks.remove(ref.SHA256)
+		s.evictions.Add(1)
+		if os.Chmod(dest, 0o600) != nil {
+			_ = os.Remove(dest)
+			return false
+		}
+	} else if placeCopy(ctx, path, dest, 0o600) == nil {
+		touch(path)
+	} else {
+		return false
+	}
 	s.moved.hits.Add(1)
 	s.read(ctx, key, 0, uint64(ref.SizeBytes))
 	return true
+}
+
+// moveCached consumes a cache entry nobody is using. Kept or otherwise
+// linked files must leave the cache and the attempt with independent data.
+func moveCached(path, dest string) bool {
+	info, err := os.Stat(path)
+	if err != nil || localfs.LinkedInode(info) != nil {
+		return false
+	}
+	return os.MkdirAll(filepath.Dir(dest), 0o755) == nil && os.Rename(path, dest) == nil
 }
 
 // tree returns the cached tree for key, building it on a miss. bytes is
@@ -1152,6 +1231,9 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if err := os.Rename(tmp, path); err != nil {
 		return "", 0, err
 	}
+	if !s.private {
+		os.RemoveAll(filepath.Join(s.root, "tmp", "partial", filepath.Base(key)))
+	}
 	s.read(ctx, key, time.Since(start), n)
 	return path, n, nil
 }
@@ -1169,6 +1251,10 @@ func (s *Stager) PruneStaging() error {
 		return err
 	}
 	for _, entry := range entries {
+		// The partial directory is shared with adjacent releases.
+		if entry.IsDir() && entry.Name() == "partial" {
+			continue
+		}
 		err = errors.Join(err, os.RemoveAll(filepath.Join(root, entry.Name())))
 	}
 	return err
@@ -1226,7 +1312,7 @@ func (s *Stager) inUse(key string) bool {
 // Entries lists the cache for the sweep.
 func (s *Stager) Entries() []contract.CacheEntry {
 	var out []contract.CacheEntry
-	for _, kind := range []string{"files", "trees"} {
+	for _, kind := range []string{"files", "trees", "tmp/partial"} {
 		items, _ := os.ReadDir(filepath.Join(s.root, kind))
 		for _, item := range items {
 			key := kind + "/" + item.Name()
@@ -1241,13 +1327,18 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			if item.IsDir() {
 				bytes = treeBytes(filepath.Join(s.root, key))
 			}
-			lock := s.keyLock(key)
+			lockKey, protection := key, ""
+			if kind == "tmp/partial" {
+				lockKey = "trees/" + item.Name()
+				protection = lockKey
+			}
+			lock := s.keyLock(lockKey)
 			inUse := true
 			if lock.TryAcquire(1) {
-				inUse = s.inUse(key)
+				inUse = kind != "tmp/partial" && s.inUse(key)
 				lock.Release(1)
 			}
-			out = append(out, contract.CacheEntry{Key: key, Volume: s.root, Bytes: bytes, InUse: inUse, LastUsed: info.ModTime()})
+			out = append(out, contract.CacheEntry{Key: key, ProtectionKey: protection, Volume: s.root, Bytes: bytes, InUse: inUse, LastUsed: info.ModTime()})
 		}
 	}
 	return out
@@ -1264,16 +1355,22 @@ func (s *Stager) RemoveIfUnchanged(ctx context.Context, entry contract.CacheEntr
 }
 
 func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.CacheEntry) (bool, error) {
-	kind, name, _ := strings.Cut(key, "/")
-	if kind != "files" && kind != "trees" || !validSHA(name) {
+	kind, name := path.Split(key)
+	kind = strings.TrimSuffix(kind, "/")
+	if kind != "files" && kind != "trees" && kind != "tmp/partial" || !validSHA(name) {
 		return false, errors.New("not a cache entry")
 	}
-	lock := s.keyLock(key)
+	lockKey, protection := key, ""
+	if kind == "tmp/partial" {
+		lockKey = "trees/" + name
+		protection = lockKey
+	}
+	lock := s.keyLock(lockKey)
 	if !lock.TryAcquire(1) {
 		return false, errors.New("cache entry is in use")
 	}
 	defer lock.Release(1)
-	if s.inUse(key) {
+	if kind != "tmp/partial" && s.inUse(key) {
 		return false, errors.New("cache entry is in use")
 	}
 	if entry != nil {
@@ -1281,7 +1378,7 @@ func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.Cac
 		if err != nil {
 			return false, err
 		}
-		if entry.Volume != s.root || entry.ProtectionKey != "" || entry.InUse || !entry.LastUsed.Equal(info.ModTime()) || !info.IsDir() && entry.Bytes != uint64(info.Size()) {
+		if entry.Volume != s.root || entry.ProtectionKey != protection || entry.InUse || !entry.LastUsed.Equal(info.ModTime()) || !info.IsDir() && entry.Bytes != uint64(info.Size()) {
 			return false, nil
 		}
 		if err := ctx.Err(); err != nil {

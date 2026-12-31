@@ -15,7 +15,8 @@ job and it runs on whichever of your machines is free and has the right hardware
 ## Quick start
 
 Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.26.7+ on macOS or
-Linux. No GPU needed: the GPUs are pretend, but the jobs really run.
+Linux. On macOS, install the Xcode command-line tools first (`xcode-select --install`
+if you don't have them). No GPU needed: the GPUs are pretend, but the jobs really run.
 
 ```sh
 git clone https://github.com/1kuna/mycelium.git
@@ -31,7 +32,7 @@ You should see this (job IDs, state changes, warnings and timestamps vary):
 Mycelium dev: temporary local queue · 2 fake workers · stops when the command exits
 hello from CPU
 Submitted fake-GPU job <job-id>
-<job-id> succeeded
+<job-id> succeeded. Outputs verified: 1 file(s) in quickstart-result
 Verified quickstart-result/result.txt
 hello from Mycelium
 ```
@@ -46,8 +47,8 @@ everything down. The last line is the downloaded result.
   without picking the machine yourself.
 - **Put idle computers to work:** builds, tests, simulations, rendering, data
   processing, model runs and training.
-- **Keep the computers you use responsive.** Mark a machine as in daily use and
-  it only takes work while you're away.
+- **Lend personal computers by switch.** They can take work while lending is
+  set to On, even while you use them.
 - **Pick up where a job left off.** Jobs that save checkpoints can stop and
   resume, even on another machine.
 - **Use what you have:** Nvidia, Intel or Apple GPUs, or just CPUs, on Linux
@@ -55,10 +56,7 @@ everything down. The last line is the downloaded result.
 
 ## How it works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg">
-  <img alt="Your machines (a desktop, a mini PC, a laptop and a server) join one Mycelium. Each job you send goes to a free machine with the right hardware." src="docs/assets/how-it-works.svg">
-</picture>
+<img alt="Your machines (a desktop, a mini PC, a laptop and a server) join one Mycelium. Each job you send goes to a free machine with the right hardware." src="docs/assets/how-it-works.svg">
 
 One machine that stays on is the hub. It runs the queue: one Go binary and one SQLite file.
 Each participating machine runs a worker that reports its CPU, memory and GPUs
@@ -81,7 +79,7 @@ with one computer that stays on, in the folder where you built `myce`:
 ./myce install queue
 ./myce install worker
 ./myce status
-./myce run --portable=false -- echo hello
+./myce run --portable=false --wait -- echo hello
 ```
 
 The first two commands install the queue and a worker as background services
@@ -91,6 +89,14 @@ runs jobs), and the job prints `hello`. On Linux they keep running after you log
 out; if this computer doesn't allow that, install prints the one command that
 does. To remove everything, run `./myce uninstall`, then
 `./myce uninstall --role queue`, which also deletes the queue's jobs.
+
+On Linux without a user service manager, add `--foreground` to each install
+command. Start the queue and worker in separate terminals with the commands
+each install prints. Keep those terminals open while the hub is in use.
+
+To update this installation, follow [the source upgrade steps](docs/operations.md#update-a-single-hub-built-from-source).
+
+Third-party notices ship with releases and are available via `myce version --licenses`.
 
 ### Add a computer
 
@@ -119,11 +125,12 @@ devices on your local network, click Allow. The line gets `myce` from your
 hub, not from the internet, and works only with your hub's key. The new computer
 needs `curl`, which Macs and most Linux systems have, and nothing else.
 
-Your hub hands out the program it runs itself, so this works between computers of
-the same kind (two Macs, or two Linux computers with the same type of processor).
-For another kind, the line prints how to build it there. A hub that runs a
-[signed release](docs/operations.md#deploy-a-v7-hotfix) hands out every kind in
-that release.
+If the hub lists several network addresses, rerun `./myce attach --address HOST`
+with the address the new computer can reach.
+
+For a mix of Linux x86-64, Linux ARM64 and Apple Silicon Macs, prepare the
+[hub programs from source](docs/operations.md#build-for-a-mix-of-computers)
+once before adding your first computer. Every newcomer uses the same attach line.
 
 To take a computer out, run `~/.local/bin/myce uninstall` on it, or
 `./myce detach NAME` on the hub if it is gone.
@@ -147,6 +154,9 @@ The agent installs the hub, adds each machine, checks that each one shows up,
 and runs a test job. The computers need to share a local network. A shared
 network drive is optional.
 
+If a worker also runs your coding agents, [mark it as an agent host](docs/operations.md#shared-orchestration-hosts)
+to send ordinary jobs elsewhere first.
+
 <a id="how-ready-it-is"></a>
 
 ## Supported systems
@@ -166,8 +176,8 @@ lists supported scope and deferred work.
 - [Agent skill](skills/mycelium/SKILL.md): how a project's agents use Mycelium;
   `myce skill install` installs the copy matching your `myce` release
 
-[`examples/`](examples) has callers, scenarios and a starter extension, and
-[`env/`](env) has environment recipes.
+[`examples/`](examples) has the quick start, and
+[`docs/examples/run-anywhere/`](docs/examples/run-anywhere) is a complete small project.
 
 ## License
 

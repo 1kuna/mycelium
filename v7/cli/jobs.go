@@ -19,6 +19,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
+	"github.com/dustin/go-humanize"
 
 	"mycelium/v7/author"
 	"mycelium/v7/client"
@@ -30,8 +33,8 @@ import (
 func status(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "status")
 	asJSON := f.Bool("json", false, "print the queue's status document")
-	history := f.Bool("history", false, "print retained evidence as JSON")
-	sections := f.String("sections", "", "print these status sections as JSON (jobs, machines, alerts, idle, usage, storage)")
+	history := f.Bool("history", false, "print full fleet status or one job's event ledger as JSON")
+	sections := f.String("sections", "", "select status sections as JSON (jobs, machines, health, alerts, work, idle, usage, storage, diagnostics)")
 	project := f.String("project", "", "print one short report of this project's retained jobs: counts, then what failed or stalled")
 	since := f.Duration("since", 0, "with --project, only jobs submitted within this long")
 	if err := parseMixed(f, args); err != nil {
@@ -162,6 +165,11 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
 			}
+			for _, notice := range j.CheckpointNotices {
+				if _, err := fmt.Fprintln(s.out, notice); err != nil {
+					return err
+				}
+			}
 			if j.State == contract.StateFailed && j.ExitCode != nil && *j.ExitCode > 0 && j.Next == "" {
 				if _, err := fmt.Fprintln(s.out, explain(ctx, c, j, statusBytes/len(ids))); err != nil {
 					return err
@@ -173,14 +181,6 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 			}
 			if !j.State.Terminal() {
 				open = append(open, j.ID)
-			}
-			// Placement advice is for a look at one job that has no machine yet, and
-			// statusLine already printed comparisons in the variant advice.
-			if len(ids) == 1 && j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
-				j.Portability.Comparisons = nil
-				if err := printPortability(s.out, j.Portability); err != nil {
-					return err
-				}
 			}
 		}
 	}
@@ -301,7 +301,11 @@ func groupLines(rows []outcome, groups, names int, rest string) []string {
 	ids := map[string][]string{}
 	var order []string
 	for _, r := range rows {
-		text := strings.ReplaceAll(r.text, r.id, "JOB_ID")
+		text := r.text
+		// Multi-line reports contain literal log text and copyable commands.
+		if !strings.Contains(text, "\n") {
+			text = strings.ReplaceAll(text, r.id, "JOB_ID")
+		}
 		if ids[text] == nil {
 			order = append(order, text)
 		}
@@ -330,27 +334,34 @@ func groupLines(rows []outcome, groups, names int, rest string) []string {
 	return lines
 }
 
-// jobHistory reads through the first page's high-water mark, so a busy job
-// cannot keep moving the end of the history while the CLI is reading it.
 func jobHistory(ctx context.Context, out io.Writer, c *client.Client, path string) error {
+	history, err := readJobHistory(ctx, c, path)
+	if err != nil {
+		return err
+	}
+	return printJSON(out, history)
+}
+
+// readJobHistory reads through the first page's high-water mark.
+func readJobHistory(ctx context.Context, c *client.Client, path string) (contract.LedgerPage, error) {
 	var history contract.LedgerPage
 	if err := c.Call(ctx, http.MethodGet, path, nil, &history); err != nil {
-		return err
+		return history, err
 	}
 	q := url.Values{"high_water": {strconv.Itoa(history.HighWater)}}
 	for history.HasMore {
 		q.Set("after", strconv.Itoa(history.Next))
 		var next contract.LedgerPage
 		if err := c.Call(ctx, http.MethodGet, path+"?"+q.Encode(), nil, &next); err != nil {
-			return err
+			return history, err
 		}
 		if next.Next <= history.Next && next.HasMore {
-			return errors.New("job history pagination did not advance")
+			return history, errors.New("job history pagination did not advance")
 		}
 		history.Entries = append(history.Entries, next.Entries...)
 		history.Next, history.HasMore = next.Next, next.HasMore
 	}
-	return printJSON(out, history)
+	return history, nil
 }
 
 // printLocal adds this machine's view (local.{queue,host}) to the status
@@ -368,19 +379,57 @@ func printLocal(w io.Writer, raw []byte, queue, config string) error {
 	return printJSON(w, doc)
 }
 
+// A single job can get many revisions while waiting for the same resources.
+type waitProgress struct{ waiting, running, announced bool }
+
+func (p *waitProgress) show(out io.Writer, w contract.WaitState) {
+	if w.State == contract.StateRunning && w.StartedAt != nil {
+		if !p.running {
+			p.running = true
+			p.line(out, w.ID+" running")
+		}
+		return
+	}
+	if p.waiting || w.State.Terminal() || len(waitActions(w)) > 0 {
+		return
+	}
+	p.waiting = true
+	state := displayState(w.State)
+	if w.State == contract.StateRunning {
+		state = "starting"
+	}
+	if w.Hold != nil && w.Hold.Code != "" {
+		state += " (" + w.Hold.Code + ")"
+	}
+	p.line(out, w.ID+" "+state)
+}
+
+func (p *waitProgress) line(out io.Writer, state string) error {
+	if !p.announced {
+		p.announced = true
+		state += ". " + waitPromise
+	}
+	_, err := fmt.Fprintln(out, state)
+	return err
+}
+
 var errWaitTimeout = errors.New("wait timed out; jobs continue")
+
+const waitPromise = "This command reports the outcome when ready."
+const waitNotice = "Waiting. " + waitPromise + "\n"
 
 // wait is the one way to wait. Exit codes: 0 succeeded, 1 failed or
 // cancelled, 2 usage or API error, 3 timeout, 4 interrupted, 5 action needed. Jobs keep
 // running whenever wait stops.
 func wait(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "wait")
-	timeout := f.Duration("timeout", 0, "maximum wait (jobs continue)")
-	summary := f.Bool("summary", false, "print compact outcome counts without command output")
-	verbose := f.Bool("verbose", false, "follow status and retry notices, including through holds")
+	timeout := f.Duration("timeout", 0, "maximum wait, including downloads (default: no time limit)")
+	summary := f.Bool("summary", false, "for several job IDs, print totals with details only for failures")
+	verbose := f.Bool("verbose", false, "show state and retry notices; keep waiting through holds")
 	outDir := f.String("out", "", "fetch verified results from succeeded jobs into DIR")
 	f.Usage = func() {
 		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--out DIR] [--summary | --verbose] [--timeout DURATION]")
+		fmt.Fprintln(s.err, "Wait once for results or a hold that needs attention. You can run this in the background.")
 		fmt.Fprintln(s.err, "Exit codes: 0 succeeded, 1 failed or cancelled, 2 usage, API or download error, 3 timeout, 4 interrupted, 5 action needed.")
 		f.PrintDefaults()
 	}
@@ -396,6 +445,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	if *summary && *verbose {
 		return fail(2, "--summary and --verbose cannot be combined")
 	}
+	compact := *summary && f.NArg() > 1
 	if *timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeoutCause(ctx, *timeout, errWaitTimeout)
@@ -409,7 +459,11 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		return &exitError{2, err}
 	}
 	var succeeded []string
+	resultFiles := map[string]*contract.WaitResultFiles{}
 	var ended []outcome
+	var endStates []contract.WaitState
+	var overflow string
+	var progress waitProgress
 	open := map[string]contract.WaitState{}
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		if open[w.ID] = w; w.State.Terminal() {
@@ -418,50 +472,59 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
+			if *outDir == "" && w.ResultFiles != nil {
+				resultFiles[w.ID] = w.ResultFiles
+			}
 		case contract.StateFailed, contract.StateCancelled:
+			endStates = append(endStates, w)
 			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
+		}
+		if !*verbose {
+			if f.NArg() == 1 {
+				progress.show(s.err, w)
+			} else if !progress.announced && !w.State.Terminal() && w.Stall == nil && len(waitActions(w)) == 0 {
+				progress.announced = true
+				fmt.Fprint(s.err, waitNotice)
+			}
 		}
 		if !*verbose || !changed {
 			return nil
 		}
-		out := s.err
-		if w.State.Terminal() {
-			out = s.out
+		if !w.State.Terminal() {
+			return progress.line(s.err, detailedWait(w))
 		}
-		_, err := fmt.Fprintln(out, waitLine(w))
+		_, err := fmt.Fprintln(s.out, detailedWait(w))
 		return err
 	})
-	if !*verbose && !*summary && context.Cause(ctx) == nil {
-		ended = explainAll(ctx, c, ended)
-	}
-	failures := outcomeLines(ended)
 	var action *waitIntervention
 	switch {
-	case errors.Is(context.Cause(ctx), errWaitTimeout):
-		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open)))
-	case ctx.Err() != nil:
-		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open)))
+	case err != nil && errors.Is(context.Cause(ctx), errWaitTimeout):
+		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open), waitAgain(f)))
+	case err != nil && ctx.Err() != nil:
+		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open), waitAgain(f)))
 	case errors.As(err, &action):
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
 		}
+		details, overflow := explainAll(ctx, c, ended, endStates)
+		failures := append(outcomeLines(details), overflow)
 		stalled := ""
 		if action.stalled > 0 {
 			stalled = fmt.Sprintf(", %d stalled", action.stalled)
 		}
 		return fail(5, "%d succeeded, %d failed or cancelled%s so far. %s",
-			len(succeeded), len(ended), stalled, clauses("\n", action.Error(), strings.Join(failures, "\n")))
+			len(succeeded), len(ended), stalled, clauses("\n", action.Error(), clauses("\n", failures...)))
 	case err != nil:
 		return &exitError{2, fmt.Errorf("wait: %w", err)}
 	}
 
-	outcome := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
-	if !*summary && len(succeeded) == 1 && !failed && f.NArg() == 1 {
-		outcome = succeeded[0] + " succeeded"
+	verdict := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
+	if len(succeeded) == 1 && !failed && f.NArg() == 1 {
+		verdict = succeeded[0] + " succeeded"
 	}
-	if !*summary && !*verbose && *outDir == "" {
-		outcome = withOutput(ctx, c, outcome, succeeded, f.NArg() == 1)
-	}
+	outcome := verdict
+	sources := author.JobSources(f.Args())
+	retrieving := *outDir != "" && len(succeeded) > 0
 	var downloadErrors []string
 	if *outDir != "" {
 		var files int
@@ -479,22 +542,22 @@ func wait(ctx context.Context, s stdio, args []string) error {
 				break
 			}
 		}
-		if f.NArg() > 1 && !*summary && !*verbose && !failed && len(downloadErrors) == 0 {
+		if f.NArg() > 1 && !compact && !*verbose && !failed && len(downloadErrors) == 0 {
 			outcome = fmt.Sprintf("%d succeeded. Verified %d %s.", len(succeeded), files, plural(files, "file"))
 		} else {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
-	sources := author.JobSources(f.Args())
 	for _, line := range sourceLines(f.Args(), sources) {
 		fmt.Fprintln(s.err, line)
 	}
 	for _, id := range f.Args() {
-		if ctx.Err() != nil {
-			break
-		}
 		if *outDir != "" || !sources[id].Returns {
 			continue
+		}
+		retrieving = true
+		if ctx.Err() != nil {
+			break
 		}
 		var note string
 		j, err := c.Job(ctx, id, "")
@@ -511,10 +574,40 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	switch {
-	case errors.Is(context.Cause(ctx), errWaitTimeout):
-		return &exitError{3, errWaitTimeout}
-	case ctx.Err() != nil:
-		return fail(4, "wait interrupted during output retrieval; repeat the wait with the same IDs")
+	case retrieving && errors.Is(context.Cause(ctx), errWaitTimeout):
+		return fail(3, "%s\nwait timed out during output retrieval\n%s", verdict, waitAgain(f))
+	case retrieving && ctx.Err() != nil:
+		return fail(4, "%s\nwait interrupted during output retrieval\n%s", verdict, waitAgain(f))
+	}
+	// Once the jobs and file transfers settle, log readback is best effort.
+	if !*verbose && ctx.Err() == nil {
+		ended, overflow = explainAll(ctx, c, ended, endStates)
+		if !compact && *outDir == "" {
+			outcome = withOutput(ctx, c, s.err, outcome, succeeded, f.NArg() == 1)
+		}
+	}
+	if f.NArg() <= contract.WaitResultDetailsLimit {
+		for _, id := range succeeded {
+			if !sources[id].Returns {
+				showResultFiles(s.err, id, resultFiles[id])
+			}
+		}
+	} else if len(resultFiles) > 0 {
+		retained := false
+		for _, files := range resultFiles {
+			retained = retained || !files.Expired
+		}
+		if retained {
+			fmt.Fprintln(s.err, "To fetch retained files, repeat the wait with --out DIR.")
+		} else {
+			fmt.Fprintln(s.err, "The result files expired.")
+		}
+	}
+	failures := outcomeLines(ended)
+	if overflow != "" {
+		failures = append(failures, overflow)
+	}
+	switch {
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":
@@ -522,7 +615,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			return fail(1, "%s", strings.Join(failures, "\n"))
 		}
 		return nil
-	case *summary && failed: // preserve the existing summary's stdout counts
+	case compact && failed: // preserve batch summary's stdout counts
 		if _, err := fmt.Fprintln(s.out, outcome); err != nil {
 			return &exitError{2, err}
 		}
@@ -541,7 +634,7 @@ func sourceLines(ids []string, sources map[string]author.JobSourceInfo) []string
 	var rows []outcome
 	for _, id := range ids {
 		if note := sourceNote(sources[id].Source); note != "" {
-			rows = append(rows, outcome{id, "ran " + note})
+			rows = append(rows, outcome{id, "submitted " + note})
 		}
 	}
 	return outcomeLines(rows)
@@ -553,10 +646,16 @@ func failureNext(w contract.WaitState) string {
 
 func waitFailure(w contract.WaitState) string {
 	reason := oneLine(w.Reason)
-	if w.Hold != nil {
-		reason = clauses(". ", reason, "Last wait: "+oneLine(w.Hold.Summary()))
+	if w.NoStartRecorded {
+		reason = clauses(". ", reason, "No command start recorded")
 	}
-	return fmt.Sprintf("%s %s; next: %s", w.ID, clauses(". ", displayState(w.State), reason), failureNext(w))
+	if w.Hold != nil {
+		reason = clauses(". ", reason, "Last wait: "+oneLine(endedHold(*w.Hold)))
+	}
+	for _, piece := range w.PieceHolds {
+		reason = clauses(". ", reason, fmt.Sprintf("%d %s, last wait: %s", piece.Count, plural(piece.Count, "piece"), oneLine(endedHold(piece.Hold))))
+	}
+	return w.ID + " " + clauses("; next: ", clauses(". ", displayState(w.State), reason), oneLine(w.Next))
 }
 
 // waitIntervention ends a compact wait early: jobs need a fix, or only
@@ -568,7 +667,7 @@ type waitIntervention struct {
 
 func (e *waitIntervention) Error() string {
 	if e.stalled > 0 {
-		return "Stalled jobs keep running until you stop them. Repeat the wait with the same IDs after you do.\n" +
+		return "Stalled jobs keep running.\n" +
 			strings.Join(e.details, "\n")
 	}
 	return "Action needed. Jobs continue or stay paused. After addressing the hold, repeat the wait with the same IDs. To drop a job instead: myce cancel JOB_ID\n" +
@@ -584,7 +683,13 @@ func waitActions(w contract.WaitState) []string {
 	var details []string
 	add := func(h contract.Hold, scope string) {
 		if h.Owner == contract.OwnerYou && (h.Code == contract.ReasonNeedsYou || h.Code == contract.ReasonCantRunAnywhere || h.Code == contract.ReasonParityRequired) {
-			line := w.ID + scope + ": " + clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			detail := clauses("; next: ", oneLine(h.Summary()), oneLine(h.Next))
+			if h.Code == contract.ReasonCantRunAnywhere {
+				if tool := unavailableJobTool(h.Detail); tool != "" {
+					detail = "No available worker can run this job with " + tool + "."
+				}
+			}
+			line := w.ID + scope + ": " + detail
 			if !slices.Contains(details, line) {
 				details = append(details, line)
 			}
@@ -597,6 +702,22 @@ func waitActions(w contract.WaitState) []string {
 		add(piece.Hold, fmt.Sprintf(" (%d %s)", piece.Count, plural(piece.Count, "piece")))
 	}
 	return details
+}
+
+func unavailableJobTool(detail string) string {
+	var tool string
+	for reason := range strings.SplitSeq(detail, "; ") {
+		missing, ok := strings.CutPrefix(reason, "missing tool ")
+		if !ok {
+			continue
+		}
+		name, _, hasWorkers := strings.Cut(missing, " on ")
+		if !hasWorkers || name == "" || tool != "" && name != tool {
+			return ""
+		}
+		tool = name
+	}
+	return tool
 }
 
 func resultRecovery(id string, err error) string {
@@ -742,6 +863,28 @@ type resultError struct {
 
 func (e *resultError) Error() string { return e.code + ": " + e.err.Error() }
 func (e *resultError) Unwrap() error { return e.err }
+
+func showResultFiles(notices io.Writer, id string, files *contract.WaitResultFiles) {
+	if files == nil || len(files.Names) == 0 {
+		return
+	}
+	var names []string
+	for _, name := range files.Names {
+		if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+			name = strconv.Quote(name)
+		}
+		names = append(names, name)
+	}
+	list := strings.Join(names, ", ")
+	if files.More > 0 {
+		list += fmt.Sprintf(" and %d more", files.More)
+	}
+	if files.Expired {
+		fmt.Fprintf(notices, "%s: Its files expired: %s.\n", id, list)
+		return
+	}
+	fmt.Fprintf(notices, "%s: Its files: %s (%s total). To get them: myce result %s --out DIR\n", id, list, humanize.Bytes(files.Bytes), id)
+}
 
 // fetchResult downloads a job's accepted outputs (a fan-out parent's as
 // KEY/NAME), or a failed attempt's kept files, verifying each file's size
@@ -905,7 +1048,13 @@ func logs(ctx context.Context, s stdio, args []string) error {
 			fmt.Fprintln(s.err, "next:", action)
 		}
 	}
+	retries := retryNotes{client: c, job: j.ID}
 	if j.Spec.Logs == "none" {
+		if *after == 0 {
+			if err := retries.show(ctx, s.err, retryAttempt(j.Attempt, j.State)); err != nil {
+				return err
+			}
+		}
 		_, err := fmt.Fprintln(s.out, "logs are disabled for this job (logs: none)")
 		showKept(j)
 		return err
@@ -919,12 +1068,16 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		if text == "" {
 			return nil
 		}
-		if l.Attempt != shown && (shown >= 0 || l.Attempt == 0) {
-			label := fmt.Sprintf("[attempt %d]\n", l.Attempt)
-			if l.Attempt == 0 {
+		if l.Attempt != shown {
+			label := ""
+			if reason := retries.take(ctx, l.Attempt); reason != "" {
+				label = attemptReasonLine(l.Attempt, reason)
+			} else if l.Attempt == 0 {
 				label = "[attempt 0: environment failure]\n"
+			} else if shown >= 0 {
+				label = fmt.Sprintf("[attempt %d]\n", l.Attempt)
 			}
-			if midLine {
+			if label != "" && midLine {
 				label = "\n" + label
 			}
 			text = label + text
@@ -934,13 +1087,22 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	err = drainLogs(ctx, c, j.ID, &cursor, print)
+	if err == nil && *after == 0 {
+		err = retries.show(ctx, s.err, retryAttempt(j.Attempt, j.State))
+	}
 	var failed bool
 	if err == nil && *followFlag {
 		failed, err = waitJobs(ctx, c, []string{j.ID}, false, func(w contract.WaitState, changed bool) error {
 			if err := reportHold(s, w, changed); err != nil {
 				return err
 			}
-			return drainLogs(ctx, c, j.ID, &cursor, print)
+			if err := drainLogs(ctx, c, j.ID, &cursor, print); err != nil {
+				return err
+			}
+			if *after == 0 {
+				return retries.show(ctx, s.err, retryAttempt(w.Attempt, w.State))
+			}
+			return nil
 		})
 	}
 	if err != nil {
@@ -973,18 +1135,18 @@ func reportHold(s stdio, w contract.WaitState, changed bool) error {
 // redacted from job output.
 func drainLogs(ctx context.Context, c *client.Client, id string, cursor *int64, visit func(contract.Log) error) error {
 	for {
-		chunks, err := c.Logs(ctx, id, *cursor)
+		page, err := c.LogPage(ctx, id, *cursor)
 		if err != nil {
 			return err
 		}
-		for _, l := range chunks {
+		for _, l := range page.Chunks {
 			l.Text = c.Redact(l.Text)
 			if err := visit(l); err != nil {
 				return err
 			}
 			*cursor = l.Seq
 		}
-		if len(chunks) < 256 {
+		if page.Next == 0 {
 			return nil
 		}
 	}
@@ -993,13 +1155,16 @@ func drainLogs(ctx context.Context, c *client.Client, id string, cursor *int64, 
 func pause(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "pause")
 	var r contract.PauseJobRequest
-	f.StringVar(&r.Reason, "reason", "", "required pause reason")
+	f.StringVar(&r.Reason, "reason", "", "required reason for starting or updating a pause")
 	until := f.String("until", "", "absolute RFC3339 resume time")
 	f.BoolVar(&r.Yield, "yield", false, "pause a running attempt after releasing it")
 	f.BoolVar(&r.ConfirmRestart, "confirm-restart", false, "allow --yield to discard non-resumable progress")
-	f.StringVar(&r.Project, "project", "", "owning project (required for --yield)")
-	if err := positionals(f, args, 1, "usage: myce pause JOB_ID --reason TEXT [--until RFC3339] [--yield [--confirm-restart] --project PROJECT]"); err != nil {
+	f.StringVar(&r.Project, "project", "", "owning project when outside its checkout")
+	if err := positionals(f, args, 1, "usage: myce pause JOB_ID --reason TEXT [--project PROJECT] [--until RFC3339] [--yield [--confirm-restart]]"); err != nil {
 		return err
+	}
+	if isSet(f, "project") && r.Project == "" {
+		return errors.New("--project requires the owning project name")
 	}
 	if r.ConfirmRestart && !r.Yield {
 		return errors.New("--confirm-restart requires --yield")
@@ -1015,16 +1180,31 @@ func pause(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	id := f.Arg(0)
+	j, err := c.Job(ctx, f.Arg(0), "")
+	if err != nil {
+		return err
+	}
+	if r.Project == "" {
+		r.Project = author.KnownCheckoutProject(ctx)
+	}
+	if r.Project == "" || r.Project != j.Spec.Project {
+		return fmt.Errorf("job %s belongs to project %q. To pause it, run %s", j.ID, j.Spec.Project,
+			projectControlRetry(f, j.Spec.Project, []string{j.ID}))
+	}
+	r.IfRevision = &j.PauseRevision
 	if r.Yield { // a yield applies only to the attempt observed here
-		j, err := c.Job(ctx, id, "")
-		if err != nil {
-			return err
-		}
-		id, r.IfAttempt = j.ID, &j.Attempt
+		r.IfAttempt = &j.Attempt
 	}
 	var raw []byte
-	if err := c.Call(ctx, http.MethodPost, client.JobPath(id, "/pause"), r, &raw); err != nil {
+	path := client.JobPath(j.ID, "/pause")
+	err = c.Call(ctx, http.MethodPost, path, r, &raw)
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Code == contract.CodeRequestInvalid && api.Field == "if_revision" {
+		// The previous queue rejects unknown fields before making any change.
+		r.IfRevision = nil
+		err = c.Call(ctx, http.MethodPost, path, r, &raw)
+	}
+	if err != nil {
 		return err
 	}
 	return printRaw(s.out, raw)
@@ -1074,16 +1254,16 @@ func resume(ctx context.Context, s stdio, args []string) error {
 
 func cancel(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "cancel")
-	project := f.String("project", "", "project owning the submission key")
+	project := f.String("project", "", "owning project for the job IDs or submission key")
 	key := f.String("key", "", "submission key to cancel")
 	confirm := f.Bool("wait", false, "wait for release confirmation (exit 75 while unconfirmed)")
 	timeout := f.Duration("timeout", 0, "maximum wait for release")
 	if err := parseMixed(f, args); err != nil {
 		return err
 	}
-	keyed := *project != "" || *key != ""
-	if keyed && (*project == "" || *key == "" || f.NArg() != 0) || !keyed && f.NArg() != 1 {
-		return fail(2, "usage: myce cancel (JOB_ID | --project PROJECT --key KEY) [--wait [--timeout DURATION]]")
+	keyed := isSet(f, "key")
+	if keyed && (*project == "" || *key == "" || f.NArg() != 0) || !keyed && f.NArg() == 0 || isSet(f, "project") && *project == "" {
+		return fail(2, "usage: myce cancel (JOB_ID... [--project PROJECT] | --project PROJECT --key KEY) [--wait [--timeout DURATION]]")
 	}
 	if isSet(f, "timeout") && (!*confirm || *timeout <= 0) {
 		return fail(2, "--timeout requires --wait and a positive duration")
@@ -1097,16 +1277,88 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 		ctx, stop = context.WithTimeout(ctx, *timeout)
 		defer stop()
 	}
-	send := func() (contract.Cancellation, error) {
-		if keyed {
-			return c.CancelKey(ctx, *project, *key)
+	if keyed {
+		ack, err := c.CancelKey(ctx, *project, *key)
+		if err != nil {
+			return err
 		}
-		return c.Cancel(ctx, f.Arg(0))
+		return finishCancellation(ctx, s.out, c, ack, *project, *confirm)
 	}
-	ack, err := send()
-	if err != nil {
-		return err
+	if *project == "" {
+		*project = author.KnownCheckoutProject(ctx)
 	}
+	// Resolve and check all targets before sending any cancellation. Send
+	// exact IDs so an ambiguous prefix cannot change meaning after the check.
+	ids := make([]string, 0, f.NArg())
+	seen := make(map[string]bool)
+	byProject := make(map[string][]string)
+	var projects []string
+	var mismatch string
+	for _, id := range f.Args() {
+		j, err := c.Job(ctx, id, "")
+		if err != nil {
+			return err
+		}
+		if !seen[j.ID] {
+			seen[j.ID] = true
+			ids = append(ids, j.ID)
+			if len(byProject[j.Spec.Project]) == 0 {
+				projects = append(projects, j.Spec.Project)
+			}
+			byProject[j.Spec.Project] = append(byProject[j.Spec.Project], j.ID)
+		}
+		if mismatch == "" && (*project == "" || *project != j.Spec.Project) {
+			mismatch = fmt.Sprintf("job %s belongs to project %q.", j.ID, j.Spec.Project)
+		}
+	}
+	if mismatch != "" {
+		var retries []string
+		for _, name := range projects {
+			retries = append(retries, projectControlRetry(f, name, byProject[name]))
+		}
+		if len(retries) == 1 {
+			return fmt.Errorf("%s To cancel, run %s", mismatch, retries[0])
+		}
+		return fmt.Errorf("%s To cancel, run one command per project:\n%s", mismatch, strings.Join(retries, "\n"))
+	}
+	acks := make([]contract.Cancellation, 0, len(ids))
+	var result error
+	for _, id := range ids {
+		ack, err := c.CancelInProject(ctx, id, *project)
+		if err != nil {
+			result = err
+			break
+		}
+		acks = append(acks, ack)
+	}
+	for _, ack := range acks {
+		result = errors.Join(result, finishCancellation(ctx, s.out, c, ack, *project, *confirm))
+	}
+	return result
+}
+
+func projectControlRetry(f *flag.FlagSet, project string, ids []string) string {
+	command := append([]string{"myce", f.Name()}, ids...)
+	command = append(command, "--project", project)
+	f.Visit(func(option *flag.Flag) {
+		switch option.Name {
+		case "project", "token":
+		case "wait", "yield", "confirm-restart":
+			if option.Value.String() == "true" {
+				command = append(command, "--"+option.Name)
+			}
+		default:
+			command = append(command, "--"+option.Name, option.Value.String())
+		}
+	})
+	// Keep a caller-supplied multiline pause reason inside its shell quotes.
+	for i, word := range command {
+		command[i] = shellWord(word)
+	}
+	return strings.Join(command, " ")
+}
+
+func finishCancellation(ctx context.Context, out io.Writer, c *client.Client, ack contract.Cancellation, project string, confirm bool) error {
 	released := func() bool {
 		return ack.WillNotRun && ack.Release != nil && (*ack.Release == "confirmed" || *ack.Release == "not_applicable")
 	}
@@ -1119,7 +1371,7 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 		}
 		// The release may already be reflected in this revision. Check
 		// it before waiting for another change, using the acknowledged ID.
-		next, err := c.Cancel(ctx, id)
+		next, err := c.CancelInProject(ctx, id, project)
 		if err != nil {
 			return err
 		}
@@ -1130,7 +1382,7 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 		_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{id}, After: map[string]uint64{id: j.Revision}, Seconds: client.WaitSeconds})
 		return err
 	}
-	for *confirm && ack.Release != nil && !released() && ack.JobID != nil {
+	for confirm && ack.Release != nil && !released() && ack.JobID != nil {
 		err := settle(*ack.JobID)
 		if err != nil && ctx.Err() != nil {
 			break
@@ -1140,7 +1392,7 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	if ack.WillNotRun {
-		if err := printJSON(s.out, ack); err != nil {
+		if err := printJSON(out, ack); err != nil {
 			return err
 		}
 	}
@@ -1154,7 +1406,11 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		message = "timed out waiting for release"
 	}
-	return fail(exitBusy, "cancel acknowledged but %s (release=%s). Run myce cancel --wait.", message, release)
+	retry := "Repeat the same cancellation with --wait."
+	if ack.JobID != nil && *ack.JobID != "" {
+		retry = "Run " + shellWords([]string{"myce", "cancel", "--wait", *ack.JobID, "--project", project})
+	}
+	return fail(exitBusy, "cancel acknowledged but %s (release=%s). %s", message, release, retry)
 }
 
 func submit(ctx context.Context, s stdio, args []string) error {
@@ -1185,8 +1441,15 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
+	if sub.Spec.SubmissionKey != "" {
+		terminalSubmission(s.err, job, "a new submission_key in the YAML")
+	}
 	_ = printPortability(s.err, job.Portability)
+	printHostHold(s.err, job)
 	_, err = fmt.Fprintln(s.out, job.ID)
+	if err == nil && *target == "" && !job.State.Terminal() {
+		fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
+	}
 	return err
 }
 

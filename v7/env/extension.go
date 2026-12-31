@@ -38,13 +38,15 @@ func Register(in contract.Extension) (contract.Extension, error) {
 	}
 	d := yaml.NewDecoder(bytes.NewReader(in.Files["extension.yaml"]))
 	d.KnownFields(true)
-	if err := d.Decode(&x); err != nil {
+	var authored extensionYAML
+	if err := d.Decode(&authored); err != nil {
 		return x, fmt.Errorf("extension.yaml: %w", err)
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF {
 		return x, errors.New("expected one extension description")
 	}
+	x = authored.extension()
 	x.Files = in.Files
 	if err := validate(x); err != nil {
 		return x, err
@@ -116,6 +118,9 @@ func validate(x contract.Extension) error {
 		}
 		targets[t] = true
 		n := v.Needs
+		if n.Translate != "" {
+			return errors.New("needs.translate belongs on a plain entry or command")
+		}
 		if n.CPUCores < 0 || !finite(n.MemoryGB) || !finite(n.HostMemoryGB) || n.Platform.Any || len(n.Platform.Required)+len(n.Platform.Preferred) > 0 {
 			return errors.New("variant needs require finite nonnegative CPU/GPU/RAM figures; target owns platform")
 		}

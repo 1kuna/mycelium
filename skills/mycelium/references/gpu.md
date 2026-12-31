@@ -1,7 +1,5 @@
 # GPU work
 
-Detail for "Declare GPU and memory needs" in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
-
 ## How a job gets cards
 
 - **First run:** `needs.memory_gb` is the charge and decides how many cards the job needs; without it, the job is charged one card's reachable capacity. A job that fits one card gets one card, even a busy one.

@@ -52,7 +52,10 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		}
 	}
 	for _, r := range routes {
-		if !r.trial && r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
+		if r.m.v.Holds.Blocking(j.v.Project, j.v.Class) != nil {
+			continue
+		}
+		if r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
 			state.Machine = r.m.v.ID
 			p.out.Environments[j.v.ID] = state
@@ -60,7 +63,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			return
 		}
 		refused := r.block != nil && r.block.Code == contract.ReasonDiskHeadroom
-		if r.never != "" || r.trial || r.block != nil && !refused && r.block.Code != contract.ReasonWaitingForRoom {
+		if r.never != "" || r.block != nil && !refused && r.block.Code != contract.ReasonWaitingForRoom {
 			continue
 		}
 		if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
@@ -282,15 +285,15 @@ func (p *pass) claimToBuild(c *claim) {
 	}
 }
 
-// build asks r's machine for the environment r lacks. One for a trial is
-// charged to no job, and goes behind every start.
+// build asks r's machine for the environment r lacks.
 func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation, lost []contract.LostBuilder) {
-	m, v, trial := best.m, best.m.v, j.tier == contract.TrialTier
+	m, v := best.m, best.m.v
 	replaces := p.replaces(j, best)
+	if b := m.breaks(best); b != nil {
+		b.trying = true
+	}
 	if p.out.Build(v.ID, best.missing.Key) == nil {
-		if !trial {
-			m.build.key = best.missing.Key
-		}
+		m.build.key = best.missing.Key
 		if state.State != contract.EnvironmentBuilding {
 			if replaces == "" {
 				if !slices.Contains(m.build.active, best.missing.Key) {
@@ -305,14 +308,7 @@ func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation,
 		b.LostBuilders = lost
 	}
 	b.Replaces = cmp.Or(b.Replaces, replaces)
-	if rebuilt(best.v) {
-		b.Form = &contract.FormBuild{Job: j.v.ID, Work: j.v.Work, Program: kind(j), Variant: contract.VariantKeyOn(*best.v, v.Inventory.KindFor(best.v.Target))}
-	}
-	if trial {
-		if b.Jobs = b.Jobs[:len(b.Jobs)-1]; len(b.Jobs) == 0 {
-			b.DiskWeight = 1
-		}
-	}
+
 }
 
 // prepareToo adds j to what is being prepared for a job of the same shape.
@@ -346,6 +342,7 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	}
 	state := v.Environments[r.missing.Key]
 	_, yields := p.out.Yields[v.ID]
+	hold := m.breaks(r)
 	again := state.ShortRAM > 0 && state.RetryRAM != nil
 	room := p.unclaimed(m) > 0 && !state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil)))
 	if again {
@@ -358,6 +355,8 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 		return cmp.Or(m.block.Detail, "the machine takes no work now")
 	case state.Cause.BuildRepairDetail() != "":
 		return state.Cause.BuildRepairDetail()
+	case hold != nil && hold.trying:
+		return "another setup is trying the machine"
 	case !again && state.WaitingToRetry(p.now, v.Sample):
 		return cmp.Or(state.Detail, "waiting to try the build again")
 	case state.State == contract.EnvironmentBuilding:
@@ -432,16 +431,20 @@ func (p *pass) givenUp(r *route) *contract.Reason {
 	return &x
 }
 
-// unclaimed is the RAM there now beside what builds that ran short of it claim.
-// Until that RAM is there, other builds may use its RAM: they stop for it.
-func (p *pass) unclaimed(m *machine) int64 {
-	n := m.free("ram", nil)
+// buildRoom is free RAM already claimed by builds whose room has opened.
+func (m *machine) buildRoom() (n int64) {
 	for _, c := range m.claims {
-		if c.here {
-			n -= c.r.ram
+		if c.r.build && c.here {
+			n += c.r.ram
 		}
 	}
 	return n
+}
+
+// unclaimed is the RAM there now beside what builds that ran short of it claim.
+// Until that RAM is there, other builds may use its RAM: they stop for it.
+func (p *pass) unclaimed(m *machine) int64 {
+	return m.free("ram", nil) - m.buildRoom()
 }
 
 // preparing says how far along r's environment is.
@@ -556,27 +559,91 @@ func (p *pass) yieldDisk(j *job, r *route) bool {
 	return ok
 }
 
-// prefetch sends each machine the inputs of the first job expected there, so
-// it starts with nothing left to fetch.
-func (p *pass) prefetch() {
-	for _, j := range p.waiting {
-		m := p.byID[p.out.Reasons[j.v.ID].Machine]
-		if m == nil || j.start != nil || j.v.Ephemeral || j.v.SetupDisk == nil || p.out.Prefetch[m.v.ID] != "" || !m.v.Inventory.RetainsData(0) ||
-			p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" ||
-			!slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool {
-				lane, ok := m.v.Inventory.Lane(v.Target)
-				return ok && !isPrivate(j.v, &v) && (j.v.ParityKinds == nil || v.Target.On(lane.Kind).ApprovedBy(j.v.ParityKinds))
-			}) {
+// Avoid an extra check-in for small snapshots. Unknown sizes may cover
+// entire repositories, so give them the same treatment as large models.
+func missingModel(v *contract.JobView, m *machine) bool {
+	const small = 128 << 20
+	var bytes uint64
+	for _, key := range v.ModelInputs {
+		if m.disk.have[key] {
 			continue
 		}
-		for key := range j.v.SetupDisk.Cache {
-			if !m.disk.have[key] {
-				if p.out.Prefetch == nil {
-					p.out.Prefetch = map[string]string{}
+		if v.SetupDisk == nil || v.SetupDisk.Cache[key] == 0 {
+			return true
+		}
+		bytes = contract.AddBytes(bytes, v.SetupDisk.Cache[key])
+	}
+	return bytes >= small
+}
+
+// A temporary wait for production delays a download without removing
+// the requirement to finish it before taking a GPU.
+func (p *pass) supportsPrefetch(v *contract.JobView, m *machine) bool {
+	return !v.Ephemeral && m.v.Inventory.RetainsData(0) &&
+		m.v.Holds.Blocking(v.Project, v.Class) == nil && p.s.Policy.MachineRestriction(v.Project, v.Class, m.v.ID) == ""
+}
+
+// One download at a time. Each cache report advances the ranked list.
+func (p *pass) prefetch() {
+	for _, j := range p.waiting {
+		id := j.v.ID
+		m := p.byID[p.out.Reasons[id].Machine]
+		v := j.v
+		if m == nil || j.start != nil || !p.supportsPrefetch(v, m) || p.waitForProduction(m, v, 0, "") {
+			continue
+		}
+		// A producer's accepted cache receipt precedes the next disk report.
+		known := false
+		if d := v.SetupDisk; d != nil {
+			for key := range d.Cache {
+				if !m.disk.have[key] && !m.v.RecentInputs[key] {
+					known = true
+					break
 				}
-				p.out.Prefetch[m.v.ID] = j.v.ID
-				break
 			}
+		}
+		if !known && (m.v.Sample.InputFetch == nil || !missingModel(v, m)) {
+			continue
+		}
+		if !slices.ContainsFunc(v.Variants, func(x contract.Variant) bool {
+			lane, ok := m.v.Inventory.Lane(x.Target)
+			return ok && (known || x.Cards > 0) && !isPrivate(v, &x) && (v.ParityKinds == nil || x.Target.On(lane.Kind).ApprovedBy(v.ParityKinds))
+		}) {
+			continue
+		}
+		if why := m.v.Sample.InputFetch.Refusal(id); why != "" {
+			x := p.out.Reasons[id]
+			x.Detail = "Could not download inputs ahead of launch (" + why + "). Will retry at launch. " + x.Detail
+			p.out.Reasons[id] = x
+			continue
+		}
+		if p.out.Prefetch[m.v.ID] != "" {
+			continue
+		}
+		// Preserve the previous scope of worker-token access. Newly
+		// eligible jobs can fetch only explicitly public snapshots. Older
+		// workers cannot enforce this restriction.
+		if !known {
+			if p.out.PublicModelsOnly == nil {
+				p.out.PublicModelsOnly = map[string]bool{}
+			}
+			p.out.PublicModelsOnly[m.v.ID] = true
+		}
+		if p.out.Prefetch == nil {
+			p.out.Prefetch = map[string]string{}
+		}
+		p.out.Prefetch[m.v.ID] = id
+		if f := m.v.Sample.InputFetch; f != nil && f.Job == id && f.Total > 0 {
+			x := p.out.Reasons[id]
+			x.Detail = fmt.Sprintf("downloading its model, %.2f of %.2f GB", float64(f.Done)/1e9, float64(f.Total)/1e9)
+			if f.ETA > 0 {
+				x.Detail += fmt.Sprintf(", about %s left", f.ETA.Round(time.Second))
+				if x.Code == contract.ReasonPreparing {
+					at := p.now.Add(f.ETA)
+					x.By = &at
+				}
+			}
+			p.out.Reasons[id] = x
 		}
 	}
 }

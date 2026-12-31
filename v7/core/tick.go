@@ -12,7 +12,7 @@ import (
 )
 
 // Tick applies custody expiry and clocked stops, then replans.
-func (q *Queue) Tick(ctx context.Context) error {
+func (q *Queue) Tick(_ context.Context) error {
 	q.mu.Lock()
 	q.markAway(q.clock.Now())
 	lost, err := q.stageTick()
@@ -24,7 +24,6 @@ func (q *Queue) Tick(ctx context.Context) error {
 		return err
 	}
 	logLosses(lost)
-	q.startJudging(ctx)
 	return q.planPass()
 }
 
@@ -103,6 +102,12 @@ func (q *Queue) lossDeadlinesLocked(now time.Time) map[string]machineLoss {
 // tickMachines expires execution grants and bounds pending publication.
 // A physical reservation stays held until exact release.
 func (q *Queue) tickMachines(w *txn) []machineLoss {
+	// Persist expiry so a later backwards clock adjustment cannot revive it.
+	for id, holds := range q.hostHolds {
+		if active := holds.Active(w.now); len(active) != len(holds) {
+			w.setHostHolds(id, active)
+		}
+	}
 	deadlines := q.lossDeadlines(w.now)
 	var lost []machineLoss
 	for id, l := range deadlines {
@@ -164,6 +169,9 @@ func (q *Queue) tickJobs(w *txn) {
 		j := w.jobOr(id)
 		switch {
 		case j == nil || j.CancelledAt != nil:
+		case j.State == contract.StateQueued && store.PieceHold(w.jobOr(j.Parent)) != nil:
+			// An older queue could have resumed a piece's own pause while its parent was paused.
+			q.pause(w, w.job(id), *store.PieceHold(w.jobOr(j.Parent)))
 		case j.State == contract.StatePaused && j.Pause != nil && j.Pause.Until != nil && !w.now.Before(*j.Pause.Until) && j.Pause.Parent == "" && j.NeedsYou == "":
 			// A fan-out's pause is its parent's: the parent's timer resumes
 			// its pieces with it.
@@ -223,6 +231,9 @@ func (q *Queue) startOver(w *txn, j *store.Job, why string) {
 	w.dropSave(j.Checkpoint)
 	j.Checkpoint = nil
 	w.note(j.ID, why)
+	if j.Spec.Logs == "none" {
+		return
+	}
 	w.extra = append(w.extra, func(tx *store.Tx) error {
 		row, err := lastLog(tx, at)
 		if err != nil {

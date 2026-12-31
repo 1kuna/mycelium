@@ -192,7 +192,6 @@ func TestCheckBeforeStartPausesProductionWindow(t *testing.T) {
 			host := cpuBox
 			host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 			f := newFleet(t, host)
-			f.planner = "pour"
 			f.restart()
 			m := f.machine("cpu-a")
 			m.checks = true
@@ -280,7 +279,6 @@ func productionStartsPastStagingWork(t *testing.T, jobs int, ram float64, room u
 	host := xpuHost
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 	f := newFleet(t, host)
-	f.planner = "pour"
 	f.restart()
 	m := f.machine("xpu-a")
 	m.setups = host.cpus
@@ -424,7 +422,6 @@ variants:
 func TestBuildsBeginOnABusyMachine(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
-	f.planner = "pour"
 	f.restart()
 	m := f.machine("small-gpu-a")
 	m.ownerCPUs = float64(m.k.cpus)
@@ -456,7 +453,7 @@ func TestBuildsBeginOnABusyMachine(t *testing.T) {
 	if want := contract.Share("production", "normal"); m.reply.BuildShares[first] != want {
 		t.Fatalf("the build kept the low priority: %v, want %d", m.reply.BuildShares, want)
 	}
-	f.c.Cancel(f.ctx, b.ID)
+	f.c.CancelInProject(f.ctx, b.ID, b.Spec.Project)
 
 	normal, _ := gpuLock("normal priority")
 	normal.Environment.Files["uv.lock"] = []byte("version = 1\n# another\n")
@@ -1013,7 +1010,7 @@ variants:
 		m.checkin()
 		f.tick()
 	}
-	if got := status(); !strings.Contains(got, "its check silent for 2h0m0s. ") || !strings.HasSuffix(got, "run myce cancel "+job.ID+" and resubmit") {
+	if got := status(); !strings.HasSuffix(got, ", its check silent for 2h0m0s") {
 		t.Fatalf("a silent check: %q", got)
 	}
 	if a.stop != nil {

@@ -350,20 +350,12 @@ func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
 	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
 	data := string(pattern(1 << 20))
 	ref := store(t, s, data)
-	half, again, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	half, finish := make(chan struct{}), make(chan struct{})
 	var checks atomic.Int64
 	paused := func() bool { // looked at before a copy and before each of its reads
-		switch checks.Add(1) {
-		case 3:
+		if checks.Add(1) == 3 {
 			close(half)
 			<-finish
-		case 6: // a second copy of the file, unless the first went on
-			select {
-			case <-finish:
-			default:
-				close(again)
-				<-t.Context().Done()
-			}
 		}
 		return false
 	}
@@ -380,9 +372,8 @@ func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
 	if err := scanNow(t, c); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-again:
-	case <-time.After(4 * protectPoll):
+	if file, ok := c.nextMissing(); ok {
+		t.Errorf("background copier selected a file still being copied: %s", file.key())
 	}
 	close(finish)
 	if err := <-done; err != nil {
@@ -696,7 +687,10 @@ func TestProductionFilesStayWithTheQueue(t *testing.T) {
 	// The queue's own copy can have moved to the NAS.
 	onShare := false
 	s.index.mu.Lock()
-	s.index.onShare = func(sha string, _ bool) (bool, bool) { return onShare && sha == plain.SHA256, sha == plain.SHA256 }
+	s.index.onShare = func(sha string, only bool) (bool, bool) {
+		there := sha == plain.SHA256
+		return there && onShare && !only, there
+	}
 	s.index.mu.Unlock()
 	s.index.removed(plain.SHA256, false)
 	if err := os.Remove(s.blobPath(plain.SHA256)); err != nil {
@@ -711,8 +705,15 @@ func TestProductionFilesStayWithTheQueue(t *testing.T) {
 	}
 	f.want(plain.SHA256, "other")
 	onShare = true
+	if _, err := f.workers["other"].r.once(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.want(plain.SHA256, "other") // a remembered NAS check cannot replace the last reachable copy
+	if err := s.Put(t.Context(), bytes.NewReader(pattern(200)), plain); err != nil {
+		t.Fatal(err)
+	}
 	f.settle(nil)
-	f.want(plain.SHA256)
+	f.want(plain.SHA256, "queue-host")
 }
 
 // A machine drops a copy it may no longer keep once the one on the NAS was
@@ -1272,6 +1273,29 @@ func TestASmallFileComesBackBesideHugeOnes(t *testing.T) {
 	}
 }
 
+func TestCanceledFetchBackDoesNotClaimCopy(t *testing.T) {
+	s := newFleet(t).q.store
+	x := s.index
+	x.referenced(nil)
+	x.policy = &contract.Policy{StoredOn: map[string][]string{"strict": {}}}
+	ref := fileNo(0, 1000).FileRef
+	x.owners[ref.SHA256] = contract.Spec{Project: "strict"}.FileOwners()
+	x.report(contract.Holdings{
+		Machine: "a", Session: "s", Peer: &contract.PeerEndpoint{Port: 1},
+		Room: 1000, Version: "1", Files: []contract.FileRef{ref}, Kept: []string{ref.SHA256},
+	}, "127.0.0.1")
+	x.settle()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if s.bringBack(ctx) {
+		t.Fatal("canceled runner tried a fetch")
+	}
+	if got, ok := x.nextBack(); !ok || got != ref {
+		t.Fatalf("wanted copy no longer available to another runner: %+v, %v", got, ok)
+	}
+}
+
 // What a failed read left doesn't outlive the copy: the share has the file.
 func TestAMissingCopyIsNotAnUnreadableOne(t *testing.T) {
 	s, c, _, _ := secondCopies(t)
@@ -1613,5 +1637,23 @@ func TestEverythingIsHandedBack(t *testing.T) {
 	}
 	if left, err := os.ReadDir(root); len(left) != 0 || err != nil {
 		t.Errorf("still there: %v %v", left, err)
+	}
+}
+
+func TestCanceledCopyErrandReturnsToIdle(t *testing.T) {
+	s, c, _, clock := coldFixture(t)
+	ref := blobFile(refOf([]byte("copy to a second store")))
+	r := s.errands
+	now := clock.Now()
+	r.ask([]storedFile{ref}, ref.SizeBytes, now)
+	r.look([]storedFile{ref}, []standing{alone}, []fileCopies{{hot: true}}, time.Minute, now, now)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.runErrands(ctx, func() bool {
+		cancel()
+		return true
+	})
+	if r.has(ref) {
+		t.Fatal("canceled runner left its copy marked in progress")
 	}
 }

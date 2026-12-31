@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -104,11 +103,6 @@ type WorkerVersion struct {
 	Bytes  int64  `json:"bytes"`
 }
 
-func VersionOf(data []byte) WorkerVersion {
-	digest := sha256.Sum256(data)
-	return WorkerVersion{Digest: hex.EncodeToString(digest[:]), Bytes: int64(len(data))}
-}
-
 // WorkerEvidence deliberately has neither a round nor a sample. The queue
 // can use it only through a check-in from the same machine and ledger.
 type WorkerEvidence struct {
@@ -167,16 +161,6 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 	return bulk
 }
 
-// CarryEvidence gives a round whose evidence is still in flight the bound
-// evidence of its session's last complete round. It serves placement only:
-// the round still cannot prove an omission, so custody ignores it.
-func (c *Checkin) CarryEvidence(prev Checkin) {
-	c.Evidence, c.LedgerComplete, c.Staged = prev.Evidence, prev.LedgerComplete, prev.Staged
-	c.BuildTimes, c.Progress = prev.BuildTimes, prev.Progress
-	c.Inventory, c.Ready, c.Cached, c.Attempts = prev.Inventory, prev.Ready, prev.Cached, prev.Attempts
-	c.Environments, c.BuildStaging = prev.Environments, prev.BuildStaging
-}
-
 func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 	if c.Machine != b.Machine || c.Session != b.Session || c.Ledger != b.Ledger || c.Inventory != nil || c.Ready != nil ||
 		c.Cached != nil || c.Attempts != nil || c.Environments != nil || c.PreparationLog != nil || c.BuildStaging != nil {
@@ -225,7 +209,7 @@ const (
 	PhasePreparing  AttemptPhase = "preparing"  // environment build or qualification check
 	PhaseRecovering AttemptPhase = "recovering" // durable custody survives, but the tree could not be adopted or proven gone
 	PhaseRunning    AttemptPhase = "running"
-	PhaseFrozen     AttemptPhase = "frozen"   // owner returned (MY-65)
+	PhaseFrozen     AttemptPhase = "frozen"   // owner returned
 	PhaseSaving     AttemptPhase = "saving"   // asked to save and exit
 	PhaseExited     AttemptPhase = "exited"   // process tree gone; result not yet acknowledged
 	PhaseReleased   AttemptPhase = "released" // devices, memory and processes released exactly
@@ -296,6 +280,9 @@ type AttemptReport struct {
 // FirstSaveGrace is the existing allowance for a save with no measured duration.
 const FirstSaveGrace = 15 * time.Minute
 
+// SidecarStopGrace lets a non-saving command exit after a sidecar fails.
+const SidecarStopGrace = 5 * time.Second
+
 // FreezeTime is how long a program that holds so much RAM stands still to be
 // put away and brought back: freezing and thawing it, and packing its memory.
 // Both were measured between a Mac and a Linux machine and hardly depend on
@@ -361,9 +348,12 @@ const (
 
 // EnvironmentView describes a copy-on-write activation or why it was skipped.
 type EnvironmentView struct {
-	Method   string        `json:"method,omitempty"`
-	Duration time.Duration `json:"duration,omitempty"`
-	Reason   string        `json:"reason,omitempty"`
+	Method          string        `json:"method,omitempty"`
+	Duration        time.Duration `json:"duration,omitempty"`
+	Reason          string        `json:"reason,omitempty"`
+	TemporaryMethod string        `json:"temporary_method,omitempty"`
+	TemporaryReason string        `json:"temporary_reason,omitempty"`
+	NPMReason       string        `json:"npm_reason,omitempty"`
 }
 
 // DeletionReceipt confirms removal of an attempt's local files and data-bearing
@@ -512,10 +502,12 @@ type PrefetchRequest struct {
 
 // PrefetchInputs contains only the cacheable part of a launch.
 type PrefetchInputs struct {
-	Inputs       FileManifest             `json:"inputs,omitempty"`
-	Source       *FileRef                 `json:"source,omitempty"`
-	SharedInputs map[string]SharedInput   `json:"shared_inputs,omitempty"`
-	Models       map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	// Older queues omit this permission. Require a public, ungated listing then.
+	AllowGatedModels bool                     `json:"allow_gated_models,omitempty"`
+	Inputs           FileManifest             `json:"inputs,omitempty"`
+	Source           *FileRef                 `json:"source,omitempty"`
+	SharedInputs     map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models           map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
 }
 
 type PrefetchSource interface {
@@ -525,7 +517,6 @@ type PrefetchSource interface {
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Demand         *DemandVersion  `json:"demand,omitempty"`
-	Details        *WorkerVersion  `json:"details,omitempty"`
 	Offers         []LaunchVersion `json:"offers,omitempty"`
 	Seal           *TerminalSeal   `json:"seal,omitempty"`
 	Moved          *QueueMoved     `json:"moved,omitempty"`            // the only field set when present
@@ -564,21 +555,6 @@ type CheckinReply struct {
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
 	BuildShares         map[string]int     `json:"build_shares,omitempty"`        // builds under way whose lead job now has another Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
-}
-
-// WorkerDetails can be fetched ahead of the next check-in. A start,
-// stop, release or preparation order always comes from a bound reply.
-type WorkerDetails struct {
-	ParityGeneration    uint64             `json:"parity_generation,omitempty"`
-	PolicyRevision      uint64             `json:"policy_revision,omitempty"` // plan that authorized the deferred recipe
-	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
-	Machine             string             `json:"machine"`
-	Session             string             `json:"session"`
-	Ledger              string             `json:"ledger"`
-	DiskNeed            map[string]uint64  `json:"disk_need,omitempty"`
-	ProductionDisk      map[string]uint64  `json:"production_disk,omitempty"`
-	Tools               []string           `json:"tools,omitempty"`
-	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`
 }
 
 func (r CheckinReply) FitsControl() bool {
@@ -926,6 +902,7 @@ type Launch struct {
 	Expected         map[string]uint64        `json:"expected"`             // pool -> E; the worker's own stop rule uses it
 	DiskBytes        uint64                   `json:"disk_bytes,omitempty"` // held for what its command writes, until that ends
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
+	RAMProbe         bool                     `json:"ram_probe,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`
 	CheckpointGrace  time.Duration            `json:"checkpoint_grace,omitempty"` // owner-supplied cap on a cooperative checkpoint stop
@@ -963,6 +940,8 @@ type AttemptResult struct {
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
+
+	CheckpointNotices []string `json:"checkpoint_notices,omitempty"`
 
 	Ref             AttemptRef          `json:"ref"`
 	Machine         string              `json:"machine"`
@@ -1041,6 +1020,8 @@ type LogSpan struct {
 	Offset int64  `json:"offset"`
 	Count  int64  `json:"count"`
 	Data   []byte `json:"data"`
+	// SkipFrom declares a gap from the last confirmed cursor to Offset.
+	SkipFrom *int64 `json:"skip_from,omitempty"`
 	// Apart is how much of the stream up to the end of this Mycelium wrote, or
 	// the job once it had started over: nothing a job that goes on from its
 	// save would print. Only told for jobs that are saved whole.
@@ -1052,14 +1033,19 @@ type LogSpan struct {
 }
 
 func (s LogSpan) Valid() bool {
-	return s.Stream == "combined" && s.Count > 0 && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
-		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count
+	return s.Stream == "combined" && (s.Count > 0 || s.Count == 0 && s.SkipFrom != nil) && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
+		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count &&
+		(s.SkipFrom == nil || *s.SkipFrom >= 0 && *s.SkipFrom < s.Offset)
 }
 
 const LogCursorConflict = "log_cursor_conflict"
 
 // Allow for worst-case JSON escaping in the retained log row.
 const LogSpanLimit = 256 << 10
+
+// RunningLogBytes is the output retained per running attempt and the
+// backlog a worker tries to send on reconnect.
+const RunningLogBytes = 256 << 20
 
 // SleepNotice is POST /api/workers/sleep: macOS announced sleep. The queue
 // treats the machine's attempts as lost now and resumes them elsewhere from
@@ -1094,7 +1080,7 @@ type ReleaseTarget struct {
 	Version  string `json:"version"`
 	URL      string `json:"url"`
 	SHA256   string `json:"sha256"`
-	Critical bool   `json:"critical,omitempty"` // may stop work to apply (MY-35, MY-39)
+	Critical bool   `json:"critical,omitempty"` // may stop work to apply
 }
 
 // WorkerAPI is what a worker calls. The HTTP client (package client) and an

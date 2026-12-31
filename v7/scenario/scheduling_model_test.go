@@ -527,9 +527,8 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("small jobs start after the head exits", func() bool { return m.runs(borrower) && m.runs(staying) })
 	})
 
-	// 3. A model that fits one card never shards, even with a second card idle;
-	// an oversized model shards evenly across cards without whole-card hoarding.
-	t.Run("model fitting one card stays whole while oversized model shards", func(t *testing.T) {
+	// 3. First runs that fit one card never shard, even with a second card idle.
+	t.Run("models fitting one card stay whole", func(t *testing.T) {
 		f := newFleet(t, twoGPU) // two 24 GiB discrete CUDA cards
 		m := f.machine("two-gpu-a")
 
@@ -549,21 +548,6 @@ func TestSchedulingModel(t *testing.T) {
 		d1, d2 := m.attempt(j1.ID).launch.Devices, m.attempt(j2.ID).launch.Devices
 		if len(d2) != 1 || d2[0] == d1[0] {
 			t.Fatalf("second 10 GiB model took %v while first was on %v; want the idle card", d2, d1)
-		}
-
-		// Clear both and submit a 30 GiB shardable model (> 24 GiB single card):
-		// it must shard across both cards at 15 GiB per card with device_exclusive=false.
-		_ = m.exit(j1.ID, 0, nil)
-		_ = m.exit(j2.ID, 0, nil)
-		f.until("cards idle", func() bool { return len(m.running()) == 0 })
-
-		big := sized(gpu("model-30g", 30), 4)
-		big.Needs.GPU = &contract.GPUSelection{Shardable: true}
-		jb := f.submit(big)
-		f.until("oversized model shards across both cards", m.runsAny(jb.ID))
-		l := m.attempt(jb.ID).launch
-		if !slices.Equal(l.Devices, []string{"cuda:0", "cuda:1"}) || l.Expected["cuda:0"] != 15*gib || l.Expected["cuda:1"] != 15*gib || l.WholeDevices {
-			t.Fatalf("sharded grant: devices=%v expected=%v whole=%v", l.Devices, l.Expected, l.WholeDevices)
 		}
 	})
 

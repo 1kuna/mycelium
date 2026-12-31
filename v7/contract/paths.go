@@ -35,7 +35,7 @@ const (
 	RouteWait         = "POST /api/wait"             // WaitRequest -> WaitReply
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
-	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteStatusPage   = "GET /{$}"               // web status page
 	RouteWatch        = "GET /api/watch"         // what the page draws, from the newest plan
 	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
@@ -50,11 +50,10 @@ const (
 	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks after ?from=OFFSET, a stretch at a time: 32-byte SHA-256, 4-byte big-endian length
 	RouteInputClaim   = "POST /api/files/input-claims"       // {project,class,file} -> {id,...}; any claim is good
 	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
-	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
-	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
-	RouteLeaving      = "POST /api/files/leaving"        // Leaving -> LeavingReply
-	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers
-	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
+	RouteHoldings     = "POST /api/files/holdings"           // Holdings -> HoldingsReply; GET -> HoldingsSummary
+	RouteLeaving      = "POST /api/files/leaving"            // Leaving -> LeavingReply
+	RouteHolders      = "GET /api/files/holders/{hash}"      // -> FileHolders: machines serving the file to peers
+	RouteSuspects     = "POST /api/files/holders/{hash}"     // FileSuspects: holders whose bytes failed the digest
 
 	RouteEnvironmentImage    = "GET /api/files/environment-images/{id}" // -> EnvironmentImage: a published image or a want
 	RouteEnvironmentImagePut = "PUT /api/files/environment-images/{id}" // EnvironmentImage; without an archive, WantedBy asks for one
@@ -63,12 +62,7 @@ const (
 	RouteWithdrawReplica = "POST /api/jobs/{id}/withdraw-replica" // only before its first grant
 
 	// Worker (v7 protocol; WorkerProtocolHeader required).
-	RouteEvidence       = "POST /api/workers/evidence"
 	RoutePrefetch       = "POST /api/workers/prefetch"
-	RouteLaunch         = "POST /api/workers/launch"
-	RouteDetails        = "POST /api/workers/details"
-	RouteDemand         = "POST /api/workers/demand"
-	RouteConfirmDemand  = "POST /api/workers/demand/confirm"
 	RouteCheckin        = "POST /api/workers/checkin"
 	RouteCheckinHint    = "POST /api/workers/checkin-hint" // WorkerSession -> bool
 	RoutePipelinePull   = "POST /api/workers/pipeline/pull"
@@ -98,8 +92,9 @@ const (
 
 // Headers.
 const (
-	HeaderCompletionTarget = "X-Myce-Completion-Target"
-	HeaderInputClaim       = "X-Myce-Input-Claim"
+	HeaderCompletionTarget    = "X-Myce-Completion-Target"
+	HeaderInputClaim          = "X-Myce-Input-Claim"
+	HeaderMaintenanceReleased = "X-Myce-Maintenance-Released"
 )
 
 // Environment variables a job sees (docs/jobs.md "What a job sees",
@@ -118,6 +113,7 @@ const (
 	EnvMachine          = "MYCE_MACHINE"
 	EnvCPUs             = "MYCE_CPUS"
 	EnvScratch          = "MYCE_SCRATCH_DIR"
+	EnvWorkDir          = "MYCE_WORK_DIR" // real-storage path for tools incompatible with volatile overlays
 	EnvProgressFile     = "MYCE_PROGRESS_FILE"
 	EnvAttemptProof     = "MYCE_ATTEMPT_PROOF" // interactive sidecars can request a fresh launch identity
 	EnvSourceDigest     = "MYCE_SOURCE_DIGEST" // SHA-256 of the staged frozen source archive
@@ -161,6 +157,13 @@ const (
 // LogSentFile, beside an attempt's folders, says how many bytes of its output
 // the queue has.
 const LogSentFile = "log.sent"
+
+// LogReclaimedFile fences the prefix of a worker spool whose durable
+// queue copy allows its disk blocks to be deallocated.
+const LogReclaimedFile = "log.reclaimed"
+
+// LogGapsFile records sparse ranges where the worker could not write output.
+const LogGapsFile = "log.gaps"
 
 // LogAheadFile, beside it, is there once the log has lost output that the queue
 // has. It says how many bytes.

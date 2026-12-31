@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"archive/tar"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -381,7 +383,10 @@ func (w *worker) startLocked(l contract.Launch) {
 		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
-	go w.awaitAndEnd(a)
+	go func() {
+		defer w.wg.Done()
+		w.finishAttempt(a, nil)
+	}()
 }
 
 // life is the attempt's whole path: launch, run, settle, deliver, release,
@@ -425,6 +430,7 @@ func (w *worker) life(a *attempt) {
 func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 	if res != nil {
 		var receipt string
+		var recorded bool
 		if p, ok := a.proc.(interface{ ExitReceipt() string }); ok {
 			receipt = p.ExitReceipt()
 		}
@@ -441,11 +447,23 @@ func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 					return err
 				}
 				log.Printf("worker: %v: custody record: %v", a.ref, err)
+			} else {
+				recorded = true
 			}
 			a.rec.Result, a.rec.ExitReceipt = res, receipt
 			return nil
 		}) {
 			return
+		}
+		// PhaseExited and the fresh sample free compute independently of
+		// Complete. Keep the files before this job can resume, once recovery
+		// can deliver the recorded result without publishing the save again.
+		requeues := res.Outcome == contract.OutcomePlanned || res.Outcome == contract.OutcomeHostFault
+		if recorded && requeues && a.launch.Resumable && !a.rec.PrivateData && !a.launch.NoRetainedData &&
+			a.launch.WorkerData != contract.WorkerDataEphemeral {
+			if keeper, ok := a.pub.(interface{ Retain(context.Context) }); ok {
+				keeper.Retain(a.ctx)
+			}
 		}
 		w.deliver(a, *res)
 		w.mu.Lock()
@@ -462,25 +480,12 @@ func (w *worker) finishAttempt(a *attempt, res *contract.AttemptResult) {
 	if w.ctx.Err() != nil {
 		return
 	}
-	w.awaitRelease(a)
-	if w.ctx.Err() != nil {
-		return
-	}
-	w.end(a)
-}
-
-func (w *worker) awaitAndEnd(a *attempt) {
-	defer w.wg.Done()
-	w.awaitRelease(a)
-	if w.ctx.Err() == nil {
-		w.end(a)
-	}
-}
-
-func (w *worker) awaitRelease(a *attempt) {
 	select {
 	case <-a.released:
 	case <-a.ctx.Done():
+	}
+	if w.ctx.Err() == nil {
+		w.end(a)
 	}
 }
 
@@ -503,7 +508,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			// Priority is independent of prewarm's CPU-only environment.
 			// Qualification must keep the grant's devices and sidecars.
 			spec.Background = true
-			spec.MemoryLimit = a.launch.MemoryLimit
+			if !a.launch.RAMProbe {
+				spec.MemoryLimit = a.launch.MemoryLimit
+			}
 		}
 		w.freeRoom(a.launchCtx, a)
 		spec.Background = spec.Background || ownerHere
@@ -605,11 +612,12 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
 			if act.View == nil || !ownsView {
 				act.CloseViews()
-				w.cfg.Envs.Release(act.ReleaseKey())
+				w.cfg.Envs.Release(act.HeldKeys...)
 				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
 			}
 			return act, nil
 		}
+		w.cfg.Envs.Release(act.HeldKeys...)
 		if a.launchCtx.Err() != nil {
 			return contract.Activation{}, a.launchCtx.Err()
 		}
@@ -674,6 +682,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
+	if l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU {
+		cause := &contract.Cause{Operation: "launch", Class: "form", Code: contract.CauseFormRefused,
+			Reason: "automatic GPU translation has been retired"}
+		return w.refuse(a, cause, nil)
+	}
 	// A replay can encounter a tighter limit than the original grant.
 	w.mu.Lock()
 	// The adaptive window controls new custody. A smaller window must
@@ -683,6 +696,15 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	if !admitted {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}, nil)
+	}
+	if l.RAMProbe {
+		w.mu.Lock()
+		eligible := w.inventory.EnforcesRAMProbe(l.Variant)
+		w.mu.Unlock()
+		if !eligible || l.MemoryLimit == 0 || l.MemoryLimit != l.Expected["ram"] || len(l.Devices) > 0 ||
+			len(l.Sidecars) > 0 || l.Extension != nil || l.Pipeline != nil || l.SavesWhole || l.Class == "production" || l.Class == "interactive" {
+			return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseRAMProbeUnavailable}, nil)
+		}
 	}
 	devices, cause := w.devicesFor(a)
 	if cause != nil {
@@ -792,15 +814,15 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		}
 		return w.refuse(a, cause, err), nil
 	}
-	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
+	attemptEnv := func(act contract.Activation, inputs map[string]string) (map[string]string, env.ToolActivation) {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
 		form(job)
-		w.tools.Activate(job, l.Variant.Tools)
+		toolActivation := w.tools.Activate(job, l.Variant.Tools, l.Variant.ToolHints...)
 		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
 			job["TMPDIR"], job["TMP"], job["TEMP"] = tmp, tmp, tmp
 		}
-		return job
+		return job, toolActivation
 	}
 	// A check that runs before an ordinary job's command keeps that job's
 	// models but never sees its inputs: the verdict is reused for later jobs
@@ -811,9 +833,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		maps.DeleteFunc(checkInputs, func(k, _ string) bool { return !strings.HasPrefix(k, contract.EnvModelPrefix) })
 	}
 	checkEnv := func(act contract.Activation) map[string]string {
-		return attemptEnv(act, checkInputs)
+		job, _ := attemptEnv(act, checkInputs)
+		return job
 	}
 	var act contract.Activation
+	var logs io.Writer = a.spool
+	if l.Logs == "none" {
+		logs = io.Discard
+	}
 	npm := npmRecipe(l)
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
@@ -821,7 +848,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Form: l.Variant.Form, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
+			HostFingerprint: host, Args: l.Args, Logs: logs, PrivateOutput: l.Logs == "none", JobEnv: checkEnv, Isolation: l.Variant.Isolation, OOMScoreAdj: l.OOMScoreAdj,
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
@@ -843,13 +870,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		began := w.clock.Now()
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
-		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
-		if err == nil && act.Loan != "" {
-			a.envKeys = append(a.envKeys, act.Loan)
-		} else if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
-			a.envKeys = append(a.envKeys, act.SidecarKeys...)
-			a.envKeys = append(a.envKeys, act.ReleaseKey())
-		}
+		a.envKeys = append(a.envKeys, act.HeldKeys...)
 		if res, stopped := w.interrupted(a); stopped {
 			return res, nil
 		}
@@ -890,15 +911,33 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			return w.checked(a, began, nil), nil
 		}
 	}
+	npmRoot := act.Dir
 	if npm != nil {
-		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
+		if !act.Lent {
+			npmRoot, err = npmWorkspaceView(a.launchCtx, w.cfg.Sweeper, a.dirs, npm, act.Dir)
+			if res, stopped := w.interrupted(a); stopped {
+				return res, nil
+			}
+		}
+		if err == nil {
+			err = linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, npmRoot, act.Lent)
+		}
+		if err != nil {
 			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err, l.Logs != "none"), err), nil
+		}
+		if npmRoot != act.Dir {
+			act.Env = maps.Clone(act.Env)
+			old := filepath.Join(act.Dir, "node_modules")
+			modules := filepath.Join(npmRoot, "node_modules")
+			act.Env["NODE_PATH"] = modules
+			act.Env["PATH"] = strings.Replace(act.Env["PATH"], filepath.Join(old, ".bin"), filepath.Join(modules, ".bin"), 1)
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
 	if act.Command != nil {
 		command, sidecars = act.Command, act.Sidecars
 	}
+	jobEnv, toolActivation := attemptEnv(act, st.Env)
 	spec := contract.ProcessSpec{
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
@@ -906,7 +945,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Collects:        collects(l),
 		Command:         command,
 		Workdir:         wd,
-		Env:             attemptEnv(act, st.Env),
+		Env:             jobEnv,
 		Sidecars:        sidecars,
 		Devices:         devices,
 		GPUServer:       !l.NoGPUServer && w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
@@ -914,6 +953,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Threads:         l.Threads,
 		OOMScoreAdj:     l.OOMScoreAdj,
 		MemoryLimit:     l.MemoryLimit,
+		RAMProbe:        l.RAMProbe,
 		Isolation:       l.Variant.Isolation,
 		Network:         l.Variant.Network,
 		EnvironmentLoan: act.Loan,
@@ -921,15 +961,35 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
 		EnvOverlay:      act.Overlay,
 		SidecarOverlays: act.SidecarOverlays,
+		PreserveScratch: workerUsesScratch(l),
 		ImageCopies:     act.ImageCopies,
 		Background:      w.sharedHost(a),
+		Production:      l.Class == "production",
 		Share:           contract.Share(l.Class, l.Priority),
-		Logs:            a.spool,
+		Logs:            logs,
+		DiscardOutput:   l.Logs == "none",
 		LogAt:           a.spool.length() - a.spool.base,
 
 		PrivateData:  a.rec.PrivateData,
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
+		EnvironmentStatus: func(status contract.EnvironmentView) {
+			w.mu.Lock()
+			view := a.rec.EnvironmentView
+			if view == nil {
+				view = &contract.EnvironmentView{}
+			} else {
+				copy := *view
+				view = &copy
+			}
+			view.TemporaryMethod = status.Method
+			view.TemporaryReason = status.Reason
+			view.NPMReason = status.NPMReason
+			a.rec.EnvironmentView = view
+			w.mu.Unlock()
+		},
+
+		ManageSidecarStop: len(sidecars) > 0,
 	}
 	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
@@ -968,6 +1028,14 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		spec.ReadOnly = append(spec.ReadOnly, act.Dir)
+		if npmRoot != act.Dir {
+			spec.ReadOnly = append(spec.ReadOnly, npmRoot)
+			spec.ReadRoots = append(spec.ReadRoots, npmRoot)
+			spec.ExecRoots = append(spec.ExecRoots, npmRoot)
+		}
+		if runtime.GOOS == "linux" && !spec.Production && l.Class != "deadline" && !act.Lent && !inGuest(l, devices) {
+			spec.NPMModules = filepath.Join(npmRoot, "node_modules")
+		}
 	}
 	// Staged inputs can outlive an attempt. Bind opt-in interactive relays
 	// to this specific launch without returning the proof to the queue.
@@ -1041,7 +1109,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		a.rec.DiskBase = a.promise.base
 		w.mu.Unlock()
 	}
-	proc, untrack, err := w.startSupervisor(startCtx, a, spec)
+	proc, untrack, err := w.startSupervisor(startCtx, a, spec, toolActivation)
 	if err != nil {
 		if errors.Is(err, errLaunchReexec) {
 			return nil, nil // the next process can replay the pre-start record
@@ -1069,6 +1137,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	logBase := a.rec.LogBase
 	w.beginDeviceUse(a, true)
 	w.backgroundRule()
 	defer untrack()
@@ -1087,6 +1156,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		w.haltLocked(a, pending)
 	}
 	w.mu.Unlock()
+	a.spool.setLogProcess(proc, logBase)
 	w.poke()
 	return nil, nil
 }
@@ -1094,7 +1164,8 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 // Try the real process allocation again when the OS reports exhaustion
 // before creating a supervisor. Keep the grant and let its context govern
 // cancellation, including an explicit owner start deadline.
-func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.ProcessSpec) (contract.Process, func(), error) {
+func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.ProcessSpec, activation env.ToolActivation) (contract.Process, func(), error) {
+	l := &a.launch
 	reported := false
 	for {
 		if err := context.Cause(ctx); err != nil {
@@ -1108,12 +1179,20 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 		}
 		// A compiler or interpreter can change during staging or a long
 		// process-capacity wait. Publish the new inventory before refusing.
-		if l := &a.launch; l.ComparisonFingerprint != "" {
+		if activation.MetalUnavailable() {
+			w.probeTools(ctx, env.ToolCheck{Names: []string{"metal"}})
+			return nil, nil, &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
+				Reason: "Metal Toolchain became unavailable after placement",
+			}}
+		}
+		if l.ComparisonFingerprint != "" {
 			w.mu.Lock()
 			inv := w.inventory
 			w.mu.Unlock()
 			if len(l.Variant.Tools) != 0 {
-				inv = w.probeTools(ctx, env.ToolCheck{Names: l.Variant.Tools, Verify: true})
+				req := env.ToolCheck{Names: l.Variant.Tools, Verify: true}
+				inv = w.probeTools(ctx, req.WithActivation(&activation))
 			}
 			if inv.ComparisonFingerprint(l.Variant) != l.ComparisonFingerprint {
 				return nil, nil, &contract.CauseError{Cause: contract.Cause{
@@ -1121,7 +1200,7 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 					Reason: "the execution target or its tools changed after placement, resolve the command again",
 				}}
 			}
-			if name := w.tools.PathConflict(spec.Env["PATH"], l.Variant.Tools); name != "" {
+			if name := w.tools.PathConflict(spec.Env["PATH"], l.Variant.Tools, &activation); name != "" {
 				return nil, nil, &contract.CauseError{Cause: contract.Cause{
 					Operation: "launch", Class: "job", Code: "tool_path_conflict",
 					Reason: "the job PATH hides the verified " + name + " executable, check run.env and the project lock",
@@ -1150,7 +1229,9 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			return nil, nil, err
 		}
 		if !reported {
-			fmt.Fprintln(ours{a.spool}, failure.Cause.Reason)
+			if a.launch.Logs != "none" {
+				fmt.Fprintln(ours{a.spool}, failure.Cause.Reason)
+			}
 			reported = true
 		}
 		select {
@@ -1187,7 +1268,10 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
 		fmt.Fprintf(ours{a.spool}, "extension check failed: %v\n", err)
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed, Reason: err.Error()}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
+		if a.launch.Logs != "none" {
+			res.Cause.Reason = err.Error()
+		}
 		return &res
 	}
 	fmt.Fprintln(ours{a.spool}, "extension check passed")
@@ -1266,7 +1350,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		w.refreshAfterLaunchFault(cause)
 	}
 	if err != nil {
-		if cause.ReservationSuperseded() {
+		if a.launch.Logs == "none" {
+			log.Printf("worker: %v: launch refused (%s)", a.ref, cmp.Or(cause.DetailCode, cause.Code))
+		} else if cause.ReservationSuperseded() {
 			log.Printf("worker: %v: %s: %s", a.ref, cause.DetailCode, cause.Reason)
 		} else if cause.Operation == "environment" {
 			log.Printf("worker: %v: %s: %s; error: %.1024q", a.ref, cause.Code, cause.DetailCode, environmentErrorText(err))
@@ -1604,10 +1690,34 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		}()
 	}
 	done := a.proc.Done()
+	sidecars, _ := a.proc.(interface{ SidecarFailure() (string, bool) })
+	var sidecarPoll <-chan time.Time
+	if sidecars != nil {
+		if _, managed := sidecars.SidecarFailure(); managed {
+			sidecarPoll = w.clock.After(firstPeriod)
+		}
+	}
 	for {
 		select {
 		case exit := <-done:
 			return exit, true
+		case <-sidecarPoll:
+			sidecarPoll = nil
+			reason, _ := sidecars.SidecarFailure()
+			if reason != "" {
+				w.mu.Lock()
+				if a.live() && a.stop == nil {
+					stop := stopReq{cause: contract.StopSidecar, reason: reason, save: a.launch.Resumable}
+					if !stop.save {
+						stop.grace = contract.SidecarStopGrace
+					}
+					w.haltLocked(a, stop)
+					w.mu.Unlock()
+					continue
+				}
+				w.mu.Unlock()
+			}
+			sidecarPoll = w.clock.After(firstPeriod)
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
@@ -1672,10 +1782,17 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
 	w.freeCoresLocked(a, end)
+	w.checkExitCPULocked()
 	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()
 	stop := a.rec.Stopped
+	if stop != nil && stop.Kind == contract.StopSidecar &&
+		(exit.OOM || exit.MemoryLimitHit || exit.DiskFull || exit.Cause != nil && exit.Cause.Code == contract.CauseGPUServerLost) {
+		// A kernel resource failure or loss of the GPU server can also
+		// explain the sidecar's death. Preserve that independent evidence.
+		stop = nil
+	}
 	reading, pipelineFault, beside := a.reading, a.pipelineFault, a.beside.load()
 	var ramAtExit *contract.Refusal
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
@@ -1789,14 +1906,30 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if stop == nil {
 		w.formResult(a, &res)
 	}
-	if a.pubDone != nil && !w.publishFinal(a, res.Outcome, res.Run) {
-		return nil
+	if a.pubDone != nil {
+		if !w.publishFinal(a, res.Outcome, res.Run) {
+			return nil
+		}
+		if pub, ok := a.pub.(interface{ CheckpointNotices() []string }); ok && a.launch.Resumable {
+			res.CheckpointNotices = pub.CheckpointNotices()
+		}
 	}
 	if res.Outcome == contract.OutcomeJobFault {
-		res.Kept = w.uploadKept(a)
+		var paths []string
+		for _, file := range a.launch.KeepOnFailure {
+			paths = append(paths, file.Path)
+		}
+		if !w.uploadKept(a, &res, paths) {
+			return nil
+		}
 	}
 	if a.ctx.Err() != nil {
 		return nil
+	}
+	if a.spool != nil && a.launch.Logs != "none" && len(res.CheckpointNotices) != 0 {
+		if _, err := fmt.Fprint(a.spool, "\n", strings.Join(res.CheckpointNotices, "\n"), "\n"); err != nil {
+			log.Printf("worker: %v: checkpoint notice in job log: %v", a.ref, err)
+		}
 	}
 	return &res
 }
@@ -1984,26 +2117,93 @@ func collects(l *contract.Launch) []string {
 	return names
 }
 
-// uploadKept publishes the keep_on_failure files that exist, opened beneath
-// the work folder (confine). A file the failed command never wrote, or left
-// as anything but a regular file reached without symlinks, is simply
-// absent.
-func (w *worker) uploadKept(a *attempt) contract.FileManifest {
+// uploadKept adds diagnostics to the existing failure cause, leaving the
+// command's exit code and retry policy intact.
+func (w *worker) uploadKept(a *attempt, res *contract.AttemptResult, paths []string) bool {
 	kept := contract.FileManifest{}
-	for _, k := range a.launch.KeepOnFailure {
-		ref, _, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path), false)
-		if err != nil {
-			if !jobsFile(err) {
-				log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
-			}
-			continue
+	var warnings []string
+	for _, path := range paths {
+		f, err := confine.Open(a.dirs.Work, filepath.ToSlash(path))
+		if err != nil && errors.Is(err, fs.ErrNotExist) && res.Kept[path].SHA256 == "" {
+			continue // the command never produced this optional file
 		}
-		kept[k.Path] = ref
+		var local string
+		if err == nil {
+			// Older clients can fall back to the last retained attempt.
+			// Keep the marker after retries so it masks any earlier archive.
+			if a.ref.Attempt == 1 && path == contract.WrittenFiles && a.launch.Outputs[path] != "" &&
+				res.Kept[path].SHA256 == "" && emptyReturnedFiles(f) {
+				f.Close()
+				continue
+			}
+			var ref contract.FileRef
+			ref, _, err = w.putFile(a, f, false)
+			if err == nil {
+				w.clearKeptReport(a.ref, path)
+			} else if a.ctx.Err() == nil && !requestStale(err) {
+				local = w.saveKeptReport(a, path, f)
+			}
+			f.Close()
+			if err == nil {
+				kept[path] = ref
+				continue
+			}
+		}
+		if a.ctx.Err() != nil || requestStale(err) {
+			return false
+		}
+		log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, path, err)
+		reason := "could not read the file"
+		var api *contract.APIError
+		switch {
+		case errors.As(err, &api):
+			reason = fmt.Sprintf("file storage refused the upload (HTTP %d)", api.Status)
+			if status := http.StatusText(api.Status); status != "" {
+				reason += ": " + status
+			}
+		case errors.Is(err, fs.ErrPermission):
+			reason = "permission denied"
+		case errors.Is(err, confine.ErrNotRegular), errors.Is(err, fs.ErrInvalid):
+			reason = "expected a regular file beneath the work directory without symlinks"
+		case errors.Is(err, fs.ErrNotExist):
+			reason = "the file disappeared before it could be kept"
+		}
+		warnings = append(warnings, fmt.Sprintf("could not keep %q: %s%s", path, reason, local))
 	}
-	if len(kept) == 0 {
-		return nil
+	if len(warnings) > 0 && res.Cause != nil {
+		cause := *res.Cause
+		if cause.Class == "command_exit" && cause.Code == "" && cause.ExitCode != nil {
+			cause.Code = "command_failed"
+			cause.Reason = fmt.Sprintf("the command exited with code %d", *cause.ExitCode)
+		}
+		if cause.Reason != "" {
+			warnings = append([]string{cause.Reason}, warnings...)
+		}
+		cause.Reason = strings.Join(warnings, ". ")
+		res.Cause = &cause
 	}
-	return kept
+	res.Kept = nil
+	if len(kept) > 0 {
+		res.Kept = kept
+	}
+	return true
+}
+
+// The return wrapper writes a tar even when it found no files. Its empty
+// marker carries no diagnostics. Inspect the already-open file without moving
+// the offset or touching successful outputs and other keep_on_failure files.
+func emptyReturnedFiles(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil || info.Size() > 10*1024 { // GNU tar pads its last record to 10 KiB.
+		return false
+	}
+	tr := tar.NewReader(io.NewSectionReader(f, 0, info.Size()))
+	marker, err := tr.Next()
+	if err != nil || marker.Typeflag != tar.TypeReg || marker.Name != ".myce-left" || marker.Size != 0 {
+		return false
+	}
+	_, err = tr.Next()
+	return err == io.EOF
 }
 
 // putIn uploads the job's file rel beneath dir from one confined handle,
@@ -2014,6 +2214,10 @@ func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileR
 		return contract.FileRef{}, false, err
 	}
 	defer f.Close()
+	return w.putFile(a, f, wanted)
+}
+
+func (w *worker) putFile(a *attempt, f *os.File, wanted bool) (contract.FileRef, bool, error) {
 	var ref, adopted contract.FileRef
 	if cache, ok := w.cfg.Stager.(interface {
 		Adopt(context.Context, *os.File, bool) contract.FileRef
@@ -2021,7 +2225,7 @@ func (w *worker) putIn(a *attempt, dir, rel string, wanted bool) (contract.FileR
 		// The producer's cache is the cheapest place for a second copy.
 		adopted = cache.Adopt(a.ctx, f, wanted)
 	}
-	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
+	err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
 	cached := adopted.SHA256 != "" && adopted == ref
 	if info, statErr := f.Stat(); statErr == nil {
 		ref.Executable = info.Mode()&0o100 != 0
@@ -2078,7 +2282,8 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		}
 		err := w.cfg.API.Complete(a.ctx, res)
 		var api *contract.APIError
-		if errors.As(err, &api) && api.Code == contract.CodeFileStoreBusy {
+		if errors.As(err, &api) && (api.Code == contract.CodeFileStoreBusy ||
+			api.Code == contract.CodeArtifactUnknown && len(res.Kept) > 0) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
 			if res.Success {
@@ -2087,9 +2292,25 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 				}
 			}
 			if len(res.Kept) > 0 {
-				w.uploadKept(a)
+				previous := res.Kept
+				if !w.uploadKept(a, &res, slices.Sorted(maps.Keys(previous))) {
+					return context.Canceled
+				}
+				if !maps.Equal(previous, res.Kept) {
+					w.lockRecord(a)
+					rec, updated := a.rec, res
+					rec.Result = &updated
+					if err := w.writeRecordLocked(a, rec); err != nil {
+						log.Printf("worker: %v: record updated failure report: %v; sending the result", a.ref, err)
+					} else {
+						a.rec = rec
+					}
+					w.mu.Unlock()
+				}
 			}
-			return api
+			again := *api
+			again.Status = http.StatusServiceUnavailable
+			return &again
 		}
 		return err
 	})

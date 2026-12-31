@@ -31,6 +31,9 @@ const submitUncertain = "submission may have been accepted; check myce status be
 // goes to /api/jobs/notify in X-Myce-Completion-Target.
 func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) (contract.Job, error) {
 	var job contract.Job
+	if err := spec.ValidateTranslation(); err != nil {
+		return job, err
+	}
 	body, err := json.Marshal(spec)
 	if err != nil {
 		return job, err
@@ -53,6 +56,10 @@ func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) 
 			err = fmt.Errorf("%s: %w", submitUncertain, err)
 		}
 		return job, err
+	}
+	var api *contract.APIError
+	if spec.Needs.Translate != "" && errors.As(err, &api) && api.Code == contract.CodeRequestInvalid {
+		return job, fmt.Errorf("queue rejected opt-in CUDA translation; update the queue: %w", err)
 	}
 	if !r.replay && submitReplyUncertain(err, sent.Load()) {
 		err = fmt.Errorf("%s: %w", submitUncertain, err)
@@ -118,10 +125,12 @@ func (c *Client) wait(ctx context.Context, w contract.WaitRequest, once bool) (c
 	return reply, c.do(ctx, r, &reply)
 }
 
-// Cancel and CancelKey are idempotent, so both replay after a lost reply.
-func (c *Client) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
+// CancelInProject binds cancellation to the project on supporting queues.
+// Cancellation is idempotent, so it replays after a lost reply.
+func (c *Client) CancelInProject(ctx context.Context, id, project string) (contract.Cancellation, error) {
 	var ack contract.Cancellation
-	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/cancel"), replay: true}, &ack)
+	path := JobPath(id, "/cancel") + "?" + url.Values{"project": {project}}.Encode()
+	return ack, c.do(ctx, request{method: http.MethodPost, path: path, replay: true}, &ack)
 }
 
 // WithdrawReplica releases an ungranted replica, leaving a racing grant intact.
@@ -136,10 +145,53 @@ func (c *Client) CancelKey(ctx context.Context, project, key string) (contract.C
 	return ack, c.do(ctx, request{method: http.MethodPost, path: "/api/jobs/cancel", body: body, replay: true}, &ack)
 }
 
-// Logs returns the log chunks after seq.
+// Logs collects the job's visible log after seq. Streaming callers use
+// LogPage to process each page without keeping the others.
 func (c *Client) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
 	var logs []contract.Log
-	return logs, c.Call(ctx, http.MethodGet, JobPath(id, "/logs?after="+strconv.FormatInt(after, 10)), nil, &logs)
+	for {
+		page, err := c.LogPage(ctx, id, after)
+		if err != nil {
+			return nil, err
+		}
+		logs = append(logs, page.Chunks...)
+		if page.Next == 0 {
+			return logs, nil
+		}
+		after = page.Next
+	}
+}
+
+func (c *Client) LogPage(ctx context.Context, id string, after int64) (contract.LogPage, error) {
+	page, legacy, err := c.readLog(ctx, id, "?page=1&after="+strconv.FormatInt(after, 10))
+	if err != nil {
+		return contract.LogPage{}, err
+	}
+	if legacy && len(page.Chunks) >= contract.LogPageRows {
+		page.Next = page.Chunks[len(page.Chunks)-1].Seq
+	}
+	if page.Next != 0 && (page.Next <= after || len(page.Chunks) == 0 || page.Next != page.Chunks[len(page.Chunks)-1].Seq) {
+		return contract.LogPage{}, errors.New("log reply has an invalid continuation cursor")
+	}
+	return page, nil
+}
+
+func (c *Client) readLog(ctx context.Context, id, query string) (page contract.LogPage, legacy bool, err error) {
+	var raw []byte
+	if err = c.Call(ctx, http.MethodGet, JobPath(id, "/logs"+query), nil, &raw); err != nil {
+		return
+	}
+	raw = bytes.TrimSpace(raw)
+	legacy = len(raw) > 0 && (raw[0] == '[' || bytes.Equal(raw, []byte("null")))
+	if legacy {
+		err = json.Unmarshal(raw, &page.Chunks)
+	} else {
+		err = json.Unmarshal(raw, &page)
+	}
+	if err != nil {
+		err = fmt.Errorf("job %s log reply not understood: %w", id, err)
+	}
+	return
 }
 
 // Status reads the status document; query is already encoded ("" for none).

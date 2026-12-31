@@ -13,14 +13,14 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
 
 // Worker transfers use the policy that selected their plan.
 func (q *Queue) currentTransferPlan() bool {
-	return q.planPolicyRevision == q.policy.Revision
+	return q.plan.Failed == nil && !q.holdsChanged && q.planPolicyRevision == q.policy.Revision
 }
 
 // kickLocked asks for a plan pass. Passes are coalesced: at most one runs
@@ -57,19 +57,26 @@ func (q *Queue) kickLocked() {
 // one hold of q.mu. The plan reads exactly the state its grants and stops
 // commit on, so no input it ranks, admits or routes by (a submit, a tool, a
 // limit, the policy, a device, a cancel) can change between its decision and
-// its commit (MY-30, MY-70). The pass is CPU only: about 4 ms over 500
+// its commit. The pass is CPU only: about 4 ms over 500
 // queued jobs on 12 machines.
 func (q *Queue) planPass() error {
 	q.planMu.Lock()
 	defer q.planMu.Unlock()
 	q.lockForPlan()
-	defer q.mu.Unlock()
+	var writeWaits func()
+	defer func() {
+		q.mu.Unlock()
+		if writeWaits != nil {
+			writeWaits()
+		}
+	}()
 	if err := q.syncPipelineResidents(); err != nil {
 		return err
 	}
-	publish, hints, err := q.stagePlan()
+	publish, hints, logWaits, err := q.stagePlan()
 	if err == nil {
 		publish()
+		writeWaits = logWaits
 		q.wake(hints)
 	}
 	return err
@@ -86,7 +93,7 @@ func (q *Queue) decide(s contract.Snapshot) (p contract.Plan) {
 			}
 			log.Printf("queue: ALERT: the planner crashed: %v\n%s", r, debug.Stack())
 			p = q.plan
-			p.At, p.Starts, p.Stops, p.Trials, p.Fences = s.Now, nil, nil, nil, nil
+			p.At, p.Starts, p.Stops, p.Fences = s.Now, nil, nil, nil
 			p.Failed = &contract.PlanFailure{Since: since, Text: fmt.Sprint(r)}
 		}
 	}()
@@ -103,7 +110,7 @@ func (q *Queue) rechecks(now time.Time, m contract.MachineView, jobs []contract.
 		if own, ok := q.cfg.Planner.(contract.Deliverer); ok {
 			d.Delivery = own.Delivery(now, q.policy, m, jobs)
 		} else {
-			d.Delivery = plan.NewDelivery(now, q.policy, m, jobs)
+			d.Delivery = pour.New().(contract.Deliverer).Delivery(now, q.policy, m, jobs)
 		}
 	})
 	return d
@@ -154,12 +161,26 @@ func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint6
 	return ok
 }
 
-func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
+func (q *Queue) stagePlan() (func(), []contract.WorkerSession, func(), error) {
 	snap := q.snapshot()
-	if q.estimator != nil {
-		fillEstimates(&snap, q.estimator)
-	}
+	macTools := fillEstimates(&snap, q.estimator)
 	p := q.decide(snap)
+	if p.Failed == nil {
+		for id, tools := range macTools {
+			r := p.Reasons[id]
+			switch r.Code {
+			case "", contract.ReasonStarting, contract.ReasonUpstream, contract.ReasonPaused, contract.ReasonNeedsYou:
+				continue
+			}
+			r.Detail = "This command calls " + strings.Join(tools, ", ") + " and needs a Mac that has it. " + cmp.Or(r.Detail, r.Clears)
+			override := "To bypass tool detection, cancel this job and rerun with --no-tool-hints and a new --key."
+			if r.Next != "" {
+				r.Next = strings.TrimRight(r.Next, ".") + ". "
+			}
+			r.Next += override
+			p.Reasons[id] = r
+		}
+	}
 	if id := p.ColdJob; id != "" && p.Failed == nil {
 		r := p.Reasons[id]
 		if store, ok := q.cfg.Blobs.(interface{ ColdWait() string }); ok && r.Machine == snap.StoreHost && r.Code == contract.ReasonDiskHeadroom {
@@ -185,7 +206,7 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 
 	publish, err := q.apply(p)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// A grant can depend on finishing a build first. Wake only for a new
 	// selection, never for a repeated plan while the worker is preparing.
@@ -196,38 +217,118 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 			hints = append(hints, contract.WorkerSession{Machine: m.ID, Session: m.Session})
 		}
 	}
+	before := q.plan.Reasons
 	return func() {
-		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
 		q.standbySaves = saves
 		if b, ok := q.cfg.Blobs.(interface{ StandBy(map[string]string) }); ok {
 			b.StandBy(at)
 		}
-		q.portAdvice = plan.ComparePorts(snap, q.cfg.Planner, p)
-		if q.cfg.Watch != nil {
-			q.cfg.Watch(snap, p)
-		}
+		q.portAdvice = pour.ComparePorts(snap, p)
+
 		if q.cfg.Show != nil {
 			q.cfg.Show(snap, p, q.obs)
 		}
-	}, hints, nil
+	}, hints, func() { logWaitChanges(snap, before, p.Reasons, log.Print) }, nil
 }
 
-// logRoomHolds records the reading behind each job that starts waiting for
-// room, or moves to another machine's room. A repeated hold stays quiet.
-func logRoomHolds(snap contract.Snapshot, before, after map[string]contract.Reason) {
-	for _, id := range slices.Sorted(maps.Keys(after)) {
-		r, old := after[id], before[id]
-		if r.Code != contract.ReasonWaitingForRoom || old.Code == r.Code && old.Machine == r.Machine {
+// logWaitChanges uses only the committed plan and its snapshot. The plan
+// mutex keeps passes in order while journal writes run outside the queue lock.
+func logWaitChanges(snap contract.Snapshot, before, after map[string]contract.Reason, write func(...any)) {
+	var at string
+	var machines map[string]*contract.MachineView
+	cpu, ram := map[string]string{}, map[string]string{}
+	for id, r := range after {
+		old := before[id]
+		w, previous := r.Wait, old.Wait
+		if r.Code == "" || old.Code == r.Code && old.Machine == r.Machine && previous.Kind == w.Kind &&
+			previous.DeferredMachine == w.DeferredMachine && previous.DeferredVariant == w.DeferredVariant {
 			continue
 		}
-		i := slices.IndexFunc(snap.Machines, func(m contract.MachineView) bool { return m.ID == r.Machine })
-		if i < 0 {
-			continue
+		if at == "" {
+			at = snap.Now.Format(time.RFC3339Nano)
 		}
-		mv := &snap.Machines[i]
-		log.Printf("queue: job %s held for room on %s: %s; %s", id, r.Machine, r.Detail, mv.Sample.RAMEvidence(room.RAM(mv, snap.Now), len(mv.Running)))
+		var line strings.Builder
+		fmt.Fprintf(&line, "queue: wait job=%s at=%s code=%s", id, at, r.Code)
+		if r.Machine != "" {
+			fmt.Fprintf(&line, " machine=%q", r.Machine)
+		}
+		if w.Kind != "" {
+			fmt.Fprintf(&line, " kind=%s", w.Kind)
+		}
+		if w.DeferredMachine != "" {
+			fmt.Fprintf(&line, " route=forecast_deferred deferred_machine=%q deferred_variant=%d", w.DeferredMachine, w.DeferredVariant)
+		}
+		memory := waitHasRAMEvidence(r)
+		if w.CPU != nil || memory {
+			if machines == nil {
+				machines = make(map[string]*contract.MachineView, len(snap.Machines))
+				for i := range snap.Machines {
+					machines[snap.Machines[i].ID] = &snap.Machines[i]
+				}
+			}
+			mv := machines[r.Machine]
+			if w.CPU != nil {
+				fmt.Fprintf(&line, " want_cores=%.2f spare_cores=%.2f planned_cores=%.2f", w.CPU.Want, w.CPU.Spare, w.CPU.Planned)
+				if mv != nil {
+					if _, ok := cpu[r.Machine]; !ok {
+						cpu[r.Machine] = waitCPUEvidence(mv)
+					}
+					line.WriteString(cpu[r.Machine])
+				}
+			} else if mv != nil {
+				if _, ok := ram[r.Machine]; !ok {
+					ram[r.Machine] = mv.Sample.RAMEvidence(room.RAM(mv, snap.Now), len(mv.Running))
+				}
+				line.WriteByte(' ')
+				line.WriteString(ram[r.Machine])
+			}
+		}
+		if g := w.Growth; g != nil {
+			fmt.Fprintf(&line, " want_bytes=%d spare_bytes=%d incoming_growth_bytes=%d running_growth_bytes=%d shared_growth_bytes=%d",
+				g.Want, g.Spare, g.Incoming, g.Running, g.Shared)
+		}
+		write(line.String())
 	}
+	for id, r := range before {
+		if r.Code == "" || after[id].Code != "" {
+			continue
+		}
+		if at == "" {
+			at = snap.Now.Format(time.RFC3339Nano)
+		}
+		write(fmt.Sprintf("queue: wait job=%s at=%s end=true", id, at))
+	}
+}
+
+func waitHasRAMEvidence(r contract.Reason) bool {
+	if r.Code == contract.ReasonMemoryReading || r.Code == contract.ReasonMemoryHeadroom {
+		return true
+	}
+	switch r.Wait.Kind {
+	case "ram", "ram_reading", "ram_pressure", "prior_ram_refusal", "guest_ram", "cuda_launch_ram",
+		"unknown_size_growth", "unknown_size_readings", "ram_beside_service":
+		return true
+	default:
+		return false
+	}
+}
+
+func waitCPUEvidence(mv *contract.MachineView) string {
+	var booked, launching float64
+	for _, a := range mv.Running {
+		booked += a.Cores
+		if a.Launching && !a.Exited {
+			launching += a.Cores
+		}
+	}
+	var line strings.Builder
+	fmt.Fprintf(&line, " worker_idle_cores=%.2f worker_free_cores=%.2f booked_cores=%.2f launching_cores=%.2f",
+		mv.Sample.MeasuredCPUs(mv.Inventory.LogicalCPUs), mv.Sample.FreeCPUs, booked, launching)
+	if reading := mv.Sample.CPU; reading != nil {
+		fmt.Fprintf(&line, " worker_read_idle_cores=%.2f", reading.Idle)
+	}
+	return line.String()
 }
 
 // Views can see a completed trial before the next planning pass. Share
@@ -244,10 +345,6 @@ func (p *pendingEstimator) Refused(r contract.RebuiltBy) string { return p.build
 
 func (p *pendingEstimator) Unsuited(program contract.WorkKey) string {
 	return p.build().Unsuited(program)
-}
-
-func (p *pendingEstimator) Met(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) bool {
-	return p.build().Met(input, variant, machine)
 }
 
 // The caller holds q.mu. Retention replaces both the prefix and its slice.
@@ -299,26 +396,31 @@ func (q *Queue) ColdTarget() uint64 {
 	return q.plan.ColdFree
 }
 
+// StoreProductionActive reports whether an offered production attempt may
+// still be preparing or running on the worker that shares the queue disk.
+func (q *Queue) StoreProductionActive() bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	for _, a := range q.attempts {
+		if q.cfg.StoreHost != "" && a.Machine == q.cfg.StoreHost && a.Class == "production" &&
+			!a.Unsent && a.Live() && a.EndedAt == nil && a.Phase != contract.PhaseExited {
+			return true
+		}
+	}
+	return false
+}
+
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers(), RebuildFor: q.rebuildFor()}
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers()}
 	if q.cfg.StoreVolume != nil {
 		s.StoreHost, s.StoreVolume = q.cfg.StoreHost, q.cfg.StoreVolume()
 	}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
-	for _, t := range q.trials {
-		if !t.NeedsNoise {
-			if s.Checking == nil {
-				s.Checking = map[string]bool{}
-			}
-			s.Checking[string(t.Program)+"\x00"+t.Variant] = true
-		}
-	}
 	fed := q.forProduction()
-	q.privateJobs, q.privateBefore = nil, q.privateJobs // keeps what the last pass used, and no more
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
@@ -377,11 +479,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
-		if q.runsRebuilt(j.ID) {
-			v.AsWritten = takenBack(j, fed)
-		} else if len(s.RebuildFor) > 0 && slices.ContainsFunc(v.Variants, func(v contract.Variant) bool { return v.Form != nil }) {
-			v.AsWritten = q.asWritten(j, fed)
-		}
+		v.ProductionHelper = fed[j.ID] || fed[j.Parent]
 		if dep := j.Dependency; dep != nil && !v.Ephemeral && (producers[dep.Execution] != nil || len(pieces) > 0) {
 			for name, ref := range dep.Files {
 				m := producers[dep.Execution]
@@ -419,6 +517,14 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		Stopping: a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
 		Resumable:          a.Resumable && a.StaysWhy == "", Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy, CutOff: a.CutOff,
+	}
+	if v.UnconfirmedCustody {
+		if a.EndedAt != nil {
+			v.CustodyInactiveAt = *a.EndedAt
+		}
+		if a.ExpiredAt != nil && a.ExpiredAt.After(v.CustodyInactiveAt) {
+			v.CustodyInactiveAt = *a.ExpiredAt
+		}
 	}
 	if j := q.jobs[a.Ref.Job]; j != nil {
 		v.Trial = j.Trial != nil
@@ -488,6 +594,17 @@ func admissionInventory(rec *store.Machine) contract.Inventory {
 	return inv
 }
 
+// AlertMachines avoids loading jobs and retained results on every alert tick.
+func (q *Queue) AlertMachines() contract.View {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	v := contract.View{At: q.clock.Now(), OpenedAt: q.openedAt}
+	for _, m := range q.machines {
+		v.Machines = append(v.Machines, q.machineView(m, v.At, nil))
+	}
+	return v
+}
+
 func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
 	allowance := m.allowance()
 	// Silence uses the measured allowance that admission and host state
@@ -499,10 +616,13 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || m.away || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		LastSeen: m.lastSeen,
-		ID:       m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
+		AgentHost: m.rec.AgentHost,
+		Holds:     q.hostHolds[m.rec.ID].Active(now),
+		LastSeen:  m.lastSeen,
+		ID:        m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Lost: m.lost, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
+		LastProductionEnd: m.rec.LastProductionEnd,
 		Unsized:           m.unsized,
 		SetUp:             m.setUp,
 		CustodyIncomplete: m.custodyIncomplete,
@@ -545,6 +665,7 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	_, inParts := j.Spec.Files[contract.FirstSourcePart]
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
+		Queued: j.Queued, WaitingSince: j.WaitingSince, Deadline: j.Spec.Deadline, GiveUpAt: j.Spec.GiveUpAt,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
@@ -609,9 +730,14 @@ func (q *Queue) resumeTargets(j *store.Job, c *store.Checkpoint, variants []cont
 func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := q.capacityJob(j, q.jobs[j.Parent])
-	v.RAMLimit = s.ColdRAMLimit()
+	if err := q.policy.ValidateTranslation(s); err != nil {
+		v.TranslationBlocker = err.Error()
+	}
+	v.RAMLimit, v.RAMProbeTried, v.RAMProbeFloor = s.ColdRAMLimit(), j.RAMProbeTried, j.RAMProbeFloor
 	setDisk(&v, j)
 	v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
+	v.CheckoutMemory = j.CheckoutMemoryRecipe
+	v.ModelInputs = contract.InputKeys(nil, nil, s.ModelSnapshots)
 	v.PriceInputs = len(s.ModelSnapshots) != 0 || v.SetupDisk != nil && (len(v.Inputs) > 0 || j.NewestSave() != nil)
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
@@ -623,10 +749,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		v.Entry = parent.Spec.Name
 	}
 	v.Opening = j.Opening
-	v.Queued = j.Queued
-	v.Deadline = s.Deadline
 	v.StartBy = q.startBy(j, q.clock.Now())
-	v.GiveUpAt = s.GiveUpAt
 	v.Work = q.work(j)
 	v.Program = q.program(j)
 	v.Resumable, v.Preemptible = s.Resumable, s.Preemptible
@@ -794,57 +917,50 @@ func coreReason(j *store.Job) *contract.Reason {
 	return nil
 }
 
-// formUse is one rebuilt form of one kind of work.
-type formUse struct {
-	program contract.WorkKey
-	variant string // VariantKeyOn the machine
-}
-
-// formInUse is the form j runs in now, if its result will count against what
-// the form's last check let through. An extension checks itself every time.
-func formInUse(s *contract.Snapshot, j *contract.JobView) (formUse, bool) {
-	a := j.Running
-	if a == nil || a.Trial || j.Extension != "" || a.Variant < 0 || a.Variant >= len(j.Variants) {
-		return formUse{}, false
+// fillEstimates asks the estimator about every route.
+func fillEstimates(s *contract.Snapshot, est contract.Estimator) map[string][]string {
+	if est == nil {
+		return nil
 	}
-	v := j.Variants[a.Variant]
-	i := slices.IndexFunc(s.Machines, func(m contract.MachineView) bool { return m.ID == a.Machine })
-	if v.Form == nil || !v.Form.Check || i < 0 {
-		return formUse{}, false
-	}
-	return formUse{j.Program, contract.VariantKeyOn(v, s.Machines[i].Inventory.KindFor(v.Target))}, true
-}
-
-// unproven is what the estimate of a form with no results left to give rests
-// on, for a job unlike any that has run in it: its kind of work and the size
-// its job declares.
-type unproven struct {
-	machine, platform      string
-	kind                   contract.WorkKey
-	cores                  int
-	host, card             uint64
-	leastHost, leastDevice uint64
-}
-
-// fillEstimates asks the estimator about every route. One that a form may not
-// take now is asked about once for its kind: only a trial can use it.
-func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
+	preferTools := make(map[string]bool)
+	macTools := make(map[string][]string)
 	for i := range s.Jobs {
 		j := &s.Jobs[i]
 		j.Estimates = map[contract.RouteKey]contract.Estimate{}
 		if j.NoGuest == "" && !j.Frozen { // what is frozen ran in one
 			j.NoGuest = est.Unsuited(j.Program)
 		}
-	}
-	using := map[formUse]int{}
-	for i := range s.Jobs {
-		if use, ok := formInUse(s, &s.Jobs[i]); ok {
-			using[use]++
+		for _, v := range j.Variants {
+			if len(v.ToolHints) == 0 {
+				continue
+			}
+			mac := v.MacToolHints()
+			for _, m := range s.Machines {
+				if !m.Fresh || m.Silent || m.Off != "" || s.Policy.MachineRestriction(j.Project, j.Class, m.ID) != "" {
+					continue
+				}
+				all := v.HasToolHints(m.Inventory)
+				lane, _ := m.Inventory.Lane(v.Target)
+				apple := lane.HasMacTools(mac)
+				if !all && !apple {
+					continue
+				}
+				_, why := pour.StaticFit(j, &v, &m)
+				blocked, pending := j.Never(&v, &m, false)
+				if why == "" && blocked == "" && pending == "" {
+					preferTools[j.ID] = preferTools[j.ID] || all
+					if apple {
+						macTools[j.ID] = mac
+					}
+					if preferTools[j.ID] && (len(mac) == 0 || apple) {
+						break
+					}
+				}
+			}
 		}
 	}
 	for _, m := range s.Machines {
 		var cached map[string]bool
-		closed := map[unproven]contract.Estimate{}
 		for i := range s.Jobs {
 			j := &s.Jobs[i]
 			if cached == nil && j.PriceInputs && !j.Ephemeral {
@@ -852,42 +968,25 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 			}
 			input := j.EstimateInput(cached)
 			for vi, v := range j.Variants {
-				rebuilt := v.Form != nil && v.Form.Check
-				var kind unproven
-				own := false
-				if rebuilt {
-					if _, ok := m.Inventory.Lane(v.Target); !ok || !slices.Contains(s.RebuildFor, v.Target.Platform) {
-						continue // the planner has no use for it here
-					}
-					kind = unproven{m.ID, v.Target.Platform, cmp.Or(j.Program, j.Work), v.CPUCores, v.FirstRunHost, v.FirstRunDevice, v.MinHostBytes, v.MinDeviceBytes}
-					own = j.Running != nil || est.Met(input, v, m)
-					if e, ok := closed[kind]; ok && !own {
-						e.Refused = cmp.Or(j.AsWritten, e.Refused)
-						j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
-						continue
-					}
-				}
 				if v.HasEnvironment() {
 					v = v.ForInventory(m.Inventory)
 				}
 				e := est.Estimate(input, v, m)
-				if rebuilt {
-					use := formUse{j.Program, contract.VariantKeyOn(j.Variants[vi], m.Inventory.KindFor(v.Target))}
-					others := using[use]
-					if own, ok := formInUse(s, j); ok && own == use {
-						others--
+				if mac := macTools[j.ID]; len(mac) > 0 {
+					lane, _ := m.Inventory.Lane(v.Target)
+					if !lane.HasMacTools(mac) {
+						e.Refused = "needs a Mac with " + strings.Join(mac, ", ")
 					}
-					e.FormLeft = max(0, e.FormLeft-others)
-					e.Checking = s.Checking[string(use.program)+"\x00"+use.variant]
-					if e.FormLeft == 0 && !own {
-						closed[kind] = e
-					}
-					e.Refused = cmp.Or(j.AsWritten, e.Refused)
+				}
+				if preferTools[j.ID] && e.Duration == contract.Unknown && e.Success == 1 && len(e.Comparisons) == 0 && !v.HasToolHints(m.Inventory) {
+					// Use the hint on cold routes without changing a learned estimate.
+					e.Success /= 3
 				}
 				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
 		}
 	}
+	return macTools
 }
 
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
@@ -901,18 +1000,16 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{
-		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
+		HostChoice: st.HostChoice,
+		Ref:        contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
-		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
+		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, BuildRoom: st.BuildRoom, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, CutOff: wj.CutOff, GrantedAt: w.now,
 		RAMRoom: w.refusalSample(st.Machine).UsableRAM(),
 	}
-	if !contract.WrittenKey(a.VariantKey) {
-		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: w.q.machineForms(a.Machine)}}
-		if s, ok := wj.FormSaves[a.VariantKey]; ok {
-			a.RebuiltBy = contract.AddRebuilt(a.RebuiltBy, s.RebuiltBy...)
-		}
+	if v.Form != nil && v.Form.Kind == contract.FormCUDAOnMetal {
+		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: formsOf(m.rec.Inventory)}}
 	}
 	if wj.Refusals.Disk(st.Machine).Kind != "" {
 		a.DiskRoom = m.sample.FreeRoom()
@@ -950,7 +1047,11 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning
-	w.note(wj.ID, "granted: "+st.Why)
+	reason := "granted: " + st.Why
+	if st.HostChoice != "" {
+		reason += " " + st.HostChoice
+	}
+	w.note(wj.ID, reason)
 	return a
 }
 
@@ -1024,10 +1125,9 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 			wanted = q.wantedOutputs()
 		}
 		var granted []*store.Attempt
-		left := map[formUse]int{}
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
-			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && q.takesForm(j, st, left) {
+			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && j.Trial == nil && store.PieceHold(w.jobOr(j.Parent)) == nil {
 				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
 					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])
@@ -1035,14 +1135,9 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 			}
 		}
 		q.setThreads(w, granted)
-		for i, st := range p.Trials {
-			q.startTrial(w, st, len(p.Starts)+i)
-		}
 		for _, sp := range p.Stops {
 			q.applyStop(w, sp)
 		}
-		q.stopForProduction(w)
-		q.dropFormSaves(w)
 		for id, j := range q.jobs {
 			// Keep the original turn through an unconfirmed launch. Only
 			// a confirmed start or loss of eligibility ends it.
@@ -1063,36 +1158,9 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 	return func() {
 		p.Tools = q.liveTools()
 		q.plan, q.planPolicyRevision = p, q.policy.Revision
+		q.holdsChanged = false
 		q.capacitySpells = spells
 	}, err
-}
-
-// takesForm spends one of the results a form's last check let through. A plan
-// can start more jobs at once than that: the rest are placed again next pass,
-// with these counted.
-func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int) bool {
-	v, m := q.variants[j.ID][st.Variant], q.machines[st.Machine]
-	if v.Form == nil || !v.Form.Check {
-		return true
-	}
-	if !slices.Contains(q.rebuildFor(), v.Target.Platform) || q.asWritten(j, q.forProduction()) != "" {
-		return false
-	}
-	if j.Spec.Extension != "" || q.estimator == nil || m == nil {
-		return true
-	}
-	use := formUse{q.program(j), contract.VariantKeyOn(v, m.rec.Inventory.KindFor(v.Target))}
-	if _, ok := left[use]; !ok {
-		n := q.estimator.Estimate(contract.EstimateInput{Work: q.work(j), Program: use.program}, v, contract.MachineView{ID: st.Machine, Inventory: m.rec.Inventory}).FormLeft
-		for _, a := range q.attempts {
-			if o := q.jobs[a.Ref.Job]; o != nil && o.Trial == nil && a.EndedAt == nil && a.VariantKey == use.variant && q.program(o) == use.program {
-				n--
-			}
-		}
-		left[use] = n
-	}
-	left[use]--
-	return left[use] >= 0
 }
 
 // settingUp says whether a machine that keeps reporting is still preparing j's
@@ -1249,10 +1317,6 @@ func (q *Queue) recipeTiers() map[string]int {
 		}
 		tier := contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority)
 		for _, v := range q.variants[j.ID] {
-			tier := tier
-			if v.Form != nil && v.Form.Check {
-				tier = contract.TrialTier // it was rebuilt for a trial, and yields to any job's own
-			}
 			variantDemand([]contract.Variant{v}, j.Spec.Class, func(key, _ string) {
 				recordRecipeTier(tiers, key, tier)
 			})

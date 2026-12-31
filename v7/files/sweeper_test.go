@@ -21,7 +21,7 @@ import (
 func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 	volume := t.TempDir()
 	s := NewSweeper(0)
-	s.(*sweeper).disk = func(string) (uint64, uint64, error) { return 46 * gib, 1000 * gib, nil }
+	s.(*sweeper).disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) + 6*gib, 1000 * gib, nil }
 	var wg sync.WaitGroup
 	admitted := make(chan contract.DiskReservation, 2)
 	for i := range 2 {
@@ -53,7 +53,7 @@ func TestCopyAdmissionsReserveSharedVolumeHeadroom(t *testing.T) {
 func TestReservationDoesNotSpendSpaceFreedByPendingWrite(t *testing.T) {
 	volume := t.TempDir()
 	s := NewSweeper(0).(*sweeper)
-	free := uint64(40*gib + 12*mib)
+	free := uint64(50e9 + 12*mib)
 	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
 	path := filepath.Join(volume, "publication")
 	hold, err := s.Reserve(t.Context(), contract.DiskWrite{Path: path, Bytes: 8 * mib})
@@ -81,7 +81,7 @@ func TestReservationDoesNotSpendSpaceFreedByPendingWrite(t *testing.T) {
 func TestReservationReleasesOnlyCompletedPreallocation(t *testing.T) {
 	volume := t.TempDir()
 	s := NewSweeper(0).(*sweeper)
-	free := uint64(40*gib + 20*mib)
+	free := uint64(50e9 + 20*mib)
 	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
 	backing := filepath.Join(volume, "backing")
 	hold, err := s.Reserve(t.Context(),
@@ -151,7 +151,7 @@ func TestAllocationAndAdmissionShareOneHandoff(t *testing.T) {
 	volume := t.TempDir()
 	path := filepath.Join(volume, "backing")
 	s := NewSweeper(0).(*sweeper)
-	free := uint64(40*gib + 12*mib)
+	free := uint64(50e9 + 12*mib)
 	s.disk = func(string) (uint64, uint64, error) { return free, 1000 * gib, nil }
 	hold, err := s.Reserve(t.Context(), contract.DiskWrite{Path: path, Bytes: 8 * mib})
 	if err != nil {
@@ -180,7 +180,7 @@ func TestAllocationAndAdmissionShareOneHandoff(t *testing.T) {
 func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
 	volume := t.TempDir()
 	s := NewSweeper(0).(*sweeper)
-	s.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
+	s.disk = func(string) (uint64, uint64, error) { return 50e9 + 12*mib, 1000 * gib, nil }
 	stager := NewStager(volume, "", nil, s)
 	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 8 * mib}
 	dir := t.TempDir()
@@ -211,7 +211,7 @@ func TestConcurrentBuildLeavesTooLittleForTinyInputAndRestore(t *testing.T) {
 	const buildBytes = 8 * mib
 	s := NewSweeper(0).(*sweeper)
 	s.disk = func(string) (uint64, uint64, error) {
-		return 40*gib + buildBytes + block, 1000 * gib, nil
+		return 50e9 + buildBytes + block, 1000 * gib, nil
 	}
 	build, err := s.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(volume, "build"), Bytes: buildBytes})
 	if err != nil {
@@ -253,7 +253,7 @@ func TestStartupReservationNeverEvictsOrSpendsAnotherHold(t *testing.T) {
 	var freed uint64
 	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{{Key: "idle", Volume: volume, Bytes: 8 * mib}}}
 	s.Register(cache)
-	s.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib + freed, 1000 * gib, nil }
+	s.disk = func(string) (uint64, uint64, error) { return 50e9 + 12*mib + freed, 1000 * gib, nil }
 	build, err := s.Need(t.Context(), volume, 8*mib)
 	if err != nil {
 		t.Fatal(err)
@@ -356,8 +356,8 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	s := NewSweeper(0).(*sweeper)
 	s.Register(cache)
 	s.SetNeeded(map[string]string{"prod": "production", "exp": "experiment"})
-	total := uint64(1000) * gb // no reservation given: the room above the 40 GiB floor
-	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, total, nil }
+	total := uint64(1000) * gb // no reservation given: the room above the 50 GB floor
+	s.disk = func(string) (uint64, uint64, error) { return Floor(total) + freed, total, nil }
 
 	if err := CheckHeadroom(context.Background(), s, vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
 		t.Fatalf("an empty demand evicted: removed %v, %v", cache.removed, err)
@@ -400,7 +400,7 @@ func TestProductionEntriesAreEvictedLast(t *testing.T) {
 	s := NewSweeper(0).(*sweeper)
 	s.Register(cache)
 	s.SetNeeded(map[string]string{"registered": "production", "production-input": "production", "queued-input": "experiment"})
-	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, 1000 * gb, nil }
+	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gb) + freed, 1000 * gb, nil }
 	if err := CheckHeadroom(t.Context(), s, vol, gb); err != nil || !reflect.DeepEqual(cache.removed, []string{"queued-input"}) {
 		t.Fatalf("removed %v, %v", cache.removed, err)
 	}
@@ -451,7 +451,7 @@ func TestTrimWithoutAReservationRestoresHeadroom(t *testing.T) {
 	s := NewSweeper(0).(*sweeper)
 	s.Register(cache)
 	s.SetNeeded(map[string]string{"queued": "experiment"})
-	s.disk = func(string) (uint64, uint64, error) { return 135*gb + freed, 915 * gb, nil }
+	s.disk = func(string) (uint64, uint64, error) { return 100e9 - 15*gb + freed, 915 * gb, nil }
 	if err := s.Trim(context.Background(), vol, false); err != nil || freed != 20*gb {
 		t.Fatalf("headroom trim removed %v: %v", cache.removed, err)
 	}
@@ -466,9 +466,9 @@ func TestSharedMachineKeepsEnvironmentsWithinItsFreeSpace(t *testing.T) {
 		want []string
 	}{
 		{100, []string{"render", "listen", "rare"}},
-		{70, []string{"render", "listen"}},
-		{60, []string{"render"}},
-		{52, nil},
+		{80, []string{"render", "listen"}},
+		{70, []string{"render"}},
+		{59, nil},
 		{30, nil},
 	} {
 		vol := t.TempDir()

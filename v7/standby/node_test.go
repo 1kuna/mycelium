@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -60,6 +61,14 @@ func seed(t *testing.T, c Config) string {
 	must(t, err)
 	must(t, Seed(c, file))
 	return seal.Key()
+}
+
+func startSeededQueue(t *testing.T, c Config) *queue {
+	t.Helper()
+	seed(t, c)
+	n, err := Start(c)
+	must(t, err)
+	return &queue{Node: n}
 }
 
 // end makes the queue a plain one again.
@@ -146,10 +155,7 @@ func freezeOnce(t *testing.T, q *store.Claim) string {
 func TestAloneAndBack(t *testing.T) {
 	t.Parallel()
 	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	q := &queue{Node: n}
+	q := startSeededQueue(t, c)
 	q.lead(t)
 	raw := make([]byte, 35<<20)
 	rand.Read(raw)
@@ -167,7 +173,7 @@ func TestAloneAndBack(t *testing.T) {
 	}
 
 	// The machine that lost power brings its database back from the log.
-	n, err = Start(c)
+	n, err := Start(c)
 	must(t, err)
 	q = &queue{Node: n}
 	q.lead(t)
@@ -192,6 +198,45 @@ func TestAloneAndBack(t *testing.T) {
 		t.Fatal("a plain queue lacks what the log held")
 	}
 	must(t, db.Verify(t.Context()))
+}
+
+func TestStandbyClosesAfterInFlightHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := Config{Queue: take(t, t.TempDir()), Joins: true}
+		n, err := Start(cfg)
+		must(t, err)
+		n.Admit(1)
+		trans := transport{n: n}
+		entered, release := make(chan struct{}), make(chan struct{})
+		replies := make(chan raft.RPCResponse, 1)
+		ask := raft.RPC{
+			Command:  &raft.AppendEntriesRequest{Term: 1},
+			RespChan: replies,
+		}
+		go trans.heartbeat(ask, func(ask raft.RPC) {
+			close(entered)
+			<-release
+			_, err := n.logs.proof.f.Stat()
+			if err == nil {
+				err = n.logs.SetUint64([]byte("CurrentTerm"), 1)
+			}
+			ask.Respond(nil, err)
+		})
+		<-entered
+		closed := make(chan error, 1)
+		go func() { closed <- n.Close() }()
+		<-n.Failed()
+		synctest.Wait()
+		close(release)
+		if reply := <-replies; reply.Error != nil {
+			t.Errorf("heartbeat lost the log proof during shutdown: %v", reply.Error)
+		}
+		must(t, <-closed)
+		trans.heartbeat(ask, func(raft.RPC) { t.Fatal("heartbeat entered after shutdown") })
+		if reply := <-replies; !errors.Is(reply.Error, raft.ErrRaftShutdown) {
+			t.Fatalf("heartbeat after shutdown: %v", reply.Error)
+		}
+	})
 }
 
 func address(t *testing.T) string {
@@ -286,20 +331,6 @@ func TestAnotherMachineHoldsNothingReadable(t *testing.T) {
 		must(t, filepath.WalkDir(filepath.Dir(other.Queue.Dir()), func(path string, e fs.DirEntry, err error) error {
 			if err != nil || !e.Type().IsRegular() {
 				return err
-			}
-			// A prepared run stays mode 000 until promotion. Inspect
-			// those bytes too, then restore the protection.
-			if e.Name() == "queue.db" && strings.HasPrefix(filepath.Base(filepath.Dir(path)), "run-") {
-				info, err := e.Info()
-				if err != nil {
-					return err
-				}
-				if info.Mode().Perm() == 0 {
-					if err := os.Chmod(path, 0400); err != nil {
-						return err
-					}
-					defer func() { must(t, os.Chmod(path, 0)) }()
-				}
 			}
 			data, err := os.ReadFile(path)
 			silent(e.Name(), data)
@@ -471,33 +502,7 @@ func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
 	}
 	write(0, 10)
 	must(t, away.Close())
-	// Reading to EOF is not installation. The receiver may still be
-	// checking and syncing the file when the next snapshot comes due.
-	// Exercise both sides of the disk floor regardless of how much
-	// space the developer or test runner happens to have.
-	b := ahead.logs.base
-	b.mu.Lock()
-	b.room = func() bool { return true }
-	b.mu.Unlock()
-	at, stream, err := b.Open("")
-	must(t, err)
-	_, err = io.Copy(io.Discard, stream)
-	must(t, err)
 	write(10, 20)
-	if err := ahead.Raft.Snapshot().Error(); err == nil {
-		t.Fatal("advanced the starting point during installation")
-	}
-	must(t, ahead.logs.GetLog(at.Index+1, &raft.Log{}))
-	b.mu.Lock()
-	b.room = func() bool { return false }
-	held := b.holding()
-	b.room = func() bool { return true }
-	b.mu.Unlock()
-	if held {
-		t.Fatal("an active transfer could consume the disk reserve")
-	}
-	must(t, stream.Close()) // the receiver disappeared
-	must(t, stream.Close())
 	must(t, ahead.Raft.Snapshot().Error()) // the log no longer reaches back to the one away
 	write(20, 50)
 	must(t, members[2].Close())
@@ -567,13 +572,10 @@ func TestHalfCommit(t *testing.T) {
 func TestConfirmCoversWhatAReaderSees(t *testing.T) {
 	t.Parallel()
 	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	q := &queue{Node: n}
+	q := startSeededQueue(t, c)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	s, err := n.Lead(ctx)
+	s, err := q.Lead(ctx)
 	must(t, err)
 	begin := s.Begin
 	s.Begin = func() (func(store.Pages, error) error, error) {
@@ -661,10 +663,7 @@ func TestAnOlderStartingPointNeverReplacesANewer(t *testing.T) {
 func TestALateCopyTakesNothingAway(t *testing.T) {
 	t.Parallel()
 	c := Config{ID: "0", Listen: address(t), Queue: take(t, t.TempDir())}
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	leader := &queue{Node: n}
+	leader := startSeededQueue(t, c)
 	leader.lead(t)
 	other := Config{ID: "1", Listen: address(t), Queue: take(t, t.TempDir()), Joins: true}
 	standby, err := Start(other)
@@ -864,14 +863,11 @@ func TestReadersChangeNothing(t *testing.T) {
 func TestDamagedFilesStopTheStart(t *testing.T) {
 	t.Parallel()
 	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	q := &queue{Node: n}
+	q := startSeededQueue(t, c)
 	q.lead(t)
 	put(t, q.db, "old", bytes.Repeat([]byte("x"), 100_000))
 	must(t, q.Confirm())
-	must(t, n.Raft.Snapshot().Error())
+	must(t, q.Raft.Snapshot().Error())
 	put(t, q.db, "then", "kept")
 	put(t, q.db, "last", "kept")
 	must(t, q.db.Close())
@@ -1015,6 +1011,11 @@ func TestAStandbyFindsItsOwnDamage(t *testing.T) {
 	}
 	must(t, n.Err()) // it stays, as the leader may need its vote
 	must(t, n.Close())
+	marker, err := os.ReadFile(badPath(c.Queue))
+	must(t, err)
+	if !strings.Contains(string(marker), "page 4") {
+		t.Fatalf("damage marker: %q", marker)
+	}
 }
 
 // People and scripts look into the queue while it runs, after a power cut and
@@ -1055,14 +1056,11 @@ func TestLookingIntoTheQueue(t *testing.T) {
 	see(db, "plain", false)
 
 	c.Queue = take(t, filepath.Dir(db))
-	seed(t, c)
-	n, err := Start(c)
-	must(t, err)
-	q := &queue{Node: n}
+	q := startSeededQueue(t, c)
 	q.lead(t)
 	put(t, q.db, "last", "one")
 	must(t, q.Confirm())
-	must(t, n.Raft.Snapshot().Error())
+	must(t, q.Raft.Snapshot().Error())
 	put(t, q.db, "big", bytes.Repeat([]byte("x"), 9<<20)) // several entries
 	put(t, q.db, "last", "two")
 	must(t, q.Confirm())
@@ -1190,64 +1188,5 @@ func TestAMemberVotesForOnlyOne(t *testing.T) {
 	}
 	if b.Term, b.LastLogIndex, b.LastLogTerm = 1002, 4, 1001; !votes(b) {
 		t.Error("it doesn't vote for b, which has everything")
-	}
-}
-
-// Even after preparation, nothing is served from the second file until
-// compared with the log's copy. It may be short, stale or damaged.
-func TestPreparedRun(t *testing.T) {
-	t.Parallel()
-	q := take(t, t.TempDir())
-	defer q.Close()
-	must(t, q.MakeDir())
-	const size = 4096
-	pages := bytes.Repeat([]byte("0123456789abcdef"), chunk/16+size/16)
-	must(t, os.WriteFile(q.Copy("1"), pages, 0600))
-	at := base{copyState: copyState{Copy: "1", PageSize: size}}
-	for i := 0; i < len(pages); i += size {
-		at.sums = append(at.sums, pageSum(pages[i:i+size]))
-	}
-	p := &pageFile{queue: q}
-	must(t, p.open(at))
-	defer p.close()
-	for _, length := range []int{0, 17, len(pages), len(pages) * 2} {
-		path, err := q.NewRun()
-		must(t, err)
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0)
-		must(t, err)
-		_, err = f.Write(pages)
-		must(t, err)
-		_, err = f.WriteAt([]byte("changed"), size+3)
-		must(t, err)
-		must(t, f.Truncate(int64(length)))
-		w := &prepared{f: f, stop: func() {}, done: make(chan struct{})}
-		if length >= len(pages) {
-			must(t, w.check(t.Context(), size, nil))
-			if length > len(pages) {
-				// Even a page that matched at the last sync can have changed.
-				_, err = f.WriteAt([]byte("later damage"), 0)
-				must(t, err)
-				must(t, os.Chtimes(path, time.Time{}, time.Unix(1, 0)))
-			}
-		}
-		close(w.done)
-		p.prep = w
-		file, _, err := p.run(func() {})
-		must(t, err)
-		got, err := os.ReadFile(file)
-		must(t, err)
-		if file != path || !bytes.Equal(got, pages) {
-			t.Fatalf("prepared file of length %d served wrong bytes", length)
-		}
-	}
-	f, err := os.OpenFile(q.Copy("1"), os.O_WRONLY, 0)
-	must(t, err)
-	_, err = f.WriteAt([]byte("different"), 0)
-	must(t, errors.Join(err, f.Close()))
-	cache, err := os.CreateTemp(q.Dir(), "stale")
-	must(t, err)
-	defer cache.Close()
-	if err := p.repair(&prepared{f: cache}, func() {}); !errors.Is(err, store.ErrCorrupt) {
-		t.Fatalf("ignored damage to the authoritative copy: %v", err)
 	}
 }

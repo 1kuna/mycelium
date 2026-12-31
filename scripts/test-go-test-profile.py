@@ -110,14 +110,14 @@ esac
                     if result == 'expired':
                         self.assertEqual(gate.returncode, 125)
 
-    def test_linux_gate_refuses_dirty_adapter_before_submission(self):
+    def test_linux_gate_submits_with_uncommitted_adapter_changes(self):
         root, run = self.linux_gate()
         (root / '.mycelium/adapter.yaml').write_text('edited command\n')
-        for mode in ('quick', 'full'):
-            gate = run(mode, result=mode)
-            self.assertNotEqual(gate.returncode, 0)
-            self.assertIn('adapter', gate.stderr)
-            self.assertEqual(gate.stdout, '')
+        for mode, entry in (('quick', 'mycelium-gate-quick'), ('full', 'mycelium-gate-full-linux')):
+            with self.subTest(mode=mode):
+                gate = run(mode, result=mode)
+                self.assertEqual(gate.returncode, 0, gate.stderr)
+                self.assertEqual(gate.stdout.splitlines()[0], f'run --entry {entry}')
 
     def test_gate_wrapper(self):
         script = Path(__file__).resolve().with_name('gate-profile.sh')
@@ -289,6 +289,19 @@ esac
             for before, after in sizes:
                 self.assertGreater(before, CACHE_CAP)
                 self.assertLessEqual(after, CACHE_CAP)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux test wrapper uses /proc/self/io')
+    def test_disk_fixtures_leave_volatile_scratch(self):
+        wrapper = Path(__file__).resolve().with_name('gate-test-io.py')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            binary = root / 'fixture.test'
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$TMPDIR" "$GOTMPDIR"\n')
+            binary.chmod(0o755)
+            for temp in ('', folder):
+                env = dict(os.environ, TMPDIR='fixtures', GOTMPDIR='build', GATE_TEST_TMPDIR=temp)
+                run = subprocess.run([wrapper, binary], env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout.splitlines()[:2], [temp or 'fixtures', 'build'])
 
     def test_worker_uses_attempt_scratch(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')

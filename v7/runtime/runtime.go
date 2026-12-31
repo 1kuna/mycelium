@@ -31,6 +31,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -52,8 +54,7 @@ type Config struct {
 	Disposable bool
 	// Slice is the Linux worker's delegated cgroup: a cgroup v2 path, or a
 	// systemd user unit (name.service) whose cgroup it is. "" on macOS.
-	Slice        string
-	SetupPermits int // simultaneous foreground and background preparations
+	Slice string
 	// Hide is what attempts never read: credentials and the roots that hold
 	// them. A hidden root keeps open what attempts use inside it: the state
 	// root, their own folders and grants, and this executable.
@@ -94,17 +95,37 @@ type Runner struct {
 // happens on first use; its failure is returned by every Start.
 func New(cfg Config) contract.Runner { return &Runner{cfg: cfg} }
 
+// CheckLaunch checks the host facilities needed for a basic command before the
+// worker advertises that it can accept jobs. Each job still has its own checks.
+func (r *Runner) CheckLaunch(ctx context.Context) error {
+	if err := r.initContext(ctx); err != nil {
+		return err
+	}
+	return r.host.admit(&plan{Policy: policy{Sandbox: true, Network: true}})
+}
+
 func (r *Runner) init() error {
-	r.once.Do(r.prepare)
+	return r.initContext(context.Background())
+}
+
+func (r *Runner) initContext(ctx context.Context) error {
 	r.again.Lock()
 	defer r.again.Unlock()
-	if r.setup != nil {
-		r.prepare() // the service manager may only have been slow to answer
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	initial := false
+	r.once.Do(func() {
+		initial = true
+		r.prepare(ctx)
+	})
+	if !initial && r.setup != nil {
+		r.prepare(ctx) // the service manager may only have been slow to answer
 	}
 	return r.setup
 }
 
-func (r *Runner) prepare() {
+func (r *Runner) prepare(ctx context.Context) {
 	exe, err := os.Executable()
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
@@ -114,7 +135,7 @@ func (r *Runner) prepare() {
 		return
 	}
 	r.exe = exe
-	r.host, r.setup = newHost(r.cfg)
+	r.host, r.setup = newHost(ctx, r.cfg)
 	if r.setup == nil && r.cfg.PublicImages != "" {
 		if r.host.protectsPublicImages() {
 			// A mount-based policy needs this root before the first job,
@@ -157,7 +178,7 @@ func executableSharingError(err error) bool {
 }
 
 func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
-	if err := r.init(); err != nil {
+	if err := r.initContext(ctx); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
 	if err := ctx.Err(); err != nil {
@@ -186,16 +207,44 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 				r.giveBackGPUServer(gpu)
 			}
 		}()
-		gpu.serve(&s)
 	}
-	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers)
+	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers, gpu)
 	if err != nil {
 		return nil, err
 	}
-	gpu.grant(p)
 	if err := r.host.admit(p); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
+	// Temporary and scratch files are disposable by contract. Prepare their
+	// volatile views before custody is recorded, so a mount refusal can fall
+	// back to the existing directories without turning into a job failure.
+	temporary := contract.EnvironmentView{Method: "filesystem"}
+	if s.IsolatedBuild {
+		// Its temporary files must stay within the installer volume's
+		// reservation. An upper beside its control records would escape it.
+		temporary.Reason = "temporary files stay on the reserved build volume"
+	} else if views, err := r.prepareVolatileOverlays(ctx, s.Dirs, s.PreserveScratch); err == nil {
+		p.VolatileOverlays = views
+		if len(views) > 0 {
+			temporary.Method = "overlayfs_volatile"
+			if s.PreserveScratch {
+				temporary.Reason = "scratch stays on ordinary storage for worker messages and reports"
+			}
+		}
+	} else {
+		temporary.Reason = "volatile temporary storage is unavailable on this worker"
+	}
+	npmReason := r.prepareNPMOverlay(ctx, p, s.NPMModules, s.Isolation)
+	cleanupVolatile := len(p.VolatileOverlays) > 0
+	defer func() {
+		// Leases for shared environments remain with their owner across stages.
+		for _, view := range p.VolatileOverlays {
+			view.Close()
+		}
+		if cleanupVolatile {
+			cleanupVolatileOverlays(p)
+		}
+	}()
 	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
 	var mounts, leases []*os.File
 	for _, view := range views {
@@ -203,6 +252,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			return nil, fmt.Errorf("%w: prepared overlay attachment missing", contract.ErrPublicViewUnavailable)
 		}
 		mounts = append(mounts, view.Mounts[s.OverlayStage])
+		leases = append(leases, view.Lease)
+	}
+	for _, view := range p.VolatileOverlays {
+		if view.Mounts[contract.OverlayMain] == nil || view.Lease == nil {
+			return nil, fmt.Errorf("runtime: volatile overlay attachment missing")
+		}
+		mounts = append(mounts, view.Mounts[contract.OverlayMain])
 		leases = append(leases, view.Lease)
 	}
 	p.PreparedOverlays = len(mounts) > 0
@@ -222,9 +278,21 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 
 	g, attr, err := r.host.newGroup(p)
 	if err != nil {
+		if s.RAMProbe {
+			return nil, &contract.CauseError{Cause: contract.Cause{
+				Operation: "launch", Class: "host", Code: contract.CauseRAMProbeUnavailable,
+			}, Err: err}
+		}
 		return nil, err
 	}
+	if s.RAMProbe && !g.contained() {
+		g.close()
+		return nil, &contract.CauseError{Cause: contract.Cause{
+			Operation: "launch", Class: "host", Code: contract.CauseRAMProbeUnavailable,
+		}}
+	}
 	p.KernelGroup = g.contained()
+	engineEnv(p)
 	if p.spoolsLogs() {
 		if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
 			p.LogStart = info.Size() // nothing appends to it until this supervisor runs
@@ -268,6 +336,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	cmd.SysProcAttr = attr
+	clampJobSupervisor(cmd, "/usr/sbin/taskpolicy")
 	out, hold, exitR, diagnostics, err := startSupervisorCommand(cmd, mounts, leases, os.Pipe)
 	if err != nil {
 		g.close()
@@ -276,14 +345,25 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	for _, mount := range mounts {
 		_ = mount.Close()
 	}
+	logs := s.Logs
+	if s.DiscardOutput {
+		logs = nil
+	}
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
 		defer out.Close()
-		relay(out, s.Logs)
+		relay(out, logs)
 	}()
 	go relaySupervisorDiagnostics(diagnostics)
 	abort := func(err error) (contract.Process, error) {
+		var attachmentErr error
+		if p.needsAttachment() {
+			// Keep the supervisor available to prove session membership
+			// while draining the launcher. It has no authority to start
+			// the command until the worker writes the final go-ahead.
+			attachmentErr = g.kill()
+		}
 		hold.Close()
 		cmd.Process.Kill()
 		out.Close()
@@ -291,15 +371,15 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		cmd.Wait()
 		exitR.Close()
 		if p.needsAttachment() {
-			if cleanupErr := g.kill(); cleanupErr != nil {
+			if attachmentErr != nil {
 				if errors.Is(err, contract.ErrImageCopyUnavailable) {
 					// A failed copy attachment is a host wait and never
 					// triggers another launch on this attempt.
-					err = errors.Join(err, fmt.Errorf("confirm environment attachment teardown: %w", cleanupErr))
+					err = errors.Join(err, fmt.Errorf("confirm environment attachment teardown: %w", attachmentErr))
 				} else {
 					// Keep overlay errors out of the fallback while
 					// attachments may still be in use.
-					err = fmt.Errorf("settle failed environment attachment (%v): %w", err, cleanupErr)
+					err = fmt.Errorf("settle failed environment attachment (%v): %w", err, attachmentErr)
 				}
 			}
 		} else if p.Policy.JobUser != "" || s.GPUServer {
@@ -322,11 +402,18 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		if _, err := io.WriteString(hold, attachAhead); err != nil {
 			return abort(fmt.Errorf("runtime: begin environment attachment: %w", err))
 		}
-		stream, err := waitForEnvironmentAttachment(ctx, exitR)
+		stream, err := waitForEnvironmentAttachment(ctx, exitR, &temporary)
 		if err != nil {
 			return abort(err)
 		}
 		proc.exits = stream
+	}
+	if temporary.Reason == temporaryAttachFailure && slices.ContainsFunc(p.VolatileOverlays, func(view contract.EnvironmentOverlay) bool { return view.MemoryUpper }) {
+		npmReason = "node_modules stays read-only: the worker could not attach its writable package view"
+	}
+	temporary.NPMReason = npmReason
+	if s.EnvironmentStatus != nil {
+		s.EnvironmentStatus(temporary)
 	}
 	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
 		// A launch refused before this leaves the server for the next job.
@@ -353,6 +440,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 		return cmd.Wait()
 	})
+	cleanupVolatile = false
 	return proc, nil
 }
 
@@ -368,6 +456,24 @@ func relaySupervisorDiagnostics(diagnostics io.ReadCloser) {
 	sink := os.NewFile(uintptr(fd), "supervisor diagnostics")
 	defer sink.Close()
 	relay(diagnostics, sink)
+}
+
+var logSupervisorPolicyFailure sync.Once
+
+func clampJobSupervisor(cmd *exec.Cmd, taskpolicy string) {
+	if runtime.GOOS != "darwin" || os.Getenv("XPC_SERVICE_NAME") != "local.mycelium.worker" {
+		return
+	}
+	if info, err := os.Stat(taskpolicy); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		logSupervisorPolicyFailure.Do(func() {
+			log.Printf("runtime: %s unavailable, starting job supervisors without the macOS utility clamp", taskpolicy)
+		})
+		return
+	}
+	// taskpolicy execs in place. The worker and its other children keep
+	// their launchd priority, while the whole job tree inherits Utility.
+	cmd.Args = append([]string{taskpolicy, "-c", "utility"}, cmd.Args...)
+	cmd.Path = taskpolicy
 }
 
 // The supervisor receives the authorization on stdin and sends the exit on
@@ -426,12 +532,14 @@ func (r *Runner) OverlayViewsIdle(root string) error {
 	return nil
 }
 
+const temporaryAttachFailure = "temporary views could not be attached on this worker"
+
 // The first line for a launch with environment mounts is a readiness marker or the
 // supervisor's exit record. Keep the buffered reader for the final exit.
 func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 	io.ReadCloser
 	SetReadDeadline(time.Time) error
-}) (io.ReadCloser, error) {
+}, temporary *contract.EnvironmentView) (io.ReadCloser, error) {
 	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
 		return nil, err
 	}
@@ -459,7 +567,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		}
 		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
-	if string(line) != attachmentReady {
+	if string(line) == attachmentOrdinary && temporary != nil {
+		*temporary = contract.EnvironmentView{Method: "filesystem", Reason: temporaryAttachFailure}
+	} else if string(line) != attachmentReady {
 		var rec exitRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, fmt.Errorf("runtime: read environment attachment status: %w", err)
@@ -499,9 +609,13 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if c.Leader <= 0 || c.Birth == "" {
 		return nil, custodyError(errors.New("missing supervisor identity"))
 	}
-	if err := r.init(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := protectWorker(); err != nil {
+		return nil, err
+	}
+	h := custodyHost(r.cfg)
 	data, err := os.ReadFile(planPath(c.Dirs.Root))
 	if err != nil {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan: %w", c.Ref.Job, c.Ref.Attempt, err)
@@ -510,7 +624,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref {
 		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
 	}
-	g, err := r.host.openGroup(c, &p)
+	g, err := h.openGroup(c, &p)
 	if err != nil {
 		return nil, err
 	}
@@ -530,7 +644,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 			log.Printf("worker: %v: its limits may be missing: %v", c.Ref, err)
 		}
 	}
-	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
+	proc := newProcess(h, &p, g, c.Leader, c.Birth)
 	if logs != nil && p.spoolsLogs() {
 		// Done waits for the tail: whoever reads the exit next flushes and
 		// closes logs, so every byte the tree printed must be in it by then.
@@ -552,7 +666,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 // Exited is a read-only custody check for cache retention. Unlike Adopt
 // it never starts a watcher or signals a process group.
 func (r *Runner) Exited(c contract.Custody) bool {
-	if c.Leader <= 0 || c.Birth == "" || r.init() != nil {
+	if c.Leader <= 0 || c.Birth == "" {
 		return false
 	}
 	data, err := os.ReadFile(planPath(c.Dirs.Root))
@@ -564,7 +678,7 @@ func (r *Runner) Exited(c contract.Custody) bool {
 	if err != nil || alive {
 		return false
 	}
-	g, err := r.host.openGroup(c, &p)
+	g, err := custodyHost(r.cfg).openGroup(c, &p)
 	if err != nil {
 		return false
 	}

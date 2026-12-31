@@ -26,6 +26,9 @@ func (ref FileRef) SameBytes(other FileRef) bool {
 // FileManifest maps a clean relative name to its bytes.
 type FileManifest map[string]FileRef
 
+// WrittenFiles is the internal archive returned by a plain project command.
+const WrittenFiles = ".mycelium-files.tar"
+
 // FileCheckpoint is one accepted checkpoint generation.
 type FileCheckpoint struct {
 	Generation int64        `json:"generation"`
@@ -132,6 +135,8 @@ type Job struct {
 	ResumeFiles     *FileCheckpoint  `json:"resume_files,omitempty"`
 	Checkpoint      string           `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it
 
+	CheckpointNotices []string `json:"checkpoint_notices,omitempty"`
+
 	Pause         *JobPause `json:"pause,omitempty"`
 	PauseRevision uint64    `json:"pause_revision"`
 
@@ -204,7 +209,7 @@ func (s Stall) Action(id string) string {
 	if s.WaitedSeconds > 0 {
 		return fmt.Sprintf("myce wait --verbose %s to keep waiting: it goes on as others finish", id)
 	}
-	return fmt.Sprintf("read myce logs %s, then myce cancel %s and resubmit, or myce wait --verbose %s to keep waiting", id, id, id)
+	return fmt.Sprintf("inspect with myce logs %s or keep waiting with myce wait --verbose %s", id, id)
 }
 
 // ApplicationProgress is the current attempt's own progress file
@@ -291,6 +296,16 @@ type Cause struct {
 	GuestVersion int      `json:"guest_version,omitempty"`  // with CauseGuestUnsuited: the GuestVersion of the program that said so
 }
 
+// WithoutBuildOutput removes diagnostic text that may have come from a job.
+func (c *Cause) WithoutBuildOutput() *Cause {
+	if c == nil || c.Code != CauseEnvironmentBuildFailed {
+		return c
+	}
+	out := *c
+	out.Reason = BuildDiagnosticReason(out.DetailCode)
+	return &out
+}
+
 // BuildTiming qualifies a failed preparation only when its worker reported a duration.
 func (c *Cause) BuildTiming() string {
 	if c.BuildSeconds == nil {
@@ -324,6 +339,8 @@ func (c *Cause) LaunchFaultCode() string {
 // CauseMemoryOverExpected is a memory stop of an attempt over its expected
 // peak (memory v2 R4). The job moves and retries at the raised E (R5).
 const CauseMemoryOverExpected = "memory_over_expected"
+
+const CauseRAMProbeUnavailable = "ram_probe_unavailable"
 
 type JobPause struct {
 	Reason string     `json:"reason"`
@@ -469,6 +486,7 @@ type PauseJobRequest struct {
 	Yield          bool       `json:"yield,omitempty"`
 	ConfirmRestart bool       `json:"confirm_restart,omitempty"`
 	IfAttempt      *int       `json:"if_attempt,omitempty"`
+	IfRevision     *uint64    `json:"if_revision,omitempty"`
 }
 
 type PriorityRequest struct {
@@ -501,6 +519,9 @@ type SubmitRequest struct {
 // WaitBatchSize is the batch-v1 wire width. Waiters rotate through batches.
 const WaitBatchSize = 256
 
+// WaitResultDetailsLimit bounds both the jobs and the names listed in a wait.
+const WaitResultDetailsLimit = 5
+
 // WaitRequest is one POST /api/wait batch, long-polled up to Seconds.
 // After maps an ID to the revision the caller already saw.
 type WaitRequest struct {
@@ -515,18 +536,33 @@ type WaitReply struct {
 }
 
 type WaitState struct {
-	Priority      string      `json:"priority,omitempty"`
-	Next          string      `json:"next,omitempty"`
-	Hold          *Hold       `json:"hold,omitempty"`
-	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
-	ID            string      `json:"id"`
-	State         JobState    `json:"state"`
-	Reason        string      `json:"reason,omitempty"`
-	VariantAdvice []string    `json:"variant_advice,omitempty"`
-	Revision      uint64      `json:"revision"`
-	Spec          *WaitSpec   `json:"spec,omitempty"`
-	StartedAt     *time.Time  `json:"started_at,omitempty"`
-	Stall         *Stall      `json:"stall,omitempty"`
+	Attempt         int         `json:"attempt,omitempty"`
+	ExitCode        *int        `json:"exit_code,omitempty"`
+	Logs            string      `json:"logs,omitempty"`
+	NoStartRecorded bool        `json:"no_start_recorded,omitempty"`
+	Priority        string      `json:"priority,omitempty"`
+	Next            string      `json:"next,omitempty"`
+	Hold            *Hold       `json:"hold,omitempty"`
+	PieceHolds      []PieceHold `json:"piece_holds,omitempty"`
+	ID              string      `json:"id"`
+	State           JobState    `json:"state"`
+	Reason          string      `json:"reason,omitempty"`
+	VariantAdvice   []string    `json:"variant_advice,omitempty"`
+	Revision        uint64      `json:"revision"`
+	Spec            *WaitSpec   `json:"spec,omitempty"`
+	StartedAt       *time.Time  `json:"started_at,omitempty"`
+	Stall           *Stall      `json:"stall,omitempty"`
+
+	ResultFiles *WaitResultFiles `json:"result_files,omitempty"`
+}
+
+// WaitResultFiles summarizes accepted outputs without transferring any files.
+// For a large batch, only the presence of outputs and their expiry are reported.
+type WaitResultFiles struct {
+	Names   []string `json:"names,omitempty"`
+	More    int      `json:"more,omitempty"`
+	Bytes   uint64   `json:"bytes,omitempty"`
+	Expired bool     `json:"expired,omitempty"`
 }
 
 type WaitSpec struct {
@@ -542,6 +578,19 @@ type Log struct {
 	Text    string `json:"text"`
 }
 
+// LogPage is the opt-in, byte-bounded log response. Next is zero when
+// there is nothing more to read now. A following reader can still poll
+// from the last displayed sequence.
+type LogPage struct {
+	Chunks []Log `json:"chunks"`
+	Next   int64 `json:"next,omitempty"`
+}
+
+const (
+	LogPageBytes = 2 << 20
+	LogPageRows  = 256 // the previous clients continue at this length
+)
+
 // QueueProgress is GET /api/ping's queue_progress, the r6.77 shape the
 // Python client's stall rule reads: Releases rises with every finished
 // queue call, Waiting counts calls in flight, P99MS is their recent p99.
@@ -550,6 +599,11 @@ type QueueProgress struct {
 	Waiting  int64   `json:"waiting"`
 	P99MS    float64 `json:"p99_ms"`
 }
+
+// DefaultPolicy is the effective policy when the stored YAML is empty.
+const DefaultPolicy = `version: 1
+projects: {}
+`
 
 // PolicyDocument is GET /api/policy and the reply of PUT /api/policy.
 type PolicyDocument struct {
@@ -625,7 +679,7 @@ type ReplicaDevice struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-// FleetNumbers are MY-52's three numbers, live.
+// FleetNumbers are the three fleet metrics, live.
 type FleetNumbers struct {
 	IdleWhileWaitingDefectSlotHours      float64 `json:"idle_while_waiting_defect_slot_hours"`
 	IdleWhileWaitingLegitimateSlotHours  float64 `json:"idle_while_waiting_legitimate_slot_hours"`
@@ -676,6 +730,7 @@ type CompactLocal struct {
 const (
 	AlertQueueMovePending = "queue_move_pending"
 	AlertPlannerFailed    = "planner_failed"
+	AlertMemoryUnreadable = "memory_unreadable"
 )
 
 type Alert struct {
@@ -796,4 +851,3 @@ const CodeCompletionTargetUnregistered = "completion_target_unregistered"
 
 // CodeFileStoreUnavailable is a retryable HTTP 503 while the backing volume is unavailable.
 const CodeFileStoreUnavailable = "file_store_unavailable"
-const CodeCheckpointIntegrityFailed = "checkpoint_integrity_failed"

@@ -1,10 +1,34 @@
 # Warm Go build cache
 
-Go jobs start with an empty build cache in the attempt's scratch folder, so
-every attempt recompiles the standard library and dependencies. A trusted
-project can opt in to a read-only seed of compiled packages. Each attempt
-gets its own copy, verified against a digest in the entry, so nothing a job
-writes reaches the seed, another job or a later build.
+When Mycelium supplies Go for an ordinary project command, it defaults to
+`GOFLAGS="-trimpath -count=1"`. This lets Go reuse compiled packages across
+checkout folders while running the tests again. Go command flags win. To
+keep full paths, use `myce run -- go test -trimpath=false ./...`. Setting
+`GOFLAGS` yourself, even to an empty value, replaces both defaults.
+
+Trimming changes file names in stack traces. Mycelium keeps full paths when
+it sees caller lookups such as `runtime.Caller` in the sent Go source.
+It can miss code generated later or in downloaded dependencies.
+
+Ordinary Linux jobs using the same worker home can already read and write
+the same Go cache. Use this only among trusted jobs. Non-ephemeral production
+jobs can share that home too. Production and ephemeral jobs keep their
+existing flags. An ephemeral job gets a private home. Jobs with separate
+accounts or scratch caches may still start cold.
+
+On macOS, a worker can build the standard library once when it prepares
+Mycelium’s Go toolchain. Ordinary jobs using the default trimmed paths and
+a separate job account get a verified, writable APFS clone in their temporary
+folder. An explicit `GOCACHE` or `GOCACHEPROG` takes precedence. Nothing
+flows back from jobs. If the clone is unavailable or damaged, Go builds
+normally. The worker logs `started with a private Go standard library cache`
+when it supplies a clone.
+
+## Optional project seed for a private build cache
+
+A trusted project can opt in to a read-only seed of compiled packages. Each
+attempt gets its own verified copy. Changes to the copy stay in the attempt.
+This is useful when the worker does not keep a Go build cache between jobs.
 
 On an M-series Mac with Go 1.25.6, `go vet` over three Mycelium packages took
 3.4–3.6 s with an empty cache and 0.75–0.79 s with a seed packed from it. A
@@ -52,8 +76,7 @@ from the same seed. Each seeded time includes 0.5 s to clone and verify the
    include additional build and test space when needed. The wrapper
    checks the size before copying. `myce run --entry` uploads the file and refuses a
    file whose digest differs. A seed on the NAS uses `nas: PATH` in place of
-   `local`. Make one entry per target, since each seed serves one OS and
-   architecture. With a local archive, [smoke](portability.md#smoke-test-the-frozen-source)
+   `local`. Each seed requires its exact OS and architecture. With a local archive, [smoke](portability.md#smoke-test-the-frozen-source)
    unpacks the seed under the same byte limit as a worker.
 
 ## What it guarantees

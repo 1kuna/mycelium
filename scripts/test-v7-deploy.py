@@ -25,6 +25,13 @@ def fake_publish(cfg, out, version, ledger, target):
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_skill_refresh_failure_is_nonfatal(self):
+        for error in (OSError("cannot start"), subprocess.CalledProcessError(1, ["skill"])):
+            with patch.object(deploy, "run", side_effect=error) as run, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertFalse(deploy.refresh_consumer_skill("release-cli"))
+                run.assert_called_once_with("release-cli", "skill", "install")
+            self.assertIn("skill refresh failed", err.getvalue())
+
     @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
     def test_windows_runtime_check_preserves_first_go_failure(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/main-quick.yml").read_text()
@@ -57,6 +64,8 @@ class ReleaseTests(unittest.TestCase):
 
             def interrupted_tar(args, *, check):
                 self.assertEqual(args[:2], ["tar", "cf"])
+                self.assertEqual(args[-1], "THIRD-PARTY-NOTICES.txt")
+                self.assertTrue((Path(args[-2]) / args[-1]).is_file())
                 Path(args[2]).write_bytes(b"partial archive")
                 raise subprocess.CalledProcessError(1, args)
 
@@ -90,7 +99,7 @@ class ReleaseTests(unittest.TestCase):
                     return approve(*args)
             with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", on_main=lambda _: True, build=build, sign=DEFAULT,
                                 check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish,
-                                status=status, run=run), \
+                                status=status, run=run, refresh_consumer_skill=DEFAULT) as calls, \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "approval unconfirmed"):
                     deploy.deploy(cfg, 1)
@@ -100,7 +109,12 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(partial["online_converged"])
                 self.assertEqual([m["binary"] for m in partial["machines"]], ["current", "offline"])
                 self.assertTrue(all(m["service"].startswith("pending") for m in partial["machines"]))
+                refresh = calls["refresh_consumer_skill"]
+                refresh.assert_not_called()
+                refresh.return_value = False
                 self.assertEqual(deploy.deploy(cfg, 1), 0)
+                refresh.assert_called_once()
+                self.assertEqual(json.loads(receipt.read_text())["skill_refresh"], "failed")
                 self.assertEqual(len(set(versions)), 1)
                 self.assertTrue(json.loads(receipt.read_text())["all_converged"])
 
@@ -117,7 +131,10 @@ class ReleaseTests(unittest.TestCase):
                 receipt = dict(queue=dict(version='new', converged_s=1), all_converged=True, machines=[])
                 with patch.object(deploy, 'convergence', return_value=receipt):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
-                self.assertEqual(calls['run'].call_count, 2)
+                self.assertEqual(calls['run'].call_count, 3)
+                cli = calls['run'].call_args_list[0].args[0]
+                calls['run'].assert_called_with(cli, 'skill', 'install')
+                self.assertEqual(receipt['skill_refresh'], 'ok')
                 self.assertIn('--verify-only', calls['run'].call_args_list[0].args)
                 self.assertNotIn('--verify-only', calls['run'].call_args_list[1].args)
 
@@ -152,13 +169,13 @@ case "$1" in
         if [ "$1" = "$FAIL_STEP" ]; then exit 7; fi
         if [ "$1" = test ]; then
             case "$FAIL_STEP" in
-                no-tests) echo '? mycelium/v7/plan [no test files]' ;;
+                no-tests) echo '? mycelium/v7/pour [no test files]' ;;
                 skipped)
-                    echo '{"Action":"skip","Package":"mycelium/v7/plan","Test":"TestOnly"}'
-                    echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+                    echo '{"Action":"skip","Package":"mycelium/v7/pour","Test":"TestOnly"}'
+                    echo '{"Action":"pass","Package":"mycelium/v7/pour"}' ;;
                 none)
-                    echo '{"Action":"pass","Package":"mycelium/v7/plan","Test":"TestOnly"}'
-                    echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+                    echo '{"Action":"pass","Package":"mycelium/v7/pour","Test":"TestOnly"}'
+                    echo '{"Action":"pass","Package":"mycelium/v7/pour"}' ;;
             esac
         fi ;;
     *) exit 2 ;;
@@ -166,7 +183,7 @@ esac
 """)
                 tool.chmod(0o755)
                 env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], FAIL_STEP=failure)
-                gate = subprocess.run(["bash", Path(__file__).with_name("gate-checks.sh"), "release", "./v7/plan"],
+                gate = subprocess.run(["bash", Path(__file__).with_name("gate-checks.sh"), "release", "./v7/pour"],
                                       env=env, capture_output=True, text=True)
                 self.assertEqual(gate.returncode == 0, failure == "none", gate.stderr)
                 if failure in ("no-tests", "skipped"):
@@ -179,19 +196,19 @@ esac
             tool.write_text("""#!/bin/sh
 case "$*" in
     env*) echo "$PWD" ;;
-    *-list*) printf '%s\\n' $NAMES 'ok mycelium/v7/plan 0.1s' ;;
+    *-list*) printf '%s\\n' $NAMES 'ok mycelium/v7/pour 0.1s' ;;
     *)
         while [ "$1" != -run ]; do shift; done
         echo "$2" >> "$RAN"
-        echo '{"Action":"pass","Package":"mycelium/v7/plan","Test":"TestOnly"}'
-        echo '{"Action":"pass","Package":"mycelium/v7/plan"}' ;;
+        echo '{"Action":"pass","Package":"mycelium/v7/pour","Test":"TestOnly"}'
+        echo '{"Action":"pass","Package":"mycelium/v7/pour"}' ;;
 esac
 """)
             tool.chmod(0o755)
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], NAMES=" ".join(names), RAN=str(ran))
             for shard in ("1/3", "2/3", "3/3"):
                 subprocess.run(["bash", Path(__file__).with_name("gate-checks.sh"), "release", "--shard", shard,
-                                "./v7/plan"], env=env, check=True, capture_output=True)
+                                "./v7/pour"], env=env, check=True, capture_output=True)
             shards = [line.removeprefix("^(").removesuffix(")$").split("|") for line in ran.read_text().splitlines()]
             self.assertEqual([len(shard) for shard in shards], [3, 2, 2])
             self.assertEqual(sorted(sum(shards, [])), names)
@@ -205,15 +222,16 @@ esac
                                    input="".join(json.dumps(e) + "\n" for e in events),
                                    env=dict(os.environ, GATE_FAILURE_REPORT=str(report)),
                                    text=True, capture_output=True)
+            self.assertTrue(report.is_file(), proof.stderr)
             self.assertEqual(report.read_text(), expected_report, proof.stderr)
             return proof
 
     def test_release_requires_each_package_to_pass(self):
         events = []
-        for name, expected in (("plan", 1), ("wsl", 0)):
+        for name, expected in (("pour", 1), ("wsl", 0)):
             event = {"Action": "pass", "Package": "mycelium/v7/" + name}
             events.extend([dict(event, Test="TestFixture"), event])
-            proof = self.parse_gate_events(events, "./v7/plan", "./v7/wsl")
+            proof = self.parse_gate_events(events, "./v7/pour", "./v7/wsl")
             self.assertEqual(proof.returncode, expected, proof.stderr)
 
     def test_common_pass_cannot_substitute_for_linux_test(self):
@@ -222,8 +240,8 @@ esac
             events = [dict(package, Test="TestFloor", Action=common),
                       dict(package, Test="TestLinuxPressureNotification", Action=linux), package]
             report = "mycelium/v7/probe: failed (TestFloor)\n" if common == "fail" else ""
-            proof = self.parse_gate_events(events, "./v7/probe", "--linux-files", "host_linux_test.go",
-                                           expected_report=report)
+            proof = self.parse_gate_events(events, "./v7/probe", "--linux-tests", "host_linux_test.go",
+                                           "TestLinuxPressureNotification", expected_report=report)
             self.assertEqual(proof.returncode, expected, proof.stderr)
             if linux == "skip":
                 self.assertIn("Linux-only files host_linux_test.go", proof.stderr)
@@ -287,26 +305,83 @@ esac
 
         # A failed need skips the release job; a renamed job never appears.
         # Main drops a waiting run when a newer commit lands.
-        for main, started in ((True, ("push", "--branch", "main")), (False, ("workflow_dispatch",))):
-            with patch.object(deploy, "run", side_effect=reply()) as run:
-                deploy.check_ci("commit", io.StringIO(), 0, main)
-            query = run.call_args_list[0].args
-            first = query.index("--event") + 1
-            self.assertEqual(query[first:first + len(started) + 2], (*started, "--commit", "commit"))
-            for bad, error in ((reply(head="other"), "not for"), (reply(conclusion="skipped"), "no passing"),
-                               (reply(conclusion="failure"), "no passing"),
-                               (reply(names=["windows-commands"]), "no passing"),
-                               (reply(names=[], outcome="cancelled"), "deploy a newer commit")):
-                with patch.object(deploy, "run", side_effect=bad), self.assertRaisesRegex(ValueError, error):
-                    deploy.check_ci("commit", io.StringIO(), float("inf"), main)
-        # GitHub lists the release job only once the jobs it needs finish.
-        replies = ["[]", *reply(names=["windows-commands"], run="in_progress"),
-                   *reply(status="in_progress", conclusion="", run="in_progress"), *reply()]
-        with patch.object(deploy, "run", side_effect=replies), patch.object(deploy.time, "sleep") as sleep:
-            deploy.check_ci("commit", io.StringIO(), float("inf"))
-        self.assertEqual(sleep.call_count, 3)
-        with patch.object(deploy, "run", return_value="[]"), self.assertRaisesRegex(ValueError, "never started"):
+        with patch.object(deploy, "run", side_effect=reply(run="in_progress")) as run:
             deploy.check_ci("commit", io.StringIO(), 0)
+        self.assertEqual(run.call_args_list[0].args[5:13],
+                         ("--workflow", "main-quick.yml", "--event", "push", "--branch", "main", "--commit", "commit"))
+        for bad, error in ((reply(head="other"), "not for"), (reply(conclusion="skipped"), "no passing"),
+                           (reply(conclusion="failure"), "no passing"),
+                           (reply(names=["windows-commands"]), "no passing"),
+                           (reply(names=[], outcome="cancelled"), "deploy a newer commit")):
+            with patch.object(deploy, "run", side_effect=bad) as run, \
+                    self.assertRaisesRegex(ValueError, error):
+                deploy.check_ci("commit", io.StringIO(), float("inf"))
+            self.assertEqual(run.call_count, 2)
+        replies = [*reply(names=["windows-commands"], run="in_progress"),
+                   *reply(status="in_progress", conclusion="", run="in_progress"), *reply(outcome="failure")]
+        with patch.object(deploy, "run", side_effect=replies) as run, patch.object(deploy.time, "sleep") as sleep:
+            deploy.check_ci("commit", io.StringIO(), float("inf"))
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(run.call_count, 6)
+        with patch.object(deploy, "run", side_effect=["[]", '[{"workflow_runs": []}]']), \
+                self.assertRaisesRegex(ValueError, "never started"):
+            deploy.check_ci("commit", io.StringIO(), 0)
+
+    def test_manual_ci_fallback_checks_repository_workflow_and_jobs(self):
+        repo = {"full_name": "1kuna/mycelium"}
+        manual = dict(id=8, run_number=8, head_sha="commit", event="workflow_dispatch",
+                      path=".github/workflows/main-quick.yml", repository=repo, head_repository=repo)
+        jobs = [{"name": name, "status": "completed", "conclusion": "success"} for name in deploy.RELEASE_JOBS]
+        passed = json.dumps(dict(headSha="commit", status="in_progress", conclusion=None, jobs=jobs))
+
+        def listing(*runs):
+            return json.dumps([{"workflow_runs": runs}])
+
+        for on_main in (True, False):
+            out = io.StringIO()
+            replies = ["[]", listing(manual), passed, "[]"] if on_main else [listing(manual), passed]
+            with self.subTest(on_main=on_main), patch.object(deploy, "run", side_effect=replies) as run:
+                deploy.check_ci("commit", out, 0, on_main)
+            query = run.call_args_list[int(on_main)].args
+            self.assertIn("repos/1kuna/mycelium/actions/workflows/main-quick.yml/runs", query)
+            self.assertIn("event=workflow_dispatch", query)
+            self.assertIn("head_sha=commit", query)
+            self.assertIn("run 8", out.getvalue())
+
+        for changes in (dict(head_sha="other"), dict(path=".github/workflows/other.yml"),
+                        dict(repository={"full_name": "fork/mycelium"}),
+                        dict(head_repository={"full_name": "fork/mycelium"})):
+            with self.subTest(changes=changes), patch.object(deploy, "run", side_effect=["[]", listing(dict(manual, **changes))]), \
+                    self.assertRaisesRegex(ValueError, "never started"):
+                deploy.check_ci("commit", io.StringIO(), 0)
+        incomplete = json.dumps(dict(headSha="commit", status="completed", conclusion="success", jobs=jobs[:1]))
+        with patch.object(deploy, "run", side_effect=["[]", listing(manual), incomplete, "[]"]), \
+                self.assertRaisesRegex(ValueError, "no passing"):
+            deploy.check_ci("commit", io.StringIO(), 0)
+        push = '[{"databaseId": 7}]'
+        failed = json.dumps(dict(headSha="commit", status="completed", conclusion="failure", jobs=[]))
+        with patch.object(deploy, "run", side_effect=["[]", listing(manual), passed, push, push, failed]), \
+                self.assertRaisesRegex(ValueError, "run 7"):
+            deploy.check_ci("commit", io.StringIO(), 0)
+
+    def test_bad_manual_ci_run_waits_for_the_main_push(self):
+        push = '[{"databaseId": 7}]'
+        jobs = [{"name": name, "status": "completed", "conclusion": "success"} for name in deploy.RELEASE_JOBS]
+        passed = json.dumps(dict(headSha="commit", status="completed", conclusion="success", jobs=jobs))
+        for outcome in ("failure", "cancelled"):
+            bad_manual = json.dumps(dict(headSha="commit", status="completed", conclusion=outcome, jobs=[]))
+            for recheck in (push, "[]"):
+                with self.subTest(outcome=outcome, recheck=recheck):
+                    out = io.StringIO()
+                    replies = ["[]", bad_manual, recheck, push, passed]
+                    with patch.object(deploy, "manual_ci_run", return_value=8) as manual, \
+                            patch.object(deploy, "run", side_effect=replies) as run, \
+                            patch.object(deploy.time, "sleep") as sleep:
+                        deploy.check_ci("commit", out, float("inf"))
+                    manual.assert_called_once_with("commit")
+                    self.assertEqual(sleep.call_count, int(recheck == "[]"))
+                    self.assertEqual(run.call_args.args[5:7], ("7", "--json"))
+                    self.assertIn("run 7", out.getvalue())
 
     def test_a_release_branch_must_contain_the_live_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,7 +416,7 @@ esac
                 def run(*args, **kw):
                     if args[0] == "git":
                         return real(*args, **kw)
-                    approved.extend(["approved"] if "--verify-only" not in args else [])
+                    approved.extend(["approved"] if "approve" in args and "--verify-only" not in args else [])
 
                 with self.subTest(running=running), tempfile.TemporaryDirectory() as ledger, \
                         patch.multiple(deploy, platform=mac, clean_commit=lambda: head, build=DEFAULT, sign=DEFAULT,

@@ -38,13 +38,14 @@ type Queue interface {
 	SubmissionJob(ctx context.Context, lookup SubmissionLookup) (Job, error)
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
+	CancelInProject(ctx context.Context, id, project string) (Cancellation, error)
 	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)
 	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
 	AttachNotify(ctx context.Context, id string, r AttachNotifyRequest) (string, error)
 	Reprioritize(ctx context.Context, id string, r PriorityRequest) (Job, error)
 	Pause(ctx context.Context, id string, r PauseJobRequest) (Job, error)
 	Resume(ctx context.Context, id string, r ResumeJobRequest) (Job, error)
-	Logs(ctx context.Context, id string, after int64) ([]Log, error)
+	LogPage(ctx context.Context, id string, after int64, rows int) (LogPage, error)
 	Ledger(ctx context.Context, id string, after, highWater, limit int) (LedgerPage, error)
 
 	// Reads for status, resolve and portability (package api projects them).
@@ -73,7 +74,7 @@ type Queue interface {
 	HostState(ctx context.Context, machine string) (HostState, error)
 	HostHistory(ctx context.Context, machine string) ([]HostAttempt, error)
 
-	// Owner policy (MY-29) and production parity (MY-19, MY-51).
+	// Owner policy and production parity.
 	Policy(ctx context.Context) (Policy, []byte, error) // parsed and its YAML document
 	SetPolicy(ctx context.Context, yaml []byte, ifRevision uint64) (Policy, error)
 	Parity(ctx context.Context) ([]ParityApproval, error)
@@ -165,7 +166,7 @@ type Receiver struct {
 const (
 	EventSubmitted = "submitted"
 	EventCompleted = "completed"
-	// WebhookRetention uses MY-47's 72-hour retention window.
+	// WebhookRetention uses the 72-hour retention window.
 	WebhookRetention = 72 * time.Hour
 )
 
@@ -245,6 +246,8 @@ type CompletionWebhook struct {
 	DiagnosticCode  string       `json:"diagnostic_code,omitempty"`
 	Reason          string       `json:"reason,omitempty"`
 	Next            string       `json:"next,omitempty"`
+
+	CheckpointNotices []string `json:"checkpoint_notices,omitempty"`
 }
 
 // CompletionDelivery names the local receiver and the entire wire payload.
@@ -259,7 +262,7 @@ type CompletionDelivery struct {
 func CompletionID(id string) string { return "job-completion/" + id }
 
 func (j Job) Completion(outcome WebhookOutcome, expires time.Time) CompletionDelivery {
-	event := CompletionWebhook{ID: CompletionID(j.ID), Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs}
+	event := CompletionWebhook{ID: CompletionID(j.ID), Event: EventCompleted, JobID: j.ID, State: string(j.State), FinishedAt: j.FinishedAt, ResultReference: j.OutputRefs, CheckpointNotices: j.CheckpointNotices}
 	if j.State == StateFailed {
 		event.Hold, event.PieceHolds = j.Hold, j.PieceHolds
 		event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, j.FailureAction()
@@ -296,18 +299,37 @@ func (o WebhookOutcome) AfterPost(now time.Time, digest, failure string, submiss
 }
 
 type HostOff struct {
-	Action               string `json:"action,omitempty"` // profile or clear_profile, empty for off/on
-	InteractiveReserveGB uint64 `json:"interactive_reserve_gb,omitempty"`
+	Hold                 *HostHold `json:"hold,omitempty"`
+	Lift                 string    `json:"lift,omitempty"`
+	Yes                  bool      `json:"yes,omitempty"`
+	Action               string    `json:"action,omitempty"` // hold, lift, profile, clear_profile, agents or clear_agents, empty for off/on
+	InteractiveReserveGB uint64    `json:"interactive_reserve_gb,omitempty"`
 
 	Machine        string     `json:"machine"`
 	Device         string     `json:"device,omitempty"` // one device; "" = whole host
+	Owner          string     `json:"owner,omitempty"`  // operator identity for plain maintenance
 	Off            bool       `json:"off"`
 	Reason         string     `json:"reason,omitempty"`
 	ExpectedReturn *time.Time `json:"expected_return,omitempty"`
 	Stop           bool       `json:"stop,omitempty"` // stop current work through the move path
 }
 
+// MaintenanceHold blocks all new work on a host or device until lifted.
+type MaintenanceHold struct {
+	ID             string     `json:"id"`
+	Owner          string     `json:"owner,omitempty"` // empty for an older client
+	Device         string     `json:"device,omitempty"`
+	Reason         string     `json:"reason"`
+	Since          time.Time  `json:"since,omitzero"`
+	ExpectedReturn *time.Time `json:"expected_return,omitempty"`
+}
+
 type HostState struct {
+	AgentHost            bool              `json:"agent_host,omitempty"`
+	Holds                HostHolds         `json:"holds,omitempty"`
+	Maintenance          []MaintenanceHold `json:"maintenance,omitempty"`
+	MaintenanceReleased  bool              `json:"-"`
+	LiftedMaintenance    *MaintenanceHold  `json:"lifted_maintenance,omitempty"`
 	BuildCleanup         *BuildCleanupHold `json:"build_cleanup,omitempty"`
 	InteractiveReserveGB uint64            `json:"interactive_reserve_gb,omitempty"` // queue override, separate from the installed role
 
@@ -351,7 +373,6 @@ type ParityApproval struct {
 // disk I/O and are never called under the queue lock.
 type Blobs interface {
 	Stat(ctx context.Context, ref FileRef) (bool, error)
-	VerifyCheckpoint(ctx context.Context, ref FileRef) (bool, error)
 	// Expired: retention removed these bytes and nothing stored them again.
 	Expired(ctx context.Context, ref FileRef) (bool, error)
 	Open(ctx context.Context, ref FileRef) (io.ReadCloser, error)
@@ -369,7 +390,7 @@ type Transfer interface {
 	Get(ctx context.Context, ref FileRef, dest string) error
 }
 
-// Stager copies an attempt's inputs to local disk first (MY-36), from the
+// Stager copies an attempt's inputs to local disk first, from the
 // machine's verified cache when present.
 type Stager interface {
 	Stage(ctx context.Context, l Launch, dir string) (Staged, error)
@@ -441,7 +462,7 @@ func RegisteredImageProtection(recipe string) string { return "registered-image:
 // Runner launches and controls exact process trees.
 type Runner interface {
 	Start(ctx context.Context, s ProcessSpec) (Process, error)
-	// Adopt reattaches to a tree a previous worker process started (MY-55).
+	// Adopt reattaches to a tree a previous worker process started.
 	// logs already holds the first from bytes of the tree's output; Adopt
 	// writes the rest, including what the tree printed while no worker ran.
 	Adopt(ctx context.Context, c Custody, logs io.Writer, from int64) (Process, error)
@@ -457,6 +478,10 @@ type EvalInputs struct {
 }
 
 type ProcessSpec struct {
+	// ManageSidecarStop gives the caller responsibility for stopping a command
+	// after a sidecar fails, using the caller's normal checkpoint allowance.
+	ManageSidecarStop bool
+
 	Target          ExecutionTarget
 	Ref             AttemptRef
 	Dirs            AttemptDirs
@@ -469,6 +494,7 @@ type ProcessSpec struct {
 	Cores           float64
 	Threads         int // the most it was told to run, for a host that caps cores rather than weighing them
 	OOMScoreAdj     int
+	RAMProbe        bool
 	MemoryLimit     uint64
 	Isolation       string // "" | sandboxed | ci | unsandboxed
 	IsolatedBuild   bool   // internal build policy, with a private writable tree and allow-listed read roots
@@ -479,12 +505,17 @@ type ProcessSpec struct {
 	EnvOverlay      *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
 	OverlayStage    OverlayStage
+	NPMModules      string // published node_modules path eligible for a private Linux view
+	// PreserveScratch keeps worker protocols and post-exit reports on disk.
+	PreserveScratch bool
 	Check           bool     `json:"-"` // an extension's check, before the command
 	ImageCopies     []string // grant only these launch copies from the otherwise masked cache
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
-	Background      bool     // shared host: background priority (MY-62)
+	Background      bool     // shared host: background priority
+	Production      bool     // internal: give this production tree a core-scheduling cookie
 	Share           int      // of the processors and disk, see Share; zero is the least
+	DiscardOutput   bool     `json:"discard_output,omitempty"` // drain payload output without recording or relaying it
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
@@ -510,6 +541,9 @@ type ProcessSpec struct {
 	// Observe makes a suspended local supervisor available to the memory
 	// sampler before Record. It conveys no authority to run the command.
 	Observe func(Process) `json:"-"`
+	// EnvironmentStatus reports the runner's disposable launch views and
+	// explains when a writable npm view was unavailable.
+	EnvironmentStatus func(EnvironmentView) `json:"-"`
 }
 
 // ReleaseSupervisor makes custody durable before giving the supervisor
@@ -561,10 +595,11 @@ const ImageCopiesDir = "launch-copies"
 // leases the attempt directory until preparation hands off custody. Outputs,
 // checkpoints and kept files have separate attempt paths.
 type EnvironmentOverlay struct {
-	Image  string
-	Root   string
-	Mounts [OverlayStageCount]*os.File `json:"-"`
-	Lease  *os.File                    `json:"-"`
+	Image       string
+	Root        string
+	MemoryUpper bool                        `json:"memory_upper,omitempty"`
+	Mounts      [OverlayStageCount]*os.File `json:"-"`
+	Lease       *os.File                    `json:"-"`
 }
 
 func (v EnvironmentOverlay) Close() {
@@ -663,6 +698,11 @@ type Prober interface {
 	DropCache(ctx context.Context) error
 }
 
+// ExitCPUProber takes a CPU-only interval separately from the full sample.
+type ExitCPUProber interface {
+	CPUAfterExit(context.Context) (CPUInterval, error)
+}
+
 type HostSignal string
 
 const (
@@ -678,7 +718,7 @@ const (
 // Environments builds and verifies locked environments per machine and
 // runs derived qualification. Shared GPU recipes build before a grant.
 type Environments interface {
-	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
+	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // caller releases Activation.HeldKeys, including on error
 	Release(keys ...string)
 	RecoverBuilds(ctx context.Context)         // clear unfinished image builds in the background
 	HoldRecovered(publicKeys ...string) func() // protect paths a recovered attempt may still open
@@ -725,6 +765,7 @@ type EnvRequest struct {
 	Devices                 []Device // only these cards (#2832)
 	HostFingerprint         string   // a CPU variant's check requalifies when it changes
 	Args                    []string // an extension's job arguments
+	PrivateOutput           bool     // installer diagnostics stay in memory; discard setup and qualification output
 	Logs                    io.Writer
 	// JobEnv is the launching attempt's environment around an activation,
 	// as its command gets it (procenv.Attempt). Only a check job keeps its
@@ -752,21 +793,13 @@ type Activation struct {
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
 	Lent            bool          // Dir is on the machine the lane borrows from
-	Loan            string        // release this hold by name when lent
+	Loan            string        // donor loan for the launched process
 	Build           time.Duration // measured; feeds the setup estimate
+	HeldKeys        []string      // shared cache or donor holds acquired by this Prepare, one key per hold
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
-	Command     []string
-	Sidecars    []Sidecar
-	SidecarKeys []string // cache holds acquired for this Prepare
-}
-
-// ReleaseKey is the hold acquired by Prepare.
-func (a Activation) ReleaseKey() string {
-	if a.Loan != "" {
-		return a.Loan
-	}
-	return a.Key
+	Command  []string
+	Sidecars []Sidecar
 }
 
 // CloseViews releases unused attachments once launch has taken its own.
@@ -798,10 +831,17 @@ type Submission struct {
 	LocalInputs map[string]string // destination -> local path, uploaded before submit
 	Source      string            // path of a frozen source bundle to upload, or ""
 	Receipt     string            // .mycelium/receipts path to record the job ID and key
+
+	LeftUntracked bool `json:"-"` // the current snapshot left new files behind
 }
 
 type Overrides struct {
 	Platform    *string
+	OS          string
+	OSReason    string
+	Project     *string
+	Name        *string
+	Outputs     []string
 	JobPriority string
 	Preemptible bool
 	Class       *string
@@ -810,28 +850,9 @@ type Overrides struct {
 	Key         string
 	Args        []string
 	Inputs      map[string]string
-}
 
-// WorkerTransfer carries versioned data outside the check-in round.
-type WorkerTransfer interface {
-	PublishEvidence(context.Context, []byte) (WorkerVersion, error)
-	FetchLaunch(context.Context, LaunchRequest, io.Writer) error
-	FetchDetails(context.Context, WorkerVersion, io.Writer) error
-	FetchDemand(context.Context, DemandVersion, int64) (DemandReply, error)
-	ConfirmDemand(context.Context, DemandRequest) (DemandAnswer, error)
-}
-
-type LaunchRequest struct {
-	Machine string        `json:"machine"`
-	Session string        `json:"session"`
-	Ledger  string        `json:"ledger"`
-	Version LaunchVersion `json:"version"`
-	Offset  int64         `json:"offset"`
-}
-
-type DemandPageRequest struct {
-	Version DemandVersion `json:"version"`
-	Page    int64         `json:"page"`
+	RequireOSReason bool
+	NoToolHints     bool
 }
 
 // FileSweep is the two-stage retention interface for a single writer.

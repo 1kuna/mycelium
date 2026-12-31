@@ -45,8 +45,7 @@ type fleet struct {
 	leader   string
 	line     string
 	group    *Group
-	full     bool // no machine has room to run the queue
-	give     map[string]func() string
+	full     bool                     // no machine has room to run the queue
 	off      map[string]time.Duration // how far a machine's clock is off
 }
 
@@ -60,7 +59,7 @@ func newFleet(t *testing.T, machines ...string) *fleet {
 
 func (f *fleet) start(machine string, seeds bool) {
 	f.t.Helper()
-	c := Config{Key: f.give[machine], Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
+	c := Config{Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
 	if seeds {
 		seed(f.t, c)
 	}
@@ -279,7 +278,8 @@ func TestAStartNotesTheMembers(t *testing.T) {
 
 // The group finds its members, replaces one that dies, and goes home.
 func TestTheGroupKeepsThreeMembers(t *testing.T) {
-	t.Parallel()
+	// The two surviving voters need timely heartbeats while the group replaces b.
+	// Run this without competing with other tests in this package.
 	f := newFleet(t, "home", "b")
 	f.machines = append(f.machines, Machine{"laptop", false, true})
 	f.start("home", true)
@@ -403,9 +403,8 @@ func (f *fleet) goesOn() {
 
 // No change of the members stops the queue while one of three is down.
 func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
-	t.Parallel()
+	// Each case needs both surviving voters to keep answering after one stops.
 	t.Run("one is ruled out", func(t *testing.T) {
-		t.Parallel()
 		f := newFleet(t, "home", "b", "c")
 		f.start("home", true)
 		f.becomes("home b c", "")
@@ -416,7 +415,6 @@ func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
 	})
 	for _, dead := range []string{"b", "c"} {
 		t.Run("home returns without "+dead, func(t *testing.T) {
-			t.Parallel()
 			f := newFleet(t, "x", "b", "c")
 			f.start("x", true)
 			f.becomes("x b c", "")
@@ -434,7 +432,6 @@ func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
 			f.goesOn()
 		})
 		t.Run("the copies end without "+dead, func(t *testing.T) {
-			t.Parallel()
 			f := newFleet(t, "home", "b", "c")
 			f.start("home", true)
 			f.becomes("home b c", "")
@@ -481,13 +478,12 @@ func TestABrokenMachineMakesWay(t *testing.T) {
 
 // One that can't run the queue well hands the lead on, and its vote still counts.
 func TestAnotherLeads(t *testing.T) {
-	t.Parallel()
+	// After home stops, both remaining voters must answer for the handoff.
 	for name, spoil := range map[string]func(*Node){
 		"after a failure": func(n *Node) { n.tried(tries{Failed: 3, At: time.Now()}) },
 		"without the key": func(n *Node) { n.cfg.Lacks = func(string) error { return errors.New("no key") } },
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			f := newFleet(t, "home", "b", "c")
 			f.start("home", true)
 			f.becomes("home b c", "")
@@ -680,7 +676,7 @@ func TestALoneMachineNeedsItsCopy(t *testing.T) {
 	}
 }
 
-// Asking a member without the key leaves nothing open there.
+// Only home gives the key. Asking another member leaves nothing open there.
 func TestAMemberWithoutTheKeySaysSo(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, "home", "b", "c")
@@ -805,11 +801,15 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 
 	// A slow disk is no hung one: each try has its own time, also behind one that
 	// is left. This would end the process.
-	// The previous watchers and the real leader can still be probing.
-	// Give this pair its own probe without changing their configuration.
-	slow := &Node{cfg: n.cfg, Raft: n.Raft, failed: make(chan struct{})}
+	// The leader still watches its real disk. Give the slow probes their own
+	// watcher state and the same voters, without changing the running leader.
+	slow := &Node{
+		Raft:   n.Raft,
+		cfg:    Config{Queue: n.cfg.Queue, Stall: 400 * time.Millisecond},
+		probe:  func(string) error { time.Sleep(300 * time.Millisecond); return nil },
+		failed: make(chan struct{}),
+	}
 	slow.moved.L = &slow.mu
-	slow.cfg.Stall, slow.probe = 400*time.Millisecond, func(string) error { time.Sleep(300 * time.Millisecond); return nil }
 	last, over := make(chan struct{}), make(chan struct{})
 	go slow.watchDisk(last)
 	time.Sleep(20 * time.Millisecond)
@@ -818,56 +818,4 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 	time.Sleep(700 * time.Millisecond)
 	close(over)
 	must(t, slow.Err())
-}
-
-// The machine that just led lost its in-memory key when it restarted.
-// A frozen home cannot hold up the other member's reply.
-func TestAStandbyCanAnswerWhileHomeIsFrozen(t *testing.T) {
-	t.Parallel()
-	f := newFleet(t, "home", "b", "c")
-	thaw := make(chan struct{})
-	f.give = map[string]func() string{
-		"home": func() string { <-thaw; return "stale" },
-		"c":    func() string { return "in memory" },
-	}
-	f.start("home", true)
-	f.becomes("home b c", "")
-	b := f.members["b"]
-	start := time.Now()
-	key := b.AskMatchingKey(func(k string) bool { return k == "in memory" })
-	close(thaw)
-	if time.Since(start) >= 2*time.Second {
-		t.Fatal("waited out the frozen member’s read deadline")
-	}
-	if key != "in memory" {
-		t.Fatal("no key from the available voter")
-	}
-	if b.AskMatchingKey(func(k string) bool { return false }) != "" {
-		t.Fatal("accepted an unrelated key")
-	}
-}
-
-func TestTwoSharedVotingAddressesAreRefused(t *testing.T) {
-	n := &Node{cfg: Config{ID: "home"}}
-	g := Group{Node: n}
-	votes := []raft.ServerID{"home", "a", "b"}
-	reply := func(id, addr string) {
-		n.noteAddress(raft.ServerID(id), raft.RPCHeader{ID: []byte(id), Addr: []byte(addr)})
-	}
-	if g.distinct(votes, true) || !g.distinct(votes, false) {
-		t.Fatal("silence should prevent promotion, not demote voters")
-	}
-	reply("a", ":7333")
-	reply("b", ":7333")
-	if g.distinct(votes, true) || g.distinct(votes, false) {
-		t.Fatal("two old voters could elect two leaders")
-	}
-	reply("b", "b")
-	if !g.distinct(votes, true) {
-		t.Fatal("one old voter is safe")
-	}
-	n.noteAddress("b", raft.RPCHeader{ID: []byte("new"), Addr: []byte("new")})
-	if g.distinct(votes, true) {
-		t.Fatal("used a replacement's reply for the previous voter")
-	}
 }

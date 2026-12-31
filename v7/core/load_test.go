@@ -10,6 +10,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -71,20 +72,30 @@ func TestLoadOpensRetainedQueueQuickly(t *testing.T) {
 }
 
 func TestLoadCheckinLatency(t *testing.T) {
-	store.NoPowerCuts(false) // a commit more per check-in has to show in its time
-	defer store.NoPowerCuts(true)
+	// Measure durable check-ins on a laptop. On shared Actions runners keep
+	// the suite's SQLite setting so the host's fsync latency can't decide
+	// the result. Count commits directly in both cases.
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		store.NoPowerCuts(false)
+		defer store.NoPowerCuts(true)
+	}
 	e := newEnv(t)
 	e.q.Close()
 	seed(t, e.cfg.DB, 0, 500)
 	e.open()
 	var lat []time.Duration
+	var steadyCommits uint64
 	held := map[string][]contract.AttemptReport{}
 	for round := range 100 {
 		for m := range 10 {
 			id := fmt.Sprintf("m%02d", m)
+			seq := e.q.db.Seq()
 			start := time.Now()
 			r := e.checkin(id, "s", held[id]...)
 			lat = append(lat, time.Since(start))
+			if round >= 10 {
+				steadyCommits += e.q.db.Seq() - seq
+			}
 			for _, d := range r.Directives {
 				if d.Action == contract.ActStart {
 					held[id] = append(held[id], running(d.Ref))
@@ -97,6 +108,11 @@ func TestLoadCheckinLatency(t *testing.T) {
 		e.clock.Advance(time.Second)
 	}
 	slices.Sort(lat)
+	// Registration, starts and periodic planning may commit. Once every
+	// machine is established, an unchanged check-in needs no write.
+	if steadyCommits != 0 {
+		t.Errorf("%d commits during steady check-ins, want none", steadyCommits)
+	}
 	if p99 := lat[len(lat)*99/100]; p99 > 50*time.Millisecond {
 		t.Fatalf("check-in p99 %s with 10 machines and 500 queued jobs", p99)
 	}
@@ -306,8 +322,7 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	}
 	e.open()
 	q := e.q
-	// Check-ins should exercise custody without publishing a background
-	// plan that can replace the view's advice hook.
+	// Keep background planning out of the check-in during the view.
 	q.mu.Lock()
 	q.planning = true
 	q.mu.Unlock()
@@ -337,22 +352,17 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	})
 	t.Run("check-in during view", func(t *testing.T) {
 		e.checkin("m0", "s")
-		// Stop the view in advisory work, between live projection and
-		// the retained read. A check-in must already have the queue free.
-		entered, resume := make(chan struct{}), make(chan struct{})
-		q.mu.Lock()
-		q.portAdvice = func(id string, advice []string) []string {
-			if id == "fan000" {
-				close(entered)
-				<-resume
-			}
-			return advice
-		}
-		q.mu.Unlock()
-		done := make(chan struct{})
+		// Keep the view in its retained read while checking in. It must
+		// already have released the queue lock.
+		q.retained.mu.Lock()
+		entered, done := make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(done)
-			v, err := q.View(e.ctx)
+			q.mu.RLock()
+			v, err := q.view(e.clock.Now(), q.eventCursor(), func() {
+				q.mu.RUnlock()
+				close(entered)
+			})
 			if err != nil {
 				t.Error(err)
 				return
@@ -360,19 +370,13 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 			checkView(t, v)
 		}()
 		defer func() {
-			close(resume)
+			q.retained.mu.Unlock()
 			<-done
-			q.mu.Lock()
-			q.portAdvice = nil
-			q.mu.Unlock()
 		}()
-		select {
-		case <-entered:
-		case <-done:
-			t.Fatal("view did not reach fan-out advice")
-		}
+		<-entered
+
 		if !q.mu.TryLock() {
-			t.Fatal("view held the queue lock during fan-out advice")
+			t.Fatal("view held the queue lock during the retained read")
 		}
 		q.mu.Unlock()
 		reply, err := q.Checkin(e.ctx, contract.Checkin{Machine: "m0", Session: "s"})
@@ -407,5 +411,33 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	j, err := q.Job(e.ctx, "fan000")
 	if err != nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, wantFailure) {
 		t.Fatalf("settled fan-out %+v: %v", j, err)
+	}
+}
+
+func TestLoadTimedHostSubmission(t *testing.T) {
+	e := newEnv(t)
+	must(t, e.q.Close())
+	seed(t, e.cfg.DB, 0, 2000)
+	e.open()
+	r := newRig(t, e)
+	r.station("worker").report(t)
+	_, err := r.SetHostOff(t.Context(), timedHold(r))
+	must(t, err)
+	s := spec("elsewhere")
+	s.AllowedMachines = []string{"peer"}
+	before := len(r.q.plan.Ranked)
+	var times []time.Duration
+	for range 10 {
+		start := time.Now()
+		j := r.queue(t, s)
+		times = append(times, time.Since(start))
+		if j.Hold != nil && j.Hold.Code == contract.ReasonMachineOff {
+			t.Fatal("unrelated hold")
+		}
+	}
+	slices.Sort(times)
+	t.Logf("2000 waiting, 10 submissions, median %v, max %v", times[5], times[9])
+	if len(r.q.plan.Ranked) != before {
+		t.Error("submission replanned the backlog")
 	}
 }

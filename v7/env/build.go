@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 
-	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
@@ -33,12 +32,21 @@ const npmCachePrefix = "npm-v1-"
 // environments on one machine. Where the lock was read from is not
 // identity; its bytes are.
 func RecipeKey(r contract.EnvironmentRecipe) string {
+	var bundledPath string
+	if ambiguousBundledBinary(r) {
+		bundledPath = r.Binary
+	}
+	return recipeKey(r, bundledPath)
+}
+
+func recipeKey(r contract.EnvironmentRecipe, bundledPath string) string {
 	key := hash(struct {
 		Backend, Environment, Python, Lock, Binary string
 		Build                                      []string
 		Files                                      map[string][]byte
 		Assets                                     contract.FileManifest
-	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets})
+		BundledPath                                string `json:",omitempty"`
+	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets, bundledPath})
 	if r.LockedNPM() {
 		// Rebuild legacy npm trees with the correct Node toolchain and
 		// read-only publication before linking to them from staged source.
@@ -49,9 +57,24 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 		return hash("public-packages-v2:" + key)
 	}
 	if r.Retarget {
-		return hash(anygpu.Rebuild + ":" + r.Platform + ":" + key)
+		// Preserve the key of a recipe saved before GPU translation was retired.
+		return hash("retarget-v3" + ":" + r.Platform + ":" + key)
 	}
 	return key
+}
+
+func ambiguousBundledBinary(r contract.EnvironmentRecipe) bool {
+	selected := "extension/" + r.Binary
+	if _, bundled := r.Files[selected]; !bundled {
+		return false
+	}
+	base := path.Base(r.Binary)
+	for name := range r.Files {
+		if name != selected && strings.HasPrefix(name, "extension/") && path.Base(name) == base {
+			return true
+		}
+	}
+	return false
 }
 
 // BindExtensionRecipes restores the selected recipes from the single
@@ -395,7 +418,7 @@ func python(dir string) string {
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 // variantFor is the extension variant for an exact target; no fallback
-// between variants (MY-12).
+// between variants.
 func variantFor(x *contract.Extension, t contract.ExecutionTarget) (contract.ExtensionVariant, bool) {
 	for _, v := range x.Variants {
 		if v.Target == t {

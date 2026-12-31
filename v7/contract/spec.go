@@ -56,10 +56,10 @@ type TrialIdentity struct {
 	Revision string `json:"revision"` // changes on requalification after rollback
 }
 
-// Spec is the job submission body of POST /api/jobs, field for field the
-// r6.77 wire form. The queue decodes it with unknown fields refused
-// (generic code request_invalid, field named). Authoring YAML (adapter
-// entries, `myce submit job.yaml`) lowers to this form in package author.
+// Spec is the one job type: the body of POST /api/jobs, and what authoring
+// YAML (adapter entries, `myce submit job.yaml`) decodes into. Unknown fields
+// are refused. Its field order is content: the queue hashes its JSON for
+// keyed retries and learned work.
 //
 // Fields marked "folded" are written by FoldAdvanced from Advanced; a stored
 // spec never carries Advanced. Fields marked "client" are set by the CLI or
@@ -75,6 +75,7 @@ type Spec struct {
 
 	Run       RunSpec        `json:"run" yaml:"run"`
 	Needs     ResourceNeeds  `json:"needs" yaml:"needs"`
+	ToolHints []string       `json:"tool_hints,omitempty" yaml:"-"`
 	Execution *ExecutionSpec `json:"execution,omitempty" yaml:"execution,omitempty"`
 	Args      []string       `json:"args,omitempty" yaml:"args,omitempty"`
 
@@ -83,7 +84,7 @@ type Spec struct {
 
 	Extension       string          `json:"extension,omitempty" yaml:"extension,omitempty"`
 	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
-	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"extension_check,omitempty"` // owned by package env
+	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"-"` // owned by package env
 
 	Files   FileManifest      `json:"files,omitempty" yaml:"files,omitempty"`
 	Inputs  map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
@@ -137,7 +138,7 @@ type Spec struct {
 	ReplicaSpare        bool           `json:"replica_spare,omitempty" yaml:"-"` // take only room that waiting jobs leave; a low job then also gives it back as soon as more urgent work wants it
 	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
 	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
-	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`
+	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"` // included in the keyed submission fingerprint
 
 	// Advanced is the authoring section. FoldAdvanced moves it onto the
 	// flat fields above before validation; stored specs never carry it.
@@ -189,8 +190,9 @@ func (s Spec) ComparisonWork() WorkKey {
 		Tools                          []string
 		Cores                          int
 		Network                        bool
+		Translate                      string `json:",omitempty"`
 	}{s.Project, s.Isolation, s.WorkerData, s.PrepareSource, s.Run, s.Environment,
-		s.Files, s.Reference, s.Outputs, s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network})
+		s.Files, s.Reference, s.Outputs, s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network, s.Needs.Translate})
 	sum := sha256.Sum256(data)
 	return WorkKey("sibling:" + hex.EncodeToString(sum[:]))
 }
@@ -246,7 +248,7 @@ var SpecOmitted = []string{
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
 	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "only_platform", "outputs",
 	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "replica_spare", "require_target", "requirement_reasons", "resume_compatibility",
-	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
+	"run", "shared_inputs", "size_hint", "supersedes", "targets", "tool_hints", "trial", "verified_only", "wall_time",
 }
 
 type RunSpec struct {
@@ -289,8 +291,9 @@ type ExecutionMember struct {
 }
 
 // ResourceNeeds: declared sizes are estimates for a first run, never a
-// charge once the work has a measured peak (memory v2, MY-60, MY-61).
+// charge once the work has a measured peak (memory v2).
 type ResourceNeeds struct {
+	Translate         string        `json:"translate,omitempty" yaml:"translate,omitempty"`
 	Platform          Platform      `json:"platform" yaml:"platform"`
 	CPUCores          int           `json:"cpu_cores,omitempty" yaml:"cpu_cores,omitempty"`
 	MinCPUCores       int           `json:"min_cpu_cores,omitempty" yaml:"min_cpu_cores,omitempty"`
@@ -380,6 +383,23 @@ type Environment struct {
 	Files     map[string][]byte `json:"files,omitempty" yaml:"-"`
 }
 
+// UnmarshalJSON treats an authored environment string as its name. The
+// caller still validates whether a named environment is allowed.
+func (e *Environment) UnmarshalJSON(data []byte) error {
+	if data[0] == '"' {
+		var name string
+		if err := json.Unmarshal(data, &name); err != nil {
+			return err
+		}
+		*e = Environment{Name: name}
+		return nil
+	}
+	type object Environment
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode((*object)(e))
+}
+
 // ExecutionTarget is one exact software target: os, arch and backend.
 type ExecutionTarget struct {
 	OS       string `json:"os" yaml:"os"`
@@ -426,12 +446,57 @@ type KeepFile struct {
 	Format string `json:"format,omitempty" yaml:"format,omitempty"`
 }
 
+type keepFileObject KeepFile
+
+// UnmarshalJSON accepts an authored path shorthand. Stored specs and replies
+// still marshal the same object.
+func (k *KeepFile) UnmarshalJSON(data []byte) error {
+	if data[0] == '"' {
+		var path string
+		if err := json.Unmarshal(data, &path); err != nil {
+			return err
+		}
+		*k = KeepFile{Path: path}
+		return nil
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode((*keepFileObject)(k))
+}
+
 // Diagnostics is r6.77's request to keep report files when the command
 // fails (r6.77 also parsed their JUnit failures into a summary, which v7
 // retired with the other reply diagnostics). Each report is a
 // keep_on_failure entry with its format.
 type Diagnostics struct {
 	Reports []KeepFile `json:"reports,omitempty" yaml:"reports,omitempty"`
+}
+
+// UnmarshalJSON keeps the legacy reports field object-only, as in YAML.
+func (d *Diagnostics) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Reports json.RawMessage `json:"reports"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil || wire.Reports == nil {
+		return err
+	}
+	decoder = json.NewDecoder(bytes.NewReader(wire.Reports))
+	decoder.DisallowUnknownFields()
+	var reports []keepFileObject
+	if err := decoder.Decode(&reports); err != nil {
+		return err
+	}
+	if reports == nil {
+		d.Reports = nil
+	} else {
+		d.Reports = make([]KeepFile, len(reports))
+		for i, report := range reports {
+			d.Reports[i] = KeepFile(report)
+		}
+	}
+	return nil
 }
 
 // FoldDiagnostics moves r6.77's diagnostics reports onto KeepOnFailure.
@@ -481,7 +546,7 @@ type ResumeTarget struct {
 	ResultCheck string          `json:"result_check" yaml:"result_check"`
 }
 
-// Advanced is the authoring section (MY-54). Every field folds onto Spec.
+// Advanced is the authoring section. Every field folds onto Spec.
 type Advanced struct {
 	Resumable           bool                 `json:"resumable,omitempty" yaml:"resumable,omitempty"`
 	CheckpointPolicy    string               `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
@@ -511,7 +576,7 @@ type Advanced struct {
 	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
 }
 
-// Pin is the one reasoned hard placement (MY-27, MY-31, MY-69).
+// Pin is the one reasoned hard placement.
 type Pin struct {
 	Host   string `json:"host,omitempty" yaml:"host,omitempty"`
 	Device string `json:"device,omitempty" yaml:"device,omitempty"`

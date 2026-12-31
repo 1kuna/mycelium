@@ -110,8 +110,13 @@ func (l *link) accept(protocol string) (net.Conn, error) {
 func (l *link) Accept() (net.Conn, error) { return l.accept(linkProtocol) }
 
 func (l *link) Close() error {
-	l.end.Do(func() { close(l.over) })
-	return l.Listener.Close()
+	// GiveKey returns as soon as over closes. Its caller needs the port back.
+	var err error
+	l.end.Do(func() {
+		err = l.Listener.Close()
+		close(l.over)
+	})
+	return err
 }
 
 func (l *link) Dial(to raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
@@ -161,42 +166,23 @@ func GiveKey(ctx context.Context, c Config, members []raft.Server) {
 	l.giveKey(func() []raft.Server { return members }, c.Key)
 }
 
-// AskKey asks peers concurrently. A frozen home cannot delay a voter
-// which still holds the right key in memory. Each call has the same time
-// limits and checks the same identity, lineage and membership as before.
-func (n *Node) AskKey() string { return n.AskMatchingKey(func(string) bool { return true }) }
-
-// AskMatchingKey ignores a damaged or stale key even if it arrives first.
-func (n *Node) AskMatchingKey(accept func(string) bool) string {
-	if n.link == nil {
-		return ""
-	}
-	all := n.Servers()
-	replies := make(chan string, len(all))
-	pending := 0
-	for _, s := range all {
-		if s.ID == n.ID() {
+// AskKey asks the other members for the key to the queue's copies. The queue's
+// home keeps it on disk, and may be up with a copy that can't run the queue, so
+// that nothing but this link answers there.
+func (n *Node) AskKey() string {
+	for _, s := range n.Servers() {
+		if n.link == nil || s.ID == n.ID() {
 			continue
 		}
-		pending++
-		go func() {
-			var key string
-			defer func() { replies <- key }()
-			c, err := n.link.dial(keyProtocol, s.Address, 2*time.Second)
-			if err != nil {
-				return
-			}
-			defer c.Close()
-			c.SetDeadline(time.Now().Add(2 * time.Second))
-			raw, err := io.ReadAll(io.LimitReader(c, 1<<10))
-			if err == nil {
-				key = string(raw)
-			}
-		}()
-	}
-	for range pending {
-		if key := <-replies; key != "" && accept(key) {
-			return key
+		c, err := n.link.dial(keyProtocol, s.Address, 2*time.Second)
+		if err != nil {
+			continue
+		}
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		key, _ := io.ReadAll(io.LimitReader(c, 1<<10))
+		c.Close()
+		if len(key) > 0 {
+			return string(key)
 		}
 	}
 	return ""

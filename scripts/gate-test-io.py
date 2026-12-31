@@ -30,6 +30,10 @@ def die_with_parent():
         os._exit(125)
 
 
+temp = os.environ.pop("GATE_TEST_TMPDIR", None)
+if temp:
+    os.environ["TMPDIR"] = temp
+
 before = io()
 child = subprocess.Popen(sys.argv[1:], preexec_fn=die_with_parent)
 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):

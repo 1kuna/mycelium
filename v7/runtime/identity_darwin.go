@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"os/user"
@@ -12,9 +13,11 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -92,6 +95,77 @@ func darwinChmodACLContext(ctx context.Context, path string, recursive bool, cha
 		return fmt.Errorf("configure plain macOS job ACL for %s: %w: %s", path, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// An interrupted launch can leave grants behind. Keep the additive path
+// whenever replacing an ACL could remove an existing entry.
+func darwinFreshClone(ctx context.Context, scratch, view string) bool {
+	if view != filepath.Join(scratch, "environment-views", "main") && view != filepath.Join(scratch, "environment-view") {
+		return false
+	}
+	if info, err := os.Lstat(view); err != nil || !info.IsDir() || canonical(view) != view {
+		return false
+	}
+	cmd := procenv.CommandContext(ctx, "/usr/bin/find", "-P", view, "!", "-type", "l", "-acl", "-print", "-quit")
+	cmd.Env = []string{}
+	out, err := cmd.Output()
+	return err == nil && len(out) == 0
+}
+
+// A fresh clone has no source ACLs. Set the final grants together, before
+// the account runs, without following links to the shared image.
+func darwinCloneACL(ctx context.Context, root, job, workerRead, workerDirectory string) error {
+	type batch struct {
+		acl   string
+		paths []string
+		size  int
+	}
+	files := batch{acl: strings.TrimSuffix(workerRead, ",file_inherit,directory_inherit") + "\n" + job + "\n"}
+	dirs := batch{acl: workerDirectory + "\n" + workerRead + "\n" + job + "\n"}
+	flush := func(b *batch) error {
+		if len(b.paths) == 0 {
+			return nil
+		}
+		cmd := procenv.CommandContext(ctx, "/bin/chmod", append([]string{"-E"}, b.paths...)...)
+		cmd.Stdin = strings.NewReader(b.acl)
+		cmd.Env = []string{}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("set private environment ACL under %s: %w: %s", root, err, strings.TrimSpace(string(out)))
+		}
+		b.paths, b.size = b.paths[:0], 0
+		return nil
+	}
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		b := &files
+		if entry.IsDir() {
+			b = &dirs
+		}
+		// Leave room under macOS ARG_MAX for pointers and the command.
+		if b.size+len(path)+16 > 128<<10 {
+			if err := flush(b); err != nil {
+				return err
+			}
+		}
+		b.paths = append(b.paths, path)
+		b.size += len(path) + 16
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := flush(&files); err != nil {
+		return err
+	}
+	return flush(&dirs)
 }
 
 func darwinDirectoryACL(ctx context.Context, path, entry string) error {
@@ -281,40 +355,69 @@ func (h darwinHost) prepJobDirectories(p *plan, pool *darwinJobPool) error {
 	hasPrivateInputs := slices.ContainsFunc(p.Policy.InputPaths, func(path string) bool {
 		return within(privateInputs, path)
 	})
-	for _, dir := range p.Policy.Write {
-		if dir == scratch && hasPrivateInputs {
-			// The stager puts ephemeral inputs under scratch. A deny on
-			// the inputs directory takes precedence over delete_child on
-			// scratch, which the slot needs to remove its own files there.
-			entries, err := os.ReadDir(dir)
-			if err != nil {
+	// Only consider the two standard view locations among this launch's
+	// actual read roots. All other trees retain their existing ACLs.
+	view := ""
+	for _, path := range readPaths {
+		if darwinFreshClone(ctx, scratch, path) {
+			view = path
+			break
+		}
+	}
+	var grant func(string) error
+	grant = func(dir string) error {
+		if view != "" && dir == view {
+			if err := darwinCloneACL(ctx, dir, job+" allow "+write, workerRead, workerDirectory); err != nil {
 				return err
 			}
+			log.Printf("worker: %s attempt %d applied batched environment permissions", p.Ref.Job, p.Ref.Attempt)
+			return nil
+		}
+		protectInputs := dir == scratch && hasPrivateInputs
+		if !protectInputs && (view == "" || !within(dir, view)) {
+			return grantWritableTree(dir)
+		}
+		// Grant only this directory, then handle its children separately.
+		// The job may remove its own files but not the input directory.
+		if protectInputs {
 			if err := darwinACL(ctx, privateInputs, job+" deny delete", false); err != nil {
 				return err
 			}
 			if err := darwinACL(ctx, dir, job+" allow "+edit+",delete_child", false); err != nil {
 				return err
 			}
-			if err := darwinACL(ctx, dir, workerRead, false); err != nil {
+		} else if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", job+" allow "+write); err != nil {
+			return err
+		}
+		if err := darwinACL(ctx, dir, workerRead, false); err != nil {
+			return err
+		}
+		if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", workerDirectory); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if (protectInputs && entry.Name() == "inputs") || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if err := grant(filepath.Join(dir, entry.Name())); err != nil {
 				return err
 			}
-			if err := darwinChmodACLContext(ctx, dir, false, "+a#", "0", workerDirectory); err != nil {
-				return err
-			}
-			for _, entry := range entries {
-				if entry.Name() == "inputs" || entry.Type()&os.ModeSymlink != 0 {
-					continue
-				}
-				if err := grantWritableTree(filepath.Join(dir, entry.Name())); err != nil {
-					return err
-				}
-			}
-		} else if err := grantWritableTree(dir); err != nil {
+		}
+		return nil
+	}
+	for _, dir := range p.Policy.Write {
+		if err := grant(dir); err != nil {
 			return err
 		}
 	}
 	for _, path := range readPaths {
+		if view != "" && path == view {
+			continue // already included in the job grant
+		}
 		if h.publishedCacheRead(path) {
 			continue // the cache grants reads when it publishes the environment
 		}
@@ -408,7 +511,7 @@ func grantLaunchPlan(p *plan) error {
 	return darwinACL(ctx, planPath(p.Dirs.Root), read, false)
 }
 
-func prepareDarwinJobLaunch(p *plan) error {
+func prepareDarwinJobLaunch(p *plan, before *time.Duration) error {
 	uid := uint32(os.Getuid())
 	if uid < 1<<30 || p.Policy.JobUID != uid || uint32(os.Geteuid()) != uid {
 		return errors.New("plain macOS launcher is outside its job identity")
@@ -427,5 +530,60 @@ func prepareDarwinJobLaunch(p *plan) error {
 			return fmt.Errorf("cannot check plain macOS credential access: %w", err)
 		}
 	}
-	return installDarwinSimulatorTools(p)
+	seedDarwinGoCache(p)
+	// Use the supervisor's existing start fence for the launchd call and
+	// any wait for the old service to exit.
+	ctx := context.Background()
+	if before != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *before-contract.SinceBoot(contract.SystemClock{}))
+		defer cancel()
+	}
+	if err := installDarwinSimulatorTools(p, func(dir string) error {
+		return runDarwinSimulatorHome(ctx, dir, simulatorHome)
+	}); err != nil {
+		return darwinServiceHomeError{err}
+	}
+	return nil
+}
+
+// Clone as the job account so it owns its writes. Never update the
+// environment from a job, even when the job exits successfully.
+func seedDarwinGoCache(p *plan) {
+	if p.Production || p.PrivateData || len(p.Members) == 0 {
+		return
+	}
+	main := &p.Members[len(p.Members)-1]
+	var dir string
+	for _, s := range main.Env {
+		if strings.HasPrefix(s, "GOCACHE=") || strings.HasPrefix(s, "GOCACHEPROG=") {
+			return
+		}
+		if v, ok := strings.CutPrefix(s, contract.EnvEnvironmentDir+"="); ok {
+			dir = v
+		}
+	}
+	if !filepath.IsAbs(dir) || p.Dirs.Tmp == "" || !slices.Contains(main.Env, "GOFLAGS=-trimpath -count=1") {
+		return
+	}
+	seed := filepath.Join(dir, localfs.GoCacheSeed)
+	info, err := os.Lstat(seed + ".sum")
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 47 { // h1: and a base64 SHA-256
+		return
+	}
+	sum, err := os.ReadFile(seed + ".sum")
+	if err != nil || len(sum) == 0 {
+		return
+	}
+	root, err := os.MkdirTemp(p.Dirs.Tmp, "go-")
+	if err != nil {
+		return
+	}
+	cache := filepath.Join(root, "build")
+	if localfs.Clone(seed, cache) != nil || localfs.GoCacheSum(cache) != string(sum) {
+		os.RemoveAll(root)
+		return
+	}
+	main.Env = append(main.Env, "GOCACHE="+cache)
+	p.goCacheSeeded = true
 }

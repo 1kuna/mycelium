@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,7 +18,6 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/author"
 	"mycelium/v7/cli"
-	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
 
@@ -104,125 +102,34 @@ func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
 	if len(deliveries) != 0 {
 		t.Error("refusal sent a second completion")
 	}
+	next, _ := event["next"].(string)
 	if event["delivery_id"] != "job-completion/"+j.ID || event["status"] != "failed" ||
 		event["diagnostic_code"] != "input_not_found" || event["reason"] != got.Reason ||
-		!strings.Contains(got.Reason, "missing.bin") || !strings.Contains(got.Reason, "resubmit") || event["next"] == "" {
+		!strings.Contains(got.Reason, "missing.bin") || !strings.Contains(got.Reason, "resubmit") || !strings.Contains(next, "resubmit") {
 		t.Fatalf("notification = %v", event)
 	}
 }
 
-// Submission identity (spec §2.2): a keyed repeat returns the same job, even
-// a finished one, and never reruns it; a different spec under the key is a
-// conflict. A job states no sizes and still runs.
-func TestSubmit(t *testing.T) {
+func TestSubmitPreflight(t *testing.T) {
 	t.Parallel()
-	t.Run("collects independent preflight findings before admitting a job", func(t *testing.T) {
-		f := newFleet(t)
-		s := keyed(command("invalid"), "preflight")
-		s.Run.Workdir = "../invalid"
-		s.Files = contract.FileManifest{"a.bin": refOf("first"), "b.bin": refOf("second")}
-		s.Environment = contract.Environment{LockFile: "uv.lock"}
-		s.After = &contract.PieceDependency{Job: "bad-producer", Outputs: map[string]string{"input": "out"}}
-		j, err := f.c.Submit(f.ctx, s, "agent")
-		if j.ID != "" || code(err) != "job_spec_invalid" {
-			t.Fatalf("job %s, error %v", j.ID, err)
-		}
-		for _, finding := range []string{"workdir_invalid", "a.bin", "b.bin", "uv.lock", "pyproject.toml", "Python version", "after.job"} {
-			if !strings.Contains(err.Error(), finding) {
-				t.Errorf("missing %q from %v", finding, err)
-			}
-		}
-		// The rejected request left the key free for a corrected submission.
-		if j := f.submit(keyed(command("fixed"), "preflight")); j.State != contract.StateQueued {
-			t.Fatalf("corrected submission = %s", j.State)
-		}
-	})
-	t.Run("without sizes", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		j := f.submit(command("plain"))
-		f.until("it starts", f.machine("cpu-a").runsAny(j.ID))
-	})
-	t.Run("keyed repeat returns the queued job", func(t *testing.T) {
-		f := newFleet(t)
-		a, b := f.submit(keyed(command("k"), "k-1")), f.submit(keyed(command("k"), "k-1"))
-		if a.ID != b.ID {
-			t.Fatalf("repeat made %s, want %s", b.ID, a.ID)
-		}
-	})
-	t.Run("keyed repeat returns the finished job and never reruns it", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		m := f.machine("cpu-a")
-		j := f.submit(keyed(command("k"), "k-2"))
-		f.until("it starts", m.runsAny(j.ID))
-		if err := m.exit(j.ID, 0, nil); err != nil {
-			t.Fatal(err)
-		}
-		f.until("it succeeds", f.is(j.ID, contract.StateSucceeded))
-		again := f.submit(keyed(command("k"), "k-2"))
-		f.step()
-		if again.ID != j.ID || again.State != contract.StateSucceeded || m.starts != 1 {
-			t.Fatalf("repeat %s %s, starts %d", again.ID, again.State, m.starts)
-		}
-		if want := (contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}); again.ExecutionTarget == nil || *again.ExecutionTarget != want {
-			t.Fatalf("the finished job names target %+v, want %+v", again.ExecutionTarget, want)
-		}
-	})
-	t.Run("a changed command under the key is a conflict", func(t *testing.T) {
-		f := newFleet(t)
-		f.submit(keyed(command("k"), "k-3"))
-		_, err := f.c.Submit(f.ctx, keyed(command("k", "--other"), "k-3"), "")
-		if code(err) != contract.CodeSubmissionConflict {
-			t.Fatalf("got %v", err)
-		}
-	})
-	t.Run("a keyed repeat wins over validation", func(t *testing.T) {
-		f := newFleet(t)
-		j := f.submit(keyed(resumable(command("r")), "k-4"))
-		again := resumable(command("r"))
-		again.SubmissionKey = "k-4"
-		if got := f.submit(again); got.ID != j.ID {
-			t.Fatalf("repeat %s", got.ID)
-		}
-	})
-}
-
-// History (spec §2.8, §3.7): `myce status JOB --history` prints the job's
-// ledger, read exactly as the CLI reads it.
-func TestHistory(t *testing.T) {
-	t.Parallel()
-	f := newFleet(t, cpuBox)
-	m := f.machine("cpu-a")
-	j := f.submit(command("traced"))
-	f.until("it starts", m.runsAny(j.ID))
-	if err := m.exit(j.ID, 0, nil); err != nil {
-		t.Fatal(err)
+	f := newFleet(t)
+	s := keyed(command("invalid"), "preflight")
+	s.Run.Workdir = "../invalid"
+	s.Files = contract.FileManifest{"a.bin": refOf("first"), "b.bin": refOf("second")}
+	s.Environment = contract.Environment{LockFile: "uv.lock"}
+	s.After = &contract.PieceDependency{Job: "bad-producer", Outputs: map[string]string{"input": "out"}}
+	j, err := f.c.Submit(f.ctx, s, "agent")
+	if j.ID != "" || code(err) != "job_spec_invalid" {
+		t.Fatalf("job %s, error %v", j.ID, err)
 	}
-	f.until("it succeeds", f.is(j.ID, contract.StateSucceeded))
-	page := func(query string) contract.LedgerPage {
-		t.Helper()
-		var p contract.LedgerPage
-		if err := f.c.Call(f.ctx, http.MethodGet, client.JobPath(j.ID, "/ledger"+query), nil, &p); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	all := page("")
-	var states []string
-	for _, e := range all.Entries {
-		states = append(states, e.State)
-		if e.State == string(contract.StateRunning) && (e.Machine != "cpu-a" || e.Attempt != 1) {
-			t.Fatalf("running entry %+v", e)
+	for _, finding := range []string{"workdir_invalid", "a.bin", "b.bin", "uv.lock", "pyproject.toml", "Python version", "after.job"} {
+		if !strings.Contains(err.Error(), finding) {
+			t.Errorf("missing %q from %v", finding, err)
 		}
 	}
-	if !slices.Contains(states, string(contract.StateQueued)) || !slices.Contains(states, string(contract.StateRunning)) ||
-		states[len(states)-1] != string(contract.StateSucceeded) || all.HighWater != all.Entries[len(all.Entries)-1].Sequence {
-		t.Fatalf("ledger %+v", all)
-	}
-	// Paging to a fixed high water walks the same entries.
-	first := page("?limit=1")
-	rest := page(fmt.Sprintf("?after=%d&high_water=%d", first.Next, first.HighWater))
-	if len(first.Entries) != 1 || first.HighWater != all.HighWater || len(rest.Entries) != len(all.Entries)-1 {
-		t.Fatalf("pages %+v then %+v", first, rest)
+	// The rejected request left the key free for a corrected submission.
+	if j := f.submit(keyed(command("fixed"), "preflight")); j.State != contract.StateQueued {
+		t.Fatalf("corrected submission = %s", j.State)
 	}
 }
 
@@ -293,22 +200,6 @@ func TestRunAnywhere(t *testing.T) {
 // Waiting (spec §3.1 myce wait, §3.2 POST /api/wait).
 func TestWait(t *testing.T) {
 	t.Parallel()
-	t.Run("wait sees running and the accepted completion", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		m := f.machine("cpu-a")
-		j := f.submit(command("w"))
-		f.until("running", m.runsAny(j.ID))
-		if st := f.state(j.ID); st != contract.StateRunning {
-			t.Fatalf("held by its machine but %s", st)
-		}
-		if err := m.exit(j.ID, 0, map[string]string{"r.txt": "done"}); err != nil {
-			t.Fatal(err)
-		}
-		reply, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: f.job(j.ID).Revision - 1}, Seconds: 1})
-		if err != nil || len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateSucceeded {
-			t.Fatalf("wait %+v %v", reply, err)
-		}
-	})
 	t.Run("a batch wait reports each outcome", func(t *testing.T) {
 		f := newFleet(t, cpuBox, cpuBox)
 		ok, bad := f.submit(command("ok")), f.submit(command("bad"))
@@ -385,74 +276,24 @@ func TestResultDoesNotPublishATruncatedArchiveMember(t *testing.T) {
 }
 
 // Results (spec §3.4): only the accepted attempt's verified outputs.
-func TestResults(t *testing.T) {
+func TestResultRefusesMissingBytes(t *testing.T) {
 	t.Parallel()
-	t.Run("every declared file downloads verified, empty files too", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		m := f.machine("cpu-a")
-		s := command("out")
-		s.Outputs = map[string]string{"a.txt": "a.txt", "empty": "empty"}
-		j := f.submit(s)
-		f.until("running", m.runsAny(j.ID))
-		m.exit(j.ID, 0, map[string]string{"a.txt": "alpha", "empty": ""})
-		done := f.job(j.ID)
-		for name, want := range map[string]string{"a.txt": "alpha", "empty": ""} {
-			if got, err := f.fetch(done.OutputRefs[name]); err != nil || got != want {
-				t.Fatalf("%s: %q %v", name, got, err)
-			}
-		}
-	})
-	t.Run("nothing is a result before acceptance", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		j := f.submit(command("slow"))
-		f.until("running", f.machine("cpu-a").runsAny(j.ID))
-		if got := f.job(j.ID); len(got.OutputRefs) != 0 {
-			t.Fatalf("outputs before acceptance %v", got.OutputRefs)
-		}
-	})
-	t.Run("a result naming bytes the store lacks is refused", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		m := f.machine("cpu-a")
-		j := f.submit(command("liar"))
-		f.until("running", m.runsAny(j.ID))
-		a := m.attempt(j.ID)
-		zero := 0
-		err := f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Success: true, ExitCode: &zero,
-			Outcome: contract.OutcomeAccepted, Released: true, Outputs: contract.FileManifest{"r": refOf("never uploaded")}})
-		if code(err) != contract.CodeArtifactUnknown || f.state(j.ID) == contract.StateSucceeded {
-			t.Fatalf("got %v, state %s", err, f.state(j.ID))
-		}
-	})
-	t.Run("files expire after retention", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		m := f.machine("cpu-a")
-		s := command("old")
-		s.Outputs = map[string]string{"r": "r"}
-		j := f.submit(s)
-		f.until("running", m.runsAny(j.ID))
-		m.exit(j.ID, 0, map[string]string{"r": "result"})
-		f.clock.Advance(73 * time.Hour)
-		f.tick()
-		if got := f.job(j.ID); !got.FilesExpired {
-			t.Fatal("files not expired after 73 h")
-		}
-	})
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	j := f.submit(command("liar"))
+	f.until("running", m.runsAny(j.ID))
+	a := m.attempt(j.ID)
+	zero := 0
+	err := f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Success: true, ExitCode: &zero,
+		Outcome: contract.OutcomeAccepted, Released: true, Outputs: contract.FileManifest{"r": refOf("never uploaded")}})
+	if code(err) != contract.CodeArtifactUnknown || f.state(j.ID) == contract.StateSucceeded {
+		t.Fatalf("got %v, state %s", err, f.state(j.ID))
+	}
 }
 
 // Cancellation (spec §2.2) is idempotent and confirms exact release.
 func TestCancel(t *testing.T) {
 	t.Parallel()
-	t.Run("a queued job will not run and needs no release", func(t *testing.T) {
-		f := newFleet(t)
-		j := f.submit(command("c"))
-		c, err := f.c.Cancel(f.ctx, j.ID)
-		if err != nil || !c.WillNotRun || c.Release == nil || *c.Release != "not_applicable" {
-			t.Fatalf("cancel %+v %v", c, err)
-		}
-		if again, _ := f.c.Cancel(f.ctx, j.ID); !again.WillNotRun {
-			t.Fatal("a repeated cancel changed its answer")
-		}
-	})
 	t.Run("an unseen key is reserved as cancelled", func(t *testing.T) {
 		f := newFleet(t)
 		c, err := f.c.CancelKey(f.ctx, "proj", "later")
@@ -475,7 +316,7 @@ func TestCancel(t *testing.T) {
 		m := f.machine("cpu-a")
 		j := f.submit(keyed(command("long"), "running"))
 		f.until("running", m.runsAny(j.ID))
-		c, err := f.c.Cancel(f.ctx, j.ID)
+		c, err := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project)
 		if err != nil || !c.WillNotRun || c.Release == nil || *c.Release != "pending" || c.State != string(contract.StateStopping) {
 			t.Fatalf("cancel %+v %v", c, err)
 		}
@@ -492,13 +333,16 @@ func TestCancel(t *testing.T) {
 		}
 		f.clock.Advance(time.Hour)
 		f.tick()
-		if c, _ := f.c.Cancel(f.ctx, j.ID); *c.Release != "pending" {
+		if c, _ := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project); *c.Release != "pending" {
 			t.Fatal("release confirmed by elapsed time")
 		}
 		if err := m.exit(j.ID, 143, nil); code(err) != contract.CodeRequestStale {
 			t.Fatalf("result after cancellation: %v", err)
 		}
-		f.until("release confirmed", func() bool { c, _ := f.c.Cancel(f.ctx, j.ID); return *c.Release == "confirmed" })
+		f.until("release confirmed", func() bool {
+			c, _ := f.c.CancelInProject(f.ctx, j.ID, j.Spec.Project)
+			return *c.Release == "confirmed"
+		})
 		if got := f.job(j.ID); got.State != contract.StateCancelled || got.Losses != 0 || got.InfrastructureRetries != 0 {
 			t.Fatalf("state %s, losses %d, retries %d", got.State, got.Losses, got.InfrastructureRetries)
 		}

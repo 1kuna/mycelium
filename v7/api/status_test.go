@@ -70,6 +70,26 @@ func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T)
 	t.Fatal("silent worker was omitted")
 }
 
+func TestWatchAndStatusHonorInventoryLending(t *testing.T) {
+	m := watchedMachineView("worker", 4, 4)
+	m.Inventory.Personal = true
+	m.Lending = false
+	v := contract.View{At: t0, Machines: []contract.MachineView{m}}
+	f := newFake()
+	f.view = v
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	body := serve(h, call{method: "GET", path: "/api/status?sections=machines,work"}).Body
+	var status statusDoc
+	if err := json.Unmarshal(body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	p := seePicture(t, &Watch{}, contract.Snapshot{Now: t0, Machines: v.Machines}, contract.Plan{}, nil)
+	if status.Machines[0].State != "not lending" || status.Rows[0].Lending || status.Counts["available"] != 0 ||
+		p.Machines[0].State != "resting" {
+		t.Fatalf("inventory-only personal worker: status %+v, Watch %+v", status, p.Machines[0])
+	}
+}
+
 // statusFixture: m1 runs production on cuda:0 and leaves cuda:1 idle beside
 // a ready job after a fresh check-in (a defect); m2 is silent with two
 // host-faulted jobs; m3 is off; one job waits on a NAS root; one is paused;
@@ -190,7 +210,7 @@ func TestStatusDocument(t *testing.T) {
 			room = j
 		}
 	}
-	if room.Reason != "waiting_for_room (owner mycelium) on m1: room frees (expected to clear by 2026-12-08T12:10:00Z)" || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
+	if room.Reason != "waiting_for_room (owner mycelium) on m1: room frees" || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
 		t.Errorf("waiting job = %+v", room)
 	}
 	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: check m2 and the retained job failures with myce status --history" {
@@ -205,6 +225,21 @@ func TestStatusDocument(t *testing.T) {
 	if menu.Local["queue"] != "http://127.0.0.1:7331" || menu.Jobs[0]["id"] == nil || menu.Jobs[0]["since"] == nil {
 		t.Errorf("menu-bar fields missing: %s", data)
 	}
+}
+
+func TestStatusDoesNotMarkOrdinaryHoldsOverdue(t *testing.T) {
+	v := statusFixture()
+	v.At = t0.Add(11 * time.Minute)
+	s := Status(v, nil)
+	for _, job := range s.Jobs {
+		if job.ID == "wait-room" {
+			if want := "waiting_for_room (owner mycelium) on m1: room frees"; job.Reason != want {
+				t.Fatalf("reason %q, want %q", job.Reason, want)
+			}
+			return
+		}
+	}
+	t.Fatal("missing waiting job")
 }
 
 // A defect idle slot alerts only after it survived a pass that followed the
@@ -260,6 +295,35 @@ func TestStatusAfterResumeBeforeReplan(t *testing.T) {
 	}
 }
 
+func TestCompactWaitAgeIgnoresPriorAttemptTimes(t *testing.T) {
+	for _, state := range []contract.JobState{contract.StateQueued, contract.StatePaused} {
+		t.Run(string(state), func(t *testing.T) {
+			j := contract.Job{ID: "job", State: state, Attempt: 1, Machine: "worker",
+				Queued: t0.Add(-time.Hour), AssignedAt: at(-40 * time.Minute),
+				StartedAt: at(-30 * time.Minute), WaitingSince: t0.Add(-time.Minute)}
+			f := newFake()
+			f.jobs[j.ID], f.view.Jobs = j, []contract.Job{j}
+			h := Handler(f, fakeBlobs{}, Options{Token: token})
+			get := func(path string, dst any) {
+				t.Helper()
+				body := serve(h, call{method: "GET", path: path}).Body
+				if err := json.Unmarshal(body.Bytes(), dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var detail contract.Job
+			var compact contract.CompactStatus
+			get("/api/jobs/job", &detail)
+			get("/api/status", &compact)
+			rows := append(compact.Jobs, compact.Paused...)
+			if len(rows) != 1 || detail.StartedAt == nil || !detail.StartedAt.Equal(*j.StartedAt) ||
+				rows[0].Since == nil || !rows[0].Since.Equal(detail.WaitingSince) {
+				t.Fatalf("compact rows %+v, detailed wait began %s with prior start %v", rows, detail.WaitingSince, detail.StartedAt)
+			}
+		})
+	}
+}
+
 func TestCompactStatusCountsPendingReleasesSeparately(t *testing.T) {
 	v := statusFixture()
 	v.Machines[0].Running = append(v.Machines[0].Running,
@@ -283,6 +347,16 @@ func TestStatusQueries(t *testing.T) {
 	whole := get("")
 	if whole["queue_release"] != "v7.0.0" || whole["hyphas"] == nil || whole["jobs"] == nil || whole["idle"] != nil {
 		t.Errorf("default document = %v", whole)
+	}
+	active := get("?jobs=active&limit=4")
+	activePage := active["jobs_page"].(map[string]any)
+	if activePage["total"] != float64(5) || activePage["returned"] != float64(4) || active["paused"] != nil {
+		t.Fatalf("first active page = %v", active)
+	}
+	nextActive := activePage["next_before"].(string)
+	lastActive := get("?jobs=active&limit=4&before=" + nextActive)
+	if paused, ok := lastActive["paused"].([]any); !ok || len(paused) != 1 || paused[0].(map[string]any)["id"] != "held" || lastActive["jobs"] != nil {
+		t.Fatalf("last active page = %v", lastActive)
 	}
 	jobsOnly := get("?sections=jobs")
 	if jobsOnly["jobs"] == nil || jobsOnly["hyphas"] != nil || jobsOnly["alert_groups"] != nil || jobsOnly["counts"] != nil {

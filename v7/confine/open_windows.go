@@ -11,6 +11,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// Move is unavailable without a confined handle-based Windows rename.
+func Move(dir, rel, dest string) error { return errors.ErrUnsupported }
+
 // Open walks relative to an open directory handle, refusing reparse points,
 // alternate streams and multiply linked files before reading any job bytes.
 func Open(dir, rel string) (*os.File, error) {

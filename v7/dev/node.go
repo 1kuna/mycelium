@@ -28,7 +28,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/internal/startup"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
+	"mycelium/v7/planrecord"
 	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
@@ -40,25 +40,21 @@ import (
 // all build from these, so a dev session runs exactly the pieces the fleet
 // runs, with its own clock, inventory, listener and shutdown policy.
 
-// planners are the ways a queue can decide what runs where.
-var planners = map[string]func() contract.Planner{"": pour.New, "pour": pour.New, "plan": plan.New}
-
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB          string         // the queue database
-	Standby     *StandbyConfig // send every commit through a log that other machines can hold; nil keeps the queue to itself
-	Leaves      *StandbyConfig // how those machines are reached when Standby is turned off
-	FileStore   FileStoreConfig
-	Clock       contract.Clock
-	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
-	NASRoot     string        // shared inputs, when set
-	Hook        string        // health hook executable
-	Planner     string        // "plan" for the old planner
-	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
-	RebuildOnly []string      // the only projects whose jobs may be rebuilt; nil for all, empty for none
-	Shadow      string        // a planner that decides too, and acts on nothing
-	NotifyAllow []string      // receivers besides public HTTPS
-	API         api.Options
+	DB               string         // the queue database
+	Standby          *StandbyConfig // send every commit through a log that other machines can hold; nil keeps the queue to itself
+	Leaves           *StandbyConfig // how those machines are reached when Standby is turned off
+	FileStore        FileStoreConfig
+	Clock            contract.Clock
+	Retention        time.Duration // file retention, 72 h by default; 0 keeps everything
+	NASRoot          string        // shared inputs, when set
+	Hook             string        // health hook executable
+	Planner          string        // ignored legacy setting
+	Shadow           string        // ignored legacy setting
+	PlanRecordingDir string        // optional private directory for replay inputs
+	NotifyAllow      []string      // receivers besides public HTTPS
+	API              api.Options
 }
 
 // QueueNode is a running queue authority and its HTTP surface.
@@ -74,7 +70,8 @@ type QueueNode struct {
 	pressure     <-chan struct{}
 	cold         *files.ColdTier
 	secondCopies func(context.Context) // drives cold; nil without a NAS
-	pictures     *api.Watch            // what the web page draws
+	hookStatus   api.HookStatus
+	pictures     *api.Watch // what the web page draws
 	store        *files.Store
 	host         string // this machine, as its worker reports its holdings
 }
@@ -92,7 +89,11 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // Open opens the queue where this machine runs it. It takes s over.
 func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}, standing: s, standby: s.node}
+	if cfg.PlanRecordingDir != "" {
+		n.pictures.Recorder = planrecord.Open(cfg.PlanRecordingDir)
+	}
 	if err := n.open(); err != nil {
+		n.closePlanRecorder()
 		return nil, errors.Join(err, s.Release())
 	}
 	return n, nil
@@ -100,19 +101,15 @@ func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
 
 func (n *QueueNode) open() error {
 	cfg := n.cfg
-	newPlanner := planners[cfg.Planner]
-	if newPlanner == nil {
-		return fmt.Errorf("unknown planner %q: use \"pour\" or \"plan\"", cfg.Planner)
+	if cfg.Planner != "" {
+		log.Printf("queue: planner %q is ignored, using pour", cfg.Planner)
 	}
-	local := filepath.Dir(cfg.DB)
-	var watch func(contract.Snapshot, contract.Plan)
 	if cfg.Shadow != "" {
-		beside := planners[cfg.Shadow]
-		if beside == nil {
-			return fmt.Errorf("unknown shadow planner %q: use \"pour\" or \"plan\"", cfg.Shadow)
-		}
-		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
+		log.Printf("queue: shadow planner %q is ignored", cfg.Shadow)
 	}
+
+	local := filepath.Dir(cfg.DB)
+
 	if err := cfg.FileStore.validate(local); err != nil {
 		return err
 	}
@@ -188,7 +185,7 @@ func (n *QueueNode) open() error {
 			}
 			return findings
 		},
-		Planner: newPlanner(), RebuildFor: cfg.RebuildFor, RebuildOnly: cfg.RebuildOnly, Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: pour.New(), Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		FileRetention: cfg.Retention,
 		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}
@@ -258,6 +255,7 @@ func noMember(dir string) error {
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
 	o.Watch = n.pictures
+	o.HookRetrying = n.hookStatus.Retrying
 	o.QueueBackup = n.backup.health
 	if n.cold != nil {
 		o.FileCopies = n.cold.Health
@@ -294,15 +292,21 @@ const droppedEvery = time.Minute
 
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
 // and the second copies beside it, and completion and health delivery.
-func (n *QueueNode) Run(ctx context.Context) error {
+func (n *QueueNode) Run(ctx context.Context) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	// Shutdown joins delivery and logical retention. Physical cleanup,
 	// legacy repair and the cold tier can block in the kernel on a hung mount.
 	// Joined results have separate slots so cancellation cannot mix them up.
 	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
 	var joined sync.WaitGroup
 	var deliverErr, sweepErr error
+	defer func() {
+		cancel()
+		joined.Wait()
+		if err == nil {
+			err = errors.Join(deliverErr, sweepErr)
+		}
+	}()
 	loop := func(dst *error, run func() error) {
 		joined.Add(1)
 		go func() {
@@ -313,7 +317,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		}()
 	}
 	loop(&deliverErr, func() error {
-		return wrapLoop("delivery", api.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
+		return wrapLoop("delivery", n.hookStatus.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
 	joined.Add(1)
@@ -325,6 +329,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	if n.secondCopies != nil {
 		go n.secondCopies(ctx)
 	}
+	joined.Go(func() { api.RunAlerts(ctx, n.Queue, n.cfg.DB, n.cfg.Clock, n.Queue.AlertMachines) })
 	go n.backup.run(ctx)
 	if n.members != nil {
 		go n.members.run(ctx)
@@ -344,8 +349,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		case <-lost:
 			return n.standby.Err()
 		case <-ctx.Done():
-			joined.Wait()
-			return errors.Join(deliverErr, sweepErr)
+			return nil
 		case err := <-failed:
 			if ctx.Err() == nil {
 				return err
@@ -413,7 +417,7 @@ func (n *QueueNode) pruneRecords(ctx context.Context) {
 
 // Hidden is what attempts never read: what every installed role keeps (its
 // config, credentials, joining file and identity, a co-installed queue's
-// database), the operator's fleet secrets (MY-23), and every credential file
+// database), the operator's fleet secrets, and every credential file
 // an installed role names, wherever it lives: this worker's, a co-installed
 // role's, and those an earlier install of either used (r6.77's fleet
 // environment file, credentials, joining file, secret root and shared
@@ -464,7 +468,17 @@ func (n *QueueNode) Serving() {
 	}
 }
 
-func (n *QueueNode) Close() error { return errors.Join(n.Queue.Close(), n.standing.Release()) }
+func (n *QueueNode) Close() error {
+	err := n.Queue.Close()
+	n.closePlanRecorder()
+	return errors.Join(err, n.standing.Release())
+}
+
+func (n *QueueNode) closePlanRecorder() {
+	if r := n.pictures.Recorder; r != nil {
+		r.Close()
+	}
+}
 
 // HandOver lets another machine run the queue at once, where one can, instead
 // of once it notices that this one stopped.
@@ -473,7 +487,7 @@ func (n *QueueNode) HandOver() {
 		return
 	}
 	moved := make(chan error, 1)
-	go func() { moved <- n.standby.Move(n.members.group.Prepared()) }()
+	go func() { moved <- n.standby.Move("") }()
 	select {
 	case err := <-moved:
 		if err != nil {
@@ -490,22 +504,21 @@ func (n *QueueNode) Leaving(machine string) contract.LeavingReply { return n.sto
 
 // WorkerConfig is one machine's worker.
 type WorkerConfig struct {
-	Cluster        string
-	SealKey        ed25519.PublicKey
-	WorkerTransfer contract.WorkerTransfer
-	Node           contract.NodeConfig
-	API            contract.WorkerAPI
-	Transfer       contract.Transfer
-	Prober         contract.Prober // probe.Local, or probe.Fake in myce dev
-	Runner         contract.Runner // optional platform assembly around the native runtime
-	Clock          contract.Clock
-	Version        string
-	Installed      bool
-	Bound          func()
-	DiskTrim       <-chan os.Signal
-	Off            <-chan os.Signal                             // the owner's switch
-	Storage        func() (float64, error)                      // the installed storage_gb, reread on each disk pass
-	Disk           func(string) (free, total uint64, err error) // files.SetDisk, for tests
+	Cluster   string
+	SealKey   ed25519.PublicKey
+	Node      contract.NodeConfig
+	API       contract.WorkerAPI
+	Transfer  contract.Transfer
+	Prober    contract.Prober // probe.Local, or probe.Fake in myce dev
+	Runner    contract.Runner // optional platform assembly around the native runtime
+	Clock     contract.Clock
+	Version   string
+	Installed bool
+	Bound     func()
+	DiskTrim  <-chan os.Signal
+	Off       <-chan os.Signal                             // the owner's switch
+	Storage   func() (float64, error)                      // the installed storage_gb, reread on each disk pass
+	Disk      func(string) (free, total uint64, err error) // files.SetDisk, for tests
 
 	BinarySHA256  string
 	WorkerService string
@@ -534,15 +547,19 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}
 	runner := cfg.Runner
 	var native runtime.Config
+	var checkLaunch func(context.Context) error
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
 		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
 		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
-			Slice: n.Slice, SetupPermits: n.SetupPermits, Hide: hidden, Credentials: credentials,
+			Slice: n.Slice, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
 		if cfg.Installed {
+			if checker, ok := runner.(interface{ CheckLaunch(context.Context) error }); ok {
+				checkLaunch = checker.CheckLaunch
+			}
 			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
 		}
 	}
@@ -565,13 +582,12 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	if sharer, ok := cfg.Transfer.(interface {
 		Share(context.Context, files.Sharing)
 	}); ok {
-		// Machines that keep data serve it to peers and keep files for the
-		// queue inside what they lend; personal machines and those that
-		// keep none only report what they move.
+		// Serving the cache and offering to keep files are separate.
 		share := files.Sharing{Machine: n.Host, CacheRoot: inputs, Storage: n.StorageRole == contract.StorageMachine,
 			Serve: n.StorageRole != contract.NoRetainedData && n.Role != "interactive" && !n.Personal}
 		if share.Serve && !n.Here { // here only for now: it lends its cache, and keeps nothing for later
-			share.Keeper = stager.Keep(files.LentBytes(n.StorageGB))
+			// Report and apply releases for kept files from older workers too.
+			share.Keeper = stager.Keep(share.Storage)
 		}
 		sharer.Share(ctx, share)
 	}
@@ -602,10 +618,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	runner, environ, prober := lend(ctx, cfg, runner, cache, cfg.Prober, sweeper)
 	wc := worker.Config{
 		Node: n, API: cfg.API, Runner: runner, Prober: prober, Disposable: cfg.disposable,
-		FastCores: runtime.FastCores(),
-		Envs:      environ,
-		Stager:    stager,
-		Transfer:  cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
+		CheckLaunch: checkLaunch,
+		FastCores:   runtime.FastCores(),
+		Envs:        environ,
+		Stager:      stager,
+		Transfer:    cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(stager.WithCache(), cfg.API, n.Host, session, dir, ref)
 		},
@@ -628,15 +645,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			cfg.Cluster, cfg.SealKey = profile.Cluster, profile.SealKey
 		}
 	}
-	if cfg.Cluster != "" {
-		t := cfg.WorkerTransfer
-		if t == nil {
-			return errors.New("missing replicated worker transport")
-		}
-		wc.Cluster, wc.SealKey = cfg.Cluster, cfg.SealKey
-		wc.FetchLaunch, wc.FetchDetails, wc.PublishEvidence = t.FetchLaunch, t.FetchDetails, t.PublishEvidence
-		wc.FetchDemand, wc.ConfirmDemand = t.FetchDemand, t.ConfirmDemand
-	}
+	wc.Cluster, wc.SealKey = cfg.Cluster, cfg.SealKey
 	return worker.Run(ctx, wc)
 }
 

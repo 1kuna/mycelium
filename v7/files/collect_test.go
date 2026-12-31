@@ -26,6 +26,13 @@ func TestCollectOutputContract(t *testing.T) {
 			writeFile(t, d+"/plots/a.png", []byte("a"))
 			writeFile(t, d+"/plots/deep/b.png", []byte("b"))
 		}, map[string]string{"plots/": ""}, []string{"plots/a.png", "plots/deep/b.png"}, ""},
+		{"bare folder", func(d string) {
+			writeFile(t, d+"/out/data.txt", []byte("input"))
+			writeFile(t, d+"/out/nested/summary.txt", []byte("output"))
+		}, map[string]string{"out": "results"}, []string{"out/nested/summary.txt"}, ""},
+		{"bare empty after filtering inputs", func(d string) {
+			writeFile(t, d+"/out/data.txt", []byte("input"))
+		}, map[string]string{"out": "results"}, nil, "empty_folder"},
 		{"glob with folder match", func(d string) {
 			writeFile(t, d+"/logs/run.txt", []byte("r"))
 			writeFile(t, d+"/logs/other.csv", []byte("o"))
@@ -57,6 +64,9 @@ func TestCollectOutputContract(t *testing.T) {
 			if c.name == "inputs and worker files are not outputs" {
 				l.Inputs = contract.FileManifest{"data.csv": {}}
 			}
+			if strings.HasPrefix(c.name, "bare ") {
+				l.Inputs = contract.FileManifest{"out/data.txt": {}}
+			}
 			got, err := Collect(dir, l)
 			if c.class != "" {
 				if cause := causeCode(t, err); cause.Class != c.class || cause.Operation != "output_contract" || !strings.Contains(cause.Reason, strconv.Quote(slices.Collect(maps.Keys(c.outputs))[0])) {
@@ -71,6 +81,16 @@ func TestCollectOutputContract(t *testing.T) {
 				t.Fatalf("got %v want %v", got, c.want)
 			}
 		})
+	}
+}
+
+func TestCollectRequiresSlashForResidentTaskDirectory(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir+"/reports/summary.txt", []byte("summary"))
+	_, err := Collect(dir, contract.Launch{Outputs: map[string]string{"reports": ""}, Pipeline: &contract.PipelineLaunch{}})
+	cause := causeCode(t, err)
+	if cause.Class != "not_regular" || !strings.Contains(cause.Reason, `"reports/"`) {
+		t.Fatalf("directory output error should name the declaration to use: %+v", cause)
 	}
 }
 

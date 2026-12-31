@@ -15,6 +15,11 @@ func clauses(sep string, parts ...string) string {
 	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), sep)
 }
 
+func endedHold(h contract.Hold) string {
+	h.Deadline = nil
+	return h.Summary()
+}
+
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 var idleWords = map[contract.JobState]string{
@@ -35,11 +40,11 @@ func jobReason(j contract.Job) (reason, next string) {
 		return j.Stall.String(), j.Stall.Action(j.ID)
 	}
 	if h := j.Hold; h != nil {
-		reason = cmpOr(h.Summary(), strings.ReplaceAll(h.Kind, "_", " "))
+		fallback := strings.ReplaceAll(h.Kind, "_", " ")
 		if j.State.Terminal() {
-			return clauses(". ", j.Reason, "Last wait: "+reason), ""
+			return clauses(". ", j.Reason, "Last wait: "+cmpOr(endedHold(*h), fallback)), ""
 		}
-		return reason, h.Next
+		return cmpOr(h.Summary(), fallback), h.Next
 	}
 	if j.Reason != "" {
 		return j.Reason, ""
@@ -57,12 +62,19 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
+	return statusLineWithStart(j, j.NoStartRecorded(), elapsed(j))
+}
+
+func statusLineWithStart(j contract.Job, noStartRecorded bool, duration string) string {
 	reason, next := jobReason(j)
+	if noStartRecorded {
+		reason = clauses(". ", reason, "No command start recorded")
+	}
 	attempt := ""
 	if j.Attempt > 0 {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
-	head := clauses(" on ", clauses(" · ", clauses(" ", displayState(j.State), elapsed(j)), attempt), j.Machine)
+	head := clauses(" on ", clauses(" · ", clauses(" ", displayState(j.State), duration), attempt), j.Machine)
 	if j.State == contract.StateRunning && j.StartedAt != nil && reason == idleWords[j.State] {
 		reason = ""
 	}
@@ -73,8 +85,13 @@ func statusLine(j contract.Job) string {
 			environment += " (" + p.Detail + ")"
 		}
 	}
-	if v := j.EnvironmentView; v != nil && v.Method == "" && v.Reason != "" && !j.State.Terminal() {
-		environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
+	if v := j.EnvironmentView; v != nil && !j.State.Terminal() {
+		if v.Method == "" && v.Reason != "" {
+			environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
+		}
+		if v.TemporaryReason != "" {
+			environment = clauses(". ", environment, "Temporary storage: "+oneLine(v.TemporaryReason))
+		}
 	}
 	if c := j.ExecutionCause; (j.State == contract.StateQueued || j.State == contract.StateFailed) &&
 		c != nil && c.Operation == "environment" && c.DetailCode != "" &&
@@ -111,17 +128,22 @@ func statusLine(j contract.Job) string {
 	for _, group := range j.PieceHolds {
 		detail := oneLine(group.Hold.Summary())
 		if j.State.Terminal() {
-			detail = "last wait: " + detail
+			detail = "last wait: " + oneLine(endedHold(group.Hold))
 		} else {
 			detail = clauses("; next: ", detail, oneLine(group.Hold.Next))
 		}
 		parts = append(parts, fmt.Sprintf("%d %s: %s", group.Count, plural(group.Count, "piece"), detail))
 	}
-	return clauses(". ", append(parts, environment, strings.Join(j.VariantAdvice, " "))...)
+	return clauses(". ", append(parts, environment)...)
 }
 
+func detailedWait(s contract.WaitState) string {
+	return clauses(". ", waitLine(s), strings.Join(s.VariantAdvice, " "))
+}
+
+// Compare the reason and next step, without a ticking clock or placement suggestions.
 func waitLine(s contract.WaitState) string {
-	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
+	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, Stall: s.Stall}, s.NoStartRecorded, "")
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 

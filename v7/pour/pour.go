@@ -4,8 +4,7 @@
 // failing, for every way a job could run on every machine. The pass then
 // pours work in, highest rank first, while a machine's output still rises;
 // clears or gathers room for work that cannot find any; moves running work
-// that would finish clearly sooner elsewhere; and tries unproven forms on
-// what is left. Every number comes from the snapshot: what machines measure,
+// that would finish clearly sooner elsewhere. Every number comes from the snapshot: what machines measure,
 // what jobs used before, and what jobs usually take.
 //
 // Plan is pure and deterministic. It reads no clock but Snapshot.Now.
@@ -25,14 +24,11 @@ type planner struct{}
 // New returns the planner.
 func New() contract.Planner { return planner{} }
 
-func (planner) Rebuilds() {}
-
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
 	p.pour()
 	p.move()
 	p.pause()
-	p.try()
 	p.standby()
 	return p.finish()
 }
@@ -40,18 +36,28 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 // pour gives every waiting job its place, or its reason to wait.
 func (p *pass) pour() {
 	p.forestall()
+	var setupProbes []*machine
+	for _, m := range p.machines {
+		if b := m.brokenMachine; b != nil && !b.trying && !p.now.Before(b.last.Add(contract.EnvironmentRetryDelay)) {
+			setupProbes = append(setupProbes, m)
+		}
+	}
 	for i := 0; i < len(p.waiting); {
 		tier := p.waiting[i:]
 		if n := slices.IndexFunc(tier, func(j *job) bool { return j.tier != tier[0].tier }); n > 0 {
 			tier = tier[:n]
 		}
 		i += len(tier)
-		for _, j := range tier {
+		tried := map[*machine]bool{}
+		for k, j := range tier {
 			// Work that made room for another job lets it have that room first.
 			if u := p.jobs[j.v.YieldTo]; u != nil && u.pos > j.pos && u.tier == j.tier && !u.placed && u.waits() {
 				p.place(u)
 			}
 			if !j.placed {
+				if len(setupProbes) > 0 {
+					p.preferFreshSetup(j, tier[k+1:], setupProbes, tried)
+				}
 				p.place(j)
 			}
 		}
@@ -63,10 +69,10 @@ type pass struct {
 	s        *contract.Snapshot
 	now      time.Time
 	machines []*machine
+	agents   bool
 	byID     map[string]*machine
 	jobs     map[string]*job
 	waiting  []*job // in rank order
-	running  map[string]int
 	group    map[string]int
 	typical  typical
 	ended    map[string]bool  // jobs whose processes have just gone, with the result about to be accepted
@@ -99,13 +105,12 @@ type typical struct {
 	stays      time.Duration // nearly every job is done by then
 	beat       time.Duration // the shortest time anything can change: one check-in
 	ram        int64
-	large      int64              // what nearly every job stays under; zero when nothing says
-	card       map[string]int64   // GPU maker -> memory
-	slower     map[string]float64 // kind of rebuilt form -> its run time against the job's own form
+	large      int64            // what nearly every job stays under; zero when nothing says
+	card       map[string]int64 // GPU maker -> memory
 }
 
 func newPass(s *contract.Snapshot) *pass {
-	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
+	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, group: map[string]int{},
 		ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Machines {
@@ -139,6 +144,7 @@ func newPass(s *contract.Snapshot) *pass {
 	for i := range s.Machines {
 		m := p.newMachine(&s.Machines[i], i)
 		p.machines = append(p.machines, m)
+		p.agents = p.agents || m.v.AgentHost
 		p.byID[m.v.ID] = m
 	}
 	return p
@@ -200,7 +206,6 @@ func compareDeadline(a, b *time.Time) int {
 }
 
 func (p *pass) count(v *contract.JobView, n int) {
-	p.running[v.Project] += n
 	if v.Group != "" {
 		p.group[v.Group] += n
 	}
@@ -210,7 +215,7 @@ func (p *pass) count(v *contract.JobView, n int) {
 func (p *pass) learnTypical() {
 	var beats, runs, ages, readies []time.Duration
 	var rams, stated []int64
-	cards, slower := map[string][]int64{}, map[string][]float64{}
+	cards := map[string][]int64{}
 	for i := range p.s.Machines {
 		beats = append(beats, p.s.Machines[i].Allowance)
 	}
@@ -225,9 +230,6 @@ func (p *pass) learnTypical() {
 		best, ram := contract.Unknown, int64(0)
 		card := map[string]int64{}
 		for k, e := range v.Estimates {
-			if k.Variant < len(v.Variants) && rebuilt(&v.Variants[k.Variant]) {
-				continue // what a rebuilt program takes says nothing about one that runs as written
-			}
 			best = min(best, e.Duration)
 			if e.Setup != contract.Unknown && e.Setup > 0 {
 				readies = append(readies, e.Setup)
@@ -240,16 +242,6 @@ func (p *pass) learnTypical() {
 			if measured(e.CardSource) && e.PeakCard > 0 && k.Variant < len(v.Variants) {
 				maker := v.Variants[k.Variant].Target.Platform
 				card[maker] = max(card[maker], clamp(e.PeakCard))
-			}
-		}
-		if own := p.ownTime(v); own != contract.Unknown {
-			best = own
-			for k, e := range v.Estimates {
-				if k.Variant < len(v.Variants) && e.Duration != contract.Unknown {
-					if kind := rebuiltKind(&v.Variants[k.Variant]); kind != "" {
-						slower[kind] = append(slower[kind], float64(e.Duration)/float64(max(1, own)))
-					}
-				}
 			}
 		}
 		if best != contract.Unknown {
@@ -265,7 +257,7 @@ func (p *pass) learnTypical() {
 			cards[maker] = append(cards[maker], n)
 		}
 	}
-	p.typical = typical{beat: max(time.Second, middle(beats)), ram: middle(rams), large: nearlyAll(rams), ready: middle(readies), card: map[string]int64{}, slower: map[string]float64{}}
+	p.typical = typical{beat: max(time.Second, middle(beats)), ram: middle(rams), large: nearlyAll(rams), ready: middle(readies), card: map[string]int64{}}
 	// How long a job has run so far says something only once that is longer than most take.
 	usual := middle(runs)
 	if p.typical.stays = contract.Unknown; len(runs) > 0 {
@@ -279,31 +271,7 @@ func (p *pass) learnTypical() {
 	for maker, ns := range cards {
 		p.typical.card[maker] = middle(ns)
 	}
-	for kind, xs := range slower {
-		p.typical.slower[kind] = middle(xs)
-	}
-}
 
-// ownTime is the quickest v has been measured in a form its author wrote.
-func (p *pass) ownTime(v *contract.JobView) time.Duration {
-	own := contract.Unknown
-	for k, e := range v.Estimates {
-		if k.Variant < len(v.Variants) && !rebuilt(&v.Variants[k.Variant]) {
-			own = min(own, e.Duration)
-		}
-	}
-	return own
-}
-
-func rebuilt(v *contract.Variant) bool { return v.Form != nil && v.Form.Check }
-
-// rebuiltKind names the change a derived form makes to the program, and is
-// empty for one that runs it as written.
-func rebuiltKind(v *contract.Variant) string {
-	if !rebuilt(v) {
-		return ""
-	}
-	return v.Form.Kind + "/" + v.Form.From + "/" + v.Target.Platform + "/" + v.Target.OS
 }
 
 func middle[T cmp.Ordered](xs []T) T {

@@ -1,15 +1,26 @@
 package worker
 
 import (
+	"encoding/json"
+	"fmt"
 	"log"
+	"os"
 	"path/filepath"
+	"slices"
 
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
+// The pipeline exchanges live messages in scratch/pipeline. GPU forms
+// leave reports in scratch/anygpu for formResult, including after adoption.
+// Keep the established paths visible to workers on either side of an upgrade.
+func workerUsesScratch(l *contract.Launch) bool {
+	return l.Pipeline != nil || gpuForm(l)
+}
+
 func gpuForm(l *contract.Launch) bool {
-	return l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU
+	return l.Variant.Form != nil && (l.Variant.Form.Kind == contract.FormGPU || l.Variant.Form.Kind == contract.FormCUDAOnMetal)
 }
 
 // formDir is inside the attempt's own scratch, which every sandbox lets the
@@ -19,7 +30,7 @@ func formDir(d contract.AttemptDirs) string { return filepath.Join(d.Scratch, "a
 
 // installForm prepares what a derived form adds to the job's environment.
 func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[string]string), error) {
-	if !gpuForm(l) {
+	if l.Variant.Form == nil || l.Variant.Form.Kind != contract.FormCUDAOnMetal {
 		return func(map[string]string) {}, nil
 	}
 	// A worker updated while the job was staging starts it over. What proves
@@ -28,15 +39,7 @@ func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[strin
 		return nil, &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
 			Reason: "the worker's GPU translation changed after placement"}}
 	}
-	mode := anygpu.Run
-	switch {
-	case l.Extension != nil: // its own check decides, and must see what its jobs will
-	case l.Trial == contract.TrialCheck:
-		mode = anygpu.Check
-	case l.Trial == contract.TrialNoise:
-		mode = anygpu.Noise
-	}
-	layer, err := anygpu.Install(formDir(d), l.Variant.Form.From, mode, l.Ref.Job)
+	layer, err := anygpu.Install(formDir(d))
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +60,7 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	if !gpuForm(&a.launch) {
 		return
 	}
-	r, err := anygpu.ReadReport(formDir(a.dirs))
+	r, err := readFormReport(formDir(a.dirs))
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
 		if res.Success && len(r.Refused) == 0 {
@@ -82,4 +85,54 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	// written, where it would fail the job for a fault of its own.
 	res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeHostFault
 	res.Cause = &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: res.Form.Refused}
+	if a.launch.Variant.Form.Kind == contract.FormCUDAOnMetal {
+		res.Outcome, res.Cause.Class = contract.OutcomeJobFault, "job"
+	}
+}
+
+// formReport is what the layer saw across a job's processes.
+type formReport struct {
+	Loaded   bool     `json:"loaded"`             // the layer ran in at least one process that used PyTorch
+	Refused  []string `json:"refused,omitempty"`  // what has no equivalent on this GPU
+	Mismatch []string `json:"mismatch,omitempty"` // operations that disagreed with the CPU
+	Checked  int      `json:"checked,omitempty"`
+	Random   int      `json:"random,omitempty"` // random draws, which differ between makers
+}
+
+// readFormReport reads reports left by an already-running older worker.
+func readFormReport(dir string) (formReport, error) {
+	var out formReport
+	names, err := filepath.Glob(filepath.Join(dir, "reports", "*.json"))
+	if err != nil {
+		return out, err
+	}
+	for _, name := range names {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			return out, err
+		}
+		var r *struct {
+			Refused  []string `json:"refused"`
+			Checked  int      `json:"checked"`
+			Random   int      `json:"random_ops"`
+			Mismatch []struct{ Op, What string }
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			return out, fmt.Errorf("translation report: %w", err)
+		}
+		if r == nil {
+			return out, fmt.Errorf("translation report: expected a JSON object")
+		}
+		out.Loaded = true
+		out.Checked, out.Random = out.Checked+r.Checked, out.Random+r.Random
+		for _, why := range r.Refused {
+			if !slices.Contains(out.Refused, why) {
+				out.Refused = append(out.Refused, why)
+			}
+		}
+		for _, m := range r.Mismatch {
+			out.Mismatch = append(out.Mismatch, m.Op+": "+m.What)
+		}
+	}
+	return out, nil
 }

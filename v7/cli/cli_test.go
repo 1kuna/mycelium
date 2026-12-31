@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,6 +32,14 @@ import (
 )
 
 const jobID = "new00000000000000000000000000001" // the fake's first submitted job
+
+func TestVersionPrintsShippedLicenses(t *testing.T) {
+	var out, stderr bytes.Buffer
+	code := Main([]string{"version", "--licenses"}, nil, &out, &stderr)
+	if code != 0 || out.String() != thirdPartyNotices || !strings.Contains(out.String(), "Copyright (c) 2016, Daniel Martí") {
+		t.Fatalf("version --licenses exited %d with output %q and stderr %q", code, &out, &stderr)
+	}
+}
 
 func TestResultArchiveCanContainTheOldScratchName(t *testing.T) {
 	var data bytes.Buffer
@@ -151,7 +160,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "run entry prints receipt", args: []string{"run", "--entry", "report"}, stdout: `~"job_id":"` + jobID + `"`, stderr: "wake: myce wait " + jobID},
 		{name: "run entry bad input", args: []string{"run", "--entry", "e", "--input", "../x=y"}, stderr: "entry_input_invalid", code: 64},
 		{name: "run entry unreadable input", args: []string{"run", "--entry", "e", "--input", "data=missing.txt"}, stderr: "entry_input_invalid: inputs.data", code: 64},
-		{name: "submit", args: []string{"submit", "job.yaml"}, stdout: jobID + "\n"},
+		{name: "submit", args: []string{"submit", "job.yaml"}, stdout: jobID + "\n", stderr: "wake: myce wait " + jobID},
 		{name: "submit usage", args: []string{"submit"}, stderr: "usage: myce submit", code: 1},
 		{name: "spec check", args: []string{"spec", "check", "job.yaml"}, stdout: "job.yaml: valid (static checks only)\n"},
 		{name: "spec resolve no target", args: []string{"spec", "check", "--resolve", "job.yaml"}, stdout: `~"eligible": false`, stderr: "no eligible target", code: 1},
@@ -181,7 +190,7 @@ func TestCLIGolden(t *testing.T) {
 			f.jobs["job2aaaa"].StartedAt, f.jobs["job2aaaa"].StaysWhy = &started, "it has a sidecar"
 		}, stdout: "job2aaaa running for 1h0m · attempt 2 on m1. It can't move to another machine: it has a sidecar\n"},
 		{name: "wait summary deduplicates successes and reports failures", args: []string{"wait", "job4", done.ID, failed.ID, "--summary"},
-			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed; next: check myce status " + failed.ID + "\n", code: 1},
+			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed\n", code: 1},
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
 		{name: "status job json", args: []string{"status", "job2", "--json"}, stdout: `~"machine":"m1"`},
 		{name: "status job history", args: []string{"status", "job2", "--history"}, stdout: `~"reason":"newest entry"`},
@@ -190,14 +199,14 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b", "--history"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
-		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "print compact outcome counts without command output"},
+		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "for several job IDs, print totals with details only for failures"},
 		{name: "wait includes command output by default", args: []string{"wait", "job4"}, setup: func(f *fakeAPI) {
 			succeed(f, nil)(f.jobs[done.ID])
 		}, stdout: "hi\njob4cccc succeeded\n"},
-		{name: "wait summary skips command output", args: []string{"wait", "job4", "--summary"}, setup: func(f *fakeAPI) {
+		{name: "wait summary includes command output for one ID", args: []string{"wait", "job4", "--summary"}, setup: func(f *fakeAPI) {
 			succeed(f, nil)(f.jobs[done.ID])
-		}, stdout: "1 succeeded, 0 failed or cancelled\n"},
-		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed; next: check myce status job5dddd\n1 succeeded, 1 failed or cancelled", code: 1},
+		}, stdout: "hi\njob4cccc succeeded\n"},
+		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed\n1 succeeded, 1 failed or cancelled", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
 		{name: "wait usage", args: []string{"wait"}, stderr: "wait requires at least one job ID", code: 2},
 		{name: "result", args: []string{"result", "job4", "--out", filepath.Join(dir, "res")}, setup: func(f *fakeAPI) {
@@ -222,10 +231,13 @@ func TestCLIGolden(t *testing.T) {
 				}
 			}
 		}, stdout: "12 passed\n[attempt 2]\nagain\n"},
-		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, stdout: `~"route":"pause"`},
+		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, setup: func(f *fakeAPI) {
+			f.jobs[queued.ID].Spec.Project = "example"
+		}, stdout: `~"route":"pause"`},
 		{name: "pause yield needs confirm only with yield", args: []string{"pause", "job3", "--reason", "x", "--confirm-restart"}, stderr: "requires --yield", code: 1},
 		{name: "resume", args: []string{"resume", "job3"}, stdout: `~"if_revision":0`},
 		{name: "cancel", args: []string{"cancel", "job2"}, setup: func(f *fakeAPI) {
+			f.jobs[running.ID].Spec.Project = "example"
 			f.cancel = contract.Cancellation{JobID: ptr("job2aaaa"), State: "cancelled", WillNotRun: true, Release: ptr("confirmed")}
 		}, stdout: `~"will_not_run":true`},
 		{name: "cancel wait pending", args: []string{"cancel", "--wait", "--timeout", "100ms", "--project", "p", "--key", "k"}, setup: func(f *fakeAPI) {
@@ -238,6 +250,9 @@ func TestCLIGolden(t *testing.T) {
 		{name: "empty project file put requires wheel", args: []string{"file", "put", "--project=", filepath.Join(dir, "in.txt")}, stderr: "--project requires --wheel", code: 1},
 		{name: "file put rejects download size", args: []string{"file", "put", "--size-bytes", "1", filepath.Join(dir, "in.txt")}, stderr: "flag provided but not defined: -size-bytes", code: 1},
 		{name: "file put", args: []string{"file", "put", filepath.Join(dir, "in.txt")}, stdout: `~"size_bytes":11`},
+		{name: "agent host", args: []string{"host", "profile", "m1", "--agents=true"}, stdout: `~"action":"agents"`},
+		{name: "clear agent host", args: []string{"host", "profile", "m1", "--agents=false"}, stdout: `~"action":"clear_agents"`},
+		{name: "mixed profiles", args: []string{"host", "profile", "m1", "--agents", "--shared"}, stderr: "usage: myce host", code: 1},
 		{name: "host profile", args: []string{"host", "profile", "m1", "--shared=true", "--interactive-reserve-gb", "8"}, stdout: `~"action":"profile"`},
 		{name: "host clear profile", args: []string{"host", "profile", "m1", "--shared=false"}, stdout: `~"action":"clear_profile"`},
 		{name: "host profile missing switch", args: []string{"host", "profile", "m1"}, stderr: "usage: myce host", code: 1},
@@ -297,6 +312,39 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	var out, errOut bytes.Buffer
 	code := Main(args, strings.NewReader(stdin), &out, &errOut)
 	return out.String(), errOut.String(), code
+}
+
+func TestHostMaintenanceOnOlderQueue(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "11111111-1111-4111-8111-111111111111")
+	for _, action := range []string{"off", "on"} {
+		t.Run(action, func(t *testing.T) {
+			var rejected, accepted atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request contract.HostOff
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Off != (action == "off") {
+					t.Errorf("unexpected maintenance request: %+v %v", request, err)
+					http.Error(w, "bad maintenance request", http.StatusBadRequest)
+					return
+				}
+				if request.Owner != "" {
+					rejected.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+					send(w, contract.APIError{Code: contract.CodeRequestInvalid, Field: "owner"})
+					return
+				}
+				accepted.Add(1)
+				send(w, contract.HostState{Machine: "fixture", Holds: []contract.HostHold{{ID: "timer", Reason: "timed fixture"}}})
+			}))
+			defer srv.Close()
+			out, diagnostic, code := runCLI(t, srv.URL, "", "host", action, "fixture")
+			if code != 0 || !strings.Contains(out, `"machine":"fixture"`) || rejected.Load() != 1 || accepted.Load() != 1 {
+				t.Fatalf("exit %d: %q %q (%d rejected, %d accepted)", code, out, diagnostic, rejected.Load(), accepted.Load())
+			}
+			if action == "on" && !strings.Contains(diagnostic, "timed fixture") {
+				t.Fatalf("timed hold missing from advice: %q", diagnostic)
+			}
+		})
+	}
 }
 
 func TestHostWaitTimeout(t *testing.T) {
@@ -384,7 +432,7 @@ func TestConcurrentReceipts(t *testing.T) {
 		_, a := newFlags(s, "run")
 		a.queue, a.token, a.joining = srv.URL, token, ""
 		err := runEntry(ctx, s, a, "", "report", contract.Overrides{Key: key}, entryOptions{})
-		var r receipt
+		var r entryRunReply
 		if err != nil || json.Unmarshal(out.Bytes(), &r) != nil || r.JobID == "" || r.Key != key {
 			t.Errorf("key %s: %v, %s %s", key, err, out.String(), stderr.String())
 		}
@@ -518,12 +566,13 @@ func TestJobPriorityCLI(t *testing.T) {
 
 func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 	t.Chdir(t.TempDir()) // outside a checkout
-	deadline := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	for _, reason := range []contract.Reason{
 		{Code: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium, By: &deadline, Detail: "RAM is short"},
 		{Code: contract.ReasonDarwinRepair, Owner: contract.OwnerMycelium, By: &deadline},
 		{Code: contract.ReasonDarwinJobCleanup, Owner: contract.OwnerOperator},
 		{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou},
+		{Code: contract.ReasonMachineOff, Owner: contract.OwnerOperator, By: &deadline},
 	} {
 		if reason.Detail == "" {
 			reason.Detail = "fixture detail"
@@ -531,8 +580,8 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 		reason.Next, reason.Machine = "fixture action", "fixture scope"
 		h := reason.Hold()
 		want := h.Code + " (owner " + string(h.Owner) + ") on fixture scope: " + reason.Detail
-		if h.Deadline != nil {
-			want += " (expected to clear by 2026-01-02T03:04:05Z)"
+		if h.Code == contract.ReasonMachineOff {
+			want += " (scheduled return " + deadline.Local().Format("2006-01-02 15:04:05 MST -07:00") + ")"
 		}
 		want += "; next: fixture action"
 		for _, args := range [][]string{
@@ -554,6 +603,9 @@ func TestWaitSurfacesShowTheWholeHold(t *testing.T) {
 					j.Hold, shown = h, true
 				}
 				out, diagnostic, code := runCLI(t, url, "", args...)
+				if h.Code != contract.ReasonMachineOff && strings.Contains(out+diagnostic, deadline.Format(time.RFC3339)) {
+					t.Fatalf("ordinary wait showed a forecast: %q %q", out, diagnostic)
+				}
 				if args[0] == "extension" && (diagnostic != jobID+" queued. "+want+"\n" || !strings.Contains(out, "PASS check fixture@1")) {
 					t.Fatalf("extension check: %q %q", out, diagnostic)
 				}
@@ -685,15 +737,56 @@ func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 	}
 }
 
+func TestWaitReportsResultFilesWithoutJobLookups(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/wait" {
+			t.Errorf("unexpected lookup %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var req contract.WaitRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid wait", 400)
+			return
+		}
+		var reply contract.WaitReply
+		for _, id := range req.IDs {
+			files := &contract.WaitResultFiles{Names: []string{"a/report.txt", "b/report.txt"}, More: 5, Bytes: 12000}
+			if id == "expired" {
+				files = &contract.WaitResultFiles{Names: []string{"old.txt"}, Expired: true}
+			}
+			reply.Jobs = append(reply.Jobs, contract.WaitState{ID: id, State: contract.StateSucceeded, ResultFiles: files})
+		}
+		send(w, reply)
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--summary", "ready", "expired")
+	if code != 0 || out != "2 succeeded, 0 failed or cancelled\n" || diagnostic != "expired: Its files expired: old.txt.\nready: Its files: a/report.txt, b/report.txt and 5 more (12 kB total). To get them: myce result ready --out DIR\n" {
+		t.Fatalf("wait exit %d: %q %q", code, out, diagnostic)
+	}
+	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "a", "b", "c", "d", "e", "f", "g", "h", "i")
+	if code != 0 || out != "9 succeeded, 0 failed or cancelled\n" || diagnostic != "To fetch retained files, repeat the wait with --out DIR.\n" {
+		t.Fatalf("batch wait exit %d: %q %q", code, out, diagnostic)
+	}
+}
+
 func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 	var readingOutput atomic.Bool
+	var available atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/wait":
 			send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: jobID, State: contract.StateSucceeded}}})
 		case "/api/jobs/" + jobID:
+			if available.Load() {
+				send(w, contract.Job{ID: jobID, State: contract.StateSucceeded})
+				return
+			}
 			readingOutput.Store(true)
 			<-r.Context().Done()
+		case "/api/jobs/" + jobID + "/logs":
+			send(w, []contract.Log{})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -701,8 +794,21 @@ func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
-	if !readingOutput.Load() || code != 3 || !strings.Contains(diagnostic, "wait timed out") {
+	if !readingOutput.Load() || code != 0 || out != jobID+" succeeded\n" || diagnostic != "" {
 		t.Fatalf("wait output read %t, code %d, stdout %q, stderr %q", readingOutput.Load(), code, out, diagnostic)
+	}
+	destination := filepath.Join(t.TempDir(), "my job's output")
+	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "--timeout", "500ms", "--out", destination, jobID)
+	if code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
+		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
+		!strings.Contains(diagnostic, "without --timeout: myce wait '--out="+strings.ReplaceAll(destination, "'", `'\''`)+"' "+jobID) ||
+		strings.Contains(diagnostic, "Outputs verified") {
+		t.Fatalf("download timeout: exit %d, stdout %q, stderr %q", code, out, diagnostic)
+	}
+	available.Store(true)
+	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
+	if code != 0 || out != jobID+" succeeded\n" || diagnostic != "" {
+		t.Fatalf("repeat wait: exit %d, stdout %q, stderr %q", code, out, diagnostic)
 	}
 }
 
@@ -740,7 +846,7 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", append([]string{"wait"}, ids...)...)
-	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
+	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != waitNotice {
 		t.Fatalf("exit %d, polls %d: %q %q", code, polls, out, diagnostic)
 	}
 	t.Run("documented batch limit", func(t *testing.T) {
@@ -1005,8 +1111,8 @@ func TestWaitReportsBatchWithStall(t *testing.T) {
 	f.jobs["slow"].State = contract.StateSucceeded
 	f.mu.Unlock()
 	out, diagnostic, code := runCLI(t, url, "", "wait", "good", "bad1", "bad2", "hung", "slow")
-	want := `2 succeeded, 2 failed or cancelled, 1 stalled so far. Stalled jobs keep running until you stop them. Repeat the wait with the same IDs after you do.
-hung stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+	want := `2 succeeded, 2 failed or cancelled, 1 stalled so far. Stalled jobs keep running.
+hung stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: inspect with myce logs hung or keep waiting with myce wait --verbose hung
 bad1 bad2 failed. exit status 2; next: read myce logs JOB_ID
 `
 	if code != 5 || out != "" || diagnostic != want {
@@ -1033,7 +1139,7 @@ bad1 bad2 gate failed. exit status 2; next: read myce logs JOB_ID
 wrong fit must not be used: its result was found wrong; next: run it again
 used sweep must not be used: its result was found wrong; next: run it again
 whole sweep failed. b failed. Also, the result of a was found wrong; next: check myce status whole
-hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: inspect with myce logs hung or keep waiting with myce wait --verbose hung
 `
 	if code != 0 || diagnostic != "" || out != want {
 		t.Fatalf("exit %d: %q\n%s", code, diagnostic, out)
@@ -1090,12 +1196,16 @@ func TestHealthSaysWhatIsWrongWithAWorker(t *testing.T) {
 		{ID: "away", Down: true, LastSeen: now.Add(-200 * time.Second)},
 		{ID: "clearing", Leftover: &contract.BuildCleanupHold{Cause: contract.Cause{Reason: "an installer is waiting for the kernel"}}},
 		{ID: "watched", OOMD: "user@1000.service"},
+		{ID: "held", UnconfirmedReleases: []contract.UnconfirmedRelease{{
+			Ref: contract.AttemptRef{Job: "original", Attempt: 2}, Devices: []string{"xpu:0"}, Since: now.Add(-2 * time.Minute),
+		}}},
 	}}
 	if err := printHealth(&out, report, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"dedicated\n  Machine care: restart pending", "away\n  DOWN: its worker has not checked in for 3m20s.",
 		"clearing\n  Clearing a stopped environment setup: an installer is waiting for the kernel. It keeps only its own folder and memory",
+		"held\n  Release unconfirmed for attempt original/2 on xpu:0 after 2m0s.",
 		"watched\n  systemd-oomd watches user@1000.service", "sudo systemctl set-property user@1000.service ManagedOOMMemoryPressure=auto"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in %q", want, out.String())
@@ -1132,7 +1242,7 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	}})
 	t.Chdir(project(t))
 	stdout, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--key", "portability")
-	var r receipt
+	var r entryRunReply
 	if err := json.Unmarshal([]byte(stdout), &r); code != 0 || err != nil || r.Portability == nil ||
 		r.Portability.EligibleMachines != 1 || !strings.Contains(stderr, "darwin/arm64/metal") {
 		t.Fatalf("exit %d stdout %q stderr %q decode %v", code, stdout, stderr, err)
@@ -1200,6 +1310,339 @@ func commitProject(t *testing.T, dir string) {
 	}
 }
 
+func TestRunNarrowsSavedEntryOS(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  report:
+    run: {command: [echo, report]}
+    targets: [{os: linux, arch: amd64}, {os: darwin, arch: arm64}]
+    requirement_reasons: {target: verify both system families}
+  portable:
+    run: {command: [echo, portable]}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	f.resolveEligible = true
+	for _, tc := range []struct {
+		entry, system, diagnostic string
+	}{
+		{"report", "macos/arm64", ""},
+		{"report", "linux/arm64", "linux/amd64, macos/arm64"},
+		{"portable", "macos/arm64", ""},
+	} {
+		t.Run(tc.entry+"/"+tc.system, func(t *testing.T) {
+			_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", tc.entry, "--os", tc.system)
+			if tc.diagnostic != "" {
+				if code != 64 || !strings.Contains(diagnostic, tc.diagnostic) {
+					t.Fatalf("exit %d, diagnostic %q", code, diagnostic)
+				}
+				return
+			}
+			var req adviceRequest
+			if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
+				!slices.Equal(req.Spec.Targets, []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}) {
+				t.Fatalf("exit %d, diagnostic %q, request %+v", code, diagnostic, req)
+			}
+		})
+	}
+	keys := map[string]string{}
+	for _, system := range []string{"macos", "linux", "macos/arm64"} {
+		var spec contract.Spec
+		_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", system+": native filesystem coverage")
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.SubmissionKey == "" {
+			t.Fatalf("submit %s: exit %d, diagnostic %q, spec %+v", system, code, diagnostic, spec)
+		}
+		want := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
+		if system == "linux" {
+			want = contract.ExecutionTarget{OS: "linux", Arch: "amd64"}
+		}
+		if !slices.Equal(spec.Targets, []contract.ExecutionTarget{want}) {
+			t.Errorf("submit %s: targets %+v, want %+v", system, spec.Targets, want)
+		}
+		if spec.RequirementReasons["target"] != "verify both system families; native filesystem coverage" {
+			t.Errorf("submit %s: target reasons %v", system, spec.RequirementReasons)
+		}
+		keys[system] = spec.SubmissionKey
+	}
+	if keys["macos"] != keys["macos/arm64"] || keys["macos"] == keys["linux"] {
+		t.Fatalf("submission keys don't reflect narrowed targets: %v", keys)
+	}
+	if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--entry", "portable", "--os", "macos/arm64", "--class", "production"); code != 64 ||
+		!strings.Contains(diagnostic, "production") || !strings.Contains(diagnostic, "targets") {
+		t.Fatalf("production without declared targets: exit %d, diagnostic %q", code, diagnostic)
+	}
+}
+
+func TestRunBareOSRefusesWithoutChangingLocalReceipt(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	sub, unlock, err := author.LockEntry(t.Context(), "", "report", contract.Overrides{OS: "linux"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := author.RecordJob(sub.Receipt, contract.Job{ID: "1111111111111111", State: contract.StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(sub.Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "report", "--os", "linux")
+	if code != 64 || out != "" || !strings.Contains(diagnostic, "myce wait ID --out DIR") || len(f.requests) != 0 {
+		t.Fatalf("retry exited %d with %q, %q, requests %v", code, out, diagnostic, f.requests)
+	}
+	if after, err := os.ReadFile(sub.Receipt); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("retry changed the existing receipt: %v", err)
+	}
+}
+
+func TestRunBareOSLeavesKeyAvailable(t *testing.T) {
+	for _, fix := range []string{"remove", "explain"} {
+		t.Run(fix, func(t *testing.T) {
+			t.Chdir(project(t))
+			f, url := newFake(t)
+			args := []string{"run", "--id-only", "--queue", strings.Replace(url, "//", "//test-user:test-password@", 1)}
+			opts := []string{"--", "echo", "test-command"}
+			if fix == "remove" {
+				args = append(args, "--key", fix)
+				opts = []string{"--entry", "report"}
+			}
+			out, diagnostic, code := runCLI(t, url, "", slices.Concat(args, []string{"--os", "linux"}, opts)...)
+			if code != 64 || out != "" || strings.Contains(diagnostic, "test-password") || strings.Contains(diagnostic, "test-command") ||
+				!strings.Contains(diagnostic, "A filtered test can pass without running anything") {
+				t.Fatalf("refusal exited %d with %q, %q", code, out, diagnostic)
+			}
+			if _, err := os.Stat(".mycelium/receipts"); !os.IsNotExist(err) || len(f.requests) != 0 {
+				t.Fatalf("refusal staged work or queried the queue: %v, %v", err, f.requests)
+			}
+			if fix == "explain" {
+				args = append(args, "--os", "linux: coverage")
+			}
+			out, diagnostic, code = runCLI(t, url, "", append(args, opts...)...)
+			if code != 0 || f.jobs[strings.TrimSpace(out)] == nil {
+				t.Fatalf("corrected run exited %d with %q, %q", code, out, diagnostic)
+			}
+		})
+	}
+}
+
+func TestRunBareOSPreservesProtectedSpec(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  production:
+    class: production
+    targets: [{os: linux, arch: amd64}, {os: darwin, arch: arm64}]
+    run: {command: ["true"]}
+  deadline:
+    run: {command: ["true"]}
+  saved-deadline:
+    priority: deadline
+    deadline: "2099-01-01T00:00:00Z"
+    run: {command: ["true"]}
+  ephemeral:
+    advanced: {worker_data: ephemeral}
+    run: {command: ["true"]}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	for _, entry := range []string{"production", "deadline", "saved-deadline", "ephemeral"} {
+		args := []string{"run", "--id-only", "--entry", entry, "--os", "macos/arm64"}
+		if entry == "deadline" {
+			args = append(args, "--class", "deadline", "--deadline", "2099-01-01T00:00:00Z")
+		}
+		id, diagnostic, code := runCLI(t, url, "", args...)
+		var spec contract.Spec
+		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil ||
+			!slices.Equal(spec.Targets, []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64"}}) || len(spec.RequirementReasons) != 0 {
+			t.Fatalf("%s: exited %d, %q, spec targets %+v, reasons %+v", entry, code, diagnostic, spec.Targets, spec.RequirementReasons)
+		}
+		wire := f.bodies["POST /api/jobs"]
+		retry, diagnostic, code := runCLI(t, url, "", args...)
+		if code != 0 || retry != id || f.bodies["POST /api/jobs"] != wire {
+			t.Fatalf("%s retry: exited %d, %q, job %q (was %q)", entry, code, diagnostic, retry, id)
+		}
+	}
+	if slices.Contains(f.requests, "POST /api/submissions") {
+		t.Fatalf("a protected submission required recovery: %+v", f.requests)
+	}
+	_, diagnostic, code := runCLI(t, url, "", "run", "--id-only", "--entry", "deadline", "--class", "deadline", "--os", "macos")
+	if code != 64 || !strings.Contains(diagnostic, "Remove --os") {
+		t.Fatalf("deadline without date: exited %d, %q", code, diagnostic)
+	}
+}
+
+func TestInvalidWorkerDataRefusedBeforeUpload(t *testing.T) {
+	t.Chdir(project(t))
+	files := map[string]string{
+		".mycelium/adapter.yaml": `
+project: example
+entries:
+  report:
+    advanced: {worker_data: Ephemeral}
+    run: {command: [cat, payload.txt]}
+`,
+		"job.yaml": `
+name: report
+project: example
+advanced: {worker_data: Ephemeral}
+run: {command: [cat, payload.txt]}
+inputs: {payload.txt: payload.txt}
+`,
+		"payload.txt": "fixture payload",
+	}
+	for name, data := range files {
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"run", "--id-only", "--entry", "report"}, {"submit", "job.yaml"}} {
+		f, url := newFake(t)
+		out, diag, code := runCLI(t, url, "", args...)
+		f.mu.Lock()
+		requests := slices.Clone(f.requests)
+		f.mu.Unlock()
+		if code == 0 || out != "" || !strings.Contains(diag, "worker_data must be empty (the default) or ephemeral") || len(requests) != 0 {
+			t.Errorf("%v: exit %d, stdout %q, diagnostic %q, requests %v", args, code, out, diag, requests)
+		}
+	}
+}
+
+func TestRunSavedEntryOverrides(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte(`
+project: example
+entries:
+  report:
+    run: {command: [echo, report]}
+    outputs: {original.txt: reports}
+  private:
+    advanced: {worker_data: ephemeral}
+    run: {command: [echo, private]}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	for _, mode := range []string{"--resolve", "--detach"} {
+		for _, project := range []string{"other", "Example", " example", "example ", ""} {
+			_, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "report", "--project="+project)
+			if code != 64 || !strings.Contains(diagnostic, "must match the adapter project") || len(f.requests) != 0 {
+				t.Fatalf("%s project %q: exit %d, diagnostic %q, requests %v", mode, project, code, diagnostic, f.requests)
+			}
+		}
+	}
+	for _, mode := range []string{"--resolve", "--detach"} {
+		_, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "private", "--output", "extra.txt")
+		if code != 64 || !strings.Contains(diagnostic, "the entry owner can declare the file") || len(f.requests) != 0 {
+			t.Fatalf("%s ephemeral output: exit %d, diagnostic %q, requests %v", mode, code, diagnostic, f.requests)
+		}
+	}
+	for _, mode := range []string{"--detach", "--id-only"} {
+		out, diagnostic, code := runCLI(t, url, "", "run", mode, "--entry", "report", "--project", "example",
+			"--name", "one run", "--output", "original.txt", "--output", "extra.txt")
+		var spec contract.Spec
+		if code != 0 || out != jobID+"\n" || diagnostic != "" ||
+			json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil || spec.Project != "example" || spec.Name != "one run" ||
+			!maps.Equal(spec.Outputs, map[string]string{"original.txt": "reports", "extra.txt": "results"}) {
+			t.Fatalf("%s: exit %d, stdout %q, diagnostic %q, spec %+v", mode, code, out, diagnostic, spec)
+		}
+	}
+}
+
+func TestRunSavedEntryDetachNotifies(t *testing.T) {
+	for _, tc := range []struct {
+		label, env string
+		flags      []string
+	}{
+		{"inherited receiver", "agent", nil},
+		{"explicit receiver", "inherited", []string{"--notify", "agent"}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			t.Chdir(project(t))
+			f, _ := newFake(t)
+			var target string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/jobs/notify" {
+					f.mu.Lock()
+					target = r.Header.Get(contract.HeaderCompletionTarget)
+					f.mu.Unlock()
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			t.Setenv(contract.EnvQueue, srv.URL)
+			t.Setenv(contract.EnvToken, token)
+			t.Setenv("MYCE_NOTIFY", tc.env)
+			var out, diag bytes.Buffer
+			args := append([]string{"run", "--detach", "--entry", "report"}, tc.flags...)
+			code := Main(args, strings.NewReader(""), &out, &diag)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if code != 0 || out.String() != jobID+"\n" || target != "agent" || slices.Contains(f.requests, "POST /api/jobs") {
+				t.Fatalf("exit %d, output %q, diagnostic %q, receiver %q, requests %v", code, &out, &diag, target, f.requests)
+			}
+		})
+	}
+}
+
+type diagnosticWriter func([]byte) (int, error)
+
+func (w diagnosticWriter) Write(p []byte) (int, error) { return w(p) }
+
+func TestRunAnnouncesLargestNamedInputsBeforeUpload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	write := func(name, contents string, size int64) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(name, size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("main.py", "import helper\n", int64(len("import helper\n")))
+	write("helper.py", "# keep this comment\n", 2_000_000)
+	args := []string{"run", "--id-only"}
+	for i := range 6 {
+		name := fmt.Sprintf("f%d.txt", i)
+		write(name, "", 1)
+		args = append(args, "--input", name)
+	}
+	write("large.bin", "", 3_000_000)
+	args = append(args, "--input", "large.bin", "--", "python3", "main.py")
+	const notice = "Also sending 5.0 MB total: large.bin (3.0 MB), helper.py (2.0 MB)"
+	f, _ := newFake(t)
+	var diag bytes.Buffer
+	var announced, sawUpload atomic.Bool
+	w := diagnosticWriter(func(p []byte) (int, error) {
+		if strings.Contains(string(p), notice) {
+			announced.Store(true)
+		}
+		return diag.Write(p)
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/" && !sawUpload.Swap(true) {
+			if !announced.Load() {
+				t.Error("largest inputs and total were not announced before the first upload")
+			}
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv(contract.EnvQueue, srv.URL)
+	t.Setenv(contract.EnvToken, token)
+	t.Setenv("MYCE_NOTIFY", "")
+	if code := Main(args, strings.NewReader(""), io.Discard, w); code != 0 || !sawUpload.Load() {
+		t.Fatalf("exit %d, upload %t, diagnostic %q", code, sawUpload.Load(), &diag)
+	}
+}
+
 // init writes the smallest adapter into an empty checkout.
 func TestInit(t *testing.T) {
 	_, url := newFake(t)
@@ -1208,6 +1651,9 @@ func TestInit(t *testing.T) {
 	want := "Created .mycelium/adapter.yaml: entry hello runs sh x.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd .mycelium/receipts/ and accepted/ to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --out accepted\n"
 	if code != 0 || stdout != want {
 		t.Fatalf("exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(".mycelium/adapter.yaml"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1682,6 +2128,10 @@ func TestPortableQualification(t *testing.T) {
 		}
 		return out
 	}
+	run(64, 0, "--os", "linux", "--key", "standalone")
+	if slices.Contains(f.requests, "POST /api/submissions") {
+		t.Fatal("standalone qualification looked up an ordinary submission")
+	}
 	f.waitFailure = http.StatusInternalServerError
 	phase.Store(-1) // A worker-only revision cannot recover individual tool repairs.
 	run(1, 0)
@@ -1781,7 +2231,7 @@ func TestPortableQualification(t *testing.T) {
 	}
 	// A caller that waits through the SDK needs the verified job receipt
 	// without a second freeze, download, or a trial's machine pin.
-	var adopted receipt
+	var adopted entryRunReply
 	if data := run(0, 7, "--verified", "--key", "one-command"); json.Unmarshal([]byte(data), &adopted) != nil ||
 		adopted.JobID != final.ID || !adopted.Spec.VerifiedOnly || len(adopted.Spec.AllowedMachines) != 0 {
 		t.Fatalf("expected the original verified receipt: %s", data)
@@ -1821,6 +2271,12 @@ func TestPortableQualification(t *testing.T) {
 				t.Fatalf("trial %s on wrong route or missing diagnosis: %+v", id, failure)
 			}
 		}
+	}
+	run(1, 13, "--os", "linux: native reference coverage", "--key", "os-coverage")
+	var trial contract.Spec
+	if err := json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &trial); err != nil ||
+		trial.Trial == nil || trial.RequirementReasons["target"] != "native reference coverage" {
+		t.Fatalf("qualification trial lost its target reason: %v, %v", trial.RequirementReasons, err)
 	}
 }
 
@@ -2255,7 +2711,7 @@ await import('https://example.org/private')`,
 func TestPortableLockSelection(t *testing.T) {
 	standInPixi(t)
 	files := map[string]string{
-		"requirements.txt": "docker==7.1.0\nruff==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
+		"requirements.txt": "docker==7.1.0\nruff==0.14.0\nuv==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
 		"pylock.toml":      "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'pytest'\nversion = '9.0.0'\nwheels = [{ url = 'https://files.pythonhosted.org/packages/pytest-9.0.0-py3-none-any.whl', size = 1, hashes = { sha256 = '" + strings.Repeat("a", 64) + "' } }]\n",
 		"uv.lock":          "version = 1\n[[package]]\nname = \"demo\"\nsource = { virtual = \".\" }\n",
 		"pyproject.toml":   "[project]\nname = 'demo'\nversion = '1'\nrequires-python = '>=3.12'\n",
@@ -2280,11 +2736,14 @@ func TestPortableLockSelection(t *testing.T) {
 		dir := t.TempDir()
 		t.Chdir(dir)
 		for _, name := range names {
-			if err := os.WriteFile(name, []byte(files[name]), 0644); err != nil {
+			if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(name, []byte(files[filepath.Base(name)]), 0644); err != nil {
 				t.Fatal(err)
 			}
 		}
-		for name, data := range map[string]string{"run.sh": "#!/bin/sh\n", "tsx.sh": "#!/usr/bin/env tsx\n", "run.py": "print(42)\n", "system.py": "#!/usr/bin/python3\n"} {
+		for name, data := range map[string]string{"run.sh": "#!/bin/sh\n", "tsx.sh": "#!/usr/bin/env tsx\n", "app.js": "console.log(1)", "run.py": "print(42)\n", "system.py": "#!/usr/bin/python3\n"} {
 			if err := os.WriteFile(name, []byte(data), 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -2300,11 +2759,19 @@ func TestPortableLockSelection(t *testing.T) {
 		tools   string // required from the worker
 		unused  string
 		refuse  string
+		python  string
 	}{
+		{name: "nested Python", files: []string{"ci/requirements.txt", "ci/.python-version"}, command: "--lock ci/requirements.txt python3 run.py", lock: "ci/requirements.txt"},
+		{name: "nested Pixi", files: []string{"ci/pixi.toml", "ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", lock: "ci/pixi.lock"},
+		{name: "nested Pixi without manifest", files: []string{"ci/pixi.lock"}, command: "--lock ci/pixi.lock sh run.sh", refuse: "restore ci/pixi.toml beside ci/pixi.lock"},
+		{name: "root Pixi without manifest", files: []string{"pixi.lock"}, command: "--lock pixi.lock sh run.sh", refuse: "restore pixi.toml beside pixi.lock"},
+		{name: "nested uv", files: []string{"ci/pyproject.toml", "ci/uv.lock", "ci/.python-version"}, command: "--lock ci/uv.lock python3 run.py", lock: "ci/uv.lock"},
+		{name: "escaping lock", files: py, command: "--lock ../requirements.txt python3 run.py", refuse: "inside the checkout"},
 		{name: "shell installs requirements", files: py, command: "bash run.sh", lock: reqs, tools: "bash"},
 		{name: "executable shell script", files: py, command: "./run.sh", lock: reqs, tools: "sh"},
 		{name: "shell installs npm", files: npm, command: "sh run.sh", lock: npmLock, tools: "sh"},
 		{name: "pinned pytest", files: py, command: "pytest -q", lock: reqs},
+		{name: "pinned uv executable", files: py, command: "--lock requirements.txt uv --version", lock: reqs},
 		{name: "pinned pylock pytest", files: []string{"pylock.toml", ".python-version"}, command: "pytest", lock: "pylock.toml"},
 		{name: "conditional torch", files: py, command: "torchrun run.py", lock: reqs, tools: "torchrun"},
 		{name: "tsx outside the lock", files: npm, command: "tsx run.ts", lock: npmLock, tools: "tsx"},
@@ -2337,26 +2804,46 @@ func TestPortableLockSelection(t *testing.T) {
 		{name: "choose a missing lock", files: py, command: "--lock uv.lock python3 run.py", refuse: "restore uv.lock"},
 		{name: "choose an unknown lock", files: py, command: "--lock other.lock python3 run.py", refuse: "or none"},
 
-		{name: "no Python version", files: py[:1], command: "bash run.sh", refuse: "--lock none"},
+		{name: "unversioned Python beside a shell", files: py[:1], command: "bash run.sh", tools: "bash", unused: reqs},
+		{name: "unversioned Python beside Rust", files: py[:1], command: "rustc --version", lock: "pixi.lock", unused: reqs},
+		{name: "unversioned Python beside Node", files: py[:1], command: "node app.js", lock: "pixi.lock"},
+		{name: "default Python version", files: py[:1], command: "python3 run.py", lock: reqs, python: "3.12"},
+		{name: "explicit lock gets default Python", files: py[:1], command: "--lock requirements.txt sh run.sh", lock: reqs, tools: "sh", python: "3.12"},
 		{name: "versioned command", files: py[:1], command: "python3.11 run.py", lock: reqs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, url := newFake(t)
 			f.resolveEligible = true
 			setup(t, tc.files)
+			if strings.HasPrefix(tc.name, "unversioned Python beside") {
+				bin := t.TempDir()
+				for _, tool := range []string{"rustc", "node"} {
+					if err := os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\necho 24.0.0\n"), 0755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
 			command := strings.Fields(tc.command)
 			var flags []string
 			if command[0] == "--lock" {
 				flags, command = command[:2], command[2:]
 			}
 			args := slices.Concat(flags, []string{"--"}, command)
-			out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, args...)...)
 			if tc.refuse != "" {
+				_, diagnostic, code := runCLI(t, url, "", append([]string{"run"}, args...)...)
 				if code == 0 || !strings.Contains(diagnostic, tc.refuse) || strings.Contains(diagnostic, "--python") || strings.Contains(diagnostic, "myce init") {
 					t.Fatalf("refusal: %d %s", code, diagnostic)
 				}
+				f.mu.Lock()
+				submitted := len(f.jobs)
+				f.mu.Unlock()
+				if submitted != 0 {
+					t.Fatalf("refused command submitted %d jobs", submitted)
+				}
 				return
 			}
+			out, diagnostic, code := runCLI(t, url, "", append([]string{"run", "--resolve"}, args...)...)
 			f.mu.Lock()
 			body := f.bodies["POST /api/resolve"]
 			f.mu.Unlock()
@@ -2369,7 +2856,13 @@ func TestPortableLockSelection(t *testing.T) {
 				strings.Join(report.Discovery.Observed.UnusedLocks, " ") != tc.unused {
 				t.Fatalf("lock %q, tools %v, unused %v", got.Environment.LockFile, got.Needs.Tools, report.Discovery.Observed.UnusedLocks)
 			}
+			if tc.python != "" && req.Spec.Environment.Python != tc.python {
+				t.Fatalf("Python %q, want %q", req.Spec.Environment.Python, tc.python)
+			}
 			_, diagnostic, code = runCLI(t, url, "", append([]string{"run", "--detach"}, args...)...)
+			if tc.python != "" && strings.Count(diagnostic, "Using Python "+tc.python) != 1 {
+				t.Fatalf("expected one default version notice: %s", diagnostic)
+			}
 			if code != 0 || strings.Contains(diagnostic, "does not install") != (tc.unused != "") {
 				t.Fatalf("submission: %d %s", code, diagnostic)
 			}
@@ -2762,7 +3255,11 @@ func TestEntryRunIDOnlyWritesReceiptWithoutInheritedReceiver(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Name() != "receipt.json" {
 		t.Fatalf("receipt contents %v: %v", entries, err)
 	}
-	var got receipt
+	var got struct {
+		JobID  string            `json:"job_id"`
+		Status contract.JobState `json:"status"`
+		Spec   contract.Spec     `json:"spec"`
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -3445,5 +3942,291 @@ func TestHostOffWaitUsesMaintenanceAcknowledgement(t *testing.T) {
 				t.Fatalf("exit %d, %d writes, %d reads, stdout %q, stderr %q", exit, writes.Load(), reads.Load(), out, diagnostic)
 			}
 		})
+	}
+}
+
+func TestHostHoldLocalTime(t *testing.T) {
+	const zone = "America/New_York"
+	if os.Getenv(hostHoldTZ) == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHostHoldLocalTime$")
+		cmd.Env = append(os.Environ(), hostHoldTZ+"="+zone)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("local time check: %v\n%s", err, out)
+		}
+		return
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC)
+	if _, err := holdUntil("01:30", end.In(loc)); err == nil || !strings.Contains(err.Error(), "offset") {
+		t.Errorf("ambiguous local time accepted: %v", err)
+	}
+	if got, err := holdUntil("2026-11-01T01:30:00-05:00", end.In(loc)); err != nil || !got.Equal(end) {
+		t.Errorf("explicit offset: %v %v", got, err)
+	}
+	h := contract.Hold{Code: contract.ReasonMachineOff, Deadline: &end}
+	if got := h.SummaryAt(end.Add(-time.Hour)); !strings.Contains(got, end.In(loc).Format("15:04:05 MST -07:00")) {
+		t.Errorf("missing local zone: %s", got)
+	}
+}
+
+func TestLooseCommandAdvice(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for name, body := range map[string]string{"here.py": "pass", "d.txt": "ok", ".gitignore": "ignored\n", "ignored": "private", ".env": "private"} {
+		if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"run", "nofile.py"}, "nofile.py isn't in this folder."},
+		{[]string{"run", "her.py"}, "Did you mean here.py?"},
+		{[]string{"run", "--", "cat", ".env"}, "hidden files stay here because they often hold passwords"},
+	} {
+		_, msg, code := runCLI(t, "", "", tc.argv...)
+		if code != 64 || !strings.Contains(msg, tc.want) {
+			t.Fatalf("%v %d %s", tc.argv, code, msg)
+		}
+	}
+	for _, log := range []string{"FileNotFoundError: [Errno 2] No such file or directory: 'd.txt'", "Error: ENOENT: no such file or directory, open 'd.txt'", "cat: d.txt: No such file or directory"} {
+		if name := missingInput(log); name != "d.txt" || !author.RetryInput(t.Context(), name) {
+			t.Fatal(log)
+		}
+	}
+	for _, file := range []string{".env", "ignored", "../other", "missing"} {
+		if author.RetryInput(t.Context(), file) {
+			t.Fatal(file)
+		}
+	}
+}
+
+func TestProjectPolicyDoesNotTreatSimilarNamesAsTheSame(t *testing.T) {
+	var doc strings.Builder
+	doc.WriteString("version: 1\nprojects:\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&doc, "  harmless-%d: {weight: 1}\n", i)
+	}
+	doc.WriteString(`  example: {allowed_machines: [a,b], stored_on: [a]}
+  Example: {allowed_machines: [b]}
+  loose: {}
+  same: {allowed_machines: [b,a], stored_on: [a]}
+  strict: {allowed_machines: [a], stored_on: []}
+  different: {allowed_machines: [a,c], stored_on: [a]}
+  storage: {allowed_machines: [a], stored_on: [b]}
+  classed: {classes: {experiment: {allowed_machines: [a]}}}
+`)
+	for _, tc := range []struct {
+		owner, selected string
+		allow           bool
+	}{
+		{"example", "example", true}, {"Example", "Example", true}, {"example", "Example", false},
+		{"example", "loose", false}, {"example", "same", true}, {"example", "strict", true},
+		{"example", "different", false}, {"example", "storage", false}, {"classed", "loose", false},
+		{"classed", "strict", true}, {"EXAMPLE", "loose", false}, {"harmless-1", "loose", true},
+	} {
+		err := checkProject(tc.selected, []author.FileOwner{{Project: tc.owner, Hints: []string{tc.owner}}}, doc.String(), "experiment", func(author.FileOwner, bool) string { return "" })
+		if (err == nil) != tc.allow {
+			t.Errorf("%s to %s: %v", tc.owner, tc.selected, err)
+		}
+	}
+}
+
+func TestProjectRulesCheckedBeforeUpload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(".mycelium", 0755); err != nil {
+		t.Fatal(err)
+	}
+	for file, data := range map[string]string{".mycelium/adapter.yaml": "project: restricted", "run.py": "pass", "nested/.git": "gitdir: other", "nested/run.py": "pass"} {
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/policy" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  restricted:\n    stored_on: []\n"})
+	}))
+	defer srv.Close()
+	for script, msg := range map[string]string{"run.py": "data rules", "nested/run.py": "another project"} {
+		_, diagnostic, code := runCLI(t, srv.URL, "", "run", "--project", "other", "--", "python3", script)
+		if code != 64 || !strings.Contains(diagnostic, msg) {
+			t.Fatalf("%s: %d %s", script, code, diagnostic)
+		}
+	}
+}
+
+func TestExternalProjectBeforeUpload(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "owner")
+	root := filepath.Join(dir, "caller")
+	for _, folder := range []string{root, other} {
+		if err := os.MkdirAll(filepath.Join(folder, ".mycelium"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		for file, data := range map[string]string{".mycelium/adapter.yaml": "project: " + filepath.Base(folder) + "\n", "task.py": "pass", ".gitignore": "inputs/\n"} {
+			if err := os.WriteFile(filepath.Join(folder, file), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commitProject(t, folder)
+	}
+	linked := filepath.Join(dir, "linked")
+	for _, args := range [][]string{{"-C", other, "worktree", "add", "--detach", linked}, {"clone", other, filepath.Join(root, "nested")}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("%s %v", out, err)
+		}
+	}
+	t.Chdir(root)
+	if err := os.Mkdir("inputs", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "task.py"), "inputs/helper.py"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("inputs/run.py", []byte("import helper"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/policy" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  owner: {allowed_machines: [a]}\n  caller: {}\n"})
+	}))
+	defer srv.Close()
+	for _, args := range [][]string{
+		{"--", "python3", filepath.Join(other, "task.py")},
+		{"--input", "copy=" + filepath.Join(linked, "task.py"), "--", "cat", "copy"},
+		{"--input", "inputs/helper.py", "--", "cat", "inputs/helper.py"},
+		{"--", "python3", "nested/task.py"},
+		{"--", "python3", "inputs/run.py"},
+	} {
+		_, msg, code := runCLI(t, srv.URL, "", append([]string{"run"}, args...)...)
+		if code != 64 || !strings.Contains(msg, "&& myce run --project owner") {
+			t.Errorf("%v got %d %s", args, code, msg)
+		}
+	}
+}
+
+func TestProductionProjectStorage(t *testing.T) {
+	const doc = "version: 1\nprojects:\n  owner: {}\n  extra: {stored_on: [a]}\n  queue: {stored_on: []}\n"
+	for _, tc := range []struct {
+		class, from, to string
+		allow           bool
+	}{
+		{"production", "owner", "extra", false},
+		{"production", "undeclared", "extra", false},
+		{"experiment", "owner", "extra", true},
+		{"production", "owner", "queue", true},
+		{"production", "extra", "owner", true},
+		{"experiment", "queue", "owner", false},
+	} {
+		err := checkProject(tc.to, []author.FileOwner{{Project: tc.from}}, doc, tc.class, func(author.FileOwner, bool) string { return "" })
+		if (err == nil) != tc.allow {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestProjectRetryKeepsRunFlags(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll(".mycelium", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".mycelium/adapter.yaml", []byte("project: owner\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitProject(t, dir)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/policy" || r.Method != "GET" {
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+		send(w, contract.PolicyDocument{YAML: "version: 1\nprojects:\n  owner: {stored_on: []}\n  other: {}\n"})
+	}))
+	defer srv.Close()
+	args := []string{"run", "--lock", "none", "--project=other", "--output", "a", "--output=b", "--needs", "{host_memory_gb: 8}", "--preemptible", "--cpu", "2", "--name", "two words", "--", "echo", "--project", "literal", ":::", "first", "second"}
+	_, msg, code := runCLI(t, srv.URL, "", args...)
+	want := "myce run --project owner --lock none --output a '--output=b' --needs '{host_memory_gb: 8}' --preemptible --cpu 2 --name 'two words' -- echo --project literal ':::' first second"
+	if code != 64 || !strings.Contains(msg, want) {
+		t.Fatalf("exit %d, got %s", code, msg)
+	}
+}
+
+func TestUnknownProjectRules(t *testing.T) {
+	const doc = `version: 1
+projects:
+  known: {weight: 1, default_call_priority: normal, max_concurrent: 3, max_memory_share: 1, max_concurrent_experiments: 2}
+  future: {new_data_rule: [a]}
+  nested: {classes: {production: {new_rule: true}}}
+`
+	for _, tc := range []struct {
+		from, to string
+		block    bool
+	}{
+		{"future", "future", false},
+		{"known", "other", false},
+		{"future", "known", true},
+		{"known", "future", true},
+		{"nested", "known", true},
+	} {
+		err := checkProject(tc.to, []author.FileOwner{{Project: tc.to}, {Project: tc.from}}, doc, "experiment", nil)
+		if tc.block && (err == nil || !strings.Contains(err.Error(), "older than the queue's rules") || !strings.Contains(err.Error(), "myce upgrade")) || !tc.block && err != nil {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestProjectRetryMovesLocalPaths(t *testing.T) {
+	t.Chdir(t.TempDir())
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := filepath.Join(root, "owner")
+	if err := os.Mkdir(owner, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"make", "none", "--silent", "task.py", "data", "owner/requirements.txt"} {
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retry := func(args ...string) string {
+		t.Helper()
+		f, _ := newFlags(stdio{}, "run")
+		for _, key := range []string{"input", "reference", "lock", "out", "output"} {
+			f.String(key, "", "")
+		}
+		if err := f.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return projectRetry(f, args, root, author.FileOwner{Project: "owner", Root: owner}, true)
+	}
+	line := retry("--out", "new/results", "--lock=owner/requirements.txt", "--output", "data", "--input", "copy=data", "--reference", "answer=data", "--", "make", "--silent", "--file=data", "literal")
+	for _, want := range []string{"cd " + owner, "--out " + root + "/new/results", "--lock=requirements.txt", "--output data", "copy=" + root + "/data", "answer=" + root + "/data", "-- make --silent '--file=" + root + "/data' literal"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("missing %q in %s", want, line)
+		}
+	}
+	if line := retry("--lock", "none", "--", "task.py"); !strings.Contains(line, "--lock none -- "+root+"/task.py") {
+		t.Error(line)
+	}
+	if line := retry("--lock", "original.lock", "--", "make"); strings.Contains(line, "cd ") || !strings.Contains(line, "--project owner --lock original.lock -- make") {
+		t.Error(line)
+	}
+	if line := retry("--", "./make"); !strings.Contains(line, "-- "+root+"/make") {
+		t.Error(line)
 	}
 }

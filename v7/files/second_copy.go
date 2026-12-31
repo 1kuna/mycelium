@@ -96,10 +96,11 @@ type copyList struct {
 	unindexed []contract.FileRef // on the share under no index row
 	rowless   []contract.FileRef // the same, after a try at giving them one failed
 
-	scanned    bool
-	state      string
-	reason     atomic.Pointer[string]
-	lastCopied time.Time
+	scanned       bool
+	state         string
+	reason        atomic.Pointer[string]
+	lastCopied    time.Time
+	comparisonDue time.Time
 
 	proven provenCopies
 
@@ -386,17 +387,40 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 			l.nextScan = now.Add(time.Minute)
 		}
 	}
-	if err := c.copyMissing(ctx, root, paused); err != nil {
+	moreCopies, err := c.copyMissing(ctx, root, paused, c.clock.Now().Add(time.Minute))
+	if err != nil {
 		return false, err
 	}
 	if !c.clock.Now().Before(l.nextScan) {
 		return true, nil
 	}
-	if len(l.unindexed) > 0 && !l.indexBusy {
-		return true, c.adoptNext(ctx, root, paused)
+	var checked bool
+	if !moreCopies {
+		if len(l.unindexed) > 0 && !l.indexBusy {
+			checked, err = true, c.adoptNext(ctx, root, paused)
+		} else if file, found := c.nextUnchecked(); found {
+			checked, err = true, c.checkCopy(ctx, root, file, paused)
+		}
 	}
-	if file, found := c.nextUnchecked(); found {
-		return true, c.checkCopy(ctx, root, file, paused)
+	if err != nil {
+		return false, err
+	}
+	// Give replication and routine cleanup a minute each, finishing the
+	// file already in progress. Between turns, run the normal driver.
+	now := c.clock.Now()
+	if !now.Before(l.nextScan) {
+		return true, nil
+	}
+	until := now.Add(time.Minute)
+	if l.nextScan.Before(until) {
+		until = l.nextScan
+	}
+	moreRoom, err := c.makeRoom(ctx, root, paused, until, true)
+	if err != nil {
+		return false, err
+	}
+	if moreCopies || checked || moreRoom {
+		return true, nil
 	}
 	l.mu.Lock()
 	held := len(l.held)
@@ -446,49 +470,54 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	l.backlog, l.held = append(l.held, l.backlog...), nil
 	l.unindexed, l.rowless = append(l.unindexed, ready...), rowless
 	l.mu.Unlock()
-	return c.makeRoom(ctx, root, paused, time.Time{})
+	_, err := c.makeRoom(ctx, root, paused, time.Time{}, false)
+	return err
 }
 
-// Only mid-transfer checks have a deadline. Between copies the driver
-// makes room and prepares new copies without a time budget.
-func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time) error {
+func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time, routine bool) (bool, error) {
 	l := &c.copies
-	count, bytes, err := c.demote(ctx, paused, until)
+	count, bytes, err := c.demote(ctx, paused, until, routine)
+	if errors.Is(err, errColdPressure) {
+		// The routine read has closed its local file before we get here.
+		n, more, pressureErr := c.demote(ctx, paused, time.Time{}, false)
+		count, bytes, err = count+n, bytes+more, pressureErr
+	}
 	if count > 0 {
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}
 	if c.ends(ctx, root, err) {
-		return err
+		return false, err
 	}
 	if l.roomTrouble = err; err != nil {
 		log.Printf("queue: could not make local room, trying again in a minute: %v", err)
 	}
-	return nil
+	return routine && err == nil && (count > 0 || !c.clock.Now().Before(until)), nil
 }
 
 // copyMissing gives every file without a copy one, making room even
 // during a copy: room for uploads comes before a backlog that can take hours.
-// It returns only errors that end the pass.
-func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool) error {
+// It reports when the driver should give copying another turn.
+func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool, until time.Time) (bool, error) {
 	l := &c.copies
 	for copied := false; ; copied = true {
 		if err := c.eachMinute(ctx, root, paused); err != nil {
-			return err
+			return false, err
 		}
 		if l.floor != nil && l.floor.atFloor() {
-			return nil // no file fits
+			return false, nil // no file fits
 		}
-		if copied && !c.clock.Now().Before(l.nextScan) {
-			return nil // new files may never stop coming, and the scan is due
+		now := c.clock.Now()
+		if copied && (!now.Before(l.nextScan) || !until.IsZero() && !now.Before(until)) {
+			return true, nil
 		}
 		file, ok := c.nextMissing()
 		if !ok {
-			return nil
+			return false, nil
 		}
 		l.report("copying", nil)
 		if err := ctx.Err(); err != nil || paused() {
 			l.hold(file)
-			return cmp.Or(err, errColdPaused)
+			return false, cmp.Or(err, errColdPaused)
 		}
 		prepared, err := c.saveOne(ctx, root, file, paused, c.background(ctx, root, paused, always))
 		var floor *nasFloorError
@@ -497,7 +526,7 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 			c.heard(file, false, nil)
 		case c.ends(ctx, root, err):
 			l.hold(file)
-			return err
+			return false, err
 		case errors.As(err, &floor):
 			l.floor = floor
 			c.heard(file, false, err)
@@ -629,17 +658,28 @@ func (l *copyList) next(want func(*fileCopies) bool, lists ...*[]storedFile) (st
 // readBack reads one file on the share whole. That can take long, so after
 // each MiB it lets new files and local headroom go first.
 func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile, paused func() bool) error {
-	t := newTurn(ctx, c.clock, nil, speed{rests: always})
-	defer t.end()
-	t.between = func() error {
+	at := c.background(ctx, root, paused, always)
+	room := at.restCheck
+	at.restCheck = func() error {
 		if paused() {
 			return interruption{errColdPaused}
 		}
-		if err := c.copyMissing(ctx, root, paused); err != nil {
+		if err := room(); err != nil {
 			return interruption{err}
 		}
 		return nil
 	}
+	at.between = func() error {
+		if paused() {
+			return interruption{errColdPaused}
+		}
+		if _, err := c.copyMissing(ctx, root, paused, time.Time{}); err != nil {
+			return interruption{err}
+		}
+		return nil
+	}
+	t := newTurn(ctx, c.clock, nil, at)
+	defer t.end()
 	_, err := c.readCopy(ctx, root, file, t)
 	return err
 }
@@ -854,6 +894,9 @@ func (c *ColdTier) scan(ctx context.Context, root *os.Root, paused func() bool) 
 		log.Printf("queue: %d copies failed since the last comparison", l.refusals)
 	}
 	l.scanned, l.landings, l.refusals, l.partial = true, true, 0, local == nil || hot.partial || cold.partial
+	if !l.partial {
+		l.comparisonDue = c.clock.Now().Add(2 * scanEvery)
+	}
 	keep := maps.Collect(maps.All(cold.files)) // with those that still lack a row
 	for key := range l.files {
 		keep[key] = nil
@@ -1097,13 +1140,6 @@ func (e indexError) Unwrap() error { return e.error }
 func (c *ColdTier) adopt(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool) error {
 	l := &c.copies
 	file := blobFile(ref)
-	owed, err := c.index.ReclaimPending(ref.SHA256)
-	if err != nil {
-		return indexError{err}
-	}
-	if owed {
-		return nil // expired: its removal is already ordered
-	}
 	info, err := c.shared(root, file)
 	if err != nil || info == nil {
 		return err
@@ -1138,11 +1174,6 @@ func (c *ColdTier) adopt(ctx context.Context, root *os.Root, ref contract.FileRe
 	if _, indexed, err := c.index.IndexedFile(ref.SHA256); err != nil {
 		return indexError{err}
 	} else if indexed {
-		return nil
-	}
-	if owed, err := c.index.ReclaimPending(ref.SHA256); err != nil {
-		return indexError{err}
-	} else if owed {
 		return nil
 	}
 	if damaged {
@@ -1181,7 +1212,19 @@ func (c *ColdTier) Health() contract.FileCopiesHealth {
 		}
 	}
 	scanned := l.scanned
+	overdue := !c.clock.Now().Before(l.comparisonDue)
 	l.mu.Unlock()
+	if overdue {
+		switch out.State {
+		case "", "starting", "ready":
+			out.State = "waiting"
+		}
+		reason := "file copy comparison is overdue"
+		if out.Reason != "" {
+			reason += ", " + out.Reason
+		}
+		out.Reason = reason
+	}
 	if !scanned {
 		if out.State == "" {
 			out.State = "starting"
@@ -1234,26 +1277,28 @@ type turn struct {
 
 // speed is how fast one copy goes.
 type speed struct {
-	between func() error  // other work to let in after each MiB
-	rests   func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
-	moved   *atomic.Int64 // when bytes last moved, for whoever waits for them
+	between   func() error  // other work to let in after each MiB
+	restCheck func() error  // check for headroom during long pacing rests
+	rests     func() bool   // false while uploads wait for the room this makes; nil for a copy a decision waits for
+	moved     *atomic.Int64 // when bytes last moved, for whoever waits for them
 }
 
 // Only the driver can run a room check. Concurrent errands never enter it.
 func (c *ColdTier) background(ctx context.Context, root *os.Root, paused func() bool, rests func() bool) speed {
 	// After each minute of copying, spend up to that much time making
-	// room, finishing the last file. No debt carries into the next copy.
+	// room under pressure, finishing the last file. No debt carries over.
 	since := c.clock.Now()
-	return speed{rests: rests, between: func() error {
+	check := func() error {
 		now := c.clock.Now()
 		copied := now.Sub(since)
 		if copied < time.Minute {
 			return nil
 		}
-		err := c.makeRoom(ctx, root, paused, now.Add(copied))
+		_, err := c.makeRoom(ctx, root, paused, now.Add(copied), false)
 		since = c.clock.Now()
 		return err
-	}}
+	}
+	return speed{rests: rests, between: check, restCheck: check}
 }
 
 func always() bool { return true }
@@ -1310,11 +1355,29 @@ func (t *turn) rest() error {
 		dropCached(t.src, t.read, t.bytes)
 	}
 	t.read += t.bytes
-	if rest := 2*t.busy - t.clock.Now().Sub(t.start); t.rests != nil && rest > 0 && t.rests() {
-		select {
-		case <-t.ctx.Done():
-			return t.ctx.Err()
-		case <-t.clock.After(rest):
+	if t.rests != nil && t.rests() {
+		until := t.start.Add(2 * t.busy)
+		for {
+			wait := until.Sub(t.clock.Now())
+			if wait <= 0 {
+				break
+			}
+			if t.restCheck != nil {
+				// The copy has already yielded its disk turn. Let an overdue
+				// room check run now, and recheck during a long wait.
+				if err := t.restCheck(); err != nil {
+					return err
+				}
+				wait = min(until.Sub(t.clock.Now()), time.Minute)
+				if wait <= 0 {
+					break
+				}
+			}
+			select {
+			case <-t.ctx.Done():
+				return t.ctx.Err()
+			case <-t.clock.After(wait):
+			}
 		}
 	}
 	if t.between != nil {

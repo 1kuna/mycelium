@@ -20,13 +20,15 @@ import (
 )
 
 // Status projects one View into the compact status document: counts,
-// MY-52's numbers, alerts, one row per machine, current and paused jobs, and
+// fleet metrics, alerts, one row per machine, current and paused jobs, and
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
-	return compactStatus(v, local, idleSpells(v), true)
+	out := compactStatus(v, local, idleSpells(v))
+	out.Jobs, out.Paused, _ = selectJobs(v, statusQuery{jobs: "active"})
+	return out
 }
 
-func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell, includeJobs bool) contract.CompactStatus {
+func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell) contract.CompactStatus {
 	out := contract.CompactStatus{Pipelines: pipelineStatus(v, ""), Now: v.At, Counts: map[string]int{}, Numbers: numbers(v, spells), Alerts: alerts(v, spells), Local: local}
 	for i := range v.Jobs {
 		j := &v.Jobs[i]
@@ -35,13 +37,6 @@ func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell
 		}
 		if !j.State.Terminal() {
 			out.Counts[countKey(j.State)]++
-			if includeJobs {
-				if j.State == contract.StatePaused {
-					out.Paused = append(out.Paused, compactJob(j))
-				} else {
-					out.Jobs = append(out.Jobs, compactJob(j))
-				}
-			}
 		}
 	}
 	for _, m := range v.Machines {
@@ -61,11 +56,6 @@ func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell
 				out.Hosts[m.ID+"/"+d] = "off: " + why
 			}
 		}
-	}
-	if includeJobs {
-		order := jobOrder(v)
-		sortJobs(out.Jobs, order)
-		sortJobs(out.Paused, order)
 	}
 	slices.SortFunc(out.Replicas, func(a, b contract.ReplicaDevice) int {
 		return cmp.Or(cmp.Compare(a.Parent, b.Parent), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Device, b.Device))
@@ -144,20 +134,11 @@ func jobOrder(v contract.View) func(string, string) int {
 	}
 }
 
-func sortJobs(js []contract.CompactJob, order func(string, string) int) {
-	slices.SortStableFunc(js, func(a, b contract.CompactJob) int {
-		if c := cmp.Compare(rankState(a.State), rankState(b.State)); c != 0 {
-			return c
-		}
-		return order(a.ID, b.ID)
-	})
-}
-
 func rankState(s contract.JobState) int {
 	return slices.Index([]contract.JobState{contract.StateRunning, contract.StateStopping, contract.StateQueued, contract.StatePaused}, s)
 }
 
-func compactJob(j *contract.Job) contract.CompactJob {
+func compactJob(j *contract.Job, now time.Time) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
 		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine,
@@ -170,19 +151,22 @@ func compactJob(j *contract.Job) contract.CompactJob {
 	case j.State.Terminal():
 		c.Since, c.Reason, c.Next = j.FinishedAt, j.Reason, j.Next
 		return c
+	case j.State == contract.StateQueued || j.State == contract.StatePaused:
+		since := j.WaitingSince
+		if since.IsZero() {
+			since = j.Queued
+		}
+		c.Since = &since
 	case j.StartedAt != nil:
 		c.Since = j.StartedAt
 	case j.AssignedAt != nil:
 		c.Since = j.AssignedAt
-	case !j.WaitingSince.IsZero():
-		since := j.WaitingSince
-		c.Since = &since
 	default:
 		since := j.Queued
 		c.Since = &since
 	}
 	if j.Hold != nil {
-		c.Reason, c.Next = j.Hold.Summary(), j.Hold.Next
+		c.Reason, c.Next = j.Hold.SummaryAt(now), j.Hold.Next
 	} else if j.Stall != nil {
 		c.Reason, c.Next = j.Stall.String(), j.Stall.Action(j.ID)
 	} else if j.State != contract.StateRunning || j.StartedAt == nil {
@@ -224,7 +208,7 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	case !m.Fresh:
 		c.State = "unknown"
 		detail = append(detail, "no report yet")
-	case m.Sample.Owner.Personal && !m.Lending:
+	case c.Personal && !m.Lending:
 		c.State = "not lending"
 	case len(m.Running) > 0:
 		c.State = "busy"
@@ -286,7 +270,7 @@ func headline(v contract.View, s contract.CompactStatus) string {
 				return "attention: unused capacity for job " + j.ID + "; next: " + j.VariantAdvice[0]
 			}
 			if h := j.Hold; h != nil && h.Owner != contract.OwnerMycelium {
-				return "attention: job " + j.ID + " " + h.Summary() + "; next: " + h.Next
+				return "attention: job " + j.ID + " " + h.SummaryAt(v.At) + "; next: " + h.Next
 			}
 		}
 	}
@@ -313,6 +297,8 @@ func alertNext(a contract.Alert) string {
 		return "install the queue's release on " + a.Machine
 	case contract.AlertPlannerFailed:
 		return "read the crash in the queue's log; the queue plans again on its own once the cause is gone"
+	case contract.AlertMemoryUnreadable:
+		return "check that the worker on " + a.Machine + " can read the RAM counters in /proc/meminfo"
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":
@@ -325,11 +311,10 @@ func alertNext(a contract.Alert) string {
 	return "myce status --sections health"
 }
 
-// ---- MY-52's numbers --------------------------------------------------------
+// ---- fleet metrics --------------------------------------------------------
 
 // busyWindow is the span of device time the GPU share covers: the queue
-// keeps finished jobs' records for its file retention (72 h by default,
-// MY-47), so this is the longest span whose attempts the view still holds.
+// keeps finished jobs' records for its file retention (72 h by default), so this is the longest span whose attempts the view still holds.
 const busyWindow = 72 * time.Hour
 
 func numbers(v contract.View, spells []spell) contract.FleetNumbers {
@@ -434,7 +419,7 @@ func idleSpells(v contract.View) []spell {
 	return out
 }
 
-// busyShare is MY-52's third number over busyWindow: device time busy with
+// busyShare is GPU utilization over busyWindow: device time busy with
 // non-production attempts over device time production didn't use.
 func busyShare(v contract.View) float64 {
 	from := v.At.Add(-busyWindow)
@@ -689,21 +674,16 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 		o.since = v.At.Add(-o.sinceAge)
 	}
 	spells := idleSpells(v)
-	filtered := o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != ""
-	doc := statusDoc{CompactStatus: compactStatus(v, s.o.Local, spells, !filtered)}
+	doc := statusDoc{CompactStatus: compactStatus(v, s.o.Local, spells)}
 	doc.Release = s.o.Release
 	if o.project != "" {
 		doc.Pipelines = pipelineStatus(v, o.project)
 	}
-	page := &jobsPage{Mode: o.jobs, Total: len(doc.Jobs) + len(doc.Paused)}
-	if filtered {
-		doc.Jobs, doc.Paused, page = selectJobs(v, o)
-	}
+	doc.Jobs, doc.Paused, doc.JobsPage = selectJobs(v, o)
 	if !o.wants("jobs") {
 		doc.Jobs, doc.Paused = nil, nil
 	}
-	page.Returned = len(doc.Jobs) + len(doc.Paused)
-	doc.JobsPage = page
+	doc.JobsPage.Returned = len(doc.Jobs) + len(doc.Paused)
 	if !o.wants("machines", "storage") {
 		doc.Machines, doc.Hosts = nil, nil
 	}
@@ -790,8 +770,8 @@ func (s *idleSlot) explain(v *contract.View, j *contract.Job) {
 	}
 }
 
-// selectJobs pages the view's jobs for jobs=, project=, since=, limit= and
-// before= (newest first; before is the last ID of the previous page).
+// selectJobs orders active jobs by state and planner rank, and history by
+// submission time. Only rows on the chosen page are projected.
 func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.CompactJob, page *jobsPage) {
 	page = &jobsPage{Mode: o.jobs}
 	var picked []*contract.Job
@@ -825,9 +805,9 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 	}
 	for _, j := range picked {
 		if j.State == contract.StatePaused {
-			paused = append(paused, compactJob(j))
+			paused = append(paused, compactJob(j, v.At))
 		} else {
-			jobs = append(jobs, compactJob(j))
+			jobs = append(jobs, compactJob(j, v.At))
 		}
 	}
 	return jobs, paused, page
@@ -869,6 +849,7 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Add("Vary", "Accept-Encoding")
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
 		w.Header().Set("Content-Encoding", "gzip")
 		z := statusGzipWriters.Get().(*gzip.Writer)

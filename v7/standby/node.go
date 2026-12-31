@@ -58,7 +58,7 @@ type Config struct {
 	// Lacks says what this machine is missing to run the queue in file, if
 	// anything. Another member then leads.
 	Lacks func(file string) error
-	// Key returns the key to the copies, if this machine has it.
+	// Key returns the key to the copies, if this machine keeps it on disk.
 	Key func() string
 	// Silence is how long a leader may be unheard before others elect one.
 	Silence time.Duration
@@ -95,6 +95,9 @@ type Node struct {
 	file   *pageFile
 	logs   *raftLog
 	stop   context.CancelFunc
+	disk   sync.WaitGroup
+	beatMu sync.Mutex // orders heartbeat registration with shutdown
+	beats  sync.WaitGroup
 
 	queue chan store.Pages // committed, not yet in the log
 	mu    sync.Mutex
@@ -107,7 +110,6 @@ type Node struct {
 	failed  chan struct{}
 	traffic Traffic
 
-	named   sync.Map // ServerID -> bool: asks for votes under its own name (#4178)
 	trans   raft.Transport
 	asks    asks
 	link    *link        // nil in the lab
@@ -249,9 +251,8 @@ func Start(c Config) (*Node, error) {
 	if t, ok := trans.(transport); ok {
 		go t.hear(ctx)
 	}
-	go n.follow(ctx)
-	go n.prove(ctx)
-	go n.prepare(ctx)
+	n.disk.Go(func() { n.follow(ctx) })
+	n.disk.Go(func() { n.prove(ctx) })
 	if n.link != nil {
 		go n.link.giveKey(n.Servers, c.Key)
 	}
@@ -278,12 +279,28 @@ func (t transport) Consumer() <-chan raft.RPC { return t.asked }
 
 func (t transport) SetHeartbeatHandler(do func(raft.RPC)) {
 	t.NetworkTransport.SetHeartbeatHandler(func(ask raft.RPC) {
-		if err := t.n.refuses(ask.Command); err != nil {
-			ask.Respond(nil, err)
-			return
-		}
-		do(ask)
+		t.heartbeat(ask, do)
 	})
+}
+
+func (t transport) heartbeat(ask raft.RPC, do func(raft.RPC)) {
+	n := t.n
+	n.beatMu.Lock()
+	select {
+	case <-n.failed:
+		n.beatMu.Unlock()
+		ask.Respond(nil, raft.ErrRaftShutdown)
+		return
+	default:
+		n.beats.Add(1)
+		n.beatMu.Unlock()
+	}
+	defer n.beats.Done()
+	if err := n.refuses(ask.Command); err != nil {
+		ask.Respond(nil, err)
+		return
+	}
+	do(ask)
 }
 
 func (t transport) hear(ctx context.Context) {
@@ -398,8 +415,7 @@ func (c *Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err err
 		return nil, nil, nil, err
 	}
 	f = &pageFile{queue: c.Queue}
-	dir := c.Queue.Dir()
-	starts = &baseStore{queue: c.Queue, live: f, room: func() bool { return roomToGrow(dir, 0) }}
+	starts = &baseStore{queue: c.Queue, live: f, room: func() bool { return logHasRoom(c.Queue.Dir()) }}
 	if logs, err = openLog(c.Queue); err != nil {
 		return nil, nil, nil, damaged(err)
 	}
@@ -694,22 +710,14 @@ func (t tries) rests() bool { return t.Failed > 0 && time.Since(t.At) <= homeAft
 func (n *Node) Ready() bool {
 	n.file.mu.Lock()
 	size := uint64(len(n.file.sums)) * uint64(n.file.pageSize)
-	ready := n.file.prep != nil && n.file.prep.state == "ready"
 	n.file.mu.Unlock()
-	if size == 0 {
-		return false
-	}
-	if ready {
-		size = 0
-	}
-	return store.RoomFor(size+spareRoom, n.cfg.Queue.Copy("")) == nil && !n.cfg.tries().rests()
+	return size > 0 && store.RoomFor(size+spareRoom, n.cfg.Queue.Copy("")) == nil && !n.cfg.tries().rests()
 }
 
 // Report is what this machine tells the leader of itself.
 func (n *Node) Report() Report {
 	at := n.file.at()
-	state, written := n.file.preparation()
-	return Report{Preparation: state, PreparedBytes: written, ID: string(n.ID()), Applied: n.Raft.AppliedIndex(), Ready: n.Ready(), Now: time.Now(), At: at.index, Digest: at.digest, Bad: n.bad.Load()}
+	return Report{ID: string(n.ID()), Applied: n.Raft.AppliedIndex(), Ready: n.Ready(), Now: time.Now(), At: at.index, Digest: at.digest, Bad: n.bad.Load()}
 }
 
 var errDiffers = fmt.Errorf("%w: it differs from the one of the computer that runs the queue. Was this computer's disk put back to an earlier state?", store.ErrCorrupt)
@@ -1354,10 +1362,7 @@ func (n *Node) Alone() bool { return n.alone() }
 
 // Leave ends the member. The caller keeps the claim.
 func (n *Node) Leave() error {
-	ended, err := n.end()
-	if err == nil && !ended {
-		err = errors.New("standby: the log did not close")
-	}
+	_, err := n.end()
 	return err
 }
 
@@ -1374,14 +1379,23 @@ func (n *Node) end() (bool, error) {
 	n.stop()
 	n.fail(errors.New("closed"))
 	ended := make(chan error, 1)
-	go func() { ended <- n.Raft.Shutdown().Error() }()
+	go func() {
+		// Raft does not join transport heartbeats, which can write the term.
+		// Closing failed prevents new callbacks from reaching Raft.
+		n.beatMu.Lock()
+		n.beatMu.Unlock()
+		n.beats.Wait()
+		err := n.Raft.Shutdown().Error()
+		n.disk.Wait()
+		ended <- err
+	}()
 	select {
 	case err := <-ended:
 		return true, errors.Join(err, n.logs.Close(), n.file.close())
 	case <-time.After(time.Second):
-		// Raft still waits for a machine it can't reach. The process ends now,
-		// as in a power cut, which the log and the file are made for.
-		return false, nil
+		// Raft or disk work is still stuck. Keep the claim until the
+		// process exits, as in a power cut.
+		return false, errors.New("standby: shutdown did not finish")
 	}
 }
 

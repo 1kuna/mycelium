@@ -129,7 +129,7 @@ func (c *Cache) servePixi(ctx context.Context, r contract.EnvironmentRecipe, rec
 	plan.fallback = fallback
 	key := hash("pixi-archives:" + RecipeKey(r))
 	if err := record(key); err == nil {
-		lock, server, err := c.serveWheels(files.WithBackground(ctx), c.root, key, "", c.wheelRoom(r.BuildDisk(nil)), plan, nil)
+		lock, server, err := c.serveWheels(files.WithBackground(ctx), c.root, key, "", c.wheelRoom(r.BuildDisk(nil)), plan, nil, false)
 		if err == nil {
 			return lock, server, nil
 		}

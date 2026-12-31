@@ -3,11 +3,11 @@ package core
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -157,9 +157,6 @@ func (b *fakeBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, error
 	defer b.mu.Unlock()
 	return b.have[ref.SHA256], nil
 }
-func (b *fakeBlobs) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (bool, error) {
-	return b.Stat(ctx, ref)
-}
 func (b *fakeBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
 	return nil, errors.New("not used")
 }
@@ -180,7 +177,18 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	return envFromDB(t, filepath.Join(t.TempDir(), "queue.db"))
+	// These queues have many almost-empty tables. Smaller pages also
+	// shrink every WAL frame. Persist the page size before Open starts WAL.
+	file := filepath.Join(t.TempDir(), "queue.db")
+	db, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("PRAGMA page_size=1024; VACUUM")
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return envFromDB(t, file)
 }
 
 func envFromDB(t *testing.T, path string) *env {
@@ -330,13 +338,6 @@ func register(e contract.Extension) (contract.Extension, error) {
 	sum := sha256.Sum256(data)
 	e.Digest = hex.EncodeToString(sum[:])
 	return e, nil
-}
-
-// pieceFiles is what one piece of a fan-out receives.
-func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
-	common, own := splitFiles(files)
-	maps.Copy(common, own[key])
-	return common
 }
 
 // buildOn is the recipe p would have machine set up first, or nil.

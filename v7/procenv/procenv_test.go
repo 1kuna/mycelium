@@ -7,7 +7,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Security invariant (MY-23): the job environment never holds the fleet's
+// Security invariant: the job environment never holds the fleet's
 // variables or a credentialed proxy from the worker, whatever run.env or
 // the environment's activation say.
 func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
@@ -47,6 +47,7 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 		"MYCE_CHECKPOINT_PROTOCOL": contract.CheckpointProtocolFiles, "MYCE_PLATFORM": "cuda", "MYCE_DEVICE": "cuda:0",
 		"MYCE_GPU_COUNT": "2", "MYCE_MACHINE": "node-a", "MYCE_CPUS": "3", "MYCE_MEMORY_LIMIT_BYTES": "1073741824",
 		"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "3", "TMPDIR": dirs.Tmp, "MYCE_SCRATCH_DIR": dirs.Scratch,
+		"MYCE_WORK_DIR":        dirs.Work,
 		"MYCE_INPUT_CORPUS-V2": "/cache/trees/x", "TMP": dirs.Tmp, "TEMP": dirs.Tmp, "MYCE_DEVICES": "2,5",
 		"MYCE_PROGRESS_FILE":  "/state/j-2/progress.json",
 		"MYCE_EXTENSION_NAME": "stage", "MYCE_EXTENSION_VERSION": "3", "MYCE_WORK": "extension:stage",

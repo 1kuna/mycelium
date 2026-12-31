@@ -178,6 +178,9 @@ func (stage *PipelineStage) residentSpec(parent *Spec, field string) (Spec, erro
 	s := stage.Job
 	s.Project, s.Priority, s.Class, s.JobPriority = parent.Project, parent.Priority, parent.Class, parent.JobPriority
 	err := s.FoldAdvanced(nil)
+	if parent.Logs == "none" {
+		s.Logs = "none"
+	}
 	s.Name = parent.Name + "/" + stage.Name
 	s.AuthoringOrigin = "pipeline_replica"
 	s.Preemptible = true
@@ -281,6 +284,7 @@ type PipelineSettlement struct {
 	Outputs   FileManifest   `json:"outputs,omitempty"`
 	Error     string         `json:"error,omitempty"`
 	Abandoned bool           `json:"abandoned,omitempty"`
+	Custody   bool           `json:"custody,omitempty"` // take custody before the separate scoped deletion receipt
 	DeletedAt time.Time      `json:"deleted_at"`
 	Timing    PipelineTiming `json:"timing,omitzero"`
 }

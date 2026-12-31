@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -30,18 +31,28 @@ var authoredHash = regexp.MustCompile(`--hash=sha256:([a-fA-F0-9]{64})`)
 
 // pinnedInstall is one installation of pinned wheels into a clean venv.
 type pinnedInstall struct {
-	recipe  contract.EnvironmentRecipe
-	dir     string // holds the lock file, the installer's working directory
-	scratch string // worker-owned, on the wheel cache's volume
-	python  string
-	env     map[string]string
-	cache   string // uv cache for the served wheels; empty keeps env's
-	unsized uint64 // bytes to reserve for a wheel of unknown length
-	logs    io.Writer
-	run     func(env map[string]string, args ...string) error
-	budget  *wheelBudget // reserves an archive, and what it unpacks to before uv gets it
-	partial bool         // leaves out packages with no wheel, which the caller installs
-	built   *sourceWheels
+	recipe        contract.EnvironmentRecipe
+	dir           string // holds the lock file, the installer's working directory
+	scratch       string // worker-owned, on the wheel cache's volume
+	python        string
+	env           map[string]string
+	cache         string // uv cache for the served wheels; empty keeps env's
+	unsized       uint64 // bytes to reserve for a wheel of unknown length
+	logs          io.Writer
+	run           func(env map[string]string, args ...string) error
+	budget        *wheelBudget // reserves an archive, and what it unpacks to before uv gets it
+	partial       bool         // leaves out packages with no wheel, which the caller installs
+	built         *sourceWheels
+	reserveSource func(path string, bytes uint64) (func(), error)
+}
+
+var (
+	requirementName   = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*)(\[[^\]]*\])?\s*(==|@)\s*(\S+)\s*(;.*)?$`)
+	requirementHashes = regexp.MustCompile(`(?:[ \t]+--hash(?:=|[ \t]+)[a-zA-Z0-9]+:[a-fA-F0-9]+)+$`)
+)
+
+func withoutHashes(line string) string {
+	return requirementHashes.ReplaceAllString(line, "")
 }
 
 // syncPinnedWheels installs registry pins from archives the worker keeps.
@@ -125,7 +136,7 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if in.budget != nil {
 		room, admit = in.budget.room, in.budget.admit
 	}
-	lock, server, err := wheels.serveWheels(fetch, in.scratch, r.Key, "", room, plan, admit)
+	lock, server, err := wheels.serveWheels(fetch, in.scratch, r.Key, "", room, plan, admit, !req.PrivateOutput)
 	if err != nil {
 		return false, err
 	}
@@ -174,12 +185,13 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 type sourceWheels struct {
 	plan     []byte
 	wheels   []namedWheel
-	compiled bool // one holds native code
+	markers  map[string]string // platform selections from a frozen export
+	compiled bool              // one holds native code
 }
 
 type namedWheel struct {
-	name, version string
-	wheel         directWheel
+	name, version, marker string
+	wheel                 directWheel
 }
 
 // planLinks takes the wheels out of requirements that need no plan: a link with
@@ -199,7 +211,7 @@ func planLinks(dir, requirements string) (links []namedWheel, rest, toPlan strin
 		if linked && len(digests) == 1 && named[name] == 1 && !strings.Contains(line, ";") {
 			wheel, err := publicWheel(source, digests[0])
 			if parts := strings.Split(wheel.filename, "-"); err == nil && len(parts) >= 5 && normalizedPackage(parts[0]) == name {
-				links = append(links, namedWheel{name, parts[1], wheel})
+				links = append(links, namedWheel{name: name, version: parts[1], wheel: wheel})
 				continue
 			}
 		}
@@ -270,33 +282,115 @@ func buildSourceWheels(ctx context.Context, in pinnedInstall) (*sourceWheels, er
 	if err := in.run(in.env, "pip", "install", "--no-deps", "--python", in.python, "-r", sources); err != nil {
 		return nil, err
 	}
+	return collectSourceWheels(ctx, in, out, versions)
+}
+
+// buildLockedSourceWheels uses uv's frozen resolution for source packages
+// while keeping registry wheels out of the bounded build volume.
+func buildLockedSourceWheels(ctx context.Context, in pinnedInstall) (*sourceWheels, error) {
+	if err := in.run(in.env, "export", "--offline", "--frozen", "--no-dev", "--no-emit-project",
+		"--format", wheelPlanFile, "-o", wheelPlanFile); err != nil {
+		if ctx.Err() != nil || !IsInstallerExit(err) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	data, err := confine.ReadFile(in.dir, wheelPlanFile, contract.RequestBodyLimit)
+	if err != nil {
+		return nil, err
+	}
+	var plan struct {
+		Packages []map[string]any `toml:"packages"`
+	}
+	if toml.Unmarshal(data, &plan) != nil {
+		return nil, nil
+	}
+	versions := make(map[string]string)
+	out := &sourceWheels{plan: data, markers: make(map[string]string)}
+	seen := make(map[string]bool)
+	args := []string{"sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", in.recipe.Python}
+	for _, pkg := range plan.Packages {
+		name, _ := pkg["name"].(string)
+		version, _ := pkg["version"].(string)
+		name = normalizedPackage(name)
+		// An export may contain multiple versions behind platform markers.
+		// A name-wide exclusion would skip the source variant too.
+		if seen[name] || name == "" || version == "" {
+			return nil, nil
+		}
+		seen[name] = true
+		if hasWheel(pkg) {
+			args = append(args, "--no-install-package", name)
+		} else {
+			versions[name] = version
+			if marker, marked := pkg["marker"]; marked {
+				value, ok := marker.(string)
+				if !ok || value == "" {
+					return nil, nil
+				}
+				out.markers[name] = value
+			}
+		}
+	}
+	if len(versions) == 0 || len(versions) == len(seen) {
+		return nil, nil
+	}
+	fmt.Fprintf(in.logs, "environment %s: building %d packages that have no wheel\n", short(in.recipe.Key), len(versions))
+	if err := in.run(in.env, args...); err != nil {
+		if ctx.Err() != nil || !IsInstallerExit(err) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return collectSourceWheels(ctx, in, out, versions)
+}
+
+func collectSourceWheels(ctx context.Context, in pinnedInstall, out *sourceWheels, versions map[string]string) (result *sourceWheels, err error) {
 	cache := in.env["UV_CACHE_DIR"]
 	found, err := wheelsBuiltHere(ctx, cache)
 	if err != nil {
 		return nil, err
+	}
+	matched := make(map[string]string, len(versions))
+	for _, rel := range found {
+		name, rest, _ := strings.Cut(filepath.Base(rel), "-")
+		builtVersion, _, _ := strings.Cut(rest, "-")
+		name = normalizedPackage(name)
+		version, ok := versions[name]
+		if !ok || builtVersion != version {
+			continue // built to build another
+		}
+		if matched[name] != "" {
+			return nil, nil // a build dependency produced another wheel for this pin
+		}
+		matched[name] = rel
+	}
+	if len(matched) != len(versions) {
+		return nil, nil
 	}
 	out.compiled = compiledHere(found)
 	dir := filepath.Join(in.scratch, "source-wheels")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return nil, err
 	}
-	for _, rel := range found {
-		name, _, _ := strings.Cut(filepath.Base(rel), "-")
-		name = normalizedPackage(name)
-		version, ok := versions[name]
-		if !ok {
-			continue // built to build another
+	defer func() {
+		if result == nil {
+			err = errors.Join(err, os.RemoveAll(dir))
 		}
-		digest, err := copyBuiltWheel(ctx, cache, rel, dir)
+	}()
+	for _, name := range slices.Sorted(maps.Keys(matched)) {
+		rel := matched[name]
+		dest := filepath.Join(dir, filepath.Base(rel))
+		digest, err := copyBuiltWheel(ctx, cache, rel, dest, in.reserveSource)
+		if errors.Is(err, files.ErrNoRoom) || errors.Is(err, syscall.ENOSPC) {
+			fmt.Fprintf(in.logs, "environment %s: keeping source wheels on the build volume because the worker has no room to copy them\n", short(in.recipe.Key))
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}
-		delete(versions, name)
-		out.wheels = append(out.wheels, namedWheel{name, version, directWheel{filename: filepath.Base(rel), digest: digest,
-			local: filepath.Join(dir, filepath.Base(rel))}})
-	}
-	if len(versions) != 0 {
-		return nil, nil
+		out.wheels = append(out.wheels, namedWheel{name: name, version: versions[name], marker: out.markers[name],
+			wheel: directWheel{filename: filepath.Base(rel), digest: digest, local: dest}})
 	}
 	return out, nil
 }
@@ -333,19 +427,33 @@ func compiledHere(wheels []string) bool {
 	return slices.ContainsFunc(wheels, func(name string) bool { return !strings.HasSuffix(name, "-none-any.whl") })
 }
 
-func copyBuiltWheel(ctx context.Context, cache, rel, dir string) (digest string, err error) {
+func copyBuiltWheel(ctx context.Context, cache, rel, dest string, reserve func(string, uint64) (func(), error)) (digest string, err error) {
 	from, err := confine.Open(cache, rel)
 	if err != nil {
 		return "", err
 	}
 	defer from.Close()
-	to, err := os.OpenFile(filepath.Join(dir, filepath.Base(rel)), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	info, err := from.Stat()
+	if err != nil {
+		return "", err
+	}
+	size := info.Size()
+	if reserve != nil {
+		release, err := reserve(dest, allocationBytes(uint64(size)))
+		if err != nil {
+			return "", err
+		}
+		defer release()
+	}
+	to, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return "", err
 	}
 	defer func() { err = errors.Join(err, to.Close()) }()
 	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(to, h), contextReader{ctx, from})
+	// Streaming a sparse wheel allocates its logical size on the worker's
+	// disk. A changing input cannot grow the copy past the reserved bytes.
+	_, err = io.CopyN(io.MultiWriter(to, h), contextReader{ctx, from}, size)
 	return hex.EncodeToString(h.Sum(nil)), err
 }
 
@@ -357,22 +465,45 @@ func (c *Cache) keepsWheels(req contract.EnvRequest) bool {
 
 var errNoUnpackRoom = errors.New("no room to unpack the environment")
 
+// wheelHardlinks tests the mounts uv will use. Matching filesystem device
+// numbers alone do not allow links across separate mounts.
+func wheelHardlinks(env map[string]string) bool {
+	if env["UV_LINK_MODE"] != "hardlink" {
+		return false
+	}
+	cache := env["UV_CACHE_DIR"]
+	if err := os.MkdirAll(cache, 0700); err != nil {
+		return false
+	}
+	probe, err := os.CreateTemp(cache, ".myce-link-")
+	if err != nil {
+		return false
+	}
+	defer os.Remove(probe.Name())
+	if err := probe.Close(); err != nil {
+		return false
+	}
+	link := filepath.Join(env["UV_PROJECT_ENVIRONMENT"], filepath.Base(probe.Name()))
+	return os.Link(probe.Name(), link) == nil && os.Remove(link) == nil
+}
+
 // wheelBudget is the disk reservation of an install on the worker's own disk.
 // Each kept archive takes its part of the reservation along into the cache.
 // The rest covers what uv writes, and grows when an archive needs more.
 type wheelBudget struct {
-	mu      sync.Mutex
-	hold    contract.DiskReservation
-	path    string // of the hold's write that grows
-	write   context.Context
-	grew    func(held uint64)
-	unsized uint64 // for an archive of unknown length
-	held    uint64 // for uv, written or not
-	total   uint64 // the most uv writes for the archives admitted so far
-	charged uint64 // of held, on disk already
-	written func() uint64
-	least   uint64 // the payload of those archives
-	kept    uint64 // archives, which a build without them could evict
+	hardlinks bool // uv can link the unpack cache into the venv
+	mu        sync.Mutex
+	hold      contract.DiskReservation
+	path      string // of the hold's write that grows
+	write     context.Context
+	grew      func(held uint64)
+	unsized   uint64 // for an archive of unknown length
+	held      uint64 // for uv, written or not
+	total     uint64 // the most uv writes for the archives admitted so far
+	charged   uint64 // of held, on disk already
+	written   func() uint64
+	least     uint64 // the payload of those archives
+	kept      uint64 // archives, which a build without them could evict
 }
 
 func (b *wheelBudget) cover(ctx context.Context, bytes uint64) error {
@@ -417,8 +548,8 @@ func (b *wheelBudget) room(ctx context.Context, size int64) (contract.DiskReserv
 }
 
 // admit covers the most disk uv can take to install a wheel: the archive,
-// which uv saves first if it can't unpack the stream, and every file in it
-// with allocation and metadata overhead.
+// which uv saves first if it can't unpack the stream, and the unpacked
+// files in both the cache and venv if uv has to copy.
 func (b *wheelBudget) admit(archive *os.File, size int64) error {
 	wheel, err := zip.NewReader(archive, size)
 	if err != nil {
@@ -429,7 +560,11 @@ func (b *wheelBudget) admit(archive *os.File, size int64) error {
 	b.kept = contract.AddBytes(b.kept, uint64(size))
 	b.total = contract.AddBytes(b.total, uint64(size))
 	for _, file := range wheel.File {
-		b.total = contract.AddBytes(b.total, allocationBytes(file.UncompressedSize64))
+		bytes := allocationBytes(file.UncompressedSize64)
+		b.total = contract.AddBytes(b.total, bytes)
+		if !b.hardlinks {
+			b.total = contract.AddBytes(b.total, bytes)
+		}
 		b.least = contract.AddBytes(b.least, file.UncompressedSize64)
 	}
 	before := b.held

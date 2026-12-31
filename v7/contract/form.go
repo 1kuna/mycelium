@@ -24,10 +24,11 @@ type Form struct {
 }
 
 const (
-	FormGPU   = "gpu"   // rebuilt for the GPU that is there
-	FormGuest = "guest" // runs in the small Linux guest
-	FormFiles = "files" // its files, tools and environment follow it
-	FormAway  = "away"  // off its pinned machine, deleted after the run
+	FormCUDAOnMetal = "cuda-on-metal" // a project explicitly asked to translate
+	FormGPU         = "gpu"           // rebuilt for the GPU that is there
+	FormGuest       = "guest"         // runs in the small Linux guest
+	FormFiles       = "files"         // its files, tools and environment follow it
+	FormAway        = "away"          // off its pinned machine, deleted after the run
 )
 
 func (f *Form) key() string {
@@ -63,6 +64,9 @@ func (r RebuiltBy) Same(o RebuiltBy) bool {
 // Platforms are the GPU platform the form runs on and the one it was written for.
 func (r RebuiltBy) Platforms() (on, from string) {
 	on, from, _ = strings.Cut(r.Form, "/"+FormGPU+"-from-")
+	if from == "" {
+		on, from, _ = strings.Cut(r.Form, "/"+FormCUDAOnMetal+"-from-")
+	}
 	if parts := strings.Split(on, "/"); len(parts) > 2 {
 		on = parts[2]
 	}
@@ -200,20 +204,6 @@ func (f FormResult) Then(next FormResult, at time.Time) FormResult {
 		return f
 	}
 	return next
-}
-
-// FormBlocker says why a planner may not put a job on form v there, given what
-// is known about it; "" means it may.
-func (v Variant) FormBlocker(e Estimate) string {
-	switch {
-	case v.Form == nil:
-		return ""
-	case e.Refused != "":
-		return e.Refused
-	case v.Form.Check && e.FormLeft <= 0:
-		return "not yet shown to give the same answer there"
-	}
-	return ""
 }
 
 // Trial runs: the ordinary one, and one with rounding-sized noise that shows

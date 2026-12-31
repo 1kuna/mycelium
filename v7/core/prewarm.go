@@ -65,20 +65,22 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 		timed.BuildSeconds = &seconds
 		failure = &timed
 	}
+	build := q.plan.Build(m.ID, p.Key)
+	keep := build != nil && build.Logs
+	if !keep {
+		failure = failure.WithoutBuildOutput()
+	}
 	fault := &store.BuildFault{Cause: failure}
-	if failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil {
+	if keep && (failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil) {
 		fault.Log = fmt.Sprintf("mycelium: environment build failed%s (%s): %s\n", failure.BuildTiming(),
 			cmp.Or(failure.DetailCode, failure.Code), failure.Reason)
 	}
-	if output := c.PreparationLog; output != nil && output.PrepareID == p.ID {
+	if output := c.PreparationLog; keep && output != nil && output.PrepareID == p.ID {
 		fault.Log += output.Tail + "\n"
 	}
 	updated := *p
 	updated.Fault = fault
 	w.machine(m.ID).SetBuild(&updated)
-	if p.Form != nil {
-		w.rebuildFailed(m.ID, p.Form, failure, w.q.machineForms(m.ID)) // before the next plan, or it asks again
-	}
 }
 
 // settleBuilds clears each ended or failed receipt and applies a recorded
@@ -103,6 +105,7 @@ func (q *Queue) settleBuilds(w *txn) {
 
 func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 	if p.BuildElapsed > 0 {
+		q.machines[id].noteSetUp(p.Key, w.now)
 		// The plan retires this receipt once, even when several jobs
 		// share it or the successful check-in was delivered twice.
 		w.obs = append(w.obs, contract.Observation{Machine: id, At: w.now, Fingerprint: p.Fingerprint,
@@ -112,8 +115,6 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 	if p.Fault == nil || p.Form != nil || build == nil {
 		return
 	}
-	failure := p.Fault.Cause
-	fault := failure.LaunchFaultCode()
 	for _, jid := range build.Jobs {
 		j := w.jobOr(jid)
 		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
@@ -130,6 +131,11 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 				continue
 			}
 		}
+		failure := p.Fault.Cause
+		if j.Spec.Logs == "none" {
+			failure = failure.WithoutBuildOutput()
+		}
+		fault := failure.LaunchFaultCode()
 		logFailure := fault != "" || failure.Code == contract.CauseEnvironmentBuildFailed || failure.BuildSeconds != nil
 		if logFailure && j.Spec.Logs != "none" && p.Fault.Log != "" {
 			w.log(store.LogRow{Job: jid, At: w.now, Text: p.Fault.Log})
@@ -151,7 +157,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 				w.job(jid).Cause = failure
 				w.note(jid, detail+failure.BuildTiming())
 			} else {
-				q.retryEnvironmentBuild(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
+				q.retryEnvironmentBuild(w, w.job(jid), id, p.Key, q.variantsUsing(jid, id, p.Key), failure)
 			}
 		}
 	}
@@ -185,25 +191,6 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 			reply.ReleasePreparations = make(map[string]string)
 		}
 		reply.ReleasePreparations[key] = report.PrepareID
-	}
-}
-
-// keepRebuilds lets an environment being rebuilt for another GPU finish while
-// the plan asks for it or no waiting job could use the machine, though the
-// job it began for may have ended. Any other claim on the machine ends it.
-func (q *Queue) keepRebuilds(m *machine, c contract.Checkin, reply *contract.CheckinReply) {
-	for _, p := range m.rec.Preparations {
-		if p.Form == nil || c.Environments[p.Key].State != contract.EnvironmentBuilding {
-			continue
-		}
-		if q.plan.Build(m.rec.ID, p.Key) != nil || slices.Contains(q.plan.Quiet, m.rec.ID) {
-			delete(reply.ReleasePreparations, p.Key)
-			continue
-		}
-		if reply.ReleasePreparations == nil {
-			reply.ReleasePreparations = map[string]string{}
-		}
-		reply.ReleasePreparations[p.Key] = c.Environments[p.Key].PrepareID
 	}
 }
 
@@ -289,7 +276,7 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b
 	}
 	p := m.Build(r.Key)
 	if p == nil {
-		p = &store.Preparation{ID: newID(), Key: r.Key, Form: b.Form}
+		p = &store.Preparation{ID: newID(), Key: r.Key}
 		p.Fingerprint = m.Inventory.Fingerprint
 		if c.Sample.HasVolumeLedger() {
 			p.DiskBytes = r.BuildDisk(c.BuildStaging)

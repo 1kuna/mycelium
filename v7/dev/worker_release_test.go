@@ -90,7 +90,7 @@ func (f *releaseWorkers) build(file, source, version string) {
 }
 
 // installQueue installs bin as the queue on the busy worker's machine.
-func (f *releaseWorkers) installQueue(ctx context.Context, bin string) {
+func (f *releaseWorkers) installQueue(ctx context.Context, bin string, options ...string) {
 	f.t.Helper()
 	home := filepath.Join(f.root, "busy")
 	if f.queue == "" {
@@ -126,7 +126,7 @@ func (f *releaseWorkers) installQueue(ctx context.Context, bin string) {
 	}
 	// A root override, even of /, writes the files and leaves the service manager alone.
 	f.command(ctx, append(os.Environ(), "HOME="+home, "MYCE_TOKEN=test", "MYCE_QUEUE="), bin,
-		"install", "queue", "--root", "/", "--listen", "127.0.0.1:0", "--joining-listen", "")
+		append([]string{"install", "queue", "--root", "/", "--listen", "127.0.0.1:0", "--joining-listen", ""}, options...)...)
 }
 
 func (f *releaseWorkers) queueCmd(ctx context.Context) *exec.Cmd {

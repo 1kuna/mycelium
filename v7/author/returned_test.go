@@ -3,7 +3,9 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +55,37 @@ func TestUnpackManyHardLinks(t *testing.T) {
 	cmd.Env = append(os.Environ(), child+"="+archive)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestReturnFilesPreservesExitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, exit string
+		want       int
+	}{
+		{"exit 137", "exit 137", 137},
+		{"exit 143", "exit 143", 143},
+		{"signal delivered to wrapper", `kill -TERM "$PPID"`, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			script := "echo changed > report.txt; " + tc.exit
+			argv := returnFiles([]string{"sh", "-c", script}, nil, nil, nil)
+			cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...)
+			cmd.Dir = work
+			log, err := cmd.CombinedOutput()
+			if got := cmd.ProcessState.ExitCode(); got != tc.want {
+				t.Errorf("exit status %d, want %d: %v: %s", got, tc.want, err, log)
+			}
+			out := t.TempDir()
+			names, _, err := Unpack(filepath.Join(work, WrittenFiles), out)
+			if err != nil || !slices.Equal(names, []string{"report.txt"}) {
+				t.Fatalf("returned files %q: %v", names, err)
+			}
+			if data, err := os.ReadFile(filepath.Join(out, "report.txt")); err != nil || string(data) != "changed\n" {
+				t.Fatalf("report = %q: %v", data, err)
+			}
+		})
 	}
 }
 
@@ -211,5 +244,123 @@ sed '/dst.write(file/a\
 				t.Fatalf("returned %q, notices %q, log %q: %v", names, left, log, err)
 			}
 		})
+	}
+}
+
+func TestFailedReturnKeepsOriginal(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "answer")
+	if err := os.WriteFile(target, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A directory opens but cannot be copied. This fails after the destination
+	// has been opened, just like running out of space partway through a copy.
+	prior, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := put(t.TempDir(), target, prior, filepath.Join(dir, "pending")); err == nil {
+		t.Fatal("missing copy error")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "original" {
+		t.Fatalf("original after failed copy: %q, %v", got, err)
+	}
+}
+
+func TestReturnProtectsLateSave(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"result": "returned", "answer": "mine"})
+	target, source := filepath.Join(dir, "answer"), filepath.Join(dir, "result")
+	prior, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, map[string]string{"answer": "new save"})
+	for _, old := range []os.FileInfo{nil, prior} {
+		if err := put(source, target, old, filepath.Join(dir, "pending")); !errors.Is(err, fs.ErrExist) {
+			t.Fatalf("late save: %v", err)
+		}
+		if got, err := os.ReadFile(target); err != nil || string(got) != "new save" {
+			t.Fatalf("user file: %q %v", got, err)
+		}
+	}
+}
+
+func TestNewReturnWithoutExclusiveRename(t *testing.T) {
+	dir := t.TempDir()
+	from, to := filepath.Join(dir, "output"), filepath.Join(dir, "answer")
+	writeFiles(t, dir, map[string]string{"output": "complete"})
+	// No hard link operation is needed, even if the volume also rejects
+	// the no-replace rename flag with a permission error.
+	unsupported := func(string, string) error { return fs.ErrPermission }
+	if err := moveNew(from, to, unsupported); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(from); !os.IsNotExist(err) {
+		t.Fatalf("staging still linked: %v", err)
+	}
+	writeFiles(t, dir, map[string]string{"output": "late"})
+	if err := moveNew(from, to, unsupported); !errors.Is(err, fs.ErrExist) {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(to); err != nil || string(got) != "complete" {
+		t.Fatalf("saved file: %q %v", got, err)
+	}
+}
+
+func TestReturnStagingStaysOutOfInputs(t *testing.T) {
+	root, run := checkout(t, map[string]string{"tracked": "ok"})
+	const private = "data/.myce-put-1234"
+	const fixture = "data/.myce-put-expected/file"
+	writeFiles(t, root, map[string]string{private + "/.gitignore": putMarker, private + "/result": "partial", fixture: "keep"})
+	tree := strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))
+	n, err := nameFiles(t.Context(), root, tree, nil, nil, nil, []string{"data"}, false, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(n.inputs) != 1 || n.inputs[fixture] == "" {
+		t.Fatalf("input directory: %v", n.inputs)
+	}
+	var names []string
+	if err := walkDirectory(t.Context(), root, source{Directory: "data"}, func(name, _ string, _ os.FileInfo) error { names = append(names, name); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(names, []string{".myce-put-expected/file"}) {
+		t.Fatalf("directory snapshot: %v", names)
+	}
+	pending := filepath.Join(t.TempDir(), "put.pending")
+	for _, dir := range []string{filepath.Dir(fixture), private} {
+		if err := os.WriteFile(pending, []byte(filepath.Join(root, dir)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cleanReturnStaging(pending)
+	}
+	if _, err := os.Stat(filepath.Join(root, private)); !os.IsNotExist(err) {
+		t.Fatalf("stale result: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, fixture)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReturnCleanupFromAnotherDirectory(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(root, "put.pending")
+	t.Chdir(sub)
+	dir, err := startReturnStaging("answer", pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, map[string]string{"result": "unfinished"})
+	t.Chdir(root)
+	cleanReturnStaging(pending)
+	for _, name := range []string{dir, pending} {
+		if _, err := os.Stat(name); !os.IsNotExist(err) {
+			t.Errorf("left behind %s: %v", name, err)
+		}
 	}
 }

@@ -124,7 +124,42 @@ func (w *worker) freeCoresLocked(a *attempt, end time.Time) {
 		g.cores = a.reading.CPUSeconds / ran
 	}
 	w.gone = append(w.gone, g)
-	w.sample.FreeCPUs = min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.sample.CPUFrom, w.sample.CPUTo))
+	creditExit(&w.sample, min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.sample.CPUFrom, w.sample.CPUTo)))
+}
+
+// checkExitCPULocked takes a short CPU-only reading and coalesces exits during it.
+// Ordinary placement uses its measured idle time. Protected placements keep
+// the worker's existing immediately credited reading.
+func (w *worker) checkExitCPULocked() {
+	probe, ok := w.cfg.Prober.(contract.ExitCPUProber)
+	if !ok || w.ctx == nil || w.asleep {
+		return
+	}
+	w.exitCPUChecks = min(w.exitCPUChecks+1, 2)
+	if w.exitCPUChecks != 1 {
+		return
+	}
+	go func() {
+		interval, err := probe.CPUAfterExit(w.ctx)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.exitCPUChecks == 2 {
+			defer w.checkExitCPULocked()
+		}
+		w.exitCPUChecks = 0
+		last := w.sample.CPU
+		if err != nil || w.asleep || last == nil || !interval.At.After(last.At) {
+			return
+		}
+		cores := w.inventory.LogicalCPUs
+		before := w.sample.MeasuredCPUs(cores)
+		reading := *last
+		reading.AfterExit = &interval
+		w.sample.CPU = &reading
+		if w.sample.MeasuredCPUs(cores) != before {
+			w.poke()
+		}
+	}()
 }
 
 // freeGoneLocked does the same in a new reading, for the commands that ended
@@ -137,5 +172,14 @@ func (w *worker) freeGoneLocked(s *contract.Sample) {
 		free += g.during(s.CPUFrom, s.CPUTo)
 		return s.CPUFrom.IsZero() || !g.end.After(s.CPUFrom)
 	})
-	s.FreeCPUs = max(s.FreeCPUs, min(free, w.sample.FreeCPUs))
+	creditExit(s, max(s.FreeCPUs, min(free, w.sample.FreeCPUs)))
+}
+
+func creditExit(s *contract.Sample, free float64) {
+	if s.CPU != nil && free > s.FreeCPUs {
+		reading := *s.CPU
+		reading.ExitCredit += free - s.FreeCPUs
+		s.CPU = &reading // a check-in can still be encoding the old sample
+	}
+	s.FreeCPUs = free
 }

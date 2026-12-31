@@ -32,7 +32,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	runtime.RunChild()
+	runtime.RunTestChild()
 	os.Exit(testhost.Run(m))
 }
 
@@ -52,7 +52,7 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
-	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform", "unhashed pins beside a wheel link"} {
+	for _, kind := range []string{"registry", "git", "git-version", "direct", "bad hash", "multi-platform", "unhashed pins beside a wheel link"} {
 		t.Run(kind, func(t *testing.T) {
 			fixture := kind
 			if kind == "bad hash" || kind == "multi-platform" {
@@ -65,6 +65,10 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 				r = sourceLockFixture(t, fixture)
 			}
 			c.project.fixedStaging = 768 << 20
+			if kind == "git-version" {
+				r.Python = "3.11"
+				c.project.fixedStaging = 384 << 20
+			}
 			if kind == "bad hash" {
 				digest := []byte("49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491")
 				if !bytes.Contains(r.Files["uv.lock"], digest) {
@@ -119,6 +123,12 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 			}
 			c.Release(warm.Key)
 			python := filepath.Join(c.project.envDir(r.Key), "venv", "bin", "python")
+			if kind == "git-version" {
+				if out, err := exec.CommandContext(t.Context(), python, "-c", `from importlib.metadata import version; assert version("iniconfig") == "2.1.0"`).CombinedOutput(); err != nil {
+					t.Fatalf("published Git dependency: %v\n%s", err, out)
+				}
+				return
+			}
 			if out, err := exec.CommandContext(t.Context(), python, "-c", "import docopt").CombinedOutput(); err != nil {
 				t.Fatalf("published interpreter: %v\n%s", err, out)
 			}
@@ -888,13 +898,16 @@ func TestIsolatedBuildGrowthKeepsWaitingInputs(t *testing.T) {
 				return nil
 			}}
 			c := newCacheAt(root, sweep, runner, contract.SystemClock{})
-			_, _ = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
+			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
+			if tries != 1 || !IsInstallerExit(err) {
+				t.Fatalf("first installer ran %d times and returned %v, want its injected failure", tries, err)
+			}
 			if evicted() != (class == "production") {
 				t.Errorf("evicted=%t", evicted())
 			}
 			// The next try reserves more from the start.
 			c.recordBytes(r.Key, 2*first)
-			_, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
+			_, err = c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r, Share: contract.Share(class, "")}, io.Discard)
 			if class == "experiment" && (!errors.Is(err, files.ErrNoRoom) || evicted()) {
 				t.Errorf("a larger reservation evicted=%t: %v", evicted(), err)
 			}

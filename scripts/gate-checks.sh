@@ -38,6 +38,12 @@ if [[ $mode == quick && -z $selection ]]; then
   python3 scripts/gate-related.py "${2:-origin/main}" > "$selection"
 fi
 
+# Keep builds on scratch. Give test binaries ordinary storage for disk
+# identity and for the upper layers of nested workers' overlays.
+if [[ $OSTYPE == linux* && -n ${MYCE_JOB_ID:-} ]]; then
+  export GATE_TEST_TMPDIR=${MYCE_CHECKPOINT_DIR:?missing job checkpoint directory}
+fi
+
 # Isolate dev fixtures from installed config and credentials.
 for setting in ${!MYCE_@}; do
   unset "$setting"
@@ -69,7 +75,7 @@ release_linux_tests() {
   local files names
   IFS=, read -r -a files <<< "$2"
   names=$(go run scripts/gate-test-names.go "$1" "${files[@]}" | paste -sd '|' -) || return 1
-  release_tests -p=1 -run "^($names)$" "$1" | test_output "$1" --linux-files "$2"
+  release_tests -p=1 -run "^($names)$" "$1" | test_output "$1" --linux-tests "$2" "$names"
 }
 if [[ $mode == release ]]; then
   if [[ ${1:-} == --shard ]]; then

@@ -19,7 +19,7 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 		q.afterRelease(w, a.Ref.Job)
 		return
 	}
-	if j == nil || a.Stop != nil || j.CancelledAt != nil {
+	if j == nil || a.Stop != nil || j.CancelledAt != nil || j.Trial != nil {
 		// Settle the current job first, then record expiry so a peer offer
 		// can retire the lost machine's inventory even for an ordered stop.
 		q.endAttempt(w, a, q.stopOutcome(a), contactExpired, nil, nil)

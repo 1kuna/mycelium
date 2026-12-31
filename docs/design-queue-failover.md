@@ -1,7 +1,7 @@
 # The queue survives its own machine
 
 Design for [#1176](https://github.com/1kuna/mycelium/issues/1176) and
-[MY-40](DECISIONS.md#my-40), 2026-12-24. It replaces the replicated queue
+[queue survival](DECISIONS.md#queue-and-files), 2026-12-24. It replaces the replicated queue
 removed that day. [Build steps](#build-steps) says what is built. Everything
 stays off until it's configured.
 
@@ -77,7 +77,7 @@ everything.
 it ever confirmed and every vote it gave.** If it can't, a member takes a new name
 and a new copy from the machine that runs the queue. If no other machine runs it, or
 at a home that nobody replaced, it stops and
-[says what to do](operations.md#send-the-queues-commits-through-a-log).
+[says what to do](operations.md#run-the-queue-on-more-than-one-machine).
 
 The proof is `standby.proof`, one small file beside the `standby/` folder. Every
 change of the log, a vote as much as an entry, counts one up. It writes the count,
@@ -166,19 +166,6 @@ since deadlines would pass at once if the queue ran there.
    new database must still be exactly as the leader made it.
    A leader that loses its place exits, drops what was never confirmed, and
    comes back as a standby.
-
-   Where the filesystem can clone the database, the new leader does that
-   on demand. Elsewhere a follower prepares the working file in the background.
-   It writes a hot page once per batch, when the distinct changes reach
-   about one second of repairs on the slow disk in the trial (10 MB).
-   It reads back the synced pages and holds their checksums in memory.
-   At election it compares every checksum with the one from the log,
-   replacing stale or missing pages with checked pages and truncating
-   any excess. This shortcut requires the same private, still-open file
-   with the same length and modification time. An interrupted preparation
-   or a changed file gets a full comparison. SQLite has never opened the
-   prepared file. The next start discards it.
-
 5. A member keeps a checksum of every page and saves them with its synced point.
    Log entries carry one too. A leader proves every page while it makes its
    working database, and a standby reads its copy once a day. A file that isn't
@@ -188,14 +175,6 @@ since deadlines would pass at once if the queue ran there.
    begins, and what follows writes them again. So a leader that just restarted
    sends one too, before it knows how much of its own log is confirmed: the
    receiver may be the one it needs for that.
-
-   While a copy is in flight the sender keeps its starting point, even
-   after the last byte leaves, until the receiver has installed the file
-   and acknowledged enough entries to fit in the ordinary retained log.
-   A failed RPC releases the hold. The sender shortens the log as usual
-   if retaining it would eat into the disk floor or growth reserve.
-   If new entries arrive faster than the receiver can store them, it
-   will need more bandwidth or a quieter period to catch up.
 7. A large commit goes through the log in 4 MB pieces. A standby writes none of
    it before it has the last one. If the leader dies halfway, the next leader's
    first entry makes everyone drop the pieces.
@@ -326,7 +305,7 @@ not what they say. These stay readable:
 | The number of pages and of changes, there too | SQLite reads them there before it has a page |
 | Which page numbers a commit changed, how many, and their checksums | The members apply and check pages without the key |
 | Terms, positions, times and the members' names and addresses, in `log.db`, `base` and `standby.proof` | The members agree by these |
-| `settings.json`: planner and retention settings, the allowed receiver addresses and the NAS folder | A member needs them to start as the queue, before it reaches the queue |
+| `settings.json`: rebuild and retention settings, the allowed receiver addresses and the NAS folder | A member needs them to start as the queue, before it reaches the queue |
 | Checksums of each page before encryption, in SQLite's write-ahead log on a machine that runs the queue or did last | SQLite computes them. They're no key to unknown text, but can confirm a guess of a whole page. They aren't sent to other members |
 | Uploads, wheels and feedback taken in while a member runs the queue | They're plain files, as at home, until home, the NAS or a member that may keep them has them |
 | The service's own log: IDs of jobs, machine names, hashes of files, sizes | To find out what went wrong |
@@ -341,10 +320,6 @@ The key is stored in two places only: beside the database at the queue's home,
 and in the NAS folder of its files. The database names the key it needs, so a
 wrong one is never used and never replaces the right one. The other members get
 it from the queue over TLS while they belong to the group, and keep it in memory.
-A newly elected member that missed the key asks its peers concurrently
-over their authenticated link. Another member can supply the key it still
-has in memory while the home is frozen. The recipient checks the key ID
-against its own file before accepting it.
 If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
 from the NAS or the home is back. A home that is up but can't run the queue still
@@ -353,7 +328,7 @@ its list of them, from its log or `base`. Without a NAS, lose the home, or both 
 those files there, and restart both others, and they wait for the owner, who has
 the key at home or kept a copy.
 
-This follows MY-40: the state lives on several fleet machines and no two can
+The state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
 database instead of a share of it.
 
@@ -600,16 +575,19 @@ The new code is `v7/standby`, `ship.go` and `seal.go` in `v7/store`, and parts o
 
 ## The fault test
 
-`v7/standby/lab` generates the database, runs the load and injects the faults.
-On Linux with user namespaces and FUSE:
+`v7/standby/lab` runs queue members on one Linux host. Use `myce run` for the
+build and lab, with user namespaces, FUSE for `cuts`, and a size-limited scratch
+volume that is discarded when the job ends. `gen -files 3450` creates the large
+synthetic database. Give `bench` and `cuts` its `queue/queue.db` via `-db` and a
+fresh scratch directory via `-root` for each run.
 
-```sh
-go build -o /tmp/lab ./v7/standby/lab
-/tmp/lab gen -dir /tmp/lab-db -files 3450
-/tmp/lab bench -root /tmp/lab-run -db /tmp/lab-db/queue/queue.db
-/tmp/lab cuts -root /tmp/lab-run -db /tmp/lab-db/queue/queue.db -n 12
-```
+`bench` reports the longest gap between confirmed submissions. Its synthetic
+workers receive start instructions without launching commands. `cuts` checks
+acknowledged work through simulated faults. Its FUSE sync tracks which writes to
+keep across a simulated cut, and its write stall also stalls the health probe.
+Time to command start needs a real worker. To measure that time under disk
+contention, and to count physical writes per member, use separate machines.
 
-`LAB_BREAK=door` sends replies without waiting, and `LAB_BREAK=disk` uses a disk
-that lies about syncing. Both must fail. `LAB_DELAY=25ms` and `LAB_PROBERS=6`
-give the harsher settings.
+In `cuts`, `LAB_BREAK=door` sends replies without waiting, and `LAB_BREAK=disk`
+pretends to sync without recording it. Both are controls that should fail.
+`LAB_DELAY=25ms` and `LAB_PROBERS=6` increase network delay and probe traffic.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 
 	"mycelium/v7/contract"
 )
@@ -128,16 +129,25 @@ type storedSpec struct {
 }
 
 type storedEnvironment struct {
-	contract.Environment
+	environmentFields
 	Files json.RawMessage `json:"files,omitempty"`
 }
 
+// Preserve the fields without inheriting the submission JSON decoder. The
+// stored files field can hold a manifest ID instead of inline files.
+type environmentFields contract.Environment
+
 func storedRow(j *Job) storedJob {
 	row := storedJob{Job: *j, Spec: storedSpec{Spec: j.Spec}}
+	// A queue that drops needs.translate during rollback still sees a
+	// route that compiles but that no worker offers.
+	if j.Spec.Needs.Translate == "cuda" {
+		rewriteTranslationPlatform(&row.Spec.Spec, "metal", contract.FormCUDAOnMetal)
+	}
 	if j.Inputs != "" {
 		row.Spec.Files = j.OwnInputs
 	}
-	row.Spec.Environment.Environment = j.Spec.Environment
+	row.Spec.Environment.environmentFields = environmentFields(row.Spec.Spec.Environment)
 	if j.EnvironmentID != "" {
 		row.Spec.Environment.Files = json.RawMessage(`"` + j.EnvironmentID + `"`)
 	}
@@ -150,8 +160,30 @@ func decodeRow(data []byte) (*Job, json.RawMessage, error) {
 	err := json.Unmarshal(data, &row)
 	j := row.Job
 	j.Spec = row.Spec.Spec
-	j.Spec.Environment = row.Spec.Environment.Environment
+	j.Spec.Environment = contract.Environment(row.Spec.Environment.environmentFields)
+	if required := j.Spec.Needs.Platform.Required; len(required) == 1 && required[0] == contract.FormCUDAOnMetal {
+		rewriteTranslationPlatform(&j.Spec, contract.FormCUDAOnMetal, "metal")
+		j.Spec.Needs.Translate = "cuda"
+	}
 	return &j, row.Spec.Environment.Files, err
+}
+
+// The old compiler intersects all three selectors. Keep the other entries
+// and their order so reopening on a new queue restores the authored spec.
+func rewriteTranslationPlatform(s *contract.Spec, from, to string) {
+	s.Needs.Platform.Required = []string{to}
+	s.Targets = slices.Clone(s.Targets)
+	for i := range s.Targets {
+		if s.Targets[i].Platform == from {
+			s.Targets[i].Platform = to
+		}
+	}
+	s.Environment.Platforms = slices.Clone(s.Environment.Platforms)
+	for i, platform := range s.Environment.Platforms {
+		if platform == from {
+			s.Environment.Platforms[i] = to
+		}
+	}
 }
 
 // DecodeSummary reads a stored job without its input and environment files,

@@ -114,8 +114,8 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
 	}
 	inv.Kind = kind(devices)
-	if len(devices) > 0 {
-		inv.Forms, inv.FormVersion = []string{contract.FormGPU}, anygpu.Version()
+	if inv.Kind.OS == "darwin" && inv.Kind.Arch == "arm64" && slices.Contains(inv.Kind.Platforms, "metal") {
+		inv.Forms, inv.FormVersion = []string{contract.FormCUDAOnMetal}, anygpu.Version()
 	}
 	inv.Fingerprint = keptFingerprint(p.cfg.StateRoot, inv, osVersion())
 	p.mu.Lock()
@@ -229,6 +229,9 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 	}
 	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
+	if !s.CPUTo.IsZero() {
+		s.CPU = &contract.CPUReading{At: s.CPUTo, Idle: s.FreeCPUs}
+	}
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false
@@ -246,6 +249,35 @@ func (p *local) sample(ctx context.Context, attempts []contract.Process, memory 
 		s.Owner.Pause = p.owner.usual()
 	}
 	return s, nil
+}
+
+const exitCPUInterval = 200 * time.Millisecond
+
+// CPUAfterExit reads only host ticks. Its baseline is taken after the
+// exit, so disk, memory and older busy intervals cannot delay this reading.
+
+func (p *local) CPUAfterExit(ctx context.Context) (contract.CPUInterval, error) {
+	return cpuAfterExit(ctx, readCPU, contract.SystemClock{})
+}
+
+func cpuAfterExit(ctx context.Context, read func() (uint64, uint64, error), clock contract.Clock) (contract.CPUInterval, error) {
+	busy, total, err := read()
+	if err != nil {
+		return contract.CPUInterval{}, err
+	}
+	select {
+	case <-ctx.Done():
+		return contract.CPUInterval{}, ctx.Err()
+	case <-clock.After(exitCPUInterval):
+	}
+	nextBusy, nextTotal, err := read()
+	if err != nil {
+		return contract.CPUInterval{}, err
+	}
+	if nextTotal <= total || nextBusy < busy || nextBusy-busy > nextTotal-total {
+		return contract.CPUInterval{}, nil
+	}
+	return contract.CPUInterval{At: clock.Now(), IdleFraction: 1 - float64(nextBusy-busy)/float64(nextTotal-total)}, nil
 }
 
 // Memory reads the attempts' paired footprints and the raw pool readings.
@@ -302,7 +334,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	return s, nil
 }
 
-// presence is the machine's kind and the owner's switch (MY-65, MY-72). A
+// presence is the machine's kind and the owner's switch. A
 // personal machine's switch is its worker itself: the menu-bar app's On
 // starts the worker's launch agent and Off runs myce leave --now, so a
 // running worker is a machine switched On, which lends fully.
@@ -347,7 +379,7 @@ func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 }
 
 // watch is the probe's own loop for what must not wait for the worker's
-// next sample: the owner's return on a personal machine (MY-65 freezes
+// next sample: the owner's return on a personal machine (work freezes
 // within a second) and the machine waking. Sleep notices arrive from the
 // platform as they happen.
 func (p *local) watch(ctx context.Context) {
@@ -395,7 +427,7 @@ func (p *local) watch(ctx context.Context) {
 }
 
 // watchPeriod is how often the owner's input and the clocks are read: under
-// MY-65's one second to freeze, with input idle time cheap to read.
+// one second to freeze, with input idle time cheap to read.
 const watchPeriod = 250 * time.Millisecond
 
 // ownerHere decides presence from input idle time against the owner's usual

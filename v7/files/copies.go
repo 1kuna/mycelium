@@ -54,7 +54,7 @@ func (h CopyHolder) counts() bool {
 
 // takes reports whether the machine can take a file it doesn't keep.
 func (h CopyHolder) takes(size uint64) answer {
-	if !h.Present || h.Going || h.Barred || h.Room < size {
+	if !h.Present || h.Going || h.Barred || h.Room == 0 || h.Room < size {
 		return no
 	}
 	return h.Trouble
@@ -641,7 +641,7 @@ func (x *index) look(now time.Time) {
 // a file after being told to drop it is asked again only if that is still
 // right.
 func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep []contract.FileRef, drop []string) {
-	if r.Room > 0 {
+	if r.Room > 0 || len(h.kept) > 0 {
 		select {
 		case <-x.lent:
 		default:
@@ -671,6 +671,13 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 		h.review = set(h.review, sha)
 	}
 	h.releasing = nil
+	if x.onShare != nil && !h.storage {
+		for sha := range h.kept {
+			if x.localAndShare(sha) {
+				h.review = set(h.review, sha)
+			}
+		}
+	}
 	for sha := range h.review {
 		_, kept := h.kept[sha]
 		_, has := h.files[sha]
@@ -761,6 +768,9 @@ func (x *index) file(sha string) (size int64, covered bool) {
 // whose current list the queue holds count here, so a copy another machine
 // has since dropped never stands in for one.
 func (x *index) mayDrop(sha, machine string) bool {
+	if h := x.machines[machine]; h != nil && !h.storage && x.localAndShare(sha) {
+		return true
+	}
 	size, _ := x.file(sha)
 	_, condemned := x.condemned[sha]
 	x.hear()
@@ -771,14 +781,31 @@ func (x *index) mayDrop(sha, machine string) bool {
 		}
 	}
 	if slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine == machine && h.Barred }) && !condemned {
-		others := slices.ContainsFunc(hs, CopyHolder.counts)
-		if x.onShare == nil || safe(hs) {
-			return others
+		if slices.ContainsFunc(hs, func(h CopyHolder) bool {
+			return h.counts() && (h.Machine != storeName || x.onShare == nil || x.localAndShare(sha))
+		}) {
+			return true
 		}
-		good, _ := x.onShare(sha, !others)
-		return good
+		if x.onShare != nil {
+			// If only the share can take custody, require a fresh readback.
+			good, _ := x.onShare(sha, true)
+			return good
+		}
+		return false
 	}
 	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine)
+}
+
+// A remembered NAS check can only stand in for an extra copy while the
+// queue has its local copy. The cold tier alone verifies and demotes that copy.
+func (x *index) localAndShare(sha string) bool {
+	_, local := x.own[sha]
+	_, going := x.ownGoing[sha]
+	if x.onShare == nil || !local || going {
+		return false
+	}
+	good, _ := x.onShare(sha, false)
+	return good
 }
 
 // holdersOf lists the store and every machine that holds or is fetching
@@ -804,7 +831,8 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 		_, held := h.files[sha]
 		_, keeping := h.keeping[sha]
 		room := h.room - h.asking
-		if unnamed {
+		// An older worker can still advertise its cap as a storage offer.
+		if unnamed || x.onShare != nil && !h.storage {
 			room = 0
 		}
 		failed := cmp.Or(h.failed[sha], &trouble{})
@@ -1053,7 +1081,7 @@ func (x *index) settleBatch(n int) bool {
 // idle reports a present machine that can fetch another file.
 func (x *index) idle() bool {
 	for _, h := range x.machines {
-		if h.present && slices.Contains(h.fetching[:], "") && h.room > 0 {
+		if h.present && slices.Contains(h.fetching[:], "") && h.room > 0 && (x.onShare == nil || h.storage) {
 			return true
 		}
 	}
@@ -1240,9 +1268,8 @@ func (s *Store) StandBy(at map[string]string) {
 // queue's own machine host: it reads the files the queue's index references
 // (refs, which takes no queue lock) and lists what the store holds, then
 // answers each machine's holdings report with the files to keep and drop
-// until ctx ends. Both are read when the first machine offers room, so a
-// fleet that lends none pays nothing, and nothing is decided before both
-// are complete.
+// until ctx ends. Both are read when a machine offers room or reports
+// existing kept files. Nothing is decided before both reads are complete.
 func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]contract.OwnedFile, error)) {
 	s.index.mu.Lock()
 	s.index.host = host
@@ -1313,25 +1340,31 @@ func (s *Store) fetchesBack(ctx context.Context) {
 }
 
 // bringBack fetches one file the queue needs a copy of. Machines that may not
-// keep it drop it once the queue or the NAS has it. It reports whether it tried.
+// keep it drop it once the queue or the NAS has it. It reports whether to continue.
 func (s *Store) bringBack(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	ref, ok := s.index.nextBack()
-	if !ok || ctx.Err() != nil {
+	if !ok {
 		return false
 	}
 	err := s.fetchKept(ctx, ref)
-	if err != nil {
+	canceled := ctx.Err() != nil
+	if err != nil && !canceled {
 		log.Printf("queue: could not fetch %s back from the machines that keep it: %v", ref.SHA256, err)
 	}
 	s.index.mu.Lock()
 	defer s.index.mu.Unlock()
 	if f := s.index.back[ref.SHA256]; f != nil && err != nil {
 		f.busy = false
-		f.fail(ref.SHA256, time.Time{}, s.index.now(), maxRetry)
+		if !canceled {
+			f.fail(ref.SHA256, time.Time{}, s.index.now(), maxRetry)
+		}
 	} else {
 		delete(s.index.back, ref.SHA256)
 	}
-	return true
+	return !canceled
 }
 
 func (s *Store) fetchKept(ctx context.Context, ref contract.FileRef) error {
@@ -1362,7 +1395,7 @@ func (s *Store) shortfall(worker uint64) (uint64, error) {
 	if floor == 0 {
 		floor = Floor(total)
 	}
-	target := max(worker, min(total/5, 150*gib), floor+min(s.Demand(), ^uint64(0)-floor))
+	target := max(worker, cleanLine(total), floor+min(s.Demand(), ^uint64(0)-floor))
 	return target - min(target, free), nil
 }
 

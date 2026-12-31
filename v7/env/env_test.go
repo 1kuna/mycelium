@@ -855,15 +855,15 @@ func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, logs)
 	}
-	if len(act.SidecarKeys) != 1 || !slices.Equal(act.SidecarKeys, second.SidecarKeys) {
-		t.Fatalf("sidecar cache holds: %v and %v", act.SidecarKeys, second.SidecarKeys)
+	if len(act.HeldKeys) != 2 || act.HeldKeys[0] != act.Key || !slices.Equal(act.HeldKeys, second.HeldKeys) {
+		t.Fatalf("main and sidecar cache holds: %v and %v", act.HeldKeys, second.HeldKeys)
 	}
-	sidecar := act.SidecarKeys[0]
-	c.Release(act.Key, sidecar)
+	sidecar := act.HeldKeys[1]
+	c.Release(act.HeldKeys...)
 	if err := c.Remove(t.Context(), sidecar); err == nil {
 		t.Fatal("evicted the sidecar environment still held by the second launch")
 	}
-	c.Release(second.Key, sidecar)
+	c.Release(second.HeldKeys...)
 	if err := c.Remove(t.Context(), sidecar); err != nil {
 		t.Fatal(err)
 	}
@@ -1267,7 +1267,7 @@ func TestQualificationRecoversAfterHostFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the failure kept the extension off this machine: %v", err)
 			}
-			c.Release(append(act.SidecarKeys, act.Key)...)
+			c.Release(act.HeldKeys...)
 		})
 	}
 }
@@ -1569,4 +1569,25 @@ func TestBackgroundPreparationWaitsForCacheKeyRelease(t *testing.T) {
 			t.Fatalf("preparation did not continue after the cache lock was released: %v", err)
 		}
 	})
+}
+
+func TestGoCacheScope(t *testing.T) {
+	m := marker{Backend: "pixi", Variables: map[string]string{"GOROOT": "go", "PIXI_PROJECT_NAME": "tools"}}
+	if !m.needsGoCache("darwin") || m.needsGoCache("linux") || m.needsGoCache("windows") {
+		t.Fatal("unexpected platform for Go seed")
+	}
+	m.Variables["PIXI_PROJECT_NAME"] = "custom"
+	if m.needsGoCache("darwin") {
+		t.Fatal("changed project environment")
+	}
+	m.Variables["PIXI_PROJECT_NAME"] = "tools"
+	delete(m.Variables, "GOROOT")
+	if m.needsGoCache("darwin") {
+		t.Fatal("changed non-Go environment")
+	}
+	for _, req := range []contract.EnvRequest{{AttemptOnly: true}, {Share: contract.Share("production", "low")}, {ViewRoot: "private"}, {PrivateRoot: "private"}} {
+		if canSeedGo(req) {
+			t.Fatal("enabled cache for an excluded job")
+		}
+	}
 }

@@ -132,6 +132,16 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	}
 	printReliability(&text, report.Reliability)
 	_ = printPipelines(&text, report.Pipelines)
+	if failure := report.AlertFailure; failure != nil {
+		action := "Retrying automatically."
+		if failure.Paused {
+			action = "Paused. Fix the destination, then run myce queue alerts test again."
+		}
+		fmt.Fprintf(&text, "Machine alert delivery has failed with %s for %s. %s\n", failure.Reason, report.Now.Sub(failure.Since).Round(time.Second), action)
+	}
+	if report.HookRetrying {
+		fmt.Fprintln(&text, "Health hook failed. Retrying automatically. Check the queue log.")
+	}
 	if w := report.Webhooks; w != nil {
 		fmt.Fprintf(&text, "Webhook delivery retrying after failure (%d submission, %d completion).\n",
 			w.SubmissionRetrying, w.CompletionRetrying)
@@ -205,6 +215,10 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 					seen = "for " + max(0, report.Now.Sub(m.LastSeen)).Round(time.Second).String()
 				}
 				fmt.Fprintf(&text, "  DOWN: its worker has not checked in %s. The worker starts again by itself while the computer is on; its own log says what it is waiting for (journalctl --user -u myce-worker on Linux, ~/.local/share/mycelium/worker/service.log on a Mac).\n", seen)
+			}
+			for _, hold := range m.UnconfirmedReleases {
+				fmt.Fprintf(&text, "  Release unconfirmed for attempt %s/%d on %s after %s. Check this worker's log for custody or check-in errors.\n",
+					hold.Ref.Job, hold.Ref.Attempt, strings.Join(hold.Devices, ", "), report.Now.Sub(hold.Since).Round(time.Second))
 			}
 			if l := m.Leftover; l != nil {
 				fmt.Fprintf(&text, "  Clearing a stopped environment setup: %s.", l.Cause.Reason)
@@ -294,7 +308,7 @@ func printReliability(out io.Writer, r *contract.Reliability) {
 func printHealthWaits(out io.Writer, waiting []contract.WaitState, summary bool) {
 	if !summary {
 		for _, w := range waiting {
-			fmt.Fprintln(out, waitLine(w))
+			fmt.Fprintln(out, detailedWait(w))
 		}
 		return
 	}
@@ -337,7 +351,7 @@ func printHealthWaits(out io.Writer, waiting []contract.WaitState, summary bool)
 		if n > 1 {
 			fmt.Fprintf(out, "%d jobs, example ", n)
 		}
-		fmt.Fprintln(out, waitLine(waiting[i]))
+		fmt.Fprintln(out, detailedWait(waiting[i]))
 	}
 }
 

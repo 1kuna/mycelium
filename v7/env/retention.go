@@ -90,9 +90,9 @@ func (c *Cache) PruneRetired(ctx context.Context) error {
 	held := c.recovered > 0
 	c.mu.Unlock()
 	if held {
-		return checked
+		return errors.Join(checked, c.pruneEvictedDownloads(ctx))
 	}
-	checked = errors.Join(checked, c.removePartialDownloads(ctx))
+	checked = errors.Join(checked, c.removePartialDownloads(ctx), c.pruneEvictedDownloads(ctx))
 	root := filepath.Join(c.root, retiredEnvsDir)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {

@@ -36,19 +36,18 @@ const gib = uint64(1) << 30
 
 // fleet is one queue and its machines.
 type fleet struct {
-	planner string // the queue's; "" is the default
-	t       *testing.T
-	ctx     context.Context
-	root    string
-	nas     string        // checkpoint mirror root, when set
-	keep    time.Duration // file retention; 0 is the default 72 hours
-	clock   *contract.FakeClock
-	node    *dev.QueueNode
-	srv     *httptest.Server
-	c       *client.Client
-	token   string
-	m       map[string]*machine
-	order   []string
+	t     *testing.T
+	ctx   context.Context
+	root  string
+	nas   string        // checkpoint mirror root, when set
+	keep  time.Duration // file retention; 0 is the default 72 hours
+	clock *contract.FakeClock
+	node  *dev.QueueNode
+	srv   *httptest.Server
+	c     *client.Client
+	token string
+	m     map[string]*machine
+	order []string
 }
 
 func newFleet(t *testing.T, kinds ...kind) *fleet {
@@ -64,7 +63,7 @@ func newFleet(t *testing.T, kinds ...kind) *fleet {
 
 func (f *fleet) open() {
 	f.t.Helper()
-	cfg := dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: cmp.Or(f.keep, core.DefaultFileRetention), NASRoot: f.nas, Planner: f.planner}
+	cfg := dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: cmp.Or(f.keep, core.DefaultFileRetention), NASRoot: f.nas}
 	n, err := dev.NewQueue(cfg)
 	if err != nil {
 		f.t.Fatal(err)

@@ -1,4 +1,3 @@
-default: mycelium-gate-full-linux
 entries:
     mycelium-gate-full-linux:
         advanced:
@@ -106,40 +105,6 @@ entries:
               platform: cpu
             - arch: arm64
               os: linux
-              platform: cpu
-    mycelium-gate-quick-darwin:
-        advanced:
-            keep_on_failure:
-                - gate-failures.txt
-        checks:
-            result:
-                - grep
-                - -qx
-                - 'gate quick: exit=0'
-                - gate-result.txt
-        class: test
-        environment:
-            backend: pixi
-            lock_file: env/mycelium-gate/pixi.lock
-        inputs:
-            .mycelium/adapter.yaml: .mycelium/adapter.yaml
-        memory_class: per_item
-        needs:
-            cpu_cores: 2
-            memory: auto
-            platform: cpu
-        outputs:
-            gate-result.txt: results
-        run:
-            command:
-                - bash
-                - scripts/gate-profile.sh
-                - quick
-            env:
-                GOMAXPROCS: "2"
-        targets:
-            - arch: arm64
-              os: darwin
               platform: cpu
     mycelium-go-test:
         checks:

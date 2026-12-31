@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -85,6 +86,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return roleExit(stderr, files.CheckStorage(context.Background(), stdin, stdout, inventory))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-file-store":
 			return roleExit(stderr, checkFileStore(args[2:], stdout, stderr))
+		case len(args) > 1 && args[0] == "queue" && args[1] == "alerts":
+			return roleExit(stderr, queueAlerts(args[2:], stdin, stdout))
 		case args[0] == "queue":
 			err := queueRole(args[1:])
 			if errors.Is(err, errUpgraded) {
@@ -102,6 +105,33 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 	return cli.Main(args, stdin, stdout, stderr)
+}
+
+func queueAlerts(args []string, in io.Reader, out io.Writer) error {
+	if len(args) != 1 || (args[0] != "set" && args[0] != "test" && args[0] != "off") {
+		return errors.New("usage: myce queue alerts set < DESTINATION_FILE | test | off")
+	}
+	n, err := client.ReadInstalled(client.DefaultConfigs()[1])
+	if err != nil || n.DB == "" {
+		return errors.New("run this on the machine with the installed queue")
+	}
+	switch args[0] {
+	case "off":
+		return api.SetAlerts(n.DB, "")
+	case "set":
+		raw, err := io.ReadAll(io.LimitReader(in, 8193))
+		address := strings.TrimSpace(string(raw))
+		if err != nil || len(raw) > 8192 || address == "" || strings.ContainsAny(address, "\r\n") {
+			return errors.New("supply one webhook URL or executable path on stdin")
+		}
+		return api.SetAlerts(n.DB, address)
+	default:
+		if err := api.TestAlerts(context.Background(), n.DB); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "Destination accepted the test alert.")
+		return nil
+	}
 }
 
 func checkFileStore(args []string, stdout, stderr io.Writer) error {
@@ -241,8 +271,10 @@ func queueRole(args []string) error {
 		return err
 	}
 	replaced := binaryReplaced(exe)
+	// Earlier releases ignore the replay opt-in, including the raw recorder.
 	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, NASRoot: n.NASRoot, Hook: hook,
-		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
+		PlanRecordingDir: os.Getenv("MYCE_RECORD_REPLAY_DIR"),
+		API:              api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
 	// Opening can check or rebuild the database first, and can wait for its
 	// disk or for another machine that runs the queue. A crash at any point of
 	// that is safe, so a stop does not wait.
@@ -274,7 +306,7 @@ func queueRole(args []string) error {
 			allow, cfg.FileStore = n.NotifyAllow, at.SharedStore(n.NASRoot, settings.Store)
 			member.Package.Settings = settings
 		}
-		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.RebuildFor, cfg.RebuildOnly, cfg.Shadow = n.FileRetention, allow, n.Planner, n.RebuildFor, n.RebuildOnly, n.Shadow
+		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.Shadow = n.FileRetention, allow, n.Planner, n.Shadow
 		q, err = at.Open(cfg)
 		return err
 	})
@@ -297,16 +329,29 @@ func queueRole(args []string) error {
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, replaced
 	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, nil, q.Leaving), install.Attached(q.Queue)
+	// Keep the API closed while either listener waits for the network.
+	plain, err := listenQueue(ctx, n.Listen, net.Listen)
+	if err != nil {
+		return err
+	}
+	defer plain.Close()
+	var joining net.Listener
 	var joiningTLS *tls.Config
-	if _, port, err := net.SplitHostPort(n.JoiningListen); err == nil {
-		door := install.Door{}
-		if door.Port, err = net.LookupPort("tcp", port); err != nil {
+	if n.JoiningListen != "" {
+		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
+		if err != nil {
 			return err
+		}
+		defer joining.Close()
+		addr := joining.Addr().(*net.TCPAddr)
+		door := install.Door{Host: addr.IP.String(), Port: addr.Port}
+		if addr.Zone != "" {
+			door.Host += "%" + addr.Zone
 		}
 		if joiningTLS, door.Key, err = install.ServeIdentity(cert); err != nil {
 			return err
 		}
-		o.Line = install.LineHandler(q.Queue, door, exe, install.IdentityPath(root))
+		o.Line = install.LineHandler(q.Queue, door, exe, install.IdentityPath(root), n.StateRoot)
 	}
 	handler := q.HandlerWith(o)
 
@@ -316,19 +361,6 @@ func queueRole(args []string) error {
 		go func() { <-ctx.Done(); srv.Close() }()
 		if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
-		}
-	}
-	// Keep the API closed while either listener waits for the network.
-	plain, err := listenQueue(ctx, n.Listen, net.Listen)
-	if err != nil {
-		return err
-	}
-	defer plain.Close()
-	var joining net.Listener
-	if n.JoiningListen != "" {
-		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
-		if err != nil {
-			return err
 		}
 	}
 	q.StartServing()
@@ -418,7 +450,7 @@ func restartAfter(off <-chan os.Signal, err error) error {
 // names, through the pinned TLS identity when one is installed. A release
 // the queue names is fetched, verified and swapped in, and the worker
 // re-executes itself in place (same process, same service), adopting the
-// running attempts (MY-55). It returns nil once the machine has left.
+// running attempts. It returns nil once the machine has left.
 func workerRole(args []string) (err error) {
 	off := ownerSwitch() // first, so an early Off is never lost
 	if err := runtime.ReapInheritedChildren(); err != nil {
@@ -440,7 +472,6 @@ func workerRole(args []string) (err error) {
 		}()
 	}
 	install.Started(configPath)
-	n.Slice = runtime.WorkerSlice(n.Slice)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if n.PersonalApp && goruntime.GOOS == "darwin" {
@@ -487,11 +518,13 @@ func workerRole(args []string) (err error) {
 		}
 	}()
 	go install.HoldQueue(ctx, n, c, configPath)
-	p := probe.Local(n)
+	probeNode := n
+	probeNode.Slice = runtime.WorkerSlice(n.Slice)
+	p := probe.Local(probeNode)
 	defer p.Close()
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
-		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
+		Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
 		Prober: p, Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Replaced: replaced, Ends: install.SwitchingOff, Final: func() bool { return n.Here || install.Ending(configPath) }, OnDisk: func(ctx context.Context) (string, error) { return install.ReportedVersion(ctx, exe) }, Restart: reexec,
 		Storage: func() (float64, error) {
 			n, err := client.ReadInstalled(configPath)

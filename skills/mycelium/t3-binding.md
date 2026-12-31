@@ -1,48 +1,9 @@
-# Wait for Mycelium jobs in T3
+# Mycelium completion in T3
 
-Use `myce run --summary --out DIR --entry NAME` to submit, wait and fetch
-verified outputs with one outcome. Omit `--out` if you only need the exit
-code. Use `--wait` instead of `--summary` for live logs. For a long job, give
-the command to your local background command runner with one report on exit.
-`--wait`, `--summary` and `--out` clear inherited `MYCE_NOTIFY`. If a fix is
-needed, `run --summary` detaches with exit 126 and gives the job ID to wait
-on after repair.
-
-## Wait once for a set of jobs
-
-Submit each entry with `myce run --id-only --entry NAME`. For an inline job
-use `myce run --id-only --key KEY -- COMMAND ARGS` with a distinct key for
-each submission. Add `--output NAME` to keep an inline file for retrieval.
-`--id-only` overrides inherited `MYCE_NOTIFY` for new submissions. For an
-existing job file, `myce submit --notify= FILE` also clears the inherited
-receiver and prints the ID on stdout.
-
-Save each ID as it is printed and check the submission exit before moving
-on. Keep any printed ID even if updating the local receipt reports an
-error. If a submission fails, keep earlier IDs and handle the error. If
-the acknowledgement was lost, repeat the same submission with the same key.
-
-Run one `myce wait --out DIR ID1 ID2 ...` on the accepted IDs. With several
-IDs it puts each succeeded job's files under `DIR/JOB_ID/`. On success the
-default receipt counts jobs and verified files. A failed command comes with
-its own error. Without `--out`, up to 8 finished jobs also show what they
-printed, so you need no `status` or `logs` afterwards. `--summary` gives only
-the counts and reasons. A fan-out puts each
-piece's files under its key. Wait on the parent ID to get one outcome after its
-pieces settle. Include dependent job IDs when you need their results too.
-Omit `--out` to collect only statuses, and pass `--verbose` to follow live
-status and retry notices through holds.
-
-Exit codes are 0 for all succeeded, 1 for failed or cancelled, 2 for usage,
-API or download errors, 3 for timeout, 4 for interruption and 5 for a submitter
-hold that needs a fix or when only stalled jobs remain. The compact wait checks the other pending jobs for
-additional fixes before returning one report. After a hold, timeout or
-interruption, repeat the wait with the saved IDs. You can retrieve a
-successful job separately with `myce result JOB_ID --out DIR`.
-
-Jobs already bound to a completion receiver keep that binding when you
-wait or replay their key. A new, independent job needs a new key.
-Project-wide submission listeners keep receiving their events.
+For ordinary jobs, use the [command in the Mycelium skill](SKILL.md) with
+T3's background command runner. It reports the result when the command
+exits. The [waiting reference](references/waiting.md#wait) covers batches,
+output files, holds and interruptions.
 
 ## Opt in to per-job completion wakes
 
@@ -62,7 +23,7 @@ myce notify set ORCHESTRATOR_TARGET --project PROJECT < receiver-url-file
 Registration stores the URL without sending a test wake. Use public HTTPS.
 Private receivers need the operator's `--notify-allow`. Repeat registration
 to rotate the URL and retry outstanding notifications. If a wake is missing,
-use `myce wait --summary JOB_ID` for the result. Fleet operators can run
+use `myce wait JOB_ID` for the result. Fleet operators can run
 `myce health --summary` for retry counts by event and last failure code.
 The queue retries automatically with the original delivery ID.
 
@@ -83,6 +44,7 @@ inferred from that checkout. One-off commands outside a checkout use
 the receiver is registered.
 
 With `MYCE_NOTIFY` set to the receiver name, you can omit the flag.
+To submit one job without it, use `myce submit --notify= FILE` or `myce run --notify=`.
 Use `myce submit --notify ORCHESTRATOR_TARGET FILE` for a job file with both
 `extension` and `extension_digest`.
 In Python, pass `notify="ORCHESTRATOR_TARGET"` to `client.submit(...)` or
@@ -126,5 +88,5 @@ Duplicates and out-of-order delivery are possible, so deduplicate by
 For `receiver_http_409`, check the receiver's durable record for the same
 `delivery_id`. If it already accepted that event, return 2xx on replay
 without triggering another wake. Otherwise resolve the conflict and let
-the queue retry. Use `myce wait --summary JOB_ID` to get the result while
+the queue retry. Use `myce wait JOB_ID` to get the result while
 the receiver recovers.

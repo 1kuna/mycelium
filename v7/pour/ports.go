@@ -1,0 +1,151 @@
+package pour
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+
+	"mycelium/v7/contract"
+)
+
+// PortAdvice is bound to one committed snapshot. Readers share each
+// comparison and never run it while holding the queue lock.
+type PortAdvice func(string, []string) []string
+
+type entryKey struct {
+	project, class, name string
+	work                 contract.WorkKey
+}
+
+func entry(j contract.JobView) entryKey {
+	return entryKey{j.Project, j.Class, cmp.Or(j.Entry, j.Group, j.ID), j.Work}
+}
+
+func ComparePorts(s contract.Snapshot, base contract.Plan) PortAdvice {
+	if len(base.Reasons) == 0 {
+		return nil
+	}
+	index := sync.OnceValue(func() map[string]func() []string {
+		// Inspect room before grants so a port that displaces another piece is
+		// visible too. Keep the submitter’s selectors when pricing a port alone.
+		p := newPass(&s)
+		p.out.Reasons = base.Reasons
+		targets := map[entryKey]map[contract.ExecutionTarget]bool{}
+		for _, j := range p.waiting {
+			if base.Reasons[j.v.ID].Code == "" || base.Reasons[j.v.ID].Code == contract.ReasonStarting || !p.advisable(j) {
+				continue
+			}
+			key := entry(*j.v)
+			for _, m := range p.machines {
+				if s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" {
+					continue
+				}
+				for _, a := range p.aboutJob(j, m) {
+					if a.cause != contract.CapacityVariant || a.pinned {
+						continue
+					}
+					if targets[key] == nil {
+						targets[key] = map[contract.ExecutionTarget]bool{}
+					}
+					kind := m.v.Inventory.Kind
+					targets[key][contract.ExecutionTarget{OS: kind.OS, Arch: kind.Arch, Platform: a.platform}] = true
+				}
+			}
+		}
+		byEntry := map[entryKey]func() []string{}
+		for key, kinds := range targets {
+			byEntry[key] = sync.OnceValue(func() []string {
+				var lines []string
+				for target := range kinds {
+					lines = append(lines, pricePort(s, base, key, target))
+				}
+				slices.Sort(lines)
+				return lines
+			})
+		}
+		result := map[string]func() []string{}
+		for _, j := range s.Jobs {
+			if compare := byEntry[entry(j)]; compare != nil && j.State == contract.StateQueued {
+				result[j.ID] = compare
+				if j.Group != "" {
+					result[j.Group] = compare
+				}
+			}
+		}
+		return result
+	})
+	return func(id string, advice []string) []string {
+		if compare := index()[id]; compare != nil {
+			return slices.Concat(compare(), advice)
+		}
+		return advice
+	}
+}
+
+func pricePort(s contract.Snapshot, base contract.Plan, key entryKey, target contract.ExecutionTarget) string {
+	s.Jobs = slices.Clone(s.Jobs)
+	field := "needs.platform"
+	checks := []string{"lock", "smoke test", "output comparison"}
+	var production, resume bool
+	for i := range s.Jobs {
+		j := &s.Jobs[i]
+		if j.State != contract.StateQueued || entry(*j) != key {
+			continue
+		}
+		if slices.ContainsFunc(j.Variants, func(v contract.Variant) bool {
+			return v.Target.On(contract.MachineKind{OS: target.OS, Arch: target.Arch}) == target
+		}) {
+			continue
+		}
+		field = cmp.Or(j.PortField, field)
+		production = production || j.Class == "production"
+		resume = resume || j.Resumable
+		original := j.Variants
+		j.Variants = slices.Clip(original)
+		for _, v := range original {
+			j.Variants = append(j.Variants, v.OnTarget(target))
+		}
+	}
+	if production {
+		checks = append(checks, "production parity")
+	}
+	if resume {
+		checks = append(checks, "restore compatibility")
+	}
+	candidate := New().Plan(s)
+	change := map[string]int{}
+	for _, st := range base.Starts {
+		change[st.Job]--
+	}
+	for _, st := range candidate.Starts {
+		change[st.Job]++
+	}
+	type delta struct{ added, lost int }
+	tiers := map[int]delta{}
+	for _, j := range s.Jobs {
+		if change[j.ID] == 0 {
+			continue
+		}
+		tier := contract.JobTier(j.Class, j.Priority)
+		d := tiers[tier]
+		if change[j.ID] > 0 {
+			d.added++
+		} else {
+			d.lost++
+		}
+		tiers[tier] = d
+	}
+	var detail []string
+	for _, tier := range slices.Sorted(maps.Keys(tiers)) {
+		d := tiers[tier]
+		detail = append(detail, fmt.Sprintf("tier %d adds %d, displaces %d", tier, d.added, d.lost))
+	}
+	result := fmt.Sprintf("%d to %d jobs starting together", len(base.Starts), len(candidate.Starts))
+	if len(detail) > 0 {
+		result += " (" + strings.Join(detail, ", ") + ")"
+	}
+	return fmt.Sprintf("%s for %s/%s/%s via %s could move the fleet from %s after %s.", key.name, target.OS, target.Arch, target.Platform, field, result, strings.Join(checks, ", "))
+}

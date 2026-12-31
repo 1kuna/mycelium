@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,15 +27,18 @@ import (
 type ColdIndex interface {
 	IndexedFile(sha string) (contract.FileRef, bool, error)
 	OldestFiles() ([]contract.FileRef, error)
+	FileLastUse(sha string) (time.Time, bool, error)
+	FileIdle(sha string, before time.Time) (bool, error)
 	// LiveCheckpoints are the files unfinished jobs would resume from.
 	LiveCheckpoints() ([]contract.FileRef, error)
-	// ReclaimPending reports an expired file whose removal is still owed.
-	ReclaimPending(sha string) (bool, error)
+	// HeldFiles reports the working set to skip in routine demotion.
+	HeldFiles() map[string]bool
+	StoreProductionActive() bool
 }
 
 // ColdTier keeps a second copy of every indexed file on the share, and
-// drops the local one only when the local volume needs headroom. A pass
-// only unlinks local bytes whose copy it verified after an earlier pass.
+// drops local copies that are idle or needed for headroom. A pass only
+// unlinks local bytes whose copy it verified after an earlier pass.
 type ColdTier struct {
 	// WorkerTarget returns the free bytes a waiting job needs on this volume.
 	// Set before Run. This never changes the pace of copying to the share.
@@ -79,17 +84,20 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 		return verifyColdFile(ctx, root, path, ref, c.mount != "", budget, t)
 	}
 	c.copies.files, c.copies.wake = map[string]*fileCopies{}, make(chan struct{}, 1)
+	c.copies.comparisonDue = clock.Now().Add(2 * scanEvery)
 	c.copies.proven.path = filepath.Join(s.root, provenName)
 	s.cold = c
 	s.index.mu.Lock()
 	defer s.index.mu.Unlock()
 	s.index.now = clock.Now
 	s.index.onShare = func(sha string, only bool) (good, there bool) {
-		var since time.Time
-		if now := clock.Now(); only {
-			since = later(now.Add(-readAgain), s.errands.failedAt(now))
+		if only {
+			now := clock.Now()
+			return c.copies.readBack(sha, later(now.Add(-readAgain), s.errands.failedAt(now)))
 		}
-		return c.copies.readBack(sha, since)
+		file := c.copies.get(sha)
+		_, changing := c.mutations.Load(sha)
+		return file.hot && file.coldGood() && !changing, file.cold != nil
 	}
 	return c
 }
@@ -100,6 +108,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 const coldMinAge = 30 * time.Minute
 
 var errColdPaused = errors.New("cold tier paused")
+var errColdPressure = errors.New("local pressure interrupted routine cleanup")
 
 // An os.Root keeps operations on the checked share even if it is detached.
 // Opening an unmounted directory is harmless, and checkVolume rejects it.
@@ -278,24 +287,28 @@ func (c *ColdTier) visiting() (map[string]bool, error) {
 	return all, err
 }
 
-// demote removes local files whose copies have aged, and copies more to age.
-// A file that fails is set aside. An error means none can make room now.
-func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time) (int, int64, error) {
-	readyOnly := !until.IsZero()
+// demote handles existing pressure first. Between copies it can drop idle
+// files with checked, aged copies.
+func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Time, allowRoutine bool) (int, int64, error) {
 	worker := c.workerTarget()
-	need, err := c.shortfall(worker)
+	shortfall := func() (uint64, error) { return c.shortfall(worker) }
+	need, err := shortfall()
 	if err != nil {
 		return 0, 0, err
 	}
 	leave, err := c.visiting()
-	if err != nil || need == 0 && len(leave) == 0 {
+	if err != nil {
 		return 0, 0, err
+	}
+	routine := need == 0 && len(leave) == 0 && allowRoutine && !c.index.StoreProductionActive()
+	if !routine && need == 0 && len(leave) == 0 {
+		return 0, 0, nil
 	}
 	// No copy can graduate until its age check. If those already waiting
 	// cover proactive headroom, defer another full index and mount walk.
 	// Upload pressure always gets a fresh pass. This estimate can only
 	// defer work, never authorize unlinking a local file.
-	if c.hot.Demand() == 0 && len(leave) == 0 {
+	if !routine && c.hot.Demand() == 0 && len(leave) == 0 {
 		now := c.clock.Now()
 		var aging uint64
 		for copy := range c.copies.doubled() {
@@ -314,24 +327,63 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	if err := localfs.Writable(filepath.Join(c.hot.root, "blobs")); err != nil && !missing(err) {
 		return 0, 0, err
 	}
-	refs, err := c.index.OldestFiles()
+	var refs []contract.FileRef
+	var idleBefore time.Time
+	if routine {
+		now := c.clock.Now()
+		idleBefore = now.Add(-coldMinAge)
+		refs, err = c.routineCandidates(now, idleBefore)
+	} else {
+		refs, err = c.index.OldestFiles()
+	}
 	if err != nil {
 		return 0, 0, err
+	}
+	if routine && len(refs) == 0 {
+		return 0, 0, ctx.Err()
 	}
 	root, err := c.openShare()
 	if err != nil {
 		return 0, 0, err
 	}
 	defer root.Close()
+	// During a routine read, only check whether we should stop. In
+	// particular, a pressure pass cannot run until the local file closes.
+	var checkPressure func() error
+	if routine {
+		var next time.Time
+		var demand uint64
+		checkPressure = func() error {
+			if paused() {
+				return errColdPaused
+			}
+			production := c.index.StoreProductionActive()
+			now, current := c.clock.Now(), c.hot.Demand()
+			if !production && now.Before(next) && current == demand {
+				return nil
+			}
+			next, demand = now.Add(time.Second), current
+			need, err := c.shortfall(c.workerTarget())
+			if err == nil && need > 0 {
+				return errColdPressure
+			}
+			if err == nil && production {
+				return errColdPaused
+			}
+			return err
+		}
+	}
+	timed := !until.IsZero()
+	readyOnly := routine || timed
 	var count int
 	var reclaimed int64
 	var pending uint64
 	tried := false
 	for _, ref := range refs {
-		if ctx.Err() != nil || paused() || readyOnly && tried && !c.clock.Now().Before(until) {
+		if ctx.Err() != nil || paused() || timed && tried && !c.clock.Now().Before(until) {
 			break
 		}
-		if pending >= need && !leave[ref.SHA256] {
+		if !routine && pending >= need && !leave[ref.SHA256] {
 			continue
 		}
 		f := c.copies.get(ref.SHA256)
@@ -342,17 +394,20 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 			if !f.hot || f.cold == nil || c.clock.Now().Before(f.cold.ready) {
 				continue
 			}
+			if routine && !f.cold.checked {
+				continue
+			}
 			if _, busy := c.mutations.Load(ref.SHA256); busy {
 				continue // checked again after reading, before unlinking
 			}
 		}
 		previous, _ := c.copies.cold(ref.SHA256)
 		tried = true
-		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, worker, leave[ref.SHA256], readyOnly)
+		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, checkPressure, shortfall, leave[ref.SHA256], readyOnly, idleBefore)
 		if errors.Is(err, errColdPaused) {
 			break
 		}
-		if c.ends(ctx, root, err) {
+		if err != nil && (interrupted(ctx, err) || c.ends(ctx, root, err)) {
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
 		}
 		if err != nil && !errors.Is(err, ErrNoRoom) {
@@ -365,8 +420,8 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		}
 		// A large transfer can outlast the shortage that triggered it.
 		copied, _ := c.copies.cold(ref.SHA256)
-		if removed || prepared && previous.ready != copied.ready {
-			need, err = c.shortfall(worker)
+		if !routine && (removed || prepared && previous.ready != copied.ready) {
+			need, err = shortfall()
 			if err != nil {
 				return count, reclaimed, err
 			}
@@ -374,14 +429,56 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		if prepared {
 			pending += uint64(ref.SizeBytes)
 		}
-		if pending >= need && len(leave) == 0 {
+		if !routine && pending >= need && len(leave) == 0 {
 			break
 		}
 	}
 	return count, reclaimed, ctx.Err()
 }
 
-func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, worker uint64, visiting, readyOnly bool) (prepared, removed bool, err error) {
+// routineCandidates starts with already checked duplicates. No queue lookup
+// is needed until a copy can actually leave the local store.
+func (c *ColdTier) routineCandidates(now, before time.Time) ([]contract.FileRef, error) {
+	var refs []contract.FileRef
+	c.copies.mu.Lock()
+	for _, f := range c.copies.files {
+		if f.file.wheel == "" && f.hot && f.coldGood() && !now.Before(f.cold.ready) {
+			refs = append(refs, f.file.FileRef)
+		}
+	}
+	c.copies.mu.Unlock()
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	held := c.index.HeldFiles()
+	lastUse := make(map[string]time.Time)
+	ready := refs[:0]
+	for _, ref := range refs {
+		if held[ref.SHA256] {
+			continue
+		}
+		seen, found, err := c.index.FileLastUse(ref.SHA256)
+		if err != nil {
+			return nil, err
+		}
+		if found && !seen.After(before) {
+			ready = append(ready, ref)
+			lastUse[ref.SHA256] = seen
+		}
+	}
+	slices.SortFunc(ready, func(a, b contract.FileRef) int {
+		return cmp.Or(cmp.Compare(b.SizeBytes, a.SizeBytes),
+			lastUse[a.SHA256].Compare(lastUse[b.SHA256]), cmp.Compare(a.SHA256, b.SHA256))
+	})
+	return ready, nil
+}
+
+func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, checkPressure func() error, shortfall func() (uint64, error), visiting, readyOnly bool, idleBefore time.Time) (prepared, removed bool, err error) {
+	if checkPressure != nil {
+		if err := checkPressure(); err != nil {
+			return false, false, interruption{err}
+		}
+	}
 	if !validRef(ref) {
 		return false, false, sourceError{ErrIntegrity}
 	}
@@ -409,27 +506,35 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			return false, false, err
 		}
 		err := c.flush(root, path)
-		if err == nil {
+		switch {
+		case err == nil && checkPressure == nil:
 			_, err = c.readCopy(ctx, root, file, nil)
-		} else if ctx.Err() == nil {
+		case err == nil:
+			between := func() error {
+				if err := checkPressure(); err != nil {
+					return interruption{err}
+				}
+				return nil
+			}
+			at := speed{rests: always, between: between, restCheck: between}
+			t := newTurn(ctx, c.clock, nil, at)
+			_, err = c.readCopy(ctx, root, file, t)
+			t.end()
+		case ctx.Err() == nil:
 			c.copies.distrust(file, current)
 		}
 		if err == nil {
+			if checkPressure != nil {
+				if err := checkPressure(); err != nil {
+					return false, false, interruption{err}
+				}
+			}
 			if _, busy := c.mutations.LoadOrStore(ref.SHA256, struct{}{}); busy {
 				return false, false, nil
 			}
 			defer c.mutations.Delete(ref.SHA256)
-			// Recheck the namespace after reading through the fresh handle.
-			after, err := root.Lstat(path)
-			if err != nil || !sameCopy(current, after) {
-				c.recheck(file, after, err)
-				return false, false, err
-			}
-			if err := c.checkVolume(root); err != nil {
-				return false, false, err
-			}
-			if worker != 0 && !visiting {
-				remaining, err := c.shortfall(worker)
+			if !visiting && idleBefore.IsZero() {
+				remaining, err := shortfall()
 				if err != nil {
 					return false, false, err
 				}
@@ -437,10 +542,24 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 					return false, false, errColdPaused
 				}
 			}
-			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused)
+			// Check the mount and the name after the disk queries so a
+			// replacement during those queries cannot authorize removal.
+			if err := c.checkVolume(root); err != nil {
+				return false, false, err
+			}
+			after, err := root.Lstat(path)
+			if err != nil || !sameCopy(current, after) {
+				c.recheck(file, after, err)
+				return false, false, err
+			}
+			latest, known := c.copies.cold(ref.SHA256)
+			if !known || !latest.checked || c.clock.Now().Before(latest.ready) || !sameCopy(latest.info, after) {
+				return false, false, nil
+			}
+			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused, idleBefore)
 			return false, removed, err
 		}
-		if c.ends(ctx, root, err) {
+		if interrupted(ctx, err) || c.ends(ctx, root, err) {
 			return false, false, err
 		}
 		if readyOnly {
@@ -455,7 +574,8 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		return false, false, nil
 	}
 	c.copies.coldGone(ref.SHA256)
-	prepared, err = c.save(ctx, root, src, info, file, current, paused, c.background(ctx, root, paused, func() bool { return c.hot.Demand() == 0 }))
+	at := c.background(ctx, root, paused, func() bool { return c.hot.Demand() == 0 })
+	prepared, err = c.save(ctx, root, src, info, file, current, paused, at)
 	return prepared, false, err
 }
 
@@ -628,7 +748,7 @@ func flushColdFile(root *os.Root, path string) error {
 	return errors.Join(f.Sync(), f.Close())
 }
 
-func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, original fs.FileInfo, paused func() bool) (bool, error) {
+func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, original fs.FileInfo, paused func() bool, idleBefore time.Time) (bool, error) {
 	lock := s.placement(ref.SHA256)
 	lock.Lock()
 	defer lock.Unlock()
@@ -645,6 +765,12 @@ func (s *Store) unlinkVerified(ctx context.Context, ref contract.FileRef, origin
 	defer f.Close()
 	if !os.SameFile(original, current) {
 		return false, nil
+	}
+	if !idleBefore.IsZero() {
+		ok, err := s.cold.index.FileIdle(ref.SHA256, idleBefore)
+		if !ok || err != nil {
+			return false, err
+		}
 	}
 	if err := os.Remove(f.Name()); err != nil {
 		return false, err

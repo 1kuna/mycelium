@@ -74,6 +74,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -128,11 +129,11 @@ func darwinACLCannotGrant(path string, info os.FileInfo) bool {
 	return C.myce_acl_cannot_grant(name, C.dev_t(st.Dev), C.ino_t(st.Ino), C.mode_t(st.Mode), C.uid_t(st.Uid)) != 0
 }
 
-func mountEnvironment([]string, bool) error {
+func attachEnvironment([]string) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 
-func openEnvironmentOverlay([]string) error {
+func openEnvironmentOverlay([]string, int, bool) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 
@@ -145,13 +146,19 @@ type darwinHost struct {
 	entryParents []string
 }
 
-func newHost(cfg Config) (host, error) {
+func newHost(_ context.Context, cfg Config) (host, error) {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
 	}
-	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
-		entryParents: canonicalAll(cfg.EnvironmentEntryParents)}, nil
+	return custodyHost(cfg), nil
 }
+
+func custodyHost(cfg Config) host {
+	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
+		entryParents: canonicalAll(cfg.EnvironmentEntryParents)}
+}
+
+func protectWorker() error { return nil }
 
 // WorkerSlice: macOS has no cgroups.
 func WorkerSlice(string) string { return "" }
@@ -225,9 +232,13 @@ func (darwinHost) protectsPublicImages() bool { return true }
 
 type computeMemory struct{}
 
+func (computeMemory) omitsPID(int) bool { return true }
+
 func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
 
 func setOOMScore(int) error { return nil }
+
+func preferWholeCores(contract.AttemptRef) {}
 
 func (darwinHost) devices(*plan, []int, computeMemory) (deviceUsage, error) {
 	return deviceUsage{}, nil // unified: phys_footprint already counts Metal memory
@@ -367,6 +378,9 @@ func seatbeltProfile(pol policy) string {
 			b.WriteString("(deny network-outbound (require-all (remote unix-socket) (require-not (literal \"/private/var/run/mDNSResponder\"))))\n")
 			// dyld opens the root directory when loading the launcher.
 			fmt.Fprintf(&b, "(deny file-read-data (require-not (require-any (literal \"/\") %s)))\n", any("subpath", granted))
+			// Build backends can clear GIT_CONFIG_NOSYSTEM before invoking Git.
+			// Report the system config as absent without exposing its contents.
+			b.WriteString("(deny file-read* file-test-existence (with errno ENOENT) (literal \"/etc/gitconfig\") (literal \"/private/etc/gitconfig\"))\n")
 			fmt.Fprintf(&b, "(deny file-write* (require-not %s))\n", any("subpath", append(slices.Clone(pol.Write), "/dev/null")))
 		} else {
 			b.WriteString("(deny network-outbound (remote unix-socket))\n")
@@ -399,3 +413,9 @@ func reapOrphans(bool) error { return nil }
 func confine(string, []string) error { return fmt.Errorf("runtime: no Landlock confiner on macOS") }
 
 func ownCgroup() (string, error) { return "", nil } // no cgroups on macOS
+
+func engineEnv(*plan)                                        {}
+func superviseEngines(*plan, io.Writer) func()               { return func() {} }
+func (*process) addContainers(*usage, *[]int) (string, bool) { return "", false }
+
+func useEngines(*plan) {}

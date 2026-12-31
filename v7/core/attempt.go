@@ -81,21 +81,30 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
-	formFault, asReported := q.formFault(a, outcome, cause), outcome
-	if formFault != "" {
-		outcome = contract.OutcomePlanned // the form's limit, not the job's or the machine's fault
-	}
 	ended := w.now
 	expired := a.ExpiredAt != nil
 	if expired {
 		ended = *a.ExpiredAt
 	}
 	a.EndedAt, a.Outcome, a.Cause = tptr(ended), outcome, cause
+	// Keep the latest end with the machine so a restart needs no history scan.
+	if a.Class == "production" && a.StartedAt != nil { // no result handoff after a launch refusal
+		if m := w.machine(a.Machine); m != nil && ended.After(m.LastProductionEnd) {
+			m.LastProductionEnd = ended
+		}
+	}
 	var j *store.Job
 	if !expired || w.view(a.Ref.Job) != nil {
 		j = w.job(a.Ref.Job)
 	}
 	if j == nil {
+		return
+	}
+	if j.Trial != nil {
+		a.Outcome, a.Cause = contract.OutcomeCancelled, nil
+		if j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
+			q.finish(w, j, contract.StateCancelled, "", automaticChecksRemoved)
+		}
 		return
 	}
 	if outcome == contract.OutcomeHostFault && cause != nil && cause.Code == contract.CauseGPUServerLost {
@@ -148,11 +157,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.fenceMemoryStop(w, a, stoppedAt)
 	}
 	if outcome == contract.OutcomeAccepted {
-		o.Name = workName(j) // stalls are judged against these runs only
-		if v := q.variants[j.ID]; j.Trial == nil && j.Spec.Extension == "" && a.Variant >= 0 && a.Variant < len(v) && v[a.Variant].Form != nil && v[a.Variant].Form.Check {
-			o.Form = &contract.FormResult{Program: q.program(j), Version: formVersion(a)} // an extension checks itself each time
-			w.dropSource(j.ID)
-		}
+		o.Name = q.stallWorkName(j) // stalls are judged against these runs only
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -201,22 +206,25 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		// A refused allocation alone says nothing about this job's peak.
 		o.Outcome = contract.OutcomeHostFault
 	}
-	if formFault != "" && onlyRoom(a, cause) {
-		o.Outcome = asReported // what it used is still evidence of what it needs
-	}
 	if c := j.SaveFor(a.VariantKey); c != nil && c.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = c.SaveSeconds
 	}
+	ramProbeKilled := a.MemorySources["ram"] == contract.MemoryRAMProbe && cause != nil && cause.Code == "memory_killed"
+	if ramProbeKilled {
+		// The kernel found the cap too low. This does not establish a peak.
+		o.Peaks = nil
+	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
+	if checkoutPeak(o, a) {
+		o.CheckoutMemory = j.CheckoutMemoryRecipe
+	}
 	// A memory stop recast as planned above is still no evidence of need.
 	o.Stopped = a.StartedAt != nil && o.Outcome == outcome &&
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
-	if j.Trial == nil { // the queue's own checks cost their project nothing
-		q.chargeUsage(w, j.Spec.Project, a, o.Run)
-	}
+	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
 		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
 			recordLoss(j)
@@ -226,8 +234,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
 		return
 	}
+	if res != nil {
+		j.CheckpointNotices = res.CheckpointNotices
+	}
 	switch {
-	case a.StartedAt == nil:
+	case a.StartedAt == nil || ramProbeKilled:
 	case o.Peaks["ram"].Killed:
 		j.MemoryKills++
 	case !ranShort(a) && (a.Stop == nil || !priorityStop(a.Stop.Cause)): // else it hasn't shown that it can run
@@ -248,25 +259,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		a.StartedAt == nil && a.Phase == contract.PhaseRefused && cause != nil && cause.Code != contract.CauseIsolatedBuildUnavailable {
 		lastLaunchStep = "received the launch grant"
 	}
-	if j.Trial != nil {
-		w.trialEnded(j, a, outcome, cause, res, formFault)
-	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
-	case j.Trial != nil && outcome != contract.OutcomeAccepted:
+	case j.Spec.Needs.Translate == "" && !contract.WrittenKey(a.VariantKey) && outcome != contract.OutcomeAccepted:
 		j.Cause = cause
-		q.finish(w, j, contract.StateCancelled, "", "check ended without a result: "+cmp.Or(formFault, causeText(cause)))
-	case formFault != "":
-		j.Cause, j.FormFailed, j.FormWhy, j.FormBy = cause, a.VariantKey, formFault, formVersion(a)
-		if rebuildFault(cause) {
-			j.FormWhy = ""
-			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause, j.FormBy)
-		} else if onlyRoom(a, cause) {
-			j.FormWhy = ""
-			w.formVerdict(j.ID, a.Machine, q.work(j), a.VariantKey, contract.FormResult{Program: q.program(j), Version: j.FormBy, Unsettled: formFault})
-		}
-		q.requeue(w, j, "runs as written instead: "+formFault)
+		q.requeue(w, j, "runs as written after a legacy translated attempt ended")
 	case j.Spec.ReplicaDrainSeconds > 0 && a.Stop != nil && priorityStop(a.Stop.Cause):
 		// Demand ends with this drain. Only a new request may load a successor.
 		j.CancelledAt = tptr(w.now)
@@ -279,10 +277,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			})
 		}
 		j.ExitCode, j.Cause, j.Outputs, j.RebuiltBy = res.ExitCode, nil, res.Outputs, a.RebuiltBy
-		if j.FormFailed != "" && j.FormWhy != "" && contract.WrittenKey(a.VariantKey) {
-			// The job was fine as written, so the form was at fault.
-			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
-		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case unsuited:
 		j.Cause, j.NoGuest = cause, cmp.Or(cause.Reason, causeText(cause))
@@ -291,12 +285,19 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			j.Checkpoint = nil
 		}
 		q.requeue(w, j, "a guest can't run it: "+j.NoGuest)
+	case ramProbeKilled:
+		j.RAMProbeFloor = a.Expected["ram"]
+		j.Cause = cause
+		q.requeue(w, j, fmt.Sprintf("memory stop: it needed more than the %.3g GiB this try was limited to, so it runs again without that limit", memoryGiB(a.Expected["ram"])))
+	case a.MemorySources["ram"] == contract.MemoryRAMProbe && cause != nil && cause.Code == contract.CauseRAMProbeUnavailable:
+		j.Cause = cause
+		q.requeue(w, j, "the memory limit could not be set, so the command never ran and will wait for normal RAM placement")
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
 		// spends no retry, and its next attempt waits for the raised E
 		// (memory v2 R5). When what ended it already meets or exceeds every
 		// compatible machine's static RAM ceiling, fail cleanly instead of
-		// stranding the job in the queue (MY-75).
+		// stranding the job in the queue.
 		j.Cause = cause
 		if msg := q.memoryExceedsFleet(j, a); msg != "" {
 			q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
@@ -348,7 +349,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.PackagesRefused():
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
-		q.retryEnvironmentBuild(w, j, a.Machine, []string{a.VariantKey}, cause)
+		q.retryEnvironmentBuild(w, j, a.Machine, "", []string{a.VariantKey}, cause)
 	case qualificationRefusal:
 		j.Cause = cause
 		j.Refusals = j.Refusals.Once(a.Machine, w.now)
@@ -450,7 +451,7 @@ func (w *txn) workerOf(a *store.Attempt) contract.WorkerID {
 	return on
 }
 
-func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
+func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine, recipe string, variants []string, cause *contract.Cause) {
 	j.Cause = cause
 	finding := cmp.Or(cause.Reason, causeText(cause))
 	if cause.DetailCode != "" {
@@ -458,14 +459,14 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 	}
 	recordLoss(j)
 	for _, key := range variants {
-		q.retryLaunch(w, j, contract.Refusal{Machine: machine, Variant: key, Kind: contract.RefusedSetup, Reason: "environment build failed: " + finding, Worker: w.machine(machine).Worker()})
+		q.retryLaunch(w, j, contract.Refusal{Machine: machine, Variant: key, Recipe: recipe, Kind: contract.RefusedSetup, Reason: "environment build failed: " + finding, Worker: w.machine(machine).Worker()})
 	}
 	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
 }
 
 // refuseEnvironment keeps a job off a machine whose platform its packages
 // don't support. Repeating the install there can't help, so the job waits for
-// a machine that hasn't refused it, and fails once every machine has (MY-75).
+// a machine that hasn't refused it, and fails once every machine has.
 // Packages that can't be solved at all are refused for every machine at once.
 func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
 	finding := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
@@ -569,8 +570,8 @@ func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
 	}
 	j.Refusals = j.Refusals.Without(of(a.Machine))
 	m := q.machines[a.Machine]
-	if vs := q.variants[j.ID]; m != nil && a.Prepare && a.Variant >= 0 && a.Variant < len(vs) {
-		m.noteSetUp(&vs[a.Variant], w.now.Add(-a.RunBeforeReport))
+	if vs := q.variants[j.ID]; m != nil && a.Prepare && a.Variant >= 0 && a.Variant < len(vs) && vs[a.Variant].Environment != nil {
+		m.noteSetUp(vs[a.Variant].Environment.Key, w.now.Add(-a.RunBeforeReport))
 	}
 	if m == nil || !replicaEngine(j) {
 		return
@@ -762,11 +763,29 @@ func (w *txn) dropSave(c *store.Checkpoint, newer ...contract.FileRef) {
 // paused under its parent's pause, so no piece runs until the parent
 // resumes.
 func (q *Queue) requeue(w *txn, j *store.Job, why string) {
-	j.State, j.WaitingSince = contract.StateQueued, w.now
-	w.note(j.ID, why)
+	// A grant that never started is still part of the same wait. Keep its
+	// age through delivery withdrawals, worker refusals and lost contact.
+	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+	if a == nil || a.StartedAt != nil || j.State.Terminal() {
+		j.WaitingSince = w.now
+	}
+	j.State = contract.StateQueued
 	if h := store.PieceHold(w.jobOr(j.Parent)); h != nil {
 		q.pause(w, j, *h)
 	}
+	w.note(j.ID, why)
+}
+
+// retainedJobFiles lists what the job keeps after finishing.
+func retainedJobFiles(j *store.Job, inputs contract.FileManifest) []contract.FileRef {
+	files := append(refs(inputs), refs(j.Outputs)...)
+	if j.Dependency != nil {
+		files = append(files, refs(j.Dependency.Files)...)
+	}
+	if !j.Checkpoint.Whole() {
+		files = append(files, j.SavedFiles()...)
+	}
+	return files
 }
 
 // finish moves a job to a terminal state and keeps its files for retention.
@@ -774,19 +793,13 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	j.Opening = nil
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
-	if inputsHeld(j, w.view(j.Parent)) {
-		w.name(j.Spec, refs(j.OwnInputs)...)
-	} else {
-		w.name(j.Spec, refs(stored(j.Spec))...)
+	inputs := j.OwnInputs
+	if !inputsHeld(j, w.view(j.Parent)) {
+		inputs = stored(j.Spec)
 	}
-	w.name(j.Spec, refs(j.Outputs)...)
-	if j.Dependency != nil {
-		w.name(j.Spec, refs(j.Dependency.Files)...)
-	}
+	w.name(j.Spec, retainedJobFiles(j, inputs)...)
 	if j.Checkpoint.Whole() { // it holds the job's memory, and nothing will wake it now
 		w.dropSave(j.Checkpoint)
-	} else {
-		w.name(j.Spec, j.SavedFiles()...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
@@ -1012,8 +1025,6 @@ func (a *accepted) count(c *store.Job) {
 	a.n++
 }
 
-const missingOutput = "producer has no accepted output "
-
 // resolve settles a waiting consumer from its producer's state as this write
 // sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
 // inputs, failed upstream_failed when the producer will never deliver,
@@ -1063,7 +1074,8 @@ func (q *Queue) resolve(w *txn, id string) {
 		source := a.Outputs[local]
 		ref, ok := u.outputs[source]
 		if !ok {
-			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", missingOutput+source)
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed",
+				fmt.Sprintf("producer has no accepted file %q; for a folder output, declare and bind a specific file inside it", source))
 			return
 		}
 		files[local] = ref
@@ -1118,6 +1130,9 @@ func (q *Queue) follow(w *txn, j *store.Job, dep *contract.DependencyState) {
 	d := *dep
 	d.Files = maps.Clone(dep.Files)
 	j.Dependency, j.WaitingSince = &d, w.now
+	if key := j.CheckoutMemoryRecipe; key != "" {
+		j.CheckoutMemoryRecipe = key.WithDependencies(d.Files)
+	}
 	w.note(j.ID, "upstream ready")
 	q.markReady(w, j)
 }
@@ -1212,7 +1227,7 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 	return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled}
 }
 
-// expired reports a terminal job whose files passed retention (MY-47).
+// expired reports a terminal job whose files passed retention.
 func (q *Queue) expired(j *store.Job) bool {
 	return q.cfg.FileRetention > 0 && j.FinishedAt != nil && q.agedNow().After(j.FinishedAt.Add(q.cfg.FileRetention))
 }

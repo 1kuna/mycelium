@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/planrecord"
 )
 
 // Watch is what the watch page draws from. The queue leaves each finished
@@ -23,6 +24,8 @@ import (
 // the queue's lock and read without it. A picture is built only when someone
 // asks for it, once per plan however many people are watching.
 type Watch struct {
+	Recorder *planrecord.Recorder // optional, set before the queue opens
+
 	last  atomic.Pointer[seen]
 	noted atomic.Int64 // when the notebook last looked, in Unix nanoseconds
 
@@ -59,6 +62,9 @@ const (
 // See keeps the newest plan. It runs under the queue's lock, so it only
 // stores a pointer, and at most once a second starts the notebook beside it.
 func (w *Watch) See(snap contract.Snapshot, plan contract.Plan, runs []contract.Observation) {
+	if w.Recorder != nil {
+		w.Recorder.Offer(snap, plan)
+	}
 	w.last.Store(&seen{snap, plan, slices.Clip(runs)})
 	now, before := snap.Now.UnixNano(), w.noted.Load()
 	if (now < before || now-before >= int64(time.Second)) && w.noted.CompareAndSwap(before, now) {
@@ -372,23 +378,23 @@ func drawMachine(m *contract.MachineView, now time.Time, names map[string]string
 	for _, pool := range m.Sample.Pools {
 		pools[pool.Name] = pool
 	}
-	taken := func(name string) *uint64 {
+	taken := func(name string, capacity uint64) *uint64 {
 		pool, ok := pools[name]
-		if !live || !ok || pool.CapacityBytes == 0 {
+		if !live || m.Sample.MemoryStale || !ok || pool.CapacityBytes == 0 || capacity == 0 {
 			return nil
 		}
-		used := pool.CapacityBytes - min(pool.FreeBytes, pool.CapacityBytes)
+		used := capacity - min(pool.FreeBytes, capacity)
 		return &used
 	}
 	if live {
 		used := coresUsed(m)
 		out.Used = &used
 	}
-	out.MemUsed = taken("ram")
+	out.MemUsed = taken("ram", out.Memory)
 	for _, d := range m.Inventory.Devices {
 		g := watchedGPU{Kind: d.Platform}
 		if !d.Unified {
-			g.Memory, g.MemUsed = d.MemoryBytes, taken(d.ID)
+			g.Memory, g.MemUsed = d.MemoryBytes, taken(d.ID, d.MemoryBytes)
 		}
 		for _, sense := range m.Sample.Devices {
 			if live && sense.ID == d.ID {
@@ -685,7 +691,7 @@ var plainReasons = map[string]string{
 	contract.ReasonMachineOff:          "the computer it needs is switched off for work",
 	contract.ReasonCustodyUnconfirmed:  "making sure its last run has really stopped",
 	contract.ReasonOwnerBusy:           "someone is using the computer it needs",
-	contract.ReasonProjectLimit:        "its project is at its own limit",
+	contract.ReasonProjectLimit:        "its fan-out is at its concurrency limit",
 	contract.ReasonLaunchFailure:       "it couldn't start on the computer it needs",
 	contract.ReasonStorageDown:         "the storage it needs can't be reached",
 }
@@ -731,7 +737,7 @@ func (s *server) picture(w http.ResponseWriter, r *http.Request) {
 	}
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
-	h.Set("Cache-Control", "no-cache")
+	h.Set("Cache-Control", "no-store")
 	h.Set("Vary", "Accept-Encoding")
 	h.Set("ETag", tag)
 	if r.Header.Get("If-None-Match") == tag {

@@ -20,7 +20,7 @@ import (
 	"mycelium/v7/store"
 )
 
-// policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
+// policyDoc is the r6.77 owner policy document.
 type policyDoc struct {
 	ExtensionDeviceHolds []contract.ExtensionDeviceHold `yaml:"extension_device_holds,omitempty"`
 	Version              int                            `yaml:"version"`
@@ -31,12 +31,13 @@ type policyDoc struct {
 		Classes             map[string]struct {
 			AllowedMachines []string `yaml:"allowed_machines"`
 		} `yaml:"classes,omitempty"`
-		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
-		StoredOn                 []string `yaml:"stored_on,omitempty"`
-		MaxConcurrent            int      `yaml:"max_concurrent,omitempty"`
-		Weight                   float64  `yaml:"weight"`
-		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
-		MaxMemoryShare           float64  `yaml:"max_memory_share"`
+		AllowedMachines []string `yaml:"allowed_machines,omitempty"`
+		StoredOn        []string `yaml:"stored_on,omitempty"`
+		Weight          float64  `yaml:"weight"`
+		// Read old policy files, including those retained for rollback.
+		LegacyConcurrent            int     `yaml:"max_concurrent,omitempty"`
+		LegacyConcurrentExperiments int     `yaml:"max_concurrent_experiments,omitempty"`
+		LegacyMemoryShare           float64 `yaml:"max_memory_share,omitempty"`
 	} `yaml:"projects"`
 	Queue struct {
 		Never []string `yaml:"never,omitempty"` // machines that hold no copy of the queue
@@ -49,9 +50,7 @@ type policyDoc struct {
 }
 
 // DefaultPolicy is the policy before an owner sets one.
-const DefaultPolicy = `version: 1
-projects: {}
-`
+const DefaultPolicy = contract.DefaultPolicy
 
 // parsePolicy reads one strict YAML policy document.
 func parsePolicy(doc []byte) (contract.Policy, error) {
@@ -71,7 +70,7 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 	if d.Version != 1 {
 		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1")
 	}
-	p := contract.Policy{Allow: map[string][]string{}, Limits: map[string]int{}}
+	p := contract.Policy{Allow: map[string][]string{}}
 	for _, h := range d.ExtensionDeviceHolds {
 		if !contract.ValidSHA(h.Digest) || h.Machine == "" || h.Identity == "" || strings.TrimSpace(h.Machine) != h.Machine || strings.TrimSpace(h.Identity) != h.Identity {
 			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
@@ -105,9 +104,6 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 				p.ClassAllow[name] = map[string][]string{}
 			}
 			p.ClassAllow[name][class] = machines
-		}
-		if pp.MaxConcurrent > 0 {
-			p.Limits[name] = pp.MaxConcurrent
 		}
 	}
 	for machine, rule := range d.Machines {
@@ -157,7 +153,7 @@ func withoutNewerRules(doc []byte) (string, error) {
 }
 
 func (q *Queue) policyAllows(s contract.Spec, machine string) bool {
-	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == ""
+	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == "" && q.policy.ValidateTranslation(s) == nil
 }
 
 // Policy returns the owner policy and its YAML document.
@@ -226,7 +222,7 @@ func (q *Queue) strangers(p contract.Policy) string {
 		strings.Join(slices.Sorted(maps.Keys(q.machines)), ", ")
 }
 
-// Parity lists production parity approvals (MY-19, MY-51).
+// Parity lists production parity approvals.
 func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
 	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {
@@ -391,9 +387,10 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
 	q.mu.RLock()
-	epoch := q.epoch
+	epoch := q.beginFileCheck()
 	_, known := q.exts[e.Digest]
 	q.mu.RUnlock()
+	defer q.endFileCheck(epoch)
 	if !known {
 		// A sweep that finished before this epoch is only visible in the store.
 		if q.cfg.Blobs != nil {
@@ -586,6 +583,26 @@ func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
 	return refs, err
 }
 
+// FileLastUse reports when the index last saw a holder or upload.
+func (q *Queue) FileLastUse(sha string) (time.Time, bool, error) {
+	row, found, err := q.file(sha)
+	return row.Seen, found, err
+}
+
+// FileIdle rechecks the working set and index just before routine demotion.
+func (q *Queue) FileIdle(sha string, before time.Time) (bool, error) {
+	at := q.eventCursor()
+	seen, found, err := q.FileLastUse(sha)
+	if err != nil || !found || seen.After(before) {
+		return false, err
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	// A writer can name the file while the index lookup runs. Defer to the
+	// next pass if any commit crossed that lookup or is still in flight.
+	return q.pending == nil && q.eventCursor() == at && !q.held()[sha], nil
+}
+
 // OwnedFiles is OldestFiles with whose they are.
 func (q *Queue) OwnedFiles() ([]contract.OwnedFile, error) {
 	if err := q.nameOlderFiles(); err != nil {
@@ -618,30 +635,30 @@ func (q *Queue) LiveCheckpoints() ([]contract.FileRef, error) {
 	return out, nil
 }
 
-// ReclaimPending is always false here: a condemned file keeps its index row
-// until its bytes are gone.
-func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
-
-// CondemnFiles fences old files held by no live job, checkpoint, or
-// extension. The index rows stay until FinishFileSweep confirms unlink.
-// New references to condemned files are refused as retryable.
+// CondemnFiles fences files past retention or requested for early removal.
+// A live or retained holder prevents removal in either case. The index rows
+// stay until FinishFileSweep confirms unlink.
 //
-// The index scan runs outside q.mu. Candidates are rechecked under the lock
-// against live holders and files named while the scan ran.
+// The scan runs outside q.mu. New references during the scan are rechecked
+// under the lock; after condemnation, they are refused as retryable.
 func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.FileRef, error) {
 	q.sweep.Lock() // one pass owns the epoch and the named set
 	defer q.sweep.Unlock()
 	q.releaseCondemned()
 	q.mu.Lock()
-	// A finished job holds its files for the retention after it finished;
-	// finishing names them again, so their seen time is that recent.
+	// Ordinary age already accounts for finished holders: finishing names
+	// their files again. Early removal needs to check those holders directly.
+	retainAfter := store.Dropped.Add(1)
 	if q.cfg.FileRetention == 0 {
-		before = time.Time{} // keep everything that wasn't dropped
-	} else if kept := q.agedNow().Add(-q.cfg.FileRetention); kept.Before(before) {
-		before = kept
-	}
-	if dropped := store.Dropped.Add(1); before.Before(dropped) {
-		before = dropped
+		before = retainAfter
+	} else {
+		retainAfter = q.agedNow().Add(-q.cfg.FileRetention)
+		if retainAfter.Before(before) {
+			before = retainAfter
+		}
+		if legacy := store.Dropped.Add(1); before.Before(legacy) {
+			before = legacy
+		}
 	}
 	early := maps.Clone(q.saveOnly)
 	q.sweepBefore = before
@@ -649,6 +666,9 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	q.mu.Unlock()
 
 	var found []contract.FileRef
+	drops := map[string]store.File{}
+	var live map[string]bool
+	var retained map[string]time.Time
 	err := q.db.Read(func(tx *store.Tx) error {
 		for sha, at := range early {
 			if at.Before(before) {
@@ -659,19 +679,40 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 			if err != nil {
 				return err
 			}
-			if ok && row.Seen.Equal(at) {
+			if ok && !row.Drop && row.Seen.Equal(at) {
 				found = append(found, row.FileRef)
 			}
 		}
-		return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
-			var f store.File
-			if err := json.Unmarshal(data, &f); err != nil {
-				return err
-			}
+		if err := tx.FileCandidates(before, func(f store.File) error {
 			found = append(found, f.FileRef)
+			if f.Seen.Equal(store.Dropped) || f.Drop && !f.Seen.Before(before) {
+				drops[f.SHA256] = f
+			}
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
+		if len(drops) == 0 {
+			return nil
+		}
+		q.mu.RLock()
+		live = q.held()
+		q.mu.RUnlock()
+		for sha := range drops {
+			if live[sha] {
+				delete(drops, sha)
+			}
+		}
+		if len(drops) == 0 {
+			return nil
+		}
+		var err error
+		retained, err = retainedFiles(tx, retainAfter, drops)
+		return err
 	})
+	if err == nil {
+		err = q.clearRetainedDrops(drops, retained)
+	}
 	if err != nil {
 		q.mu.Lock()
 		q.named = nil
@@ -685,8 +726,9 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	q.mu.Unlock()
 	condemned := make(map[string]bool, len(found))
 	for _, f := range found {
-		if !held[f.SHA256] && !named[f.SHA256] {
-			condemned[f.SHA256] = true
+		sha := f.SHA256
+		if !held[sha] && !live[sha] && retained[sha].IsZero() && !named[sha] {
+			condemned[sha] = true
 		}
 	}
 	q.mu.Lock()
@@ -704,6 +746,29 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	return out, nil
 }
 
+type fileFenceBatch struct {
+	epoch uint64
+	files map[string]bool
+}
+
+// beginFileCheck protects the epoch until the caller rechecks its files or
+// abandons the operation. The caller holds at least a read lock on q.mu.
+func (q *Queue) beginFileCheck() uint64 {
+	q.fileCheckMu.Lock()
+	defer q.fileCheckMu.Unlock()
+	q.fileChecks[q.epoch]++
+	return q.epoch
+}
+
+func (q *Queue) endFileCheck(epoch uint64) {
+	q.fileCheckMu.Lock()
+	defer q.fileCheckMu.Unlock()
+	q.fileChecks[epoch]--
+	if q.fileChecks[epoch] == 0 {
+		delete(q.fileChecks, epoch)
+	}
+}
+
 // releaseCondemned ends the current condemnation. Each released file is
 // fenced at the next epoch, so a caller that read its bytes before the
 // release retries. Fences are written in short holds while the files are
@@ -712,7 +777,21 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 func (q *Queue) releaseCondemned() {
 	q.mu.Lock()
 	old, next := q.condemned, q.epoch+1
+	q.fileCheckMu.Lock()
+	first := next
+	for epoch := range q.fileChecks {
+		first = min(first, epoch)
+	}
+	q.fileCheckMu.Unlock()
+	if first == next {
+		q.fence, q.condemned = map[string]uint64{}, map[string]bool{}
+		q.epoch = next
+		q.fileFenceHistory = nil
+		q.mu.Unlock()
+		return
+	}
 	q.mu.Unlock()
+	q.pruneFileFences(first)
 	for chunk := range slices.Chunk(slices.Collect(maps.Keys(old)), pruneBatch) {
 		q.mu.Lock()
 		for _, sha := range chunk {
@@ -723,10 +802,34 @@ func (q *Queue) releaseCondemned() {
 	q.mu.Lock()
 	q.epoch, q.condemned = next, map[string]bool{}
 	q.mu.Unlock()
+	if len(old) > 0 {
+		q.fileFenceHistory = append(q.fileFenceHistory, fileFenceBatch{next, old})
+	}
 }
 
-// FilesDropped tells of files that nobody will want again, such as a finished
-// job's saves, which hold its memory: a sweep of any cutoff removes them.
+// New checks cannot start before first, so no check can use these fence
+// entries. As in releaseCondemned, keep large batches out of a single lock hold.
+func (q *Queue) pruneFileFences(first uint64) {
+	keep := 0
+	for _, batch := range q.fileFenceHistory {
+		if batch.epoch > first {
+			break
+		}
+		for chunk := range slices.Chunk(slices.Collect(maps.Keys(batch.files)), pruneBatch) {
+			q.mu.Lock()
+			for _, sha := range chunk {
+				if q.fence[sha] == batch.epoch {
+					delete(q.fence, sha)
+				}
+			}
+			q.mu.Unlock()
+		}
+		keep++
+	}
+	q.fileFenceHistory = slices.Delete(q.fileFenceHistory, 0, keep)
+}
+
+// FilesDropped signals that a sweep can consider files for early removal.
 func (q *Queue) FilesDropped() <-chan struct{} { return q.dropped }
 
 // FinishFileSweep removes index rows only for files whose bytes were removed.
@@ -750,7 +853,7 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 				if err != nil {
 					return err
 				}
-				if ok && (sweepExpired(row, q.sweepBefore) || row.Seen.Equal(q.saveOnly[f.SHA256])) {
+				if ok && (row.Drop || row.Seen.Before(q.sweepBefore) || row.Seen.Equal(q.saveOnly[f.SHA256])) {
 					if err := tx.Delete(store.Files, f.SHA256); err != nil {
 						return err
 					}
@@ -771,7 +874,79 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 	return nil
 }
 
-func sweepExpired(file store.File, before time.Time) bool { return file.Seen.Before(before) }
+// retainedFiles finds when durable holders last kept a candidate. Finished
+// jobs hold their files from completion. A live job's released attempt keeps
+// its diagnostics from the attempt's end, even if the job has been reopened.
+func retainedFiles(tx *store.Tx, after time.Time, candidates map[string]store.File) (map[string]time.Time, error) {
+	held := map[string]time.Time{}
+	hold := func(files []contract.FileRef, at time.Time) {
+		for _, f := range files {
+			if _, checking := candidates[f.SHA256]; checking && at.After(held[f.SHA256]) {
+				held[f.SHA256] = at
+			}
+		}
+	}
+	finished := map[string]time.Time{}
+	args := []any{after.UnixNano()}
+	if err := tx.Jobs("finished >= ?", args, func(j *store.Job) error {
+		finished[j.ID] = *j.FinishedAt
+		hold(retainedJobFiles(j, stored(j.Spec)), *j.FinishedAt)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	err := tx.Attempts("job IN (SELECT id FROM jobs WHERE finished >= ? OR live = 1) AND json_type(CAST(data AS TEXT), '$.kept') IS NOT NULL", args, func(a *store.Attempt) error {
+		at := finished[a.Ref.Job]
+		if a.EndedAt != nil && a.EndedAt.After(at) {
+			at = *a.EndedAt
+		}
+		if !at.Before(after) {
+			hold(refs(a.Kept), at)
+		}
+		return nil
+	})
+	return held, err
+}
+
+// clearRetainedDrops puts confirmed holders back on ordinary retention. This
+// also repairs legacy drop timestamps. Newer names and owners survive the
+// scan, and another sweep need not read the job history for these requests.
+func (q *Queue) clearRetainedDrops(candidates map[string]store.File, retained map[string]time.Time) error {
+	for batch := range slices.Chunk(slices.Sorted(maps.Keys(retained)), pruneBatch) {
+		_, err := q.maintenance().Write(func(tx *store.Tx) error {
+			for _, sha := range batch {
+				var row store.File
+				ok, err := tx.Get(store.Files, sha, &row)
+				if err != nil {
+					return err
+				}
+				was := candidates[sha]
+				if !ok || row.Drop != was.Drop || !row.Seen.Equal(was.Seen) {
+					continue
+				}
+				row.Drop = false
+				if row.Seen.Equal(store.Dropped) {
+					row.Seen = retained[sha]
+				}
+				if err := tx.Put(store.Files, sha, row, row.Seen.UnixNano()); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// HeldFiles snapshots the live working set for ordering local reclamation.
+func (q *Queue) HeldFiles() map[string]bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.held()
+}
 
 // held is every file a live job, attempt or extension holds, and the outputs
 // of every live fan-out parent's finished pieces. Caller holds q.mu.
@@ -789,6 +964,9 @@ func (q *Queue) held() map[string]bool {
 			hold(refs(stored(j.Spec)))
 		}
 		hold(refs(j.Outputs))
+		if j.Pipeline != nil && j.Pipeline.Prepared != nil {
+			hold(refs(j.Pipeline.Prepared.Outputs))
+		}
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))
 		}
@@ -915,8 +1093,9 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 		return false, nil
 	}
 	q.mu.RLock()
-	epoch := q.epoch
+	epoch := q.beginFileCheck()
 	q.mu.RUnlock()
+	defer q.endFileCheck(epoch)
 	ok, err := q.cfg.Blobs.Stat(ctx, ref)
 	if err != nil || !ok {
 		return false, err

@@ -46,7 +46,7 @@ func BenchmarkWaitWithLocalReceipts(b *testing.B) {
 	defer server.Close()
 	b.Setenv(contract.EnvQueue, server.URL)
 	b.Setenv(contract.EnvToken, token)
-	wantStderr := strings.Join(args[2:], " ") + " ran uncommitted changes with no commit yet: 1 edited (src/train.py)\n"
+	wantStderr := strings.Join(args[2:], " ") + " submitted uncommitted changes with no commit yet: 1 edited (src/train.py)\n"
 	for b.Loop() {
 		var stdout, stderr bytes.Buffer
 		code := Main(args, strings.NewReader(""), &stdout, &stderr)

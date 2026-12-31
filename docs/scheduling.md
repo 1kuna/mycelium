@@ -7,152 +7,39 @@ what users can rely on.
 ## Declare requirements, let Mycelium place
 
 State the work, the platforms it supports, its environment and any hard
-minimum, never a host. The queue ranks jobs by class band, job priority and recent
+minimum. Use a reasoned pin when work needs a specific host, device or target.
+The queue ranks jobs by class band, job priority and recent
 fair share. Within a project, ready downstream stages precede new roots,
 then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
 `myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
 
-### GPU forms
+### GPU variants
 
-A PyTorch job written for one maker's GPU also gets a derived variant for each
-other maker (`.../gpu-from-cuda`, `.../gpu-from-xpu`). The worker keeps the
-locked package versions but takes the builds for its own GPU, then runs the
-unedited program behind a layer that gives it the GPU it was written for. A
-derived variant is never first choice by default: it has to be shown.
+Declare and test a variant for each GPU platform the job supports. Mycelium
+chooses among those variants based on available machines, their environments,
+and placement estimates. Use [exact-reference outputs](jobs.md)
+or [extension qualification and parity](services.md) to check a platform.
+An unchanged CUDA PyTorch script can [opt in to translation on Metal](../skills/mycelium/references/portability.md#run-a-cuda-pytorch-script-on-a-mac).
 
-1. Once a kind of work comes round again, the planner prepares the new form's
-   environment on a machine nothing waiting can use, behind every other
-   setup. A failure there never counts against a job.
-2. It then repeats a job's work there as a separate internal trial, never the
-   work of production, of a job that uses production's results, directly or
-   through others, or of one with `worker_data: ephemeral`. Only a job
-   run as written can be the known-good side. Each kind of GPU operation is
-   also redone on the CPU the first time it runs, and compared with the exact
-   (64-bit) answer. [What that finds and what it can't](#what-the-check-of-each-gpu-operation-promises)
-   is below.
-3. The queue compares the trial's output files with the job's. Text and whole
-   numbers must be equal. Other numbers that differ get another trial with
-   rounding-sized noise, and must stay within three times the movement it causes.
-   One noise run can move a single number by almost nothing, so there are at
-   least three, each with noise of its own and judged together, and up to five
-   if three don't settle it. Each starts beside a later job of the kind, and
-   the check starts over once its files have expired (72 hours).
-   In CSV and TSV tables that includes whole numbers the noise also moves, such
-   as an area. Black-and-white masks are judged by the share of pixels that
-   flips, with the noise measured over a numbered set of them. Small numbers
-   are judged apart from large ones beside them. An answer that says next to
-   nothing, or a trial that ran nothing on the GPU, settles nothing: the form
-   is tried again later, after a wait that doubles.
-4. An agreeing form is shown: later jobs of the same project and kind of work
-   may run in it on that kind of GPU, priced from its measured setup and run
-   times. A disagreeing one is refused, and so is one whose answer
-   can't be judged: noise alone moves it by 1% or more, or it differs and the
-   job draws random numbers.
+#### Historical GPU translation
 
-A kind of work is one program with its words, option values, precision,
-settings files, environment and models. Plain numbers, such as a seed or a
-count, and data files may differ. Pieces of one run that do different work are
-different kinds. The first match lets two results through before the form
-is tried again, and every later one four, counting jobs still running. One
-mismatch refuses the form for the whole kind, and jobs still running in it go
-back to run as written. Proofs belong to the version of the translation that
-ran: a new version starts again. A job runs under the version it was placed for;
-if its worker is updated before it starts, it is placed again.
+Older releases could translate a job for another GPU and record trial results.
+Existing job records still show that provenance in `rebuilt_by`. If a recorded
+proof refused a form, `myce status` identifies affected results and says how
+to rerun the job as written. Production rejects historical translated and trial
+results, including results derived from them, with `result_rebuilt`. For a
+fan-out it checks each piece separately. Rerun the source on an authored platform
+with `--platform` and a fresh `--key`.
 
-A trial's output is never delivered. Trials do not count against a project's
-share. A job that fails in a rebuilt form for any reason runs again as written,
-never in another form, and the form is refused if that succeeds. Running out of
-time or memory says nothing about its answers, so then the form only rests for
-a while. Work whose result a production job is waiting for runs as written, and
-is sent back if it had started rebuilt, even if it finishes before it hears.
-A checkpoint belongs to the form that wrote it. A rebuilt run may go on from one
-written as written, and saves its own beside it, but a run as written goes on only
-from its own last save, or starts over. Each rebuilt form keeps its own save, so a
-job that moves from Apple to NVIDIA and back goes on from where Apple left it. A
-rebuilt save is dropped when its form is refused, also while the job lies failed,
-when production comes to wait for the job, or when it has got as far as written.
-
-When a form is refused after jobs have finished in it, those results are marked.
-`myce status --project PROJECT` lists them, `myce status JOB_ID` says why, and both
-say how to run the job again as written. Jobs that took such a result are listed too.
-Each reply's `rebuilt_by` names the forms behind a result, refused or not. Job records
-expire, and the marks go with them.
-
-#### What the check of each GPU operation promises
-
-Every number of an answer is judged by itself. It may be off by three times what
-right rounding does to that number: rounding the number itself, rounding what it
-was made from, or what the CPU loses on it in the same number format. How much
-its own inputs matter is measured by moving them a tiny bit, so a huge number
-beside it, or an operation that jumps to the next whole number, gives it no
-extra room. Infinity, minus infinity and NaN are three different answers.
-Positions, as from `argmax` or `sort`, are judged by the values found there. The
-GPU measures its own rounding at the start of the trial, for each number format,
-so a new kind of GPU needs no setup.
-
-The smallest error it always caught, measured on GPUs of all three makers
-with lists of 1,000 to 200,000 numbers:
-
-| Operation | Where | 32-bit | float16 | bfloat16 |
-|---|---|---|---|---|
-| Average, matrix product, multiplication, SiLU | every number off | 0.0003% | 0.17% | 1.7% |
-| | only the largest off | 0.005% | 0.5% | 3% |
-| Softmax | every number off | 0.0005% (1,000 numbers), 0.02% (200,000) | 0.17% | 1% |
-| | only the largest off | 0.03% | 3% | 30% |
-| Log-softmax | every number off | 0.001% | 0.1% | 1% |
-| | only the largest off | 0.003% | 0.3% | 3% |
-
-A smaller error passes the check of the operation. It then has to pass the
-comparison of the whole program's answer.
-
-What it doesn't promise:
-
-- **Small differences can grow in long training.** A trial's length counts for
-  the program it ran, and plain numbers such as a step count don't make a new
-  kind of work. A short trial therefore also lets a much longer run through.
-- **A GPU's own random numbers aren't tested.** During a trial they are drawn on
-  the CPU.
-- **Only the first call of each kind is checked:** the same operation, formats,
-  number of dimensions, rough sizes and options such as `dim`. If its answer is
-  all one value, such as zeros, up to eight more are checked.
-- **Some operations have no answer to compare with:** decompositions with
-  several right answers, such as SVD, sparse tables, and what the CPU doesn't have. The trial's
-  report lists them as skipped, and as `blank` those that only ever gave one value.
-  Inputs and outputs over 1 GB are skipped too.
-
-Production never gets a result that was made in a rebuilt form or a trial, or
-from one: submitting it `after` such a job fails with `result_rebuilt`, and the
-message says to run that job again with `--platform` and a new `--key`. Each
-piece of a fan-out is judged alone. Services and other work without an end
-get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
-The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
-when added. `rebuild_projects` limits it to the projects it names. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, in trials and in real
-runs alike, so both run the same code.
-Production jobs, jobs with a pinned card, a `reference` or
-`verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
-kernels, FlashAttention, Mamba), pipeline stages, Pixi and `pylock.toml`
-environments get no derived variant.
-
-A registered extension gets one when it has a single variant for that maker's
-GPU, a qualification check, no setup command, and PyTorch locked in every
-environment it uses, sidecars included. All of them are rebuilt. Its own check
-and recorded baseline decide, on each card, as they do for the variant its
-author wrote: the trial runs that check first, and a pass shows the form. Files
-the extension expects on the machine but does not declare are not moved, so its
-check fails where they are missing. Production still runs only the authored variants, on
-the kinds in `myce parity list`.
+### Placement estimates
 
 Placement learns duration and peak memory from comparable jobs per target.
 The `pour` planner sizes a job nobody has measured by what others of its kind
 have needed, and after one is stopped for memory, by twice what that one had,
 or by the most a machine has if that is less but more than it ran out at.
-Each later success of the kind halves that raise; for a rebuilt program only
-its own successes do. A rebuilt program gets at least what others of its kind
-needed in that form, even if it used less as written. Production is sized only by its own runs. A rebuilt
-program is not tried on a machine that lends less than it has needed, or no
-more than it ran out at.
-First trials have wide timing uncertainty. When verified routes can start
+Each later success of the kind halves that raise. Production is sized only by
+its own runs. First runs have wide timing uncertainty. When verified routes can start
 now and tie on rank, contention and machine scarcity, Mycelium prefers the
 lower estimated time to a result, including setup. Equal estimates favor
 fewer cards. A job no single card holds gets
@@ -164,7 +51,7 @@ one host meets can move portable work off that host
 
 Memory is admitted on measured use. A first run starts from its hint or the
 host's measured room; later comparable runs are charged what they used plus
-measured spread and growth (MY-31). Use `needs.host_memory_gb` (or
+measured spread and growth. Use `needs.host_memory_gb` (or
 `needs.memory_gb` for a CPU job) to give the planner a starting estimate.
 For a hard host RAM cap, set `memory_limit_gb`. The worker rechecks physical
 free memory at launch. Under memory pressure, the worker can stop lower-priority
@@ -196,14 +83,14 @@ The API accepts `job_priority` on submission and
 Use the parent ID. A retry with the submission key returns the existing
 job at its current level. The next plan considers the change.
 
-Project policy controls eligibility and concurrency. Older documents can
-still contain tiers and weights. Move intended preferences to individual jobs.
+Project policy controls eligibility. Older documents can still contain tiers,
+weights and project concurrency or memory limits. Set priority on individual
+jobs and use a fan-out concurrency limit to cap its active pieces.
 
 ```yaml
 version: 1
 projects:
   example:
-    max_concurrent: 2
     classes:
       production:
         allowed_machines: [approved-worker]
@@ -220,20 +107,40 @@ If these restrictions leave no common host, placement is refused.
 
 Set `projects.PROJECT.stored_on` to a list of machine IDs to say which other
 machines may keep the project's files as second copies. The queue's own file
-store, its disk and its NAS, always keeps them. An empty list, `[]`, leaves only
-that. Leave it out to let any machine that lends storage keep them, except
-files of production jobs: those stay with the queue unless `stored_on` names a
-machine. Files of jobs with `worker_data: ephemeral` always do. A file that
-several jobs or projects use goes only where all of them allow it, and an
-uploaded file goes nowhere until a job names it. A kept copy that isn't allowed,
-or no longer is, is dropped once the one on the NAS was read back, or two others
-count. Without a NAS it is dropped once the queue has one, so **files that must
-stay with the queue then have only that one copy**. If only machines that may
-not keep a file have it, the queue fetches it back first. The rule doesn't
-change where jobs run: use `allowed_machines` for that. A machine that ran a
-job can still have its files in its cache until the cache needs the room.
+store is always allowed. An empty list, `[]`, allows only the queue's store.
+Omit the list to allow any eligible [storage worker or lent disk](files.md#two-kept-copies-with-or-without-a-nas).
+Production files stay with the queue unless `stored_on` names an eligible
+machine. Files of jobs with `worker_data: ephemeral` always stay with the
+queue. A file that several jobs or projects use goes only where all of them
+allow it, and an uploaded file gets no worker copy until a job names it.
+A current copy on an allowed worker or lent disk lets the queue release a
+disallowed copy.
+Without a NAS, its local copy is enough. With a NAS, the queue requires its
+local copy and a verified NAS copy, or a recent NAS readback if the share
+alone must take custody. If only disallowed machines have a file, the queue
+fetches it back first. Use `allowed_machines` to control where jobs run.
+A machine that ran a job can still have its files cached until it needs the room.
 An earlier release didn't note whose files are whose. The queue finds that in
 its jobs when it starts, and leaves the rest as uploads that nobody named.
+
+### Agent hosts
+
+With `myce host profile HOST --agents=true`, ordinary jobs prefer any
+unmarked worker that can take them now, even a slower one. When the others
+are busy, the planner allows the larger of two scheduling cycles or a tenth
+of the estimated run on the agent host. Time already queued counts against
+that wait. It still honors a nearby opening it promised, up to its original
+due time. If no other worker fits or the wait is too long, the agent host
+can take the job when it has room. Production and live interactive jobs
+keep their usual priority and placement.
+
+Use `myce status JOB` to see why a job waits or where it started.
+Use `myce host profile HOST --agents=false` to remove the preference.
+The installed role, memory reserve, preparation and storage rules stay in
+effect. A [shared profile](operations.md#shared-interactive-hosts) can still
+make this machine a last choice after you remove the mark.
+
+### Machine and queue restrictions
 
 To say which job classes a machine takes, for every project, including one no
 policy names, add a `machines` rule:
@@ -281,7 +188,7 @@ exact release. Other work keeps using the rest of the host.
 ### Production approval by kind of machine
 
 A project approves, per work identity, the kinds of machine whose outputs
-matched its reference (MY-19, MY-51). Keep production targets explicit and
+matched its reference. Keep production targets explicit and
 limited to approved kinds. Production
 jobs using a registered extension with several variants require an approval
 for the actual execution kind. A missing approval can leave the job queued
@@ -291,7 +198,7 @@ protects future starts while running attempts finish. Single-variant
 extensions and plain commands still rely on
 authored target restrictions (#3123).
 
-In v8, `myce spec check --resolve` checks this approval before offering a
+`myce spec check --resolve` checks this approval before offering a
 production target. When approval is the missing step, the report names the
 execution kind and returns a `parity_required` hold. Approval can change
 after preview. The queue checks it again before delivery.
@@ -349,10 +256,6 @@ starts the command. If the room still isn't there, the job waits a minute or
 more before that computer tries again, and loses no attempt. The planner keeps that room available while a
 shared launch is pending. Even a CPU job can briefly wait for this reason.
 Once the commands start, CPU jobs can again use reclaimable file cache.
-
-While programs on such a machine stall on memory, a CPU job starts only if it
-fits in RAM nothing uses, not even file cache. GPU jobs wait until the
-stall has passed. At the RAM reserve nothing new starts.
 
 ## Usage and idle time
 

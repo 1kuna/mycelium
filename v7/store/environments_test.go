@@ -262,3 +262,62 @@ func TestAFailedMoveTriesAgain(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredOptInTranslationSurvivesLegacyRewrite(t *testing.T) {
+	job := &Job{Spec: contract.Spec{
+		Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"metal"}}, Translate: "cuda"},
+		Targets: []contract.ExecutionTarget{
+			{OS: "darwin", Arch: "arm64", Platform: "metal"},
+			{OS: "darwin"},
+			{OS: "linux", Platform: "cuda"},
+		},
+		Environment: contract.Environment{Platforms: []string{"cuda", "metal"}},
+	}}
+	authored, err := json.Marshal(job.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(storedRow(job))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model an old queue rewriting the job without needs.translate.
+	var old struct {
+		Spec struct {
+			Needs struct {
+				Platform contract.Platform `json:"platform"`
+			} `json:"needs"`
+			Targets     []contract.ExecutionTarget `json:"targets"`
+			Environment contract.Environment       `json:"environment"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	if got := old.Spec.Needs.Platform.Required; !reflect.DeepEqual(got, []string{contract.FormCUDAOnMetal}) {
+		t.Fatalf("the old queue would see platform %v", got)
+	}
+	if got := old.Spec.Targets[0].Platform; got != contract.FormCUDAOnMetal {
+		t.Fatalf("the old queue would see target platform %q", got)
+	}
+	if got := old.Spec.Environment.Platforms; !reflect.DeepEqual(got, []string{"cuda", contract.FormCUDAOnMetal}) {
+		t.Fatalf("the old queue would see environment platforms %v", got)
+	}
+	raw, err = json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := DecodeSummary(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []contract.Spec{job.Spec, restored.Spec} {
+		got, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(authored) {
+			t.Fatalf("spec = %s, want %s", got, authored)
+		}
+	}
+}

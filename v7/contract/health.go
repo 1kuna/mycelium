@@ -249,6 +249,8 @@ type AttemptTally struct {
 }
 
 type HealthReport struct {
+	AlertFailure    *AlertFailure          `json:"machine_alert_failure,omitempty"`
+	HookRetrying    bool                   `json:"health_hook_retrying,omitempty"`
 	Pipelines       []PipelineStageStatus  `json:"pipelines,omitempty"`
 	OldestReady     *ReadyWait             `json:"oldest_ready,omitempty"`
 	Openings        []OpeningProgress      `json:"openings,omitempty"`
@@ -407,6 +409,15 @@ type MachineHealth struct {
 	LastSeen time.Time         `json:"last_seen,omitzero"`
 	Leftover *BuildCleanupHold `json:"leftover,omitempty"` // a stopped setup it is still clearing
 	OOMD     string            `json:"oomd,omitempty"`     // see Inventory
+
+	UnconfirmedReleases []UnconfirmedRelease `json:"unconfirmed_releases,omitempty"`
+}
+
+// UnconfirmedRelease is an inactive attempt that still holds its devices.
+type UnconfirmedRelease struct {
+	Ref     AttemptRef `json:"ref"`
+	Devices []string   `json:"devices"`
+	Since   time.Time  `json:"since"`
 }
 
 // IdleReason is how long a CPU pool with a whole core free, or an unused

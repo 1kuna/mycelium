@@ -1,7 +1,5 @@
-// Package cli is the myce command line for consumers and operators. Each
-// queue command parses its flags, makes its calls through package client
-// and prints the result. Stdout, flags and exit codes are r6.77's; stderr
-// may say less. The fleet token is never printed.
+// Package cli dispatches myce commands. Package author prepares job
+// submissions and package client communicates with the queue.
 package cli
 
 import (
@@ -33,12 +31,13 @@ const usage = `Usage: myce COMMAND [options]
   init     Create a project entry
   portability --all --summary   Check every entry against the fleet
   run --resolve --entry NAME    Explain target eligibility
-  run      Run a job
+  run      Run a command or saved entry
+  submit   Queue a job YAML and print its ID
   priority Change a live job’s priority
-  status   See jobs and machines
+  status   Snapshot of jobs and machines
   watch    See your computers work, live, in a browser
   health   See what would let each machine take more work
-  wait     Wait for one or more jobs and fetch outputs with --out
+  wait     Get job outcomes without polling (optional --out DIR)
   result   Get job outputs
   cancel   Cancel a job
   quiet    Slow submissions from here for a while

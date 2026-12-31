@@ -3,6 +3,16 @@
 Everything here runs on a laptop without a GPU unless it says otherwise. Fake
 inventory never qualifies native hardware.
 
+The Go implementation is in [`v7/`](../v7), with the `myce` entry point in
+[`v7/cmd`](../v7/cmd) and its package map in the
+[architecture spec](v7/spec.md#42-packages). The desktop
+apps live in [`apps/`](../apps), and the Python package and its tests in
+[`clients/python/`](../clients/python). Test and build commands live in
+[`scripts/`](../scripts) and use the locked gate environment in [`env/`](../env).
+[`deploy/`](../deploy) holds optional host helpers. The agent skill ships from
+[`skills/`](../skills), and the published API schemas live in
+[`docs/schemas/`](schemas).
+
 ## While editing
 
 Run these from the repository root, even before committing.
@@ -86,8 +96,8 @@ there. On macOS it also clears `go-build` folders left by a killed Go command.
 A new package whose tests write files needs the same `TestMain` as its
 neighbours.
 
-`myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
-placement with ordinary commands. `--fake-cards N` gives each worker more
+`myce dev --workers 1 --fake-unified-memory -- sh` opens a shell for testing
+unified-memory GPU placement with ordinary commands. `--fake-cards N` gives each worker more
 cards, and `POST /api/dev/workers/fake-1/lose` ends a worker and its commands
 without telling the queue. Give any ignored evidence folder containing
 Go files its own `go.mod` (or a name starting with `.` or `_`) so `./...`
@@ -100,17 +110,17 @@ worker journeys, including the pinned job reply schemas.
 
 ### Fleet gates
 
-Commit first. On a development machine that sends gates to the fleet, set
+On a development machine that sends gates to the fleet, set
 `git config --local mycelium.gate linux` once for the checkout and its
 worktrees. Both `scripts/gate.sh quick [BASE]` and `scripts/gate.sh full`
 then run on a Linux worker of either architecture. Quick computes its package
-selection locally. Commit adapter changes before running either gate.
+selection locally. Both gates use the files on disk, including uncommitted
+adapter edits.
 The command streams the run and requires the verified `gate-result.txt`
 for the requested mode. Expired or missing results fail the gate.
 Use `MYCE_GATE=native` for a single native run, or set the Git option to
 `native` to restore local checks. Worker jobs always run their gates in place.
 
-`scripts/gate-fleet-quick.sh [BASE]` runs quick on Linux and Darwin workers.
 Run full explicitly with `myce run --entry mycelium-gate-full-linux --out DIR`
 or `myce run --entry mycelium-gate-full-darwin-arm64 --out DIR`. On failure,
 `myce result JOB --attempt N --out DIR` returns `kept/gate-failures.txt`.
@@ -143,12 +153,12 @@ For deployment, use the
 
 ### Local merge proof
 
-Under the [merge rules](DECISIONS.md#my-41), merge when the tests that cover
+Under the [merge rules](DECISIONS.md#development-and-releases), merge when the tests that cover
 the change and CI pass. Changes with irreversible effects also need an
-independent review of the final head (MY-77). Just before
+independent review of the final head. Just before
 merging, `scripts/gate-merge-check.sh` checks that the branch doesn't revert
 newer main changes (`--allow-reverts` for an intended revert) and that the
-would-be merge builds and vets.
+branch merges cleanly. Main CI builds and vets the merged result.
 
 ## Reusable fleet CI listener
 
@@ -218,9 +228,10 @@ and its ancestors from a bundle before running the suite.
 ## Native acceptance checklist
 
 Native behaviour (devices, service managers, memory, reboot) needs evidence
-from real hosts in an authorized maintenance window; keep host identities and
-paths private. Record binary hashes, config and rollback state first, preserve
-running work, and stop at the first failed check.
+from real hosts. Tests that can interrupt running work or restart a machine
+wait until it is idle. Keep host identities and paths private. Record binary
+hashes, config and rollback state first, preserve running work, and stop at
+the first failed check.
 
 | Case | Required evidence |
 | --- | --- |

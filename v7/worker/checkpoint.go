@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/confine"
@@ -56,7 +57,13 @@ func (w *worker) restore(a *attempt) (uint64, error) {
 		return 0, err
 	}
 	defer hold.Release()
-	return total, a.pub.Restore(a.launchCtx, a.launch)
+	ctx := a.launchCtx
+	if a.launch.Logs != "none" && a.spool != nil {
+		ctx = files.WithFileStoreWait(ctx, sync.OnceFunc(func() {
+			fmt.Fprintln(ours{a.spool}, "Waiting for the queue's file store to restore the checkpoint.")
+		}))
+	}
+	return total, a.pub.Restore(ctx, a.launch)
 }
 
 // localCheckpoint is the newest complete local generation the queue hasn't

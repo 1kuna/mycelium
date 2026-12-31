@@ -18,6 +18,7 @@ on:
       - 'scripts/gate-related.py'
       - 'scripts/gate-expected-skips.txt'
       - 'scripts/gate-test-*'
+      - 'scripts/v7-deploy.py'
       - 'scripts/test-v7-deploy.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
@@ -80,6 +81,22 @@ jobs:
         run: go test -count=1 ./v7/core -run '^Test(CommandExecutorReplay|CommandPlanning|ClockLint)$'
       - name: Check offline smoke under the hosted runner's default namespace policy
         run: &offline-smoke go test -v -race -count=1 ./v7/author ./v7/cli -run '^Test(CLIGolden|.*Smoke.*)$'
+      - name: Install Mycelium using a real Linux user service manager
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          sudo systemctl start "user@$(id -u).service"
+          systemctl --user show-environment >/dev/null
+          trap 'systemctl --user stop myce-worker.service myce-queue.service' EXIT
+          go build -o "$RUNNER_TEMP/myce" ./v7/cmd
+          "$RUNNER_TEMP/myce" install queue --dry-run
+          "$RUNNER_TEMP/myce" install queue
+          "$RUNNER_TEMP/myce" install worker
+          systemctl --user is-active myce-queue.service myce-worker.service
+          for attempt in {1..30}; do
+            if "$RUNNER_TEMP/myce" status | grep -F '1 of 1 hyphae available'; then break; fi
+            sleep 1
+          done
+          timeout 60 "$RUNNER_TEMP/myce" run --portable=false --wait -- echo hello
       - name: Exercise real bounded build volumes outside restricted jobs
         env:
           MYCE_TEST_REQUIRE_FUSE: "1"
@@ -96,8 +113,22 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/env -run '^TestIsolatedBuildGitLockExcludesSecondOpen$'
+          MYCE_TEST_REQUIRE_FUSE=1 go test -v -race -count=1 ./v7/scenario -run '^Test(PackageBuildCannotReadRunningJobFiles|WorkerCleanupPreservesMountedFiles|WorkerRetriesResultAfterFullUploadVolume)$' -timeout=3m
           go test -v -race -count=1 ./v7/worker ./v7/runtime -run '^Test(SetupBandwidth|SetupSuspension|StopDuringEnvironmentViewPreparation|ProtectedImageCopyMountFailure|ProtectedCopyAttachmentCauseSurvivesFailedTeardown)$'
           go test -v -race -count=1 ./v7/wsl -run '^TestMissingGuestConfirmRetainsExactExit$'
+      - name: Exercise npm package views with memory accounting
+        if: github.event_name == 'pull_request'
+        run: |
+          binary="$RUNNER_TEMP/myce-npm-overlay.test"
+          go test -c -o "$binary" ./v7/runtime
+          # The test process must start directly in the delegated unit so it
+          # can move itself into a leaf before enabling the memory controller.
+          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" \
+            --property=Delegate=yes --working-directory="$PWD" \
+            --setenv=PATH="$PATH" --setenv=RUNTIME_TEST_SLICE=self \
+            --setenv=MYCE_TEST_REQUIRE_NPM_OVERLAY=1 \
+            "$binary" -test.v -test.timeout=2m \
+            -test.run='^TestNPMModulesView(SurvivesAdoptionAndChargesMemory)?$'
       - name: Check offline smoke with user namespaces enabled
         run: *offline-smoke
 
@@ -142,6 +173,21 @@ jobs:
           python3 scripts/test-gate-related.py
           python3 scripts/gate-related.py --pr-jobs HEAD^1 | tee -a "$GITHUB_OUTPUT"
 
+  apple-git:
+    needs: affected
+    if: github.event_name == 'pull_request' && contains(fromJSON(needs.affected.outputs.linux_covered || '[]'), './v7/author')
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Check Go source paths with Apple Git
+        run: PATH="/usr/bin:$PATH" go test -count=1 -run '^TestSuppliedGoFlags$' ./v7/author
+
   release-package:
     name: release-package-${{ matrix.name }}
     needs: affected
@@ -151,6 +197,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.affected.outputs.shards || '[{}]') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -314,7 +361,7 @@ jobs:
         run: |
           go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -v -count=1 -timeout=2m ./v7/install -run '^TestWindowsDiscovery$'
+          go test -v -count=1 -timeout=2m ./v7/install -run '^(TestWindowsDiscovery|TestWindowsJoinAgainWithoutSettings)$'
       - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
         if: matrix.check == 'commands' || matrix.check == 'storage'
         env:
@@ -407,5 +454,4 @@ jobs:
         with:
           name: Mycelium-Windows-amd64
           path: ${{ runner.temp }}/Mycelium-Windows-amd64.msi
-          retention-days: 1
           if-no-files-found: error

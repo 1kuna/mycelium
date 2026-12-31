@@ -13,7 +13,7 @@ import (
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
 	t.Parallel()
-	for _, change := range []string{"host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
+	for _, change := range []string{"timed hold", "host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
 		t.Run(change, func(t *testing.T) {
 			e, inv, _ := wholeDeviceFixture(t)
 			inv.Devices[0].Fingerprint = "model GPU-first driver 1"
@@ -28,6 +28,9 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 					f.inventory.Devices[0].Fingerprint = "model GPU-second driver 1"
 				}
 				f.checkin("m1", "initial", "", running(f.worker.Replica))
+			case "timed hold":
+				_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Action: "hold", Hold: &contract.HostHold{Reason: "quiet", Until: e.clock.Now().Add(time.Hour)}})
+				must(t, err)
 			case "qualification window":
 				doc := "version: 1\nextension_device_holds:\n- {machine: m1, identity: original, qualification_only: true, digest: " + strings.Repeat("a", 64) + "}\n"
 				_, err := e.q.SetPolicy(e.ctx, []byte(doc), 0)
@@ -375,5 +378,79 @@ func TestPipelineSubmitReportsIndependentStageErrors(t *testing.T) {
 		if !strings.Contains(refusal.Message, message) {
 			t.Errorf("missing %q from %v", message, refusal)
 		}
+	}
+}
+
+func TestPipelinePreparedResultSurvivesRestart(t *testing.T) {
+	f := newPipelineFixture(t, 2)
+	e := f.e
+	item := f.pull(f.worker).Tasks[0].Ref
+	result := f.result(f.worker, item, "")
+	output := result.Outputs["out"]
+	prepare := result
+	prepare.Custody, prepare.DeletedAt = true, time.Time{}
+	e.blobs.expire(output)
+	if err := e.q.SettlePipeline(e.ctx, prepare); code(err) != contract.CodeFileStoreBusy {
+		t.Fatalf("missing upload should request a resend: %v", err)
+	}
+	if j := e.job(item.Job); j.State != contract.StateRunning || j.Attempt != item.Attempt {
+		t.Fatalf("failed preparation changed the item: %+v", j)
+	}
+	e.blobs.add(output)
+	must(t, e.q.SettlePipeline(e.ctx, prepare))
+	assertUnpublished := func() {
+		t.Helper()
+		j := e.job(item.Job)
+		if j.State != contract.StateRunning || len(j.OutputRefs) != 0 || j.Pipeline.Attempts[0].DeletedAt != nil {
+			t.Fatalf("preparation published or released the item: %+v", j)
+		}
+	}
+	assertUnpublished()
+
+	e.cfg.FileRetention = time.Nanosecond
+	e.reopen()
+	report := running(f.worker.Replica)
+	report.LiveTree = true
+	f.checkin(f.worker.Machine, "restarted", f.worker.Session, report)
+	if err := e.q.SettlePipeline(e.ctx, prepare); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("old session prepared the item: %v", err)
+	}
+	prepare.Session = "restarted"
+	result.Session, result.Custody = prepare.Session, true
+	wrong := result
+	wrong.Outputs = contract.FileManifest{"out": ref(11)}
+	if err := e.q.SettlePipeline(e.ctx, wrong); err == nil {
+		t.Fatal("accepted deletion receipt for a different result")
+	}
+	assertUnpublished()
+
+	unheld := ref(12)
+	must(t, e.q.FileStored(e.ctx, unheld))
+	e.clock.Advance(time.Second)
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now())
+	must(t, err)
+	if slices.Contains(condemned, output) || !slices.Contains(condemned, unheld) {
+		t.Fatalf("retention did not distinguish the held and unheld files: %v", condemned)
+	}
+	must(t, e.q.FinishFileSweep(e.ctx, nil))
+	must(t, e.q.SettlePipeline(e.ctx, prepare))
+	must(t, e.q.SettlePipeline(e.ctx, result))
+	must(t, e.q.SettlePipeline(e.ctx, result))
+	if j := e.job(item.Job); j.State != contract.StateSucceeded || j.Attempt != item.Attempt ||
+		j.OutputRefs["out"] != output || j.Pipeline.Attempts[0].DeletedAt == nil {
+		t.Fatalf("prepared result did not settle exactly once: %+v", j)
+	}
+}
+
+func TestPipelineReceiptAfterRestoringQueueBeforePreparation(t *testing.T) {
+	f := newPipelineFixture(t, 1)
+	item := f.pull(f.worker).Tasks[0].Ref
+	// A worker that already removed its copy may send the old custody
+	// flag after the queue is restored to before preparation.
+	receipt := f.result(f.worker, item, "")
+	receipt.Custody = true
+	must(t, f.e.q.SettlePipeline(f.e.ctx, receipt))
+	if got := f.e.job(item.Job); got.State != contract.StateSucceeded || got.Pipeline.Attempts[0].DeletedAt == nil {
+		t.Fatalf("restored queue did not accept the stored output: %+v", got)
 	}
 }

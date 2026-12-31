@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/contract/pinned"
@@ -57,7 +59,7 @@ func like(t *testing.T, kind pinned.Kind, example string, body []byte) map[strin
 		t.Fatal(err)
 	}
 	if kind == pinned.Job {
-		// MY-78 replaces the project policy with spec.job_priority in job-v2.
+		// Job priority replaces the project policy with spec.job_priority in job-v2.
 		delete(want, "priority_policy")
 	}
 	var got map[string]any
@@ -137,28 +139,58 @@ func TestR677ExampleReplies(t *testing.T) {
 	if r["state"] != "queued" {
 		t.Errorf("resume reply %v", r)
 	}
-	check(pinned.Cancel, "cancel-queued", f.raw("POST", "/api/jobs/"+id+"/cancel", nil))
+	cancelPath := "/api/jobs/" + id + "/cancel?project=" + s.Project
+	check(pinned.Cancel, "cancel-queued", f.raw("POST", cancelPath, nil))
+	if again, err := f.c.CancelInProject(f.ctx, id, s.Project); err != nil || !again.WillNotRun {
+		t.Fatalf("repeated cancel: %+v %v", again, err)
+	}
 	f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: "cpu-a", Off: false})
 	f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: "two-gpu-b", Off: false})
 
 	// A job that runs, succeeds, and is released by cancel.
 	run := keyed(command("work"), "run-1")
-	run.Outputs = map[string]string{"out.txt": "out.txt"}
+	run.Outputs = map[string]string{"out.txt": "out.txt", "empty": "empty"}
+	starts := cpu.starts
 	rid := f.submit(run).ID
 	f.until("runs", cpu.runsAny(rid))
 	f.until("start reported", func() bool { return f.job(rid).StartedAt != nil })
 	check(pinned.Job, "job-running", f.raw("GET", "/api/jobs/"+rid, nil))
-	if err := cpu.exit(rid, 0, map[string]string{"out.txt": "done"}); err != nil {
+	if running := f.job(rid); running.State != contract.StateRunning || len(running.OutputRefs) != 0 {
+		t.Fatalf("job before result acceptance: state %s, outputs %v", running.State, running.OutputRefs)
+	}
+	if err := cpu.exit(rid, 0, map[string]string{"out.txt": "done", "empty": ""}); err != nil {
 		t.Fatal(err)
 	}
 	f.until("succeeds", f.is(rid, contract.StateSucceeded))
 	done := check(pinned.Job, "job-succeeded", f.raw("GET", "/api/jobs/"+rid, nil))
-	f.conform(pinned.Ledger, "ledger", f.raw("GET", "/api/jobs/"+rid+"/ledger", nil))
+	reply, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{rid}, After: map[string]uint64{rid: f.job(rid).Revision - 1}, Seconds: 1})
+	if err != nil || len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateSucceeded {
+		t.Fatalf("wait %+v %v", reply, err)
+	}
+	f.checkCompletedLedger(rid, cpu.id)
+	again := f.submit(run)
+	f.step()
+	if again.ID != rid || again.State != contract.StateSucceeded || cpu.starts != starts+1 {
+		t.Fatalf("repeat %s %s, starts %d (before %d)", again.ID, again.State, cpu.starts, starts)
+	}
+	changed := run
+	changed.Run.Command = []string{"changed"}
+	if _, err := f.c.Submit(f.ctx, changed, ""); code(err) != contract.CodeSubmissionConflict {
+		t.Fatalf("a changed command under the same key: %v", err)
+	}
+	if want := (contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}); again.ExecutionTarget == nil || *again.ExecutionTarget != want {
+		t.Fatalf("the finished job names target %+v, want %+v", again.ExecutionTarget, want)
+	}
 	check(pinned.Cancel, "cancel-terminal", f.raw("POST", "/api/jobs/"+rid+"/cancel", nil))
 	// Its result: the output's bytes by digest, exactly.
 	out, _ := done["output_refs"].(map[string]any)["out.txt"].(map[string]any)
 	if code, body := f.call("GET", "/api/files/blobs/"+fmt.Sprint(out["sha256"]), nil); code != 200 || string(body) != "done" {
 		t.Errorf("result blob: %d %q", code, body)
+	}
+	result := f.job(rid)
+	empty, ok := result.OutputRefs["empty"]
+	if got, err := f.fetch(empty); !ok || err != nil || got != "" {
+		t.Fatalf("empty result: ref %v, bytes %q, error %v", empty, got, err)
 	}
 	cpu.checkin() // advertise recovered RAM before testing another start on this worker
 
@@ -270,5 +302,42 @@ func TestR677ExampleReplies(t *testing.T) {
 		if !seen[e] && skipped[e] == "" {
 			t.Errorf("r6.77 example %s is neither reproduced nor skipped with a reason", e)
 		}
+	}
+	f.clock.Advance(73 * time.Hour)
+	f.tick()
+	if got := f.job(rid); !got.FilesExpired {
+		t.Fatal("files not expired after 73 h")
+	}
+}
+
+func (f *fleet) checkCompletedLedger(id, machine string) {
+	f.t.Helper()
+	path := "/api/jobs/" + id + "/ledger"
+	decode := func(body []byte) contract.LedgerPage {
+		f.t.Helper()
+		var page contract.LedgerPage
+		if err := json.Unmarshal(body, &page); err != nil {
+			f.t.Fatal(err)
+		}
+		return page
+	}
+	body := f.raw("GET", path, nil)
+	f.conform(pinned.Ledger, "ledger", body)
+	all := decode(body)
+	var states []string
+	for _, entry := range all.Entries {
+		states = append(states, entry.State)
+		if entry.State == string(contract.StateRunning) && (entry.Machine != machine || entry.Attempt != 1) {
+			f.t.Fatalf("running entry %+v", entry)
+		}
+	}
+	if !slices.Contains(states, string(contract.StateQueued)) || !slices.Contains(states, string(contract.StateRunning)) ||
+		states[len(states)-1] != string(contract.StateSucceeded) || all.HighWater != all.Entries[len(all.Entries)-1].Sequence {
+		f.t.Fatalf("ledger %+v", all)
+	}
+	first := decode(f.raw("GET", path+"?limit=1", nil))
+	rest := decode(f.raw("GET", path+fmt.Sprintf("?after=%d&high_water=%d", first.Next, first.HighWater), nil))
+	if len(first.Entries) != 1 || first.HighWater != all.HighWater || len(rest.Entries) != len(all.Entries)-1 {
+		f.t.Fatalf("pages %+v then %+v", first, rest)
 	}
 }

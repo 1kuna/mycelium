@@ -1,7 +1,7 @@
 // Package store is the queue's SQLite database: one table per fact, WAL with
 // synchronous=FULL, short transactions, and an ordered change log. Every
 // committed write is one change set with one sequence number, stable IDs and
-// explicit deletes, published to subscribers after commit (MY-40 stage 1).
+// explicit deletes, published to subscribers after commit.
 package store
 
 import (
@@ -95,6 +95,7 @@ func schema() []string {
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
 	out = append(out, `CREATE INDEX IF NOT EXISTS jobs_inputs ON jobs(`+jobInputs+`) WHERE `+jobInputs+` IS NOT NULL`)
+	out = append(out, `CREATE INDEX IF NOT EXISTS files_drop ON files(`+dropField+`) WHERE `+dropRequested)
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
 }
@@ -543,24 +544,6 @@ func (d *DB) VisitChanges(ctx context.Context, after, through uint64, visit func
 	}
 }
 
-// Changes returns the commits after seq, oldest first, at most limit.
-func (d *DB) Changes(after uint64, limit int) (out []Commit, err error) {
-	err = d.Read(func(t *Tx) error {
-		out, err = t.Changes(after, limit)
-		return err
-	})
-	return out, err
-}
-
-// Changes reads the retained commits within this exact snapshot.
-func (t *Tx) Changes(after uint64, limit int) ([]Commit, error) {
-	rows, err := t.tx.Query("SELECT seq, at, tbl, id, op, data, "+t.intact("changes", "")+" FROM changes WHERE seq > ? ORDER BY seq, n", after)
-	if err != nil {
-		return nil, err
-	}
-	return readChanges(rows, limit)
-}
-
 // LastAt is when the last recorded decision was, or a time long past without one.
 func (t *Tx) LastAt() (time.Time, error) {
 	var at int64
@@ -569,33 +552,6 @@ func (t *Tx) LastAt() (time.Time, error) {
 		err = nil
 	}
 	return time.Unix(0, at), err
-}
-
-func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
-	defer rows.Close()
-	var out []Commit
-	for rows.Next() {
-		var seq uint64
-		var at int64
-		var ch Change
-		var data []byte
-		var intact bool
-		if err := rows.Scan(&seq, &at, &ch.Table, &ch.ID, &ch.Op, &data, &intact); err != nil {
-			return nil, err
-		}
-		if !intact {
-			return nil, corruptRow("changes", fmt.Sprint(seq))
-		}
-		ch.Data = data
-		if len(out) == 0 || out[len(out)-1].Seq != seq {
-			if len(out) == limit {
-				break
-			}
-			out = append(out, Commit{Seq: seq, At: time.Unix(0, at).UTC()})
-		}
-		out[len(out)-1].Changes = append(out[len(out)-1].Changes, ch)
-	}
-	return out, rows.Err()
 }
 
 // Prune removes the oldest changes before before, at most limit rows. A commit
@@ -740,26 +696,6 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 		return 0, err
 	}
 	t.changes = append(t.changes, Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: changeData(v)})
-	return n, nil
-}
-
-// Exec runs a bulk statement on an append-only table (retention pruning).
-// Its effect is recorded as one change naming the statement's table.
-func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
-	if !t.write {
-		return 0, errReadOnly
-	}
-	if _, ok := appended[table]; !ok {
-		return 0, fmt.Errorf("store: exec on %s", table)
-	}
-	n, err := t.remove(table, where, args...)
-	if err != nil {
-		return 0, err
-	}
-	if n > 0 {
-		t.changes = append(t.changes, Change{Table: table, ID: "*", Op: "delete"})
-		return n, nil
-	}
 	return n, nil
 }
 

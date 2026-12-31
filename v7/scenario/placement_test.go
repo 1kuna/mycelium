@@ -450,12 +450,11 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
-	for _, planner := range []string{"plan", "pour"} {
-		t.Run("a GPU job waits for a GPU server and others don't "+planner, func(t *testing.T) {
+	{
+		t.Run("a GPU job waits for a GPU server and others don't", func(t *testing.T) {
 			unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 				devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
 			f := newFleet(t, unified)
-			f.planner = planner
 			f.restart()
 			m := f.machine("unified-a")
 			m.noGPUServer = true
@@ -652,7 +651,7 @@ func TestFiles(t *testing.T) {
 	})
 }
 
-// Rank (spec §2.4 item 1, MY-68, MY-70): rank is a hard order.
+// Rank (spec §2.4 item 1): rank is a hard order.
 func TestRankOrder(t *testing.T) {
 	t.Parallel()
 	t.Run("urgent test overtakes low work across projects", func(t *testing.T) {
@@ -714,7 +713,7 @@ func TestAdmission(t *testing.T) {
 		{`{` + base + `,"resumable":true}`, contract.CodeCheckpointPolicy},
 		{`{` + base + `,"advanced":{"worker_data":"keep"}}`, "job_worker_data_unsupported"},
 		{`{"name":"x","project":"proj","run":{"command":["x"]},"needs":{"platform":{"required":["tpu"]},"memory_gb":0}}`, "job_platform_invalid"},
-		{`{` + base + `,"advanced":{"pin":{"host":"h","reason":"because"}}}`, "job_placement_invalid"},
+		{`{` + base + `,"advanced":{"pin":{"host":"h","reason":"   "}}}`, "job_placement_invalid"},
 		{`{"name":"x","project":"proj","run":{"command":[]},"needs":{"platform":{"required":["cpu"]},"memory_gb":0}}`, "job_execution_invalid"},
 		{`{"name":"x","project":"proj","run":{"command":["x"]},"needs":{"platform":{"required":["cuda"]},"memory_gb":4,"gpu":{"count":0}}}`, "gpu_selector_invalid"},
 		{`{"name":"x","project":"proj","run":{"command":["x"]},"needs":{"platform":{"required":["cuda"]},"memory_gb":4,"gpu":{"devices":["cuda:0","cuda:1"]}}}`, "gpu_selector_invalid"},
@@ -747,7 +746,7 @@ func TestExclusive(t *testing.T) {
 	f.until("the other starts after it", m.runsAny(other.ID))
 }
 
-// Idle (MY-52): status shows idle-while-waiting slot-hours live.
+// Idle: status shows idle-while-waiting slot-hours live.
 func TestIdle(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, cpuBox)

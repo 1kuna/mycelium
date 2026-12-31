@@ -48,11 +48,11 @@ const token = "lab-token-lab-token-lab-token-lab"
 func main() {
 	log.SetFlags(log.Lmicroseconds)
 	if len(os.Args) < 2 {
-		log.Fatal("lab gen|node|load|watch|terms|once|bench|busy|cuts|restarts|fuse")
+		log.Fatal("lab gen|node|load|watch|terms|once|bench|cuts|restarts|fuse")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	must(map[string]func(*flag.FlagSet, []string) error{
-		"gen": gen, "identity": identity, "node": node, "load": loadMain, "watch": watch, "terms": terms, "once": onceMain, "busy": busy, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
+		"gen": gen, "identity": identity, "node": node, "load": loadMain, "watch": watch, "terms": terms, "once": onceMain, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
 	}[os.Args[1]](fs, os.Args[2:]))
 }
 
@@ -188,7 +188,7 @@ func node(fs *flag.FlagSet, args []string) error {
 						votes = append(votes, standby.MachineOf(s.ID))
 					}
 				}
-				json.NewEncoder(w).Encode(map[string]any{"report": n.Report(), "id": *id, "self": n.ID(), "servers": n.Servers(), "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
+				json.NewEncoder(w).Encode(map[string]any{"id": *id, "self": n.ID(), "servers": n.Servers(), "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
 					"term": n.Raft.CurrentTerm(), "entries": n.Shipped().Commits, "bytes": n.Shipped().Bytes, "stats": n.Raft.Stats()})
 			})
 		}
@@ -212,9 +212,6 @@ func node(fs *flag.FlagSet, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 	err = q.Run(ctx)
-	if ctx.Err() != nil {
-		q.HandOver()
-	}
 	log.Printf("ENDS %v", err)
 	time.AfterFunc(3*time.Second, func() {
 		buf := make([]byte, 1<<20)

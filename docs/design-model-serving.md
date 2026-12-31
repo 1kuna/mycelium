@@ -1,6 +1,8 @@
 # Serving a model at the requested context
 
-Proposed for [#3249](https://github.com/1kuna/mycelium/issues/3249).
+A plan, partly built. [#3249](https://github.com/1kuna/mycelium/issues/3249) lists what works and
+what remains. To use model serving today, read [services](services.md).
+
 Give every client one HTTPS origin. The client names a model and a token
 window. **Choose the qualified route expected to finish this turn first.**
 Hold the model identity and window fixed through admission, retries and
@@ -36,8 +38,8 @@ They already implement HTTPS, keyed growth, restart recovery, ready-set
 cutover and drain. Bring the private gateway's resident preflight,
 connection fencing and tests upstream. Keep credentials, service setup,
 model manifests, measurements and pool journals private. Run the lightweight
-controller on the services role under [MY-45](DECISIONS.md#my-45).
-Keep the queue free of model APIs and catalogs under [MY-69](DECISIONS.md#my-69).
+controller on the services role.
+Keep the queue free of model APIs and catalogs.
 
 ## One request
 
@@ -258,7 +260,7 @@ candidate must qualify the whole placement the planner can choose.
 Refresh waiting shapes when membership changes.
 
 **Score every eligible placement before packing.** Give the
-[planner](../v7/plan/route.go) one optional generic input,
+[planner](../v7/pour/price.go) one optional generic input,
 `placement_cost`. For the turn's workload class the gateway reduces
 the measured curves to a bounded table of estimated service times and
 ranges in integer microseconds. Each row covers a variant and counts of
@@ -275,7 +277,7 @@ model logic and host preferences out of the table.
    fingerprint before using its row.
 2. The planner adds its own wait, staging and build forecast to each
    row. Compare these completion estimates before either
-   [card packing](../v7/plan/room.go) or machine packing can discard a
+   [card packing](../v7/pour/room.go) or machine packing can discard a
    faster choice. Use the planner's scarcity and packing order for
    overlapping ranges. Keep costs local to route comparison. They grant
    no priority, release time, backfill permission or right to move work.
@@ -307,13 +309,13 @@ Consider CUDA, XPU, Metal and CPU together. CPU is an explicitly qualified
 CPU job. Disable engine auto-fit and silent device changes. Batch on one
 card when the model fits. Allow a measured, shardable shape only when
 physical capacity requires multiple cards on the same host.
-[Placement rulings](DECISIONS.md#my-31) · [Device width](../v7/contract/device_memory.go)
+[Placement rulings](DECISIONS.md#jobs-and-placement) · [Device width](../v7/contract/device_memory.go)
 
 Honor owner Off immediately, including for already warm routes. Never
 wake a lender. Ordinary workers take precedence over the shared role,
 which lends only within its approved slice, interactive reserve and
 background limits. Exclude hosts lacking the required network, isolation,
-local staging or deletion capability. [MY-72](DECISIONS.md#my-72) ·
+local staging or deletion capability. [Personal machines](DECISIONS.md#machines) ·
 [Shared hosts](operations.md#shared-interactive-hosts)
 
 ### Compare completion times
@@ -355,18 +357,16 @@ the warm route wins 35.97 to 70.82. With 512 in and 1,024 out, loading
 wins 25.50 to 51.71. A 30 s queue wait moves that turn back to the warm
 route. The selector should reproduce all three outcomes.
 
-### Forecast acceptance
+### Forecast evaluation
 
 Freeze the curves and output-length predictor before replaying held-out
 mixed traffic. Record the prediction at arrival using only information
 then available. Measure through the final token, including waits and
 setup. Include cold and warm starts, bursts and mixed generation lengths.
-Require at least 20 completed turns in each short/long prompt × solo/shared
-hardware group. In **each** group require median absolute percentage
-error ≤20% and 90th percentile ≤40%, using actual elapsed time as
-the denominator. Count a timeout or missing prediction as infinite error.
-Reject the forecast on failure and repeat after tuning with a fresh
-holdout. These are proposed release thresholds.
+Report sample counts, percentage errors and excess latency over the fastest
+measured route for each short/long prompt × solo/shared hardware group.
+Use actual elapsed time as the error denominator and count a timeout or
+missing prediction as infinite error. Use a fresh holdout after tuning.
 
 ### Grow, drain and recover
 
@@ -393,7 +393,7 @@ holdout. These are proposed release thresholds.
   Propagate the same remaining deadline through the relay. A short
   fixed timeout would drop the measured long prefill. On overload or
   expiry release the waiter, cancel unused growth and return 503.
-- [Zach’s residency ruling, 2026-12-13](DECISIONS.md#model-idle)
+- [Model residency, 2026-12-13](DECISIONS.md#local-models)
   makes replica and slot counts ceilings. Zero resident engines is normal.
   A queued operator setting changes the ceiling. An explicit immediate
   allocation requests one load, subject to the same expiry. A cold chat
@@ -422,7 +422,7 @@ holdout. These are proposed release thresholds.
   manually move a victim. Retry an unpinned buffered
   turn only before client-visible output, on another eligible replica
   within the original deadline. Propagate disconnect cancellation.
-  [Interactive preemption](DECISIONS.md#interactive-preemption-2026-12-11)
+  [Interactive preemption](DECISIONS.md#priority-and-production)
 
 ## Custody and storage
 
@@ -483,7 +483,7 @@ Feed predicted reuse into [base placement](files.md#two-kept-copies-with-or-with
 Charge the [same ledger](design-fleet-storage.md#one-capacity-ledger)
 for downloads, extraction, private copies, builds, qualification, scratch
 and overlap, once per shared allocation. Preserve disk floors including
-at least 40 GiB on Macs, owner reserves, I/O pacing and control isolation.
+at least 50 GB on Macs, owner reserves, I/O pacing and control isolation.
 The [agents' host](https://github.com/1kuna/mycelium/issues/3247) keeps
 no job data at rest. Exclude it as a base, peer cache and prewarm target.
 Permit eligible transient compute only with a fully charged private

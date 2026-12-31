@@ -2,12 +2,14 @@ package pour
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/room"
 )
 
 // Different environments are set up at once while each has a permit and disk,
@@ -56,6 +58,205 @@ func TestReadyJobsStartBesideSetups(t *testing.T) {
 	}
 }
 
+func TestReadyJobsLeaveRoomForActiveBuildRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, class string
+		short       uint64
+		want        []string
+	}{
+		{"first try", "test", 0, []string{"large", "small"}},
+		{"active retry", "test", 2 * gb, []string{"small"}},
+		{"production takes priority", "production", 2 * gb, []string{"large"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
+			m.Prewarm = true
+			m.Environments = map[string]contract.EnvironmentPreparation{"env": {
+				State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: tc.short,
+			}}
+			w := newWorld(m)
+			waiting := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
+			waiting.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+			large, small := work("large", time.Minute, 1, 6, "linux"), work("small", time.Minute, 1, 1, "linux")
+			large.v.Class, large.v.Variants[0].FirstRunHost, small.v.Variants[0].FirstRunHost = tc.class, 6*gb, gb
+			w.submit(waiting, large, small)
+			s := w.snapshot()
+			p := New().Plan(s)
+			var starts []string
+			for _, st := range p.Starts {
+				starts = append(starts, st.Job)
+			}
+			slices.Sort(starts)
+			if !slices.Equal(starts, tc.want) {
+				t.Errorf("starts %v, want %v, reasons %+v", starts, tc.want, p.Reasons)
+			}
+			checkPlannedDelivery(t, s, p)
+		})
+	}
+}
+
+func checkPlannedDelivery(t *testing.T, s contract.Snapshot, p contract.Plan) {
+	t.Helper()
+	d := planner{}.Delivery(s.Now, s.Policy, s.Machines[0], slices.Clone(s.Jobs))
+	for _, st := range p.Starts {
+		if why, _ := d.Check(st); why != "" {
+			t.Fatalf("delivery refused its own plan's grant for %s (build room %d): %s", st.Job, st.BuildRoom, why)
+		}
+	}
+}
+
+func TestReadyJobAheadOfBuildKeepsItsGrant(t *testing.T) {
+	m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
+	m.Prewarm = true
+	m.Environments = map[string]contract.EnvironmentPreparation{"env": {
+		State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: 3 * gb,
+	}}
+	w := newWorld(m)
+	ready := work("ready", time.Minute, 1, 6, "linux")
+	ready.v.Priority, ready.v.Variants[0].FirstRunHost = "urgent", 6*gb
+	building := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
+	building.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+	w.submit(ready, building)
+	s := w.snapshot()
+	p := New().Plan(s)
+	if len(p.Starts) != 1 || p.Starts[0].Job != "ready" || p.Starts[0].BuildRoom != 0 || p.Build("a", "env") == nil {
+		t.Fatalf("want a grant ahead of the build: starts %+v, builds %+v", p.Starts, p.Builds)
+	}
+	checkPlannedDelivery(t, s, p)
+}
+
+func TestDeliveryRechecksBuildRetryAfterRAMCommitmentsChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		states []contract.EnvironmentPreparation
+		want   int64
+	}{
+		{"active retry", []contract.EnvironmentPreparation{
+			{State: contract.EnvironmentBuilding, ShortRAM: gb, HeldRAM: gb / 8},
+		}, int64(2*gb - gb/8)},
+		{"two active retries", []contract.EnvironmentPreparation{
+			{State: contract.EnvironmentBuilding, ShortRAM: gb, HeldRAM: gb / 8},
+			{State: contract.EnvironmentBuilding, ShortRAM: gb, HeldRAM: gb / 8},
+		}, int64(4*gb - gb/4)},
+		{"between tries", []contract.EnvironmentPreparation{
+			{State: contract.EnvironmentFailed, ShortRAM: gb, RetryRAM: &contract.BuildRAMWait{Room: 40 * gb}},
+		}, int64(2 * gb)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 8, 48, "linux", gpu("cuda:0", "cuda", 24))
+			m.Prewarm = true
+			m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].ReserveBytes = 40*gb, 4*gb
+			m.Environments = map[string]contract.EnvironmentPreparation{}
+			w := newWorld(m)
+			for i, state := range tc.states {
+				key := fmt.Sprint("env", i)
+				m.Environments[key] = state
+				building := onGPU(work(key, time.Minute, 1, 1, "linux"), "cuda", 1)
+				building.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: key}
+				w.submit(building)
+			}
+			ready := work("ready", time.Minute, 1, 6, "linux")
+			ready.v.Variants[0].FirstRunHost = 6 * gb
+			w.submit(ready)
+			s := w.snapshot()
+			m = s.Machines[0]
+			m.Running = []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "running", Attempt: 1}, Expected: map[string]uint64{"ram": 26 * gb}}}
+			s.Machines[0] = m
+			p := New().Plan(s)
+			if len(p.Starts) != 1 || p.Starts[0].Job != "ready" || p.Starts[0].BuildRoom != tc.want {
+				t.Fatalf("expected a grant leaving %d bytes for builds: starts %+v, reasons %+v", tc.want, p.Starts, p.Reasons)
+			}
+			checkPlannedDelivery(t, s, p)
+			// Leave enough for the grant, but only 2 GiB for builds (zero for
+			// a single retry). Checking just the last build would miss this.
+			committed := uint64(30 * gb)
+			if len(tc.states) > 1 {
+				committed -= 2 * gb
+			}
+			m.Running[0].Expected = map[string]uint64{"ram": committed}
+			d := planner{}.Delivery(s.Now, s.Policy, m, s.Jobs)
+			if why, _ := d.Check(p.Starts[0]); why != "the environment build is using its retry room" {
+				t.Errorf("delivery after commitments changed: %q", why)
+			}
+			if remaining := room.RAM(&m, s.Now); remaining < uint64(tc.want) {
+				t.Errorf("withholding the grant leaves only %d bytes for builds", remaining)
+			}
+		})
+	}
+}
+
+func TestPlannedGrantsFitAtDeliveryBesideBuilds(t *testing.T) {
+	random := rand.New(rand.NewPCG(13, 21))
+	var withClaim, ahead, capped, probeWithClaim int
+	for i := range 1000 {
+		m := box("a", 16, uint64(8+random.IntN(16)), "linux", gpu("cuda:0", "cuda", 24))
+		m.Prewarm = true
+		m.Inventory.Containment = "cgroup-v2"
+		m.Inventory.Sandbox = []string{"bwrap"}
+		m.Environments = map[string]contract.EnvironmentPreparation{}
+		m.Inventory.RAMProbes = true
+		for range ramProbeSamples {
+			m.Unsized = append(m.Unsized, contract.UnsizedRun{
+				CPU: true, Well: true, RAM: 5 * gb, Start: t0.Add(-time.Hour), End: t0.Add(-time.Minute),
+			})
+		}
+		w := newWorld(m)
+		if i%2 == 0 {
+			w.median = gb
+			service := work("service", time.Hour, 1, 2, "linux")
+			service.v.Class = "interactive"
+			service.on = &contract.RunningAttempt{
+				Ref: contract.AttemptRef{Job: service.v.ID, Attempt: 1}, Machine: m.ID,
+				Class: service.v.Class, Cores: 1, StartedAt: t0.Add(-time.Minute), Guessed: true,
+				Expected: map[string]uint64{"ram": uint64(3+random.IntN(6)) * gb},
+			}
+			w.submit(service)
+		}
+		for n := range 8 {
+			id := fmt.Sprintf("job-%d", n)
+			size := uint64(1 + random.IntN(7))
+			j := work(id, time.Minute, 1, size, "linux")
+			j.v.Variants[0].FirstRunHost = size * gb
+			if random.IntN(3) == 0 {
+				j = onGPU(j, "cuda", 1)
+				j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: id}
+				m.Environments[id] = contract.EnvironmentPreparation{
+					State: contract.EnvironmentBuilding, HeldRAM: gb / 8, ShortRAM: uint64(1+random.IntN(4)) * gb,
+				}
+			} else if limit := random.IntN(3); limit != 0 {
+				j.v.Variants[0].FirstRunHost = 0
+				if limit == 1 {
+					j.v.RAMLimit, j.v.Variants[0].Isolation = size*gb, "sandboxed"
+				}
+			}
+			w.submit(j)
+		}
+		s := w.snapshot()
+		p := New().Plan(s)
+		if len(p.Builds["a"]) == 0 {
+			continue
+		}
+		t.Run(fmt.Sprint(i), func(t *testing.T) { checkPlannedDelivery(t, s, p) })
+		for _, st := range p.Starts {
+			if st.MemorySources["ram"] == contract.MemoryHardLimit {
+				capped++
+			}
+			if st.BuildRoom > 0 {
+				withClaim++
+				if st.MemorySources["ram"] == contract.MemoryRAMProbe {
+					probeWithClaim++
+				}
+			} else {
+				ahead++
+			}
+		}
+	}
+	if withClaim == 0 || ahead == 0 || capped == 0 || probeWithClaim == 0 {
+		t.Fatalf("need grants ahead of and behind build claims, hard limits, and probes behind build claims, got %d, %d, %d and %d",
+			ahead, withClaim, capped, probeWithClaim)
+	}
+}
+
 // Another machine begins the same setup only when the one that has it under
 // way is blocked by a person, not until its next report.
 func TestJobWaitsForItsSetup(t *testing.T) {
@@ -77,8 +278,13 @@ func TestJobWaitsForItsSetup(t *testing.T) {
 		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "e", StagingEstimate: gb}
 		w.submit(j)
 		p := New().Plan(w.snapshot())
-		if waits := p.Environments["j"].Machine == "a" && p.Build("b", "e") == nil; waits != tc.waits {
-			t.Errorf("%s: waits %v, builds on b %v", tc.name, p.Environments["j"], p.Build("b", "e"))
+		preparing, replacement := p.Environments["j"], p.Build("b", "e")
+		if tc.waits {
+			if preparing.Machine != "a" || preparing.State != contract.EnvironmentBuilding || replacement != nil {
+				t.Errorf("%s: did not keep the build on a: %+v, replacement %+v", tc.name, preparing, replacement)
+			}
+		} else if preparing.Machine != "b" || replacement == nil || replacement.Lead != j.v.ID {
+			t.Errorf("%s: did not offer the build for j on b: %+v, replacement %+v", tc.name, preparing, replacement)
 		}
 	}
 }
@@ -164,11 +370,11 @@ func TestStoppedBuildClaimsItsRAM(t *testing.T) {
 		w.submit(urgent)
 		for i := range 4 {
 			low := work(fmt.Sprint("low-", i), time.Hour, 1, 2, "linux")
-			low.v.Priority, low.v.Variants[0].FirstRunHost = "low", 2*gb
+			low.v.Class, low.v.Priority, low.v.Variants[0].FirstRunHost = "interactive", "low", 2*gb
 			w.submit(low)
 		}
 		build := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
-		build.v.Priority, build.v.PinDevice, build.v.Variants[0].FirstRunHost = "low", "cuda:1", gb
+		build.v.Class, build.v.Priority, build.v.PinDevice, build.v.Variants[0].FirstRunHost = "interactive", "low", "cuda:1", gb
 		build.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "small", StagingEstimate: gb}
 		w.submit(build)
 		p := New().Plan(w.snapshot())
@@ -330,6 +536,7 @@ func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
 			next.v.Class = "production"
 			next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: need * gb}
 			another := copies("another")
+			another.v.Class = "interactive"
 			if tc.same {
 				another.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/copy-0": 20 * gb}}
 			}
@@ -421,5 +628,147 @@ func TestBuildForecastCannotPreventClearance(t *testing.T) {
 				t.Fatalf("builds %v, stops %v, reason %+v", pl.Builds, pl.Stops, pl.Reasons["next"])
 			}
 		})
+	}
+}
+
+func TestUnsizedModelPrefetch(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	busy := onGPU(work("busy", time.Hour, 1, 8, "linux"), "cuda", 20)
+	busy.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: t0}
+	j := onGPU(work("cold", time.Hour, 1, 8, "linux"), "cuda", 20)
+	j.v.Variants[0].Exclusive = true
+	spec := contract.Spec{ModelSnapshots: map[string]contract.ModelSnapshot{"weights": {Repo: "org/test", Revision: strings.Repeat("a", 40)}}}
+	var setup contract.SetupDisk
+	j.v.PrivateDisk = spec.StagingDisk(nil, nil, &setup)
+	if j.v.PrivateDisk.InputBytes > 0 {
+		j.v.SetupDisk = &setup
+	}
+	j.v.Inputs = contract.InputKeys(nil, nil, spec.ModelSnapshots)
+	j.v.ModelInputs = j.v.Inputs
+	w.submit(busy, j)
+	p := New().Plan(w.snapshot())
+	if p.Prefetch["a"] != "cold" || !p.PublicModelsOnly["a"] || len(p.Starts) != 0 {
+		t.Fatalf("disk=%+v inputs=%v prefetch=%v reason=%+v starts=%v", j.v.SetupDisk, j.v.Inputs, p.Prefetch, p.Reasons["cold"], p.Starts)
+	}
+	w.machines[0].Sample.InputFetch = nil
+	if p = New().Plan(w.snapshot()); p.Prefetch["a"] != "" {
+		t.Fatal("older worker received a restricted transfer")
+	}
+	j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{j.v.Inputs[0]: gb}}
+	if p = New().Plan(w.snapshot()); p.Prefetch["a"] != "cold" || p.PublicModelsOnly["a"] {
+		t.Fatal("existing transfer lost on an older worker")
+	}
+}
+
+func TestCPUJobsKeepOrdinaryInputStaging(t *testing.T) {
+	m := box("a", 8, 64, "linux")
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	for i := range 100 {
+		j := work(fmt.Sprintf("cpu-%d", i), time.Second, 1, 1, "linux")
+		j.v.Variants[0].FirstRunHost = j.ram
+		j.v.Inputs = []string{fmt.Sprintf("files/source-%d", i)}
+		j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{j.v.Inputs[0]: 4096}}
+		w.submit(j)
+	}
+	start := time.Now()
+	p := New().Plan(w.snapshot())
+	t.Logf("%d of 100 in first pass, %s", len(p.Starts), time.Since(start))
+	if len(p.Starts) != 8 {
+		t.Fatalf("ordinary CPU inputs changed admission: starts=%d fences=%d prefetch=%v", len(p.Starts), len(p.Fences), p.Prefetch)
+	}
+}
+
+func TestGPUStagingOnlyWaitsForLargeModels(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{}
+	w := newWorld(m)
+	j := onGPU(work("consumer", time.Hour, 1, 8, "linux"), "cuda", 20)
+	j.v.Inputs = []string{"files/result", "trees/archive", "trees/tiny"}
+	j.v.ModelInputs = []string{"trees/tiny"}
+	j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/result": gb, "trees/archive": gb, "trees/tiny": 1 << 20}}
+	w.submit(j)
+	if p := New().Plan(w.snapshot()); len(p.Starts) != 1 || len(p.Prefetch) != 0 {
+		t.Fatalf("small model delayed a grant: %+v", p)
+	}
+	// While the device is busy the queue already has the producer receipt,
+	// even though this worker has not yet reported its result in Cached.
+	busy := onGPU(work("busy", time.Hour, 1, 8, "linux"), "cuda", 20)
+	busy.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: t0}
+	w.submit(busy)
+	j.v.Variants[0].Exclusive = true
+	w.machines[0].Cached = j.v.Inputs[1:]
+	w.machines[0].RecentInputs = map[string]bool{"files/result": true}
+	if p := New().Plan(w.snapshot()); len(p.Starts) != 0 || len(p.Prefetch) != 0 {
+		t.Fatalf("refetched local output: %+v", p)
+	}
+	w.machines[0].RecentInputs = nil
+	if p := New().Plan(w.snapshot()); p.Prefetch["a"] != "consumer" {
+		t.Fatal("lost ordinary prefetch for a missing file")
+	}
+}
+
+func TestDownloadBeforeGrant(t *testing.T) {
+	m := box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Sample.InputFetch = &contract.InputFetch{Job: "cold", Done: 28e9, Total: 50e9, ETA: 8 * time.Minute}
+	w := newWorld(m)
+	job := func(id string) *truth {
+		j := onGPU(work(id, time.Hour, 1, 8, "linux"), "cuda", 20)
+		j.v.Variants[0].Exclusive = true
+		return j
+	}
+	j := job("cold")
+	j.v.Inputs = []string{"trees/model"}
+	j.v.ModelInputs = j.v.Inputs
+	w.submit(j)
+	w.now = w.now.Add(time.Second)
+	next := job("next")
+	next.v.Inputs = []string{"trees/other"}
+	next.v.ModelInputs = next.v.Inputs
+	w.submit(next)
+	plan := func() contract.Plan { return New().Plan(w.snapshot()) }
+	p := plan()
+	if len(p.Starts)+len(p.Fences) != 0 || p.Prefetch["a"] != "cold" || !strings.Contains(p.Reasons["cold"].Detail, "28.00 of 50.00 GB, about 8m") {
+		t.Fatalf("cold grant or missing progress: %+v", p)
+	}
+	short := job("short")
+	short.v.Class = "interactive"
+	w.submit(short)
+	p = plan()
+	if len(p.Starts) != 1 || p.Starts[0].Job != "short" || p.Prefetch["a"] != "cold" {
+		t.Fatalf("urgent work blocked: %+v", p)
+	}
+	short.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "short"}, Machine: "a", Devices: []string{"cuda:0"}, Expected: map[string]uint64{"ram": 8 * gb, "cuda:0": 20 * gb}, StartedAt: w.now}
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{Failed: "cold", Failure: "model access denied"}
+	p = plan()
+	if p.Prefetch["a"] != "next" || !strings.Contains(p.Reasons["cold"].Detail, "model access denied") {
+		t.Fatalf("refusal blocked later work: %+v", p)
+	}
+	if err := p.Reasons["cold"].Validate(); err != nil {
+		t.Fatal(err)
+	}
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{}
+	w.machines[0].Cached = j.v.Inputs
+	p = plan()
+	if len(p.Starts) != 0 || p.Prefetch["a"] != "next" {
+		t.Fatalf("did not advance during other work: %+v", p)
+	}
+	short.on, short.ended = nil, true
+	w.now = w.now.Add(time.Second)
+	p = plan()
+	if len(p.Starts) != 1 || p.Starts[0].Job != "cold" {
+		t.Fatalf("missed first free pass: %+v", p)
+	}
+	w.machines[0].Cached = nil
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{Failed: "cold"}
+	if p = plan(); len(p.Starts) != 1 || p.Starts[0].Job != "cold" {
+		t.Fatal("refused prefetch blocked ordinary staging")
+	}
+	j.v.Ephemeral = true
+	w.machines[0].Sample.InputFetch = &contract.InputFetch{}
+	if p = plan(); p.Prefetch["a"] == "cold" || len(p.Starts) != 1 || p.Starts[0].Job != "cold" {
+		t.Fatal("private job waited for shared staging")
 	}
 }

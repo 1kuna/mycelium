@@ -47,7 +47,7 @@ func (p *pipelineTransfer) Get(ctx context.Context, ref contract.FileRef, dest s
 func TestNativeResidentPipeline(t *testing.T) {
 	ctx, stop := testhost.Context(t)
 	defer stop()
-	root := t.TempDir()
+	root := disposableWorkerDir(t)
 	token := "synthetic-pipeline"
 	node, err := NewQueue(QueueConfig{DB: filepath.Join(root, "queue.db"), Clock: contract.SystemClock{}, API: api.Options{Token: token}})
 	if err != nil {
@@ -224,7 +224,7 @@ pipeline:
 	if got := b.Pipeline.Attempts[0].Replica; got != replica {
 		t.Fatalf("B used %v, A used %v", got, replica)
 	}
-	cancel, err := c.Cancel(ctx, b.ID)
+	cancel, err := c.CancelInProject(ctx, b.ID, p.Project)
 	if err != nil || cancel.Release == nil || *cancel.Release != "pending" {
 		t.Fatalf("cancel before scoped cleanup: %+v %v", cancel, err)
 	}

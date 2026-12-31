@@ -110,36 +110,44 @@ func TestTornLogOffsetResendsTheLog(t *testing.T) {
 
 // A second worker waits for the first to let go of the folder they share.
 func TestWorkerWaitsForTheFolderAnotherWorkerHolds(t *testing.T) {
-	h := makeHarness(t)
-	held, err := lockCustody(h.root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, err := newWorker(h.config())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, stop := context.WithCancel(t.Context())
-	defer stop()
-	ended := make(chan error, 1)
-	go func() { ended <- w.run(ctx) }()
-	select {
-	case err := <-ended:
-		t.Fatalf("the worker gave up on a held folder: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	held.Close()
-	select {
-	case <-w.bound:
-	case err := <-ended:
-		t.Fatalf("the worker ended after the folder was free: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("the worker did not start once the folder was free")
-	}
-	stop()
-	if err := <-ended; err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h := makeHarness(t)
+		held, err := lockCustody(h.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { held.File.Close() })
+		w, err := newWorker(h.config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		ended := make(chan error, 1)
+		go func() { ended <- w.run(ctx) }()
+		synctest.Wait()
+		select {
+		case err := <-ended:
+			t.Fatalf("the worker gave up on a held folder: %v", err)
+		case <-w.bound:
+			t.Fatal("the worker checked in while the folder was held")
+		default:
+		}
+		if err := held.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-w.bound:
+		case err := <-ended:
+			t.Fatalf("the worker ended after the folder was free: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the worker did not start once the folder was free")
+		}
+		stop()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // A build blocked on a stalled disk ignores its cancel. An update waits for the

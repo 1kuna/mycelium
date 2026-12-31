@@ -3,10 +3,10 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
-test('changing name visibility schedules a repaint with no new queue picture', () => {
+test('changing name visibility clears the tooltip and repaints the queue picture', () => {
   const page = readFileSync(new URL('./watch.html', import.meta.url), 'utf8');
-  const names = {setAttribute() {}};
-  const tip = {replaceChildren() {}};
+  const names = {};
+  const tip = {replaceChildren() { this.textContent = ''; }};
   const shown = [];
   const painted = [];
   const context = {
@@ -19,7 +19,11 @@ test('changing name visibility schedules a repaint with no new queue picture', (
   };
   runInNewContext(page.slice(page.indexOf('let hide=true;'), page.indexOf('/* ---- asking ---- */')), context);
   names.onclick();
+  tip.className = 'on';
+  tip.textContent = 'Example Computer: private project';
   names.onclick();
+  assert.equal(tip.className, '');
+  assert.equal(tip.textContent, '');
   assert.deepEqual(shown, ['Hide names', 'Show names']);
   assert.deepEqual(painted, shown);
 });

@@ -14,13 +14,12 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	planner "mycelium/v7/plan"
 	"mycelium/v7/pour"
 )
 
 // The read-only advice behind `myce spec check --resolve` and
 // `myce portability`, in r6.77's JSON shapes, answered from live inventory.
-// Production approval names a machine kind, never a host (MY-19, MY-51).
+// Production approval names a machine kind, never a host.
 
 type resolveRequest struct {
 	SourceUnverified   bool                `json:"source_unverified,omitempty"`
@@ -33,17 +32,21 @@ type resolveRequest struct {
 
 // ResolveReport is the /api/resolve body.
 type ResolveReport struct {
-	ReferenceChecked bool             `json:"reference_checked,omitempty"`
-	TrialKeys        bool             `json:"trial_keys,omitempty"` // includes selected tools and preparation
-	Hold             *contract.Hold   `json:"hold,omitempty"`
-	ObservedAt       time.Time        `json:"observed_at"`
-	Resolved         []string         `json:"resolved"`
-	Targets          []ResolveTarget  `json:"targets"`
-	Findings         []ResolveFinding `json:"findings"`
-	Notes            []string         `json:"notes"`
+	ToolHintsChecked   bool             `json:"tool_hints_checked,omitempty"`
+	ToolHintsPending   bool             `json:"tool_hints_pending,omitempty"`
+	TranslationChecked bool             `json:"translation_checked,omitempty"`
+	ReferenceChecked   bool             `json:"reference_checked,omitempty"`
+	TrialKeys          bool             `json:"trial_keys,omitempty"` // includes selected tools and preparation
+	Hold               *contract.Hold   `json:"hold,omitempty"`
+	ObservedAt         time.Time        `json:"observed_at"`
+	Resolved           []string         `json:"resolved"`
+	Targets            []ResolveTarget  `json:"targets"`
+	Findings           []ResolveFinding `json:"findings"`
+	Notes              []string         `json:"notes"`
 }
 
 type ResolveTarget struct {
+	ToolPreference string                   `json:"tool_preference,omitempty"`
 	Stage          string                   `json:"stage,omitempty"`
 	ResourceWait   string                   `json:"resource_wait,omitempty"`
 	Comparison     string                   `json:"comparison,omitempty"`
@@ -82,6 +85,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	}
 	report := ResolveReport{ObservedAt: v.At, Resolved: []string{}, Targets: []ResolveTarget{}, Findings: []ResolveFinding{}, Notes: []string{}}
 	s := req.Spec
+	report.TranslationChecked = s.Needs.Translate != ""
 	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
 		report.Findings = append(report.Findings, ResolveFinding{Field: "advanced", Side: "submitter", Problem: err.Error(), Fix: "correct the advanced section"})
 		return report, nil
@@ -98,7 +102,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	}
 	// Never offer a target or issue trial keys for choices admission refuses.
 	start := len(report.Findings)
-	checks := []error{s.ValidateSubmissionKey(), s.NormalizeClass(), s.ValidateSubmissionPriority()}
+	checks := []error{s.ValidateSubmissionKey(), s.NormalizeClass(), s.ValidateSubmissionPriority(), v.Policy.ValidateTranslation(s)}
 	// Coverage probes may ask about resources alone. An actual command
 	// can also be checked against admission's execution and file rules.
 	if s.Pipeline == nil && (s.Run.Command != nil || s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "") {
@@ -133,6 +137,10 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 		return
 	}
 	job := previewJob(s, x, &v)
+	report.ToolHintsChecked = len(s.ToolHints) != 0
+	pendingHints := map[string][]string{}
+	var preferred bool
+	var macTools []string
 	var parity *contract.Hold
 	if job.ResidentStage {
 		variants = contract.ResidentVariants(variants)
@@ -187,7 +195,31 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			t := concrete(vt.Target, m)
 			target := ResolveTarget{Machine: m.ID, Target: t, Freshness: freshness(m), Eligible: ok, Reason: why}
 			if ok {
-				target.ResourceWait = planner.ResourceWait(&v, m, job, vt, estimate)
+				target.ResourceWait = pour.ResourceWait(&v, m, job, vt, estimate)
+				if len(vt.ToolHints) != 0 && m.Fresh {
+					lane, _ := m.Inventory.Lane(vt.Target)
+					mac := vt.MacToolHints()
+					for _, tool := range vt.ToolHints {
+						if !slices.Contains(lane.Tools, tool) && !slices.Contains(lane.ToolsAsked, tool) {
+							pendingHints[m.ID] = append(pendingHints[m.ID], tool)
+						}
+					}
+					switch {
+					case vt.HasToolHints(m.Inventory):
+						preferred, target.ToolPreference = true, "matched"
+					case slices.ContainsFunc(vt.ToolHints, func(tool string) bool {
+						return slices.Contains(lane.ToolsAsked, tool) && !slices.Contains(lane.Tools, tool)
+					}):
+						target.ToolPreference = "missing"
+					default:
+						target.ToolPreference = "unchecked"
+					}
+					if lane.HasMacTools(mac) {
+						if blocked, pending := job.Never(&vt, &m, false); blocked == "" && pending == "" {
+							macTools, target.ToolPreference = mac, "required"
+						}
+					}
+				}
 			}
 			if ok && s.ExclusiveDevice && len(s.ExtensionCheck) != 0 && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 				for _, d := range m.Inventory.Devices {
@@ -226,6 +258,27 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 			}
 		}
 	}
+	if len(macTools) != 0 {
+		report.Resolved = report.Resolved[:0]
+		for i := range report.Targets {
+			t := &report.Targets[i]
+			if t.ToolPreference == "required" {
+				report.Resolved = append(report.Resolved, t.Machine+" "+t.Target.OS+"/"+t.Target.Arch+"/"+t.Target.Platform)
+			} else if t.Eligible {
+				t.Eligible, t.Reason = false, "needs a Mac with "+strings.Join(macTools, ", ")
+			}
+		}
+	} else if report.ToolHintsChecked && !preferred {
+		report.ToolHintsPending = len(pendingHints) > 0
+		for machine, tools := range pendingHints {
+			if v.ToolChecks != nil {
+				v.ToolChecks[machine] = append(v.ToolChecks[machine], tools...)
+			}
+		}
+		if !report.ToolHintsPending && slices.ContainsFunc(report.Targets, func(t ResolveTarget) bool { return t.ToolPreference == "missing" }) {
+			report.Notes = append(report.Notes, "No available worker has all inferred tools ("+strings.Join(s.ToolHints, ", ")+"), so usual placement applies.")
+		}
+	}
 	if report.TrialKeys {
 		// Another implementation can complete between submission and
 		// retry. Reuse the original key while this exact trial is live.
@@ -252,7 +305,30 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 		}
 		report.Hold = &contract.Hold{Kind: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Reason: "no machine in the fleet can run this spec now",
 			Clears: "a machine with a fitting variant joins, or the spec is relaxed", Next: "read targets[].reason; add a variant or relax a requirement"}
+		for _, tool := range s.Needs.Tools {
+			if fleetLacksTool(v.Machines, tool) {
+				report.Notes = append(report.Notes, "No available worker has "+tool+".")
+			}
+		}
 	}
+}
+
+// An unprobed online lane may still have the tool. Keep the normal per-route
+// advice until inventory confirms an absence.
+func fleetLacksTool(machines []contract.MachineView, tool string) bool {
+	checked := false
+	for _, machine := range machines {
+		if !machine.Fresh || machine.Off != "" || machine.Silent {
+			continue
+		}
+		for _, lane := range machine.Inventory.ExecutionLanes() {
+			if slices.Contains(lane.Tools, tool) || !slices.Contains(lane.ToolsAsked, tool) {
+				return false
+			}
+			checked = true
+		}
+	}
+	return checked
 }
 
 // No worker runs the pipeline parent. A different worker may be needed for
@@ -358,7 +434,7 @@ func (report *ResolveReport) compare(s *contract.Spec, job contract.JobView, m c
 		}
 		if target.Eligible {
 			job.VerifiedOnly = s.VerifiedOnly
-			target.ResourceWait = planner.ResourceWait(&view, selected, job, vt, estimate)
+			target.ResourceWait = pour.ResourceWait(&view, selected, job, vt, estimate)
 			report.Resolved = append(report.Resolved, m.ID+" "+t.OS+"/"+t.Arch+"/"+t.Platform)
 		}
 		report.Targets = append(report.Targets, target)
@@ -477,7 +553,7 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 // Build the input map once per preview, outside the machine and variant loops.
 func previewJob(s contract.Spec, x *contract.Extension, view *contract.View) contract.JobView {
 	j := adviceJob(s)
-	j.Project, j.Class = s.Project, s.EffectiveClass()
+	j.Project, j.Class, j.Priority = s.Project, s.EffectiveClass(), s.JobPriority
 	if !j.Recheck && x.NeedsProductionParity(j.Class) && view.ApprovedKinds != nil {
 		j.ParityKinds = view.ApprovedKinds(j.Project, "extension:"+x.Name)
 	}
@@ -500,7 +576,7 @@ func admission(m contract.MachineView, v contract.Variant, j contract.JobView, v
 	if ok && j.ParityKinds != nil {
 		target := concrete(v.Target, m)
 		if !target.ApprovedBy(j.ParityKinds) {
-			block := planner.ParityRequired(m.ID, target)
+			block := pour.ParityRequired(m.ID, target)
 			return false, block.Detail, block.Hold()
 		}
 	}

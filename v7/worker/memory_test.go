@@ -135,10 +135,12 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			}})
 			h.cycle()
 			h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(inside, contract.PhaseRunning)() }, false)
+			var held uint64
 			set := func(free uint64, pressure bool, incomplete bool) {
 				h.prober.set(func(s *contract.Sample) {
 					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: free, ReserveBytes: reserve, Pressure: pressure}}
 					r := ramReading(ref1, over)
+					r.ContainerUse = map[string]uint64{"ram": held}
 					r.Incomplete = incomplete
 					s.Attempts = []contract.AttemptReading{r, ramReading(inside, memoryGiB)}
 				})
@@ -159,6 +161,14 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 					t.Fatalf("stopped on a roomy or incomplete reading: TERM=%d KILL=%d", term, kill)
 				}
 			}
+			held = memoryGiB
+			set(reserve, false, false)
+			h.clock.Advance(10 * time.Second)
+			h.w.observe(h.ctx, false)
+			if term, kill, _ := a.state(); term+kill != 0 {
+				t.Fatal("stopped for memory the container keeps")
+			}
+			held = 0
 			set(reserve, true, false)
 			h.clock.Advance(contract.MemoryPeriod)
 			h.w.observe(h.ctx, false)
@@ -204,6 +214,43 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 	}
 }
 
+// A new job and a single late jump fit. When both level jobs jump
+// together, the next worker reading must spare both services.
+func TestLateGrowthStopsOrdinaryJobsBeforeServices(t *testing.T) {
+	uses := []uint64{20 << 10, 6 << 10, 20, 20, 20} // MiB
+	r := newRoomCase(t, uses, func(i int, l *contract.Launch) {
+		if i < 2 {
+			l.Class, l.Expected["ram"] = "interactive", uses[i]<<20
+		} else {
+			l.Expected["ram"] = 3 * memoryGiB / 10
+		}
+	})
+	available := r.free
+	read := func() {
+		r.free = available
+		for _, mib := range uses {
+			r.free -= mib
+		}
+		r.read(contract.MemoryPeriod)
+	}
+	read()
+	r.h.clock.Advance(4 * time.Minute)
+	read()
+	r.want("level")
+	// Three jobs using 33 GiB together leave 1 GiB free, inside the 2 GiB reserve.
+	// The largest overrun alone is enough to restore it.
+	uses[2], uses[3], uses[4] = 12<<10, 11<<10, 10<<10
+	read()
+	r.want("simultaneous growth", 2)
+	r.h.w.mu.Lock()
+	defer r.h.w.mu.Unlock()
+	for _, i := range []int{0, 1} {
+		if a := r.h.w.attempts[roomRef(i)]; a == nil || a.phase != contract.PhaseRunning || a.stop != nil {
+			t.Errorf("service %d did not keep running", i)
+		}
+	}
+}
+
 // The worker makes room by itself once RAM is at the reserve and work took more
 // than it counts for, the OS is in trouble, or the rest is going fast: with the
 // least important work, no more of it than it takes, and never with what someone
@@ -236,7 +283,7 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 		{"and nothing else is left", []job{{class: "production", granted: 20, uses: 25}, prod}, 1, false, []int{0}, nil},
 		{"someone talks to a model there", []job{{class: "interactive", granted: 20, uses: 18}, low}, 1, true, []int{1}, nil},
 	} {
-		t.Run(c.name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			h := newHarness(t)
 			ram := func(free uint64, warning bool) contract.Pool {
 				return contract.Pool{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: free * memoryGiB, ReserveBytes: 2 * memoryGiB, OSWarning: warning}
@@ -269,6 +316,17 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 				return out
 			}
 			for i, want := range [][]int{c.stops, append(slices.Clone(c.stops), c.then...)} {
+				// The probe below reuses one reading throughout the round.
+				// Keep the killed trees alive until we check that reading.
+				hold := make(chan struct{})
+				allowExit := sync.OnceFunc(func() { close(hold) })
+				defer allowExit()
+				for k := range c.jobs {
+					p := h.runner.proc(k)
+					p.mu.Lock()
+					p.killHold = hold
+					p.mu.Unlock()
+				}
 				left := all
 				if i > 0 {
 					left = nil
@@ -290,6 +348,8 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 				if got := stopped(); !slices.Equal(got, want) {
 					t.Fatalf("round %d: stopped %v, want %v", i+1, got, want)
 				}
+				allowExit()
+				synctest.Wait()
 			}
 			for _, i := range stopped() {
 				j := c.jobs[i]
@@ -312,7 +372,8 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 					t.Errorf("%s ended as %s, want %s", ref(i).Job, got, want)
 				}
 			}
-		})
+		}
+		t.Run(c.name, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 

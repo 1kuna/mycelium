@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -198,19 +198,10 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 		}
 		n := len(s.Jobs)
 		s.Jobs = append(slices.Clip(base.Jobs), s.Jobs...)
-		out.Sets = append(out.Sets, q.quoteReplicas(s, n))
+		out.Sets = append(out.Sets, pour.PreviewReplicas(s, n))
 	}
 	choose(&out, request.LoadMS, limit)
 	return out, nil
-}
-
-// quoteReplicas asks the planner in charge, so a preview says what a
-// submission would meet.
-func (q *Queue) quoteReplicas(s contract.Snapshot, count int) []contract.ReplicaQuote {
-	if p, ok := q.cfg.Planner.(contract.Previewer); ok {
-		return p.PreviewReplicas(s, count)
-	}
-	return plan.PreviewReplicas(s, count)
 }
 
 // How close a load is to serving, nearest first.
@@ -261,7 +252,7 @@ func (q *Queue) standing(s *contract.Snapshot, ids []string, spare bool) int {
 	if len(queued) > 0 && best > starting {
 		now := *s
 		now.Jobs = append(slices.Clip(s.Jobs), queued...)
-		for _, quote := range q.quoteReplicas(now, len(queued)) {
+		for _, quote := range pour.PreviewReplicas(now, len(queued)) {
 			best = min(best, nearness(quote))
 		}
 	}

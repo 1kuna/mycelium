@@ -22,7 +22,7 @@ discrete GPU job separately on each candidate card. It charges the selected
 card's usable reach after managed attempts release, leaving out bytes the
 driver reports as unavailable. Explicit exclusive-device jobs and execution
 lanes that require exclusive access hold their assigned cards whole.
-[GPU placement ruling](../DECISIONS.md#gpu-placement-2026-12-09)
+[GPU placement ruling](../DECISIONS.md#jobs-and-placement)
 
 For each pool, an attempt starts with expected peak `E`, commits
 `c = max(E, footprint, high_water)` and holds `h = c − footprint`. A missing
@@ -70,14 +70,40 @@ platform family.
 | Clean exact-recipe history | Maximum of the last 20 learned peaks for the frozen command, environment and inputs |
 | Clean sibling history | Maximum of the last 20 accepted peaks for the base recipe, shared by its pieces |
 | Declared first-run size | Host and device values charged to their respective pools, with hard minimums applied |
+| Same CPU command from a different checkout snapshot | Largest of the last five clean RAM peaks and any unresolved memory-stop raise, capped at live reach |
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
+
+Checkout history gives ordinary CPU work a starting guess and follows the
+same admission safeguards as the RAM family median. It matches the project,
+invocation, inputs and execution family. A proven memory stop raises that
+guess until the next clean success. After a long wait beside an active
+production or interactive job, the planner may try a smaller opening when
+only checkout history would keep the job waiting.
+Production, interactive work, private attempts and jobs in the fallback
+project do not supply this history.
+Checkout contents still identify exact runs and their timing and result
+proofs.
 
 An opted-in `memory_limit_gb` can also
 bound the cold RAM fallback for native, bubblewrap-sandboxed Linux CPU
 commands on a worker that enforces the cap with cgroup v2. The queue
 rechecks containment before granting the start. Live RAM, the owner
 reserve, and the job's hard minimum still apply.
+
+When the growth guard is the only thing blocking an unsized CPU command,
+a Linux worker with no Intel GPU can try the payload under a kernel limit.
+It reserves the largest measured peak among recent unsized CPU runs there,
+at least the ordinary estimate. That whole charge must fit and stays
+reserved until the attempt ends. A capped start leaves the unused part of
+each live service's grant available to that service. The worker confirms
+`memory.max` on the parent cgroup before the payload starts. The payload sees
+its own cgroup namespace, so runtimes can size their heaps as they do on
+ordinary attempts.
+Environment setup has the same admission and accounting as for a stated-size
+job. A job gets one capped attempt at most. A cap kill establishes a lower
+bound for the retry, which stays subject to the growth guard and spends no
+command retry.
 
 An accepted run teaches its clean peak. An attempt that was stopped might
 still have grown, so its peak counts only when it passed the job's charge. It
@@ -165,12 +191,11 @@ that once, when it reads the pool:
 
 - **macOS:** the kernel's warning or critical level holds new starts.
 - **Linux:** a memory stall is reported and holds nothing. Reclaiming file
-  cache can stall tasks for minutes while most memory stays available.
-- **Linux with a CUDA device that shares host RAM:** a current full stall
-  holds new starts, CPU work included, because both draw on one pool. This
-  exception exists because the cause is unknown: the driver has failed to
-  allocate during stalls while the host showed tens of GiB free. Remove it
-  when [#3812](https://github.com/1kuna/mycelium/issues/3812) explains why.
+  cache can stall tasks for minutes while most memory stays available. That
+  includes machines whose GPU shares host RAM. There the driver can fail to
+  open a GPU context with plenty of RAM available, so each small GPU job gets
+  a private GPU server started ahead instead
+  ([#3812](https://github.com/1kuna/mycelium/issues/3812)).
 
 The warning applies only to new starts. A grant the worker already holds
 launches if its reservation still fits above the reserve, and a running build
@@ -191,6 +216,6 @@ another tmpfs count too, but stay until someone deletes them.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
-then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)
+then production attempts, before host programs.
 `systemd-oomd` ignores that preference, so it must
 [leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).

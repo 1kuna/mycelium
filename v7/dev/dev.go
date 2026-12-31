@@ -35,6 +35,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
+	"mycelium/v7/localfs"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
@@ -155,19 +156,11 @@ var Version = "dev"
 // Session runs one dev command and returns its exit code: the command's
 // own, 130 when interrupted.
 func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	code, err := session(ctx, args, stdin, stdout, stderr)
+	code, err := sessionWithListener(ctx, args, stdin, stdout, stderr, start, net.Listen)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 	}
 	return code
-}
-
-func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	return sessionWithStart(ctx, args, stdin, stdout, stderr, start)
-}
-
-func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error)) (code int, returned error) {
-	return sessionWithListener(ctx, args, stdin, stdout, stderr, start, net.Listen)
 }
 
 func sessionWithListener(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error), listen func(string, string) (net.Listener, error)) (code int, returned error) {
@@ -192,7 +185,9 @@ func sessionWithListener(ctx context.Context, args []string, stdin io.Reader, st
 		return 1, err
 	}
 	defer func() {
-		if err := os.RemoveAll(root); err != nil {
+		// A disposable worker can stop with an unconfirmed private result.
+		// Its overlay work directory may have no owner permissions.
+		if err := localfs.RemoveTree(root); err != nil {
 			returned = errors.Join(returned, fmt.Errorf("remove the temporary dev session: %w", err))
 			if code == 0 {
 				code = 1

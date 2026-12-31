@@ -40,7 +40,7 @@ var serviceRole func() // a Linux worker under systemd
 // and exits (the restart test).
 func TestMain(m *testing.M) {
 	Version = "monitor-test"
-	RunChild()
+	RunTestChild()
 	if len(os.Args) >= 5 && os.Args[len(os.Args)-4] == "monitor-probe" {
 		os.Exit(probeMonitor())
 	}
@@ -375,6 +375,21 @@ func TestTreeExitPrecedesBlockedLogRelay(t *testing.T) {
 	}
 }
 
+func TestDiscardOutputDrainsBothStreams(t *testing.T) {
+	var logs logBuf
+	s := spec(t, "yes PRIVATE_OUTPUT_MARKER | head -c 524288; yes PRIVATE_STDERR_MARKER | head -c 524288 >&2; exit 4")
+	s.Logs, s.DiscardOutput = &logs, true
+	if exit := waitExitOf(t, start(t, New(Config{}), s)); exit.Code != 4 || exit.Cause != nil {
+		t.Fatalf("exit %+v", exit)
+	}
+	if logs.String() != "" {
+		t.Fatal("output reached the worker")
+	}
+	if _, err := os.Stat(logPath(s.Dirs.Root)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no attempt log, got %v", err)
+	}
+}
+
 func TestInstallerLogsAreStreamedWithoutSpool(t *testing.T) {
 	var logs logBuf
 	s := spec(t, "echo private-installer-output >&2; exit 3")
@@ -530,10 +545,8 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 	testAdoptAfterWorkerRestart(t, t.TempDir(), false)
 }
 
-func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
+func workerCustody(t *testing.T, s contract.ProcessSpec) contract.Custody {
 	t.Helper()
-	s := specIn(t, root, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
-	s.PlainPayload = plainDarwin
 	data, _ := json.Marshal(s)
 	self, _ := os.Executable()
 	cmd := exec.Command(self)
@@ -546,6 +559,14 @@ func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
 	if err := json.Unmarshal(out, &c); err != nil {
 		t.Fatal(err)
 	}
+	return c
+}
+
+func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
+	t.Helper()
+	s := specIn(t, root, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
+	s.PlainPayload = plainDarwin
+	c := workerCustody(t, s)
 	if plainDarwin && !strings.HasPrefix(c.Group, "darwin-uid:") {
 		t.Fatalf("expected distinct macOS UID, got %q", c.Group)
 	}
@@ -579,68 +600,57 @@ func (s *slowLog) Write(p []byte) (int, error) {
 	return s.syncBuffer.Write(p)
 }
 
-// An adopted tree that already exited reports its exit only once its whole
-// log is written: the worker flushes and closes the spool on that exit.
-func TestAdoptedFastExitDeliversTheWholeLog(t *testing.T) {
-	s := spec(t, `i=0; while [ $i -lt 4000 ]; do echo "line $i of the tail"; i=$((i+1)); done; echo last-line`)
-	proc := start(t, New(Config{}), s)
+// An adopted tree reports exit after its own output has drained, even
+// when several installer steps used the same log file.
+func TestAdoptedFastExitDeliversOnlyItsOwnWholeLog(t *testing.T) {
+	const earlier = "first-step\n"
+	first := spec(t, `echo first-step`)
+	waitExitOf(t, start(t, New(Config{}), first))
+	second := spec(t, `i=0; while [ $i -lt 4000 ]; do echo "line $i of the tail"; i=$((i+1)); done; echo last-line`)
+	second.Dirs = first.Dirs
+	proc := start(t, New(Config{}), second)
 	waitExitOf(t, proc)
 	var logs slowLog
-	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
+	adopted, err := New(Config{}).Adopt(t.Context(), proc.Custody(), &logs, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitExitOf(t, adopted)
-	got := logs.String() // read at the exit, as the worker's final flush does
-	want, _ := os.ReadFile(logPath(s.Dirs.Root))
-	if got != string(want) || !strings.HasSuffix(got, "last-line\n") {
-		t.Fatalf("at exit the adopted log held %d of %d bytes", len(got), len(want))
+	body, err := os.ReadFile(logPath(second.Dirs.Root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, ok := strings.CutPrefix(string(body), earlier)
+	if !ok || !strings.HasSuffix(want, "last-line\n") {
+		t.Fatal("fixture must have both installer steps in its log")
+	}
+	if got := logs.String(); got != want {
+		t.Fatalf("at exit the adopted log held %d bytes, want its own %d bytes", len(got), len(want))
 	}
 }
 
-// Trees started one after another in one root (an environment build's
-// steps) share its log; adopting one replays its own output, not the
-// earlier trees'.
 // A replacement worker can adopt a tree after the go-ahead and before the
 // supervisor opens its log. The adoption's tail waits for the log, so the
 // tree's output still reaches the replacement.
 func TestAdoptBeforeTheLogExistsForwardsItsOutput(t *testing.T) {
 	dir := t.TempDir()
-	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: dir}}, gone: make(chan struct{})}
-	var logs bytes.Buffer
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		p.tail(&logs, 0)
-	}()
-	time.Sleep(2 * capPeriod) // the tail found no log yet
-	if err := os.WriteFile(logPath(dir), []byte("printed after adoption\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(2 * capPeriod)
-	close(p.gone)
-	<-done
-	if logs.String() != "printed after adoption\n" {
-		t.Fatalf("forwarded %q", logs.String())
-	}
-}
+	synctest.Test(t, func(t *testing.T) {
+		p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: dir}}, gone: make(chan struct{})}
+		defer close(p.gone)
+		var logs bytes.Buffer
+		go p.tail(&logs, 0)
 
-func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
-	first := spec(t, `echo first-step`)
-	waitExitOf(t, start(t, New(Config{}), first))
-	second := spec(t, `echo second-step`)
-	second.Dirs = first.Dirs
-	proc := start(t, New(Config{}), second)
-	waitExitOf(t, proc)
-	var logs syncBuffer
-	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitExitOf(t, adopted)
-	if got := logs.String(); got != "second-step\n" {
-		t.Fatalf("adopted log %q", got)
-	}
+		synctest.Wait() // the tail found no log yet
+		const output = "printed after adoption\n"
+		if err := os.WriteFile(logPath(dir), []byte(output), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * capPeriod)
+		synctest.Wait()
+		if logs.String() != output {
+			t.Fatalf("forwarded %q before exit, want %q", logs.String(), output)
+		}
+	})
 }
 
 // No job process runs until the caller has recorded the tree's custody, and
@@ -700,9 +710,32 @@ func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
 			if late {
 				limit = 200 * time.Millisecond
 			}
-			before := contract.SinceBoot(contract.SystemClock{}) + limit
-			s.StartBefore = func() *time.Duration { return &before }
-			s.Record = func(c contract.Custody) error { return syscall.Kill(c.Leader, syscall.SIGSTOP) }
+			s.StartBefore = func() *time.Duration {
+				before := contract.SinceBoot(contract.SystemClock{}) + limit
+				return &before
+			}
+			s.Record = func(c contract.Custody) error {
+				// kill only queues the stop. An already attached launcher can
+				// receive permission before the supervisor actually stops.
+				if err := syscall.Kill(c.Leader, syscall.SIGSTOP); err != nil {
+					return err
+				}
+				var status syscall.WaitStatus
+				for {
+					_, err := syscall.Wait4(c.Leader, &status, syscall.WUNTRACED, nil)
+					if err == syscall.EINTR {
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					// Go's Stopped is false for SIGSTOP on macOS, so read the bits.
+					if status&0xff != 0x7f || syscall.Signal(status>>8) != syscall.SIGSTOP {
+						return fmt.Errorf("supervisor did not stop: %v", status)
+					}
+					return nil
+				}
+			}
 			proc := start(t, New(Config{}), s)
 			if late {
 				time.Sleep(limit)
@@ -752,6 +785,10 @@ func TestHostPressureWhileRecordingCustody(t *testing.T) {
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			s := spec(t, "touch ran")
+			// This test exercises custody's host-pressure cause. Keep its
+			// disposable paths on the ordinary work tree so the test does not
+			// add overlay attachment teardown to the simulated pressure path.
+			s.Dirs.Tmp, s.Dirs.Scratch = s.Dirs.Work, s.Dirs.Work
 			s.Record = func(c contract.Custody) error {
 				return &os.PathError{Op: "write", Path: "private-record", Err: tc.err}
 			}
@@ -911,7 +948,7 @@ func TestDevCommandReservesGroupUntilLastSignal(t *testing.T) {
 func TestAdoptRefusesReusedPID(t *testing.T) {
 	s := spec(t, "true")
 	os.MkdirAll(s.Dirs.Root, 0o700)
-	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1024,7 +1061,15 @@ func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(exitPath(s.Dirs.Root), "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	e := waitExitOf(t, start(t, New(Config{}), s))
+	proc, err := New(Config{}).Start(context.Background(), s)
+	if err != nil {
+		var cause *contract.CauseError
+		if !errors.As(err, &cause) || cause.Cause.Class != "host" || cause.Cause.Code != faultSuper {
+			t.Fatalf("launch error %v", err)
+		}
+		return
+	}
+	e := waitExitOf(t, proc)
 	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
 		t.Fatalf("exit %+v cause %+v", e, e.Cause)
 	}
@@ -1047,7 +1092,7 @@ func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
 			time.Sleep(overlaySetupTimeout + time.Second)
 			_, _ = io.WriteString(supervisor, "exit record\n")
 		}()
-		stream, err := waitForEnvironmentAttachment(t.Context(), exits)
+		stream, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1064,7 +1109,7 @@ func TestStalledEnvironmentAttachmentRefusesRoute(t *testing.T) {
 		exits, supervisor := net.Pipe()
 		defer exits.Close()
 		defer supervisor.Close()
-		_, err := waitForEnvironmentAttachment(t.Context(), exits)
+		_, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 		var refusal *contract.CauseError
 		if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &refusal) || refusal.Cause.Code != "launch_unavailable" {
 			t.Fatalf("stalled attachment did not refuse the worker route: %v", err)
@@ -1080,7 +1125,7 @@ func TestEnvironmentAttachmentHonorsLaunchCancellation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		result := make(chan error, 1)
 		go func() {
-			_, err := waitForEnvironmentAttachment(ctx, exits)
+			_, err := waitForEnvironmentAttachment(ctx, exits, nil)
 			result <- err
 		}()
 		synctest.Wait()
@@ -1104,7 +1149,7 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
 				t.Fatal(err)
 			}
-			_, err = waitForEnvironmentAttachment(t.Context(), exits)
+			_, err = waitForEnvironmentAttachment(t.Context(), exits, nil)
 			if err == nil || errors.Is(err, syscall.ENOSPC) != diskFull || errors.Is(err, contract.ErrPublicViewUnavailable) {
 				t.Fatalf("overlay setup error %v, want typed ENOSPC %t", err, diskFull)
 			}
@@ -1187,7 +1232,7 @@ func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
 			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
 				t.Fatal(err)
 			}
-			_, err = waitForEnvironmentAttachment(t.Context(), exits)
+			_, err = waitForEnvironmentAttachment(t.Context(), exits, nil)
 			var failure *contract.CauseError
 			if !errors.As(err, &failure) || failure.Cause.Code != tc.code || failure.Cause.Class != "host" ||
 				strings.Contains(failure.Cause.Reason, rec.Cause) || errors.Is(err, contract.ErrPublicViewUnavailable) {
@@ -1212,7 +1257,7 @@ func TestEnvironmentAttachmentPreservesEscapedSetupDiagnostic(t *testing.T) {
 		defer supervisor.Close()
 		wrote <- json.NewEncoder(supervisor).Encode(exitRecord{Fault: faultCopy, Cause: diagnostic})
 	}()
-	_, err := waitForEnvironmentAttachment(t.Context(), exits)
+	_, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 	if !errors.Is(err, contract.ErrImageCopyUnavailable) || !strings.Contains(err.Error(), diagnostic) {
 		t.Fatalf("lost the copy attachment refusal or its diagnostic: %v", err)
 	}
@@ -1602,7 +1647,7 @@ func TestPlanEnvironment(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := spec(t, "true")
 			s.Env, s.Devices = c.env, c.devices
-			p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return c.renumber })
+			p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return c.renumber }, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1630,7 +1675,7 @@ func TestSidecarPlanExpansion(t *testing.T) {
 	port := 4567
 	s.Env = map[string]string{"HELPER": "{sidecars.vllm.url}/v1", "MYCE_TOKEN": "t"}
 	s.Sidecars = []contract.Sidecar{{Name: "vllm", Command: []string{"serve", "--port", "{port}"}, Env: map[string]string{"MYCE_TOKEN": "t2"}, Port: &port}}
-	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1684,7 +1729,7 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 	stateCredential := filepath.Join(stateRoot, "worker", "credential")
 	dirs := contract.AttemptDirs{Root: filepath.Join(stateRoot, "a"), Work: filepath.Join(stateRoot, "a", "work")}
 	p, err := buildPlan(contract.ProcessSpec{Command: []string{"true"}, Dirs: dirs, Isolation: "sandboxed", ReadRoots: []string{root}},
-		Config{StateRoot: stateRoot, Hide: []string{token}, Credentials: []string{stateCredential}}, "/bin/true", func(bool) bool { return false })
+		Config{StateRoot: stateRoot, Hide: []string{token}, Credentials: []string{stateCredential}}, "/bin/true", func(bool) bool { return false }, nil)
 	if err != nil || !slices.Equal(p.Policy.Hide, []string{token, stateCredential}) {
 		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
 	}
@@ -1742,5 +1787,112 @@ func TestWorkerSurvivesClosedSupervisorDiagnosticSink(t *testing.T) {
 	cmd.Stderr = writer
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("worker exited while relaying a diagnostic: %v", err)
+	}
+}
+
+func TestSidecarFailureStopsMainAfterGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cooperative bool
+	}{
+		{name: "ordinary"},
+		{name: "intel", cooperative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			makeFile := func(name string) error {
+				return os.WriteFile(filepath.Join(dir, name), nil, 0600)
+			}
+			hasFile := func(name string) bool {
+				_, err := os.Stat(filepath.Join(dir, name))
+				return err == nil
+			}
+			p := plan{Members: []member{
+				{Name: "early", Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, Argv: []string{"/bin/sh", "-c",
+					`while [ ! -f fail ]; do sleep .02; done; exit 1`}},
+				{Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, Argv: []string{"/bin/sh", "-c",
+					`trap 'touch term' TERM; touch ready; while [ ! -f finish ]; do sleep .02; done`}},
+			}}
+			// Exercise the launcher's real Intel policy without opening a card.
+			if tc.cooperative {
+				p.Devices = []contract.Device{{Platform: "xpu"}}
+			}
+			body, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(planPath(dir), body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			self, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := os.CreateTemp(dir, "status")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer result.Close()
+			cmd := exec.Command(self, childArg, "launch", planPath(dir))
+			cmd.ExtraFiles = []*os.File{result}
+			input, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				input.Close()
+				t.Fatal(err)
+			}
+			ended := make(chan struct{})
+			go func() {
+				_ = cmd.Wait() // a sidecar failure gives a nonzero exit
+				close(ended)
+			}()
+			t.Cleanup(func() {
+				_ = makeFile("finish")
+				_ = input.Close()
+				<-ended
+			})
+			waitFor(t, "main installs its TERM trap", func() bool { return hasFile("ready") })
+			failedAt := time.Now()
+			if err := makeFile("fail"); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "sidecar failure sends TERM", func() bool { return hasFile("term") })
+			if tc.cooperative {
+				select {
+				case <-ended:
+					t.Fatal("Intel launcher ended while its main command was still running")
+				case <-time.After(sidecarGrace + 500*time.Millisecond):
+				}
+				if err := makeFile("finish"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-ended:
+			case <-time.After(2 * sidecarGrace):
+				t.Fatal("sidecar failure left the launcher waiting for main")
+			}
+			if _, err := result.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			var started, exit launchStatus
+			dec := json.NewDecoder(result)
+			if err := errors.Join(dec.Decode(&started), dec.Decode(&exit)); err != nil {
+				t.Fatal(err)
+			}
+			if started.Started == nil || exit.Fault != faultSidecar || !strings.Contains(exit.Cause, "sidecar early exited") {
+				t.Fatalf("sidecar failure lost: %+v", exit)
+			}
+			if tc.cooperative {
+				if exit.Signaled || exit.Code != 125 {
+					t.Fatalf("Intel launcher did not let its main command exit: %+v", exit)
+				}
+			} else if !exit.Signaled || exit.Code != 128+int(syscall.SIGKILL) || time.Since(failedAt) < sidecarGrace {
+				t.Fatalf("ordinary launcher did not give its main command the grace before SIGKILL: %+v", exit)
+			}
+		})
 	}
 }

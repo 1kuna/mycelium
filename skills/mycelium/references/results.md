@@ -1,14 +1,12 @@
 # Results
 
-Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
-
 `myce result JOB_ID --out DIR` downloads accepted outputs and verifies each
 file's size and SHA-256; then apply your project's own check. Failed jobs have
 no accepted outputs. `--attempt N` fetches a failed attempt's diagnostics.
 
 Write results as relative files in the [work folder](execution.md#attempt-folder)
 and declare them as outputs: files, folders (`plots/`) or globs
-(`"logs/*.txt"`); don't tar them. Folder and glob outputs skip the inputs the
+(`"logs/*.txt"`). Folder and glob outputs skip the inputs the
 worker staged there and reserved top-level `.myce-*` names.
 To return a staged input, name it as a single-file output. An empty folder or
 unmatched glob, counted after those skips, fails the output contract even
@@ -25,6 +23,9 @@ Rerun with `--output PATH` for each file you need. The queue never got
 those bytes. After a failed command, the worker may still have them under
 `attempts/JOB_ID-N/work/` in its state directory until retention ends or
 disk pressure clears them. Private workers can clear them immediately.
+
+When returning edits, Mycelium keeps a result aside if replacing the local
+file would break hard links. The command prints where to find that copy.
 
 ## Keep files on failure
 

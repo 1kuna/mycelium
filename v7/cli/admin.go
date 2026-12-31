@@ -2,10 +2,12 @@ package cli
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,7 +23,7 @@ import (
 	"mycelium/v7/env"
 )
 
-const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST --shared=true|false [flags]"
+const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags] | myce host profile HOST (--agents=true|false | --shared=true|false [flags])"
 
 // host turns a machine or one device off or on, or reads its state; --wait
 // reads until fresh reports show no known work or cleanup left.
@@ -37,13 +39,19 @@ func host(ctx context.Context, s stdio, args []string) error {
 	r := contract.HostOff{Off: action == "off"}
 	var waitFlag, history bool
 	var expected string
+	var until string
+	var h contract.HostHold
 	timeout := 30 * time.Second
 	if action == "off" || action == "status" {
 		f.BoolVar(&waitFlag, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
 	}
-	var shared bool
+	var shared, agents bool
+	if action == "on" {
+		f.StringVar(&r.Lift, "hold", "", "lift only this hold ID")
+	}
 	if action == "profile" {
+		f.BoolVar(&agents, "agents", false, "use this agent host last for ordinary jobs")
 		f.BoolVar(&shared, "shared", false, "enable or remove the queue's shared host profile")
 		f.Uint64Var(&r.InteractiveReserveGB, "interactive-reserve-gb", 0, "minimum available GiB to leave for the owner")
 	} else if action == "status" {
@@ -52,19 +60,49 @@ func host(ctx context.Context, s stdio, args []string) error {
 		f.StringVar(&r.Reason, "reason", "", "maintenance reason shown to affected jobs")
 	}
 	if action == "off" {
+		f.StringVar(&until, "until", "", "hold until RFC3339 or today HH:MM local time (production exempt)")
+		f.Func("only", "allow PROJECT, PROJECT/CLASS or */CLASS (repeat or comma separate)", func(value string) error { h.Only = append(h.Only, strings.Split(value, ",")...); return nil })
+		f.BoolVar(&h.BlockProduction, "block-production", false, "also hold production, even on its only machine")
+		f.BoolVar(&r.Yes, "yes", false, "confirm blocking production")
 		f.StringVar(&expected, "expected-return", "", "recorded return time (RFC3339)")
 		f.BoolVar(&r.Stop, "stop", false, "stop current work through the move path")
 	}
 	if err := parseMixed(f, args[1:]); err != nil {
 		return err
 	}
+	if action == "off" && (isSet(f, "until") || isSet(f, "only") || isSet(f, "block-production") || isSet(f, "yes")) {
+		if f.NArg() != 1 || waitFlag || isSet(f, "expected-return") {
+			return errors.New("timed holds require one host without --wait or --expected-return")
+		}
+		t, err := holdUntil(until, time.Now())
+		if err != nil {
+			return err
+		}
+		h.Until, h.Reason = t.UTC(), r.Reason
+		if !h.Valid() {
+			return errors.New("a hold needs --reason and any --only must name PROJECT, PROJECT/CLASS or */CLASS")
+		}
+		r.Action, r.Hold, r.Off, r.Reason = "hold", &h, false, ""
+	}
+	if action == "on" && isSet(f, "hold") {
+		if r.Lift == "" || f.NArg() != 1 {
+			return errors.New("use host on HOST --hold ID")
+		}
+		r.Action = "lift"
+	}
 	if action == "profile" {
-		if !isSet(f, "shared") || f.NArg() != 1 {
+		if isSet(f, "agents") == isSet(f, "shared") || f.NArg() != 1 || isSet(f, "agents") && isSet(f, "interactive-reserve-gb") {
 			return errors.New(hostUsage)
 		}
-		r.Action = "clear_profile"
-		if shared {
+		if isSet(f, "agents") {
+			r.Action = "clear_agents"
+			if agents {
+				r.Action = "agents"
+			}
+		} else if shared {
 			r.Action = "profile"
+		} else {
+			r.Action = "clear_profile"
 		}
 	}
 	device := f.NArg() == 2 && action != "status"
@@ -85,6 +123,9 @@ func host(ctx context.Context, s stdio, args []string) error {
 		r.ExpectedReturn = &t
 	}
 	r.Machine, r.Device = f.Arg(0), f.Arg(1)
+	if action == "on" || action == "off" && r.Hold == nil {
+		r.Owner = maintenanceOwner()
+	}
 	c, err := a.client()
 	if err != nil {
 		return err
@@ -95,8 +136,17 @@ func host(ctx context.Context, s stdio, args []string) error {
 		read += "?detail=full"
 	}
 	var raw []byte
+	var release string
 	if action != "status" {
-		err = c.Call(ctx, http.MethodPost, path, r, &raw)
+		var reply client.RawResponse
+		err = c.Call(ctx, http.MethodPost, path, r, &reply)
+		var api *contract.APIError
+		if r.Owner != "" && errors.As(err, &api) && api.Code == contract.CodeRequestInvalid && api.Field == "owner" {
+			// The old decoder rejected the request before changing maintenance.
+			r.Owner = ""
+			err = c.Call(ctx, http.MethodPost, path, r, &reply)
+		}
+		raw, release = reply.Body, reply.Header.Get(contract.HeaderMaintenanceReleased)
 	}
 	if err == nil {
 		if waitFlag {
@@ -117,7 +167,54 @@ func host(ctx context.Context, s stdio, args []string) error {
 	if raw != nil {
 		err = errors.Join(printRaw(s.out, raw), err)
 	}
+	if err == nil && action == "on" {
+		err = remainingMaintenance(s.err, r, raw, release == "false")
+	}
 	return err
+}
+
+func remainingMaintenance(out io.Writer, request contract.HostOff, raw []byte, noneReleased bool) error {
+	var st contract.HostState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return err
+	}
+	printHold := func(id, device, owner, reason string, since time.Time) {
+		scope := request.Machine
+		if device != "" {
+			scope += "/" + device
+		}
+		if owner == "" {
+			owner = "shell or older client"
+		}
+		when := "creation time unknown"
+		if !since.IsZero() {
+			when = "since " + since.Local().Format(time.RFC3339)
+		}
+		fmt.Fprintln(out, redact(fmt.Sprintf("%q is still held by %q (%s): %q. If this is yours from an earlier session, run `myce host on %s --hold %s`. Otherwise leave it.",
+			scope, owner, when, reason, maintenanceArg(request.Machine), maintenanceArg(id))))
+	}
+	blocked := false
+	for _, h := range st.Maintenance {
+		if request.Device == "" || h.Device == "" || h.Device == request.Device {
+			blocked = true
+			printHold(h.ID, h.Device, h.Owner, h.Reason, h.Since)
+		}
+	}
+	for _, h := range st.Holds {
+		blocked = true
+		printHold(h.ID, "", "timed hold", h.Reason, time.Time{})
+	}
+	if blocked && request.Lift == "" && noneReleased {
+		return errors.New("no maintenance hold was released")
+	}
+	return nil
+}
+
+func maintenanceArg(value string) string {
+	if value != "" && strings.Trim(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-") == "" {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody unchanged")
@@ -126,6 +223,7 @@ var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody un
 // cleanup. Waiting only observes: a timeout releases nothing.
 func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byte, request contract.HostOff) ([]byte, error) {
 	observedOff := false
+	var holdID string
 	for {
 		var st contract.HostState
 		if err := json.Unmarshal(raw, &st); err != nil {
@@ -133,6 +231,16 @@ func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byt
 		}
 		if request.Off && observedOff && st.Off == "" {
 			return raw, fmt.Errorf("host %s was turned back on while waiting for maintenance; run myce host off %s --wait again to drain it", request.Machine, request.Machine)
+		}
+		if holdID != "" && !slices.ContainsFunc(st.Maintenance, func(h contract.MaintenanceHold) bool { return h.ID == holdID }) {
+			return raw, fmt.Errorf("maintenance hold %s on %s was lifted while waiting; run myce host off %s --wait again to restore it", holdID, request.Machine, request.Machine)
+		}
+		if request.Off && holdID == "" {
+			if i := slices.IndexFunc(st.Maintenance, func(h contract.MaintenanceHold) bool {
+				return h.Owner == request.Owner && h.Device == request.Device
+			}); i >= 0 {
+				holdID = st.Maintenance[i].ID
+			}
 		}
 		// Older replies may omit the off reason even after a successful drain.
 		observedOff = st.Off != ""
@@ -208,7 +316,7 @@ func policy(ctx context.Context, s stdio, args []string) error {
 const parityUsage = "usage: myce parity list --project P | add --project P --work WORK [--kind KIND] --evidence JOB | remove --project P --work WORK --kind KIND\nKIND defaults to the evidence job's OS/architecture/platform. A broader kind can name an OS (linux, mac), architecture (x86, arm) or platform (cuda, xpu, metal, cpu)."
 
 // parity edits a project's production approvals, which name kinds of
-// machine (MY-51).
+// machine.
 func parity(ctx context.Context, s stdio, args []string) error {
 	if len(args) == 0 || !slices.Contains([]string{"list", "add", "remove"}, args[0]) {
 		return fail(2, parityUsage)
@@ -280,7 +388,7 @@ func spec(ctx context.Context, s stdio, args []string) error {
 	inspectNAS := f.Bool("inspect-nas", false, "ask workers to check shared NAS inputs exist")
 	filesFrom := f.String("files-from", "", "local folder the job's inputs are submitted from")
 	entry := f.String("entry", "", "adapter entry (default: adapter default)")
-	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform (requires --resolve)")
+	platform := f.String("platform", "", "check one supported entry platform (requires --resolve)")
 	asJSON := f.Bool("json", false, "structured resolve report")
 	if err := f.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -379,6 +487,9 @@ func advise(ctx context.Context, s stdio, a *authority, path string, body advice
 		if err := json.Unmarshal(raw, &report); err != nil || report == nil {
 			return errors.New("invalid resolve response")
 		}
+		if body.Spec != nil && body.Spec.Needs.Translate != "" && !report.TranslationChecked {
+			return errors.New("update the queue before checking opt-in CUDA translation")
+		}
 		if body.summary {
 			return printResolveSummary(s, report, body.Discovery)
 		}
@@ -441,11 +552,11 @@ func portability(ctx context.Context, s stdio, args []string) error {
 func initCmd(ctx context.Context, s stdio, args []string) error {
 	f := flag.NewFlagSet("init", flag.ContinueOnError)
 	f.SetOutput(s.err)
-	o := author.InitOptions{}
+	o := author.InitOptions{Note: func(note string) { fmt.Fprintln(s.err, note) }}
 	f.StringVar(&o.Entry, "entry", "test", "entry name")
 	f.BoolVar(&o.Resumable, "resumable", false, "use the local checkpoint template for a command that saves and resumes")
 	f.StringVar(&o.Lock, "lock", "", "lock file to use, such as requirements.txt or package-lock.json, or none (default: pixi.lock or uv.lock)")
-	f.StringVar(&o.Python, "python", "", "Python version for a uv lock (default: .python-version, then requires-python)")
+	f.StringVar(&o.Python, "python", "", "Python version for locked dependencies (default: project settings, then 3.12)")
 	f.Func("output", "file, folder/ or glob to return (repeatable; quote globs)", func(v string) error {
 		if !cleanName(strings.ReplaceAll(v, "*", "x")) {
 			return errors.New("init: --output must be a clean relative file, folder/ or glob")
@@ -479,12 +590,16 @@ func initCmd(ctx context.Context, s stdio, args []string) error {
 // Commit is this binary's source commit, set by the build.
 var Commit = ""
 
+//go:embed THIRD-PARTY-NOTICES.txt
+var thirdPartyNotices string
+
 func version(ctx context.Context, s stdio, args []string) error {
 	f := flag.NewFlagSet("version", flag.ContinueOnError)
 	f.SetOutput(s.err)
 	v := f.String("expect-version", "", "require this release version")
 	goos := f.String("expect-os", "", "require this operating system")
 	arch := f.String("expect-arch", "", "require this architecture")
+	licenses := f.Bool("licenses", false, "print third-party license notices")
 	f.Bool("json", false, "print version as JSON")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -495,5 +610,35 @@ func version(ctx context.Context, s stdio, args []string) error {
 	if *v != "" && *v != Version || *goos != "" && *goos != runtime.GOOS || *arch != "" && *arch != runtime.GOARCH {
 		return errors.New("release version or target mismatch")
 	}
+	if *licenses {
+		_, err := io.WriteString(s.out, thirdPartyNotices)
+		return err
+	}
 	return printJSON(s.out, map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol})
+}
+
+func holdUntil(until string, now time.Time) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, until); err == nil {
+		return t, nil
+	}
+	at, err := time.Parse("15:04", until)
+	if err != nil {
+		return time.Time{}, errors.New("--until requires RFC3339 or HH:MM today")
+	}
+	t := time.Date(now.Year(), now.Month(), now.Day(), at.Hour(), at.Minute(), 0, 0, now.Location())
+	if t.Hour() != at.Hour() || t.Minute() != at.Minute() {
+		return time.Time{}, errors.New("local time does not exist today, use RFC3339")
+	}
+	// Date may choose either side of a repeated hour. Try both neighboring
+	// offsets, including changes of less than an hour.
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	for _, other := range []time.Time{start.Add(-time.Second), end} {
+		_, adjacent := other.In(t.Location()).Zone()
+		alt := t.Add(time.Duration(offset-adjacent) * time.Second)
+		if adjacent != offset && alt.Format(time.DateTime) == t.Format(time.DateTime) {
+			return time.Time{}, errors.New("local time occurs twice today, use RFC3339 with an explicit offset")
+		}
+	}
+	return t, nil
 }

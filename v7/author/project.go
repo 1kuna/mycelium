@@ -2,6 +2,7 @@ package author
 
 import (
 	"cmp"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,25 +19,21 @@ import (
 // nothing, so without either of the first two, work there belongs to the project
 // it was sent from, and note says so.
 func projectName(root string) (name, note string) {
-	home, repo := repository(root)
-	if name = cmp.Or(adapterProject(root), adapterProject(home)); name != "" {
-		return name, ""
-	}
-	if repo != "" || !temporary(mainCheckout(home)) {
-		return strings.ToLower(inferredProject(home)), ""
-	}
+	name, note, _, _ = commandProject(root, false)
+	return name, note
+}
+
+func knownSender() string {
 	// A sender may be in a folder on a network share that stalled, and then
 	// nothing that looks there can be stopped, only left behind.
 	sender := make(chan string, 1)
 	go func() { sender <- senderProject() }()
 	select {
-	case name = <-sender:
+	case name := <-sender:
+		return name
 	case <-time.After(senderWait):
+		return ""
 	}
-	if name != "" {
-		return name, "this temporary folder names no project, so the work is filed under " + name + ", which it was sent from; --project NAME changes that"
-	}
-	return "default", "this temporary folder names no project, so the work is filed under default; --project NAME files it under yours"
 }
 
 // senderWait is far longer than the lookup takes on working disks.
@@ -48,7 +45,7 @@ func senderProject() string {
 	for _, dir := range senders() {
 		top, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output()
 		from := filepath.FromSlash(strings.TrimRight(string(top), "\r\n"))
-		if err != nil || from == "" || from == own || temporary(from) {
+		if err != nil || from == "" || from == own || temporary(from) && adapterProject(from) == "" {
 			continue
 		}
 		name, _ := projectName(from)
@@ -163,4 +160,93 @@ var senders = func() []string {
 		}
 	}
 	return dirs
+}
+
+// Keep evidence separate from the chosen name. A renamed checkout, an
+// edited adapter or an explicit override must not shed another data rule.
+func commandProject(root string, loose bool) (string, string, []string, error) {
+	name, hints, err := knownProject(root, loose)
+	if err != nil {
+		return "", "", nil, err
+	}
+	var note string
+	if name == "" {
+		name, note = "default", "using project default"
+	}
+	return name, note, append(hints, name), nil
+}
+
+// knownProject uses the same checkout and sender evidence as submission. The
+// caller decides whether to use a default when there is no project evidence.
+func knownProject(root string, loose bool) (string, []string, error) {
+	name, hints, err := localProject(root, loose)
+	if err == nil && name == "" {
+		name = knownSender()
+	}
+	return name, hints, err
+}
+
+func localProject(root string, loose bool) (string, []string, error) {
+	var name string
+	var folders []string
+	var inferred string
+	if loose {
+		if owner := adapterAncestor(root); owner != "" {
+			folders = append(folders, owner)
+		}
+	} else {
+		home, repo := repository(root)
+		main := mainCheckout(home)
+		folders = append(folders, main, home)
+		if home != root {
+			folders = append(folders, mainCheckout(root))
+		}
+		inferred = normalizeProject(cmp.Or(repo, filepath.Base(main)))
+		if repo != "" || !temporary(main) {
+			name = strings.ToLower(inferred)
+		}
+	}
+	folders = append(folders, root)
+	var declared string
+	var hints []string
+	seen := map[string]bool{}
+	for _, dir := range folders {
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		hints = append(hints, filepath.Base(dir), normalizeProject(filepath.Base(dir)))
+		file := filepath.Join(dir, ".mycelium", "adapter.yaml")
+		if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+			a, err := readProjectSettings(dir)
+			if err != nil {
+				return "", nil, err
+			}
+			if a == nil || a.Project == "" {
+				return "", nil, refusal(64, "cannot identify the project. Check .mycelium/adapter.yaml before sending files")
+			}
+			declared = cmp.Or(declared, a.Project)
+			hints = append(hints, a.Project)
+		}
+	}
+	if inferred != "" {
+		hints = append(hints, inferred)
+	}
+	return cmp.Or(declared, name), hints, nil
+}
+
+func adapterAncestor(dir string) string {
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return ""
+		}
+		if _, err := os.Lstat(filepath.Join(dir, ".mycelium", "adapter.yaml")); !errors.Is(err, os.ErrNotExist) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }

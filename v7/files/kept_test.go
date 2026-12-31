@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 // fleet is a queue's store and workers that keep files for it, each with a
 // real cache, peer server and holdings reporter, stepped by hand.
 type fleet struct {
-	t       *testing.T
+	t       testing.TB
 	q       *queueSide
 	now     time.Time
 	workers map[string]*fleetWorker
@@ -32,7 +33,7 @@ type fleetWorker struct {
 	off    bool
 }
 
-func newFleet(t *testing.T) *fleet {
+func newFleet(t testing.TB) *fleet {
 	f := &fleet{t: t, q: newQueueSide(t), now: time.Now(), workers: map[string]*fleetWorker{}}
 	x := f.q.store.index
 	x.now = func() time.Time { return f.now }
@@ -46,6 +47,8 @@ func newFleet(t *testing.T) *fleet {
 	return f
 }
 
+// join models older reporters that offer their reservation even without
+// the storage role. The queue decides whether to use that offer.
 func (f *fleet) join(machine string, lent uint64, storage bool) *fleetWorker {
 	f.t.Helper()
 	cache := f.t.TempDir()
@@ -54,7 +57,7 @@ func (f *fleet) join(machine string, lent uint64, storage bool) *fleetWorker {
 	if err := os.MkdirAll(filepath.Join(cache, "files"), 0o755); err != nil {
 		f.t.Fatal(err)
 	}
-	w.keeper = w.stager.Keep(lent)
+	w.keeper = w.stager.Keep(true)
 	w.r = &reporter{base: f.q.srv.URL, token: "secret-token", hc: f.q.srv.Client(), dir: filepath.Join(cache, "files"), moved: &t.moved,
 		keeper: w.keeper, report: contract.Holdings{Machine: machine, Session: randomName(), Storage: storage}}
 	f.workers[machine] = w
@@ -202,8 +205,8 @@ func (g stalledKeep) Get(ctx context.Context, ref contract.FileRef, dest string)
 func TestKeeperCoalescesWorkAcrossReports(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	g := stalledKeep{started: make(chan struct{}), finish: make(chan struct{})}
-	s := NewStager(t.TempDir(), "", g, NewSweeper(0))
-	k := s.Keep(lent)
+	s := NewStager(t.TempDir(), "", g, NewSweeper(lent))
+	k := s.Keep(true)
 	defer func() {
 		stop()
 		eventually(t, "keep cancellation", func() bool {
@@ -441,6 +444,42 @@ func TestRetentionAndReservations(t *testing.T) {
 	}
 }
 
+func TestKeeperUsesCurrentReservationOnlyWhenOffered(t *testing.T) {
+	sweep := NewSweeper(lent).(*sweeper)
+	for _, offer := range []bool{false, true} {
+		k := NewStager(t.TempDir(), "", nil, sweep).Keep(offer)
+		for _, cap := range []uint64{lent, 2 * lent, 0} {
+			sweep.Lend(cap)
+			var want int64
+			if offer {
+				want = int64(cap)
+			}
+			if got, _ := k.room(); got != want {
+				t.Errorf("reservation %d, offer %t: room %d, want %d", cap, offer, got, want)
+			}
+		}
+	}
+}
+
+func TestKeeperWithoutOfferStillObeysOlderQueuesRelease(t *testing.T) {
+	s := NewStager(t.TempDir(), "", nil, NewSweeper(lent))
+	k := s.Keep(false)
+	keep := refOf([]byte("request left over from the preceding session"))
+	drop := refOf([]byte("existing copy safe elsewhere"))
+	writeFile(t, filepath.Join(s.root, contract.FileKey(keep)), []byte("request left over from the preceding session"))
+	writeFile(t, keptPath(s.root, drop.SHA256), []byte("existing copy safe elsewhere"))
+	k.apply(t.Context(), contract.HoldingsReply{Keep: []contract.FileRef{keep}, Drop: []string{drop.SHA256}})
+	eventually(t, "refused keep", func() bool {
+		failed, _ := k.takeFailed()
+		return slices.Contains(failed, keep.SHA256)
+	})
+	for _, ref := range []contract.FileRef{keep, drop} {
+		if _, err := os.Stat(keptPath(s.root, ref.SHA256)); !os.IsNotExist(err) {
+			t.Errorf("unexpected kept file %s: %v", ref.SHA256, err)
+		}
+	}
+}
+
 // A machine whose kept files crowd out a job's write hands them to another
 // machine before it lets go.
 func TestKeptFilesMakeWayForWork(t *testing.T) {
@@ -450,9 +489,225 @@ func TestKeptFilesMakeWayForWork(t *testing.T) {
 	f.settle(nil)
 	f.want(ref.SHA256, "a", "queue-host")
 	f.join("b", lent, false)
-	a.stager.sweep.(*sweeper).refused.Store(1)
+	sweep := a.stager.sweep
+	SetDisk(sweep, func(string) (uint64, uint64, error) { return 500 * lent, 1000 * lent, nil })
+	ctx := WithWriteOwner(f.t.Context(), contract.AttemptRef{Job: "launch", Attempt: 1})
+	if err := sweep.Trim(ctx, a.cache, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckHeadroom(ctx, sweep, a.cache, lent); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("launch write with a kept file in the way: %v", err)
+	}
+	f.want(ref.SHA256, "a", "queue-host")
 	f.settle(map[string]int{ref.SHA256: 2})
 	f.want(ref.SHA256, "b", "queue-host")
+	if err := CheckHeadroom(ctx, sweep, a.cache, lent); err != nil {
+		t.Fatalf("launch write after moving the kept copy: %v", err)
+	}
+}
+
+func TestMountedStoreReleasesLegacyKeeperOnlyWithBothQueueCopies(t *testing.T) {
+	f := newFleet(t)
+	w := f.join("legacy", lent, false)
+	ref := f.publish("legacy", pattern(1<<20))
+	f.settle(nil)
+	f.want(ref.SHA256, "legacy", "queue-host")
+	s := f.q.store
+	index := &coldInventory{}
+	if err := index.store(ref); err != nil {
+		t.Fatal(err)
+	}
+	stored := s.stored
+	s.stored = func(ref contract.FileRef) error { return errors.Join(stored(ref), index.store(ref)) }
+	clock := contract.NewFakeClock(f.now)
+	c := s.WithColdTier(t.TempDir(), "", 1, index, clock, nil)
+	copyAll(t, c)
+
+	report := func() {
+		t.Helper()
+		if _, err := w.r.once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A cold-only queue cannot retire the worker's copy.
+	if err := s.removeStored(ref.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	report()
+	f.want(ref.SHA256, "legacy")
+	if err := s.Put(t.Context(), bytes.NewReader(pattern(1<<20)), ref); err != nil {
+		t.Fatal(err)
+	}
+
+	// After a restart, the same on-disk share must be checked again.
+	c = s.WithColdTier(c.path, "", 1, index, clock, nil)
+	report()
+	f.want(ref.SHA256, "legacy", "queue-host")
+	copyAll(t, c)
+
+	// The mount swaps after the background check. The report can
+	// release the worker copy because the local copy is still present.
+	if err := os.Rename(c.path, c.path+".original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(c.path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	report()
+	f.want(ref.SHA256, "queue-host")
+	f.read(ref, pattern(1<<20))
+	clock.Advance(scanEvery)
+	copyAll(t, c)
+	path := filepath.Join(c.path, blobFile(ref).path())
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, pattern(1<<20)) {
+		t.Fatalf("background comparison did not restore the NAS copy: %v", err)
+	}
+
+	// An old reporter still offers reservation space. Only a storage
+	// worker can get a new copy alongside the mounted tier.
+	fresh := f.publish("legacy", pattern(100))
+	f.settle(nil)
+	f.want(fresh.SHA256, "queue-host")
+	f.join("storage", lent, true)
+	f.settle(nil)
+	f.want(fresh.SHA256, "queue-host", "storage")
+}
+
+func TestHoldingsReportDoesNotWaitForHungNAS(t *testing.T) {
+	f := newFleet(t)
+	w := f.join("legacy", lent, false)
+	ref := f.publish("legacy", pattern(128))
+	f.settle(nil)
+	s := f.q.store
+	index := &coldInventory{}
+	if err := index.store(ref); err != nil {
+		t.Fatal(err)
+	}
+	c := s.WithColdTier(t.TempDir(), "", 1, index, contract.NewFakeClock(f.now), nil)
+	copyAll(t, c)
+	started, unblock, stopped := make(chan struct{}, 2), make(chan struct{}), make(chan struct{})
+	c.open = func() (*os.Root, error) {
+		started <- struct{}{}
+		<-unblock
+		return nil, errShareGone
+	}
+	go func() {
+		defer close(stopped)
+		_, _ = c.pass(t.Context(), noPause)
+	}()
+	defer func() { close(unblock); <-stopped }()
+	<-started
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.r.once(t.Context())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("holdings report waited for the NAS")
+	}
+}
+
+func TestUnavailableNASLetsApprovedWorkerReplaceBarredCopy(t *testing.T) {
+	f := newFleet(t)
+	f.join("legacy", lent, false)
+	ref := f.publish("legacy", pattern(128))
+	f.settle(nil)
+	f.want(ref.SHA256, "legacy", "queue-host")
+
+	s := f.q.store
+	// A bare mountpoint cannot hold a NAS copy.
+	path := t.TempDir()
+	s.WithColdTier(path, filepath.Dir(path), 1, &coldInventory{}, contract.NewFakeClock(f.now), nil)
+	f.join("approved", lent, true)
+	s.UsePolicy(contract.Policy{StoredOn: map[string][]string{"open": {"approved"}}})
+	f.settle(nil)
+	f.want(ref.SHA256, "approved", "queue-host")
+}
+
+func TestBarredKeeperWaitsForTheOnlyShareCopyToBeReadBack(t *testing.T) {
+	f := newFleet(t)
+	w := f.join("legacy", lent, false)
+	data := []byte("no longer allowed here")
+	ref := f.publish("legacy", data)
+	f.settle(nil)
+	f.want(ref.SHA256, "legacy", "queue-host")
+	s := f.q.store
+	index := &coldInventory{}
+	if err := index.store(ref); err != nil {
+		t.Fatal(err)
+	}
+	clock := contract.NewFakeClock(f.now)
+	c := s.WithColdTier(t.TempDir(), "", 1, index, clock, nil)
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	forceCold(s)
+	runCold(t, c, 1)
+	f.want(ref.SHA256, "legacy")
+
+	c.heard(storedFile{}, true, errShareGone)
+	s.UsePolicy(contract.Policy{StoredOn: map[string][]string{"open": {"elsewhere"}}})
+	report := func() {
+		t.Helper()
+		s.index.settle()
+		if _, err := w.r.once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report()
+	f.want(ref.SHA256, "legacy")
+	clock.Advance(errandGap + time.Second)
+	report()
+	f.want(ref.SHA256, "legacy")
+	copyAll(t, c)
+	report()
+	f.want(ref.SHA256)
+	f.read(ref, data)
+}
+
+// Time the worker report and release after the background process has
+// verified the NAS copies. The fixture writes the three locations directly.
+func BenchmarkRelease34000LegacyKeeps(b *testing.B) {
+	for b.Loop() {
+		b.StopTimer()
+		f := newFleet(b)
+		w := f.join("legacy", lent, false)
+		s := f.q.store
+		c := s.WithColdTier(b.TempDir(), "", 1, &coldInventory{}, contract.NewFakeClock(f.now), nil)
+		for i := range 34_000 {
+			data := strconv.AppendInt(nil, int64(i), 10)
+			ref := refOf(data)
+			file := blobFile(ref)
+			shared := filepath.Join(c.path, file.path())
+			writeFile(b, s.blobPath(ref.SHA256), data)
+			writeFile(b, shared, data)
+			cache := filepath.Join(w.cache, contract.FileKey(ref))
+			writeFile(b, cache, data)
+			if err := os.Link(cache, keptPath(w.cache, ref.SHA256)); err != nil {
+				b.Fatal(err)
+			}
+			info, err := os.Stat(shared)
+			if err != nil {
+				b.Fatal(err)
+			}
+			s.index.landed(ref)
+			c.copies.landed(file)
+			c.copies.copied(file, coldCopy{info: info, checked: true})
+		}
+		b.StartTimer()
+		if _, err := w.r.once(b.Context()); err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		if entries := w.keeper.Entries(); len(entries) != 0 {
+			b.Fatalf("%d kept names remain", len(entries))
+		}
+		b.StartTimer()
+	}
 }
 
 // A machine that announced a changed file list the queue has not received
@@ -552,7 +807,7 @@ func TestALentDiskIsReachedThroughItsMachine(t *testing.T) {
 	}
 	t.Cleanup(func() { peers.Close() })
 	share := &fleetWorker{cache: disk, stager: NewStager(disk, "", tr, NewSweeper(lent)), peers: peers}
-	share.keeper = share.stager.Keep(lent)
+	share.keeper = share.stager.Keep(true)
 	share.r = &reporter{base: f.q.srv.URL, token: "secret-token", hc: f.q.srv.Client(), dir: filepath.Join(disk, "files"), moved: moved,
 		keeper: share.keeper, marker: filepath.Join(disk, diskMarker),
 		report: contract.Holdings{Machine: "a+storage", Via: "a", Session: randomName(), Storage: true, Peer: peers.Endpoint()}}
@@ -638,7 +893,7 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 		t.Fatalf("read %d bytes from the holders themselves", direct)
 	}
 	// A cold tier that never had the file does not stand in the way.
-	index := coldInventory{ref}
+	index := coldInventory{refs: []contract.FileRef{ref}}
 	f.q.store.WithColdTier(t.TempDir(), "", 100, &index, contract.NewFakeClock(time.Now()), nil)
 	through()
 }

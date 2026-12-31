@@ -32,8 +32,8 @@ import (
 func (cmd PortableOptions) applyNeeds(e *entry) error {
 	if cmd.Needs != "" {
 		type requirements struct {
-			Needs needs      `yaml:",inline"`
-			Disk  *diskNeeds `yaml:"disk"`
+			Needs contract.ResourceNeeds `yaml:",inline"`
+			Disk  *contract.DiskNeeds    `yaml:"disk"`
 		}
 		var resources *requirements
 		if err := strict([]byte(cmd.Needs), &resources); err != nil {
@@ -52,7 +52,7 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 		n.CPUCores = cmd.CPU
 	}
 	if cmd.GPU != "" {
-		if !n.Platform.zero() {
+		if !zero(n.Platform) {
 			return errors.New("choose either --gpu or needs.platform")
 		}
 		n.Platform.Required = []string{cmd.GPU}
@@ -60,7 +60,7 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 	if n.GPU != nil && len(n.GPU.Devices) != 0 {
 		return errors.New("declare supported platforms and memory, or use an adapter for a reasoned device pin")
 	}
-	*cmd.Discovery = Discovery{platformDeclared: !n.Platform.zero(), preview: cmd.Resolve}
+	*cmd.Discovery = Discovery{platformDeclared: !zero(n.Platform), preview: cmd.Resolve}
 	cmd.Discovery.Observed.Tools = slices.Clone(n.Tools)
 	return nil
 }
@@ -68,6 +68,8 @@ func (cmd PortableOptions) applyNeeds(e *entry) error {
 // Discovery stays on the submitter. Report names from the approved snapshot,
 // never inferred contents, environment values or local input paths.
 type Discovery struct {
+	dir              string
+	loose            bool
 	platformDeclared bool
 	preview          bool
 	localReferences  []string
@@ -231,6 +233,14 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 			path.Base(tool), a, b, a, b)
 	}
 	launcher := slices.Contains(launchers, path.Base(tool))
+	// An unversioned requirements file cannot supply a general launcher.
+	// Python and explicitly selected environments still require a version.
+	if launcher && python == "requirements.txt" && !uv && !pixi {
+		if version, err := projectPython(root); err == nil && version == "" {
+			unused = append(unused, python)
+			python = ""
+		}
+	}
 	switch {
 	case npm && family == "node":
 		return "package-lock.json", nil, nil
@@ -266,6 +276,7 @@ func commandLock(ctx context.Context, root, tree, tool string) (lock string, unu
 
 // Distributions that install a command in every version matched here.
 var pythonCommands = map[string]*regexp.Regexp{
+	"uv":       regexp.MustCompile(`^uv==[0-9]`),
 	"pytest":   regexp.MustCompile(`^pytest==([3-9]|[1-9][0-9])(\.|$)`),
 	"py.test":  regexp.MustCompile(`^pytest==([3-9]|[1-9][0-9])(\.|$)`),
 	"torchrun": regexp.MustCompile(`^torch==([2-9]|[1-9][0-9])(\.|$)`),
@@ -278,10 +289,14 @@ var requirementPin = regexp.MustCompile(`(?m)^([a-zA-Z0-9._-]+)(?:\[[^\]\n]*\])?
 // Without that evidence the worker must supply it. A uv.lock command never
 // required one, and changing that would change its key. Of the tools a
 // pixi.lock may install, only those with a known package can be missing.
-func provided(e environment, tool string, on []target) bool {
+func provided(e contract.Environment, tool string, on []contract.ExecutionTarget) bool {
 	family, _ := commandRuntime(tool)
 	file := path.Base(filepath.ToSlash(e.LockFile))
-	switch file {
+	kind := file
+	if (e.Backend == "" || e.Backend == "uv") && requirementsAlias(file) {
+		kind = "requirements.txt"
+	}
+	switch kind {
 	case "uv.lock":
 		return true
 	case "pixi.lock":
@@ -300,7 +315,7 @@ func provided(e environment, tool string, on []target) bool {
 	if pin == nil {
 		return false
 	}
-	if file == "requirements.txt" {
+	if kind == "requirements.txt" {
 		text := regexp.MustCompile(`\\\r?\n`).ReplaceAll(e.Files[file], []byte(" "))
 		return slices.ContainsFunc(requirementPin.FindAllSubmatch(text, -1), func(m [][]byte) bool {
 			return pin.MatchString(strings.ToLower(string(m[1])) + "==" + string(m[2]))
@@ -325,7 +340,7 @@ var condaPackage = regexp.MustCompile(`^(.+)-[^-]+-[^-]+\.(?:conda|tar\.bz2)$`)
 // pixiInstalls reports that the default environment, the one a command gets,
 // has the package on every platform in the lock that the job can use. A lock can
 // have several for one kind of machine, and any of them may be the one installed.
-func pixiInstalls(lock []byte, pkg string, on []target) bool {
+func pixiInstalls(lock []byte, pkg string, on []contract.ExecutionTarget) bool {
 	var l struct {
 		Platforms    []struct{ Name, Subdir string }
 		Environments map[string]struct {
@@ -343,7 +358,7 @@ func pixiInstalls(lock []byte, pkg string, on []target) bool {
 			}
 		}
 		is, ok := pixiPlatforms[platform]
-		if !ok || len(on) > 0 && !slices.ContainsFunc(on, func(t target) bool {
+		if !ok || len(on) > 0 && !slices.ContainsFunc(on, func(t contract.ExecutionTarget) bool {
 			return (t.OS == "" || t.OS == is.OS) && (t.Arch == "" || t.Arch == is.Arch)
 		}) {
 			continue
@@ -480,7 +495,7 @@ options:
 			if arg == "-" || arg == "" {
 				break
 			}
-			file, err := t.nodeEntry(arg)
+			file, err := t.nodeEntry(d.projectPath(arg))
 			if err != nil {
 				return nil, err
 			}
@@ -610,7 +625,7 @@ func (t *scriptTree) nodeEntry(name string) (string, error) {
 // Installed modules can come from the environment. For project modules,
 // check the committed tree so export-ignore cannot hide a missing entry.
 func (pl *plan) moduleFile(ctx context.Context, module string, present func(string) bool) (string, error) {
-	base := strings.ReplaceAll(module, ".", "/")
+	base := pl.discovery.projectPath(strings.ReplaceAll(module, ".", "/"))
 	script, main, init := base+".py", base+"/__main__.py", base+"/__init__.py"
 	files, err := git(ctx, pl.root, "--literal-pathspecs", "ls-tree", "--name-only", "-z", pl.Source.Git,
 		"--", script, main, init).Output()
@@ -649,7 +664,7 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTre
 			if arg == "" || arg == "-" {
 				return "", nil
 			}
-			file := path.Clean(strings.ReplaceAll(arg, "\\", "/"))
+			file := path.Clean(strings.ReplaceAll(pl.discovery.projectPath(arg), "\\", "/"))
 			main := path.Join(file, "__main__.py")
 			if file == "." || strings.HasSuffix(arg, "/") || tree.present(main) {
 				file = main
@@ -687,7 +702,7 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTre
 			if !local {
 				return "", nil
 			}
-			tree.pythonRoot = "."
+			tree.pythonRoot = pl.discovery.projectPath(".")
 			return pl.moduleFile(ctx, module, tree.present)
 		default:
 			return "", nil
@@ -703,14 +718,15 @@ type uvRun struct{ script, check bool }
 // uv run normally ignores an activated environment outside .venv and
 // installs a second one. Use the Python we already prepared from uv.lock
 // only when the command needs the same environment as the builder.
-func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error) {
+func (pl *plan) prepareUV(s *contract.Spec, files map[string]bool) (mode uvRun, err error) {
 	args := s.Run.Command
-	if len(args) < 2 || args[0] != "uv" || args[1] != "run" || s.Environment.LockFile != "uv.lock" {
+	if len(args) < 2 || args[0] != "uv" || args[1] != "run" || path.Base(s.Environment.LockFile) != "uv.lock" {
 		return mode, nil
 	}
 	// uv.toml overrides pyproject.toml, but isn't part of the worker's
 	// locked environment. Even an ignored local file changes uv run.
-	if _, err := os.Lstat(filepath.Join(pl.root, "uv.toml")); !os.IsNotExist(err) || files["uv.toml"] || s.Inputs["uv.toml"] != "" {
+	config := lockDir(s.Environment) + "uv.toml"
+	if _, err := os.Lstat(filepath.Join(pl.root, config)); !os.IsNotExist(err) || files[config] || s.Inputs[config] != "" {
 		return mode, errors.New("uv run uses uv.toml outside the locked pair, move its settings into [tool.uv] in pyproject.toml or use an adapter")
 	}
 	args = args[2:]
@@ -842,7 +858,7 @@ func uvTools(project, dir string) (string, []string, error) {
 // Only uv knows whether its lock still describes the project. Give it
 // the verified pair in an empty directory, without caller credentials,
 // project code, downloads, builds or a shared package cache.
-func (pl *plan) checkUVLock(ctx context.Context, e environment) error {
+func (pl *plan) checkUVLock(ctx context.Context, e contract.Environment) error {
 	dir, err := os.MkdirTemp("", "myce-uv-check-")
 	if err != nil {
 		return err
@@ -879,7 +895,7 @@ func (d *Discovery) lockError(err error) error {
 // Inspect the exact archive. Git export rules can omit a tracked file.
 // Never execute the command, source the environment or contact an external
 // dependency to discover a requirement.
-func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manifest, files map[string]bool) error {
+func (pl *plan) inspect(ctx context.Context, s *contract.Spec, stage string, source contract.FileManifest, files map[string]bool) error {
 	d := pl.discovery
 	uv, err := pl.prepareUV(s, files)
 	if err != nil {
@@ -897,7 +913,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	var name string
 	tree := scriptTree{files: files, inputs: s.Inputs, index: map[string]scriptRange{}, imports: map[string]bool{}, remaining: maxDocument}
 	if direct {
-		name = cmd[0]
+		name = d.projectPath(cmd[0])
 		python = python || strings.HasSuffix(name, ".py")
 		tree.pythonRoot = path.Dir(name)
 	} else if python {
@@ -906,7 +922,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 			return err
 		}
 	} else if (cmd[0] == "sh" || cmd[0] == "bash") && len(cmd) > 1 && !strings.HasPrefix(cmd[1], "-") {
-		name = cmd[1]
+		name = d.projectPath(cmd[1])
 	}
 	if name != "" {
 		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
@@ -918,7 +934,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 				return errInlineScript
 			}
 		}
-		if !portable(name) || direct && cmd[0] != name && cmd[0] != "./"+name {
+		if !portable(name) || direct && d.dir == "" && cmd[0] != name && cmd[0] != "./"+name {
 			return errors.New("use a path inside the project or stage the file with --input")
 		}
 	}
@@ -931,7 +947,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		if strings.HasPrefix(arg, "https://") || strings.HasPrefix(arg, "http://") {
 			d.Inferred.Network = true
 		}
-		args[path.Clean(arg)] = true
+		args[path.Clean(d.projectPath(arg))] = true
 	}
 	f, done, err := openSource(stage, source)
 	if err != nil {
@@ -968,8 +984,8 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}
-		dir, file := path.Split(h.Name)
-		if lock, ok := s.Environment.Files[file]; ok && dir == lockDir(s.Environment) && d.suite.generated[file] == nil {
+		file, inside := strings.CutPrefix(h.Name, lockDir(s.Environment))
+		if lock, ok := s.Environment.Files[file]; inside && ok && d.suite.generated[file] == nil {
 			data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
@@ -1003,7 +1019,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 		if direct {
 			span := tree.index[name]
-			var detected spec
+			var detected contract.Spec
 			if err := executableTargets(&detected, data, io.NewSectionReader(f, span.offset, span.size)); err != nil {
 				return err
 			}
@@ -1065,9 +1081,11 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 	}
 	d.Inferred.Imports = slices.Sorted(maps.Keys(tree.imports))
-	d.Inferred.Tools = s.Needs.Tools[len(d.Observed.Tools):]
+	d.Inferred.Tools = slices.DeleteFunc(slices.Clone(s.Needs.Tools), func(tool string) bool { return slices.Contains(d.Observed.Tools, tool) })
 	// Reject local dependency paths before invoking the lock checker.
-	if _, err := env.Variants(s.contract(), nil); err != nil {
+	recipe := *s
+	normalizeRequirements(&recipe.Environment)
+	if _, err := env.Variants(recipe, nil); err != nil {
 		return d.lockError(err)
 	}
 	if uv.check {
@@ -1082,6 +1100,9 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 		s.Run.Command = slices.Clone(s.Run.Command[:shared])
 	}
+	if d.dir != "" {
+		s.Run.Command = append([]string{"sh", "-c", inDirectory, "myce-cd", "./" + d.dir}, s.Run.Command...)
+	}
 	if d.returns {
 		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes, d.outputs)
 	}
@@ -1091,12 +1112,12 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	return nil
 }
 
-func lockDir(e environment) string {
+func lockDir(e contract.Environment) string {
 	dir, _ := path.Split(filepath.ToSlash(e.LockFile))
 	return dir
 }
 
-func requireTool(s *spec, name string) {
+func requireTool(s *contract.Spec, name string) {
 	if !slices.Contains(s.Needs.Tools, name) {
 		s.Needs.Tools = append(s.Needs.Tools, name)
 	}
@@ -1115,7 +1136,7 @@ var compilers = map[string]struct {
 	".metal.mm": {"metal", []string{"clang++", "-std=c++17", "-fobjc-arc", "-framework", "Metal", "-framework", "Foundation"}},
 }
 
-func (d *Discovery) build(s *spec, name string, sources []string) error {
+func (d *Discovery) build(s *contract.Spec, name string, sources []string) error {
 	type unit struct {
 		suffix         string
 		compiler, argv []string
@@ -1130,7 +1151,7 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 		units[c.platform] = unit{suffix, c.command, append(slices.Clone(c.command), "-o", "./"+name, "./"+source)}
 	}
 	backends := slices.Sorted(maps.Keys(units))
-	hardGPU := s.Needs.contract().RequiresDevice(false)
+	hardGPU := s.Needs.RequiresDevice(false)
 	if !d.platformDeclared && !hardGPU {
 		s.Needs.Platform.Required = backends
 	}
@@ -1140,10 +1161,10 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 	if len(backends) == 1 {
 		backend := backends[0]
 		u := units[backend]
-		if d.platformDeclared && !s.Needs.Platform.allows(backend, false) {
+		if d.platformDeclared && !allows(s.Needs.Platform, backend, false) {
 			return fmt.Errorf("%s requires %s, choose a compatible platform or supply another native implementation", name+u.suffix, backend)
 		}
-		s.Needs.Platform = platform{Required: backends}
+		s.Needs.Platform = contract.Platform{Required: backends}
 		requireTool(s, u.compiler[0])
 		d.Inferred.Build = u.argv
 		script := strings.Join(u.compiler, " ") + " -o \"$2\" \"$1\"\nshift\nexec \"$@\""
@@ -1164,7 +1185,7 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 		d.Inferred.Builds[backend] = u.argv
 		s.Run.PlatformTools[backend] = []string{u.compiler[0]}
 		if backend != "cpu" || !hardGPU {
-			s.Targets = append(s.Targets, target{Platform: backend})
+			s.Targets = append(s.Targets, contract.ExecutionTarget{Platform: backend})
 		}
 	}
 	if s.Targets = intersectTargets(declared, s.Targets); len(s.Targets) == 0 {
@@ -1177,7 +1198,7 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 
 // A header establishes a necessary machine kind, never proof of the
 // runtime libraries, accelerator support or production parity.
-func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
+func executableTargets(s *contract.Spec, header []byte, file *io.SectionReader) error {
 	if bytes.HasPrefix(header, []byte("#!")) {
 		return nil
 	}
@@ -1197,7 +1218,7 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 			(abi != elf.ELFOSABI_NONE && abi != elf.ELFOSABI_LINUX) || (kind != elf.ET_EXEC && kind != elf.ET_DYN) {
 			return unsupported
 		}
-		t := target{OS: "linux"}
+		t := contract.ExecutionTarget{OS: "linux"}
 		switch elf.Machine(linux.Machine) {
 		case elf.EM_X86_64:
 			t.Arch = "amd64"
@@ -1206,7 +1227,7 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 		default:
 			return unsupported
 		}
-		s.Targets = []target{t}
+		s.Targets = []contract.ExecutionTarget{t}
 		return nil
 	}
 	// Match only architectures and subtypes the inventory can express.
@@ -1230,7 +1251,7 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 		if slice != nil && (mac.Cpu != slice.Cpu || mac.SubCpu != slice.SubCpu) {
 			return unsupported
 		}
-		t := target{OS: "darwin", Arch: arch(mac.Cpu, mac.SubCpu)}
+		t := contract.ExecutionTarget{OS: "darwin", Arch: arch(mac.Cpu, mac.SubCpu)}
 		if t.Arch == "" {
 			return noBuild
 		}
@@ -1276,19 +1297,19 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 }
 
 // A discovered build and a declared target both constrain the final route.
-func intersectTargets(declared, discovered []target) []target {
+func intersectTargets(declared, discovered []contract.ExecutionTarget) []contract.ExecutionTarget {
 	if len(declared) == 0 {
 		return discovered
 	}
 	conflicts := func(a, b string) bool { return a != "" && b != "" && a != b }
-	var compatible []target
+	var compatible []contract.ExecutionTarget
 	for _, build := range discovered {
 		for _, requested := range declared {
 			if conflicts(requested.OS, build.OS) || conflicts(requested.Arch, build.Arch) ||
 				conflicts(requested.Platform, build.Platform) {
 				continue
 			}
-			t := target{OS: cmp.Or(build.OS, requested.OS), Arch: cmp.Or(build.Arch, requested.Arch),
+			t := contract.ExecutionTarget{OS: cmp.Or(build.OS, requested.OS), Arch: cmp.Or(build.Arch, requested.Arch),
 				Platform: cmp.Or(build.Platform, requested.Platform)}
 			if !slices.Contains(compatible, t) {
 				compatible = append(compatible, t)
@@ -1296,4 +1317,15 @@ func intersectTargets(declared, discovered []target) []target {
 		}
 	}
 	return compatible
+}
+
+// The checkout and collection scripts operate at the root. Only the user's
+// program changes directory. Pass the path as data, including spaces and quotes.
+const inDirectory = `CDPATH= cd "$1" || exit; shift; exec "$@"`
+
+func (d *Discovery) projectPath(arg string) string {
+	if d == nil || d.dir == "" || path.IsAbs(arg) {
+		return arg
+	}
+	return path.Join(d.dir, arg)
 }

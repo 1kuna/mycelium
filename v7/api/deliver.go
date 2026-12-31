@@ -14,9 +14,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/startup"
 )
 
 const (
@@ -25,11 +27,23 @@ const (
 	hookTimeout   = 30 * time.Second
 )
 
-// Deliver runs webhooks and health alerts until ctx ends. The health hook's
-// startup check must succeed. An in-flight POST gets to finish and record its
-// outcome even on shutdown. A restart can replay an unrecorded outcome with
-// the same delivery ID.
+// HookStatus reports failures without exposing the hook path or its output.
+type HookStatus struct {
+	checkFailed, deliveryFailed atomic.Bool
+}
+
+func (s *HookStatus) Retrying() bool {
+	return s.checkFailed.Load() || s.deliveryFailed.Load()
+}
+
 func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string, clock contract.Clock) error {
+	return new(HookStatus).Deliver(ctx, q, hook, allow, clock)
+}
+
+// Deliver runs webhooks and health alerts until ctx ends. An in-flight POST
+// finishes and records its outcome even on shutdown. A restart can replay an
+// unrecorded outcome with the same delivery ID.
+func (status *HookStatus) Deliver(ctx context.Context, q contract.Queue, hook string, allow []string, clock contract.Clock) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	d := &deliverer{
@@ -43,10 +57,7 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 	}
 	var healthWake chan struct{}
 	if hook != "" {
-		if err := runHook(ctx, hook, nil, "--check"); err != nil {
-			return fmt.Errorf("api: health hook check failed: %w", err)
-		}
-		h := healthDelivery{q: q, clock: clock, hook: hook, due: map[string]time.Time{}, health: map[string]healthRecord{}}
+		h := healthDelivery{status: status, q: q, clock: clock, hook: hook, due: map[string]time.Time{}, health: map[string]healthRecord{}}
 		if err := loadSetting(ctx, q, healthSetting, &h.health); err != nil {
 			return err
 		}
@@ -54,12 +65,18 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 			h.health = map[string]healthRecord{}
 		}
 		healthWake = make(chan struct{}, 1)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			h.run(ctx, healthWake)
-		}()
-		defer func() { cancel(); <-done }()
+		// The diagnostic may depend on a remote service. Neither webhooks
+		// nor actual alerts have to wait for it.
+		var hooks sync.WaitGroup
+		hooks.Go(func() {
+			_ = startup.WaitAny(ctx, "health hook check", func() error {
+				err := runHook(ctx, hook, nil, "--check")
+				status.checkFailed.Store(err != nil)
+				return err
+			})
+		})
+		hooks.Go(func() { h.run(ctx, healthWake) })
+		defer func() { cancel(); hooks.Wait() }()
 	}
 	defer func() {
 		d.posts.Wait()
@@ -359,6 +376,7 @@ func (d *deliverer) start(ctx context.Context, hook webhook, url, digest string)
 }
 
 type healthDelivery struct {
+	status  *HookStatus
 	q       contract.Queue
 	clock   contract.Clock
 	hook    string
@@ -385,8 +403,23 @@ func (d *healthDelivery) pass(ctx context.Context) (time.Time, error) {
 }
 
 func (d *healthDelivery) run(ctx context.Context, changed <-chan struct{}) {
+	var nextPass time.Time
 	for ctx.Err() == nil {
+		if remaining := nextPass.Sub(d.clock.Now()); remaining > 0 {
+			select {
+			case <-d.clock.After(remaining):
+			case <-ctx.Done():
+				return
+			}
+		}
+		// This snapshot covers any change queued during the interval.
+		select {
+		case <-changed:
+		default:
+		}
+		nextPass = d.clock.Now().Add(time.Second)
 		next, err := d.pass(ctx)
+		d.status.deliveryFailed.Store(len(d.due) > 0)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("api: health hook pass failed, retrying: %v", err)
 			next = d.clock.Now().Add(retryBase)
@@ -412,7 +445,7 @@ type healthEvent struct {
 }
 
 func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
-	changed := contract.ReconcileHealth(d.health, Alerts(v))
+	changed := contract.ReconcileHealth(d.health, Alerts(v), d.clock.Now())
 	for key := range d.due {
 		if _, ok := d.health[key]; !ok {
 			delete(d.due, key)
@@ -439,12 +472,12 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 		} else {
 			d.due[key] = due
 		}
+		changed = changed || !keep || rec != d.health[key]
 		if keep {
 			d.health[key] = rec
 		} else {
 			delete(d.health, key)
 		}
-		changed = true
 	}
 	if changed || d.unsaved {
 		d.unsaved = true
@@ -459,7 +492,7 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 // RunHealthHook delivers one committed obligation outside the queue writer.
 func RunHealthHook(ctx context.Context, hook string, rec contract.HealthDelivery) error {
 	e := healthEvent{ID: rec.ID, State: "open", Alert: rec.Alert}
-	if rec.Closing {
+	if rec.Closing && rec.Opened {
 		e.ID, e.State = rec.ID+"/closed", "closed"
 	}
 	data, err := json.Marshal(e)

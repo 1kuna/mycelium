@@ -21,7 +21,6 @@ type route struct {
 	never   string                      // why it can never run here
 	block   *contract.Reason            // why it cannot start now, other than room
 	missing *contract.EnvironmentRecipe // has to be built before a start
-	trial   bool                        // unproven: may only run beside the normal route
 	build   bool                        // only the RAM to build missing
 
 	ram       int64
@@ -45,6 +44,8 @@ type route struct {
 	cores     float64
 	writes    writes
 
+	checkoutTrial bool // long-wait trial at less than the checkout guess
+
 	ready  time.Duration // getting ready, once it has room
 	run    time.Duration
 	spread time.Duration
@@ -52,7 +53,6 @@ type route struct {
 	known  bool          // run was measured, not assumed
 	stays  time.Duration // nearly any job there would be done by then
 	away   bool          // not where its author pinned it
-	worse  bool          // a rebuilt form that takes longer than the job's own
 }
 
 // isPrivate says whether everything the attempt touches is deleted after it.
@@ -60,44 +60,30 @@ func isPrivate(j *contract.JobView, v *contract.Variant) bool {
 	return j.Ephemeral || v.LeavesPin()
 }
 
-func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
-
-func worse(r *route) bool { return r.worse }
+func (r *route) open() bool { return r.never == "" && r.block == nil && r.missing == nil }
 
 // route prices form vi of j on m, once per pass.
 func (p *pass) route(j *job, vi int, m *machine) *route {
 	if j.routes == nil {
 		j.routes = make([]*route, len(p.s.Machines)*len(j.v.Variants))
 	}
-	r := &j.routes[m.i*len(j.v.Variants)+vi]
-	if *r == nil {
-		if *r = p.unproven(j, vi, m); *r == nil {
-			*r = p.price(j, vi, m)
-		}
+	cached := &j.routes[m.i*len(j.v.Variants)+vi]
+	if *cached == nil {
+		*cached = p.price(j, vi, m)
 	}
-	return *r
-}
-
-// unproven is the route of a rebuilt form that no job may take now, or nil
-// for any other. Only a trial, or the reason a job waits, has a use for its
-// price: they ask price.
-func (p *pass) unproven(j *job, vi int, m *machine) *route {
-	v := &j.v.Variants[vi]
-	if !rebuilt(v) {
-		return nil
+	r := *cached
+	// Keep the cached price independent of starts made during this pass.
+	var recipe string
+	if r.missing != nil {
+		recipe = r.missing.Key
 	}
-	e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
-	switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
-	case !ok:
-		r.never, _ = r.j.v.Never(r.v, r.m.v, false)
-		r.never = cmp.Or(r.never, "nothing is rebuilt for it here")
-		return r
-	case e.Refused == "" && e.FormLeft <= 0:
-		r.trial = true
-		r.never, _ = r.j.v.Never(r.v, r.m.v, false)
-		return r
+	if r.never == "" && (r.block == nil || r.block.Code == contract.ReasonWaitingForRoom) && p.waitForProduction(m, j.v, r.width, recipe) {
+		on := *r
+		why := p.productionReason(j.v, m.v.ID)
+		on.block = &why
+		return &on
 	}
-	return nil
+	return r
 }
 
 func (p *pass) price(j *job, vi int, m *machine) *route {
@@ -113,7 +99,6 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	v := r.v
-	r.trial = v.Form != nil && v.Form.Check && est.FormLeft <= 0 // a program that follows its files to a borrowed lane is unchanged
 	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
 	r.cores = max(cmp.Or(est.Cores, float64(v.CPUCores), 1), float64(v.MinCPUCores))
 	if limit := j.v.RAMLimit; est.HostSource == contract.MemoryCapacity && limit > 0 && (est.PeakHost == 0 || limit < est.PeakHost) &&
@@ -121,10 +106,6 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		r.est.PeakHost, r.est.HostSource = limit, contract.MemoryHardLimit // its worker holds it to that
 	}
 	if r.never = p.size(r, lane); r.never != "" {
-		return r
-	}
-	if w := j.v.WallTime; v.Form != nil && v.Form.Check && w > 0 && !j.v.Resumable && est.Duration != contract.Unknown && est.Duration > w {
-		r.never = "its rebuilt form takes longer here than its time limit"
 		return r
 	}
 	if v.Cards == 0 && !r.allows(nil) {
@@ -136,8 +117,8 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	p.takes(r)
-	r.block = p.blocked(r, lane, pending)
 	r.missing = v.MissingBeforeGrant(isPrivate(j.v, v), m.v, m.v.Ready)
+	r.block = p.blocked(r, lane, pending)
 	if r.missing != nil {
 		if broke := m.v.Environments[r.missing.Key].Cause.BuildRepairDetail(); broke != "" {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
@@ -147,9 +128,15 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 			r.block = p.givenUp(r)
 		}
 	}
-	if r.block == nil && p.now.Before(est.TryAfter) {
-		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
-		x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"
+	// A missing model is a prerequisite for GPU admission. Prefetch runs in the background,
+	// so a cold job keeps the device available to work that is already local.
+	if f := m.v.Sample.InputFetch; v.Cards > 0 && f != nil && f.Refusal(j.v.ID) == "" && r.block == nil && r.missing == nil && j.v.State == contract.StateQueued &&
+		j.v.Running == nil && !urgent(j) && !isPrivate(j.v, v) && missingModel(j.v, m) && p.supportsPrefetch(j.v, m) {
+		at := p.soon(m).Add(r.ready)
+		x := p.reason(contract.ReasonPreparing, m.v.ID, &at, "waiting for its model to be cached")
+		if p.waitForProduction(m, j.v, 0, "") {
+			x = p.productionReason(j.v, m.v.ID)
+		}
 		r.block = &x
 	}
 	return r
@@ -196,9 +183,6 @@ func (p *pass) takes(r *route) {
 	r.known, r.run, r.spread = e.Duration != contract.Unknown, e.Duration, e.Spread
 	if !r.known {
 		r.run = cmp.Or(r.j.usual, p.typical.run)
-		if x := p.typical.slower[rebuiltKind(r.v)]; x > 0 {
-			r.run = time.Duration(float64(r.run) * x)
-		}
 		r.spread = r.run
 	} else if r.spread == contract.Unknown {
 		r.spread = r.run
@@ -211,7 +195,6 @@ func (p *pass) takes(r *route) {
 			}
 		}
 	}
-	r.worse = !urgent(r.j) && rebuilt(r.v) && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	r.stays = r.run
 	if !r.known && r.j.usual == 0 {
 		r.stays = p.typical.stays
@@ -226,6 +209,27 @@ func (p *pass) takes(r *route) {
 	}
 	// Each refusal here since its last success is one more failed try.
 	r.works = max(e.Success, 0.001) / float64(1+r.j.v.Refusals.Times(r.m.v.ID))
+}
+
+// checkoutInRoom is the smaller trial for makeDo. Only the part of a
+// guess that comes from earlier source can shrink. The trial still needs
+// the same launch and growth safeguards as any other unmeasured start.
+func (r *route) checkoutInRoom() *route {
+	if !r.est.CheckoutHost || !r.open() || r.squeezed || r.guest != "" || r.width != 0 || r.build {
+		return r
+	}
+	m := r.m
+	if !slices.ContainsFunc(m.holds, func(h *hold) bool { return h.a != nil && !h.a.Exited && !h.leaves && h.serves() }) {
+		return r // ordinarily the earlier-source guess can wait for running work to finish
+	}
+	room := m.freeFor(r, "ram", nil)
+	least := max(1, clamp(r.v.MinHostBytes), clamp(r.j.v.RAMProbeFloor), clamp(r.est.KindHost), m.like(r.j).usual)
+	if room < least || room >= r.ram {
+		return r
+	}
+	trial := *r
+	trial.ram, trial.squeezed, trial.checkoutTrial = room, true, true
+	return &trial
 }
 
 // size turns what is known about memory into what to set aside. Evidence is
@@ -270,9 +274,13 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	kind := beside(r.est.KindHost)
 	r.ram = beside(r.est.PeakHost)
-	written := r.ram
 	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; kind > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && kind > r.ram) {
-		r.guessed, r.ram = true, kind // others of its kind have needed this much
+		r.guessed = true
+		if r.est.CheckoutHost {
+			r.ram = max(r.ram, min(size, kind))
+		} else {
+			r.ram = kind // others of its kind have needed this much
+		}
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
@@ -284,12 +292,18 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if kindHost > r.ram {
 		r.guessed, r.ram = true, kindHost
 	}
+	if floor := r.j.v.RAMProbeFloor; floor > 0 {
+		r.ram, r.guessed = max(r.ram, clamp(floor)), true
+	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
 		r.ram = max(r.ram, min(size, m.like(r.j).usual)) // or what those like it there are on their way to
 	}
+	if r.est.CheckoutHost {
+		r.ram = min(r.ram, size)
+	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
-	least += clamp(lane.GuestRAM)
+	least = max(least+clamp(lane.GuestRAM), clamp(r.j.v.RAMProbeFloor))
 	if least > could {
 		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
 	}
@@ -300,15 +314,11 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	// Twice what it ran out at is only a guess, so anything past that will do.
 	switch {
 	case r.ram <= most:
-	case r.est.HostSource == contract.MemoryDoubled && !rebuilt(v) && most > clamp(r.est.HostPast):
+	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast):
 		r.ram, r.guessed, r.squeezed = most, true, true
-	case m.used() && r.ram <= could:
-	case m.used():
+	case r.last() && r.ram <= could:
+	case r.last():
 		return fmt.Sprintf("it needs about %s and this machine lends %s", gib(r.ram), gib(could))
-	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
-		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
-	case rebuilt(v):
-		return fmt.Sprintf("rebuilt it needs about %s and this machine lends %s", gib(r.ram), gib(most))
 	case tried(r.est.HostSource):
 		r.ram, r.guessed, r.squeezed = most, true, true // the best this machine has may be enough
 	case r.ram > could:
@@ -364,9 +374,6 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if width == 0 {
 		if !tried(r.est.CardSource) {
 			return fmt.Sprintf("it has used %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
-		}
-		if rebuilt(v) {
-			return fmt.Sprintf("rebuilt it needs about %s of GPU memory and the largest %s GPU here has %s", gib(clamp(total)), v.Target.Platform, gib(clamp(slices.Max(caps))))
 		}
 		width, share, r.squeezed, r.guessed, r.holds = 1, slices.Max(caps), true, true, false
 		if leastCard > clamp(share) { // one card is less than it can work with
@@ -486,7 +493,8 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	}
 	target := v.Target.On(lane.Kind)
 	if j.ParityKinds != nil && !target.ApprovedBy(j.ParityKinds) {
-		return say(contract.ReasonParityRequired, nil, fmt.Sprintf("missing production approval for %s/%s/%s", target.OS, target.Arch, target.Platform))
+		why := ParityRequired(m.v.ID, target)
+		return &why
 	}
 	if m.block != nil {
 		return m.block
@@ -497,7 +505,11 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if b := m.breaks(r); b != nil {
 		if until := b.last.Add(contract.EnvironmentRetryDelay); b.trying || until.After(p.now) {
 			until = later(until, soon)
-			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d jobs in a row could not be set up here, so one is tried at a time. %s", b.jobs, b.detail))
+			scope := "jobs needing this environment could not be set up"
+			if b == m.brokenMachine {
+				scope = "jobs needing different environments could not be set up on this machine"
+			}
+			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d %s, so one is tried at a time. %s", b.jobs, scope, b.detail))
 		}
 	}
 	for _, f := range j.RefusedBy(m.v, contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))) {
@@ -578,32 +590,40 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 		}
 		r.cards = live
 	}
-	return nil
+	return m.v.HoldReason(j)
 }
 
-// blockOf is what keeps any new work off a machine now.
-func (p *pass) blockOf(m *machine) *contract.Reason {
+// blockOf is what keeps any new work off a machine now. The second result
+// keeps a saved turn while the machine updates its readings.
+func (p *pass) blockOf(m *machine) (*contract.Reason, bool) {
 	v, soon := m.v, p.soon(m)
 	var r contract.Reason
+	var refreshing bool
 	switch {
 	case v.Off != "":
 		r = v.MaintenanceReason(nil, v.Off)
 	case v.Silent || !v.Fresh:
+		refreshing = true
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
 	case v.CustodyIncomplete:
 		r = p.reason(contract.ReasonCustodyUnconfirmed, v.ID, nil, "the worker cannot verify its launch ledger")
 	case v.Sample.DiskStale:
+		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a fresh disk reading")
+		r.Wait.Kind = "disk_reading"
 	case m.pools["ram"] == nil || v.Sample.MemoryStale:
+		refreshing = true
 		r = p.reason(contract.ReasonMemoryReading, v.ID, &soon, "no current RAM reading")
 	case v.AwaitingRAM:
+		refreshing = true
 		r = p.reason(contract.ReasonWaitingForRoom, v.ID, &soon, "awaiting a RAM reading to confirm available memory")
+		r.Wait.Kind = "ram_reading"
 	case (v.Sample.Owner.Personal || v.Inventory.Chassis == "laptop") && !v.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, v.ID, nil, "lending is off")
 	default:
-		return nil
+		return nil, false
 	}
-	return &r
+	return &r, refreshing
 }
 
 // finish is when r's job should have a result if it starts now, as a time
@@ -627,7 +647,7 @@ func (r *route) finish(devs []string, g gone) time.Duration {
 	if loss := r.est.Sharing.Loss(); loss > 0 && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(devs, c.d.ID) && r.m.peers(c, g) > 0 }) {
 		run /= max(0.001, 1-loss)
 	}
-	idle := r.m.gets(r.j, r.m.spare(g)+r.m.below(r.j.tier, g), g) // it goes first on the cores of what it outranks
+	idle := r.m.gets(r.j, r.m.spareFor(r, g)+r.m.below(r.j.tier, g), g) // it goes first on the cores of what it outranks
 	if want := min(r.cores, r.m.cores); want > idle && r.width == 0 {
 		run *= (r.m.cores - idle + want) / r.m.cores
 	}

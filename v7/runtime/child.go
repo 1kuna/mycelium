@@ -19,6 +19,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -72,8 +74,9 @@ func parseDeadline(text string) (*time.Duration, error) {
 // Environment mounts attach in confinement before the worker records custody.
 // The launcher still waits for goAhead before starting any payload.
 const (
-	attachAhead     = "attach\n"
-	attachmentReady = "attached\n"
+	attachAhead        = "attach\n"
+	attachmentReady    = "attached\n"
+	attachmentOrdinary = "attached-ordinary\n"
 )
 
 // RunChild runs this process as an attempt child when it was started as
@@ -128,19 +131,14 @@ func RunChild() {
 		}
 	case "confine":
 		err = confine(os.Args[3], os.Args[4:])
-	case "overlay":
-		// Supervisors from the preceding release pass one pair followed by
-		// the command. They can reach the newly installed child binary.
-		if len(os.Args) < 6 {
-			err = errors.New("an overlay image, an attempt directory and a command are required")
-		} else {
-			args := append([]string{os.Args[3], os.Args[4], "--"}, os.Args[5:]...)
-			err = mountEnvironment(args, false)
-		}
 	case "overlay-open":
-		err = openEnvironmentOverlay(os.Args[3:])
-	case "overlay-set", "overlay-attach":
-		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-attach")
+		err = openEnvironmentOverlay(os.Args[3:], int(contract.OverlayStageCount), false)
+	case "overlay-open-volatile":
+		err = openEnvironmentOverlay(os.Args[3:], 1, false)
+	case "overlay-open-npm":
+		err = openEnvironmentOverlay(os.Args[3:], 1, true)
+	case "overlay-attach":
+		err = attachEnvironment(os.Args[3:])
 	default:
 		err = fmt.Errorf("unknown runtime child %q", os.Args[2])
 	}
@@ -171,27 +169,70 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
-	Detail   string        `json:"detail,omitempty"`
-	Eval     *evalProof    `json:"eval,omitempty"`
-	Ready    bool          `json:"ready,omitempty"`
-	Started  *time.Time    `json:"started,omitempty"`
-	Code     int           `json:"code"`
-	Signaled bool          `json:"signaled,omitempty"`
-	Cause    string        `json:"cause,omitempty"` // private diagnostic for the supervisor
-	Fault    string        `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
-	Resource string        `json:"resource,omitempty"`
-	Errno    syscall.Errno `json:"errno,omitempty"` // with Detail, all a host's fault says publicly
+	SidecarFailed     bool          `json:"sidecar_failed,omitempty"`
+	GoCacheSeeded     bool          `json:"go_cache_seeded,omitempty"`
+	TemporaryFallback bool          `json:"temporary_fallback,omitempty"`
+	Detail            string        `json:"detail,omitempty"`
+	Eval              *evalProof    `json:"eval,omitempty"`
+	Ready             bool          `json:"ready,omitempty"`
+	Started           *time.Time    `json:"started,omitempty"`
+	Code              int           `json:"code"`
+	Signaled          bool          `json:"signaled,omitempty"`
+	Cause             string        `json:"cause,omitempty"` // private diagnostic for the supervisor
+	Fault             string        `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Resource          string        `json:"resource,omitempty"`
+	Errno             syscall.Errno `json:"errno,omitempty"` // with Detail, all a host's fault says publicly
 }
 
 // Public faults (contract.Exit.Cause).
 const (
-	faultSidecar  = "sidecar_failed"        // a sidecar didn't start, wasn't ready, or exited first: the job's
-	faultCommand  = "command_not_started"   // the main command couldn't be executed: the job's
-	faultLauncher = "launcher_failed"       // the confined launcher ended without a status: the host's
-	faultSuper    = "supervisor_failed"     // the supervisor could not set the attempt up: the host's
-	faultOverlay  = "overlay_attach_failed" // private startup status before custody
+	faultSidecar  = string(contract.StopSidecar) // a sidecar didn't start, wasn't ready, or exited first: the job's
+	faultCommand  = "command_not_started"        // the main command couldn't be executed: the job's
+	faultLauncher = "launcher_failed"            // the confined launcher ended without a status: the host's
+	faultSuper    = "supervisor_failed"          // the supervisor could not set the attempt up: the host's
+	faultOverlay  = "overlay_attach_failed"      // private startup status before custody
 	faultCopy     = "image_copy_attach_failed"
 )
+
+// The launcher reports a step, never launchctl's output, which can include
+// the job's environment and paths.
+const (
+	detailDarwinServiceHome = "darwin_service_home"
+	detailDarwinHomeDirs    = "darwin_service_home_dirs"
+	detailDarwinBootstrap   = "darwin_service_home_bootstrap"
+	detailDarwinAgentStatus = "darwin_service_home_status"
+	detailDarwinAgentExit   = "darwin_service_home_agent_exit"
+	detailDarwinSimStatus   = "darwin_simulator_service_status"
+	detailDarwinSimStop     = "darwin_simulator_service_stop"
+	detailDarwinHomeTimeout = "darwin_service_home_timeout"
+)
+
+type darwinServiceHomeError struct{ error }
+
+func (e darwinServiceHomeError) status() launchStatus {
+	detail := detailDarwinServiceHome
+	var exited *exec.ExitError
+	if errors.Is(e.error, context.DeadlineExceeded) {
+		detail = detailDarwinHomeTimeout
+	} else if errors.As(e.error, &exited) {
+		switch exited.ExitCode() {
+		case 2:
+			detail = detailDarwinHomeDirs
+		case 3:
+			detail = detailDarwinBootstrap
+		case 4:
+			detail = detailDarwinAgentStatus
+		case 5:
+			detail = detailDarwinAgentExit
+		case 6:
+			detail = detailDarwinSimStatus
+		case 7:
+			detail = detailDarwinSimStop
+		}
+	}
+	return launchStatus{Code: 125, Fault: faultLauncher, Detail: detail,
+		Resource: launchResource(e.error), Errno: launchErrno(e.error)}
+}
 
 // The worker may itself have inherited files without FD_CLOEXEC. Go's
 // ExtraFiles maps the requested files but doesn't close those other files.
@@ -245,18 +286,22 @@ func supervise(path string, disposable bool) int {
 	exits := os.NewFile(3, "exit")
 	var record *os.File
 	var p *plan
-	var log io.Writer = io.Discard
+	output := &supervisorOutput{spool: io.Discard, live: os.Stdout}
 	finish := func(rec exitRecord) int {
 		// Publish only the typed cause, to both the live stream and the
 		// spool an adopting worker reads. Installer output is private.
-		if c := rec.cause(); c != nil && (p == nil || !p.Policy.IsolatedBuild) {
+		if c := rec.cause(); c != nil && (p == nil || !p.Policy.IsolatedBuild && !p.DiscardOutput) {
 			line := "mycelium: " + c.Code
 			if c.Reason != "" {
 				line += ": " + c.Reason
 			}
-			fmt.Fprintln(log, line)
-			fmt.Fprintln(os.Stdout, line)
+			fmt.Fprintln(output, line)
 		}
+		output.mu.Lock()
+		if output.dropped != 0 {
+			fmt.Fprintf(os.Stderr, "mycelium runtime: dropped %d bytes of output after a log write failed\n", output.dropped)
+		}
+		output.mu.Unlock()
 		rec.At = time.Now()
 		data, _ := json.Marshal(rec)
 		exits.Write(append(data, '\n'))
@@ -287,15 +332,20 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
+	defer cleanupVolatileOverlays(p)
 	if p.needsAttachment() != (line == attachAhead) {
 		return fault(errors.New("the worker and supervisor disagree on environment attachment"))
 	}
+	if p.Production {
+		preferWholeCores(p.Ref)
+	}
 	// Keep worker control, output, diagnostics and exit (0–3), then one
-	// mount and one lease per prepared overlay, and the attempt lease.
+	// mount and one lease per prepared environment or volatile overlay, and
+	// the attempt lease.
 	// Only mounts go to the launcher.
 	first := 4
 	if p.PreparedOverlays {
-		first += 2 * len(p.overlays())
+		first += 2 * len(p.launchOverlays())
 	}
 	if p.needsAttachment() {
 		syscall.CloseOnExec(first)
@@ -325,7 +375,7 @@ func supervise(path string, disposable bool) int {
 			return fault(err)
 		}
 		defer f.Close()
-		log = f
+		output.spool = f
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -335,6 +385,11 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
+	if p.DiscardOutput {
+		output.live = io.Discard
+	}
+	endEngines := superviseEngines(p, output)
+	defer endEngines()
 	launchCommand := "launch"
 	if p.Policy.IsolatedBuild {
 		launchCommand = "launch-isolated-build"
@@ -350,7 +405,7 @@ func supervise(path string, disposable bool) int {
 	}
 	var mounts, leases []*os.File
 	if p.PreparedOverlays {
-		n := len(p.overlays())
+		n := len(p.launchOverlays())
 		for i := range n {
 			fd := 4 + i
 			syscall.CloseOnExec(fd)
@@ -393,17 +448,29 @@ func supervise(path string, disposable bool) int {
 	} else {
 		cmd.ExtraFiles = append([]*os.File{statusW}, mounts...)
 		cmd.Stderr = &setupStderr
+		if p.DiscardOutput {
+			cmd.Stderr = io.Discard
+		}
 		cmd.WaitDelay = time.Second
 	}
 	ctl, err := cmd.StdinPipe()
 	if err != nil {
 		return fault(err)
 	}
+	watchSuite := testChild && p.TestScratch != ""
+	var suiteEnded atomic.Bool
+	if watchSuite {
+		done := make(chan struct{})
+		defer close(done)
+		if err := watchTestSuite(p.TestScratch, ctl, done, &suiteEnded); err != nil {
+			return fault(err)
+		}
+	}
 	terms := make(chan os.Signal, 1)
 	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	// A cgroup survives the supervisor. Leave its teardown to the worker,
-	// which can reach even members hidden from a process table scan.
-	if !p.KernelGroup {
+	// The worker tears down cgroups. A test suite may take that worker
+	// with it, so its supervisor also collects orphaned children.
+	if !p.KernelGroup || watchSuite {
 		if err := track(); err != nil {
 			return fault(err)
 		}
@@ -426,7 +493,8 @@ func supervise(path string, disposable bool) int {
 	copied := make(chan struct{})
 	go func() {
 		defer close(copied)
-		relaySupervisorOutput(outR, log, os.Stdout, os.Stderr)
+		defer outR.Close()
+		relaySupervisorOutput(outR, output, io.Discard, os.Stderr)
 	}()
 	go func() {
 		for sig := range terms {
@@ -468,15 +536,18 @@ func supervise(path string, disposable bool) int {
 	} else {
 		watchHarness()
 	}
+	attachment := attachmentReady
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
 		var line launchStatus
 		switch {
 		case json.Unmarshal(lines.Bytes(), &line) != nil:
+		case line.TemporaryFallback && !ready:
+			attachment = attachmentOrdinary
 		case line.Ready && !ready:
 			ready = true
 			if p.needsAttachment() {
-				if _, err := io.WriteString(exits, attachmentReady); err != nil {
+				if _, err := io.WriteString(exits, attachment); err != nil {
 					ctl.Close()
 					continue
 				}
@@ -492,6 +563,9 @@ func supervise(path string, disposable bool) int {
 			// The worker reports this moment as the command's start. The exit
 			// record carries it too, for a worker that couldn't read this file.
 			started = line.Started
+			if line.GoCacheSeeded {
+				fmt.Fprintf(os.Stderr, "worker: %s attempt %d started with a private Go standard library cache\n", p.Ref.Job, p.Ref.Attempt)
+			}
 			if p.Eval != nil && line.Eval != nil {
 				if err := p.recordEval(line.Eval); err != nil {
 					fmt.Fprintln(os.Stderr, "mycelium runtime: record eval sidecar:", err)
@@ -500,12 +574,23 @@ func supervise(path string, disposable bool) int {
 			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
 				fmt.Fprintln(os.Stderr, "mycelium runtime: record the command's start:", err)
 			}
+		case line.SidecarFailed:
+			if p.ManageSidecarStop && started != nil && line.Cause != "" {
+				data, _ := json.Marshal(exitRecord{Pending: true, Fault: faultSidecar, Cause: line.Cause})
+				if err := writeReserved(record, data); err != nil {
+					fmt.Fprintln(os.Stderr, "mycelium runtime: record the sidecar failure:", err)
+				}
+				exits.Write(append(data, '\n'))
+			}
 		default:
 			st, ended = line, true
 		}
 	}
 	waitErr := cmd.Wait()
-	if !p.KernelGroup {
+	endEngines()
+	// A live worker owns cgroup teardown. Waiting here would prevent it
+	// from receiving the exit it needs to start that teardown.
+	if !p.KernelGroup || suiteEnded.Load() {
 		if err := reapOrphans(p.hasDevice("xpu")); err != nil {
 			return fault(err)
 		}
@@ -529,6 +614,9 @@ func supervise(path string, disposable bool) int {
 		if rec.Code == 0 {
 			rec.Code = 125
 		}
+		if p.RAMProbe && started == nil && rec.Fault == faultLauncher {
+			rec.Fault = contract.CauseRAMProbeUnavailable
+		}
 	}
 	if p.Policy.IsolatedBuild && rec.Fault != "" {
 		if !ready && len(setupStderr) > 0 {
@@ -542,6 +630,34 @@ func supervise(path string, disposable bool) int {
 	outR.SetReadDeadline(time.Now().Add(time.Second))
 	<-copied
 	return finish(rec)
+}
+
+// The supervisor's copy and the worker pipe see the same prefix even when
+// an engine and the command print concurrently. The pipe can disappear
+// during an upgrade, in which case the next worker reads from the file.
+type supervisorOutput struct {
+	mu          sync.Mutex
+	spool, live io.Writer
+	dropped     int64
+}
+
+func (w *supervisorOutput) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.dropped != 0 {
+		note := fmt.Appendf(nil, "\nmycelium: %d bytes of log output dropped after a write failed\n", w.dropped)
+		n, err := w.spool.Write(note)
+		w.live.Write(note[:n])
+		if err != nil {
+			w.dropped += int64(len(p))
+			return 0, err
+		}
+		w.dropped = 0
+	}
+	n, err := w.spool.Write(p)
+	w.live.Write(p[:n])
+	w.dropped += int64(len(p) - n)
+	return n, err
 }
 
 func relaySupervisorOutput(out io.Reader, spool, live, diagnostics io.Writer) {
@@ -631,8 +747,7 @@ func writeReserved(f *os.File, data []byte) error {
 	return err
 }
 
-// sidecarGrace bounds how long a sidecar may flush after TERM once main has
-// exited. Sidecars have no save path, so the grace buys only log output.
+// sidecarGrace bounds how long sidecars may flush after main exits.
 const sidecarGrace = 5 * time.Second
 
 // A direct child left waitable reserves its PID and hence its PGID. Observe
@@ -702,6 +817,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	if err != nil {
 		return 125, err
 	}
+	useEngines(p)
 	// Handled and dropped (never ignored, which members would inherit): only
 	// main receives the save request, and only through stdin.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -709,9 +825,6 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	var status *os.File
 	if jobUID {
 		status = os.Stderr
-		if err := prepareDarwinJobLaunch(p); err != nil {
-			return 125, err
-		}
 	} else {
 		syscall.CloseOnExec(3) // members must not hold the status pipe open
 		status = os.NewFile(3, "status")
@@ -724,6 +837,16 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		var ok bool
 		if before, ok = parseGo(line); !ok {
 			return 125, errors.New("the supervisor ended before launch")
+		}
+	}
+	if jobUID {
+		if err := prepareDarwinJobLaunch(p, before); err != nil {
+			var serviceHome darwinServiceHomeError
+			if errors.As(err, &serviceHome) {
+				st := serviceHome.status()
+				return st.Code, json.NewEncoder(status).Encode(st)
+			}
+			return 125, err
 		}
 	}
 	var started []*launchMember
@@ -846,9 +969,17 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	for _, r := range started {
 		select {
 		case <-r.done:
-			return fail(faultSidecar, "", fmt.Errorf("sidecar %s exited before the command", r.name))
 		default:
+			// The observer may be behind the kernel. The unreaped child still owns its PID.
+			alive, err := sameProcess(r.cmd.Process.Pid, "")
+			if err != nil {
+				return fail(faultLauncher, "exit_unobserved", fmt.Errorf("check sidecar %s: %w", r.name, err))
+			}
+			if alive {
+				continue
+			}
 		}
+		return fail(faultSidecar, "", fmt.Errorf("sidecar %s exited before the command", r.name))
 	}
 	if proof != nil {
 		proof.ReadyUS = time.Now().UnixMicro()
@@ -858,7 +989,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		return fail(faultCommand, "", fmt.Errorf("command did not start: %w", err))
 	}
 	now := time.Now()
-	if data, err := json.Marshal(launchStatus{Started: &now, Eval: proof}); err == nil {
+	if data, err := json.Marshal(launchStatus{Started: &now, Eval: proof, GoCacheSeeded: p.goCacheSeeded}); err == nil {
 		status.Write(append(data, '\n'))
 	}
 	cause := ""
@@ -875,19 +1006,52 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			}
 		}(r)
 	}
+	var forceMain <-chan time.Time
+	stopRequested := false
+	discardMeter := func() {
+		// A forced shutdown is never a clean measurement, even when the
+		// kill races the final wait observation.
+		if meter != nil {
+			meter.Close()
+			meter = nil
+		}
+	}
 	for waiting := true; waiting; {
 		select {
 		case <-main.done:
 			waiting = false
 		case <-terms:
+			stopRequested = true
+			forceMain = nil // the caller owns the deadline for a requested stop
 			if cooperative {
 				stopAll(syscall.SIGTERM)
 			} else {
 				send(main, syscall.SIGTERM)
 			}
 		case c := <-sidecarExit:
+			if cause != "" {
+				continue
+			}
 			cause = c
+			if p.ManageSidecarStop {
+				// The worker sends TERM after making the usual save request.
+				data, _ := json.Marshal(launchStatus{SidecarFailed: true, Cause: cause})
+				status.Write(append(data, '\n'))
+				continue
+			}
+			if stopRequested {
+				continue
+			}
 			send(main, syscall.SIGTERM)
+			if !cooperative {
+				deadline := time.NewTimer(contract.SidecarStopGrace)
+				defer deadline.Stop()
+				forceMain = deadline.C
+			}
+		case <-forceMain:
+			forceMain = nil
+			discardMeter()
+			send(main, syscall.SIGKILL)
 		case <-eof:
 			endAll()
 			if cooperative {
@@ -909,12 +1073,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			select {
 			case <-r.done:
 			case <-deadline.C:
-				// A forced shutdown is never a clean measurement, even
-				// when the kill races the final wait observation.
-				if meter != nil {
-					meter.Close()
-					meter = nil
-				}
+				discardMeter()
 				break drain
 			}
 		}

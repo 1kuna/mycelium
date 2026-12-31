@@ -71,13 +71,10 @@ func TestQuietSharesOneRateUntilItEnds(t *testing.T) {
 		if err := SetQuiet(Quiet{Until: time.Now().Add(time.Minute).Unix(), BytesPerSecond: 1e6}); err != nil {
 			t.Fatal(err)
 		}
-		var mu sync.Mutex
-		var said []string
-		say := func(s string) { mu.Lock(); said = append(said, s); mu.Unlock() }
 		started := time.Now()
 		var all sync.WaitGroup
-		all.Go(func() { send(1, 600_000, say) })
-		all.Go(func() { send(2, 600_000, say) })
+		all.Go(func() { send(1, 600_000, nil) })
+		all.Go(func() { send(2, 600_000, nil) })
 		path := filepath.Join(t.TempDir(), "worker-result")
 		writeFile(t, path, pattern(8_000_000))
 		workerStarted := time.Now()
@@ -88,20 +85,24 @@ func TestQuietSharesOneRateUntilItEnds(t *testing.T) {
 		if took := time.Since(started); took < 1100*time.Millisecond {
 			t.Errorf("1.2 MB took %v at 1 MB/s", took)
 		}
-		if len(said) != 1 || !strings.Contains(said[0], "share 1 MB/s") {
-			t.Errorf("said %q, want one line with the rate", said)
-		}
 
+		// The notice counts waiting in one upload body. The two short
+		// uploads can share the rate without either waiting a full second.
+		var said []string
 		finished := make(chan struct{})
 		go func() {
 			defer close(finished)
-			send(3, 30_000_000, nil)
+			send(3, 30_000_000, func(s string) { said = append(said, s) })
 		}()
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(quietNotice + 500*time.Millisecond)
+		synctest.Wait()
 		select {
 		case <-finished:
 			t.Fatal("the upload finished while the quiet request was active")
 		default:
+		}
+		if len(said) != 1 || !strings.Contains(said[0], "share 1 MB/s") {
+			t.Errorf("said %q, want one line with the rate", said)
 		}
 		if err := SetQuiet(Quiet{}); err != nil {
 			t.Fatal(err)

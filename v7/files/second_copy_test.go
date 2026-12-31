@@ -20,28 +20,20 @@ import (
 	"mycelium/v7/contract"
 )
 
-// copyIndex is an inventory that follows the store, with live checkpoints
-// and removals still owed.
+// copyIndex is an inventory that follows the store and tracks live checkpoints.
 type copyIndex struct {
 	coldInventory
 	live []contract.FileRef
-	owed map[string]bool
 }
 
 func (i *copyIndex) LiveCheckpoints() ([]contract.FileRef, error) { return i.live, nil }
-func (i *copyIndex) ReclaimPending(sha string) (bool, error)      { return i.owed[sha], nil }
 
 func secondCopies(t *testing.T) (*Store, *ColdTier, *copyIndex, *contract.FakeClock) {
 	t.Helper()
 	s, c, _, clock := coldFixture(t)
-	index := &copyIndex{owed: map[string]bool{}}
+	index := &copyIndex{}
 	c.index = index
-	s.stored = func(ref contract.FileRef) error {
-		if _, ok, _ := index.IndexedFile(ref.SHA256); !ok {
-			index.coldInventory = append(index.coldInventory, ref)
-		}
-		return nil
-	}
+	s.stored = index.store
 	return s, c, index, clock
 }
 
@@ -83,6 +75,44 @@ func counts(t *testing.T, c *ColdTier) contract.FileCopyCounts {
 		t.Fatalf("no counts in %+v", h)
 	}
 	return *h.Counts
+}
+
+func TestCopyHealthReportsOverdueComparisons(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	clock.Advance(2 * scanEvery)
+	if got := c.Health(); got.State != "waiting" || !strings.Contains(got.Reason, "comparison is overdue") || got.Counts != nil {
+		t.Errorf("health without a first comparison = %+v", got)
+	}
+	store(t, s, "result")
+	copyAll(t, c)
+	clock.Advance(2*scanEvery - time.Nanosecond)
+	if got := c.Health(); got.State != "ready" {
+		t.Fatalf("health before the deadline = %+v", got)
+	}
+	clock.Advance(time.Nanosecond)
+	if got := c.Health(); got.State != "waiting" || !strings.Contains(got.Reason, "comparison is overdue") ||
+		got.Counts == nil || got.Counts.Files != 1 {
+		t.Errorf("health after two missed comparisons = %+v", got)
+	}
+
+	// Fail a share listing without losing the previously copied file.
+	broken := filepath.Join(c.path, "blobs", "zz")
+	if err := os.WriteFile(broken, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copyAll(t, c)
+	if got := c.Health(); got.State != "waiting" || !strings.Contains(got.Reason, "comparison is overdue") ||
+		!strings.Contains(got.Reason, "some files could not be read") {
+		t.Errorf("partial comparison health = %+v", got)
+	}
+	if err := os.Remove(broken); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(scanEvery)
+	copyAll(t, c)
+	if got := c.Health(); got.State != "ready" || got.Reason != "" {
+		t.Fatalf("health after comparison resumed = %+v", got)
+	}
 }
 
 func TestEveryFileGetsASecondCopyWithoutDiskPressure(t *testing.T) {
@@ -274,10 +304,11 @@ func TestBrokenFoldersDoNotStopTheRest(t *testing.T) {
 // and the file is repaired once it can be.
 func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 	const good, damaged = "accepted bytes", "acCepted bytes"
-	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too", "found by a checkpoint check"} {
+	for _, stop := range []string{"restart", "pause", "share error", "share at its floor", "local file bad too"} {
 		t.Run(stop, func(t *testing.T) {
 			s, c, index, clock := secondCopies(t)
 			ref := store(t, s, good)
+			index.coldInventory.live = []contract.FileRef{ref}
 			copyAll(t, c)
 			path := blobPath(c.path, ref.SHA256)
 			info, err := os.Stat(path)
@@ -322,20 +353,12 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 				}
 				return disk(root)
 			}
-			switch stop {
-			case "local file bad too":
+			if stop == "local file bad too" {
 				writeFile(t, s.blobPath(ref.SHA256), []byte(damaged))
-			case "found by a checkpoint check":
-				if err := os.Remove(s.blobPath(ref.SHA256)); err != nil {
-					t.Fatal(err)
-				}
-				if ok, err := s.VerifyCheckpoint(ctx, ref); ok || err == nil {
-					t.Fatalf("a damaged checkpoint passed: %v, %v", ok, err)
-				}
 			}
 			forceCold(s)
 			_, _ = c.pass(ctx, func() bool { return paused })
-			if !stopped && stop != "found by a checkpoint check" {
+			if !stopped {
 				t.Fatal("no repair began")
 			}
 			if stop != "restart" {
@@ -378,10 +401,6 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 				if n.NoCopy != 1 || n.Unreadable != 1 {
 					t.Fatalf("no good copy is left: %+v", n)
 				}
-			case "found by a checkpoint check":
-				if n.NoCopy != 1 {
-					t.Fatalf("no good copy is left: %+v", n)
-				}
 			default:
 				if string(got) != good || n != (contract.FileCopyCounts{Files: 1}) || c.Health().State != "ready" {
 					t.Fatalf("not repaired: %q %+v %+v", got, c.Health(), n)
@@ -414,7 +433,7 @@ func TestFoundCopiesCountOnceReadBack(t *testing.T) {
 	s, c, index, _ := secondCopies(t)
 	fine, rotten := store(t, s, "fine"), store(t, s, "good bytes")
 	lost := refOf([]byte("only here"))
-	index.coldInventory = append(index.coldInventory, lost)
+	index.store(lost)
 	writeFile(t, blobPath(c.path, fine.SHA256), []byte("fine"))
 	writeFile(t, blobPath(c.path, rotten.SHA256), []byte("GOOD bytes"))
 	writeFile(t, blobPath(c.path, lost.SHA256), []byte("ONLY here"))
@@ -460,16 +479,18 @@ func TestFoundCopiesCountOnceReadBack(t *testing.T) {
 // Reading old copies back can take days, so a new file must not wait for
 // even one of them.
 func TestNewFilesGoBeforeReadingOldOnesBack(t *testing.T) {
-	s, c, _, clock := secondCopies(t)
+	s, c, index, clock := secondCopies(t)
 	s.disk = roomy
 	c.disk = func(*os.Root) (uint64, uint64, error) { return 1 << 40, 1 << 41, nil }
 	old := store(t, s, strings.Repeat("o", 4*mib))
+	index.coldInventory.live = []contract.FileRef{old}
 	writeFile(t, blobPath(c.path, old.SHA256), []byte(strings.Repeat("o", 4*mib)))
 	var fresh contract.FileRef
 	var armed bool
 	c.clock = landingClock{clock, &armed, func() {
 		clock.Advance(scanEvery) // the next scan is due as well
 		fresh = store(t, s, "new result")
+		index.coldInventory.live = append(index.coldInventory.live, fresh)
 	}}
 	verify := c.verify
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
@@ -568,8 +589,9 @@ func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
 }
 
 func TestDetachedShareNeverUnlinksLocalFiles(t *testing.T) {
-	s, c, _, clock := secondCopies(t)
+	s, c, index, clock := secondCopies(t)
 	ref := store(t, s, "must stay local")
+	index.coldInventory.live = []contract.FileRef{ref}
 	copyAll(t, c)
 	forceCold(s)
 	clock.Advance(coldMinAge)
@@ -613,9 +635,6 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	kept := refOf([]byte("stored after the backup"))
 	writeFile(t, blobPath(c.path, kept.SHA256), []byte("stored after the backup"))
 	writeFile(t, s.gonePath(kept.SHA256), nil) // it had expired once before
-	owed := refOf([]byte("expired, removal owed"))
-	writeFile(t, blobPath(c.path, owed.SHA256), []byte("expired, removal owed"))
-	index.owed[owed.SHA256] = true
 	damaged := refOf([]byte("whole"))
 	writeFile(t, blobPath(c.path, damaged.SHA256), []byte("hole"))
 	// A file too big for the share waits, and a queue without a leader
@@ -648,13 +667,12 @@ func TestUnindexedSharedFilesAreAdopted(t *testing.T) {
 	if err := s.Remove(t.Context(), big); err != nil {
 		t.Fatal(err)
 	}
-	index.coldInventory = slices.DeleteFunc(index.coldInventory, func(ref contract.FileRef) bool { return ref == big })
+	index.mu.Lock()
+	index.refs = slices.DeleteFunc(index.refs, func(ref contract.FileRef) bool { return ref == big })
+	index.mu.Unlock()
 	readBlob(t, s, kept, "stored after the backup")
-	if len(index.coldInventory) != 1 || index.coldInventory[0] != kept {
-		t.Fatalf("indexed %+v, want only %+v", index.coldInventory, kept)
-	}
-	if _, err := os.Stat(blobPath(c.path, owed.SHA256)); err != nil {
-		t.Fatalf("adoption touched a file whose removal is owed: %v", err)
+	if refs, _ := index.OldestFiles(); len(refs) != 1 || refs[0] != kept {
+		t.Fatalf("indexed %+v, want only %+v", refs, kept)
 	}
 	if _, err := os.Stat(blobPath(c.path, damaged.SHA256)); !missing(err) {
 		t.Fatalf("a damaged file no row names stayed forever: %v", err)
@@ -764,7 +782,7 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 	if root := os.Getenv("MYCE_TEST_COPY_ROOT"); root != "" {
 		index := &copyIndex{}
 		for i := range files {
-			index.coldInventory = append(index.coldInventory, refOf(killFile(i, size)))
+			index.store(refOf(killFile(i, size)))
 		}
 		s, err := OpenStore(filepath.Join(root, "hot"), 1)
 		if err != nil {
@@ -946,11 +964,12 @@ func TestNewFilesDoNotHoldBackTheScan(t *testing.T) {
 		if more > 0 { // another file lands while each is copied
 			more--
 			clock.Advance(scanEvery / 2)
-			store(t, s, fmt.Sprint("new ", more))
+			ref := store(t, s, fmt.Sprint("new ", more))
+			index.coldInventory.live = append(index.coldInventory.live, ref)
 		}
 		return flush(root, path)
 	}
-	store(t, s, "first")
+	index.coldInventory.live = []contract.FileRef{store(t, s, "first")}
 	copyAll(t, c)
 	if n := counts(t, c); scans != 1 || n.Files != 4 || n.OneCopy != 0 {
 		t.Fatalf("want one scan in an hour and a half of copying, and every file copied: %d scans, %+v", scans, n)
@@ -960,8 +979,9 @@ func TestNewFilesDoNotHoldBackTheScan(t *testing.T) {
 // A machine that helps the queue out gives up what it may not keep, with room
 // to spare, once the share has it.
 func TestVisitingFilesLeaveOnceTheShareHasThem(t *testing.T) {
-	s, c, _, clock := secondCopies(t)
+	s, c, index, clock := secondCopies(t)
 	may, mayNot := store(t, s, "may stay"), store(t, s, "someone's private work")
+	index.coldInventory.live = []contract.FileRef{may, mayNot}
 	c.Visited(func() (map[string]bool, error) { return map[string]bool{mayNot.SHA256: true}, nil })
 	copyAll(t, c)
 	assertHot(t, s, mayNot, true)
@@ -1016,6 +1036,40 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 			}
 		})
 	}
+	t.Run("slow write followed by a pacing rest", func(t *testing.T) {
+		s, c, _, clock := secondCopies(t)
+		s.disk = roomy
+		old := store(t, s, "aged result")
+		copyAll(t, c)
+		clock.Advance(coldMinAge)
+		root, err := c.openShare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		start := clock.Now()
+		ctx := t.Context()
+		copyTurn := newTurn(ctx, advancingCopyClock{clock}, nil, c.background(ctx, root, noPause, always))
+		defer copyTurn.end()
+		const slowWrite = 75 * time.Second
+		copyTurn.work(func() {
+			clock.Advance(slowWrite)
+			forceCold(s)
+		})
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+			if ref == old && clock.Now().Sub(start) != slowWrite {
+				t.Errorf("reclamation waited for the copy's rest: %v", clock.Now().Sub(start))
+			}
+			return verify(root, path, ref, ctx, step)
+		}
+		if err := copyTurn.rest(); err != nil {
+			t.Fatal(err)
+		}
+		assertHot(t, s, old, false)
+		readBlob(t, s, old, "aged result")
+	})
 	t.Run("slow and busy candidates", func(t *testing.T) {
 		s, c, _, clock := secondCopies(t)
 		s.disk = roomy
@@ -1159,4 +1213,370 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 	}
 	t.Run("replacement during read-back", func(t *testing.T) { replacement(t, false) })
 	t.Run("replacement on every read-back", func(t *testing.T) { replacement(t, true) })
+}
+
+func TestMakeRoomDuringReadBackRest(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	old := store(t, s, "aged result")
+	checking := store(t, s, strings.Repeat("x", 2*mib))
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.clock = advancingCopyClock{clock}
+	root, err := c.openShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	start := clock.Now()
+	const slowRead = 75 * time.Second
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if ref == checking && step != nil {
+			step.work(func() {
+				clock.Advance(slowRead)
+				forceCold(s)
+			})
+		}
+		if ref == old && clock.Now().Sub(start) != slowRead {
+			t.Errorf("room check waited until %v, want %v", clock.Now().Sub(start), slowRead)
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	if err := c.readBack(t.Context(), root, blobFile(checking), noPause); err != nil {
+		t.Fatal(err)
+	}
+	assertHot(t, s, old, false)
+	readBlob(t, s, old, "aged result")
+}
+
+func TestLongDemotionLetsNewCheckpointReplicate(t *testing.T) {
+	for _, large := range []bool{true, false} {
+		t.Run(fmt.Sprintf("one_large_file=%t", large), func(t *testing.T) {
+			checkLongDemotion(t, large)
+		})
+	}
+}
+
+func TestTimedDemotionUnderPressureFinishesOldestRead(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	old := store(t, s, strings.Repeat("x", 2*mib))
+	larger := store(t, s, strings.Repeat("y", 3*mib))
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.clock = advancingCopyClock{clock}
+	s.disk = func(string) (uint64, uint64, error) { return 99e9, 1800e9, nil }
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if ref != old || step != nil {
+			t.Fatalf("timed pressure should finish the oldest read without comfort pacing: %v", ref)
+		}
+		clock.Advance(75 * time.Second)
+		return verify(root, path, ref, ctx, step)
+	}
+	n, _, err := c.demote(t.Context(), noPause, clock.Now().Add(time.Minute), false)
+	if n != 1 || err != nil {
+		t.Fatalf("demotion after copy deadline = %d, %v", n, err)
+	}
+	assertHot(t, s, old, false)
+	assertHot(t, s, larger, true)
+}
+
+func checkLongDemotion(t *testing.T, large bool) {
+	s, c, index, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	size := 10
+	if large {
+		size = 2 * mib
+	}
+	old := store(t, s, strings.Repeat("x", size))
+	var next contract.FileRef
+	if !large {
+		next = store(t, s, "next")
+		store(t, s, "last")
+	}
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.clock = advancingCopyClock{clock}
+	comfortDisk := func(string) (uint64, uint64, error) { return 200e9, 1800e9, nil }
+	s.disk = comfortDisk
+
+	var save contract.FileRef
+	copiedBetweenReads := false
+	flush := c.flush
+	c.flush = func(root *os.Root, path string) error {
+		if save.SHA256 != "" && path == blobFile(save).path() {
+			assertHot(t, s, old, false)
+			if !large {
+				assertHot(t, s, next, true)
+			}
+			copiedBetweenReads = true
+		}
+		return flush(root, path)
+	}
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if ref == old {
+			step.work(func() {
+				s.disk = roomy
+				store(t, s, "new ordinary result")
+				save = store(t, s, "new live checkpoint")
+				index.live = []contract.FileRef{save}
+				s.disk = comfortDisk
+				clock.Advance(75 * time.Second)
+			})
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	copyAll(t, c)
+	if !copiedBetweenReads || !c.copies.get(save.SHA256).coldGood() {
+		t.Fatal("long demotion held up copying the new checkpoint")
+	}
+	assertHot(t, s, old, false)
+}
+
+func TestComfortDemotionLeavesNASPreparationToReplication(t *testing.T) {
+	s, c, index, _ := secondCopies(t)
+	s.disk = func(string) (uint64, uint64, error) { return 200e9, 1800e9, nil }
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	old := store(t, s, strings.Repeat("x", 2*mib))
+	runCold(t, c, 0)
+	if c.copies.get(old.SHA256).cold != nil {
+		t.Fatal("comfort cleanup started a transfer for a file with no NAS copy")
+	}
+	save := store(t, s, "new live checkpoint")
+	index.live = []contract.FileRef{save}
+	flush := c.flush
+	c.flush = func(root *os.Root, path string) error {
+		if path == blobFile(old).path() && !c.copies.get(save.SHA256).coldGood() {
+			t.Fatal("old copy blocked fresh checkpoint replication")
+		}
+		return flush(root, path)
+	}
+	copyAll(t, c)
+	assertHot(t, s, old, true)
+}
+
+func TestComfortCopyMakesRoomForRefusedUpload(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	old := store(t, s, "old duplicate")
+	large := store(t, s, strings.Repeat("x", 2*mib))
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.clock = advancingCopyClock{clock}
+	const free = 200e9
+	s.disk = func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(s.blobPath(old.SHA256)); missing(err) {
+			return free + uint64(old.SizeBytes), 1800e9, nil
+		}
+		return free, 1800e9, nil
+	}
+	var save contract.FileRef
+	c.disk = func(*os.Root) (uint64, uint64, error) {
+		var refusal *contract.APIError
+		if err := s.admitRequest(free-s.floor+1, "upload"); !errors.As(err, &refusal) ||
+			refusal.Code != contract.CodeFileStoreCapacity || s.Demand() == 0 {
+			t.Fatalf("could not create upload pressure: %v", err)
+		}
+		return roomy("")
+	}
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if ref == large && save.SHA256 == "" {
+			step.work(func() {
+				save = store(t, s, strings.Repeat("s", 2*mib))
+				index.live = []contract.FileRef{save}
+				clock.Advance(75 * time.Second)
+			})
+			c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	sawSave := false
+	flush := c.flush
+	c.flush = func(root *os.Root, path string) error {
+		if save.SHA256 != "" && path == blobFile(save).path() {
+			assertHot(t, s, old, false)
+			assertHot(t, s, large, false)
+			sawSave = true
+		}
+		return flush(root, path)
+	}
+	copyAll(t, c)
+	if !sawSave {
+		t.Fatal("comfort verification did not start checkpoint replication")
+	}
+}
+
+func TestComfortYieldsToNASRetryAndScan(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	first := store(t, s, strings.Repeat("x", 2*mib))
+	next := store(t, s, "second duplicate")
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.copies.nextScan = clock.Now().Add(30 * time.Second)
+	scanDue := c.copies.nextScan
+	s.disk = func(string) (uint64, uint64, error) { return 200e9, 1800e9, nil }
+	save := store(t, s, "new live checkpoint")
+	index.live = []contract.FileRef{save}
+	c.disk = func(*os.Root) (uint64, uint64, error) { return 0, 1800e9, nil }
+	verify := c.verify
+	sawNext := false
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		switch ref {
+		case first:
+			if c.copies.floor == nil || c.copies.get(save.SHA256).coldGood() {
+				t.Fatal("first replication attempt did not hit the NAS floor")
+			}
+			c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+			clock.Advance(75 * time.Second)
+		case next:
+			if !c.copies.nextScan.After(scanDue) || !c.copies.get(save.SHA256).coldGood() {
+				t.Fatal("routine cleanup started another read before the scan and checkpoint retry")
+			}
+			sawNext = true
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	copyAll(t, c)
+	if !sawNext {
+		t.Fatal("comfort cleanup did not resume after the retry and scan")
+	}
+}
+
+func TestRoutineDemotionYieldsToProductionButPressureContinues(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	large := store(t, s, strings.Repeat("x", 4*mib))
+	small := store(t, s, "second checked duplicate")
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.clock = advancingCopyClock{clock}
+	verify := c.verify
+	var interrupted bool
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if step == nil || ref != large || index.production {
+			t.Fatal("expected the largest routine read to start before production")
+		}
+		between := step.between
+		step.between = func() error {
+			index.production = true
+			return between()
+		}
+		err := verify(root, path, ref, ctx, step)
+		interrupted = errors.Is(err, errColdPaused)
+		return err
+	}
+	runCold(t, c, 0)
+	if !interrupted {
+		t.Fatal("routine read did not yield when production began")
+	}
+	assertHot(t, s, large, true)
+	assertHot(t, s, small, true)
+	runCold(t, c, 0) // guard stays on while production is active
+
+	// Real disk pressure needs only the oldest file. The next routine
+	// candidate must wait until the production attempt ends.
+	s.disk = func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(s.blobPath(large.SHA256)); missing(err) {
+			return 900, 1000, nil
+		}
+		return 50, 1000, nil
+	}
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if !index.production || step != nil {
+			t.Fatal("expected pressure cleanup during production")
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	runCold(t, c, 1)
+	assertHot(t, s, large, false)
+	assertHot(t, s, small, true)
+
+	index.production = false
+	c.verify = verify
+	runCold(t, c, 1)
+	assertHot(t, s, small, false)
+}
+
+func TestPressureInterruptsComfortRead(t *testing.T) {
+	for _, largeOldest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active_blob_is_oldest=%t", largeOldest), func(t *testing.T) {
+			s, c, _, clock := secondCopies(t)
+			s.disk = roomy
+			c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+			var large, small contract.FileRef
+			if largeOldest {
+				large = store(t, s, strings.Repeat("x", 2*mib))
+				small = store(t, s, "small duplicate")
+			} else {
+				small = store(t, s, "small duplicate")
+				large = store(t, s, strings.Repeat("x", 2*mib))
+			}
+			old := small
+			if largeOldest {
+				old = large
+			}
+			copyAll(t, c)
+			clock.Advance(coldMinAge)
+			c.clock = advancingCopyClock{clock}
+			const free = 200e9
+			s.disk = func(string) (uint64, uint64, error) {
+				if _, err := os.Stat(s.blobPath(old.SHA256)); missing(err) {
+					return free + uint64(old.SizeBytes), 1800e9, nil
+				}
+				return free, 1800e9, nil
+			}
+			verify := c.verify
+			var readingComfort, interrupted, readForPressure bool
+			c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+				if readingComfort {
+					t.Fatal("pressure entered while the routine file was open for verification")
+				}
+				if step == nil {
+					if !interrupted || ref != old {
+						t.Fatalf("pressure read %v before the routine read stopped", ref)
+					}
+					readForPressure = true
+					return verify(root, path, ref, ctx, step)
+				}
+				if ref != large {
+					t.Fatalf("routine cleanup did not start with the largest file: %v", ref)
+				}
+				readingComfort = true
+				defer func() { readingComfort = false }()
+				var refusal *contract.APIError
+				if err := s.admitRequest(free-s.floor+1, "upload"); !errors.As(err, &refusal) ||
+					refusal.Code != contract.CodeFileStoreCapacity {
+					t.Fatalf("could not create upload pressure: %v", err)
+				}
+				err := verify(root, path, ref, ctx, step)
+				interrupted = errors.Is(err, errColdPressure)
+				return err
+			}
+			root, err := c.openShare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			if _, err := c.makeRoom(t.Context(), root, noPause, time.Time{}, true); err != nil {
+				t.Fatal(err)
+			}
+			if !readForPressure {
+				t.Fatal("pressure did not take over before returning")
+			}
+			assertHot(t, s, small, largeOldest)
+			assertHot(t, s, large, !largeOldest)
+		})
+	}
 }

@@ -40,6 +40,12 @@ attempt folders; no shared mount is required. The store is **not a backup**.
 - **Model snapshots:** `model_snapshots` names a hub `repo` and full
   40-character `revision`. The assigned worker downloads, verifies and caches
   it, shared between jobs on that host; hosts that hold it are preferred.
+  A short interruption is retried within staging. The worker resumes at its
+  locally saved offset when the hub supports ranges. A worker with a cold
+  cache checks the pinned revision anonymously and can fetch the selected
+  public files from another worker. If the hub delivers bytes faster in a
+  small comparison or the peer disconnects, the worker continues from its
+  saved offset at the hub.
   Gated repositories need the worker-local secret `hf_token`. Errors:
   `model_snapshot_revision`, `model_snapshot_access`, `model_snapshot_mismatch`.
 
@@ -105,23 +111,15 @@ advanced:
   keep_on_failure: [run.log, {path: junit.xml, format: pytest-junit}]
 ```
 
-Each path is one regular file in the work folder; a folder, symlink or missing
-file is skipped. A failed attempt publishes these as `kept/NAME`; fetch them
-with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
-`format` is optional and recorded with the file.
-
-r6.77's `advanced.diagnostics` fails adapter validation (`adapter_invalid`).
-Move each `diagnostics.reports` entry into `advanced.keep_on_failure`
-unchanged. A wire spec's top-level `diagnostics.reports` is still accepted and
-folded into `keep_on_failure` at submit.
-
-## Outputs come back through the queue
-
-Fetch outputs with `myce result` (or `--out DIR`).
+Each path is one regular file in the work folder. Missing files are optional.
+If a declared path cannot be read, reaches a symlink or folder, or cannot
+be uploaded, the failure names that path and explains why. Fetch published
+reports with `myce result JOB_ID --attempt N --out DIR`. The job stays failed
+with its original exit code. `format` is optional and recorded with the file.
 
 ### Moving extensions and stages off NAS paths
 
-Two older paths remain until their consumers switch (MY-73): an API spec's
+Two older paths remain until their consumers switch: an API spec's
 `inputs` mapping names to NAS paths without a digest, and extension jobs or
 `after:` stages whose results Mycelium writes to NAS folders because they have
 no uploaded input. Status shows finding `nas_path_files` on such a job. To
@@ -162,7 +160,7 @@ lists are derived data: cache and queue still hold only whole files, and the
 whole file's SHA-256 decides. If it fails, the download starts again and
 reads every byte.
 
-On v8 workers, staging an individual cached file or retaining it for
+Staging an individual cached file or retaining it for
 the queue checks its full SHA-256 again, including after restart. Jobs
 on one worker share a download on a miss. If a file is damaged, the
 worker tries a verified local copy before downloading it again. A read
@@ -182,10 +180,21 @@ the queue store's bytes in and out, and cache hits and misses.
 
 ## Two kept copies, with or without a NAS
 
-A file the queue's index references is safe when two machines that share
-no host keep it. The queue's own store is one. The other is a worker that lends storage
-(`--storage-gb`) and serves peers. No NAS is needed, and a fleet of one
-machine works at one copy.
+With a mounted queue file store, the NAS keeps the second copy. The queue
+can release a legacy worker copy when its local copy still exists and the
+background copy process verified the NAS copy. If the mount changes after
+verification, the next comparison can restore the NAS copy from the
+queue's disk. A designated storage worker can also hold a copy, including
+when a storage policy requires a copy to move during a NAS outage.
+
+When the queue disk needs room, the cold tier rechecks the NAS copy
+immediately before removing the queue's local copy. This can leave the
+NAS as the only copy, including after a worker released its copy earlier.
+
+Without a NAS, the queue's own store and another machine can keep two
+independent copies. Set both `--storage-role storage` and `--storage-gb`
+on a worker to offer space there, or lend a separate storage disk.
+A fleet of one machine works at one copy.
 
 Each worker's cache has two kinds of file. Cache files can be evicted. Kept
 files never are: a kept file is a name in `kept/` beside the cache, usually
@@ -197,20 +206,20 @@ in its answer to the worker's holdings report:
   verifies it and syncs it before reporting it kept.
 - **drop** removes the kept name. The bytes stay as an ordinary cache entry.
 
-The queue picks the machine for a copy in this order: machines installed
-with `--storage-role storage`, then machines whose cache already has the
-bytes, then the most room left in the reservation. A worker copies each
-result into its cache before uploading it, so the second copy of a result is
-normally its producer's and nothing is sent for it. A job succeeds on the
-one verified copy in the queue's store, as before.
+Among eligible keepers, the queue prefers the machine that would resume
+the job, then a designated storage machine, then one that already has the
+bytes, then the most room left in the reservation. A worker that offers to
+keep files can cache a result before uploading it, so keeping it there
+requires no transfer. A job can succeed with one verified copy in the
+queue's store.
 
 When a holder stops reporting, its copies stop counting and the queue asks
 another machine to keep the file, fetched from the survivor. A holder that
 comes back reports its kept files again, and the queue drops the extra copy.
-A copy is always added before one is removed, and a machine is told to drop
-a file only while two other machines on different hosts report it kept, or
-after retention has removed the file. A worker whose kept files leave no
-room for a job's write has them moved to another machine first.
+A copy is added before one is removed. A worker can release a redundant
+copy when two independent copies remain, or after retention removes the
+file. A worker whose kept files leave no room for a job's write has them
+moved to another machine when needed.
 
 A copy counts only at the file's own size, which the queue's index or its
 store gives. Reports are numbered within a worker's session, and one that
@@ -265,7 +274,8 @@ entry shows what it keeps, its room and whether it is marked as storage.
 Finished jobs' files are kept for 72 hours, then return `result_expired`. An upload nothing references,
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
-waits. The queue store has no size of its own; it refuses a new upload with HTTP 507
+waits. A discarded save can free its files early once no live or retained job
+needs those bytes. The queue store has no size of its own; it refuses a new upload with HTTP 507
 `file_store_capacity` when the write and existing reservations cannot fit
 above the disk floor. The floor depends on the size and operating system of
 the queue's disk. The queue can ask its worker on that volume to reclaim
@@ -367,7 +377,7 @@ there as on any other machine.
 
 The kept environments, with the Python that `uv` installed for them, take at
 most a fifth of what would be free without them. That is measured from a quarter
-above the disk floor: from 50 GiB on a Mac, whose floor is 40. When there is less,
+above the disk floor: from 62.5 GB on a Mac, whose floor is 50 GB. When there is less,
 those that save the least build time for their size go first, and at that line none
 is left. The worker checks this after each job and with its disk readings, and
 removes them only while it is in contact with the queue. A local cache trim removes
@@ -408,9 +418,14 @@ if checkpoint.due():
         save_training_state(folder)
 ```
 
-Saves land on local disk. The worker uploads each generation to the queue's
-store and acknowledges a save only after the queue has verified it there. A
-queue with a NAS then copies every file it stores to the NAS, unfinished jobs'
+Saves land on local disk. The worker uploads the newest generation it sees and
+acknowledges it only after the queue has verified its files. Mycelium keeps only
+the newest accepted save for a job. Put finished results in declared `outputs`.
+If a save upload was still pending at exit and did not finish, job status,
+the completion message and the job log say how much reached storage and which
+save the worker could confirm was kept.
+
+A queue with a NAS copies every file it stores to the NAS, unfinished jobs'
 newest checkpoints first ([setup](operations.md#keep-a-second-copy-on-a-nas)).
 A later attempt gets its checkpoint from the queue, which reads whichever copy
 it has. If the queue's disk is lost, the hourly database backup and the NAS
@@ -471,7 +486,7 @@ advanced:
         result_check: restore-orders
 ```
 
-In v8, list each tested target once. Include both the writer and reader.
+List each tested target once. Include both the writer and reader.
 Use `none` for installed tools, the frozen recipe key for a project lock,
 or `qualified` for an extension. A changed key requires a new restore test.
 Use short lowercase identifiers for the format, result contract and checks.

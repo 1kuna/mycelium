@@ -1342,7 +1342,7 @@ class QualificationTests(unittest.TestCase):
         points = record["report"]["curves"]
         training = list(training_samples({recipe: record}))
         self.assertEqual(len({r["route"] for r in training}), 6)
-        self.assertFalse(replay(training, [])["passed"])
+        self.assertTrue(all(group["completed"] == 0 for group in replay(training, [])["groups"].values()))
 
         def point(n, width):
             return measured(points, mode="warm", replicas=n, competitor=False, occupancy=width, workload="long")
@@ -1691,8 +1691,9 @@ class QualificationTests(unittest.TestCase):
                     result = dict(output_tokens=output, elapsed_us=dict(a=base+950+10*output, b=base+20*output))
                     turns.append((arrival, result))
         score = replay(training, turns)
-        self.assertTrue(score["passed"])
+        self.assertEqual(set(score), {"groups"})
         for group in score["groups"].values():
+            self.assertNotIn("passed", group)
             self.assertEqual((group["completed"], group["wins"], group["known_length_wins"]), (20, 10, 20))
             self.assertEqual(group["known_length_errors"]["p90"], 0)
         for invalid in (float("nan"), float("inf")):
@@ -1707,7 +1708,7 @@ class QualificationTests(unittest.TestCase):
             with patch.dict(turns[0][1], output_tokens=invalid), self.assertRaisesRegex(ValueError, "output"):
                 replay(training, turns)
         # The predicted completion for A remains accurate while B finishes much earlier.
-        for factor, expected in ((None, False), (1 / 3, False), (.99, True)):
+        for factor in (None, 1 / 3, .99):
             paired = []
             for arrival, result in turns:
                 elapsed = result["elapsed_us"]["a"]
@@ -1716,26 +1717,26 @@ class QualificationTests(unittest.TestCase):
                     actual["b"] = round(elapsed * factor)
                 paired.append((arrival, dict(result, elapsed_us=actual)))
             score = replay(training, paired)
-            self.assertEqual(score["passed"], expected)
             group = score["groups"]["short_solo"]
             self.assertEqual(group["wins"], 0)
             self.assertEqual(group["paired"], 20 if factor else 0)
             if factor == 1 / 3:
                 self.assertAlmostEqual(group["route_regret"]["median"], 2, places=2)
         paired[0][1]["elapsed_us"].pop("b")
-        self.assertFalse(replay(training, paired)["passed"])
-        self.assertFalse(replay(training, turns[:-1])["passed"])
+        self.assertEqual(replay(training, paired)["groups"]["short_solo"]["paired"], 19)
+        sparse = replay(training, turns[-1:])["groups"]["long_shared"]
+        self.assertEqual((sparse["completed"], sparse["paired"]), (1, 1))
+        self.assertNotIn("passed", sparse)
         with self.assertRaisesRegex(ValueError, "overlaps"):
             replay(training, turns + turns[:1])
         slow = [dict(t, prefill_us=t["prefill_us"]*3, decode_us=t["decode_us"]*3) for t in training]
-        self.assertFalse(replay(slow, turns)["passed"])
+        self.assertGreater(replay(slow, turns)["groups"]["short_solo"]["errors"]["median"], .20)
         for arrival, result in turns[:3]:
             result["elapsed_us"] = {}
         score = replay(training, turns)
-        self.assertFalse(score["passed"])
         self.assertEqual(score["groups"]["short_solo"]["errors"]["p90"], float("inf"))
-        self.assertTrue(score["groups"]["long_shared"]["passed"])
-        self.assertFalse(replay(training[:-1], turns)["groups"]["long_shared"]["passed"])
+        self.assertLess(score["groups"]["long_shared"]["errors"]["p90"], .40)
+        self.assertEqual(replay(training[:-1], turns)["groups"]["long_shared"]["errors"]["p90"], float("inf"))
 
     def test_replay_interpolates_between_measured_lengths(self):
         from mycelium.performance import replay
@@ -1890,6 +1891,27 @@ class QualificationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_load_time_keeps_fractional_grant_across_year_boundary(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        client = self.one_worker()
+        running = client.get.side_effect
+        client.get.side_effect = lambda job: dict(
+            running(job), assigned_at="2026-12-31T19:00:00.750000001-05:00",
+        )
+        # 2027-01-01T00:00:01.25Z, half a second after grant.
+        with self.gateway(client, keys={"set": ["engine"]}, clock=lambda: 1798761601.25) as pool:
+            pool.loading["engine"] = time.monotonic() - 2
+            app = web.Application()
+            app.router.add_get("/replica/{job}/{attempt}", pool.connect)
+            async with TestClient(TestServer(app)) as http:
+                async with http.ws_connect("/replica/engine/1", headers={
+                    "Authorization": "Bearer " + pool.state.relay_key,
+                }):
+                    self.assertEqual(pool.state.reload_ms["engine"], 500)
+                    self.assertEqual(pool.state.cold_ms, 500)
+
     async def test_relay_reports_one_outage_and_its_recovery(self):
         errors = io.StringIO()
         await self.relay_outage(errors)
@@ -2093,6 +2115,16 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         client.get.side_effect = lambda job: dict(id=job, state="running", attempt=1, memory_attempts=[attempt])
         return client
 
+    @contextlib.contextmanager
+    def gateway(self, client, *, keys=None, slots=1, **options):
+        from mycelium.serving import Gateway, PoolState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = PoolState(Path(tmp, "state"), client, "fixture")
+            if keys is not None:
+                state.keys = keys
+            yield Gateway(client, {"project": "fixture"}, "demo", "caller", state, slots, **options)
+
     def test_permanent_journal_migrates_to_on_demand(self):
         from mycelium.serving import PoolState
 
@@ -2115,14 +2147,12 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shutdown_finishes_stream_before_closing_persistent_relay(self):
         from aiohttp.test_utils import TestClient, TestServer
-        from mycelium.serving import Gateway, PoolState
+        from mycelium.serving import PoolState
 
         client = self.one_worker()
         client.submit.return_value = {"fan_out": {"children": ["engine"]}}
         headers = {"Authorization": "Bearer caller"}
-        with tempfile.TemporaryDirectory() as tmp:
-            state = PoolState(Path(tmp, "state"), client, "fixture")
-            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+        with self.gateway(client) as pool:
             app = pool.app()
             async with TestClient(TestServer(app)) as http:
                 async def chat():
@@ -2132,7 +2162,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual((await chat()).status, 503)
                 relay = await http.ws_connect("/replica/engine/1",
-                                              headers={"Authorization": "Bearer " + state.relay_key})
+                                              headers={"Authorization": "Bearer " + pool.state.relay_key})
                 turn = asyncio.create_task(chat())
                 frame = await relay.receive_json()
                 key = frame["id"]
@@ -2153,7 +2183,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await stream.read(), b"\ndata: [DONE]\n\n")
                 await relay.close()
                 await asyncio.wait_for(shutdown, 2)
-                self.assertEqual(PoolState(state.path, client, "fixture").keys, pool.sets)
+                self.assertEqual(PoolState(pool.state.path, client, "fixture").keys, pool.sets)
                 client.cancel_submission.assert_not_called()
 
     async def test_shutdown_bounds_stalled_client_write_by_generation_grace(self):
@@ -2248,7 +2278,6 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_release_waits_for_cancellation_acknowledgement(self):
         from aiohttp.test_utils import TestClient, TestServer
-        from mycelium.serving import Gateway, PoolState
 
         client = self.one_worker()
         loop = asyncio.get_running_loop()
@@ -2262,10 +2291,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
         client.cancel_submission.side_effect = cancel
         headers = {"Authorization": "Bearer caller"}
-        with tempfile.TemporaryDirectory() as tmp:
-            state = PoolState(Path(tmp, "state"), client, "fixture")
-            state.keys = {"old": ["engine"]}
-            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+        with self.gateway(client, keys={"old": ["engine"]}) as pool:
             pool.connected["engine"] = self.replica()
             async with TestClient(TestServer(pool.app())) as http:
                 release = asyncio.create_task(pool.release())
@@ -2487,7 +2513,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_workflow_batches_dispatches_and_drains_after_disconnect(self):
         from aiohttp.test_utils import TestClient, TestServer
-        from mycelium.serving import Gateway, PoolState, WORKFLOW_HEADER
+        from mycelium.serving import WORKFLOW_HEADER
 
         client = self.one_worker()
         client.submit.return_value = {"fan_out": {"children": ["engine"]}}
@@ -2501,9 +2527,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         auth = {"Authorization": "Bearer caller"}
         body = {"model": "demo"}
         path = "/v1/chat/completions"
-        with tempfile.TemporaryDirectory() as tmp:
-            state = PoolState(Path(tmp, "state"), client, "fixture")
-            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 2)
+        with self.gateway(client, slots=2) as pool:
             async with TestClient(TestServer(pool.app())) as http:
                 async def open_scope():
                     response = await http.post("/v1/workflows", headers=auth, json=body)
@@ -2518,8 +2542,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 replies = await asyncio.gather(*(http.post(path, headers=headers, json=body) for _ in range(12)))
                 self.assertTrue(all((r.status, r.headers["Retry-After"]) == (503, "5") for r in replies))
                 client.submit.assert_called_once()
-                relay = await http.ws_connect("/replica/engine/1", headers={"Authorization": "Bearer " + state.relay_key})
-                state.cold_ms = 60_000
+                relay = await http.ws_connect("/replica/engine/1", headers={"Authorization": "Bearer " + pool.state.relay_key})
+                pool.state.cold_ms = 60_000
 
                 # Independent contexts all enter the same relay while it is busy.
                 prompts = [f"request-{i}" for i in range(12)]
@@ -2570,7 +2594,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
     async def test_workflow_cold_load_outlives_the_first_turn_connection(self):
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
-        from mycelium.serving import Gateway, PoolState, WORKFLOW_HEADER
+        from mycelium.serving import WORKFLOW_HEADER
 
         client = self.one_worker()
         ready = asyncio.Event()
@@ -2585,9 +2609,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         client.submit.side_effect = submit
         auth = {"Authorization": "Bearer caller"}
         body = {"model": "demo"}
-        with tempfile.TemporaryDirectory() as tmp:
-            state = PoolState(Path(tmp, "state"), client, "fixture")
-            pool = Gateway(client, {"project": "fixture"}, "demo", "caller", state, 1)
+        with self.gateway(client) as pool:
             app = pool.app()
             disconnected = asyncio.Event()
 

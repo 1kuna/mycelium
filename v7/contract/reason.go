@@ -52,7 +52,7 @@ const (
 	ReasonMachineOff          = "machine_off"         // operator: host or device maintenance / off-limits
 	ReasonCustodyUnconfirmed  = "custody_unconfirmed" // operator: a past reservation lacks exact release evidence
 	ReasonOwnerBusy           = "owner_busy"          // machine_owner: lending off or owner pressure
-	ReasonProjectLimit        = "project_limit"       // policy_owner: project limit or fan-out concurrency
+	ReasonProjectLimit        = "project_limit"       // fan-out concurrency
 	ReasonLaunchFailure       = "launch_failure"      // operator: a launch prerequisite failed on this route
 	ReasonStorageDown         = "storage_unavailable" // operator: a declared NAS root is unreachable
 )
@@ -77,6 +77,8 @@ func ReasonOwner(code string) (Owner, bool) {
 // non-terminal job, produced by the planner (or by core for paused and
 // needs_you), rendered as Hold.
 type Reason struct {
+	Wait WaitEvidence `json:"-" codec:"-"`
+
 	Code          string     `json:"code"`
 	Owner         Owner      `json:"owner"`
 	Clears        string     `json:"clears"`            // the clearing condition, one plain sentence
@@ -85,6 +87,24 @@ type Reason struct {
 	Next          string     `json:"next"`              // the owner's next action
 	Detail        string     `json:"detail,omitempty"`
 	VariantAdvice []string   `json:"variant_advice,omitempty"`
+}
+
+// WaitEvidence accompanies a planner reason in the queue log. Replay computes
+// it from the input, so recordings and job replies omit it.
+type WaitEvidence struct {
+	Kind            string
+	DeferredMachine string
+	DeferredVariant int
+	CPU             *CPUWait
+	Growth          *GrowthWait
+}
+
+type CPUWait struct {
+	Want, Spare, Planned float64 // route charge, admissible spare, and same-pass starts
+}
+
+type GrowthWait struct {
+	Want, Spare, Incoming, Running, Shared int64 // bytes; Spare is before growth
 }
 
 // MaintenanceReason tells the operator which switch clears maintenance, or
@@ -152,6 +172,11 @@ func (r Reason) Hold() *Hold {
 
 // Summary includes the diagnosis and its owner. Next is rendered separately.
 func (h Hold) Summary() string {
+	return h.SummaryAt(time.Now())
+}
+
+// SummaryAt includes a scheduled machine return when it lies after the snapshot.
+func (h Hold) SummaryAt(now time.Time) string {
 	if h.Code == "" {
 		return h.Reason
 	}
@@ -160,8 +185,8 @@ func (h Hold) Summary() string {
 		text += " on " + h.Scope
 	}
 	text += ": " + h.Detail
-	if h.Deadline != nil {
-		text += " (expected to clear by " + h.Deadline.Format(time.RFC3339Nano) + ")"
+	if h.Code == ReasonMachineOff && h.Deadline != nil && h.Deadline.After(now) {
+		text += " (scheduled return " + h.Deadline.Local().Format("2006-01-02 15:04:05 MST -07:00") + ")"
 	}
 	return text
 }

@@ -28,7 +28,6 @@ import (
 // each command under the local runner account and a kernel Job Object.
 type Config struct {
 	StateRoot, Slice        string
-	SetupPermits            int
 	PublicImages            string
 	PrivateWheelCache       string
 	BuildDataRoot           string
@@ -217,7 +216,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	output, err := sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
 		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer, startDeadline: s.StartDeadline,
-	}, func() error {
+	}, windowsBootstrapTimeout, func() error {
 		return s.ReleaseSupervisor(p.custody, nil)
 	})
 	if err != nil {
@@ -227,7 +226,11 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	p.mu.Lock()
 	p.started = time.Now()
 	p.mu.Unlock()
-	go p.watch(proc.Process, output, status, s.Logs)
+	logs := s.Logs
+	if s.DiscardOutput {
+		logs = nil
+	}
+	go p.watch(proc.Process, output, status, logs)
 	return p, nil
 }
 

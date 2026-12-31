@@ -20,6 +20,27 @@ the job's memory, and it is gone when they end. Pass files to another job as out
 Read these paths from the environment. A path built from the working
 directory, such as `./.scratch`, writes into `work/` instead.
 
+On Linux workers with bubblewrap and a kernel that supports it, `tmp/` and
+`scratch/` use a volatile overlay view by default. The view avoids forcing
+short-lived synced files to the device, then is discarded when the attempt
+ends. For private jobs, the underlying files remain part of the attempt tree
+until the queue confirms acceptance or release. If mounting fails, the worker
+uses ordinary folders and records why in the job environment status. `work/` stays
+on ordinary storage because it contains source, outputs and restart state.
+Tools that require an ordinary filesystem can use `MYCE_WORK_DIR`.
+Resident pipelines and translated GPU jobs keep scratch on ordinary storage
+so workers can read live pipeline messages and post-exit translation reports.
+Their temporary directories still use the volatile view.
+
+## Discard command output
+
+`advanced: {logs: none}` discards stdout and stderr. Wait still reports the
+exit code and cause. Silence does not count toward stall warnings. The
+setting reaches pieces and resident stages of a logs-off pipeline. Use the
+job's file settings for any files it writes.
+A running attempt keeps up to 256 MiB of recent output. The log gives the
+number of older bytes removed and reports gaps when the worker skips a backlog.
+
 ## Checkpoints
 
 `advanced: {resumable: true, checkpoint: local_files}` makes an individual
@@ -37,10 +58,13 @@ environment or its source):
 - `checkpoint.due()` says when to save, from measured save time and how often
   this machine is interrupted. `StopSignal` sets a flag on SIGTERM: save and
   exit promptly. The worker uploads the final save after the command exits.
+  An accepted save may stay in the worker's ordinary cache for a same-worker
+  resume. Private attempts leave no checkpoint files in that cache.
 - Close every child that writes into the save before leaving the block.
 
-Claim `resumable: true` only with a real restore. A checkpoint is kept 72
-hours after the job ends; it is not a result. A resume stays on the target
+Claim `resumable: true` only with a real restore. Mycelium keeps only the newest
+accepted checkpoint for 72 hours after the job ends. Put finished results in
+declared `outputs`. A resume stays on the target
 (OS, architecture, platform) that wrote the newest save unless you declare
 tested `resume_compatibility` across targets. The helper's single-file PyTorch
 save is portable. Put `resume_compatibility` under `advanced` with
@@ -100,9 +124,11 @@ For public wheels, specify a Python version and use `uv.lock` or hash-pinned
 
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
-`spec.worker_data` shows the setting. Every ended attempt gets a receipt,
-including ones lost or moved before a result; until then
-`worker_data_pending["ATTEMPT"]` names the host. Fail closed on pending.
+`spec.worker_data` shows the requested setting. For recorded private attempts,
+`worker_data_pending["ATTEMPT"]` names the host that still owes proof.
+Removing a machine waives its obligation. Older attempts made private only by
+host policy may have no recorded privacy mode. Treat a verified receipt as
+proof and fail closed on pending.
 `environment_view.method` identifies how a view was created. Job status
 shows `environment_view.reason` when preparation used a different path. On repeat
 attempts on the same worker, check for a view and the same
@@ -167,6 +193,6 @@ For a command that already saves and restores local file checkpoints, use `myce 
 
 A move or interruption restarts work from the last accepted save, or from scratch. Restore before working and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. New checkpoint writes and hashing extend the save allowance. The worker can end an inactive save after its allowance expires and keeps custody through exact exit. Set `checkpoint_grace` only when the job needs a hard time cap after SIGTERM. XPU saves remain cooperative.
 
-Some machines can also move an ordinary ARM Linux CPU job that keeps no saves: its memory and files go along and it carries on where it was. Nothing in the job changes. Declare `targets: [{os: linux, arch: arm64, platform: cpu}]` to allow it, and set `network` only when the job needs it, since a job using the network stays. `myce status` says why a job stays. If it turns out to need something only the computer itself has (a file elsewhere on it, a local service, the network), it starts over there by itself, and that isn't counted as a failure. Where a machine's owner turned running copies on, such a job is also copied elsewhere while it runs, and carries on from its last copy if its computer dies. Its output then appears a little later, once the copy that holds it is safe. Such a save holds the job's memory and settings, so mark private work `advanced: {worker_data: ephemeral}`; that and production work are never saved this way.
+Some machines can move ordinary CPU jobs restricted to ARM Linux without application saves. Memory and files move together. Jobs using the network stay put. `myce status` says why a job stays. If it turns out to need something only the computer itself has (a file elsewhere on it, a local service, the network), it starts over there by itself, and that isn't counted as a failure. Where a machine's owner turned running copies on, such a job is also copied elsewhere while it runs, and carries on from its last copy if its computer dies. Its output then appears a little later, once the copy that holds it is safe. Such a save holds the job's memory and settings, so mark private work `advanced: {worker_data: ephemeral}`; that and production work are never saved this way.
 
 Test a restore before declaring `resumable`. The Python helper's single-file PyTorch save can resume on any eligible target. Other saves stay on the writer's target by default. [Declare both tested targets](#checkpoints) and their environment in a saved entry to allow a move. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work.

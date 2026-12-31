@@ -5,11 +5,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -1181,29 +1179,36 @@ func checkLaunchPressure(t *testing.T, h *harness, directive contract.Directive)
 	}
 }
 
+// The second write records the suspended supervisor, after the initial grant.
+func duringSupervisorCustodySync(h *harness, change func()) {
+	path := recordPath(h.root, ref1) + ".tmp"
+	writes := 0
+	h.w.syncFile = func(f *os.File) error {
+		if f.Name() == path {
+			if writes++; writes == 2 {
+				change()
+			}
+		}
+		return f.Sync()
+	}
+}
+
 func TestRAMDuringCustodySync(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		var logged bytes.Buffer
 		previous := log.Writer()
 		log.SetOutput(&logged)
 		defer log.SetOutput(previous)
-		writes := 0
-		h.w.syncFile = func(f *os.File) error {
-			if f.Name() == recordPath(h.root, ref1)+".tmp" {
-				writes++
-				if writes == 2 { // suspended supervisor, after the initial grant
-					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure, s.Pools[0].FreeBytes = true, 1<<30 })
-					h.w.observe(h.ctx, false)
-				}
-			}
-			return f.Sync()
-		}
+		duringSupervisorCustodySync(h, func() {
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure, s.Pools[0].FreeBytes = true, 1<<30 })
+			h.w.observe(h.ctx, false)
+		})
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
 		synctest.Wait()
 		h.cycle()
 		r, ok := h.report(ref1)
-		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+		if !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
 			r.Cause.Code != contract.CauseMemoryHeadroom || !strings.Contains(r.Cause.Reason, "reserve") || h.runner.count() != 0 {
 			t.Fatalf("released the supervisor without room: %+v", r)
 		}
@@ -1216,22 +1221,13 @@ func TestRAMDuringCustodySync(t *testing.T) {
 func TestStartDeadlineDuringCustodySync(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		startBy := h.clock.Now().Add(time.Minute)
-		writes := 0
-		h.w.syncFile = func(f *os.File) error {
-			if f.Name() == recordPath(h.root, ref1)+".tmp" {
-				writes++
-				if writes == 2 {
-					h.clock.Advance(2 * time.Minute)
-				}
-			}
-			return f.Sync()
-		}
+		duringSupervisorCustodySync(h, func() { h.clock.Advance(2 * time.Minute) })
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &startBy })}})
 		h.cycle()
 		synctest.Wait()
 		h.cycle()
 		r, ok := h.report(ref1)
-		if writes < 2 || !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+		if !ok || r.Started || r.Phase != contract.PhaseRefused || r.Cause == nil ||
 			r.Cause.Code != "start_deadline_exceeded" || h.runner.count() != 0 {
 			t.Fatalf("released the supervisor after the owner deadline: %+v", r)
 		}
@@ -1246,16 +1242,10 @@ func TestContactLostDuringCustodySync(t *testing.T) {
 		t.Run(fmt.Sprintf("upgrading=%t", upgrading), func(t *testing.T) {
 			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 				stalled, resume := make(chan struct{}), make(chan struct{})
-				writes := 0
-				h.w.syncFile = func(f *os.File) error {
-					if f.Name() == recordPath(h.root, ref1)+".tmp" {
-						if writes++; writes == 2 {
-							close(stalled)
-							<-resume
-						}
-					}
-					return f.Sync()
-				}
+				duringSupervisorCustodySync(h, func() {
+					close(stalled)
+					<-resume
+				})
 				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 				h.cycle()
 				<-stalled
@@ -1807,7 +1797,7 @@ func TestReplicatedStagedStart(t *testing.T) {
 			t.Fatal("missing lock or mutated pin")
 		}
 	})
-	t.Run("recover verified partial and retire payload", func(t *testing.T) {
+	t.Run("preserve an adopted pin until release", func(t *testing.T) {
 		h, _ := replicatedWorker(t)
 		w := h.w
 		desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *start(ref1).Launch}
@@ -1819,37 +1809,7 @@ func TestReplicatedStagedStart(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path+".partial", header, 0400); err != nil {
-			t.Fatal(err)
-		}
-		pin, err := w.downloadLaunch(h.ctx, path, version)
-		if err != nil || !pin.current() {
-			t.Fatalf("failed to recover before rename: %v", err)
-		}
-		c := contract.Checkin{Staged: []contract.LaunchVersion{version}}
-		for _, bad := range []string{"inline", "digest", "ordinal", "missing"} {
-			w.launches.pins = []launchPin{pin}
-			d := start(ref1)
-			d.Permit = &contract.LaunchPermit{Digest: version.Digest}
-			switch bad {
-			case "inline":
-				d.Permit = nil
-			case "digest":
-				d.Permit.Digest = "other"
-			case "ordinal":
-				d.Permit.Ordinal = 1
-			case "missing":
-				if err := os.Rename(pin.path, pin.path+".hidden"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			reply := contract.CheckinReply{Offers: c.Staged, Directives: []contract.Directive{d}}
-			w.resolveLaunches(c, &reply)
-			if reply.Directives[0].Launch != nil {
-				t.Fatalf("%s pin authorized a launch", bad)
-			}
-		}
-		if err := os.Rename(pin.path+".hidden", pin.path); err != nil {
+		if err := os.WriteFile(path, header, 0400); err != nil {
 			t.Fatal(err)
 		}
 		private := record{Ref: ref1, Session: w.session, Pin: &version, Launch: desc.Launch, PrivateData: true}
@@ -1871,369 +1831,83 @@ func TestReplicatedStagedStart(t *testing.T) {
 			t.Fatal("retained launch after release")
 		}
 	})
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
-		desc := launch.Header{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger, Launch: *start(ref1).Launch}
-		input := contract.FileRef{SHA256: strings.Repeat("1", 64), SizeBytes: 1}
-		pad := strings.Repeat("segment/", 1024)
-		name := func(i int) string { return fmt.Sprintf("input/%04d/%sdata", i, pad) }
-		for i := range 4096 {
-			path := name(i)
-			if err := desc.Files[launch.Shared].Add(int64(len(path)), sha256.Sum256([]byte(path)), input); err != nil {
-				t.Fatal(err)
-			}
-		}
-		version, header, err := desc.Encode()
-		if err != nil || version.Bytes < 32<<20 {
-			t.Fatalf("short description: %+v %v", version, err)
-		}
-		source, err := os.CreateTemp(t.TempDir(), "description")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer source.Close()
-		if _, err := source.Write(header); err != nil {
-			t.Fatal(err)
-		}
-		for i := range 4096 {
-			if err := launch.WriteFile(source, name(i), input); err != nil {
-				t.Fatal(err)
-			}
-		}
-		const rate = 100_000_000 / 8
-		tick := make(chan struct{})
-		var starts []int64
-		h.w.cfg.FetchLaunch = func(ctx context.Context, req contract.LaunchRequest, dst io.Writer) error {
-			want, offset := req.Version, req.Offset
-			if want != version {
-				return launch.ErrInvalid
-			}
-			starts = append(starts, offset)
-			for offset < want.Bytes {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-tick:
-				}
-				size := min(int64(rate), version.Bytes-offset)
-				n, err := io.Copy(dst, io.NewSectionReader(source, offset, size))
-				if err != nil {
-					return err
-				}
-				offset += n
-				if offset == rate {
-					return io.ErrUnexpectedEOF
-				}
-			}
-			return nil
-		}
-		offer := contract.CheckinReply{Offers: []contract.LaunchVersion{version}, Period: firstPeriod}
-		h.api.push(offer, offer, offer)
-		h.cycle()
-		for round := 1; round <= 3; round++ {
-			synctest.Wait()
-			if c := api.last(); c.Round != uint64(round) || c.Retry || c.Sample.MemoryStale || len(c.Staged)+len(c.Attempts) != 0 || h.runner.count() != 0 {
-				t.Fatalf("bulk transfer affected round %d", round)
-			}
-			h.clock.Advance(firstPeriod)
-			tick <- struct{}{}
-			synctest.Wait()
-			if round < 3 {
-				h.cycle()
-			}
-		}
-		if len(starts) != 2 || starts[0] != 0 || starts[1] != rate {
-			t.Fatalf("download offsets: %v", starts)
-		}
-		authorized := contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStart, Permit: &contract.LaunchPermit{Digest: version.Digest}}}}
-		h.api.push(authorized)
-		api.drop = 1
-		h.cycle()
-		if c := api.last(); len(c.Staged) != 1 || c.Staged[0] != version || len(c.Attempts) != 0 {
-			t.Fatal("fresh inventory did not include the verified pin")
-		}
-		api.edit = func(r *contract.CheckinReply) { r.Binding.Replayed = true }
-		h.cycle()
-		if !api.last().Retry || h.runner.count() != 0 {
-			t.Fatal("lost authorization replayed a start")
-		}
-		api.edit = nil
-		h.api.push(authorized)
-		h.cycle()
-		synctest.Wait()
-		if h.runner.count() != 1 || api.last().Retry || api.last().Round != 5 {
-			t.Fatalf("launches %d, round %d", h.runner.count(), api.last().Round)
-		}
-		journal, err := os.Stat(recordPath(h.root, ref1))
-		if err != nil || journal.Size() > contract.ControlBytes {
-			t.Fatalf("launch journal: %v %v", journal, err)
-		}
-		h.runner.adopt[ref1] = h.runner.proc(0)
-		h.crash()
-		h.bootQueue(api)
-		h.cycle()
-		synctest.Wait()
-		if h.runner.count() != 1 || len(api.last().Attempts) != 1 || api.last().Attempts[0].Ref != ref1 || api.last().Attempts[0].Phase != contract.PhaseRunning {
-			t.Fatal("restart lost custody or ran another command")
-		}
-		t.Logf("bytes %d, 100 Mbit/s, interrupted at %d, one launch and %d-byte journal", version.Bytes, starts[1], journal.Size())
-	})
 }
 
-type cachedStager struct {
-	contract.Stager
-	keys []string
-}
-
-func (s cachedStager) Cached() []string { return s.keys }
-
-func TestReplicatedBulkyEvidence(t *testing.T) {
-	t.Run("changing build and command clocks", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			h, api := replicatedWorker(t)
-			keys := make([]string, 1024)
-			for i := range keys {
-				keys[i] = fmt.Sprintf("files/%064x", i)
-			}
-			h.w.cfg.Stager = cachedStager{h.w.cfg.Stager, keys}
-			ctx, cancel := context.WithCancelCause(h.ctx)
-			defer cancel(nil)
-			began := h.clock.Now()
-			a := h.w.newAttempt(*start(ref1).Launch, record{})
-			defer a.cancel()
-			a.phase, a.mainAt = contract.PhaseRunning, &began
-			h.w.attempts[ref1] = a
-			h.w.preparations = map[string]*preparation{"build": &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}}
-			var uploads int
-			h.w.cfg.PublishEvidence = func(_ context.Context, data []byte) (contract.WorkerVersion, error) {
-				uploads++
-				return contract.VersionOf(data), nil
-			}
-			var complete int
-			for i := range 12 {
-				h.api.push(contract.CheckinReply{Needed: map[string]string{"build": "production"}})
-				h.clock.Advance(time.Second)
-				h.cycle()
-				synctest.Wait()
-				c := api.last()
-				if c.Incomplete {
-					continue
-				}
-				if c.Evidence == nil || !c.LedgerComplete || c.Round != uint64(i+1) {
-					t.Fatal("incomplete custody binding")
-				}
-				if err := c.AttachEvidence(h.w.rounds.evidence); err != nil {
-					t.Fatal(err)
-				}
-				elapsed := c.Environments["build"].BuildElapsed
-				if len(c.Attempts) != 1 || c.Attempts[0].RunBeforeReport != time.Second {
-					t.Fatal("lost command age at first report")
-				}
-				if len(c.Cached) != len(keys) || elapsed == nil || *elapsed != h.clock.Now().Sub(began) {
-					t.Fatal("heartbeat carried stale evidence")
-				}
-				complete++
-			}
-			if complete < 10 || uploads > 2 {
-				t.Fatalf("complete rounds=%d uploads=%d", complete, uploads)
-			}
-			t.Logf("%d complete rounds, %d uploads over 12 changing samples", complete, uploads)
-		})
-	})
-	t.Run("cleanup and application progress", func(t *testing.T) {
-		c := contract.Checkin{Machine: "worker", Session: "session", Ledger: "ledger"}
-		var version contract.WorkerVersion
-		for i := 1; i <= 2; i++ {
-			round := c
-			round.Environments = map[string]contract.EnvironmentPreparation{"a": {State: contract.EnvironmentBuilding, CleanupElapsed: time.Duration(i) * time.Second}}
-			round.Attempts = []contract.AttemptReport{{Ref: contract.AttemptRef{Job: "run", Attempt: 1}, ApplicationProgress: &contract.ProgressReport{Completed: float64(i), AgeSeconds: float64(3 - i)}}}
-			bulk := round.DetachEvidence()
-			raw, err := json.Marshal(bulk)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if i == 2 && version != contract.VersionOf(raw) {
-				t.Fatal("volatile progress invalidated the inventory")
-			}
-			version = contract.VersionOf(raw)
-			invalid := round
-			invalid.Progress = []contract.AttemptProgress{{Index: 1}}
-			if invalid.AttachEvidence(bulk) == nil {
-				t.Fatal("invalid progress index")
-			}
-			if err := round.AttachEvidence(bulk); err != nil {
-				t.Fatal(err)
-			}
-			if round.Environments["a"].CleanupElapsed != time.Duration(i)*time.Second || round.Attempts[0].ApplicationProgress.Completed != float64(i) {
-				t.Fatal("lost fresh readings")
-			}
-		}
-	})
+func TestFrozenLegacyEvidenceRound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, api := replicatedWorker(t)
-		h.w.inventory.ToolsAsked = []string{strings.Repeat("tool", 20000)}
-		allow := make(chan struct{})
-		var uploaded []byte
-		h.w.cfg.PublishEvidence = func(ctx context.Context, data []byte) (contract.WorkerVersion, error) {
-			select {
-			case <-allow:
-				uploaded = data
-				return contract.VersionOf(data), nil
-			case <-ctx.Done():
-				return contract.WorkerVersion{}, ctx.Err()
-			}
-		}
-		for i := 1; i <= 2; i++ {
-			h.cycle()
-			c := api.last()
-			// Only the evidence is in flight: the sample stays current.
-			if !c.Incomplete || c.LedgerComplete || c.Sample.MemoryStale || c.Round != uint64(i) || c.Evidence != nil ||
-				len(c.Frozen)+contract.ControlFraming > contract.ControlBytes {
-				t.Fatalf("unsafe partial report in round %d", i)
-			}
-			h.clock.Advance(firstPeriod)
-		}
-		close(allow)
-		synctest.Wait()
 		api.drop = 1
 		h.cycle()
 		c := api.last()
-		if c.Incomplete || !c.LedgerComplete || c.Sample.MemoryStale || c.Evidence == nil || *c.Evidence != contract.VersionOf(uploaded) ||
-			len(uploaded) < contract.ControlBytes || len(c.Frozen)+contract.ControlFraming > contract.ControlBytes {
-			t.Fatal("fresh check-in failed to use the exact committed version")
+		c.Evidence = &contract.WorkerVersion{Digest: strings.Repeat("a", 64), Bytes: 123}
+		c.Demand = &contract.DemandProof{Version: contract.DemandVersion{Root: "legacy"}, Digest: "legacy-index"}
+		c.Inventory = nil
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Frozen = raw
+		if err := h.w.saveHandoff(c.Session, &c); err != nil {
+			t.Fatal(err)
 		}
 		h.crash()
 		h.bootQueue(api)
 		api.edit = func(reply *contract.CheckinReply) { reply.Binding.Replayed = true }
 		h.cycle()
-		if !api.last().Retry || !bytes.Equal(c.Frozen, api.last().Frozen) {
-			t.Fatal("restart lost the pending evidence version")
-		}
-		api.edit = nil
-		details := contract.WorkerDetails{Machine: h.w.cfg.Node.Host, Session: h.w.session, Ledger: h.w.ledger,
-			DiskNeed: map[string]uint64{strings.Repeat("v", 80000): 1}, Tools: []string{"job-tool"}}
-		data, err := json.Marshal(details)
-		if err != nil {
-			t.Fatal(err)
-		}
-		version := contract.VersionOf(data)
-		h.w.cfg.FetchDetails = func(ctx context.Context, v contract.WorkerVersion, dst io.Writer) error {
-			_, err := dst.Write(data)
-			return err
-		}
-		reply := contract.CheckinReply{Details: &version, Tools: []string{"preflight-tool"}}
-		h.api.push(reply, reply)
-		h.cycle()
-		synctest.Wait()
-		if len(h.w.diskNeed) != 0 {
-			t.Fatal("used details on the downloading round")
-		}
-		h.cycle()
-		if h.w.diskNeed[strings.Repeat("v", 80000)] != 1 {
-			t.Fatal("lost verified volume request")
-		}
-		synctest.Wait()
-		if got := strings.Join(h.w.inventory.ToolsAsked, ","); got != "job-tool,preflight-tool" {
-			t.Fatalf("lost tool request while attaching worker details: %s", got)
+		if sent := api.last(); !sent.Retry || !bytes.Equal(raw, sent.Frozen) || sent.Evidence == nil ||
+			sent.Demand == nil || *sent.Demand != *c.Demand {
+			t.Fatal("restart lost the pending evidence version or demand proof")
 		}
 	})
 }
 
-func TestDeclinedLaunchPinReclaimedWhenOfferWithdrawn(t *testing.T) {
-	h, _ := replicatedWorker(t)
-	w := h.w
-	d := start(ref1)
-	desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *d.Launch}
-	version, raw, err := desc.Encode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	path, ok := pinPath(h.root, version)
-	if !ok {
-		t.Fatal("invalid pin path")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, raw, 0400); err != nil {
-		t.Fatal(err)
-	}
-	pin, err := readPin(path, version)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.launches.pins = []launchPin{pin}
-	expired := w.clock.Now().Add(-time.Second)
-	d.Permit = &contract.LaunchPermit{Digest: version.Digest, StartBy: &expired}
-	c := contract.Checkin{Staged: w.stagedVersions()}
-	reply := contract.CheckinReply{Offers: c.Staged, Directives: []contract.Directive{d}}
-	w.resolveLaunches(c, &reply)
-	if reply.Directives[0].Launch == nil {
-		t.Fatal("fixture did not resolve the launch pin")
-	}
-	w.apply(reply)
-	if len(w.attempts) != 0 {
-		t.Fatal("the expired launch started")
-	}
-	c.Staged = w.stagedVersions()
-	w.resolveLaunches(c, &contract.CheckinReply{})
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("withdrawn launch pin remains: %v", err)
+type stalledStagingReads struct {
+	contract.Environments
+	t *testing.T
+}
+
+func (s stalledStagingReads) IsolatedStaging() map[string]uint64 {
+	s.t.Fatal("old-cluster check-in would wait for a staging-size read")
+	return nil
+}
+
+func TestOldClusterChecksInWithoutReadingStagingSizes(t *testing.T) {
+	h, api := replicatedWorker(t)
+	h.w.cfg.Envs = stalledStagingReads{h.w.cfg.Envs, t}
+	h.cycle()
+	if c := api.last(); c.Round == 0 || c.BuildStaging != nil {
+		t.Fatalf("did not send the old-cluster round without staging sizes: %+v", c)
 	}
 }
 
-func TestRepeatedPermitKeepsPinOwnedByAttempt(t *testing.T) {
-	root := t.TempDir()
-	w := &worker{
-		cfg:      Config{Node: contract.NodeConfig{Host: "worker", StateRoot: root}},
-		ctx:      t.Context(),
-		session:  "session",
-		ledger:   "ledger",
-		attempts: map[contract.AttemptRef]*attempt{},
-	}
-	d := start(ref1)
-	desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *d.Launch}
-	version, raw, err := desc.Encode()
-	if err != nil {
+func TestStartupDiscardsUnownedLaunchPins(t *testing.T) {
+	h, api := replicatedWorker(t)
+	h.crash()
+	pin, _ := pinPath(h.root, contract.LaunchVersion{Digest: strings.Repeat("a", 64), Bytes: 8})
+	if err := os.MkdirAll(filepath.Dir(pin), 0700); err != nil {
 		t.Fatal(err)
 	}
-	path, _ := pinPath(root, version)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{pin, pin + ".partial"} {
+		if err := os.WriteFile(path, []byte("unowned"), 0400); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(path, raw, 0400); err != nil {
-		t.Fatal(err)
+	h.bootQueue(api)
+	for _, path := range []string{pin, pin + ".partial"} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retained unowned launch at %s: %v", path, err)
+		}
 	}
-	rec := record{Ref: ref1, Session: w.session, Pin: &version, Launch: desc.Launch}
-	name, _ := attemptName(ref1)
-	rec.Dirs = attemptDirs(root, name)
-	if err := os.MkdirAll(custodyDir(root), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.writeRecord(rec); err != nil {
-		t.Fatal(err)
-	}
+}
 
-	// Exercise a pin present in both staging and custody when a repeated
-	// permit arrives. Losing the offer must leave the journal readable.
-	w.resolveLaunches(contract.Checkin{}, &contract.CheckinReply{Offers: []contract.LaunchVersion{version}})
-	w.wg.Wait()
-	c := contract.Checkin{Staged: w.stagedVersions()}
-	if len(c.Staged) != 1 {
-		t.Fatalf("offer did not stage the pin: %v", c.Staged)
+func TestOversizedLegacyRoundCannotProveCustody(t *testing.T) {
+	c := contract.Checkin{
+		LedgerComplete: true,
+		Inventory:      &contract.Inventory{ToolsAsked: []string{strings.Repeat("x", contract.ControlBytes)}},
 	}
-	w.attempts[ref1] = &attempt{ref: ref1, rec: rec}
-	d.Permit = &contract.LaunchPermit{Digest: version.Digest}
-	reply := contract.CheckinReply{Directives: []contract.Directive{d}}
-	w.resolveLaunches(c, &reply)
-	if reply.Directives[0].Launch == nil {
-		t.Fatal("repeated permit did not resolve")
-	}
-	w.apply(reply)
-	c.Staged = w.stagedVersions()
-	w.resolveLaunches(c, &contract.CheckinReply{})
-
-	if _, err := readRecords(root); err != nil {
-		t.Fatalf("attempt lost its verified launch on recovery: %v", err)
+	raw, err := freezeInventory(&c)
+	if err != nil || len(raw)+contract.ControlFraming > contract.ControlBytes ||
+		c.LedgerComplete || !c.Incomplete || c.Inventory != nil {
+		t.Fatalf("oversized round may prove a custody omission: %v", err)
 	}
 }

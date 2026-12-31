@@ -72,7 +72,7 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 	if _, err := parseWheelPlan([]byte("incomplete output"), false, false); !errors.Is(err, contract.ErrPublicEnvironmentBuild) || errors.Is(err, contract.ErrPublicEnvironment) {
 		t.Fatalf("malformed tool output should allow retry: %v", err)
 	}
-	const header = "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
+	const header = "lock-version = '1.0'\ncreated-by = 'pip'\n[[packages]]\nname = 'fixture'\nversion = '1.0'\n"
 	digest := strings.Repeat("a", 64)
 	for _, tt := range []struct {
 		name, artifact string
@@ -87,11 +87,32 @@ func TestPublicWheelPlanRefusesLocalAndSourceDistributions(t *testing.T) {
 		{"unhashed wheel", "archive = {url = 'https://files.pythonhosted.org/fixture.whl'}", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := parseWheelPlan([]byte(header+tt.artifact), false, false)
+			_, err := parseWheelPlan([]byte(header+tt.artifact), true, false)
 			if (err == nil) != tt.allowed || !tt.allowed && !errors.Is(err, contract.ErrPublicEnvironment) {
 				t.Fatalf("wheel admission: %v", err)
 			}
 		})
+	}
+}
+
+func TestAuthoredWheelLockAcceptsPip(t *testing.T) {
+	// pip 25.3 lock --only-binary=:all: idna==3.10
+	const lock = `lock-version = "1.0"
+created-by = "pip"
+
+[[packages]]
+name = "idna"
+version = "3.10"
+
+[[packages.wheels]]
+name = "idna-3.10-py3-none-any.whl"
+url = "https://files.pythonhosted.org/packages/76/c6/c88e154df9c4e1a2a66ccf0005a88dfb2650c1dffb6f5ce603dfbd452ce3/idna-3.10-py3-none-any.whl"
+
+[packages.wheels.hashes]
+sha256 = "946d195a0d259cbba61165e88e65941f16e9b36ea6ddb97f00452bae8b1287d3"
+`
+	if _, err := ProjectWheelFiles(wheelPlanFile, map[string][]byte{wheelPlanFile: []byte(lock)}); err != nil {
+		t.Fatalf("a lock made by pip: %v", err)
 	}
 }
 
@@ -1008,7 +1029,7 @@ func TestAttemptOnlyWheelBuildSkipsSharedImages(t *testing.T) {
 	for i := 1; i <= 2; i++ {
 		req.AttemptOnly, req.PrivateRoot = true, t.TempDir()
 		act, err := cache.Prepare(t.Context(), req)
-		if err != nil || builds != i || act.Dir != filepath.Join(req.PrivateRoot, publicCacheDir, envsDir, req.Recipe.Key) || act.View != nil {
+		if err != nil || builds != i || act.Dir != filepath.Join(req.PrivateRoot, publicCacheDir, envsDir, req.Recipe.Key) || act.View != nil || len(act.HeldKeys) != 0 {
 			t.Fatalf("private image %d: %+v, builds %d, %v", i, act, builds, err)
 		}
 		if len(cache.Ready(contract.Inventory{})) != 0 || len(cache.public.Entries()) != 0 || len(cache.project.Entries()) != 0 {
@@ -1084,7 +1105,7 @@ func TestLateViewFailureDuringExtensionPreparation(t *testing.T) {
 			if !errors.Is(err, contract.ErrPublicViewUnavailable) || !act.ViewStartFailed {
 				t.Fatalf("late failure lost its retry signal: %+v, %v", act, err)
 			}
-			defer c.Release(append(act.SidecarKeys, act.Key)...)
+			defer c.Release(act.HeldKeys...)
 			req.ForceImageCopy = true
 			req.ViewRoot = filepath.Join(t.TempDir(), "unavailable-copy")
 			var withdrawal string
@@ -1102,7 +1123,7 @@ func TestLateViewFailureDuringExtensionPreparation(t *testing.T) {
 			if err != nil || act.Overlay != nil || len(act.ImageCopies) != 1 {
 				t.Fatalf("copy retry failed: %+v, %v", act, err)
 			}
-			c.Release(append(act.SidecarKeys, act.Key)...)
+			c.Release(act.HeldKeys...)
 		})
 	}
 }
@@ -1250,7 +1271,74 @@ func TestSidecarFallbackCarriesViewReason(t *testing.T) {
 	if err != nil || len(act.ImageCopies) != 1 || reported == "" || act.ViewReason != reported {
 		t.Fatalf("sidecar launch = %+v, withdrawal %q, error %v", act, reported, err)
 	}
-	c.Release(append(act.SidecarKeys, act.Key)...)
+	c.Release(act.HeldKeys...)
+}
+
+func TestPrivateExtensionKeepsSharedMainHold(t *testing.T) {
+	runner := &wheelSupportRunner{}
+	setupErr := errors.New("setup failed")
+	runner.install = func(s contract.ProcessSpec) error {
+		if s.Command[0] == "setup" {
+			return setupErr
+		}
+		return nil
+	}
+	c := NewWithProjectWheels(t.TempDir(), nil, runner, func(context.Context, string, contract.FileRef, string) error {
+		return errors.New("unexpected wheel download")
+	}, nil).(*Cache)
+	sidecar := contract.EnvironmentRecipe{LockFile: wheelPlanFile, Python: "3.12",
+		Files: map[string][]byte{wheelPlanFile: []byte("lock-version = '1.0'\ncreated-by = 'uv'\npackages = []\n")}}
+	sidecarKey := publicRecipeKey(sidecar)
+	mustWrite(t, filepath.Join(c.public.envDir(sidecarKey), markerFile),
+		fmt.Appendf(nil, `{"key":%q,"public":true,"wheel_records_checked":true}`, sidecarKey), 0600)
+	main := contract.EnvironmentRecipe{Build: []string{"/bin/true"}, Files: map[string][]byte{"extension/input": []byte("fixture")}}
+	shared, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: main})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
+	x := &contract.Extension{Digest: "fixture", Variants: []contract.ExtensionVariant{{
+		Target: target, Setup: []string{"setup"}, Environments: map[string]contract.EnvironmentRecipe{"helper": sidecar},
+		Execution: contract.ExecutionSpec{
+			Main:     contract.ExecutionMember{Command: []string{"true"}},
+			Sidecars: []contract.Sidecar{{Name: "helper", Environment: "helper", Command: []string{"true"}}},
+		},
+	}}}
+	req := contract.EnvRequest{Recipe: main, Target: target, Extension: x,
+		PrivateRoot: t.TempDir(), SidecarRecipes: []contract.EnvironmentRecipe{sidecar}}
+	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, setupErr) {
+		t.Fatalf("extension setup error = %v, want %v", err, setupErr)
+	}
+	if err := c.Remove(t.Context(), shared.Key); err == nil {
+		t.Fatal("failed private setup released the shared main environment")
+	}
+	for _, entry := range c.public.Entries() {
+		if entry.Key == sidecarKey && entry.InUse {
+			t.Fatal("failed private setup leaked its sidecar hold")
+		}
+	}
+	runner.install = nil
+	private, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if private.Key != shared.Key || !slices.Equal(private.HeldKeys, []string{sidecarKey}) {
+		t.Fatalf("private main key = %q, shared main key = %q, shared holds = %v", private.Key, shared.Key, private.HeldKeys)
+	}
+	if err := c.public.Remove(t.Context(), sidecarKey); err == nil {
+		t.Fatal("evicted the image still held by the private extension's sidecar")
+	}
+	c.Release(private.HeldKeys...)
+	if err := c.Remove(t.Context(), shared.Key); err == nil {
+		t.Fatal("releasing the private extension evicted the shared main environment")
+	}
+	if err := c.public.Remove(t.Context(), sidecarKey); err != nil {
+		t.Fatalf("releasing the private extension leaked its sidecar hold: %v", err)
+	}
+	c.Release(shared.HeldKeys...)
+	if err := c.Remove(t.Context(), shared.Key); err != nil {
+		t.Fatalf("releasing the shared activation did not enable eviction: %v", err)
+	}
 }
 
 func TestOrdinaryPythonLockExplainsMissingImage(t *testing.T) {

@@ -302,14 +302,14 @@ class ExtensionClientTests(unittest.TestCase):
         client = Client(token="fixture")
         spec = {"project": "demo", "submission_key": "stable"}
         # Retry ownership now lives in submit itself, shared by both entry points.
-        with patch.object(client, "_call", side_effect=[URLError("lost response"), {"id": "original"}]) as submit:
+        with patch.object(client, "_call", side_effect=[ConnectionResetError("lost response"), {"id": "original"}]) as submit:
             with patch.object(client, "wait", return_value={"id": "original", "state": "succeeded"}):
                 client.submit_and_wait(spec, notify="orch")
                 self.assertEqual(submit.call_count, 2)
                 first, second = submit.call_args_list
                 self.assertEqual(first.args, second.args)
                 self.assertEqual(first.kwargs["headers"], second.kwargs["headers"])
-                self.assertGreater(second.kwargs["timeout"], 0)
+                self.assertIsNone(second.kwargs["timeout"])
                 self.assertEqual(submit.call_args.args[1], "/api/jobs/notify")
                 self.assertEqual(submit.call_args.kwargs["headers"], {"X-Myce-Completion-Target": "orch"})
         with patch.object(client, "_call", side_effect=APIError(409, "conflict")) as submit:
@@ -453,16 +453,16 @@ class ExtensionClientTests(unittest.TestCase):
 
     def test_verbose_wait_and_log_follow_render_identical_holds(self):
         for code, owner in (("darwin_job_repair", "mycelium"), ("darwin_job_cleanup", "operator"),
-                            ("cant_run_anywhere", "consumer")):
+                            ("cant_run_anywhere", "consumer"), ("machine_off", "operator")):
             client = Client(token="fixture")
             client._clock = Clock()
-            deadline = "2026-01-02T03:04:05Z" if owner == "mycelium" else None
+            deadline = "2099-01-02T03:04:05Z" if code in {"darwin_job_repair", "machine_off"} else None
             hold = dict(code=code, owner=owner, detail="fixture detail", next="fixture action",
                         deadline=deadline, scope="fixture scope")
             job = dict(id="example", state="queued", hold=hold)
             want = f"{code} (owner {owner}) on fixture scope: fixture detail"
-            if deadline:
-                want += f" by {deadline}"
+            if code == "machine_off":
+                want += f" (scheduled return {deadline})"
             want += "; next: fixture action"
             for verbose in (False, True):
                 with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \

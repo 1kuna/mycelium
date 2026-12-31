@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -28,7 +31,9 @@ type linuxHost struct {
 
 func grantLaunchPlan(*plan) error { return nil }
 
-func prepareDarwinJobLaunch(*plan) error { return fmt.Errorf("Darwin job identities require macOS") }
+func prepareDarwinJobLaunch(*plan, *time.Duration) error {
+	return fmt.Errorf("Darwin job identities require macOS")
+}
 
 func armDarwinJobLease(*plan) error { return fmt.Errorf("Darwin job accounts require macOS") }
 
@@ -40,36 +45,49 @@ func darwinRemoveAttempt(string) error {
 	return fmt.Errorf("Darwin attempt removal requires macOS")
 }
 
-func newHost(cfg Config) (host, error) {
+func protectWorker() error {
 	// A same-user job must not read the token from this process's memory
-	// or environment through /proc (MY-23). Exec makes children dumpable again.
-	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+	// or environment through /proc. Exec makes children dumpable again.
+	return unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
+}
+
+func newHost(ctx context.Context, cfg Config) (host, error) {
+	if err := protectWorker(); err != nil {
 		return nil, err
 	}
-	m := sandboxMode()
-	h := linuxHost{enforcer: m.enforcer, tool: m.tool, probePidfd: checkPidfd}
+	h := linuxHost{probePidfd: checkPidfd}
 	if cfg.Slice != "" {
-		slice, err := setupSlice(cfg.Slice)
+		slice, err := setupSlice(ctx, cfg.Slice)
 		if err != nil {
 			return nil, err
 		}
 		h.slice = slice
 	}
+	select {
+	case <-detectSandbox():
+		h.enforcer, h.tool = hostSandbox.enforcer, hostSandbox.tool
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return h, nil
 }
 
-// WorkerSlice resolves the configured slice once, so the runner and the
-// probe see the same cgroup: the installed unit's name becomes the cgroup of
-// the jobs unit beside it, and a path systemd prints becomes one under
-// /sys/fs/cgroup. Left unresolved, the probe read the unit name as a path
-// and reported the worker's memory as uncontained.
+func custodyHost(cfg Config) host { return linuxHost{slice: WorkerSlice(cfg.Slice)} }
+
+// WorkerSlice finds the jobs cgroup from the running worker's own unit.
+// Reading it needs no service manager and creates no new cgroups.
 func WorkerSlice(configured string) string {
 	if isUnit(configured) {
-		group, err := jobsGroup(configured)
+		self, err := ownCgroup()
 		if err != nil {
-			return configured // the runner reports why it can't use it
+			return ""
 		}
-		configured = group
+		for ; self != cgroupRoot && within(cgroupRoot, self); self = filepath.Dir(self) {
+			if filepath.Base(self) == configured {
+				return filepath.Join(filepath.Dir(self), contract.JobsUnit(configured))
+			}
+		}
+		return ""
 	}
 	if configured != "" && !strings.HasPrefix(configured, cgroupRoot+"/") {
 		configured = filepath.Join(cgroupRoot, configured)
@@ -81,7 +99,22 @@ type mode struct{ enforcer, tool string }
 
 // sandboxMode is decided once per worker process: bubblewrap when it can
 // create namespaces here, else Landlock when the kernel has it, else none.
-var sandboxMode = sync.OnceValue(func() mode {
+var hostSandbox mode
+var detectSandbox = sync.OnceValue(func() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		hostSandbox = probeSandbox()
+		close(done)
+	}()
+	return done
+})
+
+func sandboxMode() mode {
+	<-detectSandbox()
+	return hostSandbox
+}
+
+func probeSandbox() mode {
 	if bwrap, err := exec.LookPath("bwrap"); err == nil && probeBubblewrap(bwrap) == nil {
 		return mode{"bwrap", bwrap}
 	}
@@ -91,10 +124,12 @@ var sandboxMode = sync.OnceValue(func() mode {
 		}
 	}
 	return mode{}
-})
+}
 
 func probeBubblewrap(bwrap string) error {
-	cmd := exec.Command(bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
 	cmd.Env = []string{}
 	return cmd.Run()
 }
@@ -112,7 +147,7 @@ const shm = "/dev/shm"
 // while the worker runs, so each launch tries it, in a few milliseconds.
 func (h linuxHost) ownShm(p *plan) []string {
 	uses := slices.Concat([]string{p.Exe, p.Dirs.Root}, p.Policy.Write, p.Policy.Read, p.Policy.ReadOnly, p.Policy.InputPaths, p.Policy.ImageCopies)
-	for _, view := range p.overlays() {
+	for _, view := range p.launchOverlays() {
 		uses = append(uses, view.Image, view.Root)
 	}
 	if slices.ContainsFunc(canonicalAll(uses), func(path string) bool { return within(canonical(shm), path) }) {
@@ -151,7 +186,7 @@ func (h linuxHost) checkControl() error {
 
 func (h linuxHost) admit(p *plan) error {
 	if err := h.checkControl(); err != nil {
-		return fmt.Errorf("runtime: pidfd process control: %w", err)
+		return fmt.Errorf("runtime: pidfd process control: %w. If a container blocks it, allow pidfd_open and pidfd_send_signal in its seccomp profile", err)
 	}
 	switch {
 	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":
@@ -194,7 +229,49 @@ func (h linuxHost) renumbers(sandbox bool) bool { return sandbox && h.enforcer =
 
 func (h linuxHost) protectsPublicImages() bool { return h.enforcer == "bwrap" }
 
+// SupportsRAMProbe is advertised only by runners that can require a Linux cgroup
+// before launch and have no Intel graphics or compute device on this host.
+func (r *Runner) SupportsRAMProbe() bool {
+	return r.cfg.Slice != "" && sandboxMode().enforcer == "bwrap" && ramProbeHardware()
+}
+
+func ramProbeHardware() bool {
+	const root = "/sys/bus/pci/devices"
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		class, err := os.ReadFile(filepath.Join(root, e.Name(), "class"))
+		if err != nil {
+			return false
+		}
+		code, err := strconv.ParseUint(strings.TrimSpace(string(class)), 0, 32)
+		if err != nil {
+			return false
+		}
+		if code>>16 != 0x03 && code>>16 != 0x12 {
+			continue
+		}
+		vendor, err := os.ReadFile(filepath.Join(root, e.Name(), "vendor"))
+		if err != nil || strings.TrimSpace(string(vendor)) == "0x8086" {
+			return false
+		}
+	}
+	return true
+}
+
 func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	if p.RAMProbe && (h.slice == "" || h.enforcer != "bwrap" || p.MemoryLimit == 0 || len(p.Devices) != 0 || !ramProbeHardware()) {
+		return nil, nil, errors.New("runtime: the CPU payload RAM limit is unavailable")
+	}
+	if p.RAMProbe {
+		page := uint64(os.Getpagesize())
+		p.MemoryLimit -= p.MemoryLimit % page // the kernel rounds up
+		if p.MemoryLimit == 0 {
+			return nil, nil, errors.New("runtime: the trial RAM limit is below one page")
+		}
+	}
 	if h.slice == "" {
 		return newSessionGroup(0, nil), &syscall.SysProcAttr{Setsid: true}, nil
 	}
@@ -214,7 +291,7 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 		if !inside(h.slice) && !inside(besideUnit(h.slice)) {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
 		}
-		return &cgroupGroup{path: path}, nil
+		return &cgroupGroup{path: path, probe: p.RAMProbe}, nil
 	}
 	sid, ok := strings.CutPrefix(c.Group, "session:")
 	n, err := strconv.Atoi(sid)
@@ -228,6 +305,17 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 
 func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, error) {
 	return deviceUse(p.Devices, pids, cuda)
+}
+
+// Set the supervisor's cookie after exec, before it forks the launcher.
+// Using its own thread group avoids a ptrace permission check during exec.
+func preferWholeCores(ref contract.AttemptRef) {
+	if data, err := os.ReadFile("/sys/devices/system/cpu/smt/active"); err == nil && strings.TrimSpace(string(data)) != "1" {
+		return
+	}
+	if err := unix.Prctl(unix.PR_SCHED_CORE, unix.PR_SCHED_CORE_CREATE, 0, unix.PR_SCHED_CORE_SCOPE_THREAD_GROUP, 0); err != nil {
+		fmt.Fprintf(os.Stderr, "worker: %v: core scheduling unavailable (%v), keeping CPU weights alone\n", ref, err)
+	}
 }
 
 // setOOMScore gives this process and what it starts their place when memory
@@ -285,7 +373,12 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	a := slices.Clone(base)
 	bound := []string{"/"}
 	if pol.Sandbox {
-		a = append(a, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--cap-drop", "ALL")
+		a = append(a, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL")
+		if p.RAMProbe {
+			a = append(a, "--unshare-cgroup")
+		} else {
+			a = append(a, "--unshare-cgroup-try")
+		}
 		if !pol.Network {
 			a = append(a, "--unshare-net")
 		}
@@ -321,8 +414,23 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
 		a = append(a, pol.Shm...)
+		if p.RAMProbe {
+			// The payload gets its own subtree. Its parent enforces the cap.
+			leaf, err := ownCgroup()
+			if err != nil || filepath.Base(leaf) != limitLeaf || filepath.Base(filepath.Dir(leaf)) != attemptCgroup(p.Ref) {
+				return nil, errors.New("runtime: the trial payload cgroup is unavailable")
+			}
+			a = append(a, "--unshare-cgroup", "--bind", leaf, cgroupRoot)
+		}
 		for _, root := range pol.ReadOnly {
 			a = append(a, "--ro-bind", root, root)
+		}
+	}
+	if pol.Sandbox {
+		for _, view := range p.VolatileOverlays {
+			if view.MemoryUpper {
+				a = append(a, "--bind", view.Image, view.Image)
+			}
 		}
 	}
 	for _, h := range pol.Hide {
@@ -343,10 +451,13 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	if p.Overlay == nil && pol.PrivateWheelCache != "" {
 		a = append(a, "--tmpfs", pol.PrivateWheelCache)
 	}
-	if p.Overlay == nil || pol.Sandbox {
+	if !p.PreparedOverlays && len(p.launchOverlays()) > 0 {
+		return nil, errors.New("runtime: environment overlays require prepared attachments")
+	}
+	if !p.PreparedOverlays || pol.Sandbox {
 		a = append(a, copyBinds...)
 	}
-	if p.Overlay != nil {
+	if p.PreparedOverlays {
 		if pol.Sandbox {
 			// Mount before the PID sandbox enters its descendant user
 			// namespace. Its regular launcher then binds the merged view.
@@ -357,16 +468,21 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			a = append(a, "--tmpfs", pol.PrivateWheelCache)
 		}
 		a = append(a, copyBinds...)
-		entry := "overlay-set"
-		if p.PreparedOverlays {
-			entry = "overlay-attach"
-		}
-		overlay := []string{p.Exe, childArg, entry}
+		overlay := []string{p.Exe, childArg, "overlay-attach"}
 		for _, view := range p.overlays() {
 			a = append(a, "--ro-bind", view.Image, view.Image)
 			overlay = append(overlay, view.Image)
-			if !p.PreparedOverlays {
-				overlay = append(overlay, view.Root)
+		}
+		if len(p.VolatileOverlays) > 0 {
+			// The underlying job directories must stay writable on fallback.
+			overlay = append(overlay, "--temporary")
+			for _, view := range p.VolatileOverlays {
+				if view.MemoryUpper {
+					// The inner sandbox binds this path as is, including
+					// when optional attachments fail and leave this bind.
+					a = append(a, "--ro-bind", view.Image, view.Image)
+				}
+				overlay = append(overlay, view.Image)
 			}
 		}
 		a = appendOverlayCaps(a)

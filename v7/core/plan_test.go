@@ -9,18 +9,47 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
 type unpersistablePlan struct{ contract.Planner }
+
+func TestStoreProductionActiveFollowsOfferedLocalAttempts(t *testing.T) {
+	e := newEnv(t)
+	q := e.q
+	q.cfg.StoreHost = "local"
+	at := e.clock.Now()
+	for _, tc := range []struct {
+		name    string
+		attempt store.Attempt
+		want    bool
+	}{
+		{"remote production", store.Attempt{Machine: "remote", Class: "production", Phase: contract.PhaseRunning}, false},
+		{"local non-production", store.Attempt{Machine: "local", Class: "batch", Phase: contract.PhaseRunning}, false},
+		{"unoffered production", store.Attempt{Machine: "local", Class: "production", Unsent: true}, false},
+		{"preparing production", store.Attempt{Machine: "local", Class: "production", Phase: contract.PhasePreparing}, true},
+		{"running production", store.Attempt{Machine: "local", Class: "production", Phase: contract.PhaseRunning}, true},
+		{"exited production", store.Attempt{Machine: "local", Class: "production", Phase: contract.PhaseExited}, false},
+		{"ended production", store.Attempt{Machine: "local", Class: "production", EndedAt: &at}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q.mu.Lock()
+			q.attempts["attempt"] = &tc.attempt
+			q.mu.Unlock()
+			if got := q.StoreProductionActive(); got != tc.want {
+				t.Fatalf("StoreProductionActive() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func (unpersistablePlan) Plan(s contract.Snapshot) contract.Plan {
 	return contract.Plan{
@@ -54,9 +83,7 @@ func TestBackgroundPlanReportsFailedCommit(t *testing.T) {
 
 func TestPortableReferencePlacement(t *testing.T) {
 	t.Parallel()
-	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
-		t.Run(name, func(t *testing.T) { t.Parallel(); checkReferencePlacement(t, planner) })
-	}
+	checkReferencePlacement(t, pour.New())
 }
 
 func checkReferencePlacement(t *testing.T, planner contract.Planner) {
@@ -394,6 +421,99 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 	}
 }
 
+func TestPlacementUsesToolHintsWithoutExcludingRoutes(t *testing.T) {
+	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+		ToolHints: []string{"bundled-tool"}}
+	j := contract.JobView{ID: "job", Project: "p", Work: "job", Ready: true, State: contract.StateQueued,
+		Class: "experiment", Queued: t0, Variants: []contract.Variant{v}}
+	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerReport().Sample, Fresh: true, Lending: true, Role: "node"}
+	a.Inventory.ToolsAsked = []string{"bundled-tool"}
+	b := a
+	b.ID = "b"
+	s := contract.Snapshot{Now: t0, Jobs: []contract.JobView{j}, Machines: []contract.MachineView{a, b}}
+	var history []contract.Observation
+	check := func(want string) {
+		t.Helper()
+		fillEstimates(&s, learn.Build(nil, history, t0))
+		p := pour.New().Plan(s)
+		if len(p.Starts) != 1 || p.Starts[0].Machine != want {
+			t.Fatalf("want start on %s, got %+v, reasons %+v", want, p.Starts, p.Reasons)
+		}
+	}
+	check("a") // Neither has it. The command can bring its own.
+	s.Machines[1].Inventory.Tools = []string{"bundled-tool"}
+	check("b") // Prefer the verified worker even though a sorts first.
+	s.Machines[1].Off = "off"
+	check("a") // A known matching worker going away must not cause a hold.
+	s.Machines[1].Off = ""
+	for i, run := range []time.Duration{10 * time.Second, 25 * time.Second} {
+		history = append(history, contract.Observation{Work: j.Work, Machine: s.Machines[i].ID, Platform: inventory.Kind,
+			Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0, Run: run})
+	}
+	check("a") // The slower match must not displace measured speed.
+}
+
+func TestToolHintsKeepFallbackLaunchUnchanged(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		r := liveRig(t)
+		worker := r.station("worker")
+		const tool = "bundled-tool"
+		worker.Inventory.ToolsAsked = []string{tool}
+		if installed {
+			worker.Inventory.Tools = []string{tool}
+		}
+		worker.send(t)
+		s := spec("./install-and-run.sh")
+		s.ToolHints = []string{tool}
+		r.queue(t, s)
+		r.plan(t)
+		reply := worker.report(t)
+		d := find(reply, contract.ActStart)
+		if d == nil || d.Launch == nil {
+			t.Fatalf("no launch with installed=%v", installed)
+		}
+		if slices.Contains(d.Launch.Variant.ToolHints, tool) != installed || len(d.Launch.Variant.Tools) != 0 {
+			t.Fatalf("installed=%v, got launch variant %+v", installed, d.Launch.Variant)
+		}
+	}
+}
+
+func TestInferredXcodeWaitsForAnAllowedMac(t *testing.T) {
+	r := liveRig(t)
+	mac, linux := r.station("mac"), r.station("linux")
+	mac.Inventory.Kind.OS = "darwin"
+	mac.Inventory.DarwinJobSlots = 1
+	mac.Inventory.Tools = []string{"xcodebuild"}
+	mac.Sample.DarwinJobsTaken = 1
+	mac.send(t)
+	linux.Inventory.ToolsAsked = []string{"xcodebuild"}
+	linux.send(t)
+
+	build := spec("./build.sh")
+	build.ToolHints = []string{"xcodebuild", "optional-tool"}
+	j := r.queue(t, build)
+	r.plan(t)
+	linux.idle(t)
+	mac.idle(t)
+	if got := r.read(t, j.ID); got.State != contract.StateQueued || got.Hold == nil ||
+		!strings.Contains(got.Hold.Detail, "xcodebuild") || !strings.Contains(got.Hold.Next, "--no-tool-hints") {
+		t.Fatalf("expected a queued job with a tool explanation, got %+v", got)
+	}
+	// An explicit restriction that excludes the Mac leaves the normal route open.
+	build.AllowedMachines = []string{"linux"}
+	fallback := r.queue(t, build)
+	r.plan(t)
+	if got := linux.start(t); got.Job != fallback.ID {
+		t.Fatalf("expected the job without an allowed Mac, got %+v", got)
+	}
+	mac.Sample.DarwinJobsTaken = 0
+	mac.report(t)
+	r.plan(t)
+	if got := mac.start(t); got.Job != j.ID {
+		t.Fatalf("expected the Xcode job on the Mac, got %+v", got)
+	}
+}
+
 func TestPlacementPricesMissingInputs(t *testing.T) {
 	t.Parallel()
 	big, small, other := ref(1), ref(2), ref(3)
@@ -456,7 +576,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		if wait < 100*time.Second {
 			for _, job := range pair.Jobs {
 				r := p.Reasons[job.ID]
-				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
+				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.Wait.DeferredMachine != a.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
 					t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
 				}
 			}
@@ -536,7 +656,7 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 		if got.Setup != want || got.MissingBytes != bytes {
 			t.Errorf("setup %v for %d bytes, want %v for %d", got.Setup, got.MissingBytes, want, bytes)
 		}
-		quote := plan.PreviewReplicas(s, 1)[0]
+		quote := pour.PreviewReplicas(s, 1)[0]
 		if !quote.Ready || quote.MissingBytes != bytes || (quote.SetupUS == nil) != (want == contract.Unknown) ||
 			quote.SetupUS != nil && *quote.SetupUS != want.Microseconds() {
 			t.Errorf("serving preview disagrees with available transfer evidence: %+v", quote)
@@ -665,7 +785,7 @@ func (m *midPass) during(s contract.Snapshot) {
 	go land()
 }
 
-// MY-30/MY-70: a pass commits only decisions made on the state it commits
+// A pass commits only decisions made on the state it commits
 // on. Each case changes an input while a pass plans: a production submit, a
 // tool a waiting production job needs, a project limit opening, a policy
 // priority edit, a device taken off and a beneficiary cancelled. No
@@ -734,12 +854,8 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 			m.arm(queuedIdle, startedOn(e, "m2"), func() error { _, err := e.q.Checkin(e.ctx, inv("sox")); return err })
 			e.submit(x)
 		}},
-		{"project limit opens", func(e *env, rp *rankPlanner, m *midPass) {
-			rp.limit = true
-			doc := []byte("version: 1\ntiers:\n  - name: prod\n    selectors: [\"prod/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\nprojects:\n  prod: {max_concurrent: 1}\n")
-			if _, err := e.q.SetPolicy(e.ctx, doc, 0); err != nil {
-				t.Fatal(err)
-			}
+		{"fan-out slot opens", func(e *env, rp *rankPlanner, m *midPass) {
+			rp.fanOut = "prod"
 			e.checkin("m1", "s1")
 			e.checkin("m2", "s2")
 			a := spec("a")
@@ -882,93 +998,11 @@ func TestPreparedOpeningRestart(t *testing.T) {
 	}
 }
 
-// The old planner keeps builds out of an opening's RAM. This goes with it.
-func TestOpeningBuilderDelivery(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	e.cfg.Planner = plan.New()
-	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
-		vs, err := cpuVariants(s, ext)
-		v := &vs[0]
-		v.FirstRunHost = 1 << 30
-		switch s.Name {
-		case "holder":
-			v.CPUCores = 4
-		case "head":
-			v.CPUCores = 6
-			v.FirstRunHost = 8 << 30
-		case "builder":
-			v.Target.Platform = "cuda"
-			v.Cards = 1
-			v.MinDeviceBytes = 1 << 30
-			v.Environment = &contract.EnvironmentRecipe{Key: "image"}
-		}
-		return vs, err
-	}
-	e.reopen()
-	e.q.mu.Lock()
-	e.q.planning = true
-	e.q.mu.Unlock()
-	c := workerReport()
-	c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
-	c.Inventory.Kind.MemoryLayout = "discrete"
-	c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
-	c.Sample.Pools = append(c.Sample.Pools, contract.Pool{Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: 8 << 30})
-	c.Prewarm, c.PrewarmReceipts = true, true
-	check := func() contract.CheckinReply {
-		t.Helper()
-		c.Sample.At = e.clock.Now()
-		reply, err := e.q.Checkin(e.ctx, c)
-		must(t, err)
-		return reply
-	}
-	submit := func(name string) string {
-		s := spec(name)
-		s.Name = name
-		e.clock.Advance(time.Second)
-		return e.submit(s).ID
-	}
-	submit("holder")
-	check()
-	must(t, e.q.planPass())
-	d := find(check(), contract.ActStart)
-	if d == nil {
-		t.Fatal("missing holder")
-	}
-	c.Attempts = []contract.AttemptReport{running(d.Ref)}
-	c.Sample.Pools = slices.Clone(c.Sample.Pools)
-	c.Sample.Pools[0].FreeBytes = 9 << 30
-	check()
-	head := submit("head")
-	submit("builder")
-	check()
-	must(t, e.q.planPass())
-	if e.q.jobs[head].Opening == nil || buildOn(e.q.plan, c.Machine) == nil {
-		t.Fatalf("expected build beside head: %+v", e.q.plan)
-	}
-	c.Sample.Pools = slices.Clone(c.Sample.Pools)
-	c.Sample.Pools[0].FreeBytes = 8 << 30
-	if reply := check(); reply.Recipe != nil || reply.PrepareID != "" {
-		t.Fatal("delivered builder into protected RAM")
-	}
-	must(t, e.q.planPass())
-	if buildOn(e.q.plan, c.Machine) != nil {
-		t.Fatal("fresh planner disagrees with delivery")
-	}
-	c.Sample.Pools = slices.Clone(c.Sample.Pools)
-	c.Sample.Pools[0].FreeBytes = 9 << 30
-	check()
-	must(t, e.q.planPass())
-	if reply := check(); reply.Recipe == nil {
-		t.Fatal("surplus did not reopen builder admission")
-	}
-}
-
 // Builds that hold the disk an urgent job lacks stop one at a time, only as many
 // as it needs, and don't come back for it before the job starts.
 func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+	{
 		for _, tc := range []struct {
 			class   string
 			scratch uint64
@@ -977,9 +1011,9 @@ func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 		}{{"production", 30 * gib, 0, 1}, {"production", 60 * gib, 0, 2}, {"production", 95 * gib, 0, 0}, {"experiment", 30 * gib, 0, 0},
 			// Stopping a build frees what it wrote too.
 			{"production", 30 * gib, 25 * gib, 1}} {
-			t.Run(fmt.Sprint(name, " ", tc.class, " ", tc.scratch/gib, " ", tc.written/gib), func(t *testing.T) {
+			t.Run(fmt.Sprint(tc.class, " ", tc.scratch/gib, " ", tc.written/gib), func(t *testing.T) {
 				e := newEnv(t)
-				e.cfg.Planner = planner
+				e.cfg.Planner = pour.New()
 				e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
 					v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1}
 					if key := s.Run.Command[0]; key == "job" {

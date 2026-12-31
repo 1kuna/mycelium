@@ -104,9 +104,10 @@ def publish(cfg, out, version, ledger, target):
     archive = ledger / 'pending.tar'
     if not archive.exists() and not target.get('published'):
         names = [f'myce-{o}-{a}' for o, a, _ in TARGETS]
+        notices = Path(__file__).resolve().parents[1] / 'v7' / 'cli'
         tmp = archive.with_suffix('.tmp')
         try:
-            subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names], check=True)
+            subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names, '-C', str(notices), 'THIRD-PARTY-NOTICES.txt'], check=True)
             tmp.replace(archive)
         finally:
             tmp.unlink(missing_ok=True)
@@ -145,17 +146,37 @@ def on_main(commit):
     return descends('origin/main', ancestor=commit)
 
 
+def manual_ci_run(commit):
+    # The run list from gh run list does not expose the source repository.
+    repo = '1kuna/mycelium'
+    workflow = 'main-quick.yml'
+    pages = json.loads(run('gh', 'api', '--method', 'GET', '--paginate', '--slurp',
+                           f'repos/{repo}/actions/workflows/{workflow}/runs',
+                           '-f', 'event=workflow_dispatch', '-f', f'head_sha={commit}', '-F', 'per_page=100'))
+    evidence = max((item for page in pages for item in page['workflow_runs']
+                    if item['head_sha'] == commit and item['event'] == 'workflow_dispatch'
+                    and item['path'] == f'.github/workflows/{workflow}'
+                    and (item.get('repository') or {}).get('full_name') == repo
+                    and (item.get('head_repository') or {}).get('full_name') == repo),
+                   key=lambda item: item['run_number'], default=None)
+    return evidence['id'] if evidence else None
+
+
 def check_ci(commit, out, deadline, main=True):
-    """Require main-quick's release evidence for this exact commit: from its
-    push to main, or from a run started by hand if it is not on main.
-    Nothing here talks to the queue being replaced."""
-    started = ['--event', 'push', '--branch', 'main'] if main else ['--event', 'workflow_dispatch']
+    """Use the exact main push when it exists, otherwise try a manual run."""
     gh = ['gh', 'run', '--repo', '1kuna/mycelium']
-    while True:
-        runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', *started,
+
+    def main_push():
+        runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
                               '--commit', commit, '--limit', '1', '--json', 'databaseId'))
-        if runs:
-            number = runs[0]['databaseId']
+        return runs[0]['databaseId'] if runs else None
+
+    saw_push = False
+    while True:
+        push = main_push() if main else None
+        saw_push = saw_push or push is not None
+        number = push if saw_push else manual_ci_run(commit)
+        if number is not None:
             evidence = json.loads(run(*gh, 'view', str(number), '--json', 'headSha,status,conclusion,jobs'))
             if evidence['headSha'] != commit:
                 raise ValueError(f'main-quick run {number} is not for {commit}')
@@ -164,15 +185,29 @@ def check_ci(commit, out, deadline, main=True):
             failed = [name for name in done if jobs[name]['conclusion'] != 'success']
             if evidence['status'] == 'completed':
                 failed += [name for name in RELEASE_JOBS if name not in jobs]
+            if failed and main and not saw_push:
+                # Main's push may still be making its way into the run list.
+                if main_push() is not None:
+                    saw_push = True
+                    continue
+                if time.monotonic() <= deadline:
+                    time.sleep(CI_POLL)
+                    continue
             if failed and evidence['conclusion'] == 'cancelled':
                 raise ValueError(f'main-quick run {number} for {commit} was cancelled, usually because a newer commit '
                                  'replaced it; deploy a newer commit')
             if failed:
                 raise ValueError(f'no passing {", ".join(failed)} check for {commit} in main-quick run {number}')
             if len(done) == len(RELEASE_JOBS):
+                # A push might have appeared while we read the manual run.
+                if main and not saw_push and main_push() is not None:
+                    saw_push = True
+                    continue
                 print(f'ci: {", ".join(done)} passed in main-quick run {number}', file=out, flush=True)
                 return
         elif time.monotonic() > deadline:
+            if saw_push:
+                raise ValueError(f'main-quick push run for {commit} is no longer listed')
             raise ValueError(f'main-quick never started for {commit}')
         time.sleep(CI_POLL)
 
@@ -305,6 +340,16 @@ def save(path, value):
         os.close(directory)
 
 
+def refresh_consumer_skill(cli):
+    """Refresh managed agent skill copies without changing release status."""
+    try:
+        run(cli, 'skill', 'install')
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'warning: release succeeded but skill refresh failed: {exc}', file=sys.stderr)
+        return False
+    return True
+
+
 def deploy(cfg, timeout, *, prepare_only=False, outage=False):
     root = Path(cfg.get('ledger', Path.home() / '.local/state/mycelium/deploys')).expanduser()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -417,6 +462,8 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
             print(f"{m['machine']} {m['version']} binary={m['binary']} service={m['service']}", file=sys.stderr)
         print(f"deployed {version} to {'every machine' if receipt['all_converged'] else 'part of the fleet'} "
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)
+        if receipt['all_converged']:
+            receipt['skill_refresh'] = 'ok' if refresh_consumer_skill(cli) else 'failed'
         save(ledger / 'receipt.json', receipt)
         print(json.dumps(receipt, indent=2))
         return 0 if receipt['all_converged'] else 1
@@ -432,7 +479,9 @@ def main():
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
-    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
+    # Ship 1.26.12's security fixes while conda-forge's newest 1.26 is 1.26.7,
+    # which go.mod and the test environment need. Remove once go.mod moves past it.
+    os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='', GOTOOLCHAIN='go1.26.12')
     cfg = json.loads(args.config.read_text())
     return deploy(cfg, args.timeout, prepare_only=args.prepare_only, outage=args.outage)
 

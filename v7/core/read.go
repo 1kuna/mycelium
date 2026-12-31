@@ -3,11 +3,11 @@ package core
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"math"
-
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,7 +16,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -172,7 +172,7 @@ func (q *Queue) replyJob(j *store.Job, err error, unlock func()) (contract.Job, 
 			if est != nil {
 				fillEstimates(&snap, est)
 			}
-			ports = plan.ComparePorts(snap, q.cfg.Planner, q.cfg.Planner.Plan(snap))
+			ports = pour.ComparePorts(snap, q.cfg.Planner.Plan(snap))
 		}
 	}
 	if ports != nil && !out.State.Terminal() {
@@ -383,11 +383,22 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}
+		if cur.HostChoice != "" && j.State == contract.StateRunning {
+			out.Reason = strings.TrimSpace(out.Reason + " " + cur.HostChoice)
+		}
 		if cur.App != nil && j.State != contract.StateQueued {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
 		}
 		if j.State == contract.StateRunning {
 			r := q.reading(cur)
+			if r.Containers != "" {
+				out.Reason = strings.TrimSpace(out.Reason + " " + r.Containers)
+				for pool, booked := range cur.Expected {
+					if used := r.Footprint[pool]; used > booked {
+						out.Reason += fmt.Sprintf(". Job with containers uses %s more than booked in %s", gibBytes(used-booked), pool)
+					}
+				}
+			}
 			out.QuietSeconds, out.WaitedSeconds = r.Quiet.Seconds(), r.Waited.Seconds()
 		}
 	}
@@ -397,10 +408,15 @@ func (q *Queue) project(j *store.Job) contract.Job {
 // waitState is the single projection for batch waits, detailed jobs and
 // fleet views. The scalar batch reason remains the code for older clients.
 func (q *Queue) waitState(j *store.Job) contract.WaitState {
-	s := contract.WaitState{ID: j.ID, Priority: cmp.Or(j.Priority, "normal"), State: j.State, Revision: j.Revision, Reason: j.Reason}
+	s := contract.WaitState{ID: j.ID, Attempt: j.Attempt, Priority: cmp.Or(j.Priority, "normal"), State: j.State, Revision: j.Revision, Reason: j.Reason}
 	if j.State.Terminal() {
 		ended := q.record(j)
 		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next
+		s.NoStartRecorded = ended.NoStartRecorded()
+		s.ExitCode, s.Logs = ended.ExitCode, ended.Spec.Logs
+		if cause := ended.ExecutionCause; s.ExitCode == nil && cause != nil && cause.Class == "command_exit" {
+			s.ExitCode = cause.ExitCode
+		}
 		return s
 	}
 	if len(j.Children) > 0 {
@@ -504,7 +520,6 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 		return out, nil
 	}
 	live := out.Machine != ""
-	ephemeral := out.Spec.WorkerData == contract.WorkerDataEphemeral
 	err := q.jobAttempts(out.ID, func(a *store.Attempt) error {
 		if !live && a.Ref.Attempt == out.Attempt {
 			current(&out, ck, a)
@@ -519,11 +534,8 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 			out.ReleasedAttempts[a.Ref.Attempt] = a.Machine
 		}
 		deletion := a.Deletion
-		if deletion == nil && ephemeral && a.Machine != "" && a.Released && a.EndedAt != nil &&
-			(a.Unsent || a.ReleaseSource == "custody_ledger" && !a.Reported && a.StartedAt == nil && !a.ResultTransferred) {
-			// Both proofs already survive replay: no offer, or a settled offer
-			// absent from the complete original launch ledger with no evidence
-			// of staging or execution. No worker removal report can follow.
+		private := a.ExpectsDeletion(out.Spec.WorkerData)
+		if deletion == nil && private && a.NothingStaged() {
 			deletion = &contract.DeletionReceipt{Machine: a.Machine, At: *a.EndedAt, NothingHeld: true, Verified: true, Removed: []string{}}
 		}
 		if deletion != nil {
@@ -531,8 +543,8 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 				out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
 			}
 			out.WorkerDataDeletions[a.Ref.Attempt] = *deletion
-		} else if ephemeral && a.Machine != "" && a.EndedAt != nil {
-			// Released without proof yet: the host still owes the receipt.
+		}
+		if private && (deletion == nil || !deletion.Verified) {
 			if out.WorkerDataPending == nil {
 				out.WorkerDataPending = map[int]string{}
 			}
@@ -663,28 +675,68 @@ func (q *Queue) IdleRelease(ctx context.Context, engines []contract.IdleEngine) 
 func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, current func() bool) contract.IdleRelease {
 	q.mu.Lock()
 	s, est := q.snapshot(), q.estimatesAt(q.clock.Now())
-	version := q.placementVersion.Load()
 	q.mu.Unlock()
 	if est != nil {
 		fillEstimates(&s, est)
 	}
-	if p, ok := q.cfg.Planner.(contract.IdleReleaser); ok {
-		// It answers from this snapshot in a few passes. A busy fleet reports
-		// more often than that, so waiting for a quiet moment would answer nobody.
-		return p.IdleRelease(s, engines, func() bool { return ctx.Err() == nil && (current == nil || current()) })
-	}
-	return plan.IdleRelease(s, engines, func() bool {
-		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
-	})
+	// It answers from this snapshot in a few passes. A busy fleet reports
+	// more often than that, so waiting for a quiet moment would answer nobody.
+	return pour.IdleRelease(s, engines, func() bool { return ctx.Err() == nil && (current == nil || current()) })
 }
 
 // View is a consistent read of current facts and the latest plan, plus
 // jobs that finished within retention.
 func (q *Queue) View(ctx context.Context) (contract.View, error) {
-	q.mu.Lock()
-	// Keep the retention cutoff at view entry even if Seq waits on a writer.
-	now := q.clock.Now()
-	return q.view(now, q.writerSeq())
+	return q.consistentView(ctx, q.view)
+}
+
+func (q *Queue) consistentView(ctx context.Context, project func(time.Time, uint64, func()) (contract.View, error)) (contract.View, error) {
+	for {
+		v, reopenVersion, err := q.readView(ctx, project)
+		// A resume between the live snapshot and the retained read can
+		// remove a job from history before that snapshot includes it.
+		// Finishing a job cannot lose it: its live copy takes precedence.
+		if err != nil || reopenVersion == q.reopenVersion.Load() {
+			return v, err
+		}
+		if err := ctx.Err(); err != nil {
+			return contract.View{}, err
+		}
+	}
+}
+
+func (q *Queue) readView(ctx context.Context, project func(time.Time, uint64, func()) (contract.View, error)) (contract.View, uint64, error) {
+	if q.cfg.Shipping != nil {
+		// A shipped commit is visible in SQLite before it reaches the log.
+		// Keep the writer barrier before sampling the retained projection.
+		q.mu.Lock()
+		now := q.clock.Now()
+		seq := q.writerSeq()
+		version := q.reopenVersion.Load()
+		v, err := project(now, seq, q.mu.Unlock)
+		return v, version, err
+	}
+	q.mu.RLock()
+	seq := q.eventCursor()
+	// A view must include events already published when it starts. Wait
+	// for their memory install, even if a later decision starts writing.
+	// An unpublished resume can also remove its row from the retained read.
+	for w := q.pending; w != nil && (w.baseSeq < seq || w.reopensJob); w = q.pending {
+		if w.installed == nil {
+			w.installed = make(chan struct{})
+		}
+		installed := w.installed
+		q.mu.RUnlock()
+		select {
+		case <-installed:
+		case <-ctx.Done():
+			return contract.View{}, 0, ctx.Err()
+		}
+		q.mu.RLock()
+	}
+	version := q.reopenVersion.Load()
+	v, err := project(q.clock.Now(), seq, q.mu.RUnlock)
+	return v, version, err
 }
 
 // liveView projects a stable queue image. The caller holds the lock or
@@ -701,7 +753,10 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 		v.CapacitySpells = append(v.CapacitySpells, slot.spell(since, q.plan.At))
 	}
 	v.Seq = seq
-	live := map[string]bool{}
+	live := make(map[string]bool, len(q.jobs))
+	if len(q.jobs) > 0 {
+		v.Jobs = make([]contract.Job, 0, len(q.jobs))
+	}
 	for _, j := range q.jobs {
 		v.Jobs = append(v.Jobs, q.project(j))
 		live[j.ID] = true
@@ -710,19 +765,23 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	for _, a := range q.attempts {
 		running[a.Machine] = append(running[a.Machine], q.attemptView(a))
 	}
+	v.Alerts = q.moveAlerts()
 	for _, m := range q.machines {
 		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))
+		if fault := m.rec.RAMFault; fault.Confirmed {
+			v.Alerts = append(v.Alerts, contract.Alert{Code: contract.AlertMemoryUnreadable, Owner: contract.OwnerOperator,
+				Machine: m.rec.ID, Since: fault.Since,
+				Text: m.rec.ID + " cannot read available RAM. New work waits, and the worker cannot act on host memory pressure."})
+		}
 	}
 	for _, e := range q.exts {
 		v.Extensions = append(v.Extensions, e)
 	}
-	v.Alerts = q.moveAlerts()
 	return v, live
 }
 
-func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
+func (q *Queue) view(now time.Time, seq uint64, unlock func()) (contract.View, error) {
 	v, live := q.liveView(now, seq)
-	ports := q.portAdvice
 	if len(q.attempts) > 0 {
 		// Snapshot the same immutable rows as the readings. Only resolve
 		// needs the staging manifests, and only after releasing q.mu.
@@ -743,22 +802,9 @@ func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
 			return held
 		})
 	}
-	q.mu.Unlock()
-	if ports != nil {
-		for i := range v.Jobs {
-			j := &v.Jobs[i]
-			j.VariantAdvice = ports(j.ID, j.VariantAdvice)
-		}
-	}
-
+	unlock()
 	v.ResultRetention = q.resultRetention()
-	err := q.retainedJobs(now.Add(-v.ResultRetention).UnixNano(), func(j *store.Job) error {
-		if !live[j.ID] {
-			v.Jobs = append(v.Jobs, q.record(j))
-			v.Retained++
-		}
-		return nil
-	})
+	err := q.appendRetainedJobs(&v, live)
 	for i := range v.Jobs {
 		markRefused(&v.Jobs[i], v.Estimator)
 	}
@@ -775,8 +821,9 @@ type retainedJobs struct {
 	rows   map[string]*store.Job
 }
 
-func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
+func (q *Queue) appendRetainedJobs(v *contract.View, live map[string]bool) error {
 	const where = "live=0 AND finished >= ?"
+	cutoff := v.At.Add(-v.ResultRetention).UnixNano()
 	cache := &q.retained
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -816,13 +863,15 @@ func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
 			return err
 		}
 	}
+	v.Jobs = slices.Grow(v.Jobs, len(cache.rows))
 	for id, j := range cache.rows {
 		if j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			delete(cache.rows, id)
 			continue
 		}
-		if err := visit(j); err != nil {
-			return err
+		if !live[id] {
+			v.Jobs = append(v.Jobs, q.record(j))
+			v.Retained++
 		}
 	}
 	return nil
@@ -837,7 +886,8 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Queued: j.Queued, WaitingSince: j.WaitingSince, Front: j.Front,
 		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
 		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
-		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
+		CheckpointNotices: j.CheckpointNotices,
+		Pause:             j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
 	if j.Trial == nil { // nobody uses what a trial makes
@@ -895,9 +945,7 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 	if err != nil || moved || r.Seconds <= 0 {
 		return q.finishWait(reply, err)
 	}
-	q.evmu.Lock()
-	seq := q.lastSeq
-	q.evmu.Unlock()
+	seq := q.eventCursor()
 	q.mu.Unlock()
 	ids, err := waitForJobs(ctx, q.clock, q.Events, seq, r, reply.WaitReply)
 	if err != nil {
@@ -912,11 +960,16 @@ type waitSnapshot struct {
 	contract.WaitReply
 	// Defer attempt reads until after releasing q.mu.
 	diagnostics map[int]contract.AttemptRef
+	outputs     map[int]contract.FileManifest
 }
 
 func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, error) {
-	ports := q.portAdvice
 	q.mu.Unlock()
+	for i, files := range reply.outputs {
+		row := &reply.Jobs[i]
+		expired := row.ResultFiles.Expired
+		row.ResultFiles = waitResultFiles(files, expired, len(reply.Jobs) <= contract.WaitResultDetailsLimit)
+	}
 	if len(reply.diagnostics) > 0 {
 		err = q.db.Read(func(tx *store.Tx) error {
 			for i, ref := range reply.diagnostics {
@@ -929,15 +982,32 @@ func (q *Queue) finishWait(reply waitSnapshot, err error) (contract.WaitReply, e
 			return nil
 		})
 	}
-	if ports != nil {
-		for i := range reply.Jobs {
-			j := &reply.Jobs[i]
-			if !j.State.Terminal() {
-				j.VariantAdvice = ports(j.ID, j.VariantAdvice)
-			}
+	return reply.WaitReply, err
+}
+
+func waitResultFiles(files contract.FileManifest, expired, details bool) *contract.WaitResultFiles {
+	var result contract.WaitResultFiles
+	result.Expired = expired
+	count := 0
+	for name, ref := range files {
+		if path.Base(name) == contract.WrittenFiles {
+			continue
+		}
+		if !details {
+			return &result
+		}
+		count++
+		result.Bytes = contract.AddBytes(result.Bytes, uint64(max(0, ref.SizeBytes)))
+		if at, _ := slices.BinarySearch(result.Names, name); at < contract.WaitResultDetailsLimit {
+			result.Names = slices.Insert(result.Names, at, name)
+			result.Names = result.Names[:min(len(result.Names), contract.WaitResultDetailsLimit)]
 		}
 	}
-	return reply.WaitReply, err
+	if count == 0 {
+		return nil
+	}
+	result.More = count - len(result.Names)
+	return &result
 }
 
 func (q *Queue) checkDiagnostics(j *store.Job) bool {
@@ -965,6 +1035,15 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 			return waitSnapshot{}, false, err
 		}
 		s := q.waitState(j)
+		if j.State == contract.StateSucceeded && len(j.Outputs) > 0 {
+			if reply.outputs == nil {
+				reply.outputs = make(map[int]contract.FileManifest)
+			}
+			// Accepted manifests are published whole and immutable. Summarize
+			// after releasing q.mu, without loading piece or file rows.
+			reply.outputs[len(reply.Jobs)] = j.Outputs
+			s.ResultFiles = &contract.WaitResultFiles{Expired: q.expired(j)}
+		}
 		if s.Next == "" && len(j.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(j) {
 			if reply.diagnostics == nil {
 				reply.diagnostics = make(map[int]contract.AttemptRef)
@@ -983,55 +1062,97 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 	return reply, moved, nil
 }
 
-// Logs returns a job's log chunks after seq.
+// Logs collects the pages for in-process callers. The HTTP route reads one
+// page at a time.
 func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
+	out := []contract.Log{}
+	for {
+		page, err := q.LogPage(ctx, id, after, contract.LogPageRows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Chunks...)
+		if page.Next == 0 {
+			return out, nil
+		}
+		after = page.Next
+	}
+}
+
+var stopLogRead = errors.New("end of log read")
+
+// LogPage reads at most one page of visible log rows. One oversized chunk
+// is returned by itself so the sequence cursor can always make progress.
+func (q *Queue) LogPage(ctx context.Context, id string, after int64, rows int) (contract.LogPage, error) {
+	page := contract.LogPage{Chunks: []contract.Log{}}
+	// Reserve space for the response envelope and newline.
+	size := 64
+	err := q.scanLog(ctx, id, after, func(l contract.Log) error {
+		if len(page.Chunks) == max(1, min(rows, contract.LogPageRows)) {
+			page.Next = page.Chunks[len(page.Chunks)-1].Seq
+			return stopLogRead
+		}
+		encoded, err := json.Marshal(l)
+		if err != nil {
+			return err
+		}
+		if len(page.Chunks) > 0 && size+len(encoded)+1 > contract.LogPageBytes {
+			page.Next = page.Chunks[len(page.Chunks)-1].Seq
+			return stopLogRead
+		}
+		size += len(encoded) + 1
+		page.Chunks = append(page.Chunks, l)
+		return nil
+	})
+	return page, err
+}
+
+func (q *Queue) scanLog(ctx context.Context, id string, after int64, visit func(contract.Log) error) error {
 	q.mu.RLock()
 	j, err := q.find(id)
 	q.mu.RUnlock()
-	if err != nil {
-		return nil, err
+	if err != nil || j.Spec.Logs == "none" {
+		return err
 	}
-	return q.logs(j.ID, after)
-}
-
-func (q *Queue) logs(id string, after int64) ([]contract.Log, error) {
-	const page = 1000
-	out := []contract.Log{}
-	for {
-		var tails []bool
-		all := out
-		if err := q.jobRows(store.Logs, id, after, math.MaxInt64, page, func(n int64, data []byte) error {
+	err = q.read(func(tx *store.Tx) error {
+		fates := map[int]int{}
+		return tx.Scan(store.Logs, "job = ? AND n > ? ORDER BY n", []any{j.ID, after}, func(n string, data []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			var row store.LogRow
 			if err := unmarshal(data, &row); err != nil {
 				return err
 			}
-			all, tails, after = append(all, contract.Log{Seq: n, Attempt: row.Attempt, Text: row.Contents()}), append(tails, row.Tail), n
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		if !slices.Contains(tails, true) {
-			return all, nil
-		}
-		fates, err := q.tailFates(id) // read after the rows, so none is older than they are
-		if err != nil {
-			return nil, err
-		}
-		for i, l := range all[len(out):] {
-			if !tails[i] || fates[l.Attempt] == tailShown {
-				out = append(out, l)
-			} else if fates[l.Attempt] != tailVoid {
-				return out, nil // not known yet: a reader comes back for the rest
+			if row.Tail {
+				fate, checked := fates[row.Attempt]
+				if !checked {
+					var err error
+					fate, err = logTailFate(tx, j.ID, row.Attempt)
+					if err != nil {
+						return err
+					}
+					fates[row.Attempt] = fate
+				}
+				switch fate {
+				case tailPending:
+					return stopLogRead // never advance past text still awaiting an outcome
+				case tailVoid:
+					return nil
+				}
 			}
-		}
-		if len(tails) < page || len(out) >= page { // a short page is the last one
-			return out, nil
-		}
+			return visit(contract.Log{Seq: atoi64(n), Attempt: row.Attempt, Text: row.Contents()})
+		})
+	})
+	if errors.Is(err, stopLogRead) {
+		return nil
 	}
+	return err
 }
 
 const (
-	tailShown = 1 + iota
+	tailPending = iota
+	tailShown
 	tailVoid
 )
 
@@ -1039,29 +1160,23 @@ func (q *Queue) jobAttempts(id string, visit func(*store.Attempt) error) error {
 	return q.read(func(tx *store.Tx) error { return tx.Attempts("job = ?", []any{id}, visit) })
 }
 
-// tailFates says for each ended attempt of a job whether what it printed after
-// its last copy counts (LogSpan.Tail), or the job went on from the copy.
-func (q *Queue) tailFates(id string) (map[int]int, error) {
-	fates := map[int]int{}
-	if err := q.jobAttempts(id, func(a *store.Attempt) error {
-		switch moves := a.Outcome == contract.OutcomeHostFault || a.Outcome == contract.OutcomePlanned || a.Cause != nil && a.Cause.Code == contract.CauseMemoryOverExpected; {
-		case a.EndedAt == nil:
-		case moves:
-			fates[a.Ref.Attempt] = tailVoid
-		default:
-			fates[a.Ref.Attempt] = tailShown
-		}
-		return nil
-	}); err != nil {
-		return nil, err
+// logTailFate uses the same snapshot as the log row, so the decision cannot
+// predate the append or race the job advancing to another attempt.
+func logTailFate(tx *store.Tx, id string, attempt int) (int, error) {
+	var a store.Attempt
+	found, err := tx.Get(store.Attempts, store.AttemptID(contract.AttemptRef{Job: id, Attempt: attempt}), &a)
+	if err != nil || !found || a.EndedAt == nil {
+		return tailPending, err
 	}
-	var j *store.Job
-	var err error
-	err = q.read(func(tx *store.Tx) (err error) { j, err = tx.Job(id); return err })
-	if err == nil && j != nil && j.State.Terminal() && fates[j.Attempt] == tailVoid {
-		fates[j.Attempt] = tailShown // nothing prints it again
+	if a.Outcome != contract.OutcomeHostFault && a.Outcome != contract.OutcomePlanned &&
+		(a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
+		return tailShown, nil
 	}
-	return fates, err
+	j, err := tx.Job(id)
+	if err == nil && j != nil && j.State.Terminal() && j.Attempt == attempt {
+		return tailShown, nil // nothing prints it again
+	}
+	return tailVoid, err
 }
 
 // Ledger pages a job's retained evidence up to highWater; a negative

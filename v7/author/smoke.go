@@ -23,7 +23,7 @@ import (
 // (cmd, or the entry's own) there with the network denied. Nothing reaches
 // the queue.
 func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []string) (err error) {
-	p, root, err := readEntry(adapterPath, entry, nil)
+	p, root, err := readEntry(ctx, adapterPath, entry, nil)
 	if err != nil {
 		return err
 	}
@@ -107,9 +107,9 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 		}
 		maps.Copy(env, activation)
 	}
-	run := f.spec.Run.Command
+	run, dir := f.spec.Run.Command, f.spec.Run.Workdir
 	if f.spec.Execution != nil {
-		run = f.spec.Execution.Main.Command
+		run, dir = f.spec.Execution.Main.Command, f.spec.Execution.Main.Workdir
 		maps.Copy(env, f.spec.Execution.Main.Env)
 	}
 	maps.Copy(env, f.spec.Run.Env)
@@ -117,10 +117,10 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 		run = cmd
 	}
 	delete(env, "MYCE_TOKEN")
-	return runOffline(ctx, run, work, env)
+	return runOffline(ctx, run, filepath.Join(work, dir), env)
 }
 
-func untar(stage string, source manifest, dest string) error {
+func untar(stage string, source contract.FileManifest, dest string) error {
 	f, done, err := openSource(stage, source)
 	if err != nil {
 		return err
@@ -158,12 +158,16 @@ func untar(stage string, source manifest, dest string) error {
 }
 
 // buildOffline installs a locked environment from the package cache alone.
-func buildOffline(ctx context.Context, dir, cache string, e environment, base map[string]string) (map[string]string, error) {
+func buildOffline(ctx context.Context, dir, cache string, e contract.Environment, base map[string]string) (map[string]string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
 	for name, b := range e.Files {
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(file, b, 0600); err != nil {
 			return nil, err
 		}
 	}

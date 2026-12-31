@@ -61,7 +61,7 @@ pipeline:
           file: {sha256: AUDIO_SHA256, size_bytes: 9123}
 ```
 
-In v8, preview placement with `myce spec check --resolve pipeline.yaml`.
+Preview placement with `myce spec check --resolve pipeline.yaml`.
 Check `targets[].stage` for each stage's workers and `findings` for a missing
 route. The preview fails if even one stage has no eligible worker. Different
 stages can run on different machines. Use uploaded file references for stage
@@ -139,8 +139,9 @@ temporary file beside its destination and renaming it into place.
    XPU uses cooperative termination and retains its device reservation
    until exact exit is proven.
 
-The worker verifies scoped deletion before settling an item. A deletion
-receipt on the item confirms cleanup of that item's files. The resident's
+The queue verifies and holds a successful item's outputs before the worker
+deletes its copy. The worker verifies scoped deletion before settling an
+item. The deletion receipt confirms cleanup and makes the result available. The resident's
 ordinary custody and cleanup records track its process tree separately.
 Committed results survive worker and queue restart. Work interrupted before
 commit can be replayed with a new attempt number. Use the stable `task_id`

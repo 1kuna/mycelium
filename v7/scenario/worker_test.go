@@ -29,13 +29,14 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/internal/testhost"
+	"mycelium/v7/localfs"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
 
 // The test binary is also the runtime's attempt supervisor and launcher.
 func TestMain(m *testing.M) {
-	runtime.RunChild()
+	runtime.RunTestChild()
 	if len(os.Args) == 3 && os.Args[1] == "worker" {
 		runWorkerProcess(os.Args[2])
 	}
@@ -74,7 +75,7 @@ fi
 	}
 	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	os.Unsetenv("MYCE_NOTIFY")
-	return m.Run()
+	return testhost.Run(m)
 }
 
 // The worker journeys run real commands on two machines of a dev-style
@@ -120,19 +121,23 @@ open("result.txt", "w").write(str(step))
 `
 
 type live struct {
-	t       *testing.T
-	ctx     context.Context
-	root    string
-	node    *dev.QueueNode
-	srv     *httptest.Server
-	c       *client.Client
-	workers map[string]*liveWorker
-	marker  string
+	t          *testing.T
+	ctx        context.Context
+	root       string
+	node       *dev.QueueNode
+	queue      dev.QueueConfig
+	handler    atomic.Pointer[http.Handler]
+	closeQueue func()
+	srv        *httptest.Server
+	c          *client.Client
+	workers    map[string]*liveWorker
+	marker     string
 }
 
 type liveWorker struct {
 	node   contract.NodeConfig
 	prober *probe.FakeProber
+	native bool
 	stop   context.CancelFunc
 	done   chan error
 	bound  chan struct{}
@@ -149,6 +154,10 @@ func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live 
 }
 
 func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...func(http.Handler) http.Handler) *live {
+	return newLiveConfigured(t, devices, dev.QueueConfig{}, middleware...)
+}
+
+func newLiveConfigured(t *testing.T, devices []probe.FakeDevice, cfg dev.QueueConfig, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
@@ -156,37 +165,45 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 	var b [6]byte
 	rand.Read(b[:])
 	l := &live{t: t, ctx: t.Context(), root: t.TempDir(), workers: map[string]*liveWorker{}, marker: "myce-scenario-" + hex.EncodeToString(b[:])}
-	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(l.root, "queue", "queue.db"), Clock: contract.SystemClock{}, Retention: core.DefaultFileRetention})
-	if err != nil {
-		t.Fatal(err)
+	cfg.DB = filepath.Join(l.root, "queue", "queue.db")
+	if cfg.Clock == nil {
+		cfg.Clock = contract.SystemClock{}
 	}
-	l.node = n
-	handler := n.HandlerWith(api.Options{Token: "live-token"})
+	if cfg.Retention == 0 {
+		cfg.Retention = core.DefaultFileRetention
+	}
+	l.queue = cfg
+	l.openQueue()
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := l.handler.Load()
+		if current == nil {
+			http.Error(w, "test queue is restarting", http.StatusBadGateway)
+			return
+		}
+		(*current).ServeHTTP(w, r)
+	})
 	for _, wrap := range middleware {
 		handler = wrap(handler)
 	}
 	l.srv = httptest.NewServer(handler)
+	var err error
 	if l.c, err = client.New(client.Config{Queue: l.srv.URL, Token: "live-token"}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, stop := context.WithCancel(context.Background())
-	ran := make(chan error, 1)
-	go func() { ran <- n.Run(ctx) }()
 	t.Cleanup(func() {
 		for name := range l.workers {
 			l.stopWorker(name)
 		}
-		stop()
-		if err := <-ran; err != nil {
-			t.Errorf("queue: %v", err)
-		}
 		l.srv.Close()
-		if err := n.Close(); err != nil {
-			t.Errorf("close queue: %v", err)
-		}
+		l.closeQueue()
 		// No process of any attempt outlives its fleet.
 		if out, _ := exec.Command("pgrep", "-f", l.marker).Output(); len(strings.TrimSpace(string(out))) > 0 {
 			t.Errorf("attempt processes left behind: %s", out)
+		}
+		// A stopped worker can still hold private data pending release.
+		// Only fixture teardown may discard that tree without a receipt.
+		if err := localfs.RemoveTree(l.root); err != nil {
+			t.Error(err)
 		}
 	})
 	for _, name := range []string{"fake-1", "fake-2"} {
@@ -203,6 +220,30 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 	return l
 }
 
+func (l *live) openQueue() {
+	l.t.Helper()
+	n, err := dev.NewQueue(l.queue)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.node = n
+	handler := n.HandlerWith(api.Options{Token: "live-token"})
+	l.handler.Store(&handler)
+	ctx, stop := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- n.Run(ctx) }()
+	l.closeQueue = sync.OnceFunc(func() {
+		l.handler.Store(nil)
+		stop()
+		if err := <-ran; err != nil {
+			l.t.Errorf("queue: %v", err)
+		}
+		if err := n.Close(); err != nil {
+			l.t.Errorf("close queue: %v", err)
+		}
+	})
+}
+
 // roomyDisk keeps what these machines may store independent of the disk the
 // tests run on.
 func roomyDisk(string) (free, total uint64, err error) { return 500 << 30, 1000 << 30, nil }
@@ -212,11 +253,15 @@ func (l *live) startWorker(name string) {
 	w := l.workers[name]
 	ctx, stop := context.WithCancel(context.Background())
 	w.stop, w.done, w.bound = stop, make(chan error, 1), make(chan struct{})
-	cache := filepath.Join(w.node.CacheRoot, "environments")
-	run := runtime.New(runtime.Config{StateRoot: w.node.StateRoot, PublicImages: env.PublicImageRoot(cache)})
+	var run contract.Runner
+	if !w.native {
+		cache := filepath.Join(w.node.CacheRoot, "environments")
+		r := runtime.New(runtime.Config{StateRoot: w.node.StateRoot, PublicImages: env.PublicImageRoot(cache)})
+		run = commandRunner{r.(*runtime.Runner)}
+	}
 	go func() {
 		w.done <- dev.RunWorker(ctx, dev.WorkerConfig{Node: w.node, API: l.c, Transfer: files.NewTransfer(l.srv.URL, "live-token", nil),
-			Runner: commandRunner{run.(*runtime.Runner)}, Bound: func() { close(w.bound) },
+			Runner: run, Bound: func() { close(w.bound) },
 			Prober: w.prober, Clock: contract.SystemClock{}, Version: "v7-scenario", Disk: roomyDisk})
 	}()
 }
@@ -235,7 +280,7 @@ func (l *live) awaitBound(name string) {
 	}
 }
 
-// stopWorker ends the worker process; its attempts keep running (MY-55).
+// stopWorker ends the worker process; its attempts keep running.
 func (l *live) stopWorker(name string) {
 	if w := l.workers[name]; w != nil && w.stop != nil {
 		w.stop()
@@ -289,6 +334,19 @@ func (l *live) finishes(id string) {
 	}
 }
 
+func TestWorkerReceivesCheckpointInterval(t *testing.T) {
+	t.Parallel()
+	l := newLive(t)
+	s, _ := l.counter("checkpoint-interval", 1)
+	s.Run.Command = []string{"sh", "-c", `printf '%s' "$MYCE_CHECKPOINT_INTERRUPTION_SECONDS" > result.txt`}
+	j := l.submit(s)
+	l.finishes(j.ID)
+	got := l.result(l.job(j.ID))
+	if seconds, err := strconv.ParseFloat(got, 64); err != nil || seconds != 7200 {
+		t.Fatalf("checkpoint interval input = %q, want 7200 seconds", got)
+	}
+}
+
 // counter is a resumable helper job counting to total.
 func (l *live) counter(name string, total int) (contract.Spec, string) {
 	repo, _ := filepath.Abs("../..")
@@ -323,6 +381,44 @@ func (l *live) saved(id string, gen int64) func() bool {
 func processState(pid string) string {
 	out, _ := exec.Command("ps", "-o", "stat=", "-p", pid).Output()
 	return strings.TrimSpace(string(out))
+}
+
+func TestWorkerRunsOnceAfterLostSubmitReply(t *testing.T) {
+	t.Parallel()
+	var committed atomic.Pointer[contract.Job]
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/api/jobs" || committed.Load() != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			rec := httptest.NewRecorder()
+			next.ServeHTTP(rec, r)
+			var j contract.Job
+			if err := json.Unmarshal(rec.Body.Bytes(), &j); rec.Code != http.StatusOK || err != nil || j.ID == "" {
+				t.Errorf("first submission did not commit: HTTP %d, job %q, decode error %v", rec.Code, j.ID, err)
+				http.Error(w, "fixture could not submit", http.StatusBadRequest)
+				return
+			}
+			committed.Store(&j)
+			http.Error(w, "gateway lost the queue reply", http.StatusBadGateway)
+		})
+	})
+	starts := filepath.Join(t.TempDir(), "starts")
+	s := keyed(command("lost-submit"), "lost-submit")
+	s.AllowedMachines = []string{"fake-1"}
+	s.Run = contract.RunSpec{Command: []string{"sh", "-ec", `echo "$MYCE_JOB_ID" >> "$1"`, l.marker, starts}}
+	j := l.submit(s)
+	first := committed.Load()
+	if first == nil || j.ID != first.ID {
+		t.Fatalf("replay acknowledged job %q, first committed job %+v", j.ID, first)
+	}
+	l.finishes(j.ID)
+	got := l.job(j.ID)
+	data, err := os.ReadFile(starts)
+	if got.State != contract.StateSucceeded || got.Attempt != 1 || got.Starts != 1 || string(data) != j.ID+"\n" || err != nil {
+		t.Fatalf("state %s, attempt %d, starts %d, command record %q: %v", got.State, got.Attempt, got.Starts, data, err)
+	}
 }
 
 func TestGPURefillsWhileResultIsPending(t *testing.T) {
@@ -465,7 +561,8 @@ func TestScenarioWorker(t *testing.T) {
 		s, _ := l.counter("moved", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", l.saved(j.ID, 3))
-		from := l.job(j.ID).Machine
+		original := l.job(j.ID)
+		from := original.Machine
 		var st contract.HostState
 		if err := l.c.Call(l.ctx, http.MethodPost, "/api/hosts/"+from+"/maintenance", contract.HostOff{Machine: from, Off: true, Stop: true, Reason: "service"}, &st); err != nil {
 			t.Fatal(err)
@@ -475,6 +572,25 @@ func TestScenarioWorker(t *testing.T) {
 		done := l.job(j.ID)
 		if done.State != contract.StateSucceeded || done.InfrastructureRetries != 0 || done.Attempt < 2 || l.result(done) != "6" {
 			t.Fatalf("after the move: %s attempt %d retries %d", done.State, done.Attempt, done.InfrastructureRetries)
+		}
+		late := filepath.Join(t.TempDir(), "late.txt")
+		if err := os.WriteFile(late, []byte("late result"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := l.c.PutPath(l.ctx, late)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := 0
+		err = l.c.Complete(l.ctx, contract.AttemptResult{
+			Ref: contract.AttemptRef{Job: j.ID, Attempt: original.Attempt}, Machine: from, Session: original.Session,
+			Success: true, ExitCode: &zero, Released: true, Outputs: contract.FileManifest{"result.txt": ref},
+		})
+		if code(err) != contract.CodeRequestStale {
+			t.Fatalf("late completion from attempt %d: %v", original.Attempt, err)
+		}
+		if got := l.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != done.Attempt || l.result(got) != "6" {
+			t.Fatalf("late completion changed the winner: %s attempt %d", got.State, got.Attempt)
 		}
 	})
 	t.Run("a sleep notice resumes the job on the other machine from its last save", func(t *testing.T) {
@@ -502,19 +618,53 @@ func TestScenarioWorker(t *testing.T) {
 			return j.State == contract.StateFailed && j.DiagnosticCode == "workdir_invalid"
 		})
 	})
-	t.Run("a restarted worker keeps custody of its running job", func(t *testing.T) {
+	t.Run("a restarted worker keeps custody through slow check-ins", func(t *testing.T) {
 		t.Parallel()
-		l := newLive(t)
+		var slow atomic.Bool
+		l := newLive(t, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if slow.Load() && r.URL.Path == "/api/workers/checkin" {
+					// The worker starts with a one-second contact period.
+					select {
+					case <-time.After(1500 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
 		s, pidfile := l.counter("kept", 6)
 		j := l.submit(s)
 		l.eventually("a save is accepted", l.saved(j.ID, 3))
 		on := l.job(j.ID).Machine
-		l.stopWorker(on)
-		l.startWorker(on)
-		l.awaitBound(on)
-		if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
+		l.eventually("the original job records its PID", func() bool {
+			_, err := os.Stat(pidfile)
+			return err == nil
+		})
+		pid, err := os.ReadFile(pidfile)
+		if err != nil {
 			t.Fatal(err)
 		}
+		finish := sync.OnceFunc(func() {
+			if err := os.WriteFile(pidfile+".finish", nil, 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(func() {
+			slow.Store(false)
+			finish()
+			l.eventually("original payload exits", func() bool { return processState(string(pid)) == "" })
+		})
+		l.stopWorker(on)
+		slow.Store(true)
+		l.startWorker(on)
+		l.awaitBound(on)
+		slow.Store(false)
+		if got, err := os.ReadFile(pidfile); err != nil || !bytes.Equal(got, pid) || processState(string(pid)) == "" {
+			t.Fatalf("original process %q did not survive the worker restart: %q, %v", pid, got, err)
+		}
+		finish()
 		l.finishes(j.ID)
 		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "6" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)
@@ -657,8 +807,9 @@ func (l *live) checkQualificationLog(id, stderr string) {
 // An ephemeral job's transferred result survives the deletion of its worker data.
 func TestScenarioEphemeralWorkerData(t *testing.T) {
 	t.Parallel()
-	t.Run("job", func(t *testing.T) { t.Parallel(); testPrivateResult(t, false) })
-	t.Run("shared host", func(t *testing.T) { t.Parallel(); testPrivateResult(t, true) })
+	for _, name := range []string{"job", "shared host", "killed", "unaccepted"} {
+		t.Run(name, func(t *testing.T) { t.Parallel(); testPrivateResult(t, name) })
+	}
 }
 
 func (l *live) shareWorker(name string) {
@@ -686,8 +837,48 @@ func (l *live) shareWorker(name string) {
 	}
 }
 
-func testPrivateResult(t *testing.T, shared bool) {
+// Check the actual private bytes after the command has lost its mount
+// namespace. Both the upper and the kernel work directory must still be
+// inside the attempt tree that the worker will verify as removed.
+func checkPrivateFiles(t *testing.T, root string, volatile bool) {
+	t.Helper()
+	const input = "ephemeral payload"
+	files := map[string]string{"work/input": input, "work/result.txt": input + input, "checkpoint/state": input + input}
+	if _, err := os.Stat(filepath.Join(root, "log")); err != nil {
+		t.Fatal(err)
+	}
+	if volatile {
+		layers, err := filepath.Glob(filepath.Join(root, ".myce-volatile", "view-*"))
+		if err != nil || len(layers) != 2 {
+			t.Fatalf("private layers: %v, %v", layers, err)
+		}
+		for _, layer := range layers {
+			for _, dir := range []string{"upper", "work"} {
+				if info, err := os.Stat(filepath.Join(layer, dir)); err != nil || !info.IsDir() {
+					t.Fatalf("missing %s/%s: %v", layer, dir, err)
+				}
+			}
+		}
+		files[".myce-volatile/view-*/upper/scratch"] = input + input
+		files[".myce-volatile/view-*/upper/cache/cache"] = input
+	} else {
+		files["scratch/scratch"] = input + input
+		files["tmp/cache/cache"] = input
+	}
+	for pattern, want := range files {
+		matches, err := filepath.Glob(filepath.Join(root, pattern))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("private %s: %v, %v", pattern, matches, err)
+		}
+		if data, err := os.ReadFile(matches[0]); err != nil || string(data) != want {
+			t.Fatalf("private %s = %q, %v", pattern, data, err)
+		}
+	}
+}
+
+func testPrivateResult(t *testing.T, scenario string) {
 	transfer, accept := make(chan struct{}), make(chan struct{})
+	var result contract.AttemptResult
 	var firstComplete atomic.Bool
 	var acceptRelease atomic.Bool
 	var acceptReceipt atomic.Bool
@@ -698,9 +889,25 @@ func testPrivateResult(t *testing.T, shared bool) {
 			switch r.URL.Path {
 			case "/api/workers/complete":
 				if firstComplete.CompareAndSwap(false, true) {
+					body, err := io.ReadAll(r.Body)
+					if err == nil {
+						err = json.Unmarshal(body, &result)
+					}
+					if err != nil {
+						t.Errorf("invalid completion: %v", err)
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
 					close(transfer)
 					select {
 					case <-accept:
+						if scenario == "unaccepted" {
+							http.Error(w, "result refused", http.StatusBadRequest)
+							return
+						}
+					case <-t.Context().Done():
+						// A failed assertion must also release the server.
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
 					case <-r.Context().Done():
 						return
 					}
@@ -767,9 +974,13 @@ func testPrivateResult(t *testing.T, shared bool) {
 		t.Fatal(err)
 	}
 	policy := contract.WorkerDataEphemeral
-	if shared {
+	if scenario == "shared host" {
 		l.shareWorker("fake-1")
 		policy = ""
+	}
+	end := ""
+	if scenario == "killed" {
+		end = "kill -KILL $$"
 	}
 	j := l.submit(contract.Spec{
 		Name: "ephemeral", Project: "proj", WorkerData: policy, AllowedMachines: []string{"fake-1"},
@@ -782,7 +993,7 @@ func testPrivateResult(t *testing.T, shared bool) {
 			cp input "$XDG_CACHE_HOME/cache"
 			chmod 500 "$XDG_CACHE_HOME"
 			echo ephemeral-log
-		`, l.marker}},
+		` + end, l.marker}},
 		Needs:        contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, HostMemoryGB: 1},
 		Files:        contract.FileManifest{"input": ref},
 		SharedInputs: map[string]contract.SharedInput{"shared": {SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}},
@@ -800,27 +1011,41 @@ func testPrivateResult(t *testing.T, shared bool) {
 	}
 	name := j.ID + "-" + strconv.Itoa(j.Attempt)
 	root := filepath.Join(m.node.StateRoot, "attempts", name)
-	for _, rel := range []string{"work/input", "work/result.txt", "checkpoint/state", "scratch/scratch", "tmp/cache/cache", "log"} {
-		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
-			t.Fatalf("artifact %s absent before acceptance: %v", rel, err)
-		}
+	volatile := result.EnvironmentView != nil && result.EnvironmentView.TemporaryMethod == "overlayfs_volatile"
+	if os.Getenv("MYCE_TEST_REQUIRE_OVERLAY") == "1" && !volatile {
+		t.Fatalf("temporary storage: %+v", result.EnvironmentView)
 	}
+	checkPrivateFiles(t, root, volatile)
 	if j.State.Terminal() || len(j.WorkerDataDeletions) != 0 {
 		t.Fatalf("job settled before transfer acceptance")
 	}
 	close(accept)
-	l.eventually("result accepted", func() bool { return l.job(j.ID).State == contract.StateSucceeded })
+	if scenario == "unaccepted" {
+		l.eventually("unaccepted tree preserved", func() bool {
+			_, err := os.Stat(filepath.Join(m.node.StateRoot, "preserved", name+".json"))
+			return err == nil
+		})
+		l.stopWorker(j.Machine)
+		checkPrivateFiles(t, root, volatile)
+		if got := l.job(j.ID); got.State == contract.StateSucceeded || len(got.WorkerDataDeletions) != 0 {
+			t.Fatal("unaccepted result was accepted or certified deleted")
+		}
+		return
+	}
+	l.finishes(j.ID)
 	select {
 	case <-recoveryCheckin:
 	case <-testhost.LastCall(t):
 		t.Fatal("worker never retried the lost Complete reply and checked in")
 	}
-	if _, err := os.Stat(root); err != nil {
-		t.Fatalf("attempt data removed before the worker confirmed acceptance: %v", err)
-	}
+	checkPrivateFiles(t, root, volatile) // the worker still lacks confirmation of the lost reply
 	acceptRelease.Store(true)
 	j = l.job(j.ID)
-	if got := l.result(j); got != "ephemeral payloadephemeral payload" {
+	if scenario == "killed" {
+		if j.State != contract.StateFailed || j.ExecutionCause == nil || !strings.Contains(j.ExecutionCause.Reason, "signal 9") {
+			t.Fatalf("killed command: %s %+v", j.State, j.ExecutionCause)
+		}
+	} else if got := l.result(j); j.State != contract.StateSucceeded || got != "ephemeral payloadephemeral payload" {
 		t.Fatalf("result = %q", got)
 	}
 	cache := filepath.Join(m.node.CacheRoot, "inputs", contract.FileKey(ref))
@@ -842,6 +1067,9 @@ func testPrivateResult(t *testing.T, shared bool) {
 		return l.job(j.ID).WorkerDataDeletions[j.Attempt].Verified
 	})
 	receipt := l.job(j.ID).WorkerDataDeletions[j.Attempt]
+	if volatile && (receipt.EnvironmentView == nil || receipt.EnvironmentView.TemporaryMethod != "overlayfs_volatile") {
+		t.Fatalf("deletion receipt lost the temporary view: %+v", receipt)
+	}
 	if receipt.Machine != j.Machine || receipt.At.IsZero() || !slices.Equal(receipt.Removed, []string{"attempt_tree", "custody_payload"}) {
 		t.Fatalf("deletion receipt = %+v", receipt)
 	}

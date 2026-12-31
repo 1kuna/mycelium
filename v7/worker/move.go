@@ -74,6 +74,8 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	case r.cause == contract.StopMemory && (over || r.reason != ""):
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
+	case r.cause == contract.StopSidecar:
+		return contract.OutcomeJobFault, &contract.Cause{Operation: "sidecar", Class: "job", Code: string(r.cause), Reason: r.reason}
 	case r.wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded", Reason: r.reason}
 	}
@@ -162,7 +164,7 @@ func (a *attempt) previousStop() (stopReq, bool) {
 		return r, ok
 	}
 	switch r.cause {
-	case contract.StopCancel, contract.StopMemory, contract.StopSplit:
+	case contract.StopCancel, contract.StopMemory, contract.StopSplit, contract.StopSidecar:
 		return r, true
 	}
 	stop, err := os.Stat(stopFile(a.dirs))
@@ -304,7 +306,7 @@ func (w *worker) watchSaving(a *attempt) {
 		if why, refused := saveRefused(a.dirs.Checkpoint); refused && a.launch.SavesWhole { // otherwise the file is the job's own
 			a.stays = why
 			switch a.stop.cause {
-			case contract.StopCancel, contract.StopMemory, contract.StopSplit:
+			case contract.StopCancel, contract.StopMemory, contract.StopSplit, contract.StopSidecar:
 				w.killTreeLocked(a)
 			default:
 				if a.stop.wall {
@@ -383,7 +385,7 @@ func (w *worker) killTreeLocked(a *attempt) {
 }
 
 // backgroundRule keeps work out of the way of who comes first: the owner of a
-// personal machine while they use it (MY-72), and on a Mac the jobs that
+// personal machine while they use it, and on a Mac the jobs that
 // outrank it. Each goes back to normal once they are done. Caller holds w.mu.
 func (w *worker) backgroundRule() {
 	outranked := w.outrankedLocked()
@@ -612,7 +614,7 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 			continue
 		}
 		grant, ok := a.launch.Expected["ram"]
-		u := use{a: a, foot: r.Footprint["ram"], tier: contract.JobTier(a.launch.Class, a.priority)}
+		u := use{a: a, foot: r.Releasable("ram"), tier: contract.JobTier(a.launch.Class, a.priority)}
 		if a.goingLocked(u.foot, now) {
 			leaving = contract.AddBytes(leaving, u.foot)
 			continue

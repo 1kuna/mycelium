@@ -29,9 +29,10 @@ type machine struct {
 	holds   []*hold
 	claims  []*claim
 	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
-	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
+	wanted  map[bool]string        // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
-	broken  *broken
+	refresh bool                   // waiting for the next check-in or capacity sample
+	broken  map[string]*broken
 	build   build
 	empty   int64                 // RAM there would be with none of this work there
 	noSpare bool                  // it has no GPU server ready for the next job
@@ -44,6 +45,10 @@ type machine struct {
 	agreed  bool                  // its starts were weighed when they were planned
 	took    []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
 	likes   map[*job]sizes
+	cpuPeak int64 // largest recent measured CPU peak for an enforced trial
+
+	brokenMachine *broken
+	measuredDelta float64 // measured room minus room with speculative credit
 }
 
 type card struct {
@@ -59,6 +64,7 @@ type hold struct {
 	a      *contract.RunningAttempt // nil for this pass's starts
 	r      *route                   // nil when its variant is unknown
 	need   map[string]int64         // what it is expected to take
+	kept   map[string]uint64        // daemon-owned memory that survives a stop
 	full   map[string]int64         // full charges, nil when identical to need
 	cores  float64
 	devs   []string
@@ -84,7 +90,8 @@ type hold struct {
 	back   bool              // started to be put back when a bigger job is ready
 	disk   uint64            // what it gives back there once it has gone
 
-	forAdmission bool // stopped by this proposed replica set
+	buildRoom    int64 // free RAM already claimed by builds when this job was placed
+	forAdmission bool  // stopped by this proposed replica set
 }
 
 func (h *hold) id() string {
@@ -104,6 +111,8 @@ func by(t time.Time) gone {
 }
 
 func leaving(h *hold) bool { return h.leaves }
+
+func (h *hold) isStart() bool { return h.a == nil && h.j != nil && h.j.start == h }
 
 func (h *hold) production() bool { return h.class() == "production" }
 
@@ -134,7 +143,7 @@ func lentCores(m *contract.MachineView) float64 {
 }
 
 func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
-	m := &machine{v: v, i: i, large: p.typical.large, relief: v.Sample.Relieves, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: lentCores(v)}
+	m := &machine{v: v, i: i, large: p.typical.large, relief: v.Sample.Relieves, queued: map[bool]time.Duration{}, wanted: map[bool]string{}, cores: lentCores(v)}
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		if pl.NoGPUServer {
@@ -165,8 +174,8 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.dropCopies()
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
-	m.block = p.blockOf(m)
-	m.broken = p.brokenSetups(m)
+	m.block, m.refresh = p.blockOf(m)
+	p.brokenSetups(m)
 	m.tally()
 	return m
 }
@@ -219,6 +228,12 @@ func (p *pass) account(m *machine) {
 			h.full = counts[i].Full
 		}
 		h.read, h.rate, h.grows, h.over = counts[i].Read, counts[i].Rate, counts[i].Grows, counts[i].Over
+		if rd != nil {
+			h.kept = rd.ContainerUse
+		}
+		if h.kept["ram"] > 0 && rd.Releasable("ram") <= a.Expected["ram"] {
+			h.over = 0 // stopping the job leaves the container running
+		}
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance
 		switch {
@@ -255,6 +270,7 @@ func (p *pass) account(m *machine) {
 		for name, n := range readings[ref].Footprint {
 			h.need[name] = clamp(n)
 		}
+		h.kept = readings[ref].ContainerUse
 		m.holds = append(m.holds, h)
 		used += h.cores
 	}
@@ -266,6 +282,13 @@ func (p *pass) account(m *machine) {
 	m.lent = m.idle - min(m.cores-used, v.Sample.FreeCPUs-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
+	}
+	if measured := v.Sample.MeasuredCPUs(v.Inventory.LogicalCPUs); measured != v.Sample.FreeCPUs {
+		idle := min(m.cores-used, measured+lent-unread)
+		if len(m.holds) == 0 && m.cores == 1 && measured > 0 {
+			idle = 1
+		}
+		m.measuredDelta = idle - m.idle
 	}
 	// Work on its way here holds its place until it lands.
 	for _, o := range p.s.Machines {
@@ -390,20 +413,26 @@ func (m *machine) free(name string, g gone) int64 { return m.freeFor(nil, name, 
 
 // freeFor is the same for r. Beside production everything counts for all it was
 // granted, as package room has it, whether production is there or is r.
+// A capped probe also leaves the unused part of any live service's grant.
 func (m *machine) freeFor(r *route, name string, g gone) int64 {
 	pl := m.pools[name]
 	if pl == nil {
 		return 0
 	}
 	n, more, full := pl.Free, int64(0), !m.relief || r != nil && !r.build && r.j.v.Class == "production"
+	capped := r != nil && r.est.HostSource == contract.MemoryRAMProbe
 	for _, h := range m.holds {
 		if g != nil && g(h) {
-			n += h.need[name]
+			n += max(0, h.need[name]-clamp(h.kept[name]))
 			continue
 		}
 		full = full || h.production()
 		if h.full != nil {
-			more += h.full[name] - h.need[name]
+			if capped && h.serves() {
+				n -= h.full[name] - h.need[name]
+			} else {
+				more += h.full[name] - h.need[name]
+			}
 		}
 	}
 	if full {
@@ -423,25 +452,8 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	if r.build {
 		return nil, true
 	}
-	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
-	for _, h := range m.holds {
-		if g != nil && g(h) {
-			if h.slot {
-				slots++
-			}
-			continue
-		}
-		if h.host || r.host || r.squeezed && h.serves() {
-			return nil, false
-		}
-		crowd++
-		if h.j != nil {
-			if n := h.j.v.PlacementCost.HostLimit(); n > 0 && (limit == 0 || n < limit) {
-				limit = n
-			}
-		}
-	}
-	if r.slot && slots < 1 || limit > 0 && crowd > limit || !m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
+	if holder, slots, owner := m.hostRoom(r, g); holder != nil || r.slot && slots < 1 || owner != nil ||
+		!m.gains(r, g) || m.crowdsLaunch(r, g) || !m.agreed && !(m.bears(r, g) && m.widens(r, g)) {
 		return nil, false
 	}
 	if r.width == 0 {
@@ -451,15 +463,51 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	return devs, devs != nil
 }
 
-// bears says whether what someone is waiting on keeps its room even if every
-// job of unknown size beside it turns out large, as one like it may have. More
-// such work starts whatever others may take: should memory run short, what it
-// outranks goes back, and stopping that beforehand would cost it for nothing.
+// hostRoom returns a holder that can't share with r, the free account slots,
+// and the job whose host-sharing limit would be exceeded.
+func (m *machine) hostRoom(r *route, g gone) (*hold, int, *job) {
+	owner, limit, crowd := r.j, r.j.v.PlacementCost.HostLimit(), 1
+	slots := m.slots
+	for _, h := range m.holds {
+		if g != nil && g(h) {
+			if h.slot {
+				slots++
+			}
+			continue
+		}
+		if h.host || r.host || r.squeezed && !r.checkoutTrial && h.serves() {
+			return h, slots, nil
+		}
+		crowd++
+		if h.j != nil {
+			if n := h.j.v.PlacementCost.HostLimit(); n > 0 && (limit == 0 || n < limit) {
+				owner, limit = h.j, n
+			}
+		}
+	}
+	if limit > 0 && crowd > limit {
+		return nil, slots, owner
+	}
+	return nil, slots, nil
+}
+
+// bears leaves room beside a service for each unknown job to turn out
+// large. Once the worker can report level use and can stop work itself,
+// those jobs share room for the largest late jump. A jump can outrun
+// the next reading. A new or climbing job still needs its own room.
 func (m *machine) bears(r *route, g gone) bool {
-	left, room := m.freeFor(r, "ram", g)-r.ram, m.lends(g)
+	fits, _ := m.growthRoom(r, g)
+	return fits
+}
+
+func (m *machine) growthRoom(r *route, g gone) (bool, contract.GrowthWait) {
+	spare, room := m.freeFor(r, "ram", g), m.lends(g)
+	evidence := contract.GrowthWait{Want: r.ram, Spare: spare}
+	left := spare - r.ram
 	serves, guess := false, r.guessed
 	if guess {
-		left -= max(0, m.reach(r.j, room)-r.ram)
+		evidence.Incoming = max(0, m.reach(r.j, room)-r.ram)
+		left -= evidence.Incoming
 	}
 	for _, h := range m.holds {
 		switch {
@@ -468,10 +516,19 @@ func (m *machine) bears(r *route, g gone) bool {
 			serves = true
 		case h.guesses():
 			guess = true
-			left -= max(0, max(m.reach(h.j, room), m.like(h.j).usual)-h.need["ram"])
+			usual := max(h.need["ram"], m.like(h.j).usual)
+			left -= usual - h.need["ram"]
+			evidence.Running += usual - h.need["ram"]
+			extra := max(0, m.reach(h.j, room)-usual)
+			if m.relief && h.read && !h.climbs() && !m.v.Sample.At.Before(m.news(h)) {
+				evidence.Shared = max(evidence.Shared, extra)
+			} else {
+				left -= extra
+				evidence.Running += extra
+			}
 		}
 	}
-	return !serves || !guess || urgent(r.j) || left >= 0
+	return !serves || !guess || urgent(r.j) || left >= evidence.Shared, evidence
 }
 
 // widens says whether one more job of unknown size may start. What others have
@@ -594,9 +651,26 @@ func (m *machine) like(j *job) sizes {
 	return s
 }
 
+// The seven-day warm-up replay found 208 was the first tested sample count
+// within 0.1 percentage points of the full history's peak overrun rate.
+const ramProbeSamples = 208
+
 // tally puts the sizes of jobs of unknown size, ended or not, in order.
 func (m *machine) tally() {
 	m.took, m.likes = slices.Clone(m.v.Unsized), map[*job]sizes{}
+	if m.v.Inventory.RAMProbes {
+		var count int
+		var peak int64
+		for _, run := range m.v.Unsized {
+			if run.CPU && run.Well && run.RAM > 0 {
+				count++
+				peak = max(peak, clamp(run.RAM))
+			}
+		}
+		if count >= ramProbeSamples {
+			m.cpuPeak = peak
+		}
+	}
 	for _, h := range m.holds {
 		if h.read && h.guesses() {
 			x := contract.UnsizedRun{Start: h.start, RAM: uint64(h.need["ram"])}
@@ -649,7 +723,8 @@ func (h *hold) guesses() bool {
 // shares those that work of its own rank or lower uses, but not with others
 // that came this way, or one machine could get all that another had.
 func (m *machine) gains(r *route, g gone) bool {
-	idle, outranked := m.gets(r.j, m.spare(g), g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
+	spare := m.spareFor(r, g)
+	idle, outranked := m.gets(r.j, spare, g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
 	if r.j.v.CutOff {
 		left := m.cores
@@ -670,7 +745,7 @@ func (m *machine) gains(r *route, g gone) bool {
 		return r.width > 0 || !sated
 	}
 	below := m.below(r.j.tier, g)
-	room := m.gets(r.j, m.spare(g)+below, g) // stopping what it outranks would add nothing to this
+	room := m.gets(r.j, spare+below, g) // stopping what it outranks would add nothing to this
 	if outranked || r.width > 0 || want <= room+1e-9 {
 		return !outranked || want <= room+1e-9
 	}
@@ -724,6 +799,17 @@ func (h *hold) cutOff() bool {
 	return h.a != nil && h.a.CutOff || h.a == nil && h.j != nil && h.j.v.CutOff
 }
 
+// spareFor leaves production, interactive and accelerator placement on
+// their existing policy. Ordinary CPU starts wait for real idle cores
+// while the worker checks the room again after an exit.
+func (m *machine) spareFor(r *route, g gone) float64 {
+	spare := m.spare(g)
+	if r.width == 0 && ordinary(r.j.v) && !r.j.v.ProductionHelper && !r.j.v.Replica && !r.j.v.ResidentStage {
+		return spare + m.measuredDelta
+	}
+	return spare
+}
+
 // spare is how many cores are unused once the work g marks is gone.
 func (m *machine) spare(g gone) float64 {
 	n := m.idle
@@ -740,7 +826,7 @@ func (m *machine) spare(g gone) float64 {
 func (m *machine) launches(g gone) int {
 	n := m.setups
 	for _, h := range m.holds {
-		if g(h) && (h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited) {
+		if g(h) && (h.isStart() || h.a != nil && h.a.Launching && !h.a.Exited) {
 			n++
 		}
 	}

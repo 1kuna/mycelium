@@ -28,8 +28,8 @@ const childMarker = "_windows-attempt-ack"
 const windowsLaunchAccepted = '\x06'
 const windowsBootstrapTimeout = 10 * time.Second
 
-func windowsBootstrapContext(ctx context.Context, reason string) (context.Context, context.CancelFunc) {
-	return context.WithTimeoutCause(ctx, windowsBootstrapTimeout, &contract.CauseError{Cause: contract.Cause{
+func windowsBootstrapContext(ctx context.Context, timeout time.Duration, reason string) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, timeout, &contract.CauseError{Cause: contract.Cause{
 		Operation: "launch", Class: "host", Code: launchUnavailable, Reason: reason,
 	}})
 }
@@ -161,8 +161,8 @@ func waitWindowsLauncher(ctx context.Context, process windows.Handle, listener n
 	return conn, nil
 }
 
-func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net.Listener, launch windowsLaunch, record func() error) (net.Conn, error) {
-	connect, cancel := windowsBootstrapContext(ctx, "the Windows launcher did not open its pipe")
+func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net.Listener, launch windowsLaunch, timeout time.Duration, record func() error) (net.Conn, error) {
+	connect, cancel := windowsBootstrapContext(ctx, timeout, "the Windows launcher did not open its pipe")
 	conn, err := waitWindowsLauncher(connect, process, listener)
 	cancel()
 	if err != nil {
@@ -177,19 +177,19 @@ func sendWindowsLaunch(ctx context.Context, process windows.Handle, listener net
 	if launch.startDeadline != nil {
 		launch.Before = launch.startDeadline()
 	}
-	if err := confirmWindowsLaunch(ctx, conn, launch); err != nil {
+	if err := confirmWindowsLaunch(ctx, conn, launch, timeout); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return conn, nil
 }
 
-func confirmWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaunch) error {
+func confirmWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaunch, timeout time.Duration) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	const missingAck = "the Windows launcher did not acknowledge the launch request"
-	handoff, cancel := windowsBootstrapContext(ctx, missingAck)
+	handoff, cancel := windowsBootstrapContext(ctx, timeout, missingAck)
 	defer cancel()
 	stop := context.AfterFunc(handoff, func() { conn.Close() })
 	err := json.NewEncoder(conn).Encode(launch)
@@ -214,6 +214,10 @@ func confirmWindowsLaunch(ctx context.Context, conn net.Conn, launch windowsLaun
 	}
 	return nil
 }
+
+// RunTestChild runs fixture children on Windows, where suites do not use the
+// Unix scratch directory lock.
+func RunTestChild() { RunChild() }
 
 // RunChild dispatches the trusted bootstrap in the dedicated account. Any
 // process it starts inherits the existing Job Object before it executes.

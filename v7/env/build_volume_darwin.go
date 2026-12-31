@@ -1,11 +1,14 @@
 package env
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -64,8 +67,15 @@ func (v *buildVolume) create(ctx context.Context, capacity uint64) error {
 	if err != nil {
 		return buildVolumeError("create backing file", err)
 	}
-	if err := runHdiutil(ctx, "attach", "-nobrowse", "-owners", "on", "-mountpoint", v.work, v.image); err != nil {
-		return buildVolumeError("mount backing file", err)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Disk Arbitration can finish attaching after the client exits. Let
+	// attach settle before cancellation can clean up its backing file.
+	attach, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	if err := runHdiutil(attach, "attach", "-nobrowse", "-owners", "on", "-mountpoint", v.work, v.image); err != nil {
+		return buildVolumeError("mount backing file", errors.Join(err, attach.Err()))
 	}
 	return nil
 }
@@ -90,9 +100,68 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 	return file, nil
 }
 
+// Look up whole disk devices by backing path. An image can remain
+// attached even when none of its volumes has a reachable mount point.
+func attachedBuildDevices(ctx context.Context, image string) ([]string, error) {
+	plist, err := procenv.CommandContext(ctx, hdiutil, "info", "-plist").Output()
+	if err != nil {
+		return nil, err
+	}
+	cmd := procenv.CommandContext(ctx, "/usr/bin/plutil", "-convert", "json", "-o", "-", "-")
+	cmd.Stdin = bytes.NewReader(plist)
+	data, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	var inventory struct {
+		Images []struct {
+			Path     string `json:"image-path"`
+			Entities []struct {
+				Device string `json:"dev-entry"`
+				Hint   string `json:"content-hint"`
+			} `json:"system-entities"`
+		} `json:"images"`
+	}
+	if err := json.Unmarshal(data, &inventory); err != nil {
+		return nil, err
+	}
+	// hdiutil can report a resolved path, including /private aliases.
+	resolved := image
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(image)); err == nil {
+		resolved = filepath.Join(dir, filepath.Base(image))
+	}
+	var devices []string
+	for _, entry := range inventory.Images {
+		if entry.Path != image && entry.Path != resolved {
+			continue
+		}
+		found := false
+		for _, entity := range entry.Entities {
+			id, ok := strings.CutPrefix(entity.Device, "/dev/disk")
+			_, numberErr := strconv.ParseUint(id, 10, 32)
+			if entity.Hint == "GUID_partition_scheme" && ok && numberErr == nil {
+				devices = append(devices, entity.Device)
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, errors.New("attached build image has no whole disk device")
+		}
+	}
+	return devices, nil
+}
+
 func unmountBuildVolume(ctx context.Context, work string) error {
-	if err := runHdiutil(ctx, "detach", work); err != nil {
-		return buildVolumeError("detach backing file", err)
+	image := filepath.Join(filepath.Dir(work), buildVolumeBacking)
+	devices, err := attachedBuildDevices(ctx, image)
+	if err != nil {
+		return buildVolumeError("find attached backing file", err)
+	}
+	for _, device := range devices {
+		if err := runHdiutil(ctx, "detach", device); err != nil {
+			return buildVolumeError("detach backing file", err)
+		}
 	}
 	return nil
 }

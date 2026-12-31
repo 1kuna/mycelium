@@ -61,7 +61,7 @@ func runInstaller(ctx context.Context, req contract.EnvRequest, uv bool, lockRoo
 		limited["UV_CONCURRENT_DOWNLOADS"] = "8"
 		env = limited
 	}
-	var output installerOutput
+	output := installerOutput{private: req.PrivateOutput}
 	var attemptStarted time.Time
 	execute := func() (contract.AttemptReading, error) {
 		attemptStarted = time.Now()

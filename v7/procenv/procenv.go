@@ -46,7 +46,7 @@ var networkVariables = strings.Fields(`HTTPS_PROXY https_proxy HTTP_PROXY http_p
 var threadVariables = strings.Fields(`OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS
 	VECLIB_MAXIMUM_THREADS NUMEXPR_NUM_THREADS RAYON_NUM_THREADS GOMAXPROCS`)
 
-// fleetVariables never reach a work process (MY-23).
+// fleetVariables never reach a work process.
 var fleetVariables = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin, contract.EnvDevSessionRoot}
 
 // ProgressName is the file where the job reports
@@ -98,7 +98,7 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 	if l.Variant.Cards == 0 {
 		platform = "cpu"
 	}
-	if f := l.Variant.Form; f != nil && f.Kind == contract.FormGPU {
+	if f := l.Variant.Form; f != nil && (f.Kind == contract.FormGPU || f.Kind == contract.FormCUDAOnMetal) {
 		platform = f.From // the program sees the GPU it was written for
 	}
 	charged := max(1, int(math.Ceil(l.Cores)))
@@ -119,6 +119,7 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		contract.EnvMachine:       machine,
 		contract.EnvCPUs:          cpus,
 		contract.EnvScratch:       d.Scratch,
+		contract.EnvWorkDir:       d.Work,
 		contract.EnvProgressFile:  ProgressFile(d),
 		"TMPDIR":                  d.Tmp,
 		"TMP":                     d.Tmp,
@@ -142,7 +143,7 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 	if l.Interruption > 0 {
 		job[contract.EnvInterruption] = strconv.FormatFloat(l.Interruption.Seconds(), 'f', -1, 64)
 	}
-	if l.MemoryLimit > 0 {
+	if l.MemoryLimit > 0 && !l.RAMProbe {
 		job[contract.EnvMemoryLimit] = strconv.FormatUint(l.MemoryLimit, 10)
 	}
 	if act.Dir != "" {

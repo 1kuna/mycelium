@@ -31,6 +31,9 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
+	jobruntime "mycelium/v7/runtime"
+	"mycelium/v7/store"
 	"mycelium/v7/worker"
 )
 
@@ -172,8 +175,8 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New(usage)
 	}
 	role := args[0]
-	var root, queue string
-	var dry, serviceOnly bool
+	var root, queue, attachPrograms string
+	var dry, serviceOnly, foreground bool
 	// Settings the operator leaves out keep the value in n: the installed
 	// configuration on a reinstall, else the default.
 	parse := func(n *contract.NodeConfig) (*flag.FlagSet, error) {
@@ -181,6 +184,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		f.SetOutput(stderr)
 		f.BoolVar(&dry, "dry-run", false, "check and print the plan without changing anything")
 		f.BoolVar(&serviceOnly, "service-only", false, "apply only the installed worker's generated service unit")
+		f.BoolVar(&foreground, "foreground", false, "Linux: install settings for running in a terminal")
 		f.StringVar(&root, "root", "", "install under this directory instead of / (tests and previews)")
 		f.StringVar(&queue, "queue", os.Getenv(contract.EnvQueue), "queue address")
 		list := func(dst *[]string, name, usage string) {
@@ -195,6 +199,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 		f.StringVar(&n.NASRoot, "nas", n.NASRoot, "the fleet NAS root, when this machine mounts one")
 		if role == "queue" {
+			f.StringVar(&attachPrograms, "attach-programs", "", "folder of worker programs and checksums from scripts/build-hub.sh")
 			f.StringVar(&n.Listen, "listen", cmpOr(n.Listen, "127.0.0.1:7331"), "address the queue serves on")
 			f.StringVar(&n.JoiningListen, "joining-listen", cmpOr(n.JoiningListen, ":7332"), "pinned TLS address other machines join and work through")
 			f.StringVar(&n.DB, "db", n.DB, "the queue database (default: the installed database or the role's state root)")
@@ -202,8 +207,8 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			list(&n.NotifyAllow, "notify-allow", "hosts, addresses or CIDRs a completion receiver may use besides public HTTPS (comma-separated or repeat)")
 		} else {
 			f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", n.ReserveGB, "host RAM the owner keeps for itself")
-			f.StringVar(&n.Role, "role", cmpOr(n.Role, "node"), "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
-			f.StringVar(&n.StorageRole, "storage-role", n.StorageRole, "storage prefers this machine for the fleet's kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
+			f.StringVar(&n.Role, "role", cmpOr(n.Role, "node"), "node, services, or interactive (a shared host that lends a slice)")
+			f.StringVar(&n.StorageRole, "storage-role", n.StorageRole, "storage offers this machine's reservation for kept files; no-retained-data keeps job files only through attempt settlement and keeps none")
 			f.Float64Var(&n.SliceGB, "slice-gb", n.SliceGB, "interactive host: the RAM slice it lends")
 			f.Float64Var(&n.StorageGB, "storage-gb", n.StorageGB, storageUsage)
 			f.StringVar(&n.StorageDisk, "storage-disk", n.StorageDisk, "an existing folder on another disk or a mounted share, lent only to keep the fleet's files (a NAS joins this way)")
@@ -233,6 +238,19 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	l, err := localLayout(root, role)
 	if err != nil {
+		return err
+	}
+	if foreground {
+		if l.OS != "linux" {
+			return errors.New("--foreground is for Linux")
+		}
+		if _, err := os.Lstat(l.Unit()); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return errors.New("a Mycelium service is already installed for this role")
+		}
+	} else if err := l.checkServiceManager(ctx); err != nil {
 		return err
 	}
 	if serviceOnly {
@@ -269,7 +287,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New("setup-permits must be positive")
 	}
 	if n.StorageRole != "" && n.StorageRole != contract.NoRetainedData && n.StorageRole != contract.StorageMachine {
-		return errors.New("storage-role must be storage, no-retained-data or empty for automatic selection")
+		return errors.New("storage-role must be storage, no-retained-data or empty")
 	}
 	if (n.StorageDisk == "") != (n.StorageDiskGB <= 0) {
 		return errors.New("storage-disk and storage-disk-gb go together")
@@ -314,7 +332,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if !strings.HasPrefix(queue, "https://") {
 		pin = ""
 	}
-	n.Personal = n.Personal || !isSet(f, "personal") && laptop()
+	n.Personal = role == "worker" && (n.Personal || !isSet(f, "personal") && laptop())
 	// The service keeps the PATH it ran with (uv, pixi and npm live there),
 	// and a Linux worker keeps r6.77's GPU library environment beside it.
 	n.Path, n.UnitEnv = cmpOr(n.Path, os.Getenv("PATH")), ""
@@ -331,24 +349,36 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if role == "queue" {
 		s.Identity = prev.identity()
 	}
-	if dry {
-		if err := s.checkWorkerIdle(ctx); err != nil {
+	if attachPrograms != "" {
+		if err := s.installAttachPrograms(attachPrograms, dry); err != nil {
 			return err
 		}
-		_, err := fmt.Fprint(stdout, s.Describe())
+	}
+	if foreground && !isSet(f, "cgroup-slice") {
+		s.Node.Slice = ""
+	}
+	description := s.Describe()
+	if foreground {
+		description = s.describe() + fmt.Sprintf("  run    %s %s --config %s\n", shellQuote(s.Binary()), s.command(), shellQuote(s.Config()))
+	}
+	if dry {
+		if err := s.checkInstallIdle(ctx, foreground); err != nil {
+			return err
+		}
+		_, err := fmt.Fprint(stdout, description)
 		return err
 	}
-	if err := s.Apply(ctx); err != nil {
+	if err := s.applyInstall(ctx, foreground); err != nil {
 		return err
 	}
-	if l.Root == "" {
+	if l.Root == "" && !foreground {
 		stayOn(ctx, stderr)
 		if role == "worker" {
 			adviseOOMD(ctx, stderr)
 			adviseCache(ctx, stderr)
 		}
 	}
-	_, err = fmt.Fprint(stdout, s.Describe())
+	_, err = fmt.Fprint(stdout, description)
 	return err
 }
 
@@ -474,29 +504,44 @@ func (s *Setup) Authorize(queue, token, pin string) {
 }
 
 func (s Setup) Describe() string {
-	return fmt.Sprintf("%s %s: queue %s\n  config %s\n  token  %s (0600)\n  binary %s\n  unit   %s\n",
-		s.Role, s.Node.Host, s.Node.Queue, s.Config(), cmpOr(s.Node.JoiningFile, s.Node.Credentials), s.Binary(), s.Unit())
+	return s.describe() + fmt.Sprintf("  unit   %s\n", s.Unit())
+}
+
+func (s Setup) describe() string {
+	return fmt.Sprintf("%s %s: queue %s\n  config %s\n  token  %s (0600)\n  binary %s\n",
+		s.Role, s.Node.Host, s.Node.Queue, s.Config(), cmpOr(s.Node.JoiningFile, s.Node.Credentials), s.Binary())
 }
 
 // Apply writes the binary, credential, configuration and unit, then
 // (without a root override) loads the unit so the role starts now. The
-// queue claims its own state root when it opens it (MY-03).
+// queue claims its own state root when it opens it.
 func (s Setup) Apply(ctx context.Context) error {
+	return s.applyInstall(ctx, false)
+}
+
+func (s Setup) applyInstall(ctx context.Context, foreground bool) error {
 	if s.Role == "worker" && s.Root == "" {
 		unlock, err := s.lockWorkerInstall()
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		if err := s.checkWorkerIdle(ctx); err != nil {
+		if err := s.checkInstallIdle(ctx, foreground); err != nil {
 			return err
 		}
 	}
+	return s.apply(ctx, foreground)
+}
+
+// apply assumes the caller holds the install lock for a worker service.
+func (s Setup) apply(ctx context.Context, foreground bool) error {
 	if err := ensureSelf(ctx, s.Binary()); err != nil {
 		return err
 	}
-	if err := s.linkCommand(); err != nil {
-		return err
+	if !s.Node.Here {
+		if err := s.linkCommand(); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
@@ -509,7 +554,7 @@ func (s Setup) Apply(ctx context.Context) error {
 	if err := s.writeAuthority(); err != nil {
 		return err
 	}
-	if err := writeJSON(s.Config(), s.Node); err != nil {
+	if err := writeJSON(s.Config(), s.Node); err != nil || foreground {
 		return err
 	}
 	return s.applyUnit(ctx)
@@ -617,7 +662,7 @@ func (s Setup) UnitText() string {
 			// The worker runs in the unit's "worker" subgroup and puts each
 			// attempt in a cgroup beside it. Stopping or restarting the worker
 			// signals only the worker; attempts keep running for the next
-			// worker process to adopt (MY-55).
+			// worker process to adopt.
 			extra = "Delegate=memory cpu io\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
 		}
 		if s.Role == "queue" {
@@ -642,6 +687,9 @@ func (s Setup) UnitText() string {
 	life := `<key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>`
 	if s.Node.Personal {
 		life = `<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>`
+	}
+	if s.Role == "worker" {
+		life += `<key>ProcessType</key><string>Interactive</string>`
 	}
 	esc := func(v string) string { return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(v) }
 	env := ""
@@ -712,6 +760,18 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
+	if l.OS == "darwin" && l.Role == "worker" {
+		if l.Root == "" {
+			if err := l.requireMacWorkerOwner(os.Getuid(), os.Geteuid()); err != nil {
+				return err
+			}
+		}
+		unlock, err := (Setup{Layout: l}).lockWorkerInstall()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	cfg, err := client.ReadInstalled(l.Config())
 	if err != nil {
 		return fmt.Errorf("nothing installed at %s: %w", l.Config(), err)
@@ -746,10 +806,21 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			fmt.Fprintln(stderr, detachHint(cfg.Host, err))
 		}
 	}
+	if err := l.uninstallPersonalData(ctx, cfg, stderr); err != nil {
+		return macUninstallError(l, err)
+	}
 	if err := l.remove(cfg, true); err != nil {
-		return err
+		return macUninstallError(l, err)
 	}
 	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
+	return err
+}
+
+func macUninstallError(l Layout, err error) error {
+	var mount *localfs.MountBoundaryError
+	if l.OS == "darwin" && errors.As(err, &mount) {
+		return fmt.Errorf("%w. Eject the disk at %q or restart this Mac, then run uninstall again", err, mount.Path)
+	}
 	return err
 }
 
@@ -759,7 +830,13 @@ var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker f
 // plain stop leaves jobs running for the next worker, and here none follows.
 // A computer lent only while a command ran never had a service.
 func (l Layout) end(ctx context.Context) error {
-	if _, err := os.Stat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+	macWorker := l.OS == "darwin" && l.Role == "worker" && l.Root == ""
+	_, unitErr := os.Lstat(l.Unit())
+	if macWorker {
+		if err := l.requireMacWorkerOwner(os.Getuid(), os.Geteuid()); err != nil {
+			return err
+		}
+	} else if errors.Is(unitErr, os.ErrNotExist) {
 		return nil
 	}
 	if l.Role != "worker" {
@@ -768,13 +845,54 @@ func (l Layout) end(ctx context.Context) error {
 	if err := writeFile(ending(l.Config()), nil, 0o600); err != nil {
 		return err
 	}
-	defer os.Remove(ending(l.Config()))
-	if err := l.stop(ctx); err != nil {
+	if !macWorker {
+		defer os.Remove(ending(l.Config()))
+	}
+	// On a Mac, an interrupted bootout can stop the worker before its plist
+	// is removed. Keep the marker until removal finishes or the worker starts.
+	unitMissing := errors.Is(unitErr, os.ErrNotExist)
+	if err := l.stopWorkerForRemoval(ctx, macWorker, unitMissing); err != nil {
 		return err
 	}
+	if !macWorker {
+		return nil
+	}
+	// The Mac's maintenance helper bootstraps a missing worker from this
+	// plist. Remove it before touching state, then stop again in case the
+	// helper loaded the service between the first stop and the unlink.
+	removeErr := os.Remove(l.Unit())
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return fmt.Errorf("remove the stopped worker's LaunchAgent: %w", removeErr)
+	}
+	if err := localfs.SyncParent(l.Unit()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("persist removal of the stopped worker's LaunchAgent: %w", err)
+	}
+	if unitMissing && errors.Is(removeErr, os.ErrNotExist) {
+		return nil
+	}
+	return l.stopWorkerForRemoval(ctx, true, true)
+}
+
+func (l Layout) stopWorkerForRemoval(ctx context.Context, macWorker, unitMissing bool) error {
 	s := Setup{Layout: l}
+	checkIdle := s.checkWorkerIdle
+	if err := l.stop(ctx); err != nil {
+		if !macWorker {
+			return err
+		}
+		unloaded, noSession := l.macWorkerUnloaded(ctx)
+		switch {
+		case unloaded:
+		case noSession && unitMissing:
+			// No GUI session and no plist for a LaunchAgent. Still check
+			// for foreground workers and live job trees.
+			checkIdle = s.checkMacWorkerProcessesIdle
+		default:
+			return fmt.Errorf("could not confirm the worker stopped in its owner's launchd domain: %w. Log in as the worker account on this Mac's screen and retry", err)
+		}
+	}
 	for started := time.Now(); ; {
-		err := s.checkWorkerIdle(ctx)
+		err := checkIdle(ctx)
 		if !errors.Is(err, errWorkerBusy) {
 			if err == nil && l.OS == "linux" && l.Root == "" {
 				// It isn't loaded when this worker never ran.
@@ -804,14 +922,67 @@ func Ending(config string) bool {
 func Started(config string) { os.Remove(ending(config)) }
 
 // remove deletes what install wrote, never r6.77's state beside it (its
-// database stays for rollback, MY-28). binary: the shared myce goes too,
+// database stays for rollback). binary: the shared myce goes too,
 // unless the other role uses it.
 func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
+	var stateLock io.Closer
+	var err error
+	switch {
+	case l.Role == "queue" && cfg.DB != "":
+		stateLock, err = store.Take(cfg.DB)
+	case l.Role == "worker" && l.OS == "linux" && cfg.StateRoot != "":
+		stateLock, err = worker.TakeCustody(cfg.StateRoot)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, store.ErrInUse) {
+			return fmt.Errorf("stop the queue before uninstalling: %w", err)
+		}
+		if localfs.LockBusy(err) {
+			return errWorkerBusy
+		}
+		return err
+	}
+	if err == nil && stateLock != nil {
+		defer stateLock.Close()
+	}
+	if l.Role == "worker" && l.OS == "linux" {
+		if _, err := os.Lstat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+			runner := jobruntime.New(jobruntime.Config{Slice: cfg.Slice}).(interface{ Exited(contract.Custody) bool })
+			idle, err := worker.AttemptTreesExited(cfg.StateRoot, runner)
+			if err != nil {
+				return err
+			}
+			if !idle {
+				return errWorkerBusy
+			}
+		}
+	}
 	var errs []error
 	installed := []string{l.keepRunningFile(), l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
+	if l.Role == "worker" {
+		installed = append(installed, filepath.Join(l.base(), enrolledMarker))
+	}
+	macWorker := l.OS == "darwin" && l.Role == "worker"
+	personalMac := macWorker && cfg.PersonalApp
+	if macWorker && !personalMac {
+		// Keep the settings until a Mac can retry from a partial cleanup.
+		if err := removeMacWorkerState(cfg.StateRoot); err != nil {
+			return err
+		}
+	}
+	if personalMac {
+		if info, err := os.Lstat(l.State()); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(l.State()); err != nil {
+				return err
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		installed = append(installed, l.personalDataRecord())
+	}
 	other := l
 	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
-	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(other.Config()); binary && errors.Is(err, os.ErrNotExist) {
 		installed = append(installed, l.Binary(), l.Binary()+".lock", filepath.Join(filepath.Dir(l.Binary()), "install.lock"))
 		if dest, err := os.Readlink(l.Command()); err == nil && dest == l.Binary() {
 			installed = append(installed, l.Command())
@@ -822,9 +993,16 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 			errs = append(errs, err)
 		}
 	}
-	errs = append(errs, os.RemoveAll(cfg.StateRoot))
+	if !macWorker {
+		errs = append(errs, removeStoppedState(cfg.StateRoot))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return err
+	}
+	if macWorker && l.Root == "" {
+		if err := os.Remove(ending(l.Config())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	for _, dir := range []string{filepath.Dir(l.keepRunningFile()), filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
 		os.Remove(dir) // only when nothing else is left in it
@@ -832,7 +1010,27 @@ func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	return nil
 }
 
-const waitingForJob = "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)"
+// Retire the whole state directory before unlinking the ownership lock
+// inside it. A new process can only create files at the original path.
+func removeStoppedState(path string) error {
+	if path == "" {
+		return nil
+	}
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".uninstall-")
+	if err != nil {
+		return err
+	}
+	err = os.Rename(path, filepath.Join(dir, "state"))
+	return errors.Join(err, os.RemoveAll(dir))
+}
+
+const waitingForJob = "waiting for the running non-resumable job to finish (to restart it elsewhere now, cancel this command and run myce uninstall --now)"
 
 // drain waits until no file this machine keeps is the only copy (unless now),
 // then leaves and waits until the queue holds no attempt from it: removing its state then
@@ -875,7 +1073,7 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 		}
 		if left.Known && !said {
 			said = true
-			fmt.Fprintln(stdout, onlyCopies(left.Only)+" (myce uninstall --now doesn't wait)")
+			fmt.Fprintln(stdout, onlyCopies(left.Only)+" (to skip the wait, cancel this command and run myce uninstall --now)")
 		}
 		if err := pause(ctx); err != nil {
 			return err
@@ -995,7 +1193,7 @@ func isSet(f *flag.FlagSet, name string) bool {
 	return set
 }
 
-// laptop reads the chassis: a laptop makes a personal machine (MY-65).
+// laptop reads the chassis: a laptop makes a personal machine.
 func laptop() bool {
 	if runtime.GOOS == "darwin" {
 		out, _ := exec.Command("sysctl", "-n", "hw.model").Output()

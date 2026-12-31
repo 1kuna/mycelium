@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -55,6 +56,21 @@ func (s Setup) checkWorkerIdle(ctx context.Context) error {
 		return fmt.Errorf("worker_install_idle_unknown: could not verify the worker and its job trees are stopped: %w", err)
 	}
 	return err
+}
+
+func (s Setup) checkInstallIdle(ctx context.Context, foreground bool) error {
+	if !foreground {
+		return s.checkWorkerIdle(ctx)
+	}
+	if s.Role != "worker" || s.Root != "" {
+		return nil
+	}
+	if _, err := os.Stat(s.Config()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return installProbe.executableIdle(ctx, s.Layout, "exe")
 }
 
 var installProbe = workerProbe{
@@ -178,6 +194,14 @@ func (p workerProbe) macIdle(ctx context.Context, l Layout) error {
 			return errWorkerBusy
 		}
 	}
+	return p.macProcessesIdle(ctx, l)
+}
+
+func (s Setup) checkMacWorkerProcessesIdle(ctx context.Context) error {
+	return installProbe.macProcessesIdle(ctx, s.Layout)
+}
+
+func (p workerProbe) macProcessesIdle(ctx context.Context, l Layout) error {
 	if err := p.executableIdle(ctx, l, "comm"); err != nil {
 		return err
 	}
@@ -213,4 +237,37 @@ func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string
 		}
 	}
 	return nil
+}
+
+// The LaunchAgent is loaded in the GUI domain of the installation's home.
+func (l Layout) requireMacWorkerOwner(uid, euid int) error {
+	info, err := os.Stat(l.Home)
+	if err != nil {
+		return fmt.Errorf("could not identify the Mac worker's account: %w", err)
+	}
+	owner := int(info.Sys().(*syscall.Stat_t).Uid)
+	if uid != owner || euid != owner {
+		return fmt.Errorf("run myce uninstall as the Mac worker's account (UID %d), without sudo", owner)
+	}
+	return nil
+}
+
+// A retry may find the service already unloaded. Check the same explicit
+// target bootout uses, then verify its GUI domain is accessible.
+func (l Layout) macWorkerUnloaded(ctx context.Context) (unloaded, noSession bool) {
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	_, err := installProbe.output(ctx, "/bin/launchctl", "print", domain+"/local.mycelium.worker")
+	const (
+		domainNotFound  = 112
+		serviceNotFound = 113
+	)
+	var serviceExit interface{ ExitCode() int }
+	if !errors.As(err, &serviceExit) {
+		return false, false
+	}
+	_, err = installProbe.output(ctx, "/bin/launchctl", "print", domain)
+	var domainExit interface{ ExitCode() int }
+	return serviceExit.ExitCode() == serviceNotFound && err == nil,
+		(serviceExit.ExitCode() == domainNotFound || serviceExit.ExitCode() == serviceNotFound) &&
+			errors.As(err, &domainExit) && domainExit.ExitCode() == domainNotFound
 }

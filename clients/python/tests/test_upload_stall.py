@@ -110,7 +110,7 @@ class UploadStallTests(unittest.TestCase):
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                     context.load_cert_chain(cert, key)
                     server.socket = context.wrap_socket(server.socket, server_side=True)
-                threading.Thread(target=server.serve_forever, daemon=True).start()
+                threading.Thread(target=server.serve_forever, args=(.01,), daemon=True).start()
                 connect = http.client.HTTPConnection.connect
                 def small_buffer(connection):
                     connect(connection)

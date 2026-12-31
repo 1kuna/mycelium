@@ -69,32 +69,44 @@ func TestNPMWorktreeResolvesESMAndCommonJS(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pkg, "index.js"), []byte("module.exports = 42;"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h := newHarness(t)
-	h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMProject{}, npmEnvs{dir: cache}
-	entry := start(ref1, func(l *contract.Launch) {
-		l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "npm", LockFile: "project/package-lock.json"}
-		l.Workdir = "project/src"
-		l.Command = []string{node, "--import", "fixture", "-e", "if (require('fixture') !== 42) process.exit(1)"}
-	})
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
-	h.cycle()
-	h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
-	if h.runner.count() == 0 {
-		t.Fatal("worker refused a staged npm project")
-	}
-	spec := h.runner.spec(0)
-	cmd := exec.CommandContext(t.Context(), spec.Command[0], spec.Command[1:]...)
-	cmd.Dir, cmd.Env = spec.Workdir, []string{}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Node could not import and require the cached package: %v\n%s", err, out)
-	}
-	for _, dir := range []string{filepath.Join(spec.Dirs.Work, "project"), spec.Workdir} {
-		if target, err := os.Readlink(filepath.Join(dir, "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
-			t.Fatalf("missing cache link in %s: %q %v", dir, target, err)
-		}
-	}
-	if !slices.Contains(spec.ReadOnly, cache) {
-		t.Fatalf("runtime did not receive a read-only cache root: %v", spec.ReadOnly)
+	for _, class := range []string{"test", "production", "deadline"} {
+		t.Run(class, func(t *testing.T) {
+			h := newHarness(t)
+			h.w.cfg.Stager, h.w.cfg.Envs = stagedNPMProject{}, npmEnvs{dir: cache}
+			entry := start(ref1, func(l *contract.Launch) {
+				l.Class = class
+				l.Variant.Environment = &contract.EnvironmentRecipe{Backend: "npm", LockFile: "project/package-lock.json"}
+				l.Workdir = "project/src"
+				l.Command = []string{node, "--import", "fixture", "-e", "if (require('fixture') !== 42) process.exit(1)"}
+			})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{entry}})
+			h.cycle()
+			h.until(func() bool { return h.runner.count() == 1 || h.phase(ref1, contract.PhaseRefused)() }, false)
+			if h.runner.count() == 0 {
+				t.Fatal("worker refused a staged npm project")
+			}
+			spec := h.runner.spec(0)
+			wantView := ""
+			if runtime.GOOS == "linux" && class == "test" {
+				wantView = filepath.Join(cache, "node_modules")
+			}
+			if spec.NPMModules != wantView {
+				t.Fatalf("npm writable view path = %q, want %q", spec.NPMModules, wantView)
+			}
+			cmd := exec.CommandContext(t.Context(), spec.Command[0], spec.Command[1:]...)
+			cmd.Dir, cmd.Env = spec.Workdir, []string{}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("Node could not import and require the cached package: %v\n%s", err, out)
+			}
+			for _, dir := range []string{filepath.Join(spec.Dirs.Work, "project"), spec.Workdir} {
+				if target, err := os.Readlink(filepath.Join(dir, "node_modules")); err != nil || target != filepath.Join(cache, "node_modules") {
+					t.Fatalf("missing cache link in %s: %q %v", dir, target, err)
+				}
+			}
+			if !slices.Contains(spec.ReadOnly, cache) {
+				t.Fatalf("runtime did not receive a read-only cache root: %v", spec.ReadOnly)
+			}
+		})
 	}
 }
 
@@ -776,7 +788,7 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 	}
 }
 
-// Round-7 blocking 2 (MY-30, MY-70): the planner admits production onto a
+// Round-7 blocking 2: the planner admits production onto a
 // card a lower-tier attempt uses with room to spare, and the worker
 // launches that exact grant. One 24 GiB card; the holder and production each
 // have a measured 8 GiB card peak.
@@ -1332,7 +1344,7 @@ func TestCancelWinsOverStop(t *testing.T) {
 	}
 }
 
-// MY-72: a lent personal machine keeps working while its owner uses it, at
+// A lent personal machine keeps working while its owner uses it, at
 // background priority, and at normal priority once they step away.
 func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 	h := newHarness(t)
@@ -1736,8 +1748,14 @@ func TestCoresNow(t *testing.T) {
 				l = coreLog{}
 			}
 			use := l.now(start, start.Add(time.Duration(s+1)*time.Second), r)
-			if s < c.from || s >= restart && s < restart+120 || use == nil { // a new worker needs a while
+			// The estimate needs a second on a processor, and a restarted
+			// worker needs time to build a new sample history.
+			if s < c.from || float64(s+1)*c.share < 1 || s >= restart && s < restart+120 {
 				continue
+			}
+			if use == nil {
+				t.Errorf("%s: no estimate after %d s", name, s)
+				break
 			}
 			if got := use.wants; got < c.least-0.01 || got > c.most+0.01 || math.Abs(use.cores-got*c.share) > 0.01 {
 				t.Errorf("%s: after %d s it uses %.2f cores and wants %.2f", name, s, use.cores, got)
@@ -2360,14 +2378,31 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 	}
 }
 
-// A worker updated while it stages a rebuilt job starts the launch over. Its
-// translation is not the one the job was granted under, so it hands it back.
-func TestARebuiltJobRunsUnderItsGrantedTranslation(t *testing.T) {
+// A persisted launch from an older worker cannot start with a missing
+// translation. It must return the grant without executing the command.
+func TestRetiredTranslationCannotRestartOnWorkerUpgrade(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	l := *start(ref1).Launch
+	l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}, "older"
+	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
+	if err := writeRecord(h.root, rec); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	if r, ok := h.report(ref1); h.runner.count() != 0 || !ok || r.Cause == nil || r.Cause.Code != contract.CauseFormRefused {
+		t.Fatalf("retired translation started or gave the wrong refusal: %+v", r)
+	}
+}
+
+func TestOptInRunsUnderItsGrantedTranslation(t *testing.T) {
 	for version, runs := range map[string]bool{anygpu.Version(): true, "earlier": false} {
 		h := newHarness(t)
 		h.cycle()
 		l := *start(ref1).Launch
-		l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}, version
+		l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormCUDAOnMetal, From: "cuda"}, version
 		rec := record{Ref: ref1, Session: h.w.session, Launch: l, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
 		if err := writeRecord(h.root, rec); err != nil {
 			t.Fatal(err)
@@ -2766,6 +2801,7 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 		h := makeHarness(t)
 		cfg := h.config()
 		entered, canceled, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		viewEntered := make(chan struct{})
 		releaseCleanup := sync.OnceFunc(func() { close(release) })
 		var viewCleaned atomic.Bool
 		cfg.Envs = blockedProbes{
@@ -2775,6 +2811,7 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 				close(cleaned)
 			}},
 			wheelProbeEnvs{probe: func(ctx context.Context, _ string) error {
+				close(viewEntered)
 				<-ctx.Done()
 				<-release
 				time.Sleep(time.Second)
@@ -2783,12 +2820,16 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 			}},
 		}
 		cfg.Upgrade = func(ctx context.Context, _ contract.ReleaseTarget) error {
-			select {
-			case <-entered:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			// Exercise cleanup with both probes in flight. If cancellation
+			// reaches a probe before it starts, there's nothing to clean up.
+			for _, started := range []<-chan struct{}{entered, viewEntered} {
+				select {
+				case <-started:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
+			return nil
 		}
 		restart := errors.New("restart reached")
 		cfg.Restart = func() error {
@@ -3375,8 +3416,17 @@ func TestCommandExitGuidance(t *testing.T) {
 		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Logs = c.log })}})
 		h.cycle()
 		h.until(h.phase(ref1, contract.PhaseRunning), false)
-		if _, err := io.WriteString(h.runner.spec(0).Logs, c.output); err != nil {
+		spec := h.runner.spec(0)
+		if spec.DiscardOutput != (c.log == "none") {
+			t.Fatal("runtime did not receive the output policy")
+		}
+		if _, err := io.WriteString(spec.Logs, c.output); err != nil {
 			t.Fatal(err)
+		}
+		if c.log == "none" {
+			if info, err := os.Stat(filepath.Join(spec.Dirs.Root, "log")); err != nil || info.Size() != 0 {
+				t.Fatalf("command output was spooled: %v, %v", info, err)
+			}
 		}
 		h.runner.proc(0).exit(contract.Exit{Code: 1})
 		h.until(func() bool { _, ok := h.api.result(); return ok }, false)
@@ -3776,13 +3826,28 @@ func (h *harness) saves() []contract.CheckpointPublication {
 	return slices.Clone(h.api.saves)
 }
 
+type observedFinalSave struct {
+	Publisher
+	result chan<- error
+}
+
+func (p observedFinalSave) Final(ctx context.Context) error {
+	err := p.Publisher.Final(ctx)
+	select {
+	case p.result <- err:
+	default:
+	}
+	return err
+}
+
 // A final save the worker can't publish for a local reason costs a result
 // that ends the job nothing: the successful command's outputs are still
 // delivered, at once.
 func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	h := newHarness(t)
+	final := make(chan error, 1)
 	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
-		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+		return observedFinalSave{files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref), final}
 	}
 	h.restart()
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
@@ -3795,9 +3860,19 @@ func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`), func(dir string) error {
 		return os.Chmod(filepath.Join(dir, "generation-3"), 0)
 	})
-	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	h.runner.proc(0).exit(contract.Exit{Code: 0})
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	select {
+	case err := <-final:
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("final save: %v, want a local permission failure", err)
+		}
+	default:
+		t.Fatal("result arrived without trying the final save")
+	}
 	if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
 		t.Fatalf("result %+v", res)
 	}
@@ -4100,7 +4175,7 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 }
 
 // A worker told to stop says goodbye unless attempts keep running here for
-// the next worker process to adopt (MY-55).
+// the next worker process to adopt.
 func TestStoppingWorkerSaysGoodbye(t *testing.T) {
 	for _, c := range []struct {
 		name              string
@@ -4742,6 +4817,43 @@ func (r *accountRepairRunner) DarwinJobSlots() (int, []contract.AttemptRef) {
 	return 1, nil
 }
 
+type accountCleanupRunner struct {
+	*accountRepairRunner
+	pending int
+	retired int
+}
+
+func (r *accountCleanupRunner) DarwinJobRetirement() contract.DarwinJobRetirement {
+	return contract.DarwinJobRetirement{PendingCleanup: r.pending, Retired: r.retired}
+}
+
+func TestDarwinAccountRepairSchedulesPendingCleanup(t *testing.T) {
+	h := newHarness(t)
+	runner := &accountCleanupRunner{accountRepairRunner: &accountRepairRunner{fakeRunner: h.runner}, pending: 1}
+	h.w.cfg.Runner = runner
+	h.w.checkin()
+	select {
+	case <-h.w.repairWake:
+	default:
+		t.Error("new retirement did not wake maintenance")
+	}
+	if got := h.w.repairDarwinAccounts(); got != time.Minute {
+		t.Errorf("pending cleanup retry = %v, want 1m", got)
+	}
+	runner.pending = 0
+	if got := h.w.repairDarwinAccounts(); got != 0 {
+		t.Errorf("empty cleanup retry = %v, want none", got)
+	}
+	// A new retirement can arrive before check-in observes the empty backlog.
+	runner.pending, runner.retired = 1, 2
+	h.w.checkin()
+	select {
+	case <-h.w.repairWake:
+	default:
+		t.Error("missed a retirement after cleanup finished between check-ins")
+	}
+}
+
 func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
 	h := newHarness(t)
 	runner := &accountRepairRunner{h.runner, errors.New("retire macOS job account: private helper output")}
@@ -4843,7 +4955,7 @@ func TestSharedMachineWaitsToCleanWithoutContact(t *testing.T) {
 			if looks.Add(1) > maxReads {
 				h.stop() // let a busy loop settle so the test can report it
 			}
-			return 43 << 30, 926 << 30, nil
+			return files.Floor(926<<30) + 3<<30, 926 << 30, nil
 		})
 		sweep.Register(keptEnvironment{entry: contract.CacheEntry{Key: "env", Volume: cache, Bytes: 5 << 30, Environment: true}})
 		sweep.(contract.GuardedSweeper).SetEvictionGuard(h.w.guardEviction)
@@ -4946,6 +5058,124 @@ type cleanupRunner struct {
 
 func (r cleanupRunner) RemoveReleasedAttempt(_ context.Context, root string) error {
 	return r.remove(root)
+}
+
+type mountedCleanupRunner struct {
+	*fakeRunner
+	root     string
+	detached atomic.Bool
+}
+
+func (r *mountedCleanupRunner) OverlayViewsIdle(root string) error {
+	if root == r.root && !r.detached.Load() {
+		return &localfs.MountBoundaryError{Path: filepath.Join(root, "work", "volume")}
+	}
+	return nil
+}
+
+func TestFinishedTreeWithMountDoesNotBlockAnotherJob(t *testing.T) {
+	for _, preserved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preserved=%t", preserved), func(t *testing.T) {
+			h := makeHarness(t)
+			h.api.custodyProofs = true
+			cfg := h.config()
+			dirs := attemptDirs(h.root, "job-1-1")
+			if err := makeDirs(dirs); err != nil {
+				t.Fatal(err)
+			}
+			if !preserved {
+				path := recordPath(h.root, ref1)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				journal, err := json.Marshal(record{Ref: ref1, Dirs: dirs, Session: "previous", Released: true, DeleteTree: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writeAtomic(path, journal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runner := &mountedCleanupRunner{fakeRunner: h.runner, root: dirs.Root}
+			cfg.Runner = runner
+			h.bootWith(cfg)
+			if preserved {
+				if err := h.w.preserveAttempt(dirs.Root, "fixture custody pending"); err != nil {
+					t.Fatal(err)
+				}
+				h.api.mu.Lock()
+				h.api.jobs = map[string]contract.Job{ref1.Job: {
+					ID: ref1.Job, State: contract.StateSucceeded,
+					Spec: contract.Spec{WorkerData: contract.WorkerDataEphemeral}, ReleasedAttempts: map[int]string{1: h.w.cfg.Node.Host},
+				}}
+				h.api.mu.Unlock()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					h.w.reclaimPreserved(h.ctx)
+				}()
+				defer func() { h.stop(); <-done; h.w.preservedCleanup.Wait() }()
+				h.wait(func() bool {
+					select {
+					case <-done:
+						return true
+					default:
+						return false
+					}
+				}, false, func() {})
+			}
+			h.cycle()
+			h.until(func() bool {
+				r, ok := h.report(ref1)
+				return ok && r.Phase == contract.PhaseExited && r.FilesStay &&
+					strings.Contains(r.Held, filepath.Join(dirs.Work, "volume"))
+			}, false)
+
+			next := contract.AttemptRef{Job: "job-2", Attempt: 1}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(next)}})
+			h.until(h.phase(next, contract.PhaseRunning), false)
+			if _, err := os.Stat(dirs.Root); err != nil {
+				t.Fatalf("blocked attempt folder changed: %v", err)
+			}
+			runner.detached.Store(true)
+			h.untilReleased(ref1, true)
+		})
+	}
+}
+
+func TestCustodyDeletionSlowsDownAndOnlyLogsChangedErrors(t *testing.T) {
+	var logs bytes.Buffer
+	out := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(out) })
+	synctest.Test(t, func(t *testing.T) {
+		w := &worker{clock: contract.SystemClock{}, period: firstPeriod}
+		reasons := []error{
+			fmt.Errorf("fixture tree blocked: %w", os.ErrPermission),
+			fmt.Errorf("fixture tree blocked: %w", os.ErrPermission),
+			fmt.Errorf("fixture tree still blocked: %w", os.ErrPermission),
+			nil,
+		}
+		var tried []time.Time
+		if !w.retryCustodyWhile(t.Context(), &attempt{}, func() error {
+			tried = append(tried, time.Now())
+			return reasons[len(tried)-1]
+		}) {
+			t.Fatal("deletion never finished")
+		}
+		want := []time.Duration{firstPeriod, 30 * time.Second, 30 * time.Second}
+		for i, period := range want {
+			if got := tried[i+1].Sub(tried[i]); got != period {
+				t.Errorf("retry %d after %s, want %s", i+1, got, period)
+			}
+		}
+	})
+	log.SetOutput(out)
+	for _, reason := range []string{"fixture tree blocked", "fixture tree still blocked"} {
+		if n := strings.Count(logs.String(), reason); n != 1 {
+			t.Errorf("%q logged %d times, want once", reason, n)
+		}
+	}
 }
 
 func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
@@ -5374,7 +5604,7 @@ func TestRestartPreservesLegacyDeletionScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted.ctx = t.Context()
-	if err := restarted.recover(t.Context()); err != nil {
+	if err := restarted.recover(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	restarted.wg.Wait()
@@ -6027,8 +6257,7 @@ archive = {url = "https://files.pythonhosted.org/fixture-1.0-py3-none-any.whl", 
 	}
 }
 
-// A new job can arrive before the first demand reply or during a download.
-func TestStagingInventoryBeforeDemand(t *testing.T) {
+func TestPlainCheckinReportsStagingSizesForPlacement(t *testing.T) {
 	h := newHarness(t)
 	w := h.w
 	dir := t.TempDir()
@@ -6056,19 +6285,16 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 			Environment: &contract.EnvironmentRecipe{Key: "plain", ImageKey: "image"},
 		}},
 	}
-	for _, cluster := range []string{"", "test"} {
-		w.cfg.Cluster = cluster
-		for _, private := range []bool{false, true} {
-			w.noRetainedData = private
-			host := m
-			if private {
-				host.Inventory.StorageRole = contract.NoRetainedData
-			}
-			host.BuildStaging = w.checkin().BuildStaging
-			p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
-			if len(p.Starts) != 0 || len(p.Builds[m.ID]) != 0 || p.DiskNeed[m.ID] != 8*gb {
-				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.Builds, len(p.Starts), p.DiskNeed)
-			}
+	for _, private := range []bool{false, true} {
+		w.noRetainedData = private
+		host := m
+		if private {
+			host.Inventory.StorageRole = contract.NoRetainedData
+		}
+		host.BuildStaging = w.checkin().BuildStaging
+		p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
+		if len(p.Starts) != 0 || len(p.Builds[m.ID]) != 0 || p.DiskNeed[m.ID] != 8*gb {
+			t.Errorf("private=%t staging=%v prewarm=%v starts=%v disk=%v", private, host.BuildStaging, p.Builds, len(p.Starts), p.DiskNeed)
 		}
 	}
 }
@@ -6221,6 +6447,13 @@ type publishedRecipes struct {
 }
 
 func (p publishedRecipes) Ready(contract.Inventory) []string { return p.keys }
+
+type cachedStager struct {
+	contract.Stager
+	keys []string
+}
+
+func (s cachedStager) Cached() []string { return s.keys }
 
 func TestDiskFreshnessCachePublication(t *testing.T) {
 	h := newHarness(t)
@@ -6411,11 +6644,16 @@ func TestPrefetchRecoversPartialTransfer(t *testing.T) {
 		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"config": config, "model": model}}
 		h.w.cfg.API = prefetchAPI{h.api, inputs}
 		hint := contract.CheckinReply{Prefetch: "waiting"}
-		h.api.push(hint, hint)
+		h.api.push(hint, contract.CheckinReply{Prefetch: "other"}, hint)
 		h.cycle()
 		synctest.Wait()
 		if got := stager.Cached(); !slices.Equal(got, []string{contract.FileKey(config)}) {
 			t.Fatalf("partial transfer cached %v", got)
+		}
+		h.cycle()
+		synctest.Wait()
+		if f := h.w.checkin().Sample.InputFetch; f == nil || f.Refusal("waiting") == "" {
+			t.Fatalf("unrelated success cleared the refusal: %+v", f)
 		}
 		h.xfer.ref(data)
 		h.cycle()
@@ -6506,6 +6744,7 @@ func TestReclaimedPreservedEphemeralAttemptSendsReceipt(t *testing.T) {
 	}}
 	h.api.mu.Unlock()
 	h.w.reclaimPreserved(h.ctx)
+	h.w.preservedCleanup.Wait()
 	if _, err := os.Stat(dirs.Root); !os.IsNotExist(err) {
 		t.Fatalf("preserved ephemeral tree remains: %v", err)
 	}
@@ -6746,7 +6985,7 @@ type lentTestEnvs struct {
 }
 
 func (e lentTestEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
-	return contract.Activation{Key: "recipe", Lent: true, Loan: "loan"}, nil
+	return contract.Activation{Key: "recipe", Lent: true, Loan: "loan", HeldKeys: []string{"loan"}}, nil
 }
 
 func (e lentTestEnvs) Release(keys ...string) { e.released <- keys }
@@ -6851,4 +7090,77 @@ func TestFinalShutdownPreservesAdoptedExitWhileLogsDrain(t *testing.T) {
 	if _, err := os.Stat(stopFile(p.dirs)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("final shutdown wrote a stop receipt for an exited process: %v", err)
 	}
+}
+
+type stalePrefetch struct {
+	*fakeAPI
+	calls int
+}
+
+func (a *stalePrefetch) FetchPrefetch(context.Context, contract.PrefetchRequest) (contract.PrefetchInputs, error) {
+	a.calls++
+	if a.calls == 1 {
+		return contract.PrefetchInputs{}, &contract.APIError{Status: 409, Code: contract.CodeRequestStale}
+	}
+	return contract.PrefetchInputs{}, nil
+}
+
+func TestStalePrefetchRetriesWithoutGrant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		api := &stalePrefetch{fakeAPI: h.api}
+		h.w.cfg.API = api
+		copies := 0
+		h.w.cfg.Stager = prefetchStager{fetch: func(context.Context, context.Context, contract.Launch) error { copies++; return nil }}
+		for i := range 2 {
+			h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+			h.cycle()
+			synctest.Wait()
+			f := h.w.checkin().Sample.InputFetch
+			if f == nil || f.Failed != "" || api.calls != i+1 || copies != i {
+				t.Fatalf("check-in %d, report %+v, calls %d, copies %d", i, f, api.calls, copies)
+			}
+		}
+	})
+}
+
+type privateModelHub struct {
+	revision string
+	payloads int
+}
+
+func (h *privateModelHub) RoundTrip(r *http.Request) (*http.Response, error) {
+	body := "private"
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		body = fmt.Sprintf(`{"sha":%q,"private":true,"gated":false,"siblings":[{"rfilename":"weights","lfs":{"size":7,"sha256":"%x"}}]}`, h.revision, sha256.Sum256([]byte(body)))
+	} else {
+		h.payloads++
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestOldQueueCannotPrefetchPrivateModel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		hub := &privateModelHub{revision: strings.Repeat("b", 40)}
+		token := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stager := files.NewStager(t.TempDir(), "", h.xfer, nil, files.WithHub("https://hub.invalid", token, &http.Client{Transport: hub}))
+		h.w.cfg.Stager = stager
+		// The previous queue sends only the launch inputs, with no model policy.
+		var inputs contract.PrefetchInputs
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"model_snapshots":{"m":{"repo":"org/model","revision":%q}}}`, hub.revision)), &inputs); err != nil {
+			t.Fatal(err)
+		}
+		h.w.cfg.API = prefetchAPI{h.api, inputs}
+		h.api.push(contract.CheckinReply{Prefetch: "waiting"})
+		h.cycle()
+		synctest.Wait()
+		f := h.w.checkin().Sample.InputFetch
+		if hub.payloads != 0 || len(stager.Entries()) != 0 || f.Refusal("waiting") != "model access requires launch" {
+			t.Fatalf("old queue: %d payloads, entries %v, report %+v", hub.payloads, stager.Entries(), f)
+		}
+	})
 }

@@ -1,9 +1,10 @@
 # Jobs
 
-Run `myce run -- CMD` from the root of a Git checkout to run the project as it is
-on disk, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
-Outside a checkout it runs one installed command in an empty directory. For
-reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
+Run `myce run -- CMD` from your usual folder in a Git checkout. The job gets
+the project from the root, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
+Outside Git, [named files and local Python imports](../skills/mycelium/references/submit.md#run-a-project-command)
+can go along. With no local files, the command runs in an empty directory.
+For reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
 fields, pieces, stages and control.
 
 ## One-line commands
@@ -27,9 +28,12 @@ learns memory from measured runs. Use `--gpu cuda|xpu|metal` to select a
 backend and `--name`, `--class` and `--deadline RFC3339` to label and
 schedule the work.
 
-Status goes to stderr and logs to stdout. The command's exit code is passed
-through; other failures exit 1. Ctrl-C detaches (exit 126) and prints the job
-ID and key; the job keeps running. Rerun with the same `--key` to reattach.
+In a checkout, `myce run -- CMD` waits and prints a compact outcome. Use
+`--wait` to stream logs to stdout and status to stderr. Mycelium returns
+the command's exit code when available, 1 for other job failures or
+cancellations, and 125 for wait or result retrieval errors. Ctrl-C detaches
+(exit 126) and prints the job ID and key. The job keeps running. Rerun with
+the same `--key` to reattach.
 `--detach` prints only the job ID. Stop work with `myce cancel --wait JOB_ID`.
 
 Installed machines read their own credentials. `--config` picks another
@@ -128,8 +132,8 @@ advanced:
 | `memory_limit_gb` | None | Hard host RAM cap |
 | `start_window` / `start_by` | None | Production must start within this window, or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |
-| `require_target` | `false` | Refuse submission unless a qualified target could ever fit it |
-| `pin` | None | `{host \| device \| target: X, reason: "architecture: …"}`: the one hard placement pin |
+| `require_target` | `false` | Retained for submission identity. Does not control placement. |
+| `pin` | None | `{host \| device \| target: X, reason: "reproduce a test failure"}` |
 | `requirement_reasons` | None | Why a resource minimum or required backend exists |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |
 | `preemptible` | `false` | Allow restarting from scratch to free room for higher-priority work or a scarce route |
@@ -137,7 +141,12 @@ advanced:
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
 | `keep_on_failure` | None | Files a failed attempt publishes |
-| `logs` | `keep` | `none` discards stdout and stderr |
+| `logs` | `keep` | `none` discards stdout and stderr and still reports the exit code and cause |
+
+With `logs: none`, Mycelium skips silence-based stall warnings. The
+setting applies to each piece and to all stages when set on a pipeline.
+Files the command writes, including its declared outputs and logs kept by
+an external container engine, follow their own storage rules.
 
 ### What a job sees
 
@@ -145,8 +154,7 @@ Each attempt gets four sibling folders: `work/` (the working directory, with
 the source and staged inputs; outputs and kept files are
 read here), `tmp/` (`TMPDIR`, `TMP`, `TEMP`), `checkpoint/`
 (`MYCE_CHECKPOINT_DIR`) and `scratch/` (`MYCE_SCRATCH_DIR`). Read them from the
-environment. r6.77's scratch at `.scratch` inside the work folder under
-`job-files/JOB/ATTEMPT` is gone; `./.scratch` now lands in `work/`.
+environment.
 
 The command also gets `MYCE_JOB_ID`, `MYCE_ATTEMPT`, `MYCE_DEVICE`,
 `MYCE_PLATFORM`, `MYCE_GPU_COUNT`, `MYCE_MACHINE`, `MYCE_CPUS`,
@@ -230,7 +238,7 @@ producer, map its output names directly. Status shows `dependency.state`
 (`blocked`, then `ready`). A failed producer fails waiting consumers
 (`upstream_failed`). Cancelling the producer cancels waiting consumers
 (`upstream_cancelled`). Expired producer outputs give `result_expired`.
-Production that asks for a result made in a [rebuilt form](scheduling.md#gpu-forms)
+Production that asks for a result made in a [rebuilt form](scheduling.md#historical-gpu-translation)
 or a trial gets `result_rebuilt`: run the producer again with `--platform` and a
 new key, and submit `after` that job. Of a fan-out, only the pieces it takes
 files from matter.
@@ -243,11 +251,17 @@ is refused (HTTP 409). Cancel by ID or by project and key:
 
 ```sh
 myce cancel --wait JOB_ID
+myce cancel JOB_ID --project PROJECT
 myce cancel --wait --project PROJECT --key KEY
 ```
 
+For a job ID, the CLI uses the current checkout's project unless you pass
+`--project`. If you pass several IDs, it checks all of their projects before
+sending a cancellation. It prints one JSON acknowledgement per cancelled job.
+
 `POST /api/jobs`, `POST /api/jobs/ID/cancel` and `POST /api/jobs/cancel`
-(`{project, submission_key}`) are the HTTP forms.
+(`{project, submission_key}`) are the HTTP forms. Add `?project=PROJECT` to the
+ID route for the queue to verify the project before cancelling.
 
 ## Abort and wait for release
 
@@ -255,9 +269,7 @@ Cancelling a parent fences all its pieces and registered dependents. `--wait`
 returns once the queue confirms each attempt released its machine (the
 reply's `release` is `confirmed` or `not_applicable`); exit 75 means release
 was still pending at the deadline. Accepted results stay intact. A job reply's
-`release_confirmed: true` proves the current attempt released; it replaces
-r6.77's `execution_release`. r6.77's `storage_attempts` has no successor:
-Mycelium learns disk use, and `advanced.disk` takes hints.
+`release_confirmed: true` proves the current attempt released.
 
 ## Pause queued work
 
@@ -267,12 +279,16 @@ myce resume JOB
 myce pause JOB --yield --project NAME --reason TEXT   # a running job, through a save
 ```
 
+Use `--project NAME` for any pause outside the job's checkout.
+
 A paused job keeps its ID, key, inputs and queue age, and is left out of
 scheduling. A production start window is suspended while paused. A yield
 stops a running job through the normal save path and waits for its exact
-release; non-resumable work needs `--confirm-restart`. Pausing a parent pauses
-its pieces. HTTP: `POST /api/jobs/JOB/pause` and `/resume` with
-`{"if_revision": N}` from the job's `pause_revision`. Python:
+release; non-resumable work needs `--confirm-restart`. Run `myce pause` again
+to change the reason or end time without resuming. A piece that resumes under
+a paused parent still waits and shows the parent's hold. For
+`POST /api/jobs/JOB/pause` or `/resume`, use the job's `pause_revision` as
+`if_revision` to guard against changes since you read it. Python:
 `client.pause(job_id, project=..., reason=..., yield_=True)` and
 `client.resume(job_id)`.
 
@@ -306,8 +322,7 @@ can still run other jobs. The quarantined device needs its own clearance.
 
 Queued production jobs, including stages waiting on `after:`, are protected
 from drains and upgrades: a planned drain keeps at least one host able to start
-each one. Submit later stages up front with `after:`. The removed lease command
-and routes receive generic unknown-command or unknown-route errors.
+each one. Submit later stages up front with `after:`.
 
 ## Logs, ledger and waiting
 
@@ -317,12 +332,11 @@ ran more than once, an `[attempt N]` line comes where the next attempt begins.
 It sends queue requests of up to 256 IDs each. It exits 0 on success, 1 on failure
 or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
 interruption and 5 for a hold you need to fix or when only
-[stalled jobs](../skills/mycelium/references/waiting.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
+[stalled jobs](../skills/mycelium/references/waiting-detail.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
 wait with the same IDs. `myce status JOB --history` prints retained execution
 history as JSON.
 
 ## Containers
 
-Managed Docker was retired ([MY-49](DECISIONS.md#my-49)); `run.docker*` fields
-receive the generic unknown-field error. Run the software natively with a
+Mycelium doesn't run container images. Run the software natively with a
 locked environment and [native sidecars](services.md).

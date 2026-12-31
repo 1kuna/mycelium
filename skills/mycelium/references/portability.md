@@ -1,7 +1,5 @@
 # Make a job portable
 
-Detail for "Make the job portable" in [the guide](../SKILL.md#make-the-job-portable).
-
 ```sh
 myce portability --all --summary          # every entry against observed fleet kinds
 myce portability --all --json             # detailed reports keyed by entry
@@ -27,9 +25,9 @@ the other entries on stdout, then repeat `myce portability --all --summary`.
 
 These checks use `.mycelium/adapter.yaml`, including local variants before their first submission. For another adapter, pass `--adapter FILE` to `myce portability` or `myce run --resolve`. Preview freezes a temporary local copy and removes it when the check finishes.
 
-Fix variant and lock gaps on machines the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
+Keep existing data and production restrictions. Fix variant and lock gaps where the project permits. An owner can restrict classes such as `production` and `deadline` to approved machines while allowing experiments to use other eligible machines. Resolve reports the rule that excluded each host. Verify an entry with the project and class you intend to submit. [Project placement policy](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#job-priority-and-owner-policy)
 
-An eligible route meets the machine requirements. Check `targets[].resource_wait` for current limits on RAM, cores, cards or storage. For example, owner usage can leave less allocatable RAM than the operating system reports free. Resolve takes no reservation. A build, native check or higher-priority job can still delay launch. For a safe test input, run `myce run --entry NAME --platform PLATFORM --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
+An eligible route meets the machine requirements. Check `targets[].resource_wait` for current limits on RAM, cores, cards or storage. For example, owner usage can leave less allocatable RAM than the operating system reports free. Resolve takes no reservation. A build, native check or higher-priority job can still delay launch. For a safe test input, run `myce run --entry NAME --out DIR`, check the actual target in the receipt, and compare results. A qualified extension passed its own check. Verify output parity separately. An offline machine may already have a working variant.
 
 A pending build can be the main environment or a sidecar. For a registered
 extension, use the reported native check command with a fresh key and an
@@ -90,27 +88,37 @@ import os, torch
 device = torch.device(os.environ.get("MYCE_DEVICE", "cpu"))
 ```
 
-`platform: any` accepts every accelerator. `advanced: {allow_cpu_fallback: true}` adds CPU to a GPU entry. `myce run --entry NAME --platform cuda` narrows one run, such as a benchmark, without changing the entry, and keeps it on that maker's GPUs. The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is one uv-locked PyTorch entry for CUDA, XPU and Metal.
+`platform: any` accepts every accelerator. `advanced: {allow_cpu_fallback: true}` adds CPU to a GPU entry. For a CUDA test, use `myce run --entry NAME --platform cuda`. The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is one uv-locked PyTorch entry for CUDA, XPU and Metal.
 
-### GPUs you did not write for
+### Run a CUDA PyTorch script on a Mac
 
-A PyTorch job locked with `uv.lock` or `requirements.txt` for `cuda` or `xpu`
-also gets derived variants for the other GPU makers. You change nothing.
-When work of the same kind comes round again, Mycelium prepares the new form in idle time, repeats a job in it,
-compares the output files, and uses the form for real work only when they agree.
-`MYCE_PLATFORM`, `MYCE_DEVICE` and `torch.cuda` or `torch.xpu` still name the GPU you wrote for.
+If the change is a few lines, use PyTorch MPS directly and put the Metal
+path in the project. For an unchanged CUDA script, opt in on a plain entry:
 
-To let a form be shown, write the answer to output files as JSON, NumPy,
-safetensors, WAV, PNG or text; keep timings, paths and dates out of them; and
-make runs repeatable. `{"done": true}` proves nothing: the files need at least a few measured figures or a sentence of text. A job whose answer depends on random numbers drawn on the GPU stays on the GPU it was written for.
-Declare your own variant when you have one: it is used instead. Production jobs, and jobs compared against a `reference`, never use a derived variant.
-If a later check finds a form wrong, `myce status --project PROJECT` lists the finished jobs that `must not be used` and how to run each again as written.
+```yaml
+needs: {platform: metal, translate: cuda}
+environment: {lock_file: requirements.txt, python: "3.12"}
+run: {command: [python, evaluate.py]}
+```
 
-An extension's derived variants must pass its own `checks.qualification` and baseline on each card first. To make that possible:
+Use a lock with PyTorch packages for Apple silicon. The result records
+that CUDA was translated to Metal. Use public or synthetic inputs for
+experiments. Production jobs, private data and projects with data residency
+rules cannot use this route.
 
-- Declare every environment the program uses in `environments`. One built by hand on a machine can't be rebuilt elsewhere.
-- Bring models as declared inputs or public downloads, not a folder that must already exist on one machine.
-- Have the check write its numbers, with `measure: numeric` and a tolerance. An exact baseline, or a hash of times or confidences, passes only on the GPU it was recorded on.
+Before relying on translation, run one comparison against a known-good
+result using the same frozen input. For exact output, run the script with
+the same lock and requirements:
+
+```sh
+myce run --needs '{platform: metal, translate: cuda}' --lock requirements.txt \
+  --qualify --reference answer.json=../known-good.json --summary -- python evaluate.py
+```
+
+For a result that varies numerically, use the project's result check with
+tolerances based on its own runs. Compare again after changing the program,
+model, lock or backend. Training results were close but not identical, and
+one small training test ended noticeably different.
 
 ## A variant per backend
 
@@ -139,32 +147,21 @@ for bytes or `numeric` for equal-length, nonempty JSON arrays of finite
 numbers. A missing or quoted value fails the numeric check. Set tolerances
 from measured variation. See [install and qualify](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#install-and-qualify).
 
-## Pins
-
-Mycelium chooses the machine. Pin only for architecture or data residency, and say why:
-
-```yaml
-advanced:
-  pin: {target: linux/amd64/cuda, reason: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"}
-```
-
-A pin names one `host`, `device` or `target` (`os/arch/platform`); its reason starts with `architecture:` or `data_residency:`. Open an issue in your project to port the work, so the pin has an owner. Waiting, urgency or a familiar machine are not reasons.
-
 ## Smoke-test the frozen source
 
 `myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- CMD` stages the worker's source and inputs in a temporary folder and runs one command offline, to catch files missing from the source scope. For locked dependencies, pass `--package-cache DIR` before the adapter path and fill `DIR/npm`, `DIR/uv`, `DIR/pixi` (and uv-managed Pythons in `DIR/python`) with the tool first. Smoke fails on a cache miss and needs no queue.
 
 ## Before you submit
 
-Use `myce run --resolve -- ./program` to check a committed Linux or Mac binary. A universal Mac build can run on either matching Mac architecture. Incompatible workers show which build they need.
+Use `myce run --resolve -- ./program` to check a Linux or Mac binary in the project. A universal Mac build can run on either matching Mac architecture. Incompatible workers show which build they need.
 
-For a command such as `./measure`, commit an executable script with `#!/usr/bin/env python3` or `#!/usr/bin/env node` to use its project lock. For native builds, commit one matching source per supported backend. For example, `measure.c` supplies CPU, `measure.cu` supplies CUDA, `measure.sycl.cpp` supplies XPU and `measure.metal.mm` supplies Metal. Use `myce run --resolve -- ./measure` to see the build and missing tools for each route. Use `--gpu` or `--needs` for hard accelerator requirements. [Native builds and references](submit.md#ways-to-submit)
+For a command such as `./measure`, use an executable script with `#!/usr/bin/env python3` or `#!/usr/bin/env node` to use its project lock. For native builds, add one matching source per supported backend. For example, `measure.c` supplies CPU, `measure.cu` supplies CUDA, `measure.sycl.cpp` supplies XPU and `measure.metal.mm` supplies Metal. Use `myce run --resolve -- ./measure` to see the build and missing tools for each route. Use `--gpu` or `--needs` for hard accelerator requirements. [Native builds and references](submit.md#ways-to-submit)
 
 When repeating the command is safe, `myce run --qualify --reference result.txt=../expected.txt --summary --out ../accepted -- ./measure` tests unverified routes and runs once more on a verified route for the result. Omit `--out` for trials alone. In Python use `Client.from_installed().run_command(["./measure"], mode="qualify", references={"result.txt": "../expected.txt"}, out="../accepted")`. Use `mode="resolve"` to preview or omit the mode to run once.
 
-Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each variant on native hardware and record justified exclusions.
+Run `myce portability --all --summary` from the project root when creating or changing entries. Check each uncovered machine kind. Use `needs.platform` for a command that reads `MYCE_DEVICE`, or `variants` when commands, environments or checks differ. Lock dependencies for supported targets. Include CPU for accelerator work only if its output and performance are acceptable. Test each changed variant.
 
-Use `myce run --resolve --summary -- COMMAND ARGS` or `myce run --entry NAME --resolve --summary -- ARGS` with the intended inputs and class. Check `targets[].reason` for blockers and `resource_wait` for current constraints on an eligible route. Omit `--summary` for individual worker reports and command discovery. [Placement advice](portability.md)
+Use `myce run --resolve --summary -- COMMAND ARGS` or `myce run --entry NAME --resolve --summary -- ARGS` with the intended inputs and class. Check `targets[].reason` for blockers and `resource_wait` for current constraints on an eligible route. Omit `--summary` for individual worker reports and command discovery.
 
 For a resident pipeline, run `myce spec check --resolve pipeline.yaml`. Every stage needs a route. Read `targets[].stage` and `findings`. Use uploaded file references on stages and tasks.
 
@@ -176,4 +173,4 @@ Results computed with NumPy or SciPy can differ in the last digits between machi
 
 For a registered extension, run `myce portability --extension NAME@VERSION --project PROJECT --summary`. Read each device's native check separately. Use `myce status --sections machines` to match HOST and DEVICE before running the suggested check with a fresh key. An unavailable device must wait. If automatic qualification fails after a pass, compare runtime paths in the job environment before rechecking. Ephemeral jobs have a private home directory. On no-retained-data workers a failed route stays blocked in memory until a successful recheck, fingerprint change or worker restart. `parity recorded` covers the project, extension name and machine kind. For missing parity, compare verified outputs before running the suggested `myce parity add` command.
 
-For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs. Use `advanced.pin` only for a hard architecture or data residency requirement and record why. [Locks, variants, parity and smoke tests](portability.md)
+For production, list explicit OS, architecture and platform targets whose output parity you've accepted. If a multi-variant extension waits on `parity_required`, compare the indicated kind, record approval, then repeat `myce wait` with the original IDs.

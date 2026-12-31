@@ -237,6 +237,9 @@ class Deployments:
             pool.tuner = self.tuner
         self.aliases[name] = group
 
+    def _pools(self) -> list[Gateway]:
+        return [pool for group in self.aliases.values() for pool in group.pools]
+
     def app(self):
         app = web.Application(client_max_size=8 << 20, middlewares=[handle_errors])
         app.router.add_get("/v1/deployments", self.status)
@@ -247,9 +250,8 @@ class Deployments:
         app.router.add_post("/v1/chat/completions", self.chat)
         workflow_routes(app, self.workflow)
         app.router.add_get("/replica/{job}/{attempt:[0-9]+}", self.connect)
-        for group in self.aliases.values():
-            for pool in group.pools:
-                app.on_startup.append(pool.start_replacement)
+        for pool in self._pools():
+            app.on_startup.append(pool.start_replacement)
         app.cleanup_ctx.append(self.maintenance)
         app.on_shutdown.append(self.shutdown)
         return app
@@ -259,24 +261,20 @@ class Deployments:
         return await drain_engines(self.lock, lambda: self.lookup(body["model"]).pools, body)
 
     async def maintenance(self, app):
-        def pools():
-            return [pool for group in self.aliases.values() for pool in group.pools]
-
-        async with (maintain(self.lock, pools, self.wake),
+        async with (maintain(self.lock, self._pools, self.wake),
                     growing(self.lock, lambda: list(self.aliases.values()), self.crowded),
                     checking_offers(lambda: list(self.aliases.values()))):
             yield
 
     async def shutdown(self, app):
         async with self.lock:
-            await asyncio.gather(*(pool.shutdown(app) for group in self.aliases.values() for pool in group.pools))
+            await asyncio.gather(*(pool.shutdown(app) for pool in self._pools()))
 
     async def connect(self, request):
         header = request.headers.get("Authorization", "").encode()
-        for group in self.aliases.values():
-            for pool in group.pools:
-                if hmac.compare_digest(header, b"Bearer " + pool.state.relay_key.encode()):
-                    return await pool.connect(request)
+        for pool in self._pools():
+            if hmac.compare_digest(header, b"Bearer " + pool.state.relay_key.encode()):
+                return await pool.connect(request)
         raise web.HTTPUnauthorized()
 
     async def models(self, request):
@@ -287,7 +285,7 @@ class Deployments:
 
     async def status(self, request):
         authorize(request, self.token)
-        await reconcile_status([pool for group in self.aliases.values() for pool in group.pools], self.lock)
+        await reconcile_status(self._pools(), self.lock)
         resident_only = request.query.get("resident_only") == "1"
         return web.json_response({"data": [group.status(resident_only) for group in self.aliases.values()]})
 

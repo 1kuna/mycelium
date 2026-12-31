@@ -1,6 +1,7 @@
 package core
 
 import (
+	"path"
 	"strings"
 	"time"
 
@@ -12,13 +13,17 @@ import (
 // finished runs of the same project job. Its silence must exceed twice the
 // longest of them, or 20/n times it while only n runs are known: with n
 // samples the chance that a heavy-tailed run exceeds c times their maximum
-// is about 1/(c*n), so few samples need a wider margin. Over 551 recorded
-// runs this flagged no run that went on to succeed (#1504).
+// is about 1/(c*n), so few samples need a wider margin (#1504).
+// A job name may cover several workloads, so wait for at least two full
+// check-in allowances before reporting silence against a short history.
 //
 // Without a finished run there is nothing to compare with, and services are
 // quiet whenever nobody calls them, so neither is ever stalled. Nothing here
 // stops a job: silence is evidence, not proof, and good work may be lost.
 func (q *Queue) stall(j *store.Job) *contract.Stall {
+	if j.Spec.Logs == "none" {
+		return nil // output is unavailable as a sign of work
+	}
 	if len(j.Children) > 0 {
 		return q.pieceStall(j)
 	}
@@ -49,19 +54,31 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 	if r.Quiet == 0 && r.Waited == 0 {
 		return nil
 	}
+	name := q.stallWorkName(j)
+	if name == "" {
+		return nil
+	}
 	var longest time.Duration
 	runs := 0
-	name := workName(j)
 	for _, o := range q.obs {
-		if o.Name == name && o.Outcome == contract.OutcomeAccepted && o.Run > 0 {
-			longest, runs = max(longest, o.Run), runs+1
+		if o.Name != name || o.Outcome != contract.OutcomeAccepted || o.Run <= 0 {
+			continue
 		}
+		// Older observations also recorded runs with default names.
+		if previous := q.jobs[o.Job]; previous != nil && q.stallWorkName(previous) == "" {
+			continue
+		}
+		longest, runs = max(longest, o.Run), runs+1
 	}
-	limit := longest.Seconds() * max(2, 20/float64(runs))
+	if runs == 0 {
+		return nil
+	}
+	// The busy heartbeat can be faster than idle sampling. Use at least
+	// the allowance for an idle worker, even when recent check-ins are fast.
+	allowance := max(contract.SilentPeriods*idlePeriod, q.machines[a.Machine].allowance())
+	limit := max(2*allowance.Seconds(), longest.Seconds()*max(2, 20/float64(runs)))
 	s := &contract.Stall{QuietSeconds: r.Quiet.Seconds(), LongestRunSeconds: longest.Seconds(), Runs: runs, Machine: a.Machine}
 	switch {
-	case runs == 0:
-		return nil
 	case s.QuietSeconds > limit:
 		return s
 	case r.Waited.Seconds() > limit:
@@ -108,7 +125,29 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 	return contract.AttemptReading{}
 }
 
-func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
+func (q *Queue) stallWorkName(j *store.Job) string {
+	if parent := q.jobs[j.Parent]; parent != nil {
+		j = parent
+	}
+	s := j.Spec
+	if s.Name == "" {
+		return ""
+	}
+	switch s.AuthoringOrigin {
+	case "command":
+		// Direct commands run without a checkout wrapper.
+		if len(s.Run.Command) > 0 && s.Name == path.Base(strings.ReplaceAll(s.Run.Command[0], `\`, "/")) {
+			return ""
+		}
+	case "adapter":
+		// Portable commands use a synthetic entry named "command" by
+		// default, even if staging rewrites their argv.
+		if s.Name == "command" && s.Extension == "" {
+			return ""
+		}
+	}
+	return s.Project + "/" + s.Name
+}
 
 // setupOf names what an attempt sets up before its command, and where.
 func (q *Queue) setupOf(a *store.Attempt) string {
@@ -124,16 +163,15 @@ func (q *Queue) setupOf(a *store.Attempt) string {
 	return what
 }
 
-// setupStatus says what a job that holds its place is still setting up, and what
-// to do when its check seems to hang. Nothing ends such a check by itself.
+// setupStatus reports preparation time and how long its check has been quiet.
 func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
 	now := q.clock.Now()
 	if !q.settingUp(j, a, now) {
 		return ""
 	}
 	s := "setting up " + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
-	if silent := q.reading(a).SetupQuiet; silent >= time.Minute {
-		s += ", its check silent for " + silent.Round(time.Second).String() + ". If that is longer than it should take, run myce cancel " + j.ID + " and resubmit"
+	if silent := q.reading(a).SetupQuiet; j.Spec.Logs != "none" && silent >= time.Minute {
+		s += ", its check silent for " + silent.Round(time.Second).String()
 	}
 	return s
 }

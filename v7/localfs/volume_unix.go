@@ -96,6 +96,12 @@ func LinkedInode(info os.FileInfo) any {
 	return nil
 }
 
+// OwnedBy reports whether the file belongs to uid.
+func OwnedBy(info os.FileInfo, uid int) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == uid
+}
+
 // Allocated is the disk a file occupies, which can be less than its length.
 func Allocated(info os.FileInfo) uint64 {
 	return uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512

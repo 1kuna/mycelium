@@ -377,12 +377,10 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 		}
 	}
 
-	// A download starts over from a crashed process's part, and resumes
-	// its own after a cut.
+	// A download resumes its own temporary file after a cut.
 	cut := &cutTransport{base: q.srv.Client().Transport, after: 400_000}
 	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cut})
 	dest := t.TempDir() + "/out/data.bin"
-	writeFile(t, dest+".myce-part", data[:30_000])
 	if err := tr.Get(context.Background(), ref, dest); err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +503,7 @@ func TestInputDownloadReleasesStagingAfterPersistentLocalFailure(t *testing.T) {
 				}
 			}
 			sweep := NewSweeper(0).(*sweeper)
-			sweep.disk = func(string) (uint64, uint64, error) { return 40*gib + 12*mib, 1000 * gib, nil }
+			sweep.disk = func(string) (uint64, uint64, error) { return 50e9 + 12*mib, 1000 * gib, nil }
 			s := NewStager(t.TempDir(), "", tr, sweep)
 			work := t.TempDir()
 			_, err := s.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"input": ref}}, work)
@@ -547,8 +545,8 @@ func TestFullDownloadDiscardsLastFailedPartial(t *testing.T) {
 	if err := q.t.Get(t.Context(), ref, dest); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, err := os.Stat(dest + ".myce-part"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("next download could reuse the failed partial: %v", err)
+	if entries, err := os.ReadDir(filepath.Dir(dest)); err != nil || len(entries) != 0 {
+		t.Fatalf("failed download left files: %v, %v", entries, err)
 	}
 }
 
@@ -617,7 +615,9 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 }
 
 func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
-	failure := errors.New("index unavailable")
+	// The callback can report a missing index file after the payload rename
+	// succeeds. That error must not be mistaken for a missing upload.
+	var failure error = &os.PathError{Op: "open", Path: "index", Err: os.ErrNotExist}
 	store, err := OpenStore(t.TempDir(), 1, OnStored(func(contract.FileRef) error { return failure }))
 	if err != nil {
 		t.Fatal(err)
@@ -633,9 +633,12 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := store.finishUpload(st); !errors.Is(err, failure) {
-		t.Fatalf("completion acknowledged without an indexed blob: %v", err)
+		t.Fatalf("finishing upload returned %v, want index error %v", err, failure)
 	}
 	assertHot(t, store, ref, true)
+	if saved, err := store.readUpload(ref.SHA256); err != nil || saved.Offset != ref.SizeBytes {
+		t.Fatalf("failed index commit lost the completed session: offset %d, error %v", saved.Offset, err)
+	}
 	failure = nil
 	if err := store.finishUpload(st); err != nil {
 		t.Fatal(err)
@@ -674,41 +677,17 @@ func TestProjectWheelReuploadRepairsSameSizeCorruption(t *testing.T) {
 	upload()
 }
 
-// Retention owns publication while a checkpoint repair finishes reading
-// the share. The verified temporary file must not replace the tombstone.
-func TestCheckpointRepairLosesToExpiry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, c, _, _ := secondCopies(t)
-		ref := store(t, s, "saved")
-		copyAll(t, c)
-		path := s.blobPath(ref.SHA256)
-		writeFile(t, path, []byte("wrong"))
-		release, err := s.lockPublication(t.Context(), ref.SHA256)
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if ok, err := s.VerifyCheckpoint(t.Context(), ref); ok || err != nil {
-				t.Errorf("expired checkpoint returned %v, %v", ok, err)
-			}
-		}()
-		synctest.Wait() // repair is waiting to publish
-		if files, err := os.ReadDir(filepath.Join(s.root, "tmp")); err != nil || len(files) != 1 {
-			t.Errorf("expected one staged repair, got %v, %v", files, err)
-		}
-		err = s.expireLocal(ref)
-		release()
-		<-done
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(path); !missing(err) {
-			t.Fatalf("repair restored expired bytes: %v", err)
-		}
-		if _, err := os.Stat(s.gonePath(ref.SHA256)); err != nil {
-			t.Fatal(err)
-		}
-	})
+func TestDownloadPreservesAnExistingFileNamedLikeItsOldPartial(t *testing.T) {
+	q := newQueueSide(t)
+	ref := q.storeBytes(t, []byte("generated download"))
+	dest := filepath.Join(t.TempDir(), "report")
+	neighbor := dest + ".myce-part"
+	want := []byte("another output")
+	writeFile(t, neighbor, want)
+	if err := q.t.Get(t.Context(), ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(neighbor); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("neighbor = %q, %v; want %q", got, err, want)
+	}
 }

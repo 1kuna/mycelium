@@ -14,7 +14,7 @@ import (
 // The test binary also plays a test run that is killed partway.
 func TestMain(m *testing.M) {
 	if os.Getenv("TESTHOST_RUN") != "" {
-		if _, err := scratch(); err != nil {
+		if _, err := scratch(os.TempDir()); err != nil {
 			panic(err)
 		}
 		locked := filepath.Join(os.TempDir(), "read-only")
@@ -29,6 +29,14 @@ func TestMain(m *testing.M) {
 		return
 	}
 	os.Exit(Run(m))
+}
+
+func TestTempDirUsesSuiteScratch(t *testing.T) {
+	dir, suite := t.TempDir(), os.TempDir()
+	relative, err := filepath.Rel(suite, dir)
+	if err != nil || !filepath.IsLocal(relative) {
+		t.Fatalf("test fixture %q is outside suite scratch %q", dir, suite)
+	}
 }
 
 func TestNextRunClearsOnlyKilledRuns(t *testing.T) {

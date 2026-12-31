@@ -13,6 +13,9 @@ To update the lock:
 pixi lock --manifest-path env/mycelium-gate/pixi.toml
 ```
 
-On macOS, run `./scripts/check-gate-env.sh` after environment changes. It enters
-the locked environment and builds `./v7/cmd` with the race detector,
-checking that cgo compiles and links with the native SDK.
+After changing it, run the full gate on a Mac worker too, which builds with the
+race detector and the native SDK:
+
+```sh
+myce run --entry mycelium-gate-full-darwin-arm64
+```

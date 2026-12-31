@@ -1,0 +1,384 @@
+{
+  "adapter/adapter_asset_mode": {
+    "check": "refused"
+  },
+  "adapter/adapter_fields": {
+    "key": "profile-c2e159707cb08fb8919e9b7136d417d33795ae3cad5dbb02c66c36f9e7a7211d",
+    "wire": "1a427ab19d36e99e6543c98be8f2af9efec31ff560e2829c8c69c9d391a66f76",
+    "check": "accepted"
+  },
+  "adapter/advanced": {
+    "check": "refused"
+  },
+  "adapter/advanced_conflict": {
+    "check": "refused"
+  },
+  "adapter/default": {
+    "key": "profile-6b7af6d48bc4c91d99a4009145c5b60b95d37bae23455631b2c1df5d39d15455",
+    "wire": "810b4627f6cbbb2b7e65d8162cb746c58703412aeb837fb2e58d5f9f9c8db1e3",
+    "check": "accepted"
+  },
+  "adapter/diagnostics_unknown": {
+    "check": "refused"
+  },
+  "adapter/empty": {
+    "key": "profile-c6a6d2eb569fafe1f59b8b77f81ef8366d34cc9961f6dfe62e15cffa216b92d0",
+    "wire": "e6ea9b613890abe48f79bba2163153ccbb0c5378ad875427dc1fa4695f7d3fab",
+    "check": "accepted"
+  },
+  "adapter/environment": {
+    "key": "profile-892569b14bb8ededd514450b5fbc0593bb6006d8ce423201f16622d218ec6cea",
+    "wire": "c33112dd3a84ee6fcbf449d48c96c889abfb3a24c967e90a01cd645f82342b90",
+    "check": "accepted"
+  },
+  "adapter/environment_lock": {
+    "key": "profile-4e87b2b1aa8ad39f0303635263f0db74a4caa9e297e65e3fbd3ea8bfa5c9059b",
+    "wire": "f79aa012efb5930c522b6cfb7094b6d7e4cc7199eac340fa673caffd2205cc17",
+    "check": "accepted"
+  },
+  "adapter/environment_numeric": {
+    "key": "profile-e1f48e024774d688a826a8d8b1540f9df68b2ba5aa5d27207a674b73191fe6b9",
+    "wire": "3439962be43e39887ef8af3a9011dd5dee73832ff4b30f8b482aa15651a15830",
+    "check": "accepted"
+  },
+  "adapter/environment_scalar": {
+    "key": "profile-6070e84b686023b5df4fdc9ddd7dda161a9bf7eb29afc234fc6533d874819988",
+    "wire": "264e46714fbb193591724372079a21ae209cfa74589e98395b0a4e42113343a0",
+    "check": "accepted"
+  },
+  "adapter/environment_unknown": {
+    "check": "refused"
+  },
+  "adapter/estimates": {
+    "key": "profile-6d1b77a496664751523111bff52b77a53c1867471ecc2e151a1da370de61b6a5",
+    "wire": "e82d6f2f579a2b235428c8ef42b8edfceb865e3e7554fcd985d35a60ed136dbc",
+    "check": "accepted"
+  },
+  "adapter/execution": {
+    "key": "profile-9ad4ea802999ae4e37661c2b961aeb7df8f7cb7ba28048ce3b161e3ae9a2f40d",
+    "wire": "e66b1e515c0f0e265ee53e0d7255acac76906424f38f54189248295f00e7761b",
+    "check": "accepted"
+  },
+  "adapter/extension": {
+    "check": "refused"
+  },
+  "adapter/fanout": {
+    "check": "refused"
+  },
+  "adapter/fanout_empty": {
+    "key": "profile-bb13495ccc922ef44812a7104a15ca5758987c1bbb9edff0a78544dedd0c441a",
+    "wire": "c9b2d5e31d5b61b48b0c3524390b3695c45bd70f0aa62d1e4bc18820160b3a7a",
+    "check": "accepted"
+  },
+  "adapter/file_mode": {
+    "check": "refused"
+  },
+  "adapter/file_mode_false": {
+    "check": "refused"
+  },
+  "adapter/file_mode_merge": {
+    "check": "refused"
+  },
+  "adapter/file_mode_null": {
+    "check": "refused"
+  },
+  "adapter/file_ref": {
+    "check": "refused"
+  },
+  "adapter/gpu_refused": {
+    "check": "refused"
+  },
+  "adapter/identity": {
+    "key": "profile-d06cc695fcaf373342419f92bc1f3657a1e87531638560639717d29650f13dd8",
+    "wire": "99b0d0f6248e301a6b75de515b0f1057e6a860e3abcde8460cbf597cf1e62935",
+    "check": "accepted"
+  },
+  "adapter/io": {
+    "key": "profile-ebfa3edf48cb241e46b4e1c12cd08c5415ccb02a95963783039808bd21fe82c7",
+    "wire": "9125424f3a58c505a1522fe53e709a1dabd424603af5d22819ef41c921da0a46",
+    "check": "accepted"
+  },
+  "adapter/lifetime": {
+    "key": "profile-07c601718ddd4fa63ebcb851dcb5261b5a21f0fff76e6dbca3011772b8b8682e",
+    "wire": "67689819089b6b6c1d0a31a5172a6b91cf6b8a7f73500e09a978e06153617881",
+    "check": "accepted"
+  },
+  "adapter/needs": {
+    "key": "profile-111c341a94baf56720ca205d7bf28a696bbbdeaabdc2afbb6bda2cf260119fd2",
+    "wire": "b242af247858029271562436fa32d76d6de5eb0bbf414039aa96b2ab5650ed05",
+    "check": "accepted"
+  },
+  "adapter/null": {
+    "check": "refused"
+  },
+  "adapter/persisted_identity": {
+    "check": "refused"
+  },
+  "adapter/pin_conflict": {
+    "check": "refused"
+  },
+  "adapter/pin_device": {
+    "key": "profile-fd0b99786879433c46d70f91eb053f29a928bfb1983fd102f385a08f3306c0d2",
+    "wire": "7cfad7e25712e1b66b0ec5b53cd25c8bb2694782253f8aae9c1b431fdaabdf4d",
+    "check": "accepted"
+  },
+  "adapter/pin_host": {
+    "key": "profile-c656db2b559e4ee9e8f21f74c8dcd1ae31e3a31f50aad38dec3afcd33b602576",
+    "wire": "ef25065ad475f5f7c69c560ab7a9d3d45f716f5d5d9f65809ebdffe422b04058",
+    "check": "accepted"
+  },
+  "adapter/pin_target": {
+    "key": "profile-2b22c01de725f2c2812948f6e1bb0ed28a356e890806d7842319237ef9a7ed0d",
+    "wire": "224b0d5637b9e083779dc1bfc696f291443fe72388b28772eefbf6cf826cf88b",
+    "check": "accepted"
+  },
+  "adapter/pipeline": {
+    "key": "profile-0d733c9b457058254dfcb7e4897ea1853767b1777261b35989b9e5e75097ff46",
+    "wire": "eebe8a2a107360b791e0b04f6b504c5ac6b3c371773cab75ab81883496fadeee",
+    "check": "accepted"
+  },
+  "adapter/pipeline_empty": {
+    "key": "profile-d93c5c089d52fe920a397ecafaa4809219847a58f60c923e5661ce156290e206",
+    "wire": "dc7b38804c369f9592619016ccc2fe290c89deff2446f9f8936669679c801e78",
+    "check": "accepted"
+  },
+  "adapter/pipeline_nested": {
+    "key": "profile-ca2c6e09c276fa85efce5590c8d301fedc240a5b31515e06fb61cd5a571a0b2f",
+    "wire": "7e897411db1ed285617e724193ab1772f40a33c3678c6904f6429e47b38f5aec",
+    "check": "accepted"
+  },
+  "adapter/pipeline_stage_inputs": {
+    "key": "profile-54de70414f26c286580b4e445914e1cc3ea23765b8075bf0f35a65c2c33b5c2d",
+    "wire": "0853fcdcc8d1ca358e3047fb1357fc484491711a21c3ea97b7830b02a65a063a",
+    "check": "accepted"
+  },
+  "adapter/pipeline_stage_mode": {
+    "check": "refused"
+  },
+  "adapter/pipeline_stage_priority": {
+    "key": "profile-6db168c2f5048e4e17167ba744e9ae3f41a07581f409599a3b86c739b45cc0e5",
+    "wire": "b2beb4a85b730bcb1eddf2516bd5c74a8d2fa13a810501f0177b6bf59802ecdd",
+    "check": "accepted"
+  },
+  "adapter/placement": {
+    "check": "refused"
+  },
+  "adapter/platform_any": {
+    "key": "profile-5de72c2a5becc6624b98718a792ca4aa0f79fcc817e4fa040a69dc1c37ef213a",
+    "wire": "3d05603f87d07fc9655b5e0c44ce52c6a2dbdb03a531045f361dc63a8ce84228",
+    "check": "accepted"
+  },
+  "adapter/platform_list": {
+    "key": "profile-2047e67dcc9587d2da45c24953cc9069972b70d59d33087c0bf24a58d794d4ca",
+    "wire": "4ca4119b29677c495dd3c069c5d5ae00db4a2858409578f3ce39945e9f514e95",
+    "check": "accepted"
+  },
+  "adapter/platform_preferred": {
+    "key": "profile-3c2638a047127fd4f82b4ecc7567e7457f009021a1ac8d79ec3a756131d5e88e",
+    "wire": "79c69d04fec3831687695248c4e5554ee3f3e024cc40bbb71109c470c880197d",
+    "check": "accepted"
+  },
+  "adapter/platform_refused": {
+    "check": "refused"
+  },
+  "adapter/platform_required": {
+    "key": "profile-6b7af6d48bc4c91d99a4009145c5b60b95d37bae23455631b2c1df5d39d15455",
+    "wire": "810b4627f6cbbb2b7e65d8162cb746c58703412aeb837fb2e58d5f9f9c8db1e3",
+    "check": "accepted"
+  },
+  "adapter/production": {
+    "check": "refused"
+  },
+  "adapter/report": {
+    "key": "profile-55658fc49c7e5a4ee29783c62ff33a4d5ed66f106063f5fc68de25d9f5277eb4",
+    "wire": "bcd0995a3e59ab709459aab85abea1f57aea83ca5da519bda13b34345c1692ed",
+    "check": "accepted"
+  },
+  "adapter/report_scalar": {
+    "check": "refused"
+  },
+  "adapter/report_unknown": {
+    "check": "refused"
+  },
+  "adapter/reports": {
+    "key": "profile-83c24a34f974352590a5361ccb6db191786392b2ac9c9904062cc228f4e9f5e0",
+    "wire": "8e3d78c2bfdb26627f65b26865a95b45c8b46d7bd1695941c150cd2da842575a",
+    "check": "accepted"
+  },
+  "adapter/run": {
+    "key": "profile-2a916d8e1170c5dc728c35d9507410beafc77c01973656e12bf90f323888bf6c",
+    "wire": "63366863cf23145f5e7a0360e17921080890075da2be2805a21c56a7bf1016de",
+    "check": "accepted"
+  },
+  "adapter/schedule": {
+    "key": "profile-2aad7d761384d16daeb5a63d3c87f4d590eff704f9befc87376b21c686b3ade6",
+    "wire": "8df4dbf1ee0de9dd5c5980e75fbc38a7dee4efcf6a9238adc75c580f73f3b9a7",
+    "check": "accepted"
+  },
+  "adapter/shared": {
+    "key": "profile-d8e0592c72c26b099bda8af7ab5051fe56c7e5b46cb5c3f7c16fb760ba967c53",
+    "wire": "7123d9d3995da2ecde5b2012fdf25425a257b71ce9ee7bb3b6b73a18382ee2f5",
+    "check": "accepted"
+  },
+  "adapter/shared_file_mode": {
+    "check": "refused"
+  },
+  "adapter/unknown": {
+    "check": "refused"
+  },
+  "adapter/variant": {
+    "key": "profile-baae32dbfef9a8b03cc1407574140b7f95d7e45abeadddf8b5a60c6d5e344ea2",
+    "wire": "ca5b975646aa022957c0f3054339bda680d2eccef1a62aa5ecf6b14a2edfde7a",
+    "check": "accepted"
+  },
+  "adapter/variant_wire_only": {
+    "check": "refused"
+  },
+  "adapter/wire_only": {
+    "check": "refused"
+  },
+  "adapter/wire_run_only": {
+    "check": "refused"
+  },
+  "batch/adapter_asset_mode": {},
+  "batch/adapter_fields": {},
+  "batch/advanced": {
+    "wire": "251db17fb254b50ff1e09a2549b55e724bb4481ec2657304f78752d9d85b8fc2"
+  },
+  "batch/advanced_conflict": {},
+  "batch/default": {
+    "wire": "a4097ecf5afcce3a2b334fe92152cd2fa0ad1c6306e98519bdd7ca4d4c1579bd"
+  },
+  "batch/diagnostics_unknown": {},
+  "batch/empty": {
+    "wire": "13be5bac4468b6897d2bf711d149e26c57eaa9a27ab519698140e8f5fcffcece"
+  },
+  "batch/environment": {
+    "wire": "7ddb8bb2c6de7496919d92912202a00439334b7dff5feba569134c993974767a"
+  },
+  "batch/environment_lock": {
+    "wire": "3e335e89306678c2d19a5e73c006026ff1663cb9b7056fc8bf150ab1e99237fa"
+  },
+  "batch/environment_numeric": {
+    "wire": "8673112d3066ec72543d871279db161cb307382476466a2b2b9b06071df9cfbf"
+  },
+  "batch/environment_scalar": {
+    "wire": "adbf8e1b49923f1c6d9d59555e47a4a9686f747170d32d7ef162502f3b99982a"
+  },
+  "batch/environment_unknown": {},
+  "batch/estimates": {
+    "wire": "53318c3f9e1a2856c64a45946e3db7ce532f6a4419b2521197154d53c2c030e9"
+  },
+  "batch/execution": {
+    "wire": "fc8042cee5a6478a6b78112edb54b77315a6f0cde1ae8940bcf171d4e614feca"
+  },
+  "batch/extension": {
+    "wire": "fe83208530d8fb20f5ab48bcc3eb28e26352a254403a4de7384a101b64f57a99"
+  },
+  "batch/fanout": {
+    "wire": "9f9a4d00e37ce12b44d939a15c5f6876dff4e7dd284c43462e3e9f34c6822395"
+  },
+  "batch/fanout_empty": {
+    "wire": "c91272f9503affedcc94140bcbafe2067b241ca87d2177daa1b774fbf436911b"
+  },
+  "batch/file_mode": {},
+  "batch/file_mode_false": {},
+  "batch/file_mode_merge": {},
+  "batch/file_mode_null": {},
+  "batch/file_ref": {
+    "wire": "0965ad8e0678597dd4ba84521f7ea1effeb5a27fb72b876801daf0885bced546"
+  },
+  "batch/gpu_refused": {},
+  "batch/identity": {
+    "wire": "fe5c08559e74796be586585ced290f849d11d27ca9634d8c48085e1266088de1"
+  },
+  "batch/io": {
+    "wire": "594aaf60d3b727a940a36ab81675bfbff49fe0082b2878edd252b0e31dfbee71"
+  },
+  "batch/lifetime": {
+    "wire": "4bc496b85bb6dd56a6ee607e8b6ef2c32fbeab4ddff37319e3ab86789412a2c4"
+  },
+  "batch/needs": {
+    "wire": "8e97c2f91f0ba4b22bc8b9fd1b88db60a0ca4bd18da1530a3cd827b19ecf1665"
+  },
+  "batch/null": {
+    "wire": "2c5729113249d2c0f1baaa57e8072c9de495c001dd3162bc0631941f10549bd5"
+  },
+  "batch/persisted_identity": {
+    "key": "saved",
+    "wire": "46e2564385004ee690c0d33686125a9a4f27b940af7c85d9fe7bfb800b0f8d6c"
+  },
+  "batch/pin_conflict": {},
+  "batch/pin_device": {
+    "wire": "bf999e216737c8dd6de93ba8f0e7e8d3538c4caf7b66d0cbd907de58d1162a08"
+  },
+  "batch/pin_host": {
+    "wire": "8eee963c4e0a4663d01653bb25aefc53a365a6e75815c119c1aba4ec7653a825"
+  },
+  "batch/pin_target": {
+    "wire": "c9816f6053a811323b627a919c19bb8290761ec39cf92106a3f07b578cb864f9"
+  },
+  "batch/pipeline": {
+    "wire": "efa001db30f085d82ffd949be1a13a9c93579c9026ee36ea17bd47b324e6a0f3"
+  },
+  "batch/pipeline_empty": {
+    "wire": "0b8469dfeea1f2a12de089c986ac748fa3e98f6e707b124598104d6131d7d08e"
+  },
+  "batch/pipeline_nested": {},
+  "batch/pipeline_stage_inputs": {},
+  "batch/pipeline_stage_mode": {},
+  "batch/pipeline_stage_priority": {},
+  "batch/placement": {
+    "wire": "3440788767bd030bc25f636c1788e6df0d9965d8a7d996c582f0725683e76995"
+  },
+  "batch/platform_any": {
+    "wire": "4de5b070b951a55ab44872c8e87f51deebc642aad1482f4ddd9d9a0c806ad3fb"
+  },
+  "batch/platform_list": {
+    "wire": "1b5ab2ee80fd6d557f932e98eb7d3b64f48f71e19e76a0465eaba3c2fe4640a4"
+  },
+  "batch/platform_preferred": {
+    "wire": "22d02e286026f05d142eb49b2ebe55d776f6f1f64c143935fb6e37705ab9b895"
+  },
+  "batch/platform_refused": {},
+  "batch/platform_required": {
+    "wire": "ccc4d4d519a50fc71b9c5850e7fa672f118d97a93a2c7047b18f968450b358f4"
+  },
+  "batch/production": {
+    "wire": "be5a73cfdb7f93dc1087131db0783aac060c7a85c2a0b1c72f2b64f2074d8305"
+  },
+  "batch/report": {
+    "wire": "447e5eacab4cb71d8c0b45d67fd340e4b90fedda901f65d8d585536df3270c09"
+  },
+  "batch/report_scalar": {},
+  "batch/report_unknown": {},
+  "batch/reports": {
+    "wire": "7b9e5400665abd017e40bcb7a926f13b0d9ff9d1e95666c23b4e6b700a988745"
+  },
+  "batch/run": {
+    "wire": "1d45625d53a9d1cb75fafe124a307a3185753c522991088f4a15ccadb5be6f82"
+  },
+  "batch/schedule": {
+    "wire": "24859a38efe450290495a8beec777b5d63c353c205ef2288aca0bd61f36a26fa"
+  },
+  "batch/shared": {
+    "wire": "6aef133d1c4afe9e71c56e1095ffc3bca854610d444d82a4aa6587ed753d35b6"
+  },
+  "batch/shared_file_mode": {},
+  "batch/unknown": {},
+  "batch/variant": {},
+  "batch/variant_wire_only": {},
+  "batch/wire_only": {},
+  "batch/wire_run_only": {},
+  "bundle/empty_platform": {
+    "wire": "030048b8e01d3207b0b9db4d72e6ba7a32f233cea016a62719522518e161386f"
+  },
+  "bundle/gpu_coercion": {
+    "wire": "f2ad8ba06447198f0ae6b830f2e281ac38a9cbc5cc4001158b8ff5ddb8b720b2"
+  },
+  "bundle/normal": {
+    "wire": "aaac397f754fae37aa9006dacdbd6522bd9710d85ee5a2b0de6a5e1a0704bfbb"
+  },
+  "bundle/shorthand_platform": {},
+  "bundle/unknown_nested": {}
+}

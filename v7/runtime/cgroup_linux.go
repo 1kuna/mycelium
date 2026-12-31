@@ -36,8 +36,9 @@ const (
 // cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
 // CPU weight, freeze and exact kill by the kernel.
 type cgroupGroup struct {
-	path string
-	fd   *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+	path  string
+	fd    *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+	probe bool     // its limit is outside the payload namespace
 
 	mu      sync.Mutex
 	tasks   map[int]taskTime // as last read
@@ -54,9 +55,9 @@ type taskTime struct{ ran, waited int64 }
 // setupSlice prepares the delegated slice: the worker moves itself into a
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
 // enabled controllers), then enables the controllers attempts use.
-func setupSlice(slice string) (string, error) {
+func setupSlice(ctx context.Context, slice string) (string, error) {
 	if isUnit(slice) {
-		group, err := jobsGroup(slice)
+		group, err := jobsGroup(ctx, slice)
 		if err != nil {
 			return "", err
 		}
@@ -150,11 +151,25 @@ func isUnit(slice string) bool {
 // kernel refuses while the jobs' controllers are on there: the worker stays
 // down. Later releases first turn those controllers off, and the jobs lose
 // their limits. A holder keeps the unit alive while no job runs.
-func jobsGroup(unit string) (string, error) {
-	out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit).Output()
+func jobsGroup(ctx context.Context, unit string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show", "--property=ControlGroup", "--value", unit)
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
 	worker := strings.TrimSpace(string(out))
-	if err != nil || worker == "" {
-		return "", fmt.Errorf("runtime: the cgroup of %s is unknown: %v", unit, err)
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		var failure *exec.ExitError
+		if errors.As(err, &failure) && len(failure.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(failure.Stderr)))
+		}
+		return "", fmt.Errorf("could not read the cgroup for %s with systemctl --user: %w. Start the worker with its user service or use foreground settings with an empty slice", unit, err)
+	}
+	if worker == "" {
+		return "", fmt.Errorf("systemd has no active cgroup for %s. Start the worker with its user service or use foreground settings with an empty slice", unit)
 	}
 	parent, jobs := filepath.Dir(worker), contract.JobsUnit(unit)
 	group := filepath.Join(cgroupRoot, parent, jobs)
@@ -162,11 +177,16 @@ func jobsGroup(unit string) (string, error) {
 	if _, err := os.Stat(group); err == nil {
 		return group, settleHolder(group)
 	}
-	if out, err := exec.Command("systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
+	cmd = exec.CommandContext(ctx, "systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
 		"--description=Mycelium jobs, which outlive their worker",
 		"--property=Type=exec", // it is in its cgroup once this returns
 		"--property=Delegate=memory cpu io", "--property=KillMode=process",
-		"sleep", "infinity").CombinedOutput(); err != nil {
+		"sleep", "infinity")
+	cmd.WaitDelay = 100 * time.Millisecond
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return "", fmt.Errorf("runtime: start %s: %w: %s", jobs, err, strings.TrimSpace(string(out)))
 	}
 	return group, settleHolder(group)
@@ -278,7 +298,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 	newCgroups.Lock()
 	defer newCgroups.Unlock()
 	name := attemptCgroup(p.Ref)
-	g := &cgroupGroup{path: filepath.Join(h.slice, name)}
+	g := &cgroupGroup{path: filepath.Join(h.slice, name), probe: p.RAMProbe}
 	err := os.Mkdir(g.path, 0o755)
 	if errors.Is(err, fs.ErrExist) {
 		// A worker that died while it launched this attempt left its group.
@@ -288,7 +308,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		err = os.Mkdir(g.path, 0o755)
 	} else if unit, ok := strings.CutSuffix(h.slice, contract.JobsUnit("")); ok && errors.Is(err, fs.ErrNotExist) {
 		// The holder was killed, and the group went with its last job.
-		if _, err = setupSlice(filepath.Base(unit) + ".service"); err == nil {
+		if _, err = setupSlice(context.Background(), filepath.Base(unit)+".service"); err == nil {
 			err = os.Mkdir(g.path, 0o755)
 		}
 	}
@@ -298,6 +318,15 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 	if err := g.configure(p.MemoryLimit); err != nil {
 		g.close()
 		return nil, err
+	}
+	if p.RAMProbe {
+		outer, outerErr := os.ReadFile(filepath.Join(g.attemptPath(), "memory.max"))
+		inner, innerErr := os.ReadFile(filepath.Join(g.path, "memory.max"))
+		if outerErr != nil || innerErr != nil || strings.TrimSpace(string(outer)) != strconv.FormatUint(p.MemoryLimit, 10) ||
+			strings.TrimSpace(string(inner)) != "max" {
+			g.close()
+			return nil, errors.New("runtime: the trial RAM limit could not be confirmed")
+		}
 	}
 	if err := setShare(g.attemptPath(), p.Share, p.Cores); err != nil {
 		g.close()
@@ -316,6 +345,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 // the OOM domain. Give each capped job two boundaries. An ancestor or
 // global OOM selects the outer group (or higher). Only the job's own
 // memory.max can select the inner group. Both contain just this attempt.
+// A RAM probe bounds the outer group and shows the payload only the inner one.
 const limitLeaf = "limit"
 
 func (g *cgroupGroup) configure(limit uint64) error {
@@ -344,18 +374,22 @@ func (g *cgroupGroup) restore(limit uint64) error {
 }
 
 func (g *cgroupGroup) limit(limit uint64) error {
+	target := g
 	if outer := (&cgroupGroup{path: g.attemptPath()}); outer.path != g.path {
 		if err := errors.Join(outer.write("memory.oom.group", "1"), outer.write("cgroup.subtree_control", "+memory")); err != nil {
 			return err
 		}
+		if g.probe {
+			target = outer
+		}
 	}
-	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
+	if err := target.write("memory.oom.group", "1"); err != nil || limit == 0 {
 		return err
 	}
-	if err := g.write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
+	if err := target.write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
 		return err
 	}
-	return g.write("memory.swap.max", "0")
+	return target.write("memory.swap.max", "0")
 }
 
 // setShare gives a group, a sibling of the others here, its share of the
@@ -533,7 +567,8 @@ func (r *Runner) checkManagedCgroup() error {
 	if err != nil {
 		return err
 	}
-	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) && workerUnit(r.cfg.Slice, self) == "" {
+	slice := WorkerSlice(r.cfg.Slice)
+	if slice == "" || slice == cgroupRoot || !within(slice, self) && workerUnit(slice, self) == "" {
 		return errors.New("proof of an earlier exit requires the managed cgroup worker")
 	}
 	var fs unix.Statfs_t
@@ -745,7 +780,9 @@ func (g *cgroupGroup) usage() (usage, error) {
 	if err != nil {
 		return usage{}, err
 	}
-	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path),
+	// A memory-limit leaf has no I/O controller. The attempt group records
+	// I/O for the whole subtree, including stalls.
+	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.attemptPath()),
 		// The time in which every task that could run waited for a processor.
 		waited: groupPressure(g.path, "cpu", "full")}
 	g.delays(&u)
@@ -887,7 +924,12 @@ func (g *cgroupGroup) oomKilled() (killed, atLimit bool) {
 	// even after a failed local allocation. Older kernels and single-level
 	// custody record only local OOMs and victims as evidence of a cap hit.
 	local := ev["oom"] > 0
-	if counted && g.attemptPath() != g.path {
+	if g.probe {
+		// The outer group reports the allocation failure. The leaf reports
+		// the victim, which can also be killed by a host-wide shortage.
+		outer, _ := (&cgroupGroup{path: g.attemptPath()}).keyed("memory.events.local")
+		local = outer["oom"] > 0
+	} else if counted && g.attemptPath() != g.path {
 		local = groups > 0
 	}
 	return victim || groups > 0, victim && local
@@ -903,6 +945,18 @@ func (g *cgroupGroup) attemptPath() string {
 
 func (g *cgroupGroup) close() {
 	g.started(0, "")
+	if g.probe {
+		var dirs []string
+		_ = filepath.WalkDir(g.path, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && entry.IsDir() && path != g.path {
+				dirs = append(dirs, path)
+			}
+			return nil
+		})
+		for _, path := range slices.Backward(dirs) {
+			_ = os.Remove(path)
+		}
+	}
 	os.Remove(g.path)
 	if outer := g.attemptPath(); outer != g.path {
 		os.Remove(outer)

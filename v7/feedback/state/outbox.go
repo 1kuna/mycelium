@@ -26,7 +26,7 @@ func (o Outbox) Save(r feedback.Report) error {
 		return err
 	}
 	b, _ := json.Marshal(r)
-	return writePrivate(o.path(r.ID()), b)
+	return localfs.WriteDurable(o.path(r.ID()), b)
 }
 
 func (o Outbox) IDs() ([]string, error) {
@@ -71,13 +71,4 @@ func (o Outbox) path(id string) string { return filepath.Join(o.dir, id+".json")
 func jsonID(name string) (string, bool) {
 	id, ok := strings.CutSuffix(name, ".json")
 	return id, ok && feedback.ValidID(id)
-}
-
-func writePrivate(path string, data []byte) error {
-	return localfs.PublishTemp(path, ".pending-*", func(f *os.File) error {
-		if _, err := f.Write(data); err != nil {
-			return err
-		}
-		return f.Sync()
-	}, localfs.RenameDurable)
 }

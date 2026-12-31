@@ -47,6 +47,15 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	report := healthOf(v, project, from, through)
 	report.Reliability = reliability
 	report.Webhooks = webhooks
+	if project == "" {
+		var state struct{ Failure *contract.AlertFailure }
+		if loadSetting(r.Context(), s.q, noticeKey, &state) == nil {
+			report.AlertFailure = state.Failure
+		}
+	}
+	if s.o.HookRetrying != nil && project == "" {
+		report.HookRetrying = s.o.HookRetrying()
+	}
 	if s.o.RecordRetention != nil {
 		state := s.o.RecordRetention()
 		report.RecordRetention = &state
@@ -177,6 +186,17 @@ func healthOf(v contract.View, project string, from, through time.Time) contract
 			row := &machine(m.ID).row
 			row.MachineCare = m.Inventory.MachineCare
 			row.Down, row.LastSeen, row.Leftover, row.OOMD = m.Silent && m.Off == "", m.LastSeen, m.BuildCleanup, m.Inventory.OOMD
+			for _, a := range m.Running {
+				if a.UnconfirmedCustody && len(a.Devices) > 0 && !a.CustodyInactiveAt.IsZero() &&
+					v.At.Sub(a.CustodyInactiveAt) >= contract.MachineLossGrace {
+					row.UnconfirmedReleases = append(row.UnconfirmedReleases, contract.UnconfirmedRelease{
+						Ref: a.Ref, Devices: a.Devices, Since: a.CustodyInactiveAt,
+					})
+				}
+			}
+			slices.SortFunc(row.UnconfirmedReleases, func(a, b contract.UnconfirmedRelease) int {
+				return cmp.Or(a.Since.Compare(b.Since), cmp.Compare(a.Ref.Job, b.Ref.Job), cmp.Compare(a.Ref.Attempt, b.Ref.Attempt))
+			})
 		}
 		for _, d := range v.Plan.DeviceFits {
 			machine(d.Machine).row.Devices = append(machine(d.Machine).row.Devices, d)

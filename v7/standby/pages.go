@@ -91,9 +91,7 @@ func decode(raw []byte) (p store.Pages, more bool, err error) {
 // is harmless, so a restart replays from any earlier point. A member that can't
 // write its file has nothing to offer and exits.
 type pageFile struct {
-	queue  *store.Claim
-	prep   *prepared
-	noPrep bool
+	queue *store.Claim
 
 	mu       sync.Mutex
 	f        *os.File // nil until this machine has a copy
@@ -193,15 +191,9 @@ func (p *pageFile) open(b base) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.f != nil {
-		if p.pageSize != b.PageSize {
-			f.Close()
-			return fmt.Errorf("the same queue changed page size from %d to %d", p.pageSize, b.PageSize)
-		}
 		p.f.Close()
-	} else {
-		p.pageSize = b.PageSize
 	}
-	p.f, p.sums, p.part, p.since, p.lost = f, b.sums, nil, 0, nil
+	p.f, p.pageSize, p.sums, p.part, p.since, p.lost = f, b.PageSize, b.sums, nil, 0, nil
 	p.index, p.last, p.digest = b.Index, b.Term, 0
 	for i, sum := range p.sums {
 		p.digest ^= mix(i, sum)
@@ -210,9 +202,6 @@ func (p *pageFile) open(b base) error {
 }
 
 func (p *pageFile) close() error {
-	if w := p.takePrepared(); w != nil {
-		w.f.Close()
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.f == nil {
@@ -281,7 +270,6 @@ func (p *pageFile) write(s store.Pages) error {
 		p.digest ^= mix(int(no-1), p.sums[no-1]) ^ mix(int(no-1), sum)
 		p.sums[no-1] = sum
 	}
-	p.changed(s)
 	p.since += len(s.Data)
 	p.size(int(s.Size))
 	info, err := p.f.Stat()
@@ -364,21 +352,15 @@ const syncEvery = 32 << 20
 // Until it is whole and has the time that store.Shipping asks for, its mode
 // keeps other programs out. It calls gotOn as it goes.
 func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
-	w := p.takePrepared()
-	var f *os.File
-	if w != nil {
-		f = w.f
-		file = f.Name()
-	} else if file, err = p.queue.NewRun(); err != nil {
+	if file, err = p.queue.NewRun(); err != nil {
 		return "", made, err
 	}
 	p.mu.Lock()
 	from, size := p.f.Name(), uint64(len(p.sums))*uint64(p.pageSize)
 	p.mu.Unlock()
 	rest := func(time.Time, int) error { gotOn(); return nil }
-	if f != nil {
-		err = errors.Join(p.repair(w, gotOn), f.Close())
-	} else if localfs.Clone(from, file) == nil {
+	var f *os.File
+	if localfs.Clone(from, file) == nil {
 		if f, err = os.Open(file); err == nil {
 			err = errors.Join(os.Chmod(file, 0), p.proveTo(f, io.Discard, rest, nil), f.Close())
 		}
@@ -533,15 +515,15 @@ type base struct {
 // machine is the live file. Pages in it may be newer than the recorded entry,
 // and the entries that follow bring the rest there.
 type baseStore struct {
-	queue    *store.Claim
-	live     *pageFile
-	open     int
-	catching map[raft.ServerID]uint64
-	room     func() bool // whether an active transfer may retain more log
-	log      *raftLog
-	mu       sync.Mutex
-	fail     func(error)                       // ends the member
-	noted    atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
+	queue      *store.Claim
+	live       *pageFile
+	log        *raftLog
+	mu         sync.Mutex
+	generation uint64 // changes when the starting point moves
+	catchup    catchup
+	room       func() bool
+	fail       func(error)                       // ends the member
+	noted      atomic.Pointer[raft.SnapshotMeta] // the log's note of it, once the file is lost
 }
 
 var (
@@ -611,7 +593,11 @@ func (b *baseStore) save(at base) error {
 	for _, sum := range at.sums {
 		raw = binary.LittleEndian.AppendUint32(raw, sum)
 	}
-	return localfs.WriteDurable(filepath.Join(b.queue.Dir(), baseName), binary.LittleEndian.AppendUint32(raw, pageSum(raw)))
+	if err := localfs.WriteDurable(filepath.Join(b.queue.Dir(), baseName), binary.LittleEndian.AppendUint32(raw, pageSum(raw))); err != nil {
+		return err
+	}
+	b.generation++
+	return nil
 }
 
 // load returns nil before there is a starting point.
@@ -648,6 +634,12 @@ func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
 		return nil, err
 	}
 	return []*raft.SnapshotMeta{&at.SnapshotMeta}, nil
+}
+
+type snapshotStream struct {
+	io.Reader
+	io.Closer
+	generation uint64
 }
 
 // Open has raft send the live file, proven page by page.
@@ -690,8 +682,7 @@ func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
 		w.CloseWithError(err)
 	}()
 	// The file can grow meanwhile. The entries that follow bring the rest.
-	b.open++
-	return &at.SnapshotMeta, &transfer{Reader: io.LimitReader(r, at.Size), stream: r, b: b}, nil
+	return &at.SnapshotMeta, snapshotStream{io.LimitReader(r, at.Size), r, b.generation}, nil
 }
 
 func (b *baseStore) Create(v raft.SnapshotVersion, index, term uint64, c raft.Configuration, ci uint64, _ raft.Transport) (raft.SnapshotSink, error) {
@@ -731,11 +722,11 @@ func (s *baseSink) Close() (err error) {
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
-	if err := s.b.newer(s.SnapshotMeta); err != nil {
-		return err
-	}
 	if s.b.holding() {
 		return raft.ErrNothingNewToSnapshot
+	}
+	if err := s.b.newer(s.SnapshotMeta); err != nil {
+		return err
 	}
 	if err := s.b.save(s.base); err != nil {
 		return err

@@ -15,7 +15,7 @@ import (
 // the decision time as input. Scan all source files, including other builds.
 func TestClockLint(t *testing.T) {
 	t.Parallel()
-	for _, pkg := range []string{"core", "store", "plan", "learn"} {
+	for _, pkg := range []string{"core", "store", "pour", "learn"} {
 		t.Run(pkg, func(t *testing.T) {
 			dir := filepath.Join("..", pkg)
 			files, err := os.ReadDir(dir)

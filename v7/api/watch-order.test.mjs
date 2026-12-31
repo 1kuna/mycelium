@@ -34,16 +34,16 @@ test('Watch ignores replies from before a newer refresh', async () => {
   document.hidden = false;
   document.onVisibility();
   requests[2]({status: 200, headers: new Map([['ETag', '"new"']]), json: async () => ({waiting: 2})});
-  requests[3]({ok: true, json: async () => ({alerts: ['current']})});
+  requests[3]({ok: true, json: async () => ({alert_groups: [{text: 'current'}]})});
   await new Promise(resolve => setImmediate(resolve));
 
   finishOldBody({waiting: 1});
-  requests[1]({ok: true, json: async () => ({alerts: ['obsolete']})});
+  requests[1]({ok: true, json: async () => ({alert_groups: [{text: 'obsolete'}]})});
   await Promise.all([oldWatch, oldAlerts]);
 
   assert.deepEqual(shown, [{waiting: 2}]);
   assert.equal(runInContext('tag', context), '"new"');
-  assert.equal(runInContext('wrong[0]', context), 'current');
+  assert.equal(runInContext('wrong[0].text', context), 'current');
   assert.equal(timers.length, 1);
   assert.equal(lost.hidden, true);
 });

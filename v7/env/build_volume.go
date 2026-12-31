@@ -272,7 +272,8 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 	if err != nil {
 		return err
 	}
-	if !mounted {
+	// An unmounted macOS image can still hold the entire backing file.
+	if !mounted && runtime.GOOS != "darwin" {
 		return nil
 	}
 	if v, ok := buildVolumes.LoadAndDelete(work); ok {
@@ -281,21 +282,16 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 	// Detach finishes before cleanup or publication can use the mount
 	// state. Cancellation may still stop publication after this returns.
 	ctx = context.WithoutCancel(ctx)
-	err = detach(ctx, work)
-	// A volume can be busy for a moment after the installer exits. On Linux a
-	// child of this process holds its open files until it runs its program.
-	// Retry only a normal detach and leave the stage intact on failure.
-	for range 4 {
-		if !errors.Is(err, syscall.EBUSY) {
-			break
-		}
-		time.Sleep(250 * time.Millisecond)
-		mounted, checkErr := mountedBuildVolume(stage, work)
-		if checkErr != nil || !mounted {
-			return checkErr
-		}
-		err = detach(ctx, work)
+	var grace time.Duration
+	if runtime.GOOS == "darwin" {
+		// hdiutil can return EBUSY for several seconds while macOS
+		// finishes using the image. Keep trying a normal detach.
+		grace = darwinDetachGrace
 	}
+	err = retryBuildVolumeDetach(grace, func() error { return detach(ctx, work) }, func() (bool, error) {
+		mounted, err := mountedBuildVolume(stage, work)
+		return mounted || runtime.GOOS == "darwin", err
+	})
 	if err != nil {
 		return err
 	}
@@ -307,6 +303,25 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 		return errors.New("isolated environment build volume is still mounted after detach")
 	}
 	return nil
+}
+
+const darwinDetachGrace = 15 * time.Second
+
+func retryBuildVolumeDetach(grace time.Duration, detach func() error, stillAttached func() (bool, error)) error {
+	err := detach()
+	// A volume can be busy for a moment after the installer exits. On Linux a
+	// child of this process holds its open files until it runs its program.
+	// Retry only a normal detach and leave the stage intact on failure.
+	deadline := time.Now().Add(grace)
+	for retries := 0; errors.Is(err, syscall.EBUSY) && (retries < 4 || time.Now().Before(deadline)); retries++ {
+		time.Sleep(250 * time.Millisecond)
+		attached, checkErr := stillAttached()
+		if checkErr != nil || !attached {
+			return checkErr
+		}
+		err = detach()
+	}
+	return err
 }
 
 var buildVolumeProbeKey = hash("isolated environment volume probe")

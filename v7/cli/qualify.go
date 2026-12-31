@@ -20,6 +20,9 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 	// Only the trials may run without prior evidence. Keep the original
 	// spec for the planner to select among current matches after refresh.
 	base := sub.Spec
+	if err := base.ValidateTranslation(); err != nil {
+		return err
+	}
 	base.VerifiedOnly = false
 	// A user-supplied key deliberately starts a separate set of trials.
 	// Scope live retries to that invocation without sending the key.
@@ -30,6 +33,9 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 		err := c.Call(ctx, http.MethodPost, "/api/resolve?check_tools=1", adviceRequest{Spec: &preview}, &report)
 		if err == nil && (!report.ReferenceChecked || !report.TrialKeys) {
 			err = errors.New("qualification needs a v8 queue that checks the reference and identifies each trial's tools and environment, update the queue first")
+		}
+		if err == nil && base.Needs.Translate != "" && !report.TranslationChecked {
+			err = errors.New("update the queue before qualifying opt-in CUDA translation")
 		}
 		return report, err
 	}
@@ -60,6 +66,9 @@ func (opts *entryOptions) qualifyCommand(ctx context.Context, s stdio, c *client
 		spec.AllowedMachines = []string{route.Machine}
 		spec.Targets = []contract.ExecutionTarget{route.Target}
 		spec.RequirementReasons = map[string]string{"host": "architecture: compare this native implementation with the project reference"}
+		if reason := base.RequirementReasons["target"]; reason != "" {
+			spec.RequirementReasons["target"] = reason
+		}
 		if len(route.Devices) == 1 {
 			spec.Needs.GPU = &contract.GPUSelection{Devices: route.Devices}
 			spec.RequirementReasons["device"] = "architecture: compare this device with the project reference"

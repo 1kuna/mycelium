@@ -2,6 +2,8 @@ package author
 
 import (
 	"archive/tar"
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -13,9 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // A source travels as several tars of about partSize, cut between files. Where
@@ -31,38 +36,151 @@ const (
 	stagedSource = "source.tar"
 )
 
+// A warm cache can serve readers while its writer lock is held. Give the
+// first publisher up to one second when there is no snapshot yet.
+func (pl *plan) lockSource(ctx context.Context, stage string) (string, func()) {
+	common, err := git(ctx, pl.root, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+	parent := strings.TrimSuffix(string(common), "\n")
+	if err != nil || !filepath.IsAbs(parent) {
+		return "", nil
+	}
+	probe := filepath.Join(stage, "clone-probe")
+	if localfs.Clone(filepath.Join(parent, "HEAD"), probe) != nil {
+		return "", nil
+	}
+	os.Remove(probe)
+	cache := filepath.Join(parent, "myce-source")
+	if info, err := os.Lstat(cache); err == nil && !info.IsDir() {
+		return "", nil
+	}
+	timeout := time.Second
+	if _, err := os.Lstat(filepath.Join(cache, "000000")); err == nil {
+		timeout = 0
+	}
+	wait, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	release, _ := lockCheckout(wait, filepath.Join(parent, "myce-source.lock"), pl.Deadline, pl.Name, "")
+	return cache, release
+}
+
+// Publish each changed part atomically. Readers compare every part against
+// the canonical tar, so they can use parts from different freezes.
+func rememberSource(stage, cache string, count int, changed []int) {
+	if len(changed) == 0 || os.MkdirAll(cache, 0700) != nil {
+		return
+	}
+	tmp := filepath.Join(stage, "cache-part")
+	defer os.Remove(tmp)
+	for _, i := range changed {
+		slot := fmt.Sprintf("%06d", i)
+		file := stagedSource
+		if i < count-1 {
+			file += "." + slot
+		}
+		if localfs.Clone(filepath.Join(stage, file), tmp) != nil || os.Rename(tmp, filepath.Join(cache, slot)) != nil {
+			_ = os.RemoveAll(cache)
+			return
+		}
+	}
+	entries, _ := os.ReadDir(cache)
+	for _, entry := range entries {
+		if i, err := strconv.Atoi(entry.Name()); err == nil && i >= count {
+			_ = os.Remove(filepath.Join(cache, entry.Name()))
+		}
+	}
+}
+
 // parts writes the source to stage: source.tar.N, then source.tar. Read in
 // that order they are one tar.
 type parts struct {
-	stage string
-	out   *os.File
-	sum   hash.Hash
-	size  int64
-	full  bool     // the next file begins a part
-	refs  manifest // closed parts by their Spec.Files name
+	stage    string
+	cache    string
+	matching bool
+	dirty    bool
+	changed  []int
+	scratch  [32768]byte
+	out      *os.File
+	sum      hash.Hash
+	size     int64
+	full     bool                  // the next file begins a part
+	refs     contract.FileManifest // closed parts by their Spec.Files name
 }
 
-func newParts(stage string) (*parts, error) {
-	p := &parts{stage: stage, refs: manifest{}}
+func newParts(stage, cache string) (*parts, error) {
+	p := &parts{stage: stage, cache: cache, refs: contract.FileManifest{}}
 	return p, p.open()
 }
 
-func (p *parts) open() (err error) {
+// Clone before comparing. Only the private inode is ever read, checked or
+// uploaded. A cache edit, even during comparison, cannot change those bytes.
+func (p *parts) open() error {
 	p.sum, p.size, p.full = sha256.New(), 0, false
-	p.out, err = os.OpenFile(filepath.Join(p.stage, stagedSource), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	at := filepath.Join(p.stage, stagedSource)
+	p.matching, p.dirty = false, true
+	if p.cache != "" {
+		old := filepath.Join(p.cache, fmt.Sprintf("%06d", len(p.refs)))
+		if info, err := os.Lstat(old); err == nil && info.Mode().IsRegular() && localfs.Clone(old, at) == nil {
+			if info, err := os.Lstat(at); err != nil || !info.Mode().IsRegular() {
+				return errors.New("invalid source clone")
+			}
+			if f, err := os.OpenFile(at, os.O_RDWR, 0); err == nil {
+				p.out, p.matching, p.dirty = f, true, false
+				return nil
+			}
+			// A clone can inherit read-only permissions. Discard only the
+			// private clone, leaving the shared snapshot untouched.
+			if err := os.Remove(at); err != nil {
+				return err
+			}
+		}
+	}
+	var err error
+	p.out, err = os.OpenFile(at, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	return err
 }
 
+// Compare the canonical tar in bounded chunks, even for a single huge file.
+// Write only mismatched ranges. A truncated or stale clone is just a miss.
 func (p *parts) Write(b []byte) (int, error) {
-	n, err := p.out.Write(b)
-	p.sum.Write(b[:n])
-	p.size += int64(n)
-	return n, err
+	total := 0
+	for len(b) > 0 {
+		chunk := b[:min(len(b), len(p.scratch))]
+		check := p.scratch[:len(chunk)]
+		if !p.matching || !p.matches(check, chunk) {
+			p.dirty = true
+			if _, err := p.out.WriteAt(chunk, p.size); err != nil {
+				return total, err
+			}
+		}
+		p.sum.Write(chunk)
+		p.size += int64(len(chunk))
+		total += len(chunk)
+		b = b[len(chunk):]
+	}
+	return total, nil
 }
 
-func (p *parts) close() (fileRef, error) {
-	err := errors.Join(p.out.Sync(), p.out.Close())
-	return fileRef{SHA256: hex.EncodeToString(p.sum.Sum(nil)), SizeBytes: p.size}, err
+func (p *parts) matches(check, chunk []byte) bool {
+	_, err := p.out.ReadAt(check, p.size)
+	return err == nil && bytes.Equal(check, chunk)
+}
+
+func (p *parts) close() (contract.FileRef, error) {
+	ref := contract.FileRef{SHA256: hex.EncodeToString(p.sum.Sum(nil)), SizeBytes: p.size}
+	if p.out == nil {
+		return ref, errors.New("missing source part")
+	}
+	var err error
+	if info, e := p.out.Stat(); e != nil {
+		err = e
+	} else if info.Size() != p.size {
+		p.dirty = true
+		err = p.out.Truncate(p.size)
+	}
+	if p.dirty {
+		p.changed = append(p.changed, len(p.refs))
+	}
+	return ref, errors.Join(err, p.out.Sync(), p.out.Close())
 }
 
 func (p *parts) cut() error {
@@ -96,7 +214,7 @@ func (p *parts) next(tw *tar.Writer, name string, size int64) error {
 
 // finish ends the tar. After parts comes an archive that only names them, so
 // its digest changes with any file while no file is sent again with it.
-func (p *parts) finish(tw *tar.Writer) (fileRef, error) {
+func (p *parts) finish(tw *tar.Writer) (contract.FileRef, error) {
 	var err error
 	if len(p.refs) > 0 {
 		if err = tw.Flush(); err == nil {
@@ -112,7 +230,7 @@ func (p *parts) finish(tw *tar.Writer) (fileRef, error) {
 
 // openSource reads the staged source as the one tar its parts make up. files
 // names every part, so a missing one is an error and never goes unread.
-func openSource(stage string, files manifest) (*io.SectionReader, func(), error) {
+func openSource(stage string, files contract.FileManifest) (*io.SectionReader, func(), error) {
 	var names []string
 	for name := range files {
 		if contract.SourcePart(name) && name != contract.SourceBundle {
