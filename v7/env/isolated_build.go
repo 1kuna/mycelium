@@ -754,8 +754,8 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	wheelOnly := c.keepsWheels(req) && publicPythonRecipe(r)
 	mixedLock := runtime.GOOS == "linux" && c.keepsWheels(req) && !wheelOnly &&
 		publicUVLock(r.Files["uv.lock"], r.Files["pyproject.toml"], true) && publicWheelIn(r.Files["uv.lock"])
-	// Nothing in this install writes more than its archives unpack to, and
-	// uv gets no archive before the machine has reserved that. The worker's
+	// uv gets no archive before the machine has reserved its unpacked
+	// contents and any copy that uv needs to install them. The worker's
 	// own disk takes it then, many times faster than a volume does, and
 	// the image needs no second copy.
 	installWheels := func(built *sourceWheels) error {
@@ -764,13 +764,14 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		budget := &wheelBudget{hold: hold, path: publish, write: write, unsized: staging, held: 2 * staging, total: stagingBase,
 			grew: func(held uint64) { c.recordBytes(sizeKey(r), held/2) }} // a build stopped from here on starts at this size
-		stop := budget.charge(volume, filepath.Join(image, "venv"))
 		err := step(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
 		if err == nil {
+			budget.hardlinks = wheelHardlinks(environ)
+			stop := budget.charge(volume, environ["UV_PROJECT_ENVIRONMENT"])
 			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
 				logs: logs, run: step, budget: budget, built: built})
+			stop()
 		}
-		stop()
 		unpacked = budget.total
 		if err == nil && !installed {
 			return again()

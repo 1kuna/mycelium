@@ -465,22 +465,45 @@ func (c *Cache) keepsWheels(req contract.EnvRequest) bool {
 
 var errNoUnpackRoom = errors.New("no room to unpack the environment")
 
+// wheelHardlinks tests the mounts uv will use. Matching filesystem device
+// numbers alone do not allow links across separate mounts.
+func wheelHardlinks(env map[string]string) bool {
+	if env["UV_LINK_MODE"] != "hardlink" {
+		return false
+	}
+	cache := env["UV_CACHE_DIR"]
+	if err := os.MkdirAll(cache, 0700); err != nil {
+		return false
+	}
+	probe, err := os.CreateTemp(cache, ".myce-link-")
+	if err != nil {
+		return false
+	}
+	defer os.Remove(probe.Name())
+	if err := probe.Close(); err != nil {
+		return false
+	}
+	link := filepath.Join(env["UV_PROJECT_ENVIRONMENT"], filepath.Base(probe.Name()))
+	return os.Link(probe.Name(), link) == nil && os.Remove(link) == nil
+}
+
 // wheelBudget is the disk reservation of an install on the worker's own disk.
 // Each kept archive takes its part of the reservation along into the cache.
 // The rest covers what uv writes, and grows when an archive needs more.
 type wheelBudget struct {
-	mu      sync.Mutex
-	hold    contract.DiskReservation
-	path    string // of the hold's write that grows
-	write   context.Context
-	grew    func(held uint64)
-	unsized uint64 // for an archive of unknown length
-	held    uint64 // for uv, written or not
-	total   uint64 // the most uv writes for the archives admitted so far
-	charged uint64 // of held, on disk already
-	written func() uint64
-	least   uint64 // the payload of those archives
-	kept    uint64 // archives, which a build without them could evict
+	hardlinks bool // uv can link the unpack cache into the venv
+	mu        sync.Mutex
+	hold      contract.DiskReservation
+	path      string // of the hold's write that grows
+	write     context.Context
+	grew      func(held uint64)
+	unsized   uint64 // for an archive of unknown length
+	held      uint64 // for uv, written or not
+	total     uint64 // the most uv writes for the archives admitted so far
+	charged   uint64 // of held, on disk already
+	written   func() uint64
+	least     uint64 // the payload of those archives
+	kept      uint64 // archives, which a build without them could evict
 }
 
 func (b *wheelBudget) cover(ctx context.Context, bytes uint64) error {
@@ -538,7 +561,10 @@ func (b *wheelBudget) admit(archive *os.File, size int64) error {
 	b.total = contract.AddBytes(b.total, uint64(size))
 	for _, file := range wheel.File {
 		bytes := allocationBytes(file.UncompressedSize64)
-		b.total = contract.AddBytes(b.total, contract.AddBytes(bytes, bytes))
+		b.total = contract.AddBytes(b.total, bytes)
+		if !b.hardlinks {
+			b.total = contract.AddBytes(b.total, bytes)
+		}
 		b.least = contract.AddBytes(b.least, file.UncompressedSize64)
 	}
 	before := b.held

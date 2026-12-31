@@ -136,29 +136,90 @@ func TestSourceWheelCopyNeedsRoomForLogicalSize(t *testing.T) {
 	}
 }
 
-func TestWheelBudgetAllowsUVToCopyUnpackedFiles(t *testing.T) {
-	wheel := fixtureWheel(t, "sample")
-	path := filepath.Join(t.TempDir(), "sample.whl")
-	mustWrite(t, path, wheel, 0600)
-	archive, err := os.Open(path)
-	if err != nil {
+func TestWheelBudgetReservesOnlyTheUnpackedTreesUVNeeds(t *testing.T) {
+	const GiB = 1 << 30
+	const payload = 10 * GiB
+	// Admission reads ZIP headers; no large fixture needs to be written.
+	var data bytes.Buffer
+	wheel := zip.NewWriter(&data)
+	if _, err := wheel.CreateRaw(&zip.FileHeader{Name: "sample/data", UncompressedSize64: payload}); err != nil {
 		t.Fatal(err)
 	}
-	defer archive.Close()
-	reader, err := zip.NewReader(archive, int64(len(wheel)))
-	if err != nil {
+	if err := wheel.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var unpacked uint64
-	for _, file := range reader.File {
-		unpacked += allocationBytes(file.UncompressedSize64)
-	}
-	budget := &wheelBudget{}
-	if err := budget.admit(archive, int64(len(wheel))); err != nil {
-		t.Fatal(err)
-	}
-	if want := uint64(len(wheel)) + 2*unpacked; budget.total != want {
-		t.Fatalf("uv wheel budget = %d, want %d with a cache and an installed copy", budget.total, want)
+	for _, tc := range []struct {
+		name, mode string
+		splitMount bool
+		links      bool
+	}{
+		{name: "same mount", mode: "hardlink", links: true},
+		{name: "copies requested", mode: "copy"},
+		{name: "different mounts", mode: "hardlink", splitMount: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			venv := filepath.Join(root, "venv")
+			if tc.splitMount {
+				var err error
+				venv, err = os.MkdirTemp("/dev/shm", "myce-wheel-budget-")
+				if err != nil {
+					t.Skipf("second mount unavailable: %v", err)
+				}
+				defer os.RemoveAll(venv)
+				rootDevice, err := localfs.Volume(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				venvDevice, err := localfs.Volume(venv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rootDevice == venvDevice {
+					t.Skip("test scratch is already in shared memory")
+				}
+			} else if err := os.Mkdir(venv, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cache := filepath.Join(root, "download-cache")
+			links := wheelHardlinks(map[string]string{
+				"UV_LINK_MODE": tc.mode, "UV_CACHE_DIR": cache, "UV_PROJECT_ENVIRONMENT": venv,
+			})
+			if links != tc.links {
+				t.Fatalf("hardlink probe = %t, want %t", links, tc.links)
+			}
+			target := filepath.Join(root, "publish")
+			sweep := files.NewSweeper(0)
+			files.SetDisk(sweep, func(string) (uint64, uint64, error) {
+				const total = 1000 * GiB
+				return files.Floor(total) + 15*GiB, total, nil
+			})
+			const staging = 2 * GiB
+			hold, err := sweep.Reserve(t.Context(), contract.DiskWrite{Path: target, Bytes: staging})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hold.Release()
+			budget := &wheelBudget{hold: hold, path: target, write: t.Context(), held: staging, hardlinks: links, grew: func(uint64) {}}
+			path := filepath.Join(root, "sample.whl")
+			mustWrite(t, path, data.Bytes(), 0600)
+			archive, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer archive.Close()
+			entry := &servedWheel{file: archive, size: int64(data.Len())}
+			(&wheelServer{admit: budget.admit}).admitWheel(entry)
+			if links && (entry.err != nil || entry.file == nil) {
+				t.Fatalf("10 GiB linked install refused with 15 GiB available: %v", entry.err)
+			}
+			if !links && (!errors.Is(entry.err, errNoUnpackRoom) || entry.file != nil) {
+				t.Fatalf("expected refusal before serving the wheel for a copy: %v", entry.err)
+			}
+			if entries, err := os.ReadDir(venv); len(entries) != 0 || err != nil {
+				t.Fatalf("hardlink probe left files in the venv: %v, %v", entries, err)
+			}
+		})
 	}
 }
 
