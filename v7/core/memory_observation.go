@@ -123,10 +123,9 @@ func provenMemoryStop(a *store.Attempt) bool {
 	return ok && n == 2 && free >= 0 && free < reserve
 }
 
-// loadObservations recovers exact and sibling execution recipes from retained
-// job specs and checks old memory moves against their attempt evidence. Each
-// affected job and its indexed attempts are read at most once. Imports without
-// a retained job cannot teach an exact or sibling memory recipe.
+// loadObservations recovers recipes from retained job specs and checks old
+// memory moves against their attempt evidence. Each affected job and its
+// indexed attempts are read at most once.
 func (q *Queue) loadObservations(tx *store.Tx) error {
 	checkouts, err := q.loadCheckoutAttempts(tx)
 	if err != nil {
@@ -136,15 +135,18 @@ func (q *Queue) loadObservations(tx *store.Tx) error {
 }
 
 func (q *Queue) scanObservations(tx *store.Tx, checkouts map[checkoutAttempt]contract.WorkKey) error {
-	type recipePair struct{ memory, work contract.WorkKey }
+	type jobRecipes struct{ memory, work, invocation contract.WorkKey }
 	stops := map[string][]*store.Attempt{}
-	recipes := map[string]recipePair{}
+	recipes := map[string]jobRecipes{}
 	return tx.Scan(store.Observations, "n > 0 ORDER BY n", nil, func(_ string, data []byte) error {
 		var o contract.Observation
 		if err := json.Unmarshal(data, &o); err != nil {
 			return err
 		}
-		if o.Job != "" && (o.MemoryWork == "" && len(o.Peaks) > 0 || !isWorkRecipe(o.Work)) &&
+		needMemory := o.MemoryWork == "" && len(o.Peaks) > 0
+		needWork := !isWorkRecipe(o.Work)
+		needInvocation := o.Outcome == contract.OutcomeAccepted && o.Run > 0 && o.Invocation == ""
+		if o.Job != "" && (needMemory || needWork || needInvocation) &&
 			(o.Outcome == contract.OutcomeAccepted || o.Outcome == contract.OutcomeJobFault || o.Outcome == contract.OutcomeHostFault) {
 			rec, seen := recipes[o.Job]
 			if !seen {
@@ -168,15 +170,18 @@ func (q *Queue) scanObservations(tx *store.Tx, checkouts map[checkoutAttempt]con
 							}
 						}
 					}
-					rec = recipePair{memory: memoryWork(j), work: workRecipe(j, parent)}
+					rec = jobRecipes{memory: memoryWork(j), work: workRecipe(j, parent), invocation: invocationRecipe(j)}
 				}
 				recipes[o.Job] = rec
 			}
-			if o.MemoryWork == "" && len(o.Peaks) > 0 {
+			if needMemory {
 				o.MemoryWork = rec.memory
 			}
-			if rec.work != "" {
+			if (needWork || needMemory) && rec.work != "" {
 				o.Work = rec.work
+			}
+			if needInvocation {
+				o.Invocation = rec.invocation
 			}
 		}
 		if o.Outcome == contract.OutcomeJobFault && o.Job != "" && len(o.Peaks) != 0 {

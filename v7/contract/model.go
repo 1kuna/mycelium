@@ -703,6 +703,7 @@ type Observation struct {
 	Job         string              `json:"job"` // a job's own attempts outrank its kind's
 	Work        WorkKey             `json:"work"`
 	MemoryWork  WorkKey             `json:"memory_work,omitempty"` // frozen execution and input recipe
+	Invocation  WorkKey             `json:"invocation,omitempty"`  // command recipe across input revisions, for stalls
 	Program     WorkKey             `json:"program,omitempty"`     // the kind of work, Spec.ProgramRecipe
 	Variant     string              `json:"variant"`               // VariantKey
 	Machine     string              `json:"machine"`

@@ -21,8 +21,8 @@ verifies the copies that can stay. See the [storage reservation settings](https:
 `stall` in `myce status ID --json` and wait replies means a running command
 showed no sign of work for more than twice the longest successful run of the
 same execution recipe and variant, or `20/n` times it while only `n` runs are
-known. The recipe includes the project, command, environment and submitted
-inputs.
+known. The recipe includes the project, command and environment. A new
+revision of the submitted source or inputs still uses that history.
 Signs of work are disk and GPU activity, output, progress-file updates, saves,
 and CPU use above a twentieth of the command's own average, since hung
 processes often poll. It clears if the job works again. A job waiting on

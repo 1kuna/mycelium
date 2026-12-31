@@ -9,7 +9,7 @@ import (
 )
 
 // stall reports a running job that has stopped working, judged against
-// finished runs of the same execution recipe and variant. Its silence must
+// finished runs of the same command recipe and variant. Its silence must
 // exceed twice the longest of them, or 20/n times it while only n runs are
 // known: with n samples the chance that a heavy-tailed run exceeds c times
 // their maximum is about 1/(c*n), so few samples need a wider margin (#1504).
@@ -53,9 +53,9 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 	}
 	var longest time.Duration
 	runs := 0
-	work := memoryWork(j)
+	work := invocationRecipe(j)
 	for _, o := range q.obs {
-		if o.MemoryWork == work && o.Variant == a.VariantKey &&
+		if o.Invocation == work && o.Variant == a.VariantKey &&
 			o.Outcome == contract.OutcomeAccepted && !o.Comparison.Invalidated && o.Run > 0 {
 			longest, runs = max(longest, o.Run), runs+1
 		}
@@ -72,6 +72,13 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 		return s
 	}
 	return nil
+}
+
+func invocationRecipe(j *store.Job) contract.WorkKey {
+	if j.InvocationRecipe != "" {
+		return j.InvocationRecipe
+	}
+	return j.Spec.InvocationRecipe()
 }
 
 // pieceStall is a fan-out whose every unfinished piece has stalled. Until

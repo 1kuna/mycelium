@@ -80,7 +80,9 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 		}
 		return out
 	}
-	work := spec("work")
+	work := spec("sh", "suite.sh")
+	e.blobs.add(ref(1), ref(2))
+	work.Files = contract.FileManifest{"suite.sh": ref(1)}
 	work.Name, work.Class = "gate", "production"
 	check()
 
@@ -127,6 +129,7 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 
 	work.Outputs = map[string]string{"out.txt": "out.txt"}
 	work.Name = "renamed-gate"
+	work.Files = contract.FileManifest{"suite.sh": ref(2)}
 	hung := submit(work)
 	after := spec("after")
 	after.Name, after.After = "after", &contract.PieceDependency{Job: hung.ID, Outputs: map[string]string{"in.txt": "out.txt"}}

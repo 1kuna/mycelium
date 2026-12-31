@@ -204,6 +204,19 @@ func (s Spec) MemoryRecipe() WorkKey {
 		s.Args, s.Files, s.SharedInputs, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation})
 }
 
+// InvocationRecipe identifies repeated commands across changes to their
+// staged inputs and checkout. Keep arguments, environment and execution
+// settings so a common launcher such as sh does not pool unrelated work.
+func (s Spec) InvocationRecipe() WorkKey {
+	if _, staged := s.Files[SourceBundle]; staged && s.Execution == nil {
+		if command := checkoutCommand(s.Run.Command); command != nil {
+			s.Run.Command = command
+		}
+	}
+	s.Files, s.SharedInputs = nil, nil
+	return s.MemoryRecipe()
+}
+
 // CheckoutMemoryRecipe identifies comparable RAM use across revisions of a
 // staged checkout. Keep the full invocation and other inputs. Only the staged
 // source contents and the generated checkout and cd scripts may change.
@@ -221,22 +234,9 @@ func (s Spec) CheckoutMemoryRecipe() WorkKey {
 		}
 	}
 	s.Files = files
-	s.Run.Command = slices.Clone(s.Run.Command)
-	command := s.Run.Command
-	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
-		switch command[3] {
-		case "myce-git":
-			command[2] = ""
-			command = command[4:]
-		case "myce-cd":
-			if len(command) == 5 {
-				return ""
-			}
-			command[2] = ""
-			command = command[5:]
-		default:
-			command = nil
-		}
+	s.Run.Command = checkoutCommand(s.Run.Command)
+	if s.Run.Command == nil {
+		return ""
 	}
 	return recipeKey(struct {
 		Invocation WorkKey
@@ -244,6 +244,29 @@ func (s Spec) CheckoutMemoryRecipe() WorkKey {
 		Cores      int
 		Network    bool
 	}{s.MemoryRecipe(), s.Needs.Tools, s.Needs.CPUCores, s.Needs.Network})
+}
+
+// checkoutCommand removes the generated scripts while retaining their
+// wrapper names, the working directory and the full authored invocation.
+func checkoutCommand(argv []string) []string {
+	out := slices.Clone(argv)
+	command := out
+	for len(command) > 4 && command[0] == "sh" && command[1] == "-c" {
+		switch command[3] {
+		case "myce-git":
+			command[2] = ""
+			command = command[4:]
+		case "myce-cd":
+			if len(command) == 5 {
+				return nil
+			}
+			command[2] = ""
+			command = command[5:]
+		default:
+			command = nil
+		}
+	}
+	return out
 }
 
 func memorySidecars(sidecars []Sidecar) []Sidecar {

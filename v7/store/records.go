@@ -32,6 +32,7 @@ type Job struct {
 	Program              contract.WorkKey  `json:"-"`    // cached kind of work
 	CheckoutMemoryRecipe contract.WorkKey  `json:"-"`    // cached admission hint across staged source edits
 	MemoryRecipe         contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
+	InvocationRecipe     contract.WorkKey  `json:"-"`    // cached execution identity across input revisions
 	State                contract.JobState `json:"state"`
 	Revision             uint64            `json:"revision"`
 	Queued               time.Time         `json:"queued"`

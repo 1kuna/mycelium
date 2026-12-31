@@ -98,7 +98,7 @@ func TestReplayMemoryRecipeFromRetainedJob(t *testing.T) {
 			return err
 		}
 		return tx.Observe(contract.Observation{
-			Job: j.ID, Work: e.q.work(j), At: e.clock.Now(), Outcome: contract.OutcomeAccepted,
+			Job: j.ID, Work: e.q.work(j), At: e.clock.Now(), Outcome: contract.OutcomeAccepted, Run: time.Second,
 			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 42, Clean: true}},
 		})
 	})
@@ -106,9 +106,13 @@ func TestReplayMemoryRecipeFromRetainedJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.reopen()
-	key := e.lastObs().MemoryWork
+	replayed := e.lastObs()
+	key := replayed.MemoryWork
 	if key == "" || key != memoryWork(j) {
 		t.Fatalf("replayed memory key %q, want %q", key, memoryWork(j))
+	}
+	if want := s.InvocationRecipe(); replayed.Invocation != want {
+		t.Fatalf("replayed invocation %q, want %q", replayed.Invocation, want)
 	}
 	j.Dependency.Files["input"] = ref(2)
 	if memoryWork(j) == key {
