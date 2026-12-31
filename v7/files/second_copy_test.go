@@ -77,6 +77,26 @@ func counts(t *testing.T, c *ColdTier) contract.FileCopyCounts {
 	return *h.Counts
 }
 
+func TestScanRechecksLegacyShareProof(t *testing.T) {
+	s, c, _, _ := secondCopies(t)
+	const contents = "copy without recorded flush"
+	ref := store(t, s, contents)
+	path := blobPath(c.path, ref.SHA256)
+	writeFile(t, path, []byte(contents))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := fmt.Sprintf("%s %d %d %o\n", ref.SHA256, info.Size(), info.ModTime().UnixNano(), info.Mode())
+	writeFile(t, c.copies.proven.path, []byte(legacy))
+	if err := scanNow(t, c); err != nil {
+		t.Fatal(err)
+	}
+	if cold, ok := c.copies.cold(ref.SHA256); !ok || cold.checked {
+		t.Fatalf("scan should find an unchecked copy: found %v, checked %v", ok, cold.checked)
+	}
+}
+
 func TestCopyHealthReportsOverdueComparisons(t *testing.T) {
 	s, c, _, clock := secondCopies(t)
 	clock.Advance(2 * scanEvery)

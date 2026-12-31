@@ -684,13 +684,19 @@ func (c *ColdTier) readBack(ctx context.Context, root *os.Root, file storedFile,
 	return err
 }
 
-// readCopy reads the share's copy of file whole. It is the only way a copy
-// found there comes to count, and a copy that fails stops counting before
-// anything else happens.
+// readCopy commits and reads the share's copy of file whole. A scan can
+// discover the final name before the writer has flushed the rename, or after
+// that flush failed. Readable bytes alone do not prove a durable copy.
 func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile, t *turn) (fs.FileInfo, error) {
 	before, err := c.shared(root, file)
 	if err == nil && before == nil {
 		err = fs.ErrNotExist
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = c.flush(root, file.path())
 	}
 	if err == nil {
 		err = c.verify(root, file.path(), file.FileRef, ctx, t)
@@ -989,12 +995,13 @@ type provenCopies struct {
 }
 
 const (
-	provenName = "file-store.checked"
-	failedCopy = "failed"
+	provenName   = "file-store.checked"
+	failedCopy   = "failed"
+	flushedStamp = "flushed "
 )
 
 func stamp(info fs.FileInfo) string {
-	return fmt.Sprintf("%d %d %o", info.Size(), info.ModTime().UnixNano(), info.Mode())
+	return fmt.Sprintf("%s%d %d %o", flushedStamp, info.Size(), info.ModTime().UnixNano(), info.Mode())
 }
 
 // get reads the record at its first use. The caller holds mu.
@@ -1007,8 +1014,13 @@ func (p *provenCopies) get(file storedFile) string {
 		}
 		for line := range strings.Lines(string(data)) {
 			// A line cut short by a crash doesn't match any file.
-			if key, stamp, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " "); ok {
-				p.seen[key] = stamp
+			if key, state, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " "); ok {
+				// Older records could count a readback that never flushed.
+				if state == failedCopy || strings.HasPrefix(state, flushedStamp) {
+					p.seen[key] = state
+				} else {
+					delete(p.seen, key)
+				}
 			}
 		}
 	}
