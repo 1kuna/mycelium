@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,15 +10,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
+	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
 	"mycelium/skills"
-	"mycelium/v7/localfs"
 )
 
 const skillUsage = `usage: myce skill install [--replace] [--dry-run] [DIR...]
@@ -34,9 +31,8 @@ the mycelium folder under each agent home that exists: ~/.claude/skills,
 const skillMarker = ".myce-skill.json"
 
 type skillRecord struct {
-	Version   string            `json:"version"`
-	Files     map[string]string `json:"files"`
-	Preserved map[string]string `json:"preserved_retired,omitempty"`
+	Version string            `json:"version"`
+	Files   map[string]string `json:"files"`
 }
 
 func skill(ctx context.Context, s stdio, args []string) error {
@@ -93,10 +89,10 @@ func skill(ctx context.Context, s stdio, args []string) error {
 	var installErr error
 	for _, dir := range dirs {
 		if args[0] == "install" {
-			installErr = errors.Join(installErr, installSkill(s.out, dir, want, replace, dry))
+			installErr = errors.Join(installErr, installSkill(s.out, dir, want, replace, dry, os.Rename))
 			continue
 		}
-		state, _, err := skillState(dir, want)
+		state, err := skillState(dir, want)
 		if err != nil {
 			return err
 		}
@@ -139,222 +135,219 @@ func bundled() map[string][]byte {
 
 func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 
-func installSkill(out io.Writer, dir string, want map[string][]byte, replace, dry bool) error {
-	dir = filepath.Clean(dir)
-	state, rec, err := skillState(dir, want)
-	if err != nil || state == "current" {
+// Work beside the destination on the same filesystem. The active folder is
+// either complete or absent, so a rerun can always install a missing copy.
+func installSkill(out io.Writer, dir string, want map[string][]byte, replace, dry bool, rename func(string, string) error) error {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
 		return err
 	}
-	if (state == "edited" || state == "unmanaged") && !replace {
+	state, err := skillState(dir, want)
+	if err != nil {
+		return err
+	}
+	explicit := state == "edited" || state == "unmanaged"
+	if explicit && !replace {
 		return fmt.Errorf("%s is %s; rerun with --replace to move it aside and install %s", dir, state, Version)
 	}
-	fmt.Fprintf(out, "%s: install %s (was %s)\n", dir, Version, state)
-	var preserved map[string]string
-	if state == "edited" || state == "unmanaged" {
-		if !dry {
-			if err := os.Rename(dir, dir+".replaced-"+time.Now().UTC().Format("20060102T150405Z")); err != nil {
-				return err
-			}
-		}
-	} else if state == "outdated" {
-		preserved, err = pruneSkill(out, dir, rec, want, dry)
-		if err != nil {
-			return err
-		}
+	if state != "current" {
+		fmt.Fprintf(out, "%s: install %s (was %s)\n", dir, Version, state)
 	}
 	if dry {
 		return nil
 	}
-	return writeSkill(dir, want, preserved)
+	backups, err := skillBackupDir(dir, state != "current")
+	if err != nil || backups == "" {
+		return err
+	}
+	if state != "current" {
+		stage, err := os.MkdirTemp(backups, "stage-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(stage)
+		if err := writeSkill(stage, want); err != nil {
+			return err
+		}
+		if err := os.Chmod(stage, 0o755); err != nil {
+			return err
+		}
+		if state != "missing" {
+			prefix := "auto-"
+			if replace {
+				prefix = "replaced-"
+			}
+			backup := filepath.Join(backups, prefix+time.Now().UTC().Format("20060102T150405.000000000Z"))
+			if err := rename(dir, backup); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "%s: saved previous copy in %s\n", dir, backup)
+		}
+		if err := rename(stage, dir); err != nil {
+			return err
+		}
+	}
+	return trimSkillBackups(backups)
 }
 
-// skillState is missing, current, outdated (safe to refresh), edited or unmanaged.
-// Only paths the new release needs can block a refresh.
-func skillState(dir string, want map[string][]byte) (string, skillRecord, error) {
-	var rec skillRecord
+// Follow the configured skill parent (including a dotfiles symlink), but do
+// not follow aliases in the installer-owned backup path. The hidden directory
+// keeps old copies out of the agent's skill list.
+func skillBackupDir(dir string, create bool) (string, error) {
+	parent := filepath.Dir(dir)
+	if create {
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return "", err
+		}
+	}
+	backup := parent
+	for _, part := range []string{".myce-skill-backups", filepath.Base(dir)} {
+		backup = filepath.Join(backup, part)
+		if create {
+			if err := os.Mkdir(backup, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+				return "", err
+			}
+		}
+		info, err := os.Lstat(backup)
+		if !create && errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("%s: expected a skill backup directory", backup)
+		}
+	}
+	return backup, nil
+}
+
+// Keep the newest automatic copy. If a late edit traveled with an older copy,
+// give that backup a permanent name. Explicit replacements are never swept.
+func trimSkillBackups(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	newest := true
+	for i := len(entries) - 1; i >= 0; i-- {
+		name := entries[i].Name()
+		if !strings.HasPrefix(name, "auto-") {
+			continue
+		}
+		if newest {
+			newest = false
+			continue
+		}
+		state, err := skillState(filepath.Join(dir, name), nil)
+		if err != nil {
+			return err
+		}
+		if state == "edited" || state == "unmanaged" {
+			if err := root.Rename(name, "saved-"+strings.TrimPrefix(name, "auto-")); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := root.RemoveAll(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A folder is eligible for automatic replacement only if it still contains
+// exactly the files the marker describes. Unknown files, missing files and
+// symlinks all require an explicit replacement.
+func skillState(dir string, want map[string][]byte) (string, error) {
 	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "missing", rec, nil
+		return "missing", nil
 	}
 	if err != nil {
-		return "", rec, err
+		return "", err
 	}
 	if !info.IsDir() {
-		return "unmanaged", rec, nil
-	}
-	root, err := openSkillRoot(dir, info)
-	if err != nil {
-		return "", rec, err
-	}
-	defer root.Close()
-	data, err := readSkillFile(root, skillMarker)
-	if err != nil || json.Unmarshal(data, &rec) != nil || rec.Files == nil {
-		return "unmanaged", rec, nil
-	}
-	current := len(rec.Files)-len(rec.Preserved) == len(want)
-	for name, b := range want {
-		sum, managed := rec.Files[name]
-		local, err := readSkillFile(root, name)
-		if managed && (err != nil || digest(local) != sum) {
-			return "edited", rec, nil
-		}
-		if !managed && !errors.Is(err, fs.ErrNotExist) {
-			return "unmanaged", rec, nil
-		}
-		current = current && sum == digest(b)
-	}
-	if current {
-		return "current", rec, nil
-	}
-	return "outdated", rec, nil
-}
-
-func openSkillRoot(dir string, info fs.FileInfo) (*os.Root, error) {
-	if !info.IsDir() {
-		return nil, fmt.Errorf("%s: skill root must be a directory", dir)
+		return "unmanaged", nil
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, err
-	}
-	pinned, err := root.Stat(".")
-	if err != nil || !os.SameFile(info, pinned) {
-		root.Close()
-		return nil, fmt.Errorf("%s: skill root changed while opening", dir)
-	}
-	return root, nil
-}
-
-// Reject symlinks even when they resolve inside the skill directory.
-// A retired path could now point to a file the installer never managed.
-func skillFileInfo(root *os.Root, path string) (fs.FileInfo, error) {
-	parts := strings.Split(path, string(filepath.Separator))
-	for i := 1; i < len(parts); i++ {
-		info, err := root.Lstat(filepath.Join(parts[:i]...))
-		if err != nil {
-			return nil, err
-		}
-		if !info.IsDir() {
-			return nil, fs.ErrInvalid
-		}
-	}
-	info, err := root.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fs.ErrInvalid
-	}
-	return info, nil
-}
-
-func readSkillFile(root *os.Root, name string) ([]byte, error) {
-	path, err := filepath.Localize(name)
-	if err != nil || path == "." {
-		return nil, fs.ErrInvalid
-	}
-	if _, err := skillFileInfo(root, path); err != nil {
-		return nil, err
-	}
-	return root.ReadFile(path)
-}
-
-func pruneSkill(out io.Writer, dir string, rec skillRecord, want map[string][]byte, dry bool) (map[string]string, error) {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return nil, err
-	}
-	root, err := openSkillRoot(dir, info)
-	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer root.Close()
-	preserved := maps.Clone(rec.Preserved)
-	if preserved == nil {
-		preserved = make(map[string]string)
+	marker, err := root.Lstat(skillMarker)
+	if err != nil || !marker.Mode().IsRegular() {
+		return "unmanaged", nil
 	}
-	for _, name := range slices.Sorted(maps.Keys(rec.Files)) {
-		if _, keep := want[name]; keep || name == skillMarker {
-			continue
+	var rec skillRecord
+	data, err := root.ReadFile(skillMarker)
+	if err != nil || json.Unmarshal(data, &rec) != nil || rec.Files == nil {
+		return "unmanaged", nil
+	}
+	dirs := map[string]bool{".": true}
+	for name := range rec.Files {
+		if !fs.ValidPath(name) || name == "." || name == skillMarker {
+			return "unmanaged", nil
 		}
-		path, err := filepath.Localize(name)
-		if err != nil || path == "." {
-			continue
+		for parent := path.Dir(name); !dirs[parent]; parent = path.Dir(parent) {
+			dirs[parent] = true
 		}
-		if _, keep := preserved[name]; keep {
-			continue
-		}
-		before, err := skillFileInfo(root, path)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		original := rec.Files[name]
+	}
+	count := 0
+	edited := false
+	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			preserved[name] = original
-			continue
+			return err
 		}
-		data, err := root.ReadFile(path)
-		if err != nil || digest(data) != original {
-			preserved[name] = original
-			continue
+		if name == skillMarker || (entry.IsDir() && dirs[name]) {
+			return nil
 		}
-		if dry {
-			fmt.Fprintf(out, "%s: remove retired file %s\n", dir, name)
-			continue
+		sum, managed := rec.Files[name]
+		if managed && entry.Type().IsRegular() {
+			data, err := root.ReadFile(name)
+			if err == nil && digest(data) == sum {
+				count++
+				return nil
+			}
 		}
-		atDir, err := os.Lstat(dir)
-		if err != nil || !os.SameFile(info, atDir) {
-			return nil, fmt.Errorf("%s: skill root changed before removing %s", dir, name)
-		}
-		after, err := skillFileInfo(root, path)
-		if err != nil || !os.SameFile(before, after) ||
-			before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-			preserved[name] = original
-			continue
-		}
-		if err := root.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		}
-		fmt.Fprintf(out, "%s: removed retired file %s\n", dir, name)
+		edited = true
+		return fs.SkipAll
+	})
+	if err != nil {
+		return "", err
 	}
-	return preserved, nil
+	if edited || count != len(rec.Files) {
+		return "edited", nil
+	}
+	if len(rec.Files) == len(want) {
+		for name, data := range want {
+			if rec.Files[name] != digest(data) {
+				return "outdated", nil
+			}
+		}
+		return "current", nil
+	}
+	return "outdated", nil
 }
 
-func writeSkill(dir string, want map[string][]byte, preserved map[string]string) error {
-	rec := skillRecord{Version: Version, Files: map[string]string{}, Preserved: preserved}
-	// Installers predating pruning check every path in Files. Even a symlink
-	// whose target has the original bytes must stop such an installer.
-	for name, original := range preserved {
-		if _, wanted := want[name]; wanted {
-			delete(preserved, name)
-			continue
-		}
-		rec.Files[name] = "preserved:" + original
-	}
+// writeSkill writes only inside an unpublished staging directory.
+func writeSkill(dir string, want map[string][]byte) error {
+	rec := skillRecord{Version: Version, Files: map[string]string{}}
 	for name, b := range want {
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return err
 		}
-		if err := writeSkillFile(p, b, 0o644); err != nil {
+		if err := os.WriteFile(p, b, 0o644); err != nil {
 			return err
 		}
 		rec.Files[name] = digest(b)
 	}
-	var marker bytes.Buffer
-	if err := printJSON(&marker, rec); err != nil {
-		return err
-	}
-	return writeSkillFile(filepath.Join(dir, skillMarker), marker.Bytes(), 0o600)
-}
-
-func writeSkillFile(path string, data []byte, mode fs.FileMode) error {
-	return localfs.PublishTemp(path, ".myce-skill-*", func(f *os.File) error {
-		if err := f.Chmod(mode); err != nil {
-			return err
-		}
-		_, err := f.Write(data)
-		return err
-	}, os.Rename)
+	return writeJSON(filepath.Join(dir, skillMarker), rec)
 }

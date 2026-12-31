@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -45,110 +47,213 @@ func TestSkillStatusReportsUnreadablePath(t *testing.T) {
 	}
 }
 
-func TestSkillUpgradePrunesOnlyUnchangedRetiredFiles(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "mycelium")
-	const removed = "references/retired.md"
-	const edited = "references/edited.md"
-	const gone = "references/gone.md"
-	const personal = "references/personal.md"
-	want := bundled()
-	old := bundled()
-	for _, name := range []string{removed, edited, gone} {
-		old[name] = []byte("former documentation")
-	}
-	if err := writeSkill(dir, old, nil); err != nil {
-		t.Fatal(err)
-	}
-	for name, data := range map[string]string{edited: "my notes", personal: "mine"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+func TestSkillRefreshBacksUpWholeFolder(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "skills", "mycelium")
+	old := map[string][]byte{"SKILL.md": []byte("old"), "references/retired.md": []byte("retired")}
+	next := map[string][]byte{"SKILL.md": []byte("next")}
+	last := map[string][]byte{"SKILL.md": []byte("last")}
+	install := func(want map[string][]byte, replace bool, rename func(string, string) error) {
+		t.Helper()
+		if err := installSkill(io.Discard, dir, want, replace, false, rename); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Remove(filepath.Join(dir, gone)); err != nil {
-		t.Fatal(err)
+	install(old, false, os.Rename)
+	install(next, false, os.Rename)
+	latest := skillBackups(t, dir, "auto-")
+	if len(latest) != 1 {
+		t.Fatalf("automatic backups: %v", latest)
 	}
-	// When the existing bundle shrinks, the marker's extra files alone are
-	// enough to trigger an update.
+	checkSkillFile(t, latest[0], "references/retired.md", "retired")
+	if _, err := os.Lstat(filepath.Join(dir, "references/retired.md")); !os.IsNotExist(err) {
+		t.Fatalf("retired page in active folder: %v", err)
+	}
+	install(last, false, os.Rename)
+	if newer := skillBackups(t, dir, "auto-"); len(newer) != 1 || newer[0] == latest[0] {
+		t.Fatalf("after rotation: %v", newer)
+	}
+
+	for name, content := range map[string]string{"personal.md": "my own notes", "SKILL.md": "edited"} {
+		writeTestSkillFile(t, dir, name, content)
+	}
+	if err := installSkill(io.Discard, dir, next, false, false, os.Rename); err == nil {
+		t.Fatal("automatic refresh accepted an edited folder")
+	}
+	checkSkillFile(t, dir, "SKILL.md", "edited")
 	var out bytes.Buffer
-	if err := installSkill(&out, dir, want, false, true); err != nil {
+	if err := installSkill(&out, dir, next, true, true, os.Rename); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), removed) || strings.Contains(out.String(), edited) {
-		t.Fatalf("dry run: %s", &out)
+	checkSkillFile(t, dir, "personal.md", "my own notes")
+	install(next, true, os.Rename)
+	install(last, false, os.Rename)
+	replaced := skillBackups(t, dir, "replaced-")
+	if len(replaced) != 1 {
+		t.Fatalf("explicit backups: %v", replaced)
 	}
-	if _, err := os.Stat(filepath.Join(dir, removed)); err != nil {
+	checkSkillFile(t, replaced[0], "SKILL.md", "edited")
+	checkSkillFile(t, replaced[0], "personal.md", "my own notes")
+}
+
+func TestSkillRefreshKeepsLateEdits(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "mycelium")
+	const retired = "references/retired.md"
+	old := map[string][]byte{"SKILL.md": []byte("old"), retired: []byte("retired")}
+	next := map[string][]byte{"SKILL.md": []byte("next")}
+	if err := installSkill(io.Discard, dir, old, false, false, os.Rename); err != nil {
 		t.Fatal(err)
 	}
-	if err := installSkill(io.Discard, dir, want, false, false); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{removed, gone} {
-		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
-			t.Fatalf("retired path %s: %v", name, err)
+	rename := func(from, to string) error {
+		if from == dir {
+			writeTestSkillFile(t, dir, retired, "edited during refresh")
+			writeTestSkillFile(t, dir, "SKILL.md", "edited during refresh")
 		}
+		return os.Rename(from, to)
 	}
-	for name, data := range map[string]string{edited: "my notes", personal: "mine"} {
-		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != data {
-			t.Fatalf("kept path %s: %q (%v)", name, b, err)
-		}
-	}
-	state, rec, err := skillState(dir, want)
-	if err != nil || state != "current" || len(rec.Files) != len(want)+1 {
-		t.Fatalf("after refresh: %s, %d recorded files, %v", state, len(rec.Files), err)
-	}
-	if rec.Preserved[edited] != digest(old[edited]) || rec.Files[edited] == digest([]byte("my notes")) {
-		t.Fatalf("rollback marker for edited path: %+v", rec.Preserved)
-	}
-	if err := installSkill(io.Discard, dir, want, false, false); err != nil {
+	if err := installSkill(io.Discard, dir, next, false, false, rename); err != nil {
 		t.Fatal(err)
+	}
+	checkSkillFile(t, dir, "SKILL.md", "next")
+	checkSkillFile(t, skillBackups(t, dir, "auto-")[0], retired, "edited during refresh")
+	if err := installSkill(io.Discard, dir, old, false, false, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	if got := skillBackups(t, dir, "auto-"); len(got) != 1 {
+		t.Fatalf("automatic backups: %v", got)
+	}
+	saved := skillBackups(t, dir, "saved-")
+	if len(saved) != 1 {
+		t.Fatalf("preserved backups: %v", saved)
+	}
+	checkSkillFile(t, saved[0], retired, "edited during refresh")
+	checkSkillFile(t, saved[0], "SKILL.md", "edited during refresh")
+}
+
+func TestSkillRefreshCanRetryAfterEachRename(t *testing.T) {
+	t.Run("while staging", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "mycelium")
+		old := map[string][]byte{"SKILL.md": []byte("old")}
+		next := map[string][]byte{"SKILL.md": []byte("next")}
+		if err := installSkill(io.Discard, dir, old, false, false, os.Rename); err != nil {
+			t.Fatal(err)
+		}
+		backups, err := skillBackupDir(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		abandoned, err := os.MkdirTemp(backups, "stage-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestSkillFile(t, abandoned, "SKILL.md", "partially staged")
+		checkSkillFile(t, dir, "SKILL.md", "old")
+		if err := installSkill(io.Discard, dir, next, false, false, os.Rename); err != nil {
+			t.Fatal(err)
+		}
+		checkSkillFile(t, dir, "SKILL.md", "next")
+	})
+	for _, step := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("before operation %d", step), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "mycelium")
+			old := map[string][]byte{"SKILL.md": []byte("old")}
+			next := map[string][]byte{"SKILL.md": []byte("next")}
+			last := map[string][]byte{"SKILL.md": []byte("last")}
+			for _, want := range []map[string][]byte{old, next} {
+				if err := installSkill(io.Discard, dir, want, false, false, os.Rename); err != nil {
+					t.Fatal(err)
+				}
+			}
+			interrupted := errors.New("interrupted")
+			moves := 0
+			rename := func(from, to string) error {
+				moves++
+				switch {
+				case moves == step:
+					return interrupted
+				case step == 3 && moves == 2:
+					// Both moves finished, but backup housekeeping did not.
+					if err := os.Rename(from, to); err != nil {
+						return err
+					}
+					return interrupted
+				}
+				return os.Rename(from, to)
+			}
+			if err := installSkill(io.Discard, dir, last, false, false, rename); !errors.Is(err, interrupted) {
+				t.Fatalf("interrupt: %v", err)
+			}
+			state, err := skillState(dir, last)
+			if expected := []string{"outdated", "missing", "current"}[step-1]; err != nil || state != expected {
+				t.Fatalf("after interruption got %q (%v), expected %q", state, err, expected)
+			}
+			if err := installSkill(io.Discard, dir, last, false, false, os.Rename); err != nil {
+				t.Fatal(err)
+			}
+			checkSkillFile(t, dir, "SKILL.md", "last")
+			if got := skillBackups(t, dir, "auto-"); len(got) != 1 {
+				t.Fatalf("after retry backups: %v", got)
+			}
+		})
 	}
 }
 
-func TestSkillPruneIgnoresAliasedPaths(t *testing.T) {
-	dir := t.TempDir()
-	outside := t.TempDir()
-	target := filepath.Join(outside, "personal.md")
-	if err := os.WriteFile(target, []byte("same bytes"), 0o644); err != nil {
+func TestSkillRefreshThroughLinkedParent(t *testing.T) {
+	parent := t.TempDir()
+	target := filepath.Join(t.TempDir(), "dotfiles")
+	if err := os.Mkdir(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for name, destination := range map[string]string{"linked": outside, "link.md": target} {
-		if err := os.Symlink(destination, filepath.Join(dir, name)); err != nil {
-			t.Skipf("symlink unavailable: %v", err)
+	link := filepath.Join(parent, "skills")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	dir := filepath.Join(link, "mycelium")
+	for _, content := range []string{"first", "second"} {
+		want := map[string][]byte{"SKILL.md": []byte(content)}
+		if err := installSkill(io.Discard, dir, want, false, false, os.Rename); err != nil {
+			t.Fatal(err)
 		}
 	}
-	rec := skillRecord{Files: map[string]string{}}
-	original := digest([]byte("same bytes"))
-	for _, name := range []string{"../personal.md", "link.md", "linked/personal.md"} {
-		rec.Files[name] = original
-	}
-	preserved, err := pruneSkill(io.Discard, dir, rec, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(preserved) != 2 || preserved["link.md"] != original || preserved["linked/personal.md"] != original {
-		t.Fatalf("preserved aliases: %+v", preserved)
-	}
-	if err := writeSkill(dir, nil, preserved); err != nil {
-		t.Fatal(err)
-	}
-	state, rec, err := skillState(dir, nil)
-	if err != nil || state != "current" || rec.Files["link.md"] == original {
-		t.Fatalf("alias rollback guard: %q, %q, %v", state, rec.Files["link.md"], err)
-	}
-	alias := filepath.Join(t.TempDir(), "skill")
+	checkSkillFile(t, filepath.Join(target, "mycelium"), "SKILL.md", "second")
+	checkSkillFile(t, skillBackups(t, dir, "auto-")[0], "SKILL.md", "first")
+
+	alias := filepath.Join(link, "alias")
 	if err := os.Symlink(dir, alias); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pruneSkill(io.Discard, alias, rec, nil, false); err == nil {
-		t.Fatal("pruned through a symlinked skill directory")
+	if err := installSkill(io.Discard, alias+string(filepath.Separator), nil, false, false, os.Rename); err == nil {
+		t.Fatal("silently installed over a symlinked skill folder")
 	}
-	aliasWithSlash := alias + string(filepath.Separator)
-	if err := installSkill(io.Discard, aliasWithSlash, nil, false, false); err == nil {
-		t.Fatal("installed through a symlinked skill directory with a trailing slash")
+	checkSkillFile(t, dir, "SKILL.md", "second")
+}
+
+func skillBackups(t *testing.T, dir, prefix string) []string {
+	t.Helper()
+	root := filepath.Join(filepath.Dir(dir), ".myce-skill-backups", filepath.Base(dir))
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, name := range []string{target, filepath.Join(dir, "link.md")} {
-		if data, err := os.ReadFile(name); err != nil || string(data) != "same bytes" {
-			t.Fatalf("untouched path %s: %q (%v)", name, data, err)
+	var matches []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) {
+			matches = append(matches, filepath.Join(root, entry.Name()))
 		}
+	}
+	return matches
+}
+
+func checkSkillFile(t *testing.T, dir, name, expected string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || string(data) != expected {
+		t.Fatalf("%s = %q (%v), expected %q", name, data, err, expected)
+	}
+}
+
+func writeTestSkillFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

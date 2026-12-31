@@ -1604,11 +1604,12 @@ script runs `myce skill install` with the signed CLI it just built. It uses
 the release account's default agent folders, including `CODEX_HOME`.
 A warning and `skill_refresh: failed` in the receipt mean the release still
 succeeded. The installer tries every default folder, and reports any that
-need attention. On a managed refresh, it removes retired files whose bytes
-still match the previous install record. Edited retired files and unknown
-files stay in place. The install record protects preserved retired files
-if an older release is installed again. If a file the release still ships was edited, the
-installer asks for an explicit replacement and moves the old folder aside.
+need attention. The installer stages the complete new bundle before moving
+the old folder into `.myce-skill-backups` beside the active skill folder.
+Retired pages leave the active copy with the backup. A managed copy with
+edits or extra files requires an explicit `--replace`. The installer keeps
+the newest automatic backup and preserves any older backup with local
+changes. Backups from explicit replacements stay until you remove them.
 
 Worker updates run under service accounts and leave agent folders alone.
 Check other accounts, computers and custom folders separately.

@@ -148,7 +148,9 @@ stall. A hung command that keeps computing or printing may look active.
 
 Read `quiet_seconds` alongside `cpu.waited_seconds`. A running job
 waiting for CPU can also report a stall when its wait exceeds the
-threshold. Setup time appears separately in `reason`. If compact wait
+threshold. A downstream job can report a stall in its upstream job. A
+fan-out parent reports a stall only when every unfinished piece has stalled.
+Setup time appears separately in `reason`. If compact wait
 exits 5 for a stall, use `myce wait --verbose JOB_ID` to keep following it.
 See the [stall contract](v7/spec.md#22-jobs) for thresholds.
 
