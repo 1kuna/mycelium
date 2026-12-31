@@ -2069,17 +2069,30 @@ func (w *worker) finalSaveGrace(a *attempt) time.Duration {
 	return grace
 }
 
-// watchFinalUpload measures idle time across publication retries. Only a new
-// high-water offset counts, so repeated failed uploads cannot extend the wait.
+// watchFinalUpload counts new offsets while the worker prepares and sends
+// files. While the queue is deciding, check-ins distinguish a live queue
+// making second copies from a silent queue.
 func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	var mu sync.Mutex
 	last := w.clock.Now()
+	// The worker can switch back to the idle cadence during the request.
+	publishGap := max(limit, 2*max(w.currentPeriod(), contract.IdlePeriod))
+	var publishingSince time.Time
+	phaseChanged := make(chan struct{}, 1)
 	offsets := map[string]int64{}
 	go func() {
 		for {
 			mu.Lock()
-			wait := limit - w.clock.Now().Sub(last)
+			now := w.clock.Now()
+			wait := limit - now.Sub(last)
+			if !publishingSince.IsZero() {
+				heard := time.Unix(0, w.answered.Load())
+				if heard.Before(publishingSince) {
+					heard = publishingSince
+				}
+				wait = publishGap - now.Sub(heard)
+			}
 			if wait <= 0 {
 				cancel(errFinalUploadIdle)
 				mu.Unlock()
@@ -2091,9 +2104,25 @@ func (w *worker) watchFinalUpload(parent context.Context, limit time.Duration) (
 			case <-ctx.Done():
 				return
 			case <-due:
+			case <-phaseChanged:
 			}
 		}
 	}()
+	ctx = files.WithCheckpointPublishing(ctx, func(active bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		now := w.clock.Now()
+		if active {
+			publishingSince = now
+		} else {
+			last = last.Add(now.Sub(publishingSince))
+			publishingSince = time.Time{}
+		}
+		select {
+		case phaseChanged <- struct{}{}:
+		default:
+		}
+	})
 	return files.WithUploadProgress(ctx, func(file string, offset int64) {
 		mu.Lock()
 		defer mu.Unlock()

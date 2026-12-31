@@ -62,6 +62,14 @@ type publisher struct {
 	missingFile   string // a running save waits here before sending anything else
 }
 
+type checkpointPublishingKey struct{}
+
+// WithCheckpointPublishing reports when the queue is deciding on a save
+// after upload. The call can wait for the queue to make its second copies.
+func WithCheckpointPublishing(ctx context.Context, notify func(bool)) context.Context {
+	return context.WithValue(ctx, checkpointPublishingKey{}, notify)
+}
+
 // NewPublisher returns the publisher for attempt ref's checkpoint folder
 // dir, publishing to api as this machine session.
 func NewPublisher(t contract.Transfer, api contract.WorkerAPI, machine, session, dir string, ref contract.AttemptRef) Publisher {
@@ -277,10 +285,17 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 			return err
 		}
 	}
+	publishing, _ := ctx.Value(checkpointPublishingKey{}).(func(bool))
+	if publishing != nil {
+		publishing(true)
+	}
 	ack, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
 		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files, Needs: m.Body.Needs},
 	})
+	if publishing != nil {
+		publishing(false)
+	}
 	if err != nil || !ack.Accepted && ack.Generation < gen {
 		p.holds = nil // it may have lost one: the next try sends them all
 	}

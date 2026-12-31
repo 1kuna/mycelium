@@ -30,7 +30,7 @@ import (
 )
 
 func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
-	for _, mode := range []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "legacy worker"} {
+	for _, mode := range []string{"reuse", "corrupt", "capacity", "outage", "local offline", "slow upload", "second copy", "silent queue", "legacy worker"} {
 		t.Run(mode, func(t *testing.T) {
 			legacy := os.Getenv("MYCE_CHECKPOINT_LEGACY_TEST")
 			if mode == "legacy worker" && legacy == "" {
@@ -98,12 +98,50 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 			if mode == "corrupt" {
 				must(os.WriteFile(filepath.Join(share, blob), []byte(strings.Repeat("y", partSize)), 0600))
 			}
-			var final atomic.Bool
+			var final, silent atomic.Bool
 			var attempts, uploads atomic.Int32
-			var detached sync.Once
+			var detached, makeCopies sync.Once
+			copyDone := make(chan struct{})
+			copyCtx, stopCopies := context.WithCancel(ctx)
+			defer func() {
+				stopCopies()
+				if mode == "second copy" && attempts.Load() > 0 {
+					<-copyDone
+				}
+			}()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case contract.RouteComplete:
+					silent.Store(false)
+				case contract.RouteCheckin, "GET /api/ping":
+					if silent.Load() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				}
 				if final.Load() && r.Method+" "+r.URL.Path == contract.RouteCheckpoint {
 					attempts.Add(1)
+					if mode == "silent queue" {
+						silent.Store(true)
+						_, _ = io.Copy(io.Discard, r.Body)
+						select {
+						case <-r.Context().Done():
+						case <-ctx.Done():
+						}
+						return
+					}
+					if mode == "second copy" {
+						makeCopies.Do(func() {
+							go func() {
+								defer close(copyDone)
+								select {
+								case <-copyCtx.Done():
+								case <-time.After(12 * time.Second):
+									cold.Run(copyCtx, func() bool { return false })
+								}
+							}()
+						})
+					}
 					if mode == "outage" {
 						detached.Do(func() {
 							if err := os.Rename(share, offline); err != nil {
@@ -126,7 +164,7 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 				StateRoot: filepath.Join(worker, "state"), CacheRoot: filepath.Join(worker, "cache")}
 			var uploadHTTP *http.Client
 			grace := "8s"
-			if mode == "slow upload" || mode == "capacity" {
+			if mode == "slow upload" || mode == "capacity" || mode == "second copy" || mode == "silent queue" {
 				grace = "2s"
 			}
 			if mode == "slow upload" {
@@ -166,7 +204,7 @@ func TestWorkerFinalCheckpointWithColdPart(t *testing.T) {
 				return string(p)
 			}
 			want := int64(2)
-			if mode == "capacity" {
+			if mode == "capacity" || mode == "silent queue" {
 				want = 1
 			}
 			runningSave := ""
@@ -230,6 +268,9 @@ while true; do sleep 1; done
 			if mode == "local offline" {
 				must(os.Rename(share, offline))
 			}
+			if mode == "second copy" {
+				n.store.RequireSecondCopies()
+			}
 			start := time.Now()
 			final.Store(true)
 			_, err = n.Queue.Pause(ctx, job.ID, contract.PauseJobRequest{
@@ -251,8 +292,15 @@ while true; do sleep 1; done
 					t.Fatalf("paused job should explain the capacity refusal: %+v", job.ExecutionCause)
 				}
 			}
-			if mode == "slow upload" && time.Since(start) < 4*time.Second {
-				t.Fatal("the upload did not outlast the idle timeout")
+			if (mode == "slow upload" || mode == "second copy") && time.Since(start) < 4*time.Second {
+				t.Fatal("the save did not outlast the upload idle timeout")
+			}
+			if mode == "second copy" {
+				stopCopies()
+				<-copyDone
+				markerRef := fileRef(marker(2, payload))
+				_, err := os.Stat(filepath.Join(share, "blobs", markerRef.SHA256[:2], markerRef.SHA256))
+				must(err)
 			}
 			if mode != "outage" && mode != "local offline" {
 				must(os.Rename(share, offline))
