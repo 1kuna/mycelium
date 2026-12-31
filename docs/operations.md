@@ -1292,6 +1292,8 @@ file they start, then let scans and retries run before the next turn.
 Routine cleanup reads with the background pacing above. A fresh upload
 or live save can wait for the current routine turn and its last read.
 New disk pressure interrupts that read so the pressure pass can take over.
+Routine cleanup also yields while a production attempt is preparing or
+running on the queue's computer. Copying and pressure cleanup continue.
 A queue restart or a lost cold copy restarts the waiting period. A missing or
 read-only share defers local removal. The share's free-space floor holds
 new copies while already verified copies can still make room locally.

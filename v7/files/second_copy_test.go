@@ -1453,6 +1453,62 @@ func TestComfortYieldsToNASRetryAndScan(t *testing.T) {
 	}
 }
 
+func TestRoutineDemotionYieldsToProductionButPressureContinues(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+	large := store(t, s, strings.Repeat("x", 4*mib))
+	small := store(t, s, "second checked duplicate")
+	copyAll(t, c)
+	clock.Advance(coldMinAge)
+	c.clock = advancingCopyClock{clock}
+	verify := c.verify
+	var interrupted bool
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if step == nil || ref != large || index.production {
+			t.Fatal("expected the largest routine read to start before production")
+		}
+		between := step.between
+		step.between = func() error {
+			index.production = true
+			return between()
+		}
+		err := verify(root, path, ref, ctx, step)
+		interrupted = errors.Is(err, errColdPaused)
+		return err
+	}
+	runCold(t, c, 0)
+	if !interrupted {
+		t.Fatal("routine read did not yield when production began")
+	}
+	assertHot(t, s, large, true)
+	assertHot(t, s, small, true)
+	runCold(t, c, 0) // guard stays on while production is active
+
+	// Real disk pressure needs only the oldest file. The next routine
+	// candidate must wait until the production attempt ends.
+	s.disk = func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(s.blobPath(large.SHA256)); missing(err) {
+			return 900, 1000, nil
+		}
+		return 50, 1000, nil
+	}
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+		if !index.production || step != nil {
+			t.Fatal("expected pressure cleanup during production")
+		}
+		return verify(root, path, ref, ctx, step)
+	}
+	runCold(t, c, 1)
+	assertHot(t, s, large, false)
+	assertHot(t, s, small, true)
+
+	index.production = false
+	c.verify = verify
+	runCold(t, c, 1)
+	assertHot(t, s, small, false)
+}
+
 func TestPressureInterruptsComfortRead(t *testing.T) {
 	for _, largeOldest := range []bool{false, true} {
 		t.Run(fmt.Sprintf("active_blob_is_oldest=%t", largeOldest), func(t *testing.T) {
