@@ -32,24 +32,11 @@ jobs:
           mkdir "$GOTMPDIR"
           go test -race -c -o "$fixture/runtime.test" ./v7/runtime
 
-          group=_mycelium_jobs
-          account=_myce_job_slot_1
-          uid=1073742400
-          sudo -n /usr/sbin/dseditgroup -o create "$group"
-          gid=$(/usr/bin/dscl . -read "/Groups/$group" PrimaryGroupID | /usr/bin/awk '{print $2}')
-          {
-            echo '0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Users 8 dsAttrTypeStandard:RecordName dsAttrTypeStandard:Password dsAttrTypeStandard:UniqueID dsAttrTypeStandard:PrimaryGroupID dsAttrTypeStandard:RealName dsAttrTypeStandard:NFSHomeDirectory dsAttrTypeStandard:UserShell dsAttrTypeNative:IsHidden'
-            printf '%s:*:%s:%s:%s:/var/empty:/usr/bin/false:1\n' "$account" "$uid" "$gid" "$account"
-          } > "$fixture/account.txt"
-          sudo -n /usr/bin/dsimport "$fixture/account.txt" /Local/Default I
-          test "$(/usr/bin/id -u "$account")" = "$uid"
-          sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$support"
-          sudo -n /usr/bin/install -d -o "$(/usr/bin/id -un)" -g wheel -m 0700 "$support/job-leases"
-          sudo -n /usr/bin/install -o root -g wheel -m 0755 "$fixture/runtime.test" "$support/job-helper"
-          printf '%s\n' "$uid" > "$fixture/roster"
-          sudo -n /usr/bin/install -o root -g wheel -m 0644 "$fixture/roster" "$support/job-pool"
+          # The hosted test helper is an unsigned test binary.
+          sed '/^verify_release "\$release"$/d' v7/machine/macos-job-pool.sh > "$fixture/provision"
+          sudo -n /bin/bash "$fixture/provision" "$fixture/runtime.test" "$(id -un)" 2
 
           cd v7/runtime
           export MYCE_TEST_DARWIN_DISPOSABLE_POOL=1
           "$fixture/runtime.test" -test.v -test.timeout=3m \
-            -test.run '^TestDarwin(NewWorkerLayout|SearchGrantsWithPrivateACL)$' | tee "$fixture/test.log"
+            -test.run '^TestDarwin(NewWorkerLayout|SearchGrantsWithPrivateACL|SearchGrantsKeepExistingJobOutOfCredentials)$' | tee "$fixture/test.log"

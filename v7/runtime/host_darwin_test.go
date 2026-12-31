@@ -1755,7 +1755,7 @@ func TestDarwinNewWorkerLayout(t *testing.T) {
 			s := specIn(t, attempt, `
 set -eu
 test "$(/usr/bin/id -u)" -ge 1073741824
-for file in "$CREDENTIAL" "$QUEUE_DATA" "$OTHER_ATTEMPT" "$STRAY"; do
+for file in "$CREDENTIAL" "$QUEUE_DATA" "$OTHER_ATTEMPT" "${STRAY:-}"; do
     if [ -n "$file" ] && /bin/cat "$file" >/dev/null 2>&1; then
         printf 'unexpected read: %s\n' "$file" >&2
         exit 1
