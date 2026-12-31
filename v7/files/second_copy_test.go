@@ -308,6 +308,7 @@ func TestDamagedCopyStaysUncountedUntilRepaired(t *testing.T) {
 		t.Run(stop, func(t *testing.T) {
 			s, c, index, clock := secondCopies(t)
 			ref := store(t, s, good)
+			index.coldInventory.live = []contract.FileRef{ref}
 			copyAll(t, c)
 			path := blobPath(c.path, ref.SHA256)
 			info, err := os.Stat(path)
@@ -478,16 +479,18 @@ func TestFoundCopiesCountOnceReadBack(t *testing.T) {
 // Reading old copies back can take days, so a new file must not wait for
 // even one of them.
 func TestNewFilesGoBeforeReadingOldOnesBack(t *testing.T) {
-	s, c, _, clock := secondCopies(t)
+	s, c, index, clock := secondCopies(t)
 	s.disk = roomy
 	c.disk = func(*os.Root) (uint64, uint64, error) { return 1 << 40, 1 << 41, nil }
 	old := store(t, s, strings.Repeat("o", 4*mib))
+	index.coldInventory.live = []contract.FileRef{old}
 	writeFile(t, blobPath(c.path, old.SHA256), []byte(strings.Repeat("o", 4*mib)))
 	var fresh contract.FileRef
 	var armed bool
 	c.clock = landingClock{clock, &armed, func() {
 		clock.Advance(scanEvery) // the next scan is due as well
 		fresh = store(t, s, "new result")
+		index.coldInventory.live = append(index.coldInventory.live, fresh)
 	}}
 	verify := c.verify
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
@@ -586,8 +589,9 @@ func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
 }
 
 func TestDetachedShareNeverUnlinksLocalFiles(t *testing.T) {
-	s, c, _, clock := secondCopies(t)
+	s, c, index, clock := secondCopies(t)
 	ref := store(t, s, "must stay local")
+	index.coldInventory.live = []contract.FileRef{ref}
 	copyAll(t, c)
 	forceCold(s)
 	clock.Advance(coldMinAge)
@@ -960,11 +964,12 @@ func TestNewFilesDoNotHoldBackTheScan(t *testing.T) {
 		if more > 0 { // another file lands while each is copied
 			more--
 			clock.Advance(scanEvery / 2)
-			store(t, s, fmt.Sprint("new ", more))
+			ref := store(t, s, fmt.Sprint("new ", more))
+			index.coldInventory.live = append(index.coldInventory.live, ref)
 		}
 		return flush(root, path)
 	}
-	store(t, s, "first")
+	index.coldInventory.live = []contract.FileRef{store(t, s, "first")}
 	copyAll(t, c)
 	if n := counts(t, c); scans != 1 || n.Files != 4 || n.OneCopy != 0 {
 		t.Fatalf("want one scan in an hour and a half of copying, and every file copied: %d scans, %+v", scans, n)
@@ -974,8 +979,9 @@ func TestNewFilesDoNotHoldBackTheScan(t *testing.T) {
 // A machine that helps the queue out gives up what it may not keep, with room
 // to spare, once the share has it.
 func TestVisitingFilesLeaveOnceTheShareHasThem(t *testing.T) {
-	s, c, _, clock := secondCopies(t)
+	s, c, index, clock := secondCopies(t)
 	may, mayNot := store(t, s, "may stay"), store(t, s, "someone's private work")
+	index.coldInventory.live = []contract.FileRef{may, mayNot}
 	c.Visited(func() (map[string]bool, error) { return map[string]bool{mayNot.SHA256: true}, nil })
 	copyAll(t, c)
 	assertHot(t, s, mayNot, true)

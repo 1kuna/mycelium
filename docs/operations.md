@@ -1262,14 +1262,8 @@ fsync commits through that transaction. [ext4 rename](https://github.com/torvald
 
 #### How the queue's disk gets room back
 
-The NAS-backed queue store aims to keep a quarter of its local volume free,
-so copies can age before writes reach the disk floor. It can fall below that
-target when ready NAS copies cannot cover the gap. The worker's routine
-cleanup still aims for up to 100 GB free or follows its storage reservation.
-On a large shared volume the queue drops its own redundant bytes first,
-giving the worker room to keep reusable inputs and environments.
 When the queue also runs a worker,
-a job ready except for disk space can raise that target on their shared
+a job ready except for disk space can raise the free-space target on their shared
 volume. The planner includes outstanding writes and subtracts what the
 worker can free itself. The queue waits for enough verified, aged copies
 to cover the gap, then uses the usual paced pass and rechecks free space
@@ -1278,13 +1272,16 @@ hold and the cold store's health if the share is unavailable or full.
 This makes room for queued work. It does not reserve space for a future
 process outside the queue.
 
-Between transfers, routine cleanup toward the quarter target considers only
-checked, aged copies. It starts with the largest files and leaves queued
-jobs' inputs and paused jobs' saves until last. If it drops those local copies,
-the jobs read from the share when they need the files. When local space falls
+Between transfers, routine cleanup removes the largest eligible local files
+first, regardless of free space. A file qualifies when its NAS copy has been
+checked and aged for 30 minutes, nothing holds it, and at least 30 minutes
+have passed since it was last named or uploaded. A later job can still use
+the NAS copy within its retention window. A checkpoint restore waits and
+reports the file-store outage if it needs a demoted copy while the share is
+unavailable. When local space falls
 below 100 GB or a quarter of a smaller disk, or a job or upload needs more
-room, the queue uses its pressure pass in age order and can prepare new
-copies for later. The queue keeps local files for at least 30 minutes after
+room, the queue uses its pressure pass in age order and can demote held
+files or prepare new copies for later. The queue keeps local files for at least 30 minutes after
 making or first finding each NAS copy. Before unlinking, it flushes the cold
 file by its final name, reopens it with direct I/O, and checks size and SHA-256
 against the queue index. The hash catches damaged bytes even when the file's

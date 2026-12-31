@@ -8,6 +8,39 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestFileIdleRechecksTheQueue(t *testing.T) {
+	e := newEnv(t)
+	const idle = 30 * time.Minute
+	held, uploaded, idleRef := ref(1), ref(2), ref(3)
+	e.blobs.add(held, uploaded, idleRef)
+	for _, r := range []contract.FileRef{held, uploaded, idleRef} {
+		must(t, e.q.FileStored(e.ctx, r))
+	}
+	e.clock.Advance(idle)
+	cutoff := e.clock.Now().Add(-idle)
+	for _, r := range []contract.FileRef{held, uploaded, idleRef} {
+		seen, found, err := e.q.FileLastUse(r.SHA256)
+		must(t, err)
+		if !found || seen.After(cutoff) {
+			t.Fatalf("upload %s not eligible: seen %s, found %v", r.SHA256, seen, found)
+		}
+	}
+	e.clock.Advance(time.Second)
+	s := spec("consumer")
+	s.Files = contract.FileManifest{"input": held}
+	e.submit(s)
+	must(t, e.q.FileStored(e.ctx, uploaded))
+	e.reopen()
+	for _, r := range []contract.FileRef{held, uploaded, idleRef} {
+		want := r == idleRef
+		ok, err := e.q.FileIdle(r.SHA256, cutoff)
+		must(t, err)
+		if ok != want {
+			t.Fatalf("file %s idle = %v, want %v", r.SHA256, ok, want)
+		}
+	}
+}
+
 func TestFileFencePruning(t *testing.T) {
 	e := newEnv(t)
 	begin := func() uint64 {
