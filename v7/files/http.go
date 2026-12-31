@@ -111,6 +111,7 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		err = nil
 		if _, doubt := s.damaged.Load(sha); doubt {
 			f = nil
+			localOnly = localOnly || s.needLocal != nil && s.needLocal(sha)
 		}
 	}
 	if f == nil && !gone && !localOnly {

@@ -5613,6 +5613,11 @@
         "checkpoint_storage": {
           "$ref": "#/$defs/CheckpointStorageEvidence"
         },
+        "checkpoint_warning": {
+          "description": "A sustained refusal to upload a running job’s checkpoint, including the age of its last accepted checkpoint when present.",
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
         "class": {
           "type": "string"
         },
