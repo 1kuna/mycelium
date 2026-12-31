@@ -1,9 +1,71 @@
 package machine
 
 import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestConnectivityChecksLeadStatusWithBlockedLastItem(t *testing.T) {
+	first := connectivityItems()
+	if len(first) != 2 || first[0].Name != "Remote Login" || first[1].Name != "Wi-Fi" ||
+		first[0].Limit != 0 || first[1].Limit != 0 {
+		t.Fatal("Remote Login and Wi-Fi must run first without an item deadline")
+	}
+	var checked []string
+	healthy := func(name string) Item {
+		return Item{Name: name, Check: func(context.Context) error {
+			checked = append(checked, name)
+			return nil
+		}}
+	}
+	unblock, started := make(chan struct{}), make(chan struct{})
+	defer close(unblock)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	early := Reconcile(ctx, []Item{healthy(first[0].Name), healthy(first[1].Name)})
+	path := filepath.Join(t.TempDir(), "status.json")
+	_, err := checkAndReport(ctx, path, "test", early, []Item{
+		healthy("worker service"),
+		{Name: "silence", Limit: 100 * time.Millisecond, Check: func(context.Context) error {
+			close(started)
+			<-unblock
+			return nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("the blocking check never started")
+	}
+	want := []string{"Remote Login", "Wi-Fi", "worker service"}
+	if !slices.Equal(checked, want) || ctx.Err() != nil {
+		t.Fatalf("checks ran in order %v, want %v (run context: %v)", checked, want, ctx.Err())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status Status
+	if err := json.Unmarshal(data, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.At.IsZero() || !slices.Equal(status.Findings, []Finding{
+		{Name: "Remote Login", State: OK}, {Name: "Wi-Fi", State: OK},
+		{Name: "worker service", State: OK},
+		{Name: "silence", State: Failed, Detail: "machine check exceeded its time limit"},
+	}) {
+		t.Fatalf("unexpected status: %+v", status)
+	}
+}
 
 func TestSavedLoginMatchesMacOSFormat(t *testing.T) {
 	// The mask of "test" as macOS writes it: 12 bytes, zero padded.

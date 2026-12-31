@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -41,6 +42,9 @@ type Item struct {
 	Check func(context.Context) error
 	// Repair is nil when only a person can make the change.
 	Repair func(context.Context) error
+	// Limit is only for calls that may ignore cancellation. The caller
+	// must exit after reconciliation to discard any stuck goroutine.
+	Limit time.Duration
 	// Person says what someone at the machine must do when Repair can't.
 	Person string
 	// Pane is the settings page setup opens for the person.
@@ -70,26 +74,51 @@ type Finding struct {
 func Reconcile(ctx context.Context, items []Item) []Finding {
 	var out []Finding
 	for _, item := range items {
-		f := Finding{Name: item.Name, State: OK}
-		err := item.Check(ctx)
-		if err != nil && !errors.Is(err, ErrRestart) && item.Repair != nil {
-			if repair := item.Repair(ctx); repair != nil {
-				err = repair
-			} else if err = item.Check(ctx); err == nil {
+		if item.Limit == 0 {
+			out = append(out, reconcileItem(ctx, item))
+			continue
+		}
+		out = append(out, boundedItem(ctx, item))
+	}
+	return out
+}
+
+func boundedItem(ctx context.Context, item Item) Finding {
+	ctx, cancel := context.WithTimeout(ctx, item.Limit)
+	defer cancel()
+	done := make(chan Finding, 1)
+	go func() { done <- reconcileItem(ctx, item) }()
+	select {
+	case f := <-done:
+		if ctx.Err() == nil {
+			return f
+		}
+	case <-ctx.Done():
+	}
+	return Finding{Name: item.Name, State: Failed, Detail: "machine check exceeded its time limit"}
+}
+
+func reconcileItem(ctx context.Context, item Item) Finding {
+	f := Finding{Name: item.Name, State: OK}
+	err := item.Check(ctx)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrRestart) && item.Repair != nil {
+		if repair := item.Repair(ctx); repair != nil {
+			err = repair
+		} else if ctx.Err() == nil {
+			if err = item.Check(ctx); err == nil {
 				f.State = Repaired
 			}
 		}
-		if err != nil {
-			f.Detail, f.State = err.Error(), Failed
-			if errors.Is(err, ErrRestart) {
-				f.State = Restart
-			} else if item.Person != "" {
-				f.State, f.Person, f.Pane = Person, item.Person, item.Pane
-			}
-		}
-		out = append(out, f)
 	}
-	return out
+	if err != nil {
+		f.Detail, f.State = err.Error(), Failed
+		if errors.Is(err, ErrRestart) {
+			f.State = Restart
+		} else if item.Person != "" {
+			f.State, f.Person, f.Pane = Person, item.Person, item.Pane
+		}
+	}
+	return f
 }
 
 // Summary is what the fleet's status shows for this machine.
