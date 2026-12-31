@@ -330,8 +330,8 @@ func queueRole(args []string) error {
 	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, replaced
 	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, nil, q.Leaving), install.Attached(q.Queue)
 	var joiningTLS *tls.Config
-	if _, port, err := net.SplitHostPort(n.JoiningListen); err == nil {
-		door := install.Door{}
+	if host, port, err := net.SplitHostPort(n.JoiningListen); err == nil {
+		door := install.Door{Host: host}
 		if door.Port, err = net.LookupPort("tcp", port); err != nil {
 			return err
 		}

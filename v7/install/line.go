@@ -37,7 +37,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -52,7 +51,8 @@ const (
 // Door is where new computers reach this queue.
 type Door struct {
 	Port int    `json:"port"`
-	Key  string `json:"key"` // for curl --pinnedpubkey
+	Key  string `json:"key"`            // for curl --pinnedpubkey
+	Host string `json:"host,omitempty"` // bind address, when the hub only listens on one
 	// Original is false for a copy of the hub's folder (home.go).
 	Original bool `json:"original"`
 }
@@ -235,7 +235,7 @@ func newCode() (string, error) {
 
 // attachAnother prints the line for a new computer, waits for it to be run
 // there and asks the owner once.
-func attachAnother(ctx context.Context, c *client.Client, yes bool, stdin io.Reader, stdout io.Writer) error {
+func attachAnother(ctx context.Context, c *client.Client, address string, yes bool, stdin io.Reader, stdout io.Writer) error {
 	var door Door
 	if err := c.Call(ctx, http.MethodGet, RouteDoor, nil, &door); err != nil {
 		var api *contract.APIError
@@ -244,7 +244,7 @@ func attachAnother(ctx context.Context, c *client.Client, yes bool, stdin io.Rea
 		}
 		return err
 	}
-	at, err := hubAddress(c.Queue(), door.Port)
+	at, err := hubAddress(c.Queue(), door, address)
 	if err != nil {
 		return err
 	}
@@ -300,7 +300,16 @@ func approveOne(ctx context.Context, c *client.Client, code string, w pendingCom
 
 // hubAddress is where another computer reaches the queue: where this one does,
 // or on the hub itself, its own address and joining port.
-func hubAddress(queue string, port int) (string, error) {
+func hubAddress(queue string, door Door, address string) (string, error) {
+	port := strconv.Itoa(door.Port)
+	if address != "" {
+		host := strings.TrimPrefix(strings.TrimSuffix(address, "]"), "[")
+		if !plainHost.MatchString(host) || isLoopback(host) || net.ParseIP(host).IsUnspecified() ||
+			strings.ContainsAny(host, "[]") || strings.Contains(host, ":") && net.ParseIP(host) == nil {
+			return "", errors.New("--address needs a hub hostname or IP address the new computer can reach")
+		}
+		return net.JoinHostPort(host, port), nil
+	}
 	u, err := url.Parse(queue)
 	if err != nil {
 		return "", err
@@ -309,16 +318,53 @@ func hubAddress(queue string, port int) (string, error) {
 		if u.Scheme == "https" && u.Port() != "" {
 			return u.Host, nil
 		}
-		return net.JoinHostPort(host, strconv.Itoa(port)), nil
+		return net.JoinHostPort(host, port), nil
 	}
-	// This is the hub. Nothing is sent: this only picks the network it uses.
-	d := net.Dialer{Timeout: time.Second}
-	conn, err := d.Dial("udp", "192.0.2.1:9")
+	if door.Host != "" && !net.ParseIP(door.Host).IsUnspecified() {
+		if isLoopback(door.Host) {
+			return "", errors.New("the hub's joining port only listens on this computer; set the queue's --joining-listen to an address other computers can reach")
+		}
+		return net.JoinHostPort(door.Host, port), nil
+	}
+	addrs, err := connectedAddresses()
 	if err != nil {
-		return "", errors.New("this computer isn't on a network, so no other can reach it. Connect it and run myce attach again")
+		return "", fmt.Errorf("couldn't list this hub's network addresses; use myce attach --address HOST: %w", err)
 	}
-	defer conn.Close()
-	return net.JoinHostPort(conn.LocalAddr().(*net.UDPAddr).IP.String(), strconv.Itoa(port)), nil
+	switch len(addrs) {
+	case 0:
+		return "", errors.New("no network address found for this hub; connect it to the new computer's network or use myce attach --address HOST")
+	case 1:
+		return net.JoinHostPort(addrs[0], port), nil
+	default:
+		return "", fmt.Errorf("the hub has several network addresses: %s. Run myce attach --address HOST with the one the new computer can reach", strings.Join(addrs, ", "))
+	}
+}
+
+// A route to the internet says nothing about which interface shares the
+// newcomer's network. Inspect live interfaces and let the owner resolve ties.
+func connectedAddresses() ([]string, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var hosts []string
+	for _, iface := range ifaces {
+		if iface.Flags&(net.FlagUp|net.FlagLoopback) != net.FlagUp {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			return nil, err
+		}
+		for _, addr := range addrs {
+			ip, _, err := net.ParseCIDR(addr.String())
+			if err == nil && (ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() && ip.To4() != nil) {
+				hosts = append(hosts, ip.String())
+			}
+		}
+	}
+	slices.Sort(hosts)
+	return slices.Compact(hosts), nil
 }
 
 // isMember says whether this computer is already in, so that myce attach

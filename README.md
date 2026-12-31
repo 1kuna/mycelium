@@ -119,6 +119,9 @@ devices on your local network, click Allow. The line gets `myce` from your
 hub, not from the internet, and works only with your hub's key. The new computer
 needs `curl`, which Macs and most Linux systems have, and nothing else.
 
+If the hub lists several network addresses, rerun `./myce attach --address HOST`
+with the address the new computer can reach.
+
 Your hub hands out the program it runs itself, so this works between computers of
 the same kind (two Macs, or two Linux computers with the same type of processor).
 For another kind, the line prints how to build it there. A hub that runs a

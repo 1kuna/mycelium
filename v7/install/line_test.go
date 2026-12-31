@@ -120,7 +120,7 @@ func TestAttachFromOneLine(t *testing.T) {
 			var owner, shown screen
 			answer, press := io.Pipe()
 			done, joined := make(chan error, 1), make(chan error, 1)
-			go func() { done <- attachAnother(ctx, client, false, answer, &owner) }()
+			go func() { done <- attachAnother(ctx, client, "", false, answer, &owner) }()
 			code := printedLine.FindStringSubmatch(owner.wait(t, "| sh -s "))[1]
 			go func() {
 				_, _, err := pairAnywhere(ctx, srv.URL, code, testKnock, &shown, &shown)
@@ -152,7 +152,7 @@ func TestLineRunsMyceFromTheQueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var owner screen
-	go attachAnother(ctx, c, false, strings.NewReader(""), &owner)
+	go attachAnother(ctx, c, "", false, strings.NewReader(""), &owner)
 	found := printedLine.FindStringSubmatch(owner.wait(t, "| sh -s "))
 	line, code := found[0], found[1]
 	host := regexp.MustCompile(`https://[^/]+`).FindString(line)
@@ -252,7 +252,7 @@ func TestAttachOnAnOlderHub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := attachAnother(t.Context(), c, false, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "Update the hub") {
+	if err := attachAnother(t.Context(), c, "", false, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "Update the hub") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -263,12 +263,19 @@ func TestLineNamesAnAddressThatWorks(t *testing.T) {
 	for queue, want := range map[string]string{
 		"https://192.0.2.7:36547": "192.0.2.7:36547", "http://192.0.2.7:7331": "192.0.2.7:7332",
 	} {
-		if got, err := hubAddress(queue, 7332); err != nil || got != want {
+		if got, err := hubAddress(queue, Door{Port: 7332}, ""); err != nil || got != want {
 			t.Errorf("%s: %q, %v, want %q", queue, got, err, want)
 		}
 	}
-	if got, err := hubAddress("http://127.0.0.1:7331", 7332); err == nil && (!strings.HasSuffix(got, ":7332") || strings.HasPrefix(got, "127.")) {
-		t.Errorf("on the hub: %q", got)
+	const local = "http://127.0.0.1:7331"
+	if got, err := hubAddress(local, Door{Port: 7332, Host: "192.0.2.8"}, ""); err != nil || got != "192.0.2.8:7332" {
+		t.Errorf("bound interface: %q, %v", got, err)
+	}
+	if got, err := hubAddress(local, Door{Port: 7332}, "2001:db8::1"); err != nil || got != "[2001:db8::1]:7332" {
+		t.Errorf("explicit IPv6 address: %q, %v", got, err)
+	}
+	if _, err := hubAddress(local, Door{Port: 7332, Host: "::1"}, ""); err == nil || !strings.Contains(err.Error(), "only listens on this computer") {
+		t.Errorf("loopback listener: %v", err)
 	}
 }
 
