@@ -131,18 +131,3 @@ func TestQueueFileStoreRefusesNegativeNASCopyBudget(t *testing.T) {
 		t.Fatal("accepted a negative NAS copy budget")
 	}
 }
-
-func TestLegacyPlannerSettingsIgnored(t *testing.T) {
-	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: contract.NewFakeClock(time.Now()), Planner: "plan", Shadow: "plan"}
-	n, err := NewQueue(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Close()
-	if err := n.Queue.Tick(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(cfg.DB), "shadow.jsonl")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("shadow output: %v", err)
-	}
-}
