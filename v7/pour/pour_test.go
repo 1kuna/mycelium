@@ -5004,6 +5004,28 @@ func TestYieldFencePassCost(t *testing.T) {
 	}
 }
 
+func TestOnlyVerifiedCardSetFitsUnsortedInventory(t *testing.T) {
+	w := newWorld(box("m", 12, 64, "linux", gpu("cuda:2", "cuda", 12), gpu("cuda:0", "cuda", 10), gpu("cuda:1", "cuda", 8)))
+	j := onGPU(work("verified", time.Minute, 1, 4, "linux"), "cuda", 16)
+	j.v.Variants[0].Shardable = true
+	j.v.Variants[0].FirstRunDevice = j.card
+	j.v.VerifiedOnly = true
+	w.submit(j)
+	s := w.snapshot()
+	route := contract.RouteKey{Machine: "m"}
+	e := s.Jobs[0].Estimates[route]
+	pair := []string{"cuda:0", "cuda:2"}
+	e.Comparisons = contract.Comparisons{{Devices: pair, Fingerprint: "fp", Matched: true}}
+	s.Jobs[0].Estimates[route] = e
+	if p := New().Plan(s); len(p.Starts) != 1 || !slices.Equal(p.Starts[0].Devices, pair) {
+		t.Fatalf("expected only verified pair %v, got %+v, reasons %+v", pair, p.Starts, p.Reasons)
+	}
+	e.Comparisons[0].Matched = false
+	if p := New().Plan(s); len(p.Starts) != 0 {
+		t.Fatalf("no card set is verified, got starts %+v", p.Starts)
+	}
+}
+
 func TestCheckoutMemoryUsesGuessAdmission(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 10, 24, "darwin"))
