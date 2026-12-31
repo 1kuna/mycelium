@@ -174,7 +174,8 @@ func Short(m *contract.MachineView, devices []string, now time.Time) uint64 {
 }
 
 // Refuses says why a launch on devices, which m.Running has too, can't go ahead
-// now, or "". An OS warning only holds back new grants.
+// now, or "". It also reports the byte shortfall when host reservations cannot
+// fit. An OS warning only holds back new grants.
 func Refuses(m *contract.MachineView, guestRAM string, devices []string, now time.Time) (reason string, hostShort uint64) {
 	pools := Left(m, now)
 	ram := pools["ram"]
