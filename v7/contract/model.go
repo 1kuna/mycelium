@@ -541,6 +541,7 @@ type DiskVolume struct {
 	Roots          []string       `json:"roots,omitempty"`
 	TotalBytes     uint64         `json:"total_bytes"`
 	FreeBytes      uint64         `json:"free_bytes"`
+	ReserveBytes   uint64         `json:"reserve_bytes,omitempty"` // disk space kept free for the system
 	// RoomBytes is what Mycelium may still write on this volume without
 	// evicting: inside the worker's storage reservation and physically
 	// free. LentBytes is the most it may ever hold here (#3372).
@@ -2379,6 +2380,22 @@ func (v DiskVolume) Short(bytes uint64, production bool) string {
 	if bytes <= reach {
 		return ""
 	}
-	gib := func(n uint64) float64 { return float64(n) / (1 << 30) }
-	return fmt.Sprintf("needs %.1f GiB of disk, but this machine can free only %.1f GiB now", gib(bytes), gib(reach))
+	return fmt.Sprintf("%s. This machine can free only %.1f GiB for jobs now", v.WriteSpace(bytes), float64(reach)/(1<<30))
+}
+
+// WriteSpace describes a requested write against the worker's disk reading.
+// Older workers report free bytes without a measured reserve.
+func (v DiskVolume) WriteSpace(requested uint64) string {
+	text := fmt.Sprintf("disk write needs %d bytes, with %d bytes free", requested, v.FreeBytes)
+	if v.ReserveBytes != 0 {
+		text += fmt.Sprintf(" and %d bytes reserved for the system", v.ReserveBytes)
+	}
+	var held uint64
+	for _, write := range v.Writes {
+		held = AddBytes(held, write.Remaining)
+	}
+	if held != 0 {
+		text += fmt.Sprintf(" and %d bytes held for pending writes", held)
+	}
+	return text
 }
