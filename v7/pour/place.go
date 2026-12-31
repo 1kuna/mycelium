@@ -841,6 +841,10 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		}
 		o.finish = hold + r.finish(nil, removed)
 		o.total = o.cost + o.finish
+		// Prefer finishing a clearing only within the same victim tier.
+		if j.gathers(r) {
+			o.total /= 2
+		}
 		if best == nil {
 			best = &o
 			continue

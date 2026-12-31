@@ -2005,6 +2005,47 @@ func TestClearedRoomGoesToItsJob(t *testing.T) {
 	}
 }
 
+func TestClearingRespectsVictimTier(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ priority, want string }{
+		{"low", "a"},    // finish the clearing when the other victim is only a second cheaper
+		{"normal", "b"}, // prefer stopping low work even after clearing has begun
+	} {
+		t.Run(tc.priority, func(t *testing.T) {
+			w := newWorld(box("a", 8, 16, "linux"), box("b", 8, 16, "linux"))
+			running := func(id, host, priority string, ram uint64, age time.Duration) {
+				j := work(id, 10*time.Minute, 1, ram, "linux")
+				j.v.Priority, j.v.Preemptible = priority, true
+				j.v.Variants[0].FirstRunHost = j.ram
+				j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: id, Attempt: 1}, Machine: host, Class: j.v.Class, Cores: 1, Expected: map[string]uint64{"ram": j.ram}, StartedAt: t0.Add(-age)}
+				j.n, j.done = 1, float64(age)/float64(j.run[0])
+				w.submit(j)
+				w.seen[w.key(j, 0, host)] = contract.Estimate{Duration: j.run[0], Spread: time.Second, Success: 1, Samples: 10, Cores: 1, PeakHost: j.ram, HostSource: contract.MemoryLearned}
+			}
+			running("first", "a", "low", 4, time.Second)
+			running("second", "a", tc.priority, 4, 7*time.Second)
+			running("other", "b", "low", 8, 6*time.Second)
+			big := work("big", time.Minute, 1, 12, "linux")
+			big.v.Class, big.v.Variants[0].FirstRunHost = "test", big.ram
+			w.submit(big)
+			for _, m := range w.machines {
+				w.seen[w.key(big, 0, m.ID)] = contract.Estimate{Duration: time.Minute, Spread: time.Second, Success: 1, Samples: 10, Cores: 1, PeakHost: big.ram, HostSource: contract.MemoryLearned}
+			}
+			if p := w.step(t, 2*time.Second); len(p.Stops) != 1 || p.Stops[0].Ref.Job != "first" {
+				t.Fatalf("first stop: %+v, starts %+v, reason %+v", p.Stops, p.Starts, p.Reasons["big"])
+			}
+			// External use grows before the first stop finishes. Either host now needs one more stop.
+			w.machines[0].Sample.Pools[0].FreeBytes -= gb
+			for range 6 {
+				w.step(t, time.Second)
+			}
+			if big.on == nil || big.on.Machine != tc.want || w.stops != 2 {
+				t.Fatalf("want big on %s after two stops, got %+v after %d", tc.want, big.on, w.stops)
+			}
+		})
+	}
+}
+
 // A machine that could give a job its stated size only once its owner's
 // programs are gone does not keep it waiting for that without end.
 func TestAnOwnersMemoryIsNotWaitedForForEver(t *testing.T) {
