@@ -1411,7 +1411,8 @@ func TestRunOSReasonSpellings(t *testing.T) {
 		{"--needs", "{os: darwin}", "--reason", reason},
 		{"--needs", "{os: 'darwin: " + reason + "'}"},
 	} {
-		_, diagnostic, code := runCLI(t, url, "", "run", append(append([]string{"--id-only"}, args...), "--", "uname", "-s")...)
+		argv := slices.Concat([]string{"run", "--id-only"}, args, []string{"--", "uname", "-s"})
+		_, diagnostic, code := runCLI(t, url, "", argv...)
 		var spec contract.Spec
 		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/jobs"]), &spec) != nil ||
 			!slices.Equal(spec.Targets, []contract.ExecutionTarget{{OS: "darwin"}}) || spec.RequirementReasons["target"] != reason {
@@ -1428,7 +1429,8 @@ func TestRunOSReasonSpellings(t *testing.T) {
 		{[]string{"--wrong"}, "See myce run --help."},
 	} {
 		requests := len(f.requests)
-		_, diagnostic, code := runCLI(t, url, "", "run", append(tc.args, "--", "uname", "-s")...)
+		argv := slices.Concat([]string{"run"}, tc.args, []string{"--", "uname", "-s"})
+		_, diagnostic, code := runCLI(t, url, "", argv...)
 		if code != 64 || !strings.Contains(diagnostic, tc.want) || strings.Contains(diagnostic, "Usage:") || len(f.requests) != requests {
 			t.Fatalf("%v: exit %d, diagnostic %q, requests %v", tc.args, code, diagnostic, f.requests[requests:])
 		}
