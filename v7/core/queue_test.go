@@ -1377,6 +1377,67 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	}
 }
 
+func TestDirectoryOutputKeepsProducerResult(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	producer := spec("report")
+	producer.Outputs = map[string]string{"report": "results"}
+	producer.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	e.blobs.add(ref(1))
+	p := e.submit(producer)
+	complete := func(attempt contract.AttemptRef) {
+		t.Helper()
+		must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
+	}
+	first := e.start("m1", "s1")
+	complete(first)
+	pieces := []string{"a", "b"}
+	if first.Job == p.FanOut.Children[1] {
+		pieces = []string{"b", "a"}
+	}
+
+	pieceUse := spec("use-piece")
+	pieceUse.After = &contract.PieceDependency{Job: p.ID, Piece: pieces[0], Outputs: map[string]string{"input": "report"}}
+	checkFailedBinding := func(id string) {
+		t.Helper()
+		got := e.job(id)
+		if got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" || got.Starts != 0 ||
+			!strings.Contains(got.Reason, "producer has no accepted file") {
+			t.Fatalf("file binding to a directory: %+v", got)
+		}
+	}
+	checkFailedBinding(e.submit(pieceUse).ID)
+
+	gather := spec("gather")
+	gather.After = &contract.PieceDependency{Job: p.ID, Outputs: map[string]string{"first": "a/report", "second": "b/report"}}
+	waiting := e.submit(gather)
+	complete(e.start("m1", "s1"))
+	checkFailedBinding(waiting.ID)
+
+	got := e.job(p.ID)
+	if got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 ||
+		got.OutputRefs["a/report/summary"] != ref(1) || got.OutputRefs["b/report/summary"] != ref(1) {
+		t.Fatalf("producer folders were not kept: %+v", got)
+	}
+}
+
+func TestDirectoryOutputDoesNotMatchFileReference(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	producer := spec("report")
+	producer.Outputs = map[string]string{"report": "results"}
+	producer.Reference = contract.FileManifest{"report": ref(2)}
+	e.blobs.add(ref(1), ref(2))
+	p := e.submit(producer)
+	attempt := e.start("m1", "s1")
+	must(t, e.complete("m1", "s1", attempt, true, contract.OutcomeAccepted, contract.FileManifest{"report/summary": ref(1)}))
+	got := e.job(p.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != "reference_mismatch" ||
+		!strings.Contains(got.Reason, `project reference requires a file at "report"`) || len(got.OutputRefs) != 0 {
+		t.Fatalf("file reference to a directory: %+v", got)
+	}
+}
+
 func TestGatherPricesOnlyMappedPiecesOnTheirWorkers(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

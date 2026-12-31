@@ -1025,8 +1025,6 @@ func (a *accepted) count(c *store.Job) {
 	a.n++
 }
 
-const missingOutput = "producer has no accepted output "
-
 // resolve settles a waiting consumer from its producer's state as this write
 // sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
 // inputs, failed upstream_failed when the producer will never deliver,
@@ -1076,7 +1074,8 @@ func (q *Queue) resolve(w *txn, id string) {
 		source := a.Outputs[local]
 		ref, ok := u.outputs[source]
 		if !ok {
-			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", missingOutput+source)
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed",
+				fmt.Sprintf("producer has no accepted file %q; for a folder output, declare and bind a specific file inside it", source))
 			return
 		}
 		files[local] = ref
