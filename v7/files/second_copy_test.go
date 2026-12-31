@@ -77,8 +77,8 @@ func counts(t *testing.T, c *ColdTier) contract.FileCopyCounts {
 	return *h.Counts
 }
 
-func TestScanRechecksLegacyShareProof(t *testing.T) {
-	s, c, _, _ := secondCopies(t)
+func TestScanFlushesLegacyShareProofWithoutRereading(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
 	const contents = "copy without recorded flush"
 	ref := store(t, s, contents)
 	path := blobPath(c.path, ref.SHA256)
@@ -94,6 +94,38 @@ func TestScanRechecksLegacyShareProof(t *testing.T) {
 	}
 	if cold, ok := c.copies.cold(ref.SHA256); !ok || cold.checked {
 		t.Fatalf("scan should find an unchecked copy: found %v, checked %v", ok, cold.checked)
+	}
+	root, err := c.openShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	flush, verify := c.flush, c.verify
+	flushes, reads := 0, 0
+	c.flush = func(root *os.Root, path string) error {
+		flushes++
+		return flush(root, path)
+	}
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
+		reads++
+		return verify(root, path, ref, ctx, t)
+	}
+	file := blobFile(ref)
+	if err := c.checkCopy(t.Context(), root, file, noPause); err != nil {
+		t.Fatal(err)
+	}
+	if flushes != 1 || reads != 0 || !c.copies.get(file.key()).coldGood() {
+		t.Fatalf("legacy proof should require only a flush: flushes %d, reads %d", flushes, reads)
+	}
+	since := clock.Now().Add(-time.Minute)
+	if fresh, _ := c.copies.readBack(file.key(), since); fresh {
+		t.Fatal("flushing a legacy proof should not count as a fresh read")
+	}
+	if err := c.checkCopy(t.Context(), root, file, noPause); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, _ := c.copies.readBack(file.key(), since); !fresh || flushes != 2 || reads != 1 {
+		t.Fatalf("fresh readback should flush and verify: fresh %v, flushes %d, reads %d", fresh, flushes, reads)
 	}
 }
 
@@ -910,7 +942,7 @@ func TestCheckingACopyLeavesRecordsAlreadyReadAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if err := c.readBack(t.Context(), root, blobFile(ref), noPause); err != nil {
+	if err := c.readBack(t.Context(), root, blobFile(ref), noPause, false); err != nil {
 		t.Fatal(err)
 	}
 	if before.coldGood() || !c.copies.get(ref.SHA256).coldGood() {
@@ -1265,7 +1297,7 @@ func TestMakeRoomDuringReadBackRest(t *testing.T) {
 		}
 		return verify(root, path, ref, ctx, step)
 	}
-	if err := c.readBack(t.Context(), root, blobFile(checking), noPause); err != nil {
+	if err := c.readBack(t.Context(), root, blobFile(checking), noPause, false); err != nil {
 		t.Fatal(err)
 	}
 	assertHot(t, s, old, false)

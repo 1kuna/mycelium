@@ -1561,7 +1561,7 @@ func TestAVisitorRefusesWheelFoundAfterFailedShareFlush(t *testing.T) {
 	if cold, ok := c.copies.cold(file.key()); !ok || cold.checked {
 		t.Fatalf("scan should find an unchecked wheel: found %v, checked %v", ok, cold.checked)
 	}
-	_, readErr := c.readCopy(t.Context(), root, file, nil)
+	_, readErr := c.readCopy(t.Context(), root, file, nil, false)
 	if !errors.Is(readErr, refused) {
 		t.Errorf("readback should report the flush refusal: %v", readErr)
 	}

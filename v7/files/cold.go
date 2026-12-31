@@ -506,7 +506,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			return false, false, err
 		}
 		if checkPressure == nil {
-			_, err = c.readCopy(ctx, root, file, nil)
+			_, err = c.readCopy(ctx, root, file, nil, false)
 		} else {
 			between := func() error {
 				if err := checkPressure(); err != nil {
@@ -516,7 +516,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			}
 			at := speed{rests: always, between: between, restCheck: between}
 			t := newTurn(ctx, c.clock, nil, at)
-			_, err = c.readCopy(ctx, root, file, t)
+			_, err = c.readCopy(ctx, root, file, t, false)
 			t.end()
 		}
 		if err == nil {
