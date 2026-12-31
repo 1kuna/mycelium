@@ -1355,6 +1355,9 @@ func (q *Queue) startBlocker(j *store.Job, l *contract.Launch, m *contract.Machi
 		return contract.CauseQualificationFailed
 	}
 	lane, _ := m.Inventory.Lane(v.Target)
+	if m.Inventory.DarwinPlainJobFailure != "" && m.NeedsDarwinJobSlot(v, lane, job.Extension) {
+		return "plain macOS job storage is unsafe"
+	}
 	for _, id := range l.Devices {
 		i := slices.IndexFunc(m.Inventory.Devices, func(d contract.Device) bool { return d.ID == id })
 		if i < 0 || m.DevicesOff[id] != "" {

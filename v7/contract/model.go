@@ -2050,6 +2050,13 @@ type LostBuilder struct {
 	Machine, Key string
 }
 
+// NeedsDarwinJobSlot identifies native plain payloads dispatched through the
+// worker's locked macOS accounts.
+func (m *MachineView) NeedsDarwinJobSlot(v *Variant, lane ExecutionLane, extension string) bool {
+	return m.Inventory.DarwinJobSlots > 0 && lane.From == "" && extension == "" &&
+		(v.Isolation == "" || v.Isolation == "unsandboxed")
+}
+
 // StillBuilding says whether m has key under way and is blocked only until its
 // next report. The build goes on meanwhile, so none should begin elsewhere. A
 // block that waits for a person, such as an owner's, has no such end.
