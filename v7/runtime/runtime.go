@@ -95,6 +95,15 @@ type Runner struct {
 // happens on first use; its failure is returned by every Start.
 func New(cfg Config) contract.Runner { return &Runner{cfg: cfg} }
 
+// CheckLaunch checks the host facilities needed for a basic command before the
+// worker advertises that it can accept jobs. Each job still has its own checks.
+func (r *Runner) CheckLaunch() error {
+	if err := r.init(); err != nil {
+		return err
+	}
+	return r.host.admit(&plan{Policy: policy{Sandbox: true, Network: true}})
+}
+
 func (r *Runner) init() error {
 	r.once.Do(r.prepare)
 	r.again.Lock()

@@ -155,7 +155,7 @@ func (h linuxHost) checkControl() error {
 
 func (h linuxHost) admit(p *plan) error {
 	if err := h.checkControl(); err != nil {
-		return fmt.Errorf("runtime: pidfd process control: %w", err)
+		return fmt.Errorf("runtime: pidfd process control: %w. If a container blocks it, allow pidfd_open and pidfd_send_signal in its seccomp profile", err)
 	}
 	switch {
 	case p.Policy.IsolatedBuild && h.enforcer != "bwrap":

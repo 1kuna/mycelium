@@ -152,10 +152,18 @@ func isUnit(slice string) bool {
 // down. Later releases first turn those controllers off, and the jobs lose
 // their limits. A holder keeps the unit alive while no job runs.
 func jobsGroup(unit string) (string, error) {
-	out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit).Output()
+	cmd := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit)
+	out, err := cmd.Output()
 	worker := strings.TrimSpace(string(out))
-	if err != nil || worker == "" {
-		return "", fmt.Errorf("runtime: the cgroup of %s is unknown: %v", unit, err)
+	if err != nil {
+		var failure *exec.ExitError
+		if errors.As(err, &failure) && len(failure.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(failure.Stderr)))
+		}
+		return "", fmt.Errorf("could not read the cgroup for %s with systemctl --user: %w. Start the worker with its user service or use foreground settings with an empty slice", unit, err)
+	}
+	if worker == "" {
+		return "", fmt.Errorf("systemd has no active cgroup for %s. Start the worker with its user service or use foreground settings with an empty slice", unit)
 	}
 	parent, jobs := filepath.Dir(worker), contract.JobsUnit(unit)
 	group := filepath.Join(cgroupRoot, parent, jobs)

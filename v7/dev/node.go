@@ -556,6 +556,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
 		if cfg.Installed {
+			if checker, ok := runner.(interface{ CheckLaunch() error }); ok {
+				if err := startup.Wait(ctx, "the job launcher", checker.CheckLaunch); err != nil {
+					return fmt.Errorf("cannot prepare the job launcher: %w", err)
+				}
+			}
 			runtime.LogDiskProfiles(n.StateRoot, n.CacheRoot, environments, projectWheels)
 		}
 	}
