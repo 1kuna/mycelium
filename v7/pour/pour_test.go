@@ -1539,6 +1539,38 @@ func TestAJobThatNeverSavesFinishes(t *testing.T) {
 	}
 }
 
+func TestCheckpointPriceDoesNotShortenSaveDeadline(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("worker", 8, 16, "linux"))
+	running := work("training", time.Hour, 4, 12, "linux")
+	running.v.Resumable, running.v.Variants[0].FirstRunHost = true, running.ram
+	running.on = &contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: "training", Attempt: 2}, Machine: "worker", Class: running.v.Class,
+		Cores: 4, Expected: map[string]uint64{"ram": running.ram}, Resumable: true,
+		StartedAt: t0.Add(-time.Minute), LastSave: t0.Add(-2 * time.Minute), CheckpointTime: 5 * time.Second,
+	}
+	waiting := work("request", time.Minute, 4, 12, "linux")
+	waiting.v.Class, waiting.v.Variants[0].FirstRunHost = "interactive", waiting.ram
+	w.submit(running, waiting)
+	s := w.snapshot()
+	p := &pass{now: s.Now}
+	if got := p.loss(&hold{a: running.on, j: &job{v: &s.Jobs[0]}, start: running.on.StartedAt}); got != 5*time.Second {
+		t.Fatalf("stop costs %v, want the previous checkpoint's local write time", got)
+	}
+	plan := New().Plan(s)
+	if len(plan.Stops) != 1 || !plan.Stops[0].Save || plan.Stops[0].Grace != contract.FirstSaveGrace {
+		t.Fatalf("stop with a previously fast save: %+v, want the full first-save grace", plan.Stops)
+	}
+	clock := contract.NewFakeClock(s.Now)
+	deadline := clock.After(plan.Stops[0].Grace)
+	clock.Advance(2 * time.Minute)
+	select {
+	case <-deadline:
+		t.Fatal("the next save would be cut off before its two-minute write finished")
+	default:
+	}
+}
+
 // A machine takes a grant the plan sized from past runs, also when its own
 // check-in only knows the larger size the job states.
 func TestDeliveryKeepsThePlansSize(t *testing.T) {

@@ -21,6 +21,21 @@ import (
 
 type unpersistablePlan struct{ contract.Planner }
 
+func TestRestartedAttemptPricesItsAcceptedCheckpoint(t *testing.T) {
+	t.Parallel()
+	savedAt := t0.Add(-time.Minute)
+	q := &Queue{jobs: map[string]*store.Job{"train": {
+		Checkpoint: &store.Checkpoint{Attempt: 1, At: savedAt, SaveSeconds: 5},
+	}}}
+	a := &store.Attempt{Ref: contract.AttemptRef{Job: "train", Attempt: 2}, Resumable: true}
+	if v := q.attemptView(a); v.LastSave != savedAt || v.CheckpointTime != 5*time.Second {
+		t.Fatalf("resumed checkpoint: at %v, took %v", v.LastSave, v.CheckpointTime)
+	}
+	if !a.LastSave.IsZero() {
+		t.Fatalf("resumed attempt claimed a new save at %v", a.LastSave)
+	}
+}
+
 func TestStoreProductionActiveFollowsOfferedLocalAttempts(t *testing.T) {
 	e := newEnv(t)
 	q := e.q

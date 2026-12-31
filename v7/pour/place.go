@@ -988,6 +988,8 @@ func (p *pass) loss(h *hold) time.Duration {
 		return min(ran, freezing(h))
 	case !p.keeps(h):
 		return ran
+	case h.a.CheckpointTime > 0:
+		return h.a.CheckpointTime
 	}
 	if save := p.saving(h.j, h.a.Machine); save != contract.Unknown {
 		return min(ran, save)

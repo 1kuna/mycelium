@@ -1436,6 +1436,7 @@ type RunningAttempt struct {
 	Backfill           bool      // started as movable backfill behind a higher-ranked fence
 	LetInBy            string    `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
 	LastSave           time.Time
+	CheckpointTime     time.Duration `json:"-"` // local write time of the job's accepted checkpoint, for stop pricing
 	Class              string
 
 	ReleaseBy time.Time `json:"-"` // fixed release forecast from the queue's stop record

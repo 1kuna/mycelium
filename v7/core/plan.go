@@ -514,6 +514,10 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	}
 	if j := q.jobs[a.Ref.Job]; j != nil {
 		v.Trial = j.Trial != nil
+		if c := j.SaveFor(a.VariantKey); v.Resumable && c != nil {
+			v.LastSave = cmp.Or(v.LastSave, c.At)
+			v.CheckpointTime = time.Duration(c.SaveSeconds * float64(time.Second))
+		}
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
