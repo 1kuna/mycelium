@@ -98,7 +98,6 @@ type Inventory struct {
 	Kind         MachineKind       `json:"kind"`
 	Lanes        []ExecutionLane   `json:"lanes,omitempty"`
 	LogicalCPUs  int               `json:"logical_cpus"`
-	CPUQuota     float64           `json:"cpu_quota,omitempty"`
 	RAMBytes     uint64            `json:"ram_bytes"`
 	Devices      []Device          `json:"devices"`
 	Chassis      string            `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
@@ -123,10 +122,11 @@ type Inventory struct {
 	SourceParts               bool   `json:"source_parts,omitempty"`                // unpacks a source sent in parts, giving all its files one time
 	UnhashedImages            bool   `json:"unhashed_images,omitempty"`             // builds an image from a lock with pins without hashes
 
-	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
-	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
-	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
-	OOMD                string              `json:"oomd,omitempty"`         // the systemd unit around the worker whose jobs systemd-oomd kills by itself
+	DarwinPlainJobFailure string              `json:"darwin_plain_job_failure,omitempty"` // unsafe worker storage used by locked-account jobs
+	DarwinJobSlots        int                 `json:"darwin_job_slots,omitempty"`         // provisioned plain-job accounts
+	DarwinJobRetirement   DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
+	MachineCare           string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
+	OOMD                  string              `json:"oomd,omitempty"`         // the systemd unit around the worker whose jobs systemd-oomd kills by itself
 
 	GuestKernel string `json:"guest_kernel,omitempty"` // what the kernel that this machine gives guests lacks
 
@@ -489,7 +489,7 @@ type Sample struct {
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
 
-	ResourceWarning string `json:"resource_warning,omitempty"`
+	LauncherPending bool `json:"launcher_pending,omitempty"` // the worker can report custody while it waits to launch new jobs
 
 	// One entry per macOS job account withheld for cleanup or repair. A
 	// zero ref is a withheld account with no known attempt.
@@ -2082,6 +2082,13 @@ type Build struct {
 // LostBuilder identifies a build the planner discounted because its machine was lost.
 type LostBuilder struct {
 	Machine, Key string
+}
+
+// NeedsDarwinJobSlot identifies native plain payloads dispatched through the
+// worker's locked macOS accounts.
+func (m *MachineView) NeedsDarwinJobSlot(v *Variant, lane ExecutionLane, extension string) bool {
+	return m.Inventory.DarwinJobSlots > 0 && lane.From == "" && extension == "" &&
+		(v.Isolation == "" || v.Isolation == "unsandboxed")
 }
 
 // StillBuilding says whether m has key under way and is blocked only until its

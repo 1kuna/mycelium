@@ -142,6 +142,7 @@ func openEnvironmentOverlay([]string, int, bool) error {
 // the opt-in cap is enforced from readings.
 type darwinHost struct {
 	installed    bool
+	workerDir    string
 	cacheRoot    string
 	entryParents []string
 }
@@ -154,7 +155,7 @@ func newHost(_ context.Context, cfg Config) (host, error) {
 }
 
 func custodyHost(cfg Config) host {
-	return darwinHost{installed: cfg.Installed, cacheRoot: canonical(cfg.EnvironmentCache),
+	return darwinHost{installed: cfg.Installed, workerDir: cfg.WorkerDir, cacheRoot: canonical(cfg.EnvironmentCache),
 		entryParents: canonicalAll(cfg.EnvironmentEntryParents)}
 }
 

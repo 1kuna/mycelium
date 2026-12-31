@@ -277,6 +277,8 @@ type AttemptReport struct {
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
 }
 
+const CauseCheckpointRefused = "checkpoint_storage_refused"
+
 // FirstSaveGrace is the existing allowance for a save with no measured duration.
 const FirstSaveGrace = 15 * time.Minute
 

@@ -218,8 +218,12 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if c.ReleasePending != 0 {
 		detail = append(detail, fmt.Sprintf("pending release (%d)", c.ReleasePending))
 	}
-	if warning := m.Sample.ResourceWarning; warning != "" {
-		detail = append(detail, warning)
+	if m.Sample.LauncherPending {
+		detail = append(detail, "waiting for the job launcher. See the worker's startup log")
+	}
+	c.DarwinPlainJobFailure = m.Inventory.DarwinPlainJobFailure
+	if c.DarwinPlainJobFailure != "" {
+		detail = append(detail, "plain macOS jobs: "+c.DarwinPlainJobFailure)
 	}
 	viewFailure := m.Inventory.WheelImageViewFailure
 	c.WheelImageViewFailure = viewFailure

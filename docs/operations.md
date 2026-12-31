@@ -585,7 +585,10 @@ After that the root helper checks the Mac at every start, every five minutes
 and after each worker update. It keeps:
 
 - automatic login on and the screen lock off;
-- the Mac awake, and starting again after a power cut or a freeze;
+- the Mac and its display awake, and the Mac starting again after a power cut
+  or a freeze;
+- the worker's screen saver and the login window's screen saver off, with
+  automatic logout on inactivity disabled;
 - Remote Login, Screen Sharing and Wi-Fi on;
 - the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
@@ -623,7 +626,10 @@ Mac can use it, and its disk isn't encrypted.
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
 `myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
-also restores the sound settings from before.
+also restores the sound settings and any screen saver or inactivity logout
+preferences the helper changed. If a changed preference was originally
+unset, undo removes the value the helper wrote. Run undo before dedicating
+the same Mac under a different account.
 
 ### Enable plain macOS jobs
 
@@ -1300,13 +1306,17 @@ process outside the queue.
 Between transfers, routine cleanup removes the largest eligible local files
 first, regardless of free space. A file qualifies when its NAS copy has been
 checked and aged for 30 minutes, nothing holds it, and at least 30 minutes
-have passed since it was last named or uploaded. A later job can still use
-the NAS copy within its retention window. A checkpoint restore waits and
-reports the file-store outage if it needs a demoted copy while the share is
-unavailable. When local space falls
-below 100 GB or a quarter of a smaller disk, or a job or upload needs more
-room, the queue uses its pressure pass in age order and can demote held
-files or prepare new copies for later. The queue keeps local files for at least 30 minutes after
+have passed since it was last named or uploaded. The queue accepts a
+checkpoint only once each part is on its own disk. It keeps the previous
+generation until the worker uploads every missing local part. When
+the queue keeps refusing checkpoint uploads, job status and `myce wait`
+show the reason and the age of the last accepted save. If a final
+publication stops making progress, the worker releases the attempt
+and uses the last accepted save if the job resumes. A visiting queue
+follows the owners' storage rules. When local space falls below
+100 GB or a quarter of a smaller disk, or a job or upload needs more room,
+the pressure pass can also demote held files outside the live saves, or
+prepare new copies for later. The queue keeps local files for at least 30 minutes after
 making or first finding each NAS copy. Before unlinking, it flushes the cold
 file by its final name, reopens it with direct I/O, and checks size and SHA-256
 against the queue index. The hash catches damaged bytes even when the file's

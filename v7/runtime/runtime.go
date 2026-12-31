@@ -48,6 +48,7 @@ const overlaySetupTimeout = 10 * time.Second
 
 // Config is the runner's installed configuration.
 type Config struct {
+	WorkerDir string // installed worker control directory, outside its state tree
 	StateRoot string // the worker's state root (custody records are the worker's own)
 	Installed bool   // allow administrator-provisioned host facilities
 	// Disposable supervisors must end their attempts if the dev harness dies.

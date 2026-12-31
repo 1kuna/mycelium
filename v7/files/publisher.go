@@ -129,6 +129,14 @@ func (p *publisher) CheckpointNotices() []string {
 	return notices
 }
 
+type checkpointPublishingKey struct{}
+
+// WithCheckpointPublishing reports when the queue is deciding on a save
+// after upload. The call can wait for the queue to make its second copies.
+func WithCheckpointPublishing(ctx context.Context, notify func(bool)) context.Context {
+	return context.WithValue(ctx, checkpointPublishingKey{}, notify)
+}
+
 // NewPublisher returns the publisher for attempt ref's checkpoint folder
 // dir, publishing to api as this machine session.
 func NewPublisher(t contract.Transfer, api contract.WorkerAPI, machine, session, dir string, ref contract.AttemptRef) Publisher {
@@ -194,8 +202,14 @@ func broken(err error) bool {
 // attempt is no longer current (contract.ErrStale), which it returns.
 func (p *publisher) Run(ctx context.Context) error {
 	for {
-		if err := p.publish(ctx, false); errors.Is(err, contract.ErrStale) {
+		err := p.publish(ctx, false)
+		if errors.Is(err, contract.ErrStale) {
 			return err
+		}
+		if err == nil {
+			checkpointRefusal(ctx, nil)
+		} else {
+			noteCheckpointRefusal(ctx, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -249,6 +263,7 @@ func (p *publisher) Retain(ctx context.Context) {
 func (p *publisher) publish(ctx context.Context, final bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	ctx = context.WithValue(ctx, localUploadKey{}, true)
 	p.recordAccepted() // what an earlier poll had no room for
 	mf, err := confine.Open(p.dir, contract.CheckpointMarker)
 	switch {
@@ -349,10 +364,17 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		}
 		p.pending.confirmed[want] = true
 	}
+	publishing, _ := ctx.Value(checkpointPublishingKey{}).(func(bool))
+	if publishing != nil {
+		publishing(true)
+	}
 	ack, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
 		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files, Needs: m.Body.Needs},
 	})
+	if publishing != nil {
+		publishing(false)
+	}
 	if err != nil || !ack.Accepted && ack.Generation < gen {
 		p.holds = nil // it may have lost one: the next try sends them all
 	}

@@ -288,104 +288,6 @@ func ownCgroup() (string, error) {
 	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
 }
 
-// JobScope lists the visible launch cgroups, with the jobs unit first when
-// one is configured. That entry is kept even while its directory is absent.
-type JobScope struct {
-	Groups      []string
-	Unit        string
-	UnitMissing bool
-	Note        string
-}
-
-func JobCgroups(slice string) JobScope {
-	unavailable := JobScope{Note: "cgroup v2 limits unavailable; using host readings"}
-	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); err != nil {
-		return unavailable
-	}
-	group := filepath.Join(cgroupRoot, slice)
-	var scope JobScope
-	switch {
-	case slice == "" || isUnit(slice):
-		self, err := ownCgroup()
-		if err != nil {
-			return unavailable
-		}
-		group = self
-		if isUnit(slice) {
-			scope.Unit = contract.JobsUnit(slice)
-			for part := self; part != cgroupRoot && within(cgroupRoot, part); part = filepath.Dir(part) {
-				if filepath.Base(part) == slice {
-					group = filepath.Join(filepath.Dir(part), scope.Unit)
-					break
-				}
-			}
-			if group == self {
-				// Pre-install inventory has no jobs unit in its launch context yet.
-				scope.Groups = []string{""}
-				scope.UnitMissing = true
-			}
-		}
-	case filepath.IsAbs(slice) && within(cgroupRoot, slice):
-		group = filepath.Clean(slice)
-	}
-	if !within(cgroupRoot, group) {
-		return unavailable
-	}
-	if strings.HasSuffix(group, contract.JobsUnit("")) {
-		scope.Unit = filepath.Base(group)
-	}
-	for path := group; path != cgroupRoot; path = filepath.Dir(path) {
-		_, err := os.Stat(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			if path == group && scope.Unit != "" && !scope.UnitMissing {
-				scope.Groups = append(scope.Groups, path)
-				scope.UnitMissing = true
-			}
-			scope.Note = "jobs cgroup unavailable; using visible launch ancestors"
-			continue
-		}
-		scope.Groups = append(scope.Groups, path)
-	}
-	if scope.UnitMissing {
-		scope.Note = "jobs cgroup unavailable; using known limits and visible launch ancestors"
-	}
-	// With a private cgroup namespace, the mount root can itself be limited.
-	scope.Groups = append(scope.Groups, cgroupRoot)
-	return scope
-}
-
-// JobUnitLimits asks the user manager for the settings that apply when a
-// missing jobs unit is started. It also accounts for the unit's drop-ins.
-func JobUnitLimits(unit string) map[string]string {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "systemctl", "--user", "show",
-		"--property=MemoryMax,CPUQuotaPerSecUSec,AllowedCPUs", "--", unit).Output()
-	if err != nil {
-		return nil
-	}
-	limits := make(map[string]string)
-	for line := range strings.Lines(string(out)) {
-		name, value, _ := strings.Cut(strings.TrimSpace(line), "=")
-		switch name {
-		case "MemoryMax":
-			if value == "infinity" {
-				value = "max"
-			}
-			limits["memory.max"] = value
-		case "CPUQuotaPerSecUSec":
-			if value == "infinity" {
-				limits["cpu.max"] = "max 1000000"
-			} else if duration, err := time.ParseDuration(strings.ReplaceAll(strings.Join(strings.Fields(value), ""), "min", "m")); err == nil {
-				limits["cpu.max"] = strconv.FormatInt(duration.Microseconds(), 10) + " 1000000"
-			}
-		case "AllowedCPUs":
-			limits["cpuset.cpus.effective"] = strings.Join(strings.Fields(value), ",")
-		}
-	}
-	return limits
-}
-
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 // newCgroups makes launches take turns: the first may have to make the jobs
@@ -739,12 +641,7 @@ func (g *cgroupGroup) write(file, value string) error {
 }
 
 func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
-	return CgroupCounters(g.path, file)
-}
-
-// CgroupCounters reads the named counters in a cgroup v2 stat or events file.
-func CgroupCounters(group, file string) (map[string]uint64, error) {
-	f, err := os.Open(filepath.Join(group, file))
+	f, err := os.Open(filepath.Join(g.path, file))
 	if err != nil {
 		return nil, err
 	}

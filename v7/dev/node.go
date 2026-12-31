@@ -131,6 +131,10 @@ func (n *QueueNode) open() error {
 		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
+	}), files.KeepLiveFiles(func(sha string) bool {
+		return n.Queue.NeedsLocalFile(sha)
+	}), files.RequireLocalUpload(func(sha string) bool {
+		return n.Queue.CheckpointNeedsUpload(sha)
 	}), files.OnStored(func(ref contract.FileRef) error {
 		return n.Queue.FileStored(ctx, ref)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
@@ -552,7 +556,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		hidden, credentials := hiddenPaths(home, n)
 		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
 		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
-			Slice: n.Slice, Hide: hidden, Credentials: credentials,
+			Slice: n.Slice, Hide: hidden, Credentials: credentials, WorkerDir: filepath.Join(hidden[0], "worker"),
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}
 		runner = runtime.New(native)
