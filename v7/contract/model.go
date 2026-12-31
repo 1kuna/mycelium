@@ -98,7 +98,6 @@ type Inventory struct {
 	Kind         MachineKind       `json:"kind"`
 	Lanes        []ExecutionLane   `json:"lanes,omitempty"`
 	LogicalCPUs  int               `json:"logical_cpus"`
-	CPUQuota     float64           `json:"cpu_quota,omitempty"`
 	RAMBytes     uint64            `json:"ram_bytes"`
 	Devices      []Device          `json:"devices"`
 	Chassis      string            `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
@@ -489,8 +488,6 @@ type Sample struct {
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
-
-	ResourceWarning string `json:"resource_warning,omitempty"`
 
 	// One entry per macOS job account withheld for cleanup or repair. A
 	// zero ref is a withheld account with no known attempt.
