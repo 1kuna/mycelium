@@ -262,12 +262,12 @@ func TestCheckpointAtExit(t *testing.T) {
 			raw := runCLI("status", "--json")
 			log := runCLI("logs")
 			t.Logf("status: %scompletion: %s\nlog: %s", status, message, log)
-			want := "Checkpoint generation 1 had no confirmed acceptance. Upload confirmed 1 of 2 files (4 of 8 bytes) in storage."
+			want := "Save 1 was not kept. The job ended before its upload finished (1 of 2 files, 4 B of 8 B confirmed stored). Save 2 was kept."
 			for name, output := range map[string]string{"status": status, "status JSON": raw, "completion": string(message), "log": log} {
 				if tc.exits && !strings.Contains(output, want) {
 					t.Errorf("%s missing notice: %s", name, output)
 				}
-				if !tc.exits && (strings.Contains(output, "no confirmed acceptance") || strings.Contains(output, "checkpoint_notices")) {
+				if !tc.exits && (strings.Contains(output, "confirmed stored") || strings.Contains(output, "checkpoint_notices")) {
 					t.Errorf("%s reported normal replacement: %s", name, output)
 				}
 			}

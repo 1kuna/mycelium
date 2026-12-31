@@ -421,10 +421,11 @@ if checkpoint.due():
 Saves land on local disk. The worker uploads the newest generation it sees and
 acknowledges it only after the queue has verified its files. Mycelium keeps only
 the newest accepted save for a job. Put finished results in declared `outputs`.
-If an upload still pending at exit is dropped or fails to finish, job status,
-the completion message and the job log report the generation and the complete
-files the worker confirmed in storage. A
-queue with a NAS then copies every file it stores to the NAS, unfinished jobs'
+If a save upload was still pending at exit and did not finish, job status,
+the completion message and the job log say how much reached storage and which
+save the worker could confirm was kept.
+
+A queue with a NAS copies every file it stores to the NAS, unfinished jobs'
 newest checkpoints first ([setup](operations.md#keep-a-second-copy-on-a-nas)).
 A later attempt gets its checkpoint from the queue, which reads whichever copy
 it has. If the queue's disk is lost, the hourly database backup and the NAS

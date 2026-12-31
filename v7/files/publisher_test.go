@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -257,6 +258,96 @@ func TestPublisherRetriesMissingCheckpointFileWhileRunning(t *testing.T) {
 	if err := pub.Final(t.Context()); !errors.Is(err, contract.ErrCheckpointInvalid) || api.generation() != 3 {
 		t.Fatalf("after exit, got generation %d and %v, want to fall back to generation 3", api.generation(), err)
 	}
+}
+
+func TestFinalCheckpointNoticeSaysWhichSaveWasKept(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		earlier    bool
+		loseReply  bool
+		tryAnother bool
+		notice     string
+	}{
+		{"no earlier save", false, false, false,
+			"Save 2 was not kept. The worker could not finish saving it after the job ended (0 of 1 files, 0 B of 4 B confirmed stored). No complete save was kept."},
+		{"earlier save was kept", true, false, false,
+			"Save 2 was not kept. The worker could not finish saving it after the job ended (0 of 1 files, 0 B of 4 B confirmed stored). Save 1 was kept."},
+		{"queue kept save but reply was lost", true, true, false,
+			"The worker could not confirm whether save 2 was kept (1 of 1 files, 4 B of 4 B confirmed stored). Save 1 was the last save confirmed kept."},
+		{"lost reply before mid-run replacement", true, true, true,
+			"Save 3 was not kept. The worker could not finish saving it after the job ended (0 of 1 files, 0 B of 4 B confirmed stored). Save 1 was the last save confirmed kept."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := newQueueSide(t)
+			dir := t.TempDir()
+			ref := contract.AttemptRef{Job: "j", Attempt: 1}
+			queue := &fakeWorkerAPI{b: q.store, current: ref}
+			var api contract.WorkerAPI = queue
+			if tc.loseReply {
+				api = checkpointReplyLost{queue}
+			}
+			pub := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
+			if err := pub.Restore(t.Context(), contract.Launch{Resumable: true}); err != nil {
+				t.Fatal(err)
+			}
+			save := func(gen int64, payload string, writePayload bool) {
+				t.Helper()
+				name := fmt.Sprintf("generation-%d/state", gen)
+				content := []byte(payload)
+				var m marker
+				m.Protocol = contract.CheckpointProtocolFiles
+				m.Body.Generation = gen
+				m.Body.Files = contract.FileManifest{name: refOf(content)}
+				raw, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if writePayload {
+					writeFile(t, filepath.Join(dir, name), content)
+				}
+				writeFile(t, filepath.Join(dir, contract.CheckpointMarker), raw)
+			}
+			if tc.earlier {
+				save(1, "prev", true)
+				if err := pub.publish(t.Context(), false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save(2, "last", tc.loseReply)
+			wantErr := contract.ErrCheckpointInvalid
+			switch {
+			case tc.tryAnother:
+				if err := pub.publish(t.Context(), false); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("lost reply: %v", err)
+				}
+				save(3, "next", false)
+				if err := pub.publish(t.Context(), false); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("checkpoint with a missing file: %v", err)
+				}
+			case tc.loseReply:
+				wantErr = context.DeadlineExceeded
+			}
+			if err := pub.Final(t.Context()); !errors.Is(err, wantErr) {
+				t.Fatalf("final save returned %v, want %v", err, wantErr)
+			}
+			if tc.loseReply && queue.generation() != 2 {
+				t.Fatal("the queue did not keep the save before losing the reply")
+			}
+			if got := pub.CheckpointNotices(); !slices.Equal(got, []string{tc.notice}) {
+				t.Fatalf("notice = %q, want %q", got, tc.notice)
+			}
+		})
+	}
+}
+
+type checkpointReplyLost struct{ *fakeWorkerAPI }
+
+func (a checkpointReplyLost) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
+	ack, err := a.fakeWorkerAPI.PublishCheckpoint(ctx, p)
+	if err == nil && ack.Accepted && ack.Generation == 2 {
+		return contract.CheckpointAck{}, context.DeadlineExceeded
+	}
+	return ack, err
 }
 
 // A poll whose save the queue accepted, on a disk too full for the record,

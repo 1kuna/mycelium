@@ -710,7 +710,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		OutputRefs:      contract.FileManifest{"out": ref}, FilesExpired: true,
 		RebuiltBy:         []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Program: "p", Version: "v", Pieces: []string{"a"}, Refused: "different"}},
 		ResumeFiles:       &contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"generation-2/w": ref}},
-		CheckpointNotices: []string{"Checkpoint generation 3 had no confirmed acceptance."},
+		CheckpointNotices: []string{"Save 3 was not kept. Save 2 was kept."},
 		Checkpoint:        "", Pause: &contract.JobPause{Reason: "hold", Until: &at, Parent: "p"}, PauseRevision: 1,
 		Copies:            []contract.AttemptCopy{{Attempt: 1, Machine: "m0", Session: "s0", Progress: 1, ReleaseConfirmed: true}},
 		Dependency:        &contract.DependencyState{Job: "producer", Piece: "a", State: "ready", ReadyAt: &at, Execution: contract.AttemptRef{Job: "producer", Attempt: 1}, Files: contract.FileManifest{"in": ref}, RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda"}}},
