@@ -1,8 +1,8 @@
 # Disposable Windows tests
 
 A Mycelium job can boot a private Windows desktop on a Linux x86-64 worker
-with KVM. Put this launcher and its QMP client in your project's job inputs.
-A saved entry then runs the test and returns its declared files.
+with KVM. A saved entry runs the installed launcher and returns its declared
+files.
 
 ```sh
 myce run --summary --entry windows-smoke --out ./windows-results
@@ -13,10 +13,30 @@ myce run --summary --entry windows-smoke --out ./windows-results
 The worker needs QEMU with KVM, PNG screendump support, Secure Boot OVMF,
 `swtpm`, Python 3.10 or newer, Linux pidfds, and Mycelium's private
 `/dev/shm` mount through bubblewrap. The worker's account needs
-access to `/dev/kvm` and the private image. A test that forwards a loopback
-fixture also needs `nc`. Keep the baseline on local storage. Use a separate
-sealed directory for each image version and supply the absolute paths to its
-firmware and image when you configure the entry.
+access to `/dev/kvm` and the private image. A fixture needs `nc` with Unix
+socket support. Keep each image version in its own sealed directory on local
+storage.
+
+Install `windows-guest.py` and `qmp.py` together. On a worker with a sealed
+image, put a wrapper named `myce-windows` on the worker service's PATH. It adds
+the worker's image and firmware paths to `run` and passes console commands
+through:
+
+```sh
+#!/bin/sh
+set -eu
+launcher=/path/to/windows-guest.py
+if [ "$1" = run ]; then
+    shift
+    exec python3 "$launcher" run --image /path/to/sealed-image \
+        --firmware /path/to/OVMF_CODE.secboot.fd "$@"
+fi
+exec python3 "$launcher" "$@"
+```
+
+Declare `myce-windows` as a required tool so Mycelium places the test only on
+a worker with that command. If the image uses a local RTC, add `--rtc-zone`
+to the wrapper's `run` arguments.
 
 Prepare the guest from media you are entitled to use. Shut it down completely
 at a clean signed-in desktop before sealing. The launcher expects IDE storage
@@ -42,53 +62,45 @@ including the evaluation image, out of the repository and Mycelium inputs.
 
 Define a Linux x86-64 CPU test entry with low priority and allow it to restart.
 Request and require 22 GiB and four cores. The grant needs a 22 GiB runtime
-memory limit. Reserve 12 GiB of scratch in case the overlay needs disk.
-Use a reasoned host pin if only one worker has the image and KVM. This
-launcher runs in a trusted unsandboxed job so it can read the local image,
-access KVM, and track its worker's process lifetime. It uses a nonblocking
-KVM lock across launcher instances. Provision the worker to run trusted
-tests and keep its test image free of project credentials.
+memory limit. This launcher runs in a trusted unsandboxed job so it can read
+the local image, access KVM, and track its worker's process lifetime. A
+second launcher waits for the worker's Windows slot. Keep the test image
+free of project credentials.
 
 From the entry's command, run:
 
 ```sh
-python3 windows-guest.py run --image "$WINDOWS_IMAGE" \
-  --firmware "$WINDOWS_FIRMWARE" -- ./smoke.sh
+myce-windows run -- ./smoke.sh
 ```
 
 When the private monitor is listening, the launcher starts `smoke.sh` and
-sets `MYCE_WINDOWS_QMP` for it. The driver waits for the screen or app it
-needs and invokes the same tool for the console:
+sets `MYCE_WINDOWS_QMP` for it. Once the driver sees that Windows is ready,
+it creates the file named by `MYCE_WINDOWS_READY`. The launcher stops the
+guest if the driver has not done this within 150 seconds of starting the VM.
 
 ```sh
-python3 windows-guest.py key meta_l r
-python3 windows-guest.py type 'notepad.exe'
-python3 windows-guest.py key ret
-python3 windows-guest.py click 420 250
-python3 windows-guest.py screenshot desktop.png
+myce-windows key meta_l r
+printf '%s' 'notepad.exe' | myce-windows type
+myce-windows key ret
+myce-windows click 420 250
+myce-windows screenshot desktop.png
 ```
 
 One console client uses QMP at a time. Coordinates are pixels in the current
-desktop. Typing supports printable ASCII with a US keyboard layout. The
-QEMU and TPM sockets, UEFI variables and TPM state sit in the attempt's
+desktop. `type` reads printable ASCII from stdin using a US keyboard layout.
+The QEMU and TPM sockets, UEFI variables and TPM state sit in the attempt's
 private tmpfs. Linux drops that mount when the attempt processes exit.
-The anonymous QCOW2 overlay uses RAM when available and attempt scratch
-otherwise. A guest that used a local RTC during setup can pass the same
-zone via `--rtc-zone`.
+The anonymous QCOW2 overlay has a 12 GiB budget in that mount.
 
-To stage files or collect guest logs, a project's entry can start a
-loopback-only fixture and pass its port as `--bridge-port PORT`. Windows
-sees it at `http://10.0.2.100/`. Use the Run dialog to execute a staged
-bootstrap command. Windows' `curl.exe` or PowerShell can download the
-staged inputs and post results to the fixture. The fixture writes the
-results into the job workspace for Mycelium to return. Guest networking
-is off by default and the optional forwarding route reaches only that
-one loopback port. Keep fixture routes and their file mappings scoped to
-the test. The driver and any fixture should publish only the files the
-project needs.
+For staging files or collecting guest logs, pass `--fixture` to `run` and
+have the driver bind its HTTP fixture to the Unix socket named by
+`MYCE_WINDOWS_FIXTURE`. QEMU forwards requests for
+`http://10.0.2.100/` to that socket in the attempt's private tmpfs.
+The fixture writes results into the job workspace so Mycelium can return
+them. The guest has no other network route.
 
 For example, add an entry like this under `entries` in your adapter and
-use paths appropriate for your worker and checkout:
+use paths appropriate for your checkout:
 
 ```yaml
 windows-smoke:
@@ -98,6 +110,7 @@ windows-smoke:
     - {os: linux, arch: amd64, platform: cpu}
   needs:
     platform: cpu
+    tools: [myce-windows]
     cpu_cores: 4
     min_cpu_cores: 4
     host_memory_gb: 22
@@ -111,14 +124,8 @@ windows-smoke:
     requirement_reasons:
       min_cpu_cores: Four Windows vCPUs.
       min_host_memory_gb: Guest memory and the RAM overlay.
-    disk:
-      scratch_bytes: 12884901888
-      min_scratch_bytes: 12884901888
   run:
-    command: [sh, run-windows-smoke.sh]
-    env:
-      WINDOWS_IMAGE: /path/to/sealed-image
-      WINDOWS_FIRMWARE: /path/to/OVMF_CODE.secboot.fd
+    command: [myce-windows, run, --, ./smoke.sh]
   outputs:
     desktop.png: results
 ```

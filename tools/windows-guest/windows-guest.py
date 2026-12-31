@@ -12,6 +12,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
@@ -21,23 +22,25 @@ GIB = 1024**3
 MEMORY = 22 * GIB
 OVERLAY_BUDGET = 12 * GIB
 CORES = 4
+BOOT_TIMEOUT = 150
 
 
-def sealed_files(image: Path) -> tuple[Path, Path, Path]:
+def sealed_files(image_fd: int) -> tuple[Path, Path, Path]:
     """Check the operator's read-only seal and the inputs it covers."""
+    image = Path(f"/proc/self/fd/{image_fd}")
     marker, disk, variables, tpm = (
         image / name for name in ("sealed", "os.qcow2", "vars.fd", "tpm")
     )
     if not tpm.is_dir() or not (tpm / "tpm2-00.permall").is_file():
         raise ValueError("sealed image is missing TPM 2.0 state")
     for path in (image, marker, disk, variables, tpm, *tpm.iterdir()):
-        if path.is_symlink() or path.stat().st_mode & 0o222:
+        if (path != image and path.is_symlink()) or path.stat().st_mode & 0o222:
             raise ValueError(f"sealed image contains a writable file or symlink: {path.name}")
         if path not in (image, tpm) and not path.is_file():
             raise ValueError(f"sealed image contains a non-regular file: {path.name}")
     info = json.loads(subprocess.check_output(
         ["qemu-img", "info", "-f", "qcow2", "--output=json", str(disk)],
-        text=True, timeout=15,
+        pass_fds=(image_fd,), text=True, timeout=15,
     ))
     if info.get("backing-filename") or info["format-specific"]["data"].get("data-file"):
         raise ValueError("sealed image must be a self-contained QCOW2 disk")
@@ -144,18 +147,15 @@ def log(event: str, **data: object) -> None:
 
 def run(args: argparse.Namespace) -> int:
     """Boot a guest, give its private QMP socket to the driver, and discard it."""
-    started = time.monotonic()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise ValueError("Windows x64 requires an x86-64 Linux KVM worker")
     if not os.environ.get("MYCE_ATTEMPT"):
         raise ValueError("run this launcher inside a Mycelium attempt")
-    scratch = Path(os.environ["MYCE_SCRATCH_DIR"])
     memory = int(os.environ.get("MYCE_MEMORY_LIMIT_BYTES", "0"))
     cores = int(os.environ.get("MYCE_CPUS", "0"))
     if memory < MEMORY or cores < CORES:
         raise ValueError("Windows requires a Mycelium grant of 22 GiB and four CPU cores")
 
-    disk, variables, tpm_state = sealed_files(args.image.absolute())
     # The device inode is common across runs, even with different image versions.
     # QEMU inherits the lock so a killed launcher cannot admit a second guest early.
     with ExitStack() as cleanup:
@@ -165,26 +165,20 @@ def run(args: argparse.Namespace) -> int:
         worker.register(owner, select.POLLIN)
         shm = private_shm(supervisor)
         slot = cleanup.enter_context(open("/dev/kvm", "rb"))
-        try:
-            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("this worker's shared Windows slot is occupied") from exc
-
-        available = next(
-            int(line.split()[1]) * 1024
-            for line in Path("/proc/meminfo").read_text().splitlines()
-            if line.startswith("MemAvailable:")
-        )
-        use_ram = (
-            not args.disk_overlay
-            and shutil.disk_usage(shm).free >= OVERLAY_BUDGET
-            and available >= MEMORY
-        )
-        location = shm if use_ram else scratch
-        if shutil.disk_usage(location).free < OVERLAY_BUDGET:
-            raise ValueError("12 GiB of free overlay space is required")
+        while True:
+            try:
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                check_worker(worker, 500)
+        started = time.monotonic()
+        image_fd = os.open(args.image, os.O_RDONLY | os.O_DIRECTORY)
+        cleanup.callback(os.close, image_fd)
+        disk, variables, tpm_state = sealed_files(image_fd)
+        if shutil.disk_usage(shm).free < OVERLAY_BUDGET:
+            raise ValueError("12 GiB of free space on the private tmpfs is required")
         # The overlay has no directory entry. Even SIGKILL cannot leave it behind.
-        overlay = cleanup.enter_context(TemporaryFile(dir=location))
+        overlay = cleanup.enter_context(TemporaryFile(dir=shm))
         fd = overlay.fileno()
         work = Path(cleanup.enter_context(TemporaryDirectory(prefix="windows-", dir=shm)))
         socket_path = work / "qmp"
@@ -202,7 +196,7 @@ def run(args: argparse.Namespace) -> int:
         subprocess.run(
             ["qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", str(disk),
              f"/proc/self/fd/{fd}"],
-            pass_fds=(fd,), check=True, timeout=15,
+            pass_fds=(fd, image_fd), check=True, timeout=15,
         )
         # QEMU probes an image read-only before opening its writable layer.
         overlay_reader = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY)
@@ -219,12 +213,9 @@ def run(args: argparse.Namespace) -> int:
         cleanup.callback(stop, tpm)
         wait_for_socket(work / "tpm.sock", tpm, worker)
         nic = "none"
-        if args.bridge_port:
-            nc = shutil.which("nc")
-            if not nc:
-                raise ValueError("--bridge-port requires nc")
-            nic = (f"user,model=e1000e,restrict=on,ipv6=off,"
-                   f"guestfwd=tcp:10.0.2.100:80-cmd:{nc} 127.0.0.1 {args.bridge_port}")
+        if args.fixture:
+            nic = ("user,model=e1000e,restrict=on,ipv6=off,"
+                   "guestfwd=tcp:10.0.2.100:80-cmd:nc -U fixture.sock")
         firmware = str(args.firmware.absolute()).replace(",", ",,")
         boot_env = dict(os.environ)
         if args.rtc_zone:
@@ -237,21 +228,24 @@ def run(args: argparse.Namespace) -> int:
             "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}",
             "-drive", "if=pflash,format=raw,file=vars.fd",
             "-add-fd", f"fd={fd},set=1", "-add-fd", f"fd={overlay_reader},set=1",
-            "-drive", "file=/dev/fdset/1,format=qcow2,if=none,id=osdisk",
+            "-drive", "file=/dev/fdset/1,format=qcow2,if=none,id=osdisk,werror=report",
             "-device", "ide-hd,drive=osdisk,bus=ide.0",
             "-chardev", "socket,id=chrtpm,path=tpm.sock", "-tpmdev",
             "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0",
             "-nic", nic, "-device", "qemu-xhci", "-device", "usb-tablet",
-            "-vnc", "unix:display", "-qmp", "unix:qmp,server=on,wait=off",
+            "-display", "none", "-qmp", "unix:qmp,server=on,wait=off",
             "-monitor", "none", "-serial", "none",
-        ], cwd=work, env=boot_env, pass_fds=(fd, overlay_reader, slot.fileno()))
+        ], cwd=work, env=boot_env, pass_fds=(fd, overlay_reader, image_fd, slot.fileno()))
         cleanup.callback(stop, vm)
         wait_for_socket(socket_path, vm, worker)
         log("windows-started", seconds=round(time.monotonic() - started, 3),
-            overlay="ram" if use_ram else "scratch", qemu_pid=vm.pid, tpm_pid=tpm.pid,
+            overlay="ram", qemu_pid=vm.pid, tpm_pid=tpm.pid,
             state=str(work))
+        ready = work / "ready"
         env = dict(os.environ, MYCE_WINDOWS_QMP=str(socket_path),
-                   MYCE_WINDOWS_START=str(started))
+                   MYCE_WINDOWS_START=str(started), MYCE_WINDOWS_READY=str(ready))
+        if args.fixture:
+            env["MYCE_WINDOWS_FIXTURE"] = str(work / "fixture.sock")
         driver = subprocess.Popen(args.driver, env=env)
         cleanup.callback(stop, driver)
         while driver.poll() is None:
@@ -259,7 +253,11 @@ def run(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"Windows exited during the test ({vm.returncode})")
             if os.fstat(fd).st_blocks * 512 >= OVERLAY_BUDGET:
                 raise RuntimeError("Windows overlay reached its 12 GiB budget")
+            if time.monotonic() >= started + BOOT_TIMEOUT and not ready.exists():
+                raise RuntimeError("Windows was not ready within 150 seconds")
             check_worker(worker, 200)
+        if driver.returncode == 0 and not ready.exists():
+            raise RuntimeError("test driver exited without reporting Windows ready")
         return driver.returncode if driver.returncode >= 0 else 128 - driver.returncode
 
 
@@ -272,13 +270,12 @@ def main() -> int:
     boot.add_argument("--firmware", type=Path, required=True)
     boot.add_argument("--swtpm", default="swtpm")
     boot.add_argument("--rtc-zone", help="zone used by an image set up with a local RTC")
-    boot.add_argument("--bridge-port", type=int, metavar="PORT",
-                      help="forward guest 10.0.2.100:80 to this loopback port")
-    boot.add_argument("--disk-overlay", action="store_true")
+    boot.add_argument("--fixture", action="store_true",
+                      help="forward guest 10.0.2.100:80 to the driver's private Unix socket")
     boot.add_argument("driver", nargs=argparse.REMAINDER)
 
     sub.add_parser("key").add_argument("codes", nargs="+")
-    sub.add_parser("type").add_argument("text")
+    sub.add_parser("type", help="type printable ASCII read from stdin")
     sub.add_parser("screenshot").add_argument("file", type=Path)
     mouse = sub.add_parser("click")
     mouse.add_argument("x", type=int)
@@ -291,8 +288,6 @@ def main() -> int:
                 args.driver.pop(0)
             if not args.driver:
                 cli.error("run requires a test driver after --")
-            if args.bridge_port is not None and not 1 <= args.bridge_port <= 65535:
-                cli.error("--bridge-port must be between 1 and 65535")
             for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 signal.signal(signum, terminate)
             return run(args)
@@ -300,7 +295,7 @@ def main() -> int:
             if args.command == "key":
                 qmp.keys(*args.codes)
             elif args.command == "type":
-                qmp.type_text(args.text)
+                qmp.type_text(sys.stdin.read())
             elif args.command == "screenshot":
                 qmp.screenshot(args.file)
             else:
