@@ -1288,9 +1288,10 @@ copies for later. The queue keeps local files for at least 30 minutes after
 making or first finding each NAS copy. Before unlinking, it flushes the cold file by its final
 name, reopens it with direct I/O, and checks size and SHA-256 against the
 queue index. Routine cleanup reads with the background pacing above. The hash catches damaged
-bytes even when the file's identity, size and mtime are unchanged. Long
-routine passes check for a live save or new upload to copy after each
-minute of work, between I/O requests. A queue
+bytes even when the file's identity, size and mtime are unchanged. A fresh
+upload or live save can wait for the routine read already in progress.
+New disk pressure interrupts that read so the pressure pass can take over.
+A queue
 restart or a lost cold copy restarts the waiting period. A missing or
 read-only share defers local removal. The share's free-space floor holds
 new copies while already verified copies can still make room locally.

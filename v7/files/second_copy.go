@@ -455,6 +455,11 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, until time.Time, betweenCopies bool) error {
 	l := &c.copies
 	count, bytes, err := c.demote(ctx, paused, until, betweenCopies)
+	if errors.Is(err, errColdPressure) {
+		// The routine read has closed its local file before we get here.
+		n, more, pressureErr := c.demote(ctx, paused, time.Time{}, false)
+		count, bytes, err = count+n, bytes+more, pressureErr
+	}
 	if count > 0 {
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}

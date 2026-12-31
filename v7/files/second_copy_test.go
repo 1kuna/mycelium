@@ -1301,16 +1301,15 @@ func checkLongDemotion(t *testing.T, large bool) {
 	s.disk = comfortDisk
 
 	var save contract.FileRef
-	savedBeforeUnlink := false
+	copiedBetweenReads := false
 	flush := c.flush
 	c.flush = func(root *os.Root, path string) error {
 		if save.SHA256 != "" && path == blobFile(save).path() {
-			if large {
-				assertHot(t, s, old, true)
-			} else {
+			assertHot(t, s, old, false)
+			if !large {
 				assertHot(t, s, next, true)
 			}
-			savedBeforeUnlink = true
+			copiedBetweenReads = true
 		}
 		return flush(root, path)
 	}
@@ -1328,12 +1327,8 @@ func checkLongDemotion(t *testing.T, large bool) {
 		}
 		return verify(root, path, ref, ctx, step)
 	}
-	want := 1
-	if !large {
-		want = 3
-	}
-	runCold(t, c, want)
-	if !savedBeforeUnlink || !c.copies.get(save.SHA256).coldGood() {
+	copyAll(t, c)
+	if !copiedBetweenReads || !c.copies.get(save.SHA256).coldGood() {
 		t.Fatal("long demotion held up copying the new checkpoint")
 	}
 	assertHot(t, s, old, false)
@@ -1403,7 +1398,7 @@ func TestComfortCopyMakesRoomForRefusedUpload(t *testing.T) {
 	c.flush = func(root *os.Root, path string) error {
 		if save.SHA256 != "" && path == blobFile(save).path() {
 			assertHot(t, s, old, false)
-			assertHot(t, s, large, true)
+			assertHot(t, s, large, false)
 			sawSave = true
 		}
 		return flush(root, path)
@@ -1411,5 +1406,77 @@ func TestComfortCopyMakesRoomForRefusedUpload(t *testing.T) {
 	runCold(t, c, 1)
 	if !sawSave {
 		t.Fatal("comfort verification did not start checkpoint replication")
+	}
+}
+
+func TestPressureInterruptsComfortRead(t *testing.T) {
+	for _, largeOldest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active_blob_is_oldest=%t", largeOldest), func(t *testing.T) {
+			s, c, _, clock := secondCopies(t)
+			s.disk = roomy
+			c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
+			var large, small contract.FileRef
+			if largeOldest {
+				large = store(t, s, strings.Repeat("x", 2*mib))
+				small = store(t, s, "small duplicate")
+			} else {
+				small = store(t, s, "small duplicate")
+				large = store(t, s, strings.Repeat("x", 2*mib))
+			}
+			old := small
+			if largeOldest {
+				old = large
+			}
+			copyAll(t, c)
+			clock.Advance(coldMinAge)
+			c.clock = advancingCopyClock{clock}
+			const free = 200e9
+			s.disk = func(string) (uint64, uint64, error) {
+				if _, err := os.Stat(s.blobPath(old.SHA256)); missing(err) {
+					return free + uint64(old.SizeBytes), 1800e9, nil
+				}
+				return free, 1800e9, nil
+			}
+			verify := c.verify
+			var readingComfort, interrupted, readForPressure bool
+			c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, step *turn) error {
+				if readingComfort {
+					t.Fatal("pressure entered while the routine file was open for verification")
+				}
+				if step == nil {
+					if !interrupted || ref != old {
+						t.Fatalf("pressure read %v before the routine read stopped", ref)
+					}
+					readForPressure = true
+					return verify(root, path, ref, ctx, step)
+				}
+				if ref != large {
+					t.Fatalf("routine cleanup did not start with the largest file: %v", ref)
+				}
+				readingComfort = true
+				defer func() { readingComfort = false }()
+				var refusal *contract.APIError
+				if err := s.admitRequest(free-s.floor+1, "upload"); !errors.As(err, &refusal) ||
+					refusal.Code != contract.CodeFileStoreCapacity {
+					t.Fatalf("could not create upload pressure: %v", err)
+				}
+				err := verify(root, path, ref, ctx, step)
+				interrupted = errors.Is(err, errColdPressure)
+				return err
+			}
+			root, err := c.openShare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			if err := c.makeRoom(t.Context(), root, noPause, time.Time{}, true); err != nil {
+				t.Fatal(err)
+			}
+			if !readForPressure {
+				t.Fatal("pressure did not take over before returning")
+			}
+			assertHot(t, s, small, largeOldest)
+			assertHot(t, s, large, !largeOldest)
+		})
 	}
 }

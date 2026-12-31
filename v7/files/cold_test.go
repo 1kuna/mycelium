@@ -173,9 +173,6 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 				assertHot(t, restarted, ref, false)
 				return
 			}
-			if err := scanNow(t, next); err != nil {
-				t.Fatal(err)
-			}
 			runCold(t, next, 0)
 			clock.Advance(coldMinAge - time.Second)
 			runCold(t, next, 0)

@@ -105,6 +105,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 const coldMinAge = 30 * time.Minute
 
 var errColdPaused = errors.New("cold tier paused")
+var errColdPressure = errors.New("local pressure interrupted routine cleanup")
 
 // An os.Root keeps operations on the checked share even if it is detached.
 // Opening an unmounted directory is harmless, and checkVolume rejects it.
@@ -337,17 +338,17 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 	if err != nil {
 		return 0, 0, err
 	}
-	now := c.clock.Now()
-	c.copies.mu.Lock()
-	refs = slices.DeleteFunc(refs, func(ref contract.FileRef) bool {
-		f := c.copies.files[ref.SHA256]
-		return f == nil || !f.hot || comfort && (!f.coldGood() || now.Before(f.cold.ready))
-	})
-	c.copies.mu.Unlock()
-	if len(refs) == 0 {
-		return 0, 0, ctx.Err()
-	}
 	if comfort {
+		now := c.clock.Now()
+		c.copies.mu.Lock()
+		refs = slices.DeleteFunc(refs, func(ref contract.FileRef) bool {
+			f := c.copies.files[ref.SHA256]
+			return f == nil || !f.hot || !f.coldGood() || now.Before(f.cold.ready)
+		})
+		c.copies.mu.Unlock()
+		if len(refs) == 0 {
+			return 0, 0, ctx.Err()
+		}
 		c.orderDemotion(refs)
 	}
 	root, err := c.openShare()
@@ -355,26 +356,26 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		return 0, 0, err
 	}
 	defer root.Close()
-	// Give fresh landings and live saves a turn between old copies and
-	// even during a single long read. The nested copy can make room under
-	// pressure but never starts routine cleanup. The backlog waits its turn.
-	var yield func() error
+	// During a routine read, only check whether we should stop. In
+	// particular, a pressure pass cannot run until the local file closes.
+	var checkPressure func() error
 	if comfort {
-		nextCopy := c.clock.Now().Add(time.Minute)
-		yield = func() error {
+		var next time.Time
+		var demand uint64
+		checkPressure = func() error {
 			if paused() {
 				return errColdPaused
 			}
-			if c.clock.Now().Before(nextCopy) {
+			now, current := c.clock.Now(), c.hot.Demand()
+			if now.Before(next) && current == demand {
 				return nil
 			}
-			nextCopy = c.clock.Now().Add(time.Minute)
-			if file, ok := c.nextMissing(true); ok {
-				err := c.copyOne(ctx, root, file, paused, c.background(ctx, root, paused, always))
-				nextCopy = c.clock.Now().Add(time.Minute)
-				return err
+			next, demand = now.Add(time.Second), current
+			need, err := c.shortfall(c.workerTarget())
+			if err == nil && need > 0 {
+				return errColdPressure
 			}
-			return nil
+			return err
 		}
 	}
 	timed := !until.IsZero()
@@ -389,6 +390,22 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 		}
 		if pending >= need && !leave[ref.SHA256] {
 			continue
+		}
+		if comfort {
+			// Drain fresh copies between reads. Ordinary copying can
+			// make room under pressure here because no blob is open.
+			for {
+				if err := checkPressure(); err != nil {
+					return count, reclaimed, err
+				}
+				file, ok := c.nextMissing(true)
+				if !ok {
+					break
+				}
+				if err := c.copyOne(ctx, root, file, paused, c.background(ctx, root, paused, always)); err != nil {
+					return count, reclaimed, err
+				}
+			}
 		}
 		f := c.copies.get(ref.SHA256)
 		if c.hot.bad(ref.SHA256) || f.tries > 0 && (f.cold == nil || f.cold.checked) {
@@ -405,18 +422,13 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, until time.Ti
 				continue // checked again after reading, before unlinking
 			}
 		}
-		if yield != nil {
-			if err := yield(); err != nil {
-				return count, reclaimed, err
-			}
-		}
 		previous, _ := c.copies.cold(ref.SHA256)
 		tried = true
-		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, yield, shortfall, leave[ref.SHA256], readyOnly)
+		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, checkPressure, shortfall, leave[ref.SHA256], readyOnly)
 		if errors.Is(err, errColdPaused) {
 			break
 		}
-		if c.ends(ctx, root, err) {
+		if err != nil && (interrupted(ctx, err) || c.ends(ctx, root, err)) {
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
 		}
 		if err != nil && !errors.Is(err, ErrNoRoom) {
@@ -460,7 +472,7 @@ func (c *ColdTier) orderDemotion(refs []contract.FileRef) {
 	})
 }
 
-func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, yield func() error, shortfall func() (uint64, error), visiting, readyOnly bool) (prepared, removed bool, err error) {
+func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, checkPressure func() error, shortfall func() (uint64, error), visiting, readyOnly bool) (prepared, removed bool, err error) {
 	if !validRef(ref) {
 		return false, false, sourceError{ErrIntegrity}
 	}
@@ -489,16 +501,16 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		}
 		err := c.flush(root, path)
 		switch {
-		case err == nil && yield == nil:
+		case err == nil && checkPressure == nil:
 			_, err = c.readCopy(ctx, root, file, nil)
 		case err == nil:
 			between := func() error {
-				if err := yield(); err != nil {
+				if err := checkPressure(); err != nil {
 					return interruption{err}
 				}
 				return nil
 			}
-			at := speed{rests: func() bool { return c.hot.Demand() == 0 }, between: between, restCheck: between}
+			at := speed{rests: always, between: between, restCheck: between}
 			t := newTurn(ctx, c.clock, nil, at)
 			_, err = c.readCopy(ctx, root, file, t)
 			t.end()
@@ -506,6 +518,11 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			c.copies.distrust(file, current)
 		}
 		if err == nil {
+			if checkPressure != nil {
+				if err := checkPressure(); err != nil {
+					return false, false, interruption{err}
+				}
+			}
 			if _, busy := c.mutations.LoadOrStore(ref.SHA256, struct{}{}); busy {
 				return false, false, nil
 			}
@@ -536,7 +553,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused)
 			return false, removed, err
 		}
-		if c.ends(ctx, root, err) {
+		if interrupted(ctx, err) || c.ends(ctx, root, err) {
 			return false, false, err
 		}
 		if readyOnly {
