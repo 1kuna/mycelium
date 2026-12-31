@@ -561,10 +561,22 @@ func (c *Client) watch(ctx context.Context, r request) error {
 	checkin := r.method+" "+r.path == contract.RouteCheckin
 	var said time.Duration
 	var last *contract.QueueProgress
-	var received, shown int64
+	var received int64
 	var lastDownloadNotice time.Time
-	if r.download != nil {
-		received = r.download.bytes.Load()
+	noteDownload := func(now time.Time) bool {
+		if r.download == nil {
+			return false
+		}
+		n := r.download.bytes.Load()
+		if n <= received {
+			return false
+		}
+		progressAt, received, wait = now, n, c.period
+		if now.Sub(lastDownloadNotice) >= 5*time.Second {
+			c.say(fmt.Sprintf("myce: downloading %d of %d bytes", min(n, r.download.size), r.download.size))
+			lastDownloadNotice = now
+		}
+		return true
 	}
 	for {
 		select {
@@ -572,17 +584,8 @@ func (c *Client) watch(ctx context.Context, r request) error {
 			return nil
 		case <-time.After(wait):
 		}
-		if r.download != nil {
-			now, n := time.Now(), r.download.bytes.Load()
-			if n > received {
-				progressAt, received = now, n
-				if n > shown && now.Sub(lastDownloadNotice) >= 5*time.Second {
-					c.say(fmt.Sprintf("myce: downloading %d of %d bytes", min(n, r.download.size), r.download.size))
-					shown, lastDownloadNotice = n, now
-				}
-				wait = c.period
-				continue
-			}
+		if noteDownload(time.Now()) {
+			continue
 		}
 		probe, cancel := context.WithTimeout(ctx, window)
 		sent := time.Now()
@@ -595,6 +598,10 @@ func (c *Client) watch(ctx context.Context, r request) error {
 			return nil
 		}
 		now := time.Now()
+		// The response can advance while the independent queue probe waits.
+		if noteDownload(now) {
+			continue
+		}
 		if err == nil {
 			rtt := now.Sub(sent)
 			p := ping.Progress
