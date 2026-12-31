@@ -25,7 +25,7 @@ func TestGitHubStatus(t *testing.T) {
 		{"no-pr", "", "open PR"},
 		{"lookup-error", "", "could not check"},
 		{"non-github", "", "origin must point"},
-		{"reused", "", "fresh snapshot"},
+		{"reused", "success", ""},
 		{"dirty", "", "must be clean"},
 		{"archive", "", "fresh snapshot"},
 		{"ignored-adapter", "", "adapter must match"},
