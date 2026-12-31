@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/dustin/go-humanize"
+
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 )
@@ -142,6 +144,10 @@ func (c *Client) GetPath(ctx context.Context, path string, ref contract.FileRef,
 type downloadProgress struct {
 	size  int64
 	bytes atomic.Int64
+}
+
+func (d *downloadProgress) amount(n int64) string {
+	return humanize.Bytes(uint64(min(n, d.size))) + " of " + humanize.Bytes(uint64(d.size))
 }
 
 func (d *downloadProgress) Write(p []byte) (int, error) {

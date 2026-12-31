@@ -562,7 +562,8 @@ func (c *Client) watch(ctx context.Context, r request) error {
 	var said time.Duration
 	var last *contract.QueueProgress
 	var received int64
-	var lastDownloadNotice time.Time
+	var downloadAt, lastDownloadNotice time.Time
+	var downloadPaused bool
 	noteDownload := func(now time.Time) bool {
 		if r.download == nil {
 			return false
@@ -571,11 +572,12 @@ func (c *Client) watch(ctx context.Context, r request) error {
 		if n <= received {
 			return false
 		}
-		progressAt, received, wait = now, n, c.period
-		if now.Sub(lastDownloadNotice) >= 5*time.Second {
-			c.say(fmt.Sprintf("myce: downloading %d of %d bytes", min(n, r.download.size), r.download.size))
+		downloadAt, progressAt, received, wait = now, now, n, c.period
+		if downloadPaused || now.Sub(lastDownloadNotice) >= 5*time.Second {
+			c.say("myce: downloading: " + r.download.amount(n))
 			lastDownloadNotice = now
 		}
+		downloadPaused = false
 		return true
 	}
 	for {
@@ -617,6 +619,10 @@ func (c *Client) watch(ctx context.Context, r request) error {
 		if waited := now.Sub(started) - r.hold; received == 0 && progressAt.Equal(now) && waited >= max(window, 2*said) && !strings.HasPrefix(r.path, "/api/workers/") {
 			said = waited
 			c.say(fmt.Sprintf("myce: no answer after %s, still waiting. The queue itself is working", waited.Round(time.Second)))
+		}
+		if idle := now.Sub(downloadAt); received > 0 && idle >= window && !downloadPaused {
+			c.say(fmt.Sprintf("myce: download stalled at %s (no new data for %s)", r.download.amount(received), idle.Round(time.Second)))
+			downloadPaused = true
 		}
 		quiet := now.Sub(progressAt)
 		if quiet >= window {
