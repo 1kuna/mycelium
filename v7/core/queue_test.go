@@ -6625,3 +6625,43 @@ func TestDarwinStorageFailureWithdrawsStartOffers(t *testing.T) {
 		})
 	}
 }
+
+func TestHostProfileReserveAboveCgroupCap(t *testing.T) {
+	e := newEnv(t)
+	c := contract.Checkin{Machine: "fixture", Session: "s", Inventory: &inventory, SupportsSharedHost: true,
+		Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 2, Fill: contract.Fill{Room: map[string]uint64{"ram": 4 << 30}},
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 32 << 30, FreeBytes: 28 << 30, SliceBytes: 4 << 30}}}}
+	if _, err := e.q.Checkin(e.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: c.Machine, Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: c.Machine, Action: "profile", InteractiveReserveGB: 12}); err != nil {
+		t.Fatal(err)
+	}
+	e.q.mu.Lock()
+	mv := e.q.machineView(e.q.machines[c.Machine], e.clock.Now(), nil)
+	e.q.mu.Unlock()
+	if got := mv.Sample.Pools[0].Ceiling(); got != 4<<30 {
+		t.Fatalf("host reserve changed the 4 GiB cgroup ceiling to %d", got)
+	}
+	c.Sample.Pools[0].ReserveBytes = 12 << 30
+	if _, err := e.q.Checkin(e.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: c.Machine, Off: false}); err != nil {
+		t.Fatal(err)
+	}
+	task := spec("true")
+	task.Class, task.Needs.MinHostMemoryGB = "production", 1
+	job := e.submit(task)
+	e.tick()
+	r, err := e.q.Checkin(e.ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if start := find(r, contract.ActStart); start == nil || start.Ref.Job != job.ID {
+		t.Fatalf("a larger host reserve stranded the empty cgroup: %+v", e.job(job.ID).Hold)
+	}
+}

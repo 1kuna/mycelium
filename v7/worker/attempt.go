@@ -1456,6 +1456,35 @@ func (w *worker) sharedHost(a *attempt) bool {
 	return a.launch.InteractiveReserveGB > 0 || w.cfg.Node.Role == "interactive"
 }
 
+// admissionSample carries the launch cap on the existing queue fields.
+func admissionSample(s contract.Sample) contract.Sample {
+	if s.ResourceWarning != "" {
+		s.MemoryStale = true
+		return s
+	}
+	limit := s.CgroupRAM
+	if limit == nil {
+		return s
+	}
+	s.Pools = slices.Clone(s.Pools)
+	for i := range s.Pools {
+		p := &s.Pools[i]
+		if p.Name == "ram" && (p.SliceBytes == 0 || limit.Capacity < p.SliceBytes) {
+			p.SliceBytes = limit.Capacity
+		}
+	}
+	s.Fill.Room = maps.Clone(s.Fill.Room)
+	if s.Fill.Room == nil {
+		s.Fill.Room = make(map[string]uint64, 1)
+	}
+	if previous, ok := s.Fill.Room["ram"]; ok {
+		s.Fill.Room["ram"] = min(previous, limit.Free)
+	} else {
+		s.Fill.Room["ram"] = limit.Free
+	}
+	return s
+}
+
 // Record calls this with custody on disk and the supervisor still suspended.
 // The grant already accounts for its own sample. A successor session starts
 // its sequence over, so its readings always supersede inherited grants.
@@ -1465,13 +1494,16 @@ func (w *worker) admitStart(a *attempt) error {
 	if w.attempts[a.ref] != a || a.launchCtx.Err() != nil {
 		return context.Canceled
 	}
+	if w.sample.ResourceWarning != "" {
+		return w.refuseRAMLocked(a, w.sample.ResourceWarning)
+	}
 	planned := a.launch.PlannedOn
 	// A prewarm can enter cleanup without advancing the sample sequence.
-	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDALocked(a) {
+	if w.sample.CgroupRAM == nil && w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDALocked(a) {
 		return nil
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
-	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
+	mv := w.memoryViewLocked(admissionSample(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB)))
 	if reason := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
 		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], w.ramEvidence(&mv))
 		return w.refuseRAMLocked(a, reason)

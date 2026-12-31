@@ -1202,6 +1202,11 @@ func roomChanged(a, b contract.Sample, scratch uint64, cores int) bool {
 	if (a.InputFetch == nil) != (b.InputFetch == nil) || a.InputFetch != nil && (a.InputFetch.Failed != b.InputFetch.Failed || a.InputFetch.Failure != b.InputFetch.Failure) {
 		return true
 	}
+	aRAM, aBound := a.Fill.Room["ram"]
+	bRAM, bBound := b.Fill.Room["ram"]
+	if aBound != bBound || aRAM>>30 != bRAM>>30 {
+		return true
+	}
 	aMeasured, bMeasured := a.MeasuredCPUs(cores), b.MeasuredCPUs(cores)
 	if a.LauncherPending != b.LauncherPending {
 		return true

@@ -713,3 +713,61 @@ func TestMissingRAMAtCheckin(t *testing.T) {
 		})
 	}
 }
+
+func TestUnreadableCgroupHoldsStartsAtNormalCadence(t *testing.T) {
+	h := newHarness(t)
+	const have = 40 * memoryGiB
+	const warning = "new starts held: could not read cgroup memory.current"
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: have, ReserveBytes: 12 * memoryGiB}}
+		s.CgroupRAM = &contract.CgroupRAM{Capacity: 8 * memoryGiB, Free: 8 * memoryGiB}
+	})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Expected["ram"] = 3 * memoryGiB
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	buildCtx, stopBuild := context.WithCancelCause(h.ctx)
+	defer stopBuild(nil)
+	h.w.mu.Lock()
+	h.w.preparations = map[string]*preparation{"fixture-build": {key: "fixture-build", ctx: buildCtx, cancel: stopBuild}}
+	h.w.mu.Unlock()
+	defer func() {
+		h.w.mu.Lock()
+		delete(h.w.preparations, "fixture-build")
+		h.w.mu.Unlock()
+	}()
+	h.prober.set(func(s *contract.Sample) {
+		s.CgroupRAM, s.ResourceWarning = nil, warning
+		s.Attempts = []contract.AttemptReading{ramReading(ref1, 2*memoryGiB)}
+	})
+	for range 3 {
+		h.clock.Advance(contract.MemoryPeriod)
+		h.cycle()
+		c := h.api.last()
+		p := c.Sample.Pools[0]
+		if !c.Sample.MemoryStale || c.Sample.ResourceWarning != warning || p.FreeBytes != have || p.AtReserve() || p.Pressure {
+			t.Fatalf("check-in did not isolate unknown cgroup room from physical RAM: %+v", c.Sample)
+		}
+		h.w.mu.Lock()
+		localStale, retry := h.w.sample.MemoryStale, h.w.reportFreshMemory
+		h.w.mu.Unlock()
+		if localStale || retry || len(h.w.retryMemory) != 0 {
+			t.Fatal("cgroup admission hold scheduled an immediate RAM retry")
+		}
+		if buildCtx.Err() != nil {
+			t.Fatalf("unreadable cgroup stopped a build: %v", context.Cause(buildCtx))
+		}
+		if term, kill, _ := h.runner.proc(0).state(); term != 0 || kill != 0 {
+			t.Fatalf("unreadable cgroup stopped a healthy job: term=%d kill=%d", term, kill)
+		}
+	}
+	h.prober.set(func(s *contract.Sample) {
+		s.CgroupRAM, s.ResourceWarning = &contract.CgroupRAM{Capacity: 8 * memoryGiB, Free: 6 * memoryGiB}, ""
+	})
+	h.clock.Advance(contract.MemoryPeriod)
+	h.cycle()
+	if s := h.api.last().Sample; s.MemoryStale || s.ResourceWarning != "" || s.Pools[0].Ceiling() != 8*memoryGiB || s.Fill.Room["ram"] != 6*memoryGiB {
+		t.Fatalf("next good reading did not clear the hold: %+v", s)
+	}
+}

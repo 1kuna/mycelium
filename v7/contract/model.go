@@ -98,6 +98,7 @@ type Inventory struct {
 	Kind         MachineKind       `json:"kind"`
 	Lanes        []ExecutionLane   `json:"lanes,omitempty"`
 	LogicalCPUs  int               `json:"logical_cpus"`
+	CPUQuota     float64           `json:"cpu_quota,omitempty"`
 	RAMBytes     uint64            `json:"ram_bytes"`
 	Devices      []Device          `json:"devices"`
 	Chassis      string            `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
@@ -471,8 +472,14 @@ type CPUInterval struct {
 	IdleFraction float64   `json:"idle_fraction"`
 }
 
+// CgroupRAM is an additional admission bound on the physical RAM pool.
+type CgroupRAM struct{ Capacity, Free uint64 }
+
 // Sample is one live reading, taken together.
 type Sample struct {
+	CgroupRAM       *CgroupRAM `json:"-"`
+	ResourceWarning string     `json:"resource_warning,omitempty"`
+
 	InputFetch     *InputFetch     `json:"input_fetch,omitempty"`
 	DiskAt         time.Time       `json:"disk_at,omitzero"`
 	DiskStale      bool            `json:"disk_stale,omitempty"`

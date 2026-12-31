@@ -59,6 +59,13 @@ A current sample without that attempt's footprint makes its compute room
 available. The attempt still owns its result and concurrency slots until
 settlement.
 
+On Linux cgroup v2, a worker also measures the group where it launches jobs
+and its visible parents. The queue applies the lowest configured RAM cap to the
+pool's ceiling and limits new grants to the smaller of host room after reserves
+and cgroup headroom. The headroom uses each limited group's own usage reading.
+The worker uses physical RAM for the owner's reserve and memory-stop rules.
+An unavailable cgroup reading holds new starts until the next good reading.
+
 ## Learning
 
 The first available evidence establishes the peak for each pool on a

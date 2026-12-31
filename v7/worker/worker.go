@@ -1921,6 +1921,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 		w.sample.Sequence++
 		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 		w.sample.MemoryStale = s.MemoryStale
+		w.sample.CgroupRAM, w.sample.ResourceWarning = s.CgroupRAM, s.ResourceWarning
 		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost && hasRAM(s) {
 			// A heartbeat can miss each fresh sample when the two loops
 			// run at the same cadence. Send the paired reading promptly.
@@ -1954,6 +1955,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if publish {
 		last := w.sample
 		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
+		s.CgroupRAM, s.ResourceWarning = last.CgroupRAM, last.ResourceWarning
 		if last.CPU != nil && last.CPU.AfterExit != nil && s.CPU != nil && last.CPU.AfterExit.At.After(s.CPU.At) {
 			reading := *s.CPU
 			reading.AfterExit = last.CPU.AfterExit
@@ -2268,6 +2270,7 @@ func (w *worker) checkin() contract.Checkin {
 		default:
 		}
 	}
+	c.Sample = admissionSample(c.Sample)
 	w.reportFreshHost = w.hostProbes != 0
 	if !w.sentInv {
 		inv := w.inventory

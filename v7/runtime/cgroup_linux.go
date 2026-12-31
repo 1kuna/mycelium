@@ -288,6 +288,74 @@ func ownCgroup() (string, error) {
 	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
 }
 
+// JobCgroup resolves the launch group without starting a jobs service.
+func JobCgroup(slice string) (group, unit string, err error) {
+	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); errors.Is(err, fs.ErrNotExist) {
+		return "", "", nil // this kernel does not expose cgroup v2
+	} else if err != nil {
+		return "", "", err
+	}
+	switch {
+	case slice == "" || isUnit(slice):
+		group, err = ownCgroup()
+		if isUnit(slice) {
+			unit = contract.JobsUnit(slice)
+			for part := group; within(cgroupRoot, part) && part != cgroupRoot; part = filepath.Dir(part) {
+				if filepath.Base(part) == slice {
+					return besideUnit(part), unit, nil
+				}
+			}
+			return group, "", err
+		}
+	case filepath.IsAbs(slice) && within(cgroupRoot, slice):
+		group = filepath.Clean(slice)
+	default:
+		group = filepath.Join(cgroupRoot, slice)
+	}
+	if err == nil && !within(cgroupRoot, group) {
+		err = errors.New("launch group is outside the cgroup mount")
+	}
+	if strings.HasSuffix(group, contract.JobsUnit("")) {
+		unit = filepath.Base(group)
+	}
+	return group, unit, err
+}
+
+// CgroupRoot is the last visible ancestor, including a private mount root.
+const CgroupRoot = cgroupRoot
+
+// JobUnitLimits asks the user manager for the settings that apply when a
+// missing jobs unit is started. It also accounts for the unit's drop-ins.
+func JobUnitLimits(unit string) map[string]string {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "--user", "show",
+		"--property=MemoryMax,CPUQuotaPerSecUSec,AllowedCPUs", "--", unit).Output()
+	if err != nil {
+		return nil
+	}
+	limits := make(map[string]string)
+	for line := range strings.Lines(string(out)) {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch name {
+		case "MemoryMax":
+			if value == "infinity" {
+				value = "max"
+			}
+			limits["memory.max"] = value
+		case "CPUQuotaPerSecUSec":
+			if value == "infinity" {
+				limits["cpu.max"] = "max 1000000"
+			} else if duration, err := time.ParseDuration(strings.ReplaceAll(strings.Join(strings.Fields(value), ""), "min", "m")); err == nil {
+				limits["cpu.max"] = strconv.FormatInt(duration.Microseconds(), 10) + " 1000000"
+			}
+		case "AllowedCPUs":
+			limits["cpuset.cpus.effective"] = strings.Join(strings.Fields(value), ",")
+		}
+	}
+	return limits
+}
+
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 // newCgroups makes launches take turns: the first may have to make the jobs

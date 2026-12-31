@@ -204,7 +204,10 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		}
 		return
 	}
-	ram := w.preparationRAM(w.sample)
+	if w.sample.ResourceWarning != "" {
+		return
+	}
+	ram := w.preparationRAM(admissionSample(w.sample))
 	if ram == 0 || report.WaitingForBuildRAM(w.sample, ram) {
 		return
 	}
