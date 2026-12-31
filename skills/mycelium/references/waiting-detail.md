@@ -21,6 +21,11 @@ verifies the copies that can stay. See the [storage reservation settings](https:
 `stall` in `myce status ID --json` and wait replies means a running command
 showed no sign of work for more than twice the longest finished run of the
 same project and job name, or `20/n` times it while only `n` runs are known.
+The threshold also covers at least two worker check-in allowances. That gives
+a minimum of 30 seconds at the normal check-in cadence and can be longer if
+recent check-ins were delayed. Compact `myce wait` exits 5 when only stalled
+jobs remain. Use `myce logs ID` to investigate or `myce wait --verbose ID` to
+keep waiting.
 Signs of work are disk and GPU activity, output, progress-file updates, saves,
 and CPU use above a twentieth of the command's own average, since hung
 processes often poll. It clears if the job works again. A job waiting on
@@ -29,8 +34,11 @@ pieces have.
 
 A job is never called stalled without a finished run to compare with, in the
 `interactive` class, or on a GPU whose activity the worker can't
-read (Metal, and CUDA through WSL). Give different commands different
-`--name` values so each is judged against its own history. `quiet_seconds` in job status still says
+read (Metal, and CUDA through WSL). Inline commands named after their
+executable and portable runs with the default `command` name skip stall
+history. Use an entry or give different workloads different `--name` values.
+Keep each name across revisions to reuse its history.
+`quiet_seconds` in job status still says
 how long a measured command has been silent. A hung job that keeps printing or
 computing isn't detected; put a time limit in the command if you know one.
 

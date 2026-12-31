@@ -138,9 +138,11 @@ product minus what the rulings retired.
 - **Stalls.** The worker reports how long each running command has shown no
   CPU, disk, GPU, output or save activity. The queue calls that a stall when
   it exceeds the longest accepted run of the same project and name times
-  `max(2, 20/n)`, where `n` is the number of those runs it retains. A stall
-  is derived on read, sends nothing and never stops a job. No accepted run,
-  the `interactive` class or an unmeasured GPU means no judgment.
+  `max(2, 20/n)`, where `n` is the number of those runs it retains. The
+  threshold is at least two worker check-in allowances, with a minimum based
+  on the idle check-in cadence. A stall is derived on read, sends nothing
+  and never stops a job. No accepted run, the `interactive` class or an
+  unmeasured GPU means no judgment.
 
 ### 2.3 Files, results and checkpoints
 

@@ -667,7 +667,7 @@ type waitIntervention struct {
 
 func (e *waitIntervention) Error() string {
 	if e.stalled > 0 {
-		return "Stalled jobs keep running until you stop them. Repeat the wait with the same IDs after you do.\n" +
+		return "Stalled jobs keep running.\n" +
 			strings.Join(e.details, "\n")
 	}
 	return "Action needed. Jobs continue or stay paused. After addressing the hold, repeat the wait with the same IDs. To drop a job instead: myce cancel JOB_ID\n" +
