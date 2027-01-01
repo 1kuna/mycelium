@@ -1520,6 +1520,7 @@ type JobView struct {
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
 	ResidentStage bool
+	LostOverRAM   bool   `json:",omitempty"` // keep other batch jobs off its unified GPU after a lost over-grant attempt
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
 

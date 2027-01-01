@@ -460,6 +460,7 @@ const (
 	roomCardRAM
 	roomCardBusy
 	roomCardExclusive
+	roomCardBatch
 	roomCards
 	roomCardSet
 	roomDisk
@@ -476,6 +477,7 @@ type roomReading struct {
 	growth contract.GrowthWait
 	owner  *job
 	card   *card
+	holder *hold
 }
 
 // fit says whether r has room once the work g marks has left.
@@ -982,7 +984,7 @@ func (m *machine) peers(c *card, g gone) int {
 }
 
 // cardRoom says whether r can use c beside what stays on it.
-func (m *machine) cardRoom(c *card, r *route, g gone) roomLimit {
+func (m *machine) cardRoom(c *card, r *route, g gone) (roomLimit, *hold) {
 	peers, risk, customers, serves := 0, r.run, r.j.v.Class == "production", false
 	for _, h := range m.holds {
 		if !slices.Contains(h.devs, c.d.ID) || g != nil && g(h) {
@@ -992,48 +994,57 @@ func (m *machine) cardRoom(c *card, r *route, g gone) roomLimit {
 		customers = customers || h.a != nil && h.a.Class == "production" || h.j != nil && h.j.v.Class == "production"
 		serves = serves || h.serves()
 		peers++
+		if c.d.Unified && r.waitsForBatch(h) {
+			return roomCardBatch, h
+		}
 		if !contract.SharesDevice(h.whole, r.whole) {
-			return roomCardExclusive
+			return roomCardExclusive, nil
 		}
 		if h.r != nil && !h.r.sharesWell() {
-			return roomCardBusy
+			return roomCardBusy, nil
 		}
 	}
 	if peers > 0 {
 		if r.guessed && (c.d.Platform == "xpu" || serves && c.pool != nil) {
-			return roomCardBusy // one that runs out of memory there can take the others with it
+			return roomCardBusy, nil // one that runs out of memory there can take the others with it
 		}
 		// A fault takes everything on the card with it, so sharing has to
 		// gain more than that loses. Production shares until a shared run has
 		// faulted more than runs alone do, and then waits for proof.
 		s := r.est.Sharing
 		if customers && s.Loss() > 0 && !s.Safe() || s.Loss()*float64(risk) >= float64(r.run) && s.Loss() > 0 {
-			return roomCardBusy
+			return roomCardBusy, nil
 		}
 		if c.full || !r.sharesWell() {
-			return roomCardBusy
+			return roomCardBusy, nil
 		}
 		if c.d.UnifiedCUDA() && m.atOnce(r, g) < r.ram {
-			return roomCUDALaunch
+			return roomCUDALaunch, nil
 		}
 	}
 	if c.pool == nil {
 		if c.d.Unified {
-			return roomFits
+			return roomFits, nil
 		}
-		return roomCards
+		return roomCards, nil
 	}
 	free := m.freeFor(r, c.d.ID, g)
 	if r.rest { // nothing says how much it needs: it gets a card to itself until measured
 		if peers == 0 && free >= max(1, r.leastCard) {
-			return roomFits
+			return roomFits, nil
 		}
-		return roomCards
+		return roomCards, nil
 	}
 	if free < r.card {
-		return roomCardRAM
+		return roomCardRAM, nil
 	}
-	return roomFits
+	return roomFits, nil
+}
+
+// waitsForBatch applies on a shared card after one job lost its worker
+// while over its RAM grant. Either batch job can have the recorded loss.
+func (r *route) waitsForBatch(h *hold) bool {
+	return h.j != nil && (r.j.v.LostOverRAM || h.j.v.LostOverRAM) && !serves(r.j.v) && !serves(h.j.v)
 }
 
 // sharesWell is false once measured runs show that two at a time on one card
@@ -1055,11 +1066,15 @@ func (m *machine) chooseCards(r *route, g gone, reading *roomReading) ([]string,
 	var fits []choice
 	var limit roomLimit
 	var failed *card
+	var batch *hold
 	for _, c := range r.cards {
 		if c.off != "" {
 			continue
 		}
-		need := m.cardRoom(c, r, g)
+		need, holder := m.cardRoom(c, r, g)
+		if batch == nil {
+			batch = holder
+		}
 		if need == roomFits {
 			wanted := slices.ContainsFunc(m.claims, func(cl *claim) bool { return slices.Contains(cl.devs, c.d.ID) })
 			var at time.Time
@@ -1077,6 +1092,12 @@ func (m *machine) chooseCards(r *route, g gone, reading *roomReading) ([]string,
 		}
 	}
 	if len(fits) < r.width {
+		if batch != nil {
+			if reading != nil {
+				reading.holder = batch
+			}
+			return nil, roomCardBatch
+		}
 		if limit == roomFits || r.width > 1 {
 			limit = roomCards
 		}

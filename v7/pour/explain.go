@@ -76,6 +76,7 @@ func (p *pass) whyNot(r *route) contract.Reason {
 }
 
 const roomRecheck = "wait for the queue to check for room again"
+const roomBatchWait = "unified_gpu_batch"
 
 // waitsForRoom reports the first failed start check on the chosen route.
 func (p *pass) waitsForRoom(r *route) contract.Reason {
@@ -92,6 +93,9 @@ func (p *pass) waitsForRoom(r *route) contract.Reason {
 	x := p.reason(code, r.m.v.ID, nil, detail)
 	x.Next = roomRecheck
 	x.Wait = evidence
+	if limit == roomCardBatch {
+		x.Clears = "job " + reading.holder.id() + " leaves the GPU"
+	}
 	if limit == roomPriorRAM {
 		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
 	}
@@ -118,7 +122,7 @@ func nameReservation(why contract.Reason, m *machine) contract.Reason {
 }
 
 func (p *pass) forecastRoom(why contract.Reason, opening *claim) contract.Reason {
-	why.By = p.roomDeadline(opening)
+	why.By = p.roomDeadline(opening, why.Wait.Kind == roomBatchWait)
 	if why.Code == contract.ReasonWaitingForRoom && why.Next == roomRecheck {
 		why.Next = says[why.Code][1]
 	}
@@ -130,13 +134,17 @@ func (p *pass) forecastRoom(why contract.Reason, opening *claim) contract.Reason
 
 // A reservation keeps a turn even when there is no timed departure that
 // would make it fit. Only advertise an opening based on running work.
-func (p *pass) roomDeadline(opening *claim) *time.Time {
+func (p *pass) roomDeadline(opening *claim, knownDeparture bool) *time.Time {
 	r, at := opening.r, opening.at
 	if !at.After(p.now) || r.startGate() != roomFits {
 		return nil
 	}
 	ends := func(h *hold) bool {
-		return h.a != nil && !h.a.Exited && !h.a.Launching && h.end.After(p.now) && !h.end.After(at)
+		if h.a == nil || h.a.Exited || h.a.Launching || !h.end.After(p.now) || h.end.After(at) {
+			return false
+		}
+		return !knownDeparture || h.leaves || !h.sure.IsZero() && !h.sure.After(at) ||
+			h.r != nil && h.r.known && h.r.run > p.now.Sub(h.start)
 	}
 	if !slices.ContainsFunc(r.m.holds, func(h *hold) bool { return ends(h) && h.end.Equal(at) }) {
 		return nil
@@ -251,6 +259,9 @@ func (p *pass) explainRoom(r *route, c choice, limit roomLimit, reading roomRead
 		} else {
 			detail, kind = "a running attempt has exclusive use of the "+platform+" device", "device_in_use"
 		}
+	case roomCardBatch:
+		detail = "waiting for job " + reading.holder.id() + " to end because these jobs cannot share the unified GPU"
+		kind = roomBatchWait
 	case roomCardBusy, roomCards:
 		switch {
 		case r.whole:

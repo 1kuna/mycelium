@@ -114,7 +114,7 @@ func (p *pass) place(j *job) {
 				}
 			}
 		} else {
-			why.By = p.roomDeadline(c)
+			why.By = p.roomDeadline(c, false)
 		}
 		p.out.Reasons[v.ID] = why
 		if c.forecast {
@@ -323,7 +323,7 @@ func (p *pass) shape(j *job) string {
 func (j *job) shaped() string {
 	v := j.v
 	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" ||
-		v.Running != nil || v.Replica || v.ResidentStage || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" || v.TranslationBlocker != "" {
+		v.Running != nil || v.Replica || v.ResidentStage || v.LostOverRAM || v.VerifiedOnly || v.NoGPUServer || v.Recheck || v.Extension != "" || v.TranslationBlocker != "" {
 		return v.ID
 	}
 	var b strings.Builder
