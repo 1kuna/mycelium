@@ -2,7 +2,7 @@
 
 ## Private data
 
-For customer or private work, set `advanced: {worker_data: ephemeral}` in the entry or job file. After settlement the worker deletes that non-resumable attempt's private files. In a job file use `run: {command: [python3, analyze.py]}` and `inputs: {analyze.py: analyze.py}`. Check it with `myce spec check --resolve --files-from . job.yaml`, then use `myce submit --files-from . job.yaml` to get the ID.
+For customer or private work, set `advanced: {worker_data: ephemeral}` in the entry or job file. This keeps Linux work on native workers. After settlement the worker deletes that non-resumable attempt's private files. In a job file use `run: {command: [python3, analyze.py]}` and `inputs: {analyze.py: analyze.py}`. Check it with `myce spec check --resolve --files-from . job.yaml`, then use `myce submit --files-from . job.yaml` to get the ID.
 
 Use `myce status ID --history` to identify every attempt, and `myce status ID --json` for the proof. Each attempt needs an entry under `worker_data_deletions` with `verified: true` and the scopes in `removed`. Until every attempt has one, treat it as not deleted. The queue keeps its usual copies, and the worker can keep allowed caches. [What gets deleted](https://github.com/1kuna/mycelium/blob/main/docs/files.md#ephemeral-worker-data)
 
