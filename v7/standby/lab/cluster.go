@@ -406,7 +406,7 @@ func (c *cluster) heal() {
 // slowTakeover cuts the leader and keeps it down until a standby can serve.
 // Both survivors have the same limited flush rate. The writers use those same
 // simulated disks and keep flushing until the new leader is up.
-func (c *cluster) slowTakeover(lead, a, b *machine, busy bool) {
+func (c *cluster) slowTakeover(l *load, lead, a, b *machine, busy bool) {
 	stop := make(chan struct{})
 	var writers sync.WaitGroup
 	for _, m := range []*machine{a, b} {
@@ -442,8 +442,11 @@ func (c *cluster) slowTakeover(lead, a, b *machine, busy bool) {
 	}
 	start := time.Now()
 	lead.cut()
-	c.serving()
-	log.Printf("survivor served with the old leader off after %s", time.Since(start).Round(time.Millisecond))
+	if !l.awaitSubmissions(2 * time.Minute) {
+		c.tell()
+		log.Fatal("WRONG no submissions confirmed with the old leader off")
+	}
+	log.Printf("survivor confirmed submissions with the old leader off after %s", time.Since(start).Round(time.Millisecond))
 	close(stop)
 	writers.Wait()
 	for _, m := range []*machine{a, b} {
@@ -763,8 +766,8 @@ func cuts(fs *flag.FlagSet, args []string) error {
 	if *only != "" {
 		if !*alone {
 			faults = append(faults,
-				fault{"slow-takeover", func(lead, a, b *machine) { c.slowTakeover(lead, a, b, false) }},
-				fault{"busy-takeover", func(lead, a, b *machine) { c.slowTakeover(lead, a, b, true) }})
+				fault{"slow-takeover", func(lead, a, b *machine) { c.slowTakeover(l, lead, a, b, false) }},
+				fault{"busy-takeover", func(lead, a, b *machine) { c.slowTakeover(l, lead, a, b, true) }})
 		}
 		faults = slices.DeleteFunc(faults, func(f fault) bool { return !slices.Contains(strings.Split(*only, ","), f.name) })
 	}
@@ -784,20 +787,9 @@ func cuts(fs *flag.FlagSet, args []string) error {
 		l.reset()
 		f.do(lead, others[0], others[1])
 		// Confirmed work must flow again before the next fault.
-		l.mu.Lock()
-		n := len(l.jobs)
-		l.mu.Unlock()
-		for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
-			l.mu.Lock()
-			more := len(l.jobs) > n+3
-			l.mu.Unlock()
-			if more {
-				break
-			}
-			if time.Since(start) > 2*time.Minute {
-				c.tell()
-				log.Fatalf("WRONG round %d %s: nothing confirmed for two minutes", i+1, f.name)
-			}
+		if !l.awaitSubmissions(2 * time.Minute) {
+			c.tell()
+			log.Fatalf("WRONG round %d %s: nothing confirmed for two minutes", i+1, f.name)
 		}
 		pause(300, 3000)
 		jobs, results := l.check()
