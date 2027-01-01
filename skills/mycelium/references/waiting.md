@@ -6,3 +6,11 @@
 - **Cancel, pause or change priority:** `myce cancel`, `myce pause` and `myce priority`. `--help` shows what each needs.
 
 To wake a T3 thread on job completion, [set up a completion receiver](../t3-binding.md).
+
+
+## Host maintenance
+
+`myce host status HOST` lists what the worker is waiting for in
+`waiting_for`. A quiescent host can still report `disk_cleanup` for released
+attempts. The worker retries, and `myce health` shows failures that persist
+for an hour.

@@ -119,3 +119,6 @@ func (w *watched) ReadDir(name string) ([]fs.DirEntry, error) {
 	}
 	return es, err
 }
+
+// OwnerUID returns the numeric owner of the file, or -1 when unavailable.
+func OwnerUID(st fs.FileInfo) int { return owner(st) }

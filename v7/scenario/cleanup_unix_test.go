@@ -178,8 +178,20 @@ func TestHostSettlesWithPrivateDeletionPending(t *testing.T) {
 	if _, err := os.Stat(root); err != nil {
 		t.Fatalf("blocked attempt directory: %v", err)
 	}
+	if len(st.DiskCleanup) != 1 || st.DiskCleanup[0].Ref.Job != j.ID ||
+		!strings.Contains(st.DiskCleanup[0].Reason, "Owner UID") || st.DiskCleanup[0].Next == "" {
+		t.Errorf("host status is missing the folder owner or next step: %+v", st.DiskCleanup)
+	}
+	if job := l.job(j.ID); job.WorkerDataPending[1] != host || job.WorkerDataDeletions[1].Verified {
+		t.Fatalf("expected private deletion to remain pending: pending=%v deleted=%v", job.WorkerDataPending, job.WorkerDataDeletions)
+	}
+	// A worker restart is allowed here. The pending deletion survives it.
+	l.stopWorker(host)
+	blocked.Store(false)
+	l.startWorker(host)
+	l.eventually("worker resumes blocked deletion after restart", blocked.Load)
 	if l.job(j.ID).WorkerDataDeletions[1].Verified {
-		t.Fatal("queue verified deletion while the attempt directory still exists")
+		t.Fatal("restarted worker verified deletion while the attempt directory still exists")
 	}
 	if err := os.Chmod(parent, 0700); err != nil {
 		t.Fatal(err)

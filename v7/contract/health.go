@@ -436,6 +436,7 @@ type MachineHealth struct {
 	Leftover *BuildCleanupHold `json:"leftover,omitempty"` // a stopped setup it is still clearing
 	OOMD     string            `json:"oomd,omitempty"`     // see Inventory
 
+	DiskCleanup         []DiskCleanupHold    `json:"disk_cleanup,omitempty"`
 	UnconfirmedReleases []UnconfirmedRelease `json:"unconfirmed_releases,omitempty"`
 }
 

@@ -229,6 +229,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 				fmt.Fprintf(&text, "  Release unconfirmed for attempt %s/%d on %s after %s. Check this worker's log for custody or check-in errors.\n",
 					hold.Ref.Job, hold.Ref.Attempt, strings.Join(hold.Devices, ", "), report.Now.Sub(hold.Since).Round(time.Second))
 			}
+			for _, hold := range m.DiskCleanup {
+				fmt.Fprintf(&text, "  Disk cleanup pending for attempt %s/%d. %s %s\n", hold.Ref.Job, hold.Ref.Attempt, hold.Reason, hold.Next)
+			}
 			if l := m.Leftover; l != nil {
 				fmt.Fprintf(&text, "  Clearing a stopped environment setup: %s.", l.Cause.Reason)
 				if l.Next != "" {

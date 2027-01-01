@@ -1538,7 +1538,9 @@ go build -o myce ./v7/cmd
 Find the worker's ID with `myce status --sections machines`. Run
 `myce host off HOST --wait --timeout 30m` with that ID. Wait for
 `"quiescent": true` before stopping the worker. If the wait times out, check
-`myce host status HOST`.
+`myce host status HOST` for `waiting_for`. A quiescent host can still
+report `disk_cleanup` for released attempts. The worker keeps retrying,
+and `myce health` shows cleanup failures that persist for an hour.
 
 Stop the drained worker with `systemctl --user stop myce-worker.service` on
 Linux or `launchctl bootout "gui/$(id -u)/local.mycelium.worker"` on macOS.
@@ -2460,8 +2462,8 @@ myce host on HOST
 
 Let attempts finish naturally. A timeout leaves maintenance in force.
 Resume the wait with `myce host status HOST --wait --timeout 30m`. The queue
-requires a fresh, quiescent worker, including cleanup and any outstanding
-environment build offer. Check `interactive_reserve_gb` before resuming
+requires a fresh, quiescent worker and completed disk cleanup before
+switching the retention profile. Check `interactive_reserve_gb` before resuming
 lending. To remove the override, use `myce host profile HOST --shared=false`
 in the same sequence. The installed role and slice still apply.
 
