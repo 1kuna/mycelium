@@ -1353,9 +1353,6 @@ func TestFleetCredentialsUnreadable(t *testing.T) {
 	}
 }
 
-// Sidecars start first, are ready before main, share their ports through the
-// environment, and stop after main. The command's start is when main began,
-// after the sidecar was ready, not when the tree did (round-9 B5).
 // The launcher forwards TERM to its detached rank. A second TERM after
 // the rank restores its default handler would interrupt the save.
 func TestXPUStopLetsLauncherForwardTERM(t *testing.T) {
@@ -1402,8 +1399,42 @@ exec perl -e 'use POSIX;
 	}
 }
 
+func TestXPUTermRetriesWhenGroupSignalWasNotDelivered(t *testing.T) {
+	for _, first := range []syscall.Errno{syscall.EINTR, syscall.ESRCH} {
+		t.Run(first.Error(), func(t *testing.T) {
+			member := launchMember{cmd: &exec.Cmd{Process: &os.Process{Pid: 101}}}
+			calls := 0
+			send := func(pid int, sig syscall.Signal) error {
+				if pid != -101 || sig != syscall.SIGTERM {
+					t.Fatalf("signal %v to %d", sig, pid)
+				}
+				calls++
+				if calls == 1 {
+					return first
+				}
+				return nil
+			}
+			wantErr := error(first)
+			if first == syscall.ESRCH {
+				wantErr = nil
+			}
+			if err := member.signalGroup(syscall.SIGTERM, true, send); err != wantErr {
+				t.Fatalf("first send = %v, want %v", err, wantErr)
+			}
+			for range 2 {
+				if err := member.signalGroup(syscall.SIGTERM, true, send); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if calls != 2 {
+				t.Fatalf("delivery attempts = %d, want 2", calls)
+			}
+		})
+	}
+}
+
 func TestXPUStopSignalsEachGroupOnce(t *testing.T) {
-	for _, mode := range []string{"stop", "repeat", "ordinary exit"} {
+	for _, mode := range []string{"stop", "repeat", "ordinary exit", "sidecar failure"} {
 		t.Run(mode, func(t *testing.T) {
 			s := spec(t, `
 trap 'echo TERM >> main-signals' TERM
@@ -1418,6 +1449,10 @@ touch sidecar-ready
 while [ ! -f finish-sidecar ]; do sleep .02; done
 touch sidecar-exited-cleanly
 `}}}
+			if mode == "sidecar failure" {
+				s.Sidecars = append(s.Sidecars, contract.Sidecar{Name: "fails", Command: []string{"/bin/sh", "-c",
+					"while [ ! -f fail-sidecar ]; do sleep .02; done; exit 3"}})
+			}
 			touch := func(name string) {
 				t.Helper()
 				if err := os.WriteFile(filepath.Join(s.Dirs.Work, name), nil, 0o600); err != nil {
@@ -1431,7 +1466,7 @@ touch sidecar-exited-cleanly
 					return err == nil
 				})
 			}
-			p := start(t, New(Config{}), s)
+			p := start(t, New(Config{Slice: testSlice()}), s)
 			t.Cleanup(func() {
 				touch("finish-main")
 				touch("finish-sidecar")
@@ -1439,7 +1474,15 @@ touch sidecar-exited-cleanly
 			await("main-ready")
 			await("sidecar-ready")
 
-			if mode != "ordinary exit" {
+			switch mode {
+			case "ordinary exit":
+			case "sidecar failure":
+				touch("fail-sidecar")
+				await("main-signals")
+				if _, err := os.Stat(filepath.Join(s.Dirs.Work, "sidecar-signals")); !os.IsNotExist(err) {
+					t.Fatalf("surviving sidecar signalled before main exited: %v", err)
+				}
+			default:
 				if err := p.Terminate(); err != nil {
 					t.Fatal(err)
 				}
@@ -1485,6 +1528,9 @@ touch sidecar-exited-cleanly
 	}
 }
 
+// Sidecars start first, are ready before main, share their ports through the
+// environment, and stop after main. The command's start is when main began,
+// after the sidecar was ready, not when the tree did (round-9 B5).
 func TestSidecarReadiness(t *testing.T) {
 	var logs logBuf
 	s := spec(t, `test -n "$MYCE_SIDECAR_WEB_PORT" && curl -sf "$MYCE_SIDECAR_WEB_URL/x" && echo " main-ok"`)

@@ -191,7 +191,7 @@ func healthOf(v contract.View, project string, from, through time.Time) contract
 				switch {
 				case a.UnconfirmedCustody:
 					since = a.CustodyInactiveAt
-				case a.Stopping && !a.Exited && !a.Launching && !v.At.Before(a.ReleaseBy) && slices.ContainsFunc(a.Devices, func(id string) bool {
+				case a.Stopping && !a.Exited && !a.Launching && !a.ReleaseBy.IsZero() && !v.At.Before(a.ReleaseBy) && slices.ContainsFunc(a.Devices, func(id string) bool {
 					return strings.HasPrefix(id, "xpu:")
 				}):
 					since = a.StopAt

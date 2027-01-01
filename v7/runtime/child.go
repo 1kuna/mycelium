@@ -777,12 +777,23 @@ func (r *launchMember) observeAsync() {
 }
 
 func (r *launchMember) signal(sig syscall.Signal) error {
+	return r.signalGroup(sig, false, syscall.Kill)
+}
+
+func (r *launchMember) signalGroup(sig syscall.Signal, once bool, send func(int, syscall.Signal) error) error {
+	if once && r.termSent {
+		return nil
+	}
 	if r.cmd.ProcessState != nil {
 		return custodyError(errors.New("member group leader was already reaped"))
 	}
 	pgid := r.cmd.Process.Pid
-	err := syscall.Kill(-pgid, sig)
+	err := send(-pgid, sig)
+	if err == nil && once {
+		r.termSent = true
+	}
 	if err != nil && launchGroupGone(pgid, err) {
+		// The group is gone. There was no signal delivery to remember.
 		return nil
 	}
 	if err == syscall.EPERM && r.done != nil && launchGroupExiting(pgid) {
@@ -918,13 +929,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	}
 	cooperative := p.hasDevice("xpu")
 	send := func(r *launchMember, sig syscall.Signal) {
-		if cooperative && sig == syscall.SIGTERM {
-			if r.termSent {
-				return
-			}
-			r.termSent = true
-		}
-		controlErr = errors.Join(controlErr, r.signal(sig))
+		controlErr = errors.Join(controlErr, r.signalGroup(sig, cooperative && sig == syscall.SIGTERM, syscall.Kill))
 	}
 	stopAll := func(sig syscall.Signal) {
 		for _, r := range started {

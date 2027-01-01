@@ -164,13 +164,12 @@ func TestHealthReportsUnconfirmedCardReleaseWithoutWaitingJobs(t *testing.T) {
 		Ref: contract.AttemptRef{Job: "stopping", Attempt: 1}, Devices: []string{"xpu:1"},
 		Stopping: true, StopAt: aged.CustodyInactiveAt.Add(-time.Second), ReleaseBy: t0.Add(-time.Second),
 	}
-	exited, inGrace, recentStop, cudaStop := stopping, stopping, stopping, stopping
+	exited, recentStop, cudaStop := stopping, stopping, stopping
 	exited.Exited = true
-	inGrace.ReleaseBy = t0.Add(time.Second)
 	recentStop.StopAt = t0.Add(-time.Second)
 	cudaStop.Devices = []string{"cuda:0"}
 	v := contract.View{At: t0, Machines: []contract.MachineView{{
-		ID: "m1", Running: []contract.RunningAttempt{aged, recent, cpu, related, stopping, exited, inGrace, recentStop, cudaStop},
+		ID: "m1", Running: []contract.RunningAttempt{aged, recent, cpu, related, stopping, exited, recentStop, cudaStop},
 	}}}
 	health := healthOf(v, "", v.At.Add(-contract.HealthWindow), v.At)
 	want := []contract.UnconfirmedRelease{
@@ -185,6 +184,24 @@ func TestHealthReportsUnconfirmedCardReleaseWithoutWaitingJobs(t *testing.T) {
 	}
 	if alerts := Alerts(v); len(alerts) != 0 {
 		t.Fatalf("a release line produced a machine alert: %+v", alerts)
+	}
+}
+
+func TestHealthWaitsForIntelCardSavingWindow(t *testing.T) {
+	attempt := contract.RunningAttempt{
+		Ref: contract.AttemptRef{Job: "saving", Attempt: 1}, Devices: []string{"xpu:0"},
+		Stopping: true, StopAt: t0.Add(-2 * contract.MachineLossGrace),
+	}
+	v := contract.View{At: t0, Machines: []contract.MachineView{{
+		ID: "m1", Running: []contract.RunningAttempt{attempt},
+	}}}
+	for _, deadline := range []time.Time{{}, t0.Add(time.Second), t0.Add(-time.Second)} {
+		v.Machines[0].Running[0].ReleaseBy = deadline
+		report := healthOf(v, "", t0.Add(-contract.HealthWindow), t0)
+		got := report.Machines[0].UnconfirmedReleases
+		if want := !deadline.IsZero() && deadline.Before(t0); (len(got) == 1) != want {
+			t.Fatalf("release forecast %v: got %+v, want stuck line = %v", deadline, got, want)
+		}
 	}
 }
 
