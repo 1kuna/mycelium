@@ -341,6 +341,7 @@ Options:`)
 		}
 	}
 	if *portable {
+		opts.portable = true
 		o.Inputs = inputs
 		if !isSet(f, "project") {
 			*project = ""
@@ -451,7 +452,7 @@ Options:`)
 	if *key != "" {
 		freshKey = "a new --key"
 	}
-	submissionNotice(s.err, job, spec, freshKey)
+	submissionNotice(ctx, s.err, job, spec, freshKey, false)
 	if !*idOnly && !*summary {
 		printHostHold(s.err, job)
 	}
@@ -491,6 +492,7 @@ type entryOptions struct {
 	github                   *githubReport
 	target, out              string
 	waiting, idOnly, summary bool
+	portable                 bool
 	uploads                  map[string]string
 }
 
@@ -633,7 +635,7 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, unlock func(), opts entryOptions, uploads map[string]string, job contract.Job) error {
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
-	submissionNotice(s.err, job, sub.Spec, "a new --key")
+	submissionNotice(ctx, s.err, job, sub.Spec, "a new --key", opts.portable)
 	r := entryRunReply{PieceHolds: job.PieceHolds, Hold: job.Hold, Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
@@ -677,9 +679,23 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	return follow(ctx, s, c, job, sub.Spec, true, opts.summary, opts.out, opts.github)
 }
 
-func submissionNotice(out io.Writer, job contract.Job, submitted contract.Spec, freshKey string) {
+func submissionNotice(ctx context.Context, out io.Writer, job contract.Job, submitted contract.Spec, freshKey string, portable bool) {
 	if p := job.Portability; !job.State.Terminal() && p != nil && len(p.MissingTools) != 0 {
 		fmt.Fprintf(out, "No eligible worker yet. Otherwise matching workers report missing required tools on PATH (%s). The job will wait for a compatible worker.\n", strings.Join(p.MissingTools, ", "))
+		if author.CanSupplyTools(ctx, submitted, p.MissingTools) {
+			if portable {
+				fmt.Fprintf(out, "To supply them for a portable command, omit --lock none and add %s.\n", toolDeclaration(p.MissingTools))
+			} else {
+				packages := make([]string, 0, len(p.MissingTools))
+				for _, tool := range p.MissingTools {
+					if pkg := author.ToolPackage(tool); !slices.Contains(packages, pkg) {
+						packages = append(packages, pkg)
+					}
+				}
+				fmt.Fprintf(out, "To use managed copies, run pixi init --platform linux-64 --platform linux-aarch64 --platform osx-arm64 && pixi add --no-install %s. Set environment: {lock_file: pixi.lock} and remove %s from needs.tools.\n",
+					shellWords(packages), strings.Join(p.MissingTools, ", "))
+			}
+		}
 	}
 	if gpu := submitted.Needs.GPU; gpu != nil && len(gpu.Devices) == 1 && submitted.RequirementReasons["device"] == "" {
 		device := cmpOr(gpu.Devices[0], "DEVICE_ID")

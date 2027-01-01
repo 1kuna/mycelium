@@ -508,7 +508,8 @@ func TestSuiteTools(t *testing.T) {
 	if err := os.Rename(filepath.Join(bin, "pixi-ok"), filepath.Join(bin, "pixi")); err != nil {
 		t.Fatal(err)
 	}
-	// Lockless runs and saved entries can use supplied tools too.
+	// Workers have no launchers, so --lock none and a saved entry get one too.
+	// Any other tool stays the worker's own.
 	bare, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
 	t.Run("portable declared tools", func(t *testing.T) {
 		t.Chdir(bare)
@@ -535,19 +536,6 @@ func TestSuiteTools(t *testing.T) {
 		}
 		if !slices.Equal(supplied.Inferred.Supplied, []string{"jq 1.7"}) || !slices.Equal(supplied.Inferred.Supplied, declared.Inferred.Supplied) {
 			t.Fatalf("command supplied %v, declaration supplied %v", supplied.Inferred.Supplied, declared.Inferred.Supplied)
-		}
-	})
-	t.Run("lockless portable command supplies independently declared tools", func(t *testing.T) {
-		t.Chdir(bare)
-		sub, _, err := Portable(t.Context(), PortableOptions{
-			Command: []string{"sh", "-c", "true"}, Lock: "none", Project: "p", Resolve: true,
-			Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"uv", "xcodebuild"}}},
-		}, contract.Overrides{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if sub.Spec.Environment.LockFile != "pixi.lock" || slices.Contains(sub.Spec.Needs.Tools, "uv") || !slices.Contains(sub.Spec.Needs.Tools, "xcodebuild") {
-			t.Fatalf("lock: %q, host tools: %v", sub.Spec.Environment.LockFile, sub.Spec.Needs.Tools)
 		}
 	})
 	for _, tc := range []struct{ name, solver, command string }{
@@ -592,33 +580,49 @@ func TestSuiteTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"uv run a.py", "ffmpeg -version"} {
-		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(command), nil, "none", "none", "")
-		if err != nil || len(s.supplied) != 0 || s.note != "" {
-			t.Fatalf("--lock none %s: %+v %v", command, s, err)
+	for _, tc := range []struct{ command, supplied string }{{"uv run a.py", "uv 0.9"}, {"ffmpeg -version", ""}} {
+		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "", "")
+		if err != nil || strings.Join(s.supplied, ",") != tc.supplied || s.note != "" {
+			t.Fatalf("--lock none %s: %+v %v", tc.command, s, err)
 		}
 	}
-	e := contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "-c", "true"}}, Needs: contract.ResourceNeeds{Tools: []string{"uv", "ffmpeg", "xcodebuild"}}}
-	if err := supplyTools(ctx, &e, bare, contract.Overrides{}); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"xcodebuild"}) {
+	t.Run("worker tool requirements keep the saved recipe", func(t *testing.T) {
+		t.Chdir(bare)
+		const adapter = "worker-tools.yaml"
+		writeFiles(t, bare, map[string]string{adapter: "project: fixture\nentries:\n  check:\n    run: {command: [sh, -c, 'true']}\n    needs: {tools: [ffmpeg, python3]}\n    targets: [{os: linux, arch: amd64}, {os: windows, arch: amd64}]\n"})
+		preview, err := PreviewEntry(ctx, adapter, "check", contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, _ := freezeEntry(t, adapter, "check", contract.Overrides{})
+		if sub.Spec.Environment.LockFile != "" || !slices.Equal(sub.Spec.Needs.Tools, []string{"ffmpeg", "python3"}) ||
+			!slices.Equal(sub.Spec.Targets, []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "windows", Arch: "amd64"}}) ||
+			sub.Spec.SubmissionKey == "" || sub.Spec.SubmissionKey != preview.Spec.SubmissionKey {
+			t.Fatalf("unexpected saved recipe: %+v", sub.Spec)
+		}
+		cmd, _, err := Portable(ctx, PortableOptions{Command: []string{"sh", "-c", "true"}, Lock: "none", Project: "fixture", Resolve: true,
+			Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: []string{"ffmpeg", "python3"}}}}, contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cmd.Spec.Environment.LockFile != "" || !slices.Contains(cmd.Spec.Needs.Tools, "ffmpeg") || !slices.Contains(cmd.Spec.Needs.Tools, "python3") {
+			t.Fatalf("unexpected lockless recipe: %+v", cmd.Spec)
+		}
+	})
+	e := contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "-c", "uv run a.py"}}, Needs: contract.ResourceNeeds{Tools: []string{"uv", "ffmpeg"}}}
+	if err := supplyTools(ctx, &e, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)
-	}
-	for _, tc := range []struct{ class, system string }{{"production", ""}, {"experiment", "darwin/amd64"}} {
-		e = contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "-c", "true"}}, Needs: contract.ResourceNeeds{Tools: []string{"ffmpeg"}}}
-		if err := supplyTools(ctx, &e, bare, contract.Overrides{Class: &tc.class, OS: tc.system}); err != nil ||
-			e.Environment.LockFile != "" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
-			t.Fatalf("entry (%+v): %+v %v", tc, e, err)
-		}
 	}
 	// An entry's own folder decides, for the script it names and for versions.
 	sub, _ := checkout(t, map[string]string{".nvmrc": "24\n", "web/.nvmrc": "26\n", "web/test.sh": "npm test\n"})
 	e = contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "test.sh"}, Workdir: "web"}}
-	if err := supplyTools(ctx, &e, sub, contract.Overrides{}); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), ">=26") {
+	if err := supplyTools(ctx, &e, sub); err != nil || !strings.Contains(string(e.Environment.Files["pixi.toml"]), ">=26") {
 		t.Fatalf("entry in a folder: %s %v", e.Environment.Files["pixi.toml"], err)
 	}
 	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
 		t.Chdir(bare)
 		const adapter = "adapter.yaml"
-		writeFiles(t, bare, map[string]string{adapter: "project: fixture\nentries:\n  check:\n    run: {command: [sh, -c, 'true']}\n    needs: {tools: [uv, xcodebuild]}\n"})
+		writeFiles(t, bare, map[string]string{adapter: "project: fixture\nentries:\n  check:\n    run: {command: [uv, run, a.py]}\n    needs: {tools: [uv, ffmpeg]}\n"})
 		resolved, err := Advice(t.Context(), adapter, "check", nil)
 		if err != nil {
 			t.Fatal(err)

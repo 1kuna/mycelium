@@ -322,7 +322,7 @@ func fleetLacksTool(machines []contract.MachineView, tool string) bool {
 			continue
 		}
 		for _, lane := range machine.Inventory.ExecutionLanes() {
-			if slices.Contains(lane.Tools, tool) || !slices.Contains(lane.ToolsAsked, tool) {
+			if lane.ToolProbeFailed || slices.Contains(lane.Tools, tool) || !slices.Contains(lane.ToolsAsked, tool) {
 				return false
 			}
 			checked = true
@@ -609,7 +609,7 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 		if slices.Contains(lane.Tools, tool) {
 			continue
 		}
-		if slices.Contains(lane.ToolsAsked, tool) {
+		if !lane.ToolProbeFailed && slices.Contains(lane.ToolsAsked, tool) {
 			return false, tool + " missing from this execution target's PATH", tool
 		}
 		unchecked = append(unchecked, tool)

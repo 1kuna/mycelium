@@ -1495,7 +1495,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if sub.Spec.SubmissionKey != "" {
 		freshKey = "a new submission_key in the YAML"
 	}
-	submissionNotice(s.err, job, sub.Spec, freshKey)
+	submissionNotice(ctx, s.err, job, sub.Spec, freshKey, false)
 	_ = printPortability(s.err, job.Portability)
 	printHostHold(s.err, job)
 	_, err = fmt.Fprintln(s.out, job.ID)

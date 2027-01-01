@@ -255,7 +255,7 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 	}
 	if missing := portableMissingTools(log); author.ToolRetryDeclaration(ctx, j.ID, missing) {
-		parts = append(parts, "Declare the missing executables with --needs "+shellWord("{tools: ["+strings.Join(missing, ", ")+"]}"))
+		parts = append(parts, "Declare the missing executables with "+toolDeclaration(missing))
 	} else if missing := missingTools(log); len(missing) > 0 {
 		add := make([]string, len(missing))
 		for i, tool := range missing {
@@ -293,6 +293,10 @@ func portableMissingTools(log string) []string {
 		}
 	}
 	return names
+}
+
+func toolDeclaration(tools []string) string {
+	return "--needs " + shellWord("{tools: ["+strings.Join(tools, ", ")+"]}")
 }
 
 func summaryLogLimit(spec contract.Spec, limit int) int {

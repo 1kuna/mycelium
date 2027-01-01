@@ -111,7 +111,7 @@ func LockEntryObserved(ctx context.Context, adapterPath, entry string, o contrac
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
-	if err := supplyTools(ctx, &p.Spec, root, o); err != nil {
+	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
 	return lockSelected(ctx, root, p, o, nil)
@@ -124,7 +124,7 @@ func PreviewEntry(ctx context.Context, adapterPath, entry string, o contract.Ove
 	if err != nil {
 		return contract.Submission{}, err
 	}
-	if err := supplyTools(ctx, &p.Spec, root, o); err != nil {
+	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return contract.Submission{}, refusal(64, err.Error())
 	}
 	return preview(ctx, root, p, o)
@@ -286,11 +286,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err := cmd.applyNeeds(&requirements); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
-	declared := requirements.Needs.Tools
-	if production && cmd.Lock == "none" {
-		declared = nil
-	}
-	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS, declared...)
+	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS, requirements.Needs.Tools...)
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -302,7 +298,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if tool == "node" && strings.HasSuffix(original[0], ".ts") {
 			version = ">=22.18"
 		}
-		if err := suite.solve(ctx, map[string]string{pkg: version}, generatedToolPlatforms, nil); err != nil {
+		if err := suite.solve(ctx, map[string]string{pkg: version}, []string{"linux-64", "linux-aarch64", "osx-arm64"}, nil); err != nil {
 			return contract.Submission{}, nil, refusal(64, fmt.Sprintf("nothing sent. Could not supply %s. Check with pixi search %s", tool, pkg))
 		}
 		suite.note = ""
@@ -844,7 +840,7 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	if err != nil {
 		return sub, err
 	}
-	if err := supplyTools(ctx, &p.Spec, root, contract.Overrides{}); err != nil {
+	if err := supplyTools(ctx, &p.Spec, root); err != nil {
 		return sub, refusal(64, err.Error())
 	}
 	return preview(ctx, root, p, contract.Overrides{Platform: platform})

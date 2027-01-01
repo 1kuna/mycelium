@@ -1501,7 +1501,7 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 func TestSubmissionNoticePrintsConfirmedMissingTools(t *testing.T) {
 	var out strings.Builder
 	job := contract.Job{State: contract.StateQueued, Portability: &contract.JobPortability{MissingTools: []string{"zip"}}}
-	submissionNotice(&out, job, contract.Spec{}, "")
+	submissionNotice(t.Context(), &out, job, contract.Spec{}, "", false)
 	if !strings.Contains(out.String(), "report missing required tools on PATH (zip)") {
 		t.Fatalf("submission notice: %q", out.String())
 	}

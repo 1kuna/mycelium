@@ -341,15 +341,19 @@ func JobCommand(id string) ([]string, string) {
 // checkout and the saved job's targets. A wait can fall back to its usual
 // advice when the receipt is absent or a lock can't be solved promptly.
 func ToolRetryDeclaration(ctx context.Context, id string, tools []string) bool {
-	if len(tools) == 0 || slices.ContainsFunc(tools, func(tool string) bool { return ToolPackage(tool) == "" }) {
-		return false
-	}
 	r := jobReceipt(id)
-	if r == nil || r.root != "." || r.Spec.EffectiveClass() == "production" || r.Spec.WorkerData == contract.WorkerDataEphemeral ||
-		r.Spec.Run.Env["PATH"] != "" || r.Spec.Environment.LockFile != "" || len(r.Spec.Targets) == 0 {
+	return r != nil && r.root == "." && CanSupplyTools(ctx, r.Spec, tools)
+}
+
+// CanSupplyTools checks an explicit opt-in with the same portable resolver as
+// a run, without changing the submitted recipe or looking up worker tools.
+func CanSupplyTools(ctx context.Context, spec contract.Spec, tools []string) bool {
+	if len(tools) == 0 || slices.ContainsFunc(tools, func(tool string) bool { return ToolPackage(tool) == "" }) ||
+		spec.EffectiveClass() == "production" || spec.WorkerData == contract.WorkerDataEphemeral ||
+		spec.Run.Env["PATH"] != "" || spec.Environment.LockFile != "" || len(spec.Targets) == 0 {
 		return false
 	}
-	command := r.Spec.Run.Command
+	command := spec.Run.Command
 	if slices.Contains(command, "myce-cd") {
 		return false
 	}
@@ -359,10 +363,10 @@ func ToolRetryDeclaration(ctx context.Context, id string, tools []string) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	requested := slices.Concat(r.Spec.Needs.Tools, tools)
+	requested := slices.Concat(spec.Needs.Tools, tools)
 	discovery := &Discovery{}
 	preview, _, err := Portable(ctx, PortableOptions{
-		Command: command, Project: r.Spec.Project, Resolve: true, Discovery: discovery,
+		Command: command, Project: spec.Project, Resolve: true, Discovery: discovery,
 		Needs: RunNeeds{Resources: contract.ResourceNeeds{Tools: requested}},
 	}, contract.Overrides{})
 	if err != nil || ctx.Err() != nil || slices.ContainsFunc(tools, func(tool string) bool {
@@ -374,7 +378,7 @@ func ToolRetryDeclaration(ctx context.Context, id string, tools []string) bool {
 	has := func(os, arch string) bool {
 		return slices.Contains(targets, contract.ExecutionTarget{OS: os, Arch: arch})
 	}
-	for _, t := range r.Spec.Targets {
+	for _, t := range spec.Targets {
 		switch {
 		case t.Arch != "":
 			if !has(t.OS, t.Arch) {

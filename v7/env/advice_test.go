@@ -428,6 +428,12 @@ func TestJobPortabilityReportsConfirmedMissingTools(t *testing.T) {
 	if got := missing(); !slices.Equal(got, []string{"zip"}) {
 		t.Fatalf("both workers confirmed the tool is missing: %v", got)
 	}
+	inv := &v.Machines[0].Inventory
+	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, ToolsAsked: []string{"zip"}, ToolProbeFailed: true}}
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("a failed recheck is not a confirmed miss: %v", got)
+	}
+	inv.Lanes = nil
 	s.Class = "production"
 	if got := missing(); len(got) != 0 {
 		t.Fatalf("production submission changed: %v", got)

@@ -193,6 +193,13 @@ func TestOutcomeSuggestsDeclarationOnlyWhenToolCanBeSupplied(t *testing.T) {
 		if !strings.Contains(detail, tc.want) {
 			t.Fatalf("on %s/%s: want %q, got %q (%s)", tc.os, tc.arch, tc.want, detail, note)
 		}
+		var notice strings.Builder
+		queued := contract.Job{State: contract.StateQueued, Portability: &contract.JobPortability{MissingTools: []string{"ffmpeg"}}}
+		const flag = "--needs '{tools: [ffmpeg]}'"
+		submissionNotice(t.Context(), &notice, queued, s, "", true)
+		if got := strings.Contains(notice.String(), flag); got != (tc.want == flag) {
+			t.Fatalf("submission on %s/%s: %q", tc.os, tc.arch, notice.String())
+		}
 	}
 }
 

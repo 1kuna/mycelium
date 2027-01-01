@@ -223,7 +223,7 @@ func (s *suite) generate(ctx context.Context, root string, tools map[string]bool
 	if len(guessed)+len(wanted) == 0 {
 		return nil
 	}
-	every := generatedToolPlatforms
+	every := []string{"linux-64", "linux-aarch64", "osx-arm64"}
 	merge := func(a, b map[string]string) map[string]string {
 		out := maps.Clone(a)
 		maps.Copy(out, b)
@@ -406,20 +406,6 @@ func lockTools(ctx context.Context, manifest, base []byte) ([]byte, error) {
 var pixiPlatforms = map[string]contract.ExecutionTarget{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
 	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}
 
-var generatedToolPlatforms = []string{"linux-64", "linux-aarch64", "osx-arm64"}
-
-func generatedToolsCover(targets []contract.ExecutionTarget) bool {
-	for _, t := range targets {
-		if !slices.ContainsFunc(generatedToolPlatforms, func(platform string) bool {
-			p := pixiPlatforms[platform]
-			return (t.OS == "" || t.OS == p.OS) && (t.Arch == "" || t.Arch == p.Arch)
-		}) {
-			return false
-		}
-	}
-	return true
-}
-
 // lockTargets are the machine kinds a Pixi manifest was solved for.
 func lockTargets(manifest []byte) []contract.ExecutionTarget {
 	var m struct {
@@ -505,25 +491,31 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		}
 		return s, nil
 	}
-	if chosen == "none" {
-		// An explicit lockless run uses worker tools by default. A
-		// declared tool can still be provided by a generated lock.
-		s.lock = ""
-		if targets, _ := narrowTargets(nil, system); !generatedToolsCover(targets) {
-			declared = nil
-		}
-		if err := s.generateWithDeclared(ctx, root, map[string]bool{}, dirs, declared); err != nil {
+	if s.lock == "" && chosen == "none" {
+		// That leaves the project's locks out. Launchers aren't on the workers.
+		if err := s.generate(ctx, root, onlyLaunched(tools), dirs); err != nil {
 			s.note = "The job uses the worker's own tools. " + err.Error()
-		}
-		if s.environment.LockFile == "" {
-			s.lock = "none"
 		}
 		return s, nil
 	}
 	if s.lock == "" {
 		if s.lock = toolLock(files, command); s.lock == "" {
+			if slices.ContainsFunc(declared, func(tool string) bool { return packages[tool] != "" }) {
+				withDeclared := maps.Clone(tools)
+				for _, tool := range declared {
+					if packages[tool] != "" {
+						withDeclared[tool] = true
+					}
+				}
+				// Supplying declared tools must not break the original command or
+				// narrow its targets. Retry without them if the combined solve fails.
+				augmented := s
+				if err := augmented.generate(ctx, root, withDeclared, dirs, declared...); err == nil && augmented.targets == nil && augmented.note == "" {
+					return augmented, nil
+				}
+			}
 			// The worker may have the tools, or the command may do without.
-			if err := s.generateWithDeclared(ctx, root, tools, dirs, declared); err != nil {
+			if err := s.generate(ctx, root, tools, dirs); err != nil {
 				var refused *Refusal
 				if errors.As(err, &refused) {
 					return s, err
@@ -553,24 +545,6 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		}
 	}
 	return s, nil
-}
-
-// Keep the original command and its targets if the combined solve fails.
-func (s *suite) generateWithDeclared(ctx context.Context, root string, tools map[string]bool, dirs, declared []string) error {
-	if slices.ContainsFunc(declared, func(tool string) bool { return packages[tool] != "" }) {
-		withDeclared := maps.Clone(tools)
-		for _, tool := range declared {
-			if packages[tool] != "" {
-				withDeclared[tool] = true
-			}
-		}
-		augmented := *s
-		if err := augmented.generate(ctx, root, withDeclared, dirs, declared...); err == nil && augmented.targets == nil && augmented.note == "" {
-			*s = augmented
-			return nil
-		}
-	}
-	return s.generate(ctx, root, tools, dirs)
 }
 
 // addLaunchers adds the launchers the command names to the project's Pixi lock
@@ -695,9 +669,9 @@ func onlyLaunched(tools map[string]bool) map[string]bool {
 	return out
 }
 
-// supplyTools gives a saved entry without an environment its launchers and
-// any declared tools that can be locked without restricting placement.
-func supplyTools(ctx context.Context, s *contract.Spec, root string, o contract.Overrides) error {
+// supplyTools gives a saved entry without an environment the launchers it
+// names. Placement would otherwise look for a worker that happens to have one.
+func supplyTools(ctx context.Context, s *contract.Spec, root string) error {
 	if s.Environment.LockFile != "" || s.Environment.Name != "" || s.Extension != "" || len(s.Run.Command) == 0 {
 		return nil
 	}
@@ -706,27 +680,16 @@ func supplyTools(ctx context.Context, s *contract.Spec, root string, o contract.
 	if err != nil {
 		return err
 	}
-	production := s.EffectiveClass() == "production" || o.Class != nil && *o.Class == "production"
-	declared := s.Needs.Tools
-	for _, tool := range declared {
+	for _, tool := range s.Needs.Tools {
 		tools[tool] = true
 	}
-	targets, _ := narrowTargets(s.Targets, o.OS)
-	if production || !generatedToolsCover(targets) {
-		declared = nil
-	}
 	var made suite
-	if err := made.generateWithDeclared(ctx, root, onlyLaunched(tools), workDirs([]string{path.Join(dir, "file")}, dir), declared); err != nil || made.targets != nil {
+	if err := made.generate(ctx, root, onlyLaunched(tools), workDirs([]string{path.Join(dir, "file")}, dir)); err != nil || made.targets != nil {
 		return nil // the worker may still have it
 	}
 	if made.environment.LockFile != "" {
 		s.Environment = made.environment
-		s.Needs.Tools = slices.DeleteFunc(slices.Clone(s.Needs.Tools), func(tool string) bool {
-			if production {
-				return slices.Contains(launched, tool)
-			}
-			return made.supplies(tool)
-		})
+		s.Needs.Tools = slices.DeleteFunc(slices.Clone(s.Needs.Tools), func(tool string) bool { return slices.Contains(launched, tool) })
 	}
 	return nil
 }
