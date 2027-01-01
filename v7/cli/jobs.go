@@ -1089,12 +1089,17 @@ func logs(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "logs")
 	followFlag := f.Bool("follow", false, "follow until the job ends")
 	after := f.Int64("after", 0, "resume after this sequence number")
+	tail := f.Int("tail", 0, "show the last N lines before following")
 	project := projectCheckFlag(f)
-	if err := positionals(f, args, 1, "usage: myce logs JOB_ID [--follow] [--after SEQ] [--project PROJECT]"); err != nil {
+	if err := positionals(f, args, 1, "usage: myce logs JOB_ID [--follow] [--after SEQ | --tail N] [--project PROJECT]"); err != nil {
 		return err
 	}
 	if *after < 0 {
 		return errors.New("logs --after must be nonnegative")
+	}
+	tailSet := isSet(f, "tail")
+	if *tail < 0 || tailSet && isSet(f, "after") {
+		return errors.New("logs --tail requires a nonnegative line count and cannot be combined with --after")
 	}
 	if err := checkProjectFlag(f, *project); err != nil {
 		return err
@@ -1128,6 +1133,7 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	cursor := *after
+	output := s.out
 	// The job's text comes out as it was printed. A chunk can end anywhere in
 	// a line, so only a change of attempt puts a line of ours between two.
 	shown, midLine := -1, false
@@ -1151,10 +1157,24 @@ func logs(ctx context.Context, s stdio, args []string) error {
 			text = label + text
 		}
 		shown, midLine = l.Attempt, !strings.HasSuffix(text, "\n")
-		_, err := fmt.Fprint(s.out, text)
+		_, err := fmt.Fprint(output, text)
 		return err
 	}
-	err = drainLogs(ctx, c, j.ID, &cursor, print)
+	if tailSet {
+		err := readLogTail(s.out, *tail, func(w io.Writer) error {
+			output = w
+			return drainLogs(ctx, c, j.ID, &cursor, print)
+		})
+		if err != nil {
+			return err
+		}
+		output = s.out
+		if *tail == 0 {
+			midLine = false
+		}
+	} else {
+		err = drainLogs(ctx, c, j.ID, &cursor, print)
+	}
 	if err == nil && *after == 0 {
 		err = retries.show(ctx, s.err, retryAttempt(j.Attempt, j.State))
 	}

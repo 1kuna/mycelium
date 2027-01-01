@@ -48,8 +48,6 @@ func optionHint(f *flag.FlagSet, name string) string {
 		return "Use myce status --json for JSON output."
 	case "status/limit":
 		return "To show the first 10 jobs, use myce status --json | jq '.jobs[:10]'."
-	case "logs/tail":
-		return "For the last N lines, use myce logs JOB_ID | tail -n N."
 	case "run/file":
 		return "Use myce run --input PATH to send a file."
 	case "run/keep":

@@ -3,7 +3,6 @@
 `myce result JOB_ID --out DIR` downloads accepted outputs and verifies each
 file's size and SHA-256; then apply your project's own check. Failed jobs have
 no accepted outputs. `--attempt N` fetches a failed attempt's diagnostics.
-`--project PROJECT` checks the owning project before downloading.
 
 Write results as relative files in the [work folder](execution.md#attempt-folder)
 and declare them as outputs: files, folders (`plots/`) or globs
