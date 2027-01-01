@@ -176,6 +176,7 @@ type launchStatus struct {
 	Eval              *evalProof    `json:"eval,omitempty"`
 	Ready             bool          `json:"ready,omitempty"`
 	Started           *time.Time    `json:"started,omitempty"`
+	MainAt            time.Time     `json:"main_at,omitzero"`
 	Code              int           `json:"code"`
 	Signaled          bool          `json:"signaled,omitempty"`
 	Cause             string        `json:"cause,omitempty"` // private diagnostic for the supervisor
@@ -598,6 +599,7 @@ func supervise(path string, disposable bool) int {
 	rec := exitRecord{Started: started}
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
+		rec.MainAt = st.MainAt
 		rec.Resource, rec.DiskFull = st.Resource, st.Resource == contract.CauseDiskHeadroom
 		rec.Errno, rec.Detail = st.Errno, st.Detail
 	} else {
@@ -758,6 +760,8 @@ type launchMember struct {
 	cmd        *exec.Cmd
 	done       chan struct{}
 	observeErr error
+	startedAt  time.Time
+	exitedAt   time.Time
 	checkExit  bool
 	pidfd      int
 }
@@ -766,6 +770,7 @@ func (r *launchMember) observeAsync() {
 	r.done = make(chan struct{})
 	go func() {
 		r.observeErr = r.observe()
+		r.exitedAt = time.Now()
 		close(r.done)
 	}()
 }
@@ -902,6 +907,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		if err := r.start(); err != nil {
 			return nil, err
 		}
+		r.startedAt = time.Now()
 		if proof != nil && len(started) == 0 {
 			proof.ExecUS = time.Now().UnixMicro()
 		}
@@ -988,8 +994,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	if err != nil {
 		return fail(faultCommand, "", fmt.Errorf("command did not start: %w", err))
 	}
-	now := time.Now()
-	if data, err := json.Marshal(launchStatus{Started: &now, Eval: proof, GoCacheSeeded: p.goCacheSeeded}); err == nil {
+	if data, err := json.Marshal(launchStatus{Started: &main.startedAt, Eval: proof, GoCacheSeeded: p.goCacheSeeded}); err == nil {
 		status.Write(append(data, '\n'))
 	}
 	cause := ""
@@ -1084,7 +1089,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 	}
 	controlErr = errors.Join(controlErr, main.confirmSignals())
 	main.cmd.Wait()
-	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
+	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause, MainAt: main.exitedAt}
 	if cause != "" {
 		st.Fault = faultSidecar
 	}

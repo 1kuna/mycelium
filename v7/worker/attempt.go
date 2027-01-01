@@ -1358,12 +1358,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 			cause = &withReading
 		}
 		w.requestSample()
-	} else if cause.ReservationSuperseded() {
-		var admission *ramAdmissionError
-		if errors.As(err, &admission) {
-			refused = &admission.refusal
-		}
-	} else {
+	} else if !cause.ReservationSuperseded() {
 		if cause.Code == contract.CauseMemoryHeadroom {
 			w.mu.Lock()
 			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).OutOfRAM("")
@@ -1493,22 +1488,10 @@ func (w *worker) admitStart(a *attempt) error {
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
 	if reason, short := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
 		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d host_short_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], short, w.ramEvidence(&mv))
-		err := w.refuseRAMLocked(a, reason)
-		if short > 0 && a.dropped == "" {
-			return &ramAdmissionError{err, mv.Sample.RefusedGrant(reason, short)}
-		}
-		return err
+		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
 }
-
-// ramAdmissionError carries the deciding reading through supervisor cleanup.
-type ramAdmissionError struct {
-	error
-	refusal contract.Refusal
-}
-
-func (e *ramAdmissionError) Unwrap() error { return e.error }
 
 func (w *worker) sharedCUDA(a *attempt) bool {
 	w.mu.Lock()
@@ -1861,6 +1844,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	res := w.baseResult(a)
 	res.Refused = a.refused
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
+	res.ExitedAt = exit.At
+	if res.StartedAt != nil && !exit.MainAt.IsZero() && !exit.MainAt.Before(*res.StartedAt) {
+		command := exit.MainAt.Sub(*res.StartedAt)
+		res.Command, res.ExitedAt = &command, exit.MainAt
+	}
 	if a.deviceUse.observed && !a.deviceUse.uncertain && end.After(a.rec.StartedAt) {
 		res.Run = end.Sub(a.rec.StartedAt)
 		overlap := a.deviceUse.overlap
@@ -1932,7 +1920,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "resident_exited", Reason: "keep the resident available until Mycelium requests retirement"}
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
+		uploadStarted := w.clock.Now()
 		outputs, cached, cause, err := w.uploadOutputs(a)
+		res.Upload += w.clock.Now().Sub(uploadStarted)
 		switch {
 		case a.ctx.Err() != nil:
 			return nil
@@ -1977,9 +1967,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		for _, file := range a.launch.KeepOnFailure {
 			paths = append(paths, file.Path)
 		}
+		uploadStarted := w.clock.Now()
 		if !w.uploadKept(a, &res, paths) {
 			return nil
 		}
+		res.Upload += w.clock.Now().Sub(uploadStarted)
 	}
 	if a.ctx.Err() != nil {
 		return nil
@@ -2415,12 +2407,17 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		if accepted() {
 			return nil
 		}
+		if !res.ExitedAt.IsZero() {
+			res.AfterExit = max(res.Upload, w.clock.Now().Sub(res.ExitedAt))
+		}
 		err := w.cfg.API.Complete(a.ctx, res)
 		var api *contract.APIError
 		if errors.As(err, &api) && (api.Code == contract.CodeFileStoreBusy ||
 			api.Code == contract.CodeArtifactUnknown && len(res.Kept) > 0) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
+			uploadStarted := w.clock.Now()
+			defer func() { res.Upload += w.clock.Now().Sub(uploadStarted) }()
 			if res.Success {
 				if _, _, _, err := w.uploadOutputs(a); err != nil {
 					return err

@@ -69,6 +69,16 @@ type WorkerSetup struct {
 	StagedBytes        uint64  `json:"staged_bytes"`
 }
 
+// ResultTiming splits command execution from result handling. Queue finishing
+// ends at the timestamp of the decision accepting the result, before its
+// commit and HTTP reply.
+type ResultTiming struct {
+	CommandSeconds      *float64 `json:"command_seconds,omitempty"`
+	UploadSeconds       float64  `json:"upload_seconds"`
+	WorkerFinishSeconds float64  `json:"worker_finish_seconds"`
+	QueueFinishSeconds  float64  `json:"queue_finish_seconds"`
+}
+
 // Job is the reply of GET /api/jobs/{id} and of a submit. Its wire schema
 // lives in docs/schemas/job-v2.schema.json. The queue computes the reply from
 // stored facts and the latest plan when asked.
@@ -127,6 +137,7 @@ type Job struct {
 	ExitCode        *int             `json:"exit_code,omitempty"`
 	ExecutionCause  *Cause           `json:"execution_cause,omitempty"`
 	WorkerSetup     *WorkerSetup     `json:"worker_setup,omitempty"`
+	ResultTiming    *ResultTiming    `json:"result_timing,omitempty"`
 	CPU             *CPUUse          `json:"cpu,omitempty"` // the latest attempt's, once its command has ended
 	Disk            *DiskUse         `json:"disk,omitempty"`
 	Beside          *Load            `json:"beside,omitempty"`
