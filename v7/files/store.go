@@ -31,7 +31,7 @@ import (
 //	tmp/                     in-process writes before they verify
 //	project-wheels/SCOPE/SHA  immutable environment packages scoped to a project
 //
-// The store has no size of its own: the disk floor is its only limit.
+// The store shares its volume with other queue data.
 type Store struct {
 	root       string
 	cold       *ColdTier
@@ -41,6 +41,7 @@ type Store struct {
 	unsynced   sync.Map        // hot names whose directory sync reported an error
 	floor      uint64          // 0 = the volume's measured Floor
 	stored     func(contract.FileRef) error
+	result     func(contract.AttemptRef, contract.WorkerSession) bool
 	liveFile   func(string) bool
 	needLocal  func(string) bool
 	refused    func(stage, remedy string, bytes uint64)
@@ -82,6 +83,12 @@ func WithPeerToken(token string) StoreOption { return func(s *Store) { s.peerTok
 // OnStored records durable bytes before the upload is acknowledged. It
 // runs outside the placement lock and serializes with expiry of that digest.
 func OnStored(fn func(contract.FileRef) error) StoreOption { return func(st *Store) { st.stored = fn } }
+
+// AllowResultUpload enables input headroom and checks whether a worker
+// session currently owns the exited attempt named by a result upload.
+func AllowResultUpload(fn func(contract.AttemptRef, contract.WorkerSession) bool) StoreOption {
+	return func(s *Store) { s.result = fn }
+}
 
 // KeepLiveFiles reports files the queue needs locally until a job releases them.
 func KeepLiveFiles(needed func(string) bool) StoreOption {
@@ -377,7 +384,7 @@ const (
 )
 
 func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, mode publication) error {
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	release, err := s.reserve(uint64(ref.SizeBytes), false)
 	if err != nil {
 		return err
 	}
@@ -622,13 +629,13 @@ func (s *Store) syncHotName(path string) error {
 
 // admit refuses a write that would take the volume below its floor.
 // Open uploads count for the bytes they have yet to write.
-func (s *Store) admit(size uint64) (string, uint64, error) {
+func (s *Store) admit(size uint64, input bool) (string, uint64, error) {
 	s.admitMu.Lock()
 	defer s.admitMu.Unlock()
-	return s.admitLocked(size)
+	return s.admitLocked(size, input)
 }
 
-func (s *Store) admitLocked(size uint64) (string, uint64, error) {
+func (s *Store) admitLocked(size uint64, input bool) (string, uint64, error) {
 	pending, err := s.reserved()
 	if err != nil {
 		return "", 0, err
@@ -643,34 +650,42 @@ func (s *Store) admitLocked(size uint64) (string, uint64, error) {
 	if floor == 0 {
 		floor = Floor(total)
 	}
-	above := free - min(free, floor)
-	if free >= floor && above >= need {
-		if want := s.need.Load(); want <= above {
+	line, label := floor, "the disk floor"
+	reduce := "Reduce the input or output size to fit above the file-store floor"
+	if input && s.result != nil && cleanLine(total) > floor {
+		line, label = cleanLine(total), "the disk cleanup target"
+		reduce = "Reduce the input size to fit above " + label
+	}
+	above := free - min(free, line)
+	if free >= line && above >= need {
+		if want := s.need.Load(); free >= floor && want <= free-floor {
 			s.need.Store(0)
 		}
 		return "", 0, nil
 	}
-	ceiling := total - min(floor, total)
+	ceiling := total - min(line, total)
 	refusal := &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStoreCapacity,
-		Message: "the file store needs " + sizeText(need) + " and has " + sizeText(above) + " above the disk floor"}
+		Message: "the file store needs " + sizeText(need) + " and has " + sizeText(above) + " above " + label}
 	switch {
 	case size > ceiling:
-		return "Reduce the input or output size to fit above the file-store floor", 0, refusal
+		return reduce, 0, refusal
 	case need > ceiling:
 		return "Wait for active uploads to release their reservations", 0, refusal
 	}
-	if need > s.need.Load() {
-		s.need.Store(need)
+	// Reclaim measures demand above the hard floor for both kinds of upload.
+	demand := line - floor + need
+	if demand > s.need.Load() {
+		s.need.Store(demand)
 		select {
 		case s.pressure <- struct{}{}:
 		default:
 		}
 	}
-	return "free", floor + need - free, refusal
+	return "free", line + need - free, refusal
 }
 
 func (s *Store) admitRequest(size uint64, stage string) error {
-	remedy, bytes, err := s.admit(size)
+	remedy, bytes, err := s.admit(size, stage == "preflight")
 	if s.refused != nil && remedy != "" {
 		s.refused(stage, remedy, bytes)
 	}
@@ -678,15 +693,15 @@ func (s *Store) admitRequest(size uint64, stage string) error {
 }
 
 // reserve counts unpublished writes against the same volume as tus.
-func (s *Store) reserve(size uint64, stage string) (func(), error) {
+func (s *Store) reserve(size uint64, input bool) (func(), error) {
 	s.admitMu.Lock()
-	remedy, bytes, err := s.admitLocked(size)
+	remedy, bytes, err := s.admitLocked(size, input)
 	if err == nil {
 		s.inflight += size
 	}
 	s.admitMu.Unlock()
 	if s.refused != nil && remedy != "" {
-		s.refused(stage, remedy, bytes)
+		s.refused("upload", remedy, bytes)
 	}
 	if err != nil {
 		return nil, err
@@ -728,6 +743,7 @@ type uploadState struct {
 	Size   int64  `json:"size"`
 	Offset int64  `json:"offset"`
 	Sum    []byte `json:"sum,omitempty"`
+	Result bool   `json:"result,omitempty"`
 }
 
 func (s *Store) readUpload(sha string) (uploadState, error) {
@@ -797,10 +813,13 @@ func (s *Store) clearUpload(sha string) {
 
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
-func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
+func (s *Store) createUpload(ref contract.FileRef, result bool) (uploadState, error) {
 	if st, err := s.readUpload(ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
 			return uploadState{}, errUploadConflict
+		}
+		if st.Result && !result {
+			return uploadState{}, staleResultUpload
 		}
 		if st.Size != 0 {
 			return st, nil
@@ -814,7 +833,7 @@ func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
 	} else if !missing(err) {
 		return uploadState{}, err
 	}
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	release, err := s.reserve(uint64(ref.SizeBytes), !result)
 	if err != nil {
 		return uploadState{}, err
 	}
@@ -826,7 +845,7 @@ func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return uploadState{}, err
 	}
-	st := uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes}
+	st := uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes, Result: result}
 	return st, s.writeUpload(st)
 }
 

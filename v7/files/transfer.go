@@ -505,9 +505,14 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return ref.SizeBytes, nil
 	}
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
-	res, done, err := t.do(ctx, p, http.MethodPost, uploadsPath, nil, 0, map[string]string{
+	headers := map[string]string{
 		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta, joinUpload: "1",
-	})
+	}
+	if owner, ok := ctx.Value(resultOwner{}).(resultOwner); ok {
+		claim, _ := json.Marshal(owner)
+		headers[resultUpload] = string(claim)
+	}
+	res, done, err := t.do(ctx, p, http.MethodPost, uploadsPath, nil, 0, headers)
 	if err != nil {
 		return -1, err
 	}
@@ -546,6 +551,9 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 	length, err2 := strconv.ParseInt(res.Header.Get("Upload-Length"), 10, 64)
 	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
 		return -1, fmt.Errorf("invalid upload offset or length: %w", ErrIntegrity)
+	}
+	if claim := headers[resultUpload]; claim != "" {
+		tus[resultUpload] = claim
 	}
 	tus["Upload-Offset"] = strconv.FormatInt(offset, 10)
 	tus["Content-Type"] = tusContent

@@ -796,6 +796,94 @@ func TestFullDownloadDiscardsLastFailedPartial(t *testing.T) {
 	}
 }
 
+func TestInputAdmissionLeavesRoomForResults(t *testing.T) {
+	const total = 512 * gib
+	attempt := contract.AttemptRef{Job: "job", Attempt: 1}
+	session := contract.WorkerSession{Machine: "worker", Session: "current"}
+	q := newQueueSide(t, AllowResultUpload(func(ref contract.AttemptRef, owner contract.WorkerSession) bool {
+		return ref == attempt && owner == session
+	}))
+	var free atomic.Uint64
+	q.store.disk = func(string) (uint64, uint64, error) {
+		return free.Load(), total, nil
+	}
+	input := []byte("first input")
+	inputRef := refOf(input)
+	free.Store(cleanLine(total) + uint64(len(input)))
+	if res := create(t, q, inputRef); res.StatusCode != http.StatusCreated {
+		t.Fatalf("initial input: %s", res.Status)
+	}
+
+	data := []byte("finished result")
+	ref := refOf(data)
+	free.Store(cleanLine(total))
+	if res := create(t, q, ref); res.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("input used space reserved for results: %s", res.Status)
+	}
+	manifest, _ := json.Marshal(contract.FileManifest{"new": ref})
+	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", manifest, nil); res.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("input preflight: %s", res.Status)
+	}
+
+	createResult := func(owner contract.WorkerSession) *http.Response {
+		claim, _ := json.Marshal(resultOwner{attempt, owner})
+		return rawRequest(t, q, http.MethodPost, uploadsPath, nil, map[string]string{
+			"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10),
+			"Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256)),
+			resultUpload:      string(claim),
+		})
+	}
+	stale := session
+	stale.Session = "old"
+	if res := createResult(stale); res.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("stale session created a result reservation: %s", res.Status)
+	}
+	floor := Floor(total)
+	free.Store(floor + uint64(len(input)+len(data)-1))
+	if res := createResult(session); res.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("result ignored the earlier input reservation: %s", res.Status)
+	}
+	free.Add(1)
+	if res := createResult(session); res.StatusCode != http.StatusCreated {
+		t.Fatalf("result above the hard floor: %s", res.Status)
+	}
+	patch := func(ref contract.FileRef, offset string, body []byte, owner contract.WorkerSession) *http.Response {
+		headers := map[string]string{"Tus-Resumable": tusVersion, "Content-Type": tusContent, "Upload-Offset": offset}
+		if owner != (contract.WorkerSession{}) {
+			claim, _ := json.Marshal(resultOwner{attempt, owner})
+			headers[resultUpload] = string(claim)
+		}
+		return rawRequest(t, q, http.MethodPatch, uploadsPath+ref.SHA256, body, headers)
+	}
+	if res := patch(ref, "0", data[:4], session); res.StatusCode != http.StatusNoContent || res.Header.Get("Upload-Offset") != "4" {
+		t.Fatalf("first result PATCH: %s, offset %q", res.Status, res.Header.Get("Upload-Offset"))
+	}
+	free.Store(floor + uint64(len(input)+len(data)-4))
+	if res := createResult(stale); res.StatusCode != http.StatusConflict {
+		t.Fatalf("stale session resumed a result POST: %s", res.Status)
+	}
+	if res := patch(ref, "4", data[4:], stale); res.StatusCode != http.StatusConflict || errorCode(t, res) != "request_stale" {
+		t.Fatalf("stale session resumed a result PATCH: %s", res.Status)
+	}
+	if res := patch(inputRef, "0", input, contract.WorkerSession{}); res.StatusCode != http.StatusNoContent {
+		t.Fatalf("input lost its earlier reservation: %s", res.Status)
+	}
+	free.Store(0)
+	if res := patch(ref, "4", data[4:], session); res.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("result wrote on an exhausted disk: %s", res.Status)
+	}
+	free.Store(floor + uint64(len(data)-4))
+	path := filepath.Join(t.TempDir(), "result")
+	writeFile(t, path, data)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	got, err := putPath(ForResult(ctx, attempt, session), q.t, path)
+	if err != nil || got != ref {
+		t.Fatalf("resumed result: %v, %v", got, err)
+	}
+	readBlob(t, q.store, got, string(data))
+}
+
 func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 	var extra uint64
 	q := newQueueSide(t)
@@ -870,7 +958,7 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 	}
 	const body = "accepted after the index commit"
 	ref := refOf([]byte(body))
-	st, err := store.createUpload(ref)
+	st, err := store.createUpload(ref, false)
 	if err != nil {
 		t.Fatal(err)
 	}

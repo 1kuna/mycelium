@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -25,9 +26,31 @@ const (
 	tusVersion   = "1.0.0"
 	tusContent   = "application/offset+octet-stream"
 	verifiedHead = "X-Myce-Verified-Upload" // a final PATCH names the digest it placed
-	joinUpload   = "X-Myce-Join-Upload"     // wait for a live writer before reading a competing body
+	resultUpload = "X-Myce-Result-Upload"
+	joinUpload   = "X-Myce-Join-Upload" // wait for a live writer before reading a competing body
 	jsonLimit    = 8 * mib
 )
+
+type resultOwner struct {
+	contract.AttemptRef
+	contract.WorkerSession
+}
+
+// ForResult identifies an exited attempt sending outputs or its final save.
+func ForResult(ctx context.Context, ref contract.AttemptRef, session contract.WorkerSession) context.Context {
+	return context.WithValue(ctx, resultOwner{}, resultOwner{ref, session})
+}
+
+var staleResultUpload = &contract.APIError{
+	Status: http.StatusConflict, Code: "request_stale", Message: "resuming a result upload requires a current exited attempt",
+}
+
+func (s *Store) canUploadResult(r *http.Request) bool {
+	claim := r.Header.Get(resultUpload)
+	var owner resultOwner
+	return claim != "" && s.result != nil && json.Unmarshal([]byte(claim), &owner) == nil &&
+		s.result(owner.AttemptRef, owner.WorkerSession)
+}
 
 // Handler serves every /api/files/ route: tus uploads, blob reads, the
 // capacity preflight and input claims. Package api
@@ -70,6 +93,8 @@ func writeFailure(w http.ResponseWriter, err error) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(api.RetryAfter/time.Second)))
 		}
 		writeError(w, api.Status, api.Code, api.Message)
+	case errors.Is(err, syscall.ENOSPC):
+		writeError(w, http.StatusInsufficientStorage, contract.CodeFileStoreCapacity, "the file store ran out of disk space")
 	case errors.Is(err, ErrIntegrity):
 		writeError(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
 	case errors.Is(err, errUploadConflict):
@@ -359,9 +384,11 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 			need = contract.AddBytes(need, uint64(size))
 		}
 	}
-	if err := s.admitRequest(need, "preflight"); err != nil {
-		writeFailure(w, err)
-		return
+	if need != 0 {
+		if err := s.admitRequest(need, "preflight"); err != nil {
+			writeFailure(w, err)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte("{\"ok\":true}\n"))
@@ -484,7 +511,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	st, err := s.createUpload(ref)
+	st, err := s.createUpload(ref, s.canUploadResult(r))
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -521,12 +548,22 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		uploadReadFailure(w, err)
 		return
 	}
+	// Result sessions remain content-addressed. Only a current exited
+	// attempt can continue a reservation made with result headroom.
+	if st.Result && !s.canUploadResult(r) {
+		writeFailure(w, staleResultUpload)
+		return
+	}
 	if offset != st.Offset {
 		writeError(w, http.StatusConflict, "file_upload_offset_mismatch", "upload offset does not match accepted progress")
 		return
 	}
 	if r.ContentLength > st.Size-st.Offset {
 		writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
+		return
+	}
+	if err := s.admitRequest(0, "upload"); err != nil {
+		writeFailure(w, err)
 		return
 	}
 	if st.Offset < st.Size {
