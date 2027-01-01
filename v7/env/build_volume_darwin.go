@@ -23,6 +23,7 @@ import (
 
 const hdiutil = "/usr/bin/hdiutil"
 const buildVolumeBacking = "staging.sparseimage"
+const diskImageTimeout = 2 * time.Minute
 
 // APFS writes zeros through a file's length, so ballast is space preallocated
 // past the end of empty files. APFS takes it back when the kernel recycles a
@@ -30,10 +31,16 @@ const buildVolumeBacking = "staging.sparseimage"
 const ballastChunk = 64 << 20
 const ballastSplits = false
 
+func diskImageCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := procenv.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = time.Second // bound inherited output pipes after a killed helper
+	return cmd
+}
+
 // runHdiutil keeps the tool's own message, because unrelated failures all exit
 // 1. Only detach exits with EBUSY; create says so in its message.
 func runHdiutil(ctx context.Context, args ...string) error {
-	out, err := procenv.CommandContext(ctx, hdiutil, args...).CombinedOutput()
+	out, err := diskImageCommand(ctx, hdiutil, args...).CombinedOutput()
 	if err == nil {
 		return nil
 	}
@@ -74,7 +81,7 @@ func (v *buildVolume) create(ctx context.Context, capacity uint64) error {
 	}
 	// Disk Arbitration can finish attaching after the client exits. Let
 	// attach settle before cancellation can clean up its backing file.
-	attach, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	attach, cancel := context.WithTimeout(context.WithoutCancel(ctx), diskImageTimeout)
 	defer cancel()
 	if err := runHdiutil(attach, "attach", "-nobrowse", "-owners", "on", "-mountpoint", v.work, v.image); err != nil {
 		return buildVolumeError("mount backing file", errors.Join(err, attach.Err()))
@@ -105,11 +112,11 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 // Find the expected mount's source, or an empty source for a listed image
 // that has no mounts. An omitted image provides neither proof.
 func buildImageMountSource(ctx context.Context, image, mount string) (string, error) {
-	plist, err := procenv.CommandContext(ctx, hdiutil, "info", "-plist").Output()
+	plist, err := diskImageCommand(ctx, hdiutil, "info", "-plist").Output()
 	if err != nil {
 		return "", err
 	}
-	cmd := procenv.CommandContext(ctx, "/usr/bin/plutil", "-convert", "json", "-o", "-", "-")
+	cmd := diskImageCommand(ctx, "/usr/bin/plutil", "-convert", "json", "-o", "-", "-")
 	cmd.Stdin = bytes.NewReader(plist)
 	data, err := cmd.Output()
 	if err != nil {
@@ -175,7 +182,18 @@ func sameBuildVolumePath(reported, resolved string) bool {
 }
 
 func unmountBuildVolume(ctx context.Context, work string) error {
-	return detachBuildVolumeByMount(ctx, work, buildImageMountSource)
+	return detachBuildVolumeWithTimeout(ctx, work, diskImageTimeout, buildImageMountSource)
+}
+
+func detachBuildVolumeWithTimeout(ctx context.Context, work string, timeout time.Duration, findSource func(context.Context, string, string) (string, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := detachBuildVolumeByMount(ctx, work, findSource)
+	if deadlineErr := ctx.Err(); deadlineErr != nil {
+		// Preserve the stage. A timed-out command may still have changed the device.
+		return buildVolumeError("detach backing file", deadlineErr)
+	}
+	return err
 }
 
 func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(context.Context, string, string) (string, error)) error {
@@ -203,8 +221,6 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Once we start remounting, finish checking and ejecting in this attempt.
-		ctx = context.WithoutCancel(ctx)
 		if err := remountBuildImage(ctx, image, mount); err != nil {
 			return err
 		}
@@ -226,6 +242,9 @@ func detachBuildVolumeByMount(ctx context.Context, work string, findSource func(
 
 	// Eject by private mount point and verify both states afterward.
 	detachErr := runHdiutil(ctx, "detach", mount)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	mounted, locked, err = macBuildVolumeState(stage, mount, image)
 	if err != nil {
 		if detachErr != nil {

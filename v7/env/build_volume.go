@@ -260,7 +260,11 @@ func mountedBuildVolume(stage, work string) (bool, error) {
 // The supervisor must have released the installer before cleanup. Leave
 // the stage in place if the mount could not be detached.
 func removeBuildStage(ctx context.Context, stage string) error {
-	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
+	return removeBuildStageWithDetach(ctx, stage, unmountBuildVolume)
+}
+
+func removeBuildStageWithDetach(ctx context.Context, stage string, detach func(context.Context, string) error) error {
+	if err := detachBuildVolume(ctx, stage, detach); err != nil {
 		return err
 	}
 	return os.RemoveAll(stage)

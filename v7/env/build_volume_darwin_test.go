@@ -1,6 +1,7 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -98,6 +99,53 @@ func TestMacDetachDoesNotRetryUnreadableBacking(t *testing.T) {
 			t.Fatalf("unreadable backing must fail immediately: %s, %v", time.Since(start), err)
 		}
 	})
+}
+
+func TestMacDetachTimeoutKeepsStageAndReleasesKey(t *testing.T) {
+	stage, err := os.MkdirTemp("", "myce-detach-timeout-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := newMacDetachTestVolume(t, stage)
+	cache := &Cache{keyLock: make(map[string]chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	attempts := 0
+	start := time.Now()
+	err = func() error {
+		unlock := cache.lockKey(buildVolumeProbeKey)
+		defer unlock()
+		return removeBuildStageWithDetach(ctx, stage, func(ctx context.Context, work string) error {
+			attempts++
+			return detachBuildVolumeWithTimeout(ctx, work, time.Second, func(ctx context.Context, _, _ string) (string, error) {
+				// The shell hangs, and its child keeps stdout open after the shell dies.
+				cmd := diskImageCommand(ctx, "/bin/sh", "-c", "/bin/sleep 15 & printf 'ready\\n'; wait")
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				var output bytes.Buffer
+				cmd.Stdout = &output
+				if err := cmd.Start(); err != nil {
+					return "", err
+				}
+				defer unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+				err := cmd.Wait()
+				if output.String() != "ready\n" {
+					t.Errorf("test helper did not start: %q, %v", output.String(), err)
+				}
+				return "", err
+			})
+		})
+	}()
+	if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || attempts != 1 || elapsed > 8*time.Second {
+		t.Fatalf("cleanup must return its deadline without retrying: attempts=%d elapsed=%s err=%v", attempts, elapsed, err)
+	}
+	if _, err := os.Stat(v.image); err != nil {
+		t.Fatalf("timed-out cleanup removed the backing file: %v", err)
+	}
+	if unlock, ok := cache.tryLockKey(buildVolumeProbeKey); ok {
+		unlock()
+	} else {
+		t.Fatal("timed-out cleanup still holds the build key")
+	}
 }
 
 func TestBuildStageRecoversImageWithoutMountedVolume(t *testing.T) {
