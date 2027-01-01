@@ -183,25 +183,34 @@ func detachBuildDevices(ctx context.Context, work, mount string) error {
 	if err != nil {
 		return buildVolumeError("find attached backing file", err)
 	}
-	return detachListedBuildDevices(ctx, image, devices)
+	return detachListedBuildDevices(ctx, work, devices)
 }
 
-func detachListedBuildDevices(ctx context.Context, image string, devices []string) error {
+func detachListedBuildDevices(ctx context.Context, work string, devices []string) error {
+	var detachErr error
 	for _, device := range devices {
 		if err := runHdiutil(ctx, "detach", device); err != nil {
-			return buildVolumeError("detach backing file", err)
+			detachErr = errors.Join(detachErr, buildVolumeError("detach backing file", err))
 		}
 	}
 
-	// An attached writable image holds a file lock even without a mount.
-	// The inventory can omit such an image. Report a busy backing file so
-	// the next detach attempt looks up the image again.
+	// The inventory can omit a live device or list one that has gone away.
+	// Verify both states even when a detach command failed.
+	stage := filepath.Dir(work)
+	lockErr := checkBuildImageUnlocked(filepath.Join(stage, buildVolumeBacking))
+	mountErr := checkBuildVolumeUnmounted(stage, work)
+	if lockErr == nil && mountErr == nil {
+		return nil
+	}
+	return errors.Join(detachErr, lockErr, mountErr, syscall.EBUSY)
+}
+
+// An attached writable image holds a file lock even without a mount.
+func checkBuildImageUnlocked(image string) error {
 	fd, err := unix.Open(image, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_EXLOCK, 0)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
-	case errors.Is(err, unix.EWOULDBLOCK):
-		err = syscall.EBUSY
 	case err == nil:
 		err = unix.Close(fd)
 	}

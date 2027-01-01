@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 )
 
-func TestBuildVolumeRetriesDetachThatLeavesVolumeMounted(t *testing.T) {
+func TestBuildVolumeVerifiesStateAfterDetach(t *testing.T) {
 	stage, err := os.MkdirTemp("", "myce-detach-")
 	if err != nil {
 		t.Fatal(err)
@@ -31,13 +31,19 @@ func TestBuildVolumeRetriesDetachThatLeavesVolumeMounted(t *testing.T) {
 	if err := v.create(t.Context(), probeBytes); err != nil {
 		t.Fatal(err)
 	}
+	// This device number cannot refer to a real Darwin disk.
+	stale := []string{"/dev/disk4294967295"}
+	if err := detachListedBuildDevices(ctx, work, stale); !errors.Is(err, syscall.EBUSY) ||
+		!strings.Contains(err.Error(), "detach backing file") {
+		t.Errorf("failed detach with a mounted image must keep the command error and retry: %v", err)
+	}
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
 		err := detachBuildVolume(t.Context(), stage, func(ctx context.Context, path string) error {
 			calls++
 			if calls == 1 {
 				// Simulate a snapshot that omits the mounted image.
-				return detachListedBuildDevices(ctx, v.image, nil)
+				return detachListedBuildDevices(ctx, work, nil)
 			}
 			return unmountBuildVolume(ctx, path)
 		})
@@ -45,6 +51,16 @@ func TestBuildVolumeRetriesDetachThatLeavesVolumeMounted(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	if err := detachListedBuildDevices(ctx, work, stale); err != nil {
+		t.Fatalf("a stale device must not fail cleanup once the image is detached: %v", err)
+	}
+	loop := filepath.Join(stage, "loop")
+	if err := os.Symlink("loop", loop); err != nil {
+		t.Fatal(err)
+	}
+	if err := detachListedBuildDevices(ctx, loop, nil); !errors.Is(err, syscall.EBUSY) || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("unknown mount state must prevent cleanup and remain retryable: %v", err)
+	}
 }
 
 func TestBuildStageDetachesImageWithoutMountedVolume(t *testing.T) {
@@ -79,7 +95,7 @@ func TestBuildStageDetachesImageWithoutMountedVolume(t *testing.T) {
 	if mounted, err := mountedBuildVolume(stage, work); err != nil || mounted {
 		t.Fatalf("expected a plain directory, got mounted=%t, %v", mounted, err)
 	}
-	if err := detachListedBuildDevices(ctx, image, nil); !errors.Is(err, syscall.EBUSY) {
+	if err := detachListedBuildDevices(ctx, work, nil); !errors.Is(err, syscall.EBUSY) {
 		t.Fatalf("attached backing file without a mount must report busy: %v", err)
 	}
 	canceled, cancel := context.WithCancel(ctx)
