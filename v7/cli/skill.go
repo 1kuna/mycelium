@@ -327,6 +327,24 @@ func skillBackupDir(dir string) (string, error) {
 	if err := os.MkdirAll(backup, 0o700); err != nil {
 		return "", err
 	}
+	skillDevice, err := localfs.Device(parent)
+	if err != nil {
+		return "", err
+	}
+	backupDevice, err := localfs.Device(backup)
+	if err != nil {
+		return "", err
+	}
+	if skillDevice != backupDevice {
+		backup = filepath.Dir(parent)
+		device, err := localfs.Device(backup)
+		if err != nil {
+			return "", err
+		}
+		if device != skillDevice {
+			return "", fmt.Errorf("%s: need a backup location on the same filesystem outside the skills folder", parent)
+		}
+	}
 	agent := filepath.Base(filepath.Dir(parent))
 	name := filepath.Base(dir)
 	key := digest([]byte(filepath.Join(parent, name)))[:16]

@@ -92,14 +92,7 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 	if err := refuseFlatBesideVariants(data); err != nil {
 		return a, err
 	}
-	statuses := map[string]bool{}
 	for name, e := range a.Entries {
-		if e.GitHubStatus != "" {
-			if statuses[e.GitHubStatus] {
-				return a, errors.New("entries must declare different GitHub status names")
-			}
-			statuses[e.GitHubStatus] = true
-		}
 		if !nameRule.MatchString(name) {
 			return a, fmt.Errorf("invalid entry name %q", name)
 		}
@@ -117,10 +110,10 @@ func decodeAdapter(data []byte) (adapterFile, error) {
 	return a, nil
 }
 
-// GitHubStatusReserved checks only the local reporting declarations.
-func GitHubStatusReserved(data []byte, name string) (bool, error) {
+// GitHubStatusDeclarations counts entries that declare the given suite name.
+func GitHubStatusDeclarations(data []byte, name string) (int, error) {
 	if len(data) > maxDocument {
-		return false, errDocumentTooLarge
+		return 0, errDocumentTooLarge
 	}
 	var a struct {
 		Entries map[string]struct {
@@ -128,14 +121,15 @@ func GitHubStatusReserved(data []byte, name string) (bool, error) {
 		} `yaml:"entries"`
 	}
 	if err := yaml.Unmarshal(data, &a); err != nil {
-		return false, err
+		return 0, err
 	}
+	count := 0
 	for _, e := range a.Entries {
 		if e.Status == name {
-			return true, nil
+			count++
 		}
 	}
-	return false, nil
+	return count, nil
 }
 
 // refuseFlatBesideVariants reads the raw document: a variant entry is a

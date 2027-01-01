@@ -42,6 +42,14 @@ func (g *githubReport) prepare(ctx context.Context, declared, adapter string, da
 	} else if name == "" {
 		return
 	}
+	if declared != "" {
+		count, err := author.GitHubStatusDeclarations(data, declared)
+		if err != nil || count > 1 {
+			fmt.Fprintln(g.out, "GitHub status skipped: the saved suite name must be unique.")
+			g.explicit = false
+			return
+		}
+	}
 	if !githubName.MatchString(name) || author.CheckCredentialArgs([]string{name}) != nil ||
 		g.redact != nil && g.redact(name) != name {
 		g.skip("use a short, public suite name")
@@ -128,8 +136,8 @@ func reservedGitHubName(ctx context.Context, name, declared, root, adapter strin
 		if name == declared {
 			return false
 		}
-		reserved, err := author.GitHubStatusReserved(data, name)
-		return reserved || err != nil
+		count, err := author.GitHubStatusDeclarations(data, name)
+		return count > 0 || err != nil
 	}
 	// The checkout's default adapter also reserves its names for inline
 	// commands and for runs using another adapter file.
@@ -147,8 +155,8 @@ func reservedGitHubName(ctx context.Context, name, declared, root, adapter strin
 	if err != nil {
 		return true
 	}
-	reserved, err := author.GitHubStatusReserved(blob, name)
-	return reserved || err != nil
+	count, err := author.GitHubStatusDeclarations(blob, name)
+	return count > 0 || err != nil
 }
 
 func statusGit(ctx context.Context, args ...string) *exec.Cmd {
@@ -193,10 +201,12 @@ func (g *githubReport) finish(ctx context.Context, state contract.JobState) {
 	case contract.StateFailed:
 		status = "failure"
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	api := func(args ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, g.gh, append([]string{"api", "--hostname", "github.com"}, args...)...)
+		cmd := exec.CommandContext(ctx, g.gh, append([]string{"api", "--hostname", "github.com"}, args...)...)
+		cmd.WaitDelay = 250 * time.Millisecond
+		return cmd
 	}
 	// Match only open, same-repository PRs whose head is exactly the tested SHA.
 	heads, err := api("repos/"+g.repo+"/commits/"+g.commit+"/pulls", "--paginate", "--jq",
