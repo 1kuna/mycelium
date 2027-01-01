@@ -163,6 +163,7 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 	}
 	defer root.Close()
 	tr := tar.NewReader(f)
+	written := map[string][]string{}
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -184,14 +185,40 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 		if !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
 			continue
 		}
-		if err := unpackFile(root, name, h, tr); err != nil {
+		key := localfs.ReservationPathKey(dir, name)
+		prior := unpackedName(root, name, written[key])
+		if err := unpackFile(root, name, prior, h, tr); err != nil {
 			return names, left, err
 		}
-		names = append(names, name)
+		if prior == "" {
+			written[key] = append(written[key], name)
+			names = append(names, name)
+		}
 	}
 }
 
-func unpackFile(root *os.Root, name string, h *tar.Header, data io.Reader) (err error) {
+// The path key narrows the lookup. The receiving filesystem decides whether
+// two spellings really address the same file.
+func unpackedName(root *os.Root, name string, candidates []string) string {
+	if slices.Contains(candidates, name) {
+		return name
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	current, err := root.Lstat(name)
+	if err != nil {
+		return ""
+	}
+	for _, candidate := range candidates {
+		if prior, err := root.Lstat(candidate); err == nil && os.SameFile(current, prior) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func unpackFile(root *os.Root, name, prior string, h *tar.Header, data io.Reader) (err error) {
 	if h.Typeflag == tar.TypeLink { // a second name for a file above
 		first, openErr := root.Open(path.Clean(h.Linkname))
 		if openErr != nil {
@@ -215,7 +242,41 @@ func unpackFile(root *os.Root, name string, h *tar.Header, data io.Reader) (err 
 	if err := errors.Join(err, out.Close()); err != nil {
 		return err
 	}
+	if prior != "" && prior != name {
+		if equal, err := sameReturnedFile(root, name, tmp, h.Typeflag == tar.TypeLink); err != nil {
+			return err
+		} else if !equal {
+			return fmt.Errorf("returned paths %q and %q name one file on this filesystem but contain different results; use a destination that distinguishes both paths", prior, name)
+		}
+		return nil
+	}
 	return root.Rename(tmp, name)
+}
+
+// Compare only on a collision, after the tar member has been read in full.
+func sameReturnedFile(root *os.Root, a, b string, link bool) (bool, error) {
+	read := func(name string) (contract.FileRef, error) {
+		f, err := root.Open(name)
+		if err != nil {
+			return contract.FileRef{}, err
+		}
+		defer f.Close()
+		ref, err := hashReader(context.Background(), f)
+		if err != nil || link {
+			return ref, err
+		}
+		st, err := f.Stat()
+		if err == nil {
+			ref.Executable = st.Mode()&0111 != 0
+		}
+		return ref, err
+	}
+	first, err := read(a)
+	if err != nil {
+		return false, err
+	}
+	second, err := read(b)
+	return first == second, err
 }
 
 // Landed says where a job's files went.
