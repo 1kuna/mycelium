@@ -980,7 +980,7 @@ func fetchResultFiles(ctx context.Context, notices io.Writer, c *client.Client, 
 	if err != nil {
 		return 0, failed("", err)
 	}
-	var verified int
+	verified := map[string]struct{}{}
 	var invalid []error
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		if !cleanName(name) || !cleanName(prefix+name) {
@@ -990,31 +990,35 @@ func fetchResultFiles(ctx context.Context, notices io.Writer, c *client.Client, 
 		dest := filepath.Join(root, filepath.FromSlash(prefix+name))
 		for p := filepath.Dir(dest); p != root; p = filepath.Dir(p) {
 			if info, err := os.Lstat(p); err == nil && !info.IsDir() {
-				return verified, failed("result_invalid", errors.New("result parent must be a directory"))
+				return len(verified), failed("result_invalid", errors.New("result parent must be a directory"))
 			}
 		}
 		if path.Base(name) == author.WrittenFiles {
-			count, err := unpackResult(ctx, notices, c, files[name], filepath.Dir(dest))
+			dir := filepath.Dir(dest)
+			names, err := unpackResult(ctx, notices, c, files[name], dir)
 			if err != nil {
-				return verified, failed("", err)
+				return len(verified), failed("", err)
 			}
-			verified += count
+			// A declared output may also be present in the returned files.
+			for _, name := range names {
+				verified[filepath.Join(dir, filepath.FromSlash(name))] = struct{}{}
+			}
 			continue
 		}
 		if err := c.Get(ctx, files[name], dest); err != nil {
-			return verified, failed("", err)
+			return len(verified), failed("", err)
 		}
-		verified++
+		verified[dest] = struct{}{}
 	}
 	if err := errors.Join(invalid...); err != nil {
-		return verified, failed("result_invalid", err)
+		return len(verified), failed("result_invalid", err)
 	}
-	return verified, nil
+	return len(verified), nil
 }
 
-func unpackResult(ctx context.Context, notices io.Writer, c *client.Client, ref contract.FileRef, out string) (int, error) {
+func unpackResult(ctx context.Context, notices io.Writer, c *client.Client, ref contract.FileRef, out string) ([]string, error) {
 	if err := os.MkdirAll(out, 0o700); err != nil {
-		return 0, err
+		return nil, err
 	}
 	// Prefer staging on the destination's volume, as for other results.
 	// A sibling keeps the archive out of its own extraction tree.
@@ -1027,20 +1031,20 @@ func unpackResult(ctx context.Context, notices io.Writer, c *client.Client, ref 
 	if tmp == "" {
 		tmp, err = os.MkdirTemp("", "myce-result-")
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 	}
 	defer os.RemoveAll(tmp)
 	archive := filepath.Join(tmp, author.WrittenFiles)
 	if err := c.Get(ctx, ref, archive); err != nil {
-		return 0, err
+		return nil, err
 	}
 	names, left, err := author.Unpack(archive, out)
 	_, notes := returnNotes(left)
 	for _, note := range notes {
 		fmt.Fprintln(notices, note)
 	}
-	return len(names), err
+	return names, err
 }
 
 // resultFiles names every file to fetch: the accepted outputs, each piece's
