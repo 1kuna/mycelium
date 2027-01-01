@@ -111,15 +111,13 @@ type Node struct {
 	failed  chan struct{}
 	traffic Traffic
 
-	trans   raft.Transport
-	asks    asks
-	link    *link        // nil in the lab
-	step    atomic.Int64 // when this leader last got on, in Unix nanoseconds
-	copied  atomic.Int64 // when it last finished a chunk of the working copy
-	serving chan struct{}
-	probe   func(path string) error
-	probing sync.Mutex   // one probe at a time: they share a file
-	probed  atomic.Int64 // when the last one began, in Unix nanoseconds
+	trans        raft.Transport
+	asks         asks
+	link         *link // nil in the lab
+	serving      chan struct{}
+	probe        func(path string) error
+	probing      sync.Mutex // protects pendingProbe
+	pendingProbe *diskProbe
 
 	floor  atomic.Uint64  // see Admit
 	bad    atomic.Bool    // this copy isn't the queue's: see spoil
@@ -775,7 +773,22 @@ const spareRoom = 256 << 20 // for the first of the running queue's WAL
 // slow one gets there in the end.
 const serveWithin = 30 * time.Second
 
-func (n *Node) gotOn() { n.step.Store(time.Now().UnixNano()) }
+// leadProgress belongs to one lead. Keep the monotonic part of time.Now.
+type leadProgress struct {
+	step    atomic.Pointer[time.Time]
+	flushed atomic.Pointer[time.Time]
+}
+
+func (p *leadProgress) gotOn() {
+	now := time.Now()
+	p.step.Store(&now)
+}
+
+func (p *leadProgress) synced() {
+	now := time.Now()
+	p.step.Store(&now)
+	p.flushed.Store(&now)
+}
 
 // Serving says that this machine answers as the queue now.
 func (n *Node) Serving() {
@@ -794,14 +807,14 @@ func (n *Node) Serving() {
 
 // watchStart ends a leader that doesn't come to serve, whatever holds it up: a
 // share, a port in use, a missing key. Others hear it and would wait for ever.
-func (n *Node) watchStart(within time.Duration, over <-chan struct{}) {
+func (n *Node) watchStart(within time.Duration, over <-chan struct{}, progress *leadProgress) {
 	for t := time.NewTicker(time.Second); ; {
 		select {
 		case <-over:
 		case <-n.serving:
 		case <-n.failed:
 		case <-t.C:
-			if time.Since(time.Unix(0, n.step.Load())) < within || n.alone() {
+			if time.Since(*progress.step.Load()) < within || n.alone() {
 				continue
 			}
 			log.Printf("standby: this machine leads and doesn't serve the queue; another one takes over")
@@ -813,11 +826,11 @@ func (n *Node) watchStart(within time.Duration, over <-chan struct{}) {
 }
 
 // begin is the start of a run as the leader, until over is closed.
-func (n *Node) begin(over <-chan struct{}) {
-	n.gotOn()
-	go n.watchDisk(over)
+func (n *Node) begin(over <-chan struct{}, progress *leadProgress) {
+	progress.gotOn()
+	go n.watchDisk(over, progress)
 	n.before = n.cfg.tries()
-	go n.watchStart(serveWithin<<min(n.before.Failed, 6), over)
+	go n.watchStart(serveWithin<<min(n.before.Failed, 6), over, progress)
 	n.tried(tries{Failed: n.before.Failed + 1, At: time.Now()})
 }
 
@@ -848,14 +861,18 @@ func (n *Node) lead(ctx context.Context, serves bool) error {
 			}
 		}
 		over := make(chan struct{})
+		var progress leadProgress
 		if serves {
-			n.begin(over)
+			n.begin(over, &progress)
 		}
-		stays, err := n.stays(ctx, serves)
-		if stays || err != nil {
+		stays, err := n.stays(ctx, serves, &progress)
+		if stays {
 			return err
 		}
 		close(over)
+		if err != nil {
+			return err
+		}
 		if serves { // that was no failure
 			n.tried(n.before)
 		}
@@ -866,7 +883,7 @@ func (n *Node) lead(ctx context.Context, serves bool) error {
 }
 
 // stays reports whether this machine goes on as the leader.
-func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
+func (n *Node) stays(ctx context.Context, serves bool, progress *leadProgress) (bool, error) {
 	term := n.Raft.CurrentTerm()
 	leads := func() bool { return n.Raft.State() == raft.Leader && n.Raft.CurrentTerm() == term }
 	if err := n.Raft.Barrier(0).Error(); errors.Is(err, raft.ErrRaftShutdown) || err != nil && leads() {
@@ -881,8 +898,8 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 		return false, nil
 	}
 	for {
-		n.gotOn()
-		waits, err := n.takes(serves)
+		progress.gotOn()
+		waits, err := n.takes(serves, progress)
 		if corrupt := errors.Is(err, store.ErrCorrupt); corrupt && !n.alone() {
 			n.spoil(err)
 			waits = true
@@ -930,7 +947,7 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 
 // takes makes what this leader works on, or only proves its copy. It reports
 // whether an error is one that another machine may not have.
-func (n *Node) takes(serves bool) (waits bool, err error) {
+func (n *Node) takes(serves bool, progress *leadProgress) (waits bool, err error) {
 	if err := n.file.missing(); err != nil {
 		return false, err
 	}
@@ -943,13 +960,10 @@ func (n *Node) takes(serves bool) (waits bool, err error) {
 		}
 	}
 	if !serves {
-		return false, n.file.copyTo(io.Discard, func(time.Time, int) error { n.gotOn(); return nil })
+		return false, n.file.copyTo(io.Discard, func(time.Time, int) error { progress.gotOn(); return nil })
 	}
-	n.run.File, n.run.Made, err = n.file.run(func() {
-		now := time.Now().UnixNano()
-		n.copied.Store(now)
-		n.step.Store(now)
-	})
+	defer progress.flushed.Store(nil)
+	n.run.File, n.run.Made, err = n.file.run(progress.gotOn, progress.synced)
 	return false, err
 }
 
@@ -1260,21 +1274,47 @@ func voters(all []raft.Server) (n int) {
 // alone reports whether nobody else could take over.
 func (n *Node) alone() bool { return voters(n.Servers()) < 2 }
 
+type diskProbe struct {
+	done chan struct{}
+	err  error
+}
+
+// tryDisk shares an in-flight probe across leads. A successor can use its
+// result, but the start of an older probe never changes the successor's timer.
+func (n *Node) tryDisk(path string) *diskProbe {
+	n.probing.Lock()
+	defer n.probing.Unlock()
+	if n.pendingProbe != nil {
+		return n.pendingProbe
+	}
+	p := &diskProbe{done: make(chan struct{})}
+	n.pendingProbe = p
+	go func() {
+		p.err = n.probe(path)
+		n.probing.Lock()
+		n.pendingProbe = nil
+		close(p.done)
+		n.probing.Unlock()
+	}()
+	return p
+}
+
 // watchDisk ends a leader whose disk stops completing probes or advancing the
 // working copy. A hung leader would still be heard, so nobody would take over.
 // The process exits at once because closing would wait for the same disk.
-func (n *Node) watchDisk(over <-chan struct{}) {
+func (n *Node) watchDisk(over <-chan struct{}, progress *leadProgress) {
 	path := filepath.Join(n.cfg.Queue.Dir(), "probe")
-	done := make(chan error, 1)
 	for {
-		go func() {
-			n.probing.Lock()
-			defer n.probing.Unlock()
-			n.probed.Store(time.Now().UnixNano())
-			done <- n.probe(path)
-		}()
+		select {
+		case <-over:
+			return
+		case <-n.failed:
+			return
+		default:
+		}
+		p := n.tryDisk(path)
 		stalled := time.NewTimer(n.cfg.Stall)
-		var err error
+		deadline := stalled.C
 	wait:
 		select {
 		case <-over:
@@ -1283,24 +1323,37 @@ func (n *Node) watchDisk(over <-chan struct{}) {
 		case <-n.failed:
 			stalled.Stop()
 			return
-		case err = <-done:
+		case <-p.done:
 			stalled.Stop()
-		case <-stalled.C:
-			// A probe can wait behind a preceding probe or a busy copy.
-			last := max(n.probed.Load(), n.copied.Load())
-			if left := n.cfg.Stall - time.Since(time.Unix(0, last)); left > 0 {
-				stalled.Reset(left)
+		case <-deadline:
+			if last := progress.flushed.Load(); last != nil {
+				if left := n.cfg.Stall - time.Since(*last); left > 0 {
+					stalled.Reset(left)
+					goto wait
+				}
+			}
+			select {
+			case <-over:
+				return
+			case <-n.failed:
+				return
+			case <-p.done:
+			default:
+				if !n.alone() {
+					log.Printf("standby: the queue's disk took no write in %s; another machine takes over", n.cfg.Stall)
+					os.Exit(1)
+				}
+				deadline = nil // waiting is all there is
 				goto wait
 			}
-			if n.alone() {
-				err = <-done // waiting is all there is
-			} else {
-				log.Printf("standby: the queue's disk took no write in %s; another machine takes over", n.cfg.Stall)
-				os.Exit(1)
-			}
 		}
-		if err != nil && !n.alone() {
-			n.fail(fmt.Errorf("the queue's disk takes no writes: %w", err))
+		if p.err != nil && !n.alone() {
+			select {
+			case <-over:
+			case <-n.failed:
+			default:
+				n.fail(fmt.Errorf("the queue's disk takes no writes: %w", p.err))
+			}
 			return
 		}
 		select {

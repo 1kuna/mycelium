@@ -793,10 +793,10 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 	n := f.members["home"]
 	for range 30 {
 		last, over := make(chan struct{}), make(chan struct{})
-		go n.watchDisk(last)
+		go n.watchDisk(last, &leadProgress{})
 		time.Sleep(200 * time.Microsecond)
 		close(last)
-		go n.watchDisk(over)
+		go n.watchDisk(over, &leadProgress{})
 		time.Sleep(50 * time.Millisecond) // it hears of its own try
 		close(over)
 	}
@@ -814,10 +814,10 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 	}
 	slow.moved.L = &slow.mu
 	last, over := make(chan struct{}), make(chan struct{})
-	go slow.watchDisk(last)
+	go slow.watchDisk(last, &leadProgress{})
 	time.Sleep(20 * time.Millisecond)
 	close(last)
-	go slow.watchDisk(over)
+	go slow.watchDisk(over, &leadProgress{})
 	time.Sleep(700 * time.Millisecond)
 	close(over)
 	must(t, slow.Err())

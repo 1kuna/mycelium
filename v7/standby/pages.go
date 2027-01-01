@@ -346,8 +346,9 @@ func (p *pageFile) proveTo(f *os.File, w io.Writer, rest func(time.Time, int) er
 
 // run makes the database that SQLite works on while this machine leads.
 // Until it is whole and has the time that store.Shipping asks for, its mode
-// keeps other programs out. It calls gotOn as it goes.
-func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
+// keeps other programs out. It calls gotOn for verified clone reads and
+// synced for completed writes.
+func (p *pageFile) run(gotOn, synced func()) (file string, made time.Time, err error) {
 	if file, err = p.queue.NewRun(); err != nil {
 		return "", made, err
 	}
@@ -368,7 +369,7 @@ func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
 				if err := f.Sync(); err != nil {
 					return err
 				}
-				gotOn()
+				synced()
 				return nil
 			}), f.Close())
 		}
