@@ -20,6 +20,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 )
 
 func newMacDetachTestVolume(t *testing.T, stage string) *buildVolume {
@@ -270,6 +271,45 @@ func TestMacBuildPublishesBeforeEject(t *testing.T) {
 		t.Fatalf("cleanup left its stage: %v", err)
 	}
 	assertBuildRoom(t, sweep, root, lent-m.Bytes)
+}
+
+func TestMacFailedBuildKeepsOnlyItsStage(t *testing.T) {
+	fixturePinnedUV(t, "#!/bin/sh\nexit 0\n")
+	root := isolatedBuildTestDir(t)
+	const lent = 4 * probeBytes
+	sweep := files.NewSweeper(lent)
+	r := sourceLockFixture(t, "registry")
+	r.Key = isolatedImageKey(r, "fixture")
+	stage := filepath.Join(root, publicBuilds, r.Key)
+	image := filepath.Join(stage, buildVolumeBacking)
+	var disk *os.File
+	runner := &stepRunner{fail: true, install: func(contract.ProcessSpec) error {
+		disk = openTestBuildDisk(t, image)
+		return nil
+	}}
+	c := newCacheAt(root, sweep, runner, nil)
+	c.fixedStaging = probeBytes
+	t.Cleanup(func() { waitForTestBuildCleanup(t, c) })
+	if _, err := c.buildIsolated(t.Context(), contract.EnvRequest{Recipe: r}, io.Discard); !IsInstallerExit(err) || disk == nil {
+		t.Fatalf("wanted installer failure with a held disk: %v", err)
+	}
+	if err := checkBuildImageUnlocked(image); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatalf("expected an attached backing image: %v", err)
+	}
+	id, err := localfs.Volume(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}}})[0]
+	if len(volume.Writes) != 1 || volume.Writes[0].Content != "" {
+		t.Errorf("failed build must only report a private stage: %+v", volume.Writes)
+	}
+	assertBuildRoom(t, sweep, root, lent-probeBytes)
+	if err := disk.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForTestBuildCleanup(t, c)
+	assertBuildRoom(t, sweep, root, lent)
 }
 
 func TestMacRecoverBuildsReclaimsHeldStage(t *testing.T) {

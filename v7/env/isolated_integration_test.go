@@ -1159,7 +1159,8 @@ func assertBuildRoom(t *testing.T, sweep contract.Sweeper, root string, want uin
 
 func waitForTestBuildCleanup(t *testing.T, c *Cache) {
 	t.Helper()
-	deadline := time.Now().Add(45 * time.Second)
+	// One eject may take up to its two-minute limit on a busy Mac, and then retry.
+	deadline := time.Now().Add(5 * time.Minute)
 	for _, cache := range []*Cache{c, c.public, c.project} {
 		if cache == nil {
 			continue
