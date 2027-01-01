@@ -834,7 +834,8 @@ type Submission struct {
 	Source      string            // path of a frozen source bundle to upload, or ""
 	Receipt     string            // .mycelium/receipts path to record the job ID and key
 
-	LeftUntracked bool `json:"-"` // the current snapshot left new files behind
+	LeftUntracked  bool   `json:"-"` // the current snapshot left new files behind
+	CredentialNote string `json:"-"` // local advice about omitted credentials
 }
 
 type Overrides struct {

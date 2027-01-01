@@ -527,6 +527,9 @@ func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string,
 	if sub.LeftUntracked {
 		fmt.Fprintln(s.err, "note: "+author.UnstagedNote)
 	}
+	if sub.CredentialNote != "" {
+		fmt.Fprintln(s.err, "note: "+sub.CredentialNote)
+	}
 	return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
 }
 
