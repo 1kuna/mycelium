@@ -506,29 +506,49 @@ func (c *choice) crowd() int {
 
 // canStart says whether r has room now without taking what is claimed.
 func (p *pass) canStart(r *route) (choice, bool) {
+	c, limit := p.startRoom(r, nil)
+	return c, limit == roomFits
+}
+
+func (p *pass) startRoom(r *route, reading *roomReading) (choice, roomLimit) {
 	if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
-		return choice{}, false
+		return choice{}, roomDisk
 	}
-	return p.besidesDisk(r)
+	return p.roomBesidesDisk(r, reading)
 }
 
 func (p *pass) besidesDisk(r *route) (choice, bool) {
+	c, limit := p.roomBesidesDisk(r, nil)
+	return c, limit == roomFits
+}
+
+func (p *pass) roomBesidesDisk(r *route, reading *roomReading) (choice, roomLimit) {
 	m := r.m
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] != "" {
-		return choice{}, false // it would still be draining when that work's room comes back
+		return choice{}, roomReplicaDrain // it would still be draining when that work's room comes back
 	}
 	if b := m.breaks(r); b != nil && b.trying {
-		return choice{}, false // this pass tries another there
+		return choice{}, roomSetupRetry // this pass tries another there
 	}
-	if m.tight || m.noServer(r) || m.setups <= 0 {
-		return choice{}, false
+	switch {
+	case m.tight:
+		return choice{}, roomPressure
+	case m.noServer(r):
+		return choice{}, roomGPUServer
+	case m.setups <= 0:
+		return choice{}, roomSetupSlots
 	}
-	return p.fits(r, nil)
+	return p.claimedRoom(r, nil, reading)
 }
 
 // fits says whether r would have room once the work g marks is gone, beside
 // everything claimed.
 func (p *pass) fits(r *route, g gone) (choice, bool) {
+	c, limit := p.claimedRoom(r, g, nil)
+	return c, limit == roomFits
+}
+
+func (p *pass) claimedRoom(r *route, g gone, reading *roomReading) (choice, roomLimit) {
 	m := r.m
 	if r.checkoutTrial && slices.ContainsFunc(m.claims, func(c *claim) bool { return c.j == r.j }) {
 		// The trial replaces this job's full opening if it starts. Keep other
@@ -537,18 +557,18 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 		m.claims = slices.DeleteFunc(slices.Clone(claims), func(c *claim) bool { return c.j == r.j })
 		defer func() { m.claims = claims }()
 	}
-	devs, ok := m.fit(r, g)
-	if !ok {
-		return choice{}, false
+	devs, limit := m.roomFor(r, g, reading)
+	if limit != roomFits {
+		return choice{}, limit
 	}
 	c := choice{r: r, devs: devs, finish: r.finish(devs, g)}
 	if len(m.claims) == 0 {
-		return c, true
+		return c, roomFits
 	}
 	if g == nil && !r.known {
 		if i := slices.IndexFunc(m.claims, func(c *claim) bool { return c.soon }); i >= 0 {
 			c.blockedBy = m.claims[i]
-			return c, false // it may use more than anyone thinks, and that room is about to be needed
+			return c, roomClaim // it may use more than anyone thinks, and that room is about to be needed
 		}
 	}
 	grown := *r
@@ -559,13 +579,13 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	defer m.drop(h)
 	h.sure = p.hardEnd(h)
 	if c.blockedBy = m.conflict(h, g); c.blockedBy == nil {
-		return c, true // there is room for all of them, or it is out by then
+		return c, roomFits // there is room for all of them, or it is out by then
 	}
 	if p.brief(r, c.finish) {
 		if h.likely = p.now.Add(c.finish + r.spread); m.conflict(h, g) == nil {
 			c.brief = true
 			c.blockedBy = nil
-			return c, true
+			return c, roomFits
 		}
 		h.likely = time.Time{}
 	}
@@ -575,7 +595,10 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	if c.back {
 		c.blockedBy = m.conflict(h, g)
 	}
-	return c, c.back && c.blockedBy == nil
+	if c.back && c.blockedBy == nil {
+		return c, roomFits
+	}
+	return c, roomClaim
 }
 
 // hardEnd is when h is gone whatever it does; zero when nothing says.
@@ -1275,15 +1298,11 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
 	at := later(best.at, p.soon(m))
-	if len(m.claims) > 0 {
-		return p.reason(contract.ReasonBehindHigher, m.v.ID, &at, "behind "+m.claims[0].j.v.ID), best
-	}
-	if !j.v.Spare { // an added engine takes what is left, and keeps none for later
+	x := p.waitsForRoom(best.r, &at)
+	if len(m.claims) == 0 && !j.v.Spare { // an added engine takes what is left, and keeps none for later
 		best.due = best.at
 		p.claim(best)
 	}
-	x := p.waitsForRoom(best.r, &at)
-	x.Detail += p.frees(best, routes)
 	return x, best
 }
 
