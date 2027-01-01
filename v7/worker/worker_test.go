@@ -3187,7 +3187,13 @@ func TestRestartBeforeStartKeepsTheLogInStep(t *testing.T) {
 		h.runner.spec(0).Logs.Write([]byte("Terminated\n"))
 		h.api.setOffline(true)
 		h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true})
-		h.until(h.phase(ref1, contract.PhaseExited), false)
+		// An exited attempt can still be settling. This fixture restores a
+		// saved result with a missing log cursor, so wait for the journal.
+		h.until(func() bool {
+			h.w.mu.Lock()
+			defer h.w.mu.Unlock()
+			return h.w.attempts[ref1].rec.Result != nil
+		}, false)
 		h.stop()
 		h.w.wg.Wait()
 		root := attemptDirs(h.root, "job-1-1").Root
