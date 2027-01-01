@@ -13,13 +13,15 @@ on:
       - 'apps/windows-tray/**'
       - 'clients/python/**'
       - 'examples/**'
+      - 'scripts/agent-usage.py'
       - 'scripts/build-personal-windows.ps1'
-      - 'scripts/gate-checks.sh'
-      - 'scripts/gate-related.py'
-      - 'scripts/gate-expected-skips.txt'
-      - 'scripts/gate-test-*'
+      - 'scripts/check-doc-links.py'
+      - 'scripts/dev.*'
+      - 'scripts/gate*'
+      - 'scripts/go-test-profile.sh'
+      - 'scripts/myce-ci.sh'
+      - 'scripts/test-*.py'
       - 'scripts/v7-deploy.py'
-      - 'scripts/test-v7-deploy.py'
       - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
@@ -169,8 +171,17 @@ jobs:
           cache: false
       - if: github.event_name == 'pull_request'
         id: select
+        shell: bash
         run: |
-          python3 scripts/test-gate-related.py
+          if git diff --quiet HEAD^1 HEAD -- scripts .github/workflows/main-quick.yml; then
+            python3 scripts/test-gate-related.py
+          else
+            for test in scripts/test-*.py; do
+              echo "::group::$test"
+              python3 "$test"
+              echo "::endgroup::"
+            done
+          fi
           python3 scripts/gate-related.py --pr-jobs HEAD^1 | tee -a "$GITHUB_OUTPUT"
 
   apple-git:

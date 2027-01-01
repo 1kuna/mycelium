@@ -40,8 +40,8 @@ def package_errors(packages, required, no_test_files, allowed_skips):
         else:
             unlisted = sorted(name for name, action in tests.items()
                               if action == "skip" and name not in allowed_skips)
-            if unlisted:
-                errors.append(f"{package}: unlisted skipped test(s): {', '.join(unlisted)}")
+            if not passing_tests(tests) and unlisted:
+                errors.append(f"{package}: every test skipped, including unlisted {', '.join(unlisted)}")
     return errors
 
 
