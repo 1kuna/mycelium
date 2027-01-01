@@ -124,7 +124,7 @@ Options:`)
 		fmt.Fprintln(s.err, `  --entry NAME                 Run a saved job.
   --input PATH                 Send a file or folder the checkout doesn't include.
   --output NAME --out DIR      Keep an output and download it into DIR.
-  --gpu cuda|xpu|metal          Request a GPU.
+  --gpu cuda|xpu|metal         Request a GPU.
   --resolve                    Check placement without submitting.
   --wait                       Stream logs and return the command's exit code.
   --id-only                    Submit and print the job ID.

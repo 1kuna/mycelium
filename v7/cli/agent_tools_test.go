@@ -134,7 +134,7 @@ func TestRunHelpShowsAttachedCommandsFirst(t *testing.T) {
 	if code != 0 || out != "" || options < 0 || len(f.requests) != 0 {
 		t.Fatalf("help exit %d: stdout %q, stderr %q, requests %v", code, out, help, f.requests)
 	}
-	for _, want := range []string{"myce run [options] -- COMMAND", "myce run --summary --entry NAME", "bring back changed files"} {
+	for _, want := range []string{"myce run [options] -- COMMAND", "myce run --summary --entry NAME", "brings back changed files"} {
 		if !strings.Contains(help[:options], want) {
 			t.Errorf("missing %q before options: %s", want, help)
 		}
