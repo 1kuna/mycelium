@@ -2126,7 +2126,10 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 	}
 	j := w.job(a.Ref.Job)
 	j.CutOff = false
-	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
+	if j.StartWait != nil {
+		q.endStartWait(j, w.now)
+	}
+	late := j.Starts == 0 && j.StartBy != nil && at.After(*j.StartBy)
 	if j.Attempt == a.Ref.Attempt {
 		j.Opening = nil
 	}
