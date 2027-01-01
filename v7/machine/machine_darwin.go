@@ -28,9 +28,10 @@ import (
 )
 
 const (
-	support    = "/Library/Application Support/Mycelium"
-	recordPath = support + "/dedicated.json"
-	statusPath = support + "/machine-status.json"
+	support        = "/Library/Application Support/Mycelium"
+	recordPath     = support + "/dedicated.json"
+	undoRecordPath = support + "/dedicated-undo.json"
+	statusPath     = support + "/machine-status.json"
 	// restartPath exists from an automatic restart until its setting took
 	// effect, so a setting that never does can't restart the Mac forever.
 	restartPath = support + "/restarted"
@@ -54,29 +55,35 @@ const (
 // Record says this Mac was dedicated on purpose. It names the hardware, so
 // a copy restored onto another Mac does nothing there.
 type Record struct {
-	Hardware       string            `json:"hardware"`
-	User           string            `json:"user"`
-	Host           string            `json:"host"`
-	Binary         string            `json:"binary"`              // the installed worker
-	Preparing      bool              `json:"preparing,omitempty"` // local setup has not confirmed a fleet connection
-	Releasing      bool              `json:"releasing,omitempty"`
-	Slots          int               `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
-	StartupBefore  string            `json:"startup_before,omitempty"`
-	IdleBefore     map[string]string `json:"idle_before,omitempty"`
-	SettingsBefore map[string]string `json:"settings_before,omitempty"` // read from older records
-	Undo           map[string]string `json:"undo"`
+	path           string
+	Hardware       string               `json:"hardware"`
+	User           string               `json:"user"`
+	Host           string               `json:"host"`
+	Binary         string               `json:"binary"`              // the installed worker
+	Preparing      bool                 `json:"preparing,omitempty"` // local setup has not confirmed a fleet connection
+	Releasing      bool                 `json:"releasing,omitempty"`
+	Slots          int                  `json:"slots,omitempty"` // older setups enabled the job pool and asked for disk access
+	StartupBefore  string               `json:"startup_before,omitempty"`
+	IdleBefore     map[string]string    `json:"idle_before,omitempty"`
+	SettingsBefore map[string]string    `json:"settings_before,omitempty"` // read from older records
+	Undo           map[string]undoValue `json:"undo"`
+	LegacyUndo     bool                 `json:"legacy_undo,omitempty"`
 }
 
-func (record Record) save() error {
+func (record *Record) save() error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
-	return publish(recordPath, data, 0o644)
+	path := record.path
+	if path == "" {
+		path = recordPath
+	}
+	return publish(path, data, 0o644)
 }
 
 func (record Record) checkInstallUser(user string) error {
-	if record.Releasing {
+	if record.Releasing || record.path == undoRecordPath {
 		return errors.New("finish myce dedicate --undo before dedicating this Mac again")
 	}
 	if record.User != user {
@@ -98,6 +105,9 @@ type mac struct {
 
 // Care is this machine's line in the fleet's status; "" when it isn't dedicated.
 func Care() string {
+	if _, err := os.Stat(undoRecordPath); err == nil {
+		return "dedication undo is in progress; run myce dedicate --undo to finish"
+	}
 	if _, err := os.Stat(recordPath); err != nil {
 		return ""
 	}
@@ -144,6 +154,9 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 	}
 	m, err := load(ctx)
 	if err != nil {
+		if args[0] == "release" {
+			return undoRecordError(err)
+		}
 		return err
 	}
 	switch args[0] {
@@ -182,14 +195,19 @@ func Run(args []string, stdin io.Reader, stdout io.Writer, version string) error
 
 func load(ctx context.Context) (*mac, error) {
 	var m mac
-	info, err := os.Lstat(recordPath)
+	path := undoRecordPath
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		path = recordPath
+		info, err = os.Lstat(path)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&022 != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
 		return nil, errors.New("the dedication record must be a root-owned file")
 	}
-	data, err := os.ReadFile(recordPath)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +221,7 @@ func load(ctx context.Context) (*mac, error) {
 	if id != m.Hardware {
 		return nil, errors.New("this Mac is not the one that was dedicated; run myce dedicate here to dedicate it")
 	}
+	m.Record.path = path
 	m.Record.importUndo()
 	return &m, nil
 }
@@ -231,7 +250,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 	// Preserve the old setup record's ownership of network preferences on a re-run.
 	r.Slots = 0
 	r.Preparing = true
-	r.Undo = map[string]string{}
+	r.Undo = map[string]undoValue{}
 	u, err := user.Lookup(r.User)
 	if err != nil {
 		return err
@@ -256,8 +275,7 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 			return err
 		}
 		r.Slots = previous.Slots
-		r.StartupBefore, r.IdleBefore = previous.StartupBefore, previous.IdleBefore
-		r.SettingsBefore = previous.SettingsBefore
+		r.LegacyUndo = previous.LegacyUndo
 		r.Undo = previous.Undo
 	} else if errors.Is(err, os.ErrNotExist) {
 		if _, err := os.Lstat(loginSecret); err == nil {
@@ -287,13 +305,13 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		if err != nil {
 			return err
 		}
-		m.Undo[undoSound] = sound
+		m.Undo[undoSound] = undoValue{Before: sound}
 	}
 	if err := m.Record.save(); err != nil {
 		return err
 	}
 	// Undo needs the password if setup stops after unlocking the screen.
-	if err := m.changeSetting(undoPassword, "", func() error {
+	if err := m.changeSetting(undoPassword, "", "", func() error {
 		return publish(loginSecret, encodeLogin(r.Password), 0o600)
 	}); err != nil {
 		return err
@@ -337,7 +355,7 @@ func escape(v string) string {
 }
 
 func (m *mac) reconcile(ctx context.Context, version string) error {
-	if m.Releasing {
+	if m.Releasing || m.Record.path == undoRecordPath {
 		return nil
 	}
 	// Restore remote access before touching the worker or its login session.
@@ -426,7 +444,7 @@ func (m *mac) items(ctx context.Context) []Item {
 			if err != nil {
 				return err
 			}
-			return m.changeSetting(undoAutoLogin, "", func() error {
+			return m.changeSetting(undoAutoLogin, "", m.User, func() error {
 				_, err := run(ctx, "/usr/bin/defaults", "write", loginWindow, "autoLoginUser", "-string", m.User)
 				return err
 			})
@@ -443,7 +461,7 @@ func (m *mac) items(ctx context.Context) []Item {
 			if err := wantSuffix(ctx, "Off", "/usr/sbin/systemsetup", "-getrestartfreeze"); err != nil {
 				return err
 			}
-			return m.changeSetting("restart after a freeze", "off", func() error {
+			return m.changeSetting(undoFreeze, "off", "on", func() error {
 				_, err := run(ctx, "/usr/sbin/systemsetup", "-setrestartfreeze", "on")
 				return err
 			})
@@ -455,17 +473,12 @@ func (m *mac) items(ctx context.Context) []Item {
 			}
 			return nil
 		}, Repair: func(ctx context.Context) error {
-			before, saved := m.Undo[updatesKey]
-			if !saved {
-				var err error
-				before, err = readPreference(ctx, updates, updatesKey)
-				if err != nil {
-					return err
-				}
-			}
-			return m.changeSetting(updatesKey, before, func() error {
-				_, err := run(ctx, "/usr/bin/defaults", "write", updates, updatesKey, "-bool", "false")
+			before, err := readPreference(ctx, updates, updatesKey)
+			if err != nil {
 				return err
+			}
+			return m.changeSetting(updatesKey, before, "0", func() error {
+				return writeUpdates(ctx, "0")
 			})
 		}},
 		{Name: "build volume search index", Check: m.checkSpotlight, Repair: m.repairSpotlight},

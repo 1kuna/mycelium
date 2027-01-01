@@ -18,6 +18,7 @@ const (
 	undoAutoLogin  = "automatic login"
 	undoScreenLock = "screen lock"
 	undoPassword   = "saved login password"
+	undoFreeze     = "restart after a freeze"
 	undoStartup    = "startup after power loss"
 	undoSound      = "sound"
 	undoNetwork    = "legacy Local Network exemptions"
@@ -26,64 +27,137 @@ const (
 
 var undoCleanup = []string{statusPath, restartPath, daemonPlist, Helper, sudoRule}
 
-// importUndo translates the old records once. Old releases did not record
-// per-volume Spotlight settings, so their global setting cannot be restored.
+type undoValue struct {
+	Before  string `json:"before"`
+	Applied string `json:"applied"`
+}
+
+type undoSetting struct {
+	key, name string
+	read      func() (string, error)
+	write     func(string) error
+}
+
+// The old helper recorded only inactivity timers and startup power.
 func (r *Record) importUndo() {
 	if r.Undo != nil {
 		return
 	}
-	r.Undo = map[string]string{
-		undoAutoLogin: "", undoScreenLock: "immediate", undoPassword: "",
-		undoNetwork: "", undoSound: "",
+	r.LegacyUndo = true
+	r.Undo = map[string]undoValue{
+		undoAutoLogin:  {Applied: r.User},
+		undoScreenLock: {Before: "immediate", Applied: "off"},
+		undoPassword:   {}, undoNetwork: {}, undoSound: {},
 	}
-	for _, key := range []string{"sleep", "displaysleep", updatesKey} {
-		if before, ok := r.SettingsBefore[key]; ok {
-			r.Undo[key] = before
+	for _, key := range []string{"sleep", "displaysleep", "womp", updatesKey} {
+		before, ok := r.SettingsBefore[key]
+		if !ok {
+			continue
 		}
+		applied := "0"
+		if key == "womp" {
+			applied = "1"
+		}
+		if key != updatesKey {
+			key += ":-c"
+		}
+		r.Undo[key] = undoValue{before, applied}
 	}
 	for key, before := range r.IdleBefore {
-		r.Undo[key] = before
+		r.Undo[key] = undoValue{before, "0"}
 	}
 	if r.StartupBefore != "" {
-		r.Undo[undoStartup] = r.StartupBefore
+		// Resolve the old helper's intended mode from the power capabilities.
+		r.Undo[undoStartup] = undoValue{Before: r.StartupBefore}
 	}
 	if r.Releasing {
 		for _, path := range undoCleanup {
-			r.Undo[filepath.Base(path)] = ""
+			r.Undo[filepath.Base(path)] = undoValue{}
 		}
 	}
 	r.StartupBefore, r.IdleBefore, r.SettingsBefore = "", nil, nil
 }
 
-func (r *Record) change(key, before string, save func() error, apply func() error) error {
-	if _, recorded := r.Undo[key]; !recorded {
-		r.Undo[key] = before
+func (r *Record) change(key string, value undoValue, save, apply func() error) error {
+	previous, recorded := r.Undo[key]
+	if !recorded || previous.Applied != value.Applied {
+		if recorded {
+			value.Before = previous.Before
+		}
+		r.Undo[key] = value
 		if err := save(); err != nil {
-			delete(r.Undo, key)
+			if recorded {
+				r.Undo[key] = previous
+			} else {
+				delete(r.Undo, key)
+			}
 			return err
 		}
 	}
 	return apply()
 }
 
-func (m *mac) changeSetting(key, before string, apply func() error) error {
-	return m.Record.change(key, before, func() error { return m.Record.save() }, apply)
+func (m *mac) changeSetting(key, before, applied string, apply func() error) error {
+	return m.Record.change(key, undoValue{before, applied}, m.Record.save, apply)
 }
 
-func (r *Record) restore(key string, save func() error, apply func(string) error) error {
-	before, pending := r.Undo[key]
+func (r *Record) finish(key string, save func() error, apply func(undoValue) error) error {
+	value, pending := r.Undo[key]
 	if !pending {
 		return nil
 	}
-	if err := apply(before); err != nil {
+	if err := apply(value); err != nil {
 		return err
 	}
 	delete(r.Undo, key)
 	if err := save(); err != nil {
-		r.Undo[key] = before
+		r.Undo[key] = value
 		return err
 	}
 	return nil
+}
+
+func compareRestore(setting undoSetting, value undoValue, out io.Writer) error {
+	current, err := setting.read()
+	if err != nil {
+		return err
+	}
+	if current != value.Applied {
+		fmt.Fprintf(out, "Left %s as it is because it no longer has Mycelium's setting.\n", setting.name)
+		return nil
+	}
+	if current == value.Before {
+		return nil
+	}
+	if err := setting.write(value.Before); err != nil {
+		return err
+	}
+	got, err := setting.read()
+	if err == nil && got != value.Before {
+		return errors.New("macOS did not restore the recorded value")
+	}
+	return err
+}
+
+func writeUpdates(ctx context.Context, value string) error {
+	if value == "" {
+		return deletePreference(ctx, updates, updatesKey)
+	}
+	_, err := run(ctx, "/usr/bin/defaults", "write", updates, updatesKey, "-bool", value)
+	return err
+}
+
+func readFreeze(ctx context.Context) (string, error) {
+	out, err := run(ctx, "/usr/sbin/systemsetup", "-getrestartfreeze")
+	if err != nil {
+		return "", err
+	}
+	_, value, _ := strings.Cut(out, ":")
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value != "on" && value != "off" {
+		return "", errors.New("macOS did not report whether it restarts after a freeze")
+	}
+	return value, nil
 }
 
 func readPreference(ctx context.Context, domain, key string) (string, error) {
@@ -132,7 +206,7 @@ func (m *mac) keepScreenUnlocked(ctx context.Context, password string) error {
 	if before == "off" {
 		return m.screenLock(ctx, "off", password)
 	}
-	return m.changeSetting(undoScreenLock, before, func() error {
+	return m.changeSetting(undoScreenLock, before, "off", func() error {
 		return m.setScreenLock(ctx, "off", password)
 	})
 }
@@ -149,15 +223,15 @@ func (m *mac) setScreenLock(ctx context.Context, setting, password string) error
 }
 
 func (m *mac) restoreScreenLock(ctx context.Context, before string) error {
-	current, err := m.screenLockStatus(ctx)
-	if err != nil || current == before {
-		return err
-	}
 	password, err := savedLogin()
 	if err != nil {
-		return errors.New("restore the screen lock in System Settings, then retry myce dedicate --undo")
+		return errors.New("the saved password could not be read")
 	}
-	return m.setScreenLock(ctx, before, password)
+	return m.screenLock(ctx, before, password)
+}
+
+func undoRecordError(err error) error {
+	return fmt.Errorf("cannot read the dedication record: %w; keep this Mac off for jobs, turn off automatic login and require a password in System Settings, then restore the dedication record from backup and retry undo", err)
 }
 
 func (m *mac) requireDrained(ctx context.Context) error {
@@ -199,15 +273,26 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	}
 	current, err := load(ctx)
 	if err != nil {
-		return err
+		return undoRecordError(err)
 	}
 	m.Record = current.Record
 	if err := m.requireDrained(ctx); err != nil {
 		return err
 	}
+	// The old worker uses the presence of the active record to enforce
+	// silence. Moving it stops that enforcement while keeping undo durable.
+	if m.Record.path == recordPath {
+		if err := os.Rename(recordPath, undoRecordPath); err != nil {
+			return err
+		}
+		if err := localfs.SyncParent(undoRecordPath); err != nil {
+			return err
+		}
+		m.Record.path = undoRecordPath
+	}
 	if !m.Releasing {
 		for _, path := range undoCleanup {
-			m.Undo[filepath.Base(path)] = ""
+			m.Undo[filepath.Base(path)] = undoValue{}
 		}
 		m.Releasing = true
 	}
@@ -215,104 +300,92 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 		return err
 	}
 
+	if m.LegacyUndo {
+		fmt.Fprintln(stdout, "An older setup changed sleep and automatic macOS updates without recording their original values. Set sleep in System Settings > Energy and Lock Screen, and updates in General > Software Update.")
+	}
 	var errs []error
-	restore := func(key string, apply func(string) error) {
-		if err := m.Record.restore(key, func() error { return m.Record.save() }, apply); err != nil {
+	finish := func(key string, apply func(undoValue) error) {
+		if err := m.Record.finish(key, m.Record.save, apply); err != nil {
 			errs = append(errs, fmt.Errorf("restore %s: %w", key, err))
 		}
 	}
-	restore(undoAutoLogin, func(string) error {
-		if err := deletePreference(ctx, loginWindow, "autoLoginUser"); err != nil {
-			return err
-		}
-		got, err := readPreference(ctx, loginWindow, "autoLoginUser")
-		if err == nil && got != "" {
-			err = errors.New("macOS still reports an automatic login user")
-		}
-		return err
-	})
-	var uidErr error
-	m.uid, uidErr = run(ctx, "/usr/bin/id", "-u", m.User)
-	restore(undoScreenLock, func(before string) error {
-		if uidErr != nil {
-			return uidErr
-		}
-		return m.restoreScreenLock(ctx, before)
-	})
-	// The automatic login password is the only copy. Keep it until screen
-	// lock restoration is durably recorded so power loss cannot strand undo.
-	if _, pending := m.Undo[undoScreenLock]; !pending {
-		restore(undoPassword, func(string) error { return removeIfPresent(loginSecret) })
-	}
-	restore(undoStartup, func(before string) error { return restoreStartupPower(ctx, before) })
-	for _, p := range idlePreferences {
-		restore(p.key, func(before string) error {
-			if p.key == workerSaverTime && uidErr != nil {
-				return uidErr
-			}
-			current, err := p.read(ctx, m)
-			if err != nil || current == before {
-				return err
-			}
-			if err := p.set(ctx, m, before); err != nil {
-				return err
-			}
-			got, err := p.read(ctx, m)
-			if err == nil && got != before {
-				err = fmt.Errorf("macOS did not restore %s to %q", p.name, before)
-			}
-			return err
+	restore := func(setting undoSetting) {
+		finish(setting.key, func(value undoValue) error {
+			return compareRestore(setting, value, stdout)
 		})
 	}
-	restore(updatesKey, func(before string) error {
-		var err error
-		if before == "" {
-			err = deletePreference(ctx, updates, updatesKey)
-		} else {
-			_, err = run(ctx, "/usr/bin/defaults", "write", updates, updatesKey, "-bool", before)
+
+	readLogin := func() (string, error) { return readPreference(ctx, loginWindow, "autoLoginUser") }
+	restore(undoSetting{undoAutoLogin, undoAutoLogin, readLogin, func(string) error {
+		return deletePreference(ctx, loginWindow, "autoLoginUser")
+	}})
+	m.uid, err = run(ctx, "/usr/bin/id", "-u", m.User)
+	uidErr := err
+	restore(undoSetting{undoScreenLock, undoScreenLock, func() (string, error) {
+		if uidErr != nil {
+			return "", uidErr
 		}
+		return m.screenLockStatus(ctx)
+	}, func(before string) error {
+		user, err := readLogin()
 		if err != nil {
 			return err
 		}
-		got, err := readPreference(ctx, updates, updatesKey)
-		if err == nil && got != before {
-			err = errors.New("macOS did not restore the automatic update setting")
+		if user != "" && user != m.User {
+			return errors.New("automatic login belongs to another account")
 		}
-		return err
-	})
-	for _, key := range []string{"sleep", "displaysleep", "womp"} {
-		restore(key, func(before string) error {
-			if err := (powerSetting{key, before}).apply(ctx); err != nil {
+		return m.restoreScreenLock(ctx, before)
+	}})
+	_, lockPending := m.Undo[undoScreenLock]
+	_, loginPending := m.Undo[undoAutoLogin]
+	if lockPending || loginPending {
+		if _, err := os.Lstat(loginSecret); err == nil {
+			fmt.Fprintln(stdout, "The saved login password is still on disk. If automatic login is still enabled, restarting may sign in automatically.")
+		}
+		fmt.Fprintln(stdout, "In System Settings, turn off automatic login and restore the screen-lock password requirement, then retry undo before restarting.")
+	} else {
+		finish(undoPassword, func(undoValue) error {
+			user, err := readLogin()
+			if err != nil {
 				return err
 			}
-			values, err := readPower(ctx)
-			if err == nil && values[key] != before {
-				err = fmt.Errorf("macOS did not restore %s to %s", key, before)
+			if user != "" {
+				fmt.Fprintln(stdout, "Left the login password file because another automatic login setting is in use.")
+				return nil
 			}
-			return err
+			return removeIfPresent(loginSecret)
 		})
 	}
-	restore("restart after a freeze", func(before string) error {
-		if _, err := run(ctx, "/usr/sbin/systemsetup", "-setrestartfreeze", before); err != nil {
-			return err
-		}
-		return wantSuffix(ctx, "Off", "/usr/sbin/systemsetup", "-getrestartfreeze")
-	})
+
+	for _, setting := range m.undoPreferences(ctx, uidErr) {
+		finish(setting.key, func(value undoValue) error {
+			if setting.key == undoStartup && value.Applied == "" {
+				caps, err := run(ctx, "/usr/bin/pmset", "-g", "cap")
+				if err != nil {
+					return err
+				}
+				value.Applied = startupTarget(caps)
+			}
+			return compareRestore(setting, value, stdout)
+		})
+	}
 	for key := range m.Undo {
 		if uuid, ok := strings.CutPrefix(key, spotlightUndoPrefix); ok {
-			restore(key, func(before string) error { return setSpotlight(ctx, uuid, before) })
+			finish(key, func(value undoValue) error {
+				return restoreSpotlight(ctx, key, uuid, value, stdout)
+			})
 		}
 	}
-	restore(undoNetwork, func(string) error {
+	finish(undoNetwork, func(undoValue) error {
 		changed, err := removeLegacyNetworkExemptions(ctx, localNetwork)
 		if changed {
 			fmt.Fprintln(stdout, "Restart to apply the original Local Network privacy settings.")
 		}
 		return err
 	})
-	restore(undoSound, func(before string) error { return restoreSound(ctx, before) })
+	finish(undoSound, func(value undoValue) error { return restoreSound(ctx, value.Before, stdout) })
 	for _, path := range undoCleanup {
-		restore(filepath.Base(path), func(string) error { return removeIfPresent(path) })
+		finish(filepath.Base(path), func(undoValue) error { return removeIfPresent(path) })
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err
@@ -320,12 +393,57 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 	if len(m.Undo) != 0 {
 		return errors.New("the Mac still has settings to restore")
 	}
-	if err := removeIfPresent(recordPath); err != nil {
+	if err := removeIfPresent(undoRecordPath); err != nil {
 		return err
 	}
-	fmt.Fprintln(stdout, "Automatic login is off. Remote Login and Screen Sharing stay on.")
+	fmt.Fprintln(stdout, "Mac dedication ended. Remote Login and Screen Sharing stay on.")
 	if m.Host != "" {
 		fmt.Fprintln(stdout, "To take work again, run: myce host on "+m.Host)
 	}
 	return nil
+}
+
+func (m *mac) undoPreferences(ctx context.Context, uidErr error) []undoSetting {
+	startup := func() (string, error) {
+		values, err := readPower(ctx)
+		return startupPower(values["-c"]), err
+	}
+	settings := []undoSetting{
+		{undoStartup, undoStartup, startup, func(before string) error {
+			current, err := startup()
+			if err != nil {
+				return err
+			}
+			return restoreStartupPower(ctx, before, current)
+		}},
+		{updatesKey, "automatic macOS updates", func() (string, error) {
+			return readPreference(ctx, updates, updatesKey)
+		}, func(before string) error { return writeUpdates(ctx, before) }},
+		{undoFreeze, undoFreeze, func() (string, error) { return readFreeze(ctx) },
+			func(before string) error {
+				_, err := run(ctx, "/usr/sbin/systemsetup", "-setrestartfreeze", before)
+				return err
+			}},
+	}
+	for _, p := range idlePreferences {
+		settings = append(settings, undoSetting{p.key, p.name, func() (string, error) {
+			if p.key == workerSaverTime && uidErr != nil {
+				return "", uidErr
+			}
+			return p.read(ctx, m)
+		}, func(before string) error { return p.set(ctx, m, before) }})
+	}
+	for _, key := range []string{"sleep", "displaysleep", "womp"} {
+		for _, source := range []string{"-c", "-b", "-u"} {
+			journalKey := key + ":" + source
+			if _, pending := m.Undo[journalKey]; !pending {
+				continue
+			}
+			settings = append(settings, undoSetting{journalKey, key, func() (string, error) {
+				values, err := readPower(ctx)
+				return values[source][key], err
+			}, func(before string) error { return (powerSetting{key, before}).applyTo(ctx, source) }})
+		}
+	}
+	return settings
 }

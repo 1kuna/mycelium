@@ -133,7 +133,7 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
   - It signs in to %s by itself and never locks, so anyone who can touch it can use it.
   - Automatic login requires FileVault to be off.
   - Mycelium changes its settings, updates and restarts it without asking.
-  - Spotlight stops indexing its disks, so searches there find nothing.
+  - Spotlight stops indexing the worker's storage volume, so searches there find nothing.
   - Mycelium turns down sound that macOS controls.
 Use it only on a Mac nobody works on. Undo later with: myce dedicate --undo
 

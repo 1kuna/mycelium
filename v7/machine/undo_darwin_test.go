@@ -1,97 +1,105 @@
 package machine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestSettingJournalSurvivesInterruptedWrite(t *testing.T) {
-	dir := t.TempDir()
-	recordPath := filepath.Join(dir, "record.json")
-	settingPath := filepath.Join(dir, "setting")
-	record := Record{Undo: map[string]string{}}
-	save := func() error {
-		data, err := json.Marshal(record)
-		if err != nil {
-			return err
-		}
-		return publish(recordPath, data, 0600)
-	}
-	reload := func() {
-		t.Helper()
-		data, err := os.ReadFile(recordPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		record = Record{}
-		if err := json.Unmarshal(data, &record); err != nil {
-			t.Fatal(err)
-		}
-		record.importUndo()
-	}
-	readSetting := func() string {
-		t.Helper()
-		data, err := os.ReadFile(settingPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
-	}
-
-	const name = "displaysleep"
-	const original = "12"
-	if err := os.WriteFile(settingPath, []byte(original), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := record.change(name, original, save, func() error {
-		if err := os.WriteFile(settingPath, []byte("0"), 0600); err != nil {
-			return err
-		}
-		// The interrupted write already changed the setting on disk.
-		return context.Canceled
-	}); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	reload()
-	if err := record.change(name, readSetting(), save, func() error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if record.Undo[name] != original {
-		t.Fatalf("setup retry replaced the original setting: %v", record.Undo)
-	}
-	if err := record.restore(name, save, func(before string) error {
-		if err := os.WriteFile(settingPath, []byte(before), 0600); err != nil {
-			return err
-		}
-		return context.Canceled
-	}); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	reload()
-	if record.Undo[name] != original || readSetting() != original {
-		t.Fatalf("interrupted undo lost the pending write: %v", record.Undo)
-	}
-	if err := record.restore(name, save, func(before string) error {
-		if got := readSetting(); got != before {
-			t.Fatalf("restored setting = %q, want %q", got, before)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reload()
-	if len(record.Undo) != 0 {
-		t.Fatalf("finished restoration was not persisted: %v", record.Undo)
-	}
-	if err := record.restore(name, save, func(string) error {
-		t.Fatal("completed restoration ran again")
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	for _, tt := range []struct {
+		name   string
+		setup  bool
+		undo   bool
+		owner  string
+		want   string
+		notice bool
+	}{
+		{name: "owner changes setup value", owner: "5", want: "5", notice: true},
+		{name: "setup stops before applying", setup: true, want: "12", notice: true},
+		{name: "undo stops after restoring and owner changes it", undo: true, owner: "5", want: "5", notice: true},
+		{name: "setup stops after applying and undo restores", want: "12"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			recordPath, settingPath := filepath.Join(dir, "record.json"), filepath.Join(dir, "setting")
+			record := Record{Undo: map[string]undoValue{}}
+			save := func() error {
+				data, err := json.Marshal(record)
+				if err != nil {
+					return err
+				}
+				return publish(recordPath, data, 0600)
+			}
+			reload := func() {
+				t.Helper()
+				data, err := os.ReadFile(recordPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record = Record{}
+				if err := json.Unmarshal(data, &record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(value string) error { return os.WriteFile(settingPath, []byte(value), 0600) }
+			read := func() (string, error) {
+				data, err := os.ReadFile(settingPath)
+				return string(data), err
+			}
+			setting := undoSetting{"displaysleep", "display sleep", read, write}
+			entry := undoValue{"12", "0"}
+			if err := write(entry.Before); err != nil {
+				t.Fatal(err)
+			}
+			if err := record.change(setting.key, entry, save, func() error {
+				if !tt.setup {
+					if err := write(entry.Applied); err != nil {
+						return err
+					}
+				}
+				return context.Canceled
+			}); !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			reload()
+			if tt.undo {
+				err := record.finish(setting.key, func() error { return context.Canceled }, func(value undoValue) error {
+					return compareRestore(setting, value, io.Discard)
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				reload()
+				if record.Undo[setting.key] != entry {
+					t.Fatal("interrupted undo lost the pending entry")
+				}
+			}
+			if tt.owner != "" {
+				if err := write(tt.owner); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out bytes.Buffer
+			if err := record.finish(setting.key, save, func(value undoValue) error {
+				return compareRestore(setting, value, &out)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			reload()
+			if got, err := read(); err != nil || got != tt.want || len(record.Undo) != 0 {
+				t.Fatalf("undo got %q, want %q, err %v, pending %v", got, tt.want, err, record.Undo)
+			}
+			if strings.Contains(out.String(), "Left display sleep") != tt.notice {
+				t.Fatalf("unexpected undo notice: %q", out.String())
+			}
+		})
 	}
 }
 
@@ -102,8 +110,8 @@ func TestImportUndoKeepsOnlyRecordedValues(t *testing.T) {
 		SettingsBefore: map[string]string{"sleep": "2", "spotlight": "on"},
 	}
 	r.importUndo()
-	for key, want := range map[string]string{undoStartup: startNever, workerSaverTime: "120", "sleep": "2", undoScreenLock: "immediate"} {
-		if got := r.Undo[key]; got != want {
+	for key, want := range map[string]string{undoStartup: startNever, workerSaverTime: "120", "sleep:-c": "2", undoScreenLock: "immediate"} {
+		if got := r.Undo[key].Before; got != want {
 			t.Errorf("%s = %q, want %q", key, got, want)
 		}
 	}
@@ -126,5 +134,12 @@ func TestScreenLockReadback(t *testing.T) {
 	}
 	if _, err := parseScreenLockStatus("operation failed"); err == nil {
 		t.Error("treated an unknown result as a known screen lock")
+	}
+}
+
+func TestFindMissingSpotlightVolume(t *testing.T) {
+	const absentUUID = "4F351F1F-6EBE-435B-95EA-5136255C2F17"
+	if _, err := findSpotlightDisk(t.Context(), absentUUID); !errors.Is(err, errSpotlightVolumeAbsent) {
+		t.Fatalf("missing volume: %v", err)
 	}
 }

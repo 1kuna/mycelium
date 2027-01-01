@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 
@@ -13,28 +14,34 @@ import (
 
 const spotlightUndoPrefix = "Spotlight on "
 
+var errSpotlightVolumeAbsent = errors.New("the recorded Spotlight volume is not mounted")
+
 type spotlightDisk struct {
-	VolumeUUID string
-	MountPoint string
+	VolumeUUID   string
+	MountPoint   string
+	ErrorMessage string
 }
 
 func findSpotlightDisk(ctx context.Context, id string) (spotlightDisk, error) {
 	var disk spotlightDisk
-	plist, err := run(ctx, "/usr/sbin/diskutil", "info", "-plist", id)
-	if err != nil {
-		return disk, err
-	}
+	plist, diskErr := run(ctx, "/usr/sbin/diskutil", "info", "-plist", id)
 	cmd := command(ctx, "/usr/bin/plutil", "-convert", "json", "-o", "-", "-")
 	cmd.Stdin = strings.NewReader(plist)
 	data, err := cmd.Output()
 	if err != nil {
-		return disk, err
+		return disk, errors.Join(diskErr, err)
 	}
 	if err := json.Unmarshal(data, &disk); err != nil {
-		return disk, err
+		return disk, errors.Join(diskErr, err)
+	}
+	if strings.HasPrefix(disk.ErrorMessage, "Could not find disk:") {
+		return disk, errSpotlightVolumeAbsent
+	}
+	if diskErr != nil {
+		return disk, diskErr
 	}
 	if disk.VolumeUUID == "" || disk.MountPoint == "" {
-		return disk, errors.New("the worker's build volume has no mounted disk identity")
+		return disk, errSpotlightVolumeAbsent
 	}
 	return disk, nil
 }
@@ -85,29 +92,43 @@ func (m *mac) repairSpotlight(ctx context.Context) error {
 	if err != nil || before == "off" {
 		return err
 	}
-	return m.changeSetting(spotlightUndoPrefix+disk.VolumeUUID, before, func() error {
+	return m.changeSetting(spotlightUndoPrefix+disk.VolumeUUID, before, "off", func() error {
 		return setSpotlight(ctx, disk.VolumeUUID, "off")
 	})
 }
 
-func setSpotlight(ctx context.Context, uuid, want string) error {
+func spotlightMount(ctx context.Context, uuid string) (string, error) {
 	disk, err := findSpotlightDisk(ctx, uuid)
+	if err != nil {
+		return "", err
+	}
+	if disk.VolumeUUID != uuid {
+		return "", errSpotlightVolumeAbsent
+	}
+	return disk.MountPoint, nil
+}
+
+func setSpotlight(ctx context.Context, uuid, want string) error {
+	mount, err := spotlightMount(ctx, uuid)
 	if err != nil {
 		return err
 	}
-	if disk.VolumeUUID != uuid {
-		return errors.New("Spotlight volume identity changed")
-	}
-	current, err := spotlightSetting(ctx, disk.MountPoint)
-	if err != nil || current == want {
-		return err
-	}
-	if _, err := run(ctx, "/usr/bin/mdutil", "-i", want, disk.MountPoint); err != nil {
-		return err
-	}
-	current, err = spotlightSetting(ctx, disk.MountPoint)
-	if err == nil && current != want {
-		return fmt.Errorf("macOS did not restore Spotlight indexing to %s", want)
+	_, err = run(ctx, "/usr/bin/mdutil", "-i", want, mount)
+	return err
+}
+
+func restoreSpotlight(ctx context.Context, key, uuid string, value undoValue, out io.Writer) error {
+	setting := undoSetting{key, key, func() (string, error) {
+		mount, err := spotlightMount(ctx, uuid)
+		if err != nil {
+			return "", err
+		}
+		return spotlightSetting(ctx, mount)
+	}, func(want string) error { return setSpotlight(ctx, uuid, want) }}
+	err := compareRestore(setting, value, out)
+	if errors.Is(err, errSpotlightVolumeAbsent) {
+		fmt.Fprintf(out, "Volume %s is unavailable and may still have Spotlight indexing off. If it returns, run sudo mdutil -i on with that volume's mount point.\n", uuid)
+		return nil
 	}
 	return err
 }

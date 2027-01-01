@@ -633,13 +633,21 @@ Mac can use it, and its disk isn't encrypted.
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
 `myce host off --wait` for the Mac, then `myce dedicate --undo` on it. Keep
-it off for new work until undo finishes. Undo disables automatic login,
-restores the screen lock, and deletes the saved password once lock
-restoration has been recorded. It then restores the remaining recorded
-settings. If interrupted, run undo again to finish the pending restorations.
-If a changed preference was originally unset, undo removes the value the
-helper wrote. Older setups that disabled Spotlight globally did not save
-each volume's settings. Set indexing on those volumes to your preference.
+it off for new work until undo finishes. Undo compares the current value
+of each setting with the value Mycelium applied. It restores the saved
+original only when they match, and reports later changes it left in place.
+Undo handles automatic login first, then the screen lock. It removes
+Mycelium's saved login password after the screen lock is resolved and that
+step is recorded. If undo says it kept the password, turn off automatic
+login and restore the screen-lock password requirement in System Settings,
+then retry undo before restarting.
+
+Older setups changed sleep and automatic macOS updates without saving the
+original values. Set sleep in System Settings > Energy and Lock Screen, and
+updates in General > Software Update. Older setups also disabled Spotlight
+globally. Choose indexing settings on those volumes. If undo reports that
+the worker's storage volume is missing, it may still have indexing off.
+If it returns, run `sudo mdutil -i on /Volumes/VOLUME` for that volume.
 Run undo before dedicating the same Mac under a different account.
 
 ### Enable plain macOS jobs

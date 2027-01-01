@@ -23,7 +23,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -371,7 +373,7 @@ func captureSound(ctx context.Context) (string, error) {
 	return string(data), err
 }
 
-func restoreSound(ctx context.Context, recorded string) error {
+func restoreSound(ctx context.Context, recorded string, out io.Writer) error {
 	data := []byte(recorded)
 	if recorded == "" {
 		// Older releases wrote the audio settings in a companion file.
@@ -388,21 +390,18 @@ func restoreSound(ctx context.Context, recorded string) error {
 	if err := json.Unmarshal(data, &was); err != nil {
 		return err
 	}
-	var err error
-	if was.Chime == "" {
-		var out string
-		out, err = run(ctx, "/usr/sbin/nvram", "-d", chime)
-		if strings.Contains(out, "data was not found") {
-			err = nil
+	chimeSetting := undoSetting{chime, "startup chime", func() (string, error) {
+		return chimeSetting(ctx), nil
+	}, func(before string) error {
+		if before == "" {
+			_, err := run(ctx, "/usr/sbin/nvram", "-d", chime)
+			return err
 		}
-	} else {
-		_, err = run(ctx, "/usr/sbin/nvram", chime+"="+was.Chime)
-	}
-	if err := errors.Join(err, restoreOutputs(was)); err != nil {
+		_, err := run(ctx, "/usr/sbin/nvram", chime+"="+before)
 		return err
-	}
-	if chimeSetting(ctx) != was.Chime {
-		return errors.New("macOS did not restore the startup chime")
+	}}
+	if err := errors.Join(compareRestore(chimeSetting, undoValue{was.Chime, chimeOff}, out), restoreOutputs(was, out)); err != nil {
+		return err
 	}
 	if recorded == "" {
 		return removeIfPresent(soundPath)
@@ -410,7 +409,23 @@ func restoreSound(ctx context.Context, recorded string) error {
 	return nil
 }
 
-func restoreOutputs(was soundBefore) error {
+func (o output) readControl(c control) (string, error) {
+	addr := c.address()
+	if c.Mute {
+		if value, ok := property[C.UInt32](o.id, addr); ok {
+			return strconv.FormatUint(uint64(value), 10), nil
+		}
+	} else if value, ok := property[C.Float32](o.id, addr); ok {
+		return soundValue(float32(value)), nil
+	}
+	return "", errors.New("macOS did not report the current sound control")
+}
+
+func soundValue(value float32) string {
+	return strconv.FormatFloat(float64(value), 'g', -1, 32)
+}
+
+func restoreOutputs(was soundBefore, out io.Writer) error {
 	list, err := outputs()
 	if err != nil {
 		return err
@@ -422,25 +437,27 @@ func restoreOutputs(was soundBefore) error {
 	var errs []error
 	for _, previous := range was.Outputs {
 		o, present := byUID[previous.UID]
-		if !present && len(previous.Controls) != 0 {
-			errs = append(errs, fmt.Errorf("reconnect audio output %q to restore its settings", previous.UID))
-		}
-		if present {
-			for _, c := range previous.Controls {
-				errs = append(errs, o.set(c))
+		if !present {
+			if len(previous.Controls) != 0 {
+				fmt.Fprintf(out, "Sound output %q is unavailable. If it returns, set its volume in System Settings > Sound.\n", previous.UID)
 			}
+			continue
+		}
+		for _, c := range previous.Controls {
+			if c.silent() {
+				continue
+			}
+			setting := undoSetting{name: "sound on " + o.name,
+				read:  func() (string, error) { return o.readControl(c) },
+				write: func(string) error { return o.set(c) }}
+			errs = append(errs, compareRestore(setting, undoValue{soundValue(c.Value), soundValue(c.silence())}, out))
 		}
 	}
 	for i, uid := range was.Defaults {
-		if uid == "" {
-			continue
+		if i < len(defaultOutputs) && uid != "" && uid != soundText(C.kAudioObjectSystemObject, defaultOutputs[i]) {
+			fmt.Fprintln(out, "Left the current sound routing in place. Choose outputs for sound and alerts in System Settings > Sound.")
+			break
 		}
-		o, present := byUID[uid]
-		if !present {
-			errs = append(errs, errors.New("reconnect the previous default audio output"))
-			continue
-		}
-		errs = append(errs, setProperty(C.kAudioObjectSystemObject, global(defaultOutputs[i]), unsafe.Pointer(&o.id), C.UInt32(unsafe.Sizeof(o.id))))
 	}
 	return errors.Join(errs...)
 }

@@ -49,7 +49,7 @@ func (p idlePreference) read(ctx context.Context, m *mac) (string, error) {
 			return value, nil
 		}
 	} else if seconds, err := strconv.ParseFloat(value, 64); err == nil && !math.IsNaN(seconds) && !math.IsInf(seconds, 0) {
-		return value, nil
+		return strconv.FormatFloat(seconds, 'f', -1, 64), nil
 	}
 	return "", errors.New("expected a numeric inactivity timer")
 }
@@ -130,7 +130,7 @@ func (m *mac) repairIdle(ctx context.Context) error {
 	writeErrors := []error{readErr}
 	for _, change := range changes {
 		p := change.preference
-		if err := m.changeSetting(p.key, change.before, func() error { return p.set(ctx, m, "0") }); err != nil {
+		if err := m.changeSetting(p.key, change.before, "0", func() error { return p.set(ctx, m, "0") }); err != nil {
 			writeErrors = append(writeErrors, fmt.Errorf("%s: %w", p.name, err))
 		}
 	}
