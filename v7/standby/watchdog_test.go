@@ -17,26 +17,33 @@ func TestHungDiskEndsTheLead(t *testing.T) {
 		f.start("home", true)
 		f.becomes("home b c", "")
 		lead := f.members["home"].Node
-		const stall = 200 * time.Millisecond
+		stall := 200 * time.Millisecond
+		if mode == "probe recovers after copy" {
+			stall = time.Second
+		}
+		resume := make(chan struct{})
 		entered := make(chan struct{}, 1)
 		n := &Node{
 			Raft:   lead.Raft,
+			file:   lead.file,
 			cfg:    Config{Queue: lead.cfg.Queue, Stall: stall},
-			probe:  func(string) error { entered <- struct{}{}; select {} },
+			probe:  func(string) error { entered <- struct{}{}; <-resume; return nil },
 			failed: make(chan struct{}),
 		}
 		over := make(chan struct{})
 		if mode == "earlier lead" {
 			last := make(chan struct{})
-			go n.watchDisk(last, &leadProgress{})
+			var previous leadProgress
+			previous.synced()
+			go n.watchDisk(last, &previous)
 			<-entered
 			close(last)
 		}
 		var progress leadProgress
 		switch mode {
 		case "finished copy":
-			progress.synced()
-			progress.flushed.Store(nil)
+			lastFlush := time.Now().Add(-2 * stall)
+			progress.flushed.Store(&lastFlush)
 		case "clone reads":
 			progress.gotOn()
 			go func() {
@@ -50,11 +57,26 @@ func TestHungDiskEndsTheLead(t *testing.T) {
 					progress.synced()
 					time.Sleep(stall / 4)
 				}
-				progress.flushed.Store(nil)
 				fmt.Fprintln(os.Stderr, "flushes kept the lead")
 			}()
 		}
 		go n.watchDisk(over, &progress)
+		if mode == "probe recovers after copy" {
+			<-entered
+			probe := n.tryDisk("") // share the probe that is still waiting
+			time.Sleep(2 * stall / 3)
+			progress.synced() // A preceding flush can be the last one even if the copy finishes by cloning.
+			_, err := n.takes(true, &progress)
+			must(t, err)
+			if progress.flushed.Load() == nil {
+				t.Fatal("finishing the copy erased the last flush")
+			}
+			time.Sleep(2 * stall / 3)
+			close(resume)
+			<-probe.done
+			close(over)
+			return
+		}
 		if mode == "active flushes" {
 			time.Sleep(6 * stall)
 			t.Fatal("hung leader passed two stall windows after flushing")
@@ -62,13 +84,19 @@ func TestHungDiskEndsTheLead(t *testing.T) {
 		time.Sleep(2 * stall)
 		t.Fatal("hung leader passed two stall windows")
 	}
-	for _, mode := range []string{"finished copy", "clone reads", "earlier lead", "active flushes"} {
+	for _, mode := range []string{"finished copy", "clone reads", "earlier lead", "active flushes", "probe recovers after copy"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHungDiskEndsTheLead$", "-test.v")
 			cmd.Env = append(os.Environ(), child+"="+mode)
 			out, err := cmd.CombinedOutput()
+			if mode == "probe recovers after copy" {
+				if err != nil {
+					t.Fatalf("probe did not get time to recover after the final flush: %v\n%s", err, out)
+				}
+				return
+			}
 			if mode == "active flushes" && !strings.Contains(string(out), "flushes kept the lead") {
 				t.Fatalf("watchdog ended a copy that made progress: %v\n%s", err, out)
 			}

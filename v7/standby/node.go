@@ -776,7 +776,7 @@ const serveWithin = 30 * time.Second
 // leadProgress belongs to one lead. Keep the monotonic part of time.Now.
 type leadProgress struct {
 	step    atomic.Pointer[time.Time]
-	flushed atomic.Pointer[time.Time]
+	flushed atomic.Pointer[time.Time] // stays valid for one stall window, even after a copy finishes
 }
 
 func (p *leadProgress) gotOn() {
@@ -962,7 +962,6 @@ func (n *Node) takes(serves bool, progress *leadProgress) (waits bool, err error
 	if !serves {
 		return false, n.file.copyTo(io.Discard, func(time.Time, int) error { progress.gotOn(); return nil })
 	}
-	defer progress.flushed.Store(nil)
 	n.run.File, n.run.Made, err = n.file.run(progress.gotOn, progress.synced)
 	return false, err
 }
