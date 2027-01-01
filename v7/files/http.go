@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -93,8 +92,6 @@ func writeFailure(w http.ResponseWriter, err error) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(api.RetryAfter/time.Second)))
 		}
 		writeError(w, api.Status, api.Code, api.Message)
-	case errors.Is(err, syscall.ENOSPC):
-		writeError(w, http.StatusInsufficientStorage, contract.CodeFileStoreCapacity, "the file store ran out of disk space")
 	case errors.Is(err, ErrIntegrity):
 		writeError(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
 	case errors.Is(err, errUploadConflict):
