@@ -994,7 +994,7 @@ func (q *Queue) checkRequiredTools(s contract.Spec, variants []contract.Variant)
 	}
 	j := q.staticJob(s)
 	j.Class = s.EffectiveClass()
-	missing := map[string]bool{}
+	missing, now := map[string]bool{}, q.clock.Now()
 	for _, m := range q.machines {
 		mv := q.staticMachine(m)
 		for i := range variants {
@@ -1004,8 +1004,8 @@ func (q *Queue) checkRequiredTools(s contract.Spec, variants []contract.Variant)
 			}
 			why, _ := j.Never(v, &mv, false)
 			tool, absent := strings.CutPrefix(why, "missing tool ")
-			if !absent {
-				return nil // available, has not been checked, or blocked for another reason
+			if !absent || !q.machineView(m, now, nil).Fresh {
+				return nil // available, not checked, blocked for another reason, or offline and may return with it
 			}
 			missing[tool] = true
 		}

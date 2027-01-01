@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // named is what a command line brings beyond the project's own files. Naming
@@ -447,7 +449,31 @@ func inlineShellIndex(command []string) int {
 	return -1
 }
 
-var shellCD = regexp.MustCompile(`(?:^|[;\n&|()])[ \t]*cd[ \t]+[^;\n&|]+[;\n&|]`)
+// afterShellCD returns where a script's first cd ends, or -1. A cd in a
+// subshell, a pipe or the background doesn't move the rest of the script.
+func afterShellCD(script string) int {
+	f, err := syntax.NewParser().Parse(strings.NewReader(script), "")
+	if err != nil {
+		return -1
+	}
+	end := -1
+	syntax.Walk(f, func(node syntax.Node) bool {
+		switch x := node.(type) {
+		case *syntax.Subshell, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.FuncDecl:
+			return false
+		case *syntax.BinaryCmd:
+			return x.Op != syntax.Pipe && x.Op != syntax.PipeAll
+		case *syntax.Stmt:
+			call, ok := x.Cmd.(*syntax.CallExpr)
+			if end < 0 && !x.Background && ok && len(call.Args) > 1 && call.Args[0].Lit() == "cd" {
+				end = int(x.End().Offset())
+			}
+			return !x.Background
+		}
+		return true
+	})
+	return end
+}
 
 var outputFlag = regexp.MustCompile(`^(o|out|output)([-_]?[a-z-_]*)?=?$`)
 var assignment = regexp.MustCompile(`^[-+~A-Za-z_][\w./@-]*=`)
@@ -513,16 +539,16 @@ func (n *named) arguments(args []string, shellIndex int) error {
 				}
 				return name
 			}
-			var cd []int
+			cd := -1
 			if i == shellIndex {
-				cd = shellCD.FindStringIndex(arg)
+				cd = afterShellCD(arg)
 			}
-			if cd == nil {
+			if cd < 0 {
 				args[i] = shellWord.ReplaceAllStringFunc(arg, rewrite)
 			} else {
 				// Relative words after cd use the shell's directory.
-				args[i] = shellWord.ReplaceAllStringFunc(arg[:cd[1]], rewrite) +
-					shellWord.ReplaceAllStringFunc(arg[cd[1]:], func(word string) string {
+				args[i] = shellWord.ReplaceAllStringFunc(arg[:cd], rewrite) +
+					shellWord.ReplaceAllStringFunc(arg[cd:], func(word string) string {
 						if strings.HasPrefix(word, "../") {
 							return word
 						}

@@ -240,6 +240,14 @@ func TestSubmitRefusesConfirmedMissingTools(t *testing.T) {
 				t.Fatalf("production submission could not wait: job %q, error %v", j.ID, err)
 			}
 
+			f.clock.Advance(time.Hour)
+			f.tick()
+			offline := s
+			offline.SubmissionKey = "offline-tool"
+			if j, err := f.c.Submit(f.ctx, offline, ""); err != nil || j.State != contract.StateQueued {
+				t.Fatalf("an offline worker may return with the tool: job %q, error %v", j.ID, err)
+			}
+
 			inventory.Tools = append(inventory.Tools, tool)
 			if _, err := f.c.Checkin(f.ctx, contract.Checkin{
 				Machine: mac.id, Session: mac.session, Inventory: &inventory, Sample: mac.sample(),
