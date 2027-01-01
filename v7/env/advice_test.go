@@ -409,6 +409,42 @@ func TestResolveDistinguishesUncheckedToolsFromMissingTools(t *testing.T) {
 	check(true, "eligible")
 }
 
+func TestJobPortabilityReportsConfirmedMissingTools(t *testing.T) {
+	v := fleet()
+	s := contract.Spec{Run: contract.RunSpec{Command: []string{"sh", "-c", "true"}},
+		Needs: contract.ResourceNeeds{Tools: []string{"zip"}}}
+	v.Machines[0].Inventory.ToolsAsked = []string{"zip"}
+	missing := func() []string {
+		r := JobPortability(contract.Job{Spec: s}, nil, nil, v)
+		if r != nil {
+			return r.MissingTools
+		}
+		return nil
+	}
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("an unchecked worker may have zip: %v", got)
+	}
+	v.Machines[1].Inventory.ToolsAsked = []string{"zip"}
+	if got := missing(); !slices.Equal(got, []string{"zip"}) {
+		t.Fatalf("both workers confirmed the tool is missing: %v", got)
+	}
+	inv := &v.Machines[0].Inventory
+	inv.Lanes = []contract.ExecutionLane{{Kind: inv.Kind, ToolsAsked: []string{"zip"}, ToolProbeFailed: true}}
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("a failed recheck is not a confirmed miss: %v", got)
+	}
+	inv.Lanes = nil
+	s.Needs.Tools = append(s.Needs.Tools, "uv")
+	inv.ToolsAsked = []string{"zip", "uv"}
+	if got := missing(); !slices.Equal(got, []string{"uv", "zip"}) {
+		t.Fatalf("report all confirmed missing tools, including on the same worker: %v", got)
+	}
+	s.Class = "production"
+	if got := missing(); len(got) != 0 {
+		t.Fatalf("production submission changed: %v", got)
+	}
+}
+
 func TestResolveToolHintsStayEligible(t *testing.T) {
 	view := fleet()
 	view.ToolChecks = map[string][]string{}

@@ -678,6 +678,12 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 }
 
 func submissionNotice(out io.Writer, job contract.Job, submitted contract.Spec, freshKey string) {
+	if p := job.Portability; job.State == contract.StateQueued && p != nil && len(p.MissingTools) != 0 {
+		fmt.Fprintf(out, "This job is waiting. No computer that could run it has: %s. It will start when one does.\n", strings.Join(p.MissingTools, ", "))
+		if !slices.ContainsFunc(p.MissingTools, func(tool string) bool { return author.ToolPackage(tool) == "" }) {
+			fmt.Fprintln(out, "Mycelium can supply tools through a project lock or a portable run's --needs. See https://github.com/1kuna/mycelium/blob/main/skills/mycelium/references/submit.md#tools")
+		}
+	}
 	if gpu := submitted.Needs.GPU; gpu != nil && len(gpu.Devices) == 1 && submitted.RequirementReasons["device"] == "" {
 		device := cmpOr(gpu.Devices[0], "DEVICE_ID")
 		fmt.Fprintf(out, "Ignored needs.gpu.devices. Mycelium chooses the GPU. If this job requires that device, remove the list and use advanced: {pin: {device: %q, reason: %q}}.\n",

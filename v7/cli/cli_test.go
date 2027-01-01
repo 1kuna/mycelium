@@ -1498,6 +1498,26 @@ func TestEntryRunIncludesPortabilityInReceiptOutput(t *testing.T) {
 	}
 }
 
+func TestSubmissionNoticePrintsConfirmedMissingTools(t *testing.T) {
+	for _, tc := range []struct {
+		tools    []string
+		wantLink bool
+	}{
+		{[]string{"ffmpeg", "uv"}, true},
+		{[]string{"uv", "xcodebuild"}, false},
+	} {
+		var out strings.Builder
+		j := contract.Job{State: contract.StateQueued, Portability: &contract.JobPortability{MissingTools: tc.tools}}
+		submissionNotice(&out, j, contract.Spec{}, "")
+		text := out.String()
+		want := "This job is waiting. No computer that could run it has: " + strings.Join(tc.tools, ", ") + ". It will start when one does.\n"
+		if !strings.HasPrefix(text, want) ||
+			strings.Contains(text, "submit.md#tools") != tc.wantLink {
+			t.Fatalf("submission notice for %v: %q", tc.tools, text)
+		}
+	}
+}
+
 func TestStatusPrintsWorkerBinaryAndService(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprint(w, `{"host_states":{"worker-a/xpu:1":"off: maintenance"},"hyphas":[{"id":"worker-a","version":"v7.0.1","worker_service":"pending: local unit differs from generated unit"}]}`)
