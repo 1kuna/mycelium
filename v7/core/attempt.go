@@ -122,7 +122,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			blocker, refusal = contract.CapacityMemory, cause.Operation
 		case string(contract.StopOwner):
 			blocker = contract.CapacityOwner
-		case contract.CauseMemoryOverExpected:
+		case contract.CauseMemoryOverExpected, contract.CauseUnifiedMemoryOverBooking:
 			if cause.RAMAtReserve {
 				blocker = contract.CapacityMemory
 			}
@@ -188,11 +188,14 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
 		recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
-		if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {
+		if res.MemoryAtStop != nil && cause != nil && (cause.RAMAtReserve || cause.Code == contract.CauseUnifiedMemoryOverBooking) {
 			a.MemoryAtStop = res.MemoryAtStop
 		}
 	} else if a.StartedAt != nil {
 		o.Run = ended.Sub(*a.StartedAt)
+	}
+	if cause != nil && cause.Code == contract.CauseUnifiedMemoryOverBooking {
+		q.observeMemoryFloor(w, j, a)
 	}
 	if unsuited && cause.GuestVersion != 0 { // one that doesn't name its version speaks for this job only
 		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), cause.GuestVersion

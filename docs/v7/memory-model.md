@@ -182,6 +182,20 @@ ends the wait and starts the count again. So does a run there that ends in any
 other way, unless it was stopped for more important work. Production and
 interactive work are not counted. Work with a deadline is, like any other.
 
+On Linux with unified CUDA, the worker also samples host RAM independently
+of the CUDA driver. If RAM is already at the reserve or the measured fall
+would reach it within one sample and one stop interval, the worker can stop a
+CUDA attempt last seen over its combined grant. It fails that attempt with the
+observed use and booking. It waits for an earlier kill to drain for the usual
+stop interval before choosing another. These readings do not open space for
+new starts.
+
+At worker-contact expiry, a reported peak above the grant is a floor for
+future grants of the exact recipe on the same memory layout. The replacement
+can use that floor while the queue still awaits the earlier attempt's exit.
+The same floor applies after a unified CUDA emergency stop. It uses what was
+observed, without inferring an OOM or doubling the grant.
+
 The planner steps in earlier for one case only. When jobs of unknown size are
 together on their way to more RAM than there is, it puts back the ones that have
 run least. It never does that to production or interactive work.

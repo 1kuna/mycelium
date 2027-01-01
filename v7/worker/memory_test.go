@@ -606,6 +606,61 @@ func TestSmallJobsStayWhereTheyCannotHelp(t *testing.T) {
 
 type failedMemory struct{ contract.Prober }
 
+type blockedCUDAReading struct {
+	*fakeProber
+	free uint64
+}
+
+func (p *blockedCUDAReading) UnifiedRAM() (contract.Pool, error) {
+	return contract.Pool{Name: "ram", FreeBytes: p.free, ReserveBytes: 4 * memoryGiB}, nil
+}
+
+func (*blockedCUDAReading) Memory(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
+	<-ctx.Done()
+	return contract.Sample{}, ctx.Err()
+}
+
+func TestUnifiedCUDAOverageDuringBlockedDriverReading(t *testing.T) {
+	for _, next := range []uint64{22, 2} {
+		t.Run(fmt.Sprint(next), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newRoomCase(t, []uint64{89 << 10, 12 << 10}, func(_ int, l *contract.Launch) {
+					l.Expected["ram"] = 29 * memoryGiB
+					l.Env = map[string]string{"XLA_PYTHON_CLIENT_MEM_FRACTION": "0.60"}
+				})
+				defer r.h.stop()
+				if got := r.h.runner.spec(1).Env["XLA_PYTHON_CLIENT_MEM_FRACTION"]; got != "0.60" {
+					t.Fatalf("command got memory fraction %q, want 0.60", got)
+				}
+				r.read(contract.MemoryPeriod)
+				r.want("no pressure yet")
+				prober := &blockedCUDAReading{fakeProber: r.h.prober, free: 26 * memoryGiB}
+				prober.hostGate = make(chan struct{}) // finish the initial memory read, then hold the full sample
+				select {
+				case <-r.h.w.sampleWake:
+				default:
+				}
+				r.h.w.cfg.Prober = prober
+				r.h.w.mu.Lock()
+				r.h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+				for i := range r.uses {
+					r.h.w.attempts[roomRef(i)].launch.Devices = []string{"cuda:0"}
+				}
+				r.h.w.mu.Unlock()
+				go r.h.w.sampleLoop(r.h.ctx)
+				synctest.Wait()
+				r.h.clock.Advance(contract.MemoryPeriod)
+				synctest.Wait()
+				r.want("overage alone")
+				prober.free = next * memoryGiB
+				r.h.clock.Advance(contract.MemoryPeriod)
+				synctest.Wait()
+				r.want("host RAM falling with driver blocked", 0)
+			})
+		})
+	}
+}
+
 func (failedMemory) Memory(context.Context, []contract.Process) (contract.Sample, error) {
 	return contract.Sample{}, errors.New("no reading")
 }

@@ -54,6 +54,38 @@ func memoryWork(j *store.Job) contract.WorkKey {
 	return key
 }
 
+// An incomplete run can prove what it already spent without proving why
+// it ended or how much it would have needed to finish.
+func (q *Queue) observeMemoryFloor(w *txn, j *store.Job, a *store.Attempt) {
+	m := q.machines[a.Machine]
+	if m == nil || a.StartedAt == nil {
+		return
+	}
+	var floor map[string]uint64
+	for pool, bytes := range a.PeakSamples {
+		if grant := a.Expected[pool]; grant == 0 || bytes <= grant {
+			continue
+		}
+		if floor == nil {
+			floor = make(map[string]uint64, 2)
+		}
+		if pool != "ram" {
+			// The learner quotes a balanced total for this card set.
+			width := uint64(len(a.Devices))
+			if width == 0 {
+				continue
+			}
+			bytes = min(bytes, ^uint64(0)/width) * width
+			pool = "card"
+		}
+		floor[pool] = max(floor[pool], bytes)
+	}
+	if len(floor) != 0 {
+		w.obs = append(w.obs, contract.Observation{Job: j.ID, MemoryWork: memoryWork(j), At: w.now,
+			Variant: a.VariantKey, Platform: m.rec.Inventory.KindFor(a.Target), MemoryFloor: floor})
+	}
+}
+
 func checkoutMemoryRecipe(j *store.Job) contract.WorkKey {
 	if j.Parent != "" || j.Trial != nil {
 		return ""

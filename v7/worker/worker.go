@@ -618,6 +618,9 @@ func (w *worker) requestSample() {
 // MemoryPeriod, or sooner while RAM is going fast, supplies the high-water
 // marks and the readings for the immediate RAM stop.
 func (w *worker) sampleLoop(ctx context.Context) {
+	if ram, ok := w.cfg.Prober.(interface{ UnifiedRAM() (contract.Pool, error) }); ok {
+		go w.watchUnifiedRAM(ctx, ram.UnifiedRAM)
+	}
 	full, tick := true, false
 	var running chan struct{} // closes when the full sample in progress ends
 	var sampled time.Time     // when the last full sample finished

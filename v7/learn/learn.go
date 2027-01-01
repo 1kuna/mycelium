@@ -158,6 +158,7 @@ func (d *deviceRuns) timing(fingerprint string) contract.DeviceTiming {
 // platform family.
 type window struct {
 	Peaks  []uint64 `json:"peaks,omitempty"`  // last horizon clean accepted peaks, oldest first
+	Floor  uint64   `json:"floor,omitempty"`  // an incomplete run already used this much
 	Raised uint64   `json:"raised,omitempty"` // R5: 2 x max(peak, E) after a stop over E or a kernel kill
 	From   uint64   `json:"from,omitempty"`   // max(peak, E) that the raise doubled
 	Runs   uint64   `json:"runs,omitempty"`   // of a kind: jobs that ended well, over all pools (runsOf)
@@ -518,6 +519,16 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
+	if o.MemoryWork != "" && len(o.MemoryFloor) != 0 {
+		fam := family(o.Variant, o.Platform.MemoryLayout)
+		for pool, bytes := range o.MemoryFloor {
+			w := windowOf(s.Windows, o.MemoryWork, fam, pool)
+			w.Floor = max(w.Floor, bytes)
+		}
+	}
+	if o.Outcome == "" && len(o.MemoryFloor) != 0 {
+		return // memory evidence alone says nothing about the route
+	}
 	if f := o.Form; f != nil {
 		key := formKey(f.Program, o.Variant, f.From, f.Version)
 		s.Forms[key] = s.Forms[key].Then(*f, o.At)
@@ -628,6 +639,9 @@ func (s *State) fold(o *contract.Observation) {
 		case accepted && pk.Clean:
 			w.addPeak(pk.Bytes)
 			w.Raised, w.From = 0, 0
+			if pk.Bytes >= w.Floor {
+				w.Floor = 0 // the accepted peak now carries this evidence
+			}
 			if o.Work != "" {
 				windowOf(s.Siblings, o.Work, fam, pool).addPeak(pk.Bytes)
 			}
@@ -712,9 +726,9 @@ func windowOf(windows map[string]*window, work contract.WorkKey, fam, pool strin
 // else the window's maximum.
 func (w *window) current() uint64 {
 	if w.Raised > 0 {
-		return w.Raised
+		return max(w.Floor, w.Raised)
 	}
-	return w.e()
+	return max(w.Floor, w.e())
 }
 
 // Refused answers for one form of one kind of work under one translation.
@@ -951,12 +965,18 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 	if w := e.Windows[windowKey(memoryWork, fam, pool)]; w != nil {
 		if w.Raised > 0 {
 			if capped := min(w.Raised, maxCap); capped > w.From {
+				if w.Floor > capped {
+					return w.Floor, contract.MemoryLearned
+				}
 				return capped, contract.MemoryDoubled
+			}
+			if w.Floor > w.Raised {
+				return w.Floor, contract.MemoryLearned
 			}
 			return w.Raised, contract.MemoryDoubled
 		}
-		if len(w.Peaks) > 0 {
-			return w.e(), contract.MemoryLearned
+		if w.Floor > 0 || len(w.Peaks) > 0 {
+			return w.current(), contract.MemoryLearned
 		}
 	}
 	if work != "" {

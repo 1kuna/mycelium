@@ -1500,7 +1500,11 @@ func (w *worker) sharedCUDA(a *attempt) bool {
 }
 
 func (w *worker) sharedCUDALocked(a *attempt) bool {
-	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
+	return !a.launch.WholeDevices && w.usesUnifiedCUDALocked(a)
+}
+
+func (w *worker) usesUnifiedCUDALocked(a *attempt) bool {
+	return slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
 		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
 	})
 }

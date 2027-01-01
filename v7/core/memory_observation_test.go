@@ -12,6 +12,46 @@ import (
 	"mycelium/v7/store"
 )
 
+func TestLostAttemptBooksObservedOverageBeforeReplacement(t *testing.T) {
+	const gib = 1 << 30
+	for _, peak := range []uint64{6, 19} {
+		e := newEnv(t)
+		e.cfg.Variants = func(s contract.Spec, extension *contract.Extension) ([]contract.Variant, error) {
+			variants, err := cpuVariants(s, extension)
+			variants[0].FirstRunHost = uint64(s.Needs.MemoryGB * gib)
+			return variants, err
+		}
+		newRig(t, e)
+		s := spec("allocate", "fixture")
+		s.Needs.MemoryGB = 8
+		e.submit(s)
+		original := e.start("original", "one")
+		e.q.mu.Lock()
+		booking := e.q.attempts[store.AttemptID(original)].Expected["ram"]
+		e.q.mu.Unlock()
+		if booking != 8*gib {
+			t.Fatalf("initial grant: %d bytes, want 8 GiB", booking)
+		}
+		_, err := e.q.Checkin(e.ctx, contract.Checkin{
+			Machine: "original", Session: "one", Attempts: []contract.AttemptReport{running(original)},
+			Sample: contract.Sample{At: e.clock.Now(), Attempts: []contract.AttemptReading{
+				{Ref: original, HighWater: map[string]uint64{"ram": peak * gib}},
+			}},
+		})
+		must(t, err)
+		e.clock.Advance(machineLossGrace)
+		e.checkin("replacement", "two")
+		e.tick()
+		next := find(e.checkin("replacement", "two"), contract.ActStart)
+		if next == nil || next.Ref.Attempt != original.Attempt+1 {
+			t.Fatalf("peak %d GiB: missing replacement: %+v", peak, next)
+		}
+		if got, want := next.Launch.Expected["ram"], max(8, peak)*gib; got != want {
+			t.Fatalf("replacement booked %d GiB for a %d GiB peak, want %d GiB", got/gib, peak, want/gib)
+		}
+	}
+}
+
 func TestRetainedCheckoutMemorySizesNextGrant(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30

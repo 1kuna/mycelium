@@ -71,6 +71,9 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	switch {
 	case r.cause == contract.StopCancel:
 		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
+	case r.cause == contract.StopMemory && r.reading != nil && r.reading.UnifiedEmergency:
+		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
+			Code: contract.CauseUnifiedMemoryOverBooking, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
 	case r.cause == contract.StopMemory && (over || r.reason != ""):
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}

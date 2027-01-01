@@ -5,8 +5,9 @@ import "time"
 // MemoryStopReading holds the sample behind a stop. At is the sample time,
 // which may precede the stop order. Pool names follow the grant.
 type MemoryStopReading struct {
-	At    time.Time           `json:"sample_at"`
-	Pools map[string]StopPool `json:"pools"`
+	At               time.Time           `json:"sample_at"`
+	Pools            map[string]StopPool `json:"pools"`
+	UnifiedEmergency bool                `json:"unified_emergency,omitempty"` // host-only check; CUDA footprint came from an earlier reading
 }
 
 type StopPool struct {
