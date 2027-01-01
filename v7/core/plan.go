@@ -1044,8 +1044,8 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	}
 	// Only the previous plan still has the wait for this grant.
 	previous := &w.q.plan
-	if w.q.planPolicyRevision == w.q.policy.Revision && !previous.At.Before(wj.WaitingSince) {
-		if r := previous.PlacementReason(wj.ID); r != nil {
+	if !previous.At.Before(wj.WaitingSince) {
+		if r := previous.PlacementReason(wj.ID); r != nil && r.Code != contract.ReasonStarting {
 			a.LastWaitReason = r.Code
 		}
 	}

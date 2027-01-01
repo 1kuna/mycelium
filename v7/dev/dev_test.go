@@ -207,17 +207,17 @@ holder=$(myce submit job.yaml)
 status_until() {
   while :; do
     text=$(myce status "$1" 2>/dev/null)
-    case "$text" in *"$2"*) printf '%s\n' "$text"; return;; esac
+    case "$text" in "$1 $2"*"$3"*) printf '%s\n' "$text"; return;; esac
     sleep 0.1
   done
 }
 until myce status "$holder" --json | grep -q '"started_at"'; do sleep 0.1; done
-sed -e 's/holder/waiter/' -e 's/"8"/"3"/' job.yaml > waiter.yaml
+sed -e 's/holder/waiter/' -e 's/"8"/"15"/' job.yaml > waiter.yaml
 job=$(myce submit waiter.yaml)
 printf 'Before: '
-status_until "$job" 'waiting_for_room'
+status_until "$job" queued waiting_for_room
 printf 'Started: '
-status_until "$job" 'Last wait: waiting for room'
+status_until "$job" running 'Last wait: waiting for room'
 myce wait "$job" --timeout 20s >/dev/null
 printf 'Finished: '
 myce status "$job" | grep -F 'Last wait: waiting for room'
