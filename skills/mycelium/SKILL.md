@@ -14,7 +14,7 @@ Mycelium works out what the command needs and picks the computer, so leave that 
 - **Saved job:** if `.mycelium/adapter.yaml` names one, use `myce run --summary --entry NAME`.
 - **PR tests:** When running an attached test on an already-pushed PR commit, use `--github-status SUITE` with a stable public suite name unless the saved entry declares `github_status`.
 - **One run per value:** `myce run -- python3 try.py --seed {} ::: 1 2 3`
-- **Required GPU backend:** add `--gpu cuda`, `xpu` or `metal`.
+- **GPU work:** add `--gpu`. If the setup doesn't identify a backend, name it with `--gpu cuda`, `xpu` or `metal`.
 - **Keep here:** a check of a few seconds, such as one small test file, or work that needs this computer's hardware, a signed-in app, a running database or Git history. Send whole test suites, even for a quick check.
 - **Running the same command on the same files** returns the saved result while it's kept. Add `--key NEW` for a fresh run.
 - **If it's refused or stops,** follow the message. If it's only waiting, leave it.

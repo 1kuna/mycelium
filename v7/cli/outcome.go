@@ -245,6 +245,9 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 	}
 	parts := []string{detail}
+	if hint := gpuFailureHint(j, log); hint != "" {
+		parts = append(parts, hint)
+	}
 	if root, err := os.Getwd(); err == nil {
 		id := j.ID
 		if j.Batch != nil {
@@ -274,6 +277,16 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. To declare what the project needs: %s", strings.Join(missing, ", "), how))
 	}
 	return head, clauses("\n", parts...), note
+}
+
+var gpuUnavailable = regexp.MustCompile(`(?im)^(?:RuntimeError: (?:Found no NVIDIA driver on your system|No XPU devices are available)|CUDA error: no CUDA-capable device is detected)\b`)
+
+func gpuFailureHint(j contract.Job, log string) string {
+	if j.State == contract.StateFailed && j.ExecutionTarget != nil && j.ExecutionTarget.Platform == "cpu" &&
+		reportedExit(j) != nil && gpuUnavailable.MatchString(log) {
+		return "This command ran without a GPU. Add --gpu before -- when resubmitting an inline command."
+	}
+	return ""
 }
 
 func summaryLogLimit(spec contract.Spec, limit int) int {

@@ -257,6 +257,9 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 	if p.discovery != nil && p.discovery.dir != "" {
 		pl.intent = digest([]string{pl.intent, inDirectory, p.discovery.dir})
 	}
+	if p.discovery != nil && p.discovery.inferGPU {
+		pl.intent = digest([]string{pl.intent, "infer GPU"})
+	}
 	if p.discovery != nil && p.discovery.suite.git {
 		pl.intent = digest([]string{pl.intent, gitCheckoutScript})
 	}
